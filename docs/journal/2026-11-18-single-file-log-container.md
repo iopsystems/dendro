@@ -481,6 +481,25 @@ also gets the hint, is the owner's choice and is not yet made. (Decided
   main) argued that the v5 write path stays under either decision; under
   this decision it does not, because a v6 build has no v5 write path.
 
+- **Conversion details (tech lead, 2026-12-03), from the review of the
+  specification:**
+  - `Archive::open` caches its conversions within a process (at most four,
+    keyed on the source's inode and the sizes and mtimes of the file and its
+    sidecars; FORMAT-v6 §14.3). metriken-storage reopens an archive per
+    table and per lazy catalog read, so without the cache a viewer would
+    copy a v5 recording many times per session. A cache that crosses
+    processes was not chosen: it needs a shared fill rule and a place on
+    disk that every reader can write.
+  - An in-place conversion refuses a file with more than one hard link.
+    Converting one name left the other names on an unstamped v5 file that
+    two older writers could write at once, losing commits; refusing costs a
+    caller with hard links one `rewrite::copy_forward`.
+  - Gate 1 gains rows F12 (finding 12, which a v6 build reaches through the
+    copy-forward's read open) and C3 (a pre-0.8.0 rollback-journal writer
+    across a conversion), and the probe gains a torn-write kill mode,
+    without which row L2 could not fail.
+  - v5's write-path findings are not fixed on `main`, which is the v6 line;
+    the fixed-v5 entry's Outcome records this.
 - **Preallocation (owner, 2026-11-19).** The writer preallocates its file
   in fixed chunks on every filesystem, and sets no xfs extent size hint.
   The owner's reason: chunks alone keep the behaviour "consistent
@@ -666,10 +685,11 @@ count only once Gate 1 has passed.
 Each row below is a condition under which v5 failed, or a failure case the
 fixed-v5 entry (`docs/journal/2026-12-02-fixed-v5-reject-arm.md`, section 2;
 in review, not yet on main) ran on Linux. They are storage-audit findings 1
-to 10, 13 and 14, then SIGKILL during a seal, an index, a punch and a rebase,
-SIGKILL during create, an injected `EIO` once and persistently, and two real
-user accounts. Gate 1 passes when every row passes on every platform the row
-names.
+to 10 and 12 to 14, then SIGKILL during a seal, an index, a punch and a
+rebase, SIGKILL during create, an injected `EIO` once and persistently, and
+two real user accounts, then the conversion hazards FORMAT-v6 §14.3
+describes. Finding 11 is not a row; see after the table. Gate 1 passes when
+every row passes on every platform the row names.
 
 Each test must fail when its requirement is broken. Each row names the
 mutation that turns it red. A test counts only after it has been run once
@@ -701,6 +721,10 @@ repeat the fixed-v5 entry's results and show which rows v5 fails.
 
 Changes the probe needs, made before any v6 run:
 
+- a kill mode `FAULT_MODE=short`: at call N the shim runs a write with
+  half its length, then sends `SIGKILL`, so the file ends in a torn
+  record. The default mode kills before the call runs and never leaves
+  one. Rows L1 to L4 and C1 (k) run every fault point in both modes;
 - the shim logs the `fallocate` mode, so a punch (`FALLOC_FL_PUNCH_HOLE`)
   can be told from a preallocation;
 - a fourth class of call, `name`, counts `rename`, `renameat`, `renameat2`,
@@ -721,7 +745,7 @@ row runs on both filesystems. "macOS" means the Mac of Gate 2 (APFS, Apple
 M4 Max) running the row's test under `cargo test`. The shim names files
 through `/proc/self/fd`, so every row that uses it runs on Linux only.
 
-**Fault points.** For a SIGKILL row: calls 1 to 20 of the armed window, 60
+**Fault points.** For a SIGKILL row, in each kill mode: calls 1 to 20 of the armed window, 60
 more spread over the rest, every sync, truncate, `fallocate` and `name` call
 with the call before and after it, and a control point at which the child
 runs to the end and is then killed. A SIGKILL leaves the kernel's page cache
@@ -740,21 +764,30 @@ call, not what survives a power cut, which neither gate stages.
 | F8 | Audit finding 8: `add_source` and `resume_source` are several commits | `addresume`: SIGKILL at every write and sync of `add_source`, and separately of `resume_source`. After each, an added source is absent, or present with its metadata (`writer_sessions`, `encoder`), heartbeat interval and beat; a resume's `complete = 0`, session entry and interval are all present or all absent | `AddSource` written in one record and `SetHeartbeatInterval` and `Beat` in a second: a kill between them leaves a source without its heartbeat | Linux |
 | F9 | Audit finding 9: a seal that keeps failing is never surfaced | An encoder that fails every seal of one stream: that stream's deferred-seal count rises with each attempt and is readable from the writer, and the other streams seal | Not incrementing the count | macOS and Linux |
 | F10 | Audit finding 10, and the Linux case "SIGKILL during create". v5: fails; all 51 points tried at calls 1 to 127 left a file no open accepted, and `create` then refused the name (ext4) | `create`: the shim armed from process start; SIGKILL at every write, sync and `name` call of create and of the first five ticks. After each, the name holds a valid archive or nothing (a `.dendro-create-*` file may remain), and `create` of the name then succeeds | Writing the magic, header and index directly at `<path>` instead of under a temporary name followed by a rename | Linux |
+| F12 | Audit finding 12: `open_finished_read_write` sets `NO_CKPT_ON_CLOSE` after four fallible steps, so a failure in one closes a read-write connection that checkpoints. v5: plausible, from reading code; not reproduced. In a v6 build this open is the copy-forward's read (FORMAT-v6 §14.2) | A finished v5 file (written by the 0.8.3 helper) whose `-wal` holds commits. A test-support hook fails `open_finished_read_write` after its connection opens, before the schema gate. The open fails, and the file and its `-wal` are byte-for-byte unchanged | Setting `NO_CKPT_ON_CLOSE` after the schema gate, as at fd5f378: the failed open's close checkpoints the `-wal` into the file | macOS and Linux |
 | F13 | Audit finding 13: a tick's per-source fallback gives up atomicity across sources | `tick2`: two sources, SIGKILL at every write and sync of 50 two-source ticks; after each, every tick has rows for both sources or for neither. And a tick naming an unknown source writes nothing (the file's size and last record are unchanged), with an error that names the source | Writing each source's rows as their own commit, as the v5 fallback does | `tick2`: Linux. The unknown-source test: macOS and Linux |
 | F14 | Audit finding 14: a `seq` above `i64::MAX` wraps through `as i64` | A segment with `seq = u64::MAX` written, indexed, reopened, copied by `snapshot_into` and read back equal; a `source_id` above `u32::MAX` from the API is refused | One checked conversion replaced with `as` | macOS and Linux |
 | L1 | SIGKILL during a seal. v5: passed; 81 of 81 points and 10 of 10 targeted, on ext4 and xfs | `seal`: 600 ticks of four streams live, then one seal of all four and its sync; the fault points include every `fallocate` (preallocation, and the punch of the tick records the seal retired) | The `Segment` operation not raising `wal_floor`, with a `RetireRows` record after it doing so: a kill between the two leaves live rows that a segment covers. The probe's `CRASHPROBE_MUTATE=cover` must also report covered rows | Linux |
-| L2 | SIGKILL during an index write. v5's counterpart, a checkpoint: passed; 81 of 81 and 116 of 116 targeted | `index` (in place of `checkpoint`): 3,000 ticks with a seal every 500, so FORMAT-v6 §4.3's cadence writes several `Index` records; SIGKILL at every write and sync of each `Index` and of the record after it | §4.2 step 2 treating a torn last record as `Corrupt` instead of searching back for the last valid one: a kill inside an `Index` write then leaves an archive no open accepts | Linux |
-| L3 | SIGKILL during a punch. v5's counterpart, `incremental_vacuum`: passed; 81 of 81 and 13 of 13 targeted | `punch` (in place of `vacuum`): 1,000 ticks sealed every 100, then `evict_before(901)` and the `Index` after which §10.3 punches; SIGKILL at every punch, with the call before and after it | Punching a record once the eviction commit is written, before an `Index` after it is (dropping that condition of §10.2): a kill between the punch and the `Index` leaves the newest index naming zeroed records | Linux |
+| L2 | SIGKILL during an index write. v5's counterpart, a checkpoint: passed; 81 of 81 and 116 of 116 targeted | `index` (in place of `checkpoint`): 3,000 ticks with a seal every 500, so FORMAT-v6 §4.3's cadence writes several `Index` records; SIGKILL at every write and sync of each `Index` and of the record after it, in both kill modes. The run fails unless at least one `short` point left a torn final record (its CRC fails before the recovery open) | §4.2 step 2 treating a torn last record as `Corrupt` instead of searching back for the last valid one: a `short` kill inside an `Index` write then leaves an archive no open accepts | Linux |
+| L3 | SIGKILL during a punch. v5's counterpart, `incremental_vacuum`: passed; 81 of 81 and 13 of 13 targeted | `punch` (in place of `vacuum`): 1,000 ticks sealed every 100, then `evict_before(901)` and the `Index` after which §10.3 punches; SIGKILL at every punch, with the call before and after it. The run fails unless, at some kill point, at least one punched range lies after the newest durable `Index` (the driver logs the ranges and the index offsets) | Punching a record once the eviction commit is written, before an `Index` after it is (dropping that condition of §10.2): a kill between the punch and the `Index` leaves a punched record after the newest durable `Index`. The forward read from that `Index` stops at the zeros, and the next writer truncates there, losing the eviction commit and every record after it | Linux |
 | L4 | SIGKILL during a rebase. v5 has no rebase | `rebase`: a finished archive whose dead and punched bytes are over 25% of its apparent size, closed so that §10.6 rebases it; SIGKILL at every write, sync and `name` call of the rebase, the `Superseded` append included. After each, the path opens with every acknowledged tick, and the next writer removes a stale `<path>.dendro-rebase` | Writing the rebased content over `<path>` in place (truncate and rewrite) instead of under a temporary name followed by a rename | Linux |
 | L5 | `EIO`, once. v5: passed; 7 of 7 single-`EIO` runs and 4 of 4 `EIO`-then-SIGKILL runs, on ext4 and xfs | `ioerr`: after 100 ticks, `EIO` from the Nth `fdatasync` (N = 1, 2, 3, 10) or the Nth write (N = 1, 5, 50), the call not run: all 300 ticks are present. `eio-kill`: `EIO` from the Nth `fdatasync`, SIGKILL at the next call: every acknowledged tick is present | After a failed write, advancing the append offset without rewriting the record: the next record lands after a gap, the forward read stops at the gap, and the ticks after it are missing | Linux |
 | L6 | `EIO`, persistently: audit finding 5 on Linux. v5: fails, as row F5 says | `ioerr` with `FAULT_MODE=eio-from`, `EIO` from every `fdatasync` after tick 100: every tick acknowledged by `sync` is in the file, `dropped_ticks` equals the ticks not in it, and the writer reports the error once the consecutive-failure limit is reached | Acknowledging a tick whose commit failed, as v5 does | Linux |
 | L7 | Two real user accounts. v5: fails; `bob` read `alice`'s finished archive from a directory `bob` cannot write, `Archive::open` fell back to `immutable=1`, and while `alice` wrote, 816 of 872 passes were unsound (818 of 875 in a second run); with `alice` as the reader, every pass was sound | `twouser` on ext4, directory `alice:alice` 0755, files 0644. A: `bob` holds one `Archive` on `alice`'s finished v6 archive while `alice` resumes it and writes for 35 s with seals, retention and a rebase at close; every pass returns sound rows or `Evicted`, and none returns a wrong row or `Corrupt`. B: the same with a fresh handle per pass. C, the control: `alice` reads. D: `bob`'s `Archive::open` of `alice`'s finished v5 archive (written by the 0.8.3 helper) is refused with SQLite's error, because the filesystem is writable (FORMAT-v6 §14.2) | A and B: the blob CRC check removed. D: today's `immutable=1` fallback restored, with `alice`'s 0.8.3 helper resuming and writing the v5 file meanwhile, which gives unsound passes as v5's case A did | Linux |
-| C1 | Conversion on open (new in v6; no v5 counterpart) | FORMAT-v6 §15, conversion cases: (i) `Archive::open` of a v5 archive adds no row to it, leaves a finished one with no sidecar and its directory unchanged, and leaves nothing in the temporary directory after the handle drops; (j) two processes converting one file, the second paused by a hook after its first sniff until the first has returned and dropped its handle (then nothing is left beside the archive), and 100 runs with no hook (exactly one converts); (k) `convert`: SIGKILL at every write, sync, truncate and `name` call of an in-place conversion, after which the path holds the v5 archive (stamped after step 6) or the v6 copy, each with every committed row as the v6 build reads it; (l) a 0.8.3 `Writer::open` of the path started while the conversion is paused after step 4 is refused once the conversion finishes, and writes nothing | (i) the copy written beside the input; (j) step 2's second sniff dropped (the hooked case); (k) the copy written over the path without a temporary name and rename; (l) step 6's stamp skipped, so the helper opens the replaced file and its commits are lost | (i), (j), (l): macOS and Linux. (k): Linux |
+| C1 | Conversion on open (new in v6; no v5 counterpart) | FORMAT-v6 §15, conversion cases: (i) `Archive::open` of a v5 archive adds no row to it, leaves a finished one with no sidecar and its directory unchanged, and leaves nothing in the temporary directory after the handle drops; (j) two processes converting one file, the second paused by a hook after its first sniff until the first has returned and dropped its handle (then nothing is left beside the archive), and 100 runs with no hook (exactly one converts); (k) `convert`: SIGKILL at every write, sync, truncate and `name` call of an in-place conversion, after which the path holds the v5 archive (stamped after step 6) or the v6 copy, each with every committed row as the v6 build reads it; (l) a 0.8.3 `Writer::open` of the path started while the conversion is paused after step 4 is refused once the conversion finishes, and writes nothing | (i) the copy written beside the input; (j) step 2's second sniff dropped (the hooked case); (k) the copy written over the path without a temporary name and rename; (l) step 6's stamp skipped, so the helper opens the replaced file and its commits are lost; (m) the `-wal`'s size and mtime left out of the cache key, so the reopen after the helper's commit returns the old copy; (n) step 1's link check removed | (i), (j), (l), (m), (n): macOS and Linux. (k): Linux |
+| C3 | A writer older than 0.8.0 on a rollback-journal file during an in-place conversion (FORMAT-v6 §14.3, "A live writer on the input"): it holds no SQLite lock between commits, so the conversion admits it, and its next commit must fail. No v5 counterpart | A helper built against dendro 0.7.1 opens a `vacuum_into` copy (rollback journal) and commits ticks; between two commits, an in-place conversion runs to completion. The helper's next commit fails with `SQLITE_READONLY_DBMOVED`, and the v6 file holds exactly the ticks committed before the conversion's step 4 | Step 7's rename replaced by writing the v6 bytes over the old file's inode: the helper's descriptor still reaches the path, its commit succeeds, and its pages overwrite the v6 file, which then fails `verify` | macOS and Linux |
 | C2 | Recovery at random points (no v5 failure; kept from the earlier correctness checks) | `append-until-killed` ported to v6, killed at random points, 100 runs per filesystem: every acknowledged tick is recovered, and the next writer opens and appends | The next writer not truncating a torn tail before its first append: its records follow the torn bytes, the forward read stops there, and its ticks are missing | macOS (APFS) and Linux |
 
-Audit findings 11 and 12 (the macOS sync, close-time side effects) are not
-in Gate 1. FORMAT-v6 §15 lists their tests, and Gate 2's W1 measures the
-macOS sync's cost.
+Audit finding 11 (the macOS sync) is about v5's write path, which a v6
+build does not have; v6's sync is FORMAT-v6 §7. Its only failure mode is
+power loss, which neither gate stages. FORMAT-v6 §15 lists a syscall-trace
+test of the calls, and Gate 2's W1 measures the cost.
+
+One hazard FORMAT-v6 §14.3 describes has no row: in the converting
+process, closing a descriptor on the source that SQLite does not own during
+steps 4 to 8 releases the conversion's POSIX locks. The implementation must
+not open the source outside SQLite during those steps; no test can show
+that another process's admitted reader or writer was harmless.
 
 Not covered by Gate 1: power loss on any platform; Linux's behaviour after a
 real failed `fsync`, where the kernel may drop the dirty pages (the shim
@@ -819,7 +852,11 @@ ship.
   the reproduction rule, with the 3% minimum effect applied. If more than 4
   of the placebo comparisons fail, the floor is too narrow
   for these hosts: the run reports it, and the Gate 2 verdict waits for the
-  owner.
+  owner. The limit is a choice, about 5% of 87, not derived: the rate with
+  the minimum effect depends on each host's noise, which is unknown until
+  the run. Without the minimum effect a two-arm placebo fails 22.6% of the
+  time (about 20 of 87), more than the three-arm rule a candidate faces
+  (12.5%), so the placebo errs toward reporting a narrow floor.
 - **A failure must reproduce.** Before a criterion is recorded as failed, its
   comparison is run again as a second independent set of 15 trials, all
   arms. It fails only if it fails in both sets. A pass in either set is
@@ -943,8 +980,8 @@ attribute an APFS failure (below). Report per trial the number of `F_FULLFSYNC` 
 checkpoints (v5).
 
 - Pass: on APFS, ext4 and xfs, for tick iterations, v6's median and p99 are
-  each within T of v5; and per trial, the sum of timer-iteration time is
-  within T of v5.
+  each within T of v5; and the median over trials of the per-trial sum of
+  timer-iteration time is within T of v5.
 - Prediction: the median holds with G1's margins (3.1x faster on APFS, a
   few percent on the guests). The p99 now includes iterations that run a
   seal's punches, an index write or an `F_FULLFSYNC`, which G1's ticks did
@@ -1084,9 +1121,14 @@ filesystem rather than the default temporary directory, which may be a
 tmpfs; and the time of `ArchiveMut::open` of
 a fresh byte copy of `v5a1`, which converts it in place. Reported with the
 copy rate in MB/s of source bytes, the temporary space used, and R1's v5
-open time beside them. Not gated: v5 has no conversion to compare with. It
-measures the cost a user pays on every read open of an old recording and on
-the first writing open of one; the owner decides whether it is acceptable.
+open time beside them. Also reported: Q1's queries on `v5a1` through the v6
+open path, as metriken-storage reads it (its reopen per table, which the
+conversion cache of FORMAT-v6 §14.3 serves after the first copy), against
+the same queries on `v5a1` with the v5 code, with the number of conversions
+the run made (a test-support counter; expected 1). Not gated: v5 has no
+conversion to compare with. It measures the cost a user pays on the first
+read open of an old recording in a process and on the first writing open of
+one; the owner decides whether it is acceptable.
 
 - Prediction: about the filesystem's sequential copy rate, so seconds for
   I4's recording.
@@ -1261,7 +1303,7 @@ What the implementation must have before each gate runs, and what may wait:
   against a refreshed view that returns `Evicted` (§12.3); preallocation,
   punching, the dead-record rules and the rebase at close (§10.1–10.3,
   §10.6); every copy-forward entry point of §14.3 (`Archive::open`'s
-  conversion, the in-place conversion of `ArchiveMut::open` and
+  conversion and its cache, the in-place conversion of `ArchiveMut::open` and
   `Writer::open`, `open_bytes`' in-memory conversion and
   `rewrite::copy_forward`); and the `ST_RDONLY`, sidecar (`-wal` and
   `-journal`, beside the symlink-resolved path) and `-lock` rules for

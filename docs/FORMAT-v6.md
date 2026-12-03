@@ -1,4 +1,4 @@
-# Draft: archive format version 6, one append-only file
+# Archive format version 6, one append-only file
 
 Status: adopted by the owner on 2026-12-02 for rezolus 6.0.0, not
 implemented. A v6 build writes v6 only and copies v4 and v5 archives forward
@@ -545,8 +545,10 @@ does not order writes. v6 states what it delivers:
   later record without an earlier one, because `F_BARRIERFSYNC` orders the
   drive's writes. §2.4's final-record rule depends on that ordering.
 
-The reason not to use `F_FULLFSYNC` per commit: in the probe a log-arm tick
-took 4.24 ms with it against 71 us with `fsync`, on an M4 Max. The ordering
+The reason not to use `F_FULLFSYNC` per commit: in the container entry's
+probe (`journal/2026-11-18-single-file-log-container.md`, section
+"Evidence") a tick took 4.24 ms with it against 71 us with `fsync`, on an
+M4 Max. The ordering
 property of `F_BARRIERFSYNC` is from Apple's `fcntl(2)` documentation, not
 measured; Gate 2 measures its cost (criterion W1), and neither gate stages a
 power cut. If `F_BARRIERFSYNC` makes W1 fail on APFS, the fallback is
@@ -728,9 +730,10 @@ block: `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on Linux,
 allocated. The header's block is never punched.
 
 Retention is the same mechanism: an eviction commit drops segments and caller
-rows, their records die, and they are punched. The probe measured this bound
-(G2: 1.0625x of a 256 MiB working set at 20x appended, on APFS, ext4 and xfs
-with 16 MiB chunks).
+rows, their records die, and they are punched. The container entry's probe
+(`journal/2026-11-18-single-file-log-container.md`, section "Evidence")
+measured this bound: 1.0625x of a 256 MiB working set at 20x appended, on
+APFS, ext4 and xfs with 16 MiB chunks.
 
 Where punching is refused, the writer counts it and relies on the rebase
 (§10.6).
@@ -1002,8 +1005,8 @@ copy it forward to v6, and it does that automatically when the file is opened
 A v6 build adds no row to a v4 or v5 file. It changes one in two ways. An
 in-place conversion (§14.3) runs SQLite's recovery and checkpoint, sets the
 file's `user_version` to 1004 or 1005 so that an older build holding it open
-refuses it (not when another hard link names it), then renames the v6 copy
-over it.
+refuses it, then renames the v6 copy over it. It refuses a file that
+another hard link names.
 The copy-forward's read open is today's `Archive::open` (§14.2), which can
 fold a `-wal` an earlier writer left into a finished archive when it closes,
 and leaves `-wal` and `-shm` beside an unfinished one.
@@ -1157,14 +1160,42 @@ accepting it (§12.2).
 because its writes must land at the path the caller named. A copy beside the
 input would leave the named path a v5 file that the next open converts again,
 with the edits in another file. A read-only open converts privately and
-leaves the input as it was, because a reader must not change the file it
-reads (§8.2, audit requirement 12). Its caller may own neither the file nor
+adds no row to the file it reads, because a reader must not change the
+archive it reads (§8.2, audit requirement 12); its SQLite read open has
+today's side effects on sidecars (§14.1). Its caller may own neither the file nor
 the directory, the media may be read-only, and a build older than v6 on the
 same host may still read the file. This is also how rezolus's viewers treat
-a `.rez`. A conversion cache that later opens reuse was considered and left
-out. It needs a key that detects a changed source and a rule for two openers
-filling it at once, and neither is needed while conversion runs once per
-open.
+a `.rez`.
+
+**The conversion cache (this draft).** `Archive::open` keeps the copies it
+made in a cache local to the process, so that reopening an unchanged v4 or
+v5 file does not copy it again. metriken-storage reopens an archive for each
+table it reads lazily and, for a table with no kept handle, for each
+catalog call (`DbHandle::Reopen` and `SegmentSource::Db` in
+`metriken-storage/src/reader.rs` in the metriken repository); without the
+cache each of those opens would copy the whole archive.
+
+- An entry's key is the resolved path's `(st_dev, st_ino)` and a change
+  stamp: `st_size` and `st_mtime` in nanoseconds of the file, and of
+  `<resolved>-wal` and `<resolved>-journal` (an absent sidecar is part of
+  the stamp). The stamp is taken before the SQLite open and again after
+  the copy's read transaction ends; a copy whose two stamps differ is
+  returned to its opener and not cached.
+- A hit returns a new handle on the cached copy. Each handle reads the copy
+  through its own descriptor, opened from the cache's (`/proc/self/fd` on
+  Linux, `F_DUPFD_CLOEXEC` and `pread` elsewhere), and the copy is removed
+  when the entry is evicted and no handle reads it.
+- At most 4 entries are kept; opening a fifth evicts the least recently
+  used. A miss on a key that another thread is converting waits for that
+  conversion and uses its result.
+- A source changed by an older build's writer gets a new stamp, misses and
+  is copied again. A change within one `st_mtime` tick that leaves every
+  size unchanged (a WAL reset followed by a commit of equal length on a
+  filesystem with coarse timestamps) can hit the older copy. That copy is
+  a snapshot as of an earlier commit, which is what a converted handle
+  always is (below).
+- `open_bytes` and `rewrite::copy_forward` do not use the cache. A writing
+  open removes the entry for the path it converts.
 
 **What every copy-forward does:**
 
@@ -1189,8 +1220,9 @@ open.
 
 - The source is opened by the rules of §14.2.
 - The copy goes to `std::env::temp_dir()`, or to a directory the caller
-  names in an open option. On Linux it is an `O_TMPFILE` file. Elsewhere it
-  is created with `O_CREAT | O_EXCL` as `dendro-convert-<16 hex>` and
+  names in an open option. On Linux it is an `O_TMPFILE` file, or, where
+  the filesystem refuses `O_TMPFILE` (`EOPNOTSUPP`, `EISDIR`), a named file
+  as below. Elsewhere it is created with `O_CREAT | O_EXCL` as `dendro-convert-<16 hex>` and
   unlinked before the copy starts (on Windows, opened with
   `FILE_FLAG_DELETE_ON_CLOSE`). Nothing is synced. The handle reads the
   copy through its descriptor, and the copy is gone when the handle drops
@@ -1207,25 +1239,28 @@ open.
   copy reads, that writer's checkpoints cannot reset its `-wal`, which grows
   for the length of the copy (audit finding 4's mechanism). On the
   `immutable=1` path, a writer holding `-lock` refuses the open (§14.2).
-- **Concurrent openers** each make their own copy. Nothing is shared
-  between them, and nothing at the input's path changes.
+- **Concurrent openers** in one process share one copy through the cache;
+  in different processes each makes its own. Nothing at the input's path
+  changes.
 - **An in-place conversion of the same file in progress** holds SQLite's
   exclusive lock on it, so the read open waits up to rusqlite's 5 s busy
   timeout. If the wait times out, or the SQLite open reports that the file
   is not a database (the path was renamed between the sniff and the open),
   it sniffs the path again: if the path is now v6, it opens that;
   otherwise it fails with `Error::InUse`, which is retryable. If the wait
-  ends first, it reads the old file, stamped in step 6 below (unless another
-  hard link names it), whose data is the v6 copy's.
+  ends first, it reads the old file, stamped in step 6 below, whose data is
+  the v6 copy's.
 
 **`ArchiveMut::open` and `Writer::open` of a v4 or v5 file**, in place:
 
 1. Resolve the path (`std::fs::canonicalize`). Refuse, writing nothing,
    when `statvfs` reports `ST_RDONLY` or the file cannot be opened
    `O_RDWR`, as v5's `ArchiveMut::open` refuses a read-only file today
-   (`Error::ReadOnly`). The error names `rewrite::copy_forward` to a
-   writable destination as the alternative. On Windows only the `O_RDWR`
-   check applies.
+   (`Error::ReadOnly`). Refuse also when `stat` of the resolved path
+   reports more than one link (another name reaches the same file), with
+   `Error::InUse`. Each error names `rewrite::copy_forward` to a writable
+   destination as the alternative. On Windows only the `O_RDWR` check
+   applies.
 2. Open `<resolved>-lock`, creating it with `O_CREAT` as a v5 writer does,
    and take the lock `WriterLock` takes (`src/archive/lock.rs`:
    `flock(LOCK_EX | LOCK_NB)`, `LockFileEx` on Windows); if it is held,
@@ -1256,8 +1291,7 @@ open.
    the source's mode bits, owner and group (`fchmod`, `fchown`); if `fchown`
    is refused, fail and remove the file, so a conversion never changes who
    owns an archive. Sync it.
-6. Stamp the source as converted, unless `stat` of `<resolved>` reports
-   more than one link (another name reaches the same file). Set
+6. Stamp the source as converted. Set
    `PRAGMA user_version` to 1000 plus the source's schema version (1004 or
    1005) in the open transaction and commit it. For a WAL source, then run
    `PRAGMA wal_checkpoint(TRUNCATE)`, so the stamp is in the main file; if
@@ -1282,7 +1316,9 @@ The stamp protects an opener of an older build. dendro 0.8.x takes SQLite's
 lock before `-lock` and does not check that the file it locked is still at
 the path (`open_with_cache`, then `wrap_locked`). An opener that opened the
 path before step 7 holds a descriptor to the old file. It waits on the
-exclusive lock until step 8's close, then reads `user_version` 1004 or 1005,
+exclusive lock up to its busy timeout (1 s for `ArchiveMut::open`, 5 s for
+`Writer::open`) and fails with `InUse` if step 8 has not closed by then;
+otherwise it reads `user_version` 1004 or 1005,
 which every build that writes v4 or v5 refuses as an unsupported schema
 (each gates on `user_version` in `adopt_schema`). Without the stamp it
 would adopt the old file, take a new `-lock`, and write commits that no
@@ -1295,12 +1331,10 @@ stamped 1004 or 1005 as schema 4 or 5: `sniff` reports it so, and its data
 is the source's, unchanged. Removing `-lock` in step 8 is safe here,
 although `src/archive/lock.rs` never removes it: a writer that locks the old
 `-lock` reaches only the stamped old file, which refuses it, or the path,
-which is v6. Where another hard link names the old file, it is not stamped,
-and two such openers can each hold a lock, one on the removed `-lock` and
-one on a new one, so two 0.8.x writers can write the old file at once. Such an
-opener's SQLite connection may
-create `-wal` and `-shm`
-beside the v6 file after step 8; §8.1 removes them.
+which is v6; step 1 refuses a file that another hard link names, so no
+unstamped name reaches the old file. Such an opener's SQLite connection may
+create `-wal` and `-shm` beside the v6 file after step 8; §8.1 removes
+them.
 
 A kill before step 6's commit leaves the source unchanged at the path, and
 a temporary file that the next conversion removes in step 3. A kill between
@@ -1337,16 +1371,9 @@ writer's open removes them (§8.1).
   where it expected SQLite, and sniffs again (see `Archive::open` above).
 - **A symlink** keeps pointing at the resolved path, which now holds the v6
   file.
-- **Hard links.** Only the resolved name is replaced, and other names keep
-  the v4 or v5 file, unstamped (step 6). Commits that a writer left in
-  `<other name>-wal` are not in the copy, because SQLite looks for the
-  `-wal` beside the name it opened. An older build's opener that opened
-  `<resolved>` before the rename is not refused: it writes to
-  `<resolved>-wal`. Its checkpoints copy those commits into the file the
-  other name reaches, the commits not yet checkpointed are lost when §8.1
-  removes that `-wal`, and a writer through the other name at the same time
-  uses a separate `-wal` and `-shm` for the same file, as v5 already allows
-  for hard links.
+- **Hard links.** A file with more than one link is refused (step 1).
+  `rewrite::copy_forward` converts it to a new name, leaving every name on
+  the v4 or v5 file.
 - **Older builds** cannot open the file afterwards (§14.5).
 - **In the same process,** closing any descriptor on the source that SQLite
   does not own during steps 4 to 8 releases the conversion's POSIX locks
@@ -1375,9 +1402,11 @@ that persists.
 
 The costs of converting on open:
 
-- every `Archive::open` of a v4 or v5 file copies the whole archive, in time
-  and in temporary space about the archive's live size (Gate 2 reports the
-  time, criterion R5 in the entry);
+- the first `Archive::open` in a process of a v4 or v5 file, and every one
+  after the file changes, copies the whole archive, in time and in
+  temporary space about the archive's live size (Gate 2 reports the time,
+  criterion R5 in the entry); the cache holds up to four such copies on
+  disk while the process runs;
 - a writing open of a v4 or v5 file replaces it, after which dendro 0.8.x
   and every rezolus build before 6.0.0 refuse it (§14.5), systemslab's
   pinned reader included until it moves to a v6 build;
@@ -1397,8 +1426,9 @@ The costs of converting on open:
 - a writing open needs free space on the archive's filesystem of about its
   live size until the rename, and takes the conversion's time (R5) before
   it returns;
-- hard-linked names stop referring to the same archive after a writing open
-  through one of them;
+- a hard-linked v4 or v5 file cannot be opened for writing until the
+  caller converts it with `rewrite::copy_forward` or removes the other
+  names;
 - a writing open that fails after step 6 (a refused rename on Windows, a
   failed checkpoint, a kill) leaves the v4 or v5 file stamped 1004 or 1005:
   v6 builds read and convert it, and older builds refuse it as an
@@ -1426,6 +1456,11 @@ The costs of converting on open:
   `dendro::archive::APPLICATION_ID`. On a v6 file SQLite fails with "not a
   database", so `is_dendro` returns `Err`. They must call `sniff` first.
   dendro keeps `APPLICATION_ID` exported while it reads v5.
+- metriken-storage should keep one `Archive` per opened recording and share
+  it across tables when `Archive::converted_from()` is `Some`, as `SharedDb`
+  does for bytes. dendro's conversion cache (§14.3) keeps a reopen of an
+  unchanged v5 file from copying it again, but each reopen still checks the
+  stamp and opens a descriptor.
 - rezolus's `recording annotate` opens the recording with
   `ArchiveMut::open`, so annotating a v4 or v5 recording converts it in
   place (§14.3). A rezolus viewer that opens a live v5 recording written by
@@ -1468,12 +1503,12 @@ document kind does not stop an older writer; it carries them as strings.
 A change an older reader would misread uses a high-bit code: the older reader
 refuses the archive by name instead of misreading it. Anything else, a change
 to framing or to an existing field's meaning, is version 7, and ships as
-`FORMAT.md` §8 says: a reader for the previous version and a copy-forward.
+v6 did (§14): a reader for the previous version and a copy-forward.
 
 ## 15. Audit requirements, and where this draft meets them
 
 Each needs a test in the v6 implementation that fails when it is broken. For
-findings 1 to 10, 13 and 14, the entry's Gate 1 names the test, the mutation
+findings 1 to 10 and 12 to 14, the entry's Gate 1 names the test, the mutation
 that turns it red and where it runs; the tests below are its source.
 
 | audit finding | section | the test |
@@ -1489,11 +1524,11 @@ that turns it red and where it runs; the tests below are its source.
 | 9, a failing seal is never surfaced | writer | deferred seals are counted per stream |
 | 10, kill during create | §9 | SIGKILL at every write, sync and rename of create, and at the directory sync (the fault shim of the entry's Gate 1); the name holds a valid archive or nothing, and a later `create` of the name succeeds |
 | 11, no `fullfsync` on macOS | §7 | the sync call per commit is `F_BARRIERFSYNC` and at close `F_FULLFSYNC` (checked by a syscall trace) |
-| 12, close-time side effects | §8.1 | open and drop a reader and a refused writer; the file's bytes and mtime are unchanged |
+| 12, close-time side effects | §8.1, §14.2 | open and drop a reader and a refused writer of a v6 file; the file's bytes and mtime are unchanged. For the copy-forward's read open: a finished v5 file whose `-wal` holds commits, with a test-support failure injected in `open_finished_read_write` after its connection opens; the open fails and the file and its `-wal` are byte-for-byte unchanged |
 | 13, tick fallback loses atomicity | §6 | a tick naming an unknown source writes nothing and names the source |
 | 14, `seq` wraps through `as i64` | §3.1 | `seq = u64::MAX` round-trips; a `source_id` above `u32::MAX` from the API is refused |
 | 15, leading run deleted uncounted | §3.2 | rows 1–5 with the anchor at 3: segment `[3, 5]`, `dropped_leading` 2 |
 | 16, `clock_offsets` holds caller pairs | §3.2 | documented; no test |
 | 17, retention reads one page per segment | §10.3 | retention reads no body: count `pread`s into bodies during an eviction (zero) |
 | 18, catalog reads not index-only | §4 | after open, `read::catalog` reads no body (zero `pread`s into bodies); open itself reads only the final record's blobs (§2.4) |
-| conversion on open (not an audit finding) | §14.3 | (i) `Archive::open` of a finished v5 archive with no sidecar leaves the file's bytes, its mtime and the directory listing unchanged, returns the same rows as the 0.8.3 helper reads, and leaves nothing in the temporary directory once the handle drops. The same for a finished archive whose `-wal` still holds commits, and for an unfinished one, except that the read open may fold the `-wal` in or leave `-wal` and `-shm` (§14.1): the rows the helper reads afterwards are unchanged. Writing the copy beside the input turns (i) red. (j) Two processes call `ArchiveMut::open` on one v5 archive, with a test-support hook that pauses the second after its first sniff until the first has returned its handle and dropped it: the second then opens the v6 file, and no `-wal`, `-shm`, `-lock` or `.dendro-convert-*` file remains. Also run 100 times with no hook: each time exactly one converts and the other is refused with `Error::InUse` or opens the v6 file. Dropping step 2's second sniff turns the hooked case red: the second opener reaches the SQLite open with a v6 file. (k) SIGKILL at every write, sync, truncate and rename of an in-place conversion (the fault shim of the entry's Gate 1): after each kill the path holds either the v5 archive (stamped 1004 or 1005 after step 6) with every committed row, read by the v6 build, or the v6 copy with the same rows, and the next `ArchiveMut::open` succeeds and leaves only the archive. Writing the copy directly over the path, without the temporary file and rename, turns (k) red. (l) The conversion paused by a test-support hook after step 4; the 0.8.3 helper starts `Writer::open` of the path, which waits on SQLite's lock; the conversion resumes within the helper's 5 s busy timeout. The helper's open fails with an unsupported schema version, and the v6 file holds no row from it. Skipping step 6's stamp turns (l) red: the helper opens the replaced file, its ticks are acknowledged, and none is in the v6 file. |
+| conversion on open (not an audit finding) | §14.3 | (i) `Archive::open` of a finished v5 archive with no sidecar leaves the file's bytes, its mtime and the directory listing unchanged, returns the same rows as the 0.8.3 helper reads, and leaves nothing in the temporary directory once the handle drops. The same for a finished archive whose `-wal` still holds commits, and for an unfinished one, except that the read open may fold the `-wal` in or leave `-wal` and `-shm` (§14.1): the rows the helper reads afterwards are unchanged. Writing the copy beside the input turns (i) red. (j) Two processes call `ArchiveMut::open` on one v5 archive, with a test-support hook that pauses the second after its first sniff until the first has returned its handle and dropped it: the second then opens the v6 file, and no `-wal`, `-shm`, `-lock` or `.dendro-convert-*` file remains. Also run 100 times with no hook: each time exactly one converts and the other is refused with `Error::InUse` or opens the v6 file. Dropping step 2's second sniff turns the hooked case red: the second opener reaches the SQLite open with a v6 file. (k) SIGKILL at every write, sync, truncate and rename of an in-place conversion (the fault shim of the entry's Gate 1): after each kill the path holds either the v5 archive (stamped 1004 or 1005 after step 6) with every committed row, read by the v6 build, or the v6 copy with the same rows, and the next `ArchiveMut::open` succeeds and leaves only the archive. Writing the copy directly over the path, without the temporary file and rename, turns (k) red. (l) The conversion paused by a test-support hook after step 4; the 0.8.3 helper starts `Writer::open` of the path, which waits on SQLite's lock; the conversion resumes within the helper's 5 s busy timeout. The helper's open fails with an unsupported schema version, and the v6 file holds no row from it. Skipping step 6's stamp turns (l) red: the helper opens the replaced file, its ticks are acknowledged, and none is in the v6 file. (m) The conversion cache: two `Archive::open` calls in one process on an unchanged v5 file convert once (a test-support conversion counter reads 1), and both handles return the same rows; after the 0.8.3 helper commits one more tick, the next `Archive::open` converts again and returns that tick; five distinct files evict the first entry, and its temporary copy is gone once its last handle drops. Leaving `st_size` and `st_mtime` of `-wal` out of the key turns (m) red: the reopen after the helper's commit returns the old copy without the tick. (n) A v5 file with a second hard link: `ArchiveMut::open` is refused, and both names still hold the unchanged v5 file. Removing step 1's link check turns (n) red. |
