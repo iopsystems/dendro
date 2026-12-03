@@ -1,0 +1,1593 @@
+# Archive format version 6, one append-only file
+
+Status: adopted by the owner on 2026-12-02 for rezolus 6.0.0, not
+implemented. A v6 build writes v6 only and copies v4 and v5 archives forward
+to v6 when it opens them (§14). Before it ships, the implementation must pass,
+in order, the two gates in
+[the single-file container entry](journal/2026-11-18-single-file-log-container.md),
+section "Acceptance gates": Gate 1, resilience, then Gate 2, performance and
+size. Nothing in `src/` implements it. When
+the format ships, this file replaces §2, the storage parts of §3 and §4, and §8 of
+`FORMAT.md` and is deleted; the field meanings of §3.1 to §3.7 and §4's
+rules stay in `FORMAT.md`; until then `FORMAT.md` describes what the crate does.
+
+"Audit finding N" is finding N of
+[the storage audit](journal/2026-11-18-storage-audit.md). "Audit
+requirement N" is the requirement the container entry's section
+"Requirements carried from the audit" sets for finding N; §15 lists where
+this draft meets each.
+
+Decisions are marked by who made them. "Owner" with a date is a decision the
+owner made and recorded in the journal entry. "This draft" is a choice made
+here, with its reason, that the owner may overturn before the format ships.
+Neither gate depends on a "this draft" choice except where the gate's
+criteria name it.
+
+## 1. What changes and what does not
+
+The model in `FORMAT.md` §1 is unchanged: an archive is sources; a source has
+streams; a stream is sealed segments in `seq` order followed by a live tail of
+rows; beside the sources are documents. The meaning of every catalog field
+(`FORMAT.md` §3.1 to §3.7), the time model (§5), the reserved metadata keys
+(§6) and writer sessions (§7) are unchanged except where this file says so.
+The segment bytes stay one Parquet file each (owner, 2026-11-19, segment
+encoding entry: NO-GO on changing it). The container treats them as opaque
+(this draft; proposed in the container entry, not yet confirmed by the owner).
+
+What changes is the container:
+
+| | v5 | v6 |
+|---|---|---|
+| file | one SQLite database | one file of checksummed records, written only by appending |
+| files on disk | archive, `-wal`, `-shm` while open; `-lock` after any write open | the archive alone, in every state |
+| a commit | a SQLite transaction in `-wal`, `synchronous=FULL` | one record, then one sync (§7) |
+| catalog | SQL tables, B-tree indexes | an in-memory catalog built from the newest index record and the records after it (§4) |
+| writer lock | `flock` on `<path>-lock` | `flock` on the archive itself (§8) |
+| reclaiming space | `auto_vacuum=INCREMENTAL`, freelist reuse | hole punching of dead records, chunked preallocation, and a dense rewrite (§10) |
+| readers | one host, local filesystem (shared memory) | any host that can read the file; a record is valid when its checksums match (§8.3) |
+| browser reader | an in-memory SQLite image, journal bytes rewritten | the same parser over a byte slice (§12.4) |
+
+Schema version: 6. The version moves from SQLite's `user_version` to the
+header record (§2.1).
+
+## 2. Layout
+
+```
+file    := magic header-record record*
+magic   := 0x89 'D' 'N' 'D' '\r' '\n' 0x1a '\n'        8 bytes
+```
+
+The magic follows PNG's pattern: the high-bit byte catches a 7-bit transfer,
+`\r\n` and `\n` catch line-ending conversion, and `0x1a` stops a `type` on
+Windows. It is not a SQLite header, so a v4/v5 build classifies a v6 file as
+not SQLite (§14.5).
+
+### 2.1 Primitives
+
+Integers and strings are WIRE.md §3's primitives: little-endian fixed-width
+`u8`, `u16`, `u32`, `u64`, `i64`; `str` is `u32` length then UTF-8; `bytes`
+is `u32` length then bytes. One codec serves both documents. Further:
+
+| name | layout |
+|---|---|
+| `fileid` | 16 raw bytes, minted by dendro from the OS random source; used only for `file_uuid`, `rebased_from` and `lineage_uuid` |
+| `map` | `u32` count, then `(str key, str value)` pairs, keys strictly ascending by byte order |
+| `opt<T>` | `u8` 0 (absent) or 1 followed by `T` |
+| `blob` | `u64 offset, u32 len, u32 crc`: a byte range of the enclosing record's body, `offset` counted from the body's first byte |
+| `ref` | `u64 file_offset, u32 len, u32 crc`: the same range addressed from the start of the file, used by index records |
+
+Source and document identities (a source's `uuid` and `origin`, a document
+revision's `uuid` and `supersedes`) are `str`, stored verbatim and compared by
+byte equality, as v5's `TEXT` columns are. dendro mints canonical lowercase
+v4 UUID text, but `add_source_with_uuid` accepts any string
+(`src/writer.rs`, its doc comment) and a copy carries it unchanged, so the
+format cannot assume 16 bytes.
+
+`crc` is CRC32C (Castagnoli), the checksum LevelDB's and RocksDB's logs use,
+which x86-64 (SSE4.2) and AArch64 compute in hardware. Gate 2's write
+criteria include its cost.
+
+A blob is at most 1,000,000,000 bytes: SQLite's default value limit, so every
+v5 value fits and WIRE.md §2.1's 1 GiB statement stays true.
+
+### 2.2 Record framing
+
+Every record, including the header, has this shape. Offsets are from the
+record's first byte; every record starts at a multiple of 8.
+
+```
+head    40 bytes
+  0   u32  sync          0x52444e44, the bytes "DNDR"
+  4   u8   kind          §2.3
+  5   u8   flags         0 in this version (§2.3 on an unknown bit)
+  6   u16  reserved      0
+  8   u64  number        0 for the header record, one more for each record after it
+  16  u64  index_offset  file offset of the newest index record before this one; 0 if none
+  24  u32  meta_len
+  28  u32  reserved      0
+  32  u64  body_len
+meta    meta_len bytes   the record's structured fields
+meta_crc u32             CRC32C over head and meta
+pad     0 to 7 zero bytes, so the body starts at a multiple of 8
+body    body_len bytes   opaque byte strings, each named by a `blob` in meta
+pad     0 to 7 zero bytes
+tail    16 bytes
+  0   u64  record_len    bytes from `sync` to the end of `tail`
+  8   u32  meta_crc      a copy of meta_crc
+  12  u32  end_sync      0x444e4452, the bytes "RDND"
+```
+
+- **Checksums.** `meta_crc` covers everything a catalog reader
+  needs: kinds, numbers, lengths, the catalog fields and the blob table. Each
+  blob carries its own CRC in meta. A reader that needs only the catalog
+  verifies meta and never reads a body, so catalog fields are verified
+  without reading segment payloads (audit requirements 2, 17 and 18).
+- **Why per-blob CRCs and no body CRC.** A seal batch puts several segments
+  in one record. A body-wide CRC would make fetching one 8 MiB segment read
+  every segment in the batch to verify it.
+- **The tail** lets a reader find the last record by reading backwards from
+  the end of the file (§4.2).
+- **A record is valid** when `sync`, `end_sync`, `record_len` and both
+  copies of `meta_crc` check, and every blob range lies inside the body.
+  Validity is framing and checksums only. A valid record that the forward
+  read from an index reaches (§4.2 step 4), with an unknown `flags` bit or a
+  non-zero reserved field, is refused with `Error::UnsupportedFeature`
+  (§2.3), never treated as the end of the log: a writer that read it as torn
+  would truncate the file there. When records are read forward from an
+  index, each `number` must also be one more than the previous record's. Its
+  blobs are checked against their CRCs when read (§2.4 says when that is
+  required before use).
+
+### 2.3 Record kinds
+
+| kind | name | written |
+|---|---|---|
+| 1 | `Header` | once, at offset 8, at create; never punched |
+| 2 | `Commit` | once per commit: a list of operations applied together (§3) |
+| 3 | `Index` | periodically, and at close: the whole catalog (§4) |
+| 4 | `Closed` | by a writing handle that closes cleanly (§4.4) |
+| 5 | `Superseded` | as the last record of a file a rebase replaced (§10.6) |
+
+A kind with the high bit (`0x80`) clear that a reader does not implement is
+skipped. One with the bit set is refused, by kind number
+(`Error::UnsupportedFeature`, a new error), and so is the archive: the state
+after such a record cannot be built without understanding it. This is
+WIRE.md §7's rule, applied to the file. It is how v6 gains features without a
+version bump (§14.6).
+
+**A writer refuses more than a reader does.** A writing handle that finds any
+kind, operation, index section or trailing field it does not implement, high bit
+or not, refuses to open the archive for writing (`Error::UnsupportedFeature`).
+A writer rewrites state into index records, decides which records are dead,
+and rebases; doing any of that without the unknown content would drop it.
+SQLite kept an unknown column when an older build updated the row; v6 has no
+equivalent, so an older build may read a newer file but not write it.
+
+`Header` meta:
+
+```
+u16  format_version   6
+u16  reserved         0
+fileid file_uuid      new for every physical file: create, snapshot, rebase
+opt<fileid> rebased_from  the file_uuid of the file a rebase replaced
+fileid lineage_uuid   minted at create, kept by a rebase and a plain file copy; new for `snapshot_into` and `serialize`; `copy_sources_into` writes into an existing archive and leaves its lineage unchanged
+i64  created_wall_ns
+str  created_by       crate name and version, e.g. "dendro 0.9.0"; provenance only
+```
+
+`format_version` is at file bytes 48 and 49 (after the 8-byte magic and the
+40-byte head), so `sniff` classifies a file from its first 64 bytes without
+parsing further.
+
+### 2.4 Validity and the end of the log
+
+**The log is the newest index record and the records after it.** Records
+before the newest index may be punched (§10.3), so the file from the header
+forward is not a contiguous run of records, and nothing scans it from the
+start. Open finds the newest index from the end of the file (§4.2) and reads
+forward from it; the last record that reading reaches with consecutive
+numbers is the end of the log. Bytes after it are a torn write, ignored by
+every reader and removed by the next writer before its first append: it finds
+the end by §4.2, never by scanning from the start, and truncates the file
+there after taking the lock (§8.1). Nothing is repaired before a read.
+
+**Only the final record's blobs need checking before its meta is used.** The
+writer issues each record's write only after the previous record's sync has
+returned, and §7's sync on every platform orders the device's writes. So a
+valid record followed by another valid record is whole on disk, blobs
+included. The final valid record may have been torn inside its body with its
+tail intact. A reader therefore checks every blob CRC of the final record
+before it uses that record, and treats a failure as the end of the log.
+Every other blob is checked when it is read; a failure there is damage or
+eviction under the reader (§12.3), not the end of the log.
+
+**Reading while written.** A writer appends a record with one `pwrite` at the
+end. A reader may see any prefix of that write. It sees a partial record as
+invalid (its tail is absent or wrong) and stops before it.
+
+A reader can also see a whole record before the writer's sync of it returns.
+A process kill does not remove such a record (it is in the page cache), but a
+power loss can. v5's readers saw a commit only after SQLite's commit, which at
+`synchronous=FULL` follows the WAL sync. So a v6 reader, and a replication
+publisher reading through it, may act on a commit that a power loss later
+removes. This draft accepts that; a writer could publish a durable length if
+a consumer needs the stronger rule.
+
+**Zeros.** A punched range reads as zeros (§10.3). `sync` is non-zero, so a
+punched range never reads as a record.
+
+## 3. Commit records
+
+A `Commit` record's meta is a list of operations:
+
+```
+meta    := u32 op_count, op*
+op      := u8 code, u32 len, fields      len counts the fields' bytes
+```
+
+The operations apply in order, all or none: the record is the commit. A
+writer builds the list, checks it against its catalog, and writes it only if
+every operation is valid there; a reader that finds a committed operation
+invalid against its catalog reports the archive as damaged, naming the record
+number (`Error::Corrupt`, a new error), and refuses to read past it.
+
+`len` lets a reader skip an operation it does not implement. The same high-bit
+rule as kinds applies: an unknown code with `0x80` clear is skipped, one with
+it set refuses the archive. Fields a reader does not implement after the fields it
+does (a field added later to an existing operation, §14.6) are skipped by
+`len`.
+
+Every code below is one a v6 reader must implement.
+
+### 3.1 Identifiers
+
+- **`source_id`** is a `u32`, assigned by `AddSource` as one more than the
+  highest assigned in this file, never reused. Local to the file, as today;
+  the API keeps `i64` and converts with a checked conversion (audit finding
+  14).
+- **`stream_id`** is a `u32` per source, assigned by `DefineStream`, never
+  reused. A stream name is written once, not with every row. A defined stream
+  with no segment and no live row is not listed as a stream: the set of
+  streams is still "has segments or live rows" (`FORMAT.md` §3.3).
+- **`seq`** is a `u64` everywhere. No `as i64` exists in the format (audit
+  finding 14).
+- **Timestamps** are `i64`, as today.
+
+### 3.2 Operations
+
+| code | operation | fields | effect |
+|---|---|---|---|
+| 1 | `AddSource` | `u32 source_id, str uuid, opt<str> origin, map labels, map metadata, i64 clock_anchor_wall_ns, u8 complete, opt<u64> heartbeat, opt<i64> heartbeat_interval_ns` | a new source. Refused if `uuid` is held (`Error::DuplicateSource`) |
+| 2 | `DefineStream` | `u32 source_id, u32 stream_id, str name` | interns a stream name |
+| 3 | `WalRows` | `u32 source_id, u32 count, count × (u32 stream_id, i64 ts, i64 wall_offset, blob row)` | appends live rows (§5.1) |
+| 4 | `CarryRows` | `u32 source_id, u32 stream_id, i64 through_ts, u32 count, count × (i64 ts, i64 wall_offset, blob row)` | restates a stream's live rows at or below `through_ts`; copies of them in earlier records stop counting (§10.4) |
+| 5 | `Segment` | `u32 source_id, u32 stream_id, u64 seq, u64 rows, i64 first_ts, i64 last_ts, u64 dropped_leading, blob data, opt<blob> index` | inserts a sealed segment and its caller index |
+| 6 | `SegmentIndex` | `u32 source_id, u32 stream_id, u64 seq, opt<blob> index` | replaces or removes a segment's caller index |
+| 7 | `DropSegments` | `u32 source_id, u32 count, count × (u32 stream_id, u64 seq)` | removes segments |
+| 8 | `RetireRows` | `u32 source_id, u32 stream_id, i64 through_ts` | rows of the stream at or below `through_ts` are no longer live |
+| 9 | `CallerRows` | `u32 source_id, str name, u32 count, count × (i64 ts, blob row)` | appends caller rows |
+| 10 | `DropCallerRows` | `u32 source_id, str name, i64 below_ts` | removes the name's rows with `ts < below_ts` |
+| 11 | `ClockOffset` | `u32 source_id, i64 ts, i64 offset_ns` | adds an observation; ignored if one exists at `(source, ts)` (first wins, as today) |
+| 12 | `DropClockOffsets` | `u32 source_id, i64 below_ts` | removes observations with `ts < below_ts` |
+| 13 | `Bound` | `u32 source_id, u8 kind, str name, i64 ts` | records a bound (`FORMAT.md` §3.7); a value below the held one is ignored |
+| 14 | `PatchMetadata` | `u32 source_id, map set, u32 count, count × str remove` | sets and removes metadata keys |
+| 15 | `SetLabels` | `u32 source_id, map labels` | replaces the labels |
+| 16 | `SetIdentity` | `u32 source_id, map labels, map metadata` | replaces labels and metadata whole |
+| 17 | `SetOrigin` | `u32 source_id, str origin` | sets `origin` |
+| 18 | `SetHeartbeatInterval` | `u32 source_id, i64 interval_ns` | |
+| 19 | `Beat` | `u32 count, count × (u32 source_id, u64 heartbeat)` | sets each source's heartbeat counter |
+| 20 | `SetComplete` | `u32 source_id, u8 complete` | |
+| 21 | `PutDocument` | `str uuid, str kind, str name, opt<(str schema, blob body)> content, i64 created_wall_ns, opt<str> supersedes` | appends a revision; `content` absent is a deletion |
+| 22 | `ResetStream` | `u32 source_id, u32 stream_id, opt<i64> floor` | sets the stream's `wal_floor` to `floor` (absent: no floor, as for a stream with no segment), which may lower it; no row of the stream in an earlier record is live after it (§5.1) |
+
+Notes on the fields that differ from v5:
+
+- **`Segment.dropped_leading`** counts rows at or below `last_ts` that the
+  segment does not contain: an encoder's dropped leading run (audit finding
+  15). They are retired by the seal. They cannot stay live: they are at or
+  below the stream's new watermark, so no reader could read them, and no
+  later segment can hold them, because a later segment's `first_ts` must be
+  above this `last_ts`. v5 deletes them silently; v6 deletes them the same
+  way and counts them, in the record and in the writer's health counters.
+- **`PutDocument.supersedes`** names the superseded revision by `uuid`, not
+  by file-local id. A document revision's `id` (`FORMAT.md` §3.6) is its
+  ordinal among `PutDocument` operations in file order, from 1. A rebase
+  writes revisions in the same order, so ids survive a rebase; a copy
+  renumbers them, as today.
+- **`created_wall_ns`** on documents comes from the writer's clock at
+  millisecond resolution, as SQLite's did.
+- **`ClockOffset`** pairs are stored as the caller gives them (audit finding
+  16). The invariant is restated as "at most one observation per
+  `(source, ts)`, each one a pair the writer or its caller reported"; v6 does
+  not derive `finalize`'s pair from the newest row. This matches what v5
+  does and what `FORMAT.md` §3.4 claims.
+
+## 4. Index records and how open finds the catalog
+
+### 4.1 Contents
+
+An `Index` record's meta is the whole catalog as of the record before it,
+as a list of sections:
+
+```
+meta     := u32 section_count, section*
+section  := u16 code, u32 len, fields
+```
+
+Unknown sections follow the high-bit rule on `code`'s low byte. An index
+record has no body: everything is inline or a `ref` into an earlier record.
+
+| code | section | contents |
+|---|---|---|
+| 1 | `Archive` | `fileid file_uuid` (must equal the header's), `u32 next_source_id`, `u64 document_revisions` |
+| 2 | `Sources` | per source: every `AddSource` field at its current value, plus `complete` and the heartbeat fields |
+| 3 | `Streams` | per source: `(stream_id, name, opt<i64> wal_floor, opt<u64 rows_from>, opt<(u64 record_offset, i64 through_ts)> carry, opt<(u64 count, i64 first_ts, i64 last_ts)> live)`; `rows_from` is the offset of the stream's newest `ResetStream` record; `live` is the stream's live rows as of the index, so `live_wal_span` and `read::catalog` read no tick record before the index; after a later `Segment` or `RetireRows` raises the floor, a reader recomputes it from the metas of the `LiveRecords` entries |
+| 4 | `Segments` | per stream: `(seq, rows, first_ts, last_ts, dropped_leading, ref data, opt<ref> index)` in `seq` order |
+| 5 | `LiveRecords` | ascending file offsets of every record holding a `WalRows` or `CarryRows` operation with a row that may be live |
+| 6 | `CallerRuns` | per `(source, name)`: `i64 below_ts`, then runs `(u64 record_offset, u32 op_index, i64 first_ts, i64 last_ts, u32 count)` in file order |
+| 7 | `ClockOffsets` | per source: `(ts, offset_ns)` ascending |
+| 8 | `Bounds` | `(source_id, kind, name, ts)` |
+| 9 | `Documents` | every revision in id order: every `PutDocument` field, the body as a `ref` |
+
+`wal_floor` is the stream's liveness floor (§5.1). `CallerRuns` lists the
+operations, not every row: a reader fetches a run's rows from that record's
+meta when it reads them, so an archive with many caller rows has a small
+index.
+
+### 4.2 Open
+
+1. Read the magic and the header record. Refuse another magic
+   (`Error::NotAnArchive`), and a `format_version` this build does not read
+   (`Error::UnsupportedSchema`).
+2. Find the last valid record: read the 16-byte tail at the end of the file,
+   check `end_sync`, step back `record_len`, and check the head. If that
+   fails (a torn tail, or a write in progress), search backwards in 4 MiB
+   reads for an 8-aligned `end_sync` whose record checks. The cost of that
+   search is the size of the torn or in-progress record: after a crash, until
+   the next writer truncates it, or while the writer is writing a large seal
+   batch.
+3. Take the newest index: the candidate itself if it is an `Index`, else
+   the one its `index_offset` names. Check that index's `Archive.file_uuid`
+   against the header.
+4. Read forward from the index, checking consecutive `number`s.
+   - If the reading lands on the candidate's offset, the candidate is the
+     last record found so far; go on to step 5.
+   - If the reading passes the candidate's offset without landing on it, the
+     candidate is inside a blob that holds record-shaped bytes (a copy of
+     this very archive stored as a caller row would pass step 3); continue
+     the search of step 2 before it.
+   - If the index does not check, or the reading meets an invalid record
+     before reaching the candidate, the file changed under the open: the
+     writer wrote a newer index and punched records after the old one
+     (§10.3). Restart at step 2. After three restarts, fail with
+     `Error::Evicted` (retryable, §12.3) if the file's size or last record
+     differs between the last two attempts. Otherwise, on a network
+     filesystem, reopen the file and try once more (the reason is §8.3's:
+     a client's cached pages can be stale); then fail with
+     `Error::Corrupt`.
+   - If the search of step 2 reaches the header without a candidate that
+     lands, fail with `Error::Corrupt`: a file written by a writer always
+     holds at least the index written at create.
+5. Build the catalog from the index and the records read in step 4,
+   continuing past the candidate to the last record that checks. Bodies are
+   not read, except the final record's blobs (§2.4).
+
+So an open reads the header, the tail, one index and the records after it.
+On a finished archive written by a rebase the last record is `Closed`, whose
+`index_offset` names the index just before it, and an open is three small
+reads and one index read.
+
+### 4.3 Cadence
+
+A writer appends an `Index` record (this draft):
+
+- when the records written since the last index total at least
+  max(16 MiB, 4 × the last index's size), or number at least 4,096;
+- when `punchable_bytes` (§10.7) reaches 4 MiB, unless this writing handle
+  has had a punch refused (§10.3), so that punching does not wait for the
+  size bound;
+- before `Closed`;
+- as the last record of a rebase (§10.6).
+
+The first bound limits what an open reads after the index; the factor of 4
+limits index records to a quarter of the bytes written once an index is
+large. These are tuning knobs; Gate 2's criteria say which results
+would move them (entry, criteria R2 and S2).
+
+### 4.4 `Closed`
+
+`Closed` meta is `u8 finished`: 1 when every source is complete. A writing
+handle writes an `Index` and then `Closed` when it closes cleanly. It tells a
+reader that no writer was running at that record. It is not terminal: a
+writer that opens the archive later appends after it.
+
+A reader may treat the file as unchanging only while the last record is
+`Closed` with `finished = 1` (audit requirement 2), and must re-check the
+file's size before relying on that across a long gap.
+
+## 5. Liveness and the rules from v5
+
+### 5.1 Live rows and the watermark
+
+Each stream has a `wal_floor`. A `Segment` raises it to the segment's
+`last_ts` and a `RetireRows` to its `through_ts`; neither lowers it. Only a
+`ResetStream` lowers it, or removes it. A row is live iff its `ts` is above
+its stream's `wal_floor` (any row, when the stream has none), it is in the stream's newest `ResetStream` record or a later
+one, and it is not superseded by a `CarryRows` (§10.4).
+
+v5's rule is `ts > MAX(last_ts)` over the segments that exist now. v6 does
+not recompute the floor from the segments that remain, because a v6 file
+still holds the bytes of covered rows until their records are punched: if
+retention dropped a stream's every segment, v5's rule applied to v6's records
+would un-shadow those rows. In v5 the seal deletes them, so the question does
+not arise there.
+
+v5 lowers a stream's watermark on three paths. v6 maps the first two to an
+explicit operation and does not lower it on the third:
+
+- **Replication `Sync`** (WIRE.md §4.7; `sync_stream` in `src/writer.rs`).
+  v5 seals the subscriber's own live rows at or below `at`, deletes the
+  segments above `at` and every WAL row of the stream, sets the watermark to
+  the newest remaining `last_ts` at or below `at` (or removes it when no
+  segment remains), records the stream's newest held row as its bound, and
+  holds `at` as its in-memory acceptance bound. v6: one `Commit` with
+  `Bound` (the newest held row), `Segment` (the local seal), `DropSegments`
+  (those above `at`) and `ResetStream` (to that `last_ts`, or absent). The
+  writer's acceptance bound after it is `at`, as in v5. No `CarryRows`: v5
+  keeps no WAL row.
+- **`Transaction::delete_segment` of a stream's newest segment**, outside
+  compaction. v6: `DropSegments` and `ResetStream` to the newest remaining
+  `last_ts`, with a `CarryRows` for rows v5 keeps live. A compaction that
+  replaces segments with one ending at the same `last_ts` needs no reset.
+- **Retention evicting a stream's newest segments** (`evict_before` and
+  related, `src/archive/sqlite.rs`). v5 deletes the covered WAL rows first, so
+  the visible rows are the same with or without the lower watermark. v6 does
+  not lower `wal_floor` there.
+
+Two more paths change rows without lowering the watermark:
+
+- **Replication `SegmentAfter`** (WIRE.md §4.8): v5 refuses a segment that
+  does not follow the watermark and raises it to the new `last_ts`. v6: one
+  `Commit` of `Segment`s.
+- **`prune_wal`** deletes rows up to `upto_ts` and leaves the watermark where
+  the segments put it. v6: `RetireRows` with `through_ts` = min(`upto_ts`,
+  the stream's newest row), so a row the writer later accepts above the
+  newest row is live in both.
+
+A seal retires the rows it covers by raising `wal_floor`. No operation
+deletes them. Their bytes become dead when every row in their record is dead
+(§10.2).
+
+The rules a writer applies at the call are unchanged (`FORMAT.md` §3.3): a row
+at or below the watermark, at or below the stream's newest row, or at or
+below its bound is dropped and counted; a resumed source refuses such a row.
+
+### 5.2 Rules carried unchanged
+
+Each rule below is `FORMAT.md`'s, restated against records:
+
+- **`seq` order is time order** within a stream, no overlap: a `Segment`'s
+  `first_ts` is above the `last_ts` of the segment before it by `seq`, and
+  its `last_ts` is below the `first_ts` of the segment after it. A writer
+  refuses a `Segment` that breaks it (v5 does not check, §3.2; v6 does,
+  against the catalog it already holds). Compaction inserts a merged segment
+  in the middle of a stream under its first input's `seq`, in the commit that
+  drops the inputs, so the check runs after that commit's `DropSegments`.
+- **`bounds`** (`FORMAT.md` §3.7): every commit that can remove a stream's
+  newest row (`DropSegments`, `RetireRows`) or a caller-row name's newest row
+  (`DropCallerRows`) carries a `Bound` for it in the same record.
+- **Documents** are append-only; the current revision is the newest by id.
+- **Caller rows** of a name are read in `(ts, position)` order, where
+  position is file order, then operation order, then row order: v5's
+  `ORDER BY ts, rowid`.
+- **One live row per `(source, stream, ts)`**: v5's primary key on `wal`.
+  A `WalRows` that would add a second is refused by the writer, as a
+  constraint violation is today, whether it comes from the streaming writer
+  or from `ArchiveMut::insert_wal_rows`.
+- **One source per `uuid`**, and `origin`'s meaning (`FORMAT.md` §3.1).
+- **Sources are never deleted.**
+
+## 6. Every v5 in-place operation, as a record or a rewrite
+
+| v5 operation (`src/`) | v6 |
+|---|---|
+| tick: `Writer::wal_tick`, `SourceWriter::wal`, `insert_wal_rows(_batch)` | one `Commit`: a `WalRows` per source, a `DefineStream` before a stream's first row, and a `Beat` if one is due. Atomic across sources; there is no per-source fallback (audit finding 13). A tick naming an unknown source is refused whole, naming the source |
+| seal: `seal_batch`, `seal`, `seal_capped` (segment insert, index insert, clock observation, delete of covered WAL rows) | one `Commit`: a `Segment` per segment, then `ClockOffset`. The WAL delete becomes the raised `wal_floor`. After the sync, records whose rows are all retired are punched (§10.3). A batch that names a stream twice is deduplicated by the writer before it builds the record (audit finding 7) |
+| `adopt_segment` and the version 2 `Sync` and `SegmentAfter` applies (replication) | one `Commit` each: `Segment` for `adopt_segment` and `SegmentAfter`; `Bound`, `Segment`, `DropSegments` and `ResetStream` for `Sync` (§5.1) |
+| metadata: `update_metadata`, `patch_source_metadata`, `update_source_metadata` | `PatchMetadata`, in order with the ticks |
+| `update_source_labels` | `SetLabels` |
+| `set_source_identity`, `SourceWriter::set_identity` | `SetIdentity` |
+| `writer_sessions` and `events` entries | `PatchMetadata` of those keys; the value is the whole JSON document, as today |
+| `add_source`, `add_source_with_uuid` | one `Commit`: `AddSource` (with `writer_sessions` and `encoder` in its metadata), `SetHeartbeatInterval`, `Beat` (audit finding 8) |
+| `resume_source` | one `Commit`: `SetComplete(0)`, `PatchMetadata` (`writer_sessions`, `events`), `SetHeartbeatInterval`, `Beat` (audit finding 8) |
+| `bounds` writes: `record_stream_bound`, `record_caller_row_bound` | `Bound`, in the commit of the delete it guards |
+| `clock_offset`, `insert_clock_offset` | `ClockOffset` |
+| `caller_rows`, `insert_caller_rows` | `CallerRows` |
+| documents: `put_document`, `put_document_if_current`, `delete_document` | `PutDocument`. The condition of `_if_current` is checked by the writer against its catalog before the record is written |
+| finalize: `SourceWriter::finalize` (seal every tail, clock observation, `complete = 1`, one transaction) | one `Commit`: the tail `Segment`s, `ClockOffset`, `SetComplete(1)`. When the last writing handle closes with every source complete: `Index`, `Closed(1)`, and a rebase when §10.6's conditions at close hold |
+| `mark_complete`, `mark_incomplete` | `SetComplete` |
+| heartbeat: `beat`, `set_heartbeat`, the 5 s `UPDATE` | `Beat`, carried in the next tick's commit when one falls inside the interval, else a commit of its own. The reader's rule (`HeartbeatWatch`: unchanged for three intervals of the reader's clock) is unchanged |
+| retention: `evict_before(_with_floor)`, `evict_streams_before(_with_floor)` | one `Commit`: `DropSegments`, `DropCallerRows` per name (the floor function runs in the writer, as today; the record holds its result), `Bound`s, `DropClockOffsets`. Then punching (§10.3). Live rows are never retired by retention, as today |
+| `prune_wal`, `discard_live_rows` | one `Commit`: `RetireRows` (for `prune_wal`, through min(`upto_ts`, the newest row), §5.1), `Bound` |
+| compaction: `compact`, `compact_stream` | one `Commit` per merged run: `DropSegments` of the inputs, `Segment` of the merge (no index), `Bound`. Records whose every segment was an input die and are punched; a record that also holds other streams' segments stays live until those are dropped, or until a rebase. A finished archive is rebased when the handle closes if §10.6's conditions at close hold |
+| `replace_segment_index` | `SegmentIndex` |
+| `insert_segment`, `insert_segment_with_index` (`ArchiveMut`, used by metriken-storage's converter) | `Segment` |
+| `Transaction::delete_segment` | `DropSegments` and `Bound`; of a stream's newest segment, outside a compaction that replaces it, also `ResetStream` and `CarryRows` (§5.1) |
+| `ArchiveMut::transaction` | every operation the closure issues, buffered and written as one `Commit` when it returns `Ok`; nothing is written on `Err` |
+| `insert_source(_with_uuid)`, `set_origin`, `set_heartbeat_interval` | `AddSource`, `SetOrigin`, `SetHeartbeatInterval` |
+| `checkpoint_passive`, `CHECKPOINT_INTERVAL`, `wal_autocheckpoint` | removed: every commit is in the file |
+| `incremental_vacuum`, `reclaim_if_fragmented`, `RECLAIM_*` | replaced by punching dead records (§10.3) |
+| `vacuum_into` | `snapshot_into`: a dense copy (§11.2) |
+| `serialize`, `create_in_memory` | a dense image; a writer over a growable buffer (§11.2, §12.4) |
+| `page_stats`, `archive_bytes`, `Overview::free_bytes` | `space_stats`: apparent, allocated, live and dead bytes (§10.7) |
+| `ensure_heartbeat_columns`, `set_busy_timeout` | removed: no optional columns, no busy lock |
+| `mint_uuid` (SQLite `randomblob`) | the OS random source. A reader-only build does not mint; a wasm32 build that writes (rezolus's report-save copies in the browser) needs `getrandom`'s wasm support |
+
+## 7. Durability: what a commit's sync is
+
+A commit is durable when its record's sync returns. The writer issues the
+next record's write only after that.
+
+| platform | per commit | at close, at finalize, and at least every `DURABLE_INTERVAL` (10 s) |
+|---|---|---|
+| Linux | `fdatasync` | `fdatasync` |
+| macOS | `fcntl(F_BARRIERFSYNC)` | `fcntl(F_FULLFSYNC)` |
+| Windows | `FlushFileBuffers` | `FlushFileBuffers` |
+
+**The macOS decision (audit finding 11; this draft, for the owner to
+confirm).** v5 claims power-loss durability per commit and delivers a plain
+`fsync`, which on macOS flushes to the drive but not out of its cache, and
+does not order writes. v6 states what it delivers:
+
+- a commit survives the process being killed and the kernel panicking;
+- on power loss, the archive loses at most the commits since the last
+  `F_FULLFSYNC` (at most `DURABLE_INTERVAL` of commits), and never holds a
+  later record without an earlier one, because `F_BARRIERFSYNC` orders the
+  drive's writes. §2.4's final-record rule depends on that ordering.
+
+The reason not to use `F_FULLFSYNC` per commit: in the container entry's
+probe (`journal/2026-11-18-single-file-log-container.md`, section
+"Evidence") a tick took 4.24 ms with it against 71 us with `fsync`, on an
+M4 Max. The ordering
+property of `F_BARRIERFSYNC` is from Apple's `fcntl(2)` documentation, not
+measured; Gate 2 measures its cost (criterion W1), and neither gate stages a
+power cut. If `F_BARRIERFSYNC` makes W1 fail on APFS, the fallback is
+plain `fsync` per commit. Without ordering, §2.4's final-record rule no
+longer holds, so the fallback also needs a marker of the last `F_FULLFSYNC`
+point and a reader rule that checks every blob after it. That marker is not
+designed here; it is designed only if W1 forces the fallback.
+
+`FORMAT.md` §1's loss bound is restated: an unclean kill loses at most the
+tick queued to the writer and the one mid-commit. Ticks dropped because a
+commit failed are counted and readable (a new public counter; v5's
+`WriterHealth` in `src/writer.rs` is private and has none), and
+the consecutive-failure count resets only on a tick commit (audit finding 5).
+
+## 8. Locking and opening
+
+### 8.1 The writer
+
+A writing handle (`ArchiveMut`, a `Writer`) opens the archive read-write and
+takes `flock(LOCK_EX | LOCK_NB)` on that descriptor (unix), or `LockFileEx`
+exclusive on the one byte at offset `0x7fff_ffff_ffff_fffe` (Windows; a lock
+beyond the end of the file blocks no reader's reads). Then, and only then,
+it checks that it locked the file now at the path, then truncates a torn
+tail and writes. After truncating it syncs the file, rebuilds its
+liveness state (§10.2) from the catalog, and punches every whole block
+between the header's block and the newest index that holds no byte of a
+record the newest index names, by `ref` (the blob's record) or by record
+offset (`LiveRecords`, `CallerRuns`, `Streams.carry` and `rows_from`),
+counting each named record from its head to its tail. Those blocks hold
+dead records a crashed writer had not punched yet. If `<path>.dendro-rebase`
+exists and its lock can be taken, it removes it (§10.6 step 1). If a
+`<path>-wal`, `<path>-shm`, `<path>-journal` or `<path>-lock` is beside the
+archive (left by an in-place conversion killed after its rename, or by an
+older build's opener that held the replaced file, §14.3), it removes them
+once `flock(LOCK_EX | LOCK_NB)` on `<path>-lock` succeeds, or at once when
+there is no `-lock`. They belong to a replaced v4 or v5 file (§14.3).
+
+- **A refused open writes nothing** (audit requirement 1): the lock is taken
+  before any write, a refused lock closes the descriptor and returns
+  `Error::InUse`, and there is no sidecar and no close-time side effect
+  (audit requirement 12).
+- **No `close()` drops the lock.** `flock` locks belong to the open file
+  description. v6 takes no POSIX (`fcntl`) lock on the file, so `sniff`, a
+  reader, or `std::fs` opening and closing the archive in the writer's
+  process releases nothing. A child forked while the lock is held shares it
+  until it execs or exits, as today.
+- **The locked file must still be the archive.** A rebase (§10.6) renames a
+  new file over the path. A second writer that opened the path before the
+  rename holds a descriptor to the old file, and its `flock` succeeds once
+  the first writer releases the old file. So after taking the lock, a writer
+  compares `fstat` of its descriptor with `stat` of the path (device and
+  inode) and reads the last record; if they differ or the last record is
+  `Superseded`, it closes the descriptor and opens the path again. v5 avoids
+  this case by locking a separate `-lock` file that is never replaced
+  (`src/archive/lock.rs`).
+- **There is no `-lock` file.** A v6 build never creates one beside a v6
+  archive. It creates or takes one only beside a v4 or v5 file it converts
+  in place, and removes it after the rename (§14.3).
+
+### 8.2 Readers
+
+A reader opens read-only, takes no lock and writes nothing. It never blocks
+the writer, and the writer never waits for it. `Archive::open` opens a
+finished archive and a live one the same way.
+
+**No `immutable=1` counterpart (audit requirement 2).** v5's read open
+falls back to SQLite's `immutable=1` when it cannot create the `-shm`
+sidecar and no `-wal` exists (`Archive::open`, `src/archive/sqlite.rs`), and an `immutable=1`
+handle reads pages an in-place edit rewrites under it. A v6 read open needs
+no sidecar, no lock and no write access to the directory, so it has one mode
+and nothing to fall back to. It applies the same checks to a finished
+archive as to a live one. What can change under a v6 reader, and what it
+sees:
+
+- Records appended after its view: not in the view until `refresh` (§12.1).
+- A punched range: zeros, which fail the blob CRC; the read returns
+  `Evicted` or `Corrupt` (§12.3), never the zeros.
+- A rebase: a new file renamed over the path (§10.6). A reader holding a
+  descriptor keeps reading the old file, which the rebase does not punch.
+- Any other byte change: fails the CRC of the meta or blob that covers it
+  (§2.2, §2.4).
+
+The `Closed` rule of §4.4 lets a reader skip re-checking its view; it never
+lets it skip a CRC.
+
+### 8.3 Network filesystems (this draft)
+
+- **Writers on a network filesystem are refused** (`Error::NetworkFilesystem`,
+  a new error):
+  NFS, SMB/CIFS and 9P by `statfs` `f_type` on Linux, and any filesystem
+  without `MNT_LOCAL` on macOS. Linux emulates `flock` on NFS with POSIX
+  locks, so there a `close()` of another descriptor would drop the lock again
+  (finding 1's mechanism), and NFS before 4.2 has neither `fallocate` nor
+  hole punching. A caller can override the refusal
+  (`WriterOptions::allow_network_filesystem`) and owns the consequences.
+- **Readers on a network filesystem are allowed.** Correctness rests on the
+  checksums: a reader never returns bytes that fail one, and a record it
+  cannot verify is the end of its view. Freshness is the client's cache
+  coherence (on NFS, close-to-open), so a reader of a live archive may see
+  appends late, and may see a punch before the index that made the record
+  dead. A blob that fails its CRC and is still in the refreshed view is
+  therefore re-checked after reopening the file before the read fails with
+  `Error::Corrupt` (§12.3). Not measured by either gate.
+
+### 8.4 Windows (this draft)
+
+Windows keeps compiling and gets the lock above. It uses no preallocation
+and no hole punching; retention there is the rebase fallback (§10.6). No CI
+runs Windows today (`.github/workflows/ci.yml`), and neither gate
+measures it.
+
+## 9. Create
+
+Create is atomic (audit requirement 10). The writer:
+
+1. creates `<path>.dendro-create-<16 hex>` in the archive's directory with
+   `O_CREAT | O_EXCL`, and takes the writer lock on it;
+2. writes the magic, `Header`, an empty `Index`, and syncs;
+3. renames it to `<path>` without replacing an existing file:
+   `renameat2(RENAME_NOREPLACE)` on Linux, `renamex_np(RENAME_EXCL)` on
+   macOS, `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows, and
+   `link` then `unlink` where none of those is supported; then syncs the
+   directory.
+
+A file under the archive's name therefore has a valid header and index, or
+does not exist. A kill between steps 1 and 3 leaves the temporary file; it is
+named so a person can tell what it is, nothing reads it, and it is not part
+of the archive.
+
+## 10. Space
+
+### 10.1 Preallocation (owner, 2026-11-19)
+
+Before an append that would cross the allocated end, the writer allocates the
+next 16 MiB without moving the end of file: `fallocate(FALLOC_FL_KEEP_SIZE)`
+on Linux, `fcntl(F_PREALLOCATE, F_ALLOCATEALL, F_PEOFPOSMODE)` on macOS. No
+xfs extent size hint. At close the writer releases the preallocated range
+past the end of file by punching from the end of file, rounded up to a
+block, to the allocated end (the same calls as §10.3), so a closed archive's
+allocated size is its data rounded up to a block. Criterion S1 checks it.
+Where `fallocate` is refused (`EOPNOTSUPP`), the
+writer appends without preallocating and counts it in `space_stats`.
+
+### 10.2 Dead records
+
+The writer tracks each record's live content. A record is dead when:
+
+- every segment it introduced has been dropped, and
+- every caller index it holds (in `Segment` or `SegmentIndex`) is no longer
+  its segment's current index, or its segment has been dropped, and
+- every row it holds is no longer live (§5.1), and
+- every caller-row run it holds is wholly below its name's `below_ts`, and
+- it holds no `PutDocument` (document revisions are kept forever), and
+- an `Index` record written after it is durable, which makes its state
+  operations (`AddSource`, metadata, `Beat`, `Bound`, `ClockOffset`, ...)
+  redundant, and which keeps every punched record before the newest index,
+  where no reader's forward scan goes (§2.4), and
+- it is not listed in the newest durable index's `LiveRecords` (a record
+  whose rows die after the newest index waits for the next index before it
+  is punched), and
+- it is not the newest `Index`, the `Header`, or the last record.
+
+A tick record holds every stream's rows at that tick, so it dies when the
+slowest of those streams seals past it. `SealPolicy::default`'s `max_age` of
+300 s bounds how old a stream's oldest unsealed row gets, for a caller that
+checks the policy every tick (the stagger in `SegmentAccount::open_first`
+only shortens each stream's first segment), so about the last 300 s of ticks
+stay live. v5 keeps only the unsealed rows of each stream. That difference,
+plus the records awaiting an index, is the expected live overhead of v6, and
+criterion S2 bounds it.
+
+### 10.3 Punching
+
+After a commit that kills records is durable, the writer punches each maximal
+run of dead records once the run's whole filesystem blocks total at least
+1 MiB, and, after each `Index` is durable, every run of at least one whole
+block: `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on Linux,
+`fcntl(F_PUNCHHOLE)` on macOS. The partial blocks at a run's two ends stay
+allocated. The header's block is never punched.
+
+Retention is the same mechanism: an eviction commit drops segments and caller
+rows, their records die, and they are punched. The container entry's probe
+(`journal/2026-11-18-single-file-log-container.md`, sections "Verdict on
+the criteria" and "Follow-up: the writer controls its own preallocation")
+measured this bound: 1.0625x of a 256 MiB working set at 20x appended, on
+APFS, ext4 and xfs with 16 MiB chunks.
+
+Where punching is refused, the writer counts it and relies on the rebase
+(§10.6).
+
+### 10.4 Carrying live rows forward (this draft)
+
+A stream that is never sealed, beside streams that are, would keep every
+tick record since its first row alive, and with them every other stream's
+rows. When the bytes of live tick records exceed max(64 MiB, 4 × the bytes of
+the rows in them that are live), the writer appends a `Commit` of
+`CarryRows`: for each stream holding one of the oldest live records, its live
+rows up to its newest. The older records then die. This bounds the live
+overhead at a constant factor of v5's for any sealing pattern. rezolus seals
+every stream within `max_age`, so Gate 2's recordings are not expected to
+trigger it; a functional test must (entry, implementation scope).
+
+### 10.5 Apparent size
+
+Punching frees blocks, not file length. A live or crashed archive's
+`st_size` grows with every byte ever appended, and a
+copy without sparse support copies the holes as zeros. Rebasing (§10.6)
+gives the dense file wherever that matters.
+
+### 10.6 Rebase: the dense rewrite
+
+A rebase writes the live content of the archive to a new file and renames it
+over the archive:
+
+1. While holding the writer lock on the archive, create
+   `<path>.dendro-rebase` with `O_CREAT | O_EXCL` and lock it. If it exists
+   and its lock can be taken, it is a stale leftover of a killed rebase:
+   remove it and retry. If its lock is held, another rebase is running:
+   refuse.
+2. Write the magic, a `Header` with a new `file_uuid`, `rebased_from` set
+   to the old one and the old `lineage_uuid`, then `Commit` records holding
+   the live content in this order: sources and streams; each stream's segments in `seq` order,
+   streams contiguous; live rows; caller rows; clock observations and bounds;
+   documents in id order. Each record's body is at most 64 MiB, or one blob
+   when a blob is larger. Then an
+   `Index`, and `Closed` if the handle is closing.
+3. Copy the old file's mode bits (and owner, where permitted). Sync the file,
+   rename it over `<path>`, sync the directory.
+4. Append `Superseded { fileid new_file_uuid }` to the old file and sync it.
+   A reader still on the old file reads a complete archive, and the
+   `Superseded` record tells a follower to reopen by path.
+
+A kill at any step leaves `<path>` valid: the old file until the rename, the
+new one after. The writer holds the new file's lock from step 1, so no other
+writer can open the new file before this one releases it.
+
+When it runs:
+
+- **At close, when every source is complete and dead and punched bytes are
+  at least 25% of the apparent size** (this draft). The rebase runs under its
+  temporary name with a deadline of `REBASE_AT_CLOSE_BUDGET` (5 s). If it has
+  not finished by then, the writer removes the temporary file, leaves the
+  archive as it was, and counts `rebase_skipped` with the reason; the close
+  then stays inside the "order of ten seconds" between SIGTERM and SIGKILL
+  that `SealPolicy`'s documentation plans for (`src/seal.rs`). A finished
+  archive that was rebased is dense: its apparent size equals its data, and
+  an upload, a non-sparse copy or `open_bytes` reads no holes. One that was
+  not keeps its holes, `space_stats` says so, and `ArchiveMut::rebase`,
+  `recording upgrade` or `snapshot_into` produces the dense file. The 25%
+  threshold keeps a small edit (`recording annotate`, a `mark_complete`)
+  from rewriting a large archive. Criterion W3 measures the rebase rate and
+  so the largest archive this rebases at close.
+- **While writing, when apparent size exceeds max(1 GiB, 16 × live bytes)
+  and live bytes are at most 256 MiB** (this draft). This keeps a rolling
+  buffer's apparent size bounded at a pause bounded by copying 256 MiB.
+- **Where punching is unavailable**, when dead bytes exceed live bytes and
+  live bytes are at most 256 MiB; a larger archive grows until a rebase on
+  request, or at close if the conditions above hold and it finishes within
+  its deadline.
+- **On request**: `ArchiveMut::rebase`.
+
+A consumer that re-opens an archive by path and refuses a replaced file
+(metriken-storage's `Reopen`) must accept a file whose `lineage_uuid` equals
+the one it opened, a change outside dendro (§14.4). A chain of
+`rebased_from` cannot be walked: after two rebases the intermediate file no
+longer exists.
+
+### 10.7 What `space_stats` reports
+
+`space_stats` reports the writer's state between steps: after the punching
+that followed the last durable record, never between an append and its
+punching.
+
+- apparent bytes (`st_size`) and allocated bytes (`st_blocks` × 512);
+- live bytes (records not dead), and of those, `wal_record_bytes`: records
+  live only because they hold a live row, and `oldest_wal_record_ts`: the
+  newest row timestamp in the oldest such record (row time, the same clock
+  as the rows);
+- `awaiting_index_bytes`: records dead except that no index after them is
+  durable yet, or that the newest durable index still lists in
+  `LiveRecords` (§10.2);
+- dead bytes not yet punched, and punched bytes;
+- `punchable_bytes`: the bytes of whole filesystem blocks inside maximal
+  runs of records that are dead or counted in `awaiting_index_bytes`, not
+  yet punched. It is what §10.3 punches once the next `Index` is durable,
+  and it leaves out the partial blocks at each run's ends, which stay
+  allocated. The writer keeps it as it kills and punches records;
+- `last_commit_punchable_increase`: zero if the most recent record is an
+  `Index` whose punching (§10.3) has run; otherwise how much the most
+  recent record raised `punchable_bytes`;
+- counts, for this writing handle, of refused preallocations and punches,
+  rebases run and rebases skipped at close, with the reason.
+
+The criteria use allocated bytes as "bytes on disk".
+
+## 11. Copies
+
+### 11.1 A plain copy of the file
+
+Copying `<path>` alone gives a valid archive when the writer is not running:
+the log up to the last record the copy holds whole. There is no sidecar to
+miss, so v5's staleness bound (`CHECKPOINT_INTERVAL`) is gone. A copy of a
+live archive by a tool that fixes the length before reading (`cp`, `rsync`)
+can be unopenable or report live rows damaged: the writer may punch, during
+the copy, the newest index the copy holds (once a newer one is durable) or a
+record that index lists, and the copy reads zeros there. Use
+`snapshot_into` (§11.2) to copy a live archive. A copy without sparse support
+writes the holes as zeros (§10.5).
+
+### 11.2 `snapshot_into`, `serialize` and in-memory archives
+
+`Archive::snapshot_into(dest)` writes the archive's content as of the
+reader's current view to `dest`, in the rebase layout, under a temporary
+name, and renames it without replacing (§9). It runs beside the writer
+without pausing it. If a blob it needs is punched under it (§12.3), it
+refreshes its view and starts again, at most three times, then fails with
+`Error::Evicted`. It copies live rows before segments, for the reason in
+§11.3. `serialize` returns the same bytes in memory.
+
+`ArchiveMut::create_in_memory` is a writer over a growable buffer: no lock,
+no sync, no punching; its `serialize` is its buffer after a rebase.
+
+A copy made by `snapshot_into` or `serialize` has a new `file_uuid` and a
+new `lineage_uuid`. It is the same
+format as its source with no mode to reset (audit requirement 3).
+
+### 11.3 `copy_sources_into` and `copy_sources_into_as_copies`
+
+The semantics are `FORMAT.md` §3.1, §3.6 and §3.7's, unchanged: a copy
+carries each source's `uuid` and refuses a held one; `as_copies` inserts a
+held source under a fresh `uuid` with `origin` set to the copied source's
+identity; `keep_sources`, time bounds, stream filters and column projection
+behave as today; documents are carried by `uuid` with forks reported; each
+carried stream's bound is recorded.
+
+The destination is a writing handle, and the copy is one `Commit` (or one
+per source, when a caller asks for that and accepts a partial copy on
+failure). The source is read in one view (§12.1); if a blob it needs is
+evicted under it, the copy writes nothing, refreshes its view and starts
+again, at most three times, as `snapshot_into` does. Both copy the live
+rows first and the segments after, because a seal followed by an index can
+punch tick records under any live archive within seconds, while segments
+are punched only by retention and compaction. Blobs copied verbatim keep their CRCs; the copier checks each
+against its CRC as it streams it, and fails on a mismatch. The destination's
+`wal_floor` for each stream is the largest `last_ts` among the segments it
+received.
+
+A v4 or v5 source is read through the v6 copy its `Archive::open` made
+(§14.3). A destination opened by `ArchiveMut::open` is v6 by the time the
+copy writes to it, because that open converts a v4 or v5 file in place.
+
+## 12. Reading
+
+### 12.1 Views
+
+A reader's catalog is a view: the state as of one record number. Every
+catalog answer comes from one view, which is `FORMAT.md` §4 rule 2 with no
+transaction to hold. `read_snapshot(f)` refreshes the view and runs `f`
+against it; nothing inside `f` refreshes, so every answer `f` gets comes
+from one view, and an eviction under it fails `f` with `Error::Evicted`
+instead of mixing two views. `Archive::refresh` reads the records appended since the view and
+applies them; a reader following a live archive calls it instead of
+reopening. If it meets bytes that are not a valid record before the end of
+the file, the records after its view were punched after a newer index was
+written, and it rebuilds its view from the newest index (§4.2). A
+`Superseded` record tells it to reopen by path.
+
+A held view costs memory only. v5's warning that a held snapshot stops
+checkpoints has no counterpart.
+
+### 12.2 The read API
+
+The methods rezolus reaches through metriken-storage's `DendroCatalog` keep
+their signatures: `Archive::open`, `open_bytes`, `sniff`, `sniff_bytes`,
+`read_sources`, `all_streams`, `read_segment_meta`, `read_segment_bytes`,
+`segments_overlapping`, `read_snapshot`, `read_segment_indexes`, `live_wal`,
+`segment_span`, `live_wal_span`, `caller_row_streams`, `read_caller_rows`,
+`last_caller_row_at_or_before`; and `HeartbeatWatch`. `sniff` and
+`sniff_bytes` return `Sniff::Stamped { version: 6 }` for a v6 file:
+metriken-storage accepts a file as an archive only when they return
+`Stamped` (its `catalog.rs`, `is_archive`). Catalog questions are
+answered from memory; segment, row and caller-row bytes are `pread`s of the
+referenced ranges, checked against their CRCs.
+
+### 12.3 Evicted under the reader
+
+Outside `read_snapshot`, a blob read that fails its CRC is re-checked
+against a refreshed view. If the refreshed view no longer holds the item, the
+read fails with `Error::Evicted` (a new error; retryable: refresh and ask
+again). If it still holds it, the archive is
+damaged (`Error::Corrupt`). On a network filesystem a reader reopens the
+file and re-checks once more before reporting `Corrupt` (§8.3). v5's snapshot isolation kept evicted pages
+readable until the snapshot ended; v6 does not.
+
+### 12.4 `open_bytes` and wasm32
+
+`Archive::open_bytes(Vec<u8>)` of a v6 image runs §4.2 over the buffer, and every blob read
+is a slice of it. No SQLite, no journal-mode rewrite, no copy into another
+allocator. A live or crashed archive's bytes read the same as on disk, holes
+as zeros. The v6 reader is pure Rust, so a wasm32 build that reads only v6
+needs no C toolchain. A build that accepts v4 or v5 images keeps SQLite there,
+to copy them forward in memory before reading (§14.3).
+
+Because a blob is at a known file offset, a reader over HTTP range requests
+(the tail, the index, then segments) is possible. Not built or measured.
+
+### 12.5 `verify`
+
+- `Depth::Quick`: framing and `meta_crc` of every record from the newest index
+  to the end; the index's references fall inside valid records; the rules of
+  §5.2 hold in the catalog.
+- `Depth::Full`: also every live blob's CRC, the `index_offset` chain from
+  the newest index back to the first index that was punched, and every
+  record from the header forward that is not punched.
+
+## 13. The replication stream
+
+WIRE.md does not change, and neither does its protocol version. Frames carry
+sources, rows, segments, caller rows, clock observations and source updates,
+which are the same values in v6; the wire never carried SQLite pages. The
+publisher reads through the `Archive` read API (§12.2), and the subscriber
+writes through `Writer` and `ArchiveMut`, whose operations map as in §6.
+A subscriber that resumes into a v4 or v5 archive converts it in place when
+its `Writer` opens it (§14.3). A publisher over a v5 archive that an older
+build is still writing publishes the snapshot its `Archive::open` copied, and
+follows later commits only after reopening.
+
+Two passages of WIRE.md name SQLite, and both change in wording only:
+
+- §2.1: "A segment's parquet file and its caller index are separate SQLite
+  values, each up to SQLite's default limit of 1,000,000,000 bytes." becomes
+  "separate blobs, each up to 1,000,000,000 bytes (FORMAT.md)". The limit is
+  the same (§2.1 here).
+- §3: "Every timestamp is an `i64`, matching the archive (`FORMAT.md` §3):
+  SQLite's ..." keeps the `i64` and drops the reason, which no longer
+  applies to v6.
+
+§4's "one kind per table in the set `rewrite` copies" describes catalog
+parts v6 still has (sources, caller rows, rows, segments, clock
+observations), so it stays true.
+
+A publisher could later tail records directly instead of polling the catalog;
+that optimisation needs no format change.
+
+## 14. Migration and compatibility
+
+### 14.1 What a v6 build writes (owner, 2026-12-02)
+
+A v6 build writes v6 only. Every archive it creates is v6, and no path in it
+creates a v4 or v5 archive or appends to one. It reads a v4 or v5 file only to
+copy it forward to v6, and it does that automatically when the file is opened
+(§14.3), as rezolus's viewers convert a `.rez` recording when they load one
+(`crates/rez/src/legacy.rs` in the rezolus repository).
+
+A v6 build adds no row to a v4 or v5 file. It changes one in two ways. An
+in-place conversion (§14.3) runs SQLite's recovery and checkpoint, sets the
+file's `user_version` to 1004 or 1005 so that an older build holding it open
+refuses it, then renames the v6 copy over it. It refuses a file that
+another hard link names.
+The copy-forward's read open is today's `Archive::open` (§14.2), which can
+fold a `-wal` an earlier writer left into a finished archive when it closes,
+and leaves `-wal` and `-shm` beside an unfinished one.
+
+rezolus's readiness entry (`docs/journal/2026-10-08-6-0-release-readiness.md`
+in the rezolus repository, decision 8) plans no change to the `.dendro`
+layout after 6.0.0, and the owner decided on 2026-12-02 that rezolus 6.0.0
+ships on v6. So the dendro release rezolus 6.0.0 pins writes v6.
+
+### 14.2 Reading v4 and v5 for the copy-forward (owner, confirmed 2026-12-02)
+
+Every copy-forward reads its source through SQLite. The in-place conversion
+opens it read-write under SQLite's exclusive lock (§14.3) and never takes
+the `immutable=1` path. `Archive::open`'s conversion and
+`rewrite::copy_forward` open it as `Archive::open` does at fd5f378, with the
+changes below. The owner confirmed these rules, and the costs listed after
+them, on 2026-12-02.
+
+A v4 or v5 file can still be written by a build older than v6 (dendro 0.8.x
+and earlier, so rezolus 5.x and the 6.0 pre-releases), through the same path
+or through another mount. A copy read through `immutable=1` while such a
+writer rewrites pages can be torn (audit finding 2). rezolus 6.0.0's GO
+criteria require finding 2 removed or fixed (its readiness entry, "dendro
+storage audit findings 1 and 2"), so the read open changes in three ways:
+
+- It falls back to `immutable=1` only when neither a `-wal` nor a
+  `-journal` exists beside the archive's symlink-resolved path
+  (`std::fs::canonicalize`, the path the `-lock` rule below uses), and
+  `statvfs` on the file reports `ST_RDONLY`. Today's check looks for the
+  `-wal` beside the path as given (`sidecar_exists`,
+  `src/archive/sqlite.rs`), which misses one behind a symlink, and does
+  not look for a `-journal`, which a writer killed mid-commit leaves
+  beside a copy in `journal_mode=delete` (audit finding 3); `immutable=1`
+  ignores both and reads the archive short or torn. The fallback is
+  entered, as today, when the read-only open fails with `SQLITE_READONLY`
+  or `SQLITE_CANTOPEN` (`is_readonly_media`): a WAL archive whose `-shm`
+  cannot be created, or a rollback-mode copy with a hot `-journal`
+  (`SQLITE_READONLY_ROLLBACK`). On a writable filesystem such an open is
+  refused with the SQLite error. Windows has no `statvfs` and gets no
+  `immutable=1` fallback.
+- Only on the fallback path (the open failed as above and `statvfs`
+  reports `ST_RDONLY`), and before the `-wal` and `-journal` check and the
+  `immutable=1` open, it opens the `-lock` file `O_RDONLY` if it exists
+  and takes `flock(LOCK_SH | LOCK_NB)` on it. The `-lock` file is the one
+  beside the archive's symlink-resolved path (`std::fs::canonicalize`),
+  which is where `WriterLock` puts it (`src/archive/lock.rs`). If that
+  lock is held exclusively, the open is refused with `Error::InUse`; if
+  the `-lock` file exists and cannot be opened, or `flock` fails for
+  another reason (such as `ENOLCK`), the open is refused. The shared lock
+  is held until the copy-forward has finished reading the source, its
+  comparison included (§14.3). A writer from dendro 0.8.0 to 0.8.x, and a
+  v6 build's in-place conversion (§14.3), take that lock exclusively, so an
+  edit by an older build, or a conversion, through another mount is refused
+  with `Error::InUse` while the copy reads. Any other read open takes no
+  `flock`, so a v6 reader does not stop an older build's writer from
+  starting on a writable filesystem; there SQLite's read transaction keeps
+  the copy consistent (§14.3).
+- The finished-archive read handle (`open_finished_read_write`) sets
+  `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` immediately after its connection opens,
+  before the schema gate, as `open_with_cache` does (audit finding 12).
+  Finding 12 is not reachable through `Archive::open` at fd5f378: that open
+  keeps its read-only connection open while it calls
+  `open_finished_read_write`, so a failed handle's close cannot take the
+  exclusive lock a checkpoint needs, and the open then returns the
+  read-only handle. The change keeps it unreachable if the read open is
+  restructured.
+
+`ST_RDONLY` is reported per mount, so a read-only bind mount or a
+read-only NFS mount of a filesystem written through another mount reports
+it. The `-lock` rule covers that case when `<path>-lock` exists on a local
+filesystem. What stays open, where an edit through the other mount can
+rewrite pages under the copy's read:
+
+- a file with no `-lock` when the reader opens it (a copy, or one no
+  dendro 0.8.0 or later writer had created or opened for writing by
+  then);
+- an edit by a dendro build older than 0.8.0, which takes no `-lock`
+  (0.6.0 to 0.7.x edit v4 and v5 files, earlier builds v4 files; `-lock`
+  arrived in 0.8.0, CHANGELOG), whether or not the `-lock` file exists;
+- a network or VM-shared filesystem (NFS, SMB/CIFS, 9P, virtiofs, FUSE),
+  where `flock` is not reliably shared with the writer's side;
+- a reader that opens the file through another hard link than the
+  writer's, since the writer's `-wal` and `-lock` are beside the name the
+  writer used.
+
+The costs:
+
+- a reader that cannot create files in the directory of a writable
+  filesystem, such as another user reading a finished archive in a
+  root-owned directory, is refused and must copy the file somewhere
+  writable first;
+- an edit by an older build, or an in-place conversion, through another
+  mount is refused while a reader on a read-only mount copies the file;
+- a reader on a read-only mount that cannot open an existing `-lock`
+  (another owner, mode 0600) is refused;
+- a reader on a read-only mount where `flock` on an existing `-lock`
+  fails (`ENOLCK` or `ENOTSUP`, as on an NFS mount with no reachable lock
+  daemon) is refused, where today it reads through `immutable=1`;
+- a reader that reaches a v5 file with a `-wal` through a symlink on
+  read-only media is refused, where today it reads the file short;
+- a reader of a rollback-mode copy whose writer was killed mid-commit
+  (a hot `-journal`) is refused on any filesystem, where today it reads
+  the torn file through `immutable=1`; `ArchiveMut::open` converts it in
+  place, which rolls the journal back first (§14.3);
+- a Windows reader of read-only media or a read-only share is refused
+  (today's fallback is not limited by platform);
+- `tests/read_only_media.rs` stages read-only media with `chmod` on a
+  writable filesystem; those tests move to a real read-only mount (root,
+  or a disk image on macOS), and the claims that a read works on a file
+  or artifact you do not own and on read-only media (README, the crate
+  documentation in `src/lib.rs`, and the paragraph of `Archive::open`'s
+  doc comment in `src/archive/sqlite.rs` beginning "The read handle")
+  gain the conditions and refusals listed here; the "Read-only media"
+  paragraph of that doc comment and DESIGN.md's read-only media
+  paragraph are rewritten to the rule above; and the `ReadOnly::Media`
+  doc comment and its `Display` message in `src/error.rs`, which say
+  `Archive::open` reads such a file, gain the same conditions.
+
+`open_bytes` of a v4 or v5 image deserializes it into memory, where no other
+writer exists, and copies it forward there (§14.3); these rules do not
+apply to it.
+
+The SQLite code that reads v4 and v5 moves behind a cargo feature, on by
+default and available on wasm32, so the browser viewer converts v5 uploads.
+Removing it is a separate, recorded decision, made no earlier than the
+dendro release rezolus 7.0 pins.
+
+Which audit findings still apply to v4 and v5 files in a v6 build:
+
+- findings 1, 3, 4, 10, 11 and 14 are about v5's write path, which a v6
+  build does not have;
+- the writer-logic findings (5, 6, 7, 8, 9, 13) are requirements on v6's
+  writer (§15);
+- finding 12 is not reachable through the read open above, which also
+  sets the flag early;
+- findings 17 and 18 change only how long a copy-forward's read takes;
+- finding 2 is reachable through a copy-forward's read only in the cases
+  listed above.
+
+Every finding stays live in the older builds that write v5.
+
+### 14.3 Copy-forward from v4 and v5
+
+One copy, reached four ways:
+
+| opened by | where the v6 copy goes | the v4 or v5 file afterwards |
+|---|---|---|
+| `Archive::open` | an unlinked temporary file in a temporary directory, read by the returned handle and gone when it drops | no row added; its read open may fold a leftover `-wal` in or leave sidecars, as today (§14.1) |
+| `ArchiveMut::open`, `Writer::open` | in place: renamed over the file's symlink-resolved path | replaced |
+| `Archive::open_bytes` | memory | the caller's buffer, unchanged |
+| `rewrite::copy_forward(src, dest)` | `dest`, renamed without replacing (§9) | unchanged |
+
+`sniff` and `sniff_bytes` still return `Sniff::Stamped { version: 4 }` or
+`{ version: 5 }` for such a file, so metriken-storage's `is_archive` keeps
+accepting it (§12.2).
+
+**Why this placement (this draft).** A writing open converts in place
+because its writes must land at the path the caller named. A copy beside the
+input would leave the named path a v5 file that the next open converts again,
+with the edits in another file. A read-only open converts privately and
+adds no row to the file it reads, because a reader must not change the
+archive it reads (§8.2, audit requirement 12); its SQLite read open has
+today's side effects on sidecars (§14.1). Its caller may own neither the file nor
+the directory, the media may be read-only, and a build older than v6 on the
+same host may still read the file. This is also how rezolus's viewers treat
+a `.rez`.
+
+**The conversion cache (this draft).** Within a process, and not on
+Windows, `Archive::open` reuses a copy it made earlier when the source has
+not changed since, so reopening an unchanged v4 or v5 file does not copy it
+again. metriken-storage reopens an archive for each table it reads lazily
+and, for a table with no kept handle, for each catalog call
+(`DbHandle::Reopen` and `SegmentSource::Db` in
+`metriken-storage/src/reader.rs` in the metriken repository); without a
+cache each of those opens would copy the whole archive. The requirements,
+which §15 case (m) tests:
+
+- Reopening an unchanged source converts it once while its entry lives,
+  for a finished or unfinished file with no sidecar and for a live one with
+  a `-wal`.
+  A read-only connection (an unfinished source, or a file the process
+  cannot write) creates `-wal` and `-shm` (`sqlite3WalOpen` opens `-wal`
+  with `SQLITE_OPEN_CREATE`) and leaves them; the finished-archive
+  handle's close removes them when it is the last connection and the
+  archive is still finished. So the key
+  is observed before the source's SQLite open, and the entry is cached
+  only if a second observation, made after the source's SQLite connections
+  close, equals it (a `-wal` that is absent or empty counting as absent).
+- A source that changed since its copy was made, by a commit or by a
+  replacement at the path, misses, with two exceptions. A change within
+  one timestamp tick of the filesystem that leaves every size unchanged
+  can hit: after a WAL reset, any commit that does not extend the `-wal`,
+  or in a rollback-journal file any commit that does not grow the file.
+  On NFS, `stat` can return attributes cached for up to the mount's
+  `acregmax` (60 s by default). Such a hit returns what the path held
+  earlier: an earlier commit, or a file since replaced.
+- The suggested key is the file's `(st_dev, st_ino)` and the size,
+  `st_mtime` and `st_ctime` in nanoseconds of the file, `<resolved>-wal`
+  and `<resolved>-journal`. `st_ctime` cannot be set by `utimensat`, so a
+  file created at a reused inode number with a copied size and mtime
+  (`cp -p`, `rsync -t`) misses unless it falls within one tick of the
+  original's last change.
+- At most 4 copies are kept; a fifth evicts the least recently used.
+  `archive::clear_conversion_cache()` evicts every entry. A copy is
+  removed when its entry is evicted and no handle reads it. Each handle
+  reads the copy through its own descriptor.
+- Concurrent misses on one source convert once when that conversion is
+  cached; otherwise each converts for itself.
+- `open_bytes` and `rewrite::copy_forward` do not use the cache. A writing
+  open removes the entry for the file it converts.
+
+**What every copy-forward does:**
+
+- **It carries** every source with its `uuid` (a `NULL` uuid gets a
+  fresh one, as a copy does today), `origin`, labels, metadata, `complete`,
+  anchor and heartbeat fields; every segment in `seq` order with its caller
+  index (v4's `caller_index` column or v5's `segment_indexes`); live WAL rows
+  only, by v5's predicate, so covered rows from before 0.8.0 are left behind;
+  clock observations; caller rows in `(ts, rowid)` order; bounds; documents
+  in id order with their uuids.
+- **It reads the source in one SQLite read transaction**, so a source that
+  an older build's writer is appending to is copied as of one commit.
+- **It writes the rebase layout** (§10.6 step 2) with a new `file_uuid` and
+  a new `lineage_uuid`, ending in an `Index` and `Closed`, whose `finished`
+  is 1 when every source is complete.
+- **It compares before the copy is used.** In the same read transaction it
+  re-reads the copy and compares, per stream, every segment's `(seq, rows,
+  first_ts, last_ts)` and bytes, the live rows, the caller rows and the
+  documents with the source. A difference fails the open and leaves no file.
+
+**`Archive::open` of a v4 or v5 file.**
+
+- The source is opened by the rules of §14.2.
+- The copy goes to `std::env::temp_dir()`, or to a directory the caller
+  names in an open option. On Linux it is an `O_TMPFILE` file, or, where
+  the filesystem refuses `O_TMPFILE` (`EOPNOTSUPP`, `EISDIR`), a named file
+  as below. Elsewhere it is created with `O_CREAT | O_EXCL` as `dendro-convert-<16 hex>` and
+  unlinked before the copy starts (on Windows, opened with
+  `FILE_FLAG_DELETE_ON_CLOSE`). Nothing is synced. The handle reads the
+  copy through its descriptor, and the copy is gone when the handle drops
+  or the process dies.
+- The handle is a snapshot. `refresh` finds no new record, and
+  `Archive::converted_from` returns the source's schema version (4 or 5);
+  it returns `None` for a v6 file. `schema_version` returns 6 on a converted
+  handle. A caller following a live v5 archive that
+  an older build writes reopens it to see later commits.
+- **A read-only input** is copied under §14.2's rules. A temporary directory
+  the caller cannot write fails the open with its I/O error.
+- **A live writer on the input** (an older build): on the ordinary read path
+  the copy is made from one read transaction, as of one commit. While the
+  copy reads, that writer's checkpoints cannot reset its `-wal`, which grows
+  for the length of the copy (audit finding 4's mechanism). On the
+  `immutable=1` path, a writer holding `-lock` refuses the open (§14.2).
+- **Concurrent openers** in one process share one copy through the cache
+  (not on Windows); in different processes each makes its own. Nothing at the input's path
+  changes.
+- **An in-place conversion of the same file in progress** holds SQLite's
+  exclusive lock on it, so the read open waits up to rusqlite's 5 s busy
+  timeout. If the wait times out, or the SQLite open reports that the file
+  is not a database (the path was renamed between the sniff and the open),
+  it sniffs the path again: if the path is now v6, it opens that;
+  otherwise it fails with `Error::InUse`, which is retryable. If the wait
+  ends first, it reads the old file, stamped in step 6 below, whose data is
+  the v6 copy's.
+
+**`ArchiveMut::open` and `Writer::open` of a v4 or v5 file**, in place:
+
+1. Resolve the path (`std::fs::canonicalize`). Refuse, writing nothing,
+   when `statvfs` reports `ST_RDONLY` or the file cannot be opened
+   `O_RDWR`, as v5's `ArchiveMut::open` refuses a read-only file today
+   (`Error::ReadOnly`). Refuse also when the file has more than one link
+   (another name reaches the same file: `st_nlink`, or `nNumberOfLinks`
+   from `GetFileInformationByHandle` on Windows), with
+   `Error::HardLinked` (a new error), which is not retryable. Each error names
+   `rewrite::copy_forward` to a writable destination as the alternative.
+   On Windows the `statvfs` check does not apply. A network filesystem is
+   refused as §8.3 refuses a writer, with the same override.
+2. Open `<resolved>-lock`, creating it with `O_CREAT` as a v5 writer does,
+   and take the lock `WriterLock` takes (`src/archive/lock.rs`:
+   `flock(LOCK_EX | LOCK_NB)`, `LockFileEx` on Windows); if it is held,
+   refuse with `Error::InUse`. Sniff the path again: if it is now v6 (a
+   concurrent opener converted it), remove `<resolved>-lock`, release the
+   lock and open the v6 file (§8.1); removing it is safe for the reason step
+   8 gives.
+3. Remove every `<resolved>.dendro-convert-<16 hex>` whose writer lock can
+   be taken: a conversion killed before its rename left it.
+4. Open the source as `open_with_cache(path, _, true)` does at fd5f378, the
+   open under v5's `ArchiveMut::open` without its `wrap_locked` (step 2
+   holds `-lock`): read-write, `locking_mode=EXCLUSIVE`, with a 1 s busy
+   timeout (`take_exclusive_lock`).
+   Then `BEGIN EXCLUSIVE`, committed in step 6; `locking_mode=EXCLUSIVE`
+   keeps the file lock after that commit until the close in step 8. For a
+   WAL source the first read takes SQLite's exclusive lock on the file (the
+   comment on
+   `take_exclusive_lock`, and the test
+   `a_write_handle_is_still_refused_while_a_finished_archive_is_read`); for
+   a rollback-journal source, such as a `vacuum_into` copy (audit finding
+   3), `BEGIN EXCLUSIVE` takes it. The open rolls back a hot `-journal` and
+   reads the commits in a `-wal`. It is refused with `Error::InUse` while
+   any other SQLite connection has the file open: a writer older than
+   0.8.0, which takes no `-lock`, and any reader, including another
+   process's `Archive::open` conversion.
+5. Create `<resolved>.dendro-convert-<16 hex>` with `O_CREAT | O_EXCL` and
+   take the writer lock on it (§8.1). Write the copy and compare it. Give it
+   the source's mode bits, owner and group (`fchmod`, `fchown`); if `fchown`
+   is refused, fail and remove the file, so a conversion never changes who
+   owns an archive. Sync it.
+6. Stamp the source as converted. Set
+   `PRAGMA user_version` to 1000 plus the source's schema version (1004 or
+   1005) in the open transaction and commit it. For a WAL source, then run
+   `PRAGMA wal_checkpoint(TRUNCATE)`, so the stamp is in the main file; if
+   the checkpoint does not complete, fail and remove the temporary file.
+   The stamped file stays at the path, and the next writing open converts
+   it.
+7. Rename the temporary file over `<resolved>` and sync the directory.
+8. Close the SQLite connection. Remove `<resolved>-wal`, `<resolved>-shm`,
+   `<resolved>-journal` and `<resolved>-lock` where they exist, then release
+   the lock on `-lock`. The handle keeps the writer lock it took on the
+   temporary file in step 5, which is now the archive, and continues as
+   §8.1's open after its lock, so no other writer can open the file in
+   between.
+
+On Windows, step 8's close runs before step 7, because SQLite opens the
+file without `FILE_SHARE_DELETE` and a rename over a file any handle holds
+open fails. A rename that fails because another process holds the file
+fails the conversion with `Error::InUse` and removes the temporary file;
+the stamped file stays at the path.
+
+The stamp protects an opener of an older build. dendro 0.8.x takes SQLite's
+lock before `-lock` and does not check that the file it locked is still at
+the path (`open_with_cache`, then `wrap_locked`). An opener that opened the
+path before step 7 holds a descriptor to the old file. It waits on the
+exclusive lock up to its busy timeout (1 s for `ArchiveMut::open`, 5 s for
+`Writer::open`) and fails with `InUse` if step 8 has not closed by then;
+otherwise it reads `user_version` 1004 or 1005,
+which every build that writes v4 or v5 refuses as an unsupported schema
+(each gates on `user_version` in `adopt_schema`). Without the stamp it
+would adopt the old file, take a new `-lock`, and write commits that no
+name reaches, reported as committed. The stamp is written before the
+rename because SQLite refuses to write a file that has moved: after the
+rename, the close skips its checkpoint (`databaseIsUnmoved`), so a stamp
+committed into a `-wal` never reaches the main file, and a rollback-journal
+write fails with `SQLITE_READONLY_DBMOVED`. A v6 build reads a SQLite file
+stamped 1004 or 1005 as schema 4 or 5: `sniff` reports it so, and its data
+is the source's, unchanged. Removing `-lock` in step 8 is safe here,
+although `src/archive/lock.rs` never removes it: a writer that locks the old
+`-lock` reaches only the stamped old file, which refuses it, or the path,
+which is v6; step 1 refuses a file that another hard link names, so no
+unstamped name reaches the old file. Such an opener's SQLite connection may
+create `-wal` and `-shm` beside the v6 file after step 8; §8.1 removes
+them.
+
+A kill before step 6's commit leaves the source unchanged at the path, and
+a temporary file that the next conversion removes in step 3. A kill between
+step 6 and step 7 leaves the stamped source at the path, and the temporary
+file, which step 3 removes: older builds refuse the source, and a v6 build
+reads it and converts it at its next writing open. A kill
+after step 7 leaves the v6 copy at the path and possibly a `-wal`, `-shm`,
+`-journal` or `-lock` beside it, which belong to the old file; the next
+writer's open removes them (§8.1).
+
+- **A read-only input** is refused (step 1). So is an input in a directory
+  the caller cannot write (step 5's create fails), which v5 edits in place
+  today.
+- **A live writer on the input** is refused: a dendro 0.8.x writer at step
+  2, and an older one on a WAL file at step 4, since a WAL connection keeps
+  a shared lock for its whole life. A `Writer` older than 0.8.0 on a
+  rollback-journal file holds no SQLite lock between commits, so step 4
+  admits the conversion; an `ArchiveMut` older than 0.8.0 sets
+  `locking_mode=EXCLUSIVE` and is refused at step 4. That writer's commits wait up to its 5 s busy
+  timeout during the conversion, then fail with `SQLITE_BUSY` if the
+  conversion outlasts it. Its first write
+  after the rename fails with
+  `SQLITE_READONLY_DBMOVED`, because SQLite checks the path before it opens
+  a rollback journal, so it writes no later commit; a build older than
+  0.8.0 can report those ticks as `Ok` (audit finding 5).
+- **Concurrent openers.** A second writing open is refused with
+  `Error::InUse` at step 2 until the first releases `-lock` in step 8. After
+  that it is refused by §8.1's lock while the first handle is open. Once
+  that handle drops, the second's step 2 finds the path v6 and opens it. A
+  reader's `Archive::open` conversion that is
+  copying the file refuses the in-place conversion at step 4. A reader that
+  opens the path during the conversion waits for the exclusive lock, then
+  reads either the v6 file or the stamped source, whose data is the same;
+  one that sniffed before the rename and opens after it finds a v6 file
+  where it expected SQLite, and sniffs again (see `Archive::open` above).
+- **A symlink** keeps pointing at the resolved path, which now holds the v6
+  file.
+- **Hard links.** A file with more than one link is refused (step 1).
+  `rewrite::copy_forward` converts it to a new name, leaving every name on
+  the v4 or v5 file.
+- **Older builds** cannot open the file afterwards (§14.5).
+- **In the same process,** a descriptor opened and closed on the source
+  during steps 4 to 8 by anything other than SQLite releases the
+  conversion's POSIX locks (audit finding 1's mechanism), and admits a
+  writer older than 0.8.0, or another process's reader, whose commits from
+  step 4 on are not in the v6 file. A SQLite connection's close does not,
+  because SQLite defers it while the file is locked (`unixClose`,
+  `setPendingFd`). The requirement, which §15 case (o) tests: no dendro
+  open in the process opens a descriptor on a file under in-place
+  conversion from step 4 to step 8, and a conversion does not reach step 4
+  while a dendro descriptor on the file is open. The converter's own
+  SQLite connection, opened in step 4 after it sets the flag below, does
+  not consult the table. The converter closes the descriptors its step 1
+  check and step 2 sniff opened on the source before it waits for the
+  count to reach zero; it keeps the `-lock` descriptor until step 8. The
+  count is per open descriptor, not per call, so a converting
+  `ArchiveMut::open` holds none while it waits.
+
+  The suggested mechanism (this draft): a process-wide table keyed by
+  `(st_dev, st_ino)` from `stat`, which opens no descriptor and sees one
+  file through any path or bind mount. Each entry counts the dendro
+  descriptors open on the file and has a flag set by a conversion. An
+  opener (`sniff`, `Archive::open`, `ArchiveMut::open`, `Writer::open`,
+  `rewrite::copy_forward`, step 1's `O_RDWR` check) waits while the flag
+  is set, up to 5 s, then fails with `Error::InUse`; otherwise it
+  increments the count before it opens and decrements it after it closes.
+  A converter, after step 3, waits up to 5 s for the count to reach zero
+  (then fails with `Error::InUse`), sets the flag before step 4, and clears
+  it after step 8. Both checks happen under one lock: an opener checks the
+  flag and increments in one step, and a converter checks for zero and
+  sets the flag in one step. A large conversion takes
+  longer than 5 s (criterion R5), so an in-process open of that file fails
+  with `Error::InUse` while it runs.
+
+  Descriptors that code other than this dendro opens on the source during
+  steps 4 to 8 also release the locks, and nothing in dendro can prevent
+  it: the caller's own `std::fs` calls (reading the file for
+  `open_bytes`, hashing it), another crate, a second, semver-incompatible
+  dendro linked into the process, or a dendro open whose path is
+  retargeted (a symlink changed) between its `stat` and its open, so that
+  it opens the file under conversion without having counted itself.
+
+**`open_bytes` of a v4 or v5 image** deserializes it into an in-memory
+SQLite database, as today, copies it forward into an in-memory v6 image,
+and drops the SQLite database. Peak memory is the input buffer, the SQLite
+image and the v6 image. wasm32 keeps SQLite for this.
+
+**`rewrite::copy_forward(src, dest)`** opens `src` as `Archive::open` does
+(§14.2) and writes `dest` under a temporary name in `dest`'s directory,
+synced and renamed without replacing (§9). rezolus's `recording upgrade`
+must use it (§14.4). It is how a caller keeps a v4 or v5 file and gets a v6
+copy
+that persists.
+
+The costs of converting on open:
+
+- the first `Archive::open` in a process of a v4 or v5 file, and every one
+  after the file changes, copies the whole archive, in time and in
+  temporary space about the archive's live size (Gate 2 reports the time,
+  criterion R5 in the entry); except on Windows, where every open copies,
+  the cache holds up to four such copies on
+  disk, or in memory where the temporary directory is a tmpfs, until they
+  are evicted or `clear_conversion_cache` runs;
+- a writing open of a v4 or v5 file replaces it, after which dendro 0.8.x
+  and every rezolus build before 6.0.0 refuse it (§14.5), systemslab's
+  pinned reader included until it moves to a v6 build;
+- a writing open needs a writable directory and the right to give the copy
+  the file's owner;
+- where the temporary directory is a tmpfs (the default `/tmp` on some
+  distributions), the copy uses memory of about the archive's live size,
+  and the open fails when that is not available;
+- a v6 reader of a live archive that an older build writes sees a snapshot
+  as of its open, or as of an earlier commit on a cache hit in the window
+  described above. A follower that reopens to see new commits copies the
+  whole archive on every reopen (rezolus's viewer follow mode reopens every
+  `FOLLOW_INTERVAL`, `src/viewer/follow.rs` in the rezolus repository), and
+  one that keeps its handle sees the writer's heartbeat never change, so
+  `HeartbeatWatch` reports it stopped;
+- extended attributes and ACLs on the v4 or v5 file are not carried to the
+  in-place copy;
+- a writing open needs free space on the archive's filesystem of about its
+  live size until the rename, and takes the conversion's time (R5) before
+  it returns;
+- during an in-place conversion, a descriptor that non-dendro code in the
+  same process opens and closes on the source releases the conversion's
+  locks (above);
+- a hard-linked v4 or v5 file cannot be opened for writing until the
+  caller converts it with `rewrite::copy_forward` or removes the other
+  names;
+- a writing open that fails after step 6 (a refused rename on Windows, a
+  failed checkpoint, a kill) leaves the v4 or v5 file stamped 1004 or 1005:
+  v6 builds read and convert it, and older builds refuse it as an
+  unsupported schema;
+- the in-place copy is a new file, with a new inode and new timestamps, so a
+  watch on the old file (inotify) or a check keyed on its mtime sees a
+  replacement;
+- on Windows a writing open of a v4 or v5 file fails with `Error::InUse`
+  while any other process has it open (step 7).
+
+### 14.4 Changes outside dendro
+
+- metriken-storage's `Reopen` refuses a file replaced after open; it must
+  accept a file whose `lineage_uuid` equals the one it opened (§10.6).
+  An in-place conversion (§14.3) gives the file a new `lineage_uuid`, so a
+  `Reopen` that opened the v5 file refuses the v6 copy: the file changed
+  format under it.
+- metriken-storage reads lazily by path after open; it must treat
+  `Error::Evicted` as retryable on any live archive (§12.3): tick records
+  are punched after ordinary seals, segments after retention.
+- Nothing changes in metriken-storage's `is_archive` if `sniff` returns
+  `Stamped { version: 6 }` (§12.2).
+- metriken-storage's `RezDb::is_dendro` and `refuse_dendro`
+  (`rez/rez_sqlite.rs`) compare SQLite's `application_id` with
+  `dendro::archive::APPLICATION_ID`. On a v6 file SQLite fails with "not a
+  database", so `is_dendro` returns `Err`. They must call `sniff` first.
+  dendro keeps `APPLICATION_ID` exported while it reads v5.
+- metriken-storage should keep one `Archive` per opened recording and share
+  it across tables when `Archive::converted_from()` is `Some`, as `SharedDb`
+  does for bytes. dendro's conversion cache (§14.3; not on Windows) keeps a
+  reopen of an unchanged v5 file from copying it again, but each reopen still checks the
+  stamp and opens a descriptor.
+- rezolus's `recording annotate` opens the recording with
+  `ArchiveMut::open`, so annotating a v4 or v5 recording converts it in
+  place (§14.3). A rezolus viewer that opens a live v5 recording written by
+  rezolus 5.x sees it as of the open (§14.3).
+- rezolus's `upgrade_dendro` (`src/parquet_tools/mod.rs`, behind `recording
+  upgrade`) chooses its path from `Archive::open(path)` and
+  `schema_version()`, then reindexes the file in place. Under a v6 build that
+  open copies the whole archive and reports 6. It must call `sniff` to learn
+  the schema version, and call `rewrite::copy_forward` to write a v6 copy.
+
+### 14.5 What older builds do with a v6 file
+
+dendro 0.8.x and earlier read the first bytes as not SQLite and refuse the
+file as `NotAnArchive` ("not a SQLite database"), not as an unsupported
+schema version. That message cannot change in released builds. A last 0.8.x
+patch release could recognise the v6 magic in `sniff` and refuse it as
+"schema 6, needs a newer dendro"; recommended, not required. This applies
+to every file a v6 build has converted in place (§14.3), so a person who
+still reads a recording with an older build copies it first, or converts it
+with `rewrite::copy_forward` (`recording upgrade`) to a new name. A v4 or v5
+file left
+stamped 1004 or 1005 by a conversion that failed after its stamp (§14.3) is
+refused by older builds as an unsupported schema version.
+
+### 14.6 Changing v6 without a new version
+
+These changes keep `format_version` 6, and a 6.0 reader reads the result:
+
+- a new record kind, operation or index section whose high bit is clear: an
+  older reader skips it, which must leave it reading correctly, as a nullable
+  column does today;
+- a new field after the existing fields of an operation or section, under
+  the same condition;
+- a new reserved metadata key, or a new document kind.
+
+A file that holds a new kind, operation, section or field is not written by
+an older build (§2.3): it would drop what it skipped. A new metadata key or
+document kind does not stop an older writer; it carries them as strings.
+
+A change an older reader would misread uses a high-bit code: the older reader
+refuses the archive by name instead of misreading it. Anything else, a change
+to framing or to an existing field's meaning, is version 7, and ships as
+v6 did (§14): a reader for the previous version and a copy-forward.
+
+## 15. Audit requirements, and where this draft meets them
+
+Each needs a test in the v6 implementation that fails when it is broken. For
+findings 1 to 10, 13 and 14, the entry's Gate 1 names the test, the mutation
+that turns it red and where it runs; the tests below are its source.
+
+| audit finding | section | the test |
+|---|---|---|
+| 1, refused open deletes a live `-wal` | §8.1 | a writer in a child process; the parent opens and closes the archive with `std::fs` and `sniff`, then attempts a second writer, which is refused; kill the child; every committed tick reads back |
+| 2, `immutable=1` reads pages rewritten under it | §2.2, §4.4, §8.2, §14.2, §14.3 | A v6 build has no v5 writer, so every case that needs a live or killed v5 writer runs a helper built against dendro 0.8.3, a release that writes v5, outside the workspace (as the storage probes are). (a) Mutate one byte of a live segment, of an index and of a tick record; each read fails by CRC, and a truncated last record reads as the end of the log. (b) A reader holds a view of a finished v6 archive while a writer in another process opens it, appends, punches and rebases; every read returns the view's answer, `Evicted` or `Corrupt`, and no other bytes. The writer evicts segments the view lists and writes an `Index`, so §10.3 punches them; the test asserts that at least one read returns `Evicted`. Removing the blob CRC check, so a punched range reads as zeros, turns (b) red. (c) `ArchiveMut::open` of a v5 archive whose `-lock` the helper's `Writer` in another process holds is refused with `Error::InUse` before any SQLite open (a test-support counter of SQLite opens reads zero), and the file's bytes, its mtime and the directory listing are unchanged. Not taking `-lock` in §14.3 step 2 turns (c) red: the refusal then comes from the SQLite open of step 4. (d) A finished v5 archive with an existing `<path>-lock`, in a directory the reader cannot write (`chmod 0555`) on a writable filesystem, run as an unprivileged user (as root `ReadOnlyDir::new` returns `None` and the case is skipped): `Archive::open` and `rewrite::copy_forward` both refuse it at the SQLite open. Restoring today's fallback turns (d) red. (e) The same directory through a read-only bind mount on Linux (`mount --bind -o ro`, as root or unprivileged under `unshare --user --map-root-user --mount`): both open it with `immutable=1`. While an `Archive::open` conversion is reading the source (a test-support hook pauses it after its first segment), the helper's `ArchiveMut::open` and a v6 in-place conversion through the original writable path are both refused with `Error::InUse`. The same through a symlink in another directory pointing into the read-only mount, so `<link>-lock` does not exist. Dropping the shared lock on the fallback path, or releasing it before the copy-forward finishes reading, turns (e) red; looking up `-lock` beside the path as given turns the symlink half of (e) red. On macOS, a read-only disk image: both open it with `immutable=1`. (f) On a read-only mount, `Archive::open` and `rewrite::copy_forward` both refuse, with SQLite's error (`CannotOpen` or `ReadOnly`): a v5 archive with a `-wal` and no `-shm`, left by the helper's writer killed with SIGKILL (today's `a_wal_sidecar_without_shm_is_refused_rather_than_read_short`), opened directly; the same through a symlink in another directory, so `<link>-wal` does not exist; and a copy made by the helper's `vacuum_into`, left with a hot `-journal`: a rusqlite connection in a child process sets `PRAGMA cache_size=1` and `PRAGMA cache_spill=1`, rewrites rows inside `BEGIN IMMEDIATE` until `sqlite3_db_status(SQLITE_DBSTATUS_CACHE_SPILL)` is above zero, signals the parent, and is killed before `COMMIT`; the test asserts the `-journal` begins with the journal magic `d9 d5 05 f9 20 a1 63 d7`. Dropping the `-wal` check turns the direct case red; checking sidecars beside the path as given turns the symlink case red; dropping the `-journal` check turns the `-journal` case red. (g) `Archive::open` of a v5 archive the helper's `Writer` holds in another process (as in `tests/writer_lock_process.rs`, with `append-until-killed` from 0.8.3 holding the writer) succeeds, and returns the archive as of one commit: every row it returns was committed, and per stream the rows are a prefix of what the writer committed. Taking the shared lock on every open turns (g) red. (h) The hot-`-journal` copy of (f) on a writable filesystem: `Archive::open` refuses it with SQLite's error, and `ArchiveMut::open`, run after it, converts it in place: the `-journal` is gone, the path holds a v6 file, and its rows read back as they were before the child's transaction. Restoring today's fallback turns the `Archive::open` half of (h) red. |
+| 3, copies not in WAL mode | §11.2 | a snapshot and a `serialize` image accept a writer and a concurrent reader |
+| 4, `-wal` high-water size | §10 | no file other than `<path>` exists in the directory during a write, a crash and a reopen |
+| 5, dropped ticks reported as `Ok` | §7 | a failing disk (a full RAM disk, as the audit used, and persistent `EIO` from the fault shim of the entry's Gate 1): `dropped_ticks` equals the ticks not in the file; a non-tick commit does not reset the consecutive count |
+| 6, caller closure panic kills the writer silently | writer | a panicking `StreamFilter` becomes the writer's reported error |
+| 7, a stream twice in a seal batch | §6 | a batch naming a stream twice seals it once |
+| 8, add and resume are several commits | §6 | SIGKILL at every write and sync during add and resume (the fault shim of the entry's Gate 1); the archive holds all of it or none |
+| 9, a failing seal is never surfaced | writer | deferred seals are counted per stream |
+| 10, kill during create | §9 | SIGKILL at every write, sync and rename of create, and at the directory sync (the fault shim of the entry's Gate 1); the name holds a valid archive or nothing, and a later `create` of the name succeeds |
+| 11, no `fullfsync` on macOS | §7 | the sync call per commit is `F_BARRIERFSYNC` and at close `F_FULLFSYNC` (checked by a syscall trace) |
+| 12, close-time side effects | §8.1, §14.2 | open and drop a reader and a refused writer of a v6 file; the file's bytes and mtime are unchanged. The copy-forward's read open does not reach finding 12 (§14.2); no test |
+| 13, tick fallback loses atomicity | §6 | a tick naming an unknown source writes nothing and names the source |
+| 14, `seq` wraps through `as i64` | §3.1 | `seq = u64::MAX` round-trips; a `source_id` above `u32::MAX` from the API is refused |
+| 15, leading run deleted uncounted | §3.2 | rows 1–5 with the anchor at 3: segment `[3, 5]`, `dropped_leading` 2 |
+| 16, `clock_offsets` holds caller pairs | §3.2 | documented; no test |
+| 17, retention reads one page per segment | §10.3 | retention reads no body: count `pread`s into bodies during an eviction (zero) |
+| 18, catalog reads not index-only | §4 | after open, `read::catalog` reads no body (zero `pread`s into bodies); open itself reads only the final record's blobs (§2.4) |
+| conversion on open (not an audit finding) | §14.3 | (i) `Archive::open` of a finished v5 archive with no sidecar leaves the file's bytes, its mtime and the directory listing unchanged, returns the same rows as the 0.8.3 helper reads, and leaves nothing in the temporary directory once the handle drops. The same for a finished archive whose `-wal` still holds commits, and for an unfinished one, except that the read open may fold the `-wal` in or leave `-wal` and `-shm` (§14.1): the rows the helper reads afterwards are unchanged. Writing the copy beside the input turns (i) red. (j) Two processes call `ArchiveMut::open` on one v5 archive, with a test-support hook that pauses the second after its first sniff until the first has returned its handle and dropped it: the second then opens the v6 file, and no `-wal`, `-shm`, `-lock` or `.dendro-convert-*` file remains. Also run 100 times with no hook: each time exactly one converts and the other is refused with `Error::InUse` or opens the v6 file. Dropping step 2's second sniff turns the hooked case red: the second opener reaches the SQLite open with a v6 file. (k) SIGKILL at every write, sync, truncate and rename of an in-place conversion (the fault shim of the entry's Gate 1): after each kill the path holds either the v5 archive (stamped 1004 or 1005 after step 6) with every committed row, read by the v6 build, or the v6 copy with the same rows, and the next `ArchiveMut::open` succeeds and leaves only the archive. Writing the copy directly over the path, without the temporary file and rename, turns (k) red. (l) The conversion paused by a test-support hook after step 4; the 0.8.3 helper starts `Writer::open` of the path, which waits on SQLite's lock; the conversion resumes within the helper's 5 s busy timeout. The helper's open fails with an unsupported schema version, and the v6 file holds no row from it. Skipping step 6's stamp turns (l) red: the helper opens the replaced file, its ticks are acknowledged, and none is in the v6 file. (m) The conversion cache: two `Archive::open` calls in one process on an unchanged v5 file convert once (a test-support conversion counter reads 1), and both handles return the same rows, for a finished file with no sidecar, for an unfinished file with no sidecar, and for a file the helper holds live with a `-wal` (a helper holding no live `SourceWriter`, already checkpointed, so that nothing commits between the two opens: 0.8.3 bumps heartbeats every 5 s only for sources with a live `SourceWriter`, and checkpoints every 10 s); after the 0.8.3 helper resumes the source with `resume_source` and commits one more tick, the next `Archive::open` converts again and returns that tick; five distinct files evict the first entry, and its temporary copy is gone once its last handle drops. Leaving the `-wal`'s stamp (size, mtime and ctime) out of the key turns (m) red: the reopen after the helper's commit returns the old copy without the tick. Treating a created empty `-wal` as a change turns the unfinished half red: the read-only connection leaves a 0-byte `-wal`, and the counter reads 2. (n) A v5 file with a second hard link: `ArchiveMut::open` is refused with `Error::HardLinked`, and both names still hold the unchanged v5 file. Removing step 1's link check turns (n) red. (o) An in-place conversion paused by a test-support hook after step 4; another thread of the same process calls `sniff` and `Archive::open` on the path, and each waits and then fails with `Error::InUse` or returns after the conversion; while the conversion is still paused, a child process's SQLite open of the source is refused. Letting `sniff` bypass the registry turns (o) red: its close releases the conversion's lock and the child's open succeeds. |
