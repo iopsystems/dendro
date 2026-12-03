@@ -62,8 +62,10 @@ hard link and its removal, and an `fsync` of the directory), and the log
 must hold a line for each; then a child in `short` mode at its first
 `pwrite` of 1,000 bytes must die by `SIGKILL` with a 500-byte file and a
 `SHORT=500` line. It prints the logs and `SHIMTEST ok=true` or `ok=false`.
-v5's SQLite makes neither `fallocate` nor `rename` calls, so this is where
-those lines are seen against v5.
+No v5 trace in experiment 01a23dd3-462a-711c-f0df-634630189c57 held a
+`fallocate`, rename or link call, so against v5 this is where those lines
+are seen. The `refused-open` trace there holds a directory `fsync` and an
+`unlink` of the `-wal`.
 
 ## The driver
 

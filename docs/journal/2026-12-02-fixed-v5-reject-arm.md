@@ -303,6 +303,48 @@ What each case shows:
   source's newest row and was refused (`TimelineBackwards`), so it ran with
   no writer.
 
+### Gate 1 harness on v5 (2026-12-03)
+
+The probe gained the changes the container entry's Gate 1 lists before any
+v6 run: a `short` kill mode (half the write, then `SIGKILL`), the
+`fallocate` mode in the shim's log, a `name` class of calls (renames,
+links, unlinks, and an `fsync` of the archive's directory), a retry of
+reads that return `Error::Evicted`, and the scenarios `refused-open`,
+`addresume` and `tick2` (rows F1, F8, F13), plus `index`, `punch`, `rebase`
+and `convert`, which refuse to run unless the build creates v6. The probe's
+README describes each. These runs check the changes against v5: dendro at
+9a5fd14 (`src/` as at fd5f378), the probe at a18f336. Linux is one
+experiment on ext4 only, tag `ec2-c7i-xlarge`, Debian 13, kernel
+`6.12.111+deb13-cloud-amd64`: 01a23dd3-462a-711c-f0df-634630189c57, in
+context 01a23dd3-44fc-7000-585e-b6235ba3b0ce. macOS is the Mac of the
+container entry (APFS), without the shim, so there each scenario runs its
+control point only.
+
+| Case | Result on v5 | Where |
+|---|---|---|
+| Shim self-test (`shimtest`) | Every class logged, including a preallocation (`mode=0x1(KEEP_SIZE)`), a punch (`mode=0x3(PUNCH_HOLE\|KEEP_SIZE)`), `rename`, `linkat`, `unlink` and a directory `fsync`; `short` at a 1,000-byte `pwrite` left a 500-byte file and a `SHORT=500` line | ext4 |
+| `seal`, `FAULT_MODE=short` | 81 of 81 pass. The trace counted 5,390 calls, the same as at fd5f378. 53 points left a torn final write (the file ends where the half write ended): 39 in the `-wal` during the seal's frames, 14 in the archive during the autocheckpoint. v5 recovered from every one: no acknowledged tick missing, `verify(Full)` clean, next writer ok | ext4 |
+| `addresume` (F8) | Fails: 12 of 24 points (every call of the window, and the control). `add_source` is four commits, each ending in a `-wal` `fsync` (calls 5, 8, 11 and 14): the source, its session entry, its heartbeat interval and beat, then `encoder`. A kill from call 5 to call 13 leaves the added source without the parts whose commits had not reached their `fsync`. `resume_source` is two commits (`fsync` at calls 17 and 20); a kill from call 17 to call 19 leaves `complete = 0` with one session entry. A kill at a commit's `fsync` keeps that commit, because its frames are already in the `-wal`. No acknowledged tick is missing at any point | ext4 |
+| `tick2` (F13) | The two-source ticks pass: 894 of 894 kill points, every tick in both sources or neither, since `wal_tick` is one commit. The unknown-source tick fails: the known source's 4 rows are written and `wal_tick` and `sync` both return `Ok`, so no error names the source. The `tick2-split` mutation (each source's rows as their own commit) reports a torn tick at 639 of 1,292 points | ext4; the unknown-source result also on macOS |
+| `refused-open` (F1) | Fails. The thread's `File`, `sniff` and `Archive::open` succeed. `ArchiveMut::open` and `Writer::open` from the writer's process are refused with `InUse`, and so is `ArchiveMut::open` from a second process. The second process's `Writer::open` is not: the shim counted 213 calls from it on the archive's files (a `-wal` `fsync`, a directory `fsync`, 208 page writes to the archive, a truncate, an `fsync`, then an `unlink` of the `-wal`), and it failed with "failed to read application_id: disk I/O error". Of the 100 ticks the writer acknowledged after it (101 to 200), 158 to 200 are missing (172 rows) | ext4; macOS, 4 of 4 runs, the same ticks missing |
+
+What it shows:
+
+- **The harness changes work against v5.** The `short` mode leaves torn
+  final writes, the new call class appears in a trace (the `refused-open`
+  trace's directory `fsync` and `unlink`), and the `fallocate` mode appears in
+  the self-test's log. No v5 trace held a `fallocate`, rename or link call.
+- **v5 fails rows F1, F8 and the unknown-source half of F13**, as the audit
+  findings say. F1's loss comes from a second process's `Writer::open`,
+  which checkpoints and unlinks the live `-wal` before its header check
+  refuses the file. That the unlink is SQLite's last-connection close of the
+  `-wal`, rather than dendro's code, is inferred from the call order; the
+  probe did not trace SQL. Why ticks 101 to 157 survive is not known; one
+  guess is that the writer's checkpoint copied them from the unlinked
+  `-wal` into the archive before the probe killed it.
+- **Not run:** xfs; `refused-open`'s variant without the second process,
+  which would say whether the thread's opens alone lose ticks.
+
 ## 3. What v6 gives that a fixed v5 cannot
 
 Each item says whether it rests on a measurement, on a documented property
