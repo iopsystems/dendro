@@ -148,7 +148,7 @@ tail    16 bytes
 | 4 | `Closed` | by a writing handle that closes cleanly (§4.4) |
 | 5 | `Superseded` | as the last record of a file a rebase replaced (§10.6) |
 
-A kind with the high bit (`0x80`) clear that a reader does not know is
+A kind with the high bit (`0x80`) clear that a reader does not implement is
 skipped. One with the bit set is refused, by kind number
 (`Error::UnsupportedFeature`, a new error), and so is the archive: the state
 after such a record cannot be built without understanding it. This is
@@ -156,7 +156,7 @@ WIRE.md §7's rule, applied to the file. It is how v6 gains features without a
 version bump (§14.6).
 
 **A writer refuses more than a reader does.** A writing handle that finds any
-kind, operation, index section or trailing field it does not know, high bit
+kind, operation, index section or trailing field it does not implement, high bit
 or not, refuses to open the archive for writing (`Error::UnsupportedFeature`).
 A writer rewrites state into index records, decides which records are dead,
 and rebases; doing any of that without the unknown content would drop it.
@@ -231,9 +231,9 @@ every operation is valid there; a reader that finds a committed operation
 invalid against its catalog reports the archive as damaged, naming the record
 number (`Error::Corrupt`, a new error), and refuses to read past it.
 
-`len` lets a reader skip an operation it does not know. The same high-bit
+`len` lets a reader skip an operation it does not implement. The same high-bit
 rule as kinds applies: an unknown code with `0x80` clear is skipped, one with
-it set refuses the archive. Fields a reader does not know after the fields it
+it set refuses the archive. Fields a reader does not implement after the fields it
 does (a field added later to an existing operation, §14.6) are skipped by
 `len`.
 
@@ -1175,40 +1175,44 @@ the directory, the media may be read-only, and a build older than v6 on the
 same host may still read the file. This is also how rezolus's viewers treat
 a `.rez`.
 
-**The conversion cache (this draft).** `Archive::open` keeps the copies it
-made in a cache local to the process, so that reopening an unchanged v4 or
-v5 file does not copy it again. metriken-storage reopens an archive for each
-table it reads lazily and, for a table with no kept handle, for each
-catalog call (`DbHandle::Reopen` and `SegmentSource::Db` in
-`metriken-storage/src/reader.rs` in the metriken repository); without the
-cache each of those opens would copy the whole archive.
+**The conversion cache (this draft).** Within a process, and not on
+Windows, `Archive::open` reuses a copy it made earlier when the source has
+not changed since, so reopening an unchanged v4 or v5 file does not copy it
+again. metriken-storage reopens an archive for each table it reads lazily
+and, for a table with no kept handle, for each catalog call
+(`DbHandle::Reopen` and `SegmentSource::Db` in
+`metriken-storage/src/reader.rs` in the metriken repository); without a
+cache each of those opens would copy the whole archive. The requirements,
+which §15 case (m) tests:
 
-- An entry's key is the resolved path's `(st_dev, st_ino)` and a change
-  stamp: `st_size`, `st_mtime` and `st_ctime` in nanoseconds of the file,
-  and of `<resolved>-wal` and `<resolved>-journal` (an absent sidecar is
-  part of the stamp). `st_ctime` cannot be set by `utimensat`, so a file
-  created at a reused inode number with copied size and mtime (`cp -p`,
-  `rsync -t`) still misses. The stamp is taken before the SQLite open and again after
-  the copy's read transaction ends; a copy whose two stamps differ is
-  returned to its opener and not cached.
-- A hit returns a new handle on the cached copy. Each handle reads the copy
-  through its own descriptor (`F_DUPFD_CLOEXEC` of the cache's, read with
-  `pread`), and the copy is removed when the entry is evicted and no handle
-  reads it. Windows has no cache: each `Archive::open` converts.
-- At most 4 entries are kept; opening a fifth evicts the least recently
-  used. `archive::clear_conversion_cache()` evicts every entry. A miss on a
-  key that another thread is converting waits for that conversion; it uses
-  the result if the conversion cached it, and otherwise (an error, or two
-  stamps that differ) converts for itself.
-- A source changed by an older build's writer gets a new stamp, misses and
-  is copied again. A change within one timestamp tick that leaves every
-  size unchanged can hit the older copy: after a WAL reset, any commit
-  that does not extend the `-wal` keeps its size, on a filesystem with
-  coarse timestamps. On NFS, `stat` can return cached attributes for up to
-  the mount's `acregmax` (60 s by default), which widens that window. Such
-  a hit returns a snapshot as of an earlier commit than the open.
+- Reopening an unchanged source converts it once while its entry lives,
+  for a finished file with no sidecar and for a live one with a `-wal`.
+  The read open itself creates `-wal` and `-shm` (`sqlite3WalOpen` opens
+  `-wal` with `SQLITE_OPEN_CREATE`) and removes them when it closes, so the
+  change detection treats a sidecar that is absent or empty as absent, and
+  makes its last observation after the source's SQLite connections close.
+- A source that changed since its copy was made, by a commit or by a
+  replacement at the path, misses, with two exceptions. A change within
+  one timestamp tick of the filesystem that leaves every size unchanged
+  can hit: after a WAL reset, any commit that does not extend the `-wal`,
+  or in a rollback-journal file any commit that does not grow the file.
+  On NFS, `stat` can return attributes cached for up to the mount's
+  `acregmax` (60 s by default). Such a hit returns what the path held
+  earlier: an earlier commit, or a file since replaced.
+- The suggested key is the file's `(st_dev, st_ino)` and the size,
+  `st_mtime` and `st_ctime` in nanoseconds of the file, `<resolved>-wal`
+  and `<resolved>-journal`. `st_ctime` cannot be set by `utimensat`, so a
+  file created at a reused inode number with a copied size and mtime
+  (`cp -p`, `rsync -t`) misses unless it falls within one tick of the
+  original's last change.
+- At most 4 copies are kept; a fifth evicts the least recently used.
+  `archive::clear_conversion_cache()` evicts every entry. A copy is
+  removed when its entry is evicted and no handle reads it. Each handle
+  reads the copy through its own descriptor.
+- Concurrent misses on one source convert once when that conversion is
+  cached; otherwise each converts for itself.
 - `open_bytes` and `rewrite::copy_forward` do not use the cache. A writing
-  open removes the entry for the path it converts.
+  open removes the entry for the file it converts.
 
 **What every copy-forward does:**
 
@@ -1252,8 +1256,8 @@ cache each of those opens would copy the whole archive.
   copy reads, that writer's checkpoints cannot reset its `-wal`, which grows
   for the length of the copy (audit finding 4's mechanism). On the
   `immutable=1` path, a writer holding `-lock` refuses the open (§14.2).
-- **Concurrent openers** in one process share one copy through the cache;
-  in different processes each makes its own. Nothing at the input's path
+- **Concurrent openers** in one process share one copy through the cache
+  (not on Windows); in different processes each makes its own. Nothing at the input's path
   changes.
 - **An in-place conversion of the same file in progress** holds SQLite's
   exclusive lock on it, so the read open waits up to rusqlite's 5 s busy
@@ -1272,9 +1276,10 @@ cache each of those opens would copy the whole archive.
    (`Error::ReadOnly`). Refuse also when the file has more than one link
    (another name reaches the same file: `st_nlink`, or `nNumberOfLinks`
    from `GetFileInformationByHandle` on Windows), with
-   `Error::HardLinked`, which is not retryable. Each error names
+   `Error::HardLinked` (a new error), which is not retryable. Each error names
    `rewrite::copy_forward` to a writable destination as the alternative.
-   On Windows the `statvfs` check does not apply.
+   On Windows the `statvfs` check does not apply. A network filesystem is
+   refused as §8.3 refuses a writer, with the same override.
 2. Open `<resolved>-lock`, creating it with `O_CREAT` as a v5 writer does,
    and take the lock `WriterLock` takes (`src/archive/lock.rs`:
    `flock(LOCK_EX | LOCK_NB)`, `LockFileEx` on Windows); if it is held,
@@ -1366,7 +1371,7 @@ writer's open removes them (§8.1).
   2, and an older one on a WAL file at step 4, since a WAL connection keeps
   a shared lock for its whole life. A `Writer` older than 0.8.0 on a
   rollback-journal file holds no SQLite lock between commits, so step 4
-  admits the conversion; an `ArchiveMut` of 0.4.0 to 0.7.x sets
+  admits the conversion; an `ArchiveMut` older than 0.8.0 sets
   `locking_mode=EXCLUSIVE` and is refused at step 4. That writer's commits wait up to its 5 s busy
   timeout during the conversion, then fail with `SQLITE_BUSY` if the
   conversion outlasts it. Its first write
@@ -1390,17 +1395,36 @@ writer's open removes them (§8.1).
   `rewrite::copy_forward` converts it to a new name, leaving every name on
   the v4 or v5 file.
 - **Older builds** cannot open the file afterwards (§14.5).
-- **In the same process,** closing any descriptor on the source that SQLite
-  does not own during steps 4 to 8 would release the conversion's POSIX
-  locks (audit finding 1's mechanism) and admit a writer older than 0.8.0,
-  or another process's reader, whose commits from step 4 on would not be
-  in the v6 file. A SQLite connection's close does not, because SQLite
-  defers it while the file is locked (`unixClose`, `setPendingFd`). So a
-  process-wide registry holds the resolved path of every in-place
-  conversion in progress, from step 2 to step 8. Every v6 open in the
-  process looks the resolved path up before it opens any descriptor on
-  it (`sniff`, step 1's `O_RDWR` check, `Archive::open`), and waits for
-  the conversion to finish, up to 5 s, then fails with `Error::InUse`.
+- **In the same process,** a descriptor opened and closed on the source
+  during steps 4 to 8 by anything other than SQLite releases the
+  conversion's POSIX locks (audit finding 1's mechanism), and admits a
+  writer older than 0.8.0, or another process's reader, whose commits from
+  step 4 on are not in the v6 file. A SQLite connection's close does not,
+  because SQLite defers it while the file is locked (`unixClose`,
+  `setPendingFd`). The requirement, which §15 case (o) tests: no dendro
+  open in the process opens a descriptor on a file under in-place
+  conversion from step 4 to step 8, and a conversion does not reach step 4
+  while a dendro descriptor on the file is open. The converter closes its
+  own step 1 and step 2 descriptors before step 4.
+
+  The suggested mechanism (this draft): a process-wide table keyed by
+  `(st_dev, st_ino)` from `stat`, which opens no descriptor and sees one
+  file through any path or bind mount. Each entry counts the dendro
+  descriptors open on the file and has a flag set by a conversion. An
+  opener (`sniff`, `Archive::open`, `ArchiveMut::open`, `Writer::open`,
+  `rewrite::copy_forward`, step 1's `O_RDWR` check) waits while the flag
+  is set, up to 5 s, then fails with `Error::InUse`; otherwise it
+  increments the count before it opens and decrements it after it closes.
+  A converter, after step 3, waits for the count to reach zero and sets the
+  flag before step 4, and clears it after step 8. A large conversion takes
+  longer than 5 s (criterion R5), so an in-process open of that file fails
+  with `Error::InUse` while it runs.
+
+  Descriptors that code other than this dendro opens on the source during
+  steps 4 to 8 also release the locks, and nothing in dendro can prevent
+  it: the caller's own `std::fs` calls (reading the file for
+  `open_bytes`, hashing it), another crate, or a second, semver-incompatible
+  dendro linked into the process.
 
 **`open_bytes` of a v4 or v5 image** deserializes it into an in-memory
 SQLite database, as today, copies it forward into an in-memory v6 image,
@@ -1442,6 +1466,9 @@ The costs of converting on open:
 - a writing open needs free space on the archive's filesystem of about its
   live size until the rename, and takes the conversion's time (R5) before
   it returns;
+- during an in-place conversion, a descriptor that non-dendro code in the
+  same process opens and closes on the source releases the conversion's
+  locks (above);
 - a hard-linked v4 or v5 file cannot be opened for writing until the
   caller converts it with `rewrite::copy_forward` or removes the other
   names;
@@ -1547,4 +1574,4 @@ that turns it red and where it runs; the tests below are its source.
 | 16, `clock_offsets` holds caller pairs | §3.2 | documented; no test |
 | 17, retention reads one page per segment | §10.3 | retention reads no body: count `pread`s into bodies during an eviction (zero) |
 | 18, catalog reads not index-only | §4 | after open, `read::catalog` reads no body (zero `pread`s into bodies); open itself reads only the final record's blobs (§2.4) |
-| conversion on open (not an audit finding) | §14.3 | (i) `Archive::open` of a finished v5 archive with no sidecar leaves the file's bytes, its mtime and the directory listing unchanged, returns the same rows as the 0.8.3 helper reads, and leaves nothing in the temporary directory once the handle drops. The same for a finished archive whose `-wal` still holds commits, and for an unfinished one, except that the read open may fold the `-wal` in or leave `-wal` and `-shm` (§14.1): the rows the helper reads afterwards are unchanged. Writing the copy beside the input turns (i) red. (j) Two processes call `ArchiveMut::open` on one v5 archive, with a test-support hook that pauses the second after its first sniff until the first has returned its handle and dropped it: the second then opens the v6 file, and no `-wal`, `-shm`, `-lock` or `.dendro-convert-*` file remains. Also run 100 times with no hook: each time exactly one converts and the other is refused with `Error::InUse` or opens the v6 file. Dropping step 2's second sniff turns the hooked case red: the second opener reaches the SQLite open with a v6 file. (k) SIGKILL at every write, sync, truncate and rename of an in-place conversion (the fault shim of the entry's Gate 1): after each kill the path holds either the v5 archive (stamped 1004 or 1005 after step 6) with every committed row, read by the v6 build, or the v6 copy with the same rows, and the next `ArchiveMut::open` succeeds and leaves only the archive. Writing the copy directly over the path, without the temporary file and rename, turns (k) red. (l) The conversion paused by a test-support hook after step 4; the 0.8.3 helper starts `Writer::open` of the path, which waits on SQLite's lock; the conversion resumes within the helper's 5 s busy timeout. The helper's open fails with an unsupported schema version, and the v6 file holds no row from it. Skipping step 6's stamp turns (l) red: the helper opens the replaced file, its ticks are acknowledged, and none is in the v6 file. (m) The conversion cache: two `Archive::open` calls in one process on an unchanged v5 file convert once (a test-support conversion counter reads 1), and both handles return the same rows; after the 0.8.3 helper commits one more tick, the next `Archive::open` converts again and returns that tick; five distinct files evict the first entry, and its temporary copy is gone once its last handle drops. Leaving `st_size` and `st_mtime` of `-wal` out of the key turns (m) red: the reopen after the helper's commit returns the old copy without the tick. (n) A v5 file with a second hard link: `ArchiveMut::open` is refused with `Error::HardLinked`, and both names still hold the unchanged v5 file. Removing step 1's link check turns (n) red. (o) An in-place conversion paused by a test-support hook after step 4; another thread of the same process calls `sniff` and `Archive::open` on the path, and each waits and then fails with `Error::InUse` or returns after the conversion; while the conversion is still paused, a child process's SQLite open of the source is refused. Letting `sniff` bypass the registry turns (o) red: its close releases the conversion's lock and the child's open succeeds. |
+| conversion on open (not an audit finding) | §14.3 | (i) `Archive::open` of a finished v5 archive with no sidecar leaves the file's bytes, its mtime and the directory listing unchanged, returns the same rows as the 0.8.3 helper reads, and leaves nothing in the temporary directory once the handle drops. The same for a finished archive whose `-wal` still holds commits, and for an unfinished one, except that the read open may fold the `-wal` in or leave `-wal` and `-shm` (§14.1): the rows the helper reads afterwards are unchanged. Writing the copy beside the input turns (i) red. (j) Two processes call `ArchiveMut::open` on one v5 archive, with a test-support hook that pauses the second after its first sniff until the first has returned its handle and dropped it: the second then opens the v6 file, and no `-wal`, `-shm`, `-lock` or `.dendro-convert-*` file remains. Also run 100 times with no hook: each time exactly one converts and the other is refused with `Error::InUse` or opens the v6 file. Dropping step 2's second sniff turns the hooked case red: the second opener reaches the SQLite open with a v6 file. (k) SIGKILL at every write, sync, truncate and rename of an in-place conversion (the fault shim of the entry's Gate 1): after each kill the path holds either the v5 archive (stamped 1004 or 1005 after step 6) with every committed row, read by the v6 build, or the v6 copy with the same rows, and the next `ArchiveMut::open` succeeds and leaves only the archive. Writing the copy directly over the path, without the temporary file and rename, turns (k) red. (l) The conversion paused by a test-support hook after step 4; the 0.8.3 helper starts `Writer::open` of the path, which waits on SQLite's lock; the conversion resumes within the helper's 5 s busy timeout. The helper's open fails with an unsupported schema version, and the v6 file holds no row from it. Skipping step 6's stamp turns (l) red: the helper opens the replaced file, its ticks are acknowledged, and none is in the v6 file. (m) The conversion cache: two `Archive::open` calls in one process on an unchanged v5 file convert once (a test-support conversion counter reads 1), and both handles return the same rows, for a finished file with no sidecar and for a file the helper holds live with a `-wal`; after the 0.8.3 helper commits one more tick, the next `Archive::open` converts again and returns that tick; five distinct files evict the first entry, and its temporary copy is gone once its last handle drops. Leaving the `-wal`'s stamp (size, mtime and ctime) out of the key turns (m) red: the reopen after the helper's commit returns the old copy without the tick. Treating a created empty `-wal` as a change turns the finished half red: the counter reads 2. (n) A v5 file with a second hard link: `ArchiveMut::open` is refused with `Error::HardLinked`, and both names still hold the unchanged v5 file. Removing step 1's link check turns (n) red. (o) An in-place conversion paused by a test-support hook after step 4; another thread of the same process calls `sniff` and `Archive::open` on the path, and each waits and then fails with `Error::InUse` or returns after the conversion; while the conversion is still paused, a child process's SQLite open of the source is refused. Letting `sniff` bypass the registry turns (o) red: its close releases the conversion's lock and the child's open succeeds. |
