@@ -133,10 +133,17 @@ tail    16 bytes
   read from an index reaches (§4.2 step 4), with an unknown `flags` bit or a
   non-zero reserved field, is refused with `Error::UnsupportedFeature`
   (§2.3), never treated as the end of the log: a writer that read it as torn
-  would truncate the file there. When records are read forward from an
-  index, each `number` must also be one more than the previous record's. Its
-  blobs are checked against their CRCs when read (§2.4 says when that is
-  required before use).
+  would truncate the file there. A valid record whose meta does not hold
+  its kind's layout (a string that is not UTF-8, a count past the end of
+  the meta) is damage: open fails with `Error::Corrupt`, naming the record,
+  wherever the record is, and never treats it as the end of the log. A
+  record whose meta decodes but names a blob outside the body is not valid;
+  as the last record a forward read reaches it is the end of the log, as a
+  torn body is (§2.4), and anywhere else it is damage. When records are read
+  forward from an index, each `number` must also be one more than the
+  previous record's, and each record must name that index in
+  `index_offset`. Its blobs are checked against their CRCs when read (§2.4
+  says when that is required before use).
 
 ### 2.3 Record kinds
 
@@ -231,6 +238,26 @@ every operation is valid there; a reader that finds a committed operation
 invalid against its catalog reports the archive as damaged, naming the record
 number (`Error::Corrupt`, a new error), and refuses to read past it.
 
+Besides each operation's own conditions in §3.2, these make a commit
+invalid. Each exists because open from an index (§4.2) must build the same
+catalog as applying every commit from the header forward:
+
+- A `ResetStream` or a `CarryRows` of a stream after a row of that stream in
+  the same record. The index names a reset and a carry by their record
+  (`Streams.rows_from`, `Streams.carry`), so open cannot tell a row before
+  the operation in that record from one after it.
+- A `CarryRows` whose `through_ts` is below the stream's previous carry
+  since its last `ResetStream`. The index stores one carry per stream, so
+  open applies only the newest, and rows the older, higher carry superseded
+  would be live again.
+- A carried row at or below the stream's `wal_floor`, or above
+  `through_ts`. A carry restates live rows (§10.4), and such a row is not
+  live (§5.1). A `WalRows` row at or below the floor is valid and not live.
+- An `AddSource` whose `source_id` is not one more than the highest
+  assigned, or a `DefineStream` whose `stream_id` is not one more than the
+  source's highest. Ids are never reused (§3.1), and the index's
+  `next_source_id` and stream list must match what a forward read assigns.
+
 `len` lets a reader skip an operation it does not implement. The same high-bit
 rule as kinds applies: an unknown code with `0x80` clear is skipped, one with
 it set refuses the archive. Fields a reader does not implement after the fields it
@@ -266,7 +293,7 @@ Every code below is one a v6 reader must implement.
 | 7 | `DropSegments` | `u32 source_id, u32 count, count × (u32 stream_id, u64 seq)` | removes segments |
 | 8 | `RetireRows` | `u32 source_id, u32 stream_id, i64 through_ts` | rows of the stream at or below `through_ts` are no longer live |
 | 9 | `CallerRows` | `u32 source_id, str name, u32 count, count × (i64 ts, blob row)` | appends caller rows |
-| 10 | `DropCallerRows` | `u32 source_id, str name, i64 below_ts` | removes the name's rows with `ts < below_ts` |
+| 10 | `DropCallerRows` | `u32 source_id, str name, i64 below_ts` | removes the name's rows with `ts < below_ts` that exist when it applies; rows the name gains later are not removed (§4.1, `CallerRuns`) |
 | 11 | `ClockOffset` | `u32 source_id, i64 ts, i64 offset_ns` | adds an observation; ignored if one exists at `(source, ts)` (first wins, as today) |
 | 12 | `DropClockOffsets` | `u32 source_id, i64 below_ts` | removes observations with `ts < below_ts` |
 | 13 | `Bound` | `u32 source_id, u8 kind, str name, i64 ts` | records a bound (`FORMAT.md` §3.7); a value below the held one is ignored |
@@ -316,6 +343,9 @@ section  := u16 code, u32 len, fields
 
 Unknown sections follow the high-bit rule on `code`'s low byte. An index
 record has no body: everything is inline or a `ref` into an earlier record.
+Every section of the table below is present in every index; an index
+missing one is damaged (`Error::Corrupt`). A later 6.x may add sections
+(§14.6); it does not remove these.
 
 | code | section | contents |
 |---|---|---|
@@ -324,7 +354,7 @@ record has no body: everything is inline or a `ref` into an earlier record.
 | 3 | `Streams` | per source: `(stream_id, name, opt<i64> wal_floor, opt<u64 rows_from>, opt<(u64 record_offset, i64 through_ts)> carry, opt<(u64 count, i64 first_ts, i64 last_ts)> live)`; `rows_from` is the offset of the stream's newest `ResetStream` record; `live` is the stream's live rows as of the index, so `live_wal_span` and `read::catalog` read no tick record before the index; after a later `Segment` or `RetireRows` raises the floor, a reader recomputes it from the metas of the `LiveRecords` entries |
 | 4 | `Segments` | per stream: `(seq, rows, first_ts, last_ts, dropped_leading, ref data, opt<ref> index)` in `seq` order |
 | 5 | `LiveRecords` | ascending file offsets of every record holding a `WalRows` or `CarryRows` operation with a row that may be live |
-| 6 | `CallerRuns` | per `(source, name)`: `i64 below_ts`, then runs `(u64 record_offset, u32 op_index, i64 first_ts, i64 last_ts, u32 count)` in file order |
+| 6 | `CallerRuns` | per `(source, name)`: runs `(u64 record_offset, u32 op_index, i64 first_ts, i64 last_ts, u32 count, opt<i64> below_ts)` in file order; a name with no runs is not listed |
 | 7 | `ClockOffsets` | per source: `(ts, offset_ns)` ascending |
 | 8 | `Bounds` | `(source_id, kind, name, ts)` |
 | 9 | `Documents` | every revision in id order: every `PutDocument` field, the body as a `ref` |
@@ -334,11 +364,19 @@ operations, not every row: a reader fetches a run's rows from that record's
 meta when it reads them, so an archive with many caller rows has a small
 index.
 
+A run's `below_ts` is its clip: its rows with `ts < below_ts` are not read.
+A `DropCallerRows` sets the clip of every run of the name that exists when
+it applies, or raises it, and removes the runs whose `last_ts` is below it.
+A run appended later starts with no clip. So a caller row written below an
+earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
+(owner, 2026-12-03).
+
 ### 4.2 Open
 
 1. Read the magic and the header record. Refuse another magic
    (`Error::NotAnArchive`), and a `format_version` this build does not read
-   (`Error::UnsupportedSchema`).
+   (`Error::UnsupportedSchema`). The version is read before anything else
+   in the header, head flags included.
 2. Find the last valid record: read the 16-byte tail at the end of the file,
    check `end_sync`, step back `record_len`, and check the head. If that
    fails (a torn tail, or a write in progress), search backwards in 4 MiB
@@ -347,32 +385,98 @@ index.
    the next writer truncates it, or while the writer is writing a large seal
    batch.
 3. Take the newest index: the candidate itself if it is an `Index`, else
-   the one its `index_offset` names. Check that index's `Archive.file_uuid`
-   against the header.
+   the one its `index_offset` names. A record's index lies before it, so a
+   candidate that names an offset before the end of the header record or
+   after itself is record-shaped bytes inside a blob: continue the search
+   of step 2 before it. If no `Index` record checks at the named offset, or
+   its `Archive.file_uuid` is not the header's, set the candidate aside and
+   continue the search before it.
 4. Read forward from the index, checking consecutive `number`s.
    - If the reading lands on the candidate's offset, the candidate is the
      last record found so far; go on to step 5.
    - If the reading passes the candidate's offset without landing on it, the
-     candidate is inside a blob that holds record-shaped bytes (a copy of
-     this very archive stored as a caller row would pass step 3); continue
+     candidate is inside a blob that holds record-shaped bytes; continue
      the search of step 2 before it.
-   - If the index does not check, or the reading meets an invalid record
-     before reaching the candidate, the file changed under the open: the
-     writer wrote a newer index and punched records after the old one
-     (§10.3). Restart at step 2. After three restarts, fail with
-     `Error::Evicted` (retryable, §12.3) if the file's size or last record
-     differs between the last two attempts. Otherwise, on a network
-     filesystem, reopen the file and try once more (the reason is §8.3's:
-     a client's cached pages can be stale); then fail with
-     `Error::Corrupt`.
+   - If the reading meets an invalid record before reaching the candidate,
+     set the candidate aside and continue the search before it.
    - If the search of step 2 reaches the header without a candidate that
-     lands, fail with `Error::Corrupt`: a file written by a writer always
-     holds at least the index written at create.
-5. Build the catalog from the index and the records read in step 4,
-   continuing past the candidate to the last record that checks. Bodies are
-   not read, except the final record's blobs (§2.4).
+     lands, and a candidate was set aside, restart at step 2: the writer
+     may have written a newer index and punched records after the old one
+     under the open (§10.3). With none set aside, fail with
+     `Error::Corrupt`: a file written by a writer always holds at least the
+     index written at create.
+5. Read on past the candidate to the last record that checks, with
+   consecutive numbers. Every record after the index must name it in
+   `index_offset`; if one names another offset, the index and the
+   candidate are part of a copy of a log inside a blob: set the candidate
+   aside as another file's and continue the search of step 2 before it.
+   Then apply "The end of the log" below, and build the catalog from the
+   index and the records read. Bodies are not read, except the final
+   record's blobs (§2.4). The live rows are rebuilt by reading the metas,
+   not the bodies, of the records the index lists in `LiveRecords`: an open
+   costs those metas as well as the index and the records after it. A
+   listed record that does not check restarts at step 2, as a punched
+   record does; one whose meta does not decode makes the open
+   `Error::Corrupt`. Gate 2's criteria R5 and Q1 decide whether a lazier
+   form, reading those metas only when live rows are read, is needed.
 
-So an open reads the header, the tail, one index and the records after it.
+**Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
+§12.3) if the file's size or the candidate's offset differs between the
+last two attempts. Otherwise, on a network filesystem, reopen the file and
+try once more (the reason is §8.3's: a client's cached pages can be stale);
+then fail with `Error::Corrupt`.
+
+**The end of the log.** Say the reading of step 5 stops at offset E, after
+the record numbered n, and the index is at offset I. A candidate set aside
+in steps 3 to 5 that lies at or after E is one of two things:
+
+- bytes inside a torn final record that starts at E, whatever its head
+  holds (intact with a length past the end of the file, zeroed, or
+  anything else). Its body may hold a copy of any record, of this file or
+  another;
+- a record of this log after a record that no longer checks: punched
+  under the open after a newer index was written, or damaged.
+
+A record of this log after E is numbered above n + 1, because the record at
+E would be n + 1 and it did not check. It names either I or an index
+between E and itself, because an index punched under the open lies in that
+gap. So if a candidate set aside at or after E, and not set aside as
+another file's, is numbered above n + 1 and names I or an offset from E to
+its own offset, open restarts at step 2. Otherwise the log ends at E, for a
+reader and for the writer, which truncates the file there (§2.4, §8.1).
+This rule never ends the log before a record of this log, so the writer
+never truncates one.
+
+**The residual cases.** Two shapes of torn final record are not told apart
+from what they copy. Both need a blob that holds bytes of this same file.
+
+- A record numbered above n + 1 that names I, or an offset from E to its
+  own offset: a copy of a later state of this same log, such as a copy of
+  this file taken after it grew further. Open treats it as a record of
+  this log, restarts, and on an unchanging file fails with
+  `Error::Corrupt`; the writer refuses the file and truncates nothing. A
+  record of another file meets the condition only if its number is above
+  n + 1 and its `index_offset` happens to be I or to fall in that range.
+- A copy of this file whose last record that checks is an `Index`: a copy
+  taken between a writer's index and the record after it. The copied index
+  anchors itself and nothing after it names another index, so open builds
+  the catalog the copy holds, without the commits written after the copy
+  was taken, and the writer truncates the file after the copy. Those
+  commits' records stay in the file but no catalog names them. A copy that
+  holds any record after its index is caught by step 5.
+
+**The bound on the search.** One attempt, steps 2 to 5, verifies at most 8
+times the file's length plus 1 MiB of meta and blob bytes: each meta checked
+against `meta_crc` and each blob checked against its CRC counts, and each
+offset is checked at most once per attempt. Past the bound, open fails with
+`Error::Corrupt`. An undamaged file stays under it: each meta is checked at
+most three times (by the search or the forward read, again for an index's
+fields, and again to build the catalog) and the final record's blobs once.
+Record-shaped blobs nested inside each other would otherwise cost the
+nesting depth times the file's length.
+
+So an open reads the header, the tail, one index, the records after it,
+and the metas of the records the index lists in `LiveRecords`.
 On a finished archive written by a rebase the last record is `Closed`, whose
 `index_offset` names the index just before it, and an open is three small
 reads and one index read.
@@ -533,6 +637,14 @@ next record's write only after that.
 | Linux | `fdatasync` | `fdatasync` |
 | macOS | `fcntl(F_BARRIERFSYNC)` | `fcntl(F_FULLFSYNC)` |
 | Windows | `FlushFileBuffers` | `FlushFileBuffers` |
+
+On macOS a filesystem that refuses `F_BARRIERFSYNC` with `ENOTSUP` or
+`EINVAL` gets `F_FULLFSYNC`, and one that refuses `F_FULLFSYNC` with those
+codes gets `fsync`. SQLite falls back from `F_FULLFSYNC` to `fsync` the
+same way (`full_fsync` in `os_unix.c`), on any failure; v6 falls back only
+on those two codes, so an I/O error is reported. On such a filesystem
+neither the ordering nor the drive-cache flush of the macOS decision below
+holds.
 
 **The macOS decision (audit finding 11; this draft, for the owner to
 confirm).** v5 claims power-loss durability per commit and delivers a plain
@@ -700,7 +812,8 @@ The writer tracks each record's live content. A record is dead when:
 - every caller index it holds (in `Segment` or `SegmentIndex`) is no longer
   its segment's current index, or its segment has been dropped, and
 - every row it holds is no longer live (§5.1), and
-- every caller-row run it holds is wholly below its name's `below_ts`, and
+- every caller-row run it holds has been removed by a `DropCallerRows`
+  (§4.1, `CallerRuns`), and
 - it holds no `PutDocument` (document revisions are kept forever), and
 - an `Index` record written after it is durable, which makes its state
   operations (`AddSource`, metadata, `Beat`, `Bound`, `ClockOffset`, ...)
