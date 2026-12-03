@@ -76,7 +76,9 @@ impl Stream {
     pub(crate) fn admits(&self, record: u64, ts: i64) -> bool {
         self.wal_floor.is_none_or(|f| ts > f)
             && self.rows_from.is_none_or(|r| record >= r)
-            && self.carry.is_none_or(|(at, through)| record >= at || ts > through)
+            && self
+                .carry
+                .is_none_or(|(at, through)| record >= at || ts > through)
     }
 
     fn raise_floor(&mut self, to: i64) {
@@ -191,7 +193,11 @@ impl Catalog {
         self.source(source_id)?
             .streams
             .get_mut(&stream_id)
-            .ok_or_else(|| invalid(format!("stream {stream_id} of source {source_id} does not exist")))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "stream {stream_id} of source {source_id} does not exist"
+                ))
+            })
     }
 
     /// Offsets of every record holding a live row: the index's
@@ -296,9 +302,10 @@ impl Catalog {
             Op::WalRows { source_id, rows } => {
                 let source = self.source(*source_id)?;
                 for r in rows {
-                    let stream = source.streams.get_mut(&r.stream_id).ok_or_else(|| {
-                        invalid(format!("stream {} does not exist", r.stream_id))
-                    })?;
+                    let stream = source
+                        .streams
+                        .get_mut(&r.stream_id)
+                        .ok_or_else(|| invalid(format!("stream {} does not exist", r.stream_id)))?;
                     rows_in_record.insert((*source_id, r.stream_id));
                     // A row at or below the floor is not live (§5.1); the
                     // writer drops such rows before building the record.
@@ -340,7 +347,9 @@ impl Catalog {
                         )));
                     }
                 }
-                stream.live.retain(|&ts, r| r.record >= record || ts > *through_ts);
+                stream
+                    .live
+                    .retain(|&ts, r| r.record >= record || ts > *through_ts);
                 for r in rows {
                     if r.ts > *through_ts || stream.wal_floor.is_some_and(|f| r.ts <= f) {
                         return Err(invalid(format!(

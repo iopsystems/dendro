@@ -296,7 +296,9 @@ impl fmt::Display for Error {
                 "document {kind}/{name}: expected current revision {expected:?}, the archive \
                  holds {current:?}; another revision was written after it was read"
             ),
-            Error::Corrupt { what, detail } => write!(f, "{what}: the archive is damaged: {detail}"),
+            Error::Corrupt { what, detail } => {
+                write!(f, "{what}: the archive is damaged: {detail}")
+            }
             Error::UnsupportedFeature { what, feature } => write!(
                 f,
                 "{what} uses a feature this build of dendro does not implement ({feature}); \

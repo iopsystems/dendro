@@ -203,7 +203,9 @@ pub(crate) fn encode_index(catalog: &Catalog) -> Vec<u8> {
 }
 
 fn missing(what: &str) -> Malformed {
-    Malformed(format!("{what} names a source the Sources section does not hold"))
+    Malformed(format!(
+        "{what} names a source the Sources section does not hold"
+    ))
 }
 
 /// Decode an index meta.
@@ -236,7 +238,7 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
             }
             SOURCES => {
                 let c = catalog.as_mut().expect("checked above");
-                let n = f.count("sources", 30)?;
+                let n = f.count("sources", 28)?;
                 for _ in 0..n {
                     let id = f.u32("source_id")?;
                     let s = Source {
@@ -247,15 +249,16 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
                         clock_anchor_wall_ns: f.i64("clock_anchor_wall_ns")?,
                         complete: f.bool("complete")?,
                         heartbeat: f.opt("heartbeat", |f| f.u64("heartbeat"))?,
-                        heartbeat_interval_ns: f.opt("heartbeat_interval_ns", |f| {
-                            f.i64("heartbeat_interval_ns")
-                        })?,
+                        heartbeat_interval_ns: f
+                            .opt("heartbeat_interval_ns", |f| f.i64("heartbeat_interval_ns"))?,
                         streams: BTreeMap::new(),
                         clock_offsets: BTreeMap::new(),
                         caller: BTreeMap::new(),
                     };
                     if id >= c.next_source_id || c.sources.insert(id, s).is_some() {
-                        return Err(Malformed(format!("source id {id} repeated or unassigned")).into());
+                        return Err(
+                            Malformed(format!("source id {id} repeated or unassigned")).into()
+                        );
                     }
                 }
             }
@@ -329,7 +332,7 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
                     let id = f.u32("source_id")?;
                     let name = f.string("name")?;
                     let below_ts = f.i64("below_ts")?;
-                    let m = f.count("runs", 36)?;
+                    let m = f.count("runs", 32)?;
                     let mut runs = Vec::with_capacity(m);
                     for _ in 0..m {
                         runs.push(CallerRun {
@@ -340,7 +343,10 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
                             count: f.u32("count")?,
                         });
                     }
-                    let source = c.sources.get_mut(&id).ok_or_else(|| missing("CallerRuns"))?;
+                    let source = c
+                        .sources
+                        .get_mut(&id)
+                        .ok_or_else(|| missing("CallerRuns"))?;
                     source.caller.insert(name, CallerName { below_ts, runs });
                 }
             }
@@ -349,7 +355,10 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
                 let n = f.count("sources", 8)?;
                 for _ in 0..n {
                     let id = f.u32("source_id")?;
-                    let source = c.sources.get_mut(&id).ok_or_else(|| missing("ClockOffsets"))?;
+                    let source = c
+                        .sources
+                        .get_mut(&id)
+                        .ok_or_else(|| missing("ClockOffsets"))?;
                     let m = f.count("offsets", 16)?;
                     for _ in 0..m {
                         let ts = f.i64("ts")?;

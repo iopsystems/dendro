@@ -153,7 +153,10 @@ impl<'a> Get<'a> {
 
     pub(crate) fn take(&mut self, n: usize, what: &str) -> DecodeResult<&'a [u8]> {
         if self.remaining() < n {
-            return malformed(format!("{what}: needs {n} bytes, {} left", self.remaining()));
+            return malformed(format!(
+                "{what}: needs {n} bytes, {} left",
+                self.remaining()
+            ));
         }
         let s = &self.bytes[self.pos..self.pos + n];
         self.pos += n;

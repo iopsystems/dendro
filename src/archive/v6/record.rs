@@ -139,9 +139,18 @@ impl Head {
 
 /// Encode a whole record. `body` is the concatenated blob bytes the meta's
 /// blob table names.
-pub(crate) fn encode(kind: u8, number: u64, index_offset: u64, meta: &[u8], body: &[u8]) -> Vec<u8> {
+pub(crate) fn encode(
+    kind: u8,
+    number: u64,
+    index_offset: u64,
+    meta: &[u8],
+    body: &[u8],
+) -> Vec<u8> {
     let meta_len = u32::try_from(meta.len()).expect("a meta fits in u32");
-    assert!(meta_len <= MAX_META, "a meta of {meta_len} bytes exceeds MAX_META");
+    assert!(
+        meta_len <= MAX_META,
+        "a meta of {meta_len} bytes exceeds MAX_META"
+    );
     let body_len = body.len() as u64;
     let layout = Layout::of(meta_len, body_len).expect("record length fits in u64");
     let head = Head {
@@ -196,13 +205,17 @@ impl Framed {
 /// overwritten, punched or not a record at all. `Err` is a read failure.
 ///
 /// The blob ranges, the rest of §2.2's validity, are checked when the meta
-/// is decoded ([`super::decode`]).
+/// is decoded ([`super::log::decode`]).
 pub(crate) fn read_framed<R: ReadAt + ?Sized>(
     r: &R,
     offset: u64,
     len: u64,
 ) -> std::io::Result<Option<Framed>> {
-    if offset % 8 != 0 || offset.checked_add(HEAD_LEN + 4 + TAIL_LEN).is_none_or(|e| e > len) {
+    if !offset.is_multiple_of(8)
+        || offset
+            .checked_add(HEAD_LEN + 4 + TAIL_LEN)
+            .is_none_or(|e| e > len)
+    {
         return Ok(None);
     }
     let mut head_bytes = [0u8; HEAD_LEN as usize];
@@ -216,7 +229,10 @@ pub(crate) fn read_framed<R: ReadAt + ?Sized>(
     let Some(layout) = Layout::of(head.meta_len, head.body_len) else {
         return Ok(None);
     };
-    if offset.checked_add(layout.record_len).is_none_or(|e| e > len) {
+    if offset
+        .checked_add(layout.record_len)
+        .is_none_or(|e| e > len)
+    {
         return Ok(None);
     }
     let mut tail = [0u8; TAIL_LEN as usize];

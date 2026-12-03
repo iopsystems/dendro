@@ -170,7 +170,9 @@ pub(crate) enum Op<B> {
     /// An operation this build does not implement, with the high bit clear,
     /// so it is skipped (§3). Kept in the list so later operations keep
     /// their index, which `CallerRuns` names.
-    Unknown { code: u8 },
+    Unknown {
+        code: u8,
+    },
 }
 
 impl<B> Op<B> {
@@ -541,9 +543,8 @@ fn decode_op(code: u8, f: &mut Get<'_>, body_len: u64) -> DecodeResult<Option<Op
             clock_anchor_wall_ns: f.i64("clock_anchor_wall_ns")?,
             complete: f.bool("complete")?,
             heartbeat: f.opt("heartbeat", |f| f.u64("heartbeat"))?,
-            heartbeat_interval_ns: f.opt("heartbeat_interval_ns", |f| {
-                f.i64("heartbeat_interval_ns")
-            })?,
+            heartbeat_interval_ns: f
+                .opt("heartbeat_interval_ns", |f| f.i64("heartbeat_interval_ns"))?,
         }),
         2 => Op::DefineStream {
             source_id: f.u32("source_id")?,
@@ -753,19 +754,21 @@ pub(crate) mod tests {
                 any::<Option<u64>>(),
                 any::<Option<i64>>()
             )
-                .prop_map(|(source_id, uuid, origin, labels, metadata, a, c, h, hi)| {
-                    Op::AddSource(AddSource {
-                        source_id,
-                        uuid,
-                        origin,
-                        labels,
-                        metadata,
-                        clock_anchor_wall_ns: a,
-                        complete: c,
-                        heartbeat: h,
-                        heartbeat_interval_ns: hi,
-                    })
-                }),
+                .prop_map(
+                    |(source_id, uuid, origin, labels, metadata, a, c, h, hi)| {
+                        Op::AddSource(AddSource {
+                            source_id,
+                            uuid,
+                            origin,
+                            labels,
+                            metadata,
+                            clock_anchor_wall_ns: a,
+                            complete: c,
+                            heartbeat: h,
+                            heartbeat_interval_ns: hi,
+                        })
+                    }
+                ),
             (id, id, ".{0,8}").prop_map(|(source_id, stream_id, name)| Op::DefineStream {
                 source_id,
                 stream_id,
@@ -812,19 +815,21 @@ pub(crate) mod tests {
                 bytes(),
                 proptest::option::of(bytes())
             )
-                .prop_map(|((source_id, stream_id, seq, rows), (f, l, d), data, index)| {
-                    Op::Segment(SegmentOp {
-                        source_id,
-                        stream_id,
-                        seq,
-                        rows,
-                        first_ts: f,
-                        last_ts: l,
-                        dropped_leading: d,
-                        data,
-                        index,
-                    })
-                }),
+                .prop_map(
+                    |((source_id, stream_id, seq, rows), (f, l, d), data, index)| {
+                        Op::Segment(SegmentOp {
+                            source_id,
+                            stream_id,
+                            seq,
+                            rows,
+                            first_ts: f,
+                            last_ts: l,
+                            dropped_leading: d,
+                            data,
+                            index,
+                        })
+                    }
+                ),
             (id, id, any::<u64>(), proptest::option::of(bytes())).prop_map(
                 |(source_id, stream_id, seq, index)| Op::SegmentIndex {
                     source_id,

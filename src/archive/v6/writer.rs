@@ -12,9 +12,7 @@ use super::fault::Faults;
 use super::index::encode_index;
 use super::log::{self, Opened};
 use super::ops::{decode_commit, encode_commit, Op};
-use super::record::{
-    encode, encode_closed, HeaderMeta, Kind, Layout, FORMAT_VERSION, MAGIC,
-};
+use super::record::{encode, encode_closed, HeaderMeta, Kind, Layout, FORMAT_VERSION, MAGIC};
 use super::sys::{self, Durability};
 use crate::error::{Error, Result};
 
@@ -115,7 +113,10 @@ impl LogWriter {
         faults: Faults,
     ) -> std::result::Result<LogWriter, (Error, bool)> {
         let early = |e| (e, false);
-        if !sys::try_lock(&file).map_err(io(tmp, "lock")).map_err(early)? {
+        if !sys::try_lock(&file)
+            .map_err(io(tmp, "lock"))
+            .map_err(early)?
+        {
             return Err(early(Error::InUse {
                 what: tmp.display().to_string(),
             }));
@@ -284,10 +285,14 @@ impl LogWriter {
     /// operation writes nothing. May then append an index (§4.3).
     pub(crate) fn commit<B: AsRef<[u8]>>(&mut self, ops: &[Op<B>]) -> Result<()> {
         let (meta, body) = encode_commit(ops);
-        let decoded = decode_commit(&meta, body.len() as u64)
-            .map_err(|e| Error::Message(format!("a commit this build encoded does not decode: {e:?}")))?;
+        let decoded = decode_commit(&meta, body.len() as u64).map_err(|e| {
+            Error::Message(format!(
+                "a commit this build encoded does not decode: {e:?}"
+            ))
+        })?;
         let layout = Layout::of(
-            u32::try_from(meta.len()).map_err(|_| Error::Message("commit meta too large".into()))?,
+            u32::try_from(meta.len())
+                .map_err(|_| Error::Message("commit meta too large".into()))?,
             body.len() as u64,
         )
         .ok_or_else(|| Error::Message("commit too large".into()))?;

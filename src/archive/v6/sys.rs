@@ -84,11 +84,9 @@ fn sync_file(file: &File, how: Durability) -> io::Result<()> {
     match how {
         // A filesystem without barrier support refuses `F_BARRIERFSYNC`;
         // `F_FULLFSYNC` is stronger and keeps the ordering §2.4 needs.
-        Durability::Commit => fcntl(libc::F_BARRIERFSYNC).or_else(|e| {
-            match e.raw_os_error() {
-                Some(libc::ENOTSUP) | Some(libc::EINVAL) => fcntl(libc::F_FULLFSYNC),
-                _ => Err(e),
-            }
+        Durability::Commit => fcntl(libc::F_BARRIERFSYNC).or_else(|e| match e.raw_os_error() {
+            Some(libc::ENOTSUP) | Some(libc::EINVAL) => fcntl(libc::F_FULLFSYNC),
+            _ => Err(e),
         }),
         Durability::Full => fcntl(libc::F_FULLFSYNC),
     }

@@ -1,0 +1,683 @@
+//! Tests of the log layer as a whole: a writer's file read back by open.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use proptest::prelude::*;
+
+use super::catalog::Catalog;
+use super::fault::{Fault, FaultPoint, Faults};
+use super::log::{self, open, scan_from_start};
+use super::ops::{AddSource, CarryRowOp, Op, PutDocument, SegmentOp, WalRowOp};
+use super::record::{
+    encode, encode_superseded, read_framed, Framed, Kind, HEADER_OFFSET, HEAD_LEN, TAIL_LEN,
+};
+use super::writer::LogWriter;
+use crate::error::Error;
+
+type Ops = Vec<Op<Vec<u8>>>;
+
+fn archive_path(dir: &tempfile::TempDir) -> PathBuf {
+    dir.path().join("a.dendro")
+}
+
+fn add_source(id: u32) -> Op<Vec<u8>> {
+    Op::AddSource(AddSource {
+        source_id: id,
+        uuid: format!("source-{id}"),
+        origin: None,
+        labels: BTreeMap::from([("host".into(), "h".into())]),
+        metadata: BTreeMap::new(),
+        clock_anchor_wall_ns: 1,
+        complete: false,
+        heartbeat: Some(0),
+        heartbeat_interval_ns: Some(5_000_000_000),
+    })
+}
+
+fn rows(source_id: u32, stream_id: u32, ts: &[i64]) -> Op<Vec<u8>> {
+    Op::WalRows {
+        source_id,
+        rows: ts
+            .iter()
+            .map(|&ts| WalRowOp {
+                stream_id,
+                ts,
+                wall_offset: 7,
+                row: ts.to_le_bytes().to_vec(),
+            })
+            .collect(),
+    }
+}
+
+/// Every record of the log from the header on, read forward. Only for files
+/// nothing has punched.
+fn records(bytes: &[u8]) -> Vec<Framed> {
+    let len = bytes.len() as u64;
+    let mut out = Vec::new();
+    let mut at = HEADER_OFFSET;
+    while let Some(f) = read_framed(bytes, at, len).unwrap() {
+        at = f.end();
+        out.push(f);
+    }
+    out
+}
+
+/// A writer with one source, one stream and three commits of rows, and the
+/// catalog after each commit.
+fn three_ticks(path: &Path) -> (Vec<Catalog>, Vec<u8>) {
+    let mut w = LogWriter::create(path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    let mut catalogs = vec![w.catalog().clone()];
+    for ts in [10, 20, 30] {
+        w.commit(&[rows(1, 1, &[ts, ts + 1])]).unwrap();
+        catalogs.push(w.catalog().clone());
+    }
+    drop(w);
+    (catalogs, std::fs::read(path).unwrap())
+}
+
+// §2.4: a final record cut anywhere is a torn write, and the log ends at
+// the record before it.
+#[test]
+fn a_torn_final_record_reads_as_the_end_of_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (catalogs, bytes) = three_ticks(&path);
+    let last = records(&bytes).pop().unwrap();
+    assert_eq!(last.end(), bytes.len() as u64);
+    let before = &catalogs[catalogs.len() - 2];
+    let cuts = [
+        last.offset + 1,
+        last.offset + HEAD_LEN,
+        last.offset + last.layout.body_start + 3,
+        last.end() - TAIL_LEN,
+        last.end() - 1,
+    ];
+    for cut in cuts {
+        let torn = &bytes[..cut as usize];
+        let opened = open(torn, "torn").unwrap();
+        assert_eq!(&opened.catalog, before, "cut at {cut}");
+        assert_eq!(opened.end, last.offset, "cut at {cut}");
+    }
+    assert_eq!(
+        &open(&bytes[..], "whole").unwrap().catalog,
+        catalogs.last().unwrap()
+    );
+}
+
+// §2.4: the final record can be torn inside its body with its tail intact.
+// Its blobs are checked before its meta is used, and a failure ends the log.
+#[test]
+fn a_final_record_torn_inside_its_body_reads_as_the_end_of_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (catalogs, mut bytes) = three_ticks(&path);
+    let last = records(&bytes).pop().unwrap();
+    bytes[(last.body_start() + 2) as usize] ^= 0xff;
+    let opened = open(&bytes[..], "torn body").unwrap();
+    assert_eq!(&opened.catalog, &catalogs[catalogs.len() - 2]);
+    assert_eq!(opened.end, last.offset);
+}
+
+// A writer opening a torn file truncates the torn tail before it appends
+// (§2.4, §8.1), and its next commit follows the last valid record.
+#[test]
+fn a_writer_truncates_a_torn_tail_and_appends_after_the_last_valid_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (catalogs, bytes) = three_ticks(&path);
+    let last = records(&bytes).pop().unwrap();
+    let cut = last.offset + last.layout.record_len / 2;
+    std::fs::write(&path, &bytes[..cut as usize]).unwrap();
+    let mut w = LogWriter::open(&path, Faults::none()).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), last.offset);
+    assert_eq!(w.catalog(), &catalogs[catalogs.len() - 2]);
+    w.commit(&[rows(1, 1, &[40])]).unwrap();
+    drop(w);
+    let opened = log::open_path(&path).unwrap();
+    let live: Vec<i64> = opened.catalog.sources[&1].streams[&1]
+        .live
+        .keys()
+        .copied()
+        .collect();
+    assert_eq!(live, vec![10, 11, 20, 21, 40]);
+}
+
+/// One record of every kind: the header, the create index, a commit with
+/// blobs, the close index, `Closed`, and a `Superseded` appended by hand
+/// (a rebase writes it, in a later stage).
+fn one_of_each_kind(path: &Path) -> Vec<u8> {
+    let mut w = LogWriter::create(path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1, 2]),
+    ])
+    .unwrap();
+    w.close().unwrap();
+    let mut bytes = std::fs::read(path).unwrap();
+    let recs = records(&bytes);
+    let last = recs.last().unwrap();
+    let index_at = recs[recs.len() - 2].offset;
+    bytes.extend(encode(
+        Kind::Superseded as u8,
+        last.head.number + 1,
+        index_at,
+        &encode_superseded(&[9; 16]),
+        &[],
+    ));
+    bytes
+}
+
+// §2.2: `meta_crc` covers the head and the meta, the tail repeats it, and
+// `sync`, `end_sync` and `record_len` frame the record. Flipping any byte of
+// those in a record of any kind makes the record invalid. A blob's bytes are
+// covered by the blob's own CRC. The zero padding is covered by nothing and
+// read by nothing, so it is not flipped here.
+#[test]
+fn a_flipped_byte_in_any_record_kind_fails_its_checksum() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = one_of_each_kind(&archive_path(&dir));
+    let recs = records(&bytes);
+    let kinds: Vec<u8> = recs.iter().map(|f| f.head.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            Kind::Header as u8,
+            Kind::Index as u8,
+            Kind::Commit as u8,
+            Kind::Index as u8,
+            Kind::Closed as u8,
+            Kind::Superseded as u8
+        ]
+    );
+    let len = bytes.len() as u64;
+    for f in &recs {
+        let checked = (f.offset..f.offset + f.layout.meta_crc_at + 4)
+            .chain(f.offset + f.layout.tail_at..f.end());
+        for at in checked {
+            let mut damaged = bytes.clone();
+            damaged[at as usize] ^= 0x01;
+            assert_eq!(
+                read_framed(&damaged[..], f.offset, len).unwrap(),
+                None,
+                "kind {} byte {} of the record",
+                f.head.kind,
+                at - f.offset
+            );
+        }
+    }
+    let commit = &recs[2];
+    let (log::Decoded::Commit(c), _) = log::decode(commit).unwrap() else {
+        panic!("record 2 is the commit");
+    };
+    let mut blobs = Vec::new();
+    for op in &c.ops {
+        log::visit_blobs(op, |b| blobs.push(b));
+    }
+    assert_eq!(blobs.len(), 2);
+    for b in blobs {
+        for i in 0..u64::from(b.len) {
+            let mut damaged = bytes.clone();
+            let at = (commit.body_start() + b.offset + i) as usize;
+            damaged[at] ^= 0x01;
+            let s = &damaged[at - i as usize..at - i as usize + b.len as usize];
+            assert_ne!(crc32c::crc32c(s), b.crc, "blob byte {i}");
+        }
+    }
+}
+
+// §8.1: one writing handle per archive. A second writer is refused with
+// `InUse` and writes nothing; a reader opens beside the writer; the lock
+// goes with the handle.
+#[test]
+fn a_second_writer_is_refused_by_the_lock_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut first = LogWriter::create(&path, Faults::none()).unwrap();
+    first.commit(&[add_source(1)]).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let err = LogWriter::open(&path, Faults::none()).unwrap_err();
+    assert!(matches!(err, Error::InUse { .. }), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+    assert_eq!(&log::open_path(&path).unwrap().catalog, first.catalog());
+    drop(first);
+    let second = LogWriter::open(&path, Faults::none()).unwrap();
+    assert_eq!(second.catalog().sources.len(), 1);
+}
+
+/// The names in `dir`, sorted.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+// §9: create interrupted at every write, sync and rename, and at the
+// directory sync, by an I/O error or by a crash (with and without a short
+// write), leaves the name holding a valid archive or nothing; after it,
+// `create` of the name succeeds, or reports the archive that is there.
+#[test]
+fn create_interrupted_at_every_step_leaves_a_valid_archive_or_nothing() {
+    let modes: [fn(u64) -> Fault; 3] = [
+        |at| Fault::Fail { at },
+        |at| Fault::Crash { at, short: None },
+        |at| Fault::Crash {
+            at,
+            short: Some(13),
+        },
+    ];
+    for mode in modes {
+        let mut at = 1;
+        loop {
+            let dir = tempfile::tempdir().unwrap();
+            let path = archive_path(&dir);
+            let faults = Faults::new(mode(at));
+            let result = LogWriter::create(&path, faults.clone());
+            if !faults.fired() {
+                let w = result.unwrap();
+                assert_eq!(
+                    faults.calls(),
+                    vec![
+                        FaultPoint::Write,
+                        FaultPoint::Write,
+                        FaultPoint::Sync,
+                        FaultPoint::Rename,
+                        FaultPoint::SyncDir
+                    ]
+                );
+                assert_eq!(at, 6, "every step was interrupted once");
+                drop(w);
+                break;
+            }
+            let fault = mode(at);
+            assert!(result.is_err(), "{fault:?} returned Ok");
+            drop(result);
+            if path.exists() {
+                let opened = log::open_path(&path)
+                    .unwrap_or_else(|e| panic!("{fault:?} left an unreadable archive: {e}"));
+                assert!(opened.catalog.sources.is_empty());
+                let err = LogWriter::create(&path, Faults::none()).unwrap_err();
+                assert!(matches!(err, Error::AlreadyExists(_)), "{err}");
+                LogWriter::open(&path, Faults::none()).unwrap();
+            } else {
+                if matches!(fault, Fault::Fail { .. }) {
+                    assert!(
+                        listing(dir.path()).is_empty(),
+                        "{fault:?} left {:?}",
+                        listing(dir.path())
+                    );
+                }
+                LogWriter::create(&path, Faults::none())
+                    .unwrap_or_else(|e| panic!("create after {fault:?}: {e}"));
+            }
+            at += 1;
+        }
+    }
+}
+
+// A failed append leaves the log as it was: the catalog is unchanged, the
+// bytes written are truncated before the next append, and open reads every
+// commit that succeeded.
+#[test]
+fn a_failed_append_is_not_in_the_log_and_the_next_one_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    LogWriter::create(&path, Faults::none()).unwrap();
+    // Open: no counted call. The first commit's write, then its sync.
+    for fault in [Fault::Fail { at: 1 }, Fault::Fail { at: 2 }] {
+        let mut w = LogWriter::open(&path, Faults::new(fault)).unwrap();
+        let before = w.catalog().clone();
+        let next = before.next_source_id;
+        assert!(w.commit(&[add_source(next)]).is_err(), "{fault:?}");
+        assert_eq!(w.catalog(), &before);
+        w.commit(&[add_source(next)]).unwrap();
+        let after = w.catalog().clone();
+        drop(w);
+        assert_eq!(log::open_path(&path).unwrap().catalog, after, "{fault:?}");
+    }
+}
+
+/// An abstract step of the property test, interpreted against the writer's
+/// catalog so every commit it builds is valid.
+#[derive(Debug, Clone)]
+struct Step {
+    action: u8,
+    a: u64,
+    b: u64,
+    payload: Vec<u8>,
+}
+
+/// Actions by weight: rows, seals and indexes most often, so that most
+/// cases end with live rows in records before the newest index.
+const ACTIONS: &[(u8, u32)] = &[
+    (0, 1),
+    (1, 2),
+    (2, 10),
+    (4, 4),
+    (5, 2),
+    (6, 2),
+    (7, 2),
+    (8, 2),
+    (9, 1),
+    (10, 1),
+    (11, 1),
+    (12, 1),
+    (13, 1),
+    (14, 1),
+    (15, 1),
+    (16, 1),
+    (17, 4),
+];
+
+fn step() -> impl Strategy<Value = Step> {
+    let actions = ACTIONS
+        .iter()
+        .map(|&(a, w)| (w, Just(a).boxed()))
+        .collect::<Vec<_>>();
+    (
+        proptest::strategy::Union::new_weighted(actions),
+        any::<u64>(),
+        any::<u64>(),
+        proptest::collection::vec(any::<u8>(), 0..6),
+    )
+        .prop_map(|(action, a, b, payload)| Step {
+            action,
+            a,
+            b,
+            payload,
+        })
+}
+
+fn pick<T: Copy>(items: &[T], n: u64) -> Option<T> {
+    (!items.is_empty()).then(|| items[(n % items.len() as u64) as usize])
+}
+
+/// The ops one step builds, or `None` for a step with nothing to act on, or
+/// `Some(vec![])` for "write an index".
+fn build(c: &Catalog, s: &Step) -> Option<Ops> {
+    let sources: Vec<u32> = c.sources.keys().copied().collect();
+    let streams: Vec<(u32, u32)> = c
+        .sources
+        .iter()
+        .flat_map(|(&id, src)| src.streams.keys().map(move |&sid| (id, sid)))
+        .collect();
+    let stream = |sid: u32, st: u32| &c.sources[&sid].streams[&st];
+    // Above the floor, every live row and every segment.
+    let next_ts = |sid: u32, st: u32| {
+        let s = stream(sid, st);
+        let top = [
+            s.wal_floor,
+            s.live.keys().next_back().copied(),
+            s.segments.values().map(|g| g.last_ts).max(),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0);
+        top + 1
+    };
+    let p = s.payload.clone();
+    Some(match s.action {
+        0 => vec![add_source(c.next_source_id)],
+        1 => {
+            let sid = pick(&sources, s.a)?;
+            let src = &c.sources[&sid];
+            vec![Op::DefineStream {
+                source_id: sid,
+                stream_id: src.next_stream_id(),
+                name: format!("stream-{}", src.next_stream_id()),
+            }]
+        }
+        2 | 3 => {
+            let (sid, st) = pick(&streams, s.a)?;
+            let first = next_ts(sid, st) + (s.b % 3) as i64;
+            let n = 1 + (s.b / 3 % 3) as i64;
+            let ts: Vec<i64> = (0..n).map(|i| first + 2 * i).collect();
+            vec![rows(sid, st, &ts)]
+        }
+        4 => {
+            // Seal some of a stream's live rows.
+            let (sid, st) = pick(&streams, s.a)?;
+            let live: Vec<i64> = stream(sid, st).live.keys().copied().collect();
+            let last = pick(&live, s.b)?;
+            let seq = stream(sid, st)
+                .segments
+                .keys()
+                .next_back()
+                .map_or(1, |q| q + 1);
+            vec![Op::Segment(SegmentOp {
+                source_id: sid,
+                stream_id: st,
+                seq,
+                rows: live.iter().filter(|&&t| t <= last).count() as u64,
+                first_ts: live[0],
+                last_ts: last,
+                dropped_leading: s.b % 2,
+                data: p.clone(),
+                index: s.b.is_multiple_of(3).then(|| p.clone()),
+            })]
+        }
+        5 => {
+            let (sid, st) = pick(&streams, s.a)?;
+            let live: Vec<i64> = stream(sid, st).live.keys().copied().collect();
+            let through = pick(&live, s.b)?;
+            vec![Op::RetireRows {
+                source_id: sid,
+                stream_id: st,
+                through_ts: through,
+            }]
+        }
+        6 => {
+            // Carry a stream's live rows forward.
+            let (sid, st) = pick(&streams, s.a)?;
+            let str_ = stream(sid, st);
+            let newest = str_.live.keys().next_back().copied()?;
+            let through = str_.carry.map_or(newest, |(_, t)| t.max(newest));
+            vec![Op::CarryRows {
+                source_id: sid,
+                stream_id: st,
+                through_ts: through,
+                rows: str_
+                    .live
+                    .iter()
+                    .filter(|(&t, _)| t <= through)
+                    .map(|(&ts, r)| CarryRowOp {
+                        ts,
+                        wall_offset: r.wall_offset,
+                        row: p.clone(),
+                    })
+                    .collect(),
+            }]
+        }
+        7 => {
+            // Delete the newest segment outside compaction (§5.1): drop it,
+            // reset the floor to the newest remaining segment, and carry the
+            // rows that were live.
+            let (sid, st) = pick(&streams, s.a)?;
+            let str_ = stream(sid, st);
+            let (&newest, _) = str_.segments.iter().next_back()?;
+            let floor = str_
+                .segments
+                .range(..newest)
+                .next_back()
+                .map(|(_, g)| g.last_ts);
+            let mut ops = vec![
+                Op::DropSegments {
+                    source_id: sid,
+                    segments: vec![(st, newest)],
+                },
+                Op::ResetStream {
+                    source_id: sid,
+                    stream_id: st,
+                    floor,
+                },
+            ];
+            if let Some(&through) = str_.live.keys().next_back() {
+                ops.push(Op::CarryRows {
+                    source_id: sid,
+                    stream_id: st,
+                    through_ts: through,
+                    rows: str_
+                        .live
+                        .iter()
+                        .map(|(&ts, r)| CarryRowOp {
+                            ts,
+                            wall_offset: r.wall_offset,
+                            row: p.clone(),
+                        })
+                        .collect(),
+                });
+            }
+            ops
+        }
+        8 => {
+            let sid = pick(&sources, s.a)?;
+            let base = (s.b % 50) as i64;
+            vec![Op::CallerRows {
+                source_id: sid,
+                name: format!("name-{}", s.b % 2),
+                rows: (0..1 + s.a % 3)
+                    .map(|i| (base + i as i64, p.clone()))
+                    .collect(),
+            }]
+        }
+        9 => vec![Op::DropCallerRows {
+            source_id: pick(&sources, s.a)?,
+            name: format!("name-{}", s.b % 2),
+            below_ts: (s.b % 60) as i64,
+        }],
+        10 => vec![Op::ClockOffset {
+            source_id: pick(&sources, s.a)?,
+            ts: (s.b % 20) as i64,
+            offset_ns: s.a as i64,
+        }],
+        11 => vec![Op::DropClockOffsets {
+            source_id: pick(&sources, s.a)?,
+            below_ts: (s.b % 20) as i64,
+        }],
+        12 => vec![Op::Bound {
+            source_id: pick(&sources, s.a)?,
+            kind: (s.b % 2) as u8,
+            name: format!("b{}", s.b % 3),
+            ts: (s.a % 100) as i64,
+        }],
+        13 => {
+            let sid = pick(&sources, s.a)?;
+            vec![
+                Op::PatchMetadata {
+                    source_id: sid,
+                    set: BTreeMap::from([(format!("k{}", s.b % 3), format!("{}", s.a))]),
+                    remove: vec![format!("k{}", s.a % 3)],
+                },
+                Op::SetHeartbeatInterval {
+                    source_id: sid,
+                    interval_ns: s.b as i64,
+                },
+                Op::Beat {
+                    beats: vec![(sid, s.a)],
+                },
+                Op::SetComplete {
+                    source_id: sid,
+                    complete: s.b.is_multiple_of(2),
+                },
+            ]
+        }
+        14 => vec![Op::PutDocument(PutDocument {
+            uuid: format!("doc-{}", c.documents.len()),
+            kind: "annotation".into(),
+            name: format!("n{}", s.a % 2),
+            content: (!s.b.is_multiple_of(3)).then(|| ("v1".into(), p.clone())),
+            created_wall_ns: s.a as i64,
+            supersedes: c.documents.last().map(|d| d.uuid.clone()),
+        })],
+        15 => {
+            // Drop a stream's oldest segment while a newer one stays.
+            let (sid, st) = pick(&streams, s.a)?;
+            let segs: Vec<u64> = stream(sid, st).segments.keys().copied().collect();
+            if segs.len() < 2 {
+                return None;
+            }
+            vec![Op::DropSegments {
+                source_id: sid,
+                segments: vec![(st, segs[0])],
+            }]
+        }
+        16 => {
+            let (sid, st) = pick(&streams, s.a)?;
+            let seq = pick(
+                &stream(sid, st).segments.keys().copied().collect::<Vec<_>>(),
+                s.b,
+            )?;
+            vec![Op::SegmentIndex {
+                source_id: sid,
+                stream_id: st,
+                seq,
+                index: s.b.is_multiple_of(2).then(|| p.clone()),
+            }]
+        }
+        _ => vec![],
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    // §4.2: an open from the newest index and the records after it builds
+    // the same catalog as applying every commit from the header forward,
+    // which is also the catalog the writer holds.
+    #[test]
+    fn an_open_from_the_newest_index_matches_a_full_forward_scan(
+        steps in proptest::collection::vec(step(), 1..80),
+        close in any::<bool>(),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = archive_path(&dir);
+        let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+        // Two sources of two streams each, so most steps have something to
+        // act on.
+        for id in 1..=2 {
+            w.commit(&[
+                add_source(id),
+                Op::DefineStream { source_id: id, stream_id: 1, name: "a".into() },
+                Op::DefineStream { source_id: id, stream_id: 2, name: "b".into() },
+            ])
+            .unwrap();
+        }
+        for s in &steps {
+            match build(w.catalog(), s) {
+                None => {}
+                Some(ops) if ops.is_empty() => w.write_index().unwrap(),
+                Some(ops) => w.commit(&ops).unwrap_or_else(|e| panic!("{s:?}: {ops:?}: {e}")),
+            }
+        }
+        let held = w.catalog().clone();
+        if close {
+            w.close().unwrap();
+        } else {
+            drop(w);
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let opened = open(&bytes[..], "prop").unwrap();
+        prop_assert_eq!(&opened.catalog, &held);
+        prop_assert_eq!(&scan_from_start(&bytes), &held);
+    }
+}

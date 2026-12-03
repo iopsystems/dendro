@@ -14,8 +14,8 @@ use super::index::{check_live, decode_index, IndexError, IndexMeta};
 use super::io::ReadAt;
 use super::ops::{decode_commit, CommitError, CommitMeta, Op};
 use super::record::{
-    align8, read_framed, Framed, HeaderMeta, Kind, END_SYNC, FORMAT_VERSION, HEADER_OFFSET,
-    MAGIC, MUST_UNDERSTAND, TAIL_LEN,
+    align8, read_framed, Framed, HeaderMeta, Kind, END_SYNC, FORMAT_VERSION, HEADER_OFFSET, MAGIC,
+    MUST_UNDERSTAND, TAIL_LEN,
 };
 use crate::error::{Error, Result};
 
@@ -32,8 +32,12 @@ pub(crate) enum Decoded {
     Header(HeaderMeta),
     Commit(CommitMeta),
     Index(Box<IndexMeta>),
-    Closed { finished: bool },
-    Superseded { new_file_uuid: FileId },
+    Closed {
+        finished: bool,
+    },
+    Superseded {
+        new_file_uuid: FileId,
+    },
     /// A kind this build does not implement, with the high bit clear.
     Unknown,
 }
@@ -94,9 +98,9 @@ pub(crate) fn decode(f: &Framed) -> std::result::Result<(Decoded, bool), DecodeE
                     Ok((Decoded::Index(Box::new(i)), skipped))
                 }
                 Err(IndexError::Malformed(m)) => Err(invalid(m)),
-                Err(IndexError::MustUnderstand(code)) => Err(DecodeError::Unsupported(
-                    format!("index section {code:#x}"),
-                )),
+                Err(IndexError::MustUnderstand(code)) => {
+                    Err(DecodeError::Unsupported(format!("index section {code:#x}")))
+                }
             }
         }
         Kind::Closed => {
@@ -151,7 +155,10 @@ enum Attempt {
     /// The file changed under the open (step 4): start again from the end.
     /// Carries the file's length and the candidate's offset, which open
     /// compares between attempts.
-    Restart { len: u64, last: u64 },
+    Restart {
+        len: u64,
+        last: u64,
+    },
     Failed(Error),
 }
 
@@ -269,8 +276,7 @@ fn find_candidate<R: ReadAt + ?Sized>(
         let lo = hi.saturating_sub(SEARCH_CHUNK).max(header_end);
         let lo = align8(lo).min(hi);
         let mut buf = vec![0u8; (hi - lo) as usize];
-        r.read_exact_at(&mut buf, lo)
-            .map_err(|e| io_err(what, e))?;
+        r.read_exact_at(&mut buf, lo).map_err(|e| io_err(what, e))?;
         let mut e = hi;
         while e >= lo + 8 && e > header_end {
             let at = (e - lo) as usize;
@@ -281,9 +287,7 @@ fn find_candidate<R: ReadAt + ?Sized>(
                 let record_len = u64::from_le_bytes(len_bytes);
                 if let Some(start) = e.checked_sub(record_len) {
                     if record_len > 0 && start >= header_end {
-                        if let Some(f) =
-                            read_framed(r, start, len).map_err(|e| io_err(what, e))?
-                        {
+                        if let Some(f) = read_framed(r, start, len).map_err(|e| io_err(what, e))? {
                             if f.end() == e {
                                 return Ok(Some(f));
                             }
@@ -543,7 +547,10 @@ fn rebuild_live<R: ReadAt + ?Sized>(
         let Decoded::Commit(c) = decode_or_fail(what, &f)?.0 else {
             return Err(corrupt(
                 what,
-                format!("LiveRecords names record {} at {at}, not a commit", f.head.number),
+                format!(
+                    "LiveRecords names record {} at {at}, not a commit",
+                    f.head.number
+                ),
             ));
         };
         for op in &c.ops {
@@ -611,21 +618,33 @@ pub(crate) fn scan_from_start(bytes: &[u8]) -> Catalog {
     let mut catalog = Catalog::new(header.file_uuid);
     let mut at = header_rec.end();
     let mut number = 1;
-    let mut last_good = catalog.clone();
     while let Some(f) = read_next(bytes, "scan", at, len, number).unwrap() {
         let (d, _) = decode(&f).unwrap();
         match d {
             Decoded::Commit(c) => {
-                last_good = catalog.clone();
-                catalog.apply_commit(f.offset, f.body_start(), &c.ops).unwrap();
                 if !blobs_check(bytes, "scan", &f, &c).unwrap() {
-                    catalog = last_good.clone();
                     break;
                 }
+                catalog
+                    .apply_commit(f.offset, f.body_start(), &c.ops)
+                    .unwrap();
             }
             Decoded::Index(i) => {
-                assert_eq!(i.catalog.next_source_id, catalog.next_source_id);
+                let mut bare = catalog.clone();
+                for st in bare
+                    .sources
+                    .values_mut()
+                    .flat_map(|s| s.streams.values_mut())
+                {
+                    st.live.clear();
+                }
+                assert_eq!(
+                    i.catalog, bare,
+                    "index {} differs from the scan",
+                    f.head.number
+                );
                 assert_eq!(i.live_records, catalog.live_records());
+                check_live(&i, &catalog).unwrap();
             }
             _ => {}
         }
