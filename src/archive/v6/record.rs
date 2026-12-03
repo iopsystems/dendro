@@ -199,18 +199,28 @@ impl Framed {
     }
 }
 
-/// Read the record at `offset` and check its framing (§2.2): `sync`,
-/// `end_sync`, `record_len`, both copies of `meta_crc`, and that it lies
-/// inside the first `len` bytes. `Ok(None)` is an invalid record: torn,
-/// overwritten, punched or not a record at all. `Err` is a read failure.
-///
-/// The blob ranges, the rest of §2.2's validity, are checked when the meta
-/// is decoded ([`super::log::decode`]).
-pub(crate) fn read_framed<R: ReadAt + ?Sized>(
+/// A record whose framing checks, before its meta is read: `sync`,
+/// `end_sync`, `record_len`, the two stored copies of `meta_crc` agree, and
+/// it lies inside the file. [`Frame::verify`] reads the meta and checks it
+/// against `meta_crc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Frame {
+    pub(crate) offset: u64,
+    pub(crate) head: Head,
+    pub(crate) layout: Layout,
+    head_crc: u32,
+    stored_crc: u32,
+}
+
+/// Check the framing of the record at `offset` in the first `len` bytes,
+/// reading its head, its tail and the stored `meta_crc`, but not its meta.
+/// `Ok(None)` is an invalid record: torn, overwritten, punched or not a
+/// record at all. `Err` is a read failure.
+pub(crate) fn read_frame<R: ReadAt + ?Sized>(
     r: &R,
     offset: u64,
     len: u64,
-) -> std::io::Result<Option<Framed>> {
+) -> std::io::Result<Option<Frame>> {
     if !offset.is_multiple_of(8)
         || offset
             .checked_add(HEAD_LEN + 4 + TAIL_LEN)
@@ -252,21 +262,57 @@ pub(crate) fn read_framed<R: ReadAt + ?Sized>(
     if u32::from_le_bytes(stored) != tail_crc {
         return Ok(None);
     }
-    let mut meta = vec![0u8; head.meta_len as usize + 4];
-    r.read_exact_at(&mut meta, offset + HEAD_LEN)?;
-    let stored = u32::from_le_bytes(meta[head.meta_len as usize..].try_into().expect("4 bytes"));
-    meta.truncate(head.meta_len as usize);
-    let mut crc = crc32c::crc32c(&head_bytes);
-    crc = crc32c::crc32c_append(crc, &meta);
-    if crc != stored || tail_crc != stored {
-        return Ok(None);
-    }
-    Ok(Some(Framed {
+    Ok(Some(Frame {
         offset,
         head,
         layout,
-        meta,
+        head_crc: crc32c::crc32c(&head_bytes),
+        stored_crc: tail_crc,
     }))
+}
+
+impl Frame {
+    /// The bytes [`Frame::verify`] checksums: the head and the meta.
+    pub(crate) fn verified_len(&self) -> u64 {
+        HEAD_LEN + u64::from(self.head.meta_len)
+    }
+
+    /// The file offset just past the record.
+    pub(crate) fn end(&self) -> u64 {
+        self.offset + self.layout.record_len
+    }
+
+    /// Read the meta and check `meta_crc` over the head and the meta.
+    /// `Ok(None)` when it does not match.
+    pub(crate) fn verify<R: ReadAt + ?Sized>(&self, r: &R) -> std::io::Result<Option<Framed>> {
+        let mut meta = vec![0u8; self.head.meta_len as usize];
+        r.read_exact_at(&mut meta, self.offset + HEAD_LEN)?;
+        if crc32c::crc32c_append(self.head_crc, &meta) != self.stored_crc {
+            return Ok(None);
+        }
+        Ok(Some(Framed {
+            offset: self.offset,
+            head: self.head,
+            layout: self.layout,
+            meta,
+        }))
+    }
+}
+
+/// Read the record at `offset` and check its framing and its meta CRC
+/// (§2.2): [`read_frame`] then [`Frame::verify`].
+///
+/// The rest of §2.2's validity, that every blob lies inside the body, is
+/// checked when the meta is decoded ([`super::log::decode`]).
+pub(crate) fn read_framed<R: ReadAt + ?Sized>(
+    r: &R,
+    offset: u64,
+    len: u64,
+) -> std::io::Result<Option<Framed>> {
+    match read_frame(r, offset, len)? {
+        Some(f) => f.verify(r),
+        None => Ok(None),
+    }
 }
 
 /// The `Header` record's meta (§2.3).

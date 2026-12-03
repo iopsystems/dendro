@@ -226,7 +226,7 @@ fn a_flipped_byte_in_any_record_kind_fails_its_checksum() {
     };
     let mut blobs = Vec::new();
     for op in &c.ops {
-        log::visit_blobs(op, |b| blobs.push(b));
+        super::ops::visit_blobs(op, |b| blobs.push(b));
     }
     assert_eq!(blobs.len(), 2);
     for b in blobs {
@@ -1063,8 +1063,9 @@ fn a_torn_record_holding_another_archives_record_ends_the_log_before_it() {
     }
     drop(other);
     let foreign = records(&std::fs::read(&other_path).unwrap()).pop().unwrap();
-    let foreign_bytes =
-        std::fs::read(&other_path).unwrap()[foreign.offset as usize..foreign.end() as usize].to_vec();
+    let foreign_bytes = std::fs::read(&other_path).unwrap()
+        [foreign.offset as usize..foreign.end() as usize]
+        .to_vec();
     let path = archive_path(&dir);
     let (mut bytes, before, container, index_at) =
         with_container(&path, |_, _| foreign_bytes.clone());
@@ -1221,4 +1222,103 @@ fn nested_records(path: &Path, levels: usize, core: usize) -> Vec<u8> {
     }
     bytes.extend(rec);
     bytes
+}
+
+/// A log whose create index survives and whose second index is zeroed, as
+/// a punch after a newer index leaves it (§10.3): the create index, a
+/// commit, the zeroed index, two commits that name it, then a newer index.
+/// Returns the bytes, the length before the newer index, and the writer's
+/// catalog.
+fn punched_index(path: &Path) -> (Vec<u8>, u64, Catalog) {
+    let mut w = LogWriter::create(path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1]),
+    ])
+    .unwrap();
+    let punched = w.end();
+    w.write_index().unwrap();
+    let punched_end = w.end();
+    w.commit(&[rows(1, 1, &[2])]).unwrap();
+    w.commit(&[rows(1, 1, &[3])]).unwrap();
+    let short = w.end();
+    w.write_index().unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[punched as usize..punched_end as usize].fill(0);
+    (bytes, short, held)
+}
+
+// §4.2: an open that reads the length before the writer appended a newer
+// index, then meets the old index punched, restarts. The log the surviving
+// create index reaches ends at the punched index, and the two commits after
+// it name that index with later numbers, so they are records of this log,
+// not a torn record. Once the file holds no newer index, the restarts end in
+// `Corrupt`, and the writer refuses without truncating.
+#[test]
+fn records_after_an_index_punched_under_the_open_restart_it_and_never_end_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (bytes, short, held) = punched_index(&path);
+
+    /// The file, with `len_now` reporting `short` for its first `stale`
+    /// calls: an open that read the length before the newer index landed.
+    struct Stale<'a> {
+        bytes: &'a [u8],
+        short: u64,
+        stale: std::cell::Cell<u32>,
+    }
+    impl super::io::ReadAt for Stale<'_> {
+        fn len_now(&self) -> std::io::Result<u64> {
+            let n = self.stale.get();
+            if n == 0 {
+                return Ok(self.bytes.len() as u64);
+            }
+            self.stale.set(n - 1);
+            Ok(self.short)
+        }
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+            self.bytes.read_exact_at(buf, offset)
+        }
+    }
+    // The header read and the first attempt see the short length.
+    let racing = Stale {
+        bytes: &bytes,
+        short,
+        stale: std::cell::Cell::new(2),
+    };
+    assert_eq!(open(&racing, "racing").unwrap().catalog, held);
+
+    std::fs::write(&path, &bytes[..short as usize]).unwrap();
+    let err = log::open_path(&path).unwrap_err();
+    assert!(matches!(err, Error::Corrupt { .. }), "{err}");
+    assert!(LogWriter::open(&path, Faults::none()).is_err());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), short);
+}
+
+// §4.2's search bound: a file of record-shaped blobs nested inside each
+// other, over 4 MB, fails as `Corrupt` once one attempt has verified more
+// than the budget, instead of verifying every level.
+#[test]
+fn a_hostile_file_of_nested_records_is_bounded_by_bytes_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = nested_records(&archive_path(&dir), 64, 4 << 20);
+    let len = bytes.len() as u64;
+    assert!(len >= 4_000_000);
+    let (result, verified) = log::open_counting(&bytes[..], "hostile");
+    let bound = (log::RESTARTS as u64 + 1) * log::search_budget(len);
+    assert!(
+        verified <= bound,
+        "verified {verified} bytes, bound {bound}"
+    );
+    match result {
+        Ok(_) | Err(Error::Corrupt { .. }) => {}
+        Err(e) => panic!("{e}"),
+    }
 }

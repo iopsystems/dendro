@@ -218,8 +218,10 @@ pub(crate) struct CommitMeta {
 /// Why a commit meta does not decode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CommitError {
-    /// The bytes do not hold the layout, or a blob lies outside the body.
+    /// The bytes do not hold the layout.
     Malformed(Malformed),
+    /// The meta decodes, and a blob it names lies outside the body (§2.2).
+    BlobOutside(Malformed),
     /// An operation code with the high bit set that this build does not
     /// implement.
     MustUnderstand(u8),
@@ -499,7 +501,7 @@ pub(crate) fn decode_commit(meta: &[u8], body_len: u64) -> Result<CommitMeta, Co
         let fields = g.take(len, "op fields")?;
         let mut f = Get::new(fields);
         let what = format!("operation {i} (code {code})");
-        let op = match decode_op(code, &mut f, body_len) {
+        let op = match decode_op(code, &mut f) {
             Ok(Some(op)) => op,
             Ok(None) if code & MUST_UNDERSTAND != 0 => {
                 return Err(CommitError::MustUnderstand(code));
@@ -516,23 +518,47 @@ pub(crate) fn decode_commit(meta: &[u8], body_len: u64) -> Result<CommitMeta, Co
         ops.push(op);
     }
     g.finish("commit meta")?;
+    for (i, op) in ops.iter().enumerate() {
+        let mut outside = None;
+        visit_blobs(op, |b| {
+            if outside.is_none()
+                && b.offset
+                    .checked_add(u64::from(b.len))
+                    .is_none_or(|e| e > body_len)
+            {
+                outside = Some(b);
+            }
+        });
+        if let Some(b) = outside {
+            return Err(CommitError::BlobOutside(Malformed(format!(
+                "operation {i}: blob at {} of {} bytes lies outside a body of {body_len}",
+                b.offset, b.len
+            ))));
+        }
+    }
     Ok(CommitMeta { ops, skipped })
 }
 
-fn inside(b: Blob, body_len: u64) -> DecodeResult<Blob> {
-    match b.offset.checked_add(u64::from(b.len)) {
-        Some(end) if end <= body_len => Ok(b),
-        _ => Err(Malformed(format!(
-            "blob at {} of {} bytes lies outside a body of {body_len}",
-            b.offset, b.len
-        ))),
+/// Call `f` on every blob an operation names.
+pub(crate) fn visit_blobs(op: &Op<Blob>, mut f: impl FnMut(Blob)) {
+    match op {
+        Op::WalRows { rows, .. } => rows.iter().for_each(|r| f(r.row)),
+        Op::CarryRows { rows, .. } => rows.iter().for_each(|r| f(r.row)),
+        Op::Segment(s) => {
+            f(s.data);
+            s.index.iter().for_each(|&i| f(i));
+        }
+        Op::SegmentIndex { index, .. } => index.iter().for_each(|&i| f(i)),
+        Op::CallerRows { rows, .. } => rows.iter().for_each(|r| f(r.1)),
+        Op::PutDocument(d) => d.content.iter().for_each(|c| f(c.1)),
+        _ => {}
     }
 }
 
 /// One operation's fields, or `Ok(None)` for a code this build does not
 /// implement.
-fn decode_op(code: u8, f: &mut Get<'_>, body_len: u64) -> DecodeResult<Option<Op<Blob>>> {
-    let blob = |f: &mut Get<'_>, what: &str| inside(f.blob(what)?, body_len);
+fn decode_op(code: u8, f: &mut Get<'_>) -> DecodeResult<Option<Op<Blob>>> {
+    let blob = |f: &mut Get<'_>, what: &str| f.blob(what);
     let op = match code {
         1 => Op::AddSource(AddSource {
             source_id: f.u32("source_id")?,
@@ -1216,7 +1242,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_blob_outside_the_body_is_malformed() {
+    fn a_blob_outside_the_body_is_reported_apart_from_a_malformed_meta() {
         let ops = vec![Op::CallerRows {
             source_id: 1,
             name: "n".into(),
@@ -1226,6 +1252,10 @@ pub(crate) mod tests {
         assert!(decode_commit(&meta, body.len() as u64).is_ok());
         assert!(matches!(
             decode_commit(&meta, body.len() as u64 - 1),
+            Err(CommitError::BlobOutside(_))
+        ));
+        assert!(matches!(
+            decode_commit(&meta[..meta.len() - 1], body.len() as u64),
             Err(CommitError::Malformed(_))
         ));
     }

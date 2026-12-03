@@ -6,16 +6,16 @@
 //! index and the commits after it. Nothing scans the file from the start:
 //! records before the newest index may be punched.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use super::catalog::{Catalog, LiveRow};
 use super::codec::{FileId, Get, Malformed};
 use super::index::{check_live, decode_index, IndexError, IndexMeta};
 use super::io::ReadAt;
-use super::ops::{decode_commit, CommitError, CommitMeta, Op};
+use super::ops::{decode_commit, visit_blobs, CommitError, CommitMeta, Op};
 use super::record::{
-    align8, read_framed, Framed, Head, HeaderMeta, Kind, Layout, END_SYNC, FORMAT_VERSION,
-    HEADER_OFFSET, HEAD_LEN, MAGIC, MUST_UNDERSTAND, TAIL_LEN,
+    align8, read_frame, read_framed, Framed, HeaderMeta, Kind, END_SYNC, FORMAT_VERSION,
+    HEADER_OFFSET, MAGIC, MUST_UNDERSTAND, TAIL_LEN,
 };
 use crate::error::{Error, Result};
 
@@ -24,7 +24,7 @@ const SEARCH_CHUNK: u64 = 4 << 20;
 
 /// How many times open starts again from the end of the file when the file
 /// changed under it (§4.2 step 4).
-const RESTARTS: usize = 3;
+pub(crate) const RESTARTS: usize = 3;
 
 /// A record's meta, decoded by kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,9 +45,14 @@ pub(crate) enum Decoded {
 /// Why a framed record's meta does not decode.
 #[derive(Debug)]
 pub(crate) enum DecodeError {
-    /// The meta does not hold its kind's layout, or a blob lies outside the
-    /// body: by §2.2, not a valid record.
-    Invalid(Malformed),
+    /// The meta decodes and names a blob outside the body, so by §2.2 the
+    /// record is not valid. As the last record a forward read reaches it is
+    /// the end of the log, as a torn body is (§2.4); anywhere else it is
+    /// damage.
+    BlobOutside(Malformed),
+    /// The record is valid (§2.2: framing and checksums) and its meta does
+    /// not hold its kind's layout: damage, reported as `Corrupt` (§3).
+    Malformed(Malformed),
     /// A feature this build does not implement.
     Unsupported(String),
 }
@@ -72,10 +77,10 @@ pub(crate) fn decode(f: &Framed) -> std::result::Result<(Decoded, bool), DecodeE
         }
         return Ok((Decoded::Unknown, true));
     };
-    let invalid = DecodeError::Invalid;
+    let malformed = DecodeError::Malformed;
     match kind {
         Kind::Header => {
-            let (h, extra) = HeaderMeta::decode(&f.meta).map_err(invalid)?;
+            let (h, extra) = HeaderMeta::decode(&f.meta).map_err(malformed)?;
             Ok((Decoded::Header(h), extra))
         }
         Kind::Commit => match decode_commit(&f.meta, f.head.body_len) {
@@ -83,21 +88,22 @@ pub(crate) fn decode(f: &Framed) -> std::result::Result<(Decoded, bool), DecodeE
                 let skipped = c.skipped;
                 Ok((Decoded::Commit(c), skipped))
             }
-            Err(CommitError::Malformed(m)) => Err(invalid(m)),
+            Err(CommitError::Malformed(m)) => Err(malformed(m)),
+            Err(CommitError::BlobOutside(m)) => Err(DecodeError::BlobOutside(m)),
             Err(CommitError::MustUnderstand(code)) => Err(DecodeError::Unsupported(format!(
                 "operation code {code:#x}"
             ))),
         },
         Kind::Index => {
             if f.head.body_len != 0 {
-                return Err(invalid(Malformed("an index record has a body".into())));
+                return Err(malformed(Malformed("an index record has a body".into())));
             }
             match decode_index(&f.meta) {
                 Ok(i) => {
                     let skipped = i.catalog.skipped_unknown;
                     Ok((Decoded::Index(Box::new(i)), skipped))
                 }
-                Err(IndexError::Malformed(m)) => Err(invalid(m)),
+                Err(IndexError::Malformed(m)) => Err(malformed(m)),
                 Err(IndexError::MustUnderstand(code)) => {
                     Err(DecodeError::Unsupported(format!("index section {code:#x}")))
                 }
@@ -105,12 +111,12 @@ pub(crate) fn decode(f: &Framed) -> std::result::Result<(Decoded, bool), DecodeE
         }
         Kind::Closed => {
             let mut g = Get::new(&f.meta);
-            let finished = g.bool("finished").map_err(invalid)?;
+            let finished = g.bool("finished").map_err(malformed)?;
             Ok((Decoded::Closed { finished }, g.remaining() != 0))
         }
         Kind::Superseded => {
             let mut g = Get::new(&f.meta);
-            let new_file_uuid = g.fileid("new_file_uuid").map_err(invalid)?;
+            let new_file_uuid = g.fileid("new_file_uuid").map_err(malformed)?;
             Ok((Decoded::Superseded { new_file_uuid }, g.remaining() != 0))
         }
     }
@@ -225,38 +231,47 @@ pub(crate) fn read_header<R: ReadAt + ?Sized>(
 /// Open the log in `r` (§4.2) and build its catalog. `what` names the file
 /// in errors.
 pub(crate) fn open<R: ReadAt + ?Sized>(r: &R, what: &str) -> Result<Opened> {
-    let (header_rec, header, header_extra) = read_header(r, what)?;
-    let mut seen: Vec<(u64, u64)> = Vec::new();
-    loop {
-        match attempt(r, what, &header_rec, &header) {
-            Ok(mut opened) => {
-                opened.header_extra = header_extra;
-                return Ok(opened);
-            }
-            Err(Attempt::Failed(e)) => return Err(e),
-            Err(Attempt::Restart { len, last }) => {
-                seen.push((len, last));
-                if seen.len() > RESTARTS {
-                    let n = seen.len();
-                    if seen[n - 1] != seen[n - 2] {
-                        return Err(Error::Evicted {
-                            what: what.to_string(),
-                        });
+    open_counting(r, what).0
+}
+
+/// [`open`], and the meta and blob bytes it verified over every attempt.
+pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Opened>, u64) {
+    let mut verified = 0;
+    let result = (|| {
+        let (header_rec, header, header_extra) = read_header(r, what)?;
+        let mut seen: Vec<(u64, u64)> = Vec::new();
+        loop {
+            match attempt(r, what, &header_rec, &header, &mut verified) {
+                Ok(mut opened) => {
+                    opened.header_extra = header_extra;
+                    return Ok(opened);
+                }
+                Err(Attempt::Failed(e)) => return Err(e),
+                Err(Attempt::Restart { len, last }) => {
+                    seen.push((len, last));
+                    if seen.len() > RESTARTS {
+                        let n = seen.len();
+                        if seen[n - 1] != seen[n - 2] {
+                            return Err(Error::Evicted {
+                                what: what.to_string(),
+                            });
+                        }
+                        // §4.2's reopen on a network filesystem is not
+                        // implemented: this function reads through the
+                        // handle it is given and cannot reopen it.
+                        return Err(corrupt(
+                            what,
+                            format!(
+                                "the newest index, or a record between it and the last record \
+                                 (at {last}), does not check"
+                            ),
+                        ));
                     }
-                    // The network-filesystem reopen of §4.2 belongs to the
-                    // stage that opens by path for readers; this layer reads
-                    // through the handle it was given.
-                    return Err(corrupt(
-                        what,
-                        format!(
-                            "the newest index, or a record between it and the last record \
-                             (at {last}), does not check"
-                        ),
-                    ));
                 }
             }
         }
-    }
+    })();
+    (result, verified)
 }
 
 /// Open the archive at `path` for reading (§8.2): read-only, with no lock,
@@ -269,49 +284,174 @@ pub(crate) fn open_path(path: &std::path::Path) -> Result<Opened> {
     open(&file, &what)
 }
 
-/// Find the last valid record that ends at or before `search_end` and after
-/// the header (§4.2 step 2). Returns `None` when the search reaches the
-/// header.
-fn find_candidate<R: ReadAt + ?Sized>(
-    r: &R,
-    what: &str,
+/// The most meta and blob bytes one attempt at §4.2 verifies before it
+/// fails with `Corrupt`: `BUDGET_FACTOR` times the file's length plus
+/// `BUDGET_CONST`. An open of an undamaged file verifies each record's meta
+/// at most three times and the final record's blobs once, so it stays
+/// under the bound; hostile bytes (record-shaped blobs nested inside each
+/// other) would otherwise cost the product of the nesting depth and the
+/// file's length.
+pub(crate) fn search_budget(len: u64) -> u64 {
+    len.saturating_mul(BUDGET_FACTOR)
+        .saturating_add(BUDGET_CONST)
+}
+const BUDGET_FACTOR: u64 = 8;
+const BUDGET_CONST: u64 = 1 << 20;
+
+/// What one attempt learned about a record that checks: enough to walk the
+/// log without keeping its meta.
+#[derive(Debug, Clone, Copy)]
+struct Info {
+    offset: u64,
+    end: u64,
+    number: u64,
+    kind: u8,
+    index_offset: u64,
+}
+
+impl Info {
+    /// The index a record names: itself for an index record (§4.2 step 3).
+    fn anchor(&self) -> u64 {
+        if self.kind == Kind::Index as u8 {
+            self.offset
+        } else {
+            self.index_offset
+        }
+    }
+}
+
+/// What a candidate's index turned out to be (§4.2 step 3).
+#[derive(Debug, Clone, Copy)]
+enum Anchor {
+    /// An index record of this file.
+    Index(Info),
+    /// No index record checks there.
+    Absent,
+    /// An index record whose `Archive.file_uuid` is another file's.
+    OtherFile,
+}
+
+/// How the forward read from an index met a candidate (§4.2 step 4).
+enum Walk {
+    Lands,
+    /// Passed the candidate's offset without landing on it: the candidate
+    /// is inside a valid record's body.
+    Passes,
+    /// Met an invalid record before the candidate.
+    Stops,
+}
+
+/// A candidate whose index did not check, or whose forward read stopped
+/// before it, kept until open knows where the log ends.
+#[derive(Debug, Clone, Copy)]
+struct Failed {
+    info: Info,
+    other_file: bool,
+}
+
+/// The state of one attempt: the file's length, the bytes verified, and
+/// what is known about each offset so nothing is verified twice.
+struct Search<'a, R: ?Sized> {
+    r: &'a R,
+    what: &'a str,
     len: u64,
     header_end: u64,
-    search_end: u64,
-    tried: &mut BTreeSet<u64>,
-) -> Result<Option<Framed>> {
-    let end_sync = END_SYNC.to_le_bytes();
-    // Records end at multiples of 8, so a candidate's `end_sync` occupies
-    // the 4 bytes before an aligned offset.
-    let mut hi = search_end - search_end % 8;
-    while hi > header_end {
-        let lo = hi.saturating_sub(SEARCH_CHUNK).max(header_end);
-        let lo = align8(lo).min(hi);
-        let mut buf = vec![0u8; (hi - lo) as usize];
-        r.read_exact_at(&mut buf, lo).map_err(|e| io_err(what, e))?;
-        let mut e = hi;
-        while e >= lo + 8 && e > header_end {
-            let at = (e - lo) as usize;
-            if buf[at - 4..at] == end_sync && e - header_end >= TAIL_LEN {
-                let mut len_bytes = [0u8; 8];
-                r.read_exact_at(&mut len_bytes, e - TAIL_LEN)
-                    .map_err(|e| io_err(what, e))?;
-                let record_len = u64::from_le_bytes(len_bytes);
-                // A start already found invalid is not read again: hostile
-                // bytes can point many `end_sync`s at one large fake head.
+    file_uuid: FileId,
+    limit: u64,
+    verified: &'a mut u64,
+    used: u64,
+    frames: HashMap<u64, Option<Info>>,
+    anchors: HashMap<u64, Anchor>,
+    /// The last chunk the backward search read, and its offset.
+    chunk: (u64, Vec<u8>),
+}
+
+impl<R: ReadAt + ?Sized> Search<'_, R> {
+    fn charge(&mut self, n: u64) -> std::result::Result<(), Attempt> {
+        self.used = self.used.saturating_add(n);
+        *self.verified = self.verified.saturating_add(n);
+        if self.used > self.limit {
+            return Err(corrupt(
+                self.what,
+                format!(
+                    "finding the end of the log verified more than {} bytes of meta and blobs \
+                     in a file of {}: the bytes after the last record hold record-shaped data \
+                     nested too deep to search",
+                    self.limit, self.len
+                ),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The record at `at`, if it checks, verified once per attempt.
+    fn frame(&mut self, at: u64) -> std::result::Result<Option<Info>, Attempt> {
+        if let Some(known) = self.frames.get(&at) {
+            return Ok(*known);
+        }
+        let info = match self.framed(at)? {
+            Some(f) => Some(Info {
+                offset: f.offset,
+                end: f.end(),
+                number: f.head.number,
+                kind: f.head.kind,
+                index_offset: f.head.index_offset,
+            }),
+            None => None,
+        };
+        self.frames.insert(at, info);
+        Ok(info)
+    }
+
+    /// Read and verify the record at `at`, charging its meta.
+    fn framed(&mut self, at: u64) -> std::result::Result<Option<Framed>, Attempt> {
+        let Some(frame) = read_frame(self.r, at, self.len).map_err(|e| io_err(self.what, e))?
+        else {
+            return Ok(None);
+        };
+        self.charge(frame.verified_len())?;
+        Ok(frame.verify(self.r).map_err(|e| io_err(self.what, e))?)
+    }
+
+    /// The little-endian `u32` or `u64` (`n` = 4 or 8) at `at`, from the
+    /// chunk the backward search holds, reading a new chunk that ends at
+    /// the next multiple of 8 when it does not cover `at`.
+    fn word(&mut self, at: u64, n: usize) -> std::result::Result<u64, Attempt> {
+        let (lo, buf) = &self.chunk;
+        let covered = at >= *lo && at + n as u64 <= lo + buf.len() as u64;
+        if !covered {
+            let hi = align8(at + n as u64).min(self.len);
+            let lo = hi.saturating_sub(SEARCH_CHUNK).max(self.header_end.min(at));
+            let mut buf = vec![0u8; (hi - lo) as usize];
+            self.r
+                .read_exact_at(&mut buf, lo)
+                .map_err(|e| io_err(self.what, e))?;
+            self.chunk = (lo, buf);
+        }
+        let (lo, buf) = &self.chunk;
+        let i = (at - lo) as usize;
+        let mut word = [0u8; 8];
+        word[..n].copy_from_slice(&buf[i..i + n]);
+        Ok(u64::from_le_bytes(word))
+    }
+
+    /// The last record that checks and ends at or before `search_end`
+    /// (§4.2 step 2), or `None` when the search reaches the header.
+    fn find_candidate(&mut self, search_end: u64) -> std::result::Result<Option<Info>, Attempt> {
+        // Records end at multiples of 8, so a candidate's `end_sync`
+        // occupies the 4 bytes before an aligned offset.
+        let mut e = search_end - search_end % 8;
+        while e >= self.header_end + TAIL_LEN {
+            if self.word(e - 4, 4)? == u64::from(END_SYNC) {
+                let record_len = self.word(e - TAIL_LEN, 8)?;
                 if let Some(start) = e.checked_sub(record_len) {
-                    // Only an invalid start is remembered: a valid record
-                    // whose end is not `e` is still the candidate at its
-                    // own end.
-                    if record_len > 0 && start >= header_end && !tried.contains(&start) {
-                        match read_framed(r, start, len).map_err(|e| io_err(what, e))? {
-                            Some(f) if !meta_holds_its_layout(&f) => {
-                                tried.insert(start);
-                            }
-                            Some(f) if f.end() == e => return Ok(Some(f)),
-                            Some(_) => {}
-                            None => {
-                                tried.insert(start);
+                    if record_len > 0 && start >= self.header_end {
+                        // A start that checks but ends elsewhere is the
+                        // candidate at its own end, not this one.
+                        if let Some(info) = self.frame(start)? {
+                            if info.end == e {
+                                return Ok(Some(info));
                             }
                         }
                     }
@@ -319,70 +459,102 @@ fn find_candidate<R: ReadAt + ?Sized>(
             }
             e -= 8;
         }
-        hi = lo;
+        Ok(None)
     }
-    Ok(None)
-}
 
-/// Read the record at `offset` and require it to be valid and numbered one
-/// more than `prev` (§2.2). A record whose meta does not hold its kind's
-/// layout, or names a blob outside its body, is not valid (§2.2), so a
-/// forward read treats it as the end of the log, as it does a torn record.
-fn read_next<R: ReadAt + ?Sized>(
-    r: &R,
-    what: &str,
-    offset: u64,
-    len: u64,
-    prev: u64,
-) -> Result<Option<Framed>> {
-    let Some(number) = prev.checked_add(1) else {
-        return Ok(None);
-    };
-    let f = read_framed(r, offset, len).map_err(|e| io_err(what, e))?;
-    Ok(f.filter(|f| f.head.number == number && meta_holds_its_layout(f)))
-}
-
-/// The rest of §2.2's validity after the framing: the meta holds its kind's
-/// layout and every blob lies inside the body. A feature this build does
-/// not implement is not invalid; it is refused when the record is used.
-fn meta_holds_its_layout(f: &Framed) -> bool {
-    !matches!(decode(f), Err(DecodeError::Invalid(_)))
-}
-
-/// Whether the bytes at `at` begin a record head whose declared extent
-/// reaches past `beyond` and past the end of the file: an append cut off by
-/// a crash, whose body may hold record-shaped bytes. The head is not
-/// covered by a checksum until the meta is whole, so a complete record with
-/// a damaged length can look the same; the caller also requires that the
-/// candidate does not continue the log after `at`.
-fn torn_record_spans<R: ReadAt + ?Sized>(r: &R, at: u64, len: u64, beyond: u64) -> bool {
-    let mut head = [0u8; HEAD_LEN as usize];
-    if at.checked_add(HEAD_LEN).is_none_or(|e| e > len) || r.read_exact_at(&mut head, at).is_err() {
-        return false;
+    /// The record at `at` if it checks and is numbered one more than
+    /// `prev` (§2.2, §4.2 step 4).
+    fn next(&mut self, at: u64, prev: u64) -> std::result::Result<Option<Info>, Attempt> {
+        let Some(number) = prev.checked_add(1) else {
+            return Ok(None);
+        };
+        Ok(self.frame(at)?.filter(|i| i.number == number))
     }
-    Head::decode(&head)
-        .and_then(|h| Layout::of(h.meta_len, h.body_len))
-        .and_then(|l| at.checked_add(l.record_len))
-        .is_some_and(|end| end > beyond && end > len)
+
+    /// Step 3: what the index at `at` is.
+    fn anchor(&mut self, at: u64) -> std::result::Result<Anchor, Attempt> {
+        if let Some(known) = self.anchors.get(&at) {
+            return Ok(*known);
+        }
+        let anchor = match self.frame(at)? {
+            Some(info) if info.kind == Kind::Index as u8 => match self.framed(at)? {
+                Some(f) => match decode_or_fail(self.what, &f)? {
+                    (Decoded::Index(i), _) if i.catalog.file_uuid == self.file_uuid => {
+                        Anchor::Index(info)
+                    }
+                    _ => Anchor::OtherFile,
+                },
+                None => Anchor::Absent,
+            },
+            _ => Anchor::Absent,
+        };
+        self.anchors.insert(at, anchor);
+        Ok(anchor)
+    }
+
+    /// Step 4: read forward from `index` towards the record at `target`.
+    fn walk(&mut self, index: Info, target: u64) -> std::result::Result<Walk, Attempt> {
+        let mut prev = index;
+        loop {
+            if prev.offset == target {
+                return Ok(Walk::Lands);
+            }
+            if prev.end > target {
+                return Ok(Walk::Passes);
+            }
+            match self.next(prev.end, prev.number)? {
+                Some(i) => prev = i,
+                None => return Ok(Walk::Stops),
+            }
+        }
+    }
+
+    /// Step 5: the records from `index` to the last one that checks with
+    /// consecutive numbers.
+    fn chain(&mut self, index: Info) -> std::result::Result<Vec<Info>, Attempt> {
+        let mut out = vec![index];
+        loop {
+            let prev = *out.last().expect("holds the index");
+            match self.next(prev.end, prev.number)? {
+                Some(i) => out.push(i),
+                None => return Ok(out),
+            }
+        }
+    }
+}
+
+/// Whether a candidate that failed at step 3 or 4 is a later record of the
+/// log that ends at `end` after the record numbered `last`, whose index is
+/// at `index_at`, rather than bytes inside a torn final record (§4.2, "The
+/// end of the log"). A later record of this log is numbered past `last + 1`
+/// (the record at `end` would be `last + 1`, and it did not check) and names
+/// either the log's own index or an index in the gap between `end` and
+/// itself, which is where an index punched under the open lies.
+fn continues_the_log(f: &Failed, end: u64, last: u64, index_at: u64) -> bool {
+    let a = f.info.anchor();
+    !f.other_file
+        && f.info.offset >= end
+        && last.checked_add(1).is_some_and(|n| f.info.number > n)
+        && (a == index_at || (end <= a && a <= f.info.offset))
 }
 
 /// Read every blob of a commit's body and check its CRC (§2.4: the final
 /// record may be torn inside its body with its tail intact).
 fn blobs_check<R: ReadAt + ?Sized>(
-    r: &R,
-    what: &str,
+    s: &mut Search<'_, R>,
     f: &Framed,
     commit: &CommitMeta,
-) -> Result<bool> {
+) -> std::result::Result<bool, Attempt> {
     let mut blobs = Vec::new();
     for op in &commit.ops {
         visit_blobs(op, |b| blobs.push(b));
     }
     let mut buf = Vec::new();
     for b in blobs {
+        s.charge(u64::from(b.len))?;
         buf.resize(b.len as usize, 0);
-        r.read_exact_at(&mut buf, f.body_start() + b.offset)
-            .map_err(|e| io_err(what, e))?;
+        s.r.read_exact_at(&mut buf, f.body_start() + b.offset)
+            .map_err(|e| io_err(s.what, e))?;
         if crc32c::crc32c(&buf) != b.crc {
             return Ok(false);
         }
@@ -390,25 +562,9 @@ fn blobs_check<R: ReadAt + ?Sized>(
     Ok(true)
 }
 
-/// Call `f` on every blob an operation names.
-pub(crate) fn visit_blobs(op: &Op<super::codec::Blob>, mut f: impl FnMut(super::codec::Blob)) {
-    match op {
-        Op::WalRows { rows, .. } => rows.iter().for_each(|r| f(r.row)),
-        Op::CarryRows { rows, .. } => rows.iter().for_each(|r| f(r.row)),
-        Op::Segment(s) => {
-            f(s.data);
-            s.index.iter().for_each(|&i| f(i));
-        }
-        Op::SegmentIndex { index, .. } => index.iter().for_each(|&i| f(i)),
-        Op::CallerRows { rows, .. } => rows.iter().for_each(|r| f(r.1)),
-        Op::PutDocument(d) => d.content.iter().for_each(|c| f(c.1)),
-        _ => {}
-    }
-}
-
 fn decode_or_fail(what: &str, f: &Framed) -> Result<(Decoded, bool)> {
     decode(f).map_err(|e| match e {
-        DecodeError::Invalid(m) => corrupt(
+        DecodeError::Malformed(m) | DecodeError::BlobOutside(m) => corrupt(
             what,
             format!("record {} at offset {}: {}", f.head.number, f.offset, m.0),
         ),
@@ -424,14 +580,35 @@ fn attempt<R: ReadAt + ?Sized>(
     what: &str,
     header_rec: &Framed,
     header: &HeaderMeta,
+    verified: &mut u64,
 ) -> std::result::Result<Opened, Attempt> {
     let len = r.len_now().map_err(|e| io_err(what, e))?;
-    let header_end = header_rec.end();
+    let mut s = Search {
+        r,
+        what,
+        len,
+        header_end: header_rec.end(),
+        file_uuid: header.file_uuid,
+        limit: search_budget(len),
+        verified,
+        used: 0,
+        frames: HashMap::new(),
+        anchors: HashMap::new(),
+        chunk: (0, Vec::new()),
+    };
+    let mut failed: Vec<Failed> = Vec::new();
     let mut search_end = len;
-    let mut tried = BTreeSet::new();
-    'search: loop {
+    loop {
         // Step 2.
-        let Some(cand) = find_candidate(r, what, len, header_end, search_end, &mut tried)? else {
+        let Some(cand) = s.find_candidate(search_end)? else {
+            // A candidate that failed may be a record of this log whose
+            // index was punched under the open: start again.
+            if let Some(f) = failed.first() {
+                return Err(Attempt::Restart {
+                    len,
+                    last: f.info.offset,
+                });
+            }
             return Err(corrupt(
                 what,
                 "no record after the header leads back to an index; a file a writer \
@@ -439,115 +616,114 @@ fn attempt<R: ReadAt + ?Sized>(
             )
             .into());
         };
+        search_end = cand.end - 8;
         // Step 3. A record's index lies before it; one that names an offset
         // at or after itself, or none, is record-shaped bytes inside a blob.
-        let is_index = cand.head.kind == Kind::Index as u8;
-        let index_at = if is_index {
-            cand.offset
-        } else {
-            cand.head.index_offset
-        };
-        if index_at < header_end || index_at > cand.offset || (!is_index && index_at == cand.offset)
+        let index_at = cand.anchor();
+        if index_at < s.header_end
+            || index_at > cand.offset
+            || (cand.kind != Kind::Index as u8 && index_at == cand.offset)
         {
-            search_end = cand.end() - 8;
-            continue 'search;
+            continue;
         }
-        let restart = Attempt::Restart {
-            len,
-            last: cand.offset,
-        };
-        let index_rec = match read_framed(r, index_at, len).map_err(|e| io_err(what, e))? {
-            Some(f) if f.head.kind == Kind::Index as u8 => f,
-            _ => return Err(restart),
-        };
-        // Step 4: forward from the index to the candidate.
-        let mut records = vec![index_rec];
-        loop {
-            let prev = records.last().expect("holds the index");
-            if prev.offset == cand.offset {
-                break;
+        let index = match s.anchor(index_at)? {
+            Anchor::Index(info) => info,
+            Anchor::Absent => {
+                failed.push(Failed {
+                    info: cand,
+                    other_file: false,
+                });
+                continue;
             }
-            let at = prev.end();
-            if at > cand.offset {
-                // Passed the candidate without landing on it: the candidate
-                // is inside a valid record's blob. On an unchanging file the
-                // search finds the containing record first, because it ends
-                // later; this is reached when the file grew during the open.
-                search_end = cand.end() - 8;
-                continue 'search;
+            Anchor::OtherFile => {
+                failed.push(Failed {
+                    info: cand,
+                    other_file: true,
+                });
+                continue;
             }
-            match read_next(r, what, at, len, prev.head.number)? {
-                Some(f) => records.push(f),
-                // A record cut off by the end of the file, whose body holds
-                // a record-shaped candidate: the log ends before it. §4.2
-                // does not name this case; restarting would fail the same way
-                // on every attempt and leave the file unopenable by the
-                // writer that must truncate it. A candidate that names this
-                // index and a number past the missing record's is a later
-                // record of this log, so the gap is damage, never a torn
-                // append, and open restarts and reports it.
-                None if torn_record_spans(r, at, len, cand.offset)
-                    && !(cand.head.index_offset == index_at
-                        && cand.head.number > prev.head.number.saturating_add(1)) =>
-                {
-                    search_end = at;
-                    continue 'search;
-                }
-                None => return Err(restart),
+        };
+        // Step 4.
+        match s.walk(index, cand.offset)? {
+            Walk::Lands => {}
+            Walk::Passes => continue,
+            Walk::Stops => {
+                failed.push(Failed {
+                    info: cand,
+                    other_file: false,
+                });
+                continue;
             }
         }
         // Step 5: on past the candidate to the last record that checks.
-        loop {
-            let prev = records.last().expect("holds the index");
-            match read_next(r, what, prev.end(), len, prev.head.number)? {
-                Some(f) => records.push(f),
-                None => break,
-            }
+        let chain = s.chain(index)?;
+        let last = *chain.last().expect("holds the index");
+        // A failed candidate after the end of this log is either inside a
+        // torn final record, and the log ends here, or a later record of
+        // this log beyond a record that no longer checks.
+        if let Some(f) = failed
+            .iter()
+            .find(|f| continues_the_log(f, last.end, last.number, index_at))
+        {
+            return Err(Attempt::Restart {
+                len,
+                last: f.info.offset,
+            });
         }
-        return build(r, what, header, records, len);
+        return build(&mut s, header, &chain);
     }
 }
 
-/// Build the catalog from the index (`records[0]`) and the records after it.
+/// Build the catalog from the index (`chain[0]`) and the records after it.
 fn build<R: ReadAt + ?Sized>(
-    r: &R,
-    what: &str,
+    s: &mut Search<'_, R>,
     header: &HeaderMeta,
-    records: Vec<Framed>,
-    len: u64,
+    chain: &[Info],
 ) -> std::result::Result<Opened, Attempt> {
-    let mut decoded = Vec::with_capacity(records.len());
-    for f in &records {
-        decoded.push(decode_or_fail(what, f)?);
+    let what = s.what;
+    let restart = Attempt::Restart {
+        len: s.len,
+        last: chain.last().expect("holds the index").offset,
+    };
+    let mut records = Vec::with_capacity(chain.len());
+    let mut decoded = Vec::with_capacity(chain.len());
+    for (i, info) in chain.iter().enumerate() {
+        let f = match s.framed(info.offset)? {
+            Some(f) if f.head.number == info.number => f,
+            // The bytes changed since the walk read them.
+            _ => return Err(restart),
+        };
+        match decode(&f) {
+            Ok(d) => decoded.push(d),
+            // §2.2: not a valid record. As the last record it is the end of
+            // the log, as a torn body is (§2.4).
+            Err(DecodeError::BlobOutside(_)) if i > 0 && i == chain.len() - 1 => break,
+            Err(_) => return Err(decode_or_fail(what, &f).expect_err("decode failed").into()),
+        }
+        records.push(f);
     }
     // §2.4: only the final record's blobs need checking before its meta is
     // used. A failure is the end of the log.
-    if decoded.len() > 1 {
+    if decoded.len() > 1 && decoded.len() == chain.len() {
         let last = records.len() - 1;
         if let (Decoded::Commit(c), _) = &decoded[last] {
-            if !blobs_check(r, what, &records[last], c)? {
+            if !blobs_check(s, &records[last], c)? {
                 decoded.pop();
+                records.pop();
             }
         }
     }
-    let records = &records[..decoded.len()];
     let mut decoded = decoded.into_iter();
     let (Decoded::Index(index), index_skipped) = decoded.next().expect("holds the index") else {
-        unreachable!("records[0] is the index record");
+        unreachable!("chain[0] is an index record");
     };
     let index_rec = &records[0];
-    if index.catalog.file_uuid != header.file_uuid {
-        return Err(corrupt(what, "the newest index names another file's file_uuid").into());
-    }
     let mut catalog = index.catalog.clone();
     catalog.skipped_unknown |= index_skipped;
-    if !rebuild_live(r, what, &index, &mut catalog, index_rec.offset, len)? {
+    if !rebuild_live(s, &index, &mut catalog, index_rec.offset)? {
         // A record the index lists no longer checks: punched after a newer
         // index was written (§10.3), or damaged. §4.2 step 4 starts again.
-        return Err(Attempt::Restart {
-            len,
-            last: records.last().expect("holds the index").offset,
-        });
+        return Err(restart);
     }
     check_live(&index, &catalog).map_err(|m| corrupt(what, m.0))?;
 
@@ -581,7 +757,7 @@ fn build<R: ReadAt + ?Sized>(
         }
     }
     let last = records.last().expect("holds the index");
-    let since: Vec<_> = records[1..].iter().collect();
+    let since = &records[1..];
     Ok(Opened {
         header: header.clone(),
         header_extra: false,
@@ -600,27 +776,25 @@ fn build<R: ReadAt + ?Sized>(
 /// §5.1's rule applied to each stream's floor, reset and carry. `Ok(false)`
 /// when a listed record does not check.
 ///
-/// This reads each listed record's meta, not its body. §4.1's `Streams.live`
-/// lets a reader answer `live_wal_span` without these reads; building the
-/// rows at open keeps one representation of liveness for the writer and the
-/// reader until the read path needs the lazier form.
+/// This reads each listed record's meta, not its body (§4.2 step 5). A
+/// listed record whose meta does not decode makes the open `Corrupt`.
 fn rebuild_live<R: ReadAt + ?Sized>(
-    r: &R,
-    what: &str,
+    s: &mut Search<'_, R>,
     index: &IndexMeta,
     catalog: &mut Catalog,
     index_at: u64,
-    len: u64,
-) -> Result<bool> {
+) -> std::result::Result<bool, Attempt> {
+    let what = s.what;
     let listed: &BTreeSet<u64> = &index.live_records;
     for &at in listed {
         if at >= index_at {
             return Err(corrupt(
                 what,
                 format!("LiveRecords names offset {at}, not before the index at {index_at}"),
-            ));
+            )
+            .into());
         }
-        let Some(f) = read_framed(r, at, len).map_err(|e| io_err(what, e))? else {
+        let Some(f) = s.framed(at)? else {
             return Ok(false);
         };
         let Decoded::Commit(c) = decode_or_fail(what, &f)?.0 else {
@@ -630,7 +804,8 @@ fn rebuild_live<R: ReadAt + ?Sized>(
                     "LiveRecords names record {} at {at}, not a commit",
                     f.head.number
                 ),
-            ));
+            )
+            .into());
         };
         for op in &c.ops {
             let (source_id, rows): (u32, Vec<(u32, i64, i64, super::codec::Blob)>) = match op {
@@ -665,7 +840,8 @@ fn rebuild_live<R: ReadAt + ?Sized>(
                             "record at {at} holds a row of stream {stream_id} of source \
                              {source_id}, which the index does not hold"
                         ),
-                    ));
+                    )
+                    .into());
                 };
                 if !stream.admits(at, ts) {
                     continue;
@@ -679,7 +855,8 @@ fn rebuild_live<R: ReadAt + ?Sized>(
                     return Err(corrupt(
                         what,
                         format!("two live rows at ts {ts} on stream {stream_id}"),
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -697,11 +874,22 @@ pub(crate) fn scan_from_start(bytes: &[u8]) -> Catalog {
     let mut catalog = Catalog::new(header.file_uuid);
     let mut at = header_rec.end();
     let mut number = 1;
-    while let Some(f) = read_next(bytes, "scan", at, len, number - 1).unwrap() {
+    while let Some(f) = read_framed(bytes, at, len)
+        .unwrap()
+        .filter(|f| f.head.number == number)
+    {
         let (d, _) = decode(&f).unwrap();
         match d {
             Decoded::Commit(c) => {
-                if !blobs_check(bytes, "scan", &f, &c).unwrap() {
+                let blobs_ok = c.ops.iter().all(|op| {
+                    let mut ok = true;
+                    visit_blobs(op, |b| {
+                        let at = (f.body_start() + b.offset) as usize;
+                        ok &= crc32c::crc32c(&bytes[at..at + b.len as usize]) == b.crc;
+                    });
+                    ok
+                });
+                if !blobs_ok {
                     break;
                 }
                 catalog
