@@ -1337,10 +1337,9 @@ fn require_v6(scenario: &str, dir: &Path) {
     remove(&probe);
     if !v6 {
         eprintln!(
-            "scenario {scenario} runs only against v6: an archive this build creates sniffs as {found} \
-             (create: {:?}). Build the probe against a v6 checkout (on the measurement branch, with \
-             DENDRO_FORMAT=6).",
-            made.err().map(|e| e.to_string())
+            "scenario {scenario} runs only against v6: an archive this build creates sniffs as {found}{}. \
+             Build the probe against a v6 checkout (on the measurement branch, with DENDRO_FORMAT=6).",
+            made.err().map(|e| format!(" (create failed: {e})")).unwrap_or_default()
         );
         std::process::exit(3);
     }
