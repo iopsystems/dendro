@@ -34,14 +34,16 @@ default when the variable is unset):
 
 A path given to a `name` call is made absolute against the current
 directory or the `*at` call's directory descriptor before it is matched.
-Calls made through a raw `syscall(2)` are not seen.
+With `FAULT_FILES=main`, every class counts only calls on the archive file
+itself, and the directory `fsync` is not counted. Calls made through a raw
+`syscall(2)` are not seen.
 
 Fault modes, chosen with `FAULT_MODE`:
 
 | Mode | At call N |
 |---|---|
 | `kill` (default) | `SIGKILL` before the call runs; never leaves a partial write |
-| `short` | at a `write` call, runs the write with half its length (half the bytes of the whole vector for `writev` and `pwritev`), then `SIGKILL`; at a `sync`, `trunc` or `name` call, the same as `kill` |
+| `short` | at a `write` call, runs the write with half its length (half the bytes of the whole vector for `writev` and `pwritev`), then `SIGKILL`; at a `sync`, `trunc` or `name` call, the same as `kill`. The shim's lock is held from the count to the kill, so no other thread's counted call runs in between |
 | `eio` | fails call N with `EIO`, without running it |
 | `eio-from` | fails call N and every counted call after it |
 | `eio-kill` | fails call N with `EIO`, `SIGKILL` at call N+1 |
@@ -62,10 +64,8 @@ hard link and its removal, and an `fsync` of the directory), and the log
 must hold a line for each; then a child in `short` mode at its first
 `pwrite` of 1,000 bytes must die by `SIGKILL` with a 500-byte file and a
 `SHORT=500` line. It prints the logs and `SHIMTEST ok=true` or `ok=false`.
-No v5 trace in experiment 01a23dd3-462a-711c-f0df-634630189c57 held a
-`fallocate`, rename or link call, so against v5 this is where those lines
-are seen. The `refused-open` trace there holds a directory `fsync` and an
-`unlink` of the `-wal`.
+Against v5, the self-test is where `fallocate`, rename and link lines are
+seen.
 
 ## The driver
 
@@ -107,13 +107,15 @@ next writer works, and the scenario's own check (below) passes.
 
 Each `RUN` line names the mode, the call the fault hit (`fault=[...]`, the
 shim's log line) and, for a `short` point, `torn_final_write=[...]`: `yes`
-when the file the short write hit ends exactly where the half write ended
-and the full write would have gone further, so the file ends in a torn
-write; `no` when the file runs past it. It is read before anything reopens
+when the half write wrote at least one byte, the file it hit ends exactly
+where it ended, and the full write would have gone further, so the file
+ends in a torn write; `no` otherwise. It is read before anything reopens
 the file. `SUMMARY` counts the `yes` points as `torn_final_writes=`.
 
 Exit status 2: the shim exists but the trace counted no calls (a path the
-shim cannot match), or an unknown scenario. Exit status 3: a v6-only
+shim cannot match), or an unknown scenario. `refused-open` run without
+points is exempt: it passes only when the refused opens make no counted
+call, so its trace may count none. Exit status 3: a v6-only
 scenario on a build that does not create v6.
 
 ### Scenarios
@@ -131,8 +133,8 @@ and `FAULT_MODE` in the environment override a scenario's defaults.
 | `vacuum` | (v5 only) | 1,000 ticks sealed every 100, then **`evict_before(901)` and its sync**, then 20 ticks | default | common, for ticks from 901 |
 | `ioerr` | L5, L6 | 100 ticks, then **200 ticks**, then a clean join; `EIO` from the Nth sync by default | default | common; the join's result is in the `child=` lines |
 | `refused-open` | F1 | 100 ticks; then, **armed**, a thread of the same process opens and closes the archive with `std::fs::File`, `sniff` and `Archive::open`, then `ArchiveMut::open` and `Writer::open` from this process and from a second process (`refused-open-peer`); then 100 ticks | the trace only: no fault points unless given | every `R` line: the thread's opens succeed, the four writing opens are refused with `Error::InUse`, and the second process's opens made no counted call (`counted_calls 0`, or `n/a` without the shim); then the common check, which finds any acknowledged tick a refused open lost. This process's `counted_calls` is reported, not judged: the writer thread may write a heartbeat meanwhile |
-| `addresume` | F8 | a source with 50 ticks is finalized; then **`add_source` of a second source (`added`), and `resume_source` of the first**, each followed by a `sync`; then 10 ticks on the resumed source. Uses an encoder with a version, so `add_source` records `encoder` | every | `added=[absent]` or `[complete]` (one `writer_sessions` entry, `encoder`, a heartbeat interval and a beat); `resumed=[not-resumed]` (`complete` set, one session) or `[resumed]` (`complete` clear, two sessions), and an interval either way; anything else is `TORN(...)`. The last `PHASE` line in `child=` says which call the kill hit |
-| `tick2` | F13 | two sources (`crash`, `crash2`); 10 ticks, then **50 two-source ticks through `Writer::wal_tick`**, each acknowledged by a `sync`; then, unarmed, a tick at ts 61 naming `crash` and a source id the archive does not hold | every | `tick2=[...]`: every tick 1 to 60 has rows in all four streams of both sources or of neither (`torn_ticks=0`), and every acknowledged tick is in `crash2` too. `unknown_source=[...]`, judged when the child reached it: no row of the tick was written for `crash`, an error from `wal_tick` or the next `sync` names the unknown id, and on v6 the file's size did not change |
+| `addresume` | F8 | a source with 50 ticks is finalized; then **`add_source` of a second source (`added`), and `resume_source` of the first**, each followed by a `sync`; then 10 ticks on the resumed source. Uses an encoder with a version, so `add_source` records `encoder` | every | `added=[absent]` or `[complete]` (one `writer_sessions` entry, `encoder`, a heartbeat interval and a beat); `resumed=[not-resumed]` (`complete` set, one session, heartbeat at the `FINALIZED beat=` value the child printed before the resume) or `[resumed]` (`complete` clear, two sessions, heartbeat above that value); anything else is `TORN(...)`. The last `PHASE` line in `child=` says which call the kill hit |
+| `tick2` | F13 | two sources (`crash`, `crash2`); 10 ticks, then **50 two-source ticks through `Writer::wal_tick`**, each acknowledged by a `sync`; then, unarmed, a tick at ts 61 naming `crash` and a source id the archive does not hold | every | `tick2=[...]`: every tick 1 to 60 has rows in all four streams of both sources or of neither (`torn_ticks=0`), and every acknowledged tick is in `crash2` too. `unknown_source=[...]`, judged when the child reached it: no row of the tick was written for `crash` (a failed read reports `read-error`, a failure), an error from `wal_tick` or the next `sync` names the unknown id, and on v6 the file's size did not change. A child that reached `DONE` without its `R` or `U` lines fails |
 | `index` | L2 | **3,000 ticks, a seal every 500**, every file counted | default | common. v6 only |
 | `punch` | L3 | 1,000 ticks sealed every 100, then **`evict_before(901)`, its sync and 20 ticks**, so the window holds the `Index` after the eviction and the punches after it | default | common, for ticks from 901. v6 only |
 | `rebase` | L4 | 1,000 ticks sealed every 100, `evict_before(801)` (eight of ten segments dead), finalize, then **the join**, at which v6 rebases | every | common, and after the next writer nothing is left beside the archive whose name starts with its name (a stale `<path>.dendro-rebase`). v6 only |
@@ -147,7 +149,9 @@ driver: row L2's requirement that a `short` point leave a torn final
 `Index` record (the driver reports `torn_final_write`, but cannot tell an
 `Index` from another record), and row L3's requirement that a punched range
 lie after the last `Index` written before the eviction commit (the shim
-logs the punch ranges; the `Index` offsets need v6's API).
+logs the punch ranges; the `Index` offsets need v6's API); and row F13's
+"last record unchanged" for the unknown-source tick (the driver compares
+the file's size only).
 
 ### Mutations: the check can fail
 
@@ -189,7 +193,7 @@ makes a fresh filesystem on a loop device and runs one group; it is what
 the SystemsLab jobs ran. `gate1` runs `shimtest`, `seal` in `short` mode
 (failing unless every point passes and at least one left a torn final
 write), `addresume`, `tick2`, `refused-open` and the `tick2-split`
-mutation. The `targeted` group's call numbers come from the traces of the
+mutation (failing unless it reports a torn tick). The `targeted` group's call numbers come from the traces of the
 `kill` group at fd5f378 and must be recomputed for another commit or
 another container. They also assume each child finishes within 5 s: the
 writer's heartbeat (every 5 s) and passive checkpoint (every 10 s) add

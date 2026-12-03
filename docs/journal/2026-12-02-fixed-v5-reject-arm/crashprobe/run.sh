@@ -110,6 +110,7 @@ gate1)
   done
   echo "== mutation: tick2 with each source's rows as their own commit; the check must fail"
   CRASHPROBE_MUTATE=tick2-split "$BIN" sweep tick2 /mnt/t/tick2-split "$SHIM" 2>&1 | tee "$OUT/tick2-split.txt"
+  if grep -q '^RUN.* torn_ticks=[1-9]' "$OUT/tick2-split.txt"; then echo "MUTATION RED (expected)"; else echo "MUTATION NOT RED"; rc=1; fi
   ;;
 twouser)
   useradd -M alice 2>/dev/null; useradd -M bob 2>/dev/null

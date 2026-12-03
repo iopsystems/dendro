@@ -32,6 +32,9 @@
 //! check must report missing rows: the test that the check can fail.
 //! CRASHPROBE_MUTATE=cover inserts a segment over live rows without deleting
 //! them (a half-applied seal), so the check must report covered WAL rows.
+//! CRASHPROBE_MUTATE=tick2-split commits each source's rows of a `tick2`
+//! tick on their own and drops the last tick's second half, so the check
+//! must report a torn tick.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write as _};
@@ -532,7 +535,14 @@ fn child_addresume(path: &Path) {
             std::process::exit(0);
         }
     };
-    say("FINALIZED");
+    // The resumed source's beat before the resume: `resume_source`'s third
+    // commit (`start_heartbeat`) raises it, which `check_addresume` checks.
+    let beat = Archive::open(path)
+        .and_then(|db| db.read_sources())
+        .ok()
+        .and_then(|v| v.into_iter().find(|s| s.id == id))
+        .and_then(|s| s.heartbeat);
+    say(&format!("FINALIZED beat={}", beat.map_or("none".to_string(), |b| b.to_string())));
     shim_arm(true);
     say("PHASE add");
     let added = match archive.add_source(seed("added")) {
@@ -659,10 +669,10 @@ fn child_tick2(path: &Path) {
             .map(|s| {
                 db.live_wal(ia, s)
                     .map(|rows| rows.iter().filter(|r| r.ts == TICK2_LAST + 1).count())
-                    .unwrap_or(0)
+                    .map_err(|e| variant(&e))
             })
-            .sum::<usize>()
-            .to_string(),
+            .try_fold(0usize, |n, r| r.map(|c| n + c))
+            .map_or_else(|v| format!("read-error({v})"), |n| n.to_string()),
         Err(e) => format!("open-error({e})"),
     };
     let err = match (&queued, &synced) {
@@ -793,7 +803,7 @@ impl Read {
 fn collect(db: &mut Archive, source: &str) -> Read {
     let mut out = Read::default();
     let mut retries = 0;
-    let sources = match retrying(db, &mut retries, |db| read::catalog(db)) {
+    let sources = match retrying(db, &mut retries, read::catalog) {
         Ok(s) => s,
         Err(e) => {
             out.fail("catalog".to_string(), &e);
@@ -858,7 +868,7 @@ fn problems(db: &Archive, depth: Depth) -> String {
 
 /// What a fault left: recover, verify, compare with the acknowledged ticks,
 /// and check that the next writer can append. One line of `key=value`.
-fn check(scenario: &str, path: &Path, acks: &BTreeSet<i64>, cutoff: i64) -> (bool, String) {
+fn check(scenario: &str, path: &Path, acks: &BTreeSet<i64>, cutoff: i64, lines: &[String]) -> (bool, String) {
     let mut notes = Vec::new();
     let mut ok = true;
     let mut corrupt = 0;
@@ -898,7 +908,7 @@ fn check(scenario: &str, path: &Path, acks: &BTreeSet<i64>, cutoff: i64) -> (boo
             let hidden = held.saturating_sub(live) as i64;
             // The scenario's own check of the recovered archive.
             let (extra_ok, line) = match scenario {
-                "addresume" => check_addresume(&db),
+                "addresume" => check_addresume(&db, lines),
                 "tick2" => check_tick2(&mut db, acks),
                 _ => (true, String::new()),
             };
@@ -1013,7 +1023,7 @@ fn check(scenario: &str, path: &Path, acks: &BTreeSet<i64>, cutoff: i64) -> (boo
 /// Live rows of every source and stream, as readers see them.
 fn live_rows_all(db: &mut Archive) -> dendro::Result<usize> {
     let mut retries = 0;
-    let sources = retrying(db, &mut retries, |db| read::catalog(db))?;
+    let sources = retrying(db, &mut retries, read::catalog)?;
     let mut n = 0;
     for src in sources {
         for st in &src.streams {
@@ -1042,9 +1052,14 @@ fn leftovers(path: &Path) -> Vec<String> {
 
 /// Row F8: the source `add_source` made is absent, or present with its
 /// session, encoder, heartbeat interval and beat; the resumed source's
-/// `complete = 0` and second session entry are both present or both absent,
-/// and its heartbeat interval is set.
-fn check_addresume(db: &Archive) -> (bool, String) {
+/// `complete = 0`, second session entry and raised beat (its heartbeat
+/// above the `FINALIZED beat=` the child printed) are all present or all
+/// absent.
+fn check_addresume(db: &Archive, lines: &[String]) -> (bool, String) {
+    let before: Option<i64> = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("FINALIZED beat="))
+        .and_then(|v| v.parse().ok());
     let sources = match db.read_sources() {
         Ok(s) => s,
         Err(e) => return (false, format!("sources=[error {e}]")),
@@ -1088,19 +1103,20 @@ fn check_addresume(db: &Archive) -> (bool, String) {
         }
         Some(s) => {
             let n = sessions(s);
-            let state = match (s.complete, n) {
-                (true, 1) => "not-resumed".to_string(),
-                (false, 2) => "resumed".to_string(),
-                (c, n) => {
-                    ok = false;
-                    format!("TORN(complete={c},sessions={n})")
-                }
+            // Unknown when the child died before printing the beat; then
+            // only `complete` and the sessions are judged.
+            let beat_raised = match (before, s.heartbeat) {
+                (Some(b), Some(h)) => Some(h > b),
+                (Some(_), None) => Some(false),
+                (None, _) => None,
             };
-            if s.heartbeat_interval_ns.is_none() {
-                ok = false;
-                format!("{state},NO-INTERVAL")
-            } else {
-                state
+            match (s.complete, n, beat_raised) {
+                (true, 1, Some(false) | None) => "not-resumed".to_string(),
+                (false, 2, Some(true) | None) => "resumed".to_string(),
+                (c, n, b) => {
+                    ok = false;
+                    format!("TORN(complete={c},sessions={n},beat_raised={b:?})")
+                }
             }
         }
     };
@@ -1144,13 +1160,15 @@ fn check_tick2(db: &mut Archive, acks: &BTreeSet<i64>) -> (bool, String) {
 
 /// What a scenario's child reported, judged: rows F1's refusals and F13's
 /// unknown-source tick. `None` when the scenario reports nothing of its own
-/// or the child did not reach it.
+/// or the child was killed before it; a child that reached `DONE` without
+/// the lines fails.
 fn scenario_verdict(scenario: &str, lines: &[String]) -> Option<(bool, String)> {
+    let done = lines.iter().any(|l| l == "DONE");
     match scenario {
         "refused-open" => {
             let r: Vec<&String> = lines.iter().filter(|l| l.starts_with("R ")).collect();
             if r.is_empty() {
-                return None;
+                return done.then(|| (false, "refusals=[child reached DONE with no R lines]".to_string()));
             }
             let mut bad = Vec::new();
             for l in &r {
@@ -1174,7 +1192,9 @@ fn scenario_verdict(scenario: &str, lines: &[String]) -> Option<(bool, String)> 
             Some((bad.is_empty(), format!("refusals=[{}]", if bad.is_empty() { "all ok".to_string() } else { bad.join("; ") })))
         }
         "tick2" => {
-            let u = lines.iter().find(|l| l.starts_with("U unknown="))?;
+            let Some(u) = lines.iter().find(|l| l.starts_with("U unknown=")) else {
+                return done.then(|| (false, "unknown_source=[child reached DONE with no U line]".to_string()));
+            };
             let field = |k: &str| {
                 u.split(' ').find_map(|f| f.strip_prefix(&format!("{k}="))).unwrap_or("").to_string()
             };
@@ -1322,7 +1342,7 @@ fn torn_final(path: &Path, line: &str) -> String {
         PathBuf::from(p)
     };
     let size = std::fs::metadata(&file).map(|m| m.len() as i64).unwrap_or(-1);
-    let torn = size == off + written && written < len;
+    let torn = written > 0 && size == off + written && written < len;
     format!("{} file={} off={off} len={len} written={written} size={size}", if torn { "yes" } else { "no" }, suffix)
 }
 
@@ -1418,11 +1438,13 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
     let calls = std::fs::read_to_string(&trace_log).unwrap_or_default();
     let k = calls.lines().count() as u64;
     println!("TRACE scenario={scenario} mode={mode} counted_calls={k} acked={} child_lines={:?}", t.acks.len(), t.lines);
-    if k == 0 && shim.exists() {
+    // A trace-only scenario (`refused-open`) passes with no counted calls,
+    // so for it an empty trace is a result, not a shim that matched nothing.
+    if k == 0 && shim.exists() && !(env.trace_only && points.is_none()) {
         eprintln!("the shim counted no calls on {}: every point would pass unreached", dir.display());
         std::process::exit(2);
     }
-    let (mut ok, mut line) = check(scenario, &trace_path, &acks_of(&t), env.cutoff);
+    let (mut ok, mut line) = check(scenario, &trace_path, &acks_of(&t), env.cutoff, &t.lines);
     if let Some((vok, v)) = scenario_verdict(scenario, &t.lines) {
         ok &= vok;
         line = format!("{v} {line}");
@@ -1434,7 +1456,7 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
         None if env.trace_only => vec![],
         None => {
             let max = 80u64;
-            if k + 1 <= max || env.every {
+            if k < max || env.every {
                 (1..=k + 1).collect()
             } else {
                 let mut v: BTreeSet<u64> = (1..=20).collect();
@@ -1477,7 +1499,7 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
             // with the rows left in the WAL. The check must count them.
             mutate_cover(&path);
         }
-        let (mut ok, mut line) = check(scenario, &path, &acks_of(&o), env.cutoff);
+        let (mut ok, mut line) = check(scenario, &path, &acks_of(&o), env.cutoff, &o.lines);
         if let Some((vok, v)) = scenario_verdict(scenario, &o.lines) {
             ok &= vok;
             line = format!("{v} {line}");

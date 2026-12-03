@@ -26,7 +26,9 @@
  *                   name:  rename, renameat, renameat2, link, linkat,
  *                          unlink, unlinkat where either path starts with
  *                          FAULT_PREFIX, and fsync or fdatasync of the
- *                          directory that holds the archive
+ *                          directory that holds the archive. With
+ *                          FAULT_FILES=main, only calls naming the archive
+ *                          itself count, and no directory fsync
  *   FAULT_AT      the 1-based count at which to act; 0 or unset never acts.
  *   FAULT_MODE    kill (default): SIGKILL before the call runs.
  *                 short: at a write, run it with half its length (half the
@@ -180,8 +182,9 @@ static void at_path(int dirfd, const char *p, char *out, size_t cap) {
 /*
  * Count one call, already matched to the archive, and decide what to do.
  * Kills the process itself when due (before the call runs). Returns RUN,
- * FAIL_EIO, or RUN_SHORT (the wrapper runs half the write, then calls
- * kill_after_short).
+ * FAIL_EIO, or RUN_SHORT. On RUN_SHORT the mutex stays locked: the wrapper
+ * runs half the write and calls kill_after_short, so no other thread's
+ * counted call runs or logs between the half write and the kill.
  */
 static int count_call(int cls, const char *op, const char *what, long long off, long long len,
                       const char *detail) {
@@ -213,6 +216,7 @@ static int count_call(int cls, const char *op, const char *what, long long off, 
                  act == 2 ? " KILL" : act == FAIL_EIO ? " EIO" : "");
     }
     log_line(line);
+    if (act == RUN_SHORT) return act; /* mutex held until the kill */
     pthread_mutex_unlock(&mu);
     if (act == 2) {
         kill(getpid(), SIGKILL);
@@ -237,19 +241,20 @@ static int decide(int fd, int cls, const char *op, long long off, long long len,
     if (prefix_len == 0) return RUN;
     char path[4096];
     if (!fd_path(fd, path, sizeof path)) return RUN;
-    if (cls == C_SYNC && dir[0] && strcmp(path, dir) == 0) {
+    if (cls == C_SYNC && !main_only && dir[0] && strcmp(path, dir) == 0) {
         return count_call(C_NAME, op, "(dir)", off, len, detail);
     }
     if (!is_archive_path(path)) return RUN;
     return count_call(cls, op, suffix_of(path), off, len, detail);
 }
 
-/* A name call: counts when either path starts with the prefix. */
+/* A name call: counts when either path is one of the archive's (with
+ * FAULT_FILES=main, the archive itself). */
 static int decide_name(const char *op, const char *a, const char *b) {
     ensure_init();
     if (prefix_len == 0) return RUN;
-    int ma = a && strncmp(a, prefix, prefix_len) == 0;
-    int mb = b && strncmp(b, prefix, prefix_len) == 0;
+    int ma = a && is_archive_path(a);
+    int mb = b && is_archive_path(b);
     if (!ma && !mb) return RUN;
     char detail[4200];
     detail[0] = 0;
@@ -267,12 +272,13 @@ static const char *falloc_mode(int m, char *buf, size_t cap) {
 
 #define REAL(name) static __typeof__(name) *real_##name; if (!real_##name) real_##name = dlsym(RTLD_NEXT, #name)
 
-/* The first `half` bytes of a vector, as a new vector in `out`. */
-static int halve_iov(const struct iovec *iov, int cnt, struct iovec *out, int cap, long long *half) {
+/* The first half of a vector's bytes, as a new vector in `out` of `cap`
+ * entries. IOV_CAP is Linux's IOV_MAX, the most entries writev accepts. */
+#define IOV_CAP 1024
+static int halve_iov(const struct iovec *iov, int cnt, struct iovec *out, int cap) {
     long long total = 0;
     for (int i = 0; i < cnt; i++) total += (long long)iov[i].iov_len;
     long long want = total / 2;
-    *half = want;
     int k = 0;
     for (int i = 0; i < cnt && want > 0 && k < cap; i++) {
         size_t take = iov[i].iov_len < (size_t)want ? iov[i].iov_len : (size_t)want;
@@ -320,9 +326,8 @@ ssize_t writev(int fd, const struct iovec *iov, int cnt) {
     int d = decide(fd, C_WRITE, "writev", -1, iov_total(iov, cnt), NULL);
     if (d == FAIL_EIO) { errno = EIO; return -1; }
     if (d == RUN_SHORT) {
-        struct iovec half[64];
-        long long h;
-        int k = halve_iov(iov, cnt, half, 64, &h);
+        static struct iovec half[IOV_CAP]; /* used under the mutex */
+        int k = halve_iov(iov, cnt, half, IOV_CAP);
         kill_after_short(k ? real_writev(fd, half, k) : 0);
     }
     return real_writev(fd, iov, cnt);
@@ -333,9 +338,8 @@ ssize_t pwritev(int fd, const struct iovec *iov, int cnt, off_t off) {
     int d = decide(fd, C_WRITE, "pwritev", (long long)off, iov_total(iov, cnt), NULL);
     if (d == FAIL_EIO) { errno = EIO; return -1; }
     if (d == RUN_SHORT) {
-        struct iovec half[64];
-        long long h;
-        int k = halve_iov(iov, cnt, half, 64, &h);
+        static struct iovec half[IOV_CAP]; /* used under the mutex */
+        int k = halve_iov(iov, cnt, half, IOV_CAP);
         kill_after_short(k ? real_pwritev(fd, half, k, off) : 0);
     }
     return real_pwritev(fd, iov, cnt, off);
@@ -346,9 +350,8 @@ ssize_t pwritev64(int fd, const struct iovec *iov, int cnt, off64_t off) {
     int d = decide(fd, C_WRITE, "pwritev", (long long)off, iov_total(iov, cnt), NULL);
     if (d == FAIL_EIO) { errno = EIO; return -1; }
     if (d == RUN_SHORT) {
-        struct iovec half[64];
-        long long h;
-        int k = halve_iov(iov, cnt, half, 64, &h);
+        static struct iovec half[IOV_CAP]; /* used under the mutex */
+        int k = halve_iov(iov, cnt, half, IOV_CAP);
         kill_after_short(k ? real_pwritev64(fd, half, k, off) : 0);
     }
     return real_pwritev64(fd, iov, cnt, off);
