@@ -7,8 +7,10 @@ section 2, and the harness for Gate 1 of
 ("Acceptance gates"). It is not part of the crate or its workspace, and CI
 does not build it. It depends on the dendro checkout it sits in
 (`path = "../../../.."`) with the `test-support` feature. It uses dendro's
-public API (`Writer`, `Archive`, `ArchiveMut`, `read`, `archive::sniff`) and
-`test-support`'s `commits_for_test`, and builds against v5 (at `main`). It
+public API (`Writer`, `Archive`, `ArchiveMut`, `read`, `archive::sniff`,
+`segment`'s encoder traits, `keys`) and two `test-support` items,
+`Writer::single` and `Writer::commits_for_test`, and builds against v5 (at
+`main`). It
 is written to build against v6 too (error variants matched by name,
 `refresh` found by method lookup); that has not been tried.
 
@@ -116,8 +118,8 @@ the file. `SUMMARY` counts the `yes` points as `torn_final_writes=`.
 
 Exit status 2: the shim exists but the trace counted no calls (a path the
 shim cannot match), or an unknown scenario. `refused-open` run without
-points is exempt: its trace counts only the refused opens and its control
-tick, and its own check fails when the control counted nothing. Exit status 3: a v6-only
+points is exempt: its own check fails it when the control tick counted
+nothing, which names the cause. Exit status 3: a v6-only
 scenario on a build that does not create v6.
 
 ### Scenarios
@@ -134,7 +136,7 @@ and `FAULT_MODE` in the environment override a scenario's defaults.
 | `checkpoint` | (v5 only) | **3,000 ticks, a seal every 500**, counting writes to the archive file only (`FAULT_FILES=main`), which in WAL mode only a checkpoint makes | default | common |
 | `vacuum` | (v5 only) | 1,000 ticks sealed every 100, then **`evict_before(901)` and its sync**, then 20 ticks | default | common, for ticks from 901 |
 | `ioerr` | L5, L6 | 100 ticks, then **200 ticks**, then a clean join; `EIO` from the Nth sync by default | default | common; the join's result is in the `child=` lines |
-| `refused-open` | F1 | 99 ticks; then, **armed**, tick 100 (the control), a thread of the same process opens and closes the archive with `std::fs::File`, `sniff` and `Archive::open`, then `ArchiveMut::open` and `Writer::open` from this process and from a second process (`refused-open-peer`); then 100 ticks | the trace only: no fault points unless given | every `R` line: the thread's opens succeed, the four writing opens are refused with `Error::InUse`, tick 100 was counted (`control_calls` above 0), and the second process's opens made no counted call (`counted_calls 0`). `n/a` is accepted only when the shim path given does not exist; a shim that exists and did not load fails. A child that reached `DONE` without its `R` lines fails; then the common check, which finds any acknowledged tick a refused open lost. This process's `counted_calls` is reported, not judged: the writer thread may write a heartbeat meanwhile |
+| `refused-open` | F1 | 99 ticks; then, **armed**, tick 100 (the control), a thread of the same process opens and closes the archive with `std::fs::File`, `sniff` and `Archive::open`, then `ArchiveMut::open` and `Writer::open` from this process and from a second process (`refused-open-peer`); then 100 ticks | the trace only: no fault points unless given | every `R` line: the thread's opens succeed, the four writing opens are refused with `Error::InUse`, tick 100 was counted (`control_calls` above 0; this needs the default `FAULT_FILES` and `FAULT_OPS`, since on v5 the tick writes only the `-wal`), and the second process's opens made no counted call (`counted_calls 0`). `n/a` is accepted only when the shim path given does not exist; a shim that exists and did not load fails. A child that reached `DONE` without its `R` lines fails; then the common check, which finds any acknowledged tick a refused open lost. This process's `counted_calls` is reported, not judged: the writer thread may write a heartbeat meanwhile |
 | `addresume` | F8 | a source with 50 ticks is finalized; then **`add_source` of a second source (`added`), and `resume_source` of the first**, each followed by a `sync`; then 10 ticks on the resumed source. Uses an encoder with a version, so `add_source` records `encoder` | every | `added=[absent]` or `[complete]` (one `writer_sessions` entry, `encoder`, a heartbeat interval and a beat); `resumed=[not-resumed]` (`complete` set, one session, heartbeat at the `FINALIZED beat=` value the child printed before the resume) or `[resumed]` (`complete` clear, two sessions, heartbeat above that value); anything else is `TORN(...)`. When the child could not read the beat, the state carries `beat_before=none` and the beat is not judged. The last `PHASE` line in `child=` says which call the kill hit |
 | `tick2` | F13 | two sources (`crash`, `crash2`); 10 ticks, then **50 two-source ticks through `Writer::wal_tick`**, each acknowledged by a `sync`; then, unarmed, a tick at ts 61 naming `crash` and a source id the archive does not hold | every | `tick2=[...]`: every tick 1 to 60 has rows in all four streams of both sources or of neither (`torn_ticks=0`), and every acknowledged tick is in `crash2` too. `unknown_source=[...]`, judged when the child reached it: no row of the tick was written for `crash` (a failed read reports `read-error`, a failure), an error from `wal_tick` or the next `sync` names the unknown id, and on v6 the file's size did not change. A child that reached `DONE` without its `U` line fails |
 | `index` | L2 | **3,000 ticks, a seal every 500**, every file counted | default | common. v6 only |

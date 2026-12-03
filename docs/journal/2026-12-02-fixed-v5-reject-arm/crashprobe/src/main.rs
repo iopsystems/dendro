@@ -2,7 +2,8 @@
 //! harness for the container entry's Gate 1.
 //!
 //! Uses dendro's public API (`Writer`, `Archive`, `ArchiveMut`, `read`,
-//! `archive::sniff`) and the `test-support` feature. It is written to build
+//! `archive::sniff`, `segment`'s encoder traits, `keys`) and two
+//! `test-support` items, `Writer::single` and `Writer::commits_for_test`. It is written to build
 //! against v6 too (error variants matched by name, `refresh` found by method
 //! lookup); that has not been tried. Faults are injected at the libc
 //! boundary by `faultshim.so` (LD_PRELOAD), which matches calls by path,
@@ -440,8 +441,9 @@ fn child(scenario: &str, path: &Path) {
 /// `ArchiveMut::open` and `Writer::open` from this process and from a second
 /// one must be refused with `InUse`; then the writer appends again. Each
 /// result is an `R` line, which `scenario_verdict` judges. The shim, when
-/// preloaded, is armed for the opens only, so `counted_calls` is what they
-/// made (the second process's count is exact; this process's includes any
+/// preloaded, is armed from tick 100 (the control, whose count must be above
+/// 0) through the opens; `counted_calls` is taken around the opens alone
+/// (the second process's count is exact; this process's includes any
 /// heartbeat the writer thread wrote meanwhile).
 fn child_refused_open(path: &Path) {
     let (archive, mut w) = match Writer::single(path, Box::new(Rows), seed("crash")) {
@@ -1456,8 +1458,9 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
     let calls = std::fs::read_to_string(&trace_log).unwrap_or_default();
     let k = calls.lines().count() as u64;
     println!("TRACE scenario={scenario} mode={mode} counted_calls={k} acked={} child_lines={:?}", t.acks.len(), t.lines);
-    // A trace-only scenario (`refused-open`) passes with no counted calls,
-    // so for it an empty trace is a result, not a shim that matched nothing.
+    // refused-open without points is not stopped here: an empty trace means
+    // the shim did not load or matched nothing, and its control_calls check
+    // fails it with that reason.
     if k == 0 && shim.exists() && !(env.trace_only && points.is_none()) {
         eprintln!("the shim counted no calls on {}: every point would pass unreached", dir.display());
         std::process::exit(2);
