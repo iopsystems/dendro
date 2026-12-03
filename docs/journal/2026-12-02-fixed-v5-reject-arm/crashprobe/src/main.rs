@@ -13,6 +13,7 @@
 //!                                    trace one run, then one child per fault point
 //!   refused-open-peer <path>         the second process of `refused-open`
 //!   convert-setup <path>             the v5 input of `convert` (run by sweep)
+//!   shimtest <dir> <shim>            check every shim class and FAULT_MODE=short (Linux)
 //!   twouser-create <path>            a finished archive, closed cleanly
 //!   twouser-resume <path> <secs>     resume it and write for <secs>
 //!   twouser-read <path> <secs>       hold one read handle, verify it in a loop
@@ -1654,6 +1655,123 @@ fn twouser_read(path: &Path, secs: u64, reopen: bool) {
     }
 }
 
+// ---------------------------------------------------------------- shim self-test
+
+/// The calls `shimtest` makes on `<dir>/st.dendro` and its names, through
+/// std and libc as v6 would, under the shim (Linux).
+#[cfg(target_os = "linux")]
+fn shimtest_child(dir: &Path) {
+    use std::os::unix::fs::FileExt;
+    use std::os::unix::io::AsRawFd;
+    let path = dir.join("st.dendro");
+    let f = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&path).expect("open");
+    let fd = f.as_raw_fd();
+    f.write_all_at(&[1u8; 8192], 0).expect("pwrite");
+    // SAFETY: plain libc calls on a descriptor this function owns.
+    unsafe {
+        say(&format!("prealloc {}", libc::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, 8192, 65536)));
+        say(&format!(
+            "punch {}",
+            libc::fallocate(fd, libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, 0, 4096)
+        ));
+        say(&format!("fdatasync {}", libc::fdatasync(fd)));
+    }
+    f.set_len(8192).expect("ftruncate");
+    f.sync_all().expect("fsync");
+    let tmp = dir.join("st.dendro.dendro-rebase");
+    std::fs::write(&tmp, b"x").expect("write tmp");
+    std::fs::rename(&tmp, dir.join("st.dendro.renamed")).expect("rename");
+    std::fs::hard_link(&path, dir.join("st.dendro.link")).expect("hard_link");
+    std::fs::remove_file(dir.join("st.dendro.link")).expect("unlink");
+    std::fs::File::open(dir).expect("open dir").sync_all().expect("fsync dir");
+    say("DONE");
+}
+
+/// Checks the shim on this host: every class and the fallocate mode appear
+/// in its log, and FAULT_MODE=short leaves half a write at the end of the
+/// file. Prints the log and one SHIMTEST line; exits 1 on a failure.
+fn shimtest(dir: &Path, shim: &Path) {
+    std::fs::create_dir_all(dir).expect("dir");
+    let dir = std::fs::canonicalize(dir).expect("canonicalize");
+    for e in std::fs::read_dir(&dir).expect("read dir").flatten() {
+        let _ = std::fs::remove_file(e.path());
+    }
+    let exe = std::env::current_exe().expect("exe");
+    let prefix = dir.join("st.dendro");
+    let log = dir.join("shimtest.log");
+    let out = Command::new(&exe)
+        .arg("shimtest-child")
+        .arg(&dir)
+        .env("LD_PRELOAD", shim)
+        .env("FAULT_PREFIX", &prefix)
+        .env("FAULT_OPS", ALL_OPS)
+        .env("FAULT_ARMED", "1")
+        .env("FAULT_AT", "0")
+        .env("FAULT_LOG", &log)
+        .output()
+        .expect("spawn");
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    print!("{text}");
+    let mut bad = Vec::new();
+    if !String::from_utf8_lossy(&out.stdout).contains("DONE") {
+        bad.push(format!("child did not finish: {:?}", String::from_utf8_lossy(&out.stderr)));
+    }
+    let want = [
+        ("pwrite ", "pwrite"),
+        ("fallocate (main) off=8192 len=65536 mode=0x1(KEEP_SIZE)", "preallocation"),
+        ("fallocate (main) off=0 len=4096 mode=0x3(PUNCH_HOLE|KEEP_SIZE)", "punch"),
+        ("fdatasync (main)", "fdatasync"),
+        ("ftruncate (main)", "ftruncate"),
+        ("fsync (main)", "fsync"),
+        ("rename .dendro-rebase", "rename"),
+        // std's hard_link is linkat on Linux, remove_file is unlink.
+        ("link (main) off=-1 len=-1 to=.link", "link or linkat"),
+        ("link .link off=-1", "unlink or unlinkat"),
+        ("fsync (dir)", "directory fsync"),
+    ];
+    for (needle, what) in want {
+        let hit = |l: &str| l.contains(needle) || l.replace("linkat ", "link ").contains(needle);
+        if !text.lines().any(hit) {
+            bad.push(format!("no {what} line ({needle})"));
+        }
+    }
+    // Short mode: the first write, a 1000-byte pwrite at 0, runs as 500
+    // bytes and the process dies.
+    let short_log = dir.join("shimtest-short.log");
+    let status = Command::new(&exe)
+        .arg("shimtest-child")
+        .arg(&dir)
+        .env("LD_PRELOAD", shim)
+        .env("FAULT_PREFIX", dir.join("short.dendro"))
+        .env("FAULT_OPS", "write")
+        .env("FAULT_ARMED", "1")
+        .env("FAULT_AT", "1")
+        .env("FAULT_MODE", "short")
+        .env("FAULT_LOG", &short_log)
+        .env("SHIMTEST_SHORT", "1")
+        .status()
+        .expect("spawn");
+    let short_text = std::fs::read_to_string(&short_log).unwrap_or_default();
+    print!("{short_text}");
+    let size = std::fs::metadata(dir.join("short.dendro")).map(|m| m.len()).unwrap_or(0);
+    use std::os::unix::process::ExitStatusExt;
+    if status.signal() != Some(libc::SIGKILL) || size != 500 || !short_text.contains("SHORT=500") {
+        bad.push(format!("short mode: signal {:?}, size {size}, log {short_text:?}", status.signal()));
+    }
+    println!("SHIMTEST ok={} {:?}", bad.is_empty(), bad);
+    if !bad.is_empty() {
+        std::process::exit(1);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn shimtest_short(dir: &Path) {
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::File::create(dir.join("short.dendro")).expect("create");
+    f.write_all_at(&[7u8; 1000], 0).expect("pwrite");
+    say("NOT KILLED");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1663,6 +1781,15 @@ fn main() {
         ["sweep", s, d, shim, pts] => sweep(s, Path::new(d), Path::new(shim), Some(pts)),
         ["refused-open-peer", p] => refused_open_peer(Path::new(p)),
         ["convert-setup", p] => convert_setup(Path::new(p)),
+        ["shimtest", d, shim] => shimtest(Path::new(d), Path::new(shim)),
+        #[cfg(target_os = "linux")]
+        ["shimtest-child", d] => {
+            if std::env::var_os("SHIMTEST_SHORT").is_some() {
+                shimtest_short(Path::new(d))
+            } else {
+                shimtest_child(Path::new(d))
+            }
+        }
         ["twouser-create", p] => twouser_create(Path::new(p)),
         ["twouser-resume", p, s] => twouser_resume(Path::new(p), s.parse().unwrap()),
         ["twouser-read", p, s] => twouser_read(Path::new(p), s.parse().unwrap(), false),
