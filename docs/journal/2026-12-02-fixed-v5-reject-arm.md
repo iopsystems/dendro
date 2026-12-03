@@ -1,7 +1,7 @@
 ---
 status: superseded
 opened: 2026-12-02
-updated: 2026-12-02
+updated: 2026-12-03
 ---
 
 # A fixed v5: what rejecting the single-file container would cost
@@ -328,7 +328,7 @@ beyond size. Under the draft's FORMAT-v6 §14.2, a v6
 build keeps writing v5 archives for the whole 6.x line, so findings 1, 2, 3,
 4, 10, 12, 14, 17 and 18 apply to that code under the draft's plan. The
 audit's Disposition left them unfixed on the premise that the SQLite path
-would be replaced. §14.2 keeps it, writes included.
+would be replaced. The draft's §14.2 kept it, writes included.
 
 ## 4. A fixed-v5 arm for the v6 measurement's criteria
 
@@ -519,14 +519,23 @@ properties only v6 has (section 3) are the whole case for it.
 
 Superseded. The costing and the Linux runs are done and stay as the record
 of where v5 fails. The owner adopted v6 on 2026-12-02, so the fixed-v5 arm
-of section 4 is not needed and the recommendation is not followed. A v6 build runs
-only v5's read open, to convert (FORMAT-v6 §14.1, §14.2). Of the section 1
-findings, only 2 and 12 reach that open, and §14.2 changes both; 17 and 18
-affect only how long the conversion's read takes.
+of section 4 is not needed and the recommendation is not followed. A v6 build opens
+a v5 file only to convert it: through `Archive::open`'s read path, or
+read-write under SQLite's exclusive lock for an in-place conversion, which
+runs recovery and a checkpoint and sets `user_version` to 1004 or 1005
+(FORMAT-v6 §14.1, §14.2). It has no v5 write path. Of the section 1
+findings, 2, 12 and the read-handle part of 1 (the close-time checkpoint a
+finished-read handle runs without `-lock`; FORMAT-v6 §14.1) reach that
+read path. §14.2 fixes 12, narrows 2 to the cases it lists, and leaves the
+close-time checkpoint as it is. 17 and 18 affect only how long the
+conversion's read takes.
 
-Decided 2026-12-03: the section 1 findings are not fixed on `main`, which
-is the v6 line. dendro 0.8.x keeps the v5 write path; a fix goes on a 0.8.x
-maintenance branch cut from v0.8.3 only if a consumer that writes v5
-archives needs another 0.8.x release. Finding 11 (Apple durability) is
-moot on `main` for the same reason; v6's choice is FORMAT-v6 §7.
+Decided (tech lead, 2026-12-03): v5's write path gets none of the section 1
+fixes on `main`, which is the v6 line. Findings 2 and 12 are handled in the
+copy-forward's read open (FORMAT-v6 §14.2). dendro 0.8.x keeps the v5 write
+path; a fix goes on a 0.8.x maintenance branch cut from v0.8.3 only if a
+consumer that writes v5 archives needs another 0.8.x release. Finding 11
+(Apple durability) is about that write path. v6's proposal, which the owner
+has not yet confirmed, is FORMAT-v6 §7 (`F_BARRIERFSYNC` per commit,
+`F_FULLFSYNC` every 10 s and at close).
 
