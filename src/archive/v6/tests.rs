@@ -1170,8 +1170,7 @@ fn readable_caller_ts(bytes: &[u8], c: &Catalog, source: u32, name: &str) -> Vec
         let Op::CallerRows { rows, .. } = &commit.ops[run.op_index as usize] else {
             panic!("a run names a CallerRows");
         };
-        let clip = entry.below_ts;
-        out.extend(rows.iter().map(|r| r.0).filter(|&ts| ts >= clip));
+        out.extend(rows.iter().map(|r| r.0).filter(|&ts| run.reads(ts)));
     }
     out
 }

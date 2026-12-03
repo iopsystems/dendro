@@ -152,7 +152,6 @@ pub(crate) fn encode_index_listing(catalog: &Catalog, live: BTreeSet<u64>) -> Ve
     for (id, name, c) in names {
         f.put_u32(id);
         f.put_str(name);
-        f.put_i64(c.below_ts);
         f.put_u32(len32(c.runs.len()));
         for r in &c.runs {
             f.put_u64(r.record);
@@ -160,6 +159,7 @@ pub(crate) fn encode_index_listing(catalog: &Catalog, live: BTreeSet<u64>) -> Ve
             f.put_i64(r.first_ts);
             f.put_i64(r.last_ts);
             f.put_u32(r.count);
+            put_opt(&mut f, r.below_ts, |o, v| o.put_i64(v));
         }
     }
     section(&mut out, CALLER_RUNS, f);
@@ -333,12 +333,16 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
             }
             CALLER_RUNS => {
                 let c = catalog.as_mut().expect("checked above");
-                let n = f.count("names", 20)?;
+                let n = f.count("names", 12)?;
                 for _ in 0..n {
                     let id = f.u32("source_id")?;
                     let name = f.string("name")?;
-                    let below_ts = f.i64("below_ts")?;
-                    let m = f.count("runs", 32)?;
+                    let m = f.count("runs", 33)?;
+                    if m == 0 {
+                        return Err(
+                            Malformed(format!("caller-row name {name:?} has no runs")).into()
+                        );
+                    }
                     let mut runs = Vec::with_capacity(m);
                     for _ in 0..m {
                         runs.push(CallerRun {
@@ -347,13 +351,16 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
                             first_ts: f.i64("first_ts")?,
                             last_ts: f.i64("last_ts")?,
                             count: f.u32("count")?,
+                            below_ts: f.opt("below_ts", |f| f.i64("below_ts"))?,
                         });
                     }
                     let source = c
                         .sources
                         .get_mut(&id)
                         .ok_or_else(|| missing("CallerRuns"))?;
-                    source.caller.insert(name, CallerName { below_ts, runs });
+                    if source.caller.insert(name, CallerName { runs }).is_some() {
+                        return Err(Malformed("a caller-row name repeated".into()).into());
+                    }
                 }
             }
             CLOCK_OFFSETS => {

@@ -97,16 +97,26 @@ pub(crate) struct CallerRun {
     pub(crate) first_ts: i64,
     pub(crate) last_ts: i64,
     pub(crate) count: u32,
+    /// The run's clip: its rows with `ts` below this are not read. Set or
+    /// raised by each `DropCallerRows` of the name that applies after the
+    /// run; `None` when none has.
+    pub(crate) below_ts: Option<i64>,
+}
+
+impl CallerRun {
+    /// Whether a read returns this run's row at `ts`.
+    pub(crate) fn reads(&self, ts: i64) -> bool {
+        self.below_ts.is_none_or(|b| ts >= b)
+    }
 }
 
 /// One caller-row name of a source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CallerName {
-    /// Rows with `ts` below this are removed. `i64::MIN` when nothing was
-    /// dropped.
-    pub(crate) below_ts: i64,
-    /// Runs in file order. A run wholly below `below_ts` is removed; a run
-    /// partly below it stays, and its rows below `below_ts` are not read.
+    /// Runs in file order. A drop removes the runs wholly below its
+    /// `below_ts` and clips the rest; a run appended after the drop is not
+    /// clipped by it, so a row below an earlier drop is read, as in v5.
+    /// A name with no runs is not held.
     pub(crate) runs: Vec<CallerRun>,
 }
 
@@ -459,19 +469,20 @@ impl Catalog {
                 rows,
             } => {
                 let source = self.source(*source_id)?;
-                let entry = source.caller.entry(name.clone()).or_insert(CallerName {
-                    below_ts: i64::MIN,
-                    runs: Vec::new(),
-                });
                 let first_ts = rows.iter().map(|r| r.0).min();
                 let last_ts = rows.iter().map(|r| r.0).max();
                 if let (Some(first_ts), Some(last_ts)) = (first_ts, last_ts) {
+                    let entry = source
+                        .caller
+                        .entry(name.clone())
+                        .or_insert(CallerName { runs: Vec::new() });
                     entry.runs.push(CallerRun {
                         record,
                         op_index: u32::try_from(op_index).expect("op count is a u32"),
                         first_ts,
                         last_ts,
                         count: u32::try_from(rows.len()).expect("row count is a u32"),
+                        below_ts: None,
                     });
                 }
             }
@@ -481,13 +492,17 @@ impl Catalog {
                 below_ts,
             } => {
                 let source = self.source(*source_id)?;
-                let entry = source.caller.entry(name.clone()).or_insert(CallerName {
-                    below_ts: i64::MIN,
-                    runs: Vec::new(),
-                });
-                entry.below_ts = entry.below_ts.max(*below_ts);
-                let below = entry.below_ts;
-                entry.runs.retain(|r| r.last_ts >= below);
+                if let Some(entry) = source.caller.get_mut(name) {
+                    for run in &mut entry.runs {
+                        run.below_ts = Some(run.below_ts.map_or(*below_ts, |b| b.max(*below_ts)));
+                    }
+                    entry
+                        .runs
+                        .retain(|r| r.below_ts.is_none_or(|b| r.last_ts >= b));
+                    if entry.runs.is_empty() {
+                        source.caller.remove(name);
+                    }
+                }
             }
             Op::ClockOffset {
                 source_id,
