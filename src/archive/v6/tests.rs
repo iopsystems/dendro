@@ -734,7 +734,9 @@ fn a_torn_record_holding_a_record_shaped_blob_ends_the_log_before_it() {
         source_id: 1,
         complete: true,
     }]);
-    let embedded = encode(Kind::Commit as u8, 99, index_at, &meta, &body);
+    // A copy of an earlier record of this archive: it names the real index
+    // and a number this log has already used.
+    let embedded = encode(Kind::Commit as u8, 2, index_at, &meta, &body);
     w.commit(&[Op::CallerRows {
         source_id: 1,
         name: "copy".into(),
@@ -887,4 +889,79 @@ fn a_header_with_a_non_zero_reserved_field_is_an_unsupported_feature() {
     bytes[HEADER_OFFSET as usize..header.end() as usize].copy_from_slice(&rebuilt);
     let err = open(&bytes[..], "reserved").unwrap_err();
     assert!(matches!(err, Error::UnsupportedFeature { .. }), "{err}");
+}
+
+// A flipped bit in a complete middle record's `body_len` makes its head
+// claim an extent past the last record. The last record names the same
+// index and a later number, so the gap is damage: open reports `Corrupt`
+// and the writer refuses, rather than ending the log early and truncating
+// the commits after it.
+#[test]
+fn a_damaged_length_in_a_middle_record_is_corrupt_and_nothing_is_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    for id in 1..=4 {
+        w.commit(&[add_source(id)]).unwrap();
+    }
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let second = records(&bytes)[3].clone();
+    // The high byte of `body_len`, the head's last 8 bytes.
+    bytes[(second.offset + HEAD_LEN - 1) as usize] ^= 0x01;
+    std::fs::write(&path, &bytes).unwrap();
+    let err = log::open_path(&path).unwrap_err();
+    assert!(matches!(err, Error::Corrupt { .. }), "{err}");
+    assert!(LogWriter::open(&path, Faults::none()).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+// A torn tail can hold a fake tail that points at a real record's start
+// with the wrong length. The search must still take that record as the
+// candidate at its true end.
+#[test]
+fn a_fake_tail_pointing_at_a_real_record_does_not_hide_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.write_index().unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let index = records(&bytes).pop().unwrap();
+    assert_eq!(index.head.kind, Kind::Index as u8);
+    bytes.extend_from_slice(&[0u8; 16]);
+    let fake_end = (bytes.len() + 16) as u64;
+    bytes.extend_from_slice(&(fake_end - index.offset).to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&super::record::END_SYNC.to_le_bytes());
+    let opened = open(&bytes[..], "fake tail").unwrap();
+    assert_eq!(opened.catalog, held);
+    assert_eq!(opened.end, index.end());
+}
+
+// §2.2: a record whose checksums match but whose meta names a blob outside
+// its body is not valid. As the final record it is the end of the log.
+#[test]
+fn a_final_record_with_a_blob_outside_its_body_ends_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let held = w.catalog().clone();
+    let at = w.end();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let index_at = records(&bytes)[1].offset;
+    let (meta, body) = super::ops::encode_commit(&[Op::CallerRows {
+        source_id: 1,
+        name: "n".into(),
+        rows: vec![(1, vec![7u8; 16])],
+    }]);
+    // The body is one byte short of what the blob names.
+    bytes.extend(encode(Kind::Commit as u8, 3, index_at, &meta, &body[..15]));
+    let opened = open(&bytes[..], "short body").unwrap();
+    assert_eq!(opened.catalog, held);
+    assert_eq!(opened.end, at);
 }

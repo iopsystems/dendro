@@ -300,10 +300,18 @@ fn find_candidate<R: ReadAt + ?Sized>(
                 // A start already found invalid is not read again: hostile
                 // bytes can point many `end_sync`s at one large fake head.
                 if let Some(start) = e.checked_sub(record_len) {
-                    if record_len > 0 && start >= header_end && tried.insert(start) {
-                        if let Some(f) = read_framed(r, start, len).map_err(|e| io_err(what, e))? {
-                            if f.end() == e {
-                                return Ok(Some(f));
+                    // Only an invalid start is remembered: a valid record
+                    // whose end is not `e` is still the candidate at its
+                    // own end.
+                    if record_len > 0 && start >= header_end && !tried.contains(&start) {
+                        match read_framed(r, start, len).map_err(|e| io_err(what, e))? {
+                            Some(f) if !meta_holds_its_layout(&f) => {
+                                tried.insert(start);
+                            }
+                            Some(f) if f.end() == e => return Ok(Some(f)),
+                            Some(_) => {}
+                            None => {
+                                tried.insert(start);
                             }
                         }
                     }
@@ -331,12 +339,22 @@ fn read_next<R: ReadAt + ?Sized>(
         return Ok(None);
     };
     let f = read_framed(r, offset, len).map_err(|e| io_err(what, e))?;
-    Ok(f.filter(|f| f.head.number == number && !matches!(decode(f), Err(DecodeError::Invalid(_)))))
+    Ok(f.filter(|f| f.head.number == number && meta_holds_its_layout(f)))
+}
+
+/// The rest of §2.2's validity after the framing: the meta holds its kind's
+/// layout and every blob lies inside the body. A feature this build does
+/// not implement is not invalid; it is refused when the record is used.
+fn meta_holds_its_layout(f: &Framed) -> bool {
+    !matches!(decode(f), Err(DecodeError::Invalid(_)))
 }
 
 /// Whether the bytes at `at` begin a record head whose declared extent
-/// reaches past `beyond`: a record torn after its head was written, whose
-/// body may hold record-shaped bytes.
+/// reaches past `beyond` and past the end of the file: an append cut off by
+/// a crash, whose body may hold record-shaped bytes. The head is not
+/// covered by a checksum until the meta is whole, so a complete record with
+/// a damaged length can look the same; the caller also requires that the
+/// candidate does not continue the log after `at`.
 fn torn_record_spans<R: ReadAt + ?Sized>(r: &R, at: u64, len: u64, beyond: u64) -> bool {
     let mut head = [0u8; HEAD_LEN as usize];
     if at.checked_add(HEAD_LEN).is_none_or(|e| e > len) || r.read_exact_at(&mut head, at).is_err() {
@@ -345,7 +363,7 @@ fn torn_record_spans<R: ReadAt + ?Sized>(r: &R, at: u64, len: u64, beyond: u64) 
     Head::decode(&head)
         .and_then(|h| Layout::of(h.meta_len, h.body_len))
         .and_then(|l| at.checked_add(l.record_len))
-        .is_some_and(|end| end > beyond)
+        .is_some_and(|end| end > beyond && end > len)
 }
 
 /// Read every blob of a commit's body and check its CRC (§2.4: the final
@@ -460,12 +478,18 @@ fn attempt<R: ReadAt + ?Sized>(
             }
             match read_next(r, what, at, len, prev.head.number)? {
                 Some(f) => records.push(f),
-                // A record torn after its head, whose body holds a
-                // record-shaped candidate: the log ends before it. §4.2 does
-                // not name this case; restarting would fail the same way on
-                // every attempt and leave the file unopenable by the writer
-                // that must truncate it.
-                None if torn_record_spans(r, at, len, cand.offset) => {
+                // A record cut off by the end of the file, whose body holds
+                // a record-shaped candidate: the log ends before it. §4.2
+                // does not name this case; restarting would fail the same way
+                // on every attempt and leave the file unopenable by the
+                // writer that must truncate it. A candidate that names this
+                // index and a number past the missing record's is a later
+                // record of this log, so the gap is damage, never a torn
+                // append, and open restarts and reports it.
+                None if torn_record_spans(r, at, len, cand.offset)
+                    && !(cand.head.index_offset == index_at
+                        && cand.head.number > prev.head.number.saturating_add(1)) =>
+                {
                     search_end = at;
                     continue 'search;
                 }
