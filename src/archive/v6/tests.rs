@@ -1322,6 +1322,20 @@ fn records_after_an_index_punched_under_the_open_restart_it_and_never_end_the_lo
     };
     assert_eq!(open(&racing, "racing").unwrap().catalog, held);
 
+    // With the create index punched too, no candidate the first attempt
+    // finds lands. The search reaches the header having set candidates
+    // aside, so it restarts rather than failing.
+    let mut all_punched = bytes.clone();
+    let create_index = records(&bytes)[1].clone();
+    assert_eq!(create_index.head.kind, Kind::Index as u8);
+    all_punched[create_index.offset as usize..create_index.end() as usize].fill(0);
+    let racing = Stale {
+        bytes: &all_punched,
+        short,
+        stale: std::cell::Cell::new(2),
+    };
+    assert_eq!(open(&racing, "racing").unwrap().catalog, held);
+
     std::fs::write(&path, &bytes[..short as usize]).unwrap();
     let err = log::open_path(&path).unwrap_err();
     assert!(matches!(err, Error::Corrupt { .. }), "{err}");
@@ -1523,6 +1537,31 @@ fn a_torn_record_holding_a_copy_of_this_file_ends_the_log_before_it() {
         &bytes[container.body_start() as usize..][..copy.len()],
         &copy[..]
     );
+    zero_head(&path, &mut bytes, &container);
+    assert_log_ends_before(&path, &before, &container);
+}
+
+// §4.2: a torn final record whose blob holds another archive's index
+// record, numbered past this log. It anchors itself in the gap after the
+// end of this log, but its `file_uuid` is another file's, so it is not a
+// later record of this log and the log ends before the torn record.
+#[test]
+fn a_torn_record_holding_another_archives_index_ends_the_log_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let other_path = dir.path().join("other.dendro");
+    let mut other = LogWriter::create(&other_path, Faults::none()).unwrap();
+    for id in 1..=6 {
+        other.commit(&[add_source(id)]).unwrap();
+    }
+    other.write_index().unwrap();
+    drop(other);
+    let other_bytes = std::fs::read(&other_path).unwrap();
+    let foreign = records(&other_bytes).pop().unwrap();
+    assert_eq!(foreign.head.kind, Kind::Index as u8);
+    let foreign_bytes = other_bytes[foreign.offset as usize..foreign.end() as usize].to_vec();
+    let path = archive_path(&dir);
+    let (mut bytes, before, container, _) = with_container(&path, |_, _| foreign_bytes.clone());
+    assert!(foreign.head.number > container.head.number);
     zero_head(&path, &mut bytes, &container);
     assert_log_ends_before(&path, &before, &container);
 }
