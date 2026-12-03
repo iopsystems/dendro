@@ -1,28 +1,36 @@
-//! Crash and fault probe for the storage audit's uncovered cases.
+//! Crash and fault probe for the storage audit's uncovered cases, and the
+//! harness for the container entry's Gate 1.
 //!
 //! Written against dendro's public `Writer` and `Archive` API only, so the
-//! same driver runs against any container behind that API (a v6 prototype
-//! selected at create, as the container entry's criteria plan). Faults are injected at
-//! the libc boundary by `faultshim.so` (LD_PRELOAD), which does not know
-//! which container is writing.
+//! same driver runs against any container behind that API (v5 at `main`,
+//! v6 once it lands). Faults are injected at the libc boundary by
+//! `faultshim.so` (LD_PRELOAD), which does not know which container is
+//! writing.
 //!
 //! Subcommands:
 //!   child <scenario> <path>          the writer under test (run by sweep)
 //!   sweep <scenario> <dir> <shim> [points]
 //!                                    trace one run, then one child per fault point
+//!   refused-open-peer <path>         the second process of `refused-open`
+//!   convert-setup <path>             the v5 input of `convert` (run by sweep)
 //!   twouser-create <path>            a finished archive, closed cleanly
 //!   twouser-resume <path> <secs>     resume it and write for <secs>
 //!   twouser-read <path> <secs>       hold one read handle, verify it in a loop
 //!   twouser-reopen <path> <secs>     a fresh read handle per iteration
 //!
-//! Scenarios: create, seal, checkpoint, vacuum, ioerr. Fault placement comes from the
-//! shim's environment (faultshim.c); sweep sets it per scenario, and the
-//! environment variables FAULT_MODE, FAULT_OPS and FAULT_FILES, when set,
-//! override the scenario's defaults. CRASHPROBE_MUTATE=drop-wal deletes the
-//! `-wal` after each kill, so the check must report missing rows: the test
-//! that the check can fail. CRASHPROBE_MUTATE=cover inserts a segment over
-//! live rows without deleting them (a half-applied seal), so the check must
-//! report covered WAL rows.
+//! Scenarios: create, seal, checkpoint, vacuum, ioerr (the fixed-v5 entry's
+//! section 2); refused-open, addresume, tick2 (Gate 1 rows F1, F8, F13; they
+//! run on v5 and v6); index, punch, rebase, convert (Gate 1 rows L2, L3, L4,
+//! C1 (k); sweep refuses them unless a fresh archive sniffs as
+//! `Stamped { version: 6 }`). The README says what each one does and checks.
+//!
+//! Fault placement comes from the shim's environment (faultshim.c); sweep
+//! sets it per scenario, and the environment variables FAULT_MODE,
+//! FAULT_OPS and FAULT_FILES, when set, override the scenario's defaults.
+//! CRASHPROBE_MUTATE=drop-wal deletes the `-wal` after each kill, so the
+//! check must report missing rows: the test that the check can fail.
+//! CRASHPROBE_MUTATE=cover inserts a segment over live rows without deleting
+//! them (a half-applied seal), so the check must report covered WAL rows.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write as _};
@@ -30,13 +38,108 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use dendro::archive::{Archive, ArchiveMut, Depth, SourceMeta, WalRow};
+use dendro::archive::{Archive, ArchiveMut, Depth, Sniff, SourceMeta, WalRow};
 use dendro::read;
 use dendro::segment::{EncodeContext, EncodeResult, Segment, SegmentEncoder};
 use dendro::writer::{SourceWriter, Writer};
 
 const STREAMS: usize = 4;
 const ROW_BYTES: usize = 1925;
+
+/// `Rows` with a version, so `add_source` records the `encoder` key
+/// (`addresume` checks it). A separate type so that the other scenarios make
+/// the same calls they made at fd5f378, where the `targeted` points came from.
+struct VRows;
+
+impl SegmentEncoder for VRows {
+    fn encode(&self, ctx: &EncodeContext<'_>, rows: &[WalRow]) -> EncodeResult {
+        Rows.encode(ctx, rows)
+    }
+    fn version(&self) -> Option<&str> {
+        Some("crashprobe-rows-1")
+    }
+}
+
+// ---------------------------------------------------------------- errors
+
+/// The variant name of a dendro error. Matched by name, not by pattern, so
+/// the probe compiles against v5, which has no `Evicted` or `Corrupt`.
+fn variant(e: &dendro::Error) -> String {
+    let d = format!("{e:?}");
+    d.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_string()
+}
+
+/// Fallback for builds whose `Archive` has no `refresh` (v5, where every
+/// read is its own transaction and sees the newest commit).
+trait RefreshFallback {
+    #[allow(dead_code)]
+    fn refresh(&mut self) -> dendro::Result<()>;
+}
+
+impl RefreshFallback for Archive {
+    fn refresh(&mut self) -> dendro::Result<()> {
+        Ok(())
+    }
+}
+
+/// v6's `Archive::refresh` where the build has one, else the no-op above.
+/// `(*db).refresh()` starts method lookup at `Archive`; at each autoref step
+/// an inherent method is chosen before a trait method, and the fallback
+/// takes `&mut self`, so an inherent `refresh(&self)` or `refresh(&mut self)`
+/// wins over it.
+fn refresh(db: &mut Archive) -> dendro::Result<()> {
+    #[allow(clippy::needless_question_mark)]
+    let r = (*db).refresh().map(|_| ());
+    r
+}
+
+/// Run a read; on `Error::Evicted`, refresh and run it again, up to three
+/// times. `retries` counts the refreshes.
+fn retrying<T>(
+    db: &mut Archive,
+    retries: &mut usize,
+    mut f: impl FnMut(&Archive) -> dendro::Result<T>,
+) -> dendro::Result<T> {
+    let mut tries = 0;
+    loop {
+        match f(db) {
+            Err(e) if variant(&e) == "Evicted" && tries < 3 => {
+                tries += 1;
+                *retries += 1;
+                refresh(db)?;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// `Error::InUse` is the refusal rows F1 expects; anything else is reported.
+fn refusal<T>(r: dendro::Result<T>) -> String {
+    match r {
+        Ok(_) => "ADMITTED".to_string(),
+        Err(e) if variant(&e) == "InUse" => "refused-InUse".to_string(),
+        Err(e) => format!("error-{}: {e}", variant(&e)),
+    }
+}
+
+fn version_of(path: &Path) -> String {
+    match dendro::archive::sniff(path) {
+        Ok(Sniff::Stamped { version }) => format!("v{version}"),
+        Ok(other) => format!("{other:?}"),
+        Err(e) => format!("sniff error: {e}"),
+    }
+}
+
+fn is_v6(path: &Path) -> bool {
+    matches!(dendro::archive::sniff(path), Ok(Sniff::Stamped { version: 6 }))
+}
+
+fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64
+}
 
 /// Rows laid end to end: ts (i64 LE), length (u32 LE), bytes.
 struct Rows;
@@ -134,6 +237,24 @@ fn shim_arm(on: bool) {
     }
 }
 
+/// The shim's count of calls so far, or `None` when it is not preloaded.
+fn shim_count() -> Option<i64> {
+    let name = c"faultshim_count";
+    // SAFETY: as in `shim_arm`; the symbol is `long faultshim_count(void)`.
+    unsafe {
+        let f = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+        if f.is_null() {
+            return None;
+        }
+        let f: extern "C" fn() -> libc::c_long = std::mem::transmute(f);
+        Some(f() as i64)
+    }
+}
+
+fn fmt_count(c: Option<i64>) -> String {
+    c.map_or("n/a".to_string(), |c| c.to_string())
+}
+
 // ---------------------------------------------------------------- the child
 
 fn say(line: &str) {
@@ -171,6 +292,14 @@ fn wait_forever(archive: Writer, w: SourceWriter) -> ! {
 }
 
 fn child(scenario: &str, path: &Path) {
+    match scenario {
+        "refused-open" => return child_refused_open(path),
+        "addresume" => return child_addresume(path),
+        "tick2" => return child_tick2(path),
+        "convert" => return child_convert(path),
+        "rebase" => return child_rebase(path),
+        _ => {}
+    }
     let (archive, mut w) = match Writer::single(path, Box::new(Rows), seed("crash")) {
         Ok(x) => x,
         Err(e) => {
@@ -261,10 +390,372 @@ fn child(scenario: &str, path: &Path) {
             say("DONE");
             std::process::exit(0);
         }
+        // Row L2: `checkpoint` with every file counted, since every v6 write
+        // is to the archive file. Armed from after the create, so the window
+        // holds every `Index` the cadence writes.
+        "index" => {
+            shim_arm(true);
+            for ts in 1..=3000 {
+                commit(&mut w, ts);
+                if ts % 500 == 0 {
+                    let _ = w.seal(all_streams());
+                }
+            }
+            shim_arm(false);
+        }
+        // Row L3: `vacuum`'s eviction, armed through the 20 ticks after it
+        // so the window holds the `Index` after the eviction commit and the
+        // punches that follow it. The shim logs each `fallocate` mode.
+        "punch" => {
+            for ts in 1..=1000 {
+                commit(&mut w, ts);
+                if ts % 100 == 0 {
+                    let _ = w.seal(all_streams());
+                }
+            }
+            let _ = w.sync();
+            shim_arm(true);
+            match w.evict_before(901).and_then(|e| w.sync().map(|()| e)) {
+                Ok(e) => say(&format!("E segments={} wal_rows={}", e.segments, e.wal_rows)),
+                Err(e) => say(&format!("X evict {e}")),
+            }
+            for ts in 1001..=1020 {
+                commit(&mut w, ts);
+            }
+            shim_arm(false);
+        }
         other => panic!("unknown scenario {other}"),
     }
     say("DONE");
     wait_forever(archive, w);
+}
+
+/// Row F1. A writer appends; a thread of the same process opens and closes
+/// the archive with `std::fs::File`, `sniff` and `Archive::open`; then
+/// `ArchiveMut::open` and `Writer::open` from this process and from a second
+/// one must be refused with `InUse`; then the writer appends again. Each
+/// result is an `R` line, which `scenario_verdict` judges. The shim, when
+/// preloaded, is armed for the opens only, so `counted_calls` is what they
+/// made (the second process's count is exact; this process's includes any
+/// heartbeat the writer thread wrote meanwhile).
+fn child_refused_open(path: &Path) {
+    let (archive, mut w) = match Writer::single(path, Box::new(Rows), seed("crash")) {
+        Ok(x) => x,
+        Err(e) => {
+            say(&format!("X create {e}"));
+            say("DONE");
+            std::process::exit(0);
+        }
+    };
+    for ts in 1..=100 {
+        commit(&mut w, ts);
+    }
+    shim_arm(true);
+    let before = shim_count();
+    let p = path.to_path_buf();
+    let (f, s, a) = std::thread::spawn(move || {
+        let f = std::fs::File::open(&p).map(drop).map_err(|e| e.to_string());
+        let s = dendro::archive::sniff(&p).map(|s| format!("{s:?}")).map_err(|e| e.to_string());
+        let a = Archive::open(&p).map(drop).map_err(|e| e.to_string());
+        (f, s, a)
+    })
+    .join()
+    .expect("thread");
+    let show = |r: Result<String, String>| match r {
+        Ok(v) => format!("ok {v}"),
+        Err(e) => format!("error {e}"),
+    };
+    say(&format!("R thread file-open-close {}", show(f.map(|()| String::new()))));
+    say(&format!("R thread sniff {}", show(s)));
+    say(&format!("R thread archive-open-close {}", show(a.map(|()| String::new()))));
+    say(&format!("R same-process archivemut-open {}", refusal(ArchiveMut::open(path))));
+    say(&format!("R same-process writer-open {}", refusal(Writer::open(path, Box::new(Rows)))));
+    let after = shim_count();
+    say(&format!(
+        "R same-process counted_calls {}",
+        fmt_count(after.zip(before).map(|(a, b)| a - b))
+    ));
+    shim_arm(false);
+    let exe = std::env::current_exe().expect("exe");
+    match Command::new(exe).arg("refused-open-peer").arg(path).env("FAULT_AT", "0").output() {
+        Ok(out) => {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                say(line);
+            }
+        }
+        Err(e) => say(&format!("R second-process spawn error {e}")),
+    }
+    for ts in 101..=200 {
+        commit(&mut w, ts);
+    }
+    say("DONE");
+    wait_forever(archive, w);
+}
+
+/// The second process of `refused-open`: two writing opens, which must be
+/// refused, and the shim's count of calls they made on the archive's files.
+fn refused_open_peer(path: &Path) {
+    shim_arm(true);
+    let before = shim_count();
+    say(&format!("R second-process archivemut-open {}", refusal(ArchiveMut::open(path))));
+    say(&format!("R second-process writer-open {}", refusal(Writer::open(path, Box::new(Rows)))));
+    let after = shim_count();
+    shim_arm(false);
+    say(&format!(
+        "R second-process counted_calls {}",
+        fmt_count(after.zip(before).map(|(a, b)| a - b))
+    ));
+}
+
+/// Row F8. A source with 50 ticks is finalized; then, armed, `add_source` of
+/// a second source and `resume_source` of the first, each followed by a
+/// barrier, then 10 ticks on the resumed source. `check_addresume` judges the
+/// sources after each kill.
+fn child_addresume(path: &Path) {
+    let setup = (|| -> dendro::Result<(Writer, i64)> {
+        let mut archive = Writer::create(path, Box::new(VRows))?;
+        let mut w = archive.add_source(seed("crash"))?;
+        for ts in 1..=50 {
+            commit(&mut w, ts);
+        }
+        let id = w.source_id();
+        w.finalize((50, 0))?;
+        archive.commits_for_test(); // a barrier: the finalize has committed
+        Ok((archive, id))
+    })();
+    let (mut archive, id) = match setup {
+        Ok(x) => x,
+        Err(e) => {
+            say(&format!("X setup {e}"));
+            say("DONE");
+            std::process::exit(0);
+        }
+    };
+    say("FINALIZED");
+    shim_arm(true);
+    say("PHASE add");
+    let added = match archive.add_source(seed("added")) {
+        Ok(mut a) => {
+            let _ = a.sync();
+            say("ADDED");
+            Some(a)
+        }
+        Err(e) => {
+            say(&format!("X add {e}"));
+            None
+        }
+    };
+    say("PHASE resume");
+    let resumed = match archive.resume_source(id, now_ns()) {
+        Ok((mut r, last)) => {
+            let _ = r.sync();
+            say(&format!("RESUMED last={last:?}"));
+            Some(r)
+        }
+        Err(e) => {
+            say(&format!("X resume {e}"));
+            None
+        }
+    };
+    shim_arm(false);
+    std::mem::forget(added);
+    let Some(mut r) = resumed else {
+        say("DONE");
+        std::mem::forget(archive);
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    };
+    for ts in 51..=60 {
+        commit(&mut r, ts);
+    }
+    say("DONE");
+    wait_forever(archive, r);
+}
+
+/// Bytes of the archive and of its `-wal` (v5's sidecar), for the
+/// unknown-source half of `tick2`.
+fn sizes(path: &Path) -> (u64, u64) {
+    let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    (len(path), len(Path::new(&wal)))
+}
+
+/// Row F13. Two sources; 10 two-source ticks, then, armed, 50 more through
+/// `Writer::wal_tick` (ts 11 to 60), each acknowledged by a `sync`. Then,
+/// unarmed, a tick at ts 61 naming the first source and a source id the
+/// archive does not hold: it must write nothing, and an error must name the
+/// unknown id. The `U` line reports it; `scenario_verdict` judges it.
+fn child_tick2(path: &Path) {
+    let setup = (|| -> dendro::Result<_> {
+        let mut archive = Writer::create(path, Box::new(Rows))?;
+        let a = archive.add_source(seed("crash"))?;
+        let b = archive.add_source(seed("crash2"))?;
+        Ok((archive, a, b))
+    })();
+    let (mut archive, mut a, b) = match setup {
+        Ok(x) => x,
+        Err(e) => {
+            say(&format!("X create {e}"));
+            say("DONE");
+            std::process::exit(0);
+        }
+    };
+    let (ia, ib) = (a.source_id(), b.source_id());
+    // The checker's mutation test: each source's rows as their own commit
+    // (what v5's per-source fallback does), and the last tick's second half
+    // never sent, so `check_tick2` must report a torn tick.
+    let split = std::env::var("CRASHPROBE_MUTATE").as_deref() == Ok("tick2-split");
+    let mut b = b;
+    let mut two = |archive: &mut Writer, a: &mut SourceWriter, ts: i64| -> bool {
+        if split {
+            let first = a.wal(tick(ts)).and_then(|()| a.sync());
+            let second = if ts == TICK2_LAST { Ok(()) } else { b.wal(tick(ts)).and_then(|()| b.sync()) };
+            return match first.and(second) {
+                Ok(()) => {
+                    say(&format!("C {ts}"));
+                    true
+                }
+                Err(e) => {
+                    say(&format!("X {ts} split {e}"));
+                    false
+                }
+            };
+        }
+        if let Err(e) = archive.wal_tick(vec![(ia, tick(ts)), (ib, tick(ts))]) {
+            say(&format!("X {ts} wal_tick {e}"));
+            return false;
+        }
+        match a.sync() {
+            Ok(()) => {
+                say(&format!("C {ts}"));
+                true
+            }
+            Err(e) => {
+                say(&format!("X {ts} sync {e}"));
+                false
+            }
+        }
+    };
+    for ts in 1..=10 {
+        two(&mut archive, &mut a, ts);
+    }
+    shim_arm(true);
+    for ts in 11..=TICK2_LAST {
+        two(&mut archive, &mut a, ts);
+    }
+    shim_arm(false);
+    // The unknown source.
+    let unknown = ia.max(ib) + 1000;
+    let before = sizes(path);
+    let queued = archive.wal_tick(vec![(ia, tick(TICK2_LAST + 1)), (unknown, tick(TICK2_LAST + 1))]);
+    let synced = a.sync();
+    let after = sizes(path);
+    let written = match Archive::open(path) {
+        Ok(db) => all_streams()
+            .iter()
+            .map(|s| {
+                db.live_wal(ia, s)
+                    .map(|rows| rows.iter().filter(|r| r.ts == TICK2_LAST + 1).count())
+                    .unwrap_or(0)
+            })
+            .sum::<usize>()
+            .to_string(),
+        Err(e) => format!("open-error({e})"),
+    };
+    let err = match (&queued, &synced) {
+        (Err(e), _) | (Ok(()), Err(e)) => e.to_string(),
+        (Ok(()), Ok(())) => String::new(),
+    };
+    let names = !err.is_empty() && err.contains(&unknown.to_string());
+    say(&format!(
+        "U unknown={unknown} wal_tick={} sync={} error_names_source={names} known_rows_written={written} \
+         size_before={} size_after={} wal_before={} wal_after={} format={}",
+        if queued.is_ok() { "ok" } else { "err" },
+        if synced.is_ok() { "ok" } else { "err" },
+        before.0,
+        after.0,
+        before.1,
+        after.1,
+        version_of(path),
+    ));
+    if !err.is_empty() {
+        say(&format!("U error: {err}"));
+    }
+    drop(two);
+    std::mem::forget(b);
+    say("DONE");
+    wait_forever(archive, a);
+}
+
+const TICK2_LAST: i64 = 60;
+
+/// Row L4. 1,000 ticks sealed every 100, `evict_before(801)` (eight of ten
+/// segments dead), finalize, then, armed, the join, at which v6 rebases a
+/// file whose dead bytes exceed 25% (FORMAT-v6 §10.6).
+fn child_rebase(path: &Path) {
+    let (mut archive, mut w) = match Writer::single(path, Box::new(Rows), seed("crash")) {
+        Ok(x) => x,
+        Err(e) => {
+            say(&format!("X create {e}"));
+            say("DONE");
+            std::process::exit(0);
+        }
+    };
+    for ts in 1..=1000 {
+        commit(&mut w, ts);
+        if ts % 100 == 0 {
+            let _ = w.seal(all_streams());
+        }
+    }
+    match w.evict_before(801).and_then(|e| w.sync().map(|()| e)) {
+        Ok(e) => say(&format!("E segments={} wal_rows={}", e.segments, e.wal_rows)),
+        Err(e) => say(&format!("X evict {e}")),
+    }
+    if let Err(e) = w.finalize((1000, 0)) {
+        say(&format!("X finalize {e}"));
+    }
+    shim_arm(true);
+    match archive.join() {
+        Ok(()) => say("J ok"),
+        Err(e) => say(&format!("J err {e}")),
+    }
+    shim_arm(false);
+    say("DONE");
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+/// The input of `convert`: a finished archive written as v5 (sweep runs this
+/// with `DENDRO_FORMAT=5`), 400 ticks sealed every 100 and 50 live.
+fn convert_setup(path: &Path) {
+    let (archive, mut w) = Writer::single(path, Box::new(Rows), seed("crash")).expect("create");
+    for ts in 1..=450 {
+        commit(&mut w, ts);
+        if ts % 100 == 0 {
+            w.seal(all_streams()).expect("seal");
+        }
+    }
+    archive.finalize_single(w, (450, 0)).expect("finalize");
+    say(&format!("FORMAT {}", version_of(path)));
+}
+
+/// Row C1 (k): armed, an in-place conversion (`ArchiveMut::open` of the v5
+/// input sweep copied to `path`), then drop.
+fn child_convert(path: &Path) {
+    shim_arm(true);
+    let r = ArchiveMut::open(path).map(drop);
+    shim_arm(false);
+    match r {
+        Ok(()) => say(&format!("CONVERTED format={}", version_of(path))),
+        Err(e) => say(&format!("X convert {e}")),
+    }
+    say("DONE");
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
 }
 
 // ---------------------------------------------------------------- check
@@ -275,14 +766,37 @@ struct Read {
     bad_content: usize,
     live_rows: usize,
     errors: Vec<String>,
+    /// Reads that returned `Error::Evicted` and were retried after a refresh.
+    evicted_retries: usize,
+    /// Reads that returned `Error::Corrupt` (also in `errors`, so a failure).
+    corrupt: usize,
+    /// Reads that still returned `Error::Evicted` after three refreshes (in
+    /// `errors`).
+    evicted: usize,
 }
 
-fn collect(db: &Archive, source: &str) -> Read {
+impl Read {
+    fn fail(&mut self, what: String, e: &dendro::Error) {
+        match variant(e).as_str() {
+            "Corrupt" => self.corrupt += 1,
+            "Evicted" => self.evicted += 1,
+            _ => {}
+        }
+        self.errors.push(format!("{what}: {}: {e}", variant(e)));
+    }
+}
+
+/// Every row of the source labelled `source`, segments and live rows. A read
+/// that returns `Error::Evicted` (v6, under a live writer) is retried after a
+/// `refresh`; `Error::Corrupt` and any other error is recorded in `errors`.
+fn collect(db: &mut Archive, source: &str) -> Read {
     let mut out = Read::default();
-    let sources = match read::catalog(db) {
+    let mut retries = 0;
+    let sources = match retrying(db, &mut retries, |db| read::catalog(db)) {
         Ok(s) => s,
         Err(e) => {
-            out.errors.push(format!("catalog: {e}"));
+            out.fail("catalog".to_string(), &e);
+            out.evicted_retries = retries;
             return out;
         }
     };
@@ -292,8 +806,8 @@ fn collect(db: &Archive, source: &str) -> Read {
         }
         for st in &src.streams {
             let k: usize = st.name.trim_start_matches('s').parse().unwrap_or(99);
-            let entry = out.rows.entry(st.name.clone()).or_default();
-            match db.read_segments(src.id, &st.name) {
+            let mut got = Vec::new();
+            match retrying(db, &mut retries, |db| db.read_segments(src.id, &st.name)) {
                 Ok(segs) => {
                     for seg in segs {
                         match decode(&seg.bytes) {
@@ -305,29 +819,31 @@ fn collect(db: &Archive, source: &str) -> Read {
                                     if b != row_bytes(k, ts) {
                                         out.bad_content += 1;
                                     }
-                                    entry.push(ts);
+                                    got.push(ts);
                                 }
                             }
                             Err(e) => out.errors.push(format!("{} seg {}: {e}", st.name, seg.seq)),
                         }
                     }
                 }
-                Err(e) => out.errors.push(format!("segments {}: {e}", st.name)),
+                Err(e) => out.fail(format!("segments {}", st.name), &e),
             }
-            match db.live_wal(src.id, &st.name) {
+            match retrying(db, &mut retries, |db| db.live_wal(src.id, &st.name)) {
                 Ok(rows) => {
                     out.live_rows += rows.len();
                     for r in rows {
                         if r.row != row_bytes(k, r.ts) {
                             out.bad_content += 1;
                         }
-                        entry.push(r.ts);
+                        got.push(r.ts);
                     }
                 }
-                Err(e) => out.errors.push(format!("live {}: {e}", st.name)),
+                Err(e) => out.fail(format!("live {}", st.name), &e),
             }
+            out.rows.entry(st.name.clone()).or_default().extend(got);
         }
     }
+    out.evicted_retries = retries;
     out
 }
 
@@ -341,13 +857,17 @@ fn problems(db: &Archive, depth: Depth) -> String {
 
 /// What a fault left: recover, verify, compare with the acknowledged ticks,
 /// and check that the next writer can append. One line of `key=value`.
-fn check(path: &Path, acks: &BTreeSet<i64>, cutoff: i64) -> (bool, String) {
+fn check(scenario: &str, path: &Path, acks: &BTreeSet<i64>, cutoff: i64) -> (bool, String) {
     let mut notes = Vec::new();
     let mut ok = true;
+    let mut corrupt = 0;
+    let mut evicted_retries = 0;
     // 1. A read-only open, before anything recovers the file.
     let (ro_rows, ro_verify) = match Archive::open(path) {
-        Ok(db) => {
-            let r = collect(&db, "crash");
+        Ok(mut db) => {
+            let r = collect(&mut db, "crash");
+            corrupt += r.corrupt;
+            evicted_retries += r.evicted_retries;
             (Some(r.rows), problems(&db, Depth::Quick))
         }
         Err(e) => (None, format!("open error: {e}")),
@@ -363,12 +883,28 @@ fn check(path: &Path, acks: &BTreeSet<i64>, cutoff: i64) -> (bool, String) {
     // 3. Read again, with the full check. `hidden` counts WAL rows the file
     // holds that no reader sees because a segment covers them: rows a seal
     // should have deleted in its own transaction (a half-applied seal).
+    let mut extra_check = String::new();
     let (rows, full_verify, bad, errs, hidden) = match Archive::open(path) {
-        Ok(db) => {
-            let r = collect(&db, "crash");
-            let live: usize = r.live_rows;
+        Ok(mut db) => {
+            let r = collect(&mut db, "crash");
+            corrupt += r.corrupt;
+            evicted_retries += r.evicted_retries;
+            // Live rows every source returns, against the WAL rows `verify`
+            // says the file holds (v5). Every source, not only "crash":
+            // `tick2` and `addresume` write more than one.
+            let live: usize = live_rows_all(&mut db).unwrap_or(r.live_rows);
             let held = db.verify(Depth::Quick).map(|rep| rep.wal_rows).unwrap_or(usize::MAX);
             let hidden = held.saturating_sub(live) as i64;
+            // The scenario's own check of the recovered archive.
+            let (extra_ok, line) = match scenario {
+                "addresume" => check_addresume(&db),
+                "tick2" => check_tick2(&mut db, acks),
+                _ => (true, String::new()),
+            };
+            if !extra_ok {
+                ok = false;
+            }
+            extra_check = line;
             (r.rows, problems(&db, Depth::Full), r.bad_content, r.errors, hidden)
         }
         Err(e) => (BTreeMap::new(), format!("open error: {e}"), 0, vec![], -1),
@@ -445,17 +981,212 @@ fn check(path: &Path, acks: &BTreeSet<i64>, cutoff: i64) -> (bool, String) {
     if after != "ok" {
         ok = false;
     }
+    // After the next writer: a v6 rebase or conversion leaves only the
+    // archive; a stale `<path>.dendro-rebase` or `.dendro-convert-*` is
+    // removed by the next writing open (FORMAT-v6 §10.6, §14.3).
+    if matches!(scenario, "rebase" | "convert") {
+        let left = leftovers(path);
+        if !left.is_empty() {
+            notes.push(format!("left beside the archive: {left:?}"));
+            ok = false;
+        }
+    }
+    if corrupt > 0 {
+        ok = false;
+    }
     let line = format!(
         "acked={} acked_max={} present_max={} missing={missing} unacked_present={extra} dups={dups} \
-         bad_content={bad} hidden_wal_rows={hidden} ro_open_verify=[{ro_verify}] recover=[{recover}] full_verify=[{full_verify}] \
-         next_writer=[{next}] recreate=[{recreate}] verify_after_next=[{after}] errors={:?} notes={:?}",
+         bad_content={bad} hidden_wal_rows={hidden} corrupt={corrupt} evicted_retries={evicted_retries} \
+         ro_open_verify=[{ro_verify}] recover=[{recover}] full_verify=[{full_verify}] \
+         next_writer=[{next}] recreate=[{recreate}] verify_after_next=[{after}]{}{extra_check} errors={:?} notes={:?}",
         acks.len(),
         acks.iter().max().copied().unwrap_or(0),
         if present_max == i64::MIN { 0 } else { present_max },
+        if extra_check.is_empty() { "" } else { " " },
         errs,
         notes
     );
     (ok, line)
+}
+
+/// Live rows of every source and stream, as readers see them.
+fn live_rows_all(db: &mut Archive) -> dendro::Result<usize> {
+    let mut retries = 0;
+    let sources = retrying(db, &mut retries, |db| read::catalog(db))?;
+    let mut n = 0;
+    for src in sources {
+        for st in &src.streams {
+            n += retrying(db, &mut retries, |db| db.live_wal(src.id, &st.name))?.len();
+        }
+    }
+    Ok(n)
+}
+
+/// Files in the archive's directory whose names start with the archive's,
+/// other than the archive itself and v5's `-wal`, `-shm` and `-lock`.
+fn leftovers(path: &Path) -> Vec<String> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return vec![];
+    };
+    let name = name.to_string_lossy().to_string();
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().to_string();
+        if n.starts_with(&name) && n != name && !["-wal", "-shm", "-lock"].iter().any(|s| n == format!("{name}{s}")) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// Row F8: the source `add_source` made is absent, or present with its
+/// session, encoder, heartbeat interval and beat; the resumed source's
+/// `complete = 0` and second session entry are both present or both absent,
+/// and its heartbeat interval is set.
+fn check_addresume(db: &Archive) -> (bool, String) {
+    let sources = match db.read_sources() {
+        Ok(s) => s,
+        Err(e) => return (false, format!("sources=[error {e}]")),
+    };
+    let label = |s: &dendro::archive::SourceRow| s.meta.labels.get("source").cloned().unwrap_or_default();
+    let sessions = |s: &dendro::archive::SourceRow| {
+        s.meta
+            .metadata
+            .get(dendro::keys::WRITER_SESSIONS)
+            .map_or(0, |v| v.matches("\"session\"").count())
+    };
+    let mut ok = true;
+    let added = match sources.iter().find(|s| label(s) == "added") {
+        None => "absent".to_string(),
+        Some(s) => {
+            let mut lacks = Vec::new();
+            if sessions(s) != 1 {
+                lacks.push(format!("sessions={}", sessions(s)));
+            }
+            if !s.meta.metadata.contains_key(dendro::keys::ENCODER) {
+                lacks.push("encoder".to_string());
+            }
+            if s.heartbeat_interval_ns.is_none() {
+                lacks.push("heartbeat_interval".to_string());
+            }
+            if s.heartbeat.is_none() {
+                lacks.push("beat".to_string());
+            }
+            if lacks.is_empty() {
+                "complete".to_string()
+            } else {
+                ok = false;
+                format!("TORN(lacks {})", lacks.join(","))
+            }
+        }
+    };
+    let resumed = match sources.iter().find(|s| label(s) == "crash") {
+        None => {
+            ok = false;
+            "MISSING".to_string()
+        }
+        Some(s) => {
+            let n = sessions(s);
+            let state = match (s.complete, n) {
+                (true, 1) => "not-resumed".to_string(),
+                (false, 2) => "resumed".to_string(),
+                (c, n) => {
+                    ok = false;
+                    format!("TORN(complete={c},sessions={n})")
+                }
+            };
+            if s.heartbeat_interval_ns.is_none() {
+                ok = false;
+                format!("{state},NO-INTERVAL")
+            } else {
+                state
+            }
+        }
+    };
+    (ok, format!("added=[{added}] resumed=[{resumed}]"))
+}
+
+/// Row F13: every tick 1 to `TICK2_LAST` has rows in all four streams of
+/// both sources, or in none of either; and every acknowledged tick is in the
+/// second source too (the common check covers the first).
+fn check_tick2(db: &mut Archive, acks: &BTreeSet<i64>) -> (bool, String) {
+    let a = collect(db, "crash");
+    let b = collect(db, "crash2");
+    let mut ok = a.errors.is_empty() && b.errors.is_empty();
+    let has = |r: &Read, ts: i64| {
+        all_streams().iter().filter(|s| r.rows.get(*s).is_some_and(|v| v.contains(&ts))).count()
+    };
+    let mut torn = Vec::new();
+    let mut missing_b = 0;
+    for ts in 1..=TICK2_LAST {
+        let (na, nb) = (has(&a, ts), has(&b, ts));
+        if !((na == STREAMS && nb == STREAMS) || (na == 0 && nb == 0)) {
+            torn.push(format!("{ts}:{na}/{nb}"));
+        }
+        if acks.contains(&ts) && nb != STREAMS {
+            missing_b += 1;
+        }
+    }
+    if !torn.is_empty() || missing_b > 0 {
+        ok = false;
+    }
+    (
+        ok,
+        format!(
+            "tick2=[torn_ticks={} missing_second_source={missing_b} first_torn={:?} errors={}]",
+            torn.len(),
+            torn.first(),
+            a.errors.len() + b.errors.len()
+        ),
+    )
+}
+
+/// What a scenario's child reported, judged: rows F1's refusals and F13's
+/// unknown-source tick. `None` when the scenario reports nothing of its own
+/// or the child did not reach it.
+fn scenario_verdict(scenario: &str, lines: &[String]) -> Option<(bool, String)> {
+    match scenario {
+        "refused-open" => {
+            let r: Vec<&String> = lines.iter().filter(|l| l.starts_with("R ")).collect();
+            if r.is_empty() {
+                return None;
+            }
+            let mut bad = Vec::new();
+            for l in &r {
+                let f: Vec<&str> = l.splitn(4, ' ').collect();
+                let (who, what, result) = (f.get(1).copied().unwrap_or(""), f.get(2).copied().unwrap_or(""), f.get(3).copied().unwrap_or(""));
+                let good = match (who, what) {
+                    ("thread", _) => result.starts_with("ok"),
+                    (_, "archivemut-open" | "writer-open") => result == "refused-InUse",
+                    ("second-process", "counted_calls") => result == "0" || result == "n/a",
+                    ("same-process", "counted_calls") => true, // the writer thread may write meanwhile
+                    _ => false,
+                };
+                if !good {
+                    bad.push(format!("{who} {what} {result}"));
+                }
+            }
+            // Six results from this process and three from the peer.
+            if r.len() < 9 {
+                bad.push(format!("only {} of 9 results", r.len()));
+            }
+            Some((bad.is_empty(), format!("refusals=[{}]", if bad.is_empty() { "all ok".to_string() } else { bad.join("; ") })))
+        }
+        "tick2" => {
+            let u = lines.iter().find(|l| l.starts_with("U unknown="))?;
+            let field = |k: &str| {
+                u.split(' ').find_map(|f| f.strip_prefix(&format!("{k}="))).unwrap_or("").to_string()
+            };
+            let mut ok = field("known_rows_written") == "0" && field("error_names_source") == "true";
+            // One file on v6, so its size must not move; v5's tick lands in
+            // the `-wal` and is judged by its rows.
+            if field("format") == "v6" && field("size_before") != field("size_after") {
+                ok = false;
+            }
+            Some((ok, format!("unknown_source=[{}]", u.trim_start_matches("U "))))
+        }
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------- sweep
@@ -465,17 +1196,57 @@ struct ScenarioEnv {
     ops: &'static str,
     mode: &'static str,
     cutoff: i64,
+    /// Every call of the trace is a fault point, not 80 spread over it (the
+    /// rows that say "at every write and sync").
+    every: bool,
+    /// Counting starts at process start (FAULT_ARMED=1), not at shim_arm.
+    armed_at_start: bool,
+    /// Refused unless a fresh archive made by this build sniffs as v6.
+    v6_only: bool,
+    /// No fault points by default: the trace run (never acts, killed at
+    /// DONE) is the test.
+    trace_only: bool,
 }
 
+const OLD_OPS: &str = "write,sync,trunc";
+const ALL_OPS: &str = "write,sync,trunc,name";
+
 fn scenario_env(s: &str) -> ScenarioEnv {
+    let base = ScenarioEnv {
+        files: "any",
+        ops: OLD_OPS,
+        mode: "kill",
+        cutoff: i64::MIN,
+        every: false,
+        armed_at_start: false,
+        v6_only: false,
+        trace_only: false,
+    };
+    // The fixed-v5 entry's scenarios keep the classes they counted at
+    // fd5f378, so their `targeted` call numbers still apply on v5.
     match s {
-        "create" => ScenarioEnv { files: "any", ops: "write,sync,trunc", mode: "kill", cutoff: i64::MIN },
-        "seal" => ScenarioEnv { files: "any", ops: "write,sync,trunc", mode: "kill", cutoff: i64::MIN },
-        "checkpoint" => ScenarioEnv { files: "main", ops: "write,sync,trunc", mode: "kill", cutoff: i64::MIN },
-        "vacuum" => ScenarioEnv { files: "any", ops: "write,sync,trunc", mode: "kill", cutoff: 901 },
-        "ioerr" => ScenarioEnv { files: "any", ops: "sync", mode: "eio", cutoff: i64::MIN },
-        other => panic!("unknown scenario {other}"),
+        "create" => ScenarioEnv { armed_at_start: true, ..base },
+        "seal" => base,
+        "checkpoint" => ScenarioEnv { files: "main", ..base },
+        "vacuum" => ScenarioEnv { cutoff: 901, ..base },
+        "ioerr" => ScenarioEnv { ops: "sync", mode: "eio", ..base },
+        "refused-open" => ScenarioEnv { ops: ALL_OPS, trace_only: true, ..base },
+        "addresume" => ScenarioEnv { ops: ALL_OPS, every: true, ..base },
+        "tick2" => ScenarioEnv { ops: ALL_OPS, every: true, ..base },
+        "index" => ScenarioEnv { ops: ALL_OPS, v6_only: true, ..base },
+        "punch" => ScenarioEnv { ops: ALL_OPS, cutoff: 901, v6_only: true, ..base },
+        "rebase" => ScenarioEnv { ops: ALL_OPS, every: true, v6_only: true, ..base },
+        "convert" => ScenarioEnv { ops: ALL_OPS, every: true, v6_only: true, ..base },
+        other => {
+            eprintln!("unknown scenario {other}; see the README for the list");
+            std::process::exit(2);
+        }
     }
+}
+
+/// FAULT_MODE as the child will see it.
+fn fault_mode(env: &ScenarioEnv) -> String {
+    std::env::var("FAULT_MODE").unwrap_or_else(|_| env.mode.to_string())
 }
 
 struct Outcome {
@@ -496,10 +1267,10 @@ fn run_child(scenario: &str, path: &Path, shim: &Path, at: u64, log: &Path) -> O
         .env("FAULT_PREFIX", path)
         .env("FAULT_FILES", get("FAULT_FILES", env.files))
         .env("FAULT_OPS", get("FAULT_OPS", env.ops))
-        .env("FAULT_MODE", get("FAULT_MODE", env.mode))
+        .env("FAULT_MODE", fault_mode(&env))
         .env("FAULT_AT", at.to_string())
         .env("FAULT_LOG", log)
-        .env("FAULT_ARMED", if scenario == "create" { "1" } else { "0" })
+        .env("FAULT_ARMED", if env.armed_at_start { "1" } else { "0" })
         .env("RUST_LOG", "warn")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -526,32 +1297,144 @@ fn run_child(scenario: &str, path: &Path, shim: &Path, at: u64, log: &Path) -> O
     Outcome { acks, lines, signalled: status.signal() == Some(libc::SIGKILL) }
 }
 
+/// For a `SHORT=` line of the shim's log: whether the half write is the end
+/// of its file, so the file ends in a torn write. `yes` when the file's
+/// length is the write's offset plus the bytes written and the full write
+/// would have reached past it; `no` when the file runs past the half write
+/// (the rest of the range holds older bytes); `n/a` for a write with no
+/// offset. Read before anything reopens the file.
+fn torn_final(path: &Path, line: &str) -> String {
+    let f: Vec<&str> = line.split(' ').collect();
+    let num = |k: &str| f.iter().find_map(|x| x.strip_prefix(k)).and_then(|v| v.parse::<i64>().ok());
+    let (Some(off), Some(len), Some(written)) = (num("off="), num("len="), num("SHORT=")) else {
+        return "n/a".to_string();
+    };
+    if off < 0 {
+        return "n/a".to_string();
+    }
+    let suffix = f.get(2).copied().unwrap_or("(main)");
+    let file = if suffix == "(main)" {
+        path.to_path_buf()
+    } else {
+        let mut p = path.as_os_str().to_os_string();
+        p.push(suffix);
+        PathBuf::from(p)
+    };
+    let size = std::fs::metadata(&file).map(|m| m.len() as i64).unwrap_or(-1);
+    let torn = size == off + written && written < len;
+    format!("{} file={} off={off} len={len} written={written} size={size}", if torn { "yes" } else { "no" }, suffix)
+}
+
+/// Refuse a v6-only scenario unless an archive this build creates sniffs as
+/// `Stamped { version: 6 }`.
+fn require_v6(scenario: &str, dir: &Path) {
+    let probe = dir.join(format!("{scenario}-format-probe.dendro"));
+    remove(&probe);
+    let made = Writer::create(&probe, Box::new(Rows)).and_then(|mut a| a.join());
+    let found = version_of(&probe);
+    let v6 = made.is_ok() && is_v6(&probe);
+    remove(&probe);
+    if !v6 {
+        eprintln!(
+            "scenario {scenario} runs only against v6: an archive this build creates sniffs as {found} \
+             (create: {:?}). Build the probe against a v6 checkout (on the measurement branch, with \
+             DENDRO_FORMAT=6).",
+            made.err().map(|e| e.to_string())
+        );
+        std::process::exit(3);
+    }
+}
+
+/// `convert`'s input: a finished v5 archive, made once by a child with
+/// DENDRO_FORMAT=5, and the ticks it acknowledged.
+fn convert_template(dir: &Path) -> (PathBuf, BTreeSet<i64>) {
+    let template = dir.join("convert-template.dendro");
+    remove(&template);
+    let exe = std::env::current_exe().expect("exe");
+    let out = Command::new(exe)
+        .arg("convert-setup")
+        .arg(&template)
+        .env("DENDRO_FORMAT", "5")
+        .env_remove("LD_PRELOAD")
+        .output()
+        .expect("convert-setup");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let acks: BTreeSet<i64> = text.lines().filter_map(|l| l.strip_prefix("C ")).filter_map(|t| t.parse().ok()).collect();
+    let found = version_of(&template);
+    if !out.status.success() || found != "v5" {
+        eprintln!(
+            "convert needs a v5 input: convert-setup with DENDRO_FORMAT=5 made {found} (status {}). \
+             This build cannot write v5 at create.",
+            out.status
+        );
+        std::process::exit(3);
+    }
+    (template, acks)
+}
+
+fn copy_archive(from: &Path, to: &Path) {
+    remove(to);
+    for suffix in ["", "-wal"] {
+        let mut a = from.as_os_str().to_os_string();
+        a.push(suffix);
+        let mut b = to.as_os_str().to_os_string();
+        b.push(suffix);
+        if Path::new(&a).exists() {
+            std::fs::copy(&a, &b).expect("copy the v5 input");
+        }
+    }
+}
+
 fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
     let env = scenario_env(scenario);
     std::fs::create_dir_all(dir).expect("dir");
     // The shim matches the resolved path of each descriptor, so the prefix it
     // is given must be absolute and symlink-free or it counts nothing.
     let dir = &std::fs::canonicalize(dir).expect("canonicalize dir");
+    if env.v6_only {
+        require_v6(scenario, dir);
+    }
+    let template = if scenario == "convert" { Some(convert_template(dir)) } else { None };
+    let prepare = |path: &Path| {
+        remove(path);
+        if let Some((t, _)) = &template {
+            copy_archive(t, path);
+        }
+    };
+    let acks_of = |o: &Outcome| {
+        let mut a = o.acks.clone();
+        if let Some((_, t)) = &template {
+            a.extend(t.iter().copied());
+        }
+        a
+    };
+    let mode = fault_mode(&env);
     // Trace: armed, never acts, logs every counted call.
     let trace_path = dir.join(format!("{scenario}-trace.dendro"));
     let trace_log = dir.join(format!("{scenario}-trace.log"));
-    remove(&trace_path);
+    prepare(&trace_path);
     let _ = std::fs::remove_file(&trace_log);
     let t = run_child(scenario, &trace_path, shim, 0, &trace_log);
     let calls = std::fs::read_to_string(&trace_log).unwrap_or_default();
     let k = calls.lines().count() as u64;
-    println!("TRACE scenario={scenario} counted_calls={k} acked={} child_lines={:?}", t.acks.len(), t.lines);
+    println!("TRACE scenario={scenario} mode={mode} counted_calls={k} acked={} child_lines={:?}", t.acks.len(), t.lines);
     if k == 0 && shim.exists() {
         eprintln!("the shim counted no calls on {}: every point would pass unreached", dir.display());
         std::process::exit(2);
     }
-    let (ok, line) = check(&trace_path, &t.acks, env.cutoff);
+    let (mut ok, mut line) = check(scenario, &trace_path, &acks_of(&t), env.cutoff);
+    if let Some((vok, v)) = scenario_verdict(scenario, &t.lines) {
+        ok &= vok;
+        line = format!("{v} {line}");
+    }
     println!("TRACE_CHECK ok={ok} {line}");
+    let mut trace_failed = !ok;
     let ns: Vec<u64> = match points {
         Some(p) => p.split(',').map(|s| s.parse().unwrap()).collect(),
+        None if env.trace_only => vec![],
         None => {
             let max = 80u64;
-            if k + 1 <= max {
+            if k + 1 <= max || env.every {
                 (1..=k + 1).collect()
             } else {
                 let mut v: BTreeSet<u64> = (1..=20).collect();
@@ -565,18 +1448,23 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
     };
     let mut pass = 0;
     let mut fail = 0;
+    let mut torn_points = 0;
     for n in ns {
         let path = dir.join(format!("{scenario}-{n}.dendro"));
         let log = dir.join(format!("{scenario}-{n}.log"));
-        remove(&path);
+        prepare(&path);
         let _ = std::fs::remove_file(&log);
         let o = run_child(scenario, &path, shim, n, &log);
         let at_call = std::fs::read_to_string(&log)
             .unwrap_or_default()
             .lines()
-            .find(|l| l.ends_with(" KILL") || l.ends_with(" EIO"))
+            .find(|l| l.ends_with(" KILL") || l.ends_with(" EIO") || l.contains(" SHORT="))
             .unwrap_or("(not reached)")
             .to_string();
+        let torn = if at_call.contains(" SHORT=") { torn_final(&path, &at_call) } else { "n/a".to_string() };
+        if torn.starts_with("yes") {
+            torn_points += 1;
+        }
         if std::env::var("CRASHPROBE_MUTATE").as_deref() == Ok("drop-wal") {
             // The checker's own mutation test: lose the sidecar after the
             // kill, as finding 1 does, and expect missing rows.
@@ -589,10 +1477,14 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
             // with the rows left in the WAL. The check must count them.
             mutate_cover(&path);
         }
-        let (ok, line) = check(&path, &o.acks, env.cutoff);
+        let (mut ok, mut line) = check(scenario, &path, &acks_of(&o), env.cutoff);
+        if let Some((vok, v)) = scenario_verdict(scenario, &o.lines) {
+            ok &= vok;
+            line = format!("{v} {line}");
+        }
         if ok { pass += 1 } else { fail += 1 }
         println!(
-            "RUN scenario={scenario} n={n} ok={ok} killed={} fault=[{at_call}] child={:?} {line}",
+            "RUN scenario={scenario} mode={mode} n={n} ok={ok} killed={} fault=[{at_call}] torn_final_write=[{torn}] child={:?} {line}",
             o.signalled, o.lines
         );
         // Keep failures for inspection; remove passes to bound disk use.
@@ -600,7 +1492,15 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
             remove(&path);
         }
     }
-    println!("SUMMARY scenario={scenario} pass={pass} fail={fail}");
+    if env.trace_only && points.is_none() {
+        // The trace run is the test: count it.
+        if trace_failed { fail += 1 } else { pass += 1 }
+        trace_failed = false;
+    }
+    println!(
+        "SUMMARY scenario={scenario} mode={mode} pass={pass} fail={fail} torn_final_writes={torn_points}{}",
+        if trace_failed { " trace_check=FAILED" } else { "" }
+    );
 }
 
 fn mutate_cover(path: &Path) {
@@ -685,15 +1585,21 @@ fn twouser_resume(path: &Path, secs: u64) {
     println!("resumed writer committed {n} ticks, last ts {}", ts - 1);
 }
 
-fn scan(db: &Archive) -> Result<usize, String> {
+/// One pass of a two-user reader. `Ok(None)` is a pass whose only errors
+/// were `Error::Evicted` after three refreshes (v6 under a live writer):
+/// counted apart, as neither sound nor unsound. `Error::Corrupt` is unsound.
+fn scan(db: &mut Archive) -> Result<Option<usize>, String> {
     let r = collect(db, "crash");
-    if !r.errors.is_empty() {
-        return Err(r.errors[0].clone());
-    }
     if r.bad_content > 0 {
         return Err(format!("{} rows with wrong content", r.bad_content));
     }
-    Ok(r.rows.values().map(Vec::len).sum())
+    if !r.errors.is_empty() {
+        if r.evicted == r.errors.len() {
+            return Ok(None);
+        }
+        return Err(r.errors[0].clone());
+    }
+    Ok(Some(r.rows.values().map(Vec::len).sum()))
 }
 
 fn twouser_read(path: &Path, secs: u64, reopen: bool) {
@@ -701,15 +1607,16 @@ fn twouser_read(path: &Path, secs: u64, reopen: bool) {
     let mut held = if reopen { None } else { Some(Archive::open(path).expect("first open")) };
     let mut passes = 0u64;
     let mut sound = 0u64;
+    let mut evicted = 0u64;
     let mut failures: BTreeMap<String, u64> = BTreeMap::new();
     let mut open_errors: BTreeMap<String, u64> = BTreeMap::new();
     while start.elapsed() < Duration::from_secs(secs) {
-        let fresh;
+        let mut fresh;
         let db = if reopen {
             match Archive::open(path) {
                 Ok(db) => {
                     fresh = db;
-                    &fresh
+                    &mut fresh
                 }
                 Err(e) => {
                     *open_errors.entry(e.to_string()).or_default() += 1;
@@ -718,13 +1625,14 @@ fn twouser_read(path: &Path, secs: u64, reopen: bool) {
                 }
             }
         } else {
-            held.as_ref().unwrap()
+            held.as_mut().unwrap()
         };
         passes += 1;
         let v = problems(db, Depth::Quick);
         let s = scan(db);
         match (&v[..], &s) {
-            ("ok", Ok(_)) => sound += 1,
+            ("ok", Ok(Some(_))) => sound += 1,
+            ("ok", Ok(None)) => evicted += 1,
             _ => {
                 let key = if v != "ok" { v.clone() } else { s.clone().unwrap_err() };
                 let key: String = key.chars().take(160).collect();
@@ -734,7 +1642,10 @@ fn twouser_read(path: &Path, secs: u64, reopen: bool) {
         std::thread::sleep(Duration::from_millis(50));
     }
     held.take();
-    println!("READER reopen={reopen} passes={passes} sound={sound} unsound={}", passes - sound);
+    println!(
+        "READER reopen={reopen} passes={passes} sound={sound} evicted={evicted} unsound={}",
+        passes - sound - evicted
+    );
     for (k, v) in failures {
         println!("READER failure x{v}: {k}");
     }
@@ -750,6 +1661,8 @@ fn main() {
         ["child", s, p] => child(s, Path::new(p)),
         ["sweep", s, d, shim] => sweep(s, Path::new(d), Path::new(shim), None),
         ["sweep", s, d, shim, pts] => sweep(s, Path::new(d), Path::new(shim), Some(pts)),
+        ["refused-open-peer", p] => refused_open_peer(Path::new(p)),
+        ["convert-setup", p] => convert_setup(Path::new(p)),
         ["twouser-create", p] => twouser_create(Path::new(p)),
         ["twouser-resume", p, s] => twouser_resume(Path::new(p), s.parse().unwrap()),
         ["twouser-read", p, s] => twouser_read(Path::new(p), s.parse().unwrap(), false),
