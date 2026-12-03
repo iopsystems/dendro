@@ -524,17 +524,21 @@ a v5 file only to convert it: through `Archive::open`'s read open (which
 `rewrite::copy_forward` also uses), or read-write under SQLite's exclusive lock for an in-place conversion, which
 runs recovery and a checkpoint and sets `user_version` to 1004 or 1005
 (FORMAT-v6 §14.1, §14.2). It has no v5 write path. Of the section 1
-findings, 2, 12 and the read-handle part of 1 (the close-time checkpoint in
+findings, 2 and the read-handle part of 1 (the close-time checkpoint in
 `Drop for Archive`, `src/archive/sqlite.rs:2808-2820`, which takes no
-`-lock`; row 1) reach that read path. §14.2 fixes 12, narrows 2 to the
-cases it lists, and keeps the close-time checkpoint (FORMAT-v6 §14.1).
+`-lock`; row 1) reach that read path. Finding 12 does not (corrected
+2026-12-03): `Archive::open` holds its read-only connection while it opens
+the finished-read handle (`src/archive/sqlite.rs:1019-1036`), so that
+handle's failed close cannot take the lock a checkpoint needs. §14.2
+narrows 2 to the cases it lists, and keeps the close-time checkpoint
+(FORMAT-v6 §14.1).
 §14.2 lists finding 1 as write-path only; this part of it is not in that
 list, no Gate 1 row tests it, and whether the copy-forward's read keeps
 the checkpoint is an open question for the copy-forward's implementation. 17 and 18 affect only how long the
 conversion's read takes.
 
 Decided (tech lead, 2026-12-03): v5's write path gets none of the section 1
-fixes on `main`, which is the v6 line. Findings 2 and 12 are handled in the
+fixes on `main`, which is the v6 line. Finding 2 is handled in the
 copy-forward's read open (FORMAT-v6 §14.2). dendro 0.8.x keeps the v5 write
 path; a fix goes on a 0.8.x maintenance branch cut from v0.8.3 only if a
 consumer that writes v5 archives needs another 0.8.x release. Finding 11
