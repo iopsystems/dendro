@@ -681,3 +681,37 @@ proptest! {
         prop_assert_eq!(&scan_from_start(&bytes), &held);
     }
 }
+
+// §4.2: a record the newest index lists in `LiveRecords` that no longer
+// checks sends open back to the end of the file. On a file that does not
+// change between attempts that is damage, not eviction.
+#[test]
+fn a_damaged_live_record_before_the_index_is_corrupt_on_an_unchanging_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1]),
+    ])
+    .unwrap();
+    let live_at = w.catalog().live_records().into_iter().next().unwrap();
+    w.write_index().unwrap();
+    w.commit(&[rows(1, 1, &[2])]).unwrap();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert_eq!(
+        open(&bytes[..], "whole").unwrap().catalog.sources[&1].streams[&1]
+            .live
+            .len(),
+        2
+    );
+    bytes[(live_at + HEAD_LEN) as usize] ^= 0x01;
+    let err = open(&bytes[..], "damaged").unwrap_err();
+    assert!(matches!(err, Error::Corrupt { .. }), "{err}");
+}

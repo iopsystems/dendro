@@ -199,15 +199,20 @@ pub(crate) fn read_header<R: ReadAt + ?Sized>(
             feature: format!("header flags {:#x}", f.head.flags),
         });
     }
-    let (header, extra) =
-        HeaderMeta::decode(&f.meta).map_err(|m| corrupt(what, format!("header: {}", m.0)))?;
-    if header.format_version != FORMAT_VERSION {
+    // The version first: a later version's header may not have this
+    // layout after it.
+    let version = Get::new(&f.meta)
+        .u16("format_version")
+        .map_err(|m| corrupt(what, format!("header: {}", m.0)))?;
+    if version != FORMAT_VERSION {
         return Err(Error::UnsupportedSchema {
-            found: i64::from(header.format_version),
+            found: i64::from(version),
             writes: i64::from(FORMAT_VERSION),
             reads: i64::from(FORMAT_VERSION),
         });
     }
+    let (header, extra) =
+        HeaderMeta::decode(&f.meta).map_err(|m| corrupt(what, format!("header: {}", m.0)))?;
     Ok((f, header, extra))
 }
 
@@ -428,7 +433,7 @@ fn attempt<R: ReadAt + ?Sized>(
                 None => break,
             }
         }
-        return build(r, what, header, records, len).map_err(Attempt::from);
+        return build(r, what, header, records, len);
     }
 }
 
@@ -439,7 +444,7 @@ fn build<R: ReadAt + ?Sized>(
     header: &HeaderMeta,
     records: Vec<Framed>,
     len: u64,
-) -> Result<Opened> {
+) -> std::result::Result<Opened, Attempt> {
     let mut decoded = Vec::with_capacity(records.len());
     for f in &records {
         decoded.push(decode_or_fail(what, f)?);
@@ -461,14 +466,18 @@ fn build<R: ReadAt + ?Sized>(
     };
     let index_rec = &records[0];
     if index.catalog.file_uuid != header.file_uuid {
-        return Err(corrupt(
-            what,
-            "the newest index names another file's file_uuid",
-        ));
+        return Err(corrupt(what, "the newest index names another file's file_uuid").into());
     }
     let mut catalog = index.catalog.clone();
     catalog.skipped_unknown |= index_skipped;
-    rebuild_live(r, what, &index, &mut catalog, index_rec.offset, len)?;
+    if !rebuild_live(r, what, &index, &mut catalog, index_rec.offset, len)? {
+        // A record the index lists no longer checks: punched after a newer
+        // index was written (§10.3), or damaged. §4.2 step 4 starts again.
+        return Err(Attempt::Restart {
+            len,
+            last: records.last().expect("holds the index").offset,
+        });
+    }
     check_live(&index, &catalog).map_err(|m| corrupt(what, m.0))?;
 
     for (f, (d, skipped)) in records[1..].iter().zip(decoded) {
@@ -494,7 +503,8 @@ fn build<R: ReadAt + ?Sized>(
                             "second index"
                         }
                     ),
-                ));
+                )
+                .into());
             }
             Decoded::Closed { .. } | Decoded::Superseded { .. } | Decoded::Unknown => {}
         }
@@ -516,7 +526,8 @@ fn build<R: ReadAt + ?Sized>(
 }
 
 /// Rebuild the live rows from the metas of the `LiveRecords` entries, by
-/// §5.1's rule applied to each stream's floor, reset and carry.
+/// §5.1's rule applied to each stream's floor, reset and carry. `Ok(false)`
+/// when a listed record does not check.
 ///
 /// This reads each listed record's meta, not its body. §4.1's `Streams.live`
 /// lets a reader answer `live_wal_span` without these reads; building the
@@ -529,7 +540,7 @@ fn rebuild_live<R: ReadAt + ?Sized>(
     catalog: &mut Catalog,
     index_at: u64,
     len: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let listed: &BTreeSet<u64> = &index.live_records;
     for &at in listed {
         if at >= index_at {
@@ -539,10 +550,7 @@ fn rebuild_live<R: ReadAt + ?Sized>(
             ));
         }
         let Some(f) = read_framed(r, at, len).map_err(|e| io_err(what, e))? else {
-            // Punched after a newer index was written (§10.3), or damaged.
-            return Err(Error::Evicted {
-                what: what.to_string(),
-            });
+            return Ok(false);
         };
         let Decoded::Commit(c) = decode_or_fail(what, &f)?.0 else {
             return Err(corrupt(
@@ -605,7 +613,7 @@ fn rebuild_live<R: ReadAt + ?Sized>(
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Build the catalog by applying every record from the header forward, for

@@ -312,7 +312,10 @@ impl LogWriter {
         if self.since_index_bytes >= INDEX_EVERY_BYTES.max(4 * self.last_index_len)
             || self.since_index_records >= INDEX_EVERY_RECORDS
         {
-            self.write_index()?;
+            // The commit is durable already, so a failed index does not fail
+            // it. The counters still say an index is due, and the next
+            // commit tries again after truncating what this one left.
+            let _ = self.write_index();
         }
         Ok(())
     }
