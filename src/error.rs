@@ -388,8 +388,8 @@ impl Error {
     /// ([`Error::Evicted`]) — so a retry before giving up on the work can
     /// succeed.
     ///
-    /// Always false without the `archive` feature, which is the only source of
-    /// such errors.
+    /// Without the `archive` feature only [`Error::Evicted`] is retryable:
+    /// the other conditions are SQLite's.
     pub fn is_retryable(&self) -> bool {
         if matches!(self.root(), Error::Evicted { .. }) {
             return true;

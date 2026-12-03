@@ -93,6 +93,13 @@ impl LogWriter {
     /// A file at `path` is [`Error::AlreadyExists`]. An error from the
     /// directory sync, after the rename, leaves a valid empty archive at
     /// `path`, and the lock is released with the returned error.
+    ///
+    /// Where the filesystem has no exclusive rename, the rename is a
+    /// `hard_link` of the temporary file to `path` and then a `remove_file`
+    /// of the temporary name ([`sys::rename_noreplace`]). If the link
+    /// succeeds and the removal fails, create returns the removal's error
+    /// and `path` holds a valid empty archive; create then tries once more
+    /// to remove the temporary name.
     pub(crate) fn create(path: &Path, faults: Faults) -> Result<LogWriter> {
         if path.symlink_metadata().is_ok() {
             return Err(Error::AlreadyExists(path.to_path_buf()));

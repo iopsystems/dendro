@@ -154,7 +154,7 @@ fn a_writer_truncates_a_torn_tail_and_appends_after_the_last_valid_record() {
 
 /// One record of every kind: the header, the create index, a commit with
 /// blobs, the close index, `Closed`, and a `Superseded` appended by hand
-/// (a rebase writes it, in a later stage).
+/// (§10.6's rebase writes it; it is not implemented).
 fn one_of_each_kind(path: &Path) -> Vec<u8> {
     let mut w = LogWriter::create(path, Faults::none()).unwrap();
     w.commit(&[
@@ -1463,4 +1463,32 @@ fn an_index_whose_live_records_miss_a_live_row_is_corrupt() {
     drop(w);
     let err = log::open_path(&path).unwrap_err();
     assert!(matches!(err, Error::Corrupt { .. }), "{err}");
+}
+
+// §4.2 step 1: a later version's header is reported as
+// `UnsupportedSchema` by its version, before anything else in it is read,
+// even when it sets head flags this build does not know.
+#[test]
+fn a_later_versions_header_is_an_unsupported_schema_whatever_its_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    LogWriter::create(&path, Faults::none()).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let header = records(&bytes)[0].clone();
+    let mut meta = header.meta.clone();
+    meta[..2].copy_from_slice(&7u16.to_le_bytes());
+    let mut rebuilt = encode(Kind::Header as u8, 0, 0, &meta, &[]);
+    // Set a flag and recompute the meta CRC over the changed head.
+    rebuilt[5] = 1;
+    let crc = crc32c::crc32c(&rebuilt[..(HEAD_LEN as usize + meta.len())]);
+    let at = HEAD_LEN as usize + meta.len();
+    rebuilt[at..at + 4].copy_from_slice(&crc.to_le_bytes());
+    let n = rebuilt.len();
+    rebuilt[n - 8..n - 4].copy_from_slice(&crc.to_le_bytes());
+    bytes[HEADER_OFFSET as usize..header.end() as usize].copy_from_slice(&rebuilt);
+    let err = open(&bytes[..], "v7").unwrap_err();
+    assert!(
+        matches!(err, Error::UnsupportedSchema { found: 7, .. }),
+        "{err}"
+    );
 }

@@ -81,14 +81,20 @@ fn sync_file(file: &File, how: Durability) -> io::Result<()> {
             Ok(())
         }
     };
+    let refused =
+        |e: &io::Error| matches!(e.raw_os_error(), Some(libc::ENOTSUP) | Some(libc::EINVAL));
+    // §7: a filesystem that refuses `F_FULLFSYNC` gets `fsync`. SQLite's
+    // `full_fsync` (`os_unix.c`) falls back on any failure; this falls back
+    // only on these two codes, so an I/O error is still reported.
+    let full =
+        || fcntl(libc::F_FULLFSYNC).or_else(|e| if refused(&e) { file.sync_all() } else { Err(e) });
     match how {
         // A filesystem without barrier support refuses `F_BARRIERFSYNC`;
         // `F_FULLFSYNC` is stronger and keeps the ordering §2.4 needs.
-        Durability::Commit => fcntl(libc::F_BARRIERFSYNC).or_else(|e| match e.raw_os_error() {
-            Some(libc::ENOTSUP) | Some(libc::EINVAL) => fcntl(libc::F_FULLFSYNC),
-            _ => Err(e),
-        }),
-        Durability::Full => fcntl(libc::F_FULLFSYNC),
+        Durability::Commit => {
+            fcntl(libc::F_BARRIERFSYNC).or_else(|e| if refused(&e) { full() } else { Err(e) })
+        }
+        Durability::Full => full(),
     }
 }
 
@@ -211,9 +217,8 @@ fn rename_excl(_from: &Path, _to: &Path) -> io::Result<()> {
 /// On unix std's `try_lock` is `flock(LOCK_EX | LOCK_NB)`, which belongs to
 /// the open file description, so closing another descriptor on the archive
 /// releases nothing. On Windows std locks the whole file, where §8.1 asks
-/// for the one byte at `0x7fff_ffff_ffff_fffe` so readers are not blocked;
-/// no CI runs Windows, and the byte-range lock is left to the stage that
-/// ships Windows support.
+/// for the one byte at `0x7fff_ffff_ffff_fffe` so readers are not blocked:
+/// §8.1's Windows byte lock is not implemented, and no CI runs Windows.
 pub(crate) fn try_lock(file: &File) -> io::Result<bool> {
     match file.try_lock() {
         Ok(()) => Ok(true),

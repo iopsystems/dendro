@@ -199,14 +199,8 @@ pub(crate) fn read_header<R: ReadAt + ?Sized>(
     if f.head.kind != Kind::Header as u8 || f.head.number != 0 {
         return Err(corrupt(what, "the record after the magic is not a header"));
     }
-    if f.head.uses_unknown_feature() {
-        return Err(Error::UnsupportedFeature {
-            what: what.to_string(),
-            feature: format!("header flags {:#x}", f.head.flags),
-        });
-    }
-    // The version first: a later version's header may not have this
-    // layout after it.
+    // The version first: a later version may set head flags or lay out
+    // the rest of its header differently.
     let version = Get::new(&f.meta)
         .u16("format_version")
         .map_err(|m| corrupt(what, format!("header: {}", m.0)))?;
@@ -215,6 +209,12 @@ pub(crate) fn read_header<R: ReadAt + ?Sized>(
             found: i64::from(version),
             writes: i64::from(FORMAT_VERSION),
             reads: i64::from(FORMAT_VERSION),
+        });
+    }
+    if f.head.uses_unknown_feature() {
+        return Err(Error::UnsupportedFeature {
+            what: what.to_string(),
+            feature: format!("header flags {:#x}", f.head.flags),
         });
     }
     if f.meta.get(2..4).is_some_and(|r| r != [0, 0]) {
