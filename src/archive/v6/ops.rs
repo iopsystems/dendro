@@ -1188,9 +1188,10 @@ pub(crate) mod tests {
     fn an_unknown_operation_without_the_high_bit_is_skipped_and_flagged() {
         let mut meta = Vec::new();
         meta.put_u32(2);
+        // No fields, so only the unknown code can set `skipped`, not the
+        // trailing-field rule.
         meta.put_u8(0x7f);
-        meta.put_u32(3);
-        meta.extend_from_slice(&[1, 2, 3]);
+        meta.put_u32(0);
         meta.put_u8(20);
         meta.put_u32(5);
         meta.put_u32(7);
