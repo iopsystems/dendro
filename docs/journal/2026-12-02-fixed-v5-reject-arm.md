@@ -320,8 +320,9 @@ gate1`: 01a23dd3-462a-711c-f0df-634630189c57 with the probe at a18f336, and
 01a23df0-4fd7-71cb-c651-093630370418 with the probe at 261ddc8, after a
 review. Between the two, `addresume` gained the check of the resumed
 source's beat, and the shim's changes (its lock held through a short
-write, `FAULT_FILES=main` applied to the `name` class) do not touch
-these scenarios' calls. Every number below is the same in both runs except
+write, a 1,024-entry halved vector, `FAULT_FILES=main` applied to the `name`
+class) left the other scenarios' outputs and traces byte-identical between
+the two runs. Every number below is the same in both runs except
 `addresume`'s, which is the second run's. The second experiment's state is
 `failure` only because `run.sh` looked for the mutation's torn ticks with
 a pattern that could not match (fixed after it ran); its output holds the

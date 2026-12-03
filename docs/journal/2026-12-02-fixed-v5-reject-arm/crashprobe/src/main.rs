@@ -1,11 +1,12 @@
 //! Crash and fault probe for the storage audit's uncovered cases, and the
 //! harness for the container entry's Gate 1.
 //!
-//! Written against dendro's public `Writer` and `Archive` API only, so the
-//! same driver runs against any container behind that API (v5 at `main`,
-//! v6 once it lands). Faults are injected at the libc boundary by
-//! `faultshim.so` (LD_PRELOAD), which does not know which container is
-//! writing.
+//! Uses dendro's public API (`Writer`, `Archive`, `ArchiveMut`, `read`,
+//! `archive::sniff`) and the `test-support` feature. It is written to build
+//! against v6 too (error variants matched by name, `refresh` found by method
+//! lookup); that has not been tried. Faults are injected at the libc
+//! boundary by `faultshim.so` (LD_PRELOAD), which matches calls by path,
+//! whatever container makes them.
 //!
 //! Subcommands:
 //!   child <scenario> <path>          the writer under test (run by sweep)
@@ -451,10 +452,19 @@ fn child_refused_open(path: &Path) {
             std::process::exit(0);
         }
     };
-    for ts in 1..=100 {
+    for ts in 1..=99 {
         commit(&mut w, ts);
     }
     shim_arm(true);
+    // The positive control: tick 100's commit must be counted when the
+    // shim is loaded, so a `counted_calls 0` below means the opens made no
+    // call, not that the shim saw nothing.
+    let c0 = shim_count();
+    commit(&mut w, 100);
+    say(&format!(
+        "R same-process control_calls {}",
+        fmt_count(shim_count().zip(c0).map(|(a, b)| a - b))
+    ));
     let before = shim_count();
     let p = path.to_path_buf();
     let (f, s, a) = std::thread::spawn(move || {
@@ -1103,16 +1113,19 @@ fn check_addresume(db: &Archive, lines: &[String]) -> (bool, String) {
         }
         Some(s) => {
             let n = sessions(s);
-            // Unknown when the child died before printing the beat; then
-            // only `complete` and the sessions are judged.
+            // Unknown when the child could not read the beat before the
+            // resume (`FINALIZED beat=none`); then only `complete` and the
+            // sessions are judged, and the line says `beat_before=none`.
             let beat_raised = match (before, s.heartbeat) {
                 (Some(b), Some(h)) => Some(h > b),
                 (Some(_), None) => Some(false),
                 (None, _) => None,
             };
             match (s.complete, n, beat_raised) {
-                (true, 1, Some(false) | None) => "not-resumed".to_string(),
-                (false, 2, Some(true) | None) => "resumed".to_string(),
+                (true, 1, Some(false)) => "not-resumed".to_string(),
+                (false, 2, Some(true)) => "resumed".to_string(),
+                (true, 1, None) => "not-resumed,beat_before=none".to_string(),
+                (false, 2, None) => "resumed,beat_before=none".to_string(),
                 (c, n, b) => {
                     ok = false;
                     format!("TORN(complete={c},sessions={n},beat_raised={b:?})")
@@ -1162,7 +1175,7 @@ fn check_tick2(db: &mut Archive, acks: &BTreeSet<i64>) -> (bool, String) {
 /// unknown-source tick. `None` when the scenario reports nothing of its own
 /// or the child was killed before it; a child that reached `DONE` without
 /// the lines fails.
-fn scenario_verdict(scenario: &str, lines: &[String]) -> Option<(bool, String)> {
+fn scenario_verdict(scenario: &str, lines: &[String], shim_given: bool) -> Option<(bool, String)> {
     let done = lines.iter().any(|l| l == "DONE");
     match scenario {
         "refused-open" => {
@@ -1177,7 +1190,12 @@ fn scenario_verdict(scenario: &str, lines: &[String]) -> Option<(bool, String)> 
                 let good = match (who, what) {
                     ("thread", _) => result.starts_with("ok"),
                     (_, "archivemut-open" | "writer-open") => result == "refused-InUse",
-                    ("second-process", "counted_calls") => result == "0" || result == "n/a",
+                    // With a shim given, its counts must be numbers: `n/a`
+                    // means it did not load, and the control must be positive.
+                    ("second-process", "counted_calls") => result == "0" || (!shim_given && result == "n/a"),
+                    ("same-process", "control_calls") => {
+                        result.parse::<i64>().is_ok_and(|n| n > 0) || (!shim_given && result == "n/a")
+                    }
                     ("same-process", "counted_calls") => true, // the writer thread may write meanwhile
                     _ => false,
                 };
@@ -1185,9 +1203,9 @@ fn scenario_verdict(scenario: &str, lines: &[String]) -> Option<(bool, String)> 
                     bad.push(format!("{who} {what} {result}"));
                 }
             }
-            // Six results from this process and three from the peer.
-            if r.len() < 9 {
-                bad.push(format!("only {} of 9 results", r.len()));
+            // Seven results from this process and three from the peer.
+            if r.len() < 10 {
+                bad.push(format!("only {} of 10 results", r.len()));
             }
             Some((bad.is_empty(), format!("refusals=[{}]", if bad.is_empty() { "all ok".to_string() } else { bad.join("; ") })))
         }
@@ -1319,9 +1337,9 @@ fn run_child(scenario: &str, path: &Path, shim: &Path, at: u64, log: &Path) -> O
 }
 
 /// For a `SHORT=` line of the shim's log: whether the half write is the end
-/// of its file, so the file ends in a torn write. `yes` when the file's
-/// length is the write's offset plus the bytes written and the full write
-/// would have reached past it; `no` when the file runs past the half write
+/// of its file, so the file ends in a torn write. `yes` when the half write
+/// wrote at least one byte, the file's length is the write's offset plus
+/// the bytes written, and the full write would have reached past it; `no` when the file runs past the half write
 /// (the rest of the range holds older bytes); `n/a` for a write with no
 /// offset. Read before anything reopens the file.
 fn torn_final(path: &Path, line: &str) -> String {
@@ -1445,7 +1463,7 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
         std::process::exit(2);
     }
     let (mut ok, mut line) = check(scenario, &trace_path, &acks_of(&t), env.cutoff, &t.lines);
-    if let Some((vok, v)) = scenario_verdict(scenario, &t.lines) {
+    if let Some((vok, v)) = scenario_verdict(scenario, &t.lines, shim.exists()) {
         ok &= vok;
         line = format!("{v} {line}");
     }
@@ -1500,7 +1518,7 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
             mutate_cover(&path);
         }
         let (mut ok, mut line) = check(scenario, &path, &acks_of(&o), env.cutoff, &o.lines);
-        if let Some((vok, v)) = scenario_verdict(scenario, &o.lines) {
+        if let Some((vok, v)) = scenario_verdict(scenario, &o.lines, shim.exists()) {
             ok &= vok;
             line = format!("{v} {line}");
         }
