@@ -207,6 +207,7 @@ impl LogWriter {
             if !sys::try_lock(&file).map_err(io(path, "lock"))? {
                 return Err(Error::InUse { what });
             }
+            faults.locked();
             if !sys::is_file_at(&file, path).map_err(io(path, "stat"))? {
                 continue;
             }
@@ -375,6 +376,16 @@ impl LogWriter {
     pub(crate) fn write_index_listing_also(&mut self, extra: &[u64]) -> Result<()> {
         let mut live = self.catalog.live_records();
         live.extend(extra.iter().copied());
+        self.write_index_listing(live)
+    }
+
+    /// Append an `Index` whose `LiveRecords` is `live`, for tests of what
+    /// open does with a list that is not the catalog's.
+    #[cfg(test)]
+    pub(crate) fn write_index_listing(
+        &mut self,
+        live: std::collections::BTreeSet<u64>,
+    ) -> Result<()> {
         self.write_index_meta(super::index::encode_index_listing(&self.catalog, live))
     }
 

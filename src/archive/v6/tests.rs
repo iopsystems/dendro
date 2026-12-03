@@ -374,7 +374,7 @@ const ACTIONS: &[(u8, u32)] = &[
     (2, 10),
     (4, 4),
     (5, 2),
-    (6, 2),
+    (6, 6),
     (7, 2),
     (8, 2),
     (9, 1),
@@ -491,7 +491,14 @@ fn build(c: &Catalog, s: &Step) -> Option<Ops> {
             let (sid, st) = pick(&streams, s.a)?;
             let str_ = stream(sid, st);
             let newest = str_.live.keys().next_back().copied()?;
-            let through = str_.carry.map_or(newest, |(_, t)| t.max(newest));
+            // Half the time through any live row, which leaves later rows of
+            // the same records live, and may be below the previous carry:
+            // §3 refuses that commit.
+            let through = if s.b.is_multiple_of(2) {
+                pick(&str_.live.keys().copied().collect::<Vec<_>>(), s.b / 2)?
+            } else {
+                str_.carry.map_or(newest, |(_, t)| t.max(newest))
+            };
             vec![Op::CarryRows {
                 source_id: sid,
                 stream_id: st,
@@ -638,6 +645,23 @@ fn build(c: &Catalog, s: &Step) -> Option<Ops> {
     })
 }
 
+/// Whether `ops` is one `CarryRows` through a timestamp below its stream's
+/// previous carry, which §3 makes invalid.
+fn carries_below_the_previous_carry(c: &Catalog, ops: &Ops) -> bool {
+    let [Op::CarryRows {
+        source_id,
+        stream_id,
+        through_ts,
+        ..
+    }] = &ops[..]
+    else {
+        return false;
+    };
+    c.sources[source_id].streams[stream_id]
+        .carry
+        .is_some_and(|(_, prev)| *through_ts < prev)
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
 
@@ -666,7 +690,11 @@ proptest! {
             match build(w.catalog(), s) {
                 None => {}
                 Some(ops) if ops.is_empty() => w.write_index().unwrap(),
-                Some(ops) => w.commit(&ops).unwrap_or_else(|e| panic!("{s:?}: {ops:?}: {e}")),
+                Some(ops) => match w.commit(&ops) {
+                    Ok(()) => {}
+                    Err(_) if carries_below_the_previous_carry(w.catalog(), &ops) => {}
+                    Err(e) => panic!("{s:?}: {ops:?}: {e}"),
+                },
             }
         }
         let held = w.catalog().clone();
@@ -1320,4 +1348,119 @@ fn a_hostile_file_of_nested_records_is_bounded_by_bytes_verified() {
         Ok(_) | Err(Error::Corrupt { .. }) => {}
         Err(e) => panic!("{e}"),
     }
+}
+
+// §3: a `CarryRows` whose `through_ts` is below the stream's previous carry
+// since its last reset is refused. The index stores one carry per stream,
+// so after rows 1..6 in one record, a carry through 5 and then a carry
+// through 3, open would take rows 4 and 5 from the first record while the
+// forward read holds them from the second.
+#[test]
+fn a_carry_below_the_previous_carry_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1, 2, 3, 4, 5, 6]),
+    ])
+    .unwrap();
+    let carry = |through: i64| Op::CarryRows {
+        source_id: 1,
+        stream_id: 1,
+        through_ts: through,
+        rows: (1..=through)
+            .map(|ts| CarryRowOp {
+                ts,
+                wall_offset: 0,
+                row: vec![ts as u8],
+            })
+            .collect(),
+    };
+    w.commit(&[carry(5)]).unwrap();
+    let held = w.catalog().clone();
+    assert!(w.commit(&[carry(3)]).is_err());
+    assert_eq!(w.catalog(), &held);
+    w.write_index().unwrap();
+    drop(w);
+    assert_eq!(log::open_path(&path).unwrap().catalog, held);
+}
+
+// §2.3: a writer refuses a file holding a record kind it skips, since it
+// would drop that record when it rewrites state; a reader opens it.
+#[test]
+fn a_writer_refuses_a_file_holding_a_record_kind_it_skips() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let recs = records(&bytes);
+    let next = recs.last().unwrap().head.number + 1;
+    bytes.extend(encode(0x40, next, recs[1].offset, &[], &[]));
+    std::fs::write(&path, &bytes).unwrap();
+    let opened = log::open_path(&path).unwrap();
+    assert!(opened.catalog.skipped_unknown);
+    assert_eq!(opened.last_number, next);
+    let err = LogWriter::open(&path, Faults::none()).unwrap_err();
+    assert!(matches!(err, Error::UnsupportedFeature { .. }), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+// §8.1: a writer that locked a file which was then replaced at the path
+// (a rebase renames a new file over it) opens the path again and works on
+// the file now there.
+#[test]
+fn a_writer_reopens_the_path_when_the_file_it_locked_was_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut old = LogWriter::create(&path, Faults::none()).unwrap();
+    old.commit(&[add_source(1)]).unwrap();
+    drop(old);
+    let new_path = dir.path().join("new.dendro");
+    let mut new = LogWriter::create(&new_path, Faults::none()).unwrap();
+    new.commit(&[add_source(1)]).unwrap();
+    new.commit(&[add_source(2)]).unwrap();
+    let new_uuid = new.header().file_uuid;
+    drop(new);
+    let faults = Faults::none();
+    let (from, to) = (new_path.clone(), path.clone());
+    faults.on_lock(move || std::fs::rename(from, to).unwrap());
+    let w = LogWriter::open(&path, faults).unwrap();
+    assert_eq!(w.header().file_uuid, new_uuid);
+    assert_eq!(w.catalog().sources.len(), 2);
+}
+
+// §4.1: `Streams.live` is the summary the rows rebuilt from `LiveRecords`
+// must match. An index that leaves a record holding a live row out of
+// `LiveRecords` is damage, not an archive with fewer live rows.
+#[test]
+fn an_index_whose_live_records_miss_a_live_row_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1]),
+    ])
+    .unwrap();
+    w.commit(&[rows(1, 1, &[2])]).unwrap();
+    let mut live = w.catalog().live_records();
+    assert_eq!(live.len(), 2);
+    live.pop_last();
+    w.write_index_listing(live).unwrap();
+    drop(w);
+    let err = log::open_path(&path).unwrap_err();
+    assert!(matches!(err, Error::Corrupt { .. }), "{err}");
 }

@@ -59,12 +59,26 @@ mod imp {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    /// A callback run once, the next time the writer has taken its lock.
+    struct OnLock(Option<Box<dyn FnOnce() + Send>>);
+
+    impl std::fmt::Debug for OnLock {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(if self.0.is_some() {
+                "OnLock(set)"
+            } else {
+                "OnLock(none)"
+            })
+        }
+    }
+
     #[derive(Debug)]
     struct State {
         fault: Option<Fault>,
         calls: Vec<FaultPoint>,
         fired: bool,
         crashed: bool,
+        on_lock: OnLock,
     }
 
     /// The hook. Clones share one counter.
@@ -89,6 +103,7 @@ mod imp {
                 calls: Vec::new(),
                 fired: false,
                 crashed: false,
+                on_lock: OnLock(None),
             })))
         }
 
@@ -106,6 +121,21 @@ mod imp {
         /// Whether the fault has fired.
         pub(crate) fn fired(&self) -> bool {
             self.0.lock().expect("fault state").fired
+        }
+
+        /// Run `f` once, the next time a writer holding this hook has taken
+        /// its lock and before it checks the file is the one at its path
+        /// (§8.1): a test replaces the file there.
+        pub(crate) fn on_lock(&self, f: impl FnOnce() + Send + 'static) {
+            self.0.lock().expect("fault state").on_lock = OnLock(Some(Box::new(f)));
+        }
+
+        /// Called by the writer once it holds the lock.
+        pub(crate) fn locked(&self) {
+            let f = self.0.lock().expect("fault state").on_lock.0.take();
+            if let Some(f) = f {
+                f();
+            }
         }
 
         /// Ask before a call. `Err` means the call must not happen.
@@ -159,6 +189,9 @@ mod imp {
         pub(crate) fn check(&self, _point: FaultPoint) -> io::Result<Allow> {
             Ok(Allow::All)
         }
+
+        #[inline(always)]
+        pub(crate) fn locked(&self) {}
     }
 }
 
