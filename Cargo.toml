@@ -27,6 +27,13 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 arrow = { version = "60.0.0", optional = true }
+# The v6 record checksum (FORMAT-v6.md §2.1): hardware CRC32C on x86-64 and
+# AArch64, a software table elsewhere, wasm32 included.
+crc32c = { version = "0.6.8", optional = true }
+# The OS random source for v6 file identities (FORMAT-v6.md §2.1). Writer
+# only: a reader mints nothing, and on wasm32 getrandom needs a backend chosen
+# by the final binary.
+getrandom = { version = "0.3", optional = true }
 bytes = { version = "1", optional = true }
 parquet = { version = "60.0.0", default-features = false, optional = true, features = [
     "arrow",
@@ -45,6 +52,12 @@ serde_core = { version = "1", optional = true }
 serde_json = { version = "1.0", optional = true }
 tracing = { version = "0.1", optional = true }
 
+# The v6 sync and rename calls that std does not expose: `F_BARRIERFSYNC` and
+# `F_FULLFSYNC` on macOS, `renameat2(RENAME_NOREPLACE)` on Linux,
+# `renamex_np(RENAME_EXCL)` on macOS (FORMAT-v6.md §7, §9).
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
 # Below 0.6, which rusqlite 0.41 allows but which links only with host-supplied `rust_sqlite_wasm_host_*` symbols.
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 sqlite-wasm-rs = { version = ">=0.5.1, <0.6", optional = true, default-features = false }
@@ -58,6 +71,7 @@ default = ["write"]
 archive = [
     "dep:arrow",
     "dep:bytes",
+    "dep:crc32c",
     "dep:parquet",
     "dep:rusqlite",
     "dep:serde_core",
@@ -69,7 +83,7 @@ archive = [
 # With it off (and `archive` on) the crate is a READER — container, catalog,
 # WAL-tail materialization — which is the configuration that compiles for
 # `wasm32-unknown-unknown`.
-write = ["archive"]
+write = ["archive", "dep:getrandom", "dep:libc"]
 # Test-only accessors (commit counters, fixture builders) that downstream
 # crates' tests need. Not `#[cfg(test)]`: a `#[cfg(test)]` item here is
 # invisible to a crate that depends on dendro.
@@ -102,4 +116,6 @@ required-features = ["test-support"]
 # Raw connections in tests that stage a concurrent writer beside a live
 # reader (`tests/read_seam.rs`), and a hand-built foreign database.
 rusqlite = { version = "0.41", features = ["bundled"] }
+# Property tests of the v6 record framing and catalog (`src/archive/v6/`).
+proptest = "1"
 tempfile = "3"

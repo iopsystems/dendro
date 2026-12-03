@@ -171,6 +171,37 @@ pub enum Error {
         source: rusqlite::Error,
     },
 
+    /// The archive is damaged: a record whose checksums match holds an
+    /// operation that is invalid against the catalog before it, or open
+    /// found no consistent log. `what` names the file; `detail` says where
+    /// and what (FORMAT-v6.md §3, §4.2).
+    Corrupt {
+        /// The file, or `<bytes>` for an archive opened from memory.
+        what: String,
+        /// Where the damage is and what it is.
+        detail: String,
+    },
+
+    /// The archive uses a feature this build does not implement: a record
+    /// kind, operation or index section whose code has the high bit set, a
+    /// non-zero flag or reserved field, or, for a writing handle, any content
+    /// this build would skip (FORMAT-v6.md §2.3). A newer dendro reads it.
+    UnsupportedFeature {
+        /// The file, or `<bytes>`.
+        what: String,
+        /// Which feature, by kind, code or field.
+        feature: String,
+    },
+
+    /// The file changed under the open or read faster than it could
+    /// follow: the writer wrote a newer index and punched the records the
+    /// read was using (FORMAT-v6.md §4.2, §12.3). Retryable: open or
+    /// refresh again.
+    Evicted {
+        /// The file.
+        what: String,
+    },
+
     /// Anything else, with the sentence that described it.
     ///
     /// The long tail is deliberately not enumerated: a variant nobody matches
@@ -265,6 +296,17 @@ impl fmt::Display for Error {
                 "document {kind}/{name}: expected current revision {expected:?}, the archive \
                  holds {current:?}; another revision was written after it was read"
             ),
+            Error::Corrupt { what, detail } => write!(f, "{what}: the archive is damaged: {detail}"),
+            Error::UnsupportedFeature { what, feature } => write!(
+                f,
+                "{what} uses a feature this build of dendro does not implement ({feature}); \
+                 a newer dendro reads it"
+            ),
+            Error::Evicted { what } => write!(
+                f,
+                "{what} changed under the read: the records it was using were removed; \
+                 open or refresh it again"
+            ),
             Error::Writer(e) => write!(f, "{e}"),
             Error::WriterGone => write!(
                 f,
@@ -340,12 +382,16 @@ impl Error {
 
     /// A condition that can clear on its own — another connection's lock, a
     /// full disk, an interrupted call, memory pressure, a schema change under
-    /// a prepared statement — so a retry before giving up on the work can
+    /// a prepared statement, records removed under a read
+    /// ([`Error::Evicted`]) — so a retry before giving up on the work can
     /// succeed.
     ///
     /// Always false without the `archive` feature, which is the only source of
     /// such errors.
     pub fn is_retryable(&self) -> bool {
+        if matches!(self.root(), Error::Evicted { .. }) {
+            return true;
+        }
         #[cfg(not(feature = "archive"))]
         return false;
         #[cfg(feature = "archive")]

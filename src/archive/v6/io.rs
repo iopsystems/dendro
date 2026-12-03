@@ -1,0 +1,92 @@
+//! Positioned reads over a file or a byte slice, so open (§4.2) runs the
+//! same code on disk and over an in-memory image (§12.4).
+
+use std::fs::File;
+use std::io;
+
+/// A source of bytes read by offset.
+pub(crate) trait ReadAt {
+    /// The source's length now. A live file grows between calls.
+    fn len_now(&self) -> io::Result<u64>;
+    /// Fill `buf` from `offset`, or fail with `UnexpectedEof` when the
+    /// source is shorter.
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
+}
+
+impl ReadAt for [u8] {
+    fn len_now(&self) -> io::Result<u64> {
+        Ok(self.len() as u64)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        let start = usize::try_from(offset).map_err(|_| io::ErrorKind::UnexpectedEof)?;
+        let end = start
+            .checked_add(buf.len())
+            .filter(|&e| e <= self.len())
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        buf.copy_from_slice(&self[start..end]);
+        Ok(())
+    }
+}
+
+impl ReadAt for Vec<u8> {
+    fn len_now(&self) -> io::Result<u64> {
+        self.as_slice().len_now()
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        self.as_slice().read_exact_at(buf, offset)
+    }
+}
+
+impl ReadAt for File {
+    fn len_now(&self) -> io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+
+    #[cfg(unix)]
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        std::os::unix::fs::FileExt::read_exact_at(self, buf, offset)
+    }
+
+    #[cfg(windows)]
+    fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            match self.seek_read(buf, offset) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    // wasm32 and other targets without positioned reads. `&File` implements
+    // `Read` and `Seek`, so this needs no `&mut`; nothing on these targets
+    // shares the descriptor between threads.
+    #[cfg(not(any(unix, windows)))]
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = self;
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slice_read_past_its_end_is_unexpected_eof() {
+        let bytes = [1u8, 2, 3];
+        let mut buf = [0u8; 2];
+        let err = bytes[..].read_exact_at(&mut buf, 2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        bytes[..].read_exact_at(&mut buf, 1).unwrap();
+        assert_eq!(buf, [2, 3]);
+    }
+}

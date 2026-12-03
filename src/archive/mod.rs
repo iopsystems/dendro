@@ -54,5 +54,10 @@ pub struct WalRow {
 mod lock;
 #[cfg(feature = "archive")]
 mod sqlite;
+// The v6 log layer. Not yet called from the public types, so its items are
+// unused outside its own tests until the archive is stored through it.
+#[cfg(feature = "archive")]
+#[allow(dead_code)]
+pub(crate) mod v6;
 #[cfg(feature = "archive")]
 pub use sqlite::*;
