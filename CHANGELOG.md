@@ -33,6 +33,12 @@ cannot reach a failed release any other way.
 
 ## [Unreleased]
 
+### Added
+
+- `Error::Corrupt`, `Error::UnsupportedFeature` and `Error::Evicted`, the
+  errors of archive format version 6 (`docs/FORMAT-v6.md`). No operation
+  returns them yet. `Error::is_retryable` is true for `Evicted`.
+
 ## [0.8.3] - 2026-11-24
 
 ### Added
