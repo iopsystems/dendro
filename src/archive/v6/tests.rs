@@ -663,7 +663,7 @@ fn carries_below_the_previous_carry(c: &Catalog, ops: &Ops) -> bool {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
 
     // §4.2: an open from the newest index and the records after it builds
     // the same catalog as applying every commit from the header forward,
