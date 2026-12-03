@@ -8,6 +8,7 @@
 //! what it decodes from the file.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use super::codec::{Blob, FileId, Ref};
 use super::ops::{Op, BOUND_CALLER_ROWS, BOUND_STREAM};
@@ -133,9 +134,12 @@ impl Source {
     }
 
     /// The id the next `DefineStream` must use: streams are never removed,
-    /// so one more than the highest.
-    pub(crate) fn next_stream_id(&self) -> u32 {
-        self.streams.keys().next_back().map_or(1, |&id| id + 1)
+    /// so one more than the highest. `None` when the ids are exhausted.
+    pub(crate) fn next_stream_id(&self) -> Option<u32> {
+        self.streams
+            .keys()
+            .next_back()
+            .map_or(Some(1), |&id| id.checked_add(1))
     }
 }
 
@@ -288,10 +292,12 @@ impl Catalog {
                 name,
             } => {
                 let source = self.source(*source_id)?;
-                if *stream_id != source.next_stream_id() {
+                let next = source
+                    .next_stream_id()
+                    .ok_or_else(|| invalid("stream ids exhausted"))?;
+                if *stream_id != next {
                     return Err(invalid(format!(
-                        "DefineStream assigns id {stream_id}, the next id is {}",
-                        source.next_stream_id()
+                        "DefineStream assigns id {stream_id}, the next id is {next}"
                     )));
                 }
                 if source.stream_id(name).is_some() {
@@ -390,7 +396,11 @@ impl Catalog {
                         )));
                     }
                 }
-                if let Some((_, next)) = stream.segments.range(s.seq + 1..).next() {
+                if let Some((_, next)) = stream
+                    .segments
+                    .range((Bound::Excluded(s.seq), Bound::Unbounded))
+                    .next()
+                {
                     if next.first_ts <= s.last_ts {
                         return Err(invalid(format!(
                             "segment {} ends at {}, not before the next segment's {}",

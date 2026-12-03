@@ -244,6 +244,14 @@ pub(crate) fn read_framed<R: ReadAt + ?Sized>(
     if end_sync != END_SYNC || tail_len != layout.record_len {
         return Ok(None);
     }
+    // The two copies of `meta_crc` must agree before the meta is read and
+    // checksummed: a cheap test that rejects most bytes that only look like
+    // a record.
+    let mut stored = [0u8; 4];
+    r.read_exact_at(&mut stored, offset + layout.meta_crc_at)?;
+    if u32::from_le_bytes(stored) != tail_crc {
+        return Ok(None);
+    }
     let mut meta = vec![0u8; head.meta_len as usize + 4];
     r.read_exact_at(&mut meta, offset + HEAD_LEN)?;
     let stored = u32::from_le_bytes(meta[head.meta_len as usize..].try_into().expect("4 bytes"));

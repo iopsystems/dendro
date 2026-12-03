@@ -57,6 +57,13 @@ fn section(out: &mut Vec<u8>, code: u16, f: Vec<u8>) {
 
 /// Encode `catalog` as an index meta.
 pub(crate) fn encode_index(catalog: &Catalog) -> Vec<u8> {
+    encode_index_listing(catalog, catalog.live_records())
+}
+
+/// Encode `catalog` with `live` as its `LiveRecords`. §4.1 allows a superset
+/// of the records holding a live row ("may be live"); tests use one to check
+/// that open applies each stream's floor, reset and carry to what is listed.
+pub(crate) fn encode_index_listing(catalog: &Catalog, live: BTreeSet<u64>) -> Vec<u8> {
     let mut out = Vec::new();
     out.put_u32(9);
 
@@ -129,7 +136,6 @@ pub(crate) fn encode_index(catalog: &Catalog) -> Vec<u8> {
     section(&mut out, SEGMENTS, f);
 
     let mut f = Vec::new();
-    let live = catalog.live_records();
     f.put_u32(len32(live.len()));
     for off in live {
         f.put_u64(off);

@@ -12,11 +12,15 @@ use super::fault::Faults;
 use super::index::encode_index;
 use super::log::{self, Opened};
 use super::ops::{decode_commit, encode_commit, Op};
-use super::record::{encode, encode_closed, HeaderMeta, Kind, Layout, FORMAT_VERSION, MAGIC};
+use super::record::{
+    encode, encode_closed, HeaderMeta, Kind, Layout, FORMAT_VERSION, MAGIC, MAX_META,
+};
 use super::sys::{self, Durability};
 use crate::error::{Error, Result};
 
-/// The longest a writer goes without a full sync (§7).
+/// The longest a writer goes without a full sync (§7) while it is appending.
+/// [`LogWriter::sync_if_due`] covers a writer that stops appending; the
+/// caller that owns the writer's clock calls it.
 pub(crate) const DURABLE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// §4.3: an index once the records since the last one total this many
@@ -33,6 +37,17 @@ fn io(what: &Path, doing: &str) -> impl FnOnce(std::io::Error) -> Error {
     let what = what.display().to_string();
     let doing = doing.to_string();
     move |e| Error::Message(format!("failed to {doing} {what}: {e}"))
+}
+
+/// Refuse a meta larger than a reader accepts ([`MAX_META`]).
+fn check_meta(meta: &[u8]) -> Result<()> {
+    if meta.len() as u64 > u64::from(MAX_META) {
+        return Err(Error::Message(format!(
+            "a record meta of {} bytes exceeds the {MAX_META}-byte limit",
+            meta.len()
+        )));
+    }
+    Ok(())
 }
 
 fn random_bytes<const N: usize>() -> Result<[u8; N]> {
@@ -67,13 +82,17 @@ pub(crate) struct LogWriter {
     /// A write or sync failed after `end`: the bytes there are not part of
     /// the log and are truncated before the next append.
     torn_tail: bool,
+    /// A record was appended after the last full sync.
+    unsynced: bool,
 }
 
 impl LogWriter {
     /// Create a new archive at `path` (§9): write the magic, a header and an
     /// empty index to `<path>.dendro-create-<16 hex>` under the writer lock,
     /// sync, rename it to `path` without replacing, and sync the directory.
-    /// A file at `path` is [`Error::AlreadyExists`].
+    /// A file at `path` is [`Error::AlreadyExists`]. An error from the
+    /// directory sync, after the rename, leaves a valid empty archive at
+    /// `path`, and the lock is released with the returned error.
     pub(crate) fn create(path: &Path, faults: Faults) -> Result<LogWriter> {
         if path.symlink_metadata().is_ok() {
             return Err(Error::AlreadyExists(path.to_path_buf()));
@@ -168,6 +187,7 @@ impl LogWriter {
             since_index_records: 0,
             since_index_bytes: 0,
             last_full_sync: Instant::now(),
+            unsynced: false,
             torn_tail: false,
         })
     }
@@ -229,6 +249,8 @@ impl LogWriter {
             since_index_records: o.since_index_records,
             since_index_bytes: o.since_index_bytes,
             last_full_sync: Instant::now(),
+            // The previous writer may have stopped before a full sync.
+            unsynced: true,
             torn_tail: false,
         }
     }
@@ -255,8 +277,12 @@ impl LogWriter {
     }
 
     /// Append `record` (encoded with `self.next_number`) and sync it. On
-    /// failure the log is unchanged and the bytes written are truncated
-    /// before the next append.
+    /// failure the catalog and `end` are unchanged and the bytes written are
+    /// truncated at once, so a commit reported as failed is not in the file
+    /// a later open reads. If that truncate fails too (a crash fault, a dead
+    /// disk), the next append retries it; until then a reader or a later
+    /// writer can still find the record, as after a kill between the write
+    /// and its acknowledgement.
     fn append(&mut self, record: &[u8]) -> Result<()> {
         if self.torn_tail {
             self.truncate_tail()?;
@@ -270,10 +296,14 @@ impl LogWriter {
             .and_then(|()| sys::sync(&self.file, &self.faults, how));
         if let Err(e) = written {
             self.torn_tail = true;
+            let _ = self.truncate_tail();
             return Err(io(&self.path, "append to")(e));
         }
         if how == Durability::Full {
             self.last_full_sync = Instant::now();
+            self.unsynced = false;
+        } else {
+            self.unsynced = true;
         }
         self.end += record.len() as u64;
         self.next_number += 1;
@@ -285,6 +315,7 @@ impl LogWriter {
     /// operation writes nothing. May then append an index (§4.3).
     pub(crate) fn commit<B: AsRef<[u8]>>(&mut self, ops: &[Op<B>]) -> Result<()> {
         let (meta, body) = encode_commit(ops);
+        check_meta(&meta)?;
         let decoded = decode_commit(&meta, body.len() as u64).map_err(|e| {
             Error::Message(format!(
                 "a commit this build encoded does not decode: {e:?}"
@@ -320,14 +351,41 @@ impl LogWriter {
         Ok(())
     }
 
+    /// A full sync when records were appended since the last one and
+    /// [`DURABLE_INTERVAL`] has passed (§7). The writer has no thread of its
+    /// own; whatever drives it calls this at least that often.
+    pub(crate) fn sync_if_due(&mut self) -> Result<()> {
+        if self.unsynced && self.last_full_sync.elapsed() >= DURABLE_INTERVAL {
+            sys::sync(&self.file, &self.faults, Durability::Full)
+                .map_err(io(&self.path, "sync"))?;
+            self.last_full_sync = Instant::now();
+            self.unsynced = false;
+        }
+        Ok(())
+    }
+
     /// Append an `Index` record of the catalog as of the last record (§4.1).
     pub(crate) fn write_index(&mut self) -> Result<()> {
+        self.write_index_meta(encode_index(&self.catalog))
+    }
+
+    /// Append an `Index` whose `LiveRecords` also lists `extra`, as §4.1's
+    /// "may be live" allows.
+    #[cfg(test)]
+    pub(crate) fn write_index_listing_also(&mut self, extra: &[u64]) -> Result<()> {
+        let mut live = self.catalog.live_records();
+        live.extend(extra.iter().copied());
+        self.write_index_meta(super::index::encode_index_listing(&self.catalog, live))
+    }
+
+    fn write_index_meta(&mut self, meta: Vec<u8>) -> Result<()> {
         let at = self.end;
+        check_meta(&meta)?;
         let record = encode(
             Kind::Index as u8,
             self.next_number,
             self.newest_index,
-            &encode_index(&self.catalog),
+            &meta,
             &[],
         );
         self.append(&record)?;

@@ -440,11 +440,11 @@ fn build(c: &Catalog, s: &Step) -> Option<Ops> {
         0 => vec![add_source(c.next_source_id)],
         1 => {
             let sid = pick(&sources, s.a)?;
-            let src = &c.sources[&sid];
+            let next = c.sources[&sid].next_stream_id()?;
             vec![Op::DefineStream {
                 source_id: sid,
-                stream_id: src.next_stream_id(),
-                name: format!("stream-{}", src.next_stream_id()),
+                stream_id: next,
+                name: format!("stream-{next}"),
             }]
         }
         2 | 3 => {
@@ -714,4 +714,176 @@ fn a_damaged_live_record_before_the_index_is_corrupt_on_an_unchanging_file() {
     bytes[(live_at + HEAD_LEN) as usize] ^= 0x01;
     let err = open(&bytes[..], "damaged").unwrap_err();
     assert!(matches!(err, Error::Corrupt { .. }), "{err}");
+}
+
+// §2.4 and §4.2: a commit torn after its head was written, whose blob holds
+// a record that names the real newest index. The backward search finds the
+// embedded record first; the forward read meets the torn container before
+// it. The log ends before the container, for a reader and for the writer
+// that then truncates it.
+#[test]
+fn a_torn_record_holding_a_record_shaped_blob_ends_the_log_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let before = w.catalog().clone();
+    let bytes = std::fs::read(&path).unwrap();
+    let index_at = records(&bytes)[1].offset;
+    let (meta, body) = super::ops::encode_commit::<Vec<u8>>(&[Op::SetComplete {
+        source_id: 1,
+        complete: true,
+    }]);
+    let embedded = encode(Kind::Commit as u8, 99, index_at, &meta, &body);
+    w.commit(&[Op::CallerRows {
+        source_id: 1,
+        name: "copy".into(),
+        rows: vec![(1, embedded.clone())],
+    }])
+    .unwrap();
+    drop(w);
+    let bytes = std::fs::read(&path).unwrap();
+    let container = records(&bytes).pop().unwrap();
+    // The embedded record is the body's first blob, so it starts 8-aligned
+    // at the body.
+    assert_eq!(
+        &bytes[container.body_start() as usize..][..embedded.len()],
+        &embedded[..]
+    );
+    let cut = container.end() - 1;
+    std::fs::write(&path, &bytes[..cut as usize]).unwrap();
+    let opened = log::open_path(&path).unwrap();
+    assert_eq!(opened.catalog, before);
+    assert_eq!(opened.end, container.offset);
+    let w = LogWriter::open(&path, Faults::none()).unwrap();
+    assert_eq!(w.catalog(), &before);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), container.offset);
+}
+
+// A commit whose write lands and whose sync fails is reported as failed.
+// The bytes are truncated at once, so a later open, after the handle is
+// dropped without another append, does not find it.
+#[test]
+fn a_commit_whose_sync_failed_is_not_in_the_file_after_the_handle_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    LogWriter::create(&path, Faults::none()).unwrap();
+    let mut w = LogWriter::open(&path, Faults::new(Fault::Fail { at: 2 })).unwrap();
+    let err = w.commit(&[add_source(1)]).unwrap_err();
+    assert!(err.to_string().contains("injected"), "{err}");
+    drop(w);
+    assert!(log::open_path(&path).unwrap().catalog.sources.is_empty());
+    let mut w = LogWriter::open(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+}
+
+// §4.1 lets `LiveRecords` list records that may no longer hold a live row.
+// Open applies each stream's reset (`rows_from`) and carry to the rows of
+// every listed record, so rows a reset or a carry superseded stay dead.
+#[test]
+fn open_applies_reset_and_carry_to_records_the_index_lists_beyond_the_live_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    let a = w.end();
+    w.commit(&[rows(1, 1, &[1, 2])]).unwrap();
+    w.commit::<Vec<u8>>(&[Op::ResetStream {
+        source_id: 1,
+        stream_id: 1,
+        floor: None,
+    }])
+    .unwrap();
+    let c = w.end();
+    w.commit(&[rows(1, 1, &[1])]).unwrap();
+    let d = w.end();
+    w.commit(&[rows(1, 1, &[5])]).unwrap();
+    w.commit(&[Op::CarryRows {
+        source_id: 1,
+        stream_id: 1,
+        through_ts: 5,
+        rows: [1, 5]
+            .iter()
+            .map(|&ts| CarryRowOp {
+                ts,
+                wall_offset: 0,
+                row: vec![ts as u8],
+            })
+            .collect(),
+    }])
+    .unwrap();
+    assert_eq!(w.catalog().live_records().len(), 1);
+    w.write_index_listing_also(&[a, c, d]).unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    assert_eq!(log::open_path(&path).unwrap().catalog, held);
+}
+
+// Audit finding 14: `seq` is a `u64` everywhere, so `u64::MAX` is a valid
+// sequence number and its neighbour check does not overflow.
+#[test]
+fn a_segment_at_seq_u64_max_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    let seg = |seq, first_ts, last_ts| {
+        Op::Segment(SegmentOp {
+            source_id: 1,
+            stream_id: 1,
+            seq,
+            rows: 1,
+            first_ts,
+            last_ts,
+            dropped_leading: 0,
+            data: vec![1],
+            index: None,
+        })
+    };
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        seg(u64::MAX, 10, 20),
+    ])
+    .unwrap();
+    w.commit(&[seg(u64::MAX - 1, 1, 5)]).unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let opened = log::open_path(&path).unwrap();
+    assert_eq!(opened.catalog, held);
+    let seqs: Vec<u64> = opened.catalog.sources[&1].streams[&1]
+        .segments
+        .keys()
+        .copied()
+        .collect();
+    assert_eq!(seqs, vec![u64::MAX - 1, u64::MAX]);
+}
+
+// §2.2: a non-zero reserved field is a feature this build does not
+// implement, refused by name rather than read or reported as damage.
+#[test]
+fn a_header_with_a_non_zero_reserved_field_is_an_unsupported_feature() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    LogWriter::create(&path, Faults::none()).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let header = records(&bytes)[0].clone();
+    let mut meta = header.meta.clone();
+    meta[2] = 1;
+    let rebuilt = encode(Kind::Header as u8, 0, 0, &meta, &[]);
+    assert_eq!(rebuilt.len() as u64, header.layout.record_len);
+    bytes[HEADER_OFFSET as usize..header.end() as usize].copy_from_slice(&rebuilt);
+    let err = open(&bytes[..], "reserved").unwrap_err();
+    assert!(matches!(err, Error::UnsupportedFeature { .. }), "{err}");
 }

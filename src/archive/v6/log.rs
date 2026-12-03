@@ -14,8 +14,8 @@ use super::index::{check_live, decode_index, IndexError, IndexMeta};
 use super::io::ReadAt;
 use super::ops::{decode_commit, CommitError, CommitMeta, Op};
 use super::record::{
-    align8, read_framed, Framed, HeaderMeta, Kind, END_SYNC, FORMAT_VERSION, HEADER_OFFSET, MAGIC,
-    MUST_UNDERSTAND, TAIL_LEN,
+    align8, read_framed, Framed, Head, HeaderMeta, Kind, Layout, END_SYNC, FORMAT_VERSION,
+    HEADER_OFFSET, HEAD_LEN, MAGIC, MUST_UNDERSTAND, TAIL_LEN,
 };
 use crate::error::{Error, Result};
 
@@ -211,6 +211,12 @@ pub(crate) fn read_header<R: ReadAt + ?Sized>(
             reads: i64::from(FORMAT_VERSION),
         });
     }
+    if f.meta.get(2..4).is_some_and(|r| r != [0, 0]) {
+        return Err(Error::UnsupportedFeature {
+            what: what.to_string(),
+            feature: "a non-zero reserved field in the header".into(),
+        });
+    }
     let (header, extra) =
         HeaderMeta::decode(&f.meta).map_err(|m| corrupt(what, format!("header: {}", m.0)))?;
     Ok((f, header, extra))
@@ -272,6 +278,7 @@ fn find_candidate<R: ReadAt + ?Sized>(
     len: u64,
     header_end: u64,
     search_end: u64,
+    tried: &mut BTreeSet<u64>,
 ) -> Result<Option<Framed>> {
     let end_sync = END_SYNC.to_le_bytes();
     // Records end at multiples of 8, so a candidate's `end_sync` occupies
@@ -290,8 +297,10 @@ fn find_candidate<R: ReadAt + ?Sized>(
                 r.read_exact_at(&mut len_bytes, e - TAIL_LEN)
                     .map_err(|e| io_err(what, e))?;
                 let record_len = u64::from_le_bytes(len_bytes);
+                // A start already found invalid is not read again: hostile
+                // bytes can point many `end_sync`s at one large fake head.
                 if let Some(start) = e.checked_sub(record_len) {
-                    if record_len > 0 && start >= header_end {
+                    if record_len > 0 && start >= header_end && tried.insert(start) {
                         if let Some(f) = read_framed(r, start, len).map_err(|e| io_err(what, e))? {
                             if f.end() == e {
                                 return Ok(Some(f));
@@ -307,16 +316,36 @@ fn find_candidate<R: ReadAt + ?Sized>(
     Ok(None)
 }
 
-/// Read the record at `offset` and require it to be valid with `number`.
+/// Read the record at `offset` and require it to be valid and numbered one
+/// more than `prev` (§2.2). A record whose meta does not hold its kind's
+/// layout, or names a blob outside its body, is not valid (§2.2), so a
+/// forward read treats it as the end of the log, as it does a torn record.
 fn read_next<R: ReadAt + ?Sized>(
     r: &R,
     what: &str,
     offset: u64,
     len: u64,
-    number: u64,
+    prev: u64,
 ) -> Result<Option<Framed>> {
+    let Some(number) = prev.checked_add(1) else {
+        return Ok(None);
+    };
     let f = read_framed(r, offset, len).map_err(|e| io_err(what, e))?;
-    Ok(f.filter(|f| f.head.number == number))
+    Ok(f.filter(|f| f.head.number == number && !matches!(decode(f), Err(DecodeError::Invalid(_)))))
+}
+
+/// Whether the bytes at `at` begin a record head whose declared extent
+/// reaches past `beyond`: a record torn after its head was written, whose
+/// body may hold record-shaped bytes.
+fn torn_record_spans<R: ReadAt + ?Sized>(r: &R, at: u64, len: u64, beyond: u64) -> bool {
+    let mut head = [0u8; HEAD_LEN as usize];
+    if at.checked_add(HEAD_LEN).is_none_or(|e| e > len) || r.read_exact_at(&mut head, at).is_err() {
+        return false;
+    }
+    Head::decode(&head)
+        .and_then(|h| Layout::of(h.meta_len, h.body_len))
+        .and_then(|l| at.checked_add(l.record_len))
+        .is_some_and(|end| end > beyond)
 }
 
 /// Read every blob of a commit's body and check its CRC (§2.4: the final
@@ -327,17 +356,20 @@ fn blobs_check<R: ReadAt + ?Sized>(
     f: &Framed,
     commit: &CommitMeta,
 ) -> Result<bool> {
-    let mut body = vec![0u8; f.head.body_len as usize];
-    r.read_exact_at(&mut body, f.body_start())
-        .map_err(|e| io_err(what, e))?;
-    let mut ok = true;
+    let mut blobs = Vec::new();
     for op in &commit.ops {
-        visit_blobs(op, |b| {
-            let s = &body[b.offset as usize..(b.offset + u64::from(b.len)) as usize];
-            ok &= crc32c::crc32c(s) == b.crc;
-        });
+        visit_blobs(op, |b| blobs.push(b));
     }
-    Ok(ok)
+    let mut buf = Vec::new();
+    for b in blobs {
+        buf.resize(b.len as usize, 0);
+        r.read_exact_at(&mut buf, f.body_start() + b.offset)
+            .map_err(|e| io_err(what, e))?;
+        if crc32c::crc32c(&buf) != b.crc {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Call `f` on every blob an operation names.
@@ -378,9 +410,10 @@ fn attempt<R: ReadAt + ?Sized>(
     let len = r.len_now().map_err(|e| io_err(what, e))?;
     let header_end = header_rec.end();
     let mut search_end = len;
+    let mut tried = BTreeSet::new();
     'search: loop {
         // Step 2.
-        let Some(cand) = find_candidate(r, what, len, header_end, search_end)? else {
+        let Some(cand) = find_candidate(r, what, len, header_end, search_end, &mut tried)? else {
             return Err(corrupt(
                 what,
                 "no record after the header leads back to an index; a file a writer \
@@ -390,12 +423,14 @@ fn attempt<R: ReadAt + ?Sized>(
         };
         // Step 3. A record's index lies before it; one that names an offset
         // at or after itself, or none, is record-shaped bytes inside a blob.
-        let index_at = if cand.head.kind == Kind::Index as u8 {
+        let is_index = cand.head.kind == Kind::Index as u8;
+        let index_at = if is_index {
             cand.offset
         } else {
             cand.head.index_offset
         };
-        if index_at < header_end || index_at > cand.offset {
+        if index_at < header_end || index_at > cand.offset || (!is_index && index_at == cand.offset)
+        {
             search_end = cand.end() - 8;
             continue 'search;
         }
@@ -416,19 +451,31 @@ fn attempt<R: ReadAt + ?Sized>(
             }
             let at = prev.end();
             if at > cand.offset {
-                // Passed the candidate without landing on it.
+                // Passed the candidate without landing on it: the candidate
+                // is inside a valid record's blob. On an unchanging file the
+                // search finds the containing record first, because it ends
+                // later; this is reached when the file grew during the open.
                 search_end = cand.end() - 8;
                 continue 'search;
             }
-            match read_next(r, what, at, len, prev.head.number + 1)? {
+            match read_next(r, what, at, len, prev.head.number)? {
                 Some(f) => records.push(f),
+                // A record torn after its head, whose body holds a
+                // record-shaped candidate: the log ends before it. §4.2 does
+                // not name this case; restarting would fail the same way on
+                // every attempt and leave the file unopenable by the writer
+                // that must truncate it.
+                None if torn_record_spans(r, at, len, cand.offset) => {
+                    search_end = at;
+                    continue 'search;
+                }
                 None => return Err(restart),
             }
         }
         // Step 5: on past the candidate to the last record that checks.
         loop {
             let prev = records.last().expect("holds the index");
-            match read_next(r, what, prev.end(), len, prev.head.number + 1)? {
+            match read_next(r, what, prev.end(), len, prev.head.number)? {
                 Some(f) => records.push(f),
                 None => break,
             }
@@ -626,7 +673,7 @@ pub(crate) fn scan_from_start(bytes: &[u8]) -> Catalog {
     let mut catalog = Catalog::new(header.file_uuid);
     let mut at = header_rec.end();
     let mut number = 1;
-    while let Some(f) = read_next(bytes, "scan", at, len, number).unwrap() {
+    while let Some(f) = read_next(bytes, "scan", at, len, number - 1).unwrap() {
         let (d, _) = decode(&f).unwrap();
         match d {
             Decoded::Commit(c) => {
