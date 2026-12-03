@@ -1,0 +1,106 @@
+# old-format-helper
+
+Drives released dendro builds from a separate process, so a test of a newer
+build can have files written, held open and resumed by an older one:
+
+- `083`: dendro 0.8.3, which writes archive format v5 (WAL-mode SQLite).
+- `071`: dendro 0.7.1, whose `Writer` runs on a rollback-journal file.
+
+It is a crate of its own with its own `[workspace]` table, so dendro's
+workspace, CI and `cargo package` do not build it. It depends on
+`dendro = "=0.8.3"` and `dendro = "=0.7.1"` from crates.io, both with
+`test-support`. Both use rusqlite 0.41, so one SQLite is linked.
+
+```
+cd tools/old-format-helper
+cargo build --release
+cargo test
+target/release/old-format-helper <version> <command> ...
+```
+
+`<version>` is `083` or `071`. Commands print one record per line on stdout
+and errors on stderr with exit status 1.
+
+## Data model
+
+`create` makes N sources, each with M streams named `s0` .. `s{M-1}`. A tick
+appends one row to every stream of every source it writes to, at one
+timestamp, in one commit. The timestamp is the newest one in the archive plus
+one, starting at 1. The row payload is the ASCII text
+`<source>:<stream>:<ts>`. Segments are Parquet files with columns `ts`
+(Int64) and `payload` (Binary).
+
+## Commands
+
+`create <path> [--sources N] [--streams M]` creates an archive and adds the
+sources (default 1 and 1). Prints `SOURCE <id> <streams>` per source. The
+sources are left unfinished.
+
+```
+old-format-helper 083 create /tmp/a.dendro --sources 2 --streams 3
+```
+
+`write <path> --ticks N [--seal-every K] [--finish]` opens the archive with
+`Writer::open`, resumes every source, appends N ticks and waits for each
+commit before the next. Prints `ACK <source> <stream> <ts>` per row, after
+its commit. `--seal-every K` seals every stream after every K ticks.
+`--finish` finalizes every source and joins the writer.
+
+```
+old-format-helper 083 write /tmp/a.dendro --ticks 100 --seal-every 25 --finish
+```
+
+`hold <path> [--source ID] [--beat]` opens a `Writer` (on every source, or on
+`--source`), prints `READY`, then reads stdin:
+
+- `tick`: append and commit one tick; prints its `ACK` lines, or one
+  `ERR <message>` line.
+- `commits`: prints `COMMITS <n>`, the writer's `commits_for_test()`. It
+  counts every commit the writer has made, not only ticks.
+- `quit` (or end of input): drops the writer without finalizing.
+
+Without `--beat` the helper holds no `SourceWriter`, so 0.8.3 commits no
+heartbeat and the file is idle between ticks. With `--beat` it calls
+`resume_source` for each source and keeps the handles, so 0.8.3 bumps
+heartbeats while it waits.
+
+```
+printf 'tick\ntick\ntick\nquit\n' | old-format-helper 083 hold /tmp/a.dendro
+```
+
+`resume <path> --source ID [--beat]` calls `resume_source` for that source
+(clearing `complete`, recording a writer session, and refusing timestamps at
+or below the source's newest), then behaves as `hold` on it. The handle is
+dropped after the call unless `--beat` is given.
+
+```
+printf 'tick\nquit\n' | old-format-helper 083 resume /tmp/a.dendro --source 1
+```
+
+`vacuum-into <src> <dest>` writes a `vacuum_into` copy of `src`. The copy is
+a rollback-journal file even when `src` is WAL. `dest` must not exist.
+
+```
+old-format-helper 071 vacuum-into /tmp/a.dendro /tmp/copy.dendro
+```
+
+`read <path>` prints `ROW <source> <stream> <ts> <hex payload>` for every row
+of every stream, sorted, sealed segments and live WAL tail together. It works
+on a file another process holds.
+
+```
+old-format-helper 083 read /tmp/a.dendro
+```
+
+## Acknowledgement
+
+A tick is acknowledged when the writer's commit count has advanced across a
+barrier and its error slot is empty. 0.7.1 reports a failed tick only through
+its log and that count, so the count is the signal both versions share. With
+a live `SourceWriter` (`--beat`) in 0.8.3 a heartbeat can advance the count
+as well, so there an error in the slot is the only failure signal.
+
+## Pinned versions
+
+The two crates are pinned with `=`, because the helper is a stand-in for
+those exact releases. A newer 0.8.x writes a different file.

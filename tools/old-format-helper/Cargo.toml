@@ -1,0 +1,25 @@
+[package]
+name = "old-format-helper"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Writes, holds and reads archives with released dendro builds (0.8.3 writes format v5, 0.7.1 writes a rollback-journal Writer file)"
+
+# A workspace of its own, so dendro's workspace, CI and `cargo package` do not
+# pick this crate up. The dependencies are the released crates, not the tree
+# above this directory.
+[workspace]
+
+[dependencies]
+dendro083 = { package = "dendro", version = "=0.8.3", features = ["test-support"] }
+dendro071 = { package = "dendro", version = "=0.7.1", features = ["test-support"] }
+# The versions dendro 0.8.3 and 0.7.1 both depend on, so segment encoding uses
+# the arrow types their `segment::encode_batch` takes.
+arrow = "60.0.0"
+bytes = "1"
+parquet = { version = "60.0.0", default-features = false, features = ["arrow"] }
+
+[dev-dependencies]
+# Same features as dendro's own dependency, so Cargo links one SQLite.
+rusqlite = { version = "0.41", features = ["backup", "bundled", "blob", "serialize"] }
+tempfile = "3"

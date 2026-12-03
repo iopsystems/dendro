@@ -1,0 +1,226 @@
+//! Each test drives the built binary, as a v6 build's tests will.
+
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+const VERSIONS: [&str; 2] = ["083", "071"];
+
+fn helper(v: &str, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_old-format-helper"))
+        .arg(v)
+        .args(args)
+        .output()
+        .expect("spawn");
+    assert!(
+        out.status.success(),
+        "{v} {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn hex(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `ACK <source> <stream> <ts>` as the `ROW` line `read` prints for it.
+fn ack_to_row(ack: &str) -> String {
+    let f: Vec<&str> = ack.split(' ').collect();
+    assert_eq!(f[0], "ACK", "{ack}");
+    let payload = format!("{}:{}:{}", f[1], f[2], f[3]);
+    format!("ROW {} {} {} {}", f[1], f[2], f[3], hex(&payload))
+}
+
+fn lines(s: &str, prefix: &str) -> Vec<String> {
+    s.lines()
+        .filter(|l| l.starts_with(prefix))
+        .map(String::from)
+        .collect()
+}
+
+fn rows(v: &str, path: &Path) -> BTreeSet<String> {
+    let all = lines(&helper(v, &["read", path.to_str().unwrap()]), "ROW");
+    let set: BTreeSet<String> = all.iter().cloned().collect();
+    assert_eq!(all.len(), set.len(), "read returned a duplicate row");
+    set
+}
+
+fn acks_as_rows(acks: &[String]) -> BTreeSet<String> {
+    acks.iter().map(|a| ack_to_row(a)).collect()
+}
+
+struct Held {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
+impl Held {
+    fn start(v: &str, args: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_old-format-helper"))
+            .arg(v)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut l = String::new();
+        stdout.read_line(&mut l).unwrap();
+        assert_eq!(l.trim(), "READY");
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    /// Send `tick` and read the `per_tick` `ACK` lines it prints.
+    fn tick(&mut self, per_tick: usize) -> Vec<String> {
+        writeln!(self.stdin, "tick").unwrap();
+        (0..per_tick)
+            .map(|_| {
+                let mut l = String::new();
+                self.stdout.read_line(&mut l).unwrap();
+                let l = l.trim().to_string();
+                assert!(l.starts_with("ACK "), "{l}");
+                l
+            })
+            .collect()
+    }
+
+    fn line(&mut self, send: &str) -> String {
+        writeln!(self.stdin, "{send}").unwrap();
+        let mut l = String::new();
+        self.stdout.read_line(&mut l).unwrap();
+        l.trim().to_string()
+    }
+
+    fn quit(mut self) {
+        writeln!(self.stdin, "quit").unwrap();
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn write_seal_finish_then_read_returns_the_acknowledged_ticks() {
+    for v in VERSIONS {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.dendro");
+        let p = p.to_str().unwrap();
+        helper(v, &["create", p, "--sources", "2", "--streams", "2"]);
+        let out = helper(
+            v,
+            &[
+                "write",
+                p,
+                "--ticks",
+                "100",
+                "--seal-every",
+                "25",
+                "--finish",
+            ],
+        );
+        let acks = lines(&out, "ACK");
+        assert_eq!(acks.len(), 100 * 2 * 2, "{v}");
+        assert_eq!(rows(v, Path::new(p)), acks_as_rows(&acks), "{v}");
+    }
+}
+
+#[test]
+fn hold_three_ticks_then_quit_leaves_exactly_those_three() {
+    for v in VERSIONS {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.dendro");
+        let p = p.to_str().unwrap();
+        helper(v, &["create", p]);
+        let mut h = Held::start(v, &["hold", p]);
+        let mut acks = Vec::new();
+        for _ in 0..3 {
+            acks.extend(h.tick(1));
+        }
+        assert_eq!(h.line("commits"), "COMMITS 3", "{v}: one commit per tick");
+        h.quit();
+        assert_eq!(acks.len(), 3);
+        assert_eq!(rows(v, Path::new(p)), acks_as_rows(&acks), "{v}");
+    }
+}
+
+#[test]
+fn resume_continues_a_source_after_a_hold() {
+    for v in VERSIONS {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.dendro");
+        let p = p.to_str().unwrap();
+        let created = helper(v, &["create", p, "--sources", "2"]);
+        assert_eq!(lines(&created, "SOURCE").len(), 2);
+        let mut acks = Vec::new();
+        let mut h = Held::start(v, &["hold", p]);
+        acks.extend(h.tick(2));
+        h.quit();
+        let mut h = Held::start(v, &["resume", p, "--source", "2", "--beat"]);
+        acks.extend(h.tick(1));
+        h.quit();
+        let mut h = Held::start(v, &["resume", p, "--source", "2"]);
+        acks.extend(h.tick(1));
+        h.quit();
+        assert_eq!(acks.len(), 4);
+        assert_eq!(rows(v, Path::new(p)), acks_as_rows(&acks), "{v}");
+    }
+}
+
+#[test]
+fn a_held_archive_reads_while_held() {
+    for v in VERSIONS {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.dendro");
+        let ps = p.to_str().unwrap();
+        helper(v, &["create", ps]);
+        let mut h = Held::start(v, &["hold", ps]);
+        let acks = h.tick(1);
+        assert_eq!(rows(v, &p), acks_as_rows(&acks), "{v}");
+        h.quit();
+    }
+}
+
+#[test]
+fn vacuum_into_copy_reads_the_same() {
+    for v in VERSIONS {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.dendro");
+        let c = dir.path().join("copy.dendro");
+        let (ps, cs) = (p.to_str().unwrap(), c.to_str().unwrap());
+        helper(v, &["create", ps, "--streams", "2"]);
+        helper(v, &["write", ps, "--ticks", "60", "--seal-every", "25"]);
+        helper(v, &["vacuum-into", ps, cs]);
+        let original = rows(v, &p);
+        assert_eq!(original.len(), 120);
+        assert_eq!(rows(v, &c), original, "{v}");
+    }
+}
+
+fn journal_mode(path: &Path) -> String {
+    let c = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    c.query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn the_071_vacuum_copy_is_a_rollback_journal_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.dendro");
+    let c = dir.path().join("copy.dendro");
+    let (ps, cs) = (p.to_str().unwrap(), c.to_str().unwrap());
+    helper("071", &["create", ps]);
+    helper("071", &["write", ps, "--ticks", "10"]);
+    helper("071", &["vacuum-into", ps, cs]);
+    assert_eq!(journal_mode(&c), "delete");
+    // The file header's write and read versions are 1 for a rollback-journal
+    // file and 2 for WAL.
+    let head = std::fs::read(&c).unwrap();
+    assert_eq!((head[18], head[19]), (1, 1));
+}
