@@ -795,7 +795,8 @@ fn open_applies_reset_and_carry_to_records_the_index_lists_beyond_the_live_ones(
     ])
     .unwrap();
     let a = w.end();
-    w.commit(&[rows(1, 1, &[1, 2])]).unwrap();
+    // Row 10 is above the carry's through_ts, so only the reset excludes it.
+    w.commit(&[rows(1, 1, &[1, 2, 10])]).unwrap();
     w.commit::<Vec<u8>>(&[Op::ResetStream {
         source_id: 1,
         stream_id: 1,
