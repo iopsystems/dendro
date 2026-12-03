@@ -319,9 +319,11 @@ Debian 13, kernel `6.12.111+deb13-cloud-amd64`, in context
 gate1`: 01a23dd3-462a-711c-f0df-634630189c57 with the probe at a18f336, and
 01a23df0-4fd7-71cb-c651-093630370418 with the probe at 261ddc8, after a
 review. Between the two, `addresume` gained the check of the resumed
-source's beat; the other changes (in the driver, `tick2`'s `read-error`
-report, the checks for a child that reached `DONE` without its lines,
-`torn_final`'s `written > 0`; in the shim, its lock held through a short
+source's beat and dropped its heartbeat-interval check; the other changes
+(in the driver, `tick2`'s `read-error` report, the checks for a child that
+reached `DONE` without its lines, `torn_final`'s `written > 0`, the
+empty-trace exemption for `refused-open` without points, the `require_v6`
+message; in the shim, its lock held through a short
 write, a 1,024-entry halved vector, `FAULT_FILES=main` applied to the
 `name` class) left the other scenarios' outputs and traces byte-identical
 between the two runs. Every number below is the same in both runs except

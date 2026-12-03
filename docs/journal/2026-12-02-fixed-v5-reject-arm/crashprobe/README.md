@@ -8,9 +8,9 @@ section 2, and the harness for Gate 1 of
 does not build it. It depends on the dendro checkout it sits in
 (`path = "../../../.."`) with the `test-support` feature. It uses dendro's
 public API (`Writer`, `Archive`, `ArchiveMut`, `read`, `archive::sniff`,
-`segment`'s encoder traits, `keys`) and two `test-support` items,
-`Writer::single` and `Writer::commits_for_test`, and builds against v5 (at
-`main`). It
+`segment`'s `SegmentEncoder` and its types, `keys`) and three
+`test-support` items (`Writer::single`, `Writer::finalize_single`,
+`Writer::commits_for_test`), and builds against v5 (at `main`). It
 is written to build against v6 too (error variants matched by name,
 `refresh` found by method lookup); that has not been tried.
 
@@ -118,8 +118,8 @@ the file. `SUMMARY` counts the `yes` points as `torn_final_writes=`.
 
 Exit status 2: the shim exists but the trace counted no calls (a path the
 shim cannot match), or an unknown scenario. `refused-open` run without
-points is exempt: its own check fails it when the control tick counted
-nothing, which names the cause. Exit status 3: a v6-only
+points is exempt: its own check then fails with
+`same-process control_calls 0` (or `n/a` if the shim did not load). Exit status 3: a v6-only
 scenario on a build that does not create v6.
 
 ### Scenarios

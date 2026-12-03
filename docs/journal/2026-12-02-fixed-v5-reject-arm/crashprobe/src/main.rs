@@ -2,8 +2,9 @@
 //! harness for the container entry's Gate 1.
 //!
 //! Uses dendro's public API (`Writer`, `Archive`, `ArchiveMut`, `read`,
-//! `archive::sniff`, `segment`'s encoder traits, `keys`) and two
-//! `test-support` items, `Writer::single` and `Writer::commits_for_test`. It is written to build
+//! `archive::sniff`, `segment`'s `SegmentEncoder` and its types, `keys`)
+//! and three `test-support` items: `Writer::single`,
+//! `Writer::finalize_single` and `Writer::commits_for_test`. It is written to build
 //! against v6 too (error variants matched by name, `refresh` found by method
 //! lookup); that has not been tried. Faults are injected at the libc
 //! boundary by `faultshim.so` (LD_PRELOAD), which matches calls by path,
@@ -1459,8 +1460,8 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
     let k = calls.lines().count() as u64;
     println!("TRACE scenario={scenario} mode={mode} counted_calls={k} acked={} child_lines={:?}", t.acks.len(), t.lines);
     // refused-open without points is not stopped here: an empty trace means
-    // the shim did not load or matched nothing, and its control_calls check
-    // fails it with that reason.
+    // the shim did not load or matched nothing, and its check then fails
+    // with `same-process control_calls 0` (or `n/a`).
     if k == 0 && shim.exists() && !(env.trace_only && points.is_none()) {
         eprintln!("the shim counted no calls on {}: every point would pass unreached", dir.display());
         std::process::exit(2);
