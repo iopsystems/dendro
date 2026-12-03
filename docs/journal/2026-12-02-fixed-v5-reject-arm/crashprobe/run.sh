@@ -1,0 +1,134 @@
+#!/bin/bash
+# Run one group of the crash probe on a fresh filesystem, as root, on a
+# Debian host. Usage: run.sh <ext4|xfs> <kill|targeted|create|ioerr|twouser> <outdir>
+#
+# Expects the dendro checkout at $DENDRO (default /tmp/job/dendro) with this
+# directory inside it at docs/journal/2026-12-02-fixed-v5-reject-arm/crashprobe.
+set +e
+FS=$1
+GROUP=$2
+OUT=$3
+DENDRO=${DENDRO:-/tmp/job/dendro}
+export HOME=${HOME:-/root}
+mkdir -p "$OUT"
+echo 1 > "$OUT/status"
+
+echo "== host"
+uname -a
+grep PRETTY /etc/os-release
+nproc
+df -h /
+
+echo "== packages"
+apt-get update -qq >/dev/null 2>&1
+apt-get install -y -qq build-essential xfsprogs curl git >/dev/null 2>&1 || { echo "APT FAILED"; exit 1; }
+if ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+  curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal >/dev/null 2>&1 || { echo "RUSTUP FAILED"; exit 1; }
+fi
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo --version
+
+echo "== build"
+P=$DENDRO/docs/journal/2026-12-02-fixed-v5-reject-arm/crashprobe
+git -C "$DENDRO" rev-parse HEAD
+cd "$P" || exit 1
+cargo build --release -q 2>&1 | tail -20
+[ -x target/release/crashprobe ] || { echo "BUILD FAILED"; exit 1; }
+cc -O2 -shared -fPIC -o faultshim.so faultshim.c -ldl || { echo "SHIM BUILD FAILED"; exit 1; }
+grep -A1 'name = "libsqlite3-sys"' "$DENDRO/Cargo.lock" | head -2
+BIN=$P/target/release/crashprobe
+SHIM=$P/faultshim.so
+
+echo "== filesystem: $FS on a loop device"
+truncate -s 8G /tmp/job/fs.img
+LOOP=$(losetup --direct-io=on -f --show /tmp/job/fs.img)
+if [ "$FS" = xfs ]; then mkfs.xfs -q -f "$LOOP"; else mkfs.ext4 -q -F "$LOOP"; fi
+mkdir -p /mnt/t
+mount "$LOOP" /mnt/t || { echo "MOUNT FAILED"; exit 1; }
+mount | grep /mnt/t
+
+rc=0
+case "$GROUP" in
+kill)
+  for s in seal checkpoint vacuum; do
+    echo "== sweep $s"
+    "$BIN" sweep "$s" "/mnt/t/$s" "$SHIM" 2>&1 | tee "$OUT/$s.txt"
+    cp "/mnt/t/$s/$s-trace.log" "$OUT/$s-trace.log"
+    grep -q '^SUMMARY.* fail=0' "$OUT/$s.txt" || rc=1
+  done
+  echo "== mutation: drop the -wal after the kill; the check must fail"
+  CRASHPROBE_MUTATE=drop-wal "$BIN" sweep seal /mnt/t/mutate "$SHIM" 1000000 2>&1 | tee "$OUT/mutate.txt"
+  if grep -q '^SUMMARY.* pass=0 fail=1' "$OUT/mutate.txt"; then echo "MUTATION RED (expected)"; else echo "MUTATION NOT RED"; rc=1; fi
+  ;;
+targeted)
+  # Kill points at and around every sync and truncate in each scenario's
+  # trace (call numbers from the first wave's traces, identical on ext4
+  # and xfs at fd5f378), plus mid-checkpoint points.
+  "$BIN" sweep seal /mnt/t/seal "$SHIM" 3523,3524,3525,3526,3527,4400,5388,5389,5390,5391 2>&1 | tee "$OUT/t-seal.txt"
+  grep -q '^SUMMARY.* fail=0' "$OUT/t-seal.txt" || rc=1
+  "$BIN" sweep checkpoint /mnt/t/checkpoint "$SHIM" 322,323,324,325,578,579,580,581,814,815,816,817,1051,1052,1053,1054,2521,2522,2523,2524,2805,2806,2807,2808,3040,3041,3042,3043,3258,3259,3260,3261,3476,3477,3478,3479,4999,5000,5001,5002,5283,5284,5285,5286,5519,5520,5521,5522,5737,5738,5739,5740,5956,5957,5958,5959,7479,7480,7481,7482,7763,7764,7765,7766,7999,8000,8001,8002,8217,8218,8219,8220,8436,8437,8438,8439,9959,9960,9961,9962,10243,10244,10245,10246,10479,10480,10481,10482,10697,10698,10699,10700,10916,10917,10918,10919,12440,12441,12442,12443,12722,12723,12724,12725,12956,12957,12958,12959,13172,13173,13174,13175,13389,13390,13391,13392 2>&1 | tee "$OUT/t-checkpoint.txt"
+  grep -q '^SUMMARY.* fail=0' "$OUT/t-checkpoint.txt" || rc=1
+  "$BIN" sweep vacuum /mnt/t/vacuum "$SHIM" 26,27,28,100,237,238,239,240,400,544,545,546,547 2>&1 | tee "$OUT/t-vacuum.txt"
+  grep -q '^SUMMARY.* fail=0' "$OUT/t-vacuum.txt" || rc=1
+  echo "== mutation: a half-applied seal; the check must fail"
+  CRASHPROBE_MUTATE=cover "$BIN" sweep seal /mnt/t/cover "$SHIM" 1000000 2>&1 | tee "$OUT/t-cover.txt"
+  if grep -q '^SUMMARY.* pass=0 fail=1' "$OUT/t-cover.txt"; then echo "MUTATION RED (expected)"; else echo "MUTATION NOT RED"; rc=1; fi
+  ;;
+create)
+  echo "== sweep create"
+  "$BIN" sweep create /mnt/t/create "$SHIM" 2>&1 | tee "$OUT/create.txt"
+  cp /mnt/t/create/create-trace.log "$OUT/create-trace.log"
+  grep -q '^SUMMARY.* fail=0' "$OUT/create.txt" || rc=1
+  ;;
+ioerr)
+  echo "== EIO on one sync, the writer retries"
+  FAULT_MODE=eio FAULT_OPS=sync "$BIN" sweep ioerr /mnt/t/eio-sync "$SHIM" 1,2,3,10 2>&1 | tee "$OUT/eio-sync.txt"
+  echo "== EIO on one write"
+  FAULT_MODE=eio FAULT_OPS=write "$BIN" sweep ioerr /mnt/t/eio-write "$SHIM" 1,5,50 2>&1 | tee "$OUT/eio-write.txt"
+  echo "== EIO on one sync, then SIGKILL at the next call"
+  FAULT_MODE=eio-kill FAULT_OPS=sync "$BIN" sweep ioerr /mnt/t/eio-kill "$SHIM" 1,2,3,10 2>&1 | tee "$OUT/eio-kill.txt"
+  echo "== EIO on every sync from the first armed one"
+  FAULT_MODE=eio-from FAULT_OPS=sync "$BIN" sweep ioerr /mnt/t/eio-from "$SHIM" 1 2>&1 | tee "$OUT/eio-from.txt"
+  # Every variant reports; which outcomes are failures is read from the
+  # lines, not from this status (eio-from is expected to lose ticks).
+  ;;
+twouser)
+  useradd -M alice 2>/dev/null; useradd -M bob 2>/dev/null
+  install -m 0755 "$BIN" /usr/local/bin/crashprobe
+  mkdir -p /mnt/t/tu && chown alice:alice /mnt/t/tu && chmod 0755 /mnt/t/tu
+  A=/mnt/t/tu/a.dendro
+  echo "== A: bob holds a read handle on alice's finished archive while alice resumes it"
+  runuser -u alice -- crashprobe twouser-create "$A"
+  ls -la /mnt/t/tu
+  runuser -u bob -- crashprobe twouser-read "$A" 45 > "$OUT/twouser-A-reader.txt" 2>&1 &
+  RD=$!
+  sleep 3
+  runuser -u alice -- crashprobe twouser-resume "$A" 35 2>&1 | tail -3
+  wait $RD
+  cat "$OUT/twouser-A-reader.txt"
+  ls -la /mnt/t/tu
+  echo "== B: bob opens afresh each pass while alice's writer is live (-wal and -shm exist, -shm not writable by bob)"
+  runuser -u alice -- crashprobe twouser-resume "$A" 35 > "$OUT/twouser-B-writer.txt" 2>&1 &
+  WR=$!
+  sleep 3
+  ls -la /mnt/t/tu
+  runuser -u bob -- crashprobe twouser-reopen "$A" 25 > "$OUT/twouser-B-reader.txt" 2>&1
+  wait $WR
+  cat "$OUT/twouser-B-reader.txt" "$OUT/twouser-B-writer.txt"
+  echo "== C (control): alice holds the read handle, so the directory is writable to the reader"
+  C=/mnt/t/tu/c.dendro
+  runuser -u alice -- crashprobe twouser-create "$C"
+  runuser -u alice -- crashprobe twouser-read "$C" 45 > "$OUT/twouser-C-reader.txt" 2>&1 &
+  RD=$!
+  sleep 3
+  runuser -u alice -- crashprobe twouser-resume "$C" 35 2>&1 | tail -3
+  wait $RD
+  cat "$OUT/twouser-C-reader.txt"
+  ;;
+esac
+
+umount /mnt/t
+losetup -d "$LOOP"
+echo "$rc" > "$OUT/status"
+echo "== done, status $rc"
+exit 0

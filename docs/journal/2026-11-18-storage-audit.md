@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-11-18
-updated: 2026-11-19
+updated: 2026-12-02
 ---
 
 # Audit: the file format, the SQLite schema, and how dendro uses SQLite
@@ -74,7 +74,7 @@ the auditor, not taken from the docs.
 
 | Invariant | Verdict | Evidence |
 |---|---|---|
-| 1 | plausibly broken | finding 10: a kill during create leaves a file with no stamp (traced, not staged). Finding 1's refused open writes, but `-lock` refuses it, not the id or version check |
+| 1 | broken | finding 10: a kill during create leaves a file with no stamp (traced at a7000b5; staged on Linux at fd5f378 on 2026-12-02). Finding 1's refused open writes, but `-lock` refuses it, not the id or version check |
 | 2 | broken | finding 1 (committed rows lost); finding 11 on Apple; finding 5 (loss bound under a failing disk) |
 | 3 | holds | one transaction; `seq` advances after commit; a failed seal left seqs 0..16 contiguous |
 | 4 | holds | writer, retention and copy paths traced; retention control test below |
@@ -159,6 +159,10 @@ finding's disposition is under "Disposition" above.
 ### 2. The `immutable=1` fallback can return corrupt reads
 
 - **Status:** confirmed, reproduced; the trigger was simulated with `chmod`.
+  Reproduced on 2026-12-02 with two real user accounts on Linux: 816 of 872
+  read passes unsound
+  ([2026-12-02-fixed-v5-reject-arm.md](2026-12-02-fixed-v5-reject-arm.md),
+  section 2).
 - **Location:** `sqlite.rs:999-1012`.
 - **What happens:**
   - `is_readonly_media` accepts any `SQLITE_READONLY` or `SQLITE_CANTOPEN`.
@@ -273,7 +277,12 @@ finding's disposition is under "Disposition" above.
 
 ### 10. A kill during create leaves a file nothing can open or recreate
 
-- **Status:** plausible. The code path was traced; no kill was staged.
+- **Status:** confirmed on 2026-12-02. First traced, with no kill staged;
+  then staged on Linux at fd5f378: at each of 51 points tried in the first
+  127 write, sync or truncate calls of a create, a SIGKILL left a file every
+  open refused and `create` refused because it exists
+  ([2026-12-02-fixed-v5-reject-arm.md](2026-12-02-fixed-v5-reject-arm.md),
+  section 2).
 - **Location:** `sqlite.rs:862-867` and `stamp_header`.
 - **What happens:** the three schema batches and the two header pragmas
   commit separately. A file killed in between is refused by every open,
@@ -453,6 +462,13 @@ Recorded so they are not raised again:
 - Finalize is one transaction.
 
 ## Not covered
+
+Five of these were run on Linux on 2026-12-02 (a kill during a seal, a
+checkpoint and `incremental_vacuum`, an injected `EIO` at commit, and the
+immutable fallback with two user accounts), with a kill during create added:
+[2026-12-02-fixed-v5-reject-arm.md](2026-12-02-fixed-v5-reject-arm.md),
+section 2. Linux's real `fsync` error behaviour and power loss remain
+uncovered.
 
 - Replication, WIRE.md and the writer's replication paths (out of scope).
 - IOERR injected at commit (no fault VFS on macOS), and Linux fsync-error
