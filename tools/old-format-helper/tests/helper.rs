@@ -224,3 +224,40 @@ fn the_071_vacuum_copy_is_a_rollback_journal_file() {
     let head = std::fs::read(&c).unwrap();
     assert_eq!((head[18], head[19]), (1, 1));
 }
+
+/// The value of a `COMMITS <n>` line.
+fn commits(h: &mut Held) -> u64 {
+    let l = h.line("commits");
+    l.strip_prefix("COMMITS ")
+        .unwrap_or_else(|| panic!("{l}"))
+        .parse()
+        .unwrap()
+}
+
+/// 0.8.3 beats every 5 s for each source with a live `SourceWriter`. Without
+/// `--beat` the helper keeps none, so an idle hold commits nothing; with
+/// `--beat` the same wait commits at least one beat.
+#[test]
+fn an_idle_083_hold_commits_no_heartbeat_unless_asked() {
+    let wait = std::time::Duration::from_millis(6500);
+    for (beat, expect_beat) in [(false, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.dendro");
+        let p = p.to_str().unwrap();
+        helper("083", &["create", p]);
+        let mut args = vec!["hold", p];
+        if beat {
+            args.push("--beat");
+        }
+        let mut h = Held::start("083", &args);
+        let before = commits(&mut h);
+        std::thread::sleep(wait);
+        let after = commits(&mut h);
+        h.quit();
+        if expect_beat {
+            assert!(after > before, "--beat: {before} -> {after}");
+        } else {
+            assert_eq!(after, before, "no --beat: {before} -> {after}");
+        }
+    }
+}

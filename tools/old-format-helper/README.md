@@ -100,6 +100,10 @@ its log and that count, so the count is the signal both versions share. With
 a live `SourceWriter` (`--beat`) in 0.8.3 a heartbeat can advance the count
 as well, so there an error in the slot is the only failure signal.
 
+Both versions' writer connections commit at `synchronous=FULL`, and the
+count advances only after the commit returns, so an acknowledged tick is on
+disk when its `ACK` lines print.
+
 ## Pinned versions
 
 The two crates are pinned with `=`, because the helper is a stand-in for
