@@ -346,6 +346,9 @@ enum Walk {
 #[derive(Debug, Clone, Copy)]
 struct Failed {
     info: Info,
+    /// The candidate is not a record of this file's log: its index is
+    /// another file's, or the log it reaches holds a record that names
+    /// another index.
     other_file: bool,
 }
 
@@ -657,6 +660,17 @@ fn attempt<R: ReadAt + ?Sized>(
         }
         // Step 5: on past the candidate to the last record that checks.
         let chain = s.chain(index)?;
+        // Every record after an index names it (§2.2, `index_offset`). A
+        // record that names another offset is part of a copy of a log, this
+        // file's or another's, inside a blob: the index it follows is a
+        // copy too.
+        if chain[1..].iter().any(|i| i.index_offset != index_at) {
+            failed.push(Failed {
+                info: cand,
+                other_file: true,
+            });
+            continue;
+        }
         let last = *chain.last().expect("holds the index");
         // A failed candidate after the end of this log is either inside a
         // torn final record, and the log ends here, or a later record of

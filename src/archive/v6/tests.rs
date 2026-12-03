@@ -1492,3 +1492,37 @@ fn a_later_versions_header_is_an_unsupported_schema_whatever_its_flags() {
         "{err}"
     );
 }
+
+// §4.2: a torn final record whose blob holds a byte copy of this same file,
+// taken when it was closed. The copied index anchors itself and the forward
+// read from it lands, but the copied `Closed` after it names the index at
+// its offset in the copy, not the copied index's offset here. Records after
+// an index name that index, so that log is a copy and the search goes on.
+#[test]
+fn a_torn_record_holding_a_copy_of_this_file_ends_the_log_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.close().unwrap();
+    let copy = std::fs::read(&path).unwrap();
+    let mut w = LogWriter::open(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(2)]).unwrap();
+    w.commit(&[add_source(3)]).unwrap();
+    let before = w.catalog().clone();
+    w.commit(&[Op::CallerRows {
+        source_id: 1,
+        name: "copy".into(),
+        rows: vec![(1, copy.clone())],
+    }])
+    .unwrap();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let container = records(&bytes).pop().unwrap();
+    assert_eq!(
+        &bytes[container.body_start() as usize..][..copy.len()],
+        &copy[..]
+    );
+    zero_head(&path, &mut bytes, &container);
+    assert_log_ends_before(&path, &before, &container);
+}
