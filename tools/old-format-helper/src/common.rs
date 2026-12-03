@@ -100,7 +100,10 @@ fn sources(path: &Path) -> Result<Vec<Src>, String> {
 }
 
 /// Every row of every stream: (source, stream, ts, payload), sorted.
-fn read_rows(path: &Path) -> Result<Vec<(i64, String, i64, Vec<u8>)>, String> {
+/// (source, stream, ts, payload)
+type RowTuple = (i64, String, i64, Vec<u8>);
+
+fn read_rows(path: &Path) -> Result<Vec<RowTuple>, String> {
     let db = Archive::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let enc = Cols;
     let mut out = Vec::new();
