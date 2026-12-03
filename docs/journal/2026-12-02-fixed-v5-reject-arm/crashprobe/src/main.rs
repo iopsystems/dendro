@@ -529,6 +529,9 @@ fn run_child(scenario: &str, path: &Path, shim: &Path, at: u64, log: &Path) -> O
 fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
     let env = scenario_env(scenario);
     std::fs::create_dir_all(dir).expect("dir");
+    // The shim matches the resolved path of each descriptor, so the prefix it
+    // is given must be absolute and symlink-free or it counts nothing.
+    let dir = &std::fs::canonicalize(dir).expect("canonicalize dir");
     // Trace: armed, never acts, logs every counted call.
     let trace_path = dir.join(format!("{scenario}-trace.dendro"));
     let trace_log = dir.join(format!("{scenario}-trace.log"));
@@ -538,6 +541,10 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
     let calls = std::fs::read_to_string(&trace_log).unwrap_or_default();
     let k = calls.lines().count() as u64;
     println!("TRACE scenario={scenario} counted_calls={k} acked={} child_lines={:?}", t.acks.len(), t.lines);
+    if k == 0 && shim.exists() {
+        eprintln!("the shim counted no calls on {}: every point would pass unreached", dir.display());
+        std::process::exit(2);
+    }
     let (ok, line) = check(&trace_path, &t.acks, env.cutoff);
     println!("TRACE_CHECK ok={ok} {line}");
     let ns: Vec<u64> = match points {

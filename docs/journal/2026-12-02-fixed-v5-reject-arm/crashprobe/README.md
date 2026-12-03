@@ -34,12 +34,20 @@ CRASHPROBE_MUTATE=drop-wal target/release/crashprobe sweep seal /mnt/t/m ./fault
 
 The last command is the check's negative control: it deletes the `-wal`
 after the kill and must report missing rows.
+On macOS, without the shim (which is Linux only), the same control runs as
+`CRASHPROBE_MUTATE=drop-wal target/release/crashprobe sweep seal <dir> /nonexistent.so 1`
+and must report `missing=80 ok=false`.
+
+`sweep` exits with status 2 if the shim exists but the trace counted no
+calls, which is what a path the shim cannot match would produce.
 
 `run.sh <ext4|xfs> <kill|targeted|create|ioerr|twouser> <outdir>` makes a
 fresh filesystem on a loop device and runs one group; it is what the
 SystemsLab jobs ran. The `targeted` group's call numbers come from the
 traces of the `kill` group at fd5f378 and must be recomputed for another
-commit or another container.
+commit or another container. They also assume each child finishes within 5 s: the writer's
+heartbeat (every 5 s) and passive checkpoint (every 10 s) add writes that
+shift the count. Check the `fault=[...]` operation in each `RUN` line.
 
 Scenarios (`child` in `src/main.rs`): `create` (armed from process start),
 `seal` (one seal of four 600-row streams, then its autocheckpoint),

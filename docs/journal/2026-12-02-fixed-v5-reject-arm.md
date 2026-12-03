@@ -11,11 +11,12 @@ updated: 2026-12-02
 
 ## Goal
 
-Rezolus readiness decision 18 holds 6.0.0 until dendro's single-file
+Rezolus readiness decision 18 (`docs/journal/2026-10-08-6-0-release-readiness.md`
+in the rezolus repository) holds 6.0.0 until dendro's single-file
 container (v6) is adopted or rejected. The format draft specified v6 (`docs/FORMAT-v6.md`
 and the criteria in
 [2026-11-18-single-file-log-container.md](2026-11-18-single-file-log-container.md),
-on a branch that had not merged when this entry was written). A measurement of v6 against v5 was planned; whether it runs after the adoption is not recorded here.
+on a branch that had not merged when this entry was written). A measurement of v6 against v5 was planned; after the adoption it became that entry's Gate 2, which compares v6 with v5 as shipped at fd5f378.
 
 As written, the planned measurement compares v6 with v5 as it stands, known bugs included.
 Rejecting v6 does not mean keeping that v5. The storage audit's Disposition
@@ -46,7 +47,7 @@ needs a schema version bump (`user_version`); none does.
 | 2 | Fall back to `immutable=1` only when `statvfs` reports `ST_RDONLY` for the archive's filesystem, or when the reader can take a shared `flock` on an existing `-lock` and holds it for the handle's life (a dendro writer's exclusive `try_lock` is then refused as `InUse`). Otherwise return the open's error. | `Archive::open` `src/archive/sqlite.rs:1019-1038`; `is_readonly_media` `:167-172`; `src/archive/lock.rs` | about 50 lines in 2 files; adds `libc` as a unix dependency (dendro has none today, `Cargo.toml:17-50`) | code only | medium: an archive in a directory the reader cannot write, on a writable filesystem, with no `-lock` beside it, opens today and would be refused; a reader holding the shared lock refuses a dendro writer on that file; a non-dendro writer is not stopped |
 | 3 | On every write open, set `journal_mode=WAL` if the file is not in WAL mode (`ArchiveMut::open` holds the file exclusively; the writer holds `-lock` only once finding 1's fix takes it before the open returns). After `VACUUM INTO`, open the destination read-write and set WAL there. In `create_in_memory`, set `auto_vacuum=INCREMENTAL` before the schema. | `open_with_cache` `src/archive/sqlite.rs:900-958`; `vacuum_into` `:2005-2026`; `create_in_memory` `:3600-3618`; `set_journal_mode_wal` `:1333-1343` (today called only from `init_created` `:874`) | about 30 lines in 1 file | code only; FORMAT §2.1 already says WAL | low to medium. On a rollback-mode file with readers attached, the switch to WAL waits the 5 s `busy_timeout` and fails with `SQLITE_BUSY`, so the open must refuse or proceed in rollback mode. Setting `auto_vacuum` in `create_in_memory` reverses the choice documented at `:3596-3599`. A file already written with `auto_vacuum=0` stays so: changing it needs a full `VACUUM` |
 | 4 | `PRAGMA journal_size_limit = 4194304` with the other per-connection pragmas. | `apply_connection_pragmas` `src/archive/sqlite.rs:1275-1311`; no `journal_size_limit` anywhere in `src/` | 1 line, a test of about 30, one line in FORMAT §2.1 | code only | low. The `-wal` is truncated at each reset, so a later large seal regrows it; the cost of that is not measured |
-| 10 | Issue `page_size` and `auto_vacuum` after `BEGIN`, inside the one rollback-journal transaction that creates the schema and both stamps, and switch to WAL after its commit. `create`, holding `-lock`, opens an existing file through SQLite read-write (which rolls back a hot journal) and adopts it when `page_count` is 0 and no `-wal` exists. | `create_with_page_size` `src/archive/sqlite.rs:809-838` (`create_new` at `:818`); `init_created` `:844-897`; `stamp_header` `:1199-1202` | about 30 lines in 1 file | code only | medium; see below |
+| 10 | Issue `page_size` and `auto_vacuum` after `BEGIN`, inside the one rollback-journal transaction that creates the schema and both stamps, and switch to WAL after its commit. `create`, holding `-lock`, opens an existing file through SQLite read-write (which rolls back a hot journal) and adopts it when `page_count` is 0 and no `-wal` exists. | `create_with_page_size` `src/archive/sqlite.rs:809-838` (`create_new` at `:820`); `init_created` `:844-897`; `stamp_header` `:1199-1202` | about 30 lines in 1 file | code only | medium; see below |
 | 11 | A decision, three options: `fullfsync` and `checkpoint_fullfsync` on Apple targets; `checkpoint_fullfsync` alone; or narrow the claims. Per-commit ordering (`F_BARRIERFSYNC`, v6's draft choice) is not available on v5; see below. | `apply_connection_pragmas` `src/archive/sqlite.rs:1275-1280` (the comment at `:1276` claims power-loss durability); FORMAT.md:69 ("commits are durable per append") | 1 to 3 lines and the docs | code only | depends on the option; see below |
 | 12 | Set `NO_CKPT_ON_CLOSE` immediately after the connection opens, before the gate, as `open_with_cache` does. | `open_finished_read_write` `src/archive/sqlite.rs:1060-1085`: four fallible steps (`:1071-1074`) run before `:1079-1081` | 3 lines moved | code only | low |
 | 14 | One helper that binds a `seq` with `i64::try_from` and refuses a value above `i64::MAX`, used at every bind. | nine `seq as i64` binds, not six: `src/archive/sqlite.rs:1535`, `:3739`, `:4182`, `:4196`, `:4219`, `:4237`, `:4278`, `:4285`, `:4315` | about 25 lines in 1 file | code only | low |
@@ -148,7 +149,7 @@ auto_vacuum=INCREMENTAL` on an empty file commits page 1 by itself (the
 `sqlite3` shell 3.54.0 left a 4,096-byte file with no `-journal`; calls 1
 to 6 of the Linux `create` trace are that commit). A kill after it would
 leave a one-page file with `user_version` 0, which is finding 10 again.
-Issued after `BEGIN`, both take effect in the transaction (the reviewer's
+Issued after `BEGIN`, both take effect in the transaction (a second
 run with the same shell: killed before `COMMIT`, a 0-byte file and a
 512-byte `-journal`; committed, `page_size` 8192, `auto_vacuum` 2,
 `user_version` 5). A kill before the commit's database writes leaves a
@@ -322,13 +323,16 @@ of SQLite or the platform, or on nothing yet.
 | Space under retention | `auto_vacuum=INCREMENTAL` with a reclaim pass; bounded at the high-water mark between passes | v6: the probe's G2, 1.0625x of the working set with 16 MiB chunks, synthetic records. Neither measured on a real recording (the v6 measurement's S2, S3) |
 | Less code to maintain | Smaller: the v5 container is 6,826 lines at fd5f378 (`src/archive/sqlite.rs` 5,942, `src/archive/sqlite/documents.rs` 805, `src/archive/lock.rs` 79), and the fixes add about 270 | v6 adds a container that is not written (its draft specification is 1,058 lines) and keeps all of v5's: in the draft, FORMAT-v6 §14.2 (superseded) has a v6 build read v4 and v5 and keep writing them in place (resume, metadata edits, compaction, retention) until at least the dendro release rezolus 7.0 pins. Line counts measured; v6's size not |
 
-The last row has a consequence beyond size. Under FORMAT-v6 §14.2, a v6
+In the draft (superseded; see the banner): the last row has a consequence
+beyond size. Under the draft's FORMAT-v6 §14.2, a v6
 build keeps writing v5 archives for the whole 6.x line, so findings 1, 2, 3,
-4, 10, 12, 14, 17 and 18 apply to that code under either decision. The
+4, 10, 12, 14, 17 and 18 apply to that code under the draft's plan. The
 audit's Disposition left them unfixed on the premise that the SQLite path
 would be replaced. §14.2 keeps it, writes included.
 
 ## 4. A fixed-v5 arm for the v6 measurement's criteria
+
+> Not adopted: the owner adopted v6 on 2026-12-02. The container entry's Gate 1 uses this entry's probe, and its Gate 2 compares v6 with v5 at fd5f378. No fixed-v5 arm is run.
 
 The criteria (container entry on the unmerged format-draft branch at 89f198f,
 "Design criteria" section) compare v6 with "today's v5". Several of the
@@ -515,8 +519,14 @@ properties only v6 has (section 3) are the whole case for it.
 
 Superseded. The costing and the Linux runs are done and stay as the record
 of where v5 fails. The owner adopted v6 on 2026-12-02, so the fixed-v5 arm
-of section 4 is not needed and the recommendation is not followed. Whether
-to fix the section 1 findings on `main` now is still open: 5.x builds, and
-v6 builds reading v4 and v5 files before they convert, still run the v5
-paths.
+of section 4 is not needed and the recommendation is not followed. A v6 build runs
+only v5's read open, to convert (FORMAT-v6 §14.1, §14.2). Of the section 1
+findings, only 2 and 12 reach that open, and §14.2 changes both; 17 and 18
+affect only how long the conversion's read takes.
+
+Decided 2026-12-03: the section 1 findings are not fixed on `main`, which
+is the v6 line. dendro 0.8.x keeps the v5 write path; a fix goes on a 0.8.x
+maintenance branch cut from v0.8.3 only if a consumer that writes v5
+archives needs another 0.8.x release. Finding 11 (Apple durability) is
+moot on `main` for the same reason; v6's choice is FORMAT-v6 §7.
 
