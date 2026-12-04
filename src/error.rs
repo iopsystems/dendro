@@ -193,20 +193,16 @@ pub enum Error {
         feature: String,
     },
 
-    /// The open or read restarted four times and the file's length or last
-    /// record differed between the last two attempts (FORMAT-v6.md §4.2
-    /// "Restarts", §12.3). The usual cause is a writer removing records the
-    /// open or read was using after writing a newer index. A writer that is
-    /// only appending also restarts an attempt when: the log the attempt
-    /// found ends before the length it read, and the 40-byte head of the
-    /// record being written there was not yet complete when the length was
-    /// read again; the writer truncated
-    /// the file after the length was read; the attempt met `Corrupt` or
-    /// `UnsupportedFeature` and the length has changed since it read it
-    /// (the next attempt that meets an equal error reports it); or the
-    /// search exceeded its bound and the length has changed. FORMAT-v6.md
-    /// §4.2 "Errors and the length" gives the rules. Retryable: open or
-    /// refresh again.
+    /// The file changed under the open or read, and the records it was
+    /// using are gone. An open returns it after four attempts when the
+    /// file changed during the last one, or its length or last record
+    /// differed between the last two (FORMAT-v6.md §4.2 "Restarts"). A
+    /// read returns it when a blob fails its CRC and a refreshed view no
+    /// longer holds the item (§12.3). The usual cause is a writer removing
+    /// records after writing a newer index. A writer that appends, or that
+    /// truncates a failed append, also restarts an open's attempt in the
+    /// cases §4.2 step 6 and "Errors and the length" list; four in a row
+    /// give this error. Retryable: open or refresh again.
     Evicted {
         /// The file.
         what: String,
@@ -314,11 +310,9 @@ impl fmt::Display for Error {
                 "{what} uses a feature this build of dendro does not implement ({feature}); \
                  a newer dendro reads it"
             ),
-            Error::Evicted { what } => write!(
-                f,
-                "{what} changed under the read, which restarted four times, usually because \
-                 records it was using were removed; open or refresh it again"
-            ),
+            Error::Evicted { what } => {
+                write!(f, "{what} changed under the read; open or refresh it again")
+            }
             Error::Writer(e) => write!(f, "{e}"),
             Error::WriterGone => write!(
                 f,

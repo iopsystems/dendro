@@ -156,10 +156,15 @@ fn io_err(what: &str, e: std::io::Error) -> Error {
     Error::Message(format!("failed to read {what}: {e}"))
 }
 
+/// The `last` value open records for a changed attempt (see
+/// [`Attempt::Changed`]). It differs from a short read's `u64::MAX`, so a
+/// changed attempt never compares equal to a short read.
+const CHANGED: u64 = u64::MAX - 1;
+
 /// A read error inside one attempt: end of file is [`Attempt::Short`].
 fn read_err(what: &str, e: std::io::Error) -> Attempt {
     if e.kind() == std::io::ErrorKind::UnexpectedEof {
-        Attempt::Short(io_err(what, e))
+        Attempt::Short(io_err(what, e), 0)
     } else {
         Attempt::Failed(io_err(what, e))
     }
@@ -175,12 +180,20 @@ enum Attempt {
         last: u64,
     },
     Failed(Error),
-    /// A read inside the length the attempt read met end of file: the file
-    /// was shorter than that length when read, so a writer truncated it
-    /// after the length was read, and may have appended since. Open
-    /// restarts, whatever the length is now; after `RESTARTS` restarts on
-    /// a length that did not change it reports this read error.
-    Short(Error),
+    /// A read inside the length the attempt read met end of file. Carries
+    /// the read error and the length the attempt read (`attempt` fills it
+    /// in). Open restarts. If the length read after the short read differs
+    /// from the attempt's length, a writer changed the file during the
+    /// attempt and open treats it as [`Attempt::Changed`]; if it is equal
+    /// in the last two attempts at the restart limit, open reports the read
+    /// error.
+    Short(Error, u64),
+    /// The file's length changed during the attempt, and what the attempt
+    /// found does not stand (an error, or a short read). Open restarts;
+    /// at the restart limit it reports [`Error::Evicted`].
+    Changed {
+        len: u64,
+    },
     /// The search verified more bytes than its budget allows. `attempt`
     /// reports it when the file's length has not changed, and restarts
     /// otherwise, whatever the attempt before found.
@@ -271,33 +284,39 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
         let mut seen: Vec<(u64, u64)> = Vec::new();
         let mut prev = None;
         loop {
-            let (len, last, short) =
+            let (len, last, short, changed) =
                 match attempt(r, what, &header_rec, &header, &mut counts, &mut prev) {
                     Ok(mut opened) => {
                         opened.header_extra = header_extra;
                         return Ok(opened);
                     }
                     Err(Attempt::Failed(e) | Attempt::OverBudget(e)) => return Err(e),
-                    // A read inside the attempt's length met end of file:
-                    // the file was shorter than that length when read,
-                    // whatever its length is now. A writer truncated it, and
-                    // may have appended since. Start again.
-                    Err(Attempt::Short(e)) => {
+                    // A read inside the attempt's length met end of file.
+                    // If the length is now different from the attempt's, a
+                    // writer changed the file during the attempt: record it
+                    // as a changed attempt.
+                    Err(Attempt::Short(e, read)) => {
                         let len = r.len_now().map_err(|e| io_err(what, e))?;
-                        (len, u64::MAX, Some(e))
+                        if len == read {
+                            (len, u64::MAX, Some(e), false)
+                        } else {
+                            (len, CHANGED, None, true)
+                        }
                     }
-                    Err(Attempt::Restart { len, last }) => (len, last, None),
+                    Err(Attempt::Changed { len }) => (len, CHANGED, None, true),
+                    Err(Attempt::Restart { len, last }) => (len, last, None, false),
                 };
             counts.restarts += 1;
             seen.push((len, last));
             if seen.len() > RESTARTS {
                 let n = seen.len();
-                if seen[n - 1] != seen[n - 2] {
+                if changed || seen[n - 1] != seen[n - 2] {
                     return Err(Error::Evicted {
                         what: what.to_string(),
                     });
                 }
-                // The last two attempts read short of the same length:
+                // The last two attempts read short, each time with the
+                // file's length equal to the length the attempt read:
                 // report the read error.
                 if let Some(e) = short {
                     return Err(e);
@@ -792,7 +811,7 @@ fn attempt<R: ReadAt + ?Sized>(
                 Err(Attempt::Failed(e))
             } else {
                 *prev = Some(key);
-                Err(Attempt::Restart { len: now, last: 0 })
+                Err(Attempt::Changed { len: now })
             }
         }
         // Not subject to the equal-error rule: a record still being
@@ -803,9 +822,10 @@ fn attempt<R: ReadAt + ?Sized>(
             if now == len {
                 Err(Attempt::Failed(e))
             } else {
-                Err(Attempt::Restart { len: now, last: 0 })
+                Err(Attempt::Changed { len: now })
             }
         }
+        Err(Attempt::Short(e, _)) => Err(Attempt::Short(e, len)),
         other => other,
     }
 }

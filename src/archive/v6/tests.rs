@@ -2152,7 +2152,7 @@ fn a_reader_meeting_a_punch_under_two_consecutive_attempts_restarts_each_time() 
 // to the equal-error rule: every attempt restarts, and the open ends in
 // `Evicted`. A caller blob holding record-shaped bytes can exceed the
 // budget while its record is still being written, so `Corrupt` there would
-// be a permanent error on a healthy file.
+// be a non-retryable error on a healthy file.
 #[test]
 fn the_budget_error_stands_on_a_static_file_and_restarts_on_a_growing_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -2298,8 +2298,9 @@ impl super::io::ReadAt for LongerThanItReads<'_> {
 }
 
 // §4.2 "Errors and the length": a read inside the length meets end of file
-// on every attempt and the length never changes. After the restart cap the
-// open reports the read error; it neither returns a log nor `Evicted`.
+// on every attempt, and the length read again after each short read equals
+// the attempt's own. After the restart cap the open reports the read error;
+// it neither returns a log nor `Evicted`.
 #[test]
 fn a_length_the_file_never_holds_reports_the_read_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -2319,5 +2320,125 @@ fn a_length_the_file_never_holds_reports_the_read_error() {
         matches!(&res, Err(Error::Message(m)) if m.contains("unexpected end of file")),
         "{res:?}"
     );
+    assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
+}
+
+/// A source whose length is `long` when each attempt reads it and `short`
+/// when it is read again inside the attempt: a writer that truncates the
+/// file back during every attempt, such as `append`'s cleanup after a
+/// failed write that the caller keeps retrying. The first `len_now` call
+/// is the header's.
+struct ShrinksDuringEachAttempt<'a> {
+    bytes: &'a [u8],
+    long: u64,
+    short: u64,
+    calls: std::cell::Cell<u32>,
+}
+
+impl super::io::ReadAt for ShrinksDuringEachAttempt<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        let n = self.calls.get();
+        self.calls.set(n + 1);
+        Ok(if n == 0 || n % 2 == 1 {
+            self.long
+        } else {
+            self.short
+        })
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.bytes.read_exact_at(buf, offset)
+    }
+}
+
+// §4.2 "Errors and the length": every attempt reads short because the file
+// was truncated during it, and the length after the short read is always
+// the same. The file changed during each attempt, so the open ends in
+// `Evicted`, which is retryable; it does not report the read error.
+#[test]
+fn a_file_truncated_during_every_attempt_is_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let e = w.end() as usize;
+    w.commit(&[add_source(2)]).unwrap();
+    drop(w);
+    let full = std::fs::read(&path).unwrap();
+    let r = ShrinksDuringEachAttempt {
+        bytes: &full[..e],
+        long: (e + (full.len() - e) / 2) as u64,
+        short: e as u64,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "shrinking");
+    assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
+    assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
+}
+
+// The same for the search bound: every attempt exceeds it, and the length
+// read again afterwards differs from the attempt's own. The file changed
+// during each attempt, so the open ends in `Evicted`, not `Corrupt`.
+#[test]
+fn a_search_bound_error_during_every_attempt_on_a_changing_file_is_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = nested_records(&archive_path(&dir), 64, 4 << 20);
+    let total = bytes.len() as u64;
+    let r = ShrinksDuringEachAttempt {
+        bytes: &bytes,
+        long: total - 8,
+        short: total - 16,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "shrinking");
+    assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
+    assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
+}
+
+/// A source whose `len_now` returns the scripted lengths in order (the
+/// last one repeats) over fixed bytes.
+struct ScriptedLengths<'a> {
+    bytes: &'a [u8],
+    lens: Vec<u64>,
+    calls: std::cell::Cell<usize>,
+}
+
+impl super::io::ReadAt for ScriptedLengths<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        let n = self.calls.get();
+        self.calls.set(n + 1);
+        Ok(self.lens[n.min(self.lens.len() - 1)])
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.bytes.read_exact_at(buf, offset)
+    }
+}
+
+// The read error is reported only when the last two attempts both read
+// short with the file's length equal to the attempt's own. Here the third
+// attempt's file changed during it (length `b`, then `a`) and the fourth
+// read short on an unchanged `a`: the two compare by their lengths alone
+// as equal, but the third proves a writer was active, so the open ends in
+// `Evicted`.
+#[test]
+fn a_short_read_after_a_changed_attempt_is_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let e = w.end() as usize;
+    w.commit(&[add_source(2)]).unwrap();
+    drop(w);
+    let full = std::fs::read(&path).unwrap();
+    let a = (e + (full.len() - e) / 2) as u64;
+    let b = full.len() as u64;
+    // header; then (attempt length, length after the short read) x 4.
+    let lens = vec![a, b, a, b, a, b, a, a, a];
+    let r = ScriptedLengths {
+        bytes: &full[..e],
+        lens,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "scripted");
+    assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
     assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
 }

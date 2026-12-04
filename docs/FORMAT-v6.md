@@ -504,7 +504,7 @@ while it opens.
   blob can hold record-shaped bytes (a dendro file stored as a blob), and
   while its record is still being written each attempt can exceed the
   bound. Letting the equal-error rule apply would give a healthy file a
-  permanent error. Cost: a file that a writer is appending to, and that
+  non-retryable error. Cost: a file that a writer is appending to, and that
   holds both hostile nested records and an undecodable newest index, can give
   `Error::Evicted` (see "Restarts") until the writer stops, and then
   `Error::Corrupt`.
@@ -513,18 +513,24 @@ while it opens.
   truncated it after the length was read (a writer's open removing a
   torn tail, §8.1, or a failed append's cleanup), and may have appended
   since.
-  Restart at step 2, whatever the length is now. If the length then never
-  changes, the restart limit below reports the read error. That happens
-  on a filesystem that reports a length it does not hold, or if a writer
-  truncates and regrows the file to the same length under the last two
-  attempts.
+  Restart at step 2. If the length read again after the short read
+  differs from the length read in step 2, the file changed during the
+  attempt, as with the restarts above. If the last two attempts each read
+  short and each found the length unchanged when it read it again, the
+  restart limit below reports the read error. That happens on a
+  filesystem that reports a length it does not hold, or if a writer
+  truncates and regrows the file to the same length within each of the
+  last two attempts.
 
 **Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
-§12.3) if the file's size or the candidate's offset differs between the
-last two attempts. Otherwise, on a network filesystem, reopen the file and
-try once more (the reason is §8.3's: a client's cached pages can be stale);
-then fail with `Error::Corrupt`, or, when the last attempt's read met the
-end of the file, with that read error.
+§12.3) if the file's length changed during the last attempt (a restart of
+"Errors and the length", or a short read whose length read again
+differed), or if the file's size or the candidate's offset differs between
+the last two attempts. Otherwise, on a network filesystem, reopen the file
+and try once more (the reason is §8.3's: a client's cached pages can be
+stale); then fail with `Error::Corrupt`, or, when the last two attempts
+each read short of a length that did not change during them, with that
+read error.
 
 **The end of the log.** Say the reading of step 5 stops at offset E, after
 the record numbered n, and the index is at offset I. A candidate set aside
@@ -1802,9 +1808,13 @@ an older build (§2.3): it would drop what it skipped. A new metadata key or
 document kind does not stop an older writer; it carries them as strings.
 
 A change an older reader would misread uses a high-bit code, or a new head
-`flags` bit that does not change framing: the older reader refuses the
-archive by name instead of misreading it (§2.2 refuses a record with an
-unknown `flags` bit with `Error::UnsupportedFeature`). Anything else, a
+`flags` bit that does not change framing: the older reader refuses it by
+name instead of misreading it. A `flags` bit is refused only on a record
+the reader decodes (§2.2: open decodes the newest index, the records after
+it and the records its `LiveRecords` lists). A change to records open does
+not decode, such as a commit holding segment blobs that a later read
+reaches by offset, also needs a high-bit index section, so that open
+refuses the archive. Anything else, a
 change to framing or to an existing field's meaning, is version 7, and ships
 as v6 did (§14): a reader for the previous version and a copy-forward.
 
