@@ -1793,3 +1793,171 @@ fn a_reader_whose_log_reaches_its_length_does_not_restart_when_the_file_grows() 
     assert_eq!(result.unwrap().catalog, then);
     assert_eq!(counts.restarts, 0);
 }
+
+/// Insert at the front of an index meta a section whose code has the
+/// must-understand bit set, before the `Archive` section.
+fn prepend_required_section(meta: &mut Vec<u8>) {
+    let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
+    meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
+    let mut section = 0x0080u16.to_le_bytes().to_vec();
+    section.extend_from_slice(&4u32.to_le_bytes());
+    section.extend_from_slice(&[1, 2, 3, 4]);
+    meta.splice(4..4, section);
+}
+
+/// Claim one more section than an index meta holds, so the meta does not
+/// decode while its `Archive` section does.
+fn claim_a_missing_section(meta: &mut Vec<u8>) {
+    let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
+    meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
+}
+
+/// A log whose newest index is written by `edit`, with the records between
+/// the index before it and that index zeroed, as a punch after the newest
+/// index leaves them (§10.3 keeps the header's block and the create index
+/// and first commit in it). Returns the bytes written to `path` after the
+/// zeroing.
+fn surviving_older_log_and_newest_index(path: &Path, edit: fn(&mut Vec<u8>)) -> Vec<u8> {
+    let mut w = LogWriter::create(path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let punch_from = w.end();
+    w.write_index().unwrap();
+    w.commit(&[add_source(2)]).unwrap();
+    let punch_to = w.end();
+    w.write_index_with(edit).unwrap();
+    w.commit(&[add_source(3)]).unwrap();
+    drop(w);
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[punch_from as usize..punch_to as usize].fill(0);
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+// §2.3 and §4.2: the newest index of this file holds a section this build
+// must understand, and an older log (the create index and the first commit)
+// survives the punch before it. Open reports `UnsupportedFeature` rather
+// than the older log's catalog, and the writer refuses without truncating.
+#[test]
+fn a_newest_index_with_an_unknown_required_section_is_reported_over_an_older_surviving_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let bytes = surviving_older_log_and_newest_index(&path, add_required_section);
+    let r = log::open_path(&path);
+    let w = LogWriter::open(&path, Faults::none());
+    drop(w);
+    assert!(matches!(r, Err(Error::UnsupportedFeature { .. })), "{r:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+// §4.1 and §4.2: as above with the unknown section before `Archive`, so the
+// `Archive` section is found by skipping a section this build cannot decode.
+#[test]
+fn a_newest_index_with_an_unknown_section_before_archive_is_reported_over_an_older_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let bytes = surviving_older_log_and_newest_index(&path, prepend_required_section);
+    let r = log::open_path(&path);
+    let w = LogWriter::open(&path, Faults::none());
+    drop(w);
+    assert!(matches!(r, Err(Error::UnsupportedFeature { .. })), "{r:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+// §3 and §4.2: the newest index of this file checks and its meta is
+// malformed, with an older log surviving before it. Open reports `Corrupt`,
+// and the writer refuses without truncating.
+#[test]
+fn a_malformed_newest_index_is_corrupt_over_an_older_surviving_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let bytes = surviving_older_log_and_newest_index(&path, claim_a_missing_section);
+    let r = log::open_path(&path);
+    let w = LogWriter::open(&path, Faults::none());
+    drop(w);
+    assert!(matches!(r, Err(Error::Corrupt { .. })), "{r:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+/// A file whose last record is being written: each `len_now` reports more
+/// of it, and reads past the reported length fail.
+struct Growing<'a> {
+    bytes: &'a [u8],
+    at: std::cell::Cell<u64>,
+    step: u64,
+}
+
+impl super::io::ReadAt for Growing<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        let n = (self.at.get() + self.step).min(self.bytes.len() as u64 - 8);
+        self.at.set(n);
+        Ok(n)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.bytes[..self.at.get() as usize].read_exact_at(buf, offset)
+    }
+}
+
+// §4.2 step 6: a reader whose every length read cuts an 8 MiB commit that
+// is still being written. The log ends before the length read and the
+// length changes on every read, with nothing punched. Open returns the
+// catalog before the commit, without restarting.
+#[test]
+fn a_reader_during_a_large_append_returns_the_catalog_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let base = w.end();
+    let then = w.catalog().clone();
+    w.commit(&[Op::CallerRows {
+        source_id: 1,
+        name: "big".into(),
+        rows: vec![(1, vec![0u8; 8 << 20])],
+    }])
+    .unwrap();
+    drop(w);
+    let bytes = std::fs::read(&path).unwrap();
+    let g = Growing {
+        bytes: &bytes,
+        at: std::cell::Cell::new(base),
+        step: 64 << 10,
+    };
+    let (r, counts) = log::open_counting(&g, "growing");
+    assert_eq!(r.unwrap().catalog, then);
+    assert_eq!(counts.restarts, 0);
+}
+
+// §4.2 step 6 and §10.3: a punch keeps the partial block at the start of a
+// punched run, so the head of the first punched record survives with the
+// rest zeroed. The reader read the length before the newer index was
+// written; its log ends at that head. The head shows a record that ended
+// before the length read, so it was not being written: open restarts and
+// never returns the catalog before the punch.
+#[test]
+fn a_reader_racing_a_punch_that_keeps_the_first_head_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let punched = w.end();
+    w.write_index().unwrap();
+    w.commit(&[add_source(2)]).unwrap();
+    w.commit(&[add_source(3)]).unwrap();
+    let short = w.end();
+    w.write_index().unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[(punched + HEAD_LEN) as usize..short as usize].fill(0);
+
+    let racing = Stale {
+        bytes: &bytes,
+        short,
+        stale: std::cell::Cell::new(2),
+    };
+    match open(&racing, "racing") {
+        Ok(o) => assert_eq!(o.catalog, held),
+        Err(Error::Evicted { .. }) => {}
+        Err(e) => panic!("{e}"),
+    }
+}
