@@ -10,7 +10,7 @@
 #![warn(missing_docs)]
 
 //! dendro is a segmented Parquet archive with a write-ahead log, in a single
-//! SQLite file. It is for append-heavy, time-ordered data that has to stay
+//! append-only file. It is for append-heavy, time-ordered data that has to stay
 //! readable while it is still being written.
 //!
 //! Parquet is a batch format. A file is unreadable until its footer lands, so
@@ -31,10 +31,9 @@
 //! Durability then belongs to the commit and segment size belongs to the seal,
 //! and you can choose them independently.
 //!
-//! Two things here are write-ahead logs. The archive's WAL is the `wal` table
-//! inside the SQLite file, which holds unsealed rows and which readers query.
-//! SQLite's WAL is the `-wal` file it writes commits into before folding them
-//! into the main file; these docs call that file the sidecar.
+//! The archive's WAL is its live rows: committed, not yet sealed, and read by
+//! readers. The file itself is a log of checksummed records, written only by
+//! appending (`docs/FORMAT-v6.md` in the repository).
 //!
 //! # Vocabulary
 //!
@@ -44,20 +43,20 @@
 //!
 //! | term | meaning |
 //! |---|---|
-//! | **archive** | The file. One SQLite database, holding everything below. One file at rest once finished and read, three while it is open; see [`archive`]. |
+//! | **archive** | The file, holding everything below: one log of checksummed records, written only by appending. One file in every state; see [`archive`]. |
 //! | **stream** | A named sequence of rows inside a source. Streams are independent: each accumulates, seals and expires on its own schedule. They are also **transient**: one can start late, stop early, have gaps, and stop existing once its rows are evicted. |
-//! | **segment** | An immutable Parquet BLOB holding one sealed run of a stream's rows. A stream is many segments end to end. |
-//! | **row** | One payload with a timestamp and a wall-clock offset. The timestamp is an `i64`, SQLite's only integer type, so negative means before 1970. The payload is opaque to dendro. |
+//! | **segment** | An immutable Parquet blob holding one sealed run of a stream's rows. A stream is many segments end to end. |
+//! | **row** | One payload with a timestamp and a wall-clock offset. The timestamp is an `i64`, so negative means before 1970. The payload is opaque to dendro. |
 //!
 //! Plus five that are not containers:
 //!
 //! | term | meaning |
 //! |---|---|
 //! | **source** | The namespace a stream belongs to: one producer, one clock domain, one label set. `cpu` from `host=web-01` and `cpu` from `host=web-02` are two streams in two sources. Most archives have exactly one; several when you record two hosts or two arms into one file. |
-//! | **WAL** | The `wal` table rows land in. Durable and readable immediately; not a staging area you have to flush before the data counts. |
+//! | **WAL** | The live rows: committed, not yet sealed. Durable and readable immediately; not a staging area you have to flush before the data counts. |
 //! | **seal** | Turning a stream's accumulated WAL rows into a segment. |
 //! | **tail** | The live WAL rows past a stream's newest segment, materialized on read. |
-//! | **catalog** | The SQLite tables describing sources, streams and segments. It is what makes retention and range reads indexed lookups rather than scans. |
+//! | **catalog** | The description of sources, streams and segments, built in memory from the file's index and commit records. It is what makes retention and range reads lookups rather than scans. |
 //! | **index** | The caller's, not dendro's: an opaque blob stored beside a segment ([`Segment::index`]) that the archive never reads. The catalog knows a segment's stream and span; anything finer lives here. |
 //! | **caller store** | Also the caller's: opaque rows kept against `(stream, ts)` ([`archive::CallerRow`]), read by range, evicted with the segments, and untouched by compaction. For what must survive a merge, which a per-segment index cannot. |
 //! | **encoder** | The caller's [`SegmentEncoder`]. The only thing that knows what a row means. |
@@ -99,7 +98,7 @@
 //! **dendro does not know what a row means.** A row is bytes, a timestamp and
 //! a wall-clock offset; turning a batch of them into a Parquet segment is the
 //! caller's job, expressed as a [`SegmentEncoder`]. That is the whole schema
-//! boundary. The archive owns storage, cataloging, retention, checkpointing
+//! boundary. The archive owns storage, cataloging, retention, durability
 //! and segment mechanics, and the caller owns what is in the columns.
 //!
 //! Two consequences matter for implementers:
@@ -150,53 +149,38 @@
 //! A [`archive::Archive`] reads. Every write to the catalog and the WAL is a method on
 //! [`archive::ArchiveMut`]: [`archive::ArchiveMut::create`] for a new archive, and
 //! [`archive::ArchiveMut::open`] for an existing one, which takes the file exclusively
-//! and is refused while a writer thread, a reader, or another `ArchiveMut` holds
-//! it. So a caller cannot write to an archive behind its writer's back.
+//! and is refused while a writer thread or another `ArchiveMut` holds it. So a
+//! caller cannot write to an archive behind its writer's back. A reader takes
+//! no lock, so it neither blocks a writer nor is blocked by one.
 //!
-//! # One file, or three
+//! # One file
 //!
-//! An archive is three files while anyone has it open: SQLite adds a `-wal`
-//! and a `-shm` whenever the file is opened, a read included. Any writing
-//! handle also leaves an empty `-lock` file beside it, which holds no data and
-//! which a copy does not need. The last
-//! read-write connection to close removes them; a read-only one leaves them.
-//! [`archive::Archive::open`] reads a finished archive (at least one source,
-//! every source finalized) on a read-write connection with `query_only` set,
-//! so a finished archive is one file once a read handle opened after the
-//! finalize closes last. A reader opened before the finalize is read-only,
-//! and when it closes last the sidecars stay until the next read. An unclean
-//! kill leaves all three.
-//! Creation checkpoints the catalog into the archive, so the archive alone
-//! always opens; every commit since the last checkpoint is in the sidecar
-//! until something opens the set and folds it back in.
+//! An archive is one file in every state: while written, while read, after a
+//! clean finish and after a kill. There is no sidecar and no lock file. The
+//! writer holds a `flock` on the archive itself; a reader takes no lock and
+//! writes nothing. A commit is one appended record and one sync, and closing
+//! a write handle appends a `Closed` record.
 //!
-//! **dendro does not rewrite an unfinished archive on its own.** It does not
-//! migrate an older schema in place, and it does not normalize a crashed one. An open is
+//! **dendro does not rewrite an unfinished archive on its own.** An open is
 //! how you read a buffer another process is still appending to, and a reader
-//! that rearranges its subject cannot be pointed at production.
+//! that rearranges its subject cannot be pointed at production. An unclean
+//! kill can leave a torn last record; every open reads the log to the last
+//! record that checks, and the next writer truncates the torn bytes before
+//! it appends. [`archive::Archive::open`] writes nothing, so use it for
+//! anything pointed at a live buffer, at an artifact you do not own, or at
+//! read-only media, where `ArchiveMut::open` is refused by name.
 //!
-//! SQLite does rewrite, and the distinction matters. A read-write connection
-//! that is the last one open **checkpoints on close**, so [`archive::ArchiveMut::open`]
-//! on a crashed archive folds the sidecar back in and deletes it: measured at
-//! 64 KiB to 80 KiB, with a 3.3 MB sidecar, from nothing but an open and a
-//! drop. That is recovery, and it is intentional: `ArchiveMut::open` takes the
-//! file exclusively. A reader must never do it by surprise, so
-//! [`archive::Archive::open`] opens an archive with an unfinished source
-//! read-only and writes nothing to it. On an archive that is finished both
-//! when it opens and when it closes, its close can fold committed rows of
-//! finished sources into the file. Use it
-//! for anything pointed at a live buffer, at an artifact you do not own, or
-//! at read-only media, where `ArchiveMut::open` is refused by name.
+//! A version 4 or 5 archive, which is a SQLite file, is refused by every
+//! open with [`Error::NotYetOnV6`]; this release does not convert it.
 //!
 //! # Where dendro sits
 //!
-//! dendro is a two-level log-structured merge tree whose memtable is a SQLite
-//! table and whose sorted files are Parquet BLOBs in the same file. `DESIGN.md`
-//! in the repository places it against RocksDB, Prometheus, InfluxDB,
-//! TimescaleDB, Apache Hudi and the lakehouse table formats, and lists what
-//! the single-file design costs: one host and one writer, a tail readable only
-//! through the encoder, a measured 3.14x write amplification, and large BLOBs
-//! in 4 KiB SQLite pages.
+//! dendro is a two-level log-structured merge tree whose memtable is the
+//! archive's live rows and whose sorted files are Parquet blobs in the same
+//! file. `DESIGN.md` in the repository places it against RocksDB, Prometheus,
+//! InfluxDB, TimescaleDB, Apache Hudi and the lakehouse table formats, and
+//! lists what the single-file design costs: one writer, and a tail readable
+//! only through the encoder.
 //!
 //! [`Segment::index`]: segment::Segment::index
 //! [`SegmentEncoder`]: segment::SegmentEncoder

@@ -7,6 +7,12 @@ format was extracted from, on a production fleet. The page-size and
 write-amplification figures are from that repository's journal entry
 `docs/journal/2026-08-12-rez-sqlite-container.md`.
 
+This build writes and opens archive format version 6, one append-only file
+of checksummed records ([docs/FORMAT-v6.md](docs/FORMAT-v6.md)). The
+sections below on SQLite, the sidecars, copy staleness, the writing
+connection and the schema stamp describe version 5, which this build
+refuses with `Error::NotYetOnV6`; each says where version 6 differs.
+
 ## Where dendro sits
 
 dendro is a two-level log-structured merge tree. The `wal` table is the
@@ -205,6 +211,10 @@ leaves no row at or below a stream's watermark. An archive written before
 
 ## How many files an archive is
 
+On version 6, one in every state: there is no sidecar and no lock file. The
+writer holds a `flock` on the archive itself, and a reader takes no lock and
+writes nothing (FORMAT-v6.md §8). The rest of this section is version 5.
+
 One, once a finished archive is closed, plus the empty `-lock` file that any
 write open leaves beside it. Three while anyone has it open, plus `-lock`. The
 table lists SQLite's files; `-lock` is beside an archive in every row once a
@@ -298,6 +308,11 @@ cannot write is not handed out.
 
 ## Staleness of a copy
 
+On version 6 there is no sidecar to miss: a copy of the file of a writer
+that is not running is the log up to the last whole record, and
+`Archive::snapshot_into` copies a live archive (FORMAT-v6.md §11). The rest
+of this section is version 5.
+
 SQLite commits into the `-wal` sidecar, so a plain `cp` of just the archive
 silently ends early, sometimes very early. Two mechanisms bound this, and they
 answer different questions:
@@ -364,6 +379,10 @@ details make a rolling buffer of bounded size work:
   file, that is, only when the working set shrank.
 
 ## One writing connection
+
+On version 6 a second writer is refused at open with `Error::InUse`, since
+the first holds a `flock` on the archive; nothing stalls. The reasoning
+below for routing every mutation through the writer thread still holds.
 
 Every mutation goes through the writer thread's channel, including ones a
 caller could in principle perform itself. A second writing connection stalls
@@ -434,11 +453,12 @@ Neither choice affects read speed. Query time tracks segment *count*, which is
 
 | version | written by | notes |
 |---|---|---|
-| 5 | dendro | Current. Archive documents and the `segment_indexes` table. |
-| 4 | dendro | Read, and written in place without adding any schema-5 structure (FORMAT.md §8). |
+| 6 | dendro | Current. One append-only file of checksummed records; the version is in the header record (FORMAT-v6.md §2.3). |
+| 5 | dendro | SQLite. Archive documents and the `segment_indexes` table. Refused with `Error::NotYetOnV6` until the conversion lands. |
+| 4 | dendro | SQLite. Refused with `Error::NotYetOnV6`, as version 5. |
 | 1 to 3 | rezolus `.rez` | Not read. rezolus upgrades a `.rez` recording to a dendro archive. |
 
-An archive is stamped in its SQLite header at creation: `application_id` is
+A version 4 or 5 archive is stamped in its SQLite header at creation: `application_id` is
 `0x6465_6e64` (`dend`) and `user_version` is the schema version, so
 `archive::sniff` classifies a file from its first 100 bytes without opening
 it, and every open refuses anything else as `Error::NotAnArchive`: a file

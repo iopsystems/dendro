@@ -209,9 +209,8 @@ pub enum Error {
     },
 
     /// An operation this build does not implement on archive format v6 yet:
-    /// opening a v4 or v5 archive (which converts it to v6), documents
-    /// copied between archives, or one of the other operations
-    /// `feature` names. The archive is unchanged.
+    /// opening a v4 or v5 archive (which converts it to v6), or the other
+    /// operation `feature` names. The archive is unchanged.
     NotYetOnV6 {
         /// The operation.
         feature: String,

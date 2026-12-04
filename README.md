@@ -21,32 +21,29 @@ The two usual workarounds each have a cost:
 
 ## What dendro does
 
-Rows land first in a write-ahead log table inside the archive. A committed
+Rows land first in a write-ahead log inside the archive. A committed
 row is durable and readable at once. Periodically a stream's accumulated rows
 are *sealed* into one Parquet segment. A reader sees the sealed segments plus
 the live WAL tail, materialized into one more segment.
 
 So:
 
-- the archive reads correctly while it is being written, by another process
-  on the same host, with no coordination beyond what SQLite provides;
+- the archive reads correctly while it is being written, by another
+  process, which takes no lock and writes nothing;
 - an unclean kill loses at most the two ticks in flight, never a committed
   row, and never the whole open batch;
 - segments can be as large as you want, because durability no longer depends
   on sealing often.
 
-An archive is one file: a SQLite database. Its catalog describes sources,
-streams and segments, and its segments are Parquet BLOBs the database never
-opens. SQLite provides the transactions: a seal is one commit. A
-directory-shaped container needs staging files, renames and a manifest
-protocol to get the same guarantee.
+An archive is one file of checksummed records, written only by appending
+([docs/FORMAT-v6.md](docs/FORMAT-v6.md)). Its catalog describes sources,
+streams and segments, and its segments are Parquet blobs the container never
+opens. A commit is one record and one sync: a seal, with the rows it
+retires, is one commit. A directory-shaped container needs staging files,
+renames and a manifest protocol to get the same guarantee.
 
-Two things here are write-ahead logs, and they are different:
-
-- **The archive's WAL** is the `wal` table inside the SQLite file. It holds
-  unsealed rows, and readers query it.
-- **SQLite's WAL** is the `-wal` file SQLite writes commits into before
-  folding them into the main file. This document calls it the sidecar.
+The archive's WAL is the set of live rows inside that file: rows committed
+and not yet sealed. Readers read them.
 
 ## What dendro does not do
 
@@ -62,20 +59,21 @@ pub trait SegmentEncoder {
 ```
 
 That is the whole schema boundary. dendro owns storage, cataloging,
-retention, checkpointing and segment mechanics. You own the columns. It has
+retention, durability and segment mechanics. You own the columns. It has
 no opinion about your query engine: reads hand back Parquet bytes.
 
-**It does not span hosts.** SQLite's WAL mode needs shared memory, so the
-writer and every reader of a live archive must be on one machine and on a
-local filesystem. An archive at rest is one file and can be copied anywhere.
+**It does not span hosts for writing.** An archive has one writer, which
+holds a `flock` on the file. A reader takes no lock and validates every
+record by its checksums. An archive at rest is one file and can be copied
+anywhere.
 Replication moves an archive's *contents* to a second archive on another host,
 which is a copy with the clock running; each side still has one writer and one
 file, and there is no cluster, no consensus and no second writer.
 
 **It does not make the live tail readable without your encoder.** Sealed
 segments are Parquet, and any Parquet reader opens them. The unsealed tail is
-rows in the `wal` table, and only a `SegmentEncoder` can turn them into a
-segment. A reader in another language sees sealed segments only.
+live rows in the archive's WAL, and only a `SegmentEncoder` can turn them
+into a segment. A reader in another language sees sealed segments only.
 
 [DESIGN.md](DESIGN.md#where-dendro-sits) places dendro against
 log-structured stores, time-series databases, lakehouse table formats and
@@ -101,13 +99,15 @@ surprise a caller; the rest are boundaries.
   Late samples *within* one stream are not supported.
   [Journal](docs/journal/2026-09-11-out-of-order-appends.md).
 
-- **An encoder failure ends the recording for every source.** A transient
-  SQLite condition, such as a lock or a full disk, is retried and then dropped
-  per tick. A duplicate `(stream, ts)` costs only the colliding source its
-  tick. An encoder that returns `Err` or panics exits the writer thread for
-  the whole archive, because the failure will recur. The archive can be
-  reopened and the source resumed afterwards with `Writer::open` and
-  `resume_source`.
+- **An encoder panic ends the recording for every source.** A failed
+  write, such as a full disk, is retried and then the tick is dropped,
+  counted in `SourceWriter::dropped_ticks`; 30 dropped ticks in a row stop
+  the writer. A tick commits for every source in it or for none. An encoder
+  that returns `Err` for a stream defers that stream's seal, counted in
+  `SourceWriter::deferred_seals`, and its rows stay live. An encoder that
+  panics, or returns a segment that breaks the encoder contract, exits the
+  writer thread for the whole archive. The archive can be reopened and the
+  source resumed afterwards with `Writer::open` and `resume_source`.
   [Journal](docs/journal/2026-09-11-writer-failure-blast-radius.md).
 - **A counter reset and a counter wrap are indistinguishable.** Both are a
   value that went down, and they need different arithmetic. Every consumer
@@ -146,9 +146,9 @@ Four things nest, and they are the whole model:
 
 | term | meaning |
 |---|---|
-| **archive** | The file. One SQLite database. |
+| **archive** | The file: one append-only log of checksummed records. |
 | **stream** | A named sequence of rows inside a source. Streams are independent: each accumulates, seals and expires on its own schedule. They are also **transient**: one can start late, stop early, have gaps, and stop existing once its rows are evicted. |
-| **segment** | An immutable Parquet BLOB holding one sealed run of a stream's rows. A stream is many segments end to end. |
+| **segment** | An immutable Parquet blob holding one sealed run of a stream's rows. A stream is many segments end to end. |
 | **row** | One payload with a timestamp and a wall-clock offset. The payload is opaque to dendro. |
 
 Plus five that are not containers:
@@ -156,10 +156,10 @@ Plus five that are not containers:
 | term | meaning |
 |---|---|
 | **source** | The namespace a stream belongs to: one producer, one clock domain, one label set. `cpu` from `host=web-01` and `cpu` from `host=web-02` are two streams in two sources. Most archives have one; several when you record two hosts or two arms into one file. |
-| **WAL** | The `wal` table rows land in. Durable and readable immediately. |
+| **WAL** | The live rows: committed and not yet sealed. Durable and readable immediately. |
 | **seal** | Turning a stream's accumulated WAL rows into a segment. |
 | **tail** | The live WAL rows past a stream's newest segment, materialized on read. |
-| **catalog** | The SQLite tables describing sources, streams and segments. |
+| **catalog** | The description of sources, streams and segments, built in memory from the file's index and commit records. |
 | **encoder** | Your `SegmentEncoder`. The only thing that knows what a row means. |
 | **document** | Named JSON belonging to the archive rather than to a source: a saved view, a report's selection. Revisions are appended, never overwritten. |
 
@@ -276,7 +276,7 @@ integer and a string) unrelated to the telemetry dendro was extracted from.
   `ArchivePublisher` reads an archive, so it needs `archive`; `Subscriber`
   needs `write`, because it drives the writer.
 - **Rewriting.** Combine, trim and time-bound archives without decoding a
-  segment: sealed Parquet BLOBs pass through byte-identical. A stream's live
+  segment: sealed Parquet blobs pass through byte-identical. A stream's live
   tail is encoded into one segment, and the live rows the encoder leaves out
   of it are carried as WAL rows. Column projection, which decodes and
   re-encodes segments, is the one other exception, and it is opt-in.
@@ -284,53 +284,40 @@ integer and a string) unrelated to the telemetry dendro was extracted from.
   it, what it spans, and what it occupies, per source and per stream, without
   reading a segment.
 - **A soundness check.** `Archive::verify` reports everything wrong with an
-  archive rather than failing on the first problem: SQLite's own integrity
-  check, dangling references, self-contradicting segments, and WAL rows no
-  read path can reach. It does not open a segment; the bytes are your
-  encoder's.
-- **Exact copies of a live archive.** SQLite commits into the sidecar, so
-  `cp` on an archive someone is writing can omit recent commits.
-  `Archive::vacuum_into` reads through the sidecar without pausing the writer.
+  archive rather than failing on the first problem: records that do not
+  check, blobs that do not match their CRC (`Depth::Full`),
+  self-contradicting segments, and WAL rows no read path can reach. It does
+  not decode a segment; the bytes are your encoder's.
+- **Exact copies of a live archive.** `Archive::snapshot_into` writes the
+  archive as of the reader's view to a new file, without pausing the
+  writer.
 
-## One file, or three
+## One file
 
-A finished archive is **one file at rest**. After a clean finalize with
-nothing else open the sidecars are gone, and what is left is the file you
-hand someone, beside the empty `-lock` file any writing handle leaves (a
-writer locks it so a second one is refused); it holds no data and a copy does
-not need it. It is **three while open**, plus `-lock`: SQLite adds `-wal` and
-`-shm` whenever the file is opened, a read included. The last read-write connection
-to close removes them. `Archive::open` reads a finished archive (at least one
-source, every source finalized) on a read-write connection with `query_only`
-set, which refuses writes, so its close removes them too. A reader opened
-before the finalize is read-only; when it closes last the sidecars stay until
-the next read. An archive with an unfinished source is read read-only, and
-its sidecars stay.
+An archive is one file in every state: while written, while read, after a
+clean finish and after a kill. There is no sidecar and no lock file. The
+writer takes a `flock` on the archive itself, so a second writer is refused
+with `Error::InUse`; a reader takes no lock and writes nothing, so a writer
+can open an archive someone is reading, and a reader can open one being
+written.
 
-An unclean kill leaves all three. Creation checkpoints the catalog into the
-archive, so the archive alone always opens; what it lacks is every commit
-since the last checkpoint, which is in the sidecar. Measured on the kill
-fixture `append-until-killed`, 400 appends with no seal and no checkpoint
-leave a 64 KiB archive and a 3.3 MB sidecar. Opening the set
-recovers all 400 rows. Copying only the archive at that moment recovers none
-of them. `CHECKPOINT_INTERVAL` bounds how much can be in the sidecar, and
-`Archive::vacuum_into` takes an exact copy without pausing the writer.
+A commit is one appended record and one sync. Closing a write handle
+appends a `Closed` record, so a file's bytes change when a writer opens and
+closes it even if nothing else is written. An unclean kill can leave a torn
+last record; the next open reads the log to the last record that checks, so
+every commit whose sync returned is there. Copying the file of a writer that
+is not running gives a valid archive. To copy a live one, use
+`Archive::snapshot_into`. See
+[docs/FORMAT-v6.md](docs/FORMAT-v6.md) §7, §8 and §11.
 
-dendro does not rewrite an unfinished archive on its own. SQLite does: a
-read-write connection that is the last one open checkpoints on close, so
-`ArchiveMut::open` on a crashed archive folds the sidecar in and deletes it.
-`Archive::open` is the read handle. On an unfinished archive it leaves the
-files as they are; it works on a live buffer, on a file you do not own, and
-on read-only media, and it is the only open the read paths use.
-`ArchiveMut::open` takes the file exclusively and is refused while anything
-else holds it. See
-[DESIGN.md](DESIGN.md#how-many-files-an-archive-is).
+A version 4 or 5 archive (a SQLite file) is refused by every open with
+`Error::NotYetOnV6`; the conversion to version 6 is not in this release.
 
 ## Features
 
 | feature | default | what it gates |
 |---|---|---|
-| `archive` | on | The SQLite container and everything that reads or writes it: `archive::{Archive, ArchiveMut, ...}`, `read`, `rewrite`, `segment`, `replicate::ArchivePublisher`. Off, the crate is the replication wire (`replicate::{Frame, wire}`, `keys`, `seal`, `archive::{WalRow, SegmentMeta}`) and has no dependencies. |
+| `archive` | on | The archive container and everything that reads or writes it: `archive::{Archive, ArchiveMut, ...}`, `read`, `rewrite`, `segment`, `replicate::ArchivePublisher`. Off, the crate is the replication wire (`replicate::{Frame, wire}`, `keys`, `seal`, `archive::{WalRow, SegmentMeta}`) and has no dependencies. |
 | `write` | on | The writer thread. Implies `archive`. Off with `archive` on, the crate is a reader, which is the configuration that compiles for `wasm32-unknown-unknown`: `std::thread::spawn` builds for wasm32 and then panics at runtime. |
 | `test-support` | off | Test-only accessors that downstream crates' tests need. |
 
@@ -349,7 +336,8 @@ rezolus upgrades them to dendro archives.
 
 The format itself, meaning the container, the catalog, the meaning of every
 column, the reserved metadata keys, writer sessions, and what bumps the schema
-version, is specified in [FORMAT.md](FORMAT.md); the replication wire format is
+version, is specified in [FORMAT.md](FORMAT.md), and the version 6 container
+in [docs/FORMAT-v6.md](docs/FORMAT-v6.md); the replication wire format is
 specified separately in [WIRE.md](WIRE.md), because it is the same contents in
 flight rather than the file. The design reasoning,
 including what was measured to arrive at it, is in [DESIGN.md](DESIGN.md).
