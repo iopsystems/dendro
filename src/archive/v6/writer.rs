@@ -396,6 +396,15 @@ impl LogWriter {
         self.write_index_meta(super::index::encode_index_listing(&self.catalog, live))
     }
 
+    /// Append an `Index` whose meta is the catalog's, changed by `edit`,
+    /// for tests of what open does with an index this build cannot read.
+    #[cfg(test)]
+    pub(crate) fn write_index_with(&mut self, edit: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
+        let mut meta = encode_index(&self.catalog);
+        edit(&mut meta);
+        self.write_index_meta(meta)
+    }
+
     fn write_index_meta(&mut self, meta: Vec<u8>) -> Result<()> {
         let at = self.end;
         check_meta(&meta)?;

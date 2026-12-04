@@ -234,14 +234,23 @@ pub(crate) fn open<R: ReadAt + ?Sized>(r: &R, what: &str) -> Result<Opened> {
     open_counting(r, what).0
 }
 
-/// [`open`], and the meta and blob bytes it verified over every attempt.
-pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Opened>, u64) {
-    let mut verified = 0;
+/// What an open did, summed over every attempt: the meta and blob bytes it
+/// verified, and the records the forward reads of §4.2 steps 4 and 5
+/// stepped onto.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Counts {
+    pub(crate) verified: u64,
+    pub(crate) steps: u64,
+}
+
+/// [`open`], and what it did.
+pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Opened>, Counts) {
+    let mut counts = Counts::default();
     let result = (|| {
         let (header_rec, header, header_extra) = read_header(r, what)?;
         let mut seen: Vec<(u64, u64)> = Vec::new();
         loop {
-            match attempt(r, what, &header_rec, &header, &mut verified) {
+            match attempt(r, what, &header_rec, &header, &mut counts) {
                 Ok(mut opened) => {
                     opened.header_extra = header_extra;
                     return Ok(opened);
@@ -271,7 +280,7 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
             }
         }
     })();
-    (result, verified)
+    (result, counts)
 }
 
 /// Open the archive at `path` for reading (§8.2): read-only, with no lock,
@@ -361,7 +370,7 @@ struct Search<'a, R: ?Sized> {
     header_end: u64,
     file_uuid: FileId,
     limit: u64,
-    verified: &'a mut u64,
+    counts: &'a mut Counts,
     used: u64,
     frames: HashMap<u64, Option<Info>>,
     anchors: HashMap<u64, Anchor>,
@@ -372,7 +381,7 @@ struct Search<'a, R: ?Sized> {
 impl<R: ReadAt + ?Sized> Search<'_, R> {
     fn charge(&mut self, n: u64) -> std::result::Result<(), Attempt> {
         self.used = self.used.saturating_add(n);
-        *self.verified = self.verified.saturating_add(n);
+        self.counts.verified = self.counts.verified.saturating_add(n);
         if self.used > self.limit {
             return Err(corrupt(
                 self.what,
@@ -468,6 +477,7 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
     /// The record at `at` if it checks and is numbered one more than
     /// `prev` (§2.2, §4.2 step 4).
     fn next(&mut self, at: u64, prev: u64) -> std::result::Result<Option<Info>, Attempt> {
+        self.counts.steps += 1;
         let Some(number) = prev.checked_add(1) else {
             return Ok(None);
         };
@@ -583,7 +593,7 @@ fn attempt<R: ReadAt + ?Sized>(
     what: &str,
     header_rec: &Framed,
     header: &HeaderMeta,
-    verified: &mut u64,
+    counts: &mut Counts,
 ) -> std::result::Result<Opened, Attempt> {
     let len = r.len_now().map_err(|e| io_err(what, e))?;
     let mut s = Search {
@@ -593,7 +603,7 @@ fn attempt<R: ReadAt + ?Sized>(
         header_end: header_rec.end(),
         file_uuid: header.file_uuid,
         limit: search_budget(len),
-        verified,
+        counts,
         used: 0,
         frames: HashMap::new(),
         anchors: HashMap::new(),
