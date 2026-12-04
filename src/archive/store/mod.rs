@@ -38,8 +38,7 @@ mod verify;
 pub use faults::Faults;
 pub use mutate::{ArchiveMut, Transaction};
 
-/// The information about a file available from its first bytes. See
-/// [`sniff_bytes`].
+/// What the first bytes of a file say it is.
 ///
 /// A v6 archive is recognised by its magic and the format version in its
 /// header record (FORMAT-v6.md §2.3); a v4 or v5 archive by SQLite's magic
@@ -158,6 +157,9 @@ fn corrupt(what: &str, detail: impl Into<String>) -> Error {
     }
 }
 
+// One per `Archive` handle and never held in a collection, so the size of
+// the reader variant costs nothing worth a box.
+#[allow(clippy::large_enum_variant)]
 enum State {
     Reader { io: Io, view: View },
     Writer(Box<LogWriter>),

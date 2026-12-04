@@ -8,21 +8,26 @@ use super::SegmentMeta;
 #[allow(unused_imports)] // doc links
 use super::{Archive, ArchiveMut};
 
-/// The information about a file available from its first 100 bytes. See [`sniff_bytes`].
+/// The information about a file available from its first 100 bytes. See
+/// [`sniff_bytes`](crate::archive::sniff_bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Fields are added without a major version; construct one only by
 /// asking dendro for it, and match with a wildcard arm.
 #[non_exhaustive]
 pub enum Sniff {
-    /// A stamped archive; `version` is its `user_version`, which an open
-    /// still gates (a version this build does not read is refused there, by
-    /// name).
+    /// An archive; `version` is its format version, which an open still
+    /// gates. A version 6 archive carries the v6 magic and its version in
+    /// the header record (FORMAT-v6.md §2.3); a version 4 or 5 archive is a
+    /// SQLite file stamped with [`APPLICATION_ID`](crate::archive::APPLICATION_ID),
+    /// and `version` is its `user_version`. An open refuses a version this
+    /// build does not read, by name: 4 and 5 are
+    /// [`Error::NotYetOnV6`](crate::Error::NotYetOnV6).
     Stamped {
-        /// The file's `user_version`.
+        /// The file's format version.
         version: i64,
     },
-    /// Not SQLite, or a SQLite database without the stamp: another
-    /// application's, or a `.rez` recording from before dendro.
+    /// Neither the v6 magic nor a SQLite database with the stamp: another
+    /// application's file, or a `.rez` recording from before dendro.
     NotAnArchive,
 }
 
@@ -287,21 +292,18 @@ pub struct Span {
 /// How hard [`Archive::verify`] looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Depth {
-    /// SQLite's `quick_check`, foreign keys, and the catalog's own
-    /// invariants.
-    ///
-    /// `quick_check` still walks the whole database and still finds a
-    /// damaged page — what it skips is cross-checking each index entry
-    /// against the row it points at, along with the `UNIQUE`/`NOT NULL` constraint
-    /// verification that goes with it. So this is the cheaper pass, not a
-    /// structural-only one, and for detecting bit-rot it is very nearly as
-    /// good.
+    /// The records from the newest index to the end of the log check and
+    /// decode, the catalog they build matches the handle's, every blob the
+    /// catalog names lies inside the log, and the catalog holds the rules
+    /// of FORMAT-v6.md §5.1 and §5.2 (FORMAT-v6.md §12.5). Reads no blob,
+    /// and no record before the newest index, so damage there is not
+    /// found.
     Quick,
-    /// Everything `Quick` does, with `integrity_check` in place of
-    /// `quick_check`: the index-versus-table cross-check as well. The
-    /// archive carries one index (`segments_by_time`), so what this adds is
-    /// confidence that range reads and retention are looking at the same
-    /// segments the table holds.
+    /// Everything `Quick` does, and every blob a read can return (segments,
+    /// their indexes, live rows, caller rows, document bodies) matches its
+    /// CRC, and every record from the header to the end of the log checks,
+    /// decodes and is numbered one after the record before it. Reads the
+    /// whole file.
     Full,
 }
 
@@ -317,7 +319,8 @@ pub struct Report {
     pub streams: usize,
     /// Sealed segments across every stream.
     pub segments: usize,
-    /// WAL rows the archive holds, whether or not a reader can see them.
+    /// Live WAL rows (FORMAT-v6.md §5.1). A row at or below its stream's
+    /// floor is not live and is not counted.
     pub wal_rows: usize,
     /// Everything wrong that was found. Empty is a sound archive.
     pub problems: Vec<Problem>,
@@ -326,8 +329,9 @@ pub struct Report {
 impl Report {
     /// Nothing wrong was found. Note what that does and does not mean: a
     /// [`Depth::Quick`] pass that finds nothing has not read the segment
-    /// payloads, and no pass at any depth opens a segment — what is *inside*
-    /// one is the encoder's, and only the caller can check it.
+    /// payloads, and a [`Depth::Full`] pass checks their CRCs but does not
+    /// decode them. What is inside a segment is the encoder's, and only the
+    /// caller can check it.
     pub fn is_sound(&self) -> bool {
         self.problems.is_empty()
     }
@@ -339,11 +343,14 @@ impl Report {
 /// asking dendro for it, and match with a wildcard arm.
 #[non_exhaustive]
 pub enum Problem {
-    /// SQLite says the database itself is damaged; the string is its own
-    /// wording, one per line it reported.
+    /// The file is damaged: a record that does not check or decode, a
+    /// blob that does not match its CRC, a reference past the end of the
+    /// log, or records numbered out of order. The string says which and
+    /// where.
     Corrupt(String),
-    /// A row points at a source that is not there. Only reachable in an
-    /// archive written before foreign keys were enforced.
+    /// A row points at a source that is not there. Reported for v4 and v5
+    /// archives written before foreign keys were enforced; never for a v6
+    /// archive, whose catalog cannot hold such a row.
     ForeignKey(String),
     /// A segment whose catalog entry contradicts itself.
     Segment {
@@ -356,10 +363,10 @@ pub enum Problem {
         /// How the entry contradicts itself.
         detail: String,
     },
-    /// WAL rows that no read path can reach: at or below their stream's
-    /// sealed watermark, so the watermark shadows them exactly as it shadows
-    /// an already-sealed row. Space spent on nothing. A current writer drops
-    /// such an append; an archive written before it did carries them.
+    /// WAL rows that no read path can reach: live in the catalog, yet at or
+    /// below their stream's floor (FORMAT-v6.md §5.1). A v6 catalog built by
+    /// this crate holds none, since a row at or below the floor is not
+    /// live; reported so a catalog that breaks the rule is found.
     UnreadableWalRows {
         /// The source holding them.
         source_id: i64,
@@ -368,9 +375,9 @@ pub enum Problem {
         /// How many.
         rows: usize,
     },
-    /// Several sources carry one uuid, so they claim to be one source. Only
-    /// reachable in an archive created before the uuid index, written by a
-    /// build that did not check (FORMAT.md §3.1).
+    /// Several sources carry one uuid, so they claim to be one source. A
+    /// v6 archive refuses the second when it is added (FORMAT-v6.md §5.2),
+    /// so this is a catalog that breaks that rule.
     DuplicateUuid {
         /// The uuid.
         uuid: String,

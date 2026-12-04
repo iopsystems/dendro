@@ -252,11 +252,10 @@ pub struct Compacted {
 /// inputs, dendro cannot combine two of them without knowing what they mean,
 /// and a wrong index is worse than none.
 ///
-/// **This does not shrink the file.** The segments it replaces are deleted,
-/// and SQLite keeps their pages on the free list rather than returning them,
-/// so the archive reads faster and occupies exactly what it did. [`compact`]
-/// reclaims at the end; a caller driving streams individually must finish
-/// with [`ArchiveMut::incremental_vacuum`](crate::archive::ArchiveMut::incremental_vacuum).
+/// **This does not shrink the file.** The segments it replaces are no
+/// longer referenced, but their bytes stay in the file until a writer
+/// punches them (FORMAT-v6.md §10.3), which this version does not do yet.
+/// The archive reads faster and occupies what it did.
 ///
 /// **Concurrency.** In place, on this connection. A handle from
 /// [`ArchiveMut::open`](crate::archive::ArchiveMut::open) holds the file
@@ -358,21 +357,12 @@ pub fn compact_stream_with<M: MetadataMerge + ?Sized>(
     Ok(done)
 }
 
-/// [`compact_stream`] over every stream of every source, then hand the freed
-/// pages back to the filesystem.
+/// [`compact_stream`] over every stream of every source.
 ///
-/// **The reclaim is the difference between this and calling
-/// `compact_stream` in a loop, and it is not a detail.** Merging deletes the
-/// segments it replaced, and SQLite does not return deleted pages to the
-/// filesystem — they go on the free list, to be reused. So compaction on its
-/// own makes an archive faster to read and exactly as large as it was:
-/// measured at 400 segments merged to one, read 12.10 ms to 643 µs, file
-/// 9.92 MB to 9.92 MB. Since half of what compaction is for is size, the
-/// whole-archive entry point finishes the job.
-///
-/// Uncapped, unlike the writer's reclaim, which is bounded because it runs on
-/// the append path. There is no append path here: compaction already
-/// requires that nothing else is writing.
+/// On a v6 archive this does not shrink the file yet: the replaced
+/// segments' bytes stay until a writer punches them (FORMAT-v6.md §10.3),
+/// which this version does not do. On v5, merging 400 segments to one took
+/// a read from 12.10 ms to 643 µs.
 pub fn compact(db: &mut ArchiveMut, spec: &CompactSpec) -> Result<Compacted> {
     compact_with(db, spec, &IdenticalMetadata)
 }

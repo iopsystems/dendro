@@ -202,7 +202,7 @@ mod imp {
     use super::*;
 
     /// The hook, compiled out: every call is allowed.
-    #[derive(Debug, Clone, Copy, Default)]
+    #[derive(Debug, Clone, Default)]
     pub(crate) struct Faults;
 
     pub(crate) fn injected(point: FaultPoint) -> io::Error {

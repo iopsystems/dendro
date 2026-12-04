@@ -2330,7 +2330,7 @@ fn adopt_with_faults(
     }
     let held = held_spans(&c);
     assert!(
-        held.len() == 1 || (ok && held.len() >= 1 + parts),
+        held.len() == 1 || (ok && held.len() > parts),
         "a partial group: {held:?} after {result_kind}",
         result_kind = if ok { "success" } else { "failure" }
     );

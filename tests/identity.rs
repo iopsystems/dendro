@@ -94,6 +94,7 @@ fn a_newer_schema_is_refused_by_name_on_every_open() {
     // Detection still says "an archive"; the open is where the refusal
     // lands.
     assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 7 });
+    #[cfg_attr(not(feature = "write"), allow(unused_mut))]
     let mut results = vec![
         Archive::open(&path).map(drop),
         ArchiveMut::open(&path).map(drop),
@@ -127,6 +128,7 @@ fn an_older_schema_is_refused_by_every_open_and_says_why() {
         restamp(&path, i64::from(dendro::archive::APPLICATION_ID), version);
         assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version });
         let before = std::fs::read(&path).unwrap();
+        #[cfg_attr(not(feature = "write"), allow(unused_mut))]
         let mut results = vec![
             Archive::open(&path).map(drop),
             ArchiveMut::open(&path).map(drop),

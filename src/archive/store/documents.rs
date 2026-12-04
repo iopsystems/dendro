@@ -8,6 +8,15 @@ use super::super::v6::ops::{Op, PutDocument};
 use super::mutate::Transaction;
 use super::{mint_uuid, wall_now_ms_ns, Archive, ArchiveMut};
 use crate::error::{Error, Result};
+use std::collections::BTreeMap;
+
+/// A document's `(kind, name)`.
+type DocKey = (String, String);
+
+/// For a document a copy inserted into: the newest revision before the
+/// copy's first insert (uuid, and whether it is a deletion), and the uuid of
+/// the last revision the copy inserted.
+type Touched = (Option<(String, bool)>, String);
 
 fn check_key(kind: &str, name: &str) -> Result<()> {
     if kind.is_empty() || name.is_empty() {
@@ -345,10 +354,7 @@ impl Transaction<'_> {
             // Per document this copy inserted into: the newest revision
             // before the first insert (uuid, and whether it is a deletion),
             // and the uuid of the last revision inserted.
-            let mut touched: std::collections::BTreeMap<
-                (String, String),
-                (Option<(String, bool)>, String),
-            > = Default::default();
+            let mut touched: BTreeMap<DocKey, Touched> = BTreeMap::new();
             for (i, rev) in revs.iter().enumerate() {
                 let content = match &rev.content {
                     None => None,
