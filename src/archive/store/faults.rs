@@ -58,8 +58,15 @@ impl Faults {
     /// Fail every call from the next one until [`clear`](Self::clear), as on
     /// media that has become read-only.
     pub fn fail_from_next(&self) {
+        self.fail_from_in(1);
+    }
+
+    /// Fail every call from the `n`th from now (1 is the next call) until
+    /// [`clear`](Self::clear).
+    pub fn fail_from_in(&self, n: u64) {
+        assert!(n >= 1, "fail_from_in counts from 1");
         self.0.set(Some(Fault::FailFrom {
-            at: self.0.count() + 1,
+            at: self.0.count() + n,
         }));
     }
 

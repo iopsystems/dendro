@@ -63,16 +63,16 @@ fn a_healthy_archive_is_sound_and_counted() {
     }
 }
 
-/// The finding worth having: rows the watermark shadows. A current writer
-/// drops such an append, but an archive written before it did is carrying
-/// space spent on rows nothing can read, and nothing said so.
+/// Rows a segment covers are not live (FORMAT-v6.md §5.1): the segment's
+/// commit retires them, so the archive holds no row a read cannot reach,
+/// and verify counts only the live row.
 #[test]
-fn wal_rows_no_read_path_can_reach_are_reported() {
+fn rows_a_segment_covers_are_retired_and_the_archive_is_sound() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v.dendro");
     let mut db = ArchiveMut::create(&path).unwrap();
     let id = db.insert_source(&meta()).unwrap();
-    // Rows at 1 and 2, then a segment sealing through 2: both are shadowed.
+    // Rows at 1 and 2, then a segment sealing through 2.
     db.insert_wal_rows(id, &[row(1), row(2), row(9)]).unwrap();
     db.insert_segment(
         id,
@@ -87,35 +87,28 @@ fn wal_rows_no_read_path_can_reach_are_reported() {
     )
     .unwrap();
 
-    let report = db.verify(Depth::Quick).unwrap();
-    assert_eq!(
-        report.problems,
-        vec![Problem::UnreadableWalRows {
-            source_id: id,
-            stream: "s".to_string(),
-            rows: 2,
-        }]
-    );
-    assert_eq!(report.wal_rows, 3, "all three are stored; only one is live");
-    assert!(report.problems[0]
-        .to_string()
-        .contains("no read path can reach"));
-
-    // Pruning them is what fixes it, and verify then says so.
-    db.prune_wal(id, "s", 2).unwrap();
-    assert!(db.verify(Depth::Quick).unwrap().is_sound());
+    for depth in [Depth::Quick, Depth::Full] {
+        let report = db.verify(depth).unwrap();
+        assert!(report.is_sound(), "{:?}", report.problems);
+        assert_eq!(report.wal_rows, 1, "only the row at 9 is live");
+    }
+    assert_eq!(db.live_wal(id, "s").unwrap().len(), 1);
 }
 
-/// A segment whose catalog entry contradicts itself. Not reachable through
-/// the writer, which validates the encoder; reachable by hand, and by a
-/// future bug, which is what the check is for.
+/// A segment whose catalog facts contradict themselves. One running
+/// backwards is refused when it is inserted (FORMAT-v6.md §5.2), and
+/// nothing is written; one claiming no rows is valid in the format and
+/// reported by verify. Not reachable through the writer, which validates
+/// the encoder; reachable by hand, and by a future bug, which is what the
+/// check is for.
 #[test]
-fn a_self_contradicting_segment_is_reported() {
+fn a_self_contradicting_segment_is_refused_or_reported() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v.dendro");
     let mut db = ArchiveMut::create(&path).unwrap();
     let id = db.insert_source(&meta()).unwrap();
-    db.insert_segment(
+    let before = db.archive_bytes().unwrap();
+    let backwards = db.insert_segment(
         id,
         "backwards",
         0,
@@ -125,8 +118,10 @@ fn a_self_contradicting_segment_is_reported() {
             last_ts: 1,
         },
         b"x",
-    )
-    .unwrap();
+    );
+    assert!(backwards.is_err(), "{backwards:?}");
+    assert_eq!(db.archive_bytes().unwrap(), before);
+
     db.insert_segment(
         id,
         "empty",
@@ -139,30 +134,24 @@ fn a_self_contradicting_segment_is_reported() {
         b"x",
     )
     .unwrap();
-
-    let report = db.verify(Depth::Quick).unwrap();
-    assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
-    let text: Vec<String> = report.problems.iter().map(|p| p.to_string()).collect();
-    assert!(
-        text.iter().any(|t| t.contains("runs backwards")),
-        "{text:?}"
-    );
-    assert!(
-        text.iter().any(|t| t.contains("claims no rows")),
-        "{text:?}"
-    );
+    for depth in [Depth::Quick, Depth::Full] {
+        let report = db.verify(depth).unwrap();
+        assert!(
+            matches!(
+                report.problems.as_slice(),
+                [Problem::Segment { stream, seq: 0, detail, .. }]
+                    if stream == "empty" && detail.contains("no rows")
+            ),
+            "{depth:?}: {:?}",
+            report.problems
+        );
+    }
 }
 
-/// Damage to the file itself is SQLite's to find, and both depths find it.
-///
-/// Worth pinning at both, because it is easy to assume otherwise — this test
-/// was first written asserting the quick pass would MISS a scribbled page,
-/// and it failed, which is the useful kind of failure. `quick_check` walks
-/// the whole database too; what it skips is cross-checking index entries
-/// against table rows, not reading pages. So the depth parameter buys index
-/// consistency, and for bit-rot the cheap pass is very nearly as good.
+/// Damage inside a blob is found by `Depth::Full`, which checks every live
+/// blob's CRC (FORMAT-v6.md §12.5).
 #[test]
-fn damage_inside_the_file_is_found_at_either_depth() {
+fn damage_inside_the_file_is_found_by_the_full_check() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v.dendro");
     {
@@ -203,24 +192,18 @@ fn damage_inside_the_file_is_found_at_either_depth() {
         "the deep check must notice a scribbled page: {:?}",
         report.problems
     );
-    let quick = db.verify(Depth::Quick).unwrap();
-    assert!(
-        quick
-            .problems
-            .iter()
-            .any(|p| matches!(p, Problem::Corrupt(_))),
-        "the cheap pass walks the database too, and must not miss this: {:?}",
-        quick.problems
-    );
+    // `Depth::Quick` checks the records' framing from the newest index on,
+    // not the blobs (FORMAT-v6.md §12.5), so it is only required not to
+    // fail.
+    db.verify(Depth::Quick).unwrap();
 }
 
 /// Damage anywhere in the file is a finding, never an `Err`.
 ///
-/// SQLite's integrity check can itself run into the damage it is walking and
-/// fail partway with `SQLITE_CORRUPT`, depending on which page is hit; that
-/// used to escape `verify` as an `Err` instead of a `Problem::Corrupt`. Which
-/// page does it depends on the file's layout, so rather than one scribble this
-/// sweeps a damaged page across the file.
+/// A check can run into the damage it is walking and fail partway; that
+/// must be reported as a `Problem::Corrupt`, not escape as an `Err`. Which
+/// record a scribble hits depends on the file's layout, so rather than one
+/// scribble this sweeps a damaged page across the file.
 #[test]
 fn damage_on_any_page_is_reported_not_returned_as_an_error() {
     let dir = tempfile::tempdir().unwrap();

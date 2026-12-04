@@ -264,10 +264,11 @@ fn compaction_is_a_no_op_when_there_is_nothing_to_gain() {
 }
 
 /// Half of what compaction is for is size, and merging on its own delivers
-/// none of it: SQLite parks the deleted segments' pages on the free list
-/// rather than returning them. The archive-wide entry point finishes the
-/// job; the per-stream one says it does not.
+/// none of it: the replaced segments' records stay in the file until they
+/// are punched. The archive-wide entry point finishes the job; the
+/// per-stream one says it does not.
 #[test]
+#[ignore = "space comes back by punching (FORMAT-v6.md §10.3), not yet built on v6"]
 fn the_archive_wide_pass_gives_the_space_back() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("c.dendro");

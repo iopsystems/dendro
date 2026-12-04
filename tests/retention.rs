@@ -97,8 +97,9 @@ fn eviction_keeps_and_reports_the_unsealed_rows_before_the_cutoff() {
     let path = dir.path().join("r.dendro");
     let mut db = ArchiveMut::create(&path).unwrap();
     let id = db.insert_source(&source()).unwrap();
-    // `a`: sealed through 100, with a covered row at 100 still in the WAL,
-    // and live rows at 150 and 250.
+    // `a`: sealed through 100, with a row at 100 inserted after the seal,
+    // which is at the floor and not live (FORMAT-v6.md §5.1), and live rows
+    // at 150 and 250.
     segment(&mut db, id, "a", 0, 50, 100);
     db.insert_wal_rows(
         id,
@@ -145,10 +146,11 @@ fn eviction_keeps_and_reports_the_unsealed_rows_before_the_cutoff() {
     .unwrap();
 
     let evicted = db.evict_before(id, 200).unwrap();
-    // Deleted: the segment and the covered WAL row 100. Kept: 150 on `a` and
-    // 10 on `b`, which no segment holds.
+    // Deleted: the segment. The row at 100 was never live, so there is no
+    // covered row to delete. Kept: 150 on `a` and 10 on `b`, which no
+    // segment holds.
     assert_eq!(evicted.segments, 1);
-    assert_eq!(evicted.wal_rows, 1);
+    assert_eq!(evicted.wal_rows, 0);
     assert_eq!(evicted.kept_live_rows, 2);
     let live = |db: &ArchiveMut, id: i64, stream: &str| -> Vec<i64> {
         db.live_wal(id, stream)

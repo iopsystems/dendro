@@ -116,7 +116,19 @@ impl ArchiveMut {
 
     pub(crate) fn open_with(path: &Path, faults: Faults) -> Result<Self> {
         refuse_older(sniff(path)?)?;
-        Ok(Self::wrap(LogWriter::open(path, faults)?))
+        let writer = LogWriter::open(path, faults).map_err(|e| match e {
+            // The file or the filesystem refuses writes: a reader opens it.
+            Error::Io { ref source, .. }
+                if matches!(
+                    source.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                Error::ReadOnly(crate::error::ReadOnly::Media)
+            }
+            other => other,
+        })?;
+        Ok(Self::wrap(writer))
     }
 
     /// [`create`](Self::create), with the writer's filesystem calls passing

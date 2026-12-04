@@ -82,39 +82,33 @@ fn a_symlink_to_an_archive_takes_the_archives_lock() {
     first.join().unwrap();
 }
 
-/// A create that the lock refuses removes nothing: the lock file another
-/// handle holds is still there, and a second create is still refused.
+/// A create of a path a writer holds is refused, and the held archive is
+/// untouched: the lock is on the archive's own descriptor (FORMAT-v6.md
+/// §8.1), so no lock file is created beside it.
 #[test]
-fn a_create_refused_by_the_lock_leaves_the_held_lock_alone() {
+fn a_create_of_a_held_archive_is_refused_and_leaves_it_alone() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("held.dendro");
-    let lock_path = dir.path().join("held.dendro-lock");
-    let holder = std::fs::File::create(&lock_path).unwrap();
-    holder.try_lock().unwrap();
+    let mut holder = ArchiveMut::create(&path).unwrap();
+    holder.insert_source(&source()).unwrap();
+    let before = std::fs::read(&path).unwrap();
 
-    assert!(in_use(ArchiveMut::create(&path)));
-    assert!(lock_path.exists(), "the held lock file is not removed");
-    assert!(!path.exists(), "nothing was created");
-    assert!(in_use(ArchiveMut::create(&path)), "still held");
+    assert!(matches!(
+        ArchiveMut::create(&path),
+        Err(Error::AlreadyExists(_))
+    ));
+    assert!(
+        std::fs::read(&path).unwrap() == before,
+        "the held archive changed"
+    );
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("held.dendro")]);
     drop(holder);
-    drop(ArchiveMut::create(&path).unwrap());
-}
-
-/// A lock file this process may not write (another user created it) still
-/// locks: the lock needs a descriptor, not write access.
-#[cfg(unix)]
-#[test]
-fn a_read_only_lock_file_still_locks() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("ro.dendro");
-    drop(ArchiveMut::create(&path).unwrap());
-    let lock_path = dir.path().join("ro.dendro-lock");
-    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o444)).unwrap();
-
-    let first = ArchiveMut::open(&path).unwrap();
-    drop(first);
-    let mut w = Writer::open(&path, Box::new(Never)).unwrap();
-    assert!(in_use(Writer::open(&path, Box::new(Never))));
-    w.join().unwrap();
+    assert_eq!(
+        Archive::open(&path).unwrap().read_sources().unwrap().len(),
+        1
+    );
 }

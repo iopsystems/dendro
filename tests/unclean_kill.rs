@@ -8,9 +8,9 @@
 //! nothing asserted them: every "kill" test in the crate was a `drop`, which
 //! joins the writer and is by definition a clean close. These stage the real
 //! thing — a writer in its own process, killed with no chance to run `Drop` —
-//! and check the three states it can leave: the archive with its sidecars
-//! (everything committed is there), the archive alone (stale, not broken),
-//! and a truncated sidecar (recovered to its last intact frame).
+//! and check what it leaves: one file holding everything committed, a copy
+//! of that file holding the same, and a file whose last record is torn
+//! (read to its last whole record, FORMAT-v6.md §4.2).
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
@@ -58,12 +58,15 @@ fn write_then_kill(path: &std::path::Path, rows: i64, seal_after: i64) {
     child.wait().expect("reap");
 }
 
-/// SQLite appends the suffix to the whole filename, not in place of the
-/// extension: `x.dendro` has `x.dendro-wal`.
-fn sidecar(path: &std::path::Path) -> std::path::PathBuf {
-    let mut p = path.to_path_buf().into_os_string();
-    p.push("-wal");
-    std::path::PathBuf::from(p)
+/// The files in the archive's directory other than the archive.
+fn beside(path: &std::path::Path) -> Vec<String> {
+    let name = path.file_name().unwrap();
+    std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n != name)
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect()
 }
 
 fn rows_of(db: &Archive) -> Vec<String> {
@@ -86,11 +89,8 @@ fn an_unclean_kill_keeps_every_committed_append() {
     let path = dir.path().join("killed.dendro");
     write_then_kill(&path, 5, 3);
 
-    // Sidecars survive a kill; that is where the recent commits are.
-    assert!(
-        sidecar(&path).exists(),
-        "a killed writer leaves its -wal behind"
-    );
+    // Every commit is in the archive itself: a kill leaves no other file.
+    assert!(beside(&path).is_empty(), "{:?}", beside(&path));
 
     let db = Archive::open(&path).expect("a killed archive opens");
     assert_eq!(
@@ -108,95 +108,67 @@ fn an_unclean_kill_keeps_every_committed_append() {
 }
 
 /// The recovery open: `ArchiveMut::open` on a killed archive, then a drop,
-/// folds the sidecar into the archive and removes it, and the archive alone
-/// then reads every committed row.
+/// leaves the archive reading every committed row, with nothing beside it.
 #[test]
-fn a_write_open_and_drop_folds_a_killed_archives_sidecar_in() {
+fn a_write_open_of_a_killed_archive_keeps_every_committed_row() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("killed.dendro");
     write_then_kill(&path, 5, 3);
-    assert!(
-        sidecar(&path).exists(),
-        "a killed writer leaves its -wal behind"
-    );
 
     drop(ArchiveMut::open(&path).expect("a killed archive opens for writing"));
-    assert!(
-        !sidecar(&path).exists(),
-        "the write handle's close checkpoints and removes the sidecar"
-    );
+    assert!(beside(&path).is_empty(), "{:?}", beside(&path));
     assert_eq!(
         rows_of(&Archive::open(&path).unwrap()),
         vec!["1,2,3".to_string(), "4,5".to_string()],
     );
 }
 
-/// The archive file ALONE — what a `cp` of a live recording gets you — opens
-/// and is stale rather than broken. It cannot hold more than the full set,
-/// and the catalog is there because creation checkpoints it.
+/// A copy of the archive file, which is what a `cp` of a live recording
+/// gets you, holds everything committed: there is no sidecar to leave
+/// behind.
 #[test]
-fn the_archive_without_its_sidecar_is_stale_not_broken() {
+fn a_copy_of_a_killed_archive_holds_every_committed_row() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("killed.dendro");
     write_then_kill(&path, 5, 3);
 
-    // Copy BEFORE opening the original: a read-write open checkpoints on
-    // close and would fold the sidecar in, which is the thing being measured.
     let alone = dir.path().join("alone.dendro");
     std::fs::copy(&path, &alone).unwrap();
 
     let copied = rows_of(&Archive::open(&alone).expect("the copy opens"));
     let whole = rows_of(&Archive::open(&path).expect("the original opens"));
-    let copied_rows: usize = copied.iter().map(|s| s.split(',').count()).sum();
-    let whole_rows: usize = whole.iter().map(|s| s.split(',').count()).sum();
-    assert!(
-        copied_rows <= whole_rows,
-        "the copy cannot hold more than the archive and its sidecar: \
-         {copied_rows} vs {whole_rows}"
-    );
-    assert_eq!(whole_rows, 5, "the full set holds everything committed");
-    // And it is a real archive, not a diagnosis: no source it reports is
-    // invented, and its own catalog reads.
+    assert_eq!(copied, whole);
+    let rows: usize = whole.iter().map(|s| s.split(',').count()).sum();
+    assert_eq!(rows, 5, "the file holds everything committed");
     for src in read::catalog(&Archive::open(&alone).unwrap()).unwrap() {
         assert!(src.uuid.is_some());
     }
 }
 
-/// A sidecar torn mid-frame — a kill during a commit, or a partial copy — is
-/// recovered to its last intact frame rather than refused. SQLite's WAL
-/// format is what does this; the test is here because the claim is the
-/// container's and nothing checked it.
+/// A file whose last record is torn (a kill during an append, or a
+/// partial copy) is read to its last whole record rather than refused
+/// (FORMAT-v6.md §4.2).
 #[test]
-fn a_truncated_sidecar_recovers_to_its_last_intact_frame() {
+fn a_torn_last_record_is_read_to_the_record_before_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("killed.dendro");
     write_then_kill(&path, 5, 3);
 
-    let wal = sidecar(&path);
-    let before = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
-    assert!(
-        before > 0,
-        "fixture: the kill must leave a non-empty sidecar"
-    );
+    // Lop a few bytes off the end of the file, inside its last record.
+    let len = std::fs::metadata(&path).unwrap().len();
+    let torn = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    torn.set_len(len - 3).unwrap();
+    drop(torn);
 
-    // Lop off the tail of the log, mid-frame.
-    let truncated = std::fs::OpenOptions::new().write(true).open(&wal).unwrap();
-    truncated.set_len(before - (before / 4).max(1)).unwrap();
-    drop(truncated);
-
-    // Opens, and answers with whatever whole frames survived — never more
+    // Opens, and answers with whatever whole records survived: never more
     // than the five that were committed, and never an error.
-    let db = Archive::open(&path).expect("a torn sidecar is recovered, not refused");
+    let db = Archive::open(&path).expect("a torn last record is read past, not refused");
     let rows: usize = rows_of(&db).iter().map(|s| s.split(',').count()).sum();
     assert!(
         rows <= 5,
         "a torn log cannot yield more than was written: {rows}"
     );
-    assert_eq!(
-        db.read_sources().unwrap().len(),
-        1,
-        "the catalog survives, because creation checkpointed it into the archive"
-    );
+    assert_eq!(db.read_sources().unwrap().len(), 1);
 }
 
 /// A killed source can be picked up where it stopped: the archive reopens for

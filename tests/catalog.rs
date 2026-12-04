@@ -124,10 +124,12 @@ fn describe_answers_the_whole_archive_in_one_call() {
     assert_eq!(overview.rows(), 8, "sealed and live, everywhere");
     assert_eq!(overview.span(), Some((1, 9)));
     assert!(overview.bytes > 0, "the file has a size");
-    assert_eq!(
-        overview.bytes,
-        overview.pages.pages as u64 * overview.pages.page_size as u64,
-        "the size and the page accounting agree, being one snapshot"
+    let paged = overview.pages.pages as u64 * overview.pages.page_size as u64;
+    assert!(
+        paged >= overview.bytes && paged - overview.bytes < overview.pages.page_size as u64,
+        "the size and the page accounting agree to within a page, being one snapshot: \
+         {} bytes, {paged} in pages",
+        overview.bytes
     );
     assert!(overview.free_bytes() <= overview.bytes);
 

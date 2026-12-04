@@ -2637,18 +2637,21 @@ fn writer_loop(
                         unsealed
                     );
                 }
-                let evicted = match streams {
+                // Retried like a tick or a seal: a failed write can clear
+                // (FORMAT-v6.md §6), and the commit either landed whole or
+                // left nothing.
+                let evicted = with_retries("retention", || match &streams {
                     Some(keep) => match &floor {
                         Some(floor) => db.evict_streams_before_with_floor(
-                            source_id, cutoff_ts, &*keep, &**floor,
+                            source_id, cutoff_ts, &**keep, &**floor,
                         ),
-                        None => db.evict_streams_before(source_id, cutoff_ts, &*keep),
+                        None => db.evict_streams_before(source_id, cutoff_ts, &**keep),
                     },
                     None => match &floor {
                         Some(floor) => db.evict_before_with_floor(source_id, cutoff_ts, &**floor),
                         None => db.evict_before(source_id, cutoff_ts),
                     },
-                };
+                });
                 if let Ok(e) = &evicted {
                     if e.kept_live_rows > 0 {
                         warn!(
