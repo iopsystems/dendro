@@ -1,0 +1,2505 @@
+//! Tests of the log layer as a whole: a writer's file read back by open.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use proptest::prelude::*;
+
+use super::catalog::Catalog;
+use super::fault::{Fault, FaultPoint, Faults};
+use super::log::{self, open, scan_from_start};
+use super::ops::{AddSource, CarryRowOp, Op, PutDocument, SegmentOp, WalRowOp};
+use super::record::{
+    encode, encode_superseded, read_framed, Framed, Kind, HEADER_OFFSET, HEAD_LEN, TAIL_LEN,
+};
+use super::writer::LogWriter;
+use crate::error::Error;
+
+type Ops = Vec<Op<Vec<u8>>>;
+
+fn archive_path(dir: &tempfile::TempDir) -> PathBuf {
+    dir.path().join("a.dendro")
+}
+
+fn add_source(id: u32) -> Op<Vec<u8>> {
+    Op::AddSource(AddSource {
+        source_id: id,
+        uuid: format!("source-{id}"),
+        origin: None,
+        labels: BTreeMap::from([("host".into(), "h".into())]),
+        metadata: BTreeMap::new(),
+        clock_anchor_wall_ns: 1,
+        complete: false,
+        heartbeat: Some(0),
+        heartbeat_interval_ns: Some(5_000_000_000),
+    })
+}
+
+fn rows(source_id: u32, stream_id: u32, ts: &[i64]) -> Op<Vec<u8>> {
+    Op::WalRows {
+        source_id,
+        rows: ts
+            .iter()
+            .map(|&ts| WalRowOp {
+                stream_id,
+                ts,
+                wall_offset: 7,
+                row: ts.to_le_bytes().to_vec(),
+            })
+            .collect(),
+    }
+}
+
+/// Every record of the log from the header on, read forward. Only for files
+/// nothing has punched.
+fn records(bytes: &[u8]) -> Vec<Framed> {
+    let len = bytes.len() as u64;
+    let mut out = Vec::new();
+    let mut at = HEADER_OFFSET;
+    while let Some(f) = read_framed(bytes, at, len).unwrap() {
+        at = f.end();
+        out.push(f);
+    }
+    out
+}
+
+/// A writer with one source, one stream and three commits of rows, and the
+/// catalog after each commit.
+fn three_ticks(path: &Path) -> (Vec<Catalog>, Vec<u8>) {
+    let mut w = LogWriter::create(path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    let mut catalogs = vec![w.catalog().clone()];
+    for ts in [10, 20, 30] {
+        w.commit(&[rows(1, 1, &[ts, ts + 1])]).unwrap();
+        catalogs.push(w.catalog().clone());
+    }
+    drop(w);
+    (catalogs, std::fs::read(path).unwrap())
+}
+
+// §2.4: a final record cut anywhere is a torn write, and the log ends at
+// the record before it.
+#[test]
+fn a_torn_final_record_reads_as_the_end_of_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (catalogs, bytes) = three_ticks(&path);
+    let last = records(&bytes).pop().unwrap();
+    assert_eq!(last.end(), bytes.len() as u64);
+    let before = &catalogs[catalogs.len() - 2];
+    let cuts = [
+        last.offset + 1,
+        last.offset + HEAD_LEN,
+        last.offset + last.layout.body_start + 3,
+        last.end() - TAIL_LEN,
+        last.end() - 1,
+    ];
+    for cut in cuts {
+        let torn = &bytes[..cut as usize];
+        let opened = open(torn, "torn").unwrap();
+        assert_eq!(&opened.catalog, before, "cut at {cut}");
+        assert_eq!(opened.end, last.offset, "cut at {cut}");
+    }
+    assert_eq!(
+        &open(&bytes[..], "whole").unwrap().catalog,
+        catalogs.last().unwrap()
+    );
+}
+
+// §2.4: the final record can be torn inside its body with its tail intact.
+// Its blobs are checked before its meta is used, and a failure ends the log.
+#[test]
+fn a_final_record_torn_inside_its_body_reads_as_the_end_of_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (catalogs, mut bytes) = three_ticks(&path);
+    let last = records(&bytes).pop().unwrap();
+    bytes[(last.body_start() + 2) as usize] ^= 0xff;
+    let opened = open(&bytes[..], "torn body").unwrap();
+    assert_eq!(&opened.catalog, &catalogs[catalogs.len() - 2]);
+    assert_eq!(opened.end, last.offset);
+}
+
+// A writer opening a torn file truncates the torn tail before it appends
+// (§2.4, §8.1), and its next commit follows the last valid record.
+#[test]
+fn a_writer_truncates_a_torn_tail_and_appends_after_the_last_valid_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (catalogs, bytes) = three_ticks(&path);
+    let last = records(&bytes).pop().unwrap();
+    let cut = last.offset + last.layout.record_len / 2;
+    std::fs::write(&path, &bytes[..cut as usize]).unwrap();
+    let mut w = LogWriter::open(&path, Faults::none()).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), last.offset);
+    assert_eq!(w.catalog(), &catalogs[catalogs.len() - 2]);
+    w.commit(&[rows(1, 1, &[40])]).unwrap();
+    drop(w);
+    let opened = log::open_path(&path).unwrap();
+    let live: Vec<i64> = opened.catalog.sources[&1].streams[&1]
+        .live
+        .keys()
+        .copied()
+        .collect();
+    assert_eq!(live, vec![10, 11, 20, 21, 40]);
+}
+
+/// One record of every kind: the header, the create index, a commit with
+/// blobs, the close index, `Closed`, and a `Superseded` appended by hand
+/// (§10.6's rebase writes it; it is not implemented).
+fn one_of_each_kind(path: &Path) -> Vec<u8> {
+    let mut w = LogWriter::create(path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1, 2]),
+    ])
+    .unwrap();
+    w.close().unwrap();
+    let mut bytes = std::fs::read(path).unwrap();
+    let recs = records(&bytes);
+    let last = recs.last().unwrap();
+    let index_at = recs[recs.len() - 2].offset;
+    bytes.extend(encode(
+        Kind::Superseded as u8,
+        last.head.number + 1,
+        index_at,
+        &encode_superseded(&[9; 16]),
+        &[],
+    ));
+    bytes
+}
+
+// §2.2: `meta_crc` covers the head and the meta, the tail repeats it, and
+// `sync`, `end_sync` and `record_len` frame the record. Flipping any byte of
+// those in a record of any kind makes the record invalid. A blob's bytes are
+// covered by the blob's own CRC. The zero padding is covered by nothing and
+// read by nothing, so it is not flipped here.
+#[test]
+fn a_flipped_byte_in_any_record_kind_fails_its_checksum() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = one_of_each_kind(&archive_path(&dir));
+    let recs = records(&bytes);
+    let kinds: Vec<u8> = recs.iter().map(|f| f.head.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            Kind::Header as u8,
+            Kind::Index as u8,
+            Kind::Commit as u8,
+            Kind::Index as u8,
+            Kind::Closed as u8,
+            Kind::Superseded as u8
+        ]
+    );
+    let len = bytes.len() as u64;
+    for f in &recs {
+        let checked = (f.offset..f.offset + f.layout.meta_crc_at + 4)
+            .chain(f.offset + f.layout.tail_at..f.end());
+        for at in checked {
+            let mut damaged = bytes.clone();
+            damaged[at as usize] ^= 0x01;
+            assert_eq!(
+                read_framed(&damaged[..], f.offset, len).unwrap(),
+                None,
+                "kind {} byte {} of the record",
+                f.head.kind,
+                at - f.offset
+            );
+        }
+    }
+    let commit = &recs[2];
+    let (log::Decoded::Commit(c), _) = log::decode(commit).unwrap() else {
+        panic!("record 2 is the commit");
+    };
+    let mut blobs = Vec::new();
+    for op in &c.ops {
+        super::ops::visit_blobs(op, |b| blobs.push(b));
+    }
+    assert_eq!(blobs.len(), 2);
+    for b in blobs {
+        for i in 0..u64::from(b.len) {
+            let mut damaged = bytes.clone();
+            let at = (commit.body_start() + b.offset + i) as usize;
+            damaged[at] ^= 0x01;
+            let s = &damaged[at - i as usize..at - i as usize + b.len as usize];
+            assert_ne!(crc32c::crc32c(s), b.crc, "blob byte {i}");
+        }
+    }
+}
+
+// §8.1: one writing handle per archive. A second writer is refused with
+// `InUse` and writes nothing; a reader opens beside the writer; the lock
+// goes with the handle.
+#[test]
+fn a_second_writer_is_refused_by_the_lock_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut first = LogWriter::create(&path, Faults::none()).unwrap();
+    first.commit(&[add_source(1)]).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let err = LogWriter::open(&path, Faults::none()).unwrap_err();
+    assert!(matches!(err, Error::InUse { .. }), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+    assert_eq!(&log::open_path(&path).unwrap().catalog, first.catalog());
+    drop(first);
+    let second = LogWriter::open(&path, Faults::none()).unwrap();
+    assert_eq!(second.catalog().sources.len(), 1);
+}
+
+/// The names in `dir`, sorted.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+// §9: create interrupted at every write, sync and rename, and at the
+// directory sync, by an I/O error or by a crash (with and without a short
+// write), leaves the name holding a valid archive or nothing; after it,
+// `create` of the name succeeds, or reports the archive that is there.
+#[test]
+fn create_interrupted_at_every_step_leaves_a_valid_archive_or_nothing() {
+    let modes: [fn(u64) -> Fault; 3] = [
+        |at| Fault::Fail { at },
+        |at| Fault::Crash { at, short: None },
+        |at| Fault::Crash {
+            at,
+            short: Some(13),
+        },
+    ];
+    for mode in modes {
+        let mut at = 1;
+        loop {
+            let dir = tempfile::tempdir().unwrap();
+            let path = archive_path(&dir);
+            let faults = Faults::new(mode(at));
+            let result = LogWriter::create(&path, faults.clone());
+            if !faults.fired() {
+                let w = result.unwrap();
+                assert_eq!(
+                    faults.calls(),
+                    vec![
+                        FaultPoint::Write,
+                        FaultPoint::Write,
+                        FaultPoint::Sync,
+                        FaultPoint::Rename,
+                        FaultPoint::SyncDir
+                    ]
+                );
+                assert_eq!(at, 6, "every step was interrupted once");
+                drop(w);
+                break;
+            }
+            let fault = mode(at);
+            assert!(result.is_err(), "{fault:?} returned Ok");
+            drop(result);
+            if path.exists() {
+                let opened = log::open_path(&path)
+                    .unwrap_or_else(|e| panic!("{fault:?} left an unreadable archive: {e}"));
+                assert!(opened.catalog.sources.is_empty());
+                let err = LogWriter::create(&path, Faults::none()).unwrap_err();
+                assert!(matches!(err, Error::AlreadyExists(_)), "{err}");
+                LogWriter::open(&path, Faults::none()).unwrap();
+            } else {
+                if matches!(fault, Fault::Fail { .. }) {
+                    assert!(
+                        listing(dir.path()).is_empty(),
+                        "{fault:?} left {:?}",
+                        listing(dir.path())
+                    );
+                }
+                LogWriter::create(&path, Faults::none())
+                    .unwrap_or_else(|e| panic!("create after {fault:?}: {e}"));
+            }
+            at += 1;
+        }
+    }
+}
+
+// A failed append leaves the log as it was: the catalog is unchanged, the
+// bytes written are truncated before the next append, and open reads every
+// commit that succeeded.
+#[test]
+fn a_failed_append_is_not_in_the_log_and_the_next_one_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    LogWriter::create(&path, Faults::none()).unwrap();
+    // Open: no counted call. The first commit's write, then its sync.
+    for fault in [Fault::Fail { at: 1 }, Fault::Fail { at: 2 }] {
+        let mut w = LogWriter::open(&path, Faults::new(fault)).unwrap();
+        let before = w.catalog().clone();
+        let next = before.next_source_id;
+        assert!(w.commit(&[add_source(next)]).is_err(), "{fault:?}");
+        assert_eq!(w.catalog(), &before);
+        w.commit(&[add_source(next)]).unwrap();
+        let after = w.catalog().clone();
+        drop(w);
+        assert_eq!(log::open_path(&path).unwrap().catalog, after, "{fault:?}");
+    }
+}
+
+/// An abstract step of the property test, interpreted against the writer's
+/// catalog so every commit it builds is valid.
+#[derive(Debug, Clone)]
+struct Step {
+    action: u8,
+    a: u64,
+    b: u64,
+    payload: Vec<u8>,
+}
+
+/// Actions by weight: rows, seals and indexes most often, so that most
+/// cases end with live rows in records before the newest index.
+const ACTIONS: &[(u8, u32)] = &[
+    (0, 1),
+    (1, 2),
+    (2, 10),
+    (4, 4),
+    (5, 2),
+    (6, 6),
+    (7, 2),
+    (8, 2),
+    (9, 1),
+    (10, 1),
+    (11, 1),
+    (12, 1),
+    (13, 1),
+    (14, 1),
+    (15, 1),
+    (16, 1),
+    (17, 4),
+];
+
+fn step() -> impl Strategy<Value = Step> {
+    let actions = ACTIONS
+        .iter()
+        .map(|&(a, w)| (w, Just(a).boxed()))
+        .collect::<Vec<_>>();
+    (
+        proptest::strategy::Union::new_weighted(actions),
+        any::<u64>(),
+        any::<u64>(),
+        proptest::collection::vec(any::<u8>(), 0..6),
+    )
+        .prop_map(|(action, a, b, payload)| Step {
+            action,
+            a,
+            b,
+            payload,
+        })
+}
+
+fn pick<T: Copy>(items: &[T], n: u64) -> Option<T> {
+    (!items.is_empty()).then(|| items[(n % items.len() as u64) as usize])
+}
+
+/// The ops one step builds, or `None` for a step with nothing to act on, or
+/// `Some(vec![])` for "write an index".
+fn build(c: &Catalog, s: &Step) -> Option<Ops> {
+    let sources: Vec<u32> = c.sources.keys().copied().collect();
+    let streams: Vec<(u32, u32)> = c
+        .sources
+        .iter()
+        .flat_map(|(&id, src)| src.streams.keys().map(move |&sid| (id, sid)))
+        .collect();
+    let stream = |sid: u32, st: u32| &c.sources[&sid].streams[&st];
+    // Above the floor, every live row and every segment.
+    let next_ts = |sid: u32, st: u32| {
+        let s = stream(sid, st);
+        let top = [
+            s.wal_floor,
+            s.live.keys().next_back().copied(),
+            s.segments.values().map(|g| g.last_ts).max(),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0);
+        top + 1
+    };
+    let p = s.payload.clone();
+    Some(match s.action {
+        0 => vec![add_source(c.next_source_id)],
+        1 => {
+            let sid = pick(&sources, s.a)?;
+            let next = c.sources[&sid].next_stream_id()?;
+            vec![Op::DefineStream {
+                source_id: sid,
+                stream_id: next,
+                name: format!("stream-{next}"),
+            }]
+        }
+        2 | 3 => {
+            let (sid, st) = pick(&streams, s.a)?;
+            let first = next_ts(sid, st) + (s.b % 3) as i64;
+            let n = 1 + (s.b / 3 % 3) as i64;
+            let ts: Vec<i64> = (0..n).map(|i| first + 2 * i).collect();
+            vec![rows(sid, st, &ts)]
+        }
+        4 => {
+            // Seal some of a stream's live rows.
+            let (sid, st) = pick(&streams, s.a)?;
+            let live: Vec<i64> = stream(sid, st).live.keys().copied().collect();
+            let last = pick(&live, s.b)?;
+            let seq = stream(sid, st)
+                .segments
+                .keys()
+                .next_back()
+                .map_or(1, |q| q + 1);
+            vec![Op::Segment(SegmentOp {
+                source_id: sid,
+                stream_id: st,
+                seq,
+                rows: live.iter().filter(|&&t| t <= last).count() as u64,
+                first_ts: live[0],
+                last_ts: last,
+                dropped_leading: s.b % 2,
+                data: p.clone(),
+                index: s.b.is_multiple_of(3).then(|| p.clone()),
+            })]
+        }
+        5 => {
+            let (sid, st) = pick(&streams, s.a)?;
+            let live: Vec<i64> = stream(sid, st).live.keys().copied().collect();
+            let through = pick(&live, s.b)?;
+            vec![Op::RetireRows {
+                source_id: sid,
+                stream_id: st,
+                through_ts: through,
+            }]
+        }
+        6 => {
+            // Carry a stream's live rows forward.
+            let (sid, st) = pick(&streams, s.a)?;
+            let str_ = stream(sid, st);
+            let newest = str_.live.keys().next_back().copied()?;
+            // Half the time through any live row, which leaves later rows of
+            // the same records live, and may be below the previous carry:
+            // §3 refuses that commit.
+            let through = if s.b.is_multiple_of(2) {
+                pick(&str_.live.keys().copied().collect::<Vec<_>>(), s.b / 2)?
+            } else {
+                str_.carry.map_or(newest, |(_, t)| t.max(newest))
+            };
+            vec![Op::CarryRows {
+                source_id: sid,
+                stream_id: st,
+                through_ts: through,
+                rows: str_
+                    .live
+                    .iter()
+                    .filter(|(&t, _)| t <= through)
+                    .map(|(&ts, r)| CarryRowOp {
+                        ts,
+                        wall_offset: r.wall_offset,
+                        row: p.clone(),
+                    })
+                    .collect(),
+            }]
+        }
+        7 => {
+            // Delete the newest segment outside compaction (§5.1): drop it,
+            // reset the floor to the newest remaining segment, and carry the
+            // rows that were live.
+            let (sid, st) = pick(&streams, s.a)?;
+            let str_ = stream(sid, st);
+            let (&newest, _) = str_.segments.iter().next_back()?;
+            let floor = str_
+                .segments
+                .range(..newest)
+                .next_back()
+                .map(|(_, g)| g.last_ts);
+            let mut ops = vec![
+                Op::DropSegments {
+                    source_id: sid,
+                    segments: vec![(st, newest)],
+                },
+                Op::ResetStream {
+                    source_id: sid,
+                    stream_id: st,
+                    floor,
+                },
+            ];
+            if let Some(&through) = str_.live.keys().next_back() {
+                ops.push(Op::CarryRows {
+                    source_id: sid,
+                    stream_id: st,
+                    through_ts: through,
+                    rows: str_
+                        .live
+                        .iter()
+                        .map(|(&ts, r)| CarryRowOp {
+                            ts,
+                            wall_offset: r.wall_offset,
+                            row: p.clone(),
+                        })
+                        .collect(),
+                });
+            }
+            ops
+        }
+        8 => {
+            let sid = pick(&sources, s.a)?;
+            let base = (s.b % 50) as i64;
+            vec![Op::CallerRows {
+                source_id: sid,
+                name: format!("name-{}", s.b % 2),
+                rows: (0..1 + s.a % 3)
+                    .map(|i| (base + i as i64, p.clone()))
+                    .collect(),
+            }]
+        }
+        9 => vec![Op::DropCallerRows {
+            source_id: pick(&sources, s.a)?,
+            name: format!("name-{}", s.b % 2),
+            below_ts: (s.b % 60) as i64,
+        }],
+        10 => vec![Op::ClockOffset {
+            source_id: pick(&sources, s.a)?,
+            ts: (s.b % 20) as i64,
+            offset_ns: s.a as i64,
+        }],
+        11 => vec![Op::DropClockOffsets {
+            source_id: pick(&sources, s.a)?,
+            below_ts: (s.b % 20) as i64,
+        }],
+        12 => vec![Op::Bound {
+            source_id: pick(&sources, s.a)?,
+            kind: (s.b % 2) as u8,
+            name: format!("b{}", s.b % 3),
+            ts: (s.a % 100) as i64,
+        }],
+        13 => {
+            let sid = pick(&sources, s.a)?;
+            vec![
+                Op::PatchMetadata {
+                    source_id: sid,
+                    set: BTreeMap::from([(format!("k{}", s.b % 3), format!("{}", s.a))]),
+                    remove: vec![format!("k{}", s.a % 3)],
+                },
+                Op::SetHeartbeatInterval {
+                    source_id: sid,
+                    interval_ns: s.b as i64,
+                },
+                Op::Beat {
+                    beats: vec![(sid, s.a)],
+                },
+                Op::SetComplete {
+                    source_id: sid,
+                    complete: s.b.is_multiple_of(2),
+                },
+            ]
+        }
+        14 => vec![Op::PutDocument(PutDocument {
+            uuid: format!("doc-{}", c.documents.len()),
+            kind: "annotation".into(),
+            name: format!("n{}", s.a % 2),
+            content: (!s.b.is_multiple_of(3)).then(|| ("v1".into(), p.clone())),
+            created_wall_ns: s.a as i64,
+            supersedes: c.documents.last().map(|d| d.uuid.clone()),
+        })],
+        15 => {
+            // Drop a stream's oldest segment while a newer one stays.
+            let (sid, st) = pick(&streams, s.a)?;
+            let segs: Vec<u64> = stream(sid, st).segments.keys().copied().collect();
+            if segs.len() < 2 {
+                return None;
+            }
+            vec![Op::DropSegments {
+                source_id: sid,
+                segments: vec![(st, segs[0])],
+            }]
+        }
+        16 => {
+            let (sid, st) = pick(&streams, s.a)?;
+            let seq = pick(
+                &stream(sid, st).segments.keys().copied().collect::<Vec<_>>(),
+                s.b,
+            )?;
+            vec![Op::SegmentIndex {
+                source_id: sid,
+                stream_id: st,
+                seq,
+                index: s.b.is_multiple_of(2).then(|| p.clone()),
+            }]
+        }
+        _ => vec![],
+    })
+}
+
+/// Whether `ops` is one `CarryRows` through a timestamp below its stream's
+/// previous carry, which §3 makes invalid.
+fn carries_below_the_previous_carry(c: &Catalog, ops: &Ops) -> bool {
+    let [Op::CarryRows {
+        source_id,
+        stream_id,
+        through_ts,
+        ..
+    }] = &ops[..]
+    else {
+        return false;
+    };
+    c.sources[source_id].streams[stream_id]
+        .carry
+        .is_some_and(|(_, prev)| *through_ts < prev)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+
+    // §4.2: an open from the newest index and the records after it builds
+    // the same catalog as applying every commit from the header forward,
+    // which is also the catalog the writer holds.
+    #[test]
+    fn an_open_from_the_newest_index_matches_a_full_forward_scan(
+        steps in proptest::collection::vec(step(), 1..80),
+        close in any::<bool>(),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = archive_path(&dir);
+        let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+        // Two sources of two streams each, so most steps have something to
+        // act on.
+        for id in 1..=2 {
+            w.commit(&[
+                add_source(id),
+                Op::DefineStream { source_id: id, stream_id: 1, name: "a".into() },
+                Op::DefineStream { source_id: id, stream_id: 2, name: "b".into() },
+            ])
+            .unwrap();
+        }
+        for s in &steps {
+            match build(w.catalog(), s) {
+                None => {}
+                Some(ops) if ops.is_empty() => w.write_index().unwrap(),
+                Some(ops) => match w.commit(&ops) {
+                    Ok(()) => {}
+                    Err(_) if carries_below_the_previous_carry(w.catalog(), &ops) => {}
+                    Err(e) => panic!("{s:?}: {ops:?}: {e}"),
+                },
+            }
+        }
+        let held = w.catalog().clone();
+        if close {
+            w.close().unwrap();
+        } else {
+            drop(w);
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let opened = open(&bytes[..], "prop").unwrap();
+        prop_assert_eq!(&opened.catalog, &held);
+        prop_assert_eq!(&scan_from_start(&bytes), &held);
+    }
+}
+
+// §4.2: a record the newest index lists in `LiveRecords` that no longer
+// checks sends open back to the end of the file. On a file that does not
+// change between attempts that is damage, not eviction.
+#[test]
+fn a_damaged_live_record_before_the_index_is_corrupt_on_an_unchanging_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1]),
+    ])
+    .unwrap();
+    let live_at = w.catalog().live_records().into_iter().next().unwrap();
+    w.write_index().unwrap();
+    w.commit(&[rows(1, 1, &[2])]).unwrap();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert_eq!(
+        open(&bytes[..], "whole").unwrap().catalog.sources[&1].streams[&1]
+            .live
+            .len(),
+        2
+    );
+    bytes[(live_at + HEAD_LEN) as usize] ^= 0x01;
+    let err = open(&bytes[..], "damaged").unwrap_err();
+    assert!(matches!(err, Error::Corrupt { .. }), "{err}");
+}
+
+// §2.4 and §4.2: a commit torn after its head was written, whose blob holds
+// a record that names the real newest index. The backward search finds the
+// embedded record first; the forward read meets the torn container before
+// it. The log ends before the container, for a reader and for the writer
+// that then truncates it.
+#[test]
+fn a_torn_record_holding_a_record_shaped_blob_ends_the_log_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let before = w.catalog().clone();
+    let bytes = std::fs::read(&path).unwrap();
+    let index_at = records(&bytes)[1].offset;
+    let (meta, body) = super::ops::encode_commit::<Vec<u8>>(&[Op::SetComplete {
+        source_id: 1,
+        complete: true,
+    }]);
+    // A copy of an earlier record of this archive: it names the real index
+    // and a number this log has already used.
+    let embedded = encode(Kind::Commit as u8, 2, index_at, &meta, &body);
+    w.commit(&[Op::CallerRows {
+        source_id: 1,
+        name: "copy".into(),
+        rows: vec![(1, embedded.clone())],
+    }])
+    .unwrap();
+    drop(w);
+    let bytes = std::fs::read(&path).unwrap();
+    let container = records(&bytes).pop().unwrap();
+    // The embedded record is the body's first blob, so it starts 8-aligned
+    // at the body.
+    assert_eq!(
+        &bytes[container.body_start() as usize..][..embedded.len()],
+        &embedded[..]
+    );
+    let cut = container.end() - 1;
+    std::fs::write(&path, &bytes[..cut as usize]).unwrap();
+    let opened = log::open_path(&path).unwrap();
+    assert_eq!(opened.catalog, before);
+    assert_eq!(opened.end, container.offset);
+    let w = LogWriter::open(&path, Faults::none()).unwrap();
+    assert_eq!(w.catalog(), &before);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), container.offset);
+}
+
+// A commit whose write lands and whose sync fails is reported as failed.
+// The bytes are truncated at once, so a later open, after the handle is
+// dropped without another append, does not find it.
+#[test]
+fn a_commit_whose_sync_failed_is_not_in_the_file_after_the_handle_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    LogWriter::create(&path, Faults::none()).unwrap();
+    let mut w = LogWriter::open(&path, Faults::new(Fault::Fail { at: 2 })).unwrap();
+    let err = w.commit(&[add_source(1)]).unwrap_err();
+    assert!(err.to_string().contains("injected"), "{err}");
+    drop(w);
+    assert!(log::open_path(&path).unwrap().catalog.sources.is_empty());
+    let mut w = LogWriter::open(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+}
+
+// §4.1 lets `LiveRecords` list records that may no longer hold a live row.
+// Open applies each stream's reset (`rows_from`) and carry to the rows of
+// every listed record, so rows a reset or a carry superseded stay dead.
+#[test]
+fn open_applies_reset_and_carry_to_records_the_index_lists_beyond_the_live_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    let a = w.end();
+    // Row 10 is above the carry's through_ts, so only the reset excludes it.
+    w.commit(&[rows(1, 1, &[1, 2, 10])]).unwrap();
+    w.commit::<Vec<u8>>(&[Op::ResetStream {
+        source_id: 1,
+        stream_id: 1,
+        floor: None,
+    }])
+    .unwrap();
+    let c = w.end();
+    w.commit(&[rows(1, 1, &[1])]).unwrap();
+    let d = w.end();
+    w.commit(&[rows(1, 1, &[5])]).unwrap();
+    w.commit(&[Op::CarryRows {
+        source_id: 1,
+        stream_id: 1,
+        through_ts: 5,
+        rows: [1, 5]
+            .iter()
+            .map(|&ts| CarryRowOp {
+                ts,
+                wall_offset: 0,
+                row: vec![ts as u8],
+            })
+            .collect(),
+    }])
+    .unwrap();
+    assert_eq!(w.catalog().live_records().len(), 1);
+    w.write_index_listing_also(&[a, c, d]).unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    assert_eq!(log::open_path(&path).unwrap().catalog, held);
+}
+
+// Audit finding 14: `seq` is a `u64` everywhere, so `u64::MAX` is a valid
+// sequence number and its neighbour check does not overflow.
+#[test]
+fn a_segment_at_seq_u64_max_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    let seg = |seq, first_ts, last_ts| {
+        Op::Segment(SegmentOp {
+            source_id: 1,
+            stream_id: 1,
+            seq,
+            rows: 1,
+            first_ts,
+            last_ts,
+            dropped_leading: 0,
+            data: vec![1],
+            index: None,
+        })
+    };
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        seg(u64::MAX, 10, 20),
+    ])
+    .unwrap();
+    w.commit(&[seg(u64::MAX - 1, 1, 5)]).unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let opened = log::open_path(&path).unwrap();
+    assert_eq!(opened.catalog, held);
+    let seqs: Vec<u64> = opened.catalog.sources[&1].streams[&1]
+        .segments
+        .keys()
+        .copied()
+        .collect();
+    assert_eq!(seqs, vec![u64::MAX - 1, u64::MAX]);
+}
+
+// §2.2: a non-zero reserved field is a feature this build does not
+// implement, refused by name rather than read or reported as damage.
+#[test]
+fn a_header_with_a_non_zero_reserved_field_is_an_unsupported_feature() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    LogWriter::create(&path, Faults::none()).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let header = records(&bytes)[0].clone();
+    let mut meta = header.meta.clone();
+    meta[2] = 1;
+    let rebuilt = encode(Kind::Header as u8, 0, 0, &meta, &[]);
+    assert_eq!(rebuilt.len() as u64, header.layout.record_len);
+    bytes[HEADER_OFFSET as usize..header.end() as usize].copy_from_slice(&rebuilt);
+    let err = open(&bytes[..], "reserved").unwrap_err();
+    assert!(matches!(err, Error::UnsupportedFeature { .. }), "{err}");
+}
+
+// A flipped bit in a complete middle record's `body_len` makes its head
+// claim an extent past the last record. The last record names the same
+// index and a later number, so the gap is damage: open reports `Corrupt`
+// and the writer refuses, rather than ending the log early and truncating
+// the commits after it.
+#[test]
+fn a_damaged_length_in_a_middle_record_is_corrupt_and_nothing_is_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    for id in 1..=4 {
+        w.commit(&[add_source(id)]).unwrap();
+    }
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let second = records(&bytes)[3].clone();
+    // The high byte of `body_len`, the head's last 8 bytes.
+    bytes[(second.offset + HEAD_LEN - 1) as usize] ^= 0x01;
+    std::fs::write(&path, &bytes).unwrap();
+    let err = log::open_path(&path).unwrap_err();
+    assert!(matches!(err, Error::Corrupt { .. }), "{err}");
+    assert!(LogWriter::open(&path, Faults::none()).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+// A torn tail can hold a fake tail that points at a real record's start
+// with the wrong length. The search must still take that record as the
+// candidate at its true end.
+#[test]
+fn a_fake_tail_pointing_at_a_real_record_does_not_hide_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.write_index().unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let index = records(&bytes).pop().unwrap();
+    assert_eq!(index.head.kind, Kind::Index as u8);
+    bytes.extend_from_slice(&[0u8; 16]);
+    let fake_end = (bytes.len() + 16) as u64;
+    bytes.extend_from_slice(&(fake_end - index.offset).to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&super::record::END_SYNC.to_le_bytes());
+    let opened = open(&bytes[..], "fake tail").unwrap();
+    assert_eq!(opened.catalog, held);
+    assert_eq!(opened.end, index.end());
+}
+
+// §2.2: a record whose checksums match but whose meta names a blob outside
+// its body is not valid. As the final record it is the end of the log.
+#[test]
+fn a_final_record_with_a_blob_outside_its_body_ends_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let held = w.catalog().clone();
+    let at = w.end();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let index_at = records(&bytes)[1].offset;
+    let (meta, body) = super::ops::encode_commit(&[Op::CallerRows {
+        source_id: 1,
+        name: "n".into(),
+        rows: vec![(1, vec![7u8; 16])],
+    }]);
+    // The body is one byte short of what the blob names.
+    bytes.extend(encode(Kind::Commit as u8, 3, index_at, &meta, &body[..15]));
+    let opened = open(&bytes[..], "short body").unwrap();
+    assert_eq!(opened.catalog, held);
+    assert_eq!(opened.end, at);
+}
+
+/// A log of one source and two commits, then a commit whose only blob is
+/// the record `embedded` builds from the newest index's offset and the
+/// container's own number. The blob is the body's first, so it starts
+/// 8-aligned. Returns the bytes, the catalog before the container, the
+/// container, and the newest index's offset.
+fn with_container(
+    path: &Path,
+    embedded: impl FnOnce(u64, u64) -> Vec<u8>,
+) -> (Vec<u8>, Catalog, Framed, u64) {
+    let mut w = LogWriter::create(path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.commit(&[add_source(2)]).unwrap();
+    let before = w.catalog().clone();
+    let bytes = std::fs::read(path).unwrap();
+    let recs = records(&bytes);
+    let index_at = recs[1].offset;
+    let number = recs.last().unwrap().head.number + 1;
+    let blob = embedded(index_at, number);
+    w.commit(&[Op::CallerRows {
+        source_id: 1,
+        name: "copy".into(),
+        rows: vec![(1, blob.clone())],
+    }])
+    .unwrap();
+    drop(w);
+    let bytes = std::fs::read(path).unwrap();
+    let container = records(&bytes).pop().unwrap();
+    assert_eq!(container.head.number, number);
+    assert_eq!(
+        &bytes[container.body_start() as usize..][..blob.len()],
+        &blob[..]
+    );
+    (bytes, before, container, index_at)
+}
+
+/// A commit record of one `SetComplete`, numbered `number`, naming the index
+/// at `index_at`.
+fn small_commit(number: u64, index_at: u64) -> Vec<u8> {
+    let (meta, body) = super::ops::encode_commit::<Vec<u8>>(&[Op::SetComplete {
+        source_id: 1,
+        complete: true,
+    }]);
+    encode(Kind::Commit as u8, number, index_at, &meta, &body)
+}
+
+/// Zero the container's head, as a power loss after the file was extended
+/// can leave it, and write the file.
+fn zero_head(path: &Path, bytes: &mut [u8], container: &Framed) {
+    let at = container.offset as usize;
+    bytes[at..at + HEAD_LEN as usize].fill(0);
+    std::fs::write(path, &bytes).unwrap();
+}
+
+/// A torn final record must end the log at its offset for a reader, and the
+/// writer must truncate it there.
+fn assert_log_ends_before(path: &Path, before: &Catalog, container: &Framed) {
+    let opened = log::open_path(path).unwrap_or_else(|e| panic!("reader open: {e}"));
+    assert_eq!(&opened.catalog, before);
+    assert_eq!(opened.end, container.offset);
+    let w = LogWriter::open(path, Faults::none()).unwrap_or_else(|e| panic!("writer open: {e}"));
+    assert_eq!(w.catalog(), before);
+    assert_eq!(std::fs::metadata(path).unwrap().len(), container.offset);
+}
+
+// §4.2, torn shape (b): the final record's head reads as zeros, and its body
+// and tail are on disk. Its blob holds a copy of an earlier record of this
+// log, which names the real newest index.
+#[test]
+fn a_torn_record_with_a_zeroed_head_ends_the_log_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (mut bytes, before, container, _) =
+        with_container(&path, |index_at, _| small_commit(2, index_at));
+    zero_head(&path, &mut bytes, &container);
+    assert_log_ends_before(&path, &before, &container);
+}
+
+// §4.2, torn shape (c): the blob holds the last record of another archive.
+// The offset it names as its index holds no index of this file, and its
+// number is above any this log reached.
+#[test]
+fn a_torn_record_holding_another_archives_record_ends_the_log_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let other_path = dir.path().join("other.dendro");
+    let mut other = LogWriter::create(&other_path, Faults::none()).unwrap();
+    other.commit(&[add_source(1)]).unwrap();
+    other.write_index().unwrap();
+    for _ in 0..6 {
+        other
+            .commit::<Vec<u8>>(&[Op::SetComplete {
+                source_id: 1,
+                complete: true,
+            }])
+            .unwrap();
+    }
+    drop(other);
+    let foreign = records(&std::fs::read(&other_path).unwrap()).pop().unwrap();
+    let foreign_bytes = std::fs::read(&other_path).unwrap()
+        [foreign.offset as usize..foreign.end() as usize]
+        .to_vec();
+    let path = archive_path(&dir);
+    let (mut bytes, before, container, index_at) =
+        with_container(&path, |_, _| foreign_bytes.clone());
+    let named = foreign.head.index_offset;
+    assert_ne!(named, index_at);
+    assert!(named < container.offset, "{named}");
+    let at_named = read_framed(&bytes[..], named, bytes.len() as u64).unwrap();
+    assert!(
+        at_named.is_none_or(|f| f.head.kind != Kind::Index as u8),
+        "the foreign record names a real index of this file"
+    );
+    assert!(foreign.head.number > container.head.number);
+    zero_head(&path, &mut bytes, &container);
+    assert_log_ends_before(&path, &before, &container);
+}
+
+// §4.2, torn shape (d): the blob holds a record that names this file's real
+// newest index and the number the container itself has, so the forward read
+// from the index would accept it at its own offset.
+#[test]
+fn a_torn_record_holding_a_record_that_names_the_newest_index_ends_the_log_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (mut bytes, before, container, _) =
+        with_container(&path, |index_at, number| small_commit(number, index_at));
+    zero_head(&path, &mut bytes, &container);
+    assert_log_ends_before(&path, &before, &container);
+}
+
+// §4.2's residual case: the blob holds a record that names this log's index
+// and a number past the container's, as a copy of a later state of this
+// same log would. Open cannot tell it from a record of this log after a
+// damaged one, so it reports `Corrupt`, and the writer truncates nothing.
+#[test]
+fn a_torn_record_holding_a_later_record_of_this_log_is_corrupt_and_nothing_is_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (mut bytes, _, container, _) =
+        with_container(&path, |index_at, number| small_commit(number + 3, index_at));
+    zero_head(&path, &mut bytes, &container);
+    let err = log::open_path(&path).unwrap_err();
+    assert!(matches!(err, Error::Corrupt { .. }), "{err}");
+    assert!(LogWriter::open(&path, Faults::none()).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+/// Replace the first occurrence of `from` in `bytes` with `to`.
+fn replace_once(bytes: &mut [u8], from: &[u8], to: &[u8]) {
+    let at = bytes
+        .windows(from.len())
+        .position(|w| w == from)
+        .expect("the pattern is present");
+    bytes[at..at + to.len()].copy_from_slice(to);
+}
+
+// §2.2 and §3: a record whose checksums match is valid whatever its meta
+// says. A final commit whose meta does not decode (a string that is not
+// UTF-8) is damage, reported as `Corrupt` naming the record; it is never the
+// end of the log, so the writer refuses and truncates nothing.
+#[test]
+fn a_commit_whose_meta_does_not_decode_is_corrupt_and_the_writer_truncates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let recs = records(&bytes);
+    let index_at = recs[1].offset;
+    let number = recs.last().unwrap().head.number + 1;
+    let (mut meta, body) = super::ops::encode_commit(&[Op::CallerRows {
+        source_id: 1,
+        name: "zq".into(),
+        rows: vec![(1, vec![7u8; 4])],
+    }]);
+    replace_once(&mut meta, b"zq", &[0xff, 0xfe]);
+    bytes.extend(encode(Kind::Commit as u8, number, index_at, &meta, &body));
+    std::fs::write(&path, &bytes).unwrap();
+    let err = log::open_path(&path).unwrap_err();
+    match &err {
+        Error::Corrupt { detail, .. } => {
+            assert!(detail.contains(&format!("record {number}")), "{err}")
+        }
+        _ => panic!("{err}"),
+    }
+    assert!(LogWriter::open(&path, Faults::none()).is_err());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes.len() as u64);
+}
+
+/// The timestamps of a caller-row name's rows that a read returns: each
+/// run's rows, read from its record, at or above the run's clip.
+fn readable_caller_ts(bytes: &[u8], c: &Catalog, source: u32, name: &str) -> Vec<i64> {
+    let entry = &c.sources[&source].caller[name];
+    let mut out = Vec::new();
+    for run in &entry.runs {
+        let f = read_framed(bytes, run.record, bytes.len() as u64)
+            .unwrap()
+            .unwrap();
+        let (log::Decoded::Commit(commit), _) = log::decode(&f).unwrap() else {
+            panic!("a run names a commit");
+        };
+        let Op::CallerRows { rows, .. } = &commit.ops[run.op_index as usize] else {
+            panic!("a run names a CallerRows");
+        };
+        out.extend(rows.iter().map(|r| r.0).filter(|&ts| run.reads(ts)));
+    }
+    out
+}
+
+// v5's `insert_caller_rows` accepts a row below an earlier `DropCallerRows`,
+// and the row is read. A drop clips the runs that exist when it applies; a
+// run appended later starts unclipped, and open from the index agrees with
+// a forward replay.
+#[test]
+fn a_caller_row_appended_below_an_earlier_drop_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    let caller = |ts: &[i64]| Op::CallerRows {
+        source_id: 1,
+        name: "n".into(),
+        rows: ts.iter().map(|&t| (t, vec![t as u8])).collect(),
+    };
+    w.commit(&[add_source(1), caller(&[1, 8, 12])]).unwrap();
+    w.commit::<Vec<u8>>(&[Op::DropCallerRows {
+        source_id: 1,
+        name: "n".into(),
+        below_ts: 10,
+    }])
+    .unwrap();
+    w.commit(&[caller(&[5])]).unwrap();
+    w.write_index().unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(readable_caller_ts(&bytes, &held, 1, "n"), vec![12, 5]);
+    let opened = open(&bytes[..], "caller").unwrap();
+    assert_eq!(opened.catalog, held);
+    assert_eq!(scan_from_start(&bytes), held);
+}
+
+/// A real archive's header and create index, then `levels` commit records
+/// nested inside each other's metas around a meta of `core` zero bytes,
+/// with numbers no log reaches. The outermost record ends the file. Every
+/// level is a valid record, so a search that verifies each one it meets
+/// reads about `levels × core` bytes of meta.
+fn nested_records(path: &Path, levels: usize, core: usize) -> Vec<u8> {
+    LogWriter::create(path, Faults::none()).unwrap();
+    let mut bytes = std::fs::read(path).unwrap();
+    let mut rec = encode(Kind::Commit as u8, 1 << 40, 0, &vec![0u8; core], &[]);
+    for i in 1..levels {
+        rec = encode(Kind::Commit as u8, (1 << 40) + i as u64, 0, &rec, &[]);
+    }
+    bytes.extend(rec);
+    bytes
+}
+
+/// The file, with `len_now` reporting `short` for its first `stale` calls:
+/// an open that read the length before a newer index landed.
+struct Stale<'a> {
+    bytes: &'a [u8],
+    short: u64,
+    stale: std::cell::Cell<u32>,
+}
+
+impl super::io::ReadAt for Stale<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        let n = self.stale.get();
+        if n == 0 {
+            return Ok(self.bytes.len() as u64);
+        }
+        self.stale.set(n - 1);
+        Ok(self.short)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.bytes.read_exact_at(buf, offset)
+    }
+}
+
+/// A log whose create index survives and whose second index is zeroed, as
+/// a punch after a newer index leaves it (§10.3): the create index, a
+/// commit, the zeroed index, two commits that name it, then a newer index.
+/// Returns the bytes, the length before the newer index, and the writer's
+/// catalog.
+fn punched_index(path: &Path) -> (Vec<u8>, u64, Catalog) {
+    let mut w = LogWriter::create(path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1]),
+    ])
+    .unwrap();
+    let punched = w.end();
+    w.write_index().unwrap();
+    let punched_end = w.end();
+    w.commit(&[rows(1, 1, &[2])]).unwrap();
+    w.commit(&[rows(1, 1, &[3])]).unwrap();
+    let short = w.end();
+    w.write_index().unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[punched as usize..punched_end as usize].fill(0);
+    (bytes, short, held)
+}
+
+// §4.2: an open that reads the length before the writer appended a newer
+// index, then meets the old index punched, restarts. The log the surviving
+// create index reaches ends at the punched index, and the two commits after
+// it name that index with later numbers, so they are records of this log,
+// not a torn record. Once the file holds no newer index, the restarts end in
+// `Corrupt`, and the writer refuses without truncating.
+#[test]
+fn records_after_an_index_punched_under_the_open_restart_it_and_never_end_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (bytes, short, held) = punched_index(&path);
+
+    // The header read and the first attempt see the short length.
+    let racing = Stale {
+        bytes: &bytes,
+        short,
+        stale: std::cell::Cell::new(2),
+    };
+    assert_eq!(open(&racing, "racing").unwrap().catalog, held);
+
+    // With the create index punched too, no candidate the first attempt
+    // finds lands. The search reaches the header having set candidates
+    // aside, so it restarts rather than failing.
+    let mut all_punched = bytes.clone();
+    let create_index = records(&bytes)[1].clone();
+    assert_eq!(create_index.head.kind, Kind::Index as u8);
+    all_punched[create_index.offset as usize..create_index.end() as usize].fill(0);
+    let racing = Stale {
+        bytes: &all_punched,
+        short,
+        stale: std::cell::Cell::new(2),
+    };
+    assert_eq!(open(&racing, "racing").unwrap().catalog, held);
+
+    std::fs::write(&path, &bytes[..short as usize]).unwrap();
+    let err = log::open_path(&path).unwrap_err();
+    assert!(matches!(err, Error::Corrupt { .. }), "{err}");
+    assert!(LogWriter::open(&path, Faults::none()).is_err());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), short);
+}
+
+// §4.2's search bound: a file of record-shaped blobs nested inside each
+// other, over 4 MB, fails as `Corrupt` once one attempt has verified more
+// than the budget, instead of verifying every level.
+#[test]
+fn a_hostile_file_of_nested_records_is_bounded_by_bytes_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = nested_records(&archive_path(&dir), 64, 4 << 20);
+    let len = bytes.len() as u64;
+    assert!(len >= 4_000_000);
+    let (result, counts) = log::open_counting(&bytes[..], "hostile");
+    let verified = counts.verified;
+    let bound = (log::RESTARTS as u64 + 1) * log::search_budget(len);
+    assert!(
+        verified <= bound,
+        "verified {verified} bytes, bound {bound}"
+    );
+    match result {
+        Ok(_) | Err(Error::Corrupt { .. }) => {}
+        Err(e) => panic!("{e}"),
+    }
+}
+
+// §3: a `CarryRows` whose `through_ts` is below the stream's previous carry
+// since its last reset is refused. The index stores one carry per stream,
+// so after rows 1..6 in one record, a carry through 5 and then a carry
+// through 3, open would take rows 4 and 5 from the first record while the
+// forward read holds them from the second.
+#[test]
+fn a_carry_below_the_previous_carry_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1, 2, 3, 4, 5, 6]),
+    ])
+    .unwrap();
+    let carry = |through: i64| Op::CarryRows {
+        source_id: 1,
+        stream_id: 1,
+        through_ts: through,
+        rows: (1..=through)
+            .map(|ts| CarryRowOp {
+                ts,
+                wall_offset: 0,
+                row: vec![ts as u8],
+            })
+            .collect(),
+    };
+    w.commit(&[carry(5)]).unwrap();
+    let held = w.catalog().clone();
+    assert!(w.commit(&[carry(3)]).is_err());
+    assert_eq!(w.catalog(), &held);
+    w.write_index().unwrap();
+    drop(w);
+    assert_eq!(log::open_path(&path).unwrap().catalog, held);
+}
+
+// §2.3: a writer refuses a file holding a record kind it skips, since it
+// would drop that record when it rewrites state; a reader opens it.
+#[test]
+fn a_writer_refuses_a_file_holding_a_record_kind_it_skips() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let recs = records(&bytes);
+    let next = recs.last().unwrap().head.number + 1;
+    bytes.extend(encode(0x40, next, recs[1].offset, &[], &[]));
+    std::fs::write(&path, &bytes).unwrap();
+    let opened = log::open_path(&path).unwrap();
+    assert!(opened.catalog.skipped_unknown);
+    assert_eq!(opened.last_number, next);
+    let err = LogWriter::open(&path, Faults::none()).unwrap_err();
+    assert!(matches!(err, Error::UnsupportedFeature { .. }), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+// §8.1: a writer that locked a file which was then replaced at the path
+// (a rebase renames a new file over it) opens the path again and works on
+// the file now there.
+#[test]
+fn a_writer_reopens_the_path_when_the_file_it_locked_was_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut old = LogWriter::create(&path, Faults::none()).unwrap();
+    old.commit(&[add_source(1)]).unwrap();
+    drop(old);
+    let new_path = dir.path().join("new.dendro");
+    let mut new = LogWriter::create(&new_path, Faults::none()).unwrap();
+    new.commit(&[add_source(1)]).unwrap();
+    new.commit(&[add_source(2)]).unwrap();
+    let new_uuid = new.header().file_uuid;
+    drop(new);
+    let faults = Faults::none();
+    let (from, to) = (new_path.clone(), path.clone());
+    faults.on_lock(move || std::fs::rename(from, to).unwrap());
+    let w = LogWriter::open(&path, faults).unwrap();
+    assert_eq!(w.header().file_uuid, new_uuid);
+    assert_eq!(w.catalog().sources.len(), 2);
+}
+
+// §4.1: `Streams.live` is the summary the rows rebuilt from `LiveRecords`
+// must match. An index that leaves a record holding a live row out of
+// `LiveRecords` is damage, not an archive with fewer live rows.
+#[test]
+fn an_index_whose_live_records_miss_a_live_row_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1]),
+    ])
+    .unwrap();
+    w.commit(&[rows(1, 1, &[2])]).unwrap();
+    let mut live = w.catalog().live_records();
+    assert_eq!(live.len(), 2);
+    live.pop_last();
+    w.write_index_listing(live).unwrap();
+    drop(w);
+    let err = log::open_path(&path).unwrap_err();
+    assert!(matches!(err, Error::Corrupt { .. }), "{err}");
+}
+
+// §4.2 step 1: a later version's header is reported as
+// `UnsupportedSchema` by its version, before anything else in it is read,
+// even when it sets head flags this build does not know.
+#[test]
+fn a_later_versions_header_is_an_unsupported_schema_whatever_its_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    LogWriter::create(&path, Faults::none()).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let header = records(&bytes)[0].clone();
+    let mut meta = header.meta.clone();
+    meta[..2].copy_from_slice(&7u16.to_le_bytes());
+    let mut rebuilt = encode(Kind::Header as u8, 0, 0, &meta, &[]);
+    // Set a flag and recompute the meta CRC over the changed head.
+    rebuilt[5] = 1;
+    let crc = crc32c::crc32c(&rebuilt[..(HEAD_LEN as usize + meta.len())]);
+    let at = HEAD_LEN as usize + meta.len();
+    rebuilt[at..at + 4].copy_from_slice(&crc.to_le_bytes());
+    let n = rebuilt.len();
+    rebuilt[n - 8..n - 4].copy_from_slice(&crc.to_le_bytes());
+    bytes[HEADER_OFFSET as usize..header.end() as usize].copy_from_slice(&rebuilt);
+    let err = open(&bytes[..], "v7").unwrap_err();
+    assert!(
+        matches!(err, Error::UnsupportedSchema { found: 7, .. }),
+        "{err}"
+    );
+}
+
+// §4.2: a torn final record whose blob holds a byte copy of this same file,
+// taken when it was closed. The copied index stores the offset it had in
+// the copy, not the offset it sits at here, so it is another file's and the
+// search goes on.
+#[test]
+fn a_torn_record_holding_a_copy_of_this_file_ends_the_log_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.close().unwrap();
+    let copy = std::fs::read(&path).unwrap();
+    let mut w = LogWriter::open(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(2)]).unwrap();
+    w.commit(&[add_source(3)]).unwrap();
+    let before = w.catalog().clone();
+    w.commit(&[Op::CallerRows {
+        source_id: 1,
+        name: "copy".into(),
+        rows: vec![(1, copy.clone())],
+    }])
+    .unwrap();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let container = records(&bytes).pop().unwrap();
+    assert_eq!(
+        &bytes[container.body_start() as usize..][..copy.len()],
+        &copy[..]
+    );
+    zero_head(&path, &mut bytes, &container);
+    assert_log_ends_before(&path, &before, &container);
+}
+
+// §4.2: a torn final record whose blob holds another archive's index
+// record, numbered past this log. It anchors itself in the gap after the
+// end of this log, but its `file_uuid` is another file's, so it is not a
+// later record of this log and the log ends before the torn record.
+#[test]
+fn a_torn_record_holding_another_archives_index_ends_the_log_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let other_path = dir.path().join("other.dendro");
+    let mut other = LogWriter::create(&other_path, Faults::none()).unwrap();
+    for id in 1..=6 {
+        other.commit(&[add_source(id)]).unwrap();
+    }
+    other.write_index().unwrap();
+    drop(other);
+    let other_bytes = std::fs::read(&other_path).unwrap();
+    let foreign = records(&other_bytes).pop().unwrap();
+    assert_eq!(foreign.head.kind, Kind::Index as u8);
+    let foreign_bytes = other_bytes[foreign.offset as usize..foreign.end() as usize].to_vec();
+    let path = archive_path(&dir);
+    let (mut bytes, before, container, _) = with_container(&path, |_, _| foreign_bytes.clone());
+    assert!(foreign.head.number > container.head.number);
+    zero_head(&path, &mut bytes, &container);
+    assert_log_ends_before(&path, &before, &container);
+}
+
+// §4.2: a reader reads the length L. The writer then appends a newer index
+// past L and punches the older index and every record from it to L, all
+// dead once the newer index is durable (§10.2). The reader's search below L
+// lands on the last record before the punched index, and nothing after it
+// is set aside, so only a second look at the length shows that the file
+// changed. Open restarts and returns the newer catalog, or `Evicted`, never
+// the catalog of the records before the punch; the writer truncates nothing.
+#[test]
+fn a_reader_racing_a_punch_of_every_record_below_its_length_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let punched = w.end();
+    w.write_index().unwrap();
+    w.commit(&[add_source(2)]).unwrap();
+    w.commit(&[add_source(3)]).unwrap();
+    let short = w.end();
+    w.write_index().unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[punched as usize..short as usize].fill(0);
+
+    // The header read and the first attempt see the short length.
+    let racing = Stale {
+        bytes: &bytes,
+        short,
+        stale: std::cell::Cell::new(2),
+    };
+    match open(&racing, "racing") {
+        Ok(o) => assert_eq!(o.catalog, held),
+        Err(Error::Evicted { .. }) => {}
+        Err(e) => panic!("{e}"),
+    }
+
+    std::fs::write(&path, &bytes).unwrap();
+    let w = LogWriter::open(&path, Faults::none()).unwrap();
+    assert_eq!(w.catalog(), &held);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes.len() as u64);
+}
+
+// §4.1 and §4.2: a torn final record whose blob holds a prefix of a copy of
+// this file that ends just after an index: the copy was taken after create,
+// a commit, an index and another commit, and the copied bytes after its
+// index are zeroed. The copied index stores the offset it had in the copy,
+// not the offset it sits at here, so it is another file's and the log ends
+// before the torn record with all three sources.
+#[test]
+fn a_torn_record_holding_a_copy_of_this_file_cut_after_its_index_ends_the_log_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.write_index().unwrap();
+    let copy_index_end = w.end();
+    w.commit(&[add_source(2)]).unwrap();
+    let copy = std::fs::read(&path).unwrap();
+    w.commit(&[add_source(3)]).unwrap();
+    let before = w.catalog().clone();
+    w.commit(&[Op::CallerRows {
+        source_id: 1,
+        name: "copy".into(),
+        rows: vec![(1, copy.clone())],
+    }])
+    .unwrap();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let container = records(&bytes).pop().unwrap();
+    let body = container.body_start() as usize;
+    assert_eq!(&bytes[body..][..copy.len()], &copy[..]);
+    bytes[body + copy_index_end as usize..body + copy.len()].fill(0);
+    zero_head(&path, &mut bytes, &container);
+    assert_log_ends_before(&path, &before, &container);
+}
+
+/// A log of one source and `n` commits after the create index, then a torn
+/// final record whose head is zeroed and whose blob holds `n` records that
+/// name the create index. Returns the bytes and the torn record's offset.
+fn fakes_naming_the_index(path: &Path, n: u64) -> (Vec<u8>, u64) {
+    let mut w = LogWriter::create(path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    for _ in 1..n {
+        w.commit::<Vec<u8>>(&[Op::SetComplete {
+            source_id: 1,
+            complete: true,
+        }])
+        .unwrap();
+    }
+    let bytes = std::fs::read(path).unwrap();
+    let index_at = records(&bytes)[1].offset;
+    let fakes: Vec<u8> = (1..=n).flat_map(|i| small_commit(i, index_at)).collect();
+    w.commit(&[Op::CallerRows {
+        source_id: 1,
+        name: "fakes".into(),
+        rows: vec![(1, fakes)],
+    }])
+    .unwrap();
+    drop(w);
+    let mut bytes = std::fs::read(path).unwrap();
+    let container = records(&bytes).pop().unwrap();
+    zero_head(path, &mut bytes, &container);
+    (bytes, container.offset)
+}
+
+// §4.2's bound on the search: candidates that name the same index share one
+// forward read from it. A torn record holding n records that name the create
+// index, after n records of the log, costs a number of forward steps linear
+// in n, not one forward read of the log per candidate.
+#[test]
+fn candidates_naming_one_index_share_its_forward_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut steps = Vec::new();
+    for n in [100, 400] {
+        let path = dir.path().join(format!("{n}.dendro"));
+        let (bytes, torn) = fakes_naming_the_index(&path, n);
+        let (result, counts) = log::open_counting(&bytes[..], "fakes");
+        assert_eq!(result.unwrap().end, torn);
+        assert!(
+            counts.steps <= 8 * n + 64,
+            "{} forward steps for n = {n}",
+            counts.steps
+        );
+        steps.push(counts.steps);
+    }
+    assert!(steps[1] <= 5 * steps[0], "{steps:?}");
+}
+
+// §2.2 and §4.2: a torn final record whose blob holds an index-kind record
+// with valid checksums and a meta that does not decode. It is not a record
+// of this log; it is set aside and the log ends before the torn record.
+#[test]
+fn a_torn_record_holding_an_index_whose_meta_does_not_decode_ends_the_log_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (mut bytes, before, container, _) = with_container(&path, |_, number| {
+        encode(Kind::Index as u8, number, 0, &[0xff; 8], &[])
+    });
+    zero_head(&path, &mut bytes, &container);
+    assert_log_ends_before(&path, &before, &container);
+}
+
+/// Add to an index meta a section whose code has the must-understand bit
+/// set.
+fn add_required_section(meta: &mut Vec<u8>) {
+    let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
+    meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
+    meta.extend_from_slice(&0x0080u16.to_le_bytes());
+    meta.extend_from_slice(&0u32.to_le_bytes());
+}
+
+/// The meta of the index record at `at` in `bytes`, with a section added by
+/// [`add_required_section`].
+fn with_required_section(bytes: &[u8], at: u64) -> Vec<u8> {
+    let f = read_framed(bytes, at, bytes.len() as u64).unwrap().unwrap();
+    assert_eq!(f.head.kind, Kind::Index as u8);
+    let mut meta = f.meta.clone();
+    add_required_section(&mut meta);
+    meta
+}
+
+// §2.3 and §4.2: a torn final record whose blob holds a copy of this file's
+// index with a section this build must understand and does not. It is not a
+// record of this log, so it is set aside rather than reported as an
+// unsupported feature.
+#[test]
+fn a_torn_record_holding_an_index_with_an_unknown_required_section_ends_the_log_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (mut bytes, before, container, _) = with_container(&path, |index_at, number| {
+        let bytes = std::fs::read(&path).unwrap();
+        let meta = with_required_section(&bytes, index_at);
+        encode(Kind::Index as u8, number, 0, &meta, &[])
+    });
+    zero_head(&path, &mut bytes, &container);
+    assert_log_ends_before(&path, &before, &container);
+}
+
+// §2.3 and §14.6: when the newest index of the log holds a section this
+// build must understand, open reports `UnsupportedFeature`, even when the
+// index before it was punched and the search finds no other log.
+#[test]
+fn a_newest_index_with_an_unknown_required_section_is_an_unsupported_feature() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.write_index_with(add_required_section).unwrap();
+    w.commit(&[add_source(2)]).unwrap();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    // Punch the create index.
+    let create = records(&bytes)[1].clone();
+    assert_eq!(create.head.kind, Kind::Index as u8);
+    bytes[create.offset as usize..create.end() as usize].fill(0);
+    std::fs::write(&path, &bytes).unwrap();
+    let err = log::open_path(&path).unwrap_err();
+    assert!(matches!(err, Error::UnsupportedFeature { .. }), "{err}");
+    assert!(LogWriter::open(&path, Faults::none()).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+// §4.2: a reader that read the length while it was the end of the log, and
+// whose log reaches that length, does not restart when the writer appends
+// after it: no record below that length can have been punched.
+#[test]
+fn a_reader_whose_log_reaches_its_length_does_not_restart_when_the_file_grows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let short = w.end();
+    let then = w.catalog().clone();
+    w.commit(&[add_source(2)]).unwrap();
+    drop(w);
+    let bytes = std::fs::read(&path).unwrap();
+    let racing = Stale {
+        bytes: &bytes,
+        short,
+        stale: std::cell::Cell::new(2),
+    };
+    let (result, counts) = log::open_counting(&racing, "racing");
+    assert_eq!(result.unwrap().catalog, then);
+    assert_eq!(counts.restarts, 0);
+}
+
+/// Insert at the front of an index meta a section whose code has the
+/// must-understand bit set, before the `Archive` section.
+fn prepend_required_section(meta: &mut Vec<u8>) {
+    let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
+    meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
+    let mut section = 0x0080u16.to_le_bytes().to_vec();
+    section.extend_from_slice(&4u32.to_le_bytes());
+    section.extend_from_slice(&[1, 2, 3, 4]);
+    meta.splice(4..4, section);
+}
+
+/// Claim one more section than an index meta holds, so the meta does not
+/// decode while its `Archive` section does.
+fn claim_a_missing_section(meta: &mut [u8]) {
+    let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
+    meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
+}
+
+/// A log whose newest index is written by `edit`, with the records between
+/// the index before it and that index zeroed, as a punch after the newest
+/// index leaves them (§10.3 keeps the header's block and the create index
+/// and first commit in it). Returns the bytes written to `path` after the
+/// zeroing.
+fn surviving_older_log_and_newest_index(path: &Path, edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut w = LogWriter::create(path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let punch_from = w.end();
+    w.write_index().unwrap();
+    w.commit(&[add_source(2)]).unwrap();
+    let punch_to = w.end();
+    w.write_index_with(edit).unwrap();
+    w.commit(&[add_source(3)]).unwrap();
+    drop(w);
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[punch_from as usize..punch_to as usize].fill(0);
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+// §2.3 and §4.2: the newest index of this file holds a section this build
+// must understand, and an older log (the create index and the first commit)
+// survives the punch before it. Open reports `UnsupportedFeature` rather
+// than the older log's catalog, and the writer refuses without truncating.
+#[test]
+fn a_newest_index_with_an_unknown_required_section_is_reported_over_an_older_surviving_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let bytes = surviving_older_log_and_newest_index(&path, add_required_section);
+    let r = log::open_path(&path);
+    let w = LogWriter::open(&path, Faults::none());
+    drop(w);
+    assert!(matches!(r, Err(Error::UnsupportedFeature { .. })), "{r:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+// §4.1 and §4.2: as above with the unknown section before `Archive`, so the
+// `Archive` section is found by skipping a section this build cannot decode.
+#[test]
+fn a_newest_index_with_an_unknown_section_before_archive_is_reported_over_an_older_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let bytes = surviving_older_log_and_newest_index(&path, prepend_required_section);
+    let r = log::open_path(&path);
+    let w = LogWriter::open(&path, Faults::none());
+    drop(w);
+    assert!(matches!(r, Err(Error::UnsupportedFeature { .. })), "{r:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+// §3 and §4.2: the newest index of this file checks and its meta is
+// malformed, with an older log surviving before it. Open reports `Corrupt`,
+// and the writer refuses without truncating.
+#[test]
+fn a_malformed_newest_index_is_corrupt_over_an_older_surviving_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let bytes = surviving_older_log_and_newest_index(&path, |m| claim_a_missing_section(m));
+    let r = log::open_path(&path);
+    let w = LogWriter::open(&path, Faults::none());
+    drop(w);
+    assert!(matches!(r, Err(Error::Corrupt { .. })), "{r:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+/// A file whose last record is being written: each `len_now` reports more
+/// of it, and reads past the reported length fail.
+struct Growing<'a> {
+    bytes: &'a [u8],
+    at: std::cell::Cell<u64>,
+    step: u64,
+}
+
+impl super::io::ReadAt for Growing<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        let n = (self.at.get() + self.step).min(self.bytes.len() as u64 - 8);
+        self.at.set(n);
+        Ok(n)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.bytes[..self.at.get() as usize].read_exact_at(buf, offset)
+    }
+}
+
+// §4.2 step 6: a reader whose every length read cuts an 8 MiB commit that
+// is still being written. The log ends before the length read and the
+// length changes on every read, with nothing punched. Open returns the
+// catalog before the commit, without restarting.
+#[test]
+fn a_reader_during_a_large_append_returns_the_catalog_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let base = w.end();
+    let then = w.catalog().clone();
+    w.commit(&[Op::CallerRows {
+        source_id: 1,
+        name: "big".into(),
+        rows: vec![(1, vec![0u8; 8 << 20])],
+    }])
+    .unwrap();
+    drop(w);
+    let bytes = std::fs::read(&path).unwrap();
+    let g = Growing {
+        bytes: &bytes,
+        at: std::cell::Cell::new(base),
+        step: 64 << 10,
+    };
+    let (r, counts) = log::open_counting(&g, "growing");
+    assert_eq!(r.unwrap().catalog, then);
+    assert_eq!(counts.restarts, 0);
+}
+
+// §4.2 step 6 and §10.3: a punch keeps the partial block at the start of a
+// punched run, so the head of the first punched record survives with the
+// rest zeroed. The reader read the length before the newer index was
+// written; its log ends at that head. The head shows a record that ended
+// before the length read, so it was not being written: open restarts and
+// never returns the catalog before the punch.
+#[test]
+fn a_reader_racing_a_punch_that_keeps_the_first_head_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let punched = w.end();
+    w.write_index().unwrap();
+    w.commit(&[add_source(2)]).unwrap();
+    w.commit(&[add_source(3)]).unwrap();
+    let short = w.end();
+    w.write_index().unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[(punched + HEAD_LEN) as usize..short as usize].fill(0);
+
+    let racing = Stale {
+        bytes: &bytes,
+        short,
+        stale: std::cell::Cell::new(2),
+    };
+    match open(&racing, "racing") {
+        Ok(o) => assert_eq!(o.catalog, held),
+        Err(Error::Evicted { .. }) => {}
+        Err(e) => panic!("{e}"),
+    }
+}
+
+// §4.2 step 3: as the torn-record tests above, with the index-shaped record
+// in the blob numbered two past the log's last record. An index names
+// itself, so it lies in the gap after the end of the log and meets every
+// other clause of "The end of the log"; only its `Archive` section, which
+// does not decode, shows it is not this file's index. The log ends before
+// the torn record.
+#[test]
+fn a_torn_record_holding_a_later_numbered_index_whose_meta_does_not_decode_ends_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (mut bytes, before, container, _) = with_container(&path, |_, number| {
+        encode(Kind::Index as u8, number + 1, 0, &[0xff; 8], &[])
+    });
+    zero_head(&path, &mut bytes, &container);
+    assert_log_ends_before(&path, &before, &container);
+}
+
+// §4.2 step 3: a torn record whose blob holds a copy of this file's index,
+// with a section this build must understand, numbered two past the log's
+// last record. Its `Archive` section names this file and the offset of the
+// index it copies, not the offset it sits at, so it is set aside as
+// another file's rather than reported.
+#[test]
+fn a_torn_record_holding_a_later_numbered_copy_of_an_unsupported_index_ends_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (mut bytes, before, container, _) = with_container(&path, |index_at, number| {
+        let bytes = std::fs::read(&path).unwrap();
+        let meta = with_required_section(&bytes, index_at);
+        encode(Kind::Index as u8, number + 1, 0, &meta, &[])
+    });
+    zero_head(&path, &mut bytes, &container);
+    assert_log_ends_before(&path, &before, &container);
+}
+
+// §4.2 steps 3 and 4: an older index of this file holds a section this
+// build must understand, and a newer index after it decodes. The reader
+// read the length before the writer wrote a third index and punched the
+// newer index and the commit after it. The search meets only candidates
+// naming the undecodable index, but the file has grown, so open restarts
+// and returns the third index's catalog (or `Evicted`), never the older
+// index's error.
+#[test]
+fn a_reader_racing_a_punch_down_to_an_older_undecodable_index_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.write_index_with(add_required_section).unwrap();
+    w.commit(&[add_source(2)]).unwrap();
+    let punched = w.end();
+    w.write_index().unwrap();
+    w.commit(&[add_source(3)]).unwrap();
+    let short = w.end();
+    w.write_index().unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[punched as usize..short as usize].fill(0);
+    assert_eq!(log::open(&bytes[..], "full").unwrap().catalog, held);
+
+    let racing = Stale {
+        bytes: &bytes,
+        short,
+        stale: std::cell::Cell::new(2),
+    };
+    match open(&racing, "racing") {
+        Ok(o) => assert_eq!(o.catalog, held),
+        Err(Error::Evicted { .. }) => {}
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// A file whose newest index is written by `edit`, followed by `commits`
+/// commits, read through a [`Growing`] reader that reports more of the file
+/// on every `len_now`, as a writer still appending commits.
+fn open_while_appending_after(
+    edit: impl FnOnce(&mut Vec<u8>),
+    commits: u32,
+) -> crate::error::Result<log::Opened> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.write_index_with(edit).unwrap();
+    let base = w.end();
+    for id in 2..2 + commits {
+        w.commit(&[add_source(id)]).unwrap();
+    }
+    drop(w);
+    let bytes = std::fs::read(&path).unwrap();
+    let g = Growing {
+        bytes: &bytes,
+        at: std::cell::Cell::new(base),
+        step: 8,
+    };
+    log::open(&g, "growing")
+}
+
+// §4.2 "Errors and the length": the newest index holds a section this build
+// must understand, and a writer keeps appending commits after it, so the
+// length changes between every two reads. Two attempts in a row find the
+// same error, so open reports it as `UnsupportedFeature`, not `Evicted`.
+#[test]
+fn an_unsupported_newest_index_in_a_file_being_appended_to_is_an_unsupported_feature() {
+    let r = open_while_appending_after(add_required_section, 38);
+    assert!(matches!(r, Err(Error::UnsupportedFeature { .. })), "{r:?}");
+}
+
+// §4.2 "Errors and the length": as above with a malformed newest index.
+// Open reports `Corrupt`, not `Evicted`.
+#[test]
+fn a_malformed_newest_index_in_a_file_being_appended_to_is_corrupt() {
+    let r = open_while_appending_after(|m| claim_a_missing_section(m), 38);
+    assert!(matches!(r, Err(Error::Corrupt { .. })), "{r:?}");
+}
+
+/// A file that changes between attempts: each `len_now` that follows a
+/// read moves to the next of `snaps` (bytes and the length reported), and
+/// stays on the last.
+struct Snapshots {
+    snaps: Vec<(Vec<u8>, u64)>,
+    at: std::cell::Cell<usize>,
+    read: std::cell::Cell<bool>,
+}
+
+impl super::io::ReadAt for Snapshots {
+    fn len_now(&self) -> std::io::Result<u64> {
+        if self.read.replace(false) {
+            self.at.set((self.at.get() + 1).min(self.snaps.len() - 1));
+        }
+        Ok(self.snaps[self.at.get()].1)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.read.set(true);
+        self.snaps[self.at.get()].0[..].read_exact_at(buf, offset)
+    }
+}
+
+// §4.2 step 4: a writer punches under two consecutive attempts. Each
+// attempt reads a length before the writer's newest index and then meets
+// the records before that length with their index punched (and the create
+// index gone), so its search reaches the header having set candidates
+// aside. Each such search restarts; this restart is not subject to the
+// equal-error rule ("Errors and the length"), so two attempts in a row
+// meeting it both restart. The third
+// attempt reads the newest index and returns its catalog.
+#[test]
+fn a_reader_meeting_a_punch_under_two_consecutive_attempts_restarts_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let i1 = w.end();
+    w.write_index().unwrap();
+    let i1_end = w.end();
+    w.commit(&[add_source(2)]).unwrap();
+    w.commit(&[add_source(3)]).unwrap();
+    let i2 = w.end();
+    w.write_index().unwrap();
+    let i2_end = w.end();
+    w.commit(&[add_source(4)]).unwrap();
+    let l2 = w.end();
+    w.write_index().unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let full = std::fs::read(&path).unwrap();
+    let create = records(&full)[1].clone();
+    assert_eq!(create.head.kind, Kind::Index as u8);
+    let mut a = full.clone();
+    a[create.offset as usize..create.end() as usize].fill(0);
+    a[i1 as usize..i1_end as usize].fill(0);
+    let mut b = a.clone();
+    b[i2 as usize..i2_end as usize].fill(0);
+    let len = full.len() as u64;
+    let r = Snapshots {
+        snaps: vec![(a.clone(), i2), (a, i2), (b.clone(), l2), (b, len)],
+        at: std::cell::Cell::new(0),
+        read: std::cell::Cell::new(false),
+    };
+    let (result, counts) = log::open_counting(&r, "racing");
+    assert_eq!(result.unwrap().catalog, held);
+    assert_eq!(counts.restarts, 2);
+}
+
+// §4.2 "Errors and the length": the search budget's `Corrupt` stands on a
+// file whose length does not change. On a growing file it is not subject
+// to the equal-error rule: every attempt restarts, and the open ends in
+// `Evicted`. A caller blob holding record-shaped bytes can exceed the
+// budget while its record is still being written, so `Corrupt` there would
+// be a non-retryable error on a healthy file.
+#[test]
+fn the_budget_error_stands_on_a_static_file_and_restarts_on_a_growing_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = nested_records(&archive_path(&dir), 64, 4 << 20);
+    let total = bytes.len() as u64;
+    let fixed = log::open(&bytes[..total as usize - 8], "static");
+    assert!(
+        matches!(&fixed, Err(Error::Corrupt { detail, .. }) if detail.contains("verified more than")),
+        "{fixed:?}"
+    );
+    let g = Growing {
+        bytes: &bytes,
+        at: std::cell::Cell::new(total - 8 - 8 * 100),
+        step: 8,
+    };
+    let (r, counts) = log::open_counting(&g, "growing");
+    assert!(matches!(r, Err(Error::Evicted { .. })), "{r:?}");
+    assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
+}
+
+// §4.2 step 6: the log ends before the length read, and when the length
+// is read again the file does not yet hold the 40-byte head of the record
+// being written at the log's end, so the attempt restarts with nothing
+// punched. The next attempt returns the log, after at most one restart.
+#[test]
+fn a_length_cutting_the_head_of_the_record_being_written_restarts_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let e = w.end();
+    w.commit(&[add_source(2)]).unwrap();
+    drop(w);
+    let bytes = std::fs::read(&path).unwrap();
+    let g = Growing {
+        bytes: &bytes,
+        at: std::cell::Cell::new(e),
+        step: 8,
+    };
+    let (r, counts) = log::open_counting(&g, "growing");
+    r.unwrap();
+    assert!(counts.restarts <= 1, "restarts {}", counts.restarts);
+}
+
+/// The reader reads `long` as the length (the first two `len_now` calls:
+/// the header's and the first attempt's), then the file is `bytes`, which
+/// is shorter: a writer truncated a torn tail after the length was read.
+struct TruncatedAfterLen<'a> {
+    bytes: &'a [u8],
+    long: u64,
+    calls: std::cell::Cell<u32>,
+}
+
+impl super::io::ReadAt for TruncatedAfterLen<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        let n = self.calls.get();
+        self.calls.set(n + 1);
+        if n < 2 {
+            return Ok(self.long);
+        }
+        Ok(self.bytes.len() as u64)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.bytes.read_exact_at(buf, offset)
+    }
+}
+
+// §4.2 "Errors and the length": a crashed writer left a torn tail, a
+// reader reads a length inside it, and a new writer truncates the tail.
+// The search's first read reaches past the new end and meets end of file.
+// The attempt restarts and the next returns the log ending at E.
+#[test]
+fn a_truncate_under_the_search_restarts_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let e = w.end() as usize;
+    let held = w.catalog().clone();
+    w.commit(&[add_source(2)]).unwrap();
+    drop(w);
+    let full = std::fs::read(&path).unwrap();
+    let torn_len = (e + (full.len() - e) / 2) as u64;
+    let r = TruncatedAfterLen {
+        bytes: &full[..e],
+        long: torn_len,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "truncated");
+    let opened = res.unwrap();
+    assert_eq!(opened.end, e as u64);
+    assert_eq!(opened.catalog, held);
+    assert_eq!(counts.restarts, 1);
+}
+
+// The same, with the writer appending after the truncate so that the
+// length is again the one the reader read: a failed append truncated to E
+// and wrote the same record again (writer.rs reuses the record number).
+// The read inside the length still met end of file, so the attempt
+// restarts, and the next returns the log with the record.
+#[test]
+fn a_truncate_and_reappend_to_the_same_length_under_the_search_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let e = w.end() as usize;
+    w.commit(&[add_source(2)]).unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let full = std::fs::read(&path).unwrap();
+    let len = full.len() as u64;
+    let r = Snapshots {
+        snaps: vec![
+            (full.clone(), len),
+            (full[..e].to_vec(), len),
+            (full.clone(), len),
+        ],
+        at: std::cell::Cell::new(0),
+        read: std::cell::Cell::new(false),
+    };
+    let (res, counts) = log::open_counting(&r, "reappended");
+    let opened = res.unwrap();
+    assert_eq!(opened.catalog, held);
+    assert_eq!(opened.end, len);
+    assert_eq!(counts.restarts, 1);
+}
+
+/// A source whose `len_now` always reports `long` while its bytes are
+/// shorter: a filesystem whose length and contents disagree.
+struct LongerThanItReads<'a> {
+    bytes: &'a [u8],
+    long: u64,
+}
+
+impl super::io::ReadAt for LongerThanItReads<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        Ok(self.long)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.bytes.read_exact_at(buf, offset)
+    }
+}
+
+// §4.2 "Errors and the length": a read inside the length meets end of file
+// on every attempt, and the length read again after each short read equals
+// the attempt's own. After the restart cap the open reports the read error;
+// it neither returns a log nor `Evicted`.
+#[test]
+fn a_length_the_file_never_holds_reports_the_read_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let e = w.end() as usize;
+    w.commit(&[add_source(2)]).unwrap();
+    drop(w);
+    let full = std::fs::read(&path).unwrap();
+    let r = LongerThanItReads {
+        bytes: &full[..e],
+        long: full.len() as u64,
+    };
+    let (res, counts) = log::open_counting(&r, "inconsistent");
+    assert!(
+        matches!(&res, Err(Error::Message(m)) if m.contains("unexpected end of file")),
+        "{res:?}"
+    );
+    assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
+}
+
+/// A source whose length is `long` when each attempt reads it and `short`
+/// when it is read again inside the attempt: a writer that truncates the
+/// file back during every attempt, such as `append`'s cleanup after a
+/// failed write that the caller keeps retrying. The first `len_now` call
+/// is the header's.
+struct ShrinksDuringEachAttempt<'a> {
+    bytes: &'a [u8],
+    long: u64,
+    short: u64,
+    calls: std::cell::Cell<u32>,
+}
+
+impl super::io::ReadAt for ShrinksDuringEachAttempt<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        let n = self.calls.get();
+        self.calls.set(n + 1);
+        Ok(if n == 0 || n % 2 == 1 {
+            self.long
+        } else {
+            self.short
+        })
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.bytes.read_exact_at(buf, offset)
+    }
+}
+
+// §4.2 "Errors and the length": every attempt reads short because the file
+// was truncated during it, and the length after the short read is always
+// the same. The file changed during each attempt, so the open ends in
+// `Evicted`, which is retryable; it does not report the read error.
+#[test]
+fn a_file_truncated_during_every_attempt_is_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let e = w.end() as usize;
+    w.commit(&[add_source(2)]).unwrap();
+    drop(w);
+    let full = std::fs::read(&path).unwrap();
+    let r = ShrinksDuringEachAttempt {
+        bytes: &full[..e],
+        long: (e + (full.len() - e) / 2) as u64,
+        short: e as u64,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "shrinking");
+    assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
+    assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
+}
+
+// The same for the search bound: every attempt exceeds it, and the length
+// read again afterwards differs from the attempt's own. The file changed
+// during each attempt, so the open ends in `Evicted`, not `Corrupt`.
+#[test]
+fn a_search_bound_error_during_every_attempt_on_a_changing_file_is_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = nested_records(&archive_path(&dir), 64, 4 << 20);
+    let total = bytes.len() as u64;
+    let r = ShrinksDuringEachAttempt {
+        bytes: &bytes,
+        long: total - 8,
+        short: total - 16,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "shrinking");
+    assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
+    assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
+}
+
+/// A source whose `len_now` returns the scripted lengths in order (the
+/// last one repeats) over fixed bytes.
+struct ScriptedLengths<'a> {
+    bytes: &'a [u8],
+    lens: Vec<u64>,
+    calls: std::cell::Cell<usize>,
+}
+
+impl super::io::ReadAt for ScriptedLengths<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        let n = self.calls.get();
+        self.calls.set(n + 1);
+        Ok(self.lens[n.min(self.lens.len() - 1)])
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.bytes.read_exact_at(buf, offset)
+    }
+}
+
+// The read error is reported only when the last two attempts both read
+// short with the file's length equal to the attempt's own. Here the third
+// attempt's file changed during it (length `b`, then `a`) and the fourth
+// read short on an unchanged `a`: the two compare by their lengths alone
+// as equal, but the third proves a writer was active, so the open ends in
+// `Evicted`.
+#[test]
+fn a_short_read_after_a_changed_attempt_is_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let e = w.end() as usize;
+    w.commit(&[add_source(2)]).unwrap();
+    drop(w);
+    let full = std::fs::read(&path).unwrap();
+    let a = (e + (full.len() - e) / 2) as u64;
+    let b = full.len() as u64;
+    // header; then (attempt length, length after the short read) x 4.
+    let lens = vec![a, b, a, b, a, b, a, a, a];
+    let r = ScriptedLengths {
+        bytes: &full[..e],
+        lens,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "scripted");
+    assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
+    assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
+}
+
+// §4.2 step 6 under the same writer: each attempt reads a length that
+// holds a record still being appended, the forward read stops before it,
+// and by the time the length is read again the failed append was
+// truncated back. Every attempt is a changed attempt, so the open ends in
+// `Evicted`, not `Corrupt`.
+#[test]
+fn a_log_ending_early_during_every_attempt_on_a_changing_file_is_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let e = w.end() as usize;
+    w.commit(&[add_source(2)]).unwrap();
+    drop(w);
+    let mut full = std::fs::read(&path).unwrap();
+    // The second record does not check yet: its tail is not written.
+    let n = full.len();
+    full[n - 8..].fill(0);
+    let r = ShrinksDuringEachAttempt {
+        bytes: &full,
+        long: n as u64,
+        short: e as u64,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "step6");
+    assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
+    assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
+}
+
+// A changed attempt from the error rules (here the search bound, with the
+// length moving to `n + 64` during the third attempt) followed by a short
+// read on that unchanged length: the two compare by length alone as equal,
+// but the third proves a writer was active, so the open ends in `Evicted`
+// rather than reporting the read error.
+#[test]
+fn a_short_read_after_a_changed_error_attempt_is_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = nested_records(&archive_path(&dir), 64, 4 << 20);
+    let n = bytes.len() as u64;
+    // header; then (attempt length, length read again) x 4.
+    let lens = vec![
+        n - 8,
+        n - 8,
+        n - 16,
+        n - 8,
+        n - 16,
+        n - 8,
+        n + 64,
+        n + 64,
+        n + 64,
+    ];
+    let r = ScriptedLengths {
+        bytes: &bytes,
+        lens,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "scripted");
+    assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
+    assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
+}

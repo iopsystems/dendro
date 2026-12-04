@@ -1,0 +1,224 @@
+//! A fault hook in the log layer's writes, syncs, truncates and renames, for
+//! tests that interrupt the writer at every step.
+//!
+//! Each counted call asks [`Faults::check`] first. A [`Fault`] picks one call
+//! by its 1-based position among the counted calls and either fails it with
+//! an I/O error (the writer then carries on, as after `EIO`), or crashes
+//! there: that call fails, a write first lands `short` bytes, and every later
+//! call, counted or not, fails too, so nothing the process would do after a
+//! kill reaches the disk.
+//!
+//! The hook is a value the writer holds, not process-global state, so tests
+//! running in parallel cannot fire each other's faults. Without
+//! `test-support` (or `cfg(test)`) it is a zero-sized type whose checks
+//! compile to nothing.
+
+use std::io;
+
+/// A call the hook can interrupt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FaultPoint {
+    Write,
+    Sync,
+    Truncate,
+    Rename,
+    SyncDir,
+    /// Removing a temporary file. Not counted: it is cleanup, which a crash
+    /// prevents but which is not itself a step of the protocol.
+    Remove,
+}
+
+impl FaultPoint {
+    fn counted(self) -> bool {
+        self != FaultPoint::Remove
+    }
+}
+
+/// Which counted call to interrupt, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// Fail the `at`th counted call with an I/O error; later calls succeed.
+    Fail { at: u64 },
+    /// Crash at the `at`th counted call: it fails, a write lands only its
+    /// first `short` bytes (none when `None`), and every call after it
+    /// fails.
+    Crash { at: u64, short: Option<usize> },
+}
+
+/// What a checked call may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Allow {
+    /// The whole call.
+    All,
+    /// Only the first `n` bytes of a write, then fail.
+    Short(usize),
+}
+
+#[cfg(any(test, feature = "test-support"))]
+mod imp {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A callback run once, the next time the writer has taken its lock.
+    struct OnLock(Option<Box<dyn FnOnce() + Send>>);
+
+    impl std::fmt::Debug for OnLock {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(if self.0.is_some() {
+                "OnLock(set)"
+            } else {
+                "OnLock(none)"
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct State {
+        fault: Option<Fault>,
+        calls: Vec<FaultPoint>,
+        fired: bool,
+        crashed: bool,
+        on_lock: OnLock,
+    }
+
+    /// The hook. Clones share one counter.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Faults(Arc<Mutex<State>>);
+
+    impl Default for Faults {
+        fn default() -> Self {
+            Faults::none()
+        }
+    }
+
+    pub(crate) fn injected(point: FaultPoint) -> io::Error {
+        io::Error::other(format!("injected fault at {point:?}"))
+    }
+
+    impl Faults {
+        /// A hook that interrupts nothing and counts the calls.
+        pub(crate) fn none() -> Self {
+            Faults(Arc::new(Mutex::new(State {
+                fault: None,
+                calls: Vec::new(),
+                fired: false,
+                crashed: false,
+                on_lock: OnLock(None),
+            })))
+        }
+
+        pub(crate) fn new(fault: Fault) -> Self {
+            let f = Faults::none();
+            f.0.lock().expect("fault state").fault = Some(fault);
+            f
+        }
+
+        /// The counted calls so far, in order.
+        pub(crate) fn calls(&self) -> Vec<FaultPoint> {
+            self.0.lock().expect("fault state").calls.clone()
+        }
+
+        /// Whether the fault has fired.
+        pub(crate) fn fired(&self) -> bool {
+            self.0.lock().expect("fault state").fired
+        }
+
+        /// Run `f` once, the next time a writer holding this hook has taken
+        /// its lock and before it checks the file is the one at its path
+        /// (§8.1): a test replaces the file there.
+        pub(crate) fn on_lock(&self, f: impl FnOnce() + Send + 'static) {
+            self.0.lock().expect("fault state").on_lock = OnLock(Some(Box::new(f)));
+        }
+
+        /// Called by the writer once it holds the lock.
+        pub(crate) fn locked(&self) {
+            let f = self.0.lock().expect("fault state").on_lock.0.take();
+            if let Some(f) = f {
+                f();
+            }
+        }
+
+        /// Ask before a call. `Err` means the call must not happen.
+        pub(crate) fn check(&self, point: FaultPoint) -> io::Result<Allow> {
+            let mut s = self.0.lock().expect("fault state");
+            if s.crashed {
+                return Err(injected(point));
+            }
+            if !point.counted() {
+                return Ok(Allow::All);
+            }
+            s.calls.push(point);
+            let n = s.calls.len() as u64;
+            match s.fault {
+                Some(Fault::Fail { at }) if at == n => {
+                    s.fired = true;
+                    Err(injected(point))
+                }
+                Some(Fault::Crash { at, short }) if at == n => {
+                    s.fired = true;
+                    s.crashed = true;
+                    match (point, short) {
+                        (FaultPoint::Write, Some(k)) => Ok(Allow::Short(k)),
+                        _ => Err(injected(point)),
+                    }
+                }
+                _ => Ok(Allow::All),
+            }
+        }
+    }
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+mod imp {
+    use super::*;
+
+    /// The hook, compiled out: every call is allowed.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(crate) struct Faults;
+
+    pub(crate) fn injected(point: FaultPoint) -> io::Error {
+        io::Error::other(format!("injected fault at {point:?}"))
+    }
+
+    impl Faults {
+        pub(crate) fn none() -> Self {
+            Faults
+        }
+
+        #[inline(always)]
+        pub(crate) fn check(&self, _point: FaultPoint) -> io::Result<Allow> {
+            Ok(Allow::All)
+        }
+
+        #[inline(always)]
+        pub(crate) fn locked(&self) {}
+    }
+}
+
+pub(crate) use imp::{injected, Faults};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_crash_fails_its_call_and_every_call_after_it() {
+        let f = Faults::new(Fault::Crash {
+            at: 2,
+            short: Some(3),
+        });
+        assert_eq!(f.check(FaultPoint::Write).unwrap(), Allow::All);
+        assert_eq!(f.check(FaultPoint::Write).unwrap(), Allow::Short(3));
+        assert!(f.check(FaultPoint::Sync).is_err());
+        assert!(f.check(FaultPoint::Remove).is_err());
+        assert!(f.fired());
+    }
+
+    #[test]
+    fn a_fail_fails_only_its_call() {
+        let f = Faults::new(Fault::Fail { at: 1 });
+        assert!(f.check(FaultPoint::Sync).is_err());
+        assert_eq!(f.check(FaultPoint::Sync).unwrap(), Allow::All);
+        assert_eq!(f.calls(), vec![FaultPoint::Sync, FaultPoint::Sync]);
+    }
+}
