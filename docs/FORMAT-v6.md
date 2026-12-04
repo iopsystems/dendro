@@ -99,7 +99,7 @@ record's first byte; every record starts at a multiple of 8.
 head    40 bytes
   0   u32  sync          0x52444e44, the bytes "DNDR"
   4   u8   kind          §2.3
-  5   u8   flags         0 in this version (§2.3 on an unknown bit)
+  5   u8   flags         0 in this version (§2.2 on an unknown bit)
   6   u16  reserved      0
   8   u64  number        0 for the header record, one more for each record after it
   16  u64  index_offset  file offset of the newest index record before this one; 0 if none
@@ -489,19 +489,41 @@ the open follows a newer index past that length (§10.2), so the file has
 grown, and what the attempt found may be what the punch left: an older
 index this build cannot decode, now the newest that survives, or a record
 of the log half removed. The next attempt reads a length that holds the
-newer index, so it finds that index's log or a different error. On a file
-a writer only appends to, the next attempt finds the same error, which
-then stands. The residual case: a writer that
-punches under two consecutive attempts, each time down to the same
-undecodable record, makes the open report that record's error. Only a
-reader meets this rule: a writer holds the lock (§8.1), so no other
-process changes the length while it opens.
+newer index, so it finds that index's log or its error. On a file a
+writer only appends to, the next attempt finds the same error, which then
+stands, with one exception, the search bound's `Error::Corrupt` below. The
+residual case: a writer that punches under two consecutive attempts, each
+time down to undecodable records whose errors are equal (same variant and
+text), makes the open report that error. Only a reader meets this rule: a
+writer holds the lock (§8.1), so no other process changes the length
+while it opens.
+
+- The search bound's `Error::Corrupt` ("The bound on the search") stands
+  only if the length is still the one read in step 2; if the length
+  changed, restart, whatever the attempt before found. Reason: a caller's
+  blob can hold record-shaped bytes (a dendro file stored as a blob), and
+  while its record is still being written each attempt can exceed the
+  bound. Letting the equal-error rule apply would give a healthy file a
+  permanent error. Cost: a file that a writer is appending to, and that
+  holds both hostile nested records and an undecodable newest index, can give
+  `Error::Evicted` (see "Restarts") until the writer stops, and then
+  `Error::Corrupt`.
+- A read inside the length read in step 2 that meets the end of the file
+  means the file was shorter than that length when read: a writer
+  truncated it after the length was read (a writer's open removing a
+  torn tail, §8.1, or a failed append's cleanup), and may have appended
+  since.
+  Restart at step 2, whatever the length is now. If the length then never
+  changes, the restart limit below reports the read error. That happens
+  on a filesystem that reports a length it does not hold, or if a writer
+  truncates and regrows the file to the same length under every attempt.
 
 **Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
 §12.3) if the file's size or the candidate's offset differs between the
 last two attempts. Otherwise, on a network filesystem, reopen the file and
 try once more (the reason is §8.3's: a client's cached pages can be stale);
-then fail with `Error::Corrupt`.
+then fail with `Error::Corrupt`, or, when the last attempt's read met the
+end of the file, with that read error.
 
 **The end of the log.** Say the reading of step 5 stops at offset E, after
 the record numbered n, and the index is at offset I. A candidate set aside
@@ -1778,10 +1800,12 @@ A file that holds a new kind, operation, section or field is not written by
 an older build (§2.3): it would drop what it skipped. A new metadata key or
 document kind does not stop an older writer; it carries them as strings.
 
-A change an older reader would misread uses a high-bit code: the older reader
-refuses the archive by name instead of misreading it. Anything else, a change
-to framing or to an existing field's meaning, is version 7, and ships as
-v6 did (§14): a reader for the previous version and a copy-forward.
+A change an older reader would misread uses a high-bit code, or a new head
+`flags` bit that does not change framing: the older reader refuses the
+archive by name instead of misreading it (§2.2 refuses a record with an
+unknown `flags` bit with `Error::UnsupportedFeature`). Anything else, a
+change to framing or to an existing field's meaning, is version 7, and ships
+as v6 did (§14): a reader for the previous version and a copy-forward.
 
 One case of this is named because a flag could otherwise express it: a head
 flag, or any other change, that alters how an `Index` record's section

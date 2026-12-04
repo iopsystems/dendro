@@ -193,15 +193,20 @@ pub enum Error {
         feature: String,
     },
 
-    /// Records the open or read was using were removed after the writer
-    /// wrote a newer index (FORMAT-v6.md §4.2, §12.3): each of the open's
-    /// four attempts restarted, and the file's length or last record
-    /// differed between the last two. A writer appending while the open
-    /// runs causes a restart only when an attempt meets a `Corrupt` or
-    /// `UnsupportedFeature` error and the file has grown since it read the
-    /// length; the next attempt that meets the same error reports it
-    /// instead of restarting again (FORMAT-v6.md §4.2 "Errors and the
-    /// length"). Retryable: open or refresh again.
+    /// The open or read restarted four times and the file's length or last
+    /// record differed between the last two attempts (FORMAT-v6.md §4.2
+    /// "Restarts", §12.3). The usual cause is a writer removing records the
+    /// open or read was using after writing a newer index. A writer that is
+    /// only appending also restarts an attempt when: the log the attempt
+    /// found ends before the length it read, and the 40-byte head of the
+    /// record being written there was not yet complete when the length was
+    /// read again; the writer truncated
+    /// the file after the length was read; the attempt met `Corrupt` or
+    /// `UnsupportedFeature` and the length has changed since it read it
+    /// (the next attempt that meets an equal error reports it); or the
+    /// search exceeded its bound and the length has changed. FORMAT-v6.md
+    /// §4.2 "Errors and the length" gives the rules. Retryable: open or
+    /// refresh again.
     Evicted {
         /// The file.
         what: String,
@@ -311,8 +316,8 @@ impl fmt::Display for Error {
             ),
             Error::Evicted { what } => write!(
                 f,
-                "{what} changed under the read: the records it was using were removed; \
-                 open or refresh it again"
+                "{what} changed under the read on every attempt, usually because records \
+                 it was using were removed; open or refresh it again"
             ),
             Error::Writer(e) => write!(f, "{e}"),
             Error::WriterGone => write!(

@@ -156,6 +156,15 @@ fn io_err(what: &str, e: std::io::Error) -> Error {
     Error::Message(format!("failed to read {what}: {e}"))
 }
 
+/// A read error inside one attempt: end of file is [`Attempt::Short`].
+fn read_err(what: &str, e: std::io::Error) -> Attempt {
+    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+        Attempt::Short(io_err(what, e))
+    } else {
+        Attempt::Failed(io_err(what, e))
+    }
+}
+
 /// Why one attempt at §4.2 did not finish.
 enum Attempt {
     /// The file changed under the open (step 4): start again from the end.
@@ -166,6 +175,16 @@ enum Attempt {
         last: u64,
     },
     Failed(Error),
+    /// A read inside the length the attempt read met end of file: the file
+    /// was shorter than that length when read, so a writer truncated it
+    /// after the length was read, and may have appended since. Open
+    /// restarts, whatever the length is now; after `RESTARTS` restarts on
+    /// a length that did not change it reports this read error.
+    Short(Error),
+    /// The search verified more bytes than its budget allows. `attempt`
+    /// reports it when the file's length has not changed, and restarts
+    /// otherwise, whatever the attempt before found.
+    OverBudget(Error),
 }
 
 impl From<Error> for Attempt {
@@ -257,7 +276,27 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
                     opened.header_extra = header_extra;
                     return Ok(opened);
                 }
-                Err(Attempt::Failed(e)) => return Err(e),
+                Err(Attempt::Failed(e) | Attempt::OverBudget(e)) => return Err(e),
+                // A read inside the attempt's length met end of file: the
+                // file was shorter than that length when read, whatever its
+                // length is now. A writer truncated it, and may have
+                // appended since. Start again.
+                Err(Attempt::Short(e)) => {
+                    counts.restarts += 1;
+                    let len = r.len_now().map_err(|e| io_err(what, e))?;
+                    seen.push((len, u64::MAX));
+                    if seen.len() > RESTARTS {
+                        let n = seen.len();
+                        if seen[n - 1] != seen[n - 2] {
+                            return Err(Error::Evicted {
+                                what: what.to_string(),
+                            });
+                        }
+                        // Every read short of a length that does not
+                        // change: report the read error.
+                        return Err(e);
+                    }
+                }
                 Err(Attempt::Restart { len, last }) => {
                     counts.restarts += 1;
                     seen.push((len, last));
@@ -400,16 +439,14 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
         self.used = self.used.saturating_add(n);
         self.counts.verified = self.counts.verified.saturating_add(n);
         if self.used > self.limit {
-            return Err(corrupt(
+            return Err(Attempt::OverBudget(corrupt(
                 self.what,
                 format!(
-                    "finding the end of the log verified more than {} bytes of meta and blobs \
-                     in a file of {}: the bytes after the last record hold record-shaped data \
-                     nested too deep to search",
-                    self.limit, self.len
+                    "finding the end of the log verified more than {BUDGET_FACTOR} times the \
+                     file's length plus {BUDGET_CONST} bytes of meta and blobs: the bytes after \
+                     the last record hold record-shaped data nested too deep to search"
                 ),
-            )
-            .into());
+            )));
         }
         Ok(())
     }
@@ -435,12 +472,12 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
 
     /// Read and verify the record at `at`, charging its meta.
     fn framed(&mut self, at: u64) -> std::result::Result<Option<Framed>, Attempt> {
-        let Some(frame) = read_frame(self.r, at, self.len).map_err(|e| io_err(self.what, e))?
+        let Some(frame) = read_frame(self.r, at, self.len).map_err(|e| read_err(self.what, e))?
         else {
             return Ok(None);
         };
         self.charge(frame.verified_len())?;
-        Ok(frame.verify(self.r).map_err(|e| io_err(self.what, e))?)
+        frame.verify(self.r).map_err(|e| read_err(self.what, e))
     }
 
     /// The little-endian `u32` or `u64` (`n` = 4 or 8) at `at`, from the
@@ -455,7 +492,7 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
             let mut buf = vec![0u8; (hi - lo) as usize];
             self.r
                 .read_exact_at(&mut buf, lo)
-                .map_err(|e| io_err(self.what, e))?;
+                .map_err(|e| read_err(self.what, e))?;
             self.chunk = (lo, buf);
         }
         let (lo, buf) = &self.chunk;
@@ -709,7 +746,7 @@ fn blobs_check<R: ReadAt + ?Sized>(
         s.charge(u64::from(b.len))?;
         buf.resize(b.len as usize, 0);
         s.r.read_exact_at(&mut buf, f.body_start() + b.offset)
-            .map_err(|e| io_err(s.what, e))?;
+            .map_err(|e| read_err(s.what, e))?;
         if crc32c::crc32c(&buf) != b.crc {
             return Ok(false);
         }
@@ -740,7 +777,9 @@ fn decode_or_fail(what: &str, f: &Framed) -> Result<(Decoded, bool)> {
 /// cannot decode, now the newest that survives, or a record half read. The
 /// next attempt reads a length that holds the newer index, and finds a
 /// different log or a different error; a file that is only appended to
-/// gives the same error again.
+/// gives the same error again. The search budget's `Corrupt`
+/// (`Attempt::OverBudget`) is not subject to the equal-error rule: it is
+/// reported only when the length has not changed, and restarts otherwise.
 fn attempt<R: ReadAt + ?Sized>(
     r: &R,
     what: &str,
@@ -760,6 +799,17 @@ fn attempt<R: ReadAt + ?Sized>(
                 Err(Attempt::Failed(e))
             } else {
                 *prev = Some(key);
+                Err(Attempt::Restart { len: now, last: 0 })
+            }
+        }
+        // Not subject to the equal-error rule: a record still being
+        // written can hold record-shaped bytes that exceed the budget on
+        // every attempt while it grows.
+        Err(Attempt::OverBudget(e)) => {
+            let now = r.len_now().map_err(|e| io_err(what, e))?;
+            if now == len {
+                Err(Attempt::Failed(e))
+            } else {
                 Err(Attempt::Restart { len: now, last: 0 })
             }
         }
