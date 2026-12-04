@@ -302,12 +302,11 @@ impl ArchivePublisher {
     /// none), only after a reconnect with [`catching_up`](Self::catching_up),
     /// because the seal moves the watermark past the cursor. A seal leaves the row live when the encoder returns no
     /// segment or one that ends before the row, and deletes it without sealing
-    /// it when the segment starts after it. A `seal` or `seal_capped` the
-    /// encoder refuses stops the writer for every source: the row stays live,
-    /// every `SourceWriter` call that reaches the writer after that returns the
-    /// encoder's error, and the row is removed with
-    /// `ArchiveMut::discard_live_rows` after `Writer::join`. An oversized
-    /// segment on version 1 is removed by evicting it.
+    /// it when the segment starts after it. A `seal` or `seal_capped` whose
+    /// encoder returns an error for the row's stream is deferred: the row stays
+    /// live, `SourceWriter::deferred_seals` counts the attempt, and the row is
+    /// removed with `SourceWriter::discard_live_rows`. An oversized segment on
+    /// version 1 is removed by evicting it.
     pub fn next(&mut self, db: &Archive) -> Result<Vec<Frame>> {
         // A call that fails returns no frames, so it must not move any cursor
         // either: the frames it built for earlier sources, and the index and

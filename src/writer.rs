@@ -280,8 +280,9 @@ type ErrorSlot = Arc<Mutex<Option<Arc<Error>>>>;
 /// never, and read only when a caller asks.
 type ShadowCounts = Arc<Mutex<BTreeMap<i64, Dropped>>>;
 
-/// One source's out-of-order drops.
-#[derive(Clone, Copy, Default)]
+/// One source's drops: rows out of order, ticks whose commit failed, and
+/// seals deferred.
+#[derive(Clone, Default)]
 struct Dropped {
     /// WAL rows; [`SourceWriter::dropped_out_of_order`].
     rows: u64,
@@ -290,6 +291,51 @@ struct Dropped {
     /// A replicated copy's source the writer dropped something for, and
     /// whose later writes it refuses; [`SourceWriter::poisoned`].
     poisoned: bool,
+    /// Ticks carrying rows of this source whose commit failed after
+    /// retries; [`SourceWriter::dropped_ticks`].
+    ticks: u64,
+    /// Per stream, the seals deferred since the stream last sealed;
+    /// [`SourceWriter::deferred_seals`].
+    deferred_seals: BTreeMap<String, u64>,
+}
+
+/// Count a dropped tick against every source it carried rows for.
+fn count_dropped_tick(shadowed: &ShadowCounts, ticks: &[(i64, Vec<WalRow>)]) {
+    if let Ok(mut counts) = shadowed.lock() {
+        let sources: BTreeSet<i64> = ticks.iter().map(|(id, _)| *id).collect();
+        for id in sources {
+            counts.entry(id).or_default().ticks += 1;
+        }
+    }
+}
+
+/// Count a deferred seal of each of `streams`.
+fn count_deferred_seals<'s>(
+    shadowed: &ShadowCounts,
+    source_id: i64,
+    streams: impl IntoIterator<Item = &'s String>,
+) {
+    if let Ok(mut counts) = shadowed.lock() {
+        let pending = &mut counts.entry(source_id).or_default().deferred_seals;
+        for stream in streams {
+            *pending.entry(stream.clone()).or_default() += 1;
+        }
+    }
+}
+
+/// Clear the deferred-seal count of each of `streams`, which sealed.
+fn clear_deferred_seals<'s>(
+    shadowed: &ShadowCounts,
+    source_id: i64,
+    streams: impl IntoIterator<Item = &'s String>,
+) {
+    if let Ok(mut counts) = shadowed.lock() {
+        if let Some(d) = counts.get_mut(&source_id) {
+            for stream in streams {
+                d.deferred_seals.remove(stream);
+            }
+        }
+    }
 }
 
 /// What a [`Msg::SyncStream`] did, in rows.
@@ -361,6 +407,10 @@ pub struct Writer {
     /// The encoder's [`version`](SegmentEncoder::version), copied before the
     /// encoder moves to the writer thread.
     encoder_version: Option<String>,
+    /// The sources the archive holds: those in the file when it opened,
+    /// and each `add_source` since. `wal_tick` refuses a tick naming any
+    /// other before handing it to the writer thread.
+    sources: BTreeSet<i64>,
 }
 
 impl Writer {
@@ -496,6 +546,16 @@ impl Writer {
         // thread against a single write lock, so a deeper queue would only
         // move the wait, and one source falling behind SHOULD apply
         // backpressure to the shared append loop rather than growing a buffer.
+        let sources = match db.read_sources() {
+            Ok(rows) => rows.into_iter().map(|s| s.id).collect(),
+            Err(e) => {
+                drop(db);
+                if created {
+                    Archive::remove_archive(path);
+                }
+                return Err(e);
+            }
+        };
         let (tx, rx) = sync_channel(1);
         let err: ErrorSlot = Arc::new(Mutex::new(None));
         let thread_err = Arc::clone(&err);
@@ -534,6 +594,7 @@ impl Writer {
             err,
             shadowed,
             encoder_version,
+            sources,
         })
     }
 
@@ -600,6 +661,7 @@ impl Writer {
             // The writer died between accepting the message and replying.
             Err(_) => return Err(self.take_error()),
         };
+        self.sources.insert(source_id);
         Ok(SourceWriter {
             tx: tx.clone(),
             source_id,
@@ -844,14 +906,18 @@ impl Writer {
     ///
     /// The multi-source counterpart to [`SourceWriter::wal`]. Each
     /// source's rows come from the caller's staging; this hands them
-    /// over together so the archive pays one commit — one fsync at
-    /// `synchronous=FULL` — per tick rather than one per endpoint.
+    /// over together so the archive pays one commit, and one sync, per tick
+    /// rather than one per endpoint.
     ///
     /// The hand-off is a blocking send on a
     /// bound-1 channel from inside the append, so a per-source commit
     /// put a linear-in-endpoint-count fsync bill on the loop that has to keep
     /// up with the sampling interval. `seal_batch` already refused exactly this
     /// trade within one source; this is the same argument across them.
+    ///
+    /// The tick commits for every source in it or for none. A tick naming a
+    /// source the archive does not hold returns an error naming it, and
+    /// nothing in the tick is written.
     ///
     /// An empty batch does not send: it still checks the writer is alive, so a
     /// tick where nothing advanced cannot mask a dead writer.
@@ -862,6 +928,14 @@ impl Writer {
             .collect();
         if ticks.is_empty() {
             return self.check_alive();
+        }
+        // The whole tick or none of it: a tick naming a source the archive
+        // does not hold is refused here, and no source's rows are written.
+        if let Some((unknown, _)) = ticks.iter().find(|(id, _)| !self.sources.contains(id)) {
+            return Err(Error::Message(format!(
+                "the tick names source {unknown}, which the archive does not hold; \
+                 nothing in the tick was written"
+            )));
         }
         let Some(tx) = self.tx.as_ref() else {
             return Err("the archive writer thread has already been joined".into());
@@ -1102,11 +1176,38 @@ impl SourceWriter {
         self.dropped().caller_rows
     }
 
+    /// How many ticks carrying rows of this source have been dropped
+    /// because their commit failed after the writer's retries.
+    ///
+    /// An acknowledged append is not yet durable: a tick is committed on the
+    /// writer thread after the call returns, and a commit that keeps failing
+    /// (a disk returning `EIO`, a full filesystem) is dropped and counted
+    /// here. The writer stops after 30 dropped commits in a row; only a
+    /// tick that commits resets that run. A tick naming several sources
+    /// counts once for each. Read it after a [`sync`](Self::sync) for a
+    /// count that includes everything handed over so far.
+    pub fn dropped_ticks(&self) -> u64 {
+        self.dropped().ticks
+    }
+
+    /// Per stream of this source, how many seals have been deferred since
+    /// the stream last sealed.
+    ///
+    /// A seal is deferred when its commit fails after the writer's retries,
+    /// or when the encoder returns an error for the stream. The stream's
+    /// rows stay live, and seal with the next seal that names the stream; a
+    /// seal that commits removes the stream from the map. The other streams
+    /// of a batch seal whatever the encoder does with one of them. A count
+    /// that keeps rising is a seal that will not succeed.
+    pub fn deferred_seals(&self) -> BTreeMap<String, u64> {
+        self.dropped().deferred_seals
+    }
+
     fn dropped(&self) -> Dropped {
         self.shadowed
             .lock()
             .ok()
-            .and_then(|c| c.get(&self.source_id).copied())
+            .and_then(|c| c.get(&self.source_id).cloned())
             .unwrap_or_default()
     }
 
@@ -1646,6 +1747,20 @@ const RETRY_BACKOFF: [Duration; 3] = [
 /// errors to stay up is worse than one that stops.
 const MAX_CONSECUTIVE_DROPPED_TICKS: u32 = 30;
 
+/// Run `op`, which calls the caller's code on the writer thread (a stream
+/// filter, a caller-row floor), and return a panic in it as an error that
+/// names the panic. Without this the panic ends the writer thread, and every
+/// handle reports only that the writer is gone. A panic inside a
+/// transaction's closure drops the transaction, so nothing is written.
+fn guarded<T>(what: &str, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(op)).unwrap_or_else(|payload| {
+        Err(Error::Message(format!(
+            "{what} failed: the caller's closure panicked: {}",
+            crate::segment::panic_message(&*payload)
+        )))
+    })
+}
+
 /// Run `op`, retrying on a retryable failure per [`RETRY_BACKOFF`]. Any other
 /// failure — and a retryable one that outlasts the schedule — is returned as
 /// is, for the caller to classify.
@@ -1671,9 +1786,6 @@ fn with_retries<T>(what: &str, mut op: impl FnMut() -> Result<T>) -> Result<T> {
 #[derive(Default)]
 struct WriterHealth {
     consecutive_dropped: u32,
-    /// Sources already warned about for a colliding tick, so a producer that
-    /// repeats a timestamp every tick does not log every tick.
-    warned_collisions: BTreeSet<i64>,
     /// Likewise for a resumed source whose rows fall at or before its floor.
     warned_floors: BTreeSet<i64>,
     /// Streams already warned about for an out-of-order append, so a
@@ -1730,6 +1842,9 @@ impl CallerFloor {
 }
 
 impl WriterHealth {
+    /// A tick committed. Only a tick ends a run of dropped ticks: a clock
+    /// offset or caller rows committing between failed ticks says nothing
+    /// about whether ticks can land.
     fn committed(&mut self) {
         self.consecutive_dropped = 0;
     }
@@ -1977,48 +2092,19 @@ fn commit_tick(
     if ticks.is_empty() {
         return Ok(());
     }
+    // One commit for the whole tick, every source's rows in it (FORMAT-v6.md
+    // §6): a tick lands for every source or for none. A tick naming a source
+    // the archive does not hold is refused before anything is written, and
+    // stops the writer with an error naming the source.
     match with_retries("committing a tick", || db.insert_wal_rows_batch(ticks)) {
         Ok(()) => {
             advance(newest, ticks);
             health.committed();
             Ok(())
         }
-        Err(e) if e.is_constraint() => {
-            let mut any = false;
-            for (source_id, rows) in ticks {
-                match with_retries("committing a source's tick", || {
-                    db.insert_wal_rows(*source_id, rows)
-                }) {
-                    Ok(()) => {
-                        any = true;
-                        advance(newest, std::slice::from_ref(&(*source_id, rows.clone())));
-                    }
-                    Err(e) if e.is_constraint() => {
-                        if replicas.contains(source_id) {
-                            poison(shadowed, *source_id);
-                        }
-                        if health.warned_collisions.insert(*source_id) {
-                            warn!(
-                                "source {source_id}: a tick was dropped because its rows \
-                                 collide with rows already committed ({e}); later collisions \
-                                 for this source are not logged"
-                            );
-                        }
-                    }
-                    Err(e) if e.is_retryable() => {
-                        poison_replicas(std::slice::from_ref(&(*source_id, Vec::new())));
-                        health.dropped(e)?
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            if any {
-                health.committed();
-            }
-            Ok(())
-        }
         Err(e) if e.is_retryable() => {
             poison_replicas(ticks);
+            count_dropped_tick(shadowed, ticks);
             health.dropped(e)
         }
         Err(e) => Err(e),
@@ -2445,7 +2531,9 @@ fn writer_loop(
                 // and go out with the next batch that seals those streams,
                 // or with the retry the next `Evict` makes first.
                 // Nothing has to be undone — `seq` is advanced only by a
-                // commit. An encoder failure is not retried: it will recur.
+                // commit. An encoder that returns an error for a stream is not
+                // retried, since it will recur: that stream is deferred and
+                // counted, and the batch's other streams seal.
                 match with_retries("sealing a segment batch", || {
                     seal_batch(
                         db,
@@ -2457,12 +2545,23 @@ fn writer_loop(
                         encoder,
                     )
                 }) {
-                    Ok(()) => {
+                    Ok(refused) => {
+                        for (stream, e) in &refused {
+                            warn!(
+                                "seal of stream `{stream}` for source {source_id} deferred: \
+                                 {e}; its rows stay live and seal with the next seal of it"
+                            );
+                        }
+                        let refused: BTreeSet<&String> = refused.iter().map(|(s, _)| s).collect();
+                        let sealed: Vec<&String> =
+                            batch.iter().filter(|s| !refused.contains(s)).collect();
                         if let Some(pending) = deferred.get_mut(&source_id) {
-                            for stream in &batch {
-                                pending.remove(stream);
+                            for stream in &sealed {
+                                pending.remove(*stream);
                             }
                         }
+                        clear_deferred_seals(shadowed, source_id, sealed);
+                        count_deferred_seals(shadowed, source_id, refused);
                     }
                     Err(e) if e.is_retryable() => {
                         warn!(
@@ -2471,6 +2570,8 @@ fn writer_loop(
                              before the next retention pass",
                             batch.len()
                         );
+                        let named: BTreeSet<&String> = batch.iter().collect();
+                        count_deferred_seals(shadowed, source_id, named);
                         let pending = deferred.entry(source_id).or_default();
                         for stream in batch {
                             let cap = pending.entry(stream).or_insert(max_rows);
@@ -2627,6 +2728,7 @@ fn writer_loop(
                     &mut next_seq,
                     &mut watermarks,
                     encoder,
+                    shadowed,
                 );
                 if !unsealed.is_empty() {
                     warn!(
@@ -2640,17 +2742,25 @@ fn writer_loop(
                 // Retried like a tick or a seal: a failed write can clear
                 // (FORMAT-v6.md §6), and the commit either landed whole or
                 // left nothing.
-                let evicted = with_retries("retention", || match &streams {
-                    Some(keep) => match &floor {
-                        Some(floor) => db.evict_streams_before_with_floor(
-                            source_id, cutoff_ts, &**keep, &**floor,
-                        ),
-                        None => db.evict_streams_before(source_id, cutoff_ts, &**keep),
-                    },
-                    None => match &floor {
-                        Some(floor) => db.evict_before_with_floor(source_id, cutoff_ts, &**floor),
-                        None => db.evict_before(source_id, cutoff_ts),
-                    },
+                //
+                // The stream filter and the floor are the caller's code. A
+                // panic in either is caught, nothing is written, and the
+                // caller's `evict` call returns an error naming the panic.
+                let evicted = guarded("retention", || {
+                    with_retries("retention", || match &streams {
+                        Some(keep) => match &floor {
+                            Some(floor) => db.evict_streams_before_with_floor(
+                                source_id, cutoff_ts, &**keep, &**floor,
+                            ),
+                            None => db.evict_streams_before(source_id, cutoff_ts, &**keep),
+                        },
+                        None => match &floor {
+                            Some(floor) => {
+                                db.evict_before_with_floor(source_id, cutoff_ts, &**floor)
+                            }
+                            None => db.evict_before(source_id, cutoff_ts),
+                        },
+                    })
                 });
                 if let Ok(e) = &evicted {
                     if e.kept_live_rows > 0 {
@@ -2700,16 +2810,26 @@ fn writer_loop(
                 reply,
             }) => {
                 // Never fatal, as a failed retention pass is not: the caller
-                // has the error and the rows are still there.
-                let discarded = with_retries("discarding live rows", || {
-                    db.discard_live_rows(source_id, &*streams)
-                });
-                // A deferred seal of a discarded stream would find no live
-                // rows, and warn about it if the stream never sealed.
-                if discarded.is_ok() {
+                // has the error and the rows are still there. A panic in the
+                // caller's filter is caught as in `Evict`.
+                let discarded = guarded("discarding live rows", || {
+                    let n = with_retries("discarding live rows", || {
+                        db.discard_live_rows(source_id, &*streams)
+                    })?;
+                    // A deferred seal of a discarded stream would find no
+                    // live rows, and warn about it if the stream never
+                    // sealed.
                     if let Some(pending) = deferred.get_mut(&source_id) {
                         pending.retain(|stream, _| !streams(stream));
                     }
+                    if let Ok(mut counts) = shadowed.lock() {
+                        if let Some(d) = counts.get_mut(&source_id) {
+                            d.deferred_seals.retain(|stream, _| !streams(stream));
+                        }
+                    }
+                    Ok(n)
+                });
+                if discarded.is_ok() {
                     refresh_newest(db, &mut newest, source_id, "discarding live rows");
                 }
                 let _ = reply.send(discarded);
@@ -2774,7 +2894,8 @@ fn writer_loop(
                 match with_retries("committing a clock offset", || {
                     db.transaction(|tx| tx.insert_clock_offset(source_id, ts, offset_ns))
                 }) {
-                    Ok(()) => health.committed(),
+                    // Only a tick that commits ends a run of dropped ticks.
+                    Ok(()) => {}
                     Err(e) if e.is_retryable() => health.dropped(e)?,
                     Err(e) => return Err(e),
                 }
@@ -2839,7 +2960,6 @@ fn writer_loop(
                     db.insert_caller_rows(source_id, &stream, &rows)
                 }) {
                     Ok(()) => {
-                        health.committed();
                         let newest = rows.iter().map(|r| r.ts).max().expect("not empty");
                         caller_floors.insert((source_id, stream), floor.after(newest));
                     }
@@ -3028,6 +3148,7 @@ fn retry_deferred_seals(
     next_seq: &mut BTreeMap<(i64, String), u64>,
     watermarks: &mut BTreeMap<i64, BTreeMap<String, i64>>,
     encoder: &(dyn SegmentEncoder + Send),
+    shadowed: &ShadowCounts,
 ) -> BTreeSet<String> {
     let Some(listed) = deferred.remove(&source_id) else {
         return BTreeSet::new();
@@ -3049,14 +3170,28 @@ fn retry_deferred_seals(
                 encoder,
             )
         }) {
-            Ok(()) => {}
+            Ok(refused) if refused.is_empty() => {
+                clear_deferred_seals(shadowed, source_id, [&stream]);
+            }
+            Ok(refused) => {
+                let (_, e) = &refused[0];
+                count_deferred_seals(shadowed, source_id, [&stream]);
+                warn!(
+                    "sealing deferred stream `{stream}` of source {source_id} before retention \
+                     failed ({e}); its segments are evicted and its live rows are kept"
+                );
+            }
             Err(e) if e.is_retryable() => {
+                count_deferred_seals(shadowed, source_id, [&stream]);
                 still.insert(stream, cap);
             }
-            Err(e) => warn!(
-                "sealing deferred stream `{stream}` of source {source_id} before retention \
-                 failed ({e}); its segments are evicted and its live rows are kept"
-            ),
+            Err(e) => {
+                count_deferred_seals(shadowed, source_id, [&stream]);
+                warn!(
+                    "sealing deferred stream `{stream}` of source {source_id} before retention \
+                     failed ({e}); its segments are evicted and its live rows are kept"
+                )
+            }
         }
     }
     let streams = still.keys().cloned().collect();
@@ -3395,7 +3530,17 @@ fn seal_batch(
     batch: Vec<String>,
     max_rows: usize,
     encoder: &(dyn SegmentEncoder + Send),
-) -> Result<()> {
+) -> Result<Vec<(String, Error)>> {
+    // A stream named twice is sealed once: a second pass would encode the
+    // same rows at the same `seq`, and §5.2 refuses the second `Segment`.
+    let mut named = BTreeSet::new();
+    let batch: Vec<String> = batch
+        .into_iter()
+        .filter(|s| named.insert(s.clone()))
+        .collect();
+    // Streams whose encoder returned an error. Each is left out of the
+    // commit, its rows stay live, and the other streams seal.
+    let mut refused: Vec<(String, Error)> = Vec::new();
     // Read and encode BEFORE the transaction opens. Both are proportional to
     // segment size and would hold the write lock for their whole duration.
     //
@@ -3436,7 +3581,14 @@ fn seal_batch(
         // Split into parts of at most `max_rows`, each its own segment; see
         // `split_seal`.
         let ctx = EncodeContext::new(source_id, &stream).with_source_uuid(uuid.as_deref());
-        let parts = split_seal(encoder, &ctx, &rows, max_rows)?;
+        let parts = match split_seal(encoder, &ctx, &rows, max_rows) {
+            Ok(parts) => parts,
+            Err(e) if is_encoder_refusal(&e) => {
+                refused.push((stream, e));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let Some(tail) = parts.last() else {
             continue;
         };
@@ -3529,7 +3681,15 @@ fn seal_batch(
             .or_default()
             .insert(e.stream.clone(), e.meta.last_ts);
     }
-    Ok(())
+    Ok(refused)
+}
+
+/// Whether `e` is an encoder returning an error, which defers its stream's
+/// seal. A panicking encoder, and a segment that breaks the encoder
+/// contract, are not: those stop the writer.
+fn is_encoder_refusal(e: &Error) -> bool {
+    matches!(e, Error::Encoder { source, .. }
+        if source.downcast_ref::<crate::segment::EncoderPanicked>().is_none())
 }
 
 /// One part of a stream's seal, numbered and cataloged.

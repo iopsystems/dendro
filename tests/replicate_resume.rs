@@ -1845,9 +1845,8 @@ fn an_oversized_row_on_an_unshipped_stream_is_cleared_by_sealing_it() {
 }
 
 /// A seal the encoder refuses leaves the oversized row live, so `next` keeps
-/// failing. The writer has stopped, so its `discard_live_rows` returns the
-/// encoder's error; after the join, `ArchiveMut::discard_live_rows` removes
-/// the row and `next` succeeds.
+/// failing. The seal is deferred and counted, and the writer stays up, so
+/// its `discard_live_rows` removes the row and `next` succeeds.
 #[test]
 fn an_oversized_row_the_encoder_refuses_to_seal_stays_live() {
     let dir = tempfile::tempdir().unwrap();
@@ -1864,8 +1863,11 @@ fn an_oversized_row_the_encoder_refuses_to_seal_stays_live() {
     assert!(err.contains("a row makes a"), "{err}");
 
     origin.w.seal(vec!["s".to_string()]).unwrap();
-    let refused = origin.w.sync().unwrap_err().to_string();
-    assert!(refused.contains("do not encode"), "{refused}");
+    origin.w.sync().unwrap();
+    assert_eq!(
+        origin.w.deferred_seals(),
+        BTreeMap::from([("s".to_string(), 1)])
+    );
     let db = Archive::open(&o).unwrap();
     let id = db.read_sources().unwrap()[0].id;
     let live: Vec<i64> = db.live_wal(id, "s").unwrap().iter().map(|r| r.ts).collect();
@@ -1874,22 +1876,19 @@ fn an_oversized_row_the_encoder_refuses_to_seal_stays_live() {
     let err = poll_error(&mut link, &o);
     assert!(err.contains("a row makes a"), "{err}");
 
-    let mut w = origin.w;
-    let stopped = w
-        .discard_live_rows(Box::new(|s: &str| s == "s"))
-        .unwrap_err()
-        .to_string();
-    assert!(stopped.contains("do not encode"), "{stopped}");
-    drop(w);
-    let mut archive = origin.archive;
-    assert!(archive.join().is_err());
-
-    let mut db = ArchiveMut::open(&o).unwrap();
-    assert_eq!(db.discard_live_rows(id, &|s: &str| s == "s").unwrap(), 1);
-    drop(db);
+    assert_eq!(
+        origin
+            .w
+            .discard_live_rows(Box::new(|s: &str| s == "s"))
+            .unwrap(),
+        1
+    );
+    assert_eq!(origin.w.deferred_seals(), BTreeMap::new());
+    origin.w.sync().unwrap();
     let (_, frames) = link.poll(&o);
     assert!(shipped_rows(&frames, "s").is_empty());
     link.close();
+    origin.close();
 }
 
 /// An encoder whose rows depend on an earlier row, as metriken-storage's
