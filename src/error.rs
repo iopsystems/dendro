@@ -197,8 +197,11 @@ pub enum Error {
     /// wrote a newer index (FORMAT-v6.md §4.2, §12.3): each of the open's
     /// four attempts restarted, and the file's length or last record
     /// differed between the last two. A writer appending while the open
-    /// runs does not by itself cause a restart. Retryable: open or refresh
-    /// again.
+    /// runs causes a restart only when an attempt meets a `Corrupt` or
+    /// `UnsupportedFeature` error and the file has grown since it read the
+    /// length; the next attempt that meets the same error reports it
+    /// instead of restarting again (FORMAT-v6.md §4.2 "Errors and the
+    /// length"). Retryable: open or refresh again.
     Evicted {
         /// The file.
         what: String,

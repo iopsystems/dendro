@@ -405,8 +405,8 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
    file's and continue the search before it. An `Index` is another file's
    when its `Archive.file_uuid` is not the header's, or its
    `Archive.index_offset` is not the offset it was read at (a copy inside a
-   blob). When the meta does not decode, the `Archive` section alone
-   decides: open finds it by stepping over the sections before it by their
+   blob). When the meta does not decode, only the `Archive` section is
+   decoded: open finds it by stepping over the sections before it by their
    `len`, whatever their code, and decodes only its fields. If it names the
    header's `file_uuid` and the offset the index was read at, the index is
    this file's and its error is kept; set the candidate aside, not as
@@ -450,18 +450,29 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
 6. Say the log ends at E, before the file length L this attempt read in
    step 2. Read the length again. If it is still L, the log ends at E. If
    it differs, read the 40-byte head at E against the new length. The log
-   ends at E when that head's `sync` matches, its `number` is one more than
-   the log's last record's, it is an `Index` or names the log's index, and
-   E plus its `record_len` is past L. Otherwise restart at step 2.
+   ends at E when that head's `sync` matches and E plus its `record_len`
+   is past L. Otherwise restart at step 2.
    - Why the restart: a writer punches records below L only after it has
      written a newer index past L (§10.2), so the file has grown. Records
      punched before the search read them leave an older log that checks,
      ends early and sets nothing aside.
-   - Why a head reaching past L ends the log: that record was being
-     written when L was read, so no record of the log lay between E and L,
-     and the log read was the file's log when L was read. This is the
-     common case for a reader that overlaps an append: the length it read
-     cut the record the writer was writing.
+   - Why a head reaching past L ends the log: the record at E is the log's
+     next record and reaches past L, so it was being written when L was
+     read, or the writer truncated the file back to E after L was read and
+     wrote a longer record there. In the common case the length the reader
+     read cut the record the writer was writing: no record of the log lay
+     between E and L, and the log read was the file's log when L was read.
+     The other case follows a failed append: the writer's write or sync of
+     a record X at E returned an error, the reader read L as the end of X,
+     and the writer truncated back to E and appended a larger record. X was
+     never reported as committed. In both cases the log read was the
+     file's log at some instant during the open, and nothing is truncated
+     wrongly.
+   - Why the head's `number` and `index_offset` are not checked: a writer
+     writes at E only when its log ends at E, and then writes the log's next
+     record, numbered one more than the log's last record and naming the
+     log's index or being an index. A punch writes nothing. So a head at E
+     that reaches past L is a writer's next record whatever else it holds.
    - Why the head alone is not enough: §10.3 keeps the partial block at the
      start of a punched run, so the head of a punched record can survive
      with the rest of the record zeroed. Such a record ended at or before L,
@@ -471,12 +482,20 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
 
 **Errors and the length.** An attempt that would fail with
 `Error::Corrupt` or `Error::UnsupportedFeature` reads the file's length
-again first. If it differs from the length read in step 2, restart at
-step 2 instead. A punch under the open follows a newer index past that
-length (§10.2), so the file has grown, and what the attempt found may be
-what the punch left: an older index this build cannot decode, now the
-newest that survives, or a record of the log half removed. On a file whose
-length does not change, the error stands.
+again first. The error stands if the length is still the one read in
+step 2, or if the attempt before this one restarted on an equal error
+(the same variant and text). Otherwise restart at step 2. A punch under
+the open follows a newer index past that length (§10.2), so the file has
+grown, and what the attempt found may be what the punch left: an older
+index this build cannot decode, now the newest that survives, or a record
+of the log half removed. The next attempt reads a length that holds the
+newer index, so it finds that index's log or a different error. On a file
+a writer only appends to, the next attempt finds the same error, which
+then stands. The residual case: a writer that
+punches under two consecutive attempts, each time down to the same
+undecodable record, makes the open report that record's error. Only a
+reader meets this rule: a writer holds the lock (§8.1), so no other
+process changes the length while it opens.
 
 **Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
 §12.3) if the file's size or the candidate's offset differs between the
@@ -529,7 +548,10 @@ log's: it stores an offset other than the one it sits at (step 3).
   taken for bytes inside a blob (step 3), and open may return an older
   log that survived a punch; the writer would truncate after it. Its
   `meta_crc` checks, so only a writer that wrote a malformed `Archive`
-  section, or malformed section framing before it, produces it.
+  section, or malformed section framing before it, produces it. A later
+  6.x cannot produce it with a head flag that changes how an index's meta
+  is laid out (compressed meta, say): §14.6 makes such a change version 7,
+  which this build refuses at the header (step 1).
 - For a reader only: step 6 compares lengths, so it misses a punch that
   leaves the length where the reader read it. The reader reads a length L that includes a
   failed append's or a crashed writer's tail; the next writer truncates
@@ -1760,6 +1782,14 @@ A change an older reader would misread uses a high-bit code: the older reader
 refuses the archive by name instead of misreading it. Anything else, a change
 to framing or to an existing field's meaning, is version 7, and ships as
 v6 did (§14): a reader for the previous version and a copy-forward.
+
+One case of this is named because a flag could otherwise express it: a head
+flag, or any other change, that alters how an `Index` record's section
+framing (`section_count` and each section's `code` and `len`) or its
+`Archive` section is laid out is version 7. Open finds and decodes the
+`Archive` section of an index it cannot otherwise decode by the 6.0 layout,
+whatever the head flags (§4.2 step 3), and a different layout there would
+make it set this file's newest index aside as bytes inside a blob.
 
 ## 15. Audit requirements, and where this draft meets them
 

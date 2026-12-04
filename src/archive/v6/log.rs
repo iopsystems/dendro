@@ -250,8 +250,9 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
     let result = (|| {
         let (header_rec, header, header_extra) = read_header(r, what)?;
         let mut seen: Vec<(u64, u64)> = Vec::new();
+        let mut prev = None;
         loop {
-            match attempt(r, what, &header_rec, &header, &mut counts) {
+            match attempt(r, what, &header_rec, &header, &mut counts, &mut prev) {
                 Ok(mut opened) => {
                     opened.header_extra = header_extra;
                     return Ok(opened);
@@ -501,7 +502,7 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
     }
 
     /// Step 3: what the index at `at` is. When its meta does not decode,
-    /// its `Archive` section alone decides: if that names this file and
+    /// only its `Archive` section is decoded: if that names this file and
     /// `at`, it is this file's index and the decode error is kept for open
     /// to report; otherwise it is bytes inside a blob, set aside as another
     /// file's.
@@ -657,17 +658,17 @@ fn unreadable_index<R: ReadAt + ?Sized>(s: &mut Search<'_, R>, failed: &[Failed]
 
 /// Whether the log in `opened`, which ends before `len`, the length the
 /// attempt read, ends where a record was being written when `len` was
-/// read (§4.2 step 6): the bytes at its end, read against the length now,
-/// are a head numbered one more than its last record, naming its index at
-/// `index_at` or being an index, of a record that reaches past `len`. The
-/// head of a record that ended at or before `len` can survive a punch
+/// read, or was written after it (§4.2 step 6): the bytes at its end, read
+/// against the length now, are a head of a record that reaches past `len`.
+/// The head of a record that ended at or before `len` can survive a punch
 /// (§10.3 keeps the partial block at the start of a punched run), so a head
 /// alone does not show that the record was being written; its length does.
+/// The head's number and `index_offset` are not checked: a writer writes at
+/// the log's end only the log's next record, and a punch writes nothing.
 fn being_written<R: ReadAt + ?Sized>(
     r: &R,
     what: &str,
     opened: &Opened,
-    index_at: u64,
     len: u64,
     now: u64,
 ) -> std::result::Result<bool, Attempt> {
@@ -689,9 +690,7 @@ fn being_written<R: ReadAt + ?Sized>(
     let Some(layout) = Layout::of(head.meta_len, head.body_len) else {
         return Ok(false);
     };
-    Ok(opened.last_number.checked_add(1) == Some(head.number)
-        && (head.kind == Kind::Index as u8 || head.index_offset == index_at)
-        && at.checked_add(layout.record_len).is_none_or(|e| e > len))
+    Ok(at.checked_add(layout.record_len).is_none_or(|e| e > len))
 }
 
 /// Read every blob of a commit's body and check its CRC (§2.4: the final
@@ -732,26 +731,35 @@ fn decode_or_fail(what: &str, f: &Framed) -> Result<(Decoded, bool)> {
 }
 
 /// One attempt at §4.2 steps 2 to 6. A `Corrupt` or `UnsupportedFeature`
-/// it finds is reported only if the file's length is still the length the
-/// attempt read; otherwise the attempt restarts. A punch under the open
-/// follows a newer index past that length (§10.2), so the file has grown,
-/// and what the attempt found may be what the punch left: an older index
-/// this build cannot decode, now the newest that survives, or a record
-/// half read.
+/// it finds is reported if the file's length is still the length the
+/// attempt read, or if the attempt before this one restarted on an equal
+/// error (same variant and text; `prev` holds it). Otherwise the attempt
+/// stores the error in `prev` and restarts. A punch under the open follows
+/// a newer index past that length (§10.2), so the file has grown, and what
+/// the attempt found may be what the punch left: an older index this build
+/// cannot decode, now the newest that survives, or a record half read. The
+/// next attempt reads a length that holds the newer index, and finds a
+/// different log or a different error; a file that is only appended to
+/// gives the same error again.
 fn attempt<R: ReadAt + ?Sized>(
     r: &R,
     what: &str,
     header_rec: &Framed,
     header: &HeaderMeta,
     counts: &mut Counts,
+    prev: &mut Option<(std::mem::Discriminant<Error>, String)>,
 ) -> std::result::Result<Opened, Attempt> {
     let len = r.len_now().map_err(|e| io_err(what, e))?;
-    match attempt_at(r, what, header_rec, header, counts, len) {
+    let result = attempt_at(r, what, header_rec, header, counts, len);
+    let last = prev.take();
+    match result {
         Err(Attempt::Failed(e @ (Error::Corrupt { .. } | Error::UnsupportedFeature { .. }))) => {
             let now = r.len_now().map_err(|e| io_err(what, e))?;
-            if now == len {
+            let key = (std::mem::discriminant(&e), e.to_string());
+            if now == len || last.as_ref() == Some(&key) {
                 Err(Attempt::Failed(e))
             } else {
+                *prev = Some(key);
                 Err(Attempt::Restart { len: now, last: 0 })
             }
         }
@@ -884,13 +892,14 @@ fn attempt_at<R: ReadAt + ?Sized>(
         // search read them leave a log that ends before that length and
         // checks, with nothing set aside. So a log that ends before the
         // length read, in a file whose length has since changed, restarts,
-        // unless the bytes at its end are the head of the log's next record
-        // reaching past the length read: that record was being written when
-        // the length was read, so no record of the log lay between its end
-        // and that length.
+        // unless the bytes at its end are the head of a record reaching past
+        // the length read: that record was being written when the length was
+        // read, or the writer truncated back to the log's end after a failed
+        // append and wrote it there. Either way the log read was the file's
+        // log at some instant during the open.
         if opened.end != len {
             let now = r.len_now().map_err(|e| io_err(what, e))?;
-            if now != len && !being_written(r, what, &opened, index_at, len, now)? {
+            if now != len && !being_written(r, what, &opened, len, now)? {
                 return Err(Attempt::Restart {
                     len: now,
                     last: last.offset,

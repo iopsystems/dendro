@@ -2034,3 +2034,47 @@ fn a_reader_racing_a_punch_down_to_an_older_undecodable_index_restarts() {
         Err(e) => panic!("{e}"),
     }
 }
+
+/// A file whose newest index is written by `edit`, followed by `commits`
+/// commits, read through a [`Growing`] reader that reports more of the file
+/// on every `len_now`, as a writer still appending commits.
+fn open_while_appending_after(
+    edit: impl FnOnce(&mut Vec<u8>),
+    commits: u32,
+) -> crate::error::Result<log::Opened> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.write_index_with(edit).unwrap();
+    let base = w.end();
+    for id in 2..2 + commits {
+        w.commit(&[add_source(id)]).unwrap();
+    }
+    drop(w);
+    let bytes = std::fs::read(&path).unwrap();
+    let g = Growing {
+        bytes: &bytes,
+        at: std::cell::Cell::new(base),
+        step: 8,
+    };
+    log::open(&g, "growing")
+}
+
+// §4.2 "Errors and the length": the newest index holds a section this build
+// must understand, and a writer keeps appending commits after it, so the
+// length changes between every two reads. Two attempts in a row find the
+// same error, so open reports it as `UnsupportedFeature`, not `Evicted`.
+#[test]
+fn an_unsupported_newest_index_in_a_file_being_appended_to_is_an_unsupported_feature() {
+    let r = open_while_appending_after(add_required_section, 38);
+    assert!(matches!(r, Err(Error::UnsupportedFeature { .. })), "{r:?}");
+}
+
+// §4.2 "Errors and the length": as above with a malformed newest index.
+// Open reports `Corrupt`, not `Evicted`.
+#[test]
+fn a_malformed_newest_index_in_a_file_being_appended_to_is_corrupt() {
+    let r = open_while_appending_after(|m| claim_a_missing_section(m), 38);
+    assert!(matches!(r, Err(Error::Corrupt { .. })), "{r:?}");
+}
