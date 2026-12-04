@@ -78,16 +78,16 @@ fn segments(path: &Path, id: i64, stream: &str) -> Vec<(i64, i64)> {
         .collect()
 }
 
-/// The timestamps of `stream`'s WAL rows. A seal deletes the rows its
-/// segment holds, so these are the rows no segment holds.
+/// The timestamps of `stream`'s live rows, in the archive's one source. A
+/// seal retires the rows its segment holds, so these are the rows no
+/// segment holds.
 fn wal(path: &Path, stream: &str) -> Vec<i64> {
-    let conn = rusqlite::Connection::open(path).unwrap();
-    let mut stmt = conn
-        .prepare("SELECT ts FROM wal WHERE stream = ?1 ORDER BY ts")
-        .unwrap();
-    stmt.query_map([stream], |r| r.get(0))
+    let db = Archive::open(path).unwrap();
+    let id = db.read_sources().unwrap()[0].id;
+    db.read_wal(id, stream)
         .unwrap()
-        .map(Result::unwrap)
+        .iter()
+        .map(|r| r.ts)
         .collect()
 }
 
@@ -192,11 +192,11 @@ fn the_archive_spelling_discards_the_same_rows() {
     assert!(wal(&path, "bad").is_empty());
 }
 
-/// Rows at or before the stream's newest segment that are still in the WAL
-/// (an archive written before 0.8.0, or one assembled with `insert_segment`
-/// and `insert_wal_rows` directly, can hold them) are not live, and are kept.
+/// Rows inserted at or before the stream's newest segment are not live
+/// (FORMAT-v6.md §5.1), so a discard neither counts nor returns them; only
+/// the row past the segment goes.
 #[test]
-fn rows_a_segment_covers_that_are_still_in_the_wal_are_kept() {
+fn rows_a_segment_covers_are_not_live_and_not_counted() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("covered.dendro");
     let mut db = ArchiveMut::create(&path).unwrap();
@@ -218,7 +218,8 @@ fn rows_a_segment_covers_that_are_still_in_the_wal_are_kept() {
         &[row("bad", 1_000), row("bad", 2_000), row("bad", 3_000)],
     )
     .unwrap();
+    assert_eq!(wal(&path, "bad"), [3_000]);
     assert_eq!(db.discard_live_rows(id, &|s| s == "bad").unwrap(), 1);
     drop(db);
-    assert_eq!(wal(&path, "bad"), [1_000, 2_000]);
+    assert!(wal(&path, "bad").is_empty());
 }

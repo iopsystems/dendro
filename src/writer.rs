@@ -3260,11 +3260,12 @@ fn sync_stream(
             for (seq, _) in &removed {
                 tx.delete_segment(source_id, stream, *seq)?;
             }
-            // 2. Delete every WAL row of the stream: the rows above `at` are
-            // replaced, the live rows at or below it are sealed above or
-            // counted unsealable, and the rest are at or below `w1`, where a
-            // segment covers them.
-            tx.delete_wal_range(source_id, stream, None, None)?;
+            // 2. Retire every live row of the stream and set its floor to
+            // `w1`, the newest row a kept segment holds: the rows above `at`
+            // are replaced, and the live rows at or below it are sealed
+            // below or counted unsealable. The floor may go down, so the
+            // rows the publisher sends again above `at` are live.
+            tx.reset_stream(source_id, stream, w1)?;
             if let Some(segment) = &sealed {
                 tx.insert_segment_with_index(
                     source_id,

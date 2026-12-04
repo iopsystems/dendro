@@ -279,14 +279,11 @@ fn a_sync_seals_below_the_point_and_replaces_above_it() {
     assert_eq!(bound(&path), Some(7));
 }
 
-/// The stream bound the copy's file records, if any.
+/// The bound the copy's file records for stream `s`, if any.
 fn bound(path: &std::path::Path) -> Option<i64> {
-    use rusqlite::OptionalExtension;
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .query_row("SELECT ts FROM bounds WHERE kind = 0", [], |r| r.get(0))
-        .optional()
-        .unwrap()
+    let db = Archive::open(path).unwrap();
+    let id = db.read_sources().unwrap()[0].id;
+    db.stream_bound(id, "s").unwrap()
 }
 
 /// Every WAL row of `s` the file holds, live or not.
@@ -339,11 +336,7 @@ fn a_sync_below_the_watermark_deletes_whole_segments() {
     assert_eq!(held(&path), (vec![(1, 3), (4, 9)], vec![]));
 
     // The deleted rows' newest is recorded in the file's bounds.
-    let bound: i64 = rusqlite::Connection::open(&path)
-        .unwrap()
-        .query_row("SELECT ts FROM bounds WHERE kind = 0", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(bound, 6);
+    assert_eq!(bound(&path), Some(6));
 }
 
 /// A sync point inside one of the copy's segments is refused: a sync

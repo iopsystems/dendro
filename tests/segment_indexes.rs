@@ -231,7 +231,9 @@ fn an_index_and_its_segment_land_together_or_not_at_all() {
 
     for in_transaction in [false, true] {
         for k in 1..=calls {
-            let path = dir.path().join(format!("atomic-{in_transaction}-{k}.dendro"));
+            let path = dir
+                .path()
+                .join(format!("atomic-{in_transaction}-{k}.dendro"));
             let faults = Faults::new();
             let mut db = ArchiveMut::create_with_faults(&path, &faults).unwrap();
             let id = db.insert_source(&meta()).unwrap();
@@ -371,4 +373,3 @@ fn indexes_replaced_in_one_transaction_land_together() {
     );
     in_step(&path);
 }
-

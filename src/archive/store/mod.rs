@@ -936,6 +936,18 @@ impl Archive {
         )))
     }
 
+    /// The bound recorded for one stream: the newest row it held that a
+    /// deletion removed (FORMAT-v6.md §3.2, `Bound`), or `None`. A writer
+    /// resuming the source refuses rows at or below it.
+    pub fn stream_bound(&self, source_id: i64, stream: &str) -> Result<Option<i64>> {
+        let id = source_id_u32(source_id)?;
+        self.with(|c| {
+            c.bounds
+                .get(&(id, super::v6::ops::BOUND_STREAM, stream.to_string()))
+                .copied()
+        })
+    }
+
     /// A source's newest stream bound.
     #[cfg_attr(not(feature = "write"), allow(dead_code))]
     pub(crate) fn newest_bound(&self, source_id: i64) -> Result<Option<i64>> {

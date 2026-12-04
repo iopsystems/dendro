@@ -1088,6 +1088,28 @@ impl<'a> Transaction<'a> {
         Ok(removed)
     }
 
+    /// Set a stream's floor to `floor`, which may lower it, and retire
+    /// every live row of it, as a replicated `Sync` does (WIRE.md §4.7,
+    /// FORMAT-v6.md §5.1). Nothing is written for a stream the source does
+    /// not have.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn reset_stream(
+        &self,
+        source_id: i64,
+        stream: &str,
+        floor: Option<i64>,
+    ) -> Result<()> {
+        let id = self.source(source_id)?;
+        let Some(stream_id) = self.existing_stream(id, stream) else {
+            return Ok(());
+        };
+        self.push(Op::ResetStream {
+            source_id: id,
+            stream_id,
+            floor,
+        })
+    }
+
     /// A `ResetStream` of a stream to `floor`, then a `CarryRows` of its
     /// live rows that `keep` accepts.
     fn reset_keeping(
