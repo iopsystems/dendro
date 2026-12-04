@@ -348,7 +348,10 @@ Unknown sections follow the high-bit rule on `code`'s low byte. An index
 record has no body: everything is inline or a `ref` into an earlier record.
 Every section of the table below is present in every index; an index
 missing one is damaged (`Error::Corrupt`). A later 6.x may add sections
-(§14.6); it does not remove these.
+(§14.6); it does not remove these. `Archive` comes before the other
+sections of the table. A section a build does not know may come anywhere,
+before `Archive` included; open finds `Archive` by stepping over each
+section before it by its `len` (§4.2 step 3).
 
 | code | section | contents |
 |---|---|---|

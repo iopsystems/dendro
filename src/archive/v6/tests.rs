@@ -1961,3 +1961,38 @@ fn a_reader_racing_a_punch_that_keeps_the_first_head_restarts() {
         Err(e) => panic!("{e}"),
     }
 }
+
+// §4.2 step 3: as the torn-record tests above, with the index-shaped record
+// in the blob numbered two past the log's last record. An index names
+// itself, so it lies in the gap after the end of the log and meets every
+// other clause of "The end of the log"; only its `Archive` section, which
+// does not decode, shows it is not this file's index. The log ends before
+// the torn record.
+#[test]
+fn a_torn_record_holding_a_later_numbered_index_whose_meta_does_not_decode_ends_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (mut bytes, before, container, _) = with_container(&path, |_, number| {
+        encode(Kind::Index as u8, number + 1, 0, &[0xff; 8], &[])
+    });
+    zero_head(&path, &mut bytes, &container);
+    assert_log_ends_before(&path, &before, &container);
+}
+
+// §4.2 step 3: a torn record whose blob holds a copy of this file's index,
+// with a section this build must understand, numbered two past the log's
+// last record. Its `Archive` section names this file and the offset of the
+// index it copies, not the offset it sits at, so it is set aside as
+// another file's rather than reported.
+#[test]
+fn a_torn_record_holding_a_later_numbered_copy_of_an_unsupported_index_ends_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (mut bytes, before, container, _) = with_container(&path, |index_at, number| {
+        let bytes = std::fs::read(&path).unwrap();
+        let meta = with_required_section(&bytes, index_at);
+        encode(Kind::Index as u8, number + 1, 0, &meta, &[])
+    });
+    zero_head(&path, &mut bytes, &container);
+    assert_log_ends_before(&path, &before, &container);
+}
