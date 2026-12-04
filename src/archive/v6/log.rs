@@ -725,9 +725,6 @@ fn attempt<R: ReadAt + ?Sized>(
                     unreadable: s.unreadable.take(),
                 });
             }
-            if let Some(e) = s.unreadable.take() {
-                return Err(e.into());
-            }
             return Err(corrupt(
                 what,
                 "no record after the header leads back to an index; a file a writer \
