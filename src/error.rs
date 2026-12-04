@@ -193,8 +193,7 @@ pub enum Error {
         feature: String,
     },
 
-    /// The file changed under the open or read, and the records it was
-    /// using are gone. An open returns it after four attempts when the
+    /// The file changed under the open or read. An open returns it after four attempts when the
     /// file changed during the last one, or its length or last record
     /// differed between the last two (FORMAT-v6.md §4.2 "Restarts"). A
     /// read returns it when a blob fails its CRC and a refreshed view no

@@ -2442,3 +2442,64 @@ fn a_short_read_after_a_changed_attempt_is_evicted() {
     assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
     assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
 }
+
+// §4.2 step 6 under the same writer: each attempt reads a length that
+// holds a record still being appended, the forward read stops before it,
+// and by the time the length is read again the failed append was
+// truncated back. Every attempt is a changed attempt, so the open ends in
+// `Evicted`, not `Corrupt`.
+#[test]
+fn a_log_ending_early_during_every_attempt_on_a_changing_file_is_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let e = w.end() as usize;
+    w.commit(&[add_source(2)]).unwrap();
+    drop(w);
+    let mut full = std::fs::read(&path).unwrap();
+    // The second record does not check yet: its tail is not written.
+    let n = full.len();
+    full[n - 8..].fill(0);
+    let r = ShrinksDuringEachAttempt {
+        bytes: &full,
+        long: n as u64,
+        short: e as u64,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "step6");
+    assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
+    assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
+}
+
+// A changed attempt from the error rules (here the search bound, with the
+// length moving to `n + 64` during the third attempt) followed by a short
+// read on that unchanged length: the two compare by length alone as equal,
+// but the third proves a writer was active, so the open ends in `Evicted`
+// rather than reporting the read error.
+#[test]
+fn a_short_read_after_a_changed_error_attempt_is_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = nested_records(&archive_path(&dir), 64, 4 << 20);
+    let n = bytes.len() as u64;
+    // header; then (attempt length, length read again) x 4.
+    let lens = vec![
+        n - 8,
+        n - 8,
+        n - 16,
+        n - 8,
+        n - 16,
+        n - 8,
+        n + 64,
+        n + 64,
+        n + 64,
+    ];
+    let r = ScriptedLengths {
+        bytes: &bytes,
+        lens,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "scripted");
+    assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
+    assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
+}

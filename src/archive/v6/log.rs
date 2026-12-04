@@ -189,7 +189,8 @@ enum Attempt {
     /// error.
     Short(Error, u64),
     /// The file's length changed during the attempt, and what the attempt
-    /// found does not stand (an error, or a short read). Open restarts;
+    /// found does not stand (a log ending before the attempt's length at
+    /// step 6, an error, or a short read). Open restarts;
     /// at the restart limit it reports [`Error::Evicted`].
     Changed {
         len: u64,
@@ -962,11 +963,9 @@ fn attempt_at<R: ReadAt + ?Sized>(
         // log at some instant during the open.
         if opened.end != len {
             let now = r.len_now().map_err(|e| io_err(what, e))?;
+            // The length changed during the attempt: a changed attempt.
             if now != len && !being_written(r, what, &opened, len, now)? {
-                return Err(Attempt::Restart {
-                    len: now,
-                    last: last.offset,
-                });
+                return Err(Attempt::Changed { len: now });
             }
         }
         return Ok(opened);

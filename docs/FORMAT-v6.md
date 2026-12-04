@@ -524,7 +524,7 @@ while it opens.
 
 **Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
 §12.3) if the file's length changed during the last attempt (a restart of
-"Errors and the length", or a short read whose length read again
+step 6 or of "Errors and the length", or a short read whose length read again
 differed), or if the file's size or the candidate's offset differs between
 the last two attempts. Otherwise, on a network filesystem, reopen the file
 and try once more (the reason is §8.3's: a client's cached pages can be
@@ -1810,8 +1810,8 @@ document kind does not stop an older writer; it carries them as strings.
 A change an older reader would misread uses a high-bit code, or a new head
 `flags` bit that does not change framing: the older reader refuses it by
 name instead of misreading it. A `flags` bit is refused only on a record
-the reader decodes (§2.2: open decodes the newest index, the records after
-it and the records its `LiveRecords` lists). A change to records open does
+the reader decodes (§2.2: open decodes the header, the newest index, the
+records after it and the records its `LiveRecords` lists). A change to records open does
 not decode, such as a commit holding segment blobs that a later read
 reaches by offset, also needs a high-bit index section, so that open
 refuses the archive. Anything else, a
