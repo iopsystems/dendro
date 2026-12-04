@@ -417,7 +417,8 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
    index's error (`Error::Corrupt`, or `Error::UnsupportedFeature` for a
    section or flag this build must understand) when the search finds no
    log that lands, or when "The end of the log" below takes it for a record
-   of this log. The writer refuses the file and truncates nothing.
+   of this log, unless the file's length changed ("Errors and the length"
+   below). The writer refuses the file and truncates nothing.
 4. Read forward from the index, checking consecutive `number`s.
    - If the reading lands on the candidate's offset, the candidate is the
      last record found so far; go on to step 5.
@@ -429,7 +430,10 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
    - If the search of step 2 reaches the header without a candidate that
      lands, and a candidate was set aside, restart at step 2: the writer
      may have written a newer index and punched records after the old one
-     under the open (§10.3). With none set aside, fail with
+     under the open (§10.3). The exception is a candidate set aside on this
+     file's undecodable index (step 3), which fails with that index's
+     error, subject to "Errors and the length" below. With none set aside,
+     fail with
      `Error::Corrupt`: a file written by a writer always holds at least the
      index written at create.
 5. Read on past the candidate to the last record that checks, with
@@ -464,6 +468,15 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
      so its `record_len` does not reach past L, and open restarts.
    - A log that reaches L had nothing below L punched, so a writer appending
      after it does not cause a restart.
+
+**Errors and the length.** An attempt that would fail with
+`Error::Corrupt` or `Error::UnsupportedFeature` reads the file's length
+again first. If it differs from the length read in step 2, restart at
+step 2 instead. A punch under the open follows a newer index past that
+length (§10.2), so the file has grown, and what the attempt found may be
+what the punch left: an older index this build cannot decode, now the
+newest that survives, or a record of the log half removed. On a file whose
+length does not change, the error stands.
 
 **Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
 §12.3) if the file's size or the candidate's offset differs between the
@@ -516,7 +529,7 @@ log's: it stores an offset other than the one it sits at (step 3).
   taken for bytes inside a blob (step 3), and open may return an older
   log that survived a punch; the writer would truncate after it. Its
   `meta_crc` checks, so only a writer that wrote a malformed `Archive`
-  section produces it.
+  section, or malformed section framing before it, produces it.
 - For a reader only: step 6 compares lengths, so it misses a punch that
   leaves the length where the reader read it. The reader reads a length L that includes a
   failed append's or a crashed writer's tail; the next writer truncates

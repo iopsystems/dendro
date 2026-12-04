@@ -676,8 +676,13 @@ fn being_written<R: ReadAt + ?Sized>(
         return Ok(false);
     }
     let mut bytes = [0u8; HEAD_LEN as usize];
-    r.read_exact_at(&mut bytes, at)
-        .map_err(|e| io_err(what, e))?;
+    match r.read_exact_at(&mut bytes, at) {
+        Ok(()) => {}
+        // A writer truncated the file below the head since the length was
+        // read: not a record being written, so the open restarts.
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(e) => return Err(io_err(what, e).into()),
+    }
     let Some(head) = Head::decode(&bytes) else {
         return Ok(false);
     };
@@ -726,6 +731,13 @@ fn decode_or_fail(what: &str, f: &Framed) -> Result<(Decoded, bool)> {
     })
 }
 
+/// One attempt at §4.2 steps 2 to 6. A `Corrupt` or `UnsupportedFeature`
+/// it finds is reported only if the file's length is still the length the
+/// attempt read; otherwise the attempt restarts. A punch under the open
+/// follows a newer index past that length (§10.2), so the file has grown,
+/// and what the attempt found may be what the punch left: an older index
+/// this build cannot decode, now the newest that survives, or a record
+/// half read.
 fn attempt<R: ReadAt + ?Sized>(
     r: &R,
     what: &str,
@@ -734,6 +746,27 @@ fn attempt<R: ReadAt + ?Sized>(
     counts: &mut Counts,
 ) -> std::result::Result<Opened, Attempt> {
     let len = r.len_now().map_err(|e| io_err(what, e))?;
+    match attempt_at(r, what, header_rec, header, counts, len) {
+        Err(Attempt::Failed(e @ (Error::Corrupt { .. } | Error::UnsupportedFeature { .. }))) => {
+            let now = r.len_now().map_err(|e| io_err(what, e))?;
+            if now == len {
+                Err(Attempt::Failed(e))
+            } else {
+                Err(Attempt::Restart { len: now, last: 0 })
+            }
+        }
+        other => other,
+    }
+}
+
+fn attempt_at<R: ReadAt + ?Sized>(
+    r: &R,
+    what: &str,
+    header_rec: &Framed,
+    header: &HeaderMeta,
+    counts: &mut Counts,
+    len: u64,
+) -> std::result::Result<Opened, Attempt> {
     let mut s = Search {
         r,
         what,
@@ -756,9 +789,10 @@ fn attempt<R: ReadAt + ?Sized>(
         // Step 2.
         let Some(cand) = s.find_candidate(search_end)? else {
             // A candidate whose index is this file's and does not decode
-            // reports that index's error. Any other candidate that failed
-            // may be a record of this log whose index was punched under the
-            // open: start again.
+            // reports that index's error (`attempt` restarts instead if the
+            // file's length changed). Any other candidate that
+            // failed may be a record of this log whose index was punched
+            // under the open: start again.
             if let Some(e) = unreadable_index(&mut s, &failed) {
                 return Err(e.into());
             }

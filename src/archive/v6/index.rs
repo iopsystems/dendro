@@ -218,7 +218,6 @@ fn missing(what: &str) -> Malformed {
     ))
 }
 
-/// Decode an index meta.
 /// The `Archive` section's `file_uuid` and `index_offset`, read without
 /// decoding any other section: the sections before it are skipped by their
 /// `len`, whatever their code. `None` when the section framing up to it, or
@@ -242,6 +241,7 @@ pub(crate) fn archive_identity(meta: &[u8]) -> Option<(FileId, u64)> {
     None
 }
 
+/// Decode an index meta.
 pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
     let mut g = Get::new(meta);
     let n = g.count("section_count", 6)?;

@@ -1996,3 +1996,41 @@ fn a_torn_record_holding_a_later_numbered_copy_of_an_unsupported_index_ends_the_
     zero_head(&path, &mut bytes, &container);
     assert_log_ends_before(&path, &before, &container);
 }
+
+// §4.2 steps 3 and 4: an older index of this file holds a section this
+// build must understand, and a newer index after it decodes. The reader
+// read the length before the writer wrote a third index and punched the
+// newer index and the commit after it. The search meets only candidates
+// naming the undecodable index, but the file has grown, so open restarts
+// and returns the third index's catalog (or `Evicted`), never the older
+// index's error.
+#[test]
+fn a_reader_racing_a_punch_down_to_an_older_undecodable_index_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.write_index_with(add_required_section).unwrap();
+    w.commit(&[add_source(2)]).unwrap();
+    let punched = w.end();
+    w.write_index().unwrap();
+    w.commit(&[add_source(3)]).unwrap();
+    let short = w.end();
+    w.write_index().unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[punched as usize..short as usize].fill(0);
+    assert_eq!(log::open(&bytes[..], "full").unwrap().catalog, held);
+
+    let racing = Stale {
+        bytes: &bytes,
+        short,
+        stale: std::cell::Cell::new(2),
+    };
+    match open(&racing, "racing") {
+        Ok(o) => assert_eq!(o.catalog, held),
+        Err(Error::Evicted { .. }) => {}
+        Err(e) => panic!("{e}"),
+    }
+}
