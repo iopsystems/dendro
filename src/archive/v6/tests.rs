@@ -2078,3 +2078,70 @@ fn a_malformed_newest_index_in_a_file_being_appended_to_is_corrupt() {
     let r = open_while_appending_after(|m| claim_a_missing_section(m), 38);
     assert!(matches!(r, Err(Error::Corrupt { .. })), "{r:?}");
 }
+
+/// A file that changes between attempts: each `len_now` that follows a
+/// read moves to the next of `snaps` (bytes and the length reported), and
+/// stays on the last.
+struct Snapshots {
+    snaps: Vec<(Vec<u8>, u64)>,
+    at: std::cell::Cell<usize>,
+    read: std::cell::Cell<bool>,
+}
+
+impl super::io::ReadAt for Snapshots {
+    fn len_now(&self) -> std::io::Result<u64> {
+        if self.read.replace(false) {
+            self.at.set((self.at.get() + 1).min(self.snaps.len() - 1));
+        }
+        Ok(self.snaps[self.at.get()].1)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.read.set(true);
+        self.snaps[self.at.get()].0[..].read_exact_at(buf, offset)
+    }
+}
+
+// §4.2 step 4: a writer punches under two consecutive attempts. Each
+// attempt reads a length before the writer's newest index and then meets
+// the records before that length with their index punched (and the create
+// index gone), so its search reaches the header having set candidates
+// aside. Each such search restarts; it is not an error that two attempts
+// in a row meeting it would let stand ("Errors and the length"). The third
+// attempt reads the newest index and returns its catalog.
+#[test]
+fn a_reader_meeting_a_punch_under_two_consecutive_attempts_restarts_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let i1 = w.end();
+    w.write_index().unwrap();
+    let i1_end = w.end();
+    w.commit(&[add_source(2)]).unwrap();
+    w.commit(&[add_source(3)]).unwrap();
+    let i2 = w.end();
+    w.write_index().unwrap();
+    let i2_end = w.end();
+    w.commit(&[add_source(4)]).unwrap();
+    let l2 = w.end();
+    w.write_index().unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let full = std::fs::read(&path).unwrap();
+    let create = records(&full)[1].clone();
+    assert_eq!(create.head.kind, Kind::Index as u8);
+    let mut a = full.clone();
+    a[create.offset as usize..create.end() as usize].fill(0);
+    a[i1 as usize..i1_end as usize].fill(0);
+    let mut b = a.clone();
+    b[i2 as usize..i2_end as usize].fill(0);
+    let len = full.len() as u64;
+    let r = Snapshots {
+        snaps: vec![(a.clone(), i2), (a, i2), (b.clone(), l2), (b, len)],
+        at: std::cell::Cell::new(0),
+        read: std::cell::Cell::new(false),
+    };
+    let (result, counts) = log::open_counting(&r, "racing");
+    assert_eq!(result.unwrap().catalog, held);
+    assert_eq!(counts.restarts, 2);
+}
