@@ -1267,3 +1267,64 @@ pub(crate) fn wall_now_ms_ns() -> i64 {
     let ns = super::v6::writer::now_ns();
     ns - ns.rem_euclid(1_000_000)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An encoder that never makes a segment.
+    #[cfg(feature = "write")]
+    struct NoSegments;
+
+    #[cfg(feature = "write")]
+    impl crate::segment::SegmentEncoder for NoSegments {
+        fn encode(
+            &self,
+            _ctx: &crate::segment::EncodeContext<'_>,
+            _rows: &[WalRow],
+        ) -> crate::segment::EncodeResult {
+            Ok(None)
+        }
+    }
+
+    /// A v5 archive, written by the SQLite store this build keeps for the
+    /// converter, is refused by every open with `NotYetOnV6`, and the open
+    /// leaves the file as it was.
+    #[test]
+    fn every_open_of_a_v5_archive_is_refused_as_not_yet_on_v6() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v5.dendro");
+        let mut db = super::super::sqlite::ArchiveMut::create(&path).unwrap();
+        db.insert_source(&SourceMeta {
+            labels: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+            clock_anchor_wall_ns: 0,
+        })
+        .unwrap();
+        drop(db);
+        assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 5 });
+        let before = std::fs::read(&path).unwrap();
+        let not_yet = |what: &str, e: Error| {
+            assert!(
+                matches!(&e, Error::NotYetOnV6 { feature } if feature.contains("v5")),
+                "{what}: {e:?}"
+            );
+        };
+        not_yet("Archive::open", Archive::open(&path).unwrap_err());
+        not_yet("ArchiveMut::open", ArchiveMut::open(&path).unwrap_err());
+        not_yet(
+            "Archive::open_bytes",
+            Archive::open_bytes(before.clone()).unwrap_err(),
+        );
+        #[cfg(feature = "write")]
+        not_yet(
+            "Writer::open",
+            crate::writer::Writer::open(&path, Box::new(NoSegments)).unwrap_err(),
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "an open changed the file"
+        );
+    }
+}

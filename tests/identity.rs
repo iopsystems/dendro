@@ -1,8 +1,9 @@
 //! What makes a file an archive, and what makes a source the same source.
 //!
-//! The header stamp (`application_id`, `user_version`) is what lets a file be
-//! recognized without opening it and refused before any pragma writes to it;
-//! the source uuid is what lets two archives agree they hold the same source.
+//! The magic and the format version at the start of the file are what let a
+//! file be recognized without opening it, and refused before anything
+//! writes to it (FORMAT-v6.md §2.1); the source uuid is what lets two
+//! archives agree they hold the same source.
 
 // The archive, which the wire-only build (`--no-default-features`) leaves out.
 #![cfg(feature = "archive")]
@@ -38,14 +39,25 @@ fn foreign_sqlite(path: &std::path::Path) {
         .unwrap();
 }
 
-/// Rewrite the header stamp of an archive, to model one written by another
-/// build. `application_id`/`user_version` are plain header fields.
+/// Stamp a SQLite database as v4 and v5 archives were stamped, to model one
+/// written by another build. `application_id`/`user_version` are plain
+/// header fields.
 fn restamp(path: &std::path::Path, application_id: i64, user_version: i64) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.pragma_update(None, "application_id", application_id)
         .unwrap();
     conn.pragma_update(None, "user_version", user_version)
         .unwrap();
+}
+
+/// Overwrite the format version a v6 file carries at bytes 48 and 49
+/// (FORMAT-v6.md §2.1), to model a file written by a newer build. The header
+/// record's checksum no longer matches, which does not matter: the version
+/// is read, and refused, before the record is.
+fn set_v6_version(path: &std::path::Path, version: u16) {
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[48..50].copy_from_slice(&version.to_le_bytes());
+    std::fs::write(path, bytes).unwrap();
 }
 
 fn is_not_an_archive(e: &Error) -> bool {
@@ -57,22 +69,19 @@ fn create_stamps_the_header_and_a_copy_carries_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.dendro");
     let db = ArchiveMut::create(&path).unwrap();
-    // Sniffed while the creating connection is still open: the stamp has to
-    // be in the archive itself, not waiting in the sidecar for a checkpoint
-    // — a rolling buffer is sniffed while its writer holds it.
-    assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 5 });
-    // In memory too — the browser's report path serializes straight to bytes.
+    // Sniffed while the creating handle is still open: a rolling buffer is
+    // sniffed while its writer holds it.
+    assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 6 });
+    // In memory too: the browser's report path serializes straight to bytes.
     let mem = ArchiveMut::create_in_memory().unwrap();
     assert_eq!(
         sniff_bytes(&mem.serialize().unwrap()),
-        Sniff::Stamped { version: 5 }
+        Sniff::Stamped { version: 6 }
     );
-    // `VACUUM INTO` is how a live archive is copied exactly; the stamp has to
-    // survive it or every such copy would be refused as unstamped and lose the
-    // header gate.
+    // A copy of a live archive carries the stamp, or it would be refused.
     let copy = dir.path().join("copy.dendro");
     db.vacuum_into(&copy).unwrap();
-    assert_eq!(sniff(&copy).unwrap(), Sniff::Stamped { version: 5 });
+    assert_eq!(sniff(&copy).unwrap(), Sniff::Stamped { version: 6 });
     Archive::open(&copy).unwrap();
 }
 
@@ -81,50 +90,63 @@ fn a_newer_schema_is_refused_by_name_on_every_open() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.dendro");
     drop(ArchiveMut::create(&path).unwrap());
-    restamp(&path, i64::from(dendro::archive::APPLICATION_ID), 6);
-    // Detection still says "an archive" — the sniff cannot read a version it
-    // does not know — and the open is where the refusal lands.
-    assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 6 });
-    for result in [
+    set_v6_version(&path, 7);
+    // Detection still says "an archive"; the open is where the refusal
+    // lands.
+    assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 7 });
+    let mut results = vec![
         Archive::open(&path).map(drop),
-        Archive::open(&path).map(drop),
+        ArchiveMut::open(&path).map(drop),
         Archive::open_bytes(std::fs::read(&path).unwrap()).map(drop),
-    ] {
+    ];
+    #[cfg(feature = "write")]
+    results.push(dendro::writer::Writer::open(&path, Box::new(Never)).map(drop));
+    for result in results {
         match result.unwrap_err() {
             Error::UnsupportedSchema {
                 found,
                 writes,
                 reads,
             } => {
-                assert_eq!((found, writes, reads), (6, 5, 4));
+                assert_eq!((found, writes, reads), (7, 6, 6));
             }
             other => panic!("expected UnsupportedSchema, got {other}"),
         }
     }
 }
 
-/// A build reads its own schema and the one before it (FORMAT.md §8), and
-/// nothing older: 4 and 5 open, 3 (a `.rez` format number) does not.
+/// A file stamped as a v4 or v5 archive is refused as needing the
+/// conversion this build does not have yet, and one stamped 3 (a `.rez`
+/// format number) is an unsupported schema.
 #[test]
-fn the_schema_before_this_one_opens_and_the_one_before_that_does_not() {
+fn an_older_schema_is_refused_by_every_open_and_says_why() {
     let dir = tempfile::tempdir().unwrap();
-    for (version, opens) in [(3, false), (4, true), (5, true)] {
+    for version in [3, 4, 5] {
         let path = dir.path().join(format!("v{version}.dendro"));
-        drop(ArchiveMut::create(&path).unwrap());
+        foreign_sqlite(&path);
         restamp(&path, i64::from(dendro::archive::APPLICATION_ID), version);
-        for result in [
+        assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version });
+        let before = std::fs::read(&path).unwrap();
+        let mut results = vec![
             Archive::open(&path).map(drop),
             ArchiveMut::open(&path).map(drop),
-            Archive::open_bytes(std::fs::read(&path).unwrap()).map(drop),
-        ] {
-            match (opens, result) {
-                (true, Ok(())) => {}
-                (false, Err(Error::UnsupportedSchema { found, .. })) => {
-                    assert_eq!(found, version)
+            Archive::open_bytes(before.clone()).map(drop),
+        ];
+        #[cfg(feature = "write")]
+        results.push(dendro::writer::Writer::open(&path, Box::new(Never)).map(drop));
+        for result in results {
+            match (version, result) {
+                (3, Err(Error::UnsupportedSchema { found: 3, .. })) => {}
+                (4 | 5, Err(Error::NotYetOnV6 { feature })) => {
+                    assert!(feature.contains(&format!("v{version}")), "{feature}")
                 }
                 (_, other) => panic!("v{version}: {other:?}"),
             }
         }
+        assert!(
+            std::fs::read(&path).unwrap() == before,
+            "v{version}: an open wrote"
+        );
     }
 }
 
@@ -133,20 +155,16 @@ fn another_applications_database_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("places.sqlite");
     foreign_sqlite(&path);
-    // Unstamped, so the header alone settles it, and the open agrees and
-    // names the stamp in its refusal.
+    // Unstamped, so the header alone settles it, and the open agrees.
     assert_eq!(sniff(&path).unwrap(), Sniff::NotAnArchive);
+    let before = std::fs::read(&path).unwrap();
     let err = Archive::open(&path).unwrap_err();
     assert!(is_not_an_archive(&err), "{err}");
-    assert!(err.to_string().contains("header stamp"), "{err}");
-    // And its pragmas were not rewritten on the way to that refusal.
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    let mode: String = conn
-        .pragma_query_value(None, "journal_mode", |r| r.get(0))
-        .unwrap();
-    assert_ne!(
-        mode.to_lowercase(),
-        "wal",
+    let err = ArchiveMut::open(&path).unwrap_err();
+    assert!(is_not_an_archive(&err), "{err}");
+    // And nothing was written on the way to that refusal.
+    assert!(
+        std::fs::read(&path).unwrap() == before,
         "the foreign file was left alone"
     );
 
@@ -162,7 +180,6 @@ fn another_applications_database_is_refused() {
     ] {
         let err = result.unwrap_err();
         assert!(is_not_an_archive(&err), "{err}");
-        assert!(err.to_string().contains("another application"), "{err}");
     }
 }
 
@@ -227,24 +244,37 @@ fn a_refused_write_open_leaves_a_foreign_wal_database_untouched() {
     assert_refused_untouched(&path, &wal, is_not_an_archive);
 }
 
-/// The same for a finished archive of a newer schema. Every source is
-/// finalized, which is the state in which a read handle's close is allowed
-/// to checkpoint; a refused write open must not take that path.
+/// The same for a finished archive of a newer format version: every write
+/// open refuses it and leaves the file as it was.
 #[test]
 fn a_refused_write_open_leaves_a_finished_newer_archive_untouched() {
     let dir = tempfile::tempdir().unwrap();
-    let live = dir.path().join("live.dendro");
-    let mut db = ArchiveMut::create(&live).unwrap();
+    let path = dir.path().join("live.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
     let id = db.insert_source(&source("x")).unwrap();
     db.mark_complete(id).unwrap();
     drop(db);
-    let conn = rusqlite::Connection::open(&live).unwrap();
-    conn.execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA user_version = 6;")
-        .unwrap();
-    let (_copies, path, wal) = copy_with_wal(&live, conn);
-    assert_refused_untouched(&path, &wal, |e| {
-        matches!(e, Error::UnsupportedSchema { found: 6, .. })
-    });
+    set_v6_version(&path, 7);
+    let before = std::fs::read(&path).unwrap();
+    let refused = |e: &Error| matches!(e, Error::UnsupportedSchema { found: 7, .. });
+    let err = ArchiveMut::open(&path).map(drop).unwrap_err();
+    assert!(refused(&err), "{err}");
+    #[cfg(feature = "write")]
+    {
+        let err = dendro::writer::Writer::open(&path, Box::new(Never))
+            .map(drop)
+            .unwrap_err();
+        assert!(refused(&err), "{err}");
+    }
+    assert!(
+        std::fs::read(&path).unwrap() == before,
+        "the refused open rewrote the file"
+    );
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("live.dendro")]);
 }
 
 /// A refused write open of a WAL database that was closed cleanly leaves no
@@ -333,18 +363,21 @@ fn an_unstamped_header_page_is_refused_by_its_stamp() {
     assert_eq!(bytes.len(), 4096, "header page only");
     let err = Archive::open_bytes(bytes).unwrap_err();
     assert!(is_not_an_archive(&err), "{err}");
-    assert!(err.to_string().contains("header stamp"), "{err}");
 }
 
-/// The stamp is the identity, and a catalog is not a substitute for it: an
-/// archive whose header has been zeroed is refused by every open, however
-/// complete its tables.
+/// The magic is the identity, and a log is not a substitute for it: an
+/// archive whose magic has been zeroed is refused by every open, however
+/// complete the records after it.
 #[test]
 fn an_unstamped_file_is_refused_even_with_a_full_catalog() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("old.dendro");
-    drop(ArchiveMut::create(&path).unwrap());
-    restamp(&path, 0, 0);
+    let mut db = ArchiveMut::create(&path).unwrap();
+    db.insert_source(&source("a")).unwrap();
+    drop(db);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[..8].fill(0);
+    std::fs::write(&path, &bytes).unwrap();
     assert_eq!(sniff(&path).unwrap(), Sniff::NotAnArchive);
     for result in [
         Archive::open(&path).map(drop),
@@ -353,7 +386,6 @@ fn an_unstamped_file_is_refused_even_with_a_full_catalog() {
     ] {
         let err = result.unwrap_err();
         assert!(is_not_an_archive(&err), "{err}");
-        assert!(err.to_string().contains("header stamp"), "{err}");
     }
 }
 
@@ -408,37 +440,6 @@ fn a_source_is_minted_a_v4_uuid_and_a_copy_keeps_it() {
     assert!(shared_sources(&src, &other).unwrap().is_empty());
 }
 
-/// An archive from before the column: every source reads with an unknown
-/// identity, and nothing else about it changes.
-#[test]
-fn an_archive_without_the_uuid_column_reads_unknown_identity() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("old.dendro");
-    drop(ArchiveMut::create(&path).unwrap());
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    // An archive from before the column has no uuid index either.
-    conn.execute_batch("DROP INDEX sources_by_uuid; ALTER TABLE sources DROP COLUMN uuid;")
-        .unwrap();
-    conn.execute(
-        "INSERT INTO sources(labels, metadata, complete, clock_anchor_wall_ns) \
-         VALUES ('{}', '{}', 1, 0)",
-        [],
-    )
-    .unwrap();
-    drop(conn);
-    let db = Archive::open(&path).unwrap();
-    let rows = db.read_sources().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].uuid, None);
-    // And a copy of it mints a fresh identity rather than claiming sameness.
-    let dst_path = dir.path().join("dst.dendro");
-    let mut dst = ArchiveMut::create(&dst_path).unwrap();
-    dst.transaction(|tx| copy_sources_into(&db, tx, &CopySpec::everything(), &Never))
-        .unwrap();
-    assert!(dst.read_sources().unwrap()[0].uuid.is_some());
-    assert!(shared_sources(&db, &dst).unwrap().is_empty());
-}
-
 /// A uuid names one source, so copying the same archive twice into one
 /// destination is refused, and the refused copy's transaction leaves
 /// nothing behind. It used to succeed with two sources claiming one
@@ -467,50 +468,22 @@ fn a_second_copy_of_a_source_into_one_archive_is_refused() {
     assert_eq!(dst.read_sources().unwrap().len(), 1);
 }
 
-/// An archive created before the uuid index has none, and a build that does
-/// not check can leave two sources with one uuid. Every insert here checks
-/// whether the index is there or not, and `verify` reports a duplicate that
-/// is already in the file.
+/// A uuid names one source: inserting a second source under a held uuid is
+/// refused, and nothing is written.
 #[test]
-fn without_the_index_a_duplicate_is_refused_on_insert_and_reported_by_verify() {
-    use dendro::archive::{Depth, Problem};
-
+fn a_duplicate_uuid_is_refused_on_insert() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("old.dendro");
+    let path = dir.path().join("dup.dendro");
     let mut db = ArchiveMut::create(&path).unwrap();
     db.insert_source(&source("a")).unwrap();
     let uuid = db.read_sources().unwrap()[0].uuid.clone().unwrap();
-    drop(db);
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute_batch("DROP INDEX sources_by_uuid;")
-        .unwrap();
-
-    let mut db = ArchiveMut::open(&path).unwrap();
+    let before = db.archive_bytes().unwrap();
     let err = db
         .insert_source_with_uuid(&source("b"), Some(&uuid))
         .unwrap_err();
     assert!(matches!(err, Error::DuplicateSource { .. }), "{err}");
-    drop(db);
-
-    // What an older build, which does not check, could have left.
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute(
-            "INSERT INTO sources(labels, metadata, complete, clock_anchor_wall_ns, uuid) \
-             VALUES ('{}', '{}', 0, 0, ?1)",
-            [&uuid],
-        )
-        .unwrap();
-    let report = Archive::open(&path).unwrap().verify(Depth::Quick).unwrap();
-    assert!(
-        report
-            .problems
-            .iter()
-            .any(|p| matches!(p, Problem::DuplicateUuid { uuid: u, source_ids } if *u == uuid && source_ids.len() == 2)),
-        "{:?}",
-        report.problems
-    );
+    assert_eq!(db.archive_bytes().unwrap(), before);
+    assert_eq!(db.read_sources().unwrap().len(), 1);
 }
 
 /// Two archives that share a source combine into one destination when the
@@ -556,47 +529,6 @@ fn a_combine_leaves_out_the_sources_the_destination_holds() {
         .collect();
     names.sort();
     assert_eq!(names, vec!["x", "z"]);
-}
-
-/// A file an older build left with two sources per uuid copies with one of
-/// each: the filter keeps the first source it sees for each uuid.
-#[test]
-fn a_file_with_duplicate_uuids_copies_with_one_of_each() {
-    use std::cell::RefCell;
-    use std::collections::BTreeSet;
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("dup.dendro");
-    let mut db = ArchiveMut::create(&path).unwrap();
-    db.insert_source(&source("a")).unwrap();
-    let uuid = db.read_sources().unwrap()[0].uuid.clone().unwrap();
-    drop(db);
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch("DROP INDEX sources_by_uuid;").unwrap();
-    conn.execute(
-        "INSERT INTO sources(labels, metadata, complete, clock_anchor_wall_ns, uuid) \
-         VALUES ('{\"source\":\"a\"}', '{}', 0, 0, ?1)",
-        [&uuid],
-    )
-    .unwrap();
-    drop(conn);
-    let src = Archive::open(&path).unwrap();
-    assert_eq!(src.read_sources().unwrap().len(), 2);
-
-    let seen = RefCell::new(BTreeSet::new());
-    let first_of_each = |s: &dendro::archive::SourceRow| match s.uuid.clone() {
-        Some(u) => seen.borrow_mut().insert(u),
-        None => true,
-    };
-    let spec = CopySpec {
-        keep_sources: Some(&first_of_each),
-        ..CopySpec::everything()
-    };
-    let dst_path = dir.path().join("fixed.dendro");
-    let mut dst = ArchiveMut::create(&dst_path).unwrap();
-    dst.transaction(|tx| copy_sources_into(&src, tx, &spec, &Never))
-        .unwrap();
-    assert_eq!(dst.read_sources().unwrap().len(), 1);
 }
 
 /// One source copied twice into one archive, the second with
@@ -650,69 +582,4 @@ fn a_held_source_is_copied_under_a_fresh_uuid_with_its_origin() {
         rows.iter().all(|r| r.identity() == Some(&*uuid)),
         "{rows:?}"
     );
-}
-
-/// A file an older build wrote with two sources under one uuid copies
-/// whole with `copy_sources_into_as_copies`: the second becomes a copy of the first.
-#[test]
-fn a_file_holding_a_source_twice_copies_with_fresh_uuids() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("old.dendro");
-    let mut db = ArchiveMut::create(&path).unwrap();
-    db.insert_source(&source("a")).unwrap();
-    let uuid = db.read_sources().unwrap()[0].uuid.clone().unwrap();
-    drop(db);
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch("DROP INDEX sources_by_uuid;").unwrap();
-    conn.execute(
-        "INSERT INTO sources(labels, metadata, complete, clock_anchor_wall_ns, uuid) \
-         VALUES ('{}', '{}', 0, 0, ?1)",
-        [&uuid],
-    )
-    .unwrap();
-    drop(conn);
-    let src = Archive::open(&path).unwrap();
-
-    let dst_path = dir.path().join("dst.dendro");
-    let mut dst = ArchiveMut::create(&dst_path).unwrap();
-    let err = dst
-        .transaction(|tx| copy_sources_into(&src, tx, &CopySpec::everything(), &Never))
-        .unwrap_err();
-    assert!(matches!(err, Error::DuplicateSource { .. }), "{err}");
-    dst.transaction(|tx| copy_sources_into_as_copies(&src, tx, &CopySpec::everything(), &Never))
-        .unwrap();
-    let rows = dst.read_sources().unwrap();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1].origin.as_deref(), Some(&*uuid));
-    assert!(rows.iter().all(|r| r.identity() == Some(&*uuid)));
-}
-
-/// An archive created before the `origin` column reads every origin as
-/// `None`, and gains the column when a copy needs it.
-#[test]
-fn an_archive_before_the_origin_column_gains_it_when_a_copy_needs_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let src_path = dir.path().join("src.dendro");
-    let mut src = ArchiveMut::create(&src_path).unwrap();
-    src.insert_source(&source("a")).unwrap();
-    drop(src);
-    let src = Archive::open(&src_path).unwrap();
-
-    let dst_path = dir.path().join("older.dendro");
-    let mut dst = ArchiveMut::create(&dst_path).unwrap();
-    dst.transaction(|tx| copy_sources_into(&src, tx, &CopySpec::everything(), &Never))
-        .unwrap();
-    drop(dst);
-    rusqlite::Connection::open(&dst_path)
-        .unwrap()
-        .execute_batch("ALTER TABLE sources DROP COLUMN origin;")
-        .unwrap();
-    let mut dst = ArchiveMut::open(&dst_path).unwrap();
-    assert_eq!(dst.read_sources().unwrap()[0].origin, None);
-    dst.transaction(|tx| copy_sources_into_as_copies(&src, tx, &CopySpec::everything(), &Never))
-        .unwrap();
-    let rows = dst.read_sources().unwrap();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].origin, None);
-    assert_eq!(rows[1].origin, rows[0].uuid);
 }

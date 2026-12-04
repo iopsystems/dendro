@@ -2045,17 +2045,17 @@ fn refresh_newest(
     }
 }
 
-/// Append a writer session to a source's `WRITER_SESSIONS` metadata — and,
-/// for a resume, a `writer_session` event under `EVENTS` at the new anchor.
-fn record_session(
-    db: &mut ArchiveMut,
-    source_id: i64,
+/// The metadata keys that append a writer session to a source whose
+/// metadata is `metadata`: `WRITER_SESSIONS` with the session added, and,
+/// for a resume, `EVENTS` with a `writer_session` event at the new anchor.
+fn session_patch(
+    db: &ArchiveMut,
+    metadata: &BTreeMap<String, String>,
     clock_anchor_wall_ns: i64,
     resumed_after_ts: Option<Option<i64>>,
-) -> Result<()> {
+) -> Result<BTreeMap<String, String>> {
     use crate::keys;
     let session = db.mint_uuid()?;
-    let metadata = db.source_metadata(source_id)?;
     let mut sessions: Vec<serde_json::Value> = metadata
         .get(keys::WRITER_SESSIONS)
         .and_then(|v| serde_json::from_str(v).ok())
@@ -2100,7 +2100,7 @@ fn record_session(
         keys::WRITER_SESSIONS.to_string(),
         serde_json::Value::Array(sessions).to_string(),
     );
-    db.patch_source_metadata(source_id, &patch)
+    Ok(patch)
 }
 
 /// The writer-thread half of [`Writer::resume_source`].
@@ -2109,6 +2109,7 @@ fn resume_source(
     source_id: i64,
     clock_anchor_wall_ns: i64,
     encoder: &(dyn SegmentEncoder + Send),
+    heartbeat_every: Duration,
 ) -> Result<Resumed> {
     let Some(src) = db.read_sources()?.into_iter().find(|s| s.id == source_id) else {
         return Err(Error::Message(format!(
@@ -2131,8 +2132,15 @@ fn resume_source(
             });
         }
     }
-    db.transaction(|tx| tx.mark_incomplete(source_id))?;
-    record_session(db, source_id, clock_anchor_wall_ns, Some(last_ts))?;
+    // One commit (FORMAT-v6.md §6), so a crash leaves the resume wholly
+    // applied or not at all: incomplete, the session entry, and the beat.
+    let patch = session_patch(db, &src.meta.metadata, clock_anchor_wall_ns, Some(last_ts))?;
+    db.transaction(|tx| {
+        tx.mark_incomplete(source_id)?;
+        tx.patch_metadata(source_id, &patch, &[])?;
+        tx.set_heartbeat_interval(source_id, interval_ns(heartbeat_every))?;
+        tx.beat(&[source_id])
+    })?;
     Ok(Resumed {
         labels: src.meta.labels,
         last_ts: floor_ts,
@@ -2377,20 +2385,7 @@ fn writer_loop(
                 alive,
                 reply,
             }) => {
-                let inserted = db
-                    .insert_source_with_uuid(&seed, uuid.as_deref())
-                    .and_then(|id| {
-                        record_session(db, id, seed.clock_anchor_wall_ns, None)?;
-                        start_heartbeat(db, id, heartbeat_every);
-                        // The encoder that will write this source's rows, so a
-                        // reader can tell whether its own would decode them.
-                        if let Some(version) = encoder.version() {
-                            let mut patch = BTreeMap::new();
-                            patch.insert(crate::keys::ENCODER.to_string(), version.to_string());
-                            db.patch_source_metadata(id, &patch)?;
-                        }
-                        Ok(id)
-                    });
+                let inserted = add_source(db, &seed, uuid.as_deref(), encoder, heartbeat_every);
                 // A failed insert is reported to the caller and does NOT kill
                 // the writer: an archive's other sources are still valid,
                 // and the caller decides whether to give up.
@@ -2406,10 +2401,13 @@ fn writer_loop(
                 alive,
                 reply,
             }) => {
-                let resumed = resume_source(db, source_id, clock_anchor_wall_ns, encoder);
-                if resumed.is_ok() {
-                    start_heartbeat(db, source_id, heartbeat_every);
-                }
+                let resumed = resume_source(
+                    db,
+                    source_id,
+                    clock_anchor_wall_ns,
+                    encoder,
+                    heartbeat_every,
+                );
                 if let Ok(Resumed {
                     last_ts: Some(floor),
                     ..
@@ -2919,17 +2917,49 @@ fn writer_loop(
 }
 
 /// Record that this writer beats `source_id` every `every`, and give it its
-/// first beat. Best-effort, like the beats that follow: the source has
-/// already been added or resumed, and a source whose interval could not be
-/// set reads as unknown rather than as stopped.
+/// first beat. Best-effort, like the beats that follow: the replicated
+/// source is already open, and a source whose interval could not be set
+/// reads as unknown rather than as stopped.
 fn start_heartbeat(db: &mut ArchiveMut, source_id: i64, every: Duration) {
-    let interval_ns = i64::try_from(every.as_nanos()).unwrap_or(i64::MAX);
     if let Err(e) = db.transaction(|tx| {
-        tx.set_heartbeat_interval(source_id, interval_ns)?;
+        tx.set_heartbeat_interval(source_id, interval_ns(every))?;
         tx.beat(&[source_id])
     }) {
         warn!("failed to start the heartbeat of source {source_id}: {e}");
     }
+}
+
+/// A heartbeat interval as the catalog holds it, in nanoseconds.
+fn interval_ns(every: Duration) -> i64 {
+    i64::try_from(every.as_nanos()).unwrap_or(i64::MAX)
+}
+
+/// The writer-thread half of [`Writer::add_source`]: the source, its
+/// writer session and encoder metadata, its heartbeat interval and its
+/// first beat, as one commit (FORMAT-v6.md §6), so a crash leaves the
+/// source whole or absent.
+fn add_source(
+    db: &mut ArchiveMut,
+    seed: &SourceMeta,
+    uuid: Option<&str>,
+    encoder: &(dyn SegmentEncoder + Send),
+    heartbeat_every: Duration,
+) -> Result<i64> {
+    let mut seed = seed.clone();
+    let patch = session_patch(db, &seed.metadata, seed.clock_anchor_wall_ns, None)?;
+    seed.metadata.extend(patch);
+    // The encoder that will write this source's rows, so a reader can tell
+    // whether its own would decode them.
+    if let Some(version) = encoder.version() {
+        seed.metadata
+            .insert(crate::keys::ENCODER.to_string(), version.to_string());
+    }
+    db.transaction(|tx| {
+        let id = tx.insert_source_with_uuid(&seed, uuid)?;
+        tx.set_heartbeat_interval(id, interval_ns(heartbeat_every))?;
+        tx.beat(&[id])?;
+        Ok(id)
+    })
 }
 
 /// Hand freed pages back to the filesystem, but only once the free list is a

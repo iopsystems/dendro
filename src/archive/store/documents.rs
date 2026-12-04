@@ -311,12 +311,227 @@ impl Transaction<'_> {
         Ok(Some(RevisionId { id, uuid }))
     }
 
-    /// Every document revision `src` holds, into this commit's archive. Not
-    /// yet on v6.
-    #[cfg_attr(not(feature = "write"), allow(dead_code))]
-    pub(crate) fn copy_documents_from(&self, _src: &Archive) -> Result<CopiedDocuments> {
-        Err(Error::NotYetOnV6 {
-            feature: "copying documents between archives".into(),
+    /// The body of revision `uuid` as this commit leaves it: from an
+    /// operation the commit has staged, or else from the file.
+    fn held_body(&self, uuid: &str) -> Result<Option<Vec<u8>>> {
+        for op in self.ops().iter().rev() {
+            if let Op::PutDocument(p) = op {
+                if p.uuid == uuid {
+                    return Ok(p.content.as_ref().map(|c| c.1.clone()));
+                }
+            }
+        }
+        let db = self.db();
+        let Some(index) = db.with(|c| c.documents.iter().position(|d| d.uuid == uuid))? else {
+            return Ok(None);
+        };
+        db.fetch(|c| {
+            c.documents
+                .get(index)
+                .and_then(|d| d.content.as_ref().map(|x| x.1))
         })
+    }
+
+    /// Every document revision `src` holds, oldest first, into this commit,
+    /// skipping any whose uuid the archive already has, which must then
+    /// match it. See [`copy_documents_into`](crate::rewrite::copy_documents_into).
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn copy_documents_from(&self, src: &Archive) -> Result<CopiedDocuments> {
+        src.read_snapshot(|src| {
+            let revs: Vec<Rev> = src.with(|c| c.documents.clone())?;
+            let mut report = CopiedDocuments::default();
+            // Revisions at this index and above are ones this copy wrote.
+            let first_new = self.staged().documents.len();
+            // Per document this copy inserted into: the newest revision
+            // before the first insert (uuid, and whether it is a deletion),
+            // and the uuid of the last revision inserted.
+            let mut touched: std::collections::BTreeMap<
+                (String, String),
+                (Option<(String, bool)>, String),
+            > = Default::default();
+            for (i, rev) in revs.iter().enumerate() {
+                let content = match &rev.content {
+                    None => None,
+                    Some((schema, _)) => {
+                        let body = src
+                            .fetch(|c| {
+                                c.documents
+                                    .get(i)
+                                    .and_then(|d| d.content.as_ref().map(|x| x.1))
+                            })?
+                            .ok_or_else(|| Error::Evicted {
+                                what: src.what.clone(),
+                            })?;
+                        Some((schema.clone(), body))
+                    }
+                };
+                let held = self
+                    .staged()
+                    .documents
+                    .iter()
+                    .find(|d| d.uuid == rev.uuid)
+                    .map(|d| {
+                        (
+                            d.kind.clone(),
+                            d.name.clone(),
+                            d.content.as_ref().map(|c| c.0.clone()),
+                        )
+                    });
+                if let Some((kind, name, schema)) = held {
+                    let same = kind == rev.kind
+                        && name == rev.name
+                        && schema.as_ref() == content.as_ref().map(|c| &c.0)
+                        && self.held_body(&rev.uuid)?.as_ref() == content.as_ref().map(|c| &c.1);
+                    if !same {
+                        return Err(Error::Message(format!(
+                            "document revision {} ({}/{}) is in both archives with different \
+                             contents; a revision never changes, so one of the two files is \
+                             wrong, and the copy cannot tell which",
+                            rev.uuid, rev.kind, rev.name
+                        )));
+                    }
+                    continue;
+                }
+                // A pointer this archive cannot resolve (the source's
+                // catalog holds every revision a revision supersedes, but a
+                // file this crate did not write may not) is carried as
+                // superseding nothing rather than failing the copy.
+                let supersedes = rev.supersedes.clone().filter(|u| {
+                    let known = self.staged().documents.iter().any(|d| &d.uuid == u);
+                    if !known {
+                        tracing::warn!(
+                            "document {}/{}: revision {} supersedes {u}, which neither archive \
+                             holds; copied as superseding nothing",
+                            rev.kind,
+                            rev.name,
+                            rev.uuid
+                        );
+                    }
+                    known
+                });
+                let key = (rev.kind.clone(), rev.name.clone());
+                // The newest revision before this copy touched the document,
+                // captured once: later inserts of this copy must not become
+                // the baseline.
+                let before = match touched.remove(&key) {
+                    Some((before, _)) => before,
+                    None => newest(&self.staged(), &rev.kind, &rev.name)
+                        .map(|(_, d)| (d.uuid.clone(), d.content.is_none())),
+                };
+                self.push(Op::PutDocument(PutDocument {
+                    uuid: rev.uuid.clone(),
+                    kind: rev.kind.clone(),
+                    name: rev.name.clone(),
+                    content,
+                    created_wall_ns: rev.created_wall_ns,
+                    supersedes,
+                }))?;
+                touched.insert(key, (before, rev.uuid.clone()));
+                report.inserted += 1;
+            }
+            let staged = self.staged();
+            for ((kind, name), (before, last)) in touched {
+                if let Some((before_uuid, before_deleted)) = before {
+                    let (reaches, shares) = ancestry(&staged, &last, &before_uuid, first_new);
+                    // A deletion with nothing in common with the incoming
+                    // chain was a document that no longer existed; anything
+                    // else the new revision does not supersede was displaced.
+                    if !reaches && (!before_deleted || shares) {
+                        let current = newest(&staged, &kind, &name)
+                            .map(|(_, d)| d.uuid.clone())
+                            .unwrap_or_default();
+                        report.forked.push(Fork {
+                            kind: kind.clone(),
+                            name: name.clone(),
+                            displaced: before_uuid,
+                            current,
+                        });
+                    }
+                }
+                report.current.push((kind, name));
+            }
+            Ok(report)
+        })
+    }
+}
+
+/// Follow `supersedes` back from revision `uuid`: whether the chain reaches
+/// `target`, and whether it passes through a revision at an index below
+/// `first_new`, one the archive held before the copy.
+fn ancestry(c: &Catalog, uuid: &str, target: &str, first_new: usize) -> (bool, bool) {
+    let mut at = Some(uuid.to_string());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut shares = false;
+    while let Some(u) = at {
+        if u == target {
+            return (true, shares);
+        }
+        if !seen.insert(u.clone()) {
+            break;
+        }
+        let Some(i) = c.documents.iter().position(|d| d.uuid == u) else {
+            break;
+        };
+        shares |= i < first_new;
+        at = c.documents[i].supersedes.clone();
+    }
+    (false, shares)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A copy meeting a revision the destination holds under the same uuid
+    /// with any field different is refused, and writes nothing. The
+    /// destination's revision is written with the operation directly, as
+    /// no public call chooses a revision's uuid.
+    #[test]
+    fn a_revision_held_with_different_contents_refuses_the_copy() {
+        let mut src = ArchiveMut::create_in_memory().unwrap();
+        let rev = src.put_document("k", "main", "s/1", "1").unwrap();
+        let src = Archive::open_bytes(src.serialize().unwrap()).unwrap();
+        let same = PutDocument {
+            uuid: rev.uuid.clone(),
+            kind: "k".into(),
+            name: "main".into(),
+            content: Some(("s/1".into(), b"1".to_vec())),
+            created_wall_ns: 0,
+            supersedes: None,
+        };
+        let mut kind = same.clone();
+        kind.kind = "other".into();
+        let mut name = same.clone();
+        name.name = "other".into();
+        let mut schema = same.clone();
+        schema.content = Some(("s/2".into(), b"1".to_vec()));
+        let mut body = same.clone();
+        body.content = Some(("s/1".into(), b"2".to_vec()));
+        let mut deleted = same.clone();
+        deleted.content = None;
+        for (field, held) in [
+            ("kind", kind),
+            ("name", name),
+            ("schema", schema),
+            ("body", body),
+            ("content", deleted),
+        ] {
+            let mut dst = ArchiveMut::create_in_memory().unwrap();
+            dst.transaction(|tx| tx.push(Op::PutDocument(held.clone())))
+                .unwrap();
+            let commits = dst.commits();
+            let got = dst.transaction(|tx| tx.copy_documents_from(&src));
+            assert!(
+                matches!(&got, Err(Error::Message(m)) if m.contains("different contents")),
+                "{field}: {got:?}"
+            );
+            assert_eq!(dst.commits(), commits, "{field}: the refused copy wrote");
+        }
+        // The control: the same revision held is skipped, not refused.
+        let mut dst = ArchiveMut::create_in_memory().unwrap();
+        dst.transaction(|tx| tx.push(Op::PutDocument(same.clone())))
+            .unwrap();
+        let copied = dst.transaction(|tx| tx.copy_documents_from(&src)).unwrap();
+        assert_eq!(copied.inserted, 0);
     }
 }

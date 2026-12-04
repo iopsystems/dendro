@@ -3,7 +3,6 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::marker::PhantomData;
 use std::path::Path;
 
 use super::super::types::*;
@@ -477,7 +476,8 @@ pub struct Transaction<'a> {
     /// The offset the record will be written at, which the staged catalog
     /// records as each row's record.
     record_at: u64,
-    _handle: PhantomData<&'a mut ArchiveMut>,
+    /// The handle the commit is for, to read what it holds.
+    db: &'a Archive,
 }
 
 /// `op` with each byte string replaced by a blob of its length, for applying
@@ -676,8 +676,8 @@ fn blobless(op: &Op<Vec<u8>>) -> Op<Blob> {
     }
 }
 
-impl Transaction<'_> {
-    fn new(db: &Archive) -> Self {
+impl<'a> Transaction<'a> {
+    fn new(db: &'a Archive) -> Self {
         let state = db.state.borrow();
         let (catalog, record_at) = match &*state {
             State::Writer(w) => (w.catalog().clone(), w.end()),
@@ -688,7 +688,7 @@ impl Transaction<'_> {
             ops: RefCell::new(Vec::new()),
             dropped: RefCell::new(BTreeSet::new()),
             record_at,
-            _handle: PhantomData,
+            db,
         }
     }
 
@@ -706,6 +706,16 @@ impl Transaction<'_> {
             })?;
         self.ops.borrow_mut().push(op);
         Ok(())
+    }
+
+    /// The operations staged so far.
+    pub(crate) fn ops(&self) -> std::cell::Ref<'_, Vec<Op<Vec<u8>>>> {
+        self.ops.borrow()
+    }
+
+    /// The handle the commit is for.
+    pub(crate) fn db(&self) -> &'a Archive {
+        self.db
     }
 
     /// The staged catalog, for reading.
