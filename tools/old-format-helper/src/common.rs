@@ -187,9 +187,9 @@ impl Session {
     /// return the `ACK` lines once it has committed.
     ///
     /// Acknowledged means the writer's commit count advanced across the
-    /// barrier and its error slot is empty. Both versions report a dropped
-    /// tick only through their log and that count; a fatal writer error also
-    /// sets the error slot. While a source is beating, a heartbeat that
+    /// barrier and its error slot is empty. Neither version returns an error
+    /// for a dropped tick: it logs a warning and the count does not advance.
+    /// A fatal writer error sets the error slot. While a source is beating, a heartbeat that
     /// commits between the two barriers also advances the count, so then an
     /// `ACK` does not prove the tick committed.
     ///
@@ -218,11 +218,15 @@ impl Session {
         let after = self.w.commits_for_test();
         self.w.wal_tick(Vec::new()).map_err(|e| e.to_string())?;
         if after <= before {
-            if let Ok(newest) = max_ts(&self.path) {
-                self.next_ts = self.next_ts.max(newest + 1);
-            }
+            let reread = match max_ts(&self.path) {
+                Ok(newest) => {
+                    self.next_ts = self.next_ts.max(newest + 1);
+                    String::new()
+                }
+                Err(e) => format!("; re-reading the newest timestamp failed: {e}"),
+            };
             return Err(format!(
-                "tick {ts} not committed: commit count {before} -> {after}"
+                "tick {ts} not committed: commit count {before} -> {after}{reread}"
             ));
         }
         self.next_ts += 1;

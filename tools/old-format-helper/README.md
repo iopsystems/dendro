@@ -8,8 +8,8 @@ build can have files written, held open and resumed by an older one:
   `-lock` file. Its `Writer` also runs on the rollback-journal copy that
   `vacuum-into` makes.
 
-It is a crate of its own. Its own `[workspace]` table keeps it out of any
-workspace the root crate defines. CI runs cargo only at the repository root,
+It is a crate of its own. Its own `[workspace]` table stops cargo looking for
+a workspace in parent directories. CI runs cargo only at the repository root,
 and `cargo package` skips subdirectories that hold a `Cargo.toml`, so neither
 builds it. It depends on
 `dendro = "=0.8.3"` and `dendro = "=0.7.1"` from crates.io, both with
@@ -71,12 +71,13 @@ stops, whether or not the handle is kept.
 
 Committing nothing does not leave the main file unchanged: both versions'
 writers run `PRAGMA wal_checkpoint(PASSIVE)` every 10 s, which copies
-committed WAL frames into the main file. Wait more than 10 s after the last
-tick for a file that no longer changes.
+committed WAL frames into the main file. With no source beating, wait more than
+10 s after the last tick for a file that no longer changes.
 
-Run one helper writer per file. 0.8.3 refuses a second `Writer::open`;
-0.7.1 admits it, and the two can collide on a timestamp (see
-Acknowledgement).
+Run one helper writer per file. 0.8.3 refuses a second 0.8.3
+`Writer::open` through its `-lock` file; 0.7.1 takes no lock, so a 0.7.1
+writer is admitted alongside either version, and the two can collide on a
+timestamp (see Acknowledgement).
 
 `hold` and `resume` do not refuse a source that `write --finish` finalized:
 a tick appends rows to it and leaves it marked complete, which a real
@@ -114,18 +115,25 @@ old-format-helper 083 read /tmp/a.dendro
 ## Acknowledgement
 
 A tick is acknowledged when the writer's commit count has advanced across a
-barrier and its error slot is empty. Both versions report a dropped tick only
-through their log and that count; a fatal writer error also sets the error
-slot. While a source is beating (`--beat`, or 0.7.1 `resume`), a heartbeat
+barrier and its error slot is empty. Neither version returns an error to the caller
+for a dropped tick: it logs a warning and the commit count does not advance.
+A fatal writer error sets the error slot. While a source is beating (`--beat`, or 0.7.1 `resume`), a heartbeat
 that commits between the two barriers also advances the count, so then an
 `ACK` does not prove the tick committed. Use `hold` without `--beat` where
 every `ACK` must be a committed tick.
 
 A tick that did not commit prints `ERR`, and the next tick takes the
-timestamp after the newest one in the file. With two 0.7.1 writers on one
-file, a tick whose timestamp the other writer already used prints `ERR`; a
-tick on several sources whose row for one source collides is still
-acknowledged, for every source, if the other rows commit.
+timestamp after the newest one in the file.
+
+With two 0.7.1 writers on one file, a tick prints `ERR` when its rows collide
+on (source, stream, timestamp) with rows the other writer committed and has
+not sealed. Rows the other writer has sealed are no longer in the WAL table,
+so the tick commits and prints `ACK`, but no read returns those rows. If a
+tick covers several sources and only some collide, the others commit, the
+commit count advances, and the helper prints `ACK` lines for every source,
+including the sources whose rows were dropped. The payload does not say
+which writer wrote a row, so `read` cannot tell an acknowledged row from the
+other writer's row at the same timestamp.
 
 Both versions' writer connections commit at `synchronous=FULL`, and the
 count advances only after the commit returns, so an acknowledged tick is on
