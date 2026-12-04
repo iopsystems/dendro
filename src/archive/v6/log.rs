@@ -271,54 +271,47 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
         let mut seen: Vec<(u64, u64)> = Vec::new();
         let mut prev = None;
         loop {
-            match attempt(r, what, &header_rec, &header, &mut counts, &mut prev) {
-                Ok(mut opened) => {
-                    opened.header_extra = header_extra;
-                    return Ok(opened);
-                }
-                Err(Attempt::Failed(e) | Attempt::OverBudget(e)) => return Err(e),
-                // A read inside the attempt's length met end of file: the
-                // file was shorter than that length when read, whatever its
-                // length is now. A writer truncated it, and may have
-                // appended since. Start again.
-                Err(Attempt::Short(e)) => {
-                    counts.restarts += 1;
-                    let len = r.len_now().map_err(|e| io_err(what, e))?;
-                    seen.push((len, u64::MAX));
-                    if seen.len() > RESTARTS {
-                        let n = seen.len();
-                        if seen[n - 1] != seen[n - 2] {
-                            return Err(Error::Evicted {
-                                what: what.to_string(),
-                            });
-                        }
-                        // The last two attempts read short of the same
-                        // length: report the read error.
-                        return Err(e);
+            let (len, last, short) =
+                match attempt(r, what, &header_rec, &header, &mut counts, &mut prev) {
+                    Ok(mut opened) => {
+                        opened.header_extra = header_extra;
+                        return Ok(opened);
                     }
-                }
-                Err(Attempt::Restart { len, last }) => {
-                    counts.restarts += 1;
-                    seen.push((len, last));
-                    if seen.len() > RESTARTS {
-                        let n = seen.len();
-                        if seen[n - 1] != seen[n - 2] {
-                            return Err(Error::Evicted {
-                                what: what.to_string(),
-                            });
-                        }
-                        // §4.2's reopen on a network filesystem is not
-                        // implemented: this function reads through the
-                        // handle it is given and cannot reopen it.
-                        return Err(corrupt(
-                            what,
-                            format!(
-                                "the newest index, or a record between it and the last record \
-                                 (at {last}), does not check"
-                            ),
-                        ));
+                    Err(Attempt::Failed(e) | Attempt::OverBudget(e)) => return Err(e),
+                    // A read inside the attempt's length met end of file:
+                    // the file was shorter than that length when read,
+                    // whatever its length is now. A writer truncated it, and
+                    // may have appended since. Start again.
+                    Err(Attempt::Short(e)) => {
+                        let len = r.len_now().map_err(|e| io_err(what, e))?;
+                        (len, u64::MAX, Some(e))
                     }
+                    Err(Attempt::Restart { len, last }) => (len, last, None),
+                };
+            counts.restarts += 1;
+            seen.push((len, last));
+            if seen.len() > RESTARTS {
+                let n = seen.len();
+                if seen[n - 1] != seen[n - 2] {
+                    return Err(Error::Evicted {
+                        what: what.to_string(),
+                    });
                 }
+                // The last two attempts read short of the same length:
+                // report the read error.
+                if let Some(e) = short {
+                    return Err(e);
+                }
+                // §4.2's reopen on a network filesystem is not
+                // implemented: this function reads through the
+                // handle it is given and cannot reopen it.
+                return Err(corrupt(
+                    what,
+                    format!(
+                        "the newest index, or a record between it and the last record \
+                         (at {last}), does not check"
+                    ),
+                ));
             }
         }
     })();
