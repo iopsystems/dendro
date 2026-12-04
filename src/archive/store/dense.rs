@@ -1,0 +1,269 @@
+//! Dense copies of a view: `snapshot_into` and `serialize` (FORMAT-v6.md
+//! §11.2). The copy holds the view's content in commits of at most 64 MiB
+//! of blobs each, then an `Index` and `Closed`.
+
+use std::path::{Path, PathBuf};
+
+use super::super::v6::catalog::Catalog;
+use super::super::v6::fault::Faults;
+use super::super::v6::ops::{AddSource, Op, PutDocument, SegmentOp, WalRowOp};
+use super::super::v6::writer::LogWriter;
+use super::{read_failed, Archive};
+use crate::error::{Error, Result};
+
+/// The most blob bytes one commit of a copy holds, unless one blob is
+/// larger (§10.6 step 2).
+const BATCH_BYTES: usize = 64 << 20;
+
+/// How many times a copy starts again when a blob it needs is evicted
+/// under it (§11.2).
+const ATTEMPTS: usize = 3;
+
+/// Commits ops in batches of about [`BATCH_BYTES`] of blobs.
+struct Batcher<'a> {
+    w: &'a mut LogWriter,
+    ops: Vec<Op<Vec<u8>>>,
+    bytes: usize,
+}
+
+impl Batcher<'_> {
+    fn push(&mut self, op: Op<Vec<u8>>, bytes: usize) -> Result<()> {
+        if !self.ops.is_empty() && self.bytes + bytes > BATCH_BYTES {
+            self.flush()?;
+        }
+        self.bytes += bytes;
+        self.ops.push(op);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if !self.ops.is_empty() {
+            self.w.commit(&self.ops)?;
+            self.ops.clear();
+            self.bytes = 0;
+        }
+        Ok(())
+    }
+}
+
+/// Write the view's content into `w`.
+fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
+    db.read_snapshot(|db| {
+        let catalog: Catalog = db.state.borrow().catalog().clone();
+        let mut b = Batcher {
+            w,
+            ops: Vec::new(),
+            bytes: 0,
+        };
+        let evicted = || Error::Evicted {
+            what: db.what.clone(),
+        };
+        for (&sid, s) in &catalog.sources {
+            b.push(
+                Op::AddSource(AddSource {
+                    source_id: sid,
+                    uuid: s.uuid.clone(),
+                    origin: s.origin.clone(),
+                    labels: s.labels.clone(),
+                    metadata: s.metadata.clone(),
+                    clock_anchor_wall_ns: s.clock_anchor_wall_ns,
+                    complete: s.complete,
+                    heartbeat: s.heartbeat,
+                    heartbeat_interval_ns: s.heartbeat_interval_ns,
+                }),
+                0,
+            )?;
+            for (&stid, st) in &s.streams {
+                b.push(
+                    Op::DefineStream {
+                        source_id: sid,
+                        stream_id: stid,
+                        name: st.name.clone(),
+                    },
+                    0,
+                )?;
+            }
+            for (&ts, &offset_ns) in &s.clock_offsets {
+                b.push(
+                    Op::ClockOffset {
+                        source_id: sid,
+                        ts,
+                        offset_ns,
+                    },
+                    0,
+                )?;
+            }
+            for ((bsid, kind, name), &ts) in &catalog.bounds {
+                if *bsid == sid {
+                    b.push(
+                        Op::Bound {
+                            source_id: sid,
+                            kind: *kind,
+                            name: name.clone(),
+                            ts,
+                        },
+                        0,
+                    )?;
+                }
+            }
+            for (&stid, st) in &s.streams {
+                for (&seq, g) in &st.segments {
+                    let data = db.read_blob(g.data)?.map_err(|_| evicted())?;
+                    let index = match g.index {
+                        Some(r) => Some(db.read_blob(r)?.map_err(|_| evicted())?),
+                        None => None,
+                    };
+                    let n = data.len() + index.as_ref().map_or(0, Vec::len);
+                    b.push(
+                        Op::Segment(SegmentOp {
+                            source_id: sid,
+                            stream_id: stid,
+                            seq,
+                            rows: g.rows,
+                            first_ts: g.first_ts,
+                            last_ts: g.last_ts,
+                            dropped_leading: g.dropped_leading,
+                            data,
+                            index,
+                        }),
+                        n,
+                    )?;
+                }
+                let newest = st.segments.values().map(|g| g.last_ts).max();
+                if let Some(f) = st.wal_floor {
+                    if newest.is_none_or(|n| f > n) {
+                        b.push(
+                            Op::RetireRows {
+                                source_id: sid,
+                                stream_id: stid,
+                                through_ts: f,
+                            },
+                            0,
+                        )?;
+                    }
+                }
+                let mut rows = Vec::with_capacity(st.live.len());
+                let mut n = 0;
+                for (&ts, r) in &st.live {
+                    let row = db.read_blob(r.row)?.map_err(|_| evicted())?;
+                    n += row.len();
+                    rows.push(WalRowOp {
+                        stream_id: stid,
+                        ts,
+                        wall_offset: r.wall_offset,
+                        row,
+                    });
+                }
+                if !rows.is_empty() {
+                    b.push(
+                        Op::WalRows {
+                            source_id: sid,
+                            rows,
+                        },
+                        n,
+                    )?;
+                }
+            }
+            for name in s.caller.keys() {
+                let refs = db.caller_rows_of(i64::from(sid), name, i64::MIN, i64::MAX)?;
+                let mut rows = Vec::with_capacity(refs.len());
+                let mut n = 0;
+                for (ts, r) in refs {
+                    let blob = db.read_blob(r)?.map_err(|_| evicted())?;
+                    n += blob.len();
+                    rows.push((ts, blob));
+                }
+                if !rows.is_empty() {
+                    b.push(
+                        Op::CallerRows {
+                            source_id: sid,
+                            name: name.clone(),
+                            rows,
+                        },
+                        n,
+                    )?;
+                }
+            }
+        }
+        for d in &catalog.documents {
+            let content = match &d.content {
+                Some((schema, body)) => {
+                    Some((schema.clone(), db.read_blob(*body)?.map_err(|_| evicted())?))
+                }
+                None => None,
+            };
+            let n = content.as_ref().map_or(0, |c| c.1.len());
+            b.push(
+                Op::PutDocument(PutDocument {
+                    uuid: d.uuid.clone(),
+                    kind: d.kind.clone(),
+                    name: d.name.clone(),
+                    content,
+                    created_wall_ns: d.created_wall_ns,
+                    supersedes: d.supersedes.clone(),
+                }),
+                n,
+            )?;
+        }
+        b.flush()
+    })
+}
+
+/// Retry `f` while a blob it needs is evicted under it.
+fn retrying<T>(db: &Archive, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut last = None;
+    for _ in 0..ATTEMPTS {
+        match f() {
+            Err(Error::Evicted { what }) => {
+                last = Some(Error::Evicted { what });
+                db.reopen()?;
+            }
+            other => return other,
+        }
+    }
+    Err(last.expect("at least one attempt"))
+}
+
+pub(super) fn serialize(db: &Archive) -> Result<Vec<u8>> {
+    retrying(db, || {
+        let mut w = LogWriter::create_in_memory("<memory>", Faults::none())?;
+        copy(db, &mut w)?;
+        w.close_in_place()?;
+        Ok(w.into_memory().expect("an in-memory writer"))
+    })
+}
+
+pub(super) fn snapshot_into(db: &Archive, dest: &Path) -> Result<()> {
+    if dest.symlink_metadata().is_ok() {
+        return Err(Error::AlreadyExists(dest.to_path_buf()));
+    }
+    let suffix: [u8; 8] = super::super::v6::writer::random_bytes()?;
+    let mut tmp = dest.as_os_str().to_os_string();
+    tmp.push(".dendro-snapshot-");
+    for b in suffix {
+        tmp.push(format!("{b:02x}"));
+    }
+    let tmp = PathBuf::from(tmp);
+    let result = retrying(db, || {
+        let _ = std::fs::remove_file(&tmp);
+        let mut w = LogWriter::create(&tmp, Faults::none())?;
+        copy(db, &mut w)?;
+        w.close()
+    })
+    .and_then(|()| {
+        let faults = Faults::none();
+        super::super::v6::sys::rename_noreplace(&tmp, dest, &faults).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::AlreadyExists(dest.to_path_buf())
+            } else {
+                read_failed(&dest.display().to_string(), e)
+            }
+        })?;
+        super::super::v6::sys::sync_dir(dest, &faults)
+            .map_err(|e| read_failed(&dest.display().to_string(), e))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}

@@ -561,31 +561,25 @@ fn an_unavailable_span_is_counted() {
     sub.finish().unwrap();
 }
 
-/// A tick the writer drops after its retries, because another connection
-/// holds the write lock, stops a resumed source too, and the rows after it
-/// are not written.
+/// A tick the writer drops after its retries, because every write to the
+/// file fails, stops a resumed source too, and the rows after it are not
+/// written.
 #[cfg(feature = "test-support")]
 #[test]
 fn a_tick_dropped_after_retries_stops_a_resumed_source() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("copy.dendro");
-    let writer = Writer::create_with_busy_timeout(
-        &path,
-        Box::new(Tags),
-        std::time::Duration::from_secs(3600),
-        std::time::Duration::from_millis(1),
-    )
-    .unwrap();
+    let faults = dendro::archive::Faults::new();
+    let writer = Writer::create_with_faults(&path, Box::new(Tags), &faults).unwrap();
     let (mut sub, _) = Subscriber::resume(writer).unwrap();
     sub.apply(handshake(false)).unwrap();
     sub.apply(rows(0, &[1])).unwrap();
     sub.sync().unwrap();
 
-    let lock = rusqlite::Connection::open(&path).unwrap();
-    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    faults.fail_from_next();
     sub.apply(rows(1, &[2])).unwrap();
     let err = sub.sync().unwrap_err().to_string();
-    lock.execute_batch("COMMIT").unwrap();
+    faults.clear();
     assert!(err.contains("dropped a write"), "{err}");
     assert!(sub.apply(rows(2, &[3])).is_err());
     drop(sub);
@@ -646,27 +640,21 @@ fn a_stopped_source_is_not_finalized() {
     assert!(!db.read_sources().unwrap()[0].complete);
 }
 
-/// A `Sync` whose transaction cannot get the write lock is retried, then
-/// fails: the source stops, and the copy is as it was.
+/// A `Sync` whose commit fails on every write is retried, then fails: the
+/// source stops, and the copy is as it was.
 #[cfg(feature = "test-support")]
 #[test]
 fn a_sync_that_outlasts_its_retries_stops_the_source_and_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("copy.dendro");
-    let writer = Writer::create_with_busy_timeout(
-        &path,
-        Box::new(Tags),
-        std::time::Duration::from_secs(3600),
-        std::time::Duration::from_millis(1),
-    )
-    .unwrap();
+    let faults = dendro::archive::Faults::new();
+    let writer = Writer::create_with_faults(&path, Box::new(Tags), &faults).unwrap();
     let (mut sub, _) = Subscriber::resume(writer).unwrap();
     sub.apply(handshake(false)).unwrap();
     sub.apply(rows(0, &[1, 2, 3])).unwrap();
     sub.sync().unwrap();
 
-    let lock = rusqlite::Connection::open(&path).unwrap();
-    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    faults.fail_from_next();
     let started = std::time::Instant::now();
     let err = sub.apply(sync(2)).unwrap_err().to_string();
     // The writer's backoff is 10, 50 and 250 ms; a lower bound on sleeps.
@@ -675,8 +663,8 @@ fn a_sync_that_outlasts_its_retries_stops_the_source_and_changes_nothing() {
         "retried: {:?}",
         started.elapsed()
     );
-    lock.execute_batch("COMMIT").unwrap();
-    assert!(err.contains("locked") || err.contains("busy"), "{err}");
+    faults.clear();
+    assert!(err.contains("injected fault"), "{err}");
     assert!(sub.apply(rows(1, &[4])).is_err(), "the source stopped");
     drop(sub);
     assert_eq!(held(&path), (vec![], vec![1, 2, 3]));

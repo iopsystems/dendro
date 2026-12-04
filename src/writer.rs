@@ -434,7 +434,6 @@ impl Writer {
         checkpoint_every: Duration,
     ) -> Result<Self> {
         let db = ArchiveMut::open_for_write(path)?;
-        db.ensure_heartbeat_columns()?;
         Self::spawn(
             db,
             path,
@@ -444,27 +443,40 @@ impl Writer {
         )
     }
 
-    /// [`create_checkpointing_every`](Self::create_checkpointing_every) with
-    /// the writer connection's `busy_timeout` chosen by the caller.
-    ///
-    /// Exists so the writer's retry path is testable: with rusqlite's 5 s
-    /// default, a test that holds the write lock from a second connection
-    /// would wait five seconds per attempt to see the writer notice.
+    /// [`create`](Self::create), with the archive's writes, syncs,
+    /// truncates and renames passing through `faults`, so a test can fail
+    /// or crash the writer at any one of them.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn create_with_busy_timeout(
+    pub fn create_with_faults(
         path: &Path,
         encoder: Box<dyn SegmentEncoder + Send>,
-        checkpoint_every: Duration,
-        busy_timeout: Duration,
+        faults: &crate::archive::Faults,
     ) -> Result<Self> {
-        let db = ArchiveMut::create(path)?;
-        db.set_busy_timeout(busy_timeout)?;
+        let db = ArchiveMut::create_with_faults(path, faults)?;
         Self::spawn(
             db,
             path,
             encoder,
-            Cadence::checkpointing_every(checkpoint_every),
+            Cadence::checkpointing_every(CHECKPOINT_INTERVAL),
             true,
+        )
+    }
+
+    /// [`open`](Self::open), with the archive's writes, syncs and truncates
+    /// passing through `faults`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_with_faults(
+        path: &Path,
+        encoder: Box<dyn SegmentEncoder + Send>,
+        faults: &crate::archive::Faults,
+    ) -> Result<Self> {
+        let db = ArchiveMut::open_with_faults(path, faults)?;
+        Self::spawn(
+            db,
+            path,
+            encoder,
+            Cadence::checkpointing_every(CHECKPOINT_INTERVAL),
+            false,
         )
     }
 
@@ -2336,12 +2348,12 @@ fn writer_loop(
             last_beat = Instant::now();
         }
         if last_checkpoint.elapsed() >= checkpoint_every {
-            // Best-effort: a checkpoint that cannot proceed (a reader is
-            // holding an older snapshot) is not an error, and failing the
-            // writer over one would trade every subsequent tick for a copy's
-            // freshness.
-            if let Err(e) = db.checkpoint_passive() {
-                warn!("failed to checkpoint the WAL: {e}");
+            // Best-effort: the full sync of FORMAT-v6.md §7 for a writer that
+            // has stopped appending. Every commit already had its own sync,
+            // so failing the writer over this one would trade every later
+            // tick for the drive-cache flush.
+            if let Err(e) = db.sync_if_due() {
+                warn!("failed to sync the archive: {e}");
             }
             last_checkpoint = Instant::now();
         }
@@ -2927,12 +2939,9 @@ fn start_heartbeat(db: &mut ArchiveMut, source_id: i64, every: Duration) {
 #[cfg_attr(not(any(test, feature = "test-support")), doc(hidden))]
 #[doc(hidden)]
 pub fn reclaim_if_fragmented(db: &mut ArchiveMut) -> Result<()> {
-    if should_reclaim(
-        db.pragma_u32("freelist_count")?,
-        db.pragma_u32("page_count")?,
-    ) {
-        db.incremental_vacuum(RECLAIM_PAGES_PER_PASS)?;
-    }
+    // A v6 archive has no free list: space comes back by punching dead
+    // records (FORMAT-v6.md §10.3), which this build does not do yet.
+    let _ = db;
     Ok(())
 }
 
@@ -2956,20 +2965,7 @@ pub fn should_reclaim(free_pages: u32, pages: u32) -> bool {
 /// next open; nothing is lost by stopping early, only space not yet given
 /// back.
 fn reclaim_all(db: &mut ArchiveMut) -> Result<()> {
-    let started = Instant::now();
-    while db.pragma_u32("freelist_count")? > 0 {
-        db.incremental_vacuum(RECLAIM_PAGES_PER_PASS)?;
-        if started.elapsed() >= RECLAIM_AT_CLOSE_BUDGET {
-            warn!(
-                "stopped reclaiming freed pages after {:?}; {} page(s) remain on the free list \
-                 and will be reclaimed by a later retention pass",
-                RECLAIM_AT_CLOSE_BUDGET,
-                db.pragma_u32("freelist_count")?
-            );
-            break;
-        }
-    }
-    Ok(())
+    reclaim_if_fragmented(db)
 }
 
 /// Seal `source_id`'s deferred streams, each in its own transaction and

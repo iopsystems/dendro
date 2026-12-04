@@ -11,13 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::{Archive, ArchiveMut, Transaction};
+use crate::archive::types::*;
 use crate::error::{Error, Result};
-
-/// Kinds that start with this are dendro's, and a caller's
-/// [`put_document`](ArchiveMut::put_document) refuses them. dendro writes
-/// none today; the prefix is held so it can later without colliding with a
-/// caller's namespace.
-pub const RESERVED_KIND_PREFIX: &str = "dendro.";
 
 /// The table and its index, created with every new archive (schema v5). A
 /// v4 archive has neither and is never given them (FORMAT.md §8).
@@ -43,117 +38,6 @@ CREATE TABLE documents(
 );
 CREATE INDEX documents_by_name ON documents(kind, name, id);
 ";
-
-/// The current revision of one document: its newest, when that revision is
-/// not a deletion. See [`Archive::document`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Document {
-    /// The revision's row id in this file. A copy renumbers it, so it is
-    /// not an identity.
-    pub id: i64,
-    /// The revision's identity, carried by the copies this crate makes, and
-    /// what [`put_document_if_current`](ArchiveMut::put_document_if_current)
-    /// compares against. Replication does not carry documents
-    /// (FORMAT.md §3.6).
-    pub uuid: String,
-    /// The caller's namespace for documents of one purpose.
-    pub kind: String,
-    /// Which document of that kind.
-    pub name: String,
-    /// The body's type and version, as the writer named it.
-    pub schema: String,
-    /// The document itself: JSON text, as written.
-    pub body: String,
-    /// The wall clock when the revision was written, in nanoseconds since
-    /// the epoch, at millisecond resolution. Provenance only.
-    pub created_wall_ns: i64,
-    /// The revision that was current when this one was written, by this
-    /// file's id. `None` for a document's first revision.
-    pub supersedes: Option<i64>,
-}
-
-/// A revision that deleted a document. See [`Revision`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Deletion {
-    /// The revision's row id in this file.
-    pub id: i64,
-    /// The revision's identity, carried by the copies this crate makes.
-    pub uuid: String,
-    /// The deleted document's kind.
-    pub kind: String,
-    /// The deleted document's name.
-    pub name: String,
-    /// The wall clock when the deletion was written, as in
-    /// [`Document::created_wall_ns`].
-    pub created_wall_ns: i64,
-    /// The revision it deleted, by this file's id.
-    pub supersedes: Option<i64>,
-}
-
-/// One entry in a document's history: a body written, or the document
-/// deleted. See [`Archive::document_history`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Revision {
-    /// A body was written.
-    Put(Document),
-    /// The document was deleted.
-    Delete(Deletion),
-}
-
-impl Revision {
-    /// The revision's row id in this file.
-    pub fn id(&self) -> i64 {
-        match self {
-            Revision::Put(d) => d.id,
-            Revision::Delete(d) => d.id,
-        }
-    }
-
-    /// The revision that was current when this one was written.
-    ///
-    /// Two revisions with the same `supersedes` are a fork: two writers each
-    /// replaced the revision they had read. The newer by id is current; the
-    /// other stays in the history.
-    pub fn supersedes(&self) -> Option<i64> {
-        match self {
-            Revision::Put(d) => d.supersedes,
-            Revision::Delete(d) => d.supersedes,
-        }
-    }
-}
-
-/// The revision a write created: its id in this file and its uuid, which
-/// is what [`put_document_if_current`](ArchiveMut::put_document_if_current)
-/// takes, so a caller can chain conditional saves without reading the
-/// document back between them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct RevisionId {
-    /// The revision's row id in this file.
-    pub id: i64,
-    /// The revision's identity, carried by the copies this crate makes.
-    pub uuid: String,
-}
-
-/// A document whose current revision a copy replaced with one that does
-/// not supersede it. See [`CopiedDocuments::forked`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Fork {
-    /// The document's kind.
-    pub kind: String,
-    /// The document's name.
-    pub name: String,
-    /// The uuid of the revision that was current in the destination before
-    /// the copy, and is now only in the history. It can be a deletion.
-    pub displaced: String,
-    /// The uuid of the revision that is current now, which the copy
-    /// inserted. It can be a deletion.
-    pub current: String,
-}
 
 const COLUMNS: &str = "id, uuid, kind, name, schema, body, created_wall_ns, supersedes";
 
@@ -413,36 +297,6 @@ fn delete(conn: &Connection, kind: &str, name: &str) -> Result<Option<RevisionId
         },
     )?;
     Ok(Some(RevisionId { id, uuid }))
-}
-
-/// What [`copy_documents_into`](crate::rewrite::copy_documents_into) did.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct CopiedDocuments {
-    /// Revisions inserted. A revision the destination already held is not
-    /// counted.
-    pub inserted: usize,
-    /// The `(kind, name)` of every document this copy inserted a revision
-    /// of, in `(kind, name)` order. Inserted revisions take the newest ids,
-    /// so each of these documents' newest revision, deletion included, is
-    /// the newest one this copy inserted. That is the input's own current
-    /// revision unless the destination already held that one; then an
-    /// older revision the input brought is current, and the document is in
-    /// `forked`. A document whose revisions the destination already held is
-    /// not listed.
-    pub current: Vec<(String, String)>,
-    /// The documents in `current` whose new current revision does not
-    /// supersede, directly or through earlier revisions, the revision the
-    /// destination had as newest before the copy. That revision is now only
-    /// in the history: two inputs held two versions of one document, and the
-    /// later one won. A deletion counts on either side, so a delete in one
-    /// input and an edit in another are a fork in either order. A
-    /// destination whose newest revision was a deletion with no revision in
-    /// common with the incoming one is not forked: the document was gone,
-    /// and an unrelated one took its name. In `(kind, name)` order. A caller
-    /// combining archives checks this to choose between the two or rename
-    /// one.
-    pub forked: Vec<Fork>,
 }
 
 /// Every revision `src` holds, oldest first, into `dst`, skipping any whose

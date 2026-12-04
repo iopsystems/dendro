@@ -384,6 +384,7 @@ fn damaged_record(what: &str, at: u64) -> Error {
 /// Open the archive at `path` for reading (§8.2): read-only, with no lock,
 /// no write and no sidecar, so it never blocks a writer and needs no write
 /// access to the directory.
+#[cfg(test)]
 pub(crate) fn open_path(path: &std::path::Path) -> Result<Opened> {
     let what = path.display().to_string();
     let file = std::fs::File::open(path)

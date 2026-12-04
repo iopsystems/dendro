@@ -30,10 +30,6 @@ arrow = { version = "60.0.0", optional = true }
 # The v6 record checksum (FORMAT-v6.md §2.1): hardware CRC32C on x86-64 and
 # AArch64, a software table elsewhere, wasm32 included.
 crc32c = { version = "0.6.8", optional = true }
-# The OS random source for v6 file identities (FORMAT-v6.md §2.1). Writer
-# only: a reader mints nothing, and on wasm32 getrandom needs a backend chosen
-# by the final binary.
-getrandom = { version = "0.3", optional = true }
 bytes = { version = "1", optional = true }
 parquet = { version = "60.0.0", default-features = false, optional = true, features = [
     "arrow",
@@ -58,6 +54,12 @@ tracing = { version = "0.1", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
 
+# The OS random source for v6 file identities (FORMAT-v6.md §2.1). Not on
+# wasm32-unknown-unknown, where getrandom needs a backend chosen by the final
+# binary; the in-memory writer there mints identities without it.
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
+getrandom = { version = "0.3", optional = true }
+
 # Below 0.6, which rusqlite 0.41 allows but which links only with host-supplied `rust_sqlite_wasm_host_*` symbols.
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 sqlite-wasm-rs = { version = ">=0.5.1, <0.6", optional = true, default-features = false }
@@ -72,6 +74,8 @@ archive = [
     "dep:arrow",
     "dep:bytes",
     "dep:crc32c",
+    "dep:getrandom",
+    "dep:libc",
     "dep:parquet",
     "dep:rusqlite",
     "dep:serde_core",
@@ -83,7 +87,7 @@ archive = [
 # With it off (and `archive` on) the crate is a READER — container, catalog,
 # WAL-tail materialization — which is the configuration that compiles for
 # `wasm32-unknown-unknown`.
-write = ["archive", "dep:getrandom", "dep:libc"]
+write = ["archive"]
 # Test-only accessors (commit counters, fixture builders) that downstream
 # crates' tests need. Not `#[cfg(test)]`: a `#[cfg(test)]` item here is
 # invisible to a crate that depends on dendro.

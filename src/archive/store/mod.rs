@@ -1,0 +1,1269 @@
+//! The v6 container behind [`Archive`] and [`ArchiveMut`]: one append-only
+//! file of checksummed records (docs/FORMAT-v6.md).
+//!
+//! A reader holds a view: the catalog as of one record, built by the log
+//! layer's open (§4.2) and brought forward by [`Archive::refresh`] (§12.1).
+//! Catalog questions are answered from memory; segment, row, caller-row and
+//! document bytes are positioned reads of the ranges the catalog names,
+//! checked against their CRCs (§12.2, §12.3).
+//!
+//! A writing handle ([`ArchiveMut`]) owns the log layer's writer, whose
+//! catalog is the handle's view. Every write is one `Commit` record
+//! (FORMAT-v6.md §6).
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::path::Path;
+
+use super::types::*;
+use super::v6::catalog::{CallerRun, Catalog, Source, Stream};
+use super::v6::codec::Ref;
+use super::v6::io::ReadAt;
+use super::v6::log::{self, Opened};
+use super::v6::ops::{decode_commit, Op};
+use super::v6::record::{read_framed, HeaderMeta, Kind, MAGIC, TAIL_LEN};
+use super::v6::writer::LogWriter;
+use super::{SegmentMeta, WalRow};
+use crate::error::{Error, Result};
+
+mod dense;
+mod documents;
+#[cfg(any(test, feature = "test-support"))]
+mod faults;
+mod mutate;
+mod verify;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use faults::Faults;
+pub use mutate::{ArchiveMut, Transaction};
+
+/// The information about a file available from its first bytes. See
+/// [`sniff_bytes`].
+///
+/// A v6 archive is recognised by its magic and the format version in its
+/// header record (FORMAT-v6.md §2.3); a v4 or v5 archive by SQLite's magic
+/// and the `application_id` stamp.
+pub fn sniff_bytes(bytes: &[u8]) -> Sniff {
+    const VERSION_AT: usize = 48;
+    if bytes.len() >= MAGIC.len() && bytes[..MAGIC.len()] == MAGIC {
+        return match bytes.get(VERSION_AT..VERSION_AT + 2) {
+            Some(v) => Sniff::Stamped {
+                version: i64::from(u16::from_le_bytes([v[0], v[1]])),
+            },
+            None => Sniff::NotAnArchive,
+        };
+    }
+    super::sqlite::sniff_bytes(bytes)
+}
+
+/// [`sniff_bytes`] over the first 100 bytes of the file at `path`, or all
+/// of it when it is shorter. An I/O error is an error.
+pub fn sniff(path: &Path) -> Result<Sniff> {
+    use std::io::Read as _;
+    let file = File::open(path)
+        .map_err(|e| Error::Message(format!("failed to open {}: {e}", path.display())))?;
+    let mut head = Vec::with_capacity(100);
+    file.take(100)
+        .read_to_end(&mut head)
+        .map_err(|e| Error::Message(format!("failed to read {}: {e}", path.display())))?;
+    Ok(sniff_bytes(&head))
+}
+
+/// Refuse what is not a v6 archive before the log layer reads it: a v4 or
+/// v5 archive names the conversion this build does not have yet (FORMAT-v6
+/// §14.3), and another stamped version is unsupported.
+fn refuse_older(sniffed: Sniff) -> Result<()> {
+    match sniffed {
+        Sniff::Stamped { version: 6 } | Sniff::NotAnArchive => Ok(()),
+        Sniff::Stamped {
+            version: v @ (4 | 5),
+        } => Err(Error::NotYetOnV6 {
+            feature: format!("opening a v{v} archive, which converts it to v6,"),
+        }),
+        Sniff::Stamped { version } => Err(Error::UnsupportedSchema {
+            found: version,
+            writes: 6,
+            reads: 6,
+        }),
+    }
+}
+
+/// The bytes a reader reads: a file opened read-only, or an image in memory
+/// (§12.4).
+#[derive(Debug)]
+enum Io {
+    File(File),
+    Bytes(Vec<u8>),
+}
+
+impl ReadAt for Io {
+    fn len_now(&self) -> std::io::Result<u64> {
+        match self {
+            Io::File(f) => f.len_now(),
+            Io::Bytes(b) => b.len_now(),
+        }
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        match self {
+            Io::File(f) => f.read_exact_at(buf, offset),
+            Io::Bytes(b) => b.read_exact_at(buf, offset),
+        }
+    }
+}
+
+/// A reader's view (§12.1): the catalog as of the last record it read, and
+/// how to tell whether that record is still the one at its offset.
+#[derive(Debug)]
+struct View {
+    header: HeaderMeta,
+    catalog: Catalog,
+    /// The offset just past the last record of the view.
+    end: u64,
+    last_number: u64,
+    last_kind: u8,
+    /// The last record's tail as read: its length and `meta_crc`.
+    last_tail: [u8; 12],
+}
+
+impl View {
+    fn of(io: &Io, what: &str, o: Opened) -> Result<View> {
+        let last_tail = read_tail(io, o.end).map_err(|e| read_failed(what, e))?;
+        Ok(View {
+            header: o.header,
+            catalog: o.catalog,
+            end: o.end,
+            last_number: o.last_number,
+            last_kind: o.last_kind,
+            last_tail,
+        })
+    }
+}
+
+/// The record length and `meta_crc` of the record that ends at `end`.
+fn read_tail<R: ReadAt + ?Sized>(r: &R, end: u64) -> std::io::Result<[u8; 12]> {
+    let mut tail = [0u8; 12];
+    r.read_exact_at(&mut tail, end - TAIL_LEN)?;
+    Ok(tail)
+}
+
+fn read_failed(what: &str, e: std::io::Error) -> Error {
+    Error::Message(format!("failed to read {what}: {e}"))
+}
+
+fn corrupt(what: &str, detail: impl Into<String>) -> Error {
+    Error::Corrupt {
+        what: what.to_string(),
+        detail: detail.into(),
+    }
+}
+
+enum State {
+    Reader { io: Io, view: View },
+    Writer(Box<LogWriter>),
+}
+
+impl State {
+    fn catalog(&self) -> &Catalog {
+        match self {
+            State::Reader { view, .. } => &view.catalog,
+            State::Writer(w) => w.catalog(),
+        }
+    }
+
+    fn header(&self) -> &HeaderMeta {
+        match self {
+            State::Reader { view, .. } => &view.header,
+            State::Writer(w) => w.header(),
+        }
+    }
+
+    fn bytes(&self) -> &dyn ReadAt {
+        match self {
+            State::Reader { io, .. } => io,
+            State::Writer(w) => w.media(),
+        }
+    }
+}
+
+/// An open handle on a dendro archive.
+///
+/// A handle opened by [`Archive::open`] or [`Archive::open_bytes`] reads a
+/// view of the file: the catalog as of one record. Every read outside
+/// [`read_snapshot`](Self::read_snapshot) first brings the view forward to
+/// the records a writer has appended since, so it sees what was committed
+/// when it was called. Inside `read_snapshot` the view is fixed.
+///
+/// `Send`, not `Sync`: one thread at a time uses a handle.
+pub struct Archive {
+    what: String,
+    state: RefCell<State>,
+    /// How many `read_snapshot` calls are running on this handle. While
+    /// non-zero the view is not refreshed.
+    pinned: Cell<u32>,
+}
+
+impl std::fmt::Debug for Archive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Archive").field("what", &self.what).finish()
+    }
+}
+
+/// A blob whose bytes did not check against their CRC.
+struct Mismatch;
+
+/// A source id from the API as the format's `u32` (FORMAT-v6.md §3.1). An
+/// id outside it names no source this format can hold, and is refused
+/// rather than wrapped.
+pub(crate) fn source_id_u32(source_id: i64) -> Result<u32> {
+    u32::try_from(source_id).map_err(|_| {
+        Error::Message(format!(
+            "source id {source_id} is outside the range a v6 archive holds (1 to {})",
+            u32::MAX
+        ))
+    })
+}
+
+fn stream_of<'a>(source: &'a Source, name: &str) -> Option<&'a Stream> {
+    source.streams.values().find(|s| s.name == name)
+}
+
+/// Whether a stream is listed: it has a segment or a live row
+/// (FORMAT-v6.md §3.1).
+fn listed(stream: &Stream) -> bool {
+    !stream.segments.is_empty() || !stream.live.is_empty()
+}
+
+fn segment_meta(s: &super::v6::catalog::Segment) -> SegmentMeta {
+    SegmentMeta {
+        rows: s.rows,
+        first_ts: s.first_ts,
+        last_ts: s.last_ts,
+    }
+}
+
+impl Archive {
+    fn from_state(what: String, state: State) -> Archive {
+        Archive {
+            what,
+            state: RefCell::new(state),
+            pinned: Cell::new(0),
+        }
+    }
+
+    /// Open an existing archive for reading (FORMAT-v6.md §8.2): read-only,
+    /// with no lock, no write and no sidecar, so it never blocks a writer and
+    /// needs no write access to the file or its directory. A finished
+    /// archive and a live one open the same way.
+    ///
+    /// A v4 or v5 archive is refused with [`Error::NotYetOnV6`]: this build
+    /// does not yet copy them forward to v6 (FORMAT-v6.md §14.3).
+    pub fn open(path: &Path) -> Result<Self> {
+        refuse_older(sniff(path)?)?;
+        let what = path.display().to_string();
+        let file =
+            File::open(path).map_err(|e| Error::Message(format!("failed to open {what}: {e}")))?;
+        let io = Io::File(file);
+        let opened = log::open(&io, &what)?;
+        let view = View::of(&io, &what, opened)?;
+        Ok(Self::from_state(what, State::Reader { io, view }))
+    }
+
+    /// Open an archive image held in memory (FORMAT-v6.md §12.4): the same
+    /// open as [`open`](Self::open), over the bytes. Every read is a slice
+    /// of them. A v4 or v5 image is refused with [`Error::NotYetOnV6`].
+    pub fn open_bytes(bytes: Vec<u8>) -> Result<Self> {
+        refuse_older(sniff_bytes(&bytes))?;
+        let what = "<bytes>".to_string();
+        let io = Io::Bytes(bytes);
+        let opened = log::open(&io, &what)?;
+        let view = View::of(&io, &what, opened)?;
+        Ok(Self::from_state(what, State::Reader { io, view }))
+    }
+
+    /// Bring the view forward to what the file holds now (FORMAT-v6.md
+    /// §12.1): apply the records appended since the view, or, when the
+    /// view's last record is no longer at its offset, open the file again
+    /// from its newest index. A writing handle's view is always current.
+    ///
+    /// Every read outside [`read_snapshot`](Self::read_snapshot) does this
+    /// first, so a caller rarely needs to.
+    pub fn refresh(&self) -> Result<()> {
+        if self.pinned.get() > 0 {
+            return Ok(());
+        }
+        let mut state = self.state.borrow_mut();
+        let State::Reader { io, view } = &mut *state else {
+            return Ok(());
+        };
+        let len = io.len_now().map_err(|e| read_failed(&self.what, e))?;
+        if len == view.end {
+            return Ok(());
+        }
+        let still_there = len > view.end
+            && read_tail(io, view.end).is_ok_and(|t| t == view.last_tail)
+            && view.last_kind != Kind::Superseded as u8;
+        if still_there && Self::append_forward(io, view, len, &self.what)? {
+            return Ok(());
+        }
+        let opened = log::open(&*io, &self.what)?;
+        *view = View::of(io, &self.what, opened)?;
+        Ok(())
+    }
+
+    /// Apply the records after the view's end, up to the first that does
+    /// not check. `Ok(false)` when what follows the view is not the next
+    /// record of its log, so the caller opens the file again.
+    fn append_forward(io: &Io, view: &mut View, len: u64, what: &str) -> Result<bool> {
+        let mut at = view.end;
+        let mut frames = Vec::new();
+        while let Some(f) = read_framed(io, at, len).map_err(|e| read_failed(what, e))? {
+            if f.head.number != view.last_number + 1 + frames.len() as u64 {
+                return Ok(false);
+            }
+            at = f.end();
+            let last = f.head.kind;
+            frames.push(f);
+            if last == Kind::Superseded as u8 {
+                break;
+            }
+        }
+        if frames.is_empty() {
+            // The next record is still being written, or a torn tail the
+            // next writer removes (§2.4).
+            return Ok(true);
+        }
+        let mut decoded = Vec::with_capacity(frames.len());
+        for f in &frames {
+            match log::decode(f) {
+                Ok((d, _)) => decoded.push(d),
+                Err(_) => return Ok(false),
+            }
+        }
+        // §2.4: only the final record's blobs need checking before its meta
+        // is used; a failure is the end of the log.
+        if let Some(log::Decoded::Commit(c)) = decoded.last() {
+            let f = frames.last().expect("one per decoded");
+            let mut ok = true;
+            for op in &c.ops {
+                super::v6::ops::visit_blobs(op, |b| {
+                    if ok {
+                        let r = b.at(f.body_start());
+                        ok = read_ref(io, r).is_ok_and(|r| r.is_ok());
+                    }
+                });
+            }
+            if !ok {
+                frames.pop();
+                decoded.pop();
+            }
+        }
+        let mut catalog = view.catalog.clone();
+        for (f, d) in frames.iter().zip(&decoded) {
+            if let log::Decoded::Commit(c) = d {
+                catalog
+                    .apply_commit(f.offset, f.body_start(), &c.ops)
+                    .map_err(|e| {
+                        corrupt(
+                            what,
+                            format!("record {} at offset {}: {e}", f.head.number, f.offset),
+                        )
+                    })?;
+            }
+        }
+        if let Some(f) = frames.last() {
+            view.catalog = catalog;
+            view.end = f.end();
+            view.last_number = f.head.number;
+            view.last_kind = f.head.kind;
+            view.last_tail = read_tail(io, f.end()).map_err(|e| read_failed(what, e))?;
+        }
+        Ok(true)
+    }
+
+    /// Answer `f` from the current view, refreshed first.
+    fn with<T>(&self, f: impl FnOnce(&Catalog) -> T) -> Result<T> {
+        self.refresh()?;
+        Ok(f(self.state.borrow().catalog()))
+    }
+
+    /// Answer `f` from one source, or `default` when the archive has no
+    /// such source.
+    fn with_source<T>(
+        &self,
+        source_id: i64,
+        default: T,
+        f: impl FnOnce(&Source) -> T,
+    ) -> Result<T> {
+        let id = source_id_u32(source_id)?;
+        self.with(|c| c.sources.get(&id).map_or(default, f))
+    }
+
+    /// Answer `f` from one stream, or `default` when there is no such
+    /// source or stream.
+    fn with_stream<T>(
+        &self,
+        source_id: i64,
+        stream: &str,
+        default: T,
+        f: impl FnOnce(&Stream) -> T,
+    ) -> Result<T> {
+        let id = source_id_u32(source_id)?;
+        self.with(|c| {
+            c.sources
+                .get(&id)
+                .and_then(|s| stream_of(s, stream))
+                .map_or(default, f)
+        })
+    }
+
+    /// Read the blob that `locate` names in the view, checked against its
+    /// CRC. A blob that fails is re-checked against a refreshed view
+    /// (FORMAT-v6.md §12.3): gone from it is [`Error::Evicted`], still
+    /// there and still failing is [`Error::Corrupt`]. Inside
+    /// `read_snapshot` the view is not refreshed, and a failure is
+    /// `Evicted`.
+    fn fetch(&self, locate: impl Fn(&Catalog) -> Option<Ref>) -> Result<Option<Vec<u8>>> {
+        let first = self.with(&locate)?;
+        let Some(r) = first else { return Ok(None) };
+        if let Ok(bytes) = self.read_blob(r)? {
+            return Ok(Some(bytes));
+        }
+        let is_writer = matches!(&*self.state.borrow(), State::Writer(_));
+        if is_writer {
+            return Err(corrupt(
+                &self.what,
+                format!("a blob at offset {} does not match its CRC", r.offset),
+            ));
+        }
+        if self.pinned.get() > 0 {
+            return Err(Error::Evicted {
+                what: self.what.clone(),
+            });
+        }
+        self.reopen()?;
+        let Some(again) = locate(self.state.borrow().catalog()) else {
+            return Err(Error::Evicted {
+                what: self.what.clone(),
+            });
+        };
+        match self.read_blob(again)? {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(Mismatch) => Err(corrupt(
+                &self.what,
+                format!("a blob at offset {} does not match its CRC", again.offset),
+            )),
+        }
+    }
+
+    /// Open the file again from its newest index, whatever the view holds.
+    fn reopen(&self) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        if let State::Reader { io, view } = &mut *state {
+            let opened = log::open(&*io, &self.what)?;
+            *view = View::of(io, &self.what, opened)?;
+        }
+        Ok(())
+    }
+
+    /// Read one blob and check its CRC. The outer error is an I/O failure;
+    /// a read past the end of the file is a mismatch (the range was
+    /// truncated away).
+    fn read_blob(&self, r: Ref) -> Result<std::result::Result<Vec<u8>, Mismatch>> {
+        let state = self.state.borrow();
+        match read_ref(state.bytes(), r) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(read_failed(&self.what, e)),
+        }
+    }
+
+    /// The rows of one caller-row run, read from its record's meta, as
+    /// `(ts, blob)`.
+    fn run_rows(&self, run: &CallerRun) -> Result<Vec<(i64, Ref)>> {
+        let state = self.state.borrow();
+        run_rows(state.bytes(), &self.what, run)
+    }
+
+    /// The `Header` record's `lineage_uuid` (FORMAT-v6.md §2.3): minted at
+    /// create, kept by a plain copy of the file and by a rebase, and new for
+    /// a copy made by [`snapshot_into`](Self::snapshot_into) or
+    /// [`serialize`](Self::serialize). A consumer that reopens an archive by
+    /// path accepts a file whose lineage equals the one it opened.
+    pub fn lineage_uuid(&self) -> [u8; 16] {
+        self.state.borrow().header().lineage_uuid
+    }
+
+    /// The `Header` record's `file_uuid`: new for every physical file.
+    pub fn file_uuid(&self) -> [u8; 16] {
+        self.state.borrow().header().file_uuid
+    }
+
+    /// The archive's format version: 6.
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(i64::from(self.state.borrow().header().format_version))
+    }
+
+    /// A fresh random (version 4) UUID, in the canonical 8-4-4-4-12 form,
+    /// from the OS random source. Public so a caller can name things the
+    /// same way: a writer session, say.
+    pub fn mint_uuid(&self) -> Result<String> {
+        mint_uuid()
+    }
+
+    /// Every source in the file, in id order. An archive can hold several
+    /// (multi-host, or an A/B pair).
+    pub fn read_sources(&self) -> Result<Vec<SourceRow>> {
+        self.with(|c| c.sources.iter().map(|(&id, s)| source_row(id, s)).collect())
+    }
+
+    /// Every segment index for `(source_id, stream)`, in `seq` order and
+    /// without the payload; see
+    /// [`Segment::index`](crate::segment::Segment::index).
+    ///
+    /// This answers "could this stream hold what I want" from the catalog,
+    /// against segments that are already sealed. It says nothing about the
+    /// live tail, which has no segment yet;
+    /// [`read::stream_indexes`](crate::read::stream_indexes) covers both
+    /// at the cost of materializing it.
+    pub fn read_segment_indexes(
+        &self,
+        source_id: i64,
+        stream: &str,
+    ) -> Result<Vec<(u64, Option<Vec<u8>>)>> {
+        let refs = self.with_stream(source_id, stream, Vec::new(), |s| {
+            s.segments.iter().map(|(&seq, g)| (seq, g.index)).collect()
+        })?;
+        let mut out = Vec::with_capacity(refs.len());
+        for (seq, index) in refs {
+            let bytes = match index {
+                None => None,
+                Some(_) => self.fetch(|c| {
+                    find_stream(c, source_id, stream)
+                        .and_then(|s| s.segments.get(&seq))
+                        .and_then(|g| g.index)
+                })?,
+            };
+            out.push((seq, bytes));
+        }
+        Ok(out)
+    }
+
+    /// Segment metadata for one stream, `seq`, `rows` and the timestamp
+    /// bounds, without the payload, in `seq` order.
+    pub fn read_segment_meta(
+        &self,
+        source_id: i64,
+        stream: &str,
+    ) -> Result<Vec<(u64, SegmentMeta)>> {
+        self.with_stream(source_id, stream, Vec::new(), |s| {
+            s.segments
+                .iter()
+                .map(|(&seq, g)| (seq, segment_meta(g)))
+                .collect()
+        })
+    }
+
+    /// One segment's payload, by sequence number.
+    pub fn read_segment_bytes(
+        &self,
+        source_id: i64,
+        stream: &str,
+        seq: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        self.fetch(|c| {
+            find_stream(c, source_id, stream)
+                .and_then(|s| s.segments.get(&seq))
+                .map(|g| g.data)
+        })
+    }
+
+    /// Every segment for `(source_id, stream)`, in `seq` order, with its
+    /// bytes and caller index.
+    pub fn read_segments(&self, source_id: i64, stream: &str) -> Result<Vec<SegmentRow>> {
+        self.segments_where(source_id, stream, |_| true)
+    }
+
+    fn segments_where(
+        &self,
+        source_id: i64,
+        stream: &str,
+        keep: impl Fn(&super::v6::catalog::Segment) -> bool,
+    ) -> Result<Vec<SegmentRow>> {
+        let seqs: Vec<u64> = self.with_stream(source_id, stream, Vec::new(), |s| {
+            s.segments
+                .iter()
+                .filter(|(_, g)| keep(g))
+                .map(|(&seq, _)| seq)
+                .collect()
+        })?;
+        let mut out = Vec::with_capacity(seqs.len());
+        for seq in seqs {
+            let seg = |c: &Catalog| {
+                find_stream(c, source_id, stream)
+                    .and_then(|s| s.segments.get(&seq))
+                    .cloned()
+            };
+            let Some(meta) = self.with(seg)? else {
+                return Err(Error::Evicted {
+                    what: self.what.clone(),
+                });
+            };
+            let Some(bytes) = self.fetch(|c| seg(c).map(|g| g.data))? else {
+                return Err(Error::Evicted {
+                    what: self.what.clone(),
+                });
+            };
+            let caller_index = match meta.index {
+                None => None,
+                Some(_) => self.fetch(|c| seg(c).and_then(|g| g.index))?,
+            };
+            out.push(SegmentRow {
+                seq,
+                meta: segment_meta(&meta),
+                bytes,
+                caller_index,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Every segment for `(source_id, stream)` that overlaps `[start, end]`
+    /// (`last_ts >= start` and `first_ts <= end`), in `seq` order.
+    ///
+    /// Whole segments, always: a segment is an immutable parquet blob, so
+    /// selecting part of one would mean decoding and re-encoding it. A
+    /// caller gets a little more than it asked for at each edge and must
+    /// report the span it actually got.
+    pub fn segments_overlapping(
+        &self,
+        source_id: i64,
+        stream: &str,
+        start: i64,
+        end: i64,
+    ) -> Result<Vec<SegmentRow>> {
+        self.segments_where(source_id, stream, |g| {
+            g.last_ts >= start && g.first_ts <= end
+        })
+    }
+
+    /// Run `f` against one view (FORMAT-v6.md §12.1): the view is refreshed
+    /// once on entry and not again until `f` returns, so every answer `f`
+    /// gets comes from the same records. A blob removed under the view
+    /// fails the read inside `f` with [`Error::Evicted`] rather than
+    /// mixing two views; refresh and call again.
+    ///
+    /// Re-entrant: a call inside `f` keeps the outer view. A held view
+    /// costs memory only.
+    pub fn read_snapshot<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        self.refresh()?;
+        struct Unpin<'a>(&'a Cell<u32>);
+        impl Drop for Unpin<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+        self.pinned.set(self.pinned.get() + 1);
+        let _unpin = Unpin(&self.pinned);
+        f(self)
+    }
+
+    /// Sum of `rows` across every segment for `(source_id, stream)`. Does
+    /// not include live rows.
+    pub fn total_rows(&self, source_id: i64, stream: &str) -> Result<u64> {
+        self.with_stream(source_id, stream, 0, |s| {
+            s.segments.values().map(|g| g.rows).sum()
+        })
+    }
+
+    /// Every stream this source holds, alphabetically: the streams with a
+    /// segment or a live row (FORMAT-v6.md §3.1). A stream that has never
+    /// sealed a segment is listed by its live rows.
+    pub fn all_streams(&self, source_id: i64) -> Result<Vec<String>> {
+        self.with_source(source_id, Vec::new(), |s| {
+            let mut names: Vec<String> = s
+                .streams
+                .values()
+                .filter(|st| listed(st))
+                .map(|st| st.name.clone())
+                .collect();
+            names.sort();
+            names
+        })
+    }
+
+    /// The live rows of `(source_id, stream)`, oldest first: the same rows
+    /// as [`live_wal`](Self::live_wal). A v6 archive does not keep rows a
+    /// segment covers: a seal retires them (FORMAT-v6.md §5.1).
+    pub fn read_wal(&self, source_id: i64, stream: &str) -> Result<Vec<WalRow>> {
+        self.live_wal(source_id, stream)
+    }
+
+    /// The live rows of `(source_id, stream)`, oldest first: the rows no
+    /// segment covers (FORMAT-v6.md §5.1). A row is live when its `ts` is
+    /// above the stream's floor, which a seal raises to the segment's
+    /// `last_ts`, and nothing has retired it since. A stream with no
+    /// segment keeps its whole history live.
+    pub fn live_wal(&self, source_id: i64, stream: &str) -> Result<Vec<WalRow>> {
+        let rows: Vec<(i64, i64)> = self.with_stream(source_id, stream, Vec::new(), |s| {
+            s.live.iter().map(|(&ts, r)| (ts, r.wall_offset)).collect()
+        })?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (ts, wall_offset) in rows {
+            let Some(row) = self.fetch(|c| {
+                find_stream(c, source_id, stream)
+                    .and_then(|s| s.live.get(&ts))
+                    .map(|r| r.row)
+            })?
+            else {
+                return Err(Error::Evicted {
+                    what: self.what.clone(),
+                });
+            };
+            out.push(WalRow {
+                stream: stream.to_string(),
+                ts,
+                wall_offset,
+                row,
+            });
+        }
+        Ok(out)
+    }
+
+    /// How many live rows a stream holds and the span they cover, from the
+    /// catalog alone.
+    pub fn live_wal_span(&self, source_id: i64, stream: &str) -> Result<Span> {
+        self.with_stream(source_id, stream, empty_span(), |s| {
+            match s.live_summary() {
+                Some((rows, first, last)) => Span {
+                    rows,
+                    first_ts: Some(first),
+                    last_ts: Some(last),
+                },
+                None => empty_span(),
+            }
+        })
+    }
+
+    /// A stream's sealed segments as the catalog sees them: how many
+    /// segments, how many rows across them, and the span they cover. No
+    /// segment is read.
+    pub fn segment_span(&self, source_id: i64, stream: &str) -> Result<(u64, Span)> {
+        self.with_stream(source_id, stream, (0, empty_span()), |s| {
+            let rows = s.segments.values().map(|g| g.rows).sum();
+            (
+                s.segments.len() as u64,
+                Span {
+                    rows,
+                    first_ts: s.segments.values().map(|g| g.first_ts).min(),
+                    last_ts: s.segments.values().map(|g| g.last_ts).max(),
+                },
+            )
+        })
+    }
+
+    /// Sealed segment sizes across a source, oldest first: `(last_ts,
+    /// bytes)`, ordered by `last_ts`.
+    pub fn segment_sizes(&self, source_id: i64) -> Result<Vec<(i64, u64)>> {
+        self.with_source(source_id, Vec::new(), |s| {
+            let mut v: Vec<(i64, u64)> = s
+                .streams
+                .values()
+                .flat_map(|st| st.segments.values())
+                .map(|g| (g.last_ts, u64::from(g.data.len)))
+                .collect();
+            v.sort();
+            v
+        })
+    }
+
+    /// The file's length in bytes. Records are only appended, so this is
+    /// every byte a writer has written, live or not.
+    pub fn archive_bytes(&self) -> Result<u64> {
+        self.refresh()?;
+        let state = self.state.borrow();
+        state
+            .bytes()
+            .len_now()
+            .map_err(|e| read_failed(&self.what, e))
+    }
+
+    /// The file's size in 4096-byte pages. A v6 archive has no free list,
+    /// so [`free`](PageStats::free) is always 0; space held by dead records
+    /// is returned by punching (FORMAT-v6.md §10.3), which this build does
+    /// not do yet.
+    pub fn page_stats(&self) -> Result<PageStats> {
+        const PAGE: u64 = 4096;
+        let len = self.archive_bytes()?;
+        Ok(PageStats {
+            pages: u32::try_from(len.div_ceil(PAGE)).unwrap_or(u32::MAX),
+            free: 0,
+            page_size: PAGE as u32,
+        })
+    }
+
+    /// Write a copy of the archive as of the current view to `dest`, which
+    /// must not exist: one `Commit` per 64 MiB of content holding every
+    /// source, stream, segment, live row, caller row, clock observation,
+    /// bound and document, then an `Index` and `Closed` (FORMAT-v6.md
+    /// §11.2). Written under a temporary name and renamed without replacing.
+    /// The copy has a new `file_uuid` and a new `lineage_uuid`.
+    ///
+    /// Runs beside a writer without pausing it.
+    pub fn snapshot_into(&self, dest: &Path) -> Result<()> {
+        dense::snapshot_into(self, dest)
+    }
+
+    /// The bytes [`snapshot_into`](Self::snapshot_into) writes, in memory.
+    /// [`open_bytes`](Self::open_bytes) reads them.
+    pub fn serialize(&self) -> Result<Vec<u8>> {
+        dense::serialize(self)
+    }
+
+    /// [`snapshot_into`](Self::snapshot_into), under its v5 name.
+    pub fn vacuum_into(&self, dest: &Path) -> Result<()> {
+        self.snapshot_into(dest)
+    }
+
+    /// Best-effort removal of a file this crate created at `path`.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn remove_archive(path: &Path) {
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The oldest and newest timestamp a source holds, across its segments
+    /// and live rows.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn source_time_span(&self, source_id: i64) -> Result<(Option<i64>, Option<i64>)> {
+        self.with_source(source_id, (None, None), |s| {
+            let mut lo: Option<i64> = None;
+            let mut hi: Option<i64> = None;
+            for st in s.streams.values() {
+                for g in st.segments.values() {
+                    lo = Some(lo.map_or(g.first_ts, |v| v.min(g.first_ts)));
+                    hi = Some(hi.map_or(g.last_ts, |v| v.max(g.last_ts)));
+                }
+                if let Some((_, first, last)) = st.live_summary() {
+                    lo = Some(lo.map_or(first, |v| v.min(first)));
+                    hi = Some(hi.map_or(last, |v| v.max(last)));
+                }
+            }
+            (lo, hi)
+        })
+    }
+
+    /// How hard [`verify`](Self::verify) looks is [`Depth`]'s; see
+    /// FORMAT-v6.md §12.5.
+    pub fn verify(&self, depth: Depth) -> Result<Report> {
+        verify::verify(self, depth)
+    }
+
+    /// The bytes of a stream's segments, summed.
+    pub fn stream_bytes(&self, source_id: i64, stream: &str) -> Result<u64> {
+        self.with_stream(source_id, stream, 0, |s| {
+            s.segments.values().map(|g| u64::from(g.data.len)).sum()
+        })
+    }
+
+    /// The wall clock now, in nanoseconds since the epoch, at millisecond
+    /// resolution, as documents record it.
+    pub(crate) fn wall_now_ns(&self) -> Result<i64> {
+        Ok(wall_now_ms_ns())
+    }
+
+    /// Every stream's sealed watermark, the newest `last_ts` among its
+    /// segments, per source.
+    pub fn sealed_watermarks(&self) -> Result<BTreeMap<i64, BTreeMap<String, i64>>> {
+        self.with(|c| {
+            c.sources
+                .iter()
+                .map(|(&id, s)| (i64::from(id), watermarks(s)))
+                .filter(|(_, m)| !m.is_empty())
+                .collect()
+        })
+    }
+
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn sealed_watermarks_of(&self, source_id: i64) -> Result<BTreeMap<String, i64>> {
+        self.with_source(source_id, BTreeMap::new(), watermarks)
+    }
+
+    /// Per source, each stream's newest row: the newest of its live rows,
+    /// its segments' `last_ts` and its bound (FORMAT.md §3.7).
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn newest_rows(&self) -> Result<BTreeMap<i64, BTreeMap<String, i64>>> {
+        self.with(|c| {
+            c.sources
+                .keys()
+                .map(|&id| (i64::from(id), newest_of(c, id, true)))
+                .filter(|(_, m)| !m.is_empty())
+                .collect()
+        })
+    }
+
+    /// The newest caller row a name holds, and its bound, as `(held,
+    /// bound)`.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn caller_row_floor(
+        &self,
+        source_id: i64,
+        name: &str,
+    ) -> Result<(Option<i64>, Option<i64>)> {
+        let id = source_id_u32(source_id)?;
+        let held = self.caller_rows_of(source_id, name, i64::MIN, i64::MAX)?;
+        let bound = self.with(|c| {
+            c.bounds
+                .get(&(id, super::v6::ops::BOUND_CALLER_ROWS, name.to_string()))
+                .copied()
+        })?;
+        Ok((held.iter().map(|r| r.0).max(), bound))
+    }
+
+    /// The newest caller row's timestamp for a name, and how many rows it
+    /// holds there.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn caller_row_position(
+        &self,
+        source_id: i64,
+        name: &str,
+    ) -> Result<Option<(i64, u64)>> {
+        let held = self.caller_rows_of(source_id, name, i64::MIN, i64::MAX)?;
+        let Some(max) = held.iter().map(|r| r.0).max() else {
+            return Ok(None);
+        };
+        Ok(Some((
+            max,
+            held.iter().filter(|r| r.0 == max).count() as u64,
+        )))
+    }
+
+    /// A source's newest stream bound.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn newest_bound(&self, source_id: i64) -> Result<Option<i64>> {
+        let id = source_id_u32(source_id)?;
+        self.with(|c| {
+            c.bounds
+                .iter()
+                .filter(|((s, k, _), _)| *s == id && *k == super::v6::ops::BOUND_STREAM)
+                .map(|(_, &ts)| ts)
+                .max()
+        })
+    }
+
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn newest_rows_of(&self, source_id: i64) -> Result<BTreeMap<String, i64>> {
+        let id = source_id_u32(source_id)?;
+        self.with(|c| newest_of(c, id, true))
+    }
+
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn held_newest_rows_of(&self, source_id: i64) -> Result<BTreeMap<String, i64>> {
+        let id = source_id_u32(source_id)?;
+        self.with(|c| newest_of(c, id, false))
+    }
+
+    /// Each stream's next segment `seq`: one more than its highest.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn next_seqs(&self) -> Result<BTreeMap<(i64, String), u64>> {
+        self.with(|c| {
+            let mut out = BTreeMap::new();
+            for (&id, s) in &c.sources {
+                for st in s.streams.values() {
+                    if let Some((&seq, _)) = st.segments.iter().next_back() {
+                        out.insert((i64::from(id), st.name.clone()), seq.saturating_add(1));
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    /// One source's uuid. What an encoder is told as
+    /// [`EncodeContext::source_uuid`](crate::segment::EncodeContext::source_uuid).
+    pub(crate) fn source_uuid(&self, source_id: i64) -> Result<Option<String>> {
+        let id = source_id_u32(source_id)?;
+        self.with(|c| c.sources.get(&id).map(|s| s.uuid.clone()))?
+            .map(Some)
+            .ok_or_else(|| Error::Message(format!("no source with id {source_id}")))
+    }
+
+    /// One source's metadata map, as stored.
+    pub fn source_metadata(&self, source_id: i64) -> Result<BTreeMap<String, String>> {
+        let id = source_id_u32(source_id)?;
+        self.with(|c| c.sources.get(&id).map(|s| s.metadata.clone()))?
+            .ok_or_else(|| Error::Message(format!("no source with id {source_id}")))
+    }
+
+    /// The source's `(ts, offset_ns)` clock observations, oldest first.
+    pub fn read_clock_offsets(&self, source_id: i64) -> Result<Vec<(i64, i64)>> {
+        self.with_source(source_id, Vec::new(), |s| {
+            s.clock_offsets.iter().map(|(&t, &o)| (t, o)).collect()
+        })
+    }
+
+    /// `(ts, ref)` of a name's caller rows with `start <= ts <= end`, in
+    /// read order: by `ts`, then file order, operation order and row order
+    /// (FORMAT-v6.md §5.2).
+    fn caller_rows_of(
+        &self,
+        source_id: i64,
+        name: &str,
+        start: i64,
+        end: i64,
+    ) -> Result<Vec<(i64, Ref)>> {
+        let runs: Vec<CallerRun> = self.with_source(source_id, Vec::new(), |s| {
+            s.caller
+                .get(name)
+                .map(|n| {
+                    n.runs
+                        .iter()
+                        .filter(|r| r.last_ts >= start && r.first_ts <= end)
+                        .copied()
+                        .collect()
+                })
+                .unwrap_or_default()
+        })?;
+        let mut out = Vec::new();
+        for run in runs {
+            for (ts, r) in self.run_rows(&run)? {
+                if ts >= start && ts <= end && run.reads(ts) {
+                    out.push((ts, r));
+                }
+            }
+        }
+        // Stable: rows at one ts keep file, operation and row order.
+        out.sort_by_key(|r| r.0);
+        Ok(out)
+    }
+
+    fn caller_blob(&self, r: Ref) -> Result<Vec<u8>> {
+        match self.read_blob(r)? {
+            Ok(b) => Ok(b),
+            Err(Mismatch) if self.pinned.get() > 0 => Err(Error::Evicted {
+                what: self.what.clone(),
+            }),
+            Err(Mismatch) => Err(corrupt(
+                &self.what,
+                format!("a caller row at offset {} does not match its CRC", r.offset),
+            )),
+        }
+    }
+
+    /// The caller's rows for `(source_id, stream)` with `start <= ts <=
+    /// end`, oldest first and in insertion order within a timestamp. See
+    /// [`CallerRow`].
+    pub fn read_caller_rows(
+        &self,
+        source_id: i64,
+        stream: &str,
+        start: i64,
+        end: i64,
+    ) -> Result<Vec<CallerRow>> {
+        let refs = self.caller_rows_of(source_id, stream, start, end)?;
+        refs.into_iter()
+            .map(|(ts, r)| {
+                Ok(CallerRow {
+                    ts,
+                    blob: self.caller_blob(r)?,
+                })
+            })
+            .collect()
+    }
+
+    /// The newest caller row for `(source_id, stream)` with `ts <= upto`
+    /// that `pred` accepts, walking back from `upto` (newest first, and
+    /// last-inserted first within a timestamp).
+    pub fn last_caller_row_at_or_before(
+        &self,
+        source_id: i64,
+        stream: &str,
+        upto: i64,
+        mut pred: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Option<CallerRow>> {
+        let refs = self.caller_rows_of(source_id, stream, i64::MIN, upto)?;
+        for (ts, r) in refs.into_iter().rev() {
+            let blob = self.caller_blob(r)?;
+            if pred(&blob) {
+                return Ok(Some(CallerRow { ts, blob }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every name the caller's store holds rows under for `source_id`,
+    /// alphabetically. Separate from [`all_streams`](Self::all_streams): a
+    /// store row does not make a stream exist.
+    pub fn caller_row_streams(&self, source_id: i64) -> Result<Vec<String>> {
+        let names: Vec<String> = self.with_source(source_id, Vec::new(), |s| {
+            s.caller.keys().cloned().collect()
+        })?;
+        // A name whose runs are all clipped holds no readable row.
+        let mut out = Vec::new();
+        for n in names {
+            if !self
+                .caller_rows_of(source_id, &n, i64::MIN, i64::MAX)?
+                .is_empty()
+            {
+                out.push(n);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`caller_row_streams`](Self::caller_row_streams), plus the names that
+    /// hold no rows any more and have a bound, in name order.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn caller_row_names_held_or_bounded(&self, source_id: i64) -> Result<Vec<String>> {
+        let id = source_id_u32(source_id)?;
+        let mut names: BTreeSet<String> = self.caller_row_streams(source_id)?.into_iter().collect();
+        self.with(|c| {
+            for (s, k, n) in c.bounds.keys() {
+                if *s == id && *k == super::v6::ops::BOUND_CALLER_ROWS {
+                    names.insert(n.clone());
+                }
+            }
+        })?;
+        Ok(names.into_iter().collect())
+    }
+}
+
+fn empty_span() -> Span {
+    Span {
+        rows: 0,
+        first_ts: None,
+        last_ts: None,
+    }
+}
+
+fn find_stream<'a>(c: &'a Catalog, source_id: i64, name: &str) -> Option<&'a Stream> {
+    let id = u32::try_from(source_id).ok()?;
+    c.sources.get(&id).and_then(|s| stream_of(s, name))
+}
+
+fn watermarks(s: &Source) -> BTreeMap<String, i64> {
+    s.streams
+        .values()
+        .filter_map(|st| {
+            st.segments
+                .values()
+                .map(|g| g.last_ts)
+                .max()
+                .map(|w| (st.name.clone(), w))
+        })
+        .collect()
+}
+
+/// Each stream's newest row in source `id`: its newest live row and its
+/// segments' `last_ts`, and with `bounds` its stream bound.
+fn newest_of(c: &Catalog, id: u32, bounds: bool) -> BTreeMap<String, i64> {
+    let mut out: BTreeMap<String, i64> = BTreeMap::new();
+    let mut put = |name: &str, ts: i64| {
+        let e = out.entry(name.to_string()).or_insert(ts);
+        *e = (*e).max(ts);
+    };
+    if let Some(s) = c.sources.get(&id) {
+        for st in s.streams.values() {
+            if let Some((&ts, _)) = st.live.iter().next_back() {
+                put(&st.name, ts);
+            }
+            if let Some(w) = st.segments.values().map(|g| g.last_ts).max() {
+                put(&st.name, w);
+            }
+        }
+    }
+    if bounds {
+        for ((s, k, name), &ts) in &c.bounds {
+            if *s == id && *k == super::v6::ops::BOUND_STREAM {
+                put(name, ts);
+            }
+        }
+    }
+    out
+}
+
+fn source_row(id: u32, s: &Source) -> SourceRow {
+    SourceRow {
+        id: i64::from(id),
+        meta: SourceMeta {
+            labels: s.labels.clone(),
+            metadata: s.metadata.clone(),
+            clock_anchor_wall_ns: s.clock_anchor_wall_ns,
+        },
+        uuid: Some(s.uuid.clone()),
+        complete: s.complete,
+        heartbeat: s.heartbeat.map(|h| i64::try_from(h).unwrap_or(i64::MAX)),
+        heartbeat_interval_ns: s.heartbeat_interval_ns,
+        origin: s.origin.clone(),
+    }
+}
+
+/// Read one blob and check its CRC. A read past the end of the file is a
+/// mismatch: the range was truncated away under the reader.
+fn read_ref<R: ReadAt + ?Sized>(
+    r: &R,
+    at: Ref,
+) -> std::io::Result<std::result::Result<Vec<u8>, Mismatch>> {
+    let mut buf = vec![0u8; at.len as usize];
+    match r.read_exact_at(&mut buf, at.offset) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(Err(Mismatch)),
+        Err(e) => return Err(e),
+    }
+    if crc32c::crc32c(&buf) == at.crc {
+        Ok(Ok(buf))
+    } else {
+        Ok(Err(Mismatch))
+    }
+}
+
+/// The rows of a caller-row run, from its record's meta.
+fn run_rows<R: ReadAt + ?Sized>(r: &R, what: &str, run: &CallerRun) -> Result<Vec<(i64, Ref)>> {
+    let len = r.len_now().map_err(|e| read_failed(what, e))?;
+    let gone = || Error::Evicted {
+        what: what.to_string(),
+    };
+    let Some(f) = read_framed(r, run.record, len).map_err(|e| read_failed(what, e))? else {
+        return Err(gone());
+    };
+    let c = decode_commit(&f.meta, f.head.body_len).map_err(|e| {
+        corrupt(
+            what,
+            format!("the caller rows at offset {}: {e:?}", run.record),
+        )
+    })?;
+    match c.ops.get(run.op_index as usize) {
+        Some(Op::CallerRows { rows, .. }) => Ok(rows
+            .iter()
+            .map(|(ts, b)| (*ts, b.at(f.body_start())))
+            .collect()),
+        _ => Err(corrupt(
+            what,
+            format!(
+                "the record at offset {} holds no caller rows at operation {}",
+                run.record, run.op_index
+            ),
+        )),
+    }
+}
+
+/// A random v4 UUID in canonical form.
+pub(crate) fn mint_uuid() -> Result<String> {
+    let mut b: [u8; 16] = super::v6::writer::random_bytes()?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+/// The wall clock now at millisecond resolution, in nanoseconds
+/// (FORMAT-v6.md §3.2, documents).
+pub(crate) fn wall_now_ms_ns() -> i64 {
+    let ns = super::v6::writer::now_ns();
+    ns - ns.rem_euclid(1_000_000)
+}

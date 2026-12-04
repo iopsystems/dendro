@@ -7,7 +7,6 @@
 //! falls back to one segment rather than losing rows.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use dendro::archive::{Archive, SourceMeta, WalRow};
 use dendro::segment::{EncodeContext, EncodeResult, Segment, SegmentEncoder};
@@ -248,13 +247,8 @@ fn a_split_the_encoder_cannot_tile_is_sealed_whole() {
 fn a_deferred_seal_is_split_with_the_next_one() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("deferred.dendro");
-    let mut archive = Writer::create_with_busy_timeout(
-        &path,
-        Box::new(Wide),
-        Duration::from_secs(10),
-        Duration::from_millis(20),
-    )
-    .unwrap();
+    let faults = dendro::archive::Faults::new();
+    let mut archive = Writer::create_with_faults(&path, Box::new(Wide), &faults).unwrap();
     let mut w = archive.add_source(source()).unwrap();
     let id = w.source_id();
     for ts in 1..=3 {
@@ -262,21 +256,11 @@ fn a_deferred_seal_is_split_with_the_next_one() {
     }
     w.sync().unwrap();
 
-    // Hold the write lock past the busy timeout and every retry, so the
-    // seal is deferred.
-    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-    let lock_path = path.clone();
-    let holder = std::thread::spawn(move || {
-        let conn = rusqlite::Connection::open(&lock_path).unwrap();
-        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-        locked_tx.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(1_500));
-        conn.execute_batch("COMMIT").unwrap();
-    });
-    locked_rx.recv().unwrap();
+    // Fail every write past every retry, so the seal is deferred.
+    faults.fail_from_next();
     w.seal_capped(vec!["s".to_string()], 2).unwrap();
     w.sync().unwrap();
-    holder.join().unwrap();
+    faults.clear();
     assert!(
         Archive::open(&path)
             .unwrap()

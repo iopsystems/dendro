@@ -1,10 +1,9 @@
-//! The container: a single SQLite file. SQLite is used as a
-//! transactional allocator with a queryable catalog, rather than as a query engine:
-//! segments stay parquet BLOBs the database never looks inside. See
-//! DESIGN.md § "Why parquet blobs inside a database".
+//! The container: one append-only file of checksummed records
+//! (docs/FORMAT-v6.md). Segments stay parquet blobs the container never
+//! looks inside.
 //!
-//! This is the only module that knows SQL. Everything above it speaks in
-//! sources, segments, and WAL rows.
+//! This is the only module that knows the file's layout. Everything above
+//! it speaks in sources, segments, and WAL rows.
 //!
 //! [`Archive`](crate::archive::Archive) reads. [`ArchiveMut`](crate::archive::ArchiveMut) writes: a new
 //! archive, or an existing one it holds exclusively.
@@ -52,12 +51,22 @@ pub struct WalRow {
 
 #[cfg(feature = "archive")]
 mod lock;
+// The v4 and v5 container. Nothing opens it until the copy-forward of
+// FORMAT-v6.md §14 is built on it; its own tests keep running meanwhile.
 #[cfg(feature = "archive")]
-mod sqlite;
-// The v6 log layer. Not yet called from the public types, so its items are
-// unused outside its own tests until the archive is stored through it.
+#[allow(dead_code, unused_imports)]
+pub(crate) mod sqlite;
 #[cfg(feature = "archive")]
-#[allow(dead_code)]
+mod store;
+#[cfg(feature = "archive")]
+mod types;
+// The v6 log layer (docs/FORMAT-v6.md), which `store` builds the public
+// types on.
+#[cfg(feature = "archive")]
 pub(crate) mod v6;
 #[cfg(feature = "archive")]
-pub use sqlite::*;
+pub use sqlite::APPLICATION_ID;
+#[cfg(feature = "archive")]
+pub use store::*;
+#[cfg(feature = "archive")]
+pub use types::*;

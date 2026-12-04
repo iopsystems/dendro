@@ -183,7 +183,6 @@ fn damage_inside_the_file_is_found_at_either_depth() {
             )
             .unwrap();
         }
-        db.checkpoint_passive().unwrap();
     }
 
     // Scribble over the middle of the file, well past page 1.
@@ -243,7 +242,6 @@ fn damage_on_any_page_is_reported_not_returned_as_an_error() {
             )
             .unwrap();
         }
-        db.checkpoint_passive().unwrap();
     }
     let bytes = std::fs::read(&clean).unwrap();
     let pages = bytes.len() / 4096;

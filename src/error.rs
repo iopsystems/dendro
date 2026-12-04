@@ -208,6 +208,29 @@ pub enum Error {
         what: String,
     },
 
+    /// An operation this build does not implement on archive format v6 yet:
+    /// opening a v4 or v5 archive (which converts it to v6), documents
+    /// copied between archives, or one of the other operations
+    /// `feature` names. The archive is unchanged.
+    NotYetOnV6 {
+        /// The operation.
+        feature: String,
+    },
+
+    /// A read, write, sync, truncate or rename of the archive file failed.
+    /// The writer has truncated a failed append back to the end of the log,
+    /// so the archive holds what it held before the call (FORMAT-v6.md
+    /// §6). Retryable unless the file or media refuses writes; see
+    /// [`Error::is_retryable`].
+    Io {
+        /// The file.
+        what: String,
+        /// The call, for the message: "append to", "sync", "rename".
+        doing: String,
+        /// The OS's error, and with it the [`std::io::ErrorKind`].
+        source: std::io::Error,
+    },
+
     /// Anything else, with the sentence that described it.
     ///
     /// The long tail is deliberately not enumerated: a variant nobody matches
@@ -313,6 +336,14 @@ impl fmt::Display for Error {
             Error::Evicted { what } => {
                 write!(f, "{what} changed under the read; open or refresh it again")
             }
+            Error::Io {
+                what,
+                doing,
+                source,
+            } => write!(f, "failed to {doing} {what}: {source}"),
+            Error::NotYetOnV6 { feature } => {
+                write!(f, "{feature} is not yet implemented on archive format v6")
+            }
             Error::Writer(e) => write!(f, "{e}"),
             Error::WriterGone => write!(
                 f,
@@ -332,6 +363,7 @@ impl std::error::Error for Error {
         match self {
             Error::Encoder { source, .. } => Some(&**source),
             Error::Writer(e) => Some(&**e),
+            Error::Io { source, .. } => Some(source),
             #[cfg(feature = "archive")]
             Error::Sqlite { source, .. } => Some(source),
             _ => None,
@@ -386,17 +418,26 @@ impl Error {
         }
     }
 
-    /// A condition that can clear on its own — another connection's lock, a
-    /// full disk, an interrupted call, memory pressure, a schema change under
-    /// a prepared statement, a file that changed under an open or a read
-    /// ([`Error::Evicted`]) — so a retry before giving up on the work can
-    /// succeed.
+    /// A condition that can clear on its own — a full disk, an I/O error,
+    /// an interrupted call, memory pressure, a file that changed under an
+    /// open or a read ([`Error::Evicted`]) — so a retry before giving up on
+    /// the work can succeed. An [`Error::Io`] is retryable unless the OS
+    /// said the file or media refuses writes, or that the call is not
+    /// supported. The SQLite codes listed in the source are retryable too;
+    /// a v6 archive does not produce them.
     ///
-    /// Without the `archive` feature only [`Error::Evicted`] is retryable:
-    /// the other conditions are SQLite's.
+    /// Without the `archive` feature only [`Error::Evicted`] is retryable.
     pub fn is_retryable(&self) -> bool {
-        if matches!(self.root(), Error::Evicted { .. }) {
-            return true;
+        match self.root() {
+            Error::Evicted { .. } => return true,
+            Error::Io { source, .. } => {
+                use std::io::ErrorKind::*;
+                return !matches!(
+                    source.kind(),
+                    PermissionDenied | ReadOnlyFilesystem | Unsupported | NotFound
+                );
+            }
+            _ => {}
         }
         #[cfg(not(feature = "archive"))]
         return false;

@@ -277,11 +277,6 @@ impl Frame {
         HEAD_LEN + u64::from(self.head.meta_len)
     }
 
-    /// The file offset just past the record.
-    pub(crate) fn end(&self) -> u64 {
-        self.offset + self.layout.record_len
-    }
-
     /// Read the meta and check `meta_crc` over the head and the meta.
     /// `Ok(None)` when it does not match.
     pub(crate) fn verify<R: ReadAt + ?Sized>(&self, r: &R) -> std::io::Result<Option<Framed>> {
@@ -377,6 +372,7 @@ pub(crate) fn encode_closed(finished: bool) -> Vec<u8> {
 
 /// `Superseded` meta (§10.6): the `file_uuid` of the file renamed over this
 /// one.
+#[cfg(test)]
 pub(crate) fn encode_superseded(new_file_uuid: &FileId) -> Vec<u8> {
     let mut out = Vec::new();
     out.put_fileid(new_file_uuid);
