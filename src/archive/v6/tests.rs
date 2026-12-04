@@ -2145,3 +2145,136 @@ fn a_reader_meeting_a_punch_under_two_consecutive_attempts_restarts_each_time() 
     assert_eq!(result.unwrap().catalog, held);
     assert_eq!(counts.restarts, 2);
 }
+
+// §4.2 "Errors and the length": the search budget's `Corrupt` stands on a
+// file whose length does not change. On a growing file it is not subject
+// to the equal-error rule: every attempt restarts, and the open ends in
+// `Evicted`. A caller blob holding record-shaped bytes can exceed the
+// budget while its record is still being written, so `Corrupt` there would
+// be a permanent error on a healthy file.
+#[test]
+fn the_budget_error_stands_on_a_static_file_and_restarts_on_a_growing_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = nested_records(&archive_path(&dir), 64, 4 << 20);
+    let total = bytes.len() as u64;
+    let fixed = log::open(&bytes[..total as usize - 8], "static");
+    assert!(
+        matches!(&fixed, Err(Error::Corrupt { detail, .. }) if detail.contains("verified more than")),
+        "{fixed:?}"
+    );
+    let g = Growing {
+        bytes: &bytes,
+        at: std::cell::Cell::new(total - 8 - 8 * 100),
+        step: 8,
+    };
+    let (r, counts) = log::open_counting(&g, "growing");
+    assert!(matches!(r, Err(Error::Evicted { .. })), "{r:?}");
+    assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
+}
+
+// §4.2 step 6: a length that cuts the 40-byte head of the record being
+// written leaves no head to read at the log's end, so the attempt
+// restarts once with nothing punched. The next attempt returns the log.
+#[test]
+fn a_length_cutting_the_head_of_the_record_being_written_restarts_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let e = w.end();
+    w.commit(&[add_source(2)]).unwrap();
+    drop(w);
+    let bytes = std::fs::read(&path).unwrap();
+    let g = Growing {
+        bytes: &bytes,
+        at: std::cell::Cell::new(e),
+        step: 8,
+    };
+    let (r, counts) = log::open_counting(&g, "growing");
+    r.unwrap();
+    assert!(counts.restarts <= 1, "restarts {}", counts.restarts);
+}
+
+/// The reader reads `long` as the length (the first two `len_now` calls:
+/// the header's and the first attempt's), then the file is `bytes`, which
+/// is shorter: a writer truncated a torn tail after the length was read.
+struct TruncatedAfterLen<'a> {
+    bytes: &'a [u8],
+    long: u64,
+    calls: std::cell::Cell<u32>,
+}
+
+impl super::io::ReadAt for TruncatedAfterLen<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        let n = self.calls.get();
+        self.calls.set(n + 1);
+        if n < 2 {
+            return Ok(self.long);
+        }
+        Ok(self.bytes.len() as u64)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.bytes.read_exact_at(buf, offset)
+    }
+}
+
+// §4.2 "Errors and the length": a crashed writer left a torn tail, a
+// reader reads a length inside it, and a new writer truncates the tail.
+// The search's first read reaches past the new end and meets end of file.
+// The attempt restarts and the next returns the log ending at E.
+#[test]
+fn a_truncate_under_the_search_restarts_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let e = w.end() as usize;
+    let held = w.catalog().clone();
+    w.commit(&[add_source(2)]).unwrap();
+    drop(w);
+    let full = std::fs::read(&path).unwrap();
+    let torn_len = (e + (full.len() - e) / 2) as u64;
+    let r = TruncatedAfterLen {
+        bytes: &full[..e],
+        long: torn_len,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "truncated");
+    let opened = res.unwrap();
+    assert_eq!(opened.end, e as u64);
+    assert_eq!(opened.catalog, held);
+    assert_eq!(counts.restarts, 1);
+}
+
+// The same, with the writer appending after the truncate so that the
+// length is again the one the reader read: a failed append truncated to E
+// and wrote the same record again (writer.rs reuses the record number).
+// The read inside the length still met end of file, so the attempt
+// restarts, and the next returns the log with the record.
+#[test]
+fn a_truncate_and_reappend_to_the_same_length_under_the_search_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let e = w.end() as usize;
+    w.commit(&[add_source(2)]).unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let full = std::fs::read(&path).unwrap();
+    let len = full.len() as u64;
+    let r = Snapshots {
+        snaps: vec![
+            (full.clone(), len),
+            (full[..e].to_vec(), len),
+            (full.clone(), len),
+        ],
+        at: std::cell::Cell::new(0),
+        read: std::cell::Cell::new(false),
+    };
+    let (res, counts) = log::open_counting(&r, "reappended");
+    let opened = res.unwrap();
+    assert_eq!(opened.catalog, held);
+    assert_eq!(opened.end, len);
+    assert_eq!(counts.restarts, 1);
+}
