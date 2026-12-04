@@ -47,7 +47,7 @@ Fault modes, chosen with `FAULT_MODE`:
 | Mode | At call N |
 |---|---|
 | `kill` (default) | `SIGKILL` before the call runs; never leaves a partial write |
-| `short` | at a `write` call, runs the write with half its length (half the bytes of the whole vector for `writev` and `pwritev`), then `SIGKILL`; at a `sync`, `trunc` or `name` call, the same as `kill`. The shim's lock is held from the count to the kill, so no other thread's counted call runs in between |
+| `short` | at a `write` call, runs the write with half its length (half the bytes of the whole vector for `writev` and `pwritev`), then `SIGKILL`; at a `sync`, `trunc` or `name` call, the same as `kill`. The shim's lock is held from the count to the kill, so no other thread's call is counted or logged in between; a call another thread counted earlier can still run in that window |
 | `eio` | fails call N with `EIO`, without running it |
 | `eio-from` | fails call N and every counted call after it |
 | `eio-kill` | fails call N with `EIO`, `SIGKILL` at call N+1 |
@@ -155,9 +155,16 @@ driver: row L2's requirement that a `short` point leave a torn final
 `Index` record (the driver reports `torn_final_write`, but cannot tell an
 `Index` from another record), and row L3's requirement that a punched range
 lie after the last `Index` written before the eviction commit (the shim
-logs the punch ranges; the `Index` offsets need v6's API); and row F13's
+logs the punch ranges; the `Index` offsets need v6's API); row F13's
 "last record unchanged" for the unknown-source tick (the driver compares
-the file's size only).
+the file's size only); row F1's requirement that the refusing opens make no
+counted call, for the opens from the writer's process (their
+`counted_calls` is reported, not judged, since the writer thread may write
+a heartbeat meanwhile; only the second process's count is judged); and the
+Gate 1 rule that every sync, truncate, `fallocate` and `name` call be a
+fault point with the call before and after it (`sweep` takes calls 1 to 20,
+60 spread over the rest, and the control, except in scenarios that run every
+call).
 
 ### Mutations: the check can fail
 

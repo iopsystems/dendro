@@ -184,7 +184,8 @@ static void at_path(int dirfd, const char *p, char *out, size_t cap) {
  * Kills the process itself when due (before the call runs). Returns RUN,
  * FAIL_EIO, or RUN_SHORT. On RUN_SHORT the mutex stays locked: the wrapper
  * runs half the write and calls kill_after_short, so no other thread's
- * counted call runs or logs between the half write and the kill.
+ * call is counted or logged between the half write and the kill. A call
+ * another thread counted before this one can still run in that window.
  */
 static int count_call(int cls, const char *op, const char *what, long long off, long long len,
                       const char *detail) {
