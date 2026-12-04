@@ -4,10 +4,14 @@ Drives released dendro builds from a separate process, so a test of a newer
 build can have files written, held open and resumed by an older one:
 
 - `083`: dendro 0.8.3, which writes archive format v5 (WAL-mode SQLite).
-- `071`: dendro 0.7.1, whose `Writer` runs on a rollback-journal file.
+- `071`: dendro 0.7.1, which also writes format v5 in WAL mode and takes no
+  `-lock` file. Its `Writer` also runs on the rollback-journal copy that
+  `vacuum-into` makes.
 
-It is a crate of its own with its own `[workspace]` table, so dendro's
-workspace, CI and `cargo package` do not build it. It depends on
+It is a crate of its own. Its own `[workspace]` table keeps it out of any
+workspace the root crate defines. CI runs cargo only at the repository root,
+and `cargo package` skips subdirectories that hold a `Cargo.toml`, so neither
+builds it. It depends on
 `dendro = "=0.8.3"` and `dendro = "=0.7.1"` from crates.io, both with
 `test-support`. Both use rusqlite 0.41, so one SQLite is linked.
 
@@ -60,9 +64,23 @@ old-format-helper 083 write /tmp/a.dendro --ticks 100 --seal-every 25 --finish
 - `quit` (or end of input): drops the writer without finalizing.
 
 Without `--beat` the helper holds no `SourceWriter`, so 0.8.3 commits no
-heartbeat and the file is idle between ticks. With `--beat` it calls
-`resume_source` for each source and keeps the handles, so 0.8.3 bumps
-heartbeats while it waits.
+heartbeat between ticks. With `--beat` it calls `resume_source` for each
+source and keeps the handles, so the writer commits a heartbeat every 5 s
+while it waits. 0.7.1 beats a source from `resume_source` until the writer
+stops, whether or not the handle is kept.
+
+Committing nothing does not leave the main file unchanged: both versions'
+writers run `PRAGMA wal_checkpoint(PASSIVE)` every 10 s, which copies
+committed WAL frames into the main file. Wait more than 10 s after the last
+tick for a file that no longer changes.
+
+Run one helper writer per file. 0.8.3 refuses a second `Writer::open`;
+0.7.1 admits it, and the two can collide on a timestamp (see
+Acknowledgement).
+
+`hold` and `resume` do not refuse a source that `write --finish` finalized:
+a tick appends rows to it and leaves it marked complete, which a real
+writer does not produce.
 
 ```
 printf 'tick\ntick\ntick\nquit\n' | old-format-helper 083 hold /tmp/a.dendro
@@ -71,7 +89,8 @@ printf 'tick\ntick\ntick\nquit\n' | old-format-helper 083 hold /tmp/a.dendro
 `resume <path> --source ID [--beat]` calls `resume_source` for that source
 (clearing `complete`, recording a writer session, and refusing timestamps at
 or below the source's newest), then behaves as `hold` on it. The handle is
-dropped after the call unless `--beat` is given.
+dropped after the call unless `--beat` is given; in 0.7.1 the source keeps
+beating anyway.
 
 ```
 printf 'tick\nquit\n' | old-format-helper 083 resume /tmp/a.dendro --source 1
@@ -95,10 +114,18 @@ old-format-helper 083 read /tmp/a.dendro
 ## Acknowledgement
 
 A tick is acknowledged when the writer's commit count has advanced across a
-barrier and its error slot is empty. 0.7.1 reports a failed tick only through
-its log and that count, so the count is the signal both versions share. With
-a live `SourceWriter` (`--beat`) in 0.8.3 a heartbeat can advance the count
-as well, so there an error in the slot is the only failure signal.
+barrier and its error slot is empty. Both versions report a dropped tick only
+through their log and that count; a fatal writer error also sets the error
+slot. While a source is beating (`--beat`, or 0.7.1 `resume`), a heartbeat
+that commits between the two barriers also advances the count, so then an
+`ACK` does not prove the tick committed. Use `hold` without `--beat` where
+every `ACK` must be a committed tick.
+
+A tick that did not commit prints `ERR`, and the next tick takes the
+timestamp after the newest one in the file. With two 0.7.1 writers on one
+file, a tick whose timestamp the other writer already used prints `ERR`; a
+tick on several sources whose row for one source collides is still
+acknowledged, for every source, if the other rows commit.
 
 Both versions' writer connections commit at `synchronous=FULL`, and the
 count advances only after the commit returns, so an acknowledged tick is on

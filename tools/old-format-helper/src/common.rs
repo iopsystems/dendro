@@ -99,10 +99,10 @@ fn sources(path: &Path) -> Result<Vec<Src>, String> {
         .collect())
 }
 
-/// Every row of every stream: (source, stream, ts, payload), sorted.
 /// (source, stream, ts, payload)
 type RowTuple = (i64, String, i64, Vec<u8>);
 
+/// Every row of every stream: (source, stream, ts, payload), sorted.
 fn read_rows(path: &Path) -> Result<Vec<RowTuple>, String> {
     let db = Archive::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let enc = Cols;
@@ -145,9 +145,10 @@ fn max_ts(path: &Path) -> Result<i64, String> {
     Ok(read_rows(path)?.iter().map(|r| r.2).max().unwrap_or(0))
 }
 
-/// A writer plus what a tick needs: the sources it writes to, the next
-/// timestamp, and any `SourceWriter`s kept alive.
+/// A writer plus what a tick needs: the archive's path, the sources it
+/// writes to, the next timestamp, and any `SourceWriter`s kept alive.
 struct Session {
+    path: std::path::PathBuf,
     w: Writer,
     srcs: Vec<Src>,
     next_ts: i64,
@@ -173,17 +174,27 @@ impl Session {
                 live.push(sw);
             }
         }
-        Ok(Self { w, srcs, next_ts, live })
+        Ok(Self {
+            path: path.to_path_buf(),
+            w,
+            srcs,
+            next_ts,
+            live,
+        })
     }
 
     /// Append one tick (one row per stream of each source) in one commit and
     /// return the `ACK` lines once it has committed.
     ///
     /// Acknowledged means the writer's commit count advanced across the
-    /// barrier and its error slot is empty. 0.7.1 reports a failed tick only
-    /// through its log and that count, so the count is the one signal both
-    /// versions share. With a live `SourceWriter` in 0.8.3 a heartbeat can
-    /// advance the count too, so there an error in the slot is the signal.
+    /// barrier and its error slot is empty. Both versions report a dropped
+    /// tick only through their log and that count; a fatal writer error also
+    /// sets the error slot. While a source is beating, a heartbeat that
+    /// commits between the two barriers also advances the count, so then an
+    /// `ACK` does not prove the tick committed.
+    ///
+    /// After a tick that did not commit, the next timestamp is read from the
+    /// file again, in case another writer took this one.
     fn tick(&mut self) -> Result<Vec<String>, String> {
         let ts = self.next_ts;
         let mut batch = Vec::new();
@@ -207,6 +218,9 @@ impl Session {
         let after = self.w.commits_for_test();
         self.w.wal_tick(Vec::new()).map_err(|e| e.to_string())?;
         if after <= before {
+            if let Ok(newest) = max_ts(&self.path) {
+                self.next_ts = self.next_ts.max(newest + 1);
+            }
             return Err(format!(
                 "tick {ts} not committed: commit count {before} -> {after}"
             ));
@@ -335,7 +349,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let mut s = Session::open(path, srcs, cmd == "resume" || beat)?;
             if !beat {
                 // No live SourceWriter between ticks, so 0.8.3 commits no
-                // heartbeat.
+                // heartbeat. 0.7.1 keeps beating a resumed source anyway.
                 s.live.clear();
             }
             say(&mut out, "READY");

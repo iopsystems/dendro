@@ -218,11 +218,22 @@ fn the_071_vacuum_copy_is_a_rollback_journal_file() {
     helper("071", &["create", ps]);
     helper("071", &["write", ps, "--ticks", "10"]);
     helper("071", &["vacuum-into", ps, cs]);
-    assert_eq!(journal_mode(&c), "delete");
+    assert_rollback_journal(&c, "after vacuum-into");
+    // A 0.7.1 writer on the copy leaves it in rollback-journal mode.
+    let mut h = Held::start("071", &["hold", cs]);
+    let acks = h.tick(1);
+    h.quit();
+    assert_rollback_journal(&c, "after a 071 hold");
+    assert!(!dir.path().join("copy.dendro-wal").exists());
+    assert!(rows("071", &c).is_superset(&acks_as_rows(&acks)));
+}
+
+fn assert_rollback_journal(c: &Path, when: &str) {
+    assert_eq!(journal_mode(c), "delete", "{when}");
     // The file header's write and read versions are 1 for a rollback-journal
     // file and 2 for WAL.
-    let head = std::fs::read(&c).unwrap();
-    assert_eq!((head[18], head[19]), (1, 1));
+    let head = std::fs::read(c).unwrap();
+    assert_eq!((head[18], head[19]), (1, 1), "{when}");
 }
 
 /// The value of a `COMMITS <n>` line.
@@ -235,29 +246,63 @@ fn commits(h: &mut Held) -> u64 {
 }
 
 /// 0.8.3 beats every 5 s for each source with a live `SourceWriter`. Without
-/// `--beat` the helper keeps none, so an idle hold commits nothing; with
-/// `--beat` the same wait commits at least one beat.
+/// `--beat` the helper keeps none, so an idle hold or resume commits nothing;
+/// with `--beat` the same wait commits at least one beat. 0.7.1 beats a
+/// resumed source until the writer stops, whether or not the handle is kept.
 #[test]
-fn an_idle_083_hold_commits_no_heartbeat_unless_asked() {
+fn an_idle_hold_commits_a_heartbeat_only_when_a_source_beats() {
     let wait = std::time::Duration::from_millis(6500);
-    for (beat, expect_beat) in [(false, false), (true, true)] {
+    let cases: [(&str, &str, bool, bool); 5] = [
+        ("083", "hold", false, false),
+        ("083", "hold", true, true),
+        ("083", "resume", false, false),
+        ("071", "hold", false, false),
+        ("071", "resume", false, true),
+    ];
+    for (v, cmd, beat, expect_beat) in cases {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.dendro");
         let p = p.to_str().unwrap();
-        helper("083", &["create", p]);
-        let mut args = vec!["hold", p];
+        helper(v, &["create", p]);
+        let mut args = vec![cmd, p];
+        if cmd == "resume" {
+            args.extend(["--source", "1"]);
+        }
         if beat {
             args.push("--beat");
         }
-        let mut h = Held::start("083", &args);
+        let mut h = Held::start(v, &args);
         let before = commits(&mut h);
         std::thread::sleep(wait);
         let after = commits(&mut h);
         h.quit();
         if expect_beat {
-            assert!(after > before, "--beat: {before} -> {after}");
+            assert!(after > before, "{v} {args:?}: {before} -> {after}");
         } else {
-            assert_eq!(after, before, "no --beat: {before} -> {after}");
+            assert_eq!(after, before, "{v} {args:?}: {before} -> {after}");
         }
     }
+}
+
+/// 0.7.1 admits a second writer on one file. When the second one's tick
+/// collides with a timestamp the first wrote, it reports `ERR`, and its next
+/// tick takes the timestamp after the newest in the file.
+#[test]
+fn a_071_tick_after_a_timestamp_collision_moves_past_the_newest() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.dendro");
+    let p = p.to_str().unwrap();
+    helper("071", &["create", p]);
+    let mut a = Held::start("071", &["hold", p]);
+    let mut b = Held::start("071", &["hold", p]);
+    let mut acks = a.tick(1);
+    assert_eq!(acks, ["ACK 1 s0 1"]);
+    let err = b.line("tick");
+    assert!(err.starts_with("ERR tick 1 not committed"), "{err}");
+    let next = b.tick(1);
+    assert_eq!(next, ["ACK 1 s0 2"]);
+    acks.extend(next);
+    a.quit();
+    b.quit();
+    assert_eq!(rows("071", Path::new(p)), acks_as_rows(&acks));
 }
