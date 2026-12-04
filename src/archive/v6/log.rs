@@ -172,12 +172,17 @@ fn read_err(what: &str, e: std::io::Error) -> Attempt {
 
 /// Why one attempt at §4.2 did not finish.
 enum Attempt {
-    /// The file changed under the open (step 4): start again from the end.
-    /// Carries the file's length and the candidate's offset, which open
-    /// compares between attempts.
+    /// Start again from the end (§4.2 steps 4 and 5): a candidate was set
+    /// aside and none landed, a record of the log after its end was set
+    /// aside, or a record the forward read or `LiveRecords` names does not
+    /// check. The file may have changed under the open, or a record may be
+    /// damaged in a file that does not change. Carries the file's length
+    /// and the candidate's offset, which open compares between attempts,
+    /// and the offset of the record that does not check when there is one.
     Restart {
         len: u64,
         last: u64,
+        damaged: Option<u64>,
     },
     Failed(Error),
     /// A read inside the length the attempt read met end of file. Carries
@@ -189,9 +194,10 @@ enum Attempt {
     /// error.
     Short(Error, u64),
     /// The file's length changed during the attempt, and what the attempt
-    /// found does not stand (a log ending before the attempt's length at
-    /// step 6, an error, or a short read). Open restarts;
-    /// at the restart limit it reports [`Error::Evicted`].
+    /// found does not stand: a log ending before the attempt's length at
+    /// step 6, or an error. Open restarts; at the restart limit it reports
+    /// [`Error::Evicted`]. A short read whose length read again differs is
+    /// [`Attempt::Short`]; open counts it as a changed attempt too.
     Changed {
         len: u64,
     },
@@ -284,8 +290,11 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
         let (header_rec, header, header_extra) = read_header(r, what)?;
         let mut seen: Vec<(u64, u64)> = Vec::new();
         let mut prev = None;
+        // The record that did not check in the previous attempt, when that
+        // attempt restarted on one, and the length it read.
+        let mut prev_damaged: Option<(u64, u64)> = None;
         loop {
-            let (len, last, short, changed) =
+            let (len, last, short, changed, damaged) =
                 match attempt(r, what, &header_rec, &header, &mut counts, &mut prev) {
                     Ok(mut opened) => {
                         opened.header_extra = header_extra;
@@ -299,15 +308,32 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
                     Err(Attempt::Short(e, read)) => {
                         let len = r.len_now().map_err(|e| io_err(what, e))?;
                         if len == read {
-                            (len, u64::MAX, Some(e), false)
+                            (len, u64::MAX, Some(e), false, None)
                         } else {
-                            (len, CHANGED, None, true)
+                            (len, CHANGED, None, true, None)
                         }
                     }
-                    Err(Attempt::Changed { len }) => (len, CHANGED, None, true),
-                    Err(Attempt::Restart { len, last }) => (len, last, None, false),
+                    Err(Attempt::Changed { len }) => (len, CHANGED, None, true, None),
+                    Err(Attempt::Restart { len, last, damaged }) => {
+                        (len, last, None, false, damaged)
+                    }
                 };
             counts.restarts += 1;
+            // §4.2, "Restarts": two consecutive attempts that restart on the
+            // same record not checking, on a length that grew between them,
+            // report it as damage. A record punched under the open is one
+            // a newer index no longer names, and the next attempt, which
+            // reads a length holding that index, does not meet it again; a
+            // writer that only appends never makes a record stop checking.
+            // Without this rule a damaged record in a file a writer keeps
+            // appending to gives `Evicted` on every open while the writer
+            // runs, because each attempt reads a different length.
+            if let (Some(at), Some((prev_at, prev_len))) = (damaged, prev_damaged) {
+                if at == prev_at && len != prev_len {
+                    return Err(damaged_record(what, at));
+                }
+            }
+            prev_damaged = damaged.map(|at| (at, len));
             seen.push((len, last));
             if seen.len() > RESTARTS {
                 let n = seen.len();
@@ -325,6 +351,9 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
                 // §4.2's reopen on a network filesystem is not
                 // implemented: this function reads through the
                 // handle it is given and cannot reopen it.
+                if let Some(at) = damaged {
+                    return Err(damaged_record(what, at));
+                }
                 return Err(corrupt(
                     what,
                     format!(
@@ -336,6 +365,20 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
         }
     })();
     (result, counts)
+}
+
+/// The `Corrupt` of an open that restarted on the record at `at` not
+/// checking: a record the forward read reached, the record after the end of
+/// the log that a later record of the log follows, or one `LiveRecords`
+/// lists.
+fn damaged_record(what: &str, at: u64) -> Error {
+    corrupt(
+        what,
+        format!(
+            "the record at offset {at}, which the log or the newest index's LiveRecords \
+             names, does not check"
+        ),
+    )
 }
 
 /// Open the archive at `path` for reading (§8.2): read-only, with no lock,
@@ -872,6 +915,7 @@ fn attempt_at<R: ReadAt + ?Sized>(
                 return Err(Attempt::Restart {
                     len,
                     last: f.info.offset,
+                    damaged: None,
                 });
             }
             return Err(corrupt(
@@ -943,10 +987,13 @@ fn attempt_at<R: ReadAt + ?Sized>(
         if let Some(e) = unreadable_index(&mut s, &later) {
             return Err(e.into());
         }
+        // The record at the end of the log, numbered one more than its last
+        // record, is the one that does not check.
         if let Some(f) = later.first() {
             return Err(Attempt::Restart {
                 len,
                 last: f.info.offset,
+                damaged: Some(last.end),
             });
         }
         let opened = build(&mut s, header, &chain)?;
@@ -980,9 +1027,10 @@ fn build<R: ReadAt + ?Sized>(
 ) -> std::result::Result<Opened, Attempt> {
     let what = s.what;
     let len = s.len;
-    let restart = || Attempt::Restart {
+    let restart = |damaged: u64| Attempt::Restart {
         len,
         last: chain.last().expect("holds the index").offset,
+        damaged: Some(damaged),
     };
     let mut records = Vec::with_capacity(chain.len());
     let mut decoded = Vec::with_capacity(chain.len());
@@ -990,7 +1038,7 @@ fn build<R: ReadAt + ?Sized>(
         let f = match s.framed(info.offset)? {
             Some(f) if f.head.number == info.number => f,
             // The bytes changed since the walk read them.
-            _ => return Err(restart()),
+            _ => return Err(restart(info.offset)),
         };
         match decode(&f) {
             Ok(d) => decoded.push(d),
@@ -1019,10 +1067,10 @@ fn build<R: ReadAt + ?Sized>(
     let index_rec = &records[0];
     let mut catalog = index.catalog.clone();
     catalog.skipped_unknown |= index_skipped;
-    if !rebuild_live(s, &index, &mut catalog, index_rec.offset)? {
+    if let Some(at) = rebuild_live(s, &index, &mut catalog, index_rec.offset)? {
         // A record the index lists no longer checks: punched after a newer
         // index was written (§10.3), or damaged. §4.2 step 4 starts again.
-        return Err(restart());
+        return Err(restart(at));
     }
     check_live(&index, &catalog).map_err(|m| corrupt(what, m.0))?;
 
@@ -1072,8 +1120,8 @@ fn build<R: ReadAt + ?Sized>(
 }
 
 /// Rebuild the live rows from the metas of the `LiveRecords` entries, by
-/// §5.1's rule applied to each stream's floor, reset and carry. `Ok(false)`
-/// when a listed record does not check.
+/// §5.1's rule applied to each stream's floor, reset and carry.
+/// `Ok(Some(offset))` names a listed record that does not check.
 ///
 /// This reads each listed record's meta, not its body (§4.2 step 5). A
 /// listed record whose meta does not decode makes the open `Corrupt`.
@@ -1082,7 +1130,7 @@ fn rebuild_live<R: ReadAt + ?Sized>(
     index: &IndexMeta,
     catalog: &mut Catalog,
     index_at: u64,
-) -> std::result::Result<bool, Attempt> {
+) -> std::result::Result<Option<u64>, Attempt> {
     let what = s.what;
     let listed: &BTreeSet<u64> = &index.live_records;
     for &at in listed {
@@ -1094,7 +1142,7 @@ fn rebuild_live<R: ReadAt + ?Sized>(
             .into());
         }
         let Some(f) = s.framed(at)? else {
-            return Ok(false);
+            return Ok(Some(at));
         };
         let Decoded::Commit(c) = decode_or_fail(what, &f)?.0 else {
             return Err(corrupt(
@@ -1160,7 +1208,7 @@ fn rebuild_live<R: ReadAt + ?Sized>(
             }
         }
     }
-    Ok(true)
+    Ok(None)
 }
 
 /// Build the catalog by applying every record from the header forward, for

@@ -193,9 +193,10 @@ pub enum Error {
         feature: String,
     },
 
-    /// The file changed under the open or read. An open returns it after four attempts when the
-    /// file changed during the last one, or its length or last record
-    /// differed between the last two (FORMAT-v6.md §4.2 "Restarts"). A
+    /// The file changed under the open or read. An open returns it after
+    /// four attempts when the file changed during either of the last two,
+    /// or its length or last record differed between the last two
+    /// (FORMAT-v6.md §4.2 "Restarts"). A
     /// read returns it when a blob fails its CRC and a refreshed view no
     /// longer holds the item (§12.3). The usual cause is a writer removing
     /// records after writing a newer index. A writer that appends, or that
@@ -387,7 +388,7 @@ impl Error {
 
     /// A condition that can clear on its own — another connection's lock, a
     /// full disk, an interrupted call, memory pressure, a schema change under
-    /// a prepared statement, records removed under a read
+    /// a prepared statement, a file that changed under an open or a read
     /// ([`Error::Evicted`]) — so a retry before giving up on the work can
     /// succeed.
     ///
