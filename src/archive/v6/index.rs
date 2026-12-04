@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::catalog::{CallerName, CallerRun, Catalog, Document, Segment, Source, Stream};
-use super::codec::{len32, put_opt, DecodeResult, Get, Malformed, Put};
+use super::codec::{len32, put_opt, DecodeResult, FileId, Get, Malformed, Put};
 use super::record::MUST_UNDERSTAND;
 
 const ARCHIVE: u16 = 1;
@@ -219,6 +219,29 @@ fn missing(what: &str) -> Malformed {
 }
 
 /// Decode an index meta.
+/// The `Archive` section's `file_uuid` and `index_offset`, read without
+/// decoding any other section: the sections before it are skipped by their
+/// `len`, whatever their code. `None` when the section framing up to it, or
+/// the section itself, does not decode. Open uses it to tell this file's
+/// index whose meta does not decode from bytes that only look like one
+/// (§4.2 step 3).
+pub(crate) fn archive_identity(meta: &[u8]) -> Option<(FileId, u64)> {
+    let mut g = Get::new(meta);
+    let n = g.u32("section_count").ok()?;
+    for _ in 0..n {
+        let code = g.u16("section code").ok()?;
+        let len = g.u32("section len").ok()? as usize;
+        let mut f = Get::new(g.take(len, "section").ok()?);
+        if code == ARCHIVE {
+            let file_uuid = f.fileid("file_uuid").ok()?;
+            f.u32("next_source_id").ok()?;
+            f.u64("document_revisions").ok()?;
+            return Some((file_uuid, f.u64("index_offset").ok()?));
+        }
+    }
+    None
+}
+
 pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
     let mut g = Get::new(meta);
     let n = g.count("section_count", 6)?;

@@ -400,15 +400,21 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
    set the candidate aside and continue the search before it. If the
    `Index` there is another file's, set the candidate aside as another
    file's and continue the search before it. An `Index` is another file's
-   when its `Archive.file_uuid` is not the header's, when its
+   when its `Archive.file_uuid` is not the header's, or its
    `Archive.index_offset` is not the offset it was read at (a copy inside a
-   blob), or when its meta does not decode (bytes inside a blob may hold
-   anything). An index of this log whose meta does not decode is still
-   reported: a forward read from an older index reaches it and fails as
-   §2.2 says, and if the search finds no log, the restarts below end in
-   that index's error (`Error::Corrupt`, or `Error::UnsupportedFeature` for
-   a section this build must understand) rather than the generic
-   `Error::Corrupt`.
+   blob). When the meta does not decode, the `Archive` section alone
+   decides: open finds it by stepping over the sections before it by their
+   `len`, whatever their code, and decodes only its fields. If it names the
+   header's `file_uuid` and the offset the index was read at, the index is
+   this file's and its error is kept; set the candidate aside, not as
+   another file's. If the `Archive` section does not decode or names
+   another file or offset, the record is bytes inside a blob, which may
+   hold anything: set the candidate aside as another file's. A candidate
+   set aside on this file's undecodable index ends the open with that
+   index's error (`Error::Corrupt`, or `Error::UnsupportedFeature` for a
+   section or flag this build must understand) when the search finds no
+   log that lands, or when "The end of the log" below takes it for a record
+   of this log. The writer refuses the file and truncates nothing.
 4. Read forward from the index, checking consecutive `number`s.
    - If the reading lands on the candidate's offset, the candidate is the
      last record found so far; go on to step 5.
@@ -434,13 +440,27 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
    `Error::Corrupt`. Gate 2's criteria R1 and R2 (opening a finished and a
    live v6 archive) decide whether a lazier form, reading those metas only
    when live rows are read, is needed.
-6. If the log ends before the file length this attempt read in step 2, and
-   the file's length is now different, restart at step 2. A writer punches
-   records below that length only after it has written a newer index past
-   it (§10.2), so the file has grown; records punched before the search
-   read them leave an older log that checks, ends early and sets nothing
-   aside. A log that reaches the length read had nothing below it punched,
-   so a writer appending after it does not cause a restart.
+6. Say the log ends at E, before the file length L this attempt read in
+   step 2. Read the length again. If it is still L, the log ends at E. If
+   it differs, read the 40-byte head at E against the new length. The log
+   ends at E when that head's `sync` matches, its `number` is one more than
+   the log's last record's, it is an `Index` or names the log's index, and
+   E plus its `record_len` is past L. Otherwise restart at step 2.
+   - Why the restart: a writer punches records below L only after it has
+     written a newer index past L (§10.2), so the file has grown. Records
+     punched before the search read them leave an older log that checks,
+     ends early and sets nothing aside.
+   - Why a head reaching past L ends the log: that record was being
+     written when L was read, so no record of the log lay between E and L,
+     and the log read was the file's log when L was read. This is the
+     common case for a reader that overlaps an append: the length it read
+     cut the record the writer was writing.
+   - Why the head alone is not enough: §10.3 keeps the partial block at the
+     start of a punched run, so the head of a punched record can survive
+     with the rest of the record zeroed. Such a record ended at or before L,
+     so its `record_len` does not reach past L, and open restarts.
+   - A log that reaches L had nothing below L punched, so a writer appending
+     after it does not cause a restart.
 
 **Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
 §12.3) if the file's size or the candidate's offset differs between the
@@ -470,9 +490,11 @@ reader and for the writer, which truncates the file there (§2.4, §8.1).
 For the writer, which holds the lock, nothing is punched during its open,
 and this rule never ends the log before a record of this log, so the
 writer never truncates one. A reader's open can also meet records punched
-before the search read them, with nothing set aside to show it; step 6's
-length check restarts that open. An open that returns has read a log that
-was the file's log at some instant during the open.
+before the search read them, with nothing set aside to show it; step 6
+restarts that open. An index of this file whose meta does not decode is
+reported (step 3), not passed over for an older log. Outside the residual
+cases below, an open that returns has read a log that was the file's log
+at some instant during the open.
 
 **The residual case.** One shape of torn final record is not told apart
 from what it copies. It needs a blob that holds bytes of this same file: a
@@ -485,14 +507,27 @@ condition only if its number is above n + 1 and its `index_offset` happens
 to be I or to fall in that range. A copied `Index` is never taken for this
 log's: it stores an offset other than the one it sits at (step 3).
 
+**Two further residual cases.**
+
+- An index of this file whose `Archive` section itself does not decode is
+  taken for bytes inside a blob (step 3), and open may return an older
+  log that survived a punch; the writer would truncate after it. Its
+  `meta_crc` checks, so only a writer that wrote a malformed `Archive`
+  section produces it.
+- For a reader only: step 6 compares lengths, so it misses a punch that
+  leaves the length where the reader read it. The reader reads a length L that includes a
+  failed append's or a crashed writer's tail; the next writer truncates
+  that tail, writes an index, punches the records before it, and appends
+  back to exactly L before the reader's step 6. The reader returns the
+  older log.
+
 **The bound on the search.** Two costs of one attempt, steps 2 to 6, are
 bounded.
 
 - Bytes verified: at most 8 times the file's length plus 1 MiB of meta and
   blob bytes, counting each meta checked against `meta_crc` and each blob
-  checked against its CRC. Each offset is checked at most once per attempt.
-  Past the bound, open fails with `Error::Corrupt`. An undamaged file stays
-  under it: each meta is checked at most three times (by the search or the
+  checked against its CRC. Past the bound, open fails with
+  `Error::Corrupt`. An undamaged file stays under it: each meta is checked at most three times (by the search or the
   forward read, again for an index's fields, and again to build the
   catalog) and the final record's blobs once. Record-shaped blobs nested
   inside each other would otherwise cost the nesting depth times the

@@ -1807,7 +1807,7 @@ fn prepend_required_section(meta: &mut Vec<u8>) {
 
 /// Claim one more section than an index meta holds, so the meta does not
 /// decode while its `Archive` section does.
-fn claim_a_missing_section(meta: &mut Vec<u8>) {
+fn claim_a_missing_section(meta: &mut [u8]) {
     let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
     meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
 }
@@ -1817,7 +1817,7 @@ fn claim_a_missing_section(meta: &mut Vec<u8>) {
 /// index leaves them (§10.3 keeps the header's block and the create index
 /// and first commit in it). Returns the bytes written to `path` after the
 /// zeroing.
-fn surviving_older_log_and_newest_index(path: &Path, edit: fn(&mut Vec<u8>)) -> Vec<u8> {
+fn surviving_older_log_and_newest_index(path: &Path, edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let mut w = LogWriter::create(path, Faults::none()).unwrap();
     w.commit(&[add_source(1)]).unwrap();
     let punch_from = w.end();
@@ -1870,7 +1870,7 @@ fn a_newest_index_with_an_unknown_section_before_archive_is_reported_over_an_old
 fn a_malformed_newest_index_is_corrupt_over_an_older_surviving_log() {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
-    let bytes = surviving_older_log_and_newest_index(&path, claim_a_missing_section);
+    let bytes = surviving_older_log_and_newest_index(&path, |m| claim_a_missing_section(m));
     let r = log::open_path(&path);
     let w = LogWriter::open(&path, Faults::none());
     drop(w);
