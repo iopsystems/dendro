@@ -136,13 +136,16 @@ tail    16 bytes
   would truncate the file there. A valid record whose meta does not hold
   its kind's layout (a string that is not UTF-8, a count past the end of
   the meta) is damage: open fails with `Error::Corrupt`, naming the record,
-  wherever the record is, and never treats it as the end of the log. A
+  wherever the record is in the log, and never treats it as the end of the
+  log. A
   record whose meta decodes but names a blob outside the body is not valid;
   as the last record a forward read reaches it is the end of the log, as a
   torn body is (§2.4), and anywhere else it is damage. When records are read
   forward from an index, each `number` must also be one more than the
-  previous record's, and each record must name that index in
-  `index_offset`. Its blobs are checked against their CRCs when read (§2.4
+  previous record's. A writer sets each record's `index_offset` to the
+  newest index before it; open uses a candidate's `index_offset` to find
+  the index (§4.2 step 3) and does not check it on the records the forward
+  read reaches. Its blobs are checked against their CRCs when read (§2.4
   says when that is required before use).
 
 ### 2.3 Record kinds
@@ -349,7 +352,7 @@ missing one is damaged (`Error::Corrupt`). A later 6.x may add sections
 
 | code | section | contents |
 |---|---|---|
-| 1 | `Archive` | `fileid file_uuid` (must equal the header's), `u32 next_source_id`, `u64 document_revisions` |
+| 1 | `Archive` | `fileid file_uuid` (must equal the header's), `u32 next_source_id`, `u64 document_revisions`, `u64 index_offset` (the file offset of this index record) |
 | 2 | `Sources` | per source: every `AddSource` field at its current value, plus `complete` and the heartbeat fields |
 | 3 | `Streams` | per source: `(stream_id, name, opt<i64> wal_floor, opt<u64 rows_from>, opt<(u64 record_offset, i64 through_ts)> carry, opt<(u64 count, i64 first_ts, i64 last_ts)> live)`; `rows_from` is the offset of the stream's newest `ResetStream` record; `live` is the stream's live rows as of the index, so `live_wal_span` and `read::catalog` read no tick record before the index; after a later `Segment` or `RetireRows` raises the floor, a reader recomputes it from the metas of the `LiveRecords` entries |
 | 4 | `Segments` | per stream: `(seq, rows, first_ts, last_ts, dropped_leading, ref data, opt<ref> index)` in `seq` order |
@@ -358,6 +361,11 @@ missing one is damaged (`Error::Corrupt`). A later 6.x may add sections
 | 7 | `ClockOffsets` | per source: `(ts, offset_ns)` ascending |
 | 8 | `Bounds` | `(source_id, kind, name, ts)` |
 | 9 | `Documents` | every revision in id order: every `PutDocument` field, the body as a `ref` |
+
+`Archive.index_offset` lets open tell this file's index from a copy of one:
+an index record copied into a blob, of this file or another, sits at an
+offset other than the one it stores (§4.2 step 3). It is in the meta, so
+`meta_crc` covers it.
 
 `wal_floor` is the stream's liveness floor (§5.1). `CallerRuns` lists the
 operations, not every row: a reader fetches a run's rows from that record's
@@ -388,9 +396,19 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
    the one its `index_offset` names. A record's index lies before it, so a
    candidate that names an offset before the end of the header record or
    after itself is record-shaped bytes inside a blob: continue the search
-   of step 2 before it. If no `Index` record checks at the named offset, or
-   its `Archive.file_uuid` is not the header's, set the candidate aside and
-   continue the search before it.
+   of step 2 before it. If no `Index` record checks at the named offset,
+   set the candidate aside and continue the search before it. If the
+   `Index` there is another file's, set the candidate aside as another
+   file's and continue the search before it. An `Index` is another file's
+   when its `Archive.file_uuid` is not the header's, when its
+   `Archive.index_offset` is not the offset it was read at (a copy inside a
+   blob), or when its meta does not decode (bytes inside a blob may hold
+   anything). An index of this log whose meta does not decode is still
+   reported: a forward read from an older index reaches it and fails as
+   §2.2 says, and if the search finds no log, the restarts below end in
+   that index's error (`Error::Corrupt`, or `Error::UnsupportedFeature` for
+   a section this build must understand) rather than the generic
+   `Error::Corrupt`.
 4. Read forward from the index, checking consecutive `number`s.
    - If the reading lands on the candidate's offset, the candidate is the
      last record found so far; go on to step 5.
@@ -406,19 +424,23 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
      `Error::Corrupt`: a file written by a writer always holds at least the
      index written at create.
 5. Read on past the candidate to the last record that checks, with
-   consecutive numbers. Every record after the index must name it in
-   `index_offset`; if one names another offset, the index and the
-   candidate are part of a copy of a log inside a blob: set the candidate
-   aside as another file's and continue the search of step 2 before it.
-   Then apply "The end of the log" below, and build the catalog from the
-   index and the records read. Bodies are not read, except the final
+   consecutive numbers. Apply "The end of the log" below, and build the
+   catalog from the index and the records read. Bodies are not read, except the final
    record's blobs (§2.4). The live rows are rebuilt by reading the metas,
    not the bodies, of the records the index lists in `LiveRecords`: an open
    costs those metas as well as the index and the records after it. A
    listed record that does not check restarts at step 2, as a punched
    record does; one whose meta does not decode makes the open
-   `Error::Corrupt`. Gate 2's criteria R5 and Q1 decide whether a lazier
-   form, reading those metas only when live rows are read, is needed.
+   `Error::Corrupt`. Gate 2's criteria R1 and R2 (opening a finished and a
+   live v6 archive) decide whether a lazier form, reading those metas only
+   when live rows are read, is needed.
+6. If the log ends before the file length this attempt read in step 2, and
+   the file's length is now different, restart at step 2. A writer punches
+   records below that length only after it has written a newer index past
+   it (§10.2), so the file has grown; records punched before the search
+   read them leave an older log that checks, ends early and sets nothing
+   aside. A log that reaches the length read had nothing below it punched,
+   so a writer appending after it does not cause a restart.
 
 **Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
 §12.3) if the file's size or the candidate's offset differs between the
@@ -444,36 +466,47 @@ gap. So if a candidate set aside at or after E, and not set aside as
 another file's, is numbered above n + 1 and names I or an offset from E to
 its own offset, open restarts at step 2. Otherwise the log ends at E, for a
 reader and for the writer, which truncates the file there (§2.4, §8.1).
-This rule never ends the log before a record of this log, so the writer
-never truncates one.
 
-**The residual cases.** Two shapes of torn final record are not told apart
-from what they copy. Both need a blob that holds bytes of this same file.
+For the writer, which holds the lock, nothing is punched during its open,
+and this rule never ends the log before a record of this log, so the
+writer never truncates one. A reader's open can also meet records punched
+before the search read them, with nothing set aside to show it; step 6's
+length check restarts that open. An open that returns has read a log that
+was the file's log at some instant during the open.
 
-- A record numbered above n + 1 that names I, or an offset from E to its
-  own offset: a copy of a later state of this same log, such as a copy of
-  this file taken after it grew further. Open treats it as a record of
-  this log, restarts, and on an unchanging file fails with
-  `Error::Corrupt`; the writer refuses the file and truncates nothing. A
-  record of another file meets the condition only if its number is above
-  n + 1 and its `index_offset` happens to be I or to fall in that range.
-- A copy of this file whose last record that checks is an `Index`: a copy
-  taken between a writer's index and the record after it. The copied index
-  anchors itself and nothing after it names another index, so open builds
-  the catalog the copy holds, without the commits written after the copy
-  was taken, and the writer truncates the file after the copy. Those
-  commits' records stay in the file but no catalog names them. A copy that
-  holds any record after its index is caught by step 5.
+**The residual case.** One shape of torn final record is not told apart
+from what it copies. It needs a blob that holds bytes of this same file: a
+record numbered above n + 1 that names I, or an offset from E to its own
+offset, as a copy of a later state of this same log does (a copy of this
+file taken after it grew further). Open treats it as a record of this log,
+restarts, and on an unchanging file fails with `Error::Corrupt`; the writer
+refuses the file and truncates nothing. A record of another file meets the
+condition only if its number is above n + 1 and its `index_offset` happens
+to be I or to fall in that range. A copied `Index` is never taken for this
+log's: it stores an offset other than the one it sits at (step 3).
 
-**The bound on the search.** One attempt, steps 2 to 5, verifies at most 8
-times the file's length plus 1 MiB of meta and blob bytes: each meta checked
-against `meta_crc` and each blob checked against its CRC counts, and each
-offset is checked at most once per attempt. Past the bound, open fails with
-`Error::Corrupt`. An undamaged file stays under it: each meta is checked at
-most three times (by the search or the forward read, again for an index's
-fields, and again to build the catalog) and the final record's blobs once.
-Record-shaped blobs nested inside each other would otherwise cost the
-nesting depth times the file's length.
+**The bound on the search.** Two costs of one attempt, steps 2 to 6, are
+bounded.
+
+- Bytes verified: at most 8 times the file's length plus 1 MiB of meta and
+  blob bytes, counting each meta checked against `meta_crc` and each blob
+  checked against its CRC. Each offset is checked at most once per attempt.
+  Past the bound, open fails with `Error::Corrupt`. An undamaged file stays
+  under it: each meta is checked at most three times (by the search or the
+  forward read, again for an index's fields, and again to build the
+  catalog) and the final record's blobs once. Record-shaped blobs nested
+  inside each other would otherwise cost the nesting depth times the
+  file's length.
+- Forward steps: the forward reads of steps 4 and 5 step onto each offset
+  at most once per attempt. A forward read is kept, so a later candidate
+  that names the same index, or an older index whose read reaches a newer
+  one, reuses it. Each step but the last of each read lands on a record
+  that checks, and a record is at least 64 bytes, so the steps number at
+  most the file's length over 64 plus the number of indexes read from. Without this, candidates inside a torn record that each name
+  the same index would each read the log forward again, at a cost of the
+  number of candidates times the length of the log.
+
+The backward search of step 2 visits each 8-aligned offset once.
 
 So an open reads the header, the tail, one index, the records after it,
 and the metas of the records the index lists in `LiveRecords`.

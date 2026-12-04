@@ -1511,10 +1511,9 @@ fn a_later_versions_header_is_an_unsupported_schema_whatever_its_flags() {
 }
 
 // §4.2: a torn final record whose blob holds a byte copy of this same file,
-// taken when it was closed. The copied index anchors itself and the forward
-// read from it lands, but the copied `Closed` after it names the index at
-// its offset in the copy, not the copied index's offset here. Records after
-// an index name that index, so that log is a copy and the search goes on.
+// taken when it was closed. The copied index stores the offset it had in
+// the copy, not the offset it sits at here, so it is another file's and the
+// search goes on.
 #[test]
 fn a_torn_record_holding_a_copy_of_this_file_ends_the_log_before_it() {
     let dir = tempfile::tempdir().unwrap();

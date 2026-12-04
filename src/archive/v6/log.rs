@@ -791,7 +791,7 @@ fn attempt<R: ReadAt + ?Sized>(
             });
         }
         let opened = build(&mut s, header, &chain)?;
-        // A writer punches records below the length this attempt read only
+        // §4.2 step 6. A writer punches records below the length this attempt read only
         // after it has written a newer index past that length (§10.2), so
         // the file has grown. Records punched before the search read them
         // leave a log that ends before that length and checks, with
