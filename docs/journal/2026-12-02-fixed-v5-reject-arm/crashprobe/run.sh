@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run one group of the crash probe on a fresh filesystem, as root, on a
-# Debian host. Usage: run.sh <ext4|xfs> <kill|targeted|create|ioerr|twouser> <outdir>
+# Debian host. Usage: run.sh <ext4|xfs> <kill|targeted|create|ioerr|gate1|twouser> <outdir>
 #
 # Expects the dendro checkout at $DENDRO (default /tmp/job/dendro) with this
 # directory inside it at docs/journal/2026-12-02-fixed-v5-reject-arm/crashprobe.
@@ -91,6 +91,26 @@ ioerr)
   FAULT_MODE=eio-from FAULT_OPS=sync "$BIN" sweep ioerr /mnt/t/eio-from "$SHIM" 1 2>&1 | tee "$OUT/eio-from.txt"
   # Every variant reports; which outcomes are failures is read from the
   # lines, not from this status (eio-from is expected to lose ticks).
+  ;;
+gate1)
+  # The Gate 1 harness changes, run against whatever the checkout builds.
+  # Every sweep reports; which outcomes are failures is read from the lines
+  # (on v5, addresume, tick2 and refused-open are expected to fail).
+  echo "== shim self-test: every class, the fallocate mode, a short write"
+  "$BIN" shimtest /mnt/t/shimtest "$SHIM" 2>&1 | tee "$OUT/shimtest.txt"
+  grep -q '^SHIMTEST ok=true' "$OUT/shimtest.txt" || rc=1
+  echo "== seal, FAULT_MODE=short"
+  FAULT_MODE=short "$BIN" sweep seal /mnt/t/seal-short "$SHIM" 2>&1 | tee "$OUT/seal-short.txt"
+  cp /mnt/t/seal-short/seal-trace.log "$OUT/seal-short-trace.log"
+  grep -q '^SUMMARY.* fail=0 torn_final_writes=[1-9]' "$OUT/seal-short.txt" || rc=1
+  for s in addresume tick2 refused-open; do
+    echo "== sweep $s"
+    "$BIN" sweep "$s" "/mnt/t/$s" "$SHIM" 2>&1 | tee "$OUT/$s.txt"
+    cp "/mnt/t/$s/$s-trace.log" "$OUT/$s-trace.log"
+  done
+  echo "== mutation: tick2 with each source's rows as their own commit; the check must fail"
+  CRASHPROBE_MUTATE=tick2-split "$BIN" sweep tick2 /mnt/t/tick2-split "$SHIM" 2>&1 | tee "$OUT/tick2-split.txt"
+  if grep -q '^RUN.*torn_ticks=[1-9]' "$OUT/tick2-split.txt"; then echo "MUTATION RED (expected)"; else echo "MUTATION NOT RED"; rc=1; fi
   ;;
 twouser)
   useradd -M alice 2>/dev/null; useradd -M bob 2>/dev/null
