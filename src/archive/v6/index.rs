@@ -32,6 +32,9 @@ pub(crate) struct IndexMeta {
     /// `Streams.live` per `(source_id, stream_id)`, for streams that have
     /// live rows.
     pub(crate) live: BTreeMap<(u32, u32), (u64, i64, i64)>,
+    /// The file offset this index was written at (`Archive.index_offset`).
+    /// Open refuses an index read anywhere else as another file's (§4.2).
+    pub(crate) offset: u64,
 }
 
 /// Why an index meta does not decode.
@@ -55,15 +58,15 @@ fn section(out: &mut Vec<u8>, code: u16, f: Vec<u8>) {
     out.extend_from_slice(&f);
 }
 
-/// Encode `catalog` as an index meta.
-pub(crate) fn encode_index(catalog: &Catalog) -> Vec<u8> {
-    encode_index_listing(catalog, catalog.live_records())
+/// Encode `catalog` as the meta of an index record written at `offset`.
+pub(crate) fn encode_index(catalog: &Catalog, offset: u64) -> Vec<u8> {
+    encode_index_listing(catalog, catalog.live_records(), offset)
 }
 
 /// Encode `catalog` with `live` as its `LiveRecords`. §4.1 allows a superset
 /// of the records holding a live row ("may be live"); tests use one to check
 /// that open applies each stream's floor, reset and carry to what is listed.
-pub(crate) fn encode_index_listing(catalog: &Catalog, live: BTreeSet<u64>) -> Vec<u8> {
+pub(crate) fn encode_index_listing(catalog: &Catalog, live: BTreeSet<u64>, offset: u64) -> Vec<u8> {
     let mut out = Vec::new();
     out.put_u32(9);
 
@@ -71,6 +74,7 @@ pub(crate) fn encode_index_listing(catalog: &Catalog, live: BTreeSet<u64>) -> Ve
     f.put_fileid(&catalog.file_uuid);
     f.put_u32(catalog.next_source_id);
     f.put_u64(catalog.documents.len() as u64);
+    f.put_u64(offset);
     section(&mut out, ARCHIVE, f);
 
     let mut f = Vec::new();
@@ -220,6 +224,7 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
     let n = g.count("section_count", 6)?;
     let mut catalog: Option<Catalog> = None;
     let mut documents_expected = 0u64;
+    let mut offset = 0u64;
     let mut live_records = BTreeSet::new();
     let mut live = BTreeMap::new();
     let mut skipped = false;
@@ -240,6 +245,7 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
                 let mut c = Catalog::new(f.fileid("file_uuid")?);
                 c.next_source_id = f.u32("next_source_id")?;
                 documents_expected = f.u64("document_revisions")?;
+                offset = f.u64("index_offset")?;
                 catalog = Some(c);
             }
             SOURCES => {
@@ -438,6 +444,7 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
         catalog,
         live_records,
         live,
+        offset,
     })
 }
 
@@ -468,15 +475,16 @@ mod tests {
     #[test]
     fn an_empty_catalog_round_trips() {
         let c = Catalog::new([7; 16]);
-        let back = decode_index(&encode_index(&c)).unwrap();
+        let back = decode_index(&encode_index(&c, 4096)).unwrap();
         assert_eq!(back.catalog, c);
+        assert_eq!(back.offset, 4096);
         assert!(back.live_records.is_empty());
         assert!(back.live.is_empty());
     }
 
     #[test]
     fn an_unknown_section_with_the_high_bit_is_refused() {
-        let mut meta = encode_index(&Catalog::new([7; 16]));
+        let mut meta = encode_index(&Catalog::new([7; 16]), 64);
         let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
         meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
         meta.put_u16(0x0080);
@@ -486,7 +494,7 @@ mod tests {
 
     #[test]
     fn an_unknown_section_without_the_high_bit_is_skipped_and_flagged() {
-        let mut meta = encode_index(&Catalog::new([7; 16]));
+        let mut meta = encode_index(&Catalog::new([7; 16]), 64);
         let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
         meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
         meta.put_u16(0x0040);

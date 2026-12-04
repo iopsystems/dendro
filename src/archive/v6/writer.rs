@@ -160,7 +160,13 @@ impl LogWriter {
         let mut head = MAGIC.to_vec();
         head.extend(encode(Kind::Header as u8, 0, 0, &header.encode(), &[]));
         let index_at = head.len() as u64;
-        let index = encode(Kind::Index as u8, 1, 0, &encode_index(&catalog), &[]);
+        let index = encode(
+            Kind::Index as u8,
+            1,
+            0,
+            &encode_index(&catalog, index_at),
+            &[],
+        );
         sys::write_at(&file, &faults, &head, 0)
             .map_err(io(tmp, "write"))
             .map_err(early)?;
@@ -374,7 +380,7 @@ impl LogWriter {
 
     /// Append an `Index` record of the catalog as of the last record (§4.1).
     pub(crate) fn write_index(&mut self) -> Result<()> {
-        self.write_index_meta(encode_index(&self.catalog))
+        self.write_index_meta(encode_index(&self.catalog, self.end))
     }
 
     /// Append an `Index` whose `LiveRecords` also lists `extra`, as §4.1's
@@ -393,14 +399,18 @@ impl LogWriter {
         &mut self,
         live: std::collections::BTreeSet<u64>,
     ) -> Result<()> {
-        self.write_index_meta(super::index::encode_index_listing(&self.catalog, live))
+        self.write_index_meta(super::index::encode_index_listing(
+            &self.catalog,
+            live,
+            self.end,
+        ))
     }
 
     /// Append an `Index` whose meta is the catalog's, changed by `edit`,
     /// for tests of what open does with an index this build cannot read.
     #[cfg(test)]
     pub(crate) fn write_index_with(&mut self, edit: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
-        let mut meta = encode_index(&self.catalog);
+        let mut meta = encode_index(&self.catalog, self.end);
         edit(&mut meta);
         self.write_index_meta(meta)
     }

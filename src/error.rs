@@ -193,9 +193,8 @@ pub enum Error {
         feature: String,
     },
 
-    /// The file changed under the open or read faster than it could
-    /// follow: the writer wrote a newer index and punched the records the
-    /// read was using (FORMAT-v6.md §4.2, §12.3). Retryable: open or
+    /// Records the open or read was using were removed after the writer
+    /// wrote a newer index (FORMAT-v6.md §4.2, §12.3). Retryable: open or
     /// refresh again.
     Evicted {
         /// The file.

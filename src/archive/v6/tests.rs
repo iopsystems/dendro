@@ -1770,3 +1770,27 @@ fn a_newest_index_with_an_unknown_required_section_is_an_unsupported_feature() {
     assert!(LogWriter::open(&path, Faults::none()).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
+
+// §4.2: a reader that read the length while it was the end of the log, and
+// whose log reaches that length, does not restart when the writer appends
+// after it: no record below that length can have been punched.
+#[test]
+fn a_reader_whose_log_reaches_its_length_does_not_restart_when_the_file_grows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let short = w.end();
+    let then = w.catalog().clone();
+    w.commit(&[add_source(2)]).unwrap();
+    drop(w);
+    let bytes = std::fs::read(&path).unwrap();
+    let racing = Stale {
+        bytes: &bytes,
+        short,
+        stale: std::cell::Cell::new(2),
+    };
+    let (result, counts) = log::open_counting(&racing, "racing");
+    assert_eq!(result.unwrap().catalog, then);
+    assert_eq!(counts.restarts, 0);
+}

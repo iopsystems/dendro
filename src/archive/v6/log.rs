@@ -6,7 +6,7 @@
 //! index and the commits after it. Nothing scans the file from the start:
 //! records before the newest index may be punched.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use super::catalog::{Catalog, LiveRow};
 use super::codec::{FileId, Get, Malformed};
@@ -164,6 +164,12 @@ enum Attempt {
     Restart {
         len: u64,
         last: u64,
+        /// The first index the search met whose meta did not decode, as
+        /// the error decoding it gave. Reported in place of the generic
+        /// `Corrupt` when the restarts run out on an unchanging file, so a
+        /// newest index with a section this build must understand reads as
+        /// `UnsupportedFeature`.
+        unreadable: Option<Error>,
     },
     Failed(Error),
 }
@@ -235,12 +241,13 @@ pub(crate) fn open<R: ReadAt + ?Sized>(r: &R, what: &str) -> Result<Opened> {
 }
 
 /// What an open did, summed over every attempt: the meta and blob bytes it
-/// verified, and the records the forward reads of §4.2 steps 4 and 5
-/// stepped onto.
+/// verified, the records the forward reads of §4.2 steps 4 and 5 stepped
+/// onto, and how many times it restarted.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Counts {
     pub(crate) verified: u64,
     pub(crate) steps: u64,
+    pub(crate) restarts: u64,
 }
 
 /// [`open`], and what it did.
@@ -256,7 +263,12 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
                     return Ok(opened);
                 }
                 Err(Attempt::Failed(e)) => return Err(e),
-                Err(Attempt::Restart { len, last }) => {
+                Err(Attempt::Restart {
+                    len,
+                    last,
+                    unreadable,
+                }) => {
+                    counts.restarts += 1;
                     seen.push((len, last));
                     if seen.len() > RESTARTS {
                         let n = seen.len();
@@ -264,6 +276,9 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
                             return Err(Error::Evicted {
                                 what: what.to_string(),
                             });
+                        }
+                        if let Some(e) = unreadable {
+                            return Err(e);
                         }
                         // §4.2's reopen on a network filesystem is not
                         // implemented: this function reads through the
@@ -336,7 +351,9 @@ enum Anchor {
     Index(Info),
     /// No index record checks there.
     Absent,
-    /// An index record whose `Archive.file_uuid` is another file's.
+    /// An index record of another file: its `Archive.file_uuid` is another
+    /// file's, its `Archive.index_offset` is not the offset it was read at,
+    /// or its meta does not decode.
     OtherFile,
 }
 
@@ -356,8 +373,7 @@ enum Walk {
 struct Failed {
     info: Info,
     /// The candidate is not a record of this file's log: its index is
-    /// another file's, or the log it reaches holds a record that names
-    /// another index.
+    /// another file's.
     other_file: bool,
 }
 
@@ -374,6 +390,14 @@ struct Search<'a, R: ?Sized> {
     used: u64,
     frames: HashMap<u64, Option<Info>>,
     anchors: HashMap<u64, Anchor>,
+    /// The first error decoding an index's meta (see `Attempt::Restart`).
+    unreadable: Option<Error>,
+    /// The forward reads done so far, so each record is stepped onto once
+    /// per attempt (§4.2, "The bound on the search").
+    runs: Vec<Run>,
+    /// Which run holds the record at an offset, and its sequence number
+    /// there.
+    on_run: HashMap<u64, (usize, i64)>,
     /// The last chunk the backward search read, and its offset.
     chunk: (u64, Vec<u8>),
 }
@@ -484,18 +508,28 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
         Ok(self.frame(at)?.filter(|i| i.number == number))
     }
 
-    /// Step 3: what the index at `at` is.
+    /// Step 3: what the index at `at` is. An index whose meta does not
+    /// decode is set aside like another file's: it may be bytes inside a
+    /// torn record. If it is this log's index, the forward read from an
+    /// older index reaches it and `build` reports the error; if no log is
+    /// found, the restarts end in that error.
     fn anchor(&mut self, at: u64) -> std::result::Result<Anchor, Attempt> {
         if let Some(known) = self.anchors.get(&at) {
             return Ok(*known);
         }
         let anchor = match self.frame(at)? {
             Some(info) if info.kind == Kind::Index as u8 => match self.framed(at)? {
-                Some(f) => match decode_or_fail(self.what, &f)? {
-                    (Decoded::Index(i), _) if i.catalog.file_uuid == self.file_uuid => {
+                Some(f) => match decode_or_fail(self.what, &f) {
+                    Ok((Decoded::Index(i), _))
+                        if i.catalog.file_uuid == self.file_uuid && i.offset == at =>
+                    {
                         Anchor::Index(info)
                     }
-                    _ => Anchor::OtherFile,
+                    Ok(_) => Anchor::OtherFile,
+                    Err(e) => {
+                        self.unreadable.get_or_insert(e);
+                        Anchor::OtherFile
+                    }
                 },
                 None => Anchor::Absent,
             },
@@ -505,35 +539,100 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
         Ok(anchor)
     }
 
+    /// The forward read from `start`: the run holding it and its position
+    /// there. The records after it on the run are the ones that check with
+    /// consecutive numbers, each starting where the one before ends, up to
+    /// the first that does not. Records already on a run are not stepped
+    /// onto again.
+    fn forward(&mut self, start: Info) -> std::result::Result<(usize, usize), Attempt> {
+        if let Some(&(run, seq)) = self.on_run.get(&start.offset) {
+            return Ok((run, (seq - self.runs[run].base) as usize));
+        }
+        let mut fresh = vec![start];
+        let joined = loop {
+            let prev = *fresh.last().expect("holds start");
+            match self.next(prev.end, prev.number)? {
+                None => break None,
+                Some(i) => match self.on_run.get(&i.offset) {
+                    Some(&at) => break Some(at),
+                    None => fresh.push(i),
+                },
+            }
+        };
+        match joined {
+            // The read reached the first record of an earlier run, as the
+            // read from an older index reaches a newer one: put the new
+            // records in front of it.
+            Some((run, seq)) if seq == self.runs[run].base => {
+                let r = &mut self.runs[run];
+                for info in fresh.into_iter().rev() {
+                    r.base -= 1;
+                    r.nodes.push_front(info);
+                    self.on_run.insert(info.offset, (run, r.base));
+                }
+                Ok((run, 0))
+            }
+            // The read reached a record inside an earlier run. Two records
+            // that check cannot end at one offset (the tail there gives the
+            // record's length), so the record before it on that run is the
+            // last fresh one, which is not on a run; this arm is not reached.
+            // Copying the rest of the run keeps the walk right if it were.
+            Some((run, seq)) => {
+                let r = &self.runs[run];
+                let rest: Vec<Info> = r
+                    .nodes
+                    .iter()
+                    .skip((seq - r.base) as usize)
+                    .copied()
+                    .collect();
+                Ok((self.new_run(fresh, rest), 0))
+            }
+            None => Ok((self.new_run(fresh, Vec::new()), 0)),
+        }
+    }
+
+    /// A run of `fresh` followed by `rest`; only `fresh` is registered, as
+    /// `rest` is on an earlier run.
+    fn new_run(&mut self, fresh: Vec<Info>, rest: Vec<Info>) -> usize {
+        let run = self.runs.len();
+        for (seq, info) in fresh.iter().enumerate() {
+            self.on_run.insert(info.offset, (run, seq as i64));
+        }
+        let mut nodes: VecDeque<Info> = fresh.into();
+        nodes.extend(rest);
+        self.runs.push(Run { nodes, base: 0 });
+        run
+    }
+
     /// Step 4: read forward from `index` towards the record at `target`.
     fn walk(&mut self, index: Info, target: u64) -> std::result::Result<Walk, Attempt> {
-        let mut prev = index;
-        loop {
-            if prev.offset == target {
-                return Ok(Walk::Lands);
-            }
-            if prev.end > target {
-                return Ok(Walk::Passes);
-            }
-            match self.next(prev.end, prev.number)? {
-                Some(i) => prev = i,
-                None => return Ok(Walk::Stops),
-            }
-        }
+        let (run, _) = self.forward(index)?;
+        // The run's records are contiguous and `target` is not before
+        // `index`, so the first record ending past `target` is the one the
+        // read meets it in.
+        let nodes = &self.runs[run].nodes;
+        let k = nodes.partition_point(|n| n.end <= target);
+        Ok(match nodes.get(k) {
+            None => Walk::Stops,
+            Some(n) if n.offset == target => Walk::Lands,
+            Some(_) => Walk::Passes,
+        })
     }
 
     /// Step 5: the records from `index` to the last one that checks with
     /// consecutive numbers.
     fn chain(&mut self, index: Info) -> std::result::Result<Vec<Info>, Attempt> {
-        let mut out = vec![index];
-        loop {
-            let prev = *out.last().expect("holds the index");
-            match self.next(prev.end, prev.number)? {
-                Some(i) => out.push(i),
-                None => return Ok(out),
-            }
-        }
+        let (run, at) = self.forward(index)?;
+        Ok(self.runs[run].nodes.iter().skip(at).copied().collect())
     }
+}
+
+/// A forward read of §4.2 step 4: records that check, numbered
+/// consecutively, each starting where the one before ends. `base` is the
+/// sequence number of `nodes[0]`; it falls as records are put in front.
+struct Run {
+    nodes: VecDeque<Info>,
+    base: i64,
 }
 
 /// Whether a candidate that failed at step 3 or 4 is a later record of the
@@ -607,6 +706,9 @@ fn attempt<R: ReadAt + ?Sized>(
         used: 0,
         frames: HashMap::new(),
         anchors: HashMap::new(),
+        unreadable: None,
+        runs: Vec::new(),
+        on_run: HashMap::new(),
         chunk: (0, Vec::new()),
     };
     let mut failed: Vec<Failed> = Vec::new();
@@ -620,7 +722,11 @@ fn attempt<R: ReadAt + ?Sized>(
                 return Err(Attempt::Restart {
                     len,
                     last: f.info.offset,
+                    unreadable: s.unreadable.take(),
                 });
+            }
+            if let Some(e) = s.unreadable.take() {
+                return Err(e.into());
             }
             return Err(corrupt(
                 what,
@@ -670,17 +776,6 @@ fn attempt<R: ReadAt + ?Sized>(
         }
         // Step 5: on past the candidate to the last record that checks.
         let chain = s.chain(index)?;
-        // Every record after an index names it (§2.2, `index_offset`). A
-        // record that names another offset is part of a copy of a log, this
-        // file's or another's, inside a blob: the index it follows is a
-        // copy too.
-        if chain[1..].iter().any(|i| i.index_offset != index_at) {
-            failed.push(Failed {
-                info: cand,
-                other_file: true,
-            });
-            continue;
-        }
         let last = *chain.last().expect("holds the index");
         // A failed candidate after the end of this log is either inside a
         // torn final record, and the log ends here, or a later record of
@@ -692,9 +787,28 @@ fn attempt<R: ReadAt + ?Sized>(
             return Err(Attempt::Restart {
                 len,
                 last: f.info.offset,
+                unreadable: None,
             });
         }
-        return build(&mut s, header, &chain);
+        let opened = build(&mut s, header, &chain)?;
+        // A writer punches records below the length this attempt read only
+        // after it has written a newer index past that length (§10.2), so
+        // the file has grown. Records punched before the search read them
+        // leave a log that ends before that length and checks, with
+        // nothing set aside. So a log that ends before the length read, in
+        // a file whose length has since changed, restarts. A log that
+        // reaches the length read had nothing below it punched.
+        if opened.end != len {
+            let now = r.len_now().map_err(|e| io_err(what, e))?;
+            if now != len {
+                return Err(Attempt::Restart {
+                    len: now,
+                    last: last.offset,
+                    unreadable: None,
+                });
+            }
+        }
+        return Ok(opened);
     }
 }
 
@@ -705,9 +819,11 @@ fn build<R: ReadAt + ?Sized>(
     chain: &[Info],
 ) -> std::result::Result<Opened, Attempt> {
     let what = s.what;
-    let restart = Attempt::Restart {
-        len: s.len,
+    let len = s.len;
+    let restart = || Attempt::Restart {
+        len,
         last: chain.last().expect("holds the index").offset,
+        unreadable: None,
     };
     let mut records = Vec::with_capacity(chain.len());
     let mut decoded = Vec::with_capacity(chain.len());
@@ -715,7 +831,7 @@ fn build<R: ReadAt + ?Sized>(
         let f = match s.framed(info.offset)? {
             Some(f) if f.head.number == info.number => f,
             // The bytes changed since the walk read them.
-            _ => return Err(restart),
+            _ => return Err(restart()),
         };
         match decode(&f) {
             Ok(d) => decoded.push(d),
@@ -747,7 +863,7 @@ fn build<R: ReadAt + ?Sized>(
     if !rebuild_live(s, &index, &mut catalog, index_rec.offset)? {
         // A record the index lists no longer checks: punched after a newer
         // index was written (§10.3), or damaged. §4.2 step 4 starts again.
-        return Err(restart);
+        return Err(restart());
     }
     check_live(&index, &catalog).map_err(|m| corrupt(what, m.0))?;
 
@@ -935,6 +1051,7 @@ pub(crate) fn scan_from_start(bytes: &[u8]) -> Catalog {
                     f.head.number
                 );
                 assert_eq!(i.live_records, catalog.live_records());
+                assert_eq!(i.offset, f.offset);
                 check_live(&i, &catalog).unwrap();
             }
             _ => {}
