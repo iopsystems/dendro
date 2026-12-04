@@ -292,8 +292,8 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
                                 what: what.to_string(),
                             });
                         }
-                        // Every read short of a length that does not
-                        // change: report the read error.
+                        // The last two attempts read short of the same
+                        // length: report the read error.
                         return Err(e);
                     }
                 }

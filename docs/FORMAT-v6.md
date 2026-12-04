@@ -516,7 +516,8 @@ while it opens.
   Restart at step 2, whatever the length is now. If the length then never
   changes, the restart limit below reports the read error. That happens
   on a filesystem that reports a length it does not hold, or if a writer
-  truncates and regrows the file to the same length under every attempt.
+  truncates and regrows the file to the same length under the last two
+  attempts.
 
 **Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
 §12.3) if the file's size or the candidate's offset differs between the

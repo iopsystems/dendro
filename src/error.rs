@@ -316,8 +316,8 @@ impl fmt::Display for Error {
             ),
             Error::Evicted { what } => write!(
                 f,
-                "{what} changed under the read on every attempt, usually because records \
-                 it was using were removed; open or refresh it again"
+                "{what} changed under the read, which restarted four times, usually because \
+                 records it was using were removed; open or refresh it again"
             ),
             Error::Writer(e) => write!(f, "{e}"),
             Error::WriterGone => write!(
