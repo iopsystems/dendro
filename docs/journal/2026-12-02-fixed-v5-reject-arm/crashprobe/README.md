@@ -119,7 +119,9 @@ the file. `SUMMARY` counts the `yes` points as `torn_final_writes=`.
 Exit status 2: the shim exists but the trace counted no calls (a path the
 shim cannot match), or an unknown scenario. `refused-open` run without
 points is exempt: its own check then fails with
-`same-process control_calls 0` (or `n/a` if the shim did not load). Exit status 3: a v6-only
+`same-process control_calls 0` (or `n/a` if the shim did not load).
+An empty trace with `control_calls` above 0 also exits 2: the shim
+loaded but wrote nothing to `FAULT_LOG`. Exit status 3: a v6-only
 scenario on a build that does not create v6.
 
 ### Scenarios

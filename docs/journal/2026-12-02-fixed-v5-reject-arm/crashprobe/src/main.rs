@@ -1466,6 +1466,13 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
         eprintln!("the shim counted no calls on {}: every point would pass unreached", dir.display());
         std::process::exit(2);
     }
+    // A positive control with an empty trace means the shim loaded and
+    // counted calls but wrote no line to `FAULT_LOG`.
+    let control_calls = t.lines.iter().find_map(|l| l.strip_prefix("R same-process control_calls ")?.parse::<u64>().ok());
+    if k == 0 && control_calls.is_some_and(|n| n > 0) {
+        eprintln!("the shim counted calls but wrote none to {}", trace_log.display());
+        std::process::exit(2);
+    }
     let (mut ok, mut line) = check(scenario, &trace_path, &acks_of(&t), env.cutoff, &t.lines);
     if let Some((vok, v)) = scenario_verdict(scenario, &t.lines, shim.exists()) {
         ok &= vok;
