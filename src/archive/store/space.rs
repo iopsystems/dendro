@@ -39,9 +39,12 @@ impl ArchiveMut {
     /// another rebase's, and this one fails with [`Error::InUse`].
     ///
     /// A symlinked path is resolved first, so the rename replaces the
-    /// archive and the link keeps pointing at it. A file with more than one
-    /// hard link is not rebased, and this returns an error: the other names
-    /// would stay on the replaced file.
+    /// archive and the link keeps pointing at it. The rebase returns an
+    /// error, and leaves the archive as it was, when the resolved path no
+    /// longer names the file this handle writes (a link retargeted, or
+    /// another file renamed over the path), or when the file has more than
+    /// one hard link: the other names would stay on the replaced file. Both
+    /// are checked before the copy and again just before the rename.
     ///
     /// An archive in memory has no file to rebase; this returns an error.
     pub fn rebase(&mut self) -> Result<()> {
@@ -81,14 +84,22 @@ impl ArchiveMut {
                 live,
             )
         };
-        let path = rebase_target(&path)?;
+        let held = {
+            let state = self.db.state.borrow();
+            let State::Writer(w) = &*state else {
+                unreachable!("an ArchiveMut holds a writer");
+            };
+            w.file_clone()
+        }
+        .ok_or_else(|| Error::Message("failed to duplicate the archive's descriptor".into()))?;
+        let path = rebase_target(&path, &held)?;
         // Read only on a file: `Instant::now` panics on wasm32-unknown-unknown.
         let started = Instant::now();
         let mut nw = LogWriter::create_rebase(&path, &header, faults.clone())?;
         nw.set_deadline(deadline);
         let written = dense::copy(&self.db, &mut nw).and_then(|()| {
             nw.set_deadline(None);
-            nw.finish_rebase(&path, closing)
+            nw.finish_rebase(&path, closing, Some(&held))
         });
         let renamed = nw.path() == path;
         if !renamed {
@@ -250,30 +261,17 @@ impl ArchiveMut {
 }
 
 /// The file a rebase replaces: `path` with its symlinks resolved, so the
-/// rename lands on the archive and not on the link. A file with more than
-/// one hard link is refused: the rename would leave the other names on the
-/// old file, which ends in `Superseded` and refuses every writer.
-fn rebase_target(path: &std::path::Path) -> Result<std::path::PathBuf> {
+/// rename lands on the archive and not on the link. Refused unless it is
+/// `held`, the file the writer holds locked, with no other hard link
+/// ([`sys::check_rebase_target`], run again just before the rename).
+fn rebase_target(path: &std::path::Path, held: &std::fs::File) -> Result<std::path::PathBuf> {
     let real = std::fs::canonicalize(path).map_err(|e| {
         Error::Message(format!(
             "{}: failed to resolve the path: {e}",
             path.display()
         ))
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let links = std::fs::metadata(&real)
-            .map_err(|e| Error::Message(format!("{}: {e}", real.display())))?
-            .nlink();
-        if links > 1 {
-            return Err(Error::Message(format!(
-                "{} has {links} hard links; a rebase would leave the other names on \
-                 the replaced file",
-                real.display()
-            )));
-        }
-    }
+    sys::check_rebase_target(held, &real)?;
     Ok(real)
 }
 

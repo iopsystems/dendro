@@ -899,8 +899,10 @@ over holes with `SEEK_DATA` and, after bytes that do not frame, takes the
 next 8-aligned record that frames and is numbered above the last. It
 punches nothing near a byte the catalog names that the walk could not
 place in a record. The walk reads the head, meta and tail of every record
-not punched, which is the cost of a writer's open. If `<path>.dendro-rebase`
-exists and its lock can be taken, it removes it (§10.6 step 1). If a
+not punched, which is the cost of a writer's open. It releases the blocks
+allocated past the end of file (§10.1). If `<path>.dendro-rebase`, with
+`<path>`'s symlinks resolved, exists and its lock can be taken, it removes
+it (§10.6 step 1). If a
 `<path>-wal`, `<path>-shm`, `<path>-journal` or `<path>-lock` is beside the
 archive (left by an in-place conversion killed after its rename, or by an
 older build's opener that held the replaced file, §14.3), it removes them
@@ -1015,12 +1017,16 @@ writer appends without preallocating and counts it in `space_stats`.
 
 This build allocates up to the next multiple of 16 MiB of file offset past
 the append's end, so one append larger than a chunk allocates what it
-needs. On macOS it releases the range past the end of file differently:
-APFS ignores `F_PUNCHHOLE` past the end of file (measured: the call
-returns 0 and `st_blocks` is unchanged), and any `ftruncate` to a new length
-frees the preallocated blocks past the new end, so the writer grows the
-file by one byte and cuts it back. A kill between the two leaves one zero
-byte after `Closed`, a torn tail (§2.4).
+needs. It releases the range past the end of file differently, on every
+platform: APFS ignores `F_PUNCHHOLE` past the end of file (measured: the
+call returns 0 and `st_blocks` is unchanged), and ext4 ignores a punch at
+or past the file size, while a shrinking `ftruncate` frees the blocks past
+the new end, preallocated ones included. So the writer grows the file by
+one byte and cuts it back. A kill between the two leaves one zero byte
+after the last record, a torn tail (§2.4). It does the same at every
+writer open (§8.1), which frees what a killed writer preallocated: on
+macOS, `F_PEOFPOSMODE` allocates from the physical end of file, so each
+killed session would otherwise leave another 16 MiB allocated.
 
 ### 10.2 Dead records
 
@@ -1157,7 +1163,15 @@ source complete: a closing handle writes for no source after it. Its copy
 writes, per source, the source, its streams, clock observations and
 bounds, then each stream's segments and live rows, then caller rows, and
 documents last: the layout `snapshot_into` writes (§11.2). The order of
-step 2 is not needed for a correct archive.
+step 2 is not needed for a correct archive. It resolves `<path>`'s
+symlinks first, so the temporary file sits beside the archive and the
+rename replaces the archive, not the link. It refuses to rebase, leaving
+the archive as it was, when the resolved path no longer names the file the
+writer holds locked (a link retargeted, or another file renamed over the
+path) or that file has more than one hard link, whose other names would
+stay on the replaced file. Both are checked before the copy and again just
+before the rename. A failed rebase that `rewrite::compact` requested is
+counted as skipped rather than failing the compaction.
 
 A consumer that re-opens an archive by path and refuses a replaced file
 (metriken-storage's `Reopen`) must accept a file whose `lineage_uuid` equals
@@ -1189,7 +1203,8 @@ punching.
   `Index` whose punching (§10.3) has run; otherwise how much the most
   recent record raised `punchable_bytes`;
 - counts, for this writing handle, of refused preallocations and punches,
-  rebases run and rebases skipped at close, with the reason.
+  rebases run, and rebases skipped at close or after `rewrite::compact`,
+  with the reason.
 
 On a file a writer opened, punched bytes start at what `SEEK_DATA` reports
 as holes between the header and the end of the log, in ranges that hold no
@@ -1416,7 +1431,12 @@ Because a blob is at a known file offset, a reader over HTTP range requests
   partial blocks at the range's ends keep the bytes of the records the
   punch cut. Damage that leaves a nonzero byte in a whole block of such a
   range is reported. A damaged record whose whole blocks all read as zeros
-  cannot be told from a punched one and passes. The `index_offset` chain is not
+  cannot be told from a punched one and passes. The block is the verifying
+  handle's: `f_frsize` of the filesystem it reads, 4096 for an image in
+  memory. Verified where that block is larger than the one the writer
+  punched with (a copy on another filesystem, or an image of a file punched
+  in blocks larger than 4096), a healthy file's punched range can hold a
+  whole block of a cut record's bytes and is reported. The `index_offset` chain is not
   walked separately in this build; the record walk covers every index.
 - Either depth, on a reader: a writer in another handle punches what a
   newer index stops listing (§10.3), so the handle's view can name bytes

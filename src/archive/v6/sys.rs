@@ -249,6 +249,31 @@ pub(crate) fn is_file_at(file: &File, path: &Path) -> io::Result<bool> {
     }
 }
 
+/// §10.6: refuse to rename a rebase over `path` unless `path` names `held`,
+/// the file the rebasing writer holds locked, and that file has no other
+/// hard link. Otherwise the rename would replace another file, or leave
+/// another name on the replaced one.
+pub(crate) fn check_rebase_target(held: &File, path: &Path) -> crate::error::Result<()> {
+    let refuse = |why: String| crate::error::Error::Message(format!("{}: {why}", path.display()));
+    if !is_file_at(held, path).map_err(|e| refuse(e.to_string()))? {
+        return Err(refuse(
+            "no longer names the file this handle writes; not rebased".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let links = held.metadata().map_err(|e| refuse(e.to_string()))?.nlink();
+        if links > 1 {
+            return Err(refuse(format!(
+                "has {links} hard links; a rebase would leave the other names on the \
+                 replaced file"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The outcome of a space call (§10.1, §10.3) that the filesystem may not
 /// support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

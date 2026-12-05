@@ -77,7 +77,7 @@ cannot reach a failed release any other way.
   does not report the punched bytes as problems. The same problems in two
   views in a row are reported.
 - A writer preallocates the file in 16 MiB chunks and releases what is
-  left at close. It punches the blocks of records the catalog no longer
+  left at close, and at the next writer open after a kill. It punches the blocks of records the catalog no longer
   names once an index follows them, so retention, discards, seals and
   compaction free disk blocks; the file's length (`archive_bytes`) still
   grows with every byte written (FORMAT-v6.md §10.1 to §10.3, §10.5). A
@@ -90,6 +90,8 @@ cannot reach a failed release any other way.
   complete and punched bytes are at least a quarter of the file's length:
   the live content is written to `<path>.dendro-rebase` and renamed over
   the archive, which keeps its `lineage_uuid` and gets a new `file_uuid`.
+  A symlinked path is resolved first; a file with a second hard link, or a
+  path that no longer names the file the handle writes, is not rebased.
   The copy checks a 5 s deadline between its commits; past it, the rebase
   is abandoned, the temporary file removed, and the archive closes as it
   was (§10.6). `rewrite::compact` rebases after merging, so

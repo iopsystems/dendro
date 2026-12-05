@@ -469,10 +469,12 @@ pub struct SpaceStats {
     pub punches_refused: u64,
     /// Rebases this handle ran.
     pub rebases: u64,
-    /// Rebases at close whose conditions held and that did not finish,
-    /// with the reason for the last one.
+    /// Rebases that did not finish: at close, when its conditions held, and
+    /// after `rewrite::compact`. An explicit
+    /// [`ArchiveMut::rebase`](crate::archive::ArchiveMut::rebase) returns
+    /// its error instead.
     pub rebases_skipped: u64,
-    /// Why the last rebase at close was skipped.
+    /// Why the last skipped rebase did not finish.
     pub last_rebase_skipped: Option<String>,
 }
 

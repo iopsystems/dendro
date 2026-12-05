@@ -687,14 +687,22 @@ fn the_next_writer_punches_what_a_killed_writer_left_dead() {
 
 /// §8.1: a writer that opens a file a killed writer preallocated releases
 /// the blocks past the end of file, so killed sessions do not each leave a
-/// 16 MiB chunk allocated.
+/// 16 MiB chunk allocated. The file has a 32 MiB hole first, so its
+/// allocated size stays far below its length whatever is preallocated.
 #[test]
 fn killed_writers_do_not_accumulate_preallocation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("p.dendro");
     let id = {
         let mut db = ArchiveMut::create(&path).unwrap();
-        db.insert_source(&meta()).unwrap()
+        let id = db.insert_source(&meta()).unwrap();
+        db.insert_wal_rows(id, &[row("t", 1, 8)]).unwrap();
+        db.insert_segment(id, "t", 1, &segment(1, 1), &vec![9u8; 32 << 20])
+            .unwrap();
+        db.evict_before(id, 2).unwrap();
+        db.reclaim().unwrap();
+        assert!(db.space_stats().unwrap().punched_bytes >= 31 << 20);
+        id
     };
     let mut sizes = Vec::new();
     for ts in 1..=5 {
@@ -709,9 +717,8 @@ fn killed_writers_do_not_accumulate_preallocation() {
         drop(db);
         sizes.push(allocated(&path));
     }
-    let len = std::fs::metadata(&path).unwrap().len();
     assert!(
-        sizes[4] <= sizes[0] + len,
+        sizes.iter().all(|&s| s <= sizes[0] + (1 << 20)),
         "allocated after each killed session: {sizes:?}"
     );
 }
@@ -780,4 +787,52 @@ fn a_reader_does_not_follow_a_rebase_to_another_archive() {
         .map(|w| w.ts)
         .collect();
     assert_eq!(live, vec![1]);
+}
+
+/// §10.6: a rebase refuses a path that no longer names the file the handle
+/// writes. Here the symlink the writer opened is pointed at another
+/// archive; the rebase fails and both archives are left as they were.
+#[cfg(unix)]
+#[test]
+fn a_rebase_refuses_a_symlink_retargeted_to_another_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.dendro");
+    let b = dir.path().join("b.dendro");
+    let link = dir.path().join("current.dendro");
+    let (db, e) = open_fixture(&a);
+    drop(db);
+    let b_lineage = {
+        let mut db = ArchiveMut::create(&b).unwrap();
+        db.insert_source(&meta()).unwrap();
+        db.lineage_uuid()
+    };
+    std::os::unix::fs::symlink(&a, &link).unwrap();
+    let mut db = ArchiveMut::open(&link).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&b, &link).unwrap();
+    match db.rebase() {
+        Err(Error::Message(m)) => assert!(m.contains("no longer names"), "{m}"),
+        other => panic!("rebase through a retargeted link: {other:?}"),
+    }
+    drop(db);
+    assert_eq!(Archive::open(&b).unwrap().lineage_uuid(), b_lineage);
+    check(&a, &e);
+    drop(ArchiveMut::open(&a).unwrap());
+}
+
+/// §8.1: a writer opened through a symlink removes a stale rebase file named
+/// after the archive the link resolves to, where a rebase creates it.
+#[cfg(unix)]
+#[test]
+fn a_writer_opened_through_a_symlink_removes_a_stale_rebase_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real.dendro");
+    let link = dir.path().join("link.dendro");
+    drop(ArchiveMut::create(&real).unwrap());
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let stale = dir.path().join("real.dendro.dendro-rebase");
+    std::fs::write(&stale, b"left by a killed rebase").unwrap();
+    let db = ArchiveMut::open(&link).unwrap();
+    assert!(!stale.exists());
+    drop(db);
 }

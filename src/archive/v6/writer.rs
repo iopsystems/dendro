@@ -57,7 +57,9 @@ pub(crate) fn rebase_path(path: &Path) -> PathBuf {
 /// §8.1 and §10.6 step 1: remove a `<path>.dendro-rebase` that a killed
 /// rebase left, when no running rebase holds its lock. Best effort.
 pub(crate) fn remove_stale_rebase(path: &Path, faults: &Faults) {
-    let tmp = rebase_path(path);
+    // A rebase names its file after the path with symlinks resolved.
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp = rebase_path(&real);
     let Ok(f) = OpenOptions::new().read(true).write(true).open(&tmp) else {
         return;
     };
@@ -573,7 +575,12 @@ impl LogWriter {
     /// then on this handle is the writer of `path`. An error before the
     /// rename leaves `path` as it was and the temporary file in place; the
     /// caller removes it.
-    pub(crate) fn finish_rebase(&mut self, path: &Path, closing: bool) -> Result<()> {
+    pub(crate) fn finish_rebase(
+        &mut self,
+        path: &Path,
+        closing: bool,
+        replaces: Option<&File>,
+    ) -> Result<()> {
         let tmp = self.path.clone();
         if closing {
             self.close_in_place()?;
@@ -594,6 +601,9 @@ impl LogWriter {
                 // group; a refusal keeps this process's owner.
                 let _ = std::os::unix::fs::fchown(f, Some(meta.uid()), Some(meta.gid()));
             }
+        }
+        if let Some(old) = replaces {
+            sys::check_rebase_target(old, path)?;
         }
         sys::rename_replace(&tmp, path, &self.faults).map_err(io(&tmp, "rename"))?;
         self.path = path.to_path_buf();
@@ -630,6 +640,15 @@ impl LogWriter {
     /// Whether the archive is on a file (not in memory).
     pub(crate) fn on_file(&self) -> bool {
         matches!(self.media, Media::File(_))
+    }
+
+    /// A second descriptor for the file this handle writes, for checks by
+    /// identity; `None` in memory.
+    pub(crate) fn file_clone(&self) -> Option<File> {
+        match &self.media {
+            Media::File(f) => f.try_clone().ok(),
+            Media::Memory(_) => None,
+        }
     }
 
     /// Carry the counts of refused calls and rebases, and the space-stats
@@ -1413,16 +1432,13 @@ impl LogWriter {
     /// §8.1: free the blocks a writer that did not close preallocated past
     /// the end of file. macOS preallocates from the physical end of file,
     /// so without this every killed session's chunk would stay allocated
-    /// and the next one would add another. Done only when the file holds
-    /// more blocks than its length needs.
+    /// and the next one would add another. Done at every open: the
+    /// allocated size cannot show it on a file with holes, and the release
+    /// is two `ftruncate` calls.
     fn release_stale_preallocation(&mut self) {
         let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
             return;
         };
-        let needed = self.end.next_multiple_of(sp.block);
-        if !sys::allocated_bytes(f).is_ok_and(|a| a.is_some_and(|a| a > needed)) {
-            return;
-        }
         match sys::release_past(f, &self.faults, self.end) {
             SpaceCall::Done => sp.prealloc_end = self.end,
             SpaceCall::Refused => sp.counts.punches_refused += 1,
