@@ -2,7 +2,7 @@
 //! (FORMAT-v6.md §6).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::super::types::*;
