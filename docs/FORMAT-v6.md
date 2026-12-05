@@ -1349,7 +1349,11 @@ and either `rebased_from` naming the old file or a `created_wall_ns`
 later than the old file's. A rebase stamps the new header with the time
 it ran, so this follows a chain of rebases the reader missed, and refuses
 an older copy of the archive restored over the path, whose time is
-earlier. A file that is not a successor, or whose header does not read
+earlier. Once a writer rebases that copy, the new file has a later time
+and is taken: the reader then reads the copy's history, which may lack
+commits it already returned. Telling that rebase from a successor needs
+the header to record how far into the old file the rebase copied, which
+this format does not. A file that is not a successor, or whose header does not read
 (including a header with flags this build does not support), leaves the
 handle on the old file. A successor whose log does not open makes the
 refresh return that error, and the next refresh
@@ -1363,8 +1367,8 @@ opened by path also compares the device and inode of the file it holds
 with those the path names now (one `fstat` and one `stat`), and when they
 differ it opens the path again by the same rules as for `Superseded`.
 A reader that stays on its file, because the path names a file that is
-not a successor or because the wall clock stepped back between two
-rebases, sees no later commit, and its refresh returns no error; the
+not a successor or because a rebase ran with a wall clock behind the one
+that wrote the reader's file (stepped back, or another host's), sees no later commit, and its refresh returns no error; the
 caller opens the path again to read the file there.
 On platforms without inode numbers (Windows) the comparison is skipped,
 and such a reader moves only on `Superseded`.

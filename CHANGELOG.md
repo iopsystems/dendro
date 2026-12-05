@@ -110,8 +110,9 @@ cannot reach a failed release any other way.
   one's mode bits, and its owner and group only where `fchown` permits;
   extended attributes and ACLs are not copied.
 - Readers and writers of a version 6 archive should run the same
-  release: the rules by which a reader moves to the file a rebase wrote
-  (FORMAT-v6.md §12.1) are in the reader.
+  release. A reader follows a rebase by the rules of its own release
+  (FORMAT-v6.md §12.1), so a reader from another release may stay on a
+  replaced file, or move to a file this release's rules refuse.
 - A directory sync after a rename (create, rebase, `snapshot_into`)
   that cannot open the directory because of `PermissionDenied` is skipped
   and the call succeeds; that rename is then durable only as far as the
@@ -188,10 +189,12 @@ cannot reach a failed release any other way.
   `Superseded`). It takes only a file of the same `lineage_uuid` with a
   `rebased_from` that either names the reader's file or carries a later
   header `created_wall_ns`, so it follows a chain of rebases it missed and
-  refuses an older copy restored over the path. A reader that stays on
-  its file this way, or because the wall clock stepped back between two
-  rebases, sees no later commit and `refresh` returns no error; open the
-  path again.
+  refuses an older copy restored over the path until a writer rebases
+  that copy; it then moves into the copy's history, which may lack
+  commits it already returned. A reader that stays on its file, because
+  the path names a file that is not a successor or because a rebase ran
+  with a wall clock behind the one that wrote the reader's file, sees no
+  later commit and `refresh` returns no error; open the path again.
 - `ArchiveMut::rebase`, the dense rewrite of FORMAT-v6.md §10.6 on
   request; `ArchiveMut::reclaim`, which writes an index so dead records
   are punched now; and `ArchiveMut::space_stats` with `SpaceStats`: the

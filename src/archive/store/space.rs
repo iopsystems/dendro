@@ -75,8 +75,9 @@ impl ArchiveMut {
     /// writer's open of the new file also syncs the directory first. Check
     /// [`file_uuid`](crate::archive::Archive::file_uuid) to tell this error
     /// from one before the rename. A failed `Superseded` append to the old
-    /// file is not reported: readers of the old file move to the new one
-    /// when they see the path name another file.
+    /// file is not reported: readers of the old file opened by path move to
+    /// the new one when they see the path name another file, except on
+    /// Windows, where they stay on the old file.
     ///
     /// A symlinked path is resolved first, so the rename replaces the
     /// archive and the link keeps pointing at it. The rebase returns an

@@ -365,7 +365,9 @@ pub fn compact_stream_with<M: MetadataMerge + ?Sized>(
 /// the rename leaves the archive compacted in place and is counted in
 /// [`space_stats`](ArchiveMut::space_stats)' `rebases_skipped` and
 /// `last_rebase_skipped`. A failure after it (the directory sync) leaves
-/// the archive rebased and is counted in `rebases` only. On v5, merging
+/// the archive rebased and is counted in `rebases` only. Until a directory
+/// sync succeeds, every later append to the archive then fails
+/// ([`ArchiveMut::rebase`]). On v5, merging
 /// 400 segments to one took a read
 /// from 12.10 ms to 643 µs.
 pub fn compact(db: &mut ArchiveMut, spec: &CompactSpec) -> Result<Compacted> {

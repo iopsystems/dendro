@@ -295,9 +295,13 @@ fn refresh_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()
 /// `file_uuid`, and a `rebased_from`, and either names `held` in
 /// `rebased_from` or has a `created_wall_ns` later than `held`'s. A
 /// rebase stamps the new header with the time it ran, so the second rule
-/// follows a chain of rebases the reader missed, while an older copy restored over the path
-/// has an earlier time and is refused. A wall clock stepped back between
-/// two rebases can refuse a successor; the reader then stays on its file.
+/// follows a chain of rebases the reader missed, while an older copy
+/// restored over the path has an earlier time and is refused. Once a
+/// writer rebases that copy, the new file has a later time and is taken:
+/// the reader then reads the copy's history, which may lack commits it
+/// already returned. A rebase run with a wall clock behind the one that
+/// wrote the held file (stepped back, or another host's) can refuse a
+/// successor that does not name `held` in `rebased_from`.
 fn is_successor(held: &HeaderMeta, h: &HeaderMeta) -> bool {
     h.lineage_uuid == held.lineage_uuid
         && h.file_uuid != held.file_uuid
@@ -569,11 +573,13 @@ impl Archive {
     /// `lineage_uuid`, a `rebased_from`, and either names this file in
     /// `rebased_from` or has a later `created_wall_ns` than this file: a
     /// chain of rebases the reader missed is followed, and an older copy of
-    /// the archive restored over the path is not. Otherwise the reader stays
-    /// on its file and `refresh` returns `Ok`; it then sees no later commit,
-    /// and the caller opens the path again to read the file there. A wall
-    /// clock stepped back between two rebases can leave a reader on its
-    /// file this way.
+    /// the archive restored over the path is not, until a writer rebases
+    /// that copy: the reader then moves into the copy's history, which may
+    /// lack commits it already returned. Otherwise the reader stays on its
+    /// file and `refresh` returns `Ok`; it then sees no later commit, and
+    /// the caller opens the path again to read the file there. A rebase run
+    /// with a wall clock behind the one that wrote this file (stepped back,
+    /// or another host's) can leave a reader on its file this way.
     ///
     /// Every read outside [`read_snapshot`](Self::read_snapshot) does this
     /// first, so a caller rarely needs to.
