@@ -1196,7 +1196,10 @@ before the rename. When the directory sync of step 3 fails, it skips step 4
 (after a power loss that undid the rename, an old file ending in
 `Superseded` would refuse every writer, §8.1), returns the error, and
 keeps writing the new file; each later append syncs the directory after
-its own sync and fails if that fails, until one succeeds. A failed rebase that `rewrite::compact` requested is
+its own sync and fails if that fails, until one succeeds. A writer's open of a
+file whose header has `rebased_from` syncs the directory too, and fails
+if that fails, for a rebasing writer killed after its directory sync
+failed. A failed rebase that `rewrite::compact` requested is
 counted as skipped rather than failing the compaction.
 
 A consumer that re-opens an archive by path and refuses a replaced file
@@ -1340,7 +1343,12 @@ file: the writer is killed, or the append fails. The old file then ends
 without `Superseded` and gets no more records. So each refresh of a reader
 opened by path also compares the device and inode of the file it holds
 with those the path names now (one `fstat` and one `stat`), and when they
-differ it opens the path again by the same rules as for `Superseded`.
+differ it opens the path again by the same rules as for `Superseded`,
+and takes the file only if its header also names the held file in
+`rebased_from`. An older copy of the archive restored over the path has
+the same lineage, and without this rule the reader would move back to it.
+A reader that missed two rebases in a row, the first without
+`Superseded`, therefore stays on its file.
 On platforms without inode numbers (Windows) the comparison is skipped,
 and such a reader moves only on `Superseded`.
 

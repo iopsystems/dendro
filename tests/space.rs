@@ -884,6 +884,8 @@ struct Following {
     faults: Faults,
     id: i64,
     reader: Archive,
+    /// A reader no publisher reads through, so it moves only by `refresh`.
+    plain: Archive,
     publisher: ArchivePublisher,
     sent: Vec<i64>,
 }
@@ -892,6 +894,7 @@ fn following(path: &Path) -> Following {
     let faults = Faults::new();
     let mut db = ArchiveMut::create_with_faults(path, &faults).unwrap();
     let id = db.insert_source(&meta()).unwrap();
+    let plain = Archive::open(path).unwrap();
     let reader = Archive::open(path).unwrap();
     let (mut publisher, opening) = ArchivePublisher::catching_up(&reader, 0).unwrap();
     let mut sent = shipped(&opening);
@@ -911,21 +914,34 @@ fn following(path: &Path) -> Following {
         faults,
         id,
         reader,
+        plain,
         publisher,
         sent,
     }
 }
 
-/// The reader's live rows, and what the publisher ships next.
+/// The reader's live rows, after the publisher ships what is next. The
+/// plain reader, read first and through `refresh` alone, must hold the
+/// same rows and file.
 fn caught_up(f: &mut Following) -> Vec<i64> {
+    let rows = |r: &Archive| -> Vec<i64> {
+        r.live_wal(f.id, "s")
+            .unwrap()
+            .iter()
+            .map(|w| w.ts)
+            .collect()
+    };
+    let plain = rows(&f.plain);
     f.sent
         .extend(shipped(&f.publisher.next(&f.reader).unwrap()));
-    f.reader
-        .live_wal(f.id, "s")
-        .unwrap()
-        .iter()
-        .map(|w| w.ts)
-        .collect()
+    let seen = rows(&f.reader);
+    assert_eq!(plain, seen, "the plain reader's rows");
+    assert_eq!(
+        f.plain.file_uuid(),
+        f.reader.file_uuid(),
+        "the plain reader's file"
+    );
+    seen
 }
 
 /// §10.6, §12.1: a rebase whose call fails after its rename (the directory
@@ -1013,6 +1029,7 @@ fn readers_follow_a_rebase_killed_before_its_superseded_record() {
             db,
             id,
             reader,
+            plain,
             publisher,
             sent,
             ..
@@ -1025,6 +1042,7 @@ fn readers_follow_a_rebase_killed_before_its_superseded_record() {
             faults: Faults::new(),
             id,
             reader,
+            plain,
             publisher,
             sent,
         };
@@ -1060,7 +1078,7 @@ fn a_rebase_at_close_past_its_deadline_leaves_the_archive_as_it_was() {
 
 /// §10.6: an archive with more live bytes than the rebase at close copies
 /// is not rebased at close, at this close or the next, and no temporary
-/// file is made. `rebase` on request still rebases it.
+/// file is made. An archive with exactly the limit is rebased.
 #[test]
 fn an_archive_larger_than_the_rebase_at_close_limit_is_not_rebased_at_close() {
     let dir = tempfile::tempdir().unwrap();
@@ -1079,10 +1097,13 @@ fn an_archive_larger_than_the_rebase_at_close_limit_is_not_rebased_at_close() {
     }
     assert_eq!(Archive::open(&path).unwrap().file_uuid(), old);
     check(&path, &e);
+    // The limit compares `live_bytes`: at exactly that limit, the close
+    // rebases.
     let mut db = ArchiveMut::open(&path).unwrap();
-    db.rebase().unwrap();
-    assert_ne!(db.file_uuid(), old);
+    let live = db.space_stats().unwrap().live_bytes;
+    db.set_rebase_at_close_limits(std::time::Duration::from_secs(5), live);
     drop(db);
+    assert_ne!(Archive::open(&path).unwrap().file_uuid(), old);
     check(&path, &e);
 }
 
@@ -1108,4 +1129,42 @@ fn an_append_after_a_failed_one_preallocates_again() {
         "allocated {} for a file of {size} bytes",
         allocated(&path)
     );
+}
+
+/// §12.1: an older copy of the archive renamed over the path has the same
+/// lineage but was not rebased from the reader's file. A reader and a
+/// publisher stay on their file rather than move back to the copy, so
+/// neither loses a row it already returned nor ships the copy's rows.
+#[test]
+fn readers_do_not_follow_an_older_copy_restored_over_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    let copy = dir.path().join("copy.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    db.insert_wal_rows(id, &[row("s", 1, 64), row("s", 2, 64)])
+        .unwrap();
+    std::fs::copy(&path, &copy).unwrap();
+    db.insert_wal_rows(id, &[row("s", 3, 64), row("s", 4, 64)])
+        .unwrap();
+    let reader = Archive::open(&path).unwrap();
+    let plain = Archive::open(&path).unwrap();
+    let (mut publisher, opening) = ArchivePublisher::catching_up(&reader, 0).unwrap();
+    let mut sent = shipped(&opening);
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    assert_eq!(sent, vec![1, 2, 3, 4]);
+    let held = reader.file_uuid();
+    drop(db);
+    std::fs::rename(&copy, &path).unwrap();
+    let mut db = ArchiveMut::open(&path).unwrap();
+    db.insert_wal_rows(id, &[row("s", 3, 64), row("s", 6, 64)])
+        .unwrap();
+    let rows =
+        |r: &Archive| -> Vec<i64> { r.live_wal(id, "s").unwrap().iter().map(|w| w.ts).collect() };
+    assert_eq!(rows(&plain), vec![1, 2, 3, 4]);
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    assert_eq!(sent, vec![1, 2, 3, 4]);
+    assert_eq!(rows(&reader), vec![1, 2, 3, 4]);
+    assert_eq!(reader.file_uuid(), held);
+    assert_eq!(plain.file_uuid(), held);
 }

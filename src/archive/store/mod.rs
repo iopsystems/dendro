@@ -561,8 +561,10 @@ impl Archive {
             refresh_view(io, view, &self.what, false)?;
             view.last_kind == Kind::Superseded as u8
         };
-        if superseded || self.path_moved() {
-            self.follow_rebase()?;
+        if superseded {
+            self.follow_rebase(true)?;
+        } else if self.path_moved() {
+            self.follow_rebase(false)?;
         }
         Ok(())
     }
@@ -571,8 +573,10 @@ impl Archive {
     /// a rebase renamed its file over the path and stopped, or failed,
     /// before appending `Superseded` to the old one (FORMAT-v6.md §10.6,
     /// §12.1). One `fstat` and one `stat` per refresh. `false` for an
-    /// image in memory and a writing handle, when either call fails, and
-    /// on platforms where [`sys::is_file_at`] cannot compare files.
+    /// image in memory and a writing handle, when the `fstat` fails or the
+    /// `stat` fails other than with `NotFound`, and on platforms where
+    /// [`sys::is_file_at`] cannot compare files. A missing path is `true`;
+    /// the reopen then fails and the reader stays on its file.
     fn path_moved(&self) -> bool {
         let Some(path) = &self.path else {
             return false;
@@ -599,9 +603,12 @@ impl Archive {
     /// built again on its next use. A path `File::open` refuses, a file whose
     /// header does not read or names another lineage, and a path that still
     /// names the superseded file leave the handle on the old file, which
-    /// holds a complete archive. A file of this lineage whose log does not
+    /// holds a complete archive. Without `Superseded` (`superseded` false),
+    /// so does a file whose header does not name the held file in
+    /// `rebased_from`: an older copy of the archive restored over the path
+    /// is not taken. A file of this lineage whose log does not
     /// open returns the error; the next refresh tries again.
-    fn follow_rebase(&self) -> Result<()> {
+    fn follow_rebase(&self, superseded: bool) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -614,8 +621,17 @@ impl Archive {
         // this one's successor: stay on the old file, which is complete.
         // That costs one header read per refresh. A file of this lineage
         // whose log fails to open is an error, returned to the caller.
-        let lineage = self.state.borrow().header().lineage_uuid;
-        if !log::read_header(&io, &self.what).is_ok_and(|(_, h, _)| h.lineage_uuid == lineage) {
+        // Without `Superseded`, only a file rebased from the one this
+        // handle holds is taken: an older copy of the archive restored over
+        // the path has the same lineage and would move the reader back.
+        let (lineage, held) = {
+            let state = self.state.borrow();
+            (state.header().lineage_uuid, state.header().file_uuid)
+        };
+        let successor = log::read_header(&io, &self.what).is_ok_and(|(_, h, _)| {
+            h.lineage_uuid == lineage && (superseded || h.rebased_from == Some(held))
+        });
+        if !successor {
             return Ok(());
         }
         let opened = log::open(&io, &self.what)?;
@@ -754,11 +770,16 @@ impl Archive {
                 }
                 slot.as_ref().expect("set above").last_kind == Kind::Superseded as u8
             };
-            let superseded = superseded || (self.pinned.get() == 0 && self.path_moved());
-            if !superseded || attempt == 1 || self.pinned.get() > 0 {
+            if attempt == 1 || self.pinned.get() > 0 {
                 break;
             }
-            self.follow_rebase()?;
+            if superseded {
+                self.follow_rebase(true)?;
+            } else if self.path_moved() {
+                self.follow_rebase(false)?;
+            } else {
+                break;
+            }
         }
         {
             let mut state = self.state.borrow_mut();
@@ -2192,5 +2213,38 @@ mod tests {
         rewrite_on_len(&reader, &path, z, 4, true);
         let report = reader.verify(Depth::Quick).unwrap();
         assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+    }
+
+    /// A writer's open of a rebased file syncs the directory (FORMAT-v6.md
+    /// §10.6), in case the rebasing writer's own directory sync failed
+    /// before it was killed. The open of a file never rebased does not.
+    #[test]
+    fn a_writer_open_of_a_rebased_file_syncs_the_directory() {
+        use super::super::v6::fault::{FaultPoint, Faults};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.dendro");
+        let mut db = ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        drop(db);
+        let opened = |path: &Path| {
+            let faults = Faults::none();
+            drop(ArchiveMut::open_with(path, faults.clone()).unwrap());
+            faults.calls()
+        };
+        assert!(!opened(&path).contains(&FaultPoint::SyncDir));
+        let mut db = ArchiveMut::open(&path).unwrap();
+        db.insert_wal_rows(
+            id,
+            &[crate::archive::WalRow {
+                stream: "s".into(),
+                ts: 1,
+                wall_offset: 0,
+                row: vec![1; 8],
+            }],
+        )
+        .unwrap();
+        db.rebase().unwrap();
+        drop(db);
+        assert!(opened(&path).contains(&FaultPoint::SyncDir));
     }
 }

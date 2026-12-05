@@ -70,7 +70,8 @@ impl ArchiveMut {
     /// sync after the rename. The handle then writes the new file at
     /// `<path>`, and its next append syncs the directory again and fails if
     /// that fails, so no later commit is reported durable until the rename
-    /// is. Until then a power loss may bring back the old file at `<path>`,
+    /// is. A later writer's open of a rebased file also syncs the
+    /// directory first. Until then a power loss may bring back the old file at `<path>`,
     /// which holds the archive as it was when the rebase started. Check
     /// [`file_uuid`](crate::archive::Archive::file_uuid) to tell this error from one before the
     /// rename. A failed `Superseded` append to the old file is not
@@ -90,15 +91,14 @@ impl ArchiveMut {
         self.rebase_with(false, None).map(|_| ())
     }
 
-    /// The live and awaiting bytes a rebase copies (§10.7).
+    /// `space_stats().live_bytes` (§10.7): the bytes of records not dead
+    /// and not awaiting an index, about what a rebase copies.
     fn live_bytes(&self) -> Result<u64> {
         let state = self.db.state.borrow();
         let State::Writer(w) = &*state else {
             unreachable!("an ArchiveMut holds a writer");
         };
-        Ok(w.space_report()?
-            .2
-            .map_or(0, |s| s.live_bytes + s.awaiting_index_bytes))
+        Ok(w.space_report()?.2.map_or(0, |s| s.live_bytes))
     }
 
     /// Whether the archive is a file (not in memory).

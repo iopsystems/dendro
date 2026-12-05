@@ -849,6 +849,12 @@ impl LogWriter {
                     .sync(&w.faults, Durability::Commit)
                     .map_err(io(path, "sync"))?;
             }
+            // A rebased file: the rebasing writer's directory sync after its
+            // rename may have failed before it was killed (§10.6). Sync the
+            // directory before this writer reports any commit durable.
+            if w.header.rebased_from.is_some() {
+                sys::sync_dir(path, &w.faults).map_err(io(path, "sync the directory of"))?;
+            }
             // A commit with operations as the last record has no marker after
             // it: its writer was killed between the sync and the marker, or
             // the marker failed. Its marker goes in when markers are turned

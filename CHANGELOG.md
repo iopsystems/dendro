@@ -57,7 +57,8 @@ cannot reach a failed release any other way.
   commit at its offset (FORMAT-v6.md §2.4, §12.1). After each commit's
   sync the writer appends a 64-byte empty commit, without a sync, so the
   newest commit ships without waiting for another. `Writer::open` and
-  `ArchiveMut::open` sync the file once before appending, and write that
+  `ArchiveMut::open` sync the file once before appending, and the
+  directory too when the file was made by a rebase, and write that
   marker when the last commit lacks one; a failed sync at open fails the
   open. A marker whose write failed is written again by the writer's next
   periodic sync check (`CHECKPOINT_INTERVAL`). A writer killed between a
@@ -108,10 +109,10 @@ cannot reach a failed release any other way.
   `Archive::lineage_uuid`, not the inode. The new file gets the old
   one's mode bits, and its owner and group only where `fchown` permits;
   extended attributes and ACLs are not copied.
-- Readers must be upgraded with writers. A reader built from main before
-  the rebase existed (a234042) has no code to follow a rebase: it stays on
-  the replaced file, which ends in a `Superseded` record, and sees no
-  commit made after the rebase.
+- Readers and writers of a version 6 archive should run the same
+  release. A reader from an unreleased build of main before the rebase
+  existed (a234042) has no code to follow a rebase: it stays on the
+  replaced file and sees no commit made after the rebase.
 - A writer's open (`ArchiveMut::open`, `Writer::open`) reads the head,
   meta and tail of every record from the header on, to find the dead
   records a killed writer did not punch (FORMAT-v6.md §8.1), so its time
@@ -181,7 +182,9 @@ cannot reach a failed release any other way.
   a rebase replaced reopens the path at its next refresh. It moves when
   the old file ends in `Superseded`, or when the path names a file with
   another device and inode (a rebase that stopped before writing
-  `Superseded`), and only to a file with the same `lineage_uuid`.
+  `Superseded`), and only to a file with the same `lineage_uuid`; in the
+  second case the file must also name the reader's file in its
+  `rebased_from`, so an older copy restored over the path is not taken.
 - `ArchiveMut::rebase`, the dense rewrite of FORMAT-v6.md §10.6 on
   request; `ArchiveMut::reclaim`, which writes an index so dead records
   are punched now; and `ArchiveMut::space_stats` with `SpaceStats`: the
