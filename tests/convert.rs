@@ -671,3 +671,65 @@ fn a_link_made_during_an_in_place_conversion_is_refused_before_the_stamp() {
         assert!(left.is_empty(), "{point:?}: {left:?}");
     }
 }
+
+/// §15 (k), through the fault hook: an in-place conversion of the fixture
+/// with each of its writes, syncs, truncates, renames and directory syncs
+/// failed in turn, once as a crash (that call and every later one fail,
+/// and the copy is not removed, as after a kill) and once as a single
+/// failure. After each, the path holds the v5 file (stamped or not) or
+/// the v6 copy, an `Archive::open` of it returns the fixture's rows, and
+/// the next `ArchiveMut::open` succeeds and leaves only the archive in the
+/// directory. SQLite's own writes in step 6 (the stamp and its
+/// checkpoint) do not pass through the hook; the Gate 1 fault shim covers
+/// them. Renaming the copy over the path before copying into it turns
+/// this red: a crash partway through the copy leaves a path that holds
+/// neither archive. (Writing the copy over the source itself, without a
+/// temporary file, corrupts the source with no fault at all.) Skipping
+/// step 3's removal of stale copies turns it red too: a crashed
+/// conversion's copy stays in the directory.
+#[test]
+fn an_in_place_conversion_interrupted_at_any_call_loses_nothing() {
+    use dendro::archive::Faults;
+    let want = rows(&Archive::open_bytes(FIXTURE.to_vec()).unwrap());
+    assert!(!want.is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    std::fs::write(&path, FIXTURE).unwrap();
+    let dry = Faults::new();
+    drop(ArchiveMut::open_with_faults(&path, &dry).unwrap());
+    let calls = dry.calls();
+    assert!(calls > 3, "{calls} calls");
+
+    for crash in [true, false] {
+        for n in 1..=calls {
+            let case = format!("{} at call {n}", if crash { "crash" } else { "failure" });
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.dendro");
+            std::fs::write(&path, FIXTURE).unwrap();
+            let faults = Faults::new();
+            if crash {
+                faults.crash_in(n, None);
+            } else {
+                faults.fail_in(n);
+            }
+            let r = ArchiveMut::open_with_faults(&path, &faults).map(drop);
+            assert!(faults.fired(), "{case}: never reached");
+            let sniffed = sniff(&path).unwrap();
+            assert!(
+                matches!(sniffed, Sniff::Stamped { version: 5 | 6 }),
+                "{case}: {sniffed:?} ({r:?})"
+            );
+            assert_eq!(rows(&Archive::open(&path).unwrap()), want, "{case}");
+            dendro::archive::clear_conversion_cache();
+            drop(ArchiveMut::open(&path).unwrap());
+            assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 6 });
+            assert_eq!(
+                listing(dir.path()),
+                BTreeSet::from(["a.dendro".to_string()]),
+                "{case}"
+            );
+            assert_eq!(rows(&Archive::open(&path).unwrap()), want, "{case}");
+        }
+    }
+}

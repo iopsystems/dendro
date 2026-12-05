@@ -12,7 +12,7 @@ use crate::archive::sqlite;
 use crate::archive::store::Archive;
 use crate::archive::types::Sniff;
 use crate::archive::v5_header::CONVERTED_STAMP;
-use crate::archive::v6::fault::Faults;
+use crate::archive::v6::fault::{FaultPoint, Faults};
 use crate::archive::v6::sys;
 use crate::archive::v6::writer::LogWriter;
 use crate::error::{Error, ReadOnly, Result};
@@ -142,15 +142,18 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
         // Step 7. On Windows the connection closes first (§14.3).
         #[cfg(windows)]
         drop(db);
-        std::fs::rename(&tmp, &resolved).map_err(|e| {
-            #[cfg(windows)]
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                return Error::InUse {
-                    what: path.display().to_string(),
-                };
-            }
-            io(&resolved, "rename over")(e)
-        })?;
+        faults
+            .check(FaultPoint::Rename)
+            .and_then(|_| std::fs::rename(&tmp, &resolved))
+            .map_err(|e| {
+                #[cfg(windows)]
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    return Error::InUse {
+                        what: path.display().to_string(),
+                    };
+                }
+                io(&resolved, "rename over")(e)
+            })?;
         sys::sync_dir(&resolved, &faults).map_err(io(&resolved, "sync the directory of"))?;
         #[cfg(not(windows))]
         drop(db);
@@ -159,7 +162,9 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
     let file = match result {
         Ok(f) => f,
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+            // Through the fault hook, so a simulated crash leaves the copy
+            // as a kill would, for the next conversion's step 3.
+            let _ = sys::remove(&tmp, &faults);
             return Err(e);
         }
     };
