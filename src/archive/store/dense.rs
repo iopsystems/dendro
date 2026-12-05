@@ -292,3 +292,82 @@ pub(super) fn snapshot_into(db: &Archive, dest: &Path) -> Result<()> {
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::super::super::v6::log::ops_from_start;
+    use super::super::super::v6::ops::Op;
+    use crate::archive::types::{CallerRow, SourceMeta};
+    use crate::archive::{ArchiveMut, SegmentMeta, WalRow};
+
+    fn meta(name: &str) -> SourceMeta {
+        SourceMeta {
+            labels: BTreeMap::from([("source".to_string(), name.to_string())]),
+            metadata: BTreeMap::new(),
+            clock_anchor_wall_ns: 0,
+        }
+    }
+
+    fn row(stream: &str, ts: i64) -> WalRow {
+        WalRow {
+            stream: stream.to_string(),
+            ts,
+            wall_offset: 0,
+            row: vec![1],
+        }
+    }
+
+    /// A copy commits every source's live rows and caller rows before any
+    /// segment (§11.2), so with two sources the second source's rows come
+    /// before the first source's segment.
+    #[test]
+    fn a_copy_commits_live_rows_and_caller_rows_before_any_segment() {
+        let mut db = ArchiveMut::create_in_memory().unwrap();
+        for (name, stream) in [("a", "cpu"), ("b", "net")] {
+            let id = db.insert_source(&meta(name)).unwrap();
+            db.insert_segment_with_index(
+                id,
+                stream,
+                0,
+                &SegmentMeta {
+                    rows: 2,
+                    first_ts: 1,
+                    last_ts: 2,
+                },
+                b"segment",
+                Some(b"index"),
+            )
+            .unwrap();
+            db.insert_wal_rows(id, &[row(stream, 5), row(stream, 6)])
+                .unwrap();
+            db.insert_caller_rows(
+                id,
+                "events",
+                &[CallerRow {
+                    ts: 3,
+                    blob: b"e".to_vec(),
+                }],
+            )
+            .unwrap();
+        }
+        let ops = ops_from_start(&db.serialize().unwrap());
+        let first_segment = ops
+            .iter()
+            .position(|op| matches!(op, Op::Segment(_)))
+            .expect("the copy holds segments");
+        let last_row = ops
+            .iter()
+            .rposition(|op| matches!(op, Op::WalRows { .. } | Op::CallerRows { .. }))
+            .expect("the copy holds rows");
+        assert!(
+            last_row < first_segment,
+            "a row at op {last_row} follows a segment at op {first_segment}"
+        );
+        assert_eq!(
+            ops.iter().filter(|op| matches!(op, Op::Segment(_))).count(),
+            2
+        );
+    }
+}
