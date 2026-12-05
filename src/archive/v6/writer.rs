@@ -519,6 +519,9 @@ impl LogWriter {
                         .into(),
                 });
             }
+            // Only once the file is known to be a v6 archive: beside
+            // anything else, `-wal` could be live.
+            sys::remove_v5_sidecars(path);
             let mut w = Self::from_opened(Media::File(file), path, faults, opened);
             let len = w.media.len_now().map_err(io(path, "stat"))?;
             if len > w.end {

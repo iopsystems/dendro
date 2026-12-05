@@ -248,3 +248,40 @@ pub(crate) fn is_file_at(file: &File, path: &Path) -> io::Result<bool> {
         Ok(true)
     }
 }
+
+/// Remove the `-wal`, `-shm`, `-journal` and `-lock` an in-place conversion
+/// of a v4 or v5 file can leave beside the v6 file at `path` (§8.1, §14.3),
+/// beside its symlink-resolved path as SQLite names them. Only once
+/// `flock(LOCK_EX | LOCK_NB)` on `-lock` succeeds, held while removing, or
+/// at once when there is no `-lock`: a held `-lock` is an older writer's,
+/// and everything is left. Failures are ignored; the next writer's open
+/// tries again.
+pub(crate) fn remove_v5_sidecars(path: &Path) {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let beside = |suffix: &str| {
+        let mut p = resolved.as_os_str().to_os_string();
+        p.push(suffix);
+        std::path::PathBuf::from(p)
+    };
+    let lock = beside("-lock");
+    // Read-write first: on Linux NFS an exclusive `flock` needs it.
+    let held = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock)
+        .or_else(|_| File::open(&lock))
+    {
+        Ok(f) => match try_lock(&f) {
+            Ok(true) => Some(f),
+            _ => return,
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return,
+    };
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(beside(suffix));
+    }
+    if held.is_some() {
+        let _ = std::fs::remove_file(&lock);
+    }
+}

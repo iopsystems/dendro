@@ -899,7 +899,11 @@ exists and its lock can be taken, it removes it (§10.6 step 1). If a
 archive (left by an in-place conversion killed after its rename, or by an
 older build's opener that held the replaced file, §14.3), it removes them
 once `flock(LOCK_EX | LOCK_NB)` on `<path>-lock` succeeds, or at once when
-there is no `-lock`. They belong to a replaced v4 or v5 file (§14.3).
+there is no `-lock`; a held `-lock` leaves all four. They belong to a
+replaced v4 or v5 file (§14.3). `<path>` here is the symlink-resolved path,
+where SQLite creates them. This happens only after the file has been read
+as a v6 archive: beside any other file, a `-wal` may be live. A reader's
+open removes nothing.
 
 - **A refused open writes nothing** (audit requirement 1): the lock is taken
   before any write, a refused lock closes the descriptor and returns
