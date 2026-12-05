@@ -232,16 +232,18 @@ fn remove_stale_copies(resolved: &Path) {
         }
         // Only a regular file: a FIFO or a symlink under the name could
         // block the open below while this process holds `-lock`.
-        // `DirEntry::file_type` does not follow symlinks, and the opens
-        // pass `O_NOFOLLOW | O_NONBLOCK` for a name replaced in between.
+        // `DirEntry::file_type` does not follow symlinks. For a name
+        // replaced in between, `O_NOFOLLOW` refuses a symlink and
+        // `O_NONBLOCK` keeps a FIFO's open from blocking; such a FIFO may
+        // then be locked and removed like a copy.
         if !entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
         let p = entry.path();
         // Read-write, or read-only when this process may read the copy but
-        // not write it: a copy owned by someone else that step 5 gave the
-        // source's mode (0644, say) before the source's mode or owner
-        // changed. On a local filesystem a lock needs no write access; on
+        // not write it; for example, a copy owned by someone else that step
+        // 5 gave the source's mode (0644, say) before the source's mode or
+        // owner changed. On a local filesystem a lock needs no write access; on
         // Linux NFS an exclusive `flock` does, hence read-write first.
         let open = |write: bool| {
             let mut o = OpenOptions::new();

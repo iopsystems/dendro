@@ -1724,9 +1724,10 @@ which §15 case (m) tests:
    compare it. Give it the source's owner and group, then its mode bits
    (`fchown`, then `fchmod`): in that order the copy is never readable
    under the source's mode by the group it was created with, and `fchown`,
-   which clears setuid and setgid bits, runs before `fchmod` sets them. If
-   either is refused, fail and remove the file, so a conversion never
-   changes who owns an archive. Sync it.
+   which clears the setuid bit and a group-executable setgid bit, runs
+   before `fchmod` sets them. If `fchown` is refused, fail and remove the
+   file, so a conversion never changes who owns an archive; if `fchmod` is
+   refused, fail and remove the file too. Sync it.
 6. Stamp the source as converted. Set
    `PRAGMA user_version` to 1000 plus the source's schema version (1004 or
    1005) in the open transaction and commit it. For a WAL source, then run
