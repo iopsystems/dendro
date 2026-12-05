@@ -116,6 +116,13 @@ impl Drop for Counted {
 }
 
 /// A SQLite read connection counted on a file; see [`Counted::reading`].
+#[cfg_attr(
+    any(
+        not(feature = "read-v5"),
+        all(target_family = "wasm", target_os = "unknown")
+    ),
+    allow(dead_code)
+)]
 #[must_use]
 pub(crate) struct Reading {
     #[cfg(unix)]
@@ -143,6 +150,13 @@ impl Drop for Reading {
 }
 
 impl Counted {
+    #[cfg_attr(
+        any(
+            not(feature = "read-v5"),
+            all(target_family = "wasm", target_os = "unknown")
+        ),
+        allow(dead_code)
+    )]
     /// Mark a SQLite read connection about to be opened on the file, until
     /// the guard drops, which must be after the connection closes. Waits
     /// for openers with a descriptor they are about to close.
