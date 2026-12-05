@@ -1126,7 +1126,9 @@ over the archive:
    rename it over `<path>`, sync the directory.
 4. Append `Superseded { fileid new_file_uuid }` to the old file and sync it.
    A reader still on the old file reads a complete archive, and the
-   `Superseded` record tells a follower to reopen by path.
+   `Superseded` record tells a follower to reopen by path. A reader that
+   finds no `Superseded` (the writer was killed before it, or its append
+   failed) also reopens when the path names another file (§12.1).
 
 A kill at any step leaves `<path>` valid: the old file until the rename, the
 new one after. The writer holds the new file's lock from step 1, so no other
@@ -1172,7 +1174,11 @@ the archive as it was, when the resolved path no longer names the file the
 writer holds locked (a link retargeted, or another file renamed over the
 path) or that file has more than one hard link, whose other names would
 stay on the replaced file. Both are checked before the copy and again just
-before the rename. A failed rebase that `rewrite::compact` requested is
+before the rename. When the directory sync of step 3 fails, it skips step 4
+(after a power loss that undid the rename, an old file ending in
+`Superseded` would refuse every writer, §8.1), returns the error, and
+keeps writing the new file; each later append syncs the directory after
+its own sync and fails if that fails, until one succeeds. A failed rebase that `rewrite::compact` requested is
 counted as skipped rather than failing the compaction.
 
 A consumer that re-opens an archive by path and refuses a replaced file
@@ -1310,6 +1316,15 @@ leaves the handle on the old file. A file of the same lineage whose log
 does not open makes the refresh return that error, and the next refresh
 tries again. While a `read_snapshot` runs, the handle stays on the old
 file.
+
+A rebase can stop after its rename and before `Superseded` is in the old
+file: the writer is killed, or the append fails. The old file then ends
+without `Superseded` and gets no more records. So each refresh of a reader
+opened by path also compares the device and inode of the file it holds
+with those the path names now (one `fstat` and one `stat`), and when they
+differ it opens the path again by the same rules as for `Superseded`.
+On platforms without inode numbers (Windows) the comparison is skipped,
+and such a reader moves only on `Superseded`.
 
 A reader reads the same file the writer writes, so it can see a commit as
 soon as the commit's write lands, before the writer's sync returns. If the

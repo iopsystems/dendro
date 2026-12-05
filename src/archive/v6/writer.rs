@@ -275,6 +275,11 @@ pub(crate) struct LogWriter {
     /// A write or sync failed after `end`: the bytes there are not part of
     /// the log and are truncated before the next append.
     torn_tail: bool,
+    /// A rebase renamed this file over the path and the directory sync
+    /// after it failed (§10.6 step 3): the rename may not survive a power
+    /// loss. Each append syncs the directory after its own sync, and fails
+    /// if that fails, until one succeeds.
+    dir_unsynced: bool,
     /// The last record is a commit with operations and no sync marker
     /// follows it: its marker failed, or the file was opened so. With
     /// `sync_markers`, the next idle sync check writes one
@@ -467,6 +472,7 @@ impl LogWriter {
             marker_due: false,
             unsynced: false,
             torn_tail: false,
+            dir_unsynced: false,
             closed: false,
             space: None,
             carry_floor: space::CARRY_FLOOR,
@@ -548,6 +554,7 @@ impl LogWriter {
                 marker_due: false,
                 unsynced: true,
                 torn_tail: false,
+                dir_unsynced: false,
                 closed: false,
                 space: Some(Space::header_only(block, header_len)),
                 carry_floor: space::CARRY_FLOOR,
@@ -574,7 +581,9 @@ impl LogWriter {
     /// full sync; the rename over `path`; a sync of the directory. From
     /// then on this handle is the writer of `path`. An error before the
     /// rename leaves `path` as it was and the temporary file in place; the
-    /// caller removes it.
+    /// caller removes it. A failed directory sync is returned after the
+    /// rename: this handle is then the writer of `path`, and its next append
+    /// syncs the directory again before it succeeds.
     pub(crate) fn finish_rebase(
         &mut self,
         path: &Path,
@@ -607,8 +616,10 @@ impl LogWriter {
         }
         sys::rename_replace(&tmp, path, &self.faults).map_err(io(&tmp, "rename"))?;
         self.path = path.to_path_buf();
-        sys::sync_dir(path, &self.faults).map_err(io(path, "sync the directory of"))?;
         self.carrying = false;
+        self.dir_unsynced = true;
+        sys::sync_dir(path, &self.faults).map_err(io(path, "sync the directory of"))?;
+        self.dir_unsynced = false;
         Ok(())
     }
 
@@ -878,6 +889,7 @@ impl LogWriter {
             // The previous writer may have stopped before a full sync.
             unsynced: true,
             torn_tail: false,
+            dir_unsynced: false,
             closed: false,
             space: None,
             carry_floor: space::CARRY_FLOOR,
@@ -955,7 +967,14 @@ impl LogWriter {
         let written = self
             .media
             .write_at(&self.faults, record, end)
-            .and_then(|()| self.media.sync(&self.faults, how));
+            .and_then(|()| self.media.sync(&self.faults, how))
+            .and_then(|()| {
+                if self.dir_unsynced {
+                    sys::sync_dir(&self.path, &self.faults)?;
+                    self.dir_unsynced = false;
+                }
+                Ok(())
+            });
         if let Err(e) = written {
             self.torn_tail = true;
             let _ = self.truncate_tail();

@@ -38,6 +38,17 @@ impl ArchiveMut {
     /// the temporary file. A `<path>.dendro-rebase` whose lock is held is
     /// another rebase's, and this one fails with [`Error::InUse`].
     ///
+    /// One error comes after the rebase has taken effect: the directory
+    /// sync after the rename. The handle then writes the new file at
+    /// `<path>`, and its next append syncs the directory again and fails if
+    /// that fails, so no later commit is reported durable until the rename
+    /// is. Until then a power loss may bring back the old file at `<path>`,
+    /// which holds the archive as it was when the rebase started. Check
+    /// [`file_uuid`](Self::file_uuid) to tell this error from one before the
+    /// rename. A failed `Superseded` append to the old file is not
+    /// reported: readers of the old file move to the new one when they see
+    /// the path name another file.
+    ///
     /// A symlinked path is resolved first, so the rename replaces the
     /// archive and the link keeps pointing at it. The rebase returns an
     /// error, and leaves the archive as it was, when the resolved path no
@@ -125,9 +136,9 @@ impl ArchiveMut {
         drop(state);
         match written {
             Ok(()) => {
-                // Step 4. A failure leaves readers of the old file on a
-                // complete archive with no `Superseded` record, so they do
-                // not reopen.
+                // Step 4. A failure leaves the old file complete and without
+                // `Superseded`; its readers move when they see the path name
+                // another file (§12.1).
                 let _ = old.supersede(&new_uuid);
                 Ok(RebaseRun {
                     live_bytes,
@@ -138,7 +149,10 @@ impl ArchiveMut {
             // The directory sync after the rename failed: the rename may
             // not survive a power loss, and an old file ending in
             // `Superseded` would then refuse every writer (§8.1). So the
-            // old file gets nothing, and the error is reported.
+            // old file gets nothing, and the error is reported. This
+            // handle writes the new file, whose next append syncs the
+            // directory again; readers of the old file move when they see
+            // the path name another file (§12.1).
             Err(e) => Err(e),
         }
     }

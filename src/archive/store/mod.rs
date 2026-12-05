@@ -561,13 +561,39 @@ impl Archive {
             refresh_view(io, view, &self.what, false)?;
             view.last_kind == Kind::Superseded as u8
         };
-        if superseded {
+        if superseded || self.path_moved() {
             self.follow_rebase()?;
         }
         Ok(())
     }
 
-    /// The file this reader holds ends in `Superseded`: a rebase renamed a
+    /// Whether a reader's path names a file other than the one it holds:
+    /// a rebase renamed its file over the path and stopped, or failed,
+    /// before appending `Superseded` to the old one (FORMAT-v6.md §10.6,
+    /// §12.1). One `fstat` and one `stat` per refresh. `false` for an
+    /// image in memory and a writing handle, when either call fails, and
+    /// on platforms where [`sys::is_file_at`] cannot compare files.
+    fn path_moved(&self) -> bool {
+        let Some(path) = &self.path else {
+            return false;
+        };
+        let state = self.state.borrow();
+        let file = match &*state {
+            State::Reader {
+                io: Io::File(f), ..
+            } => f,
+            #[cfg(test)]
+            State::Reader {
+                io: Io::Scripted(f, _),
+                ..
+            } => f,
+            _ => return false,
+        };
+        super::v6::sys::is_file_at(file, path).is_ok_and(|same| !same)
+    }
+
+    /// The file this reader holds ends in `Superseded`, or the path names
+    /// another file ([`path_moved`](Self::path_moved)): a rebase renamed a
     /// new file over the path (§10.6). Open the path again and read the new
     /// file from here on. The synced view is dropped with the old file and
     /// built again on its next use. A path `File::open` refuses, a file whose
@@ -728,6 +754,7 @@ impl Archive {
                 }
                 slot.as_ref().expect("set above").last_kind == Kind::Superseded as u8
             };
+            let superseded = superseded || (self.pinned.get() == 0 && self.path_moved());
             if !superseded || attempt == 1 || self.pinned.get() > 0 {
                 break;
             }

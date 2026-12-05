@@ -875,3 +875,165 @@ fn a_reader_reports_a_successor_that_does_not_open() {
         .collect();
     assert_eq!(live, vec![1]);
 }
+
+/// A writer with one source, rows 1 to 4 punched under an evicted segment,
+/// and row 5 live; a reader and a publisher on it that have shipped
+/// everything so far.
+struct Following {
+    db: ArchiveMut,
+    faults: Faults,
+    id: i64,
+    reader: Archive,
+    publisher: ArchivePublisher,
+    sent: Vec<i64>,
+}
+
+fn following(path: &Path) -> Following {
+    let faults = Faults::new();
+    let mut db = ArchiveMut::create_with_faults(path, &faults).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    let reader = Archive::open(path).unwrap();
+    let (mut publisher, opening) = ArchivePublisher::catching_up(&reader, 0).unwrap();
+    let mut sent = shipped(&opening);
+    for ts in 1..=4i64 {
+        db.insert_wal_rows(id, &[row("s", ts, 64 << 10)]).unwrap();
+    }
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    db.insert_segment(id, "s", 1, &segment(1, 4), &vec![1u8; 2 << 20])
+        .unwrap();
+    db.evict_before(id, 5).unwrap();
+    db.insert_wal_rows(id, &[row("s", 5, 64)]).unwrap();
+    db.reclaim().unwrap();
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    assert_eq!(sent, vec![1, 2, 3, 4, 5]);
+    Following {
+        db,
+        faults,
+        id,
+        reader,
+        publisher,
+        sent,
+    }
+}
+
+/// The reader's live rows, and what the publisher ships next.
+fn caught_up(f: &mut Following) -> Vec<i64> {
+    f.sent
+        .extend(shipped(&f.publisher.next(&f.reader).unwrap()));
+    f.reader
+        .live_wal(f.id, "s")
+        .unwrap()
+        .iter()
+        .map(|w| w.ts)
+        .collect()
+}
+
+/// §10.6, §12.1: a rebase whose call fails after its rename (the directory
+/// sync, or the old file's `Superseded` append) leaves the writer in the
+/// new file and the old file without `Superseded`. A reader and a
+/// publisher still on the old file follow the path to the new file, see
+/// the commits made after the rebase, and ship each row once.
+#[test]
+fn readers_follow_a_rebase_whose_superseded_record_failed() {
+    let mut dir_sync_failed = 0;
+    let mut after_rename = 0;
+    for k in 1..200u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.dendro");
+        let mut f = following(&path);
+        let old_uuid = f.db.file_uuid();
+        f.faults.fail_in(k);
+        let result = f.db.rebase();
+        if !f.faults.fired() {
+            result.unwrap();
+            break;
+        }
+        f.faults.clear();
+        if f.db.file_uuid() == old_uuid {
+            assert!(result.is_err(), "k={k}");
+            continue;
+        }
+        after_rename += 1;
+        assert_ne!(
+            Archive::open(&path).unwrap().file_uuid(),
+            old_uuid,
+            "k={k}: the path holds the new file"
+        );
+        if result.is_err() {
+            // The directory sync failed: the next append syncs the
+            // directory again (its third call, after the write and the
+            // sync), and fails while that fails.
+            dir_sync_failed += 1;
+            f.faults.fail_in(3);
+            assert!(
+                f.db.insert_wal_rows(f.id, &[row("s", 99, 64)]).is_err(),
+                "k={k}"
+            );
+            f.faults.clear();
+        }
+        f.db.insert_wal_rows(f.id, &[row("s", 6, 64)]).unwrap();
+        assert_eq!(caught_up(&mut f), vec![5, 6], "k={k}");
+        assert_eq!(f.sent, vec![1, 2, 3, 4, 5, 6], "k={k}");
+        assert_eq!(f.reader.file_uuid(), f.db.file_uuid(), "k={k}");
+        f.db.insert_wal_rows(f.id, &[row("s", 7, 64)]).unwrap();
+        assert_eq!(caught_up(&mut f), vec![5, 6, 7], "k={k}");
+        assert_eq!(f.sent, vec![1, 2, 3, 4, 5, 6, 7], "k={k}");
+    }
+    // The directory sync, and the `Superseded` write and its sync.
+    assert!(
+        after_rename >= 3,
+        "{after_rename} failures fell after the rename"
+    );
+    assert_eq!(dir_sync_failed, 1);
+}
+
+/// §10.6, §12.1: a writer killed after the rename and before the old
+/// file's `Superseded` record. The next writer opens the new file; a reader
+/// and a publisher still on the old file follow the path to it.
+#[test]
+fn readers_follow_a_rebase_killed_before_its_superseded_record() {
+    let mut after_rename = 0;
+    for k in 1..200u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.dendro");
+        let mut f = following(&path);
+        let old_uuid = f.db.file_uuid();
+        f.faults.crash_in(k, None);
+        let result = f.db.rebase();
+        if !f.faults.fired() {
+            result.unwrap();
+            break;
+        }
+        if Archive::open(&path).unwrap().file_uuid() == old_uuid {
+            continue;
+        }
+        after_rename += 1;
+        // The killed writer's descriptors and locks go with it.
+        let Following {
+            db,
+            id,
+            reader,
+            publisher,
+            sent,
+            ..
+        } = f;
+        drop(db);
+        let mut next = ArchiveMut::open(&path).unwrap();
+        next.insert_wal_rows(id, &[row("s", 6, 64)]).unwrap();
+        let mut f = Following {
+            db: next,
+            faults: Faults::new(),
+            id,
+            reader,
+            publisher,
+            sent,
+        };
+        assert_eq!(caught_up(&mut f), vec![5, 6], "k={k}");
+        assert_eq!(f.reader.file_uuid(), f.db.file_uuid(), "k={k}");
+        assert_eq!(f.sent, vec![1, 2, 3, 4, 5, 6], "k={k}");
+    }
+    assert!(
+        after_rename >= 2,
+        "{after_rename} crashes fell after the rename"
+    );
+}
