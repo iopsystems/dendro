@@ -148,10 +148,10 @@ fn a_self_contradicting_segment_is_refused_or_reported() {
     }
 }
 
-/// Damage inside a blob is found by `Depth::Full`, which checks every live
-/// blob's CRC (FORMAT-v6.md §12.5).
+/// Damage inside a blob is found at either depth: both check every blob a
+/// read can return against its CRC (FORMAT-v6.md §12.5).
 #[test]
-fn damage_inside_the_file_is_found_by_the_full_check() {
+fn damage_inside_the_file_is_found_at_either_depth() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v.dendro");
     {
@@ -183,19 +183,17 @@ fn damage_inside_the_file_is_found_by_the_full_check() {
     std::fs::write(&path, &bytes).unwrap();
 
     let db = Archive::open(&path).unwrap();
-    let report = db.verify(Depth::Full).unwrap();
-    assert!(
-        report
-            .problems
-            .iter()
-            .any(|p| matches!(p, Problem::Corrupt(_))),
-        "the deep check must notice a scribbled page: {:?}",
-        report.problems
-    );
-    // `Depth::Quick` checks the records' framing from the newest index on,
-    // not the blobs (FORMAT-v6.md §12.5), so it is only required not to
-    // fail.
-    db.verify(Depth::Quick).unwrap();
+    for depth in [Depth::Quick, Depth::Full] {
+        let report = db.verify(depth).unwrap();
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| matches!(p, Problem::Corrupt(m) if m.contains("does not match its CRC"))),
+            "{depth:?} must notice a scribbled blob: {:?}",
+            report.problems
+        );
+    }
 }
 
 /// Damage anywhere in the file is a finding, never an `Err`.

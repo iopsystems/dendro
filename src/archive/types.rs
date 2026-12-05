@@ -294,16 +294,16 @@ pub struct Span {
 pub enum Depth {
     /// The records from the newest index to the end of the log check and
     /// decode, the catalog they build matches the handle's, every blob the
-    /// catalog names lies inside the log, and the catalog holds the rules
-    /// of FORMAT-v6.md §5.1 and §5.2 (FORMAT-v6.md §12.5). Reads no blob,
-    /// and no record before the newest index, so damage there is not
-    /// found.
+    /// catalog names lies inside the log, the catalog holds the rules of
+    /// FORMAT-v6.md §5.1 and §5.2, and every blob a read can return
+    /// (segments, their indexes, live rows, caller rows, document bodies)
+    /// matches its CRC (FORMAT-v6.md §12.5). Reads every live byte; damage
+    /// in a record no read reaches (a dead one, before the newest index) is
+    /// not found.
     Quick,
-    /// Everything `Quick` does, and every blob a read can return (segments,
-    /// their indexes, live rows, caller rows, document bodies) matches its
-    /// CRC, and every record from the header to the end of the log checks,
-    /// decodes and is numbered one after the record before it. Reads the
-    /// whole file.
+    /// Everything `Quick` does, and every record from the header to the end
+    /// of the log checks, decodes and is numbered one after the record
+    /// before it. Reads the whole file.
     Full,
 }
 

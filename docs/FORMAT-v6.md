@@ -1252,11 +1252,15 @@ Because a blob is at a known file offset, a reader over HTTP range requests
 ### 12.5 `verify`
 
 - `Depth::Quick`: framing and `meta_crc` of every record from the newest index
-  to the end; the index's references fall inside valid records; the rules of
-  §5.2 hold in the catalog.
-- `Depth::Full`: also every live blob's CRC, the `index_offset` chain from
-  the newest index back to the first index that was punched, and every
-  record from the header forward that is not punched.
+  to the end; the catalog they build matches the handle's; every reference
+  falls inside the log; the rules of §5.1 and §5.2 hold in the catalog; and
+  every blob a read can return (segments, their indexes, live rows, caller
+  rows, document bodies) matches its CRC. That reads every live byte, as
+  v5's `quick_check` read every page, so blob damage is found at this depth.
+- `Depth::Full`: also every record from the header forward that is not
+  punched checks, decodes and is numbered one after the record before it,
+  so damage in a dead record is found too. The `index_offset` chain is not
+  walked separately in this build; the record walk covers every index.
 
 ## 13. The replication stream
 

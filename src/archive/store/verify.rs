@@ -188,36 +188,37 @@ pub(super) fn verify(db: &Archive, depth: Depth) -> Result<Report> {
         }
     }
     catalog_problems(catalog, &mut problems);
-    if depth == Depth::Full {
-        for (what, r) in live_blobs(catalog) {
-            match read_ref(bytes, r) {
-                Ok(Ok(_)) => {}
-                Ok(Err(_)) => problems.push(Problem::Corrupt(format!(
-                    "{what} at offset {} does not match its CRC",
-                    r.offset
-                ))),
-                Err(e) => return Err(super::read_failed(&db.what, e)),
-            }
+    // Both depths: every blob a read can return matches its CRC.
+    for (what, r) in live_blobs(catalog) {
+        match read_ref(bytes, r) {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => problems.push(Problem::Corrupt(format!(
+                "{what} at offset {} does not match its CRC",
+                r.offset
+            ))),
+            Err(e) => return Err(super::read_failed(&db.what, e)),
         }
-        for (id, s) in &catalog.sources {
-            for (name, n) in &s.caller {
-                for run in &n.runs {
-                    match run_rows(bytes, &db.what, run) {
-                        Ok(rows) => {
-                            for (ts, r) in rows {
-                                if run.reads(ts) && !matches!(read_ref(bytes, r), Ok(Ok(_))) {
-                                    problems.push(Problem::Corrupt(format!(
-                                        "source {id}, caller row {name} at {ts} does not match \
-                                         its CRC"
-                                    )));
-                                }
+    }
+    for (id, s) in &catalog.sources {
+        for (name, n) in &s.caller {
+            for run in &n.runs {
+                match run_rows(bytes, &db.what, run) {
+                    Ok(rows) => {
+                        for (ts, r) in rows {
+                            if run.reads(ts) && !matches!(read_ref(bytes, r), Ok(Ok(_))) {
+                                problems.push(Problem::Corrupt(format!(
+                                    "source {id}, caller row {name} at {ts} does not match \
+                                     its CRC"
+                                )));
                             }
                         }
-                        Err(e) => problems.push(Problem::Corrupt(e.to_string())),
                     }
+                    Err(e) => problems.push(Problem::Corrupt(e.to_string())),
                 }
             }
         }
+    }
+    if depth == Depth::Full {
         scan_records(bytes, end, &mut problems);
     }
     let streams = catalog
