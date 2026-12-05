@@ -62,10 +62,12 @@ That is the whole schema boundary. dendro owns storage, cataloging,
 retention, durability and segment mechanics. You own the columns. It has
 no opinion about your query engine: reads hand back Parquet bytes.
 
-**It does not span hosts for writing.** An archive has one writer, which
-holds a `flock` on the file. A reader takes no lock and validates every
-record by its checksums. An archive at rest is one file and can be copied
-anywhere.
+**It does not span hosts.** An archive has one writer, which holds a
+`flock` on the file. A reader takes no lock and validates every record by
+its checksums. Readers of a live archive must be on a local filesystem: the
+reopen-and-recheck that a network filesystem needs (FORMAT-v6.md §4.2, §8.3)
+is not implemented in this build. An archive at rest is one file and can be
+copied anywhere.
 Replication moves an archive's *contents* to a second archive on another host,
 which is a copy with the clock running; each side still has one writer and one
 file, and there is no cluster, no consensus and no second writer.

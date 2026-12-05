@@ -260,7 +260,9 @@ pub type CallerRowFloor<'a> = &'a dyn Fn(&str, Option<i64>) -> i64;
 pub struct Evicted {
     /// Sealed segments deleted.
     pub segments: usize,
-    /// WAL rows deleted. Every one was covered by a sealed segment.
+    /// WAL rows deleted that a sealed segment covered. Always 0 on archive
+    /// format version 6, where a seal retires the rows its segment covers in
+    /// the same commit (FORMAT-v6.md §5.1), so retention finds none left.
     pub wal_rows: usize,
     /// Live WAL rows (FORMAT.md §3.3) stamped before the cutoff, which the
     /// pass kept. Retention never deletes a row no segment holds: such a row

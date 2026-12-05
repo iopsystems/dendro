@@ -539,8 +539,13 @@ read of step 4 or 5 reached, one `LiveRecords` lists (step 5), or the
 record at the end of the log that a later record of the log follows ("The
 end of the log"). A record punched under the open is named by no index
 newer than the one the attempt read, and the next attempt reads a length
-that holds such an index, so it does not meet the record again; a writer
-that only appends never makes a record stop checking. Without this rule,
+that holds such an index, so it does not meet the record again. A writer
+changes the bytes of a written record in one other way: after a failed
+append it truncates that record and writes its next record at the same
+offset (§2.4). The truncated record is the last in the log, no later record
+follows it and no index names it, because the writer appends nothing else
+before the truncate. So an attempt that meets it treats it as the end of
+the log, and this rule never counts it. Without this rule,
 a damaged record in a file a writer keeps appending to gives
 `Error::Evicted` on every open while the writer runs, because each attempt
 reads a different length.

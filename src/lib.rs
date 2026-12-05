@@ -179,8 +179,9 @@
 //! archive's live rows and whose sorted files are Parquet blobs in the same
 //! file. `DESIGN.md` in the repository places it against RocksDB, Prometheus,
 //! InfluxDB, TimescaleDB, Apache Hudi and the lakehouse table formats, and
-//! lists what the single-file design costs: one writer, and a tail readable
-//! only through the encoder.
+//! lists four costs of the design: one writer, a tail readable only through
+//! the encoder, write amplification, and large blobs, with what version 6
+//! changes in each.
 //!
 //! [`Segment::index`]: segment::Segment::index
 //! [`SegmentEncoder`]: segment::SegmentEncoder

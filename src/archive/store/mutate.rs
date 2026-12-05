@@ -211,9 +211,9 @@ impl ArchiveMut {
         Ok(out)
     }
 
-    /// [`transaction`](Self::transaction). The v5 container told the two
-    /// apart by when they took SQLite's write lock; a v6 handle holds the
-    /// lock for its life.
+    /// The same as [`transaction`](Self::transaction): one commit record. A
+    /// writing handle holds the file's lock for its life, so there is no
+    /// lock to take earlier.
     #[cfg_attr(not(feature = "write"), allow(dead_code))]
     pub(crate) fn transaction_immediate<T>(
         &mut self,
@@ -963,7 +963,7 @@ impl<'a> Transaction<'a> {
     /// segment in its place ending at the same row (a compaction puts one
     /// back), the stream's floor is lowered to the newest remaining
     /// segment's `last_ts` and its live rows carried (FORMAT-v6.md §5.1), so
-    /// a row above that `last_ts` is accepted as it was in v5.
+    /// a later row above that `last_ts` is accepted and read as live.
     pub fn delete_segment(&self, source_id: i64, stream: &str, seq: u64) -> Result<()> {
         let id = self.source(source_id)?;
         let Some(stream_id) = self.existing_stream(id, stream) else {

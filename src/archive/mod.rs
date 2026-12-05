@@ -13,8 +13,8 @@
 //! needs it.
 
 /// The catalog facts about one sealed segment. The segment's own bytes are an
-/// opaque parquet BLOB the database never looks inside — this is everything
-/// SQLite is asked to know about it.
+/// opaque parquet blob the archive never looks inside; this is everything the
+/// catalog records about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SegmentMeta {
     /// How many WAL rows the segment covers. An encoder that writes several

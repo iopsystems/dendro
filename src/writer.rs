@@ -3,19 +3,19 @@
 //! One dedicated thread behind a bounded channel. Encoding a large segment
 //! cannot skew the caller's append cadence and a disk that cannot keep up
 //! applies backpressure instead of growing memory. One bounded exception: a
-//! seal batch is encoded whole before its transaction opens, so its segments'
-//! bytes are all resident at once (see `seal_batch`).
+//! seal batch is encoded whole before its commit is written, so its
+//! segments' bytes are all resident at once (see `seal_batch`).
 //!
-//! **A seal batch is one transaction.** The file at `path` is a valid,
-//! openable archive from the moment [`Writer::create`](crate::writer::Writer::create) returns. There is no
-//! staging file, no rename, and no separate manifest to keep in step — the
-//! catalog IS the database, so the container gets transactions instead of
-//! imitating them.
+//! **A seal batch is one commit.** The file at `path` is a valid, openable
+//! archive from the moment [`Writer::create`](crate::writer::Writer::create)
+//! returns. There is no staging file, no rename, and no separate manifest to
+//! keep in step: each commit is one checksummed record that lands whole or
+//! not at all (FORMAT-v6.md §2.4).
 //!
-//! **There is one writing connection.** A second stalls on SQLite's write lock
-//! for `busy_timeout` before failing, which against a steady append cadence
-//! reads as a hang. Every mutation therefore goes through this thread's
-//! channel, including ones a caller could in principle do itself.
+//! **There is one writing handle.** It holds a lock on the file for its
+//! life, and a second is refused with [`Error::InUse`]. Every mutation
+//! therefore goes through this thread's channel, including ones a caller
+//! could in principle do itself.
 //!
 //! The writer is panic-free: every fallible operation returns `Err`. A caller that
 //! installs a panic hook exiting the process before unwinding would otherwise
@@ -53,10 +53,8 @@ enum Msg {
     /// Insert a `sources` row and hand its id back.
     ///
     /// Goes through the channel rather than being done by the caller because
-    /// the writer thread OWNS the connection — the whole design rests on there
-    /// being exactly one writing connection, since a second stalls on SQLite's
-    /// write lock for `busy_timeout` before failing, which against a tick reads
-    /// as a hang. The reply channel is the same shape `Sync` already uses.
+    /// the writer thread owns the one writing handle the file's lock allows.
+    /// The reply channel is the same shape `Sync` already uses.
     AddSource {
         seed: Box<SourceMeta>,
         /// The identity the source already has, when it comes from somewhere
@@ -111,9 +109,9 @@ enum Msg {
         /// watermark already covers, which a reconnect produces normally.
         reply: SyncSender<Result<bool>>,
     },
-    /// Retention: drop segments wholly older than `cutoff_ts` and the WAL rows
-    /// before it that a segment covers, then trickle freed pages back if the
-    /// free list has grown. Only a caller with a retention policy sends this.
+    /// Retention: drop segments wholly older than `cutoff_ts` and the live
+    /// rows before it that a segment covers, in one commit. Only a caller
+    /// with a retention policy sends this.
     ///
     /// `streams` restricts the pass, so different streams can be worth
     /// different amounts of time; `None` is the whole source. It is boxed
@@ -372,26 +370,21 @@ fn poisoned_error(source_id: i64) -> Error {
     ))
 }
 
-/// Reclaim at most this many pages per retention pass — sized to fit inside a
-/// tick. The point of a cap at all is that a shrunken working set drains back
-/// to the filesystem gradually; a full `VACUUM` would return the same space in
-/// one step and stall the source for seconds doing it.
+/// Version 5's cap on pages reclaimed per retention pass. A version 6
+/// archive has no free list and nothing reads this.
 #[doc(hidden)]
 pub const RECLAIM_PAGES_PER_PASS: u32 = 100;
 
-/// Reclaim only once the free list exceeds this fraction of the file, as a
-/// divisor: `freelist_count * RECLAIM_FREELIST_DIVISOR > page_count`.
-///
-/// Steady-state eviction reuses freed pages, so the free list stays a rounding
-/// error on a healthy rolling buffer and never pays for a reclaim it does not
-/// need. This fires only when the working set genuinely shrank and left the
-/// file many times larger than its contents, which is the one situation where
-/// handing pages back is worth anything.
+/// Version 5's threshold for a reclaim, as a divisor:
+/// `freelist_count * RECLAIM_FREELIST_DIVISOR > page_count`. Only
+/// [`should_reclaim`] reads it; a version 6 archive has no free list.
 #[doc(hidden)]
 pub const RECLAIM_FREELIST_DIVISOR: u32 = 10;
 
-/// How long a clean close spends returning freed pages before giving up and
-/// leaving the rest to a later retention pass. See `reclaim_all`.
+/// Version 5's budget for returning freed pages at a clean close. A version 6
+/// archive has no free list, so a close spends no time on this; space held by
+/// dead records comes back only by punching (FORMAT-v6.md §10.3), which this
+/// build does not do.
 pub const RECLAIM_AT_CLOSE_BUDGET: Duration = Duration::from_secs(2);
 
 /// Handle to the writer thread. Every fallible hand-off reports the writer's
@@ -427,12 +420,10 @@ impl Writer {
         Self::create_checkpointing_every(path, encoder, CHECKPOINT_INTERVAL)
     }
 
-    /// [`create`](Self::create) with the WAL checkpoint cadence chosen by the
-    /// caller.
-    ///
-    /// Exists so the staleness bound is testable: asserting it through
-    /// `create` would mean a test that sleeps [`CHECKPOINT_INTERVAL`].
-    /// Production takes the constant.
+    /// [`create`](Self::create) with the idle-sync cadence chosen by the
+    /// caller: how often a writer with nothing to commit wakes to check
+    /// whether a full sync is due (see [`CHECKPOINT_INTERVAL`]). Production
+    /// takes the constant.
     pub fn create_checkpointing_every(
         path: &Path,
         encoder: Box<dyn SegmentEncoder + Send>,
@@ -476,8 +467,8 @@ impl Writer {
         Self::open_checkpointing_every(path, encoder, CHECKPOINT_INTERVAL)
     }
 
-    /// [`open`](Self::open) with the WAL checkpoint cadence chosen by the
-    /// caller.
+    /// [`open`](Self::open) with the idle-sync cadence chosen by the caller,
+    /// as [`create_checkpointing_every`](Self::create_checkpointing_every).
     pub fn open_checkpointing_every(
         path: &Path,
         encoder: Box<dyn SegmentEncoder + Send>,
@@ -1199,6 +1190,12 @@ impl SourceWriter {
     /// seal that commits removes the stream from the map. The other streams
     /// of a batch seal whatever the encoder does with one of them. A count
     /// that keeps rising is a seal that will not succeed.
+    ///
+    /// Deferral has no cap. While an encoder keeps refusing a stream, every
+    /// seal that names it reads and encodes all of the stream's live rows
+    /// again, so the work per seal and the live rows held in the file grow
+    /// with the time since the stream last sealed, and a reader of the tail
+    /// materializes them all. Watch this count to bound that.
     pub fn deferred_seals(&self) -> BTreeMap<String, u64> {
         self.dropped().deferred_seals
     }
@@ -2299,27 +2296,22 @@ fn writer_thread(
     }
 }
 
-/// How stale a plain copy of a live archive is allowed to be.
+/// How often a writer with nothing to commit wakes to check whether a full
+/// sync is due (FORMAT-v6.md §7).
 ///
-/// SQLite commits into a `<file>-wal` sidecar and folds it into the archive at
-/// a checkpoint, so a copy of the archive alone — which is what anyone who
-/// `cp`s one, or uploads one to a browser, ends up with — is a consistent view
-/// as of the last checkpoint and nothing after it. That copy is not corrupt; it
-/// ends early, and nothing about it says so.
+/// Every commit is followed by a data sync (`fdatasync` on Linux,
+/// `F_BARRIERFSYNC` on macOS), so a committed record survives a process kill
+/// and a kernel panic. A full sync (`F_FULLFSYNC` on macOS, the same call as
+/// the data sync elsewhere) also flushes the drive's cache. The writer runs
+/// one with the first commit after 10 s have passed since the last, and,
+/// when it is not committing, at the first wake on this cadence after those
+/// 10 s. So with this at 10 s, a record waits at most about 20 s for its
+/// full sync; a shorter value does not make full syncs more frequent than
+/// once per 10 s.
 ///
-/// [`crate::archive`]'s autocheckpoint bounds how many bytes can accumulate
-/// (4 MiB). It cannot bound how much TIME they represent: a busy source
-/// crosses 4 MiB in seconds, a quiet one in hours, and the quiet one is the
-/// case where a copy is silently useless. Measured before this existed: 123
-/// ticks — about two minutes at a 1s interval — missing from a plain copy of a
-/// 2000-tick source.
-///
-/// 10s is chosen to be short against the window anyone reasons about (an
-/// incident, a benchmark run) and long against the work: a passive checkpoint
-/// of one interval's frames is a few tens of KiB at a typical cadence,
-/// and it runs on the writer thread rather than the append loop. It does not
-/// make a copy exact — [`Archive::vacuum_into`] does that — it makes what a
-/// copy loses bounded and small.
+/// The name is from version 5, where this was SQLite's WAL checkpoint
+/// cadence. A plain copy of a version 6 file needs no checkpoint: it holds
+/// every record written before the copy.
 pub const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How often a writer bumps each open source's heartbeat (FORMAT.md §3.1),
@@ -3007,7 +2999,8 @@ fn writer_loop(
                 // loop's exit below.
             }
             // Asked to stop. Same accounting as the channel-close arm below:
-            // reclaim only if every source opened was also finalized.
+            // `reclaim_all` only if every source opened was also finalized.
+            // On version 6 it does nothing (no free list).
             Ok(Msg::Shutdown) => {
                 if added > 0 && finalized == added {
                     reclaim_all(db)?;
@@ -3017,18 +3010,14 @@ fn writer_loop(
             // Every handle has been dropped, so no further work can arrive.
             //
             // If all the sources that were opened also finalized, this is a
-            // clean close and the free list is drained once, here — the place
-            // the single-source writer did it inside its `Finalize` arm.
-            // AFTER every `mark_complete`, deliberately: reclaiming space is an
-            // optimization, and a crash partway through it must leave complete
-            // sources that are merely larger than they needed to be, never
-            // incomplete ones that happen to be compact.
+            // clean close, and `reclaim_all` runs after every `mark_complete`.
+            // On version 6 it does nothing: there is no free list, and the
+            // space dead records hold comes back only by punching, which this
+            // build does not do.
             //
-            // Otherwise a handle was dropped without finalizing. Nothing to
-            // clean up and nothing to reclaim: the file is already a valid
-            // archive holding every committed tick, with `complete` still 0 —
-            // that is the recovery artifact, and a shutdown that may be a kill
-            // must not pay for a vacuum on the way down.
+            // Otherwise a handle was dropped without finalizing. The file is
+            // already a valid archive holding every committed tick, with
+            // `complete` still 0: that is the recovery artifact.
             Err(_) => {
                 if added > 0 && finalized == added {
                     reclaim_all(db)?;
@@ -3085,10 +3074,10 @@ fn add_source(
     })
 }
 
-/// Hand freed pages back to the filesystem, but only once the free list is a
-/// noticeable fraction of the file. See the two constants for why the guard is
-/// there: without it this would run every pass for no gain, and without the
-/// reclaim a buffer that shrank would keep its high-water size forever.
+/// Version 5's reclaim of freed pages. On version 6 it does nothing and
+/// returns `Ok`: there is no free list, and space comes back only by punching
+/// dead records (FORMAT-v6.md §10.3), which this build does not do. Kept so
+/// callers built against it still compile.
 #[cfg_attr(not(any(test, feature = "test-support")), doc(hidden))]
 #[doc(hidden)]
 pub fn reclaim_if_fragmented(db: &mut ArchiveMut) -> Result<()> {
@@ -3098,25 +3087,17 @@ pub fn reclaim_if_fragmented(db: &mut ArchiveMut) -> Result<()> {
     Ok(())
 }
 
-/// The guard, as a decision rather than a branch — because it is a decision
-/// about cost, not outcome: reclaiming an unfragmented file is a no-op
-/// either way, so the only way to test the threshold is to ask it directly.
+/// Version 5's reclaim threshold, as a function: whether `free_pages` is
+/// more than [`RECLAIM_FREELIST_DIVISOR`]th of `pages`. Nothing on version 6
+/// calls it.
 #[cfg_attr(not(any(test, feature = "test-support")), doc(hidden))]
 #[doc(hidden)]
 pub fn should_reclaim(free_pages: u32, pages: u32) -> bool {
     free_pages.saturating_mul(RECLAIM_FREELIST_DIVISOR) > pages
 }
 
-/// Hand freed pages back to the filesystem at a clean close, in passes of
-/// [`RECLAIM_PAGES_PER_PASS`], until the free list is empty or
-/// [`RECLAIM_AT_CLOSE_BUDGET`] is spent.
-///
-/// Bounded, unlike the `u32::MAX` this used to pass: it runs on the way out,
-/// inside `Drop` for a caller that never joined explicitly, and a rolling
-/// buffer that evicted heavily can hold a free list that takes seconds to
-/// return. Whatever is left is reclaimed by the next retention pass on the
-/// next open; nothing is lost by stopping early, only space not yet given
-/// back.
+/// The reclaim at a clean close: [`reclaim_if_fragmented`], which does
+/// nothing on version 6.
 fn reclaim_all(db: &mut ArchiveMut) -> Result<()> {
     reclaim_if_fragmented(db)
 }
@@ -3388,9 +3369,8 @@ fn sync_stream(
         .unwrap_or(0);
 
     with_retries("syncing a stream", || {
-        // Immediate: the first statement, the `CREATE TABLE IF NOT EXISTS
-        // bounds` that recording a bound or deleting a segment begins with,
-        // reads.
+        // One commit: the bound, the deleted segments and the stream's new
+        // rows land together or not at all.
         db.transaction_immediate(|tx| {
             if let Some(newest) = held_newest.filter(|n| *n > at) {
                 tx.record_stream_bound(source_id, stream, newest)?;
@@ -3521,7 +3501,7 @@ fn adopt_segments_after(
 }
 
 /// Encode one batch's segments, then insert them, record the batch's clock
-/// observation and delete the WAL rows they cover, all in one transaction.
+/// observation and retire the live rows they cover, all in one commit.
 fn seal_batch(
     db: &mut ArchiveMut,
     source_id: i64,
@@ -3541,8 +3521,8 @@ fn seal_batch(
     // Streams whose encoder returned an error. Each is left out of the
     // commit, its rows stay live, and the other streams seal.
     let mut refused: Vec<(String, Error)> = Vec::new();
-    // Read and encode BEFORE the transaction opens. Both are proportional to
-    // segment size and would hold the write lock for their whole duration.
+    // Read and encode before the commit is built. Both are proportional to
+    // segment size, and the writer thread commits nothing else meanwhile.
     //
     // `live_wal` is what defines the segment: its watermark returns exactly the
     // rows past this stream's newest sealed segment, and because the ingest
@@ -3626,27 +3606,25 @@ fn seal_batch(
         }
     }
 
-    // ONE transaction for the whole batch. A real workload seals a dozen
-    // streams in lockstep, and a dozen implicit commits would be a dozen
-    // fsyncs at `synchronous=FULL` against a ~46 ms append interval.
+    // One commit record for the whole batch. A real workload seals a dozen
+    // streams in lockstep, and a commit per stream would be a sync per
+    // stream against a ~46 ms append interval.
     //
-    // The batch's clock observation rides along inside it, for free: no extra
-    // commit, no extra fsync, and it lands iff the segments it was derived
-    // from do. It is a `clock_offsets` ROW rather than something a reader has
-    // to dig out of a segment, which is what keeps drift readable from the
-    // catalog alone — including on a source that is killed before it ever
-    // finalizes, where these are the only observations there will be.
+    // The batch's clock observation is an operation in the same commit, so
+    // it costs no extra sync and lands if and only if the segments it was
+    // derived from do. It is a clock observation in the catalog rather than
+    // something a reader has to dig out of a segment, which keeps drift
+    // readable from the catalog alone, including on a source killed before
+    // it finalizes, where these are the only observations there will be.
     //
-    // The WAL rows the segments cover are deleted in the same transaction,
-    // so a committed seal leaves no row at or below its watermark and a
-    // failed one leaves the stream as it was. Each stream is deleted only up
-    // to its OWN newest segment's `last_ts`: rows it ingested after the
+    // Each `Segment` raises its stream's floor to its `last_ts` in the same
+    // commit, retiring the live rows it covers (FORMAT-v6.md §5.1), so a
+    // committed seal leaves no live row at or below its watermark and a
+    // failed one leaves the stream as it was. Each stream's floor moves only
+    // to its own newest segment's `last_ts`: rows it ingested after the
     // sealed span, and every other stream's rows, stay live. A split
     // stream's parts are consecutive in `encoded`, oldest first, so its last
-    // part carries the newest `last_ts`. Measured on macOS, the delete here
-    // was no slower than in a commit of its own after the seal, and faster
-    // for 12 streams of 100 rows; Linux is not measured
-    // (docs/journal/2026-11-14-the-live-tail.md).
+    // part carries the newest `last_ts`.
     db.transaction(|tx| {
         for e in &encoded {
             tx.insert_segment_with_index(

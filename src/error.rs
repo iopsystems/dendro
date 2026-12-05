@@ -88,9 +88,9 @@ pub enum Error {
         what: String,
     },
 
-    /// The file is not a dendro archive: not SQLite, another application's
-    /// database, or a copy taken from under a writer that carries no catalog.
-    /// `what` names the file (or `<bytes>`), `reason` says which.
+    /// The file is not a dendro archive: it lacks the v6 magic, or is a
+    /// SQLite database without dendro's `application_id`. `what` names the
+    /// file (or `<bytes>`), `reason` says which.
     NotAnArchive {
         /// The file, or `<bytes>` for an archive opened from memory.
         what: String,
@@ -219,11 +219,14 @@ pub enum Error {
         feature: String,
     },
 
-    /// A read, write, sync, truncate or rename of the archive file failed.
-    /// The writer has truncated a failed append back to the end of the log,
-    /// so the archive holds what it held before the call (FORMAT-v6.md
-    /// §6). Retryable unless the file or media refuses writes; see
-    /// [`Error::is_retryable`].
+    /// A writing handle's write, sync, truncate, rename or lock of the
+    /// archive file failed. After a failed append the writer truncates the
+    /// record back to the end of the log. If that truncate fails too, the
+    /// record stays in the file until the writer's next append or the next
+    /// writer's open truncates it (FORMAT-v6.md §2.4); meanwhile a reader can
+    /// see it, and it disappears from the reader's next view (§12.1). A
+    /// failure to read an archive is [`Error::Message`], not this. Retryable
+    /// unless the file or media refuses writes; see [`Error::is_retryable`].
     Io {
         /// The file.
         what: String,
