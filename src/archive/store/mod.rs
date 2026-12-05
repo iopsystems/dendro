@@ -570,9 +570,11 @@ impl Archive {
     /// The file this reader holds ends in `Superseded`: a rebase renamed a
     /// new file over the path (§10.6). Open the path again and read the new
     /// file from here on. The synced view is dropped with the old file and
-    /// built again on its next use. A path that cannot be opened, or that
-    /// still names the superseded file, leaves the handle on the old file,
-    /// which holds a complete archive.
+    /// built again on its next use. A path `File::open` refuses, a file whose
+    /// header does not read or names another lineage, and a path that still
+    /// names the superseded file leave the handle on the old file, which
+    /// holds a complete archive. A file of this lineage whose log does not
+    /// open returns the error; the next refresh tries again.
     fn follow_rebase(&self) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -582,10 +584,10 @@ impl Archive {
         };
         let io = Io::File(file);
         // A file at the path whose header does not read, or names another
-        // lineage (an archive renamed in after the rebase), is not this
-        // one's successor: stay on the old file, which is complete. That
-        // costs one header read per refresh. A successor of this lineage
-        // that fails to open is an error, returned to the caller.
+        // lineage (an archive renamed in after the rebase), is not taken as
+        // this one's successor: stay on the old file, which is complete.
+        // That costs one header read per refresh. A file of this lineage
+        // whose log fails to open is an error, returned to the caller.
         let lineage = self.state.borrow().header().lineage_uuid;
         if !log::read_header(&io, &self.what).is_ok_and(|(_, h, _)| h.lineage_uuid == lineage) {
             return Ok(());

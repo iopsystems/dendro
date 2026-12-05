@@ -836,3 +836,42 @@ fn a_writer_opened_through_a_symlink_removes_a_stale_rebase_file() {
     assert!(!stale.exists());
     drop(db);
 }
+
+/// §12.1: a reader that reaches `Superseded` and finds at the path a file of
+/// its lineage whose log does not open gets the error, and takes the file
+/// once it opens. Here the path first holds only the new file's magic and
+/// header record.
+#[test]
+fn a_reader_reports_a_successor_that_does_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    db.insert_wal_rows(id, &[row("s", 1, 8)]).unwrap();
+    let reader = Archive::open(&path).unwrap();
+    db.rebase().unwrap();
+    drop(db);
+    let whole = std::fs::read(&path).unwrap();
+    // The magic and the header record: everything before the second
+    // record's sync word.
+    let sync = 0x5244_4e44u32.to_le_bytes();
+    let second = (16..whole.len() - 4)
+        .step_by(8)
+        .find(|&i| whole[i..i + 4] == sync)
+        .unwrap();
+    let cut = dir.path().join("cut");
+    std::fs::write(&cut, &whole[..second]).unwrap();
+    std::fs::rename(&cut, &path).unwrap();
+    assert!(reader.refresh().is_err(), "a successor that does not open");
+    let full = dir.path().join("full");
+    std::fs::write(&full, &whole).unwrap();
+    std::fs::rename(&full, &path).unwrap();
+    reader.refresh().unwrap();
+    let live: Vec<i64> = reader
+        .live_wal(id, "s")
+        .unwrap()
+        .iter()
+        .map(|w| w.ts)
+        .collect();
+    assert_eq!(live, vec![1]);
+}

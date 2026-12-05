@@ -1302,8 +1302,12 @@ names one there as its `index_offset`, and otherwise keeps its view. A
 `Superseded` record tells it to reopen by path: the refresh that reaches
 it opens the path again, and the synced view is built again on the new
 file. It takes the new file only when its `lineage_uuid` equals the old
-file's; a file of another lineage at the path leaves the handle on the old
-file. While a `read_snapshot` runs, the handle stays on the old file.
+file's; a file of another lineage at the path, or one whose header does
+not read (including a header with flags this build does not support),
+leaves the handle on the old file. A file of the same lineage whose log
+does not open makes the refresh return that error, and the next refresh
+tries again. While a `read_snapshot` runs, the handle stays on the old
+file.
 
 A reader reads the same file the writer writes, so it can see a commit as
 soon as the commit's write lands, before the writer's sync returns. If the
