@@ -90,3 +90,25 @@ mod tests {
         assert_eq!(buf, [2, 3]);
     }
 }
+
+/// A source read only up to `end`: `len_now` is at most `end`, and a read
+/// that reaches past `end` fails with `UnexpectedEof`. `verify` opens the
+/// file through this so the catalog it builds describes the bytes of the
+/// handle's view, not records a writer appended after it.
+pub(crate) struct Capped<'a> {
+    pub(crate) inner: &'a dyn ReadAt,
+    pub(crate) end: u64,
+}
+
+impl ReadAt for Capped<'_> {
+    fn len_now(&self) -> io::Result<u64> {
+        Ok(self.inner.len_now()?.min(self.end))
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        offset
+            .checked_add(buf.len() as u64)
+            .filter(|&e| e <= self.end)
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        self.inner.read_exact_at(buf, offset)
+    }
+}

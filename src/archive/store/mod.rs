@@ -186,6 +186,14 @@ impl State {
             State::Writer(w) => w.media(),
         }
     }
+
+    /// The offset just past the last record the catalog describes.
+    fn end(&self) -> u64 {
+        match self {
+            State::Reader { view, .. } => view.end,
+            State::Writer(w) => w.end(),
+        }
+    }
 }
 
 /// An open handle on a dendro archive.

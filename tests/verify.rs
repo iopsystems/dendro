@@ -245,3 +245,69 @@ fn damage_on_any_page_is_reported_not_returned_as_an_error() {
         }
     }
 }
+
+/// `verify` on a reader while a writer appends describes the reader's view
+/// and reports no problem, outside `read_snapshot` and inside it, where the
+/// writer commits between the snapshot's refresh and the check.
+#[test]
+fn verify_under_an_appending_writer_reports_nothing() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let commits = Arc::new(AtomicI64::new(0));
+    let writer = {
+        let (stop, commits) = (Arc::clone(&stop), Arc::clone(&commits));
+        std::thread::spawn(move || {
+            let mut ts: i64 = 0;
+            while !stop.load(Ordering::Relaxed) {
+                db.insert_wal_rows(id, &[row(ts)]).unwrap();
+                ts += 1;
+                commits.store(ts, Ordering::Relaxed);
+            }
+        })
+    };
+    let reader = Archive::open(&path).unwrap();
+    let start = std::time::Instant::now();
+    let mut problems = Vec::new();
+    let mut calls = 0;
+    let mut snapshot_saw_a_commit = 0;
+    while calls < 400 && start.elapsed() < std::time::Duration::from_secs(20) {
+        for depth in [Depth::Quick, Depth::Full] {
+            problems.extend(reader.verify(depth).unwrap().problems);
+            let (before, report) = reader
+                .read_snapshot(|r| {
+                    let before = commits.load(Ordering::Relaxed);
+                    // Let the writer commit after the snapshot's refresh.
+                    while commits.load(Ordering::Relaxed) == before
+                        && start.elapsed() < std::time::Duration::from_secs(20)
+                    {
+                        std::thread::yield_now();
+                    }
+                    Ok((before, r.verify(depth)?))
+                })
+                .unwrap();
+            if commits.load(Ordering::Relaxed) > before {
+                snapshot_saw_a_commit += 1;
+            }
+            problems.extend(report.problems);
+            calls += 2;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    assert!(
+        snapshot_saw_a_commit > 0,
+        "no commit landed inside a snapshot"
+    );
+    assert!(
+        problems.is_empty(),
+        "{} problems in {calls} calls: {:?}",
+        problems.len(),
+        &problems[..problems.len().min(3)]
+    );
+}

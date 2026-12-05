@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use super::super::types::*;
 use super::super::v6::catalog::Catalog;
 use super::super::v6::codec::Ref;
-use super::super::v6::io::ReadAt;
+use super::super::v6::io::{Capped, ReadAt};
 use super::super::v6::log;
 use super::super::v6::record::{read_framed, Kind, HEADER_OFFSET};
 use super::{listed, read_ref, run_rows, Archive};
@@ -155,7 +155,15 @@ fn scan_records<R: ReadAt + ?Sized>(r: &R, end: u64, problems: &mut Vec<Problem>
 pub(super) fn verify(db: &Archive, depth: Depth) -> Result<Report> {
     db.refresh()?;
     let state = db.state.borrow();
-    let bytes = state.bytes();
+    // Read only the bytes of the handle's view. A writer in another handle
+    // can append after the refresh above (or after a `read_snapshot`'s), and
+    // an open of the whole file would then build a newer catalog than the
+    // one the handle holds.
+    let capped = Capped {
+        inner: state.bytes(),
+        end: state.end(),
+    };
+    let bytes: &dyn ReadAt = &capped;
     let mut problems = Vec::new();
     // Quick: the log from the newest index to the end checks, frame and
     // meta, and builds the catalog the handle holds.
