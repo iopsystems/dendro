@@ -110,39 +110,44 @@ impl Archive {
     /// when it has none or the newest is a deletion. "Newest" is by id,
     /// which is the order revisions were written in this file.
     pub fn document(&self, kind: &str, name: &str) -> Result<Option<Document>> {
-        let Some((id, rev)) = self.with(|c| newest(c, kind, name).map(|(i, d)| (i, d.clone())))?
-        else {
-            return Ok(None);
-        };
-        Ok(match self.revision(id, &rev)? {
-            Revision::Put(d) => Some(d),
-            Revision::Delete(_) => None,
+        self.one_view(|| {
+            let Some((id, rev)) =
+                self.with(|c| newest(c, kind, name).map(|(i, d)| (i, d.clone())))?
+            else {
+                return Ok(None);
+            };
+            Ok(match self.revision(id, &rev)? {
+                Revision::Put(d) => Some(d),
+                Revision::Delete(_) => None,
+            })
         })
     }
 
     /// Every current document of `kind`, by name. Deleted documents are
     /// left out; [`document_history`](Self::document_history) has them.
     pub fn documents(&self, kind: &str) -> Result<Vec<Document>> {
-        let current: Vec<(i64, Rev)> = self.with(|c| {
-            let mut by_name: std::collections::BTreeMap<&str, (i64, &Rev)> = Default::default();
-            for (i, d) in c.documents.iter().enumerate() {
-                if d.kind == kind {
-                    by_name.insert(&d.name, (i as i64 + 1, d));
+        self.one_view(|| {
+            let current: Vec<(i64, Rev)> = self.with(|c| {
+                let mut by_name: std::collections::BTreeMap<&str, (i64, &Rev)> = Default::default();
+                for (i, d) in c.documents.iter().enumerate() {
+                    if d.kind == kind {
+                        by_name.insert(&d.name, (i as i64 + 1, d));
+                    }
+                }
+                by_name
+                    .into_values()
+                    .filter(|(_, d)| d.content.is_some())
+                    .map(|(i, d)| (i, d.clone()))
+                    .collect()
+            })?;
+            let mut out = Vec::with_capacity(current.len());
+            for (id, rev) in current {
+                if let Revision::Put(d) = self.revision(id, &rev)? {
+                    out.push(d);
                 }
             }
-            by_name
-                .into_values()
-                .filter(|(_, d)| d.content.is_some())
-                .map(|(i, d)| (i, d.clone()))
-                .collect()
-        })?;
-        let mut out = Vec::with_capacity(current.len());
-        for (id, rev) in current {
-            if let Revision::Put(d) = self.revision(id, &rev)? {
-                out.push(d);
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Every kind with at least one current document, alphabetically.
@@ -165,15 +170,17 @@ impl Archive {
     /// Every revision of `(kind, name)`, oldest first, deletions included.
     /// The last is current unless it is a [`Revision::Delete`].
     pub fn document_history(&self, kind: &str, name: &str) -> Result<Vec<Revision>> {
-        let revs: Vec<(i64, Rev)> = self.with(|c| {
-            c.documents
-                .iter()
-                .enumerate()
-                .filter(|(_, d)| d.kind == kind && d.name == name)
-                .map(|(i, d)| (i as i64 + 1, d.clone()))
-                .collect()
-        })?;
-        revs.iter().map(|(id, r)| self.revision(*id, r)).collect()
+        self.one_view(|| {
+            let revs: Vec<(i64, Rev)> = self.with(|c| {
+                c.documents
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| d.kind == kind && d.name == name)
+                    .map(|(i, d)| (i as i64 + 1, d.clone()))
+                    .collect()
+            })?;
+            revs.iter().map(|(id, r)| self.revision(*id, r)).collect()
+        })
     }
 }
 

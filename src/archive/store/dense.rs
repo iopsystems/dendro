@@ -55,9 +55,6 @@ fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
             ops: Vec::new(),
             bytes: 0,
         };
-        let evicted = || Error::Evicted {
-            what: db.what.clone(),
-        };
         for (&sid, s) in &catalog.sources {
             b.push(
                 Op::AddSource(AddSource {
@@ -108,9 +105,16 @@ fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
             }
             for (&stid, st) in &s.streams {
                 for (&seq, g) in &st.segments {
-                    let data = db.read_blob(g.data)?.map_err(|_| evicted())?;
+                    let seg = |c: &Catalog| {
+                        c.sources
+                            .get(&sid)
+                            .and_then(|s| s.streams.get(&stid))
+                            .and_then(|st| st.segments.get(&seq))
+                            .cloned()
+                    };
+                    let data = db.blob_at(g.data, |c| seg(c).map(|g| g.data))?;
                     let index = match g.index {
-                        Some(r) => Some(db.read_blob(r)?.map_err(|_| evicted())?),
+                        Some(r) => Some(db.blob_at(r, |c| seg(c).and_then(|g| g.index))?),
                         None => None,
                     };
                     let n = data.len() + index.as_ref().map_or(0, Vec::len);
@@ -145,7 +149,13 @@ fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
                 let mut rows = Vec::with_capacity(st.live.len());
                 let mut n = 0;
                 for (&ts, r) in &st.live {
-                    let row = db.read_blob(r.row)?.map_err(|_| evicted())?;
+                    let row = db.blob_at(r.row, |c| {
+                        c.sources
+                            .get(&sid)
+                            .and_then(|s| s.streams.get(&stid))
+                            .and_then(|st| st.live.get(&ts))
+                            .map(|r| r.row)
+                    })?;
                     n += row.len();
                     rows.push(WalRowOp {
                         stream_id: stid,
@@ -169,7 +179,7 @@ fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
                 let mut rows = Vec::with_capacity(refs.len());
                 let mut n = 0;
                 for (ts, r) in refs {
-                    let blob = db.read_blob(r)?.map_err(|_| evicted())?;
+                    let blob = db.caller_blob(i64::from(sid), name, ts, r)?;
                     n += blob.len();
                     rows.push((ts, blob));
                 }
@@ -185,11 +195,16 @@ fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
                 }
             }
         }
-        for d in &catalog.documents {
+        for (i, d) in catalog.documents.iter().enumerate() {
             let content = match &d.content {
-                Some((schema, body)) => {
-                    Some((schema.clone(), db.read_blob(*body)?.map_err(|_| evicted())?))
-                }
+                Some((schema, body)) => Some((
+                    schema.clone(),
+                    db.blob_at(*body, |c| {
+                        c.documents
+                            .get(i)
+                            .and_then(|d| d.content.as_ref().map(|x| x.1))
+                    })?,
+                )),
                 None => None,
             };
             let n = content.as_ref().map_or(0, |c| c.1.len());

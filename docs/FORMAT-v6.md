@@ -1167,15 +1167,35 @@ copy writes to it, because that open converts a v4 or v5 file in place.
 
 A reader's catalog is a view: the state as of one record number. Every
 catalog answer comes from one view, which is `FORMAT.md` §4 rule 2 with no
-transaction to hold. `read_snapshot(f)` refreshes the view and runs `f`
-against it; nothing inside `f` refreshes, so every answer `f` gets comes
-from one view, and an eviction under it fails `f` with `Error::Evicted`
-instead of mixing two views. `Archive::refresh` reads the records appended since the view and
-applies them; a reader following a live archive calls it instead of
-reopening. If it meets bytes that are not a valid record before the end of
-the file, the records after its view were punched after a newer index was
-written, and it rebuilds its view from the newest index (§4.2). A
-`Superseded` record tells it to reopen by path.
+transaction to hold. Each public read refreshes the view once when it is
+called and answers every part of the call from that view, so one call never
+mixes two views. `read_snapshot(f)` extends that to a closure: it refreshes
+the view and runs `f` against it; nothing inside `f` refreshes, so every
+answer `f` gets comes from one view.
+
+`Archive::refresh` reads the records appended since the view and applies
+them; a reader following a live archive calls it instead of reopening. A
+view is current only while its last record is still the record at that
+offset. A writer whose append failed truncates the record and writes its
+next record at the same offset and number (§2.4), so a refresh compares
+the last record's tail (its length and `meta_crc`, 12 bytes) with the
+view's copy even when the file length has not changed, and rebuilds the
+view from the newest index on a mismatch. A view therefore never outlives
+a rewrite of its last record: the next refresh drops it. The cost is one
+12-byte read per refresh. If a refresh meets bytes that are not a valid
+record before the end of the file, the records after its view were punched
+after a newer index was written, and it rebuilds its view from the newest
+index (§4.2). A `Superseded` record tells it to reopen by path.
+
+A reader reads the same file the writer writes, so it can see a commit as
+soon as the commit's write lands, before the writer's sync returns. If the
+sync then fails, the writer reports the commit as failed and later
+truncates and rewrites that record, and the commit disappears from the
+reader's next view. A reader therefore can see a commit appear and then
+disappear. Anything that forwards what a reader sees, such as
+`ArchivePublisher`, can forward rows of a commit the writer reported as
+failed; a consumer that must see only synced commits has no way to tell
+them apart in this format.
 
 A held view costs memory only. v5's warning that a held snapshot stops
 checkpoints has no counterpart.
@@ -1196,13 +1216,26 @@ referenced ranges, checked against their CRCs.
 
 ### 12.3 Evicted under the reader
 
-Outside `read_snapshot`, a blob read that fails its CRC is re-checked
-against a refreshed view. If the refreshed view no longer holds the item, the
-read fails with `Error::Evicted` (a new error; retryable: refresh and ask
-again). If it still holds it, the archive is
-damaged (`Error::Corrupt`). On a network filesystem a reader reopens the
-file and re-checks once more before reporting `Corrupt` (§8.3). v5's snapshot isolation kept evicted pages
-readable until the snapshot ended; v6 does not.
+A blob read that fails its CRC is re-checked against a fresh open of the
+file, built beside the view the read answers from; that view is not
+changed. If the fresh view holds the item at the same range and the bytes
+still fail, the archive is damaged (`Error::Corrupt`). If the fresh view no
+longer holds the item, or holds it at another range, the read fails with
+`Error::Evicted` (a new error; retryable: refresh and ask again). The same
+rule applies inside and outside `read_snapshot`, so damage is never
+reported as retryable.
+
+Bytes under a view change only when a writer truncates a record, which it
+does only to remove a failed append (§2.4); punching (§10.3) is not
+implemented in this build. So a read outside `read_snapshot` returns
+`Evicted` only when, between its refresh and its read of a blob, the writer
+removed the record holding that blob after a failed write or sync. Inside
+`read_snapshot` the window runs from the snapshot's refresh to the read.
+
+On a network filesystem a reader should reopen the file and re-check once
+more before reporting `Corrupt` (§8.3); this build does not do that yet.
+v5's snapshot isolation kept evicted pages readable until the snapshot
+ended; v6 does not.
 
 ### 12.4 `open_bytes` and wasm32
 

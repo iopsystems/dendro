@@ -196,13 +196,16 @@ pub enum Error {
     /// The file changed under the open or read. An open returns it after
     /// four attempts when the file changed during either of the last two,
     /// or its length or last record differed between the last two
-    /// (FORMAT-v6.md §4.2 "Restarts"). A
-    /// read returns it when a blob fails its CRC and a refreshed view no
-    /// longer holds the item (§12.3). The usual cause is a writer removing
-    /// records after writing a newer index. A writer that appends, or that
-    /// truncates a failed append, also restarts an open's attempt in the
-    /// cases §4.2 step 6 and "Errors and the length" list; four in a row
-    /// give this error. Retryable: open or refresh again.
+    /// (FORMAT-v6.md §4.2 "Restarts"). A writer that appends, or that
+    /// truncates a failed append, restarts an open's attempt in the cases
+    /// §4.2 step 6 and "Errors and the length" list; four in a row give
+    /// this error.
+    ///
+    /// A read returns it when a blob fails its CRC and a fresh open of the
+    /// file no longer holds the item at the same range (§12.3). In this
+    /// build that happens only when the writer removed the record holding
+    /// the blob, after a failed write or sync, between the view's refresh
+    /// and the read. Retryable: open or refresh again.
     Evicted {
         /// The file.
         what: String,
@@ -425,7 +428,8 @@ impl Error {
     /// supported. The SQLite codes listed in the source are retryable too;
     /// a v6 archive does not produce them.
     ///
-    /// Without the `archive` feature only [`Error::Evicted`] is retryable.
+    /// Without the `archive` feature only [`Error::Evicted`] and
+    /// [`Error::Io`] can be retryable.
     pub fn is_retryable(&self) -> bool {
         match self.root() {
             Error::Evicted { .. } => return true,

@@ -193,8 +193,12 @@ impl State {
 /// A handle opened by [`Archive::open`] or [`Archive::open_bytes`] reads a
 /// view of the file: the catalog as of one record. Every read outside
 /// [`read_snapshot`](Self::read_snapshot) first brings the view forward to
-/// the records a writer has appended since, so it sees what was committed
-/// when it was called. Inside `read_snapshot` the view is fixed.
+/// the records a writer has appended since, then answers the whole call
+/// from that one view. Inside `read_snapshot` the view is fixed.
+///
+/// A reader reads the file the writer writes, so it can see a commit
+/// before the writer's sync returns, and a commit the writer then reports
+/// as failed disappears from the next view (FORMAT-v6.md §12.1).
 ///
 /// `Send`, not `Sync`: one thread at a time uses a handle.
 pub struct Archive {
@@ -299,7 +303,11 @@ impl Archive {
             return Ok(());
         };
         let len = io.len_now().map_err(|e| read_failed(&self.what, e))?;
-        if len == view.end {
+        // A writer whose append failed truncates and writes its next record
+        // at the same offset and number (§2.4), so an unchanged length does
+        // not mean an unchanged view. One 12-byte read of the last record's
+        // tail tells them apart.
+        if len == view.end && read_tail(io, view.end).is_ok_and(|t| t == view.last_tail) {
             return Ok(());
         }
         let still_there = len > view.end
@@ -420,42 +428,58 @@ impl Archive {
     }
 
     /// Read the blob that `locate` names in the view, checked against its
-    /// CRC. A blob that fails is re-checked against a refreshed view
-    /// (FORMAT-v6.md §12.3): gone from it is [`Error::Evicted`], still
-    /// there and still failing is [`Error::Corrupt`]. Inside
-    /// `read_snapshot` the view is not refreshed, and a failure is
-    /// `Evicted`.
+    /// CRC. A blob that fails is re-checked against a fresh open of the file
+    /// (FORMAT-v6.md §12.3): gone from it, or held there at another range,
+    /// is [`Error::Evicted`]; held at the same range and still failing is
+    /// [`Error::Corrupt`]. The view the read answers from is not changed, so
+    /// a read inside [`read_snapshot`](Self::read_snapshot) never mixes two
+    /// views.
     fn fetch(&self, locate: impl Fn(&Catalog) -> Option<Ref>) -> Result<Option<Vec<u8>>> {
         let first = self.with(&locate)?;
         let Some(r) = first else { return Ok(None) };
+        self.blob_at(r, locate).map(Some)
+    }
+
+    /// Read the blob at `r`, which `locate` names in the view, checked as
+    /// [`fetch`](Self::fetch) checks it.
+    pub(super) fn blob_at(
+        &self,
+        r: Ref,
+        locate: impl Fn(&Catalog) -> Option<Ref>,
+    ) -> Result<Vec<u8>> {
         if let Ok(bytes) = self.read_blob(r)? {
-            return Ok(Some(bytes));
+            return Ok(bytes);
         }
-        let is_writer = matches!(&*self.state.borrow(), State::Writer(_));
-        if is_writer {
-            return Err(corrupt(
+        let damaged = || {
+            corrupt(
                 &self.what,
                 format!("a blob at offset {} does not match its CRC", r.offset),
-            ));
-        }
-        if self.pinned.get() > 0 {
-            return Err(Error::Evicted {
-                what: self.what.clone(),
-            });
-        }
-        self.reopen()?;
-        let Some(again) = locate(self.state.borrow().catalog()) else {
-            return Err(Error::Evicted {
-                what: self.what.clone(),
-            });
+            )
         };
-        match self.read_blob(again)? {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(Mismatch) => Err(corrupt(
-                &self.what,
-                format!("a blob at offset {} does not match its CRC", again.offset),
-            )),
+        let Some(fresh) = self.fresh_view()? else {
+            // A writing handle's view is the file.
+            return Err(damaged());
+        };
+        if locate(&fresh.catalog) != Some(r) {
+            return Err(Error::Evicted {
+                what: self.what.clone(),
+            });
         }
+        match self.read_blob(r)? {
+            Ok(bytes) => Ok(bytes),
+            Err(Mismatch) => Err(damaged()),
+        }
+    }
+
+    /// A view of the file as a fresh open finds it now, beside the handle's
+    /// own view, which is left as it is. `None` for a writing handle.
+    fn fresh_view(&self) -> Result<Option<View>> {
+        let state = self.state.borrow();
+        let State::Reader { io, .. } = &*state else {
+            return Ok(None);
+        };
+        let opened = log::open(io, &self.what)?;
+        Ok(Some(View::of(io, &self.what, opened)?))
     }
 
     /// Open the file again from its newest index, whatever the view holds.
@@ -479,11 +503,12 @@ impl Archive {
         }
     }
 
-    /// The rows of one caller-row run, read from its record's meta, as
-    /// `(ts, blob)`.
-    fn run_rows(&self, run: &CallerRun) -> Result<Vec<(i64, Ref)>> {
-        let state = self.state.borrow();
-        run_rows(state.bytes(), &self.what, run)
+    /// Run `f` against one view, refreshed once here and held until `f`
+    /// returns, as [`read_snapshot`](Self::read_snapshot) does. Every public
+    /// read that reads more than once goes through this, so its answer
+    /// comes from one set of records.
+    fn one_view<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.read_snapshot(|_| f())
     }
 
     /// The `Header` record's `lineage_uuid` (FORMAT-v6.md §2.3): minted at
@@ -532,22 +557,24 @@ impl Archive {
         source_id: i64,
         stream: &str,
     ) -> Result<Vec<(u64, Option<Vec<u8>>)>> {
-        let refs = self.with_stream(source_id, stream, Vec::new(), |s| {
-            s.segments.iter().map(|(&seq, g)| (seq, g.index)).collect()
-        })?;
-        let mut out = Vec::with_capacity(refs.len());
-        for (seq, index) in refs {
-            let bytes = match index {
-                None => None,
-                Some(_) => self.fetch(|c| {
-                    find_stream(c, source_id, stream)
-                        .and_then(|s| s.segments.get(&seq))
-                        .and_then(|g| g.index)
-                })?,
-            };
-            out.push((seq, bytes));
-        }
-        Ok(out)
+        self.one_view(|| {
+            let refs = self.with_stream(source_id, stream, Vec::new(), |s| {
+                s.segments.iter().map(|(&seq, g)| (seq, g.index)).collect()
+            })?;
+            let mut out = Vec::with_capacity(refs.len());
+            for (seq, index) in refs {
+                let bytes = match index {
+                    None => None,
+                    Some(_) => self.fetch(|c| {
+                        find_stream(c, source_id, stream)
+                            .and_then(|s| s.segments.get(&seq))
+                            .and_then(|g| g.index)
+                    })?,
+                };
+                out.push((seq, bytes));
+            }
+            Ok(out)
+        })
     }
 
     /// Segment metadata for one stream, `seq`, `rows` and the timestamp
@@ -591,42 +618,44 @@ impl Archive {
         stream: &str,
         keep: impl Fn(&super::v6::catalog::Segment) -> bool,
     ) -> Result<Vec<SegmentRow>> {
-        let seqs: Vec<u64> = self.with_stream(source_id, stream, Vec::new(), |s| {
-            s.segments
-                .iter()
-                .filter(|(_, g)| keep(g))
-                .map(|(&seq, _)| seq)
-                .collect()
-        })?;
-        let mut out = Vec::with_capacity(seqs.len());
-        for seq in seqs {
-            let seg = |c: &Catalog| {
-                find_stream(c, source_id, stream)
-                    .and_then(|s| s.segments.get(&seq))
-                    .cloned()
-            };
-            let Some(meta) = self.with(seg)? else {
-                return Err(Error::Evicted {
-                    what: self.what.clone(),
+        self.one_view(|| {
+            let seqs: Vec<u64> = self.with_stream(source_id, stream, Vec::new(), |s| {
+                s.segments
+                    .iter()
+                    .filter(|(_, g)| keep(g))
+                    .map(|(&seq, _)| seq)
+                    .collect()
+            })?;
+            let mut out = Vec::with_capacity(seqs.len());
+            for seq in seqs {
+                let seg = |c: &Catalog| {
+                    find_stream(c, source_id, stream)
+                        .and_then(|s| s.segments.get(&seq))
+                        .cloned()
+                };
+                let Some(meta) = self.with(seg)? else {
+                    return Err(Error::Evicted {
+                        what: self.what.clone(),
+                    });
+                };
+                let Some(bytes) = self.fetch(|c| seg(c).map(|g| g.data))? else {
+                    return Err(Error::Evicted {
+                        what: self.what.clone(),
+                    });
+                };
+                let caller_index = match meta.index {
+                    None => None,
+                    Some(_) => self.fetch(|c| seg(c).and_then(|g| g.index))?,
+                };
+                out.push(SegmentRow {
+                    seq,
+                    meta: segment_meta(&meta),
+                    bytes,
+                    caller_index,
                 });
-            };
-            let Some(bytes) = self.fetch(|c| seg(c).map(|g| g.data))? else {
-                return Err(Error::Evicted {
-                    what: self.what.clone(),
-                });
-            };
-            let caller_index = match meta.index {
-                None => None,
-                Some(_) => self.fetch(|c| seg(c).and_then(|g| g.index))?,
-            };
-            out.push(SegmentRow {
-                seq,
-                meta: segment_meta(&meta),
-                bytes,
-                caller_index,
-            });
-        }
-        Ok(out)
+            }
+            Ok(out)
+        })
     }
 
     /// Every segment for `(source_id, stream)` that overlaps `[start, end]`
@@ -650,9 +679,11 @@ impl Archive {
 
     /// Run `f` against one view (FORMAT-v6.md §12.1): the view is refreshed
     /// once on entry and not again until `f` returns, so every answer `f`
-    /// gets comes from the same records. A blob removed under the view
-    /// fails the read inside `f` with [`Error::Evicted`] rather than
-    /// mixing two views; refresh and call again.
+    /// gets comes from the same records. A blob whose record the writer
+    /// removed under the view (after a failed append) fails the read inside
+    /// `f` with [`Error::Evicted`] rather than mixing two views; call again.
+    /// A blob damaged on disk is [`Error::Corrupt`], inside `f` or not
+    /// (FORMAT-v6.md §12.3).
     ///
     /// Re-entrant: a call inside `f` keeps the outer view. A held view
     /// costs memory only.
@@ -706,29 +737,31 @@ impl Archive {
     /// `last_ts`, and nothing has retired it since. A stream with no
     /// segment keeps its whole history live.
     pub fn live_wal(&self, source_id: i64, stream: &str) -> Result<Vec<WalRow>> {
-        let rows: Vec<(i64, i64)> = self.with_stream(source_id, stream, Vec::new(), |s| {
-            s.live.iter().map(|(&ts, r)| (ts, r.wall_offset)).collect()
-        })?;
-        let mut out = Vec::with_capacity(rows.len());
-        for (ts, wall_offset) in rows {
-            let Some(row) = self.fetch(|c| {
-                find_stream(c, source_id, stream)
-                    .and_then(|s| s.live.get(&ts))
-                    .map(|r| r.row)
-            })?
-            else {
-                return Err(Error::Evicted {
-                    what: self.what.clone(),
+        self.one_view(|| {
+            let rows: Vec<(i64, i64)> = self.with_stream(source_id, stream, Vec::new(), |s| {
+                s.live.iter().map(|(&ts, r)| (ts, r.wall_offset)).collect()
+            })?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (ts, wall_offset) in rows {
+                let Some(row) = self.fetch(|c| {
+                    find_stream(c, source_id, stream)
+                        .and_then(|s| s.live.get(&ts))
+                        .map(|r| r.row)
+                })?
+                else {
+                    return Err(Error::Evicted {
+                        what: self.what.clone(),
+                    });
+                };
+                out.push(WalRow {
+                    stream: stream.to_string(),
+                    ts,
+                    wall_offset,
+                    row,
                 });
-            };
-            out.push(WalRow {
-                stream: stream.to_string(),
-                ts,
-                wall_offset,
-                row,
-            });
-        }
-        Ok(out)
+            }
+            Ok(out)
+        })
     }
 
     /// How many live rows a stream holds and the span they cover, from the
@@ -910,14 +943,16 @@ impl Archive {
         source_id: i64,
         name: &str,
     ) -> Result<(Option<i64>, Option<i64>)> {
-        let id = source_id_u32(source_id)?;
-        let held = self.caller_rows_of(source_id, name, i64::MIN, i64::MAX)?;
-        let bound = self.with(|c| {
-            c.bounds
-                .get(&(id, super::v6::ops::BOUND_CALLER_ROWS, name.to_string()))
-                .copied()
-        })?;
-        Ok((held.iter().map(|r| r.0).max(), bound))
+        self.one_view(|| {
+            let id = source_id_u32(source_id)?;
+            let held = self.caller_rows_of(source_id, name, i64::MIN, i64::MAX)?;
+            let bound = self.with(|c| {
+                c.bounds
+                    .get(&(id, super::v6::ops::BOUND_CALLER_ROWS, name.to_string()))
+                    .copied()
+            })?;
+            Ok((held.iter().map(|r| r.0).max(), bound))
+        })
     }
 
     /// The newest caller row's timestamp for a name, and how many rows it
@@ -928,14 +963,16 @@ impl Archive {
         source_id: i64,
         name: &str,
     ) -> Result<Option<(i64, u64)>> {
-        let held = self.caller_rows_of(source_id, name, i64::MIN, i64::MAX)?;
-        let Some(max) = held.iter().map(|r| r.0).max() else {
-            return Ok(None);
-        };
-        Ok(Some((
-            max,
-            held.iter().filter(|r| r.0 == max).count() as u64,
-        )))
+        self.one_view(|| {
+            let held = self.caller_rows_of(source_id, name, i64::MIN, i64::MAX)?;
+            let Some(max) = held.iter().map(|r| r.0).max() else {
+                return Ok(None);
+            };
+            Ok(Some((
+                max,
+                held.iter().filter(|r| r.0 == max).count() as u64,
+            )))
+        })
     }
 
     /// The bound recorded for one stream: the newest row it held that a
@@ -1024,41 +1061,56 @@ impl Archive {
         start: i64,
         end: i64,
     ) -> Result<Vec<(i64, Ref)>> {
-        let runs: Vec<CallerRun> = self.with_source(source_id, Vec::new(), |s| {
-            s.caller
-                .get(name)
-                .map(|n| {
-                    n.runs
-                        .iter()
-                        .filter(|r| r.last_ts >= start && r.first_ts <= end)
-                        .copied()
-                        .collect()
-                })
-                .unwrap_or_default()
-        })?;
-        let mut out = Vec::new();
-        for run in runs {
-            for (ts, r) in self.run_rows(&run)? {
-                if ts >= start && ts <= end && run.reads(ts) {
-                    out.push((ts, r));
-                }
-            }
-        }
-        // Stable: rows at one ts keep file, operation and row order.
-        out.sort_by_key(|r| r.0);
-        Ok(out)
+        let id = source_id_u32(source_id)?;
+        self.refresh()?;
+        let state = self.state.borrow();
+        caller_refs(
+            state.catalog(),
+            state.bytes(),
+            &self.what,
+            id,
+            name,
+            start,
+            end,
+        )
     }
 
-    fn caller_blob(&self, r: Ref) -> Result<Vec<u8>> {
-        match self.read_blob(r)? {
-            Ok(b) => Ok(b),
-            Err(Mismatch) if self.pinned.get() > 0 => Err(Error::Evicted {
-                what: self.what.clone(),
-            }),
-            Err(Mismatch) => Err(corrupt(
+    /// Read one caller row, checked against its CRC. A row that fails is
+    /// re-checked against a fresh open of the file, as [`fetch`](Self::fetch)
+    /// does: `Corrupt` when the fresh view still reads the row at the same
+    /// range and it still fails, `Evicted` otherwise.
+    pub(super) fn caller_blob(
+        &self,
+        source_id: i64,
+        name: &str,
+        ts: i64,
+        r: Ref,
+    ) -> Result<Vec<u8>> {
+        if let Ok(b) = self.read_blob(r)? {
+            return Ok(b);
+        }
+        let damaged = || {
+            corrupt(
                 &self.what,
                 format!("a caller row at offset {} does not match its CRC", r.offset),
-            )),
+            )
+        };
+        let Some(fresh) = self.fresh_view()? else {
+            return Err(damaged());
+        };
+        let held = {
+            let state = self.state.borrow();
+            let id = source_id_u32(source_id)?;
+            caller_refs(&fresh.catalog, state.bytes(), &self.what, id, name, ts, ts)?
+        };
+        if !held.iter().any(|(_, x)| *x == r) {
+            return Err(Error::Evicted {
+                what: self.what.clone(),
+            });
+        }
+        match self.read_blob(r)? {
+            Ok(b) => Ok(b),
+            Err(Mismatch) => Err(damaged()),
         }
     }
 
@@ -1072,15 +1124,17 @@ impl Archive {
         start: i64,
         end: i64,
     ) -> Result<Vec<CallerRow>> {
-        let refs = self.caller_rows_of(source_id, stream, start, end)?;
-        refs.into_iter()
-            .map(|(ts, r)| {
-                Ok(CallerRow {
-                    ts,
-                    blob: self.caller_blob(r)?,
+        self.one_view(|| {
+            let refs = self.caller_rows_of(source_id, stream, start, end)?;
+            refs.into_iter()
+                .map(|(ts, r)| {
+                    Ok(CallerRow {
+                        ts,
+                        blob: self.caller_blob(source_id, stream, ts, r)?,
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        })
     }
 
     /// The newest caller row for `(source_id, stream)` with `ts <= upto`
@@ -1093,51 +1147,96 @@ impl Archive {
         upto: i64,
         mut pred: impl FnMut(&[u8]) -> bool,
     ) -> Result<Option<CallerRow>> {
-        let refs = self.caller_rows_of(source_id, stream, i64::MIN, upto)?;
-        for (ts, r) in refs.into_iter().rev() {
-            let blob = self.caller_blob(r)?;
-            if pred(&blob) {
-                return Ok(Some(CallerRow { ts, blob }));
+        self.one_view(|| {
+            let refs = self.caller_rows_of(source_id, stream, i64::MIN, upto)?;
+            for (ts, r) in refs.into_iter().rev() {
+                let blob = self.caller_blob(source_id, stream, ts, r)?;
+                if pred(&blob) {
+                    return Ok(Some(CallerRow { ts, blob }));
+                }
             }
-        }
-        Ok(None)
+            Ok(None)
+        })
     }
 
     /// Every name the caller's store holds rows under for `source_id`,
     /// alphabetically. Separate from [`all_streams`](Self::all_streams): a
     /// store row does not make a stream exist.
     pub fn caller_row_streams(&self, source_id: i64) -> Result<Vec<String>> {
-        let names: Vec<String> = self.with_source(source_id, Vec::new(), |s| {
-            s.caller.keys().cloned().collect()
-        })?;
-        // A name whose runs are all clipped holds no readable row.
-        let mut out = Vec::new();
-        for n in names {
-            if !self
-                .caller_rows_of(source_id, &n, i64::MIN, i64::MAX)?
-                .is_empty()
-            {
-                out.push(n);
+        self.one_view(|| {
+            let names: Vec<String> = self.with_source(source_id, Vec::new(), |s| {
+                s.caller.keys().cloned().collect()
+            })?;
+            // A name whose runs are all clipped holds no readable row.
+            let mut out = Vec::new();
+            for n in names {
+                if !self
+                    .caller_rows_of(source_id, &n, i64::MIN, i64::MAX)?
+                    .is_empty()
+                {
+                    out.push(n);
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// [`caller_row_streams`](Self::caller_row_streams), plus the names that
     /// hold no rows any more and have a bound, in name order.
     #[cfg_attr(not(feature = "write"), allow(dead_code))]
     pub(crate) fn caller_row_names_held_or_bounded(&self, source_id: i64) -> Result<Vec<String>> {
-        let id = source_id_u32(source_id)?;
-        let mut names: BTreeSet<String> = self.caller_row_streams(source_id)?.into_iter().collect();
-        self.with(|c| {
-            for (s, k, n) in c.bounds.keys() {
-                if *s == id && *k == super::v6::ops::BOUND_CALLER_ROWS {
-                    names.insert(n.clone());
+        self.one_view(|| {
+            let id = source_id_u32(source_id)?;
+            let mut names: BTreeSet<String> =
+                self.caller_row_streams(source_id)?.into_iter().collect();
+            self.with(|c| {
+                for (s, k, n) in c.bounds.keys() {
+                    if *s == id && *k == super::v6::ops::BOUND_CALLER_ROWS {
+                        names.insert(n.clone());
+                    }
                 }
-            }
-        })?;
-        Ok(names.into_iter().collect())
+            })?;
+            Ok(names.into_iter().collect())
+        })
     }
+}
+
+/// `(ts, ref)` of a name's caller rows in `catalog` with `start <= ts <=
+/// end`, in read order: by `ts`, then file order, operation order and row
+/// order (FORMAT-v6.md §5.2). Each run's rows are read from its record's
+/// meta in `bytes`.
+fn caller_refs(
+    catalog: &Catalog,
+    bytes: &dyn ReadAt,
+    what: &str,
+    source_id: u32,
+    name: &str,
+    start: i64,
+    end: i64,
+) -> Result<Vec<(i64, Ref)>> {
+    let runs: Vec<CallerRun> = catalog
+        .sources
+        .get(&source_id)
+        .and_then(|s| s.caller.get(name))
+        .map(|n| {
+            n.runs
+                .iter()
+                .filter(|r| r.last_ts >= start && r.first_ts <= end)
+                .copied()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for run in runs {
+        for (ts, r) in run_rows(bytes, what, &run)? {
+            if ts >= start && ts <= end && run.reads(ts) {
+                out.push((ts, r));
+            }
+        }
+    }
+    // Stable: rows at one ts keep file, operation and row order.
+    out.sort_by_key(|r| r.0);
+    Ok(out)
 }
 
 fn empty_span() -> Span {
