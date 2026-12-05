@@ -98,19 +98,19 @@ impl Drop for Counted {
         if let Some(key) = self.key {
             let t = table::get();
             let mut map = table::lock(t);
-            let mut parked = Vec::new();
             if let Some(e) = map.get_mut(&key) {
                 e.count = e.count.saturating_sub(1);
                 if e.count == 0 {
-                    parked = std::mem::take(&mut e.parked);
+                    // No dendro descriptor on the file is counted now, so no
+                    // SQLite connection of this process's dendro holds a
+                    // lock these closes would release. Closed under the
+                    // table's lock, so that no opener can count itself and
+                    // take a SQLite lock before they are closed.
+                    e.parked.clear();
                 }
             }
             table::tidy(&mut map, key);
             drop(map);
-            // Closed outside the table's lock: no dendro descriptor on the
-            // file is counted now, so no SQLite connection of this
-            // process's dendro holds a lock these closes would release.
-            drop(parked);
             t.changed.notify_all();
         }
     }
