@@ -1712,11 +1712,14 @@ which §15 case (m) tests:
    any other SQLite connection has the file open: a writer older than
    0.8.0, which takes no `-lock`, and any reader, including another
    process's `Archive::open` conversion.
-5. Create `<resolved>.dendro-convert-<16 hex>` with `O_CREAT | O_EXCL` and
-   take the writer lock on it (§8.1). Write the copy and compare it. Give it
-   the source's mode bits, owner and group (`fchmod`, `fchown`); if `fchown`
-   is refused, fail and remove the file, so a conversion never changes who
-   owns an archive. Sync it.
+5. Create `<resolved>.dendro-convert-<16 hex>` with `O_CREAT | O_EXCL`,
+   mode 0600, and take the writer lock on it (§8.1). Write the copy and
+   compare it. Give it the source's owner and group, then its mode bits
+   (`fchown`, then `fchmod`): in that order the copy is never readable
+   under the source's mode by the group it was created with, and `fchown`,
+   which clears setuid and setgid bits, runs before `fchmod` sets them. If
+   either is refused, fail and remove the file, so a conversion never
+   changes who owns an archive. Sync it.
 6. Stamp the source as converted. Set
    `PRAGMA user_version` to 1000 plus the source's schema version (1004 or
    1005) in the open transaction and commit it. For a WAL source, then run

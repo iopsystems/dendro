@@ -230,9 +230,36 @@ fn remove_stale_copies(resolved: &Path) {
         if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let p = entry.path();
-        let Ok(f) = OpenOptions::new().read(true).write(true).open(&p) else {
+        // Only a regular file: a FIFO or a symlink under the name could
+        // block the open below while this process holds `-lock`.
+        // `DirEntry::file_type` does not follow symlinks, and the opens
+        // pass `O_NOFOLLOW | O_NONBLOCK` for a name replaced in between.
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
+        }
+        let p = entry.path();
+        // Read-write, or read-only when this process may read the copy but
+        // not write it: a copy owned by someone else that step 5 gave the
+        // source's mode (0644, say) before the source's mode or owner
+        // changed. On a local filesystem a lock needs no write access; on
+        // Linux NFS an exclusive `flock` does, hence read-write first.
+        let open = |write: bool| {
+            let mut o = OpenOptions::new();
+            o.read(true).write(write);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            o.open(&p)
+        };
+        let f = match open(true) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => match open(false) {
+                Ok(f) => f,
+                Err(_) => continue,
+            },
+            Err(_) => continue,
         };
         if sys::try_lock(&f).unwrap_or(false) {
             let _ = std::fs::remove_file(&p);
@@ -240,12 +267,15 @@ fn remove_stale_copies(resolved: &Path) {
     }
 }
 
-/// Give the copy the source's mode bits, owner and group (step 5). A
-/// refused `fchown` fails the conversion, so it never changes who owns an
-/// archive.
+/// Give the copy the source's owner and group, then its mode bits (step
+/// 5). The owner goes first so the copy is never readable under the
+/// source's mode by the group it was created with, and so `fchown`, which
+/// clears the setuid bit and a group-executable setgid bit, runs before
+/// `fchmod` sets them. A refused `fchown` fails the conversion, so it
+/// never changes who owns an archive. So does a refused `fchmod`, which a
+/// process that may give a file away (`CAP_CHOWN`) but not change the mode
+/// of a file it does not own (`CAP_FOWNER`) meets.
 fn give_ownership(file: &File, meta: &std::fs::Metadata, tmp: &Path) -> Result<()> {
-    file.set_permissions(meta.permissions())
-        .map_err(io(tmp, "set the mode of"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -260,5 +290,7 @@ fn give_ownership(file: &File, meta: &std::fs::Metadata, tmp: &Path) -> Result<(
             }
         }
     }
+    file.set_permissions(meta.permissions())
+        .map_err(io(tmp, "set the mode of"))?;
     Ok(())
 }

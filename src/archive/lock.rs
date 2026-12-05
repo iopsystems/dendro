@@ -53,8 +53,9 @@ impl WriterLock {
         let io =
             |e: std::io::Error| Error::Message(format!("failed to lock {}: {e}", lock.display()));
         // Read-write so the file can be created; read-only when it exists and
-        // this process may not write it (another user made it). A lock needs
-        // only a descriptor, not write access.
+        // this process may not write it (another user made it). On a local
+        // filesystem a lock needs only a descriptor, not write access; on
+        // Linux NFS an exclusive `flock` needs a descriptor open for writing.
         let file = match OpenOptions::new()
             .read(true)
             .write(true)

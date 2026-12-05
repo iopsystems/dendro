@@ -579,3 +579,43 @@ fn the_cache_reuses_a_copy_only_in_the_directory_it_was_written_to() {
     drop(Archive::open_converting_in(&path, y.path()).unwrap());
     assert_eq!(conversions(&path) - start, 2, "the open in y");
 }
+
+/// Step 3 removes a copy a killed conversion left, including one this
+/// process may read but not write, keeps one whose lock is held, and
+/// skips a FIFO under the name rather than blocking on it.
+#[cfg(unix)]
+#[test]
+fn step_3_removes_unlocked_stale_copies_and_keeps_a_locked_one() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root opens a 0400 file for writing, so the case would not arise.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.dendro");
+    v5_file(&path);
+    let stale = dir.path().join("v5.dendro.dendro-convert-0123456789abcdef");
+    let held = dir.path().join("v5.dendro.dendro-convert-fedcba9876543210");
+    std::fs::write(&stale, b"x").unwrap();
+    std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o400)).unwrap();
+    std::fs::write(&held, b"x").unwrap();
+    let lock = std::fs::File::open(&held).unwrap();
+    lock.try_lock().unwrap();
+    let fifo = dir.path().join("v5.dendro.dendro-convert-00000000000000ff");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o400) }, 0);
+    let p = path.clone();
+    let t = std::thread::spawn(move || ArchiveMut::open(&p).map(drop));
+    let start = std::time::Instant::now();
+    while !t.is_finished() && start.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(t.is_finished(), "the open blocked on the FIFO");
+    t.join().unwrap().unwrap();
+    assert!(!stale.exists(), "the unlocked copy was kept");
+    assert!(held.exists(), "the locked copy was removed");
+    assert!(fifo.exists(), "the FIFO was removed");
+    drop(lock);
+}
