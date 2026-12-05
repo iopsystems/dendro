@@ -377,6 +377,19 @@ impl Space {
         s
     }
 
+    /// The state of a file holding only its header, as a rebase starts one
+    /// (§10.6 step 2).
+    pub(crate) fn header_only(block: u64, header_len: u64) -> Space {
+        let mut s = Space::empty(block, super::record::HEADER_OFFSET + header_len);
+        s.add(Added {
+            offset: super::record::HEADER_OFFSET,
+            len: header_len,
+            kind: Kind::Header as u8,
+            keep: true,
+        });
+        s
+    }
+
     fn empty(block: u64, end: u64) -> Space {
         Space {
             block,
@@ -638,11 +651,6 @@ impl Space {
         self.gone.whole()
     }
 
-    /// Bytes of the records not dead and not awaiting an index.
-    pub(crate) fn live_bytes(&self) -> u64 {
-        self.live_bytes
-    }
-
     pub(crate) fn punched_bytes(&self) -> u64 {
         self.punched
     }
@@ -740,30 +748,7 @@ pub(crate) fn walk<R: ReadAt + ?Sized>(r: &R, from: u64, end: u64) -> std::io::R
         }
         let lo = at;
         let mut parts = Vec::new();
-        let mut p = at;
-        let found = loop {
-            let d = r.data_from(p)?.min(end);
-            let d = d.next_multiple_of(8).min(end).max(p);
-            if d > p {
-                parts.push((p, d, true));
-                p = d;
-            }
-            if p >= end {
-                break None;
-            }
-            match scan(r, p, end, last)? {
-                Some(f) => {
-                    if f.offset > p {
-                        parts.push((p, f.offset, false));
-                    }
-                    break Some(f);
-                }
-                None => {
-                    parts.push((p, end, false));
-                    break None;
-                }
-            }
-        };
+        let found = scan(r, at, end, last, &mut parts)?;
         let hi = found.as_ref().map_or(end, |f| f.offset);
         out.gaps.push(Gap { lo, hi, parts });
         match found {
@@ -778,19 +763,31 @@ pub(crate) fn walk<R: ReadAt + ?Sized>(r: &R, from: u64, end: u64) -> std::io::R
     Ok(out)
 }
 
-/// The first 8-aligned offset after `from` (or at it, when `from` is not
-/// where the walk failed) holding a record that frames and is numbered
-/// above `last`.
+/// The first 8-aligned offset at or after `from` holding a record that
+/// frames and is numbered above `last`, stepping over holes. Each byte range
+/// it passes is pushed to `parts`: `true` for a hole, `false` for bytes.
 fn scan<R: ReadAt + ?Sized>(
     r: &R,
     from: u64,
     end: u64,
     last: Option<u64>,
+    parts: &mut Vec<(u64, u64, bool)>,
 ) -> std::io::Result<Option<Framed>> {
     let sync = SYNC.to_le_bytes();
-    let mut at = from.next_multiple_of(8);
+    let mut at = from.next_multiple_of(8).min(end);
+    let mut bytes_from = from;
     let mut buf = vec![0u8; SCAN_CHUNK];
     while at < end {
+        let d = r.data_from(at)?.next_multiple_of(8).min(end).max(at);
+        if d > at {
+            if at > bytes_from {
+                parts.push((bytes_from, at, false));
+            }
+            parts.push((at, d, true));
+            at = d;
+            bytes_from = d;
+            continue;
+        }
         let n = usize::try_from((end - at).min(SCAN_CHUNK as u64)).expect("at most a chunk");
         r.read_exact_at(&mut buf[..n], at)?;
         let mut i = 0;
@@ -799,6 +796,9 @@ fn scan<R: ReadAt + ?Sized>(
                 let off = at + i as u64;
                 if let Some(f) = read_framed(r, off, end)? {
                     if last.is_none_or(|l| f.head.number > l) {
+                        if off > bytes_from {
+                            parts.push((bytes_from, off, false));
+                        }
                         return Ok(Some(f));
                     }
                 }
@@ -806,6 +806,9 @@ fn scan<R: ReadAt + ?Sized>(
             i += 8;
         }
         at += n as u64;
+    }
+    if end > bytes_from {
+        parts.push((bytes_from, end, false));
     }
     Ok(None)
 }

@@ -419,6 +419,60 @@ impl std::fmt::Display for Problem {
     }
 }
 
+/// A writing handle's space accounting (FORMAT-v6.md §10.7), as of the
+/// last step: after the punching that followed the last durable record.
+/// See [`ArchiveMut::space_stats`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+/// Fields are added without a major version; construct one only by
+/// asking dendro for it.
+#[non_exhaustive]
+pub struct SpaceStats {
+    /// The file's length (`st_size`). Punching frees blocks, not length.
+    pub apparent_bytes: u64,
+    /// Bytes allocated to the file (`st_blocks` × 512), preallocation
+    /// included; `None` where the platform does not report it, and for an
+    /// archive in memory.
+    pub allocated_bytes: Option<u64>,
+    /// Bytes of records that are not dead and not awaiting an index.
+    pub live_bytes: u64,
+    /// Of `live_bytes`, the records live only because they hold a live row.
+    pub wal_record_bytes: u64,
+    /// The newest row timestamp in the oldest of those records, in row
+    /// time; `None` when there is none.
+    pub oldest_wal_record_ts: Option<i64>,
+    /// Records dead except that no durable index follows them yet, or that
+    /// the newest durable index still lists them in `LiveRecords`.
+    pub awaiting_index_bytes: u64,
+    /// Dead bytes not yet punched, the partial blocks at the ends of
+    /// punched runs included.
+    pub dead_bytes: u64,
+    /// Bytes punched. For a file opened by this handle, what the filesystem
+    /// reported as holes at the open, plus what this handle punched.
+    pub punched_bytes: u64,
+    /// Bytes of whole filesystem blocks inside runs of records that are
+    /// dead or awaiting an index, not yet punched: what the punch after the
+    /// next index frees.
+    pub punchable_bytes: u64,
+    /// Zero when the most recent record is an index whose punch has run;
+    /// otherwise how much the most recent record raised `punchable_bytes`.
+    pub last_commit_punchable_increase: u64,
+    /// The filesystem block a punch rounds to.
+    pub block_size: u64,
+    /// Preallocations the filesystem refused as unsupported, on this
+    /// handle. The writer then appends without preallocating.
+    pub preallocations_refused: u64,
+    /// Punches the filesystem refused as unsupported, on this handle. The
+    /// writer then punches nothing more and relies on the rebase.
+    pub punches_refused: u64,
+    /// Rebases this handle ran.
+    pub rebases: u64,
+    /// Rebases at close whose conditions held and that did not finish,
+    /// with the reason for the last one.
+    pub rebases_skipped: u64,
+    /// Why the last rebase at close was skipped.
+    pub last_rebase_skipped: Option<String>,
+}
+
 /// The archive file's size in pages. See [`Archive::page_stats`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Fields are added without a major version; construct one only by

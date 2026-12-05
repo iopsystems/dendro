@@ -36,7 +36,7 @@ use crate::error::{Error, Result};
 /// `Commit` record followed by a sync (§7). Dropping the handle writes an
 /// `Index` and a `Closed` record (§4.4).
 pub struct ArchiveMut {
-    db: Archive,
+    pub(super) db: Archive,
     /// Committed records. See [`ArchiveMut::commits`].
     #[cfg(any(test, feature = "test-support"))]
     commits: std::cell::Cell<u64>,
@@ -57,12 +57,11 @@ impl std::fmt::Debug for ArchiveMut {
 
 impl Drop for ArchiveMut {
     /// Close cleanly (FORMAT-v6.md §4.4): an `Index`, then `Closed`, then a
-    /// full sync. A failure here is not reported; the archive's log is
-    /// whole without them.
+    /// full sync, after the rebase at close when its conditions hold
+    /// (§10.6). A failure here is not reported; the archive's log is whole
+    /// without them.
     fn drop(&mut self) {
-        if let State::Writer(w) = &mut *self.db.state.borrow_mut() {
-            let _ = w.close_in_place();
-        }
+        self.close_with_rebase();
     }
 }
 
@@ -73,6 +72,7 @@ fn no_source(source_id: i64) -> Error {
 impl ArchiveMut {
     fn wrap(mut w: LogWriter) -> ArchiveMut {
         w.mark_synced_commits();
+        w.space_stats_from_env();
         let what = w.path().display().to_string();
         ArchiveMut {
             db: Archive::from_state(what, State::Writer(Box::new(w))),

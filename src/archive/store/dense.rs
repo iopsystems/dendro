@@ -47,7 +47,7 @@ impl Batcher<'_> {
 }
 
 /// Write the view's content into `w`.
-fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
+pub(super) fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
     db.read_snapshot(|db| {
         let catalog: Catalog = db.state.borrow().catalog().clone();
         let mut b = Batcher {

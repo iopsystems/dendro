@@ -293,6 +293,22 @@ pub(crate) struct LogWriter {
     /// A commit after this instant fails: the rebase at close stops at its
     /// deadline (§10.6).
     deadline: Option<Instant>,
+    /// Where `DENDRO_SPACE_STATS=1` sends its lines, if it was set.
+    stats_out: Option<StatsOut>,
+}
+
+/// How often a writer with `DENDRO_SPACE_STATS=1` appends a line.
+const STATS_EVERY: Duration = Duration::from_secs(600);
+
+/// The space-stats lines of Gate 2's criterion S2: with the environment
+/// variable `DENDRO_SPACE_STATS=1`, a writing handle on a file appends one
+/// JSON line of §10.7's fields to `<path>.space-stats` every
+/// [`STATS_EVERY`], at a step boundary, and one when it closes. This is
+/// measurement instrumentation, not part of the format.
+#[derive(Debug, Clone)]
+struct StatsOut {
+    path: PathBuf,
+    last: Option<Instant>,
 }
 
 impl LogWriter {
@@ -454,7 +470,289 @@ impl LogWriter {
             carry_floor: space::CARRY_FLOOR,
             carrying: false,
             deadline: None,
+            stats_out: None,
         }
+    }
+
+    /// Start a rebase of the archive at `path`, whose header is `from`
+    /// (§10.6 steps 1 and 2): create `<path>.dendro-rebase` with
+    /// `O_CREAT | O_EXCL`, lock it, and write the magic and a `Header` with
+    /// a new `file_uuid`, `rebased_from` set to `from`'s and `from`'s
+    /// `lineage_uuid`. A leftover whose lock can be taken is a killed
+    /// rebase's and is removed first; one whose lock is held is another
+    /// rebase's, and this one is refused with [`Error::InUse`].
+    pub(crate) fn create_rebase(
+        path: &Path,
+        from: &HeaderMeta,
+        faults: Faults,
+    ) -> Result<LogWriter> {
+        let tmp = rebase_path(path);
+        for _ in 0..2 {
+            let file = match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let held = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&tmp)
+                        .map_err(io(&tmp, "open"))?;
+                    if !sys::try_lock(&held).map_err(io(&tmp, "lock"))? {
+                        return Err(Error::InUse {
+                            what: tmp.display().to_string(),
+                        });
+                    }
+                    sys::remove(&tmp, &faults).map_err(io(&tmp, "remove"))?;
+                    continue;
+                }
+                Err(e) => return Err(io(&tmp, "create")(e)),
+            };
+            if !sys::try_lock(&file).map_err(io(&tmp, "lock"))? {
+                return Err(Error::InUse {
+                    what: tmp.display().to_string(),
+                });
+            }
+            let file_uuid: FileId = random_bytes()?;
+            let header = HeaderMeta {
+                format_version: FORMAT_VERSION,
+                file_uuid,
+                rebased_from: Some(from.file_uuid),
+                lineage_uuid: from.lineage_uuid,
+                created_wall_ns: now_ns(),
+                created_by: format!("dendro {}", env!("CARGO_PKG_VERSION")),
+            };
+            let mut head = MAGIC.to_vec();
+            head.extend(encode(Kind::Header as u8, 0, 0, &header.encode(), &[]));
+            let header_len = head.len() as u64 - HEADER_OFFSET;
+            let block = sys::block_size(&file);
+            let mut w = LogWriter {
+                media: Media::File(file),
+                path: tmp.clone(),
+                faults,
+                header,
+                catalog: Catalog::new(file_uuid),
+                end: 0,
+                next_number: 1,
+                newest_index: 0,
+                last_index_len: 0,
+                since_index_records: 0,
+                since_index_bytes: 0,
+                last_full_sync: monotonic_now(),
+                sync_markers: false,
+                marker_due: false,
+                unsynced: true,
+                torn_tail: false,
+                closed: false,
+                space: Some(Space::header_only(block, header_len)),
+                carry_floor: space::CARRY_FLOOR,
+                // A copy restates live rows; it never carries them.
+                carrying: true,
+                deadline: None,
+                stats_out: None,
+            };
+            w.media
+                .write_at(&w.faults, &head, 0)
+                .map_err(io(&tmp, "write"))?;
+            w.end = head.len() as u64;
+            return Ok(w);
+        }
+        Err(Error::InUse {
+            what: tmp.display().to_string(),
+        })
+    }
+
+    /// Finish a rebase (§10.6 steps 2 and 3): an `Index`, and `Closed` when
+    /// `closing`; the mode bits (and owner, where permitted) of `path`; a
+    /// full sync; the rename over `path`; a sync of the directory. From
+    /// then on this handle is the writer of `path`. An error before the
+    /// rename leaves `path` as it was and the temporary file in place; the
+    /// caller removes it.
+    pub(crate) fn finish_rebase(&mut self, path: &Path, closing: bool) -> Result<()> {
+        let tmp = self.path.clone();
+        if closing {
+            self.close_in_place()?;
+        } else {
+            self.write_index()?;
+            self.media
+                .sync(&self.faults, Durability::Full)
+                .map_err(io(&tmp, "sync"))?;
+            self.last_full_sync = monotonic_now();
+            self.unsynced = false;
+        }
+        if let (Media::File(f), Ok(meta)) = (&self.media, std::fs::metadata(path)) {
+            let _ = f.set_permissions(meta.permissions());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                // Permitted only to root or to an owner already in the
+                // group; a refusal keeps this process's owner.
+                let _ = std::os::unix::fs::fchown(f, Some(meta.uid()), Some(meta.gid()));
+            }
+        }
+        sys::rename_replace(&tmp, path, &self.faults).map_err(io(&tmp, "rename"))?;
+        self.path = path.to_path_buf();
+        sys::sync_dir(path, &self.faults).map_err(io(path, "sync the directory of"))?;
+        self.carrying = false;
+        Ok(())
+    }
+
+    /// §10.6 step 4: append `Superseded`, naming the file renamed over this
+    /// one, and sync. A reader still on this file then reopens by path.
+    /// Nothing is written after it.
+    pub(crate) fn supersede(&mut self, new_file_uuid: &FileId) -> Result<()> {
+        self.closed = true;
+        let record = encode(
+            Kind::Superseded as u8,
+            self.next_number,
+            self.newest_index,
+            &encode_superseded(new_file_uuid),
+            &[],
+        );
+        self.append(&record)
+    }
+
+    /// The fault hook this handle's calls pass through.
+    pub(crate) fn faults(&self) -> &Faults {
+        &self.faults
+    }
+
+    /// Fail any commit after `at` (the rebase at close, §10.6).
+    pub(crate) fn set_deadline(&mut self, at: Option<Instant>) {
+        self.deadline = at;
+    }
+
+    /// Whether the archive is on a file (not in memory).
+    pub(crate) fn on_file(&self) -> bool {
+        matches!(self.media, Media::File(_))
+    }
+
+    /// Carry the counts of refused calls and rebases, and the space-stats
+    /// output, from the handle this one replaces.
+    pub(crate) fn take_counts(&mut self, from: &LogWriter) {
+        if let (Some(sp), Some(old)) = (&mut self.space, &from.space) {
+            sp.counts = old.counts.clone();
+        }
+        self.stats_out = from.stats_out.clone();
+    }
+
+    /// §10.7: the file's apparent and allocated bytes, and the space state
+    /// (`None` for an archive in memory).
+    pub(crate) fn space_report(&self) -> Result<(u64, Option<u64>, Option<space::Stats>)> {
+        let apparent = self.media.len_now().map_err(io(&self.path, "stat"))?;
+        let allocated = match &self.media {
+            Media::File(f) => sys::allocated_bytes(f).map_err(io(&self.path, "stat"))?,
+            Media::Memory(_) => None,
+        };
+        Ok((
+            apparent,
+            allocated,
+            self.space.as_ref().map(|s| s.stats(&self.catalog)),
+        ))
+    }
+
+    /// Turn on the space-stats lines when `DENDRO_SPACE_STATS=1` is set and
+    /// the archive is a file.
+    pub(crate) fn space_stats_from_env(&mut self) {
+        if !self.on_file() || std::env::var_os("DENDRO_SPACE_STATS").is_none_or(|v| v != "1") {
+            return;
+        }
+        let mut p = self.path.as_os_str().to_os_string();
+        p.push(".space-stats");
+        self.stats_out = Some(StatsOut {
+            path: PathBuf::from(p),
+            last: monotonic_now(),
+        });
+    }
+
+    /// Append a space-stats line when one is due.
+    fn stats_if_due(&mut self) {
+        let due = self
+            .stats_out
+            .as_ref()
+            .is_some_and(|o| o.last.is_none_or(|t| t.elapsed() >= STATS_EVERY));
+        if due {
+            self.write_stats_line("");
+        }
+    }
+
+    /// Append one space-stats line, with `extra` (`,"key":value` pairs)
+    /// after the fields of §10.7. Best effort: a failure loses the line.
+    pub(crate) fn write_stats_line(&mut self, extra: &str) {
+        let Some(out) = &self.stats_out else { return };
+        let path = out.path.clone();
+        let Ok((apparent, allocated, Some(st))) = self.space_report() else {
+            return;
+        };
+        let newest_ts = self
+            .catalog
+            .sources
+            .values()
+            .flat_map(|s| s.streams.values())
+            .filter_map(|st| {
+                let live = st.live.keys().next_back().copied();
+                let seg = st.segments.values().map(|g| g.last_ts).max();
+                live.max(seg)
+            })
+            .max();
+        let opt = |v: Option<i64>| v.map_or("null".to_string(), |v| v.to_string());
+        let wall_ms = now_ns() / 1_000_000;
+        let line = format!(
+            "{{\"wall_ms\":{wall_ms},\"format\":6,\"apparent_bytes\":{apparent},\
+             \"allocated_bytes\":{},\"live_bytes\":{},\"wal_record_bytes\":{},\
+             \"oldest_wal_record_ts\":{},\"awaiting_index_bytes\":{},\"dead_bytes\":{},\
+             \"punched_bytes\":{},\"punchable_bytes\":{},\
+             \"last_commit_punchable_increase\":{},\"preallocations_refused\":{},\
+             \"punches_refused\":{},\"rebases\":{},\"rebases_skipped\":{},\
+             \"newest_ts\":{}{extra}}}\n",
+            allocated.map_or("null".to_string(), |a| a.to_string()),
+            st.live_bytes,
+            st.wal_record_bytes,
+            opt(st.oldest_wal_record_ts),
+            st.awaiting_index_bytes,
+            st.dead_bytes,
+            st.punched_bytes,
+            st.punchable_bytes,
+            st.last_commit_punchable_increase,
+            st.counts.preallocations_refused,
+            st.counts.punches_refused,
+            st.counts.rebases,
+            st.counts.rebases_skipped,
+            opt(newest_ts),
+        );
+        let written = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+        if written.is_ok() {
+            if let Some(o) = &mut self.stats_out {
+                o.last = monotonic_now();
+            }
+        }
+    }
+
+    /// The counts of §10.7, to update.
+    pub(crate) fn counts_mut(&mut self) -> Option<&mut space::Counts> {
+        self.space.as_mut().map(|s| &mut s.counts)
+    }
+
+    /// §10.6's test at close: every source complete, and punched bytes at
+    /// least a quarter of the apparent size.
+    pub(crate) fn rebase_due_at_close(&self) -> bool {
+        let (Media::File(f), Some(sp)) = (&self.media, &self.space) else {
+            return false;
+        };
+        let Ok(apparent) = f.len_now() else {
+            return false;
+        };
+        !self.closed
+            && self.catalog.sources.values().all(|s| s.complete)
+            && sp.punched_bytes().saturating_mul(4) >= apparent
+            && sp.punched_bytes() > 0
     }
 
     /// A new archive in a growable buffer (§11.2): no file, no lock, no
@@ -562,6 +860,7 @@ impl LogWriter {
             carry_floor: space::CARRY_FLOOR,
             carrying: false,
             deadline: None,
+            stats_out: None,
         }
     }
 
@@ -723,6 +1022,7 @@ impl LogWriter {
         if self.sync_markers && self.marker_due {
             self.mark_synced();
         }
+        self.stats_if_due();
         Ok(())
     }
 
@@ -980,6 +1280,7 @@ impl LogWriter {
             self.last_full_sync = monotonic_now();
             self.unsynced = false;
         }
+        self.stats_if_due();
         Ok(())
     }
 

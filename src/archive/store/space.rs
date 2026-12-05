@@ -1,0 +1,206 @@
+//! Space on a writing handle (FORMAT-v6.md §10): the rebase (§10.6), on
+//! request and at close, and `space_stats` (§10.7).
+
+use std::time::{Duration, Instant};
+
+use super::super::types::SpaceStats;
+use super::super::v6::sys;
+use super::super::v6::writer::{rebase_path, LogWriter};
+use super::{dense, ArchiveMut, State};
+use crate::error::{Error, Result};
+
+/// §10.6: how long the rebase at close may run before it is abandoned and
+/// the archive closed as it is.
+pub(crate) const REBASE_AT_CLOSE_BUDGET: Duration = Duration::from_secs(5);
+
+/// What a rebase did, for the close line of `DENDRO_SPACE_STATS`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RebaseRun {
+    /// The live bytes of the file it replaced.
+    live_bytes: u64,
+    /// The length of the file it wrote.
+    copied_bytes: u64,
+    took: Duration,
+}
+
+impl ArchiveMut {
+    /// Rewrite the archive densely (FORMAT-v6.md §10.6): its live content
+    /// goes to `<path>.dendro-rebase`, under this handle's writer lock and
+    /// the new file's own, which is synced and renamed over the archive.
+    /// The old file then gets a `Superseded` record, so a reader still on
+    /// it reopens by path. The new file keeps the archive's
+    /// `lineage_uuid`, has a new `file_uuid`, and names the old one in
+    /// `rebased_from`. Its apparent size is its live content: every punched
+    /// hole and dead record is gone.
+    ///
+    /// A failure before the rename leaves the archive as it was and removes
+    /// the temporary file. A `<path>.dendro-rebase` whose lock is held is
+    /// another rebase's, and this one fails with [`Error::InUse`].
+    ///
+    /// An archive in memory has no file to rebase; this returns an error.
+    pub fn rebase(&mut self) -> Result<()> {
+        self.rebase_with(false, None).map(|_| ())
+    }
+
+    /// The rebase, writing `Closed` after the index when `closing`, and
+    /// abandoned at the first commit after `deadline`.
+    pub(super) fn rebase_with(
+        &mut self,
+        closing: bool,
+        deadline: Option<Instant>,
+    ) -> Result<RebaseRun> {
+        let (path, header, faults, live_bytes) = {
+            let state = self.db.state.borrow();
+            let State::Writer(w) = &*state else {
+                unreachable!("an ArchiveMut holds a writer");
+            };
+            if !w.on_file() {
+                return Err(Error::Message(
+                    "an archive in memory has no file to rebase".into(),
+                ));
+            }
+            let live = w
+                .space_report()?
+                .2
+                .map_or(0, |s| s.live_bytes + s.awaiting_index_bytes);
+            (
+                w.path().to_path_buf(),
+                w.header().clone(),
+                w.faults().clone(),
+                live,
+            )
+        };
+        // Read only on a file: `Instant::now` panics on wasm32-unknown-unknown.
+        let started = Instant::now();
+        let mut nw = LogWriter::create_rebase(&path, &header, faults.clone())?;
+        nw.set_deadline(deadline);
+        let written = dense::copy(&self.db, &mut nw).and_then(|()| {
+            nw.set_deadline(None);
+            nw.finish_rebase(&path, closing)
+        });
+        let renamed = nw.path() == path;
+        if !renamed {
+            // Not yet renamed: the archive is as it was. A crash fault
+            // refuses the removal, as a kill would leave the file.
+            let _ = sys::remove(&rebase_path(&path), &faults);
+            return Err(written.err().unwrap_or_else(|| {
+                Error::Message(format!("{}: the rebase did not rename", path.display()))
+            }));
+        }
+        let copied_bytes = nw.end();
+        let new_uuid = nw.header().file_uuid;
+        nw.mark_synced_commits();
+        let mut state = self.db.state.borrow_mut();
+        let State::Writer(w) = &mut *state else {
+            unreachable!("an ArchiveMut holds a writer");
+        };
+        nw.take_counts(w);
+        if let Some(c) = nw.counts_mut() {
+            c.rebases += 1;
+        }
+        let mut old = std::mem::replace(w, Box::new(nw));
+        drop(state);
+        match written {
+            Ok(()) => {
+                // Step 4. A failure leaves readers of the old file on a
+                // complete archive that never tells them to reopen.
+                let _ = old.supersede(&new_uuid);
+                Ok(RebaseRun {
+                    live_bytes,
+                    copied_bytes,
+                    took: started.elapsed(),
+                })
+            }
+            // The directory sync after the rename failed: the rename may
+            // not survive a power loss, and an old file ending in
+            // `Superseded` would then refuse every writer (§8.1). So the
+            // old file gets nothing, and the error is reported.
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Close: the rebase at close when its conditions hold (§10.6), then
+    /// an `Index`, `Closed` and a full sync (§4.4), then the close line of
+    /// `DENDRO_SPACE_STATS`.
+    pub(super) fn close_with_rebase(&mut self) {
+        let due = matches!(&*self.db.state.borrow(), State::Writer(w) if w.rebase_due_at_close());
+        let mut outcome = String::from(",\"close\":true,\"rebase\":\"not due\"");
+        if due {
+            match self.rebase_with(true, Some(Instant::now() + REBASE_AT_CLOSE_BUDGET)) {
+                Ok(run) => {
+                    outcome = format!(
+                        ",\"close\":true,\"rebase\":\"ran\",\"rebase_live_bytes\":{},\
+                         \"rebase_copied_bytes\":{},\"rebase_ms\":{}",
+                        run.live_bytes,
+                        run.copied_bytes,
+                        run.took.as_millis()
+                    );
+                }
+                Err(e) => {
+                    let reason = e.to_string();
+                    if let State::Writer(w) = &mut *self.db.state.borrow_mut() {
+                        if let Some(c) = w.counts_mut() {
+                            c.rebases_skipped += 1;
+                            c.last_rebase_skipped = Some(reason.clone());
+                        }
+                    }
+                    outcome = format!(
+                        ",\"close\":true,\"rebase\":\"skipped\",\"rebase_reason\":{}",
+                        json_string(&reason)
+                    );
+                }
+            }
+        }
+        if let State::Writer(w) = &mut *self.db.state.borrow_mut() {
+            let _ = w.close_in_place();
+            w.write_stats_line(&outcome);
+        }
+    }
+
+    /// The writer's space accounting (FORMAT-v6.md §10.7): apparent and
+    /// allocated bytes, live, awaiting, dead, punched and punchable bytes,
+    /// and the counts of refused calls and rebases. Reported between
+    /// steps: after the punching that followed the last durable record.
+    pub fn space_stats(&self) -> Result<SpaceStats> {
+        let state = self.db.state.borrow();
+        let State::Writer(w) = &*state else {
+            unreachable!("an ArchiveMut holds a writer");
+        };
+        let (apparent, allocated, st) = w.space_report()?;
+        let st = st.unwrap_or_else(|| super::super::v6::space::Stats {
+            live_bytes: apparent,
+            wal_record_bytes: 0,
+            oldest_wal_record_ts: None,
+            awaiting_index_bytes: 0,
+            dead_bytes: 0,
+            punched_bytes: 0,
+            punchable_bytes: 0,
+            last_commit_punchable_increase: 0,
+            block: 0,
+            counts: Default::default(),
+        });
+        Ok(SpaceStats {
+            apparent_bytes: apparent,
+            allocated_bytes: allocated,
+            live_bytes: st.live_bytes,
+            wal_record_bytes: st.wal_record_bytes,
+            oldest_wal_record_ts: st.oldest_wal_record_ts,
+            awaiting_index_bytes: st.awaiting_index_bytes,
+            dead_bytes: st.dead_bytes,
+            punched_bytes: st.punched_bytes,
+            punchable_bytes: st.punchable_bytes,
+            last_commit_punchable_increase: st.last_commit_punchable_increase,
+            block_size: st.block,
+            preallocations_refused: st.counts.preallocations_refused,
+            punches_refused: st.counts.punches_refused,
+            rebases: st.counts.rebases,
+            rebases_skipped: st.counts.rebases_skipped,
+            last_rebase_skipped: st.counts.last_rebase_skipped,
+        })
+    }
+}
+
+/// `s` as a JSON string.
+fn json_string(s: &str) -> String {
+    serde_json::Value::String(s.to_string()).to_string()
+}

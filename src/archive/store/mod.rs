@@ -32,6 +32,7 @@ mod documents;
 #[cfg(any(test, feature = "test-support"))]
 mod faults;
 mod mutate;
+mod space;
 mod verify;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -411,6 +412,10 @@ impl State {
 /// `Send`, not `Sync`: one thread at a time uses a handle.
 pub struct Archive {
     what: String,
+    /// The path a reader opened, which it reopens when its file is
+    /// superseded by a rebase (§10.6, §12.1); `None` for an image in memory
+    /// and a writing handle.
+    path: Option<std::path::PathBuf>,
     state: RefCell<State>,
     /// How many `read_snapshot` calls are running on this handle. While
     /// non-zero the view is not refreshed.
@@ -463,6 +468,7 @@ impl Archive {
     fn from_state(what: String, state: State) -> Archive {
         Archive {
             what,
+            path: None,
             state: RefCell::new(state),
             pinned: Cell::new(0),
             synced: RefCell::new(None),
@@ -484,7 +490,9 @@ impl Archive {
         let io = Io::File(file);
         let opened = log::open(&io, &what)?;
         let view = View::of(opened);
-        Ok(Self::from_state(what, State::Reader { io, view }))
+        let mut db = Self::from_state(what, State::Reader { io, view });
+        db.path = Some(path.to_path_buf());
+        Ok(db)
     }
 
     /// Open an archive image held in memory (FORMAT-v6.md §12.4): the same
@@ -510,11 +518,44 @@ impl Archive {
         if self.pinned.get() > 0 {
             return Ok(());
         }
-        let mut state = self.state.borrow_mut();
-        let State::Reader { io, view } = &mut *state else {
+        let superseded = {
+            let mut state = self.state.borrow_mut();
+            let State::Reader { io, view } = &mut *state else {
+                return Ok(());
+            };
+            refresh_view(io, view, &self.what, false)?;
+            view.last_kind == Kind::Superseded as u8
+        };
+        if superseded {
+            self.follow_rebase()?;
+        }
+        Ok(())
+    }
+
+    /// The file this reader holds ends in `Superseded`: a rebase renamed a
+    /// new file over the path (§10.6). Open the path again and read the new
+    /// file from here on. The synced view is dropped with the old file and
+    /// built again on its next use. A path that cannot be opened, or that
+    /// still names the superseded file, leaves the handle on the old file,
+    /// which holds a complete archive.
+    fn follow_rebase(&self) -> Result<()> {
+        let Some(path) = &self.path else {
             return Ok(());
         };
-        refresh_view(io, view, &self.what, false)
+        let Ok(file) = File::open(path) else {
+            return Ok(());
+        };
+        let io = Io::File(file);
+        let opened = log::open(&io, &self.what)?;
+        if opened.last_kind == Kind::Superseded as u8 {
+            return Ok(());
+        }
+        *self.state.borrow_mut() = State::Reader {
+            io,
+            view: View::of(opened),
+        };
+        *self.synced.borrow_mut() = None;
+        Ok(())
     }
 
     /// Apply the records after the view's end, up to the first that does
@@ -619,17 +660,35 @@ impl Archive {
     /// This handle's own view is put back afterwards; the synced view is
     /// kept beside it and brought forward on each call.
     pub(crate) fn read_synced<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        // Twice at most: a synced view that reaches `Superseded` follows the
+        // rebase to the path's new file (which replaces the handle's own
+        // view too, since its offsets name the old file) and is built again
+        // there.
+        for attempt in 0..2 {
+            let superseded = {
+                let mut state = self.state.borrow_mut();
+                let State::Reader { io, .. } = &mut *state else {
+                    drop(state);
+                    return self.read_snapshot(f);
+                };
+                let mut slot = self.synced.borrow_mut();
+                match slot.as_mut() {
+                    Some(s) => refresh_view(io, s, &self.what, true)?,
+                    None => *slot = Some(open_view(io, &self.what, true)?),
+                }
+                slot.as_ref().expect("set above").last_kind == Kind::Superseded as u8
+            };
+            if !superseded || attempt == 1 || self.pinned.get() > 0 {
+                break;
+            }
+            self.follow_rebase()?;
+        }
         {
             let mut state = self.state.borrow_mut();
-            let State::Reader { io, view } = &mut *state else {
-                drop(state);
-                return self.read_snapshot(f);
+            let State::Reader { view, .. } = &mut *state else {
+                unreachable!("a reader above");
             };
             let mut slot = self.synced.borrow_mut();
-            match slot.as_mut() {
-                Some(s) => refresh_view(io, s, &self.what, true)?,
-                None => *slot = Some(open_view(io, &self.what, true)?),
-            }
             std::mem::swap(view, slot.as_mut().expect("set above"));
         }
         struct Restore<'a>(&'a Archive);
