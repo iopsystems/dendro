@@ -626,6 +626,59 @@ fn a_reader_conversion_keeps_its_lock_while_other_threads_sniff() {
     assert_eq!(std::fs::read(&path).unwrap(), FIXTURE);
 }
 
+/// §15 (q): a reader conversion that starts while a `sniff` in another
+/// thread has the file open, with no reader yet, waits for that sniff to
+/// close its descriptor before its SQLite open. So the close releases no
+/// lock of the reader's, and another process's in-place conversion is
+/// refused with `InUse` while the reader is paused after its first
+/// segment. Letting the reader start without waiting for the sniff turns
+/// this red: the sniff's close drops the reader's lock and the other
+/// process converts the file under it.
+#[test]
+fn a_reader_conversion_waits_for_a_sniff_that_will_close_its_descriptor() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    std::fs::write(&path, FIXTURE).unwrap();
+
+    let opened = Arc::new(Barrier::new(2));
+    let close = Arc::new(Barrier::new(2));
+    let armed = Arc::new(AtomicBool::new(true));
+    let (o1, c1) = (opened.clone(), close.clone());
+    test_hooks::set(Point::TransientDescriptor, &path, move |_: &Path| {
+        if armed.swap(false, Ordering::SeqCst) {
+            o1.wait();
+            c1.wait();
+        }
+    });
+    let sniff_path = path.clone();
+    let sniffer = std::thread::spawn(move || sniff(&sniff_path).unwrap());
+    opened.wait();
+
+    let paused = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    let (p1, r1) = (paused.clone(), resume.clone());
+    test_hooks::set(Point::AfterFirstSegment, &path, move |_: &Path| {
+        p1.wait();
+        r1.wait();
+    });
+    let reader_path = path.clone();
+    let reader = std::thread::spawn(move || rows(&Archive::open(&reader_path).unwrap()));
+    // Without the wait, the reader opens its SQLite connection and pauses
+    // after its first segment in this time.
+    std::thread::sleep(Duration::from_millis(300));
+    close.wait();
+    assert_eq!(sniffer.join().unwrap(), Sniff::Stamped { version: 5 });
+    paused.wait();
+
+    assert_eq!(outcome(convert_open(&path, None)), "INUSE");
+
+    resume.wait();
+    assert!(!reader.join().unwrap().is_empty());
+    test_hooks::clear(&path);
+    assert_eq!(std::fs::read(&path).unwrap(), FIXTURE);
+}
+
 /// §15 (q) for `rewrite::copy_forward`: its read, paused after its first
 /// segment, holds its SQLite connection's lock on the source while this
 /// process's `sniff` and `ArchiveMut::open` open descriptors on it, so

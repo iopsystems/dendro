@@ -14,14 +14,18 @@
 //! SQLite read connection, from its open until the copy is compared, and
 //! marks itself as a reader of the entry for that time
 //! ([`Counted::reading`]). A dendro open that is done with its descriptor
-//! goes through [`Counted::with_file`]: while the file has a reader, the
-//! descriptor is kept in the entry (one read-only and one read-write, each
-//! reused by later calls) and closed when the last reader leaves; with no
-//! reader it is closed at once, and a reader that starts meanwhile waits for
-//! that close before its SQLite open. So no dendro close releases a
-//! reader's lock, and at most two descriptors per file stay open while it
-//! has a reader, plus one for each opener that opened its mode's first
-//! descriptor at the same moment as another.
+//! goes through [`Counted::with_file`]: while the file has a reader, or a
+//! reader waiting to start, the descriptor is kept in the entry (one
+//! read-only and one read-write, each reused by later calls) and closed
+//! when the last reader leaves and no call is using it; otherwise it is
+//! closed at once, and a reader that starts meanwhile waits for that close
+//! before its SQLite open. Openers that arrive while a reader waits keep
+//! their descriptors, so the wait ends once the openers already in flight
+//! close theirs. So no dendro close releases a reader's lock, and at most
+//! two descriptors per file stay open while it has a reader, plus one for
+//! each opener that opened its mode's first descriptor at the same moment
+//! as another. The caller's read runs without the table's lock, as does
+//! the open.
 //!
 //! What this cannot see: descriptors that code other than this dendro opens
 //! on the file, and a dendro open whose path is retargeted between its
@@ -46,7 +50,8 @@ const WAIT: Duration = Duration::from_secs(5);
 #[cfg(unix)]
 mod table {
     use std::collections::HashMap;
-    use std::sync::{Condvar, Mutex, MutexGuard};
+    use std::fs::File;
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
     pub(super) type Key = (u64, u64);
 
@@ -56,14 +61,43 @@ mod table {
         pub(super) converting: bool,
         /// SQLite read connections open on the file ([`super::Reading`]).
         pub(super) readers: usize,
-        /// Openers using a descriptor they will close, with no reader.
+        /// Threads in [`super::Counted::reading`] waiting for `transient`
+        /// to reach zero. While there are any, openers keep their
+        /// descriptors as they do for a reader, so `transient` only falls.
+        pub(super) waiting: usize,
+        /// Openers using a descriptor they will close, with no reader and
+        /// no waiting reader.
         pub(super) transient: usize,
         /// The read-only and the read-write descriptor kept while there
-        /// are readers.
-        pub(super) kept: [Option<std::fs::File>; 2],
-        /// Descriptors two openers opened at once for one mode while there
-        /// were readers, kept with `kept`.
-        pub(super) extra: Vec<std::fs::File>,
+        /// are readers or waiting readers.
+        pub(super) kept: [Option<Arc<File>>; 2],
+        /// Descriptors two openers opened at once for one mode, kept with
+        /// `kept`.
+        pub(super) extra: Vec<Arc<File>>,
+    }
+
+    impl Entry {
+        /// Whether a reader is open or about to open.
+        pub(super) fn protects(&self) -> bool {
+            self.readers > 0 || self.waiting > 0
+        }
+
+        /// Close the kept descriptors once no reader is open or waiting
+        /// and no opener is using one. Called under the table's lock, so
+        /// that no reader can count itself and open its SQLite connection
+        /// before the close.
+        pub(super) fn release(&mut self) {
+            let in_use = self
+                .kept
+                .iter()
+                .flatten()
+                .chain(&self.extra)
+                .any(|f| Arc::strong_count(f) > 1);
+            if !self.protects() && !in_use {
+                self.kept = [None, None];
+                self.extra.clear();
+            }
+        }
     }
 
     pub(super) struct Table {
@@ -83,12 +117,17 @@ mod table {
         t.map.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Drop an entry that no longer counts anything.
+    /// Drop an entry that no longer counts or keeps anything.
     pub(super) fn tidy(map: &mut HashMap<Key, Entry>, key: Key) {
-        if map
-            .get(&key)
-            .is_some_and(|e| e.count == 0 && !e.converting && e.readers == 0 && e.transient == 0)
-        {
+        if map.get(&key).is_some_and(|e| {
+            e.count == 0
+                && !e.converting
+                && e.readers == 0
+                && e.waiting == 0
+                && e.transient == 0
+                && e.kept.iter().all(Option::is_none)
+                && e.extra.is_empty()
+        }) {
             map.remove(&key);
         }
     }
@@ -105,6 +144,9 @@ fn key_of(path: &Path) -> Option<table::Key> {
 pub(crate) struct Counted {
     #[cfg(unix)]
     key: Option<table::Key>,
+    /// For [`super::convert::hooks::Point::TransientDescriptor`].
+    #[cfg(all(unix, feature = "test-support"))]
+    path: std::path::PathBuf,
 }
 
 impl Drop for Counted {
@@ -147,16 +189,36 @@ impl Drop for Reading<'_> {
             let mut map = table::lock(t);
             if let Some(e) = map.get_mut(&key) {
                 e.readers = e.readers.saturating_sub(1);
-                if e.readers == 0 {
-                    // Closed under the table's lock, so that no reader can
-                    // start and take a SQLite lock before they are closed.
-                    e.kept = [None, None];
-                    e.extra.clear();
-                }
+                e.release();
             }
+            table::tidy(&mut map, key);
             drop(map);
             t.changed.notify_all();
         }
+    }
+}
+
+/// A kept descriptor lent to one [`Counted::with_file`] call. Dropped under
+/// the table's lock, even when `f` panics, so that the last clone's close
+/// cannot race a reader's start.
+#[cfg(unix)]
+struct Lent {
+    key: table::Key,
+    file: Option<std::sync::Arc<std::fs::File>>,
+}
+
+#[cfg(unix)]
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let t = table::get();
+        let mut map = table::lock(t);
+        drop(self.file.take());
+        if let Some(e) = map.get_mut(&self.key) {
+            e.release();
+        }
+        table::tidy(&mut map, self.key);
+        drop(map);
+        t.changed.notify_all();
     }
 }
 
@@ -170,7 +232,9 @@ impl Counted {
     )]
     /// Mark a SQLite read connection about to be opened on the file, until
     /// the guard drops, which must be after the connection closes. Waits
-    /// for openers with a descriptor they are about to close.
+    /// for openers with a descriptor they are about to close; while it
+    /// waits, new openers keep theirs, so the wait ends within one such
+    /// opener's open, read and close.
     pub(crate) fn reading(&self) -> Reading<'_> {
         #[cfg(unix)]
         {
@@ -181,12 +245,15 @@ impl Counted {
                 };
             };
             let t = table::get();
-            let map = table::lock(t);
+            let mut map = table::lock(t);
+            map.entry(key).or_default().waiting += 1;
             let mut map = t
                 .changed
                 .wait_while(map, |m| m.get(&key).is_some_and(|e| e.transient > 0))
                 .unwrap_or_else(|p| p.into_inner());
-            map.entry(key).or_default().readers += 1;
+            let e = map.entry(key).or_default();
+            e.waiting -= 1;
+            e.readers += 1;
             Reading {
                 key: Some(key),
                 _counted: std::marker::PhantomData,
@@ -199,15 +266,17 @@ impl Counted {
     }
 
     /// Run `f` on a descriptor on the file, opened by `open` (read-write
-    /// when `write`). While the file has a reader, the descriptor is the
-    /// one kept for that mode, opened by `open` (without the table's lock)
-    /// if there is none yet, or, when another opener kept one first, the
-    /// one this call opened, which is then kept in `extra`; `f` runs under
-    /// the table's lock. Such a descriptor stays open until the last reader
-    /// leaves, since closing it would release the reader's SQLite lock
-    /// (FORMAT-v6.md §14.3, "In the same process"). With no reader, the
-    /// descriptor is closed after `f`. `f` reads with positioned reads, as
-    /// a kept descriptor is shared.
+    /// when `write`). While the file has a reader, or a reader waiting to
+    /// start, the descriptor is the one kept for that mode, opened by
+    /// `open` if there is none yet, or, when another opener kept one first,
+    /// the one this call opened, which is then kept in `extra`. Such a
+    /// descriptor stays open until the last reader leaves and no call is
+    /// using it, since closing it would release the reader's SQLite lock
+    /// (FORMAT-v6.md §14.3, "In the same process"). Otherwise the
+    /// descriptor is closed after `f`. `open` and `f` run without the
+    /// table's lock, which a stalled open or read would otherwise hold for
+    /// every file in the process. `f` reads with positioned reads, as a
+    /// kept descriptor is shared.
     pub(crate) fn with_file<R>(
         &self,
         write: bool,
@@ -216,43 +285,45 @@ impl Counted {
     ) -> std::io::Result<R> {
         #[cfg(unix)]
         if let Some(key) = self.key {
+            use std::sync::Arc;
             let t = table::get();
             let mut map = table::lock(t);
             let e = map.entry(key).or_default();
             let i = usize::from(write);
-            if e.readers > 0 {
+            if e.protects() {
                 if let Some(file) = &e.kept[i] {
-                    return Ok(f(file));
+                    let lent = Lent {
+                        key,
+                        file: Some(file.clone()),
+                    };
+                    drop(map);
+                    return Ok(f(lent.file.as_ref().expect("set above")));
                 }
-                // Opened without the table's lock, which a stalled open
-                // would otherwise hold for every file in the process.
                 drop(map);
-                let file = open()?;
+                let file = Arc::new(open()?);
                 let mut map = table::lock(t);
                 let e = map.entry(key).or_default();
-                if e.readers == 0 {
-                    // The last reader left meanwhile; closed under the
-                    // lock, before any new reader can count itself.
-                    let r = f(&file);
-                    drop(file);
-                    return Ok(r);
-                }
-                // Stored before `f` runs, so that a panic in `f` cannot
-                // close it while there is a reader.
-                let kept = if e.kept[i].is_none() {
-                    e.kept[i].insert(file)
+                // Kept even if the last reader left meanwhile: `Lent`'s drop
+                // closes it under the lock, once nothing protects it.
+                let lent = Lent {
+                    key,
+                    file: Some(file.clone()),
+                };
+                if e.kept[i].is_none() {
+                    e.kept[i] = Some(file);
                 } else {
                     // Another opener kept one first; this one cannot be
                     // closed while there is a reader.
                     e.extra.push(file);
-                    e.extra.last().expect("pushed above")
-                };
-                return Ok(f(kept));
+                }
+                drop(map);
+                return Ok(f(lent.file.as_ref().expect("set above")));
             }
             e.transient += 1;
             drop(map);
             /// Undoes the increment even if `open` or `f` panics, which
-            /// would otherwise leave every later reader waiting.
+            /// would otherwise leave every later reader waiting. Declared
+            /// before the descriptor, so it drops after the close.
             struct Transient(table::Key);
             impl Drop for Transient {
                 fn drop(&mut self) {
@@ -267,7 +338,13 @@ impl Counted {
                 }
             }
             let _transient = Transient(key);
-            return open().map(|file| f(&file));
+            let file = open()?;
+            #[cfg(feature = "test-support")]
+            super::convert::hooks::reach(
+                super::convert::hooks::Point::TransientDescriptor,
+                &self.path,
+            );
+            return Ok(f(&file));
         }
         #[cfg(not(unix))]
         let _ = write;
@@ -305,7 +382,11 @@ pub(crate) fn enter(path: &Path) -> Result<Counted> {
     #[cfg(unix)]
     {
         let Some(key) = key_of(path) else {
-            return Ok(Counted { key: None });
+            return Ok(Counted {
+                key: None,
+                #[cfg(feature = "test-support")]
+                path: path.to_path_buf(),
+            });
         };
         let t = table::get();
         let map = table::lock(t);
@@ -319,7 +400,11 @@ pub(crate) fn enter(path: &Path) -> Result<Counted> {
             });
         }
         map.entry(key).or_default().count += 1;
-        Ok(Counted { key: Some(key) })
+        Ok(Counted {
+            key: Some(key),
+            #[cfg(feature = "test-support")]
+            path: path.to_path_buf(),
+        })
     }
     #[cfg(not(unix))]
     {
@@ -432,5 +517,115 @@ mod tests {
         );
         drop(flag);
         t.join().unwrap().unwrap();
+    }
+
+    /// The descriptor `fd` is open on the file whose inode is `ino`.
+    fn open_on(fd: i32, ino: u64) -> bool {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: fstat writes a `stat` into `st` and reads nothing else.
+        let r = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
+        // SAFETY: initialised by the successful fstat.
+        r == 0 && unsafe { st.assume_init() }.st_ino == ino
+    }
+
+    /// While a file has a reader, the caller's `f` runs without the table's
+    /// lock, so an `f` that blocks (a read on a hung mount) does not stop
+    /// an open of another file. Running `f` under the lock turns this red.
+    #[test]
+    fn a_blocked_read_on_one_file_does_not_block_another() {
+        use std::sync::{mpsc, Arc, Barrier};
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        let reader = enter(&a).unwrap();
+        let reading = reader.reading();
+
+        for kept_first in [false, true] {
+            if kept_first {
+                // A kept descriptor for the read-only mode exists now.
+                enter(&a)
+                    .unwrap()
+                    .with_file(false, || std::fs::File::open(&a), |_| ())
+                    .unwrap();
+            }
+            let started = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let (s1, r1, p) = (started.clone(), release.clone(), a.clone());
+            let blocked = std::thread::spawn(move || {
+                enter(&p)
+                    .unwrap()
+                    .with_file(
+                        false,
+                        || std::fs::File::open(&p),
+                        |_| {
+                            s1.wait();
+                            r1.wait();
+                        },
+                    )
+                    .unwrap();
+            });
+            started.wait();
+            let (tx, rx) = mpsc::channel();
+            let p = b.clone();
+            let other = std::thread::spawn(move || {
+                let c = enter(&p).unwrap();
+                c.with_file(false, || std::fs::File::open(&p), |_| ())
+                    .unwrap();
+                tx.send(()).unwrap();
+            });
+            let done = rx.recv_timeout(Duration::from_secs(2));
+            release.wait();
+            blocked.join().unwrap();
+            other.join().unwrap();
+            assert!(
+                done.is_ok(),
+                "an open of another file waited for a read (kept first: {kept_first})"
+            );
+        }
+        drop(reading);
+    }
+
+    /// A panic in `f` while the file has a reader leaves the descriptor
+    /// open and kept until the reader leaves, whether `f` ran on a kept
+    /// descriptor or on one this call opened. Storing the new descriptor
+    /// only after `f` returns turns the first half red: the panic closes it
+    /// under the reader.
+    #[test]
+    fn a_panic_in_a_read_closes_no_descriptor_under_a_reader() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, b"x").unwrap();
+        let ino = std::fs::metadata(&path).unwrap().ino();
+        let reader = enter(&path).unwrap();
+        let reading = reader.reading();
+
+        let mut fds = Vec::new();
+        for _ in 0..2 {
+            let c = enter(&path).unwrap();
+            let fd = std::cell::Cell::new(-1);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                c.with_file(
+                    false,
+                    || std::fs::File::open(&path),
+                    |f| {
+                        fd.set(f.as_raw_fd());
+                        panic!("a read failed");
+                    },
+                )
+            }));
+            assert!(r.is_err());
+            assert!(open_on(fd.get(), ino), "the panic closed the descriptor");
+            fds.push(fd.get());
+        }
+        assert_eq!(fds[0], fds[1], "the second call did not reuse the kept one");
+        drop(reading);
+        drop(reader);
+        assert!(
+            !open_on(fds[0], ino),
+            "the descriptor outlived the last reader"
+        );
     }
 }

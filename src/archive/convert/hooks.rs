@@ -20,6 +20,12 @@ pub enum Point {
     /// An `Archive::open` conversion, `rewrite::copy_forward`'s copy, or an
     /// in-place conversion's step 5, after it copied its first segment.
     AfterFirstSegment,
+    /// A dendro open of the file (`sniff`, a conversion-cache check, an
+    /// in-place conversion's step 1) with no reader of it in the process,
+    /// after it opened its descriptor and before it closes it
+    /// (FORMAT-v6.md §14.3, "In the same process").
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    TransientDescriptor,
 }
 
 #[cfg(feature = "test-support")]
