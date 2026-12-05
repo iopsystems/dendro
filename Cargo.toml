@@ -96,8 +96,8 @@ archive = [
 # (FORMAT-v6.md §14.2, §14.3): `Archive::open`, `ArchiveMut::open`,
 # `Writer::open`, `Archive::open_bytes` and `rewrite::copy_forward` of such a
 # file. Builds on wasm32, where `open_bytes` converts an uploaded v5 image in
-# memory. Off, a v4 or v5 file is refused as an unsupported schema and the
-# crate links no SQLite.
+# memory. Off, an open of a v4 or v5 file fails with `Error::ReadV5Disabled`
+# and the crate links no SQLite.
 read-v5 = ["archive", "dep:rusqlite", "dep:sqlite-wasm-rs"]
 # The append side: the streaming writer, its checkpoint thread, and retention.
 # With it off (and `archive` on) the crate is a READER — container, catalog,

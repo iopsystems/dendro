@@ -899,7 +899,9 @@ exists and its lock can be taken, it removes it (§10.6 step 1). If a
 archive (left by an in-place conversion killed after its rename, or by an
 older build's opener that held the replaced file, §14.3), it removes them
 once `flock(LOCK_EX | LOCK_NB)` on `<path>-lock` succeeds, or at once when
-there is no `-lock`; a held `-lock` leaves all four. They belong to a
+there is no `-lock`. A held `-lock` leaves all four, as does a `-lock`
+that is a symlink or not a regular file, or that cannot be opened for a
+reason other than not existing. They belong to a
 replaced v4 or v5 file (§14.3). `<path>` here is the symlink-resolved path,
 where SQLite creates them, and nothing is removed unless that path still
 names the file the writer locked (on unix; elsewhere the identity check
@@ -1841,8 +1843,10 @@ writer's open removes them (§8.1).
   check and step 2 sniff opened on the source before it waits for the
   count to reach zero (while an `Archive::open` conversion or a
   `rewrite::copy_forward` reads the file, they stay in the entry until it
-  ends, and the converter waits up to 5 s for the reader's count to reach
-  zero, then is refused); it keeps the `-lock` descriptor until step 8. The
+  ends). The reader holds a count of its own for its whole read, so the
+  converter, which waits up to 5 s for the file's count to reach zero and
+  for no other conversion's flag to be set, is refused while a reader
+  reads; it keeps the `-lock` descriptor until step 8. The
   count is per open descriptor, not per call, so a converting
   `ArchiveMut::open` holds none while it waits.
 
@@ -1870,11 +1874,14 @@ writer's open removes them (§8.1).
   before the SQLite open until after the connection closes. An opener done
   with its descriptor while the file has a reader does not close it: the
   entry keeps one read-only and one read-write descriptor, each reused by
-  later openers and closed under the table's lock when the last reader
-  leaves. Two openers that open a mode's first descriptor at the same
-  moment each keep theirs. A kept descriptor is opened without the table's
-  lock. With no reader the descriptor is closed at once, and a reader
-  that starts meanwhile waits for that close before its SQLite open. This
+  later openers and closed under the table's lock once the last reader
+  has left and no opener is using it. Two openers that open a mode's
+  first descriptor at the same moment each keep theirs. A kept descriptor
+  is opened, and read, without the table's lock. With no reader the
+  descriptor is closed at once, and a reader that starts meanwhile waits
+  for that close before its SQLite open. While a reader waits, new
+  openers keep their descriptors as they would for a reader, so the wait
+  ends once the openers already in flight close theirs. This
   covers `sniff`, the conversion cache's read of the file's head, and step
   1's `O_RDWR` check. §15 case (q) tests it.
 

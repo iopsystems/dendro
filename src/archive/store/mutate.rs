@@ -123,6 +123,11 @@ impl ArchiveMut {
     /// owner; otherwise the conversion fails with [`Error::Io`] and the file
     /// is left as it was. Without `read-v5`, a v4 or v5 file is
     /// [`Error::ReadV5Disabled`].
+    ///
+    /// The writer lock is an `flock`, which a child process forked while a
+    /// handle holds it shares until the child execs or exits. So a program
+    /// that spawns processes can see a transient [`Error::InUse`] when it
+    /// reopens an archive it has just dropped (FORMAT-v6.md §8.1).
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with(path, Faults::none())
     }
