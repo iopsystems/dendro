@@ -597,12 +597,15 @@ impl Archive {
 
     /// Run `f` against a view of the commits whose writer sync returned
     /// success (FORMAT-v6.md §12.1), fixed for the call as in
-    /// [`read_snapshot`](Self::read_snapshot). A commit is taken as synced
-    /// once the file holds bytes after it, because a writer appends a
-    /// record only after the previous one's sync returned, and after each
-    /// commit's sync it appends an empty commit as a marker. So the view
-    /// leaves out at most the last record, while its sync is running or
-    /// after it failed. On a writing handle this is `read_snapshot`: its
+    /// [`read_snapshot`](Self::read_snapshot). A writer writes nothing after
+    /// a commit until its sync returned, and truncates a failed record
+    /// before writing past it; after each commit's sync it appends a sync
+    /// marker, an empty commit and the one record written without a sync of
+    /// its own. So a commit with operations is taken as synced once the
+    /// file holds bytes after it and the record at its offset is still the
+    /// one framed ([`held_back`]). The view leaves out at most the last
+    /// record, while its sync is running, after it failed, or when its
+    /// marker is missing. On a writing handle this is `read_snapshot`: its
     /// catalog takes a commit only after the sync returned.
     ///
     /// This handle's own view is put back afterwards; the synced view is
@@ -1609,7 +1612,9 @@ fn run_rows<R: ReadAt + ?Sized>(
         return Err(gone());
     };
     if let Some(last) = last {
-        if f.end() == last.end && !read_tail(r, last.end).is_ok_and(|t| t == last.tail) {
+        // The tail as framed, not a second read: the record can be
+        // rewritten between the two.
+        if f.end() == last.end && f.tail() != last.tail {
             return Err(gone());
         }
     }
@@ -1965,5 +1970,50 @@ mod tests {
         rewrite_at(&db, &path, z, When::TailRead { at: 2 });
         db.refresh().unwrap();
         assert_eq!(db.all_streams(id).unwrap(), vec!["s", "t"]);
+    }
+
+    /// `verify` decodes caller rows from the record at each run's offset.
+    /// When that is the view's last record and the writer rewrites it
+    /// during the walk (its commit failed), the rows it would decode are
+    /// another commit's. `verify` reports the run instead of checking those
+    /// rows.
+    #[test]
+    fn verify_does_not_check_a_rewritten_last_records_caller_rows() {
+        use super::super::v6::fault::{Fault, Faults};
+        use crate::archive::CallerRow;
+        let dir = tempfile::tempdir().unwrap();
+        let w = dir.path().join("w.dendro");
+        let faults = Faults::none();
+        let mut db = ArchiveMut::create_with(&w, faults.clone()).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        let rows = |b: u8| {
+            [CallerRow {
+                ts: 5,
+                blob: vec![b; 32],
+            }]
+        };
+        faults.set(Some(Fault::FailFrom {
+            at: faults.count() + 2,
+        }));
+        assert!(db.insert_caller_rows(id, "c", &rows(1)).is_err());
+        let x = std::fs::read(&w).unwrap();
+        faults.set(Some(Fault::FailFrom {
+            at: faults.count() + 4,
+        }));
+        assert!(db.insert_caller_rows(id, "c", &rows(2)).is_err());
+        let z = std::fs::read(&w).unwrap();
+        assert_eq!(x.len(), z.len());
+        assert_ne!(x, z);
+        faults.set(Some(Fault::FailFrom { at: 1 }));
+
+        let path = dir.path().join("r.dendro");
+        std::fs::write(&path, &x).unwrap();
+        let reader = scripted(&path);
+        assert!(reader.verify(Depth::Quick).unwrap().problems.is_empty());
+        // Length read 4 is the last verify makes, in `run_rows`, after the
+        // refresh and the open of the capped view.
+        rewrite_on_len(&reader, &path, z, 4, true);
+        let report = reader.verify(Depth::Quick).unwrap();
+        assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
     }
 }

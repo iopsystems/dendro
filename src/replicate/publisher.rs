@@ -186,8 +186,17 @@ struct SourceCursor {
 /// view, which can include a commit whose sync is running or failed. The
 /// handle's view is left as it was. A commit whose sync failed is never
 /// shipped; the commit the writer writes in its place is. The writer
-/// appends a marker after each sync, so the newest commit ships without
-/// waiting for another. On a writing handle the two views are one.
+/// appends a marker after each commit's sync, so the newest commit ships
+/// without waiting for another. On a writing handle the two views are one,
+/// and over an image in memory ([`Archive::open_bytes`]) nothing is held
+/// back.
+///
+/// A commit with no marker after it waits until something follows it
+/// (FORMAT-v6.md §2.4). A marker whose write failed is written again at
+/// the writer's next periodic sync check (every `CHECKPOINT_INTERVAL` for
+/// a [`Writer`](crate::writer::Writer)), and a writer open writes a missing
+/// one. A writer killed between a commit's sync and its marker holds that
+/// commit back until a writer opens the file again.
 ///
 /// # Polling and the seal
 ///

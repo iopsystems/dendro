@@ -203,7 +203,9 @@ there after taking the lock (§8.1). Nothing is repaired before a read.
 
 **Only the final record's blobs need checking before its meta is used.** The
 writer issues each record's write only after the previous record's sync has
-returned, and §7's sync on every platform orders the device's writes. So a
+returned, except after a sync marker ("Synced records" below), which has no
+blobs and no sync of its own; the next record's sync covers the marker's
+write too. §7's sync on every platform orders the device's writes. So a
 valid record followed by another valid record is whole on disk, blobs
 included. The final valid record may have been torn inside its body with its
 tail intact. A reader therefore checks every blob CRC of the final record
@@ -1315,7 +1317,9 @@ needs no C toolchain. A build that accepts v4 or v5 images keeps SQLite there,
 to copy them forward in memory before reading (§14.3).
 
 Writing on `wasm32-unknown-unknown` (`ArchiveMut::create_in_memory`,
-`serialize`, `snapshot_into`) works in memory. The writer takes no reading
+`serialize`) works in memory. `snapshot_into` writes a temporary file beside
+its destination, and std has no filesystem on that target, so it returns an
+error there. The writer takes no reading
 of `Instant` there, because `Instant::now` panics on that target and an
 in-memory writer has no sync to time. The wall clock and the identities
 depend on the crate's `wasm-js` feature:
@@ -1333,8 +1337,11 @@ depend on the crate's `wasm-js` feature:
   images then share `file_uuid`, `lineage_uuid` and source uuids.
 
 A browser build that saves images enables `wasm-js`. `tests/wasm_write.rs`
-runs under Node.js and shows both: with the feature, two runs print
-different lineages and uuids; without it, the same ones.
+runs under Node.js. With the feature it asserts that two archives created
+in one run have different `lineage_uuid`s and that a document's
+`created_wall_ns` is not 0; without it, that the same value is 0. It prints
+the lineage and a minted uuid, so a person can compare two runs to see that
+they repeat without the feature.
 
 Because a blob is at a known file offset, a reader over HTTP range requests
 (the tail, the index, then segments) is possible. Not built or measured.
@@ -1342,7 +1349,8 @@ Because a blob is at a known file offset, a reader over HTTP range requests
 ### 12.5 `verify`
 
 - `Depth::Quick`: framing and `meta_crc` of every record from the newest index
-  to the end; the catalog they build matches the handle's; every reference
+  to the end of the handle's view (a writer may have appended more since);
+  the catalog they build matches the handle's; every reference
   falls inside the log; the rules of §5.1 and §5.2 hold in the catalog; and
   every blob a read can return (segments, their indexes, live rows, caller
   rows, document bodies) matches its CRC. That reads every live byte, as
@@ -1360,10 +1368,11 @@ which are the same values in v6; the wire never carried SQLite pages. The
 publisher reads through the `Archive` read API (§12.2), and the subscriber
 writes through `Writer` and `ArchiveMut`, whose operations map as in §6.
 The publisher reads the synced view (§12.1), so it sends a replica no row
-of a commit whose writer sync has not returned success (owner decision,
-2026-12-04). The sync point is read from the file (§2.4, "Synced
-records"), so a publisher in another process than the writer follows the
-same rule.
+of a commit whose writer sync has not returned success. The sync point is
+read from the file (§2.4, "Synced records"), so a publisher in another
+process than the writer follows the same rule. A writer killed between a
+commit's sync and its marker holds that commit back from the publisher
+until a writer opens the file again.
 A subscriber that resumes into a v4 or v5 archive converts it in place when
 its `Writer` opens it (§14.3). A publisher over a v5 archive that an older
 build is still writing publishes the snapshot its `Archive::open` copied, and
