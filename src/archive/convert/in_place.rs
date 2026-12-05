@@ -43,8 +43,8 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
     // Step 1.
     let resolved = std::fs::canonicalize(path).map_err(io(path, "resolve"))?;
     let (dev, ino, meta) = {
-        let _counted = registry::enter(&resolved)?;
-        check_writable(path, &resolved)?
+        let counted = registry::enter(&resolved)?;
+        check_writable(path, &resolved, &counted)?
     };
 
     // Step 2.
@@ -180,7 +180,11 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
 
 /// Step 1's checks: the mount and the file accept writes, and no other name
 /// links to the file. Returns the file's `(dev, ino)` and metadata.
-fn check_writable(path: &Path, resolved: &Path) -> Result<(u64, u64, std::fs::Metadata)> {
+fn check_writable(
+    path: &Path,
+    resolved: &Path,
+    counted: &registry::Counted,
+) -> Result<(u64, u64, std::fs::Metadata)> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -191,8 +195,11 @@ fn check_writable(path: &Path, resolved: &Path) -> Result<(u64, u64, std::fs::Me
             }
             _ => io(path, "open")(e),
         })?;
-    let meta = file.metadata().map_err(io(path, "stat"))?;
-    drop(file);
+    let meta = file.metadata();
+    // Closed once no other dendro descriptor on the file is counted: an
+    // `Archive::open` conversion in another thread may be reading it.
+    counted.park(file);
+    let meta = meta.map_err(io(path, "stat"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

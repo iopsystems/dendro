@@ -87,10 +87,19 @@ pub(super) fn observe(path: &Path) -> Option<Key> {
         let wal = sidecar("-wal");
         let mut wal_path = resolved.as_os_str().to_os_string();
         wal_path.push("-wal");
+        // The file's head is read through a counted descriptor that is
+        // parked rather than closed (FORMAT-v6.md §14.3, "In the same
+        // process"); `-wal` holds no lock.
+        let counted = crate::archive::registry::enter(&resolved).ok()?;
+        let file_head = std::fs::File::open(&resolved).ok().and_then(|f| {
+            let h = read_head(&f, 100);
+            counted.park(f);
+            h
+        })?;
         Some(Key {
             stamps: [Some(file), wal, sidecar("-journal")],
             heads: [
-                head(&resolved, 100)?,
+                file_head,
                 if wal.is_some() {
                     head(Path::new(&wal_path), 32).unwrap_or_default()
                 } else {
@@ -110,13 +119,15 @@ pub(super) fn observe(path: &Path) -> Option<Key> {
 /// Up to the first `n` bytes of the file at `path`.
 #[cfg(unix)]
 fn head(path: &Path, n: u64) -> Option<Vec<u8>> {
+    read_head(&std::fs::File::open(path).ok()?, n)
+}
+
+/// Up to the first `n` bytes of `file`.
+#[cfg(unix)]
+fn read_head(mut file: &std::fs::File, n: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut buf = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(n)
-        .read_to_end(&mut buf)
-        .ok()?;
+    (&mut file).take(n).read_to_end(&mut buf).ok()?;
     Some(buf)
 }
 

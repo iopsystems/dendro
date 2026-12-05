@@ -574,3 +574,52 @@ fn an_older_writer_on_a_rollback_journal_file_writes_nothing_during_the_conversi
     assert_eq!(db.converted_from(), None);
     assert_eq!(rows(&db), want);
 }
+
+const FIXTURE: &[u8] = include_bytes!("fixtures/v5-dendro-0.8.3.dendro");
+
+/// FORMAT-v6.md §14.3, "Concurrent openers": an `Archive::open` conversion
+/// paused after its first segment holds its SQLite read connection's lock
+/// on the source. Meanwhile this process's `sniff`, a second
+/// `Archive::open` (which observes the conversion-cache key and then waits
+/// for the first) and an `ArchiveMut::open` (whose step 1 opens the file
+/// read-write, and which is refused with `InUse` at the in-process
+/// registry) each open and close a descriptor on the file. None of those
+/// closes releases the lock, so another process's in-place conversion is
+/// refused with `InUse` at step 4. Closing any of the three descriptors
+/// at once, rather than parking it in the registry, turns this red: the
+/// other process converts the file under the reader.
+#[test]
+fn a_reader_conversion_keeps_its_lock_while_other_threads_sniff() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    std::fs::write(&path, FIXTURE).unwrap();
+    let paused = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    let (p1, r1) = (paused.clone(), resume.clone());
+    test_hooks::set(Point::AfterFirstSegment, &path, move |_: &Path| {
+        p1.wait();
+        r1.wait();
+    });
+    let reader_path = path.clone();
+    let reader = std::thread::spawn(move || {
+        let db = Archive::open(&reader_path).unwrap();
+        rows(&db)
+    });
+    paused.wait();
+
+    assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 5 });
+    let second_path = path.clone();
+    let second = std::thread::spawn(move || rows(&Archive::open(&second_path).unwrap()));
+    assert!(matches!(ArchiveMut::open(&path), Err(Error::InUse { .. })));
+    assert!(!second.is_finished(), "the second reader did not wait");
+
+    assert_eq!(outcome(convert_open(&path, None)), "INUSE");
+    assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 5 });
+
+    resume.wait();
+    let first = reader.join().unwrap();
+    assert!(!first.is_empty());
+    assert_eq!(second.join().unwrap(), first);
+    test_hooks::clear(&path);
+    assert_eq!(std::fs::read(&path).unwrap(), FIXTURE);
+}

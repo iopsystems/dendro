@@ -134,15 +134,16 @@ name = "resume-until-killed"
 path = "src/bin/resume-until-killed.rs"
 required-features = ["test-support"]
 
-# The compaction gate's measurement: does read cost track segment count?
-# Behind `test-support` for `Archive::single`, and because nothing ships it.
 # `ArchiveMut::open` in its own process, so a test can run two in-place
 # conversions of one file at once (FORMAT-v6.md §15 conversion case (j)).
+# Behind `test-support` for its pause hooks, and `read-v5` to convert.
 [[bin]]
 name = "convert-open"
 path = "src/bin/convert-open.rs"
 required-features = ["test-support", "read-v5"]
 
+# The compaction gate's measurement: does read cost track segment count?
+# Behind `test-support` for `Archive::single`, and because nothing ships it.
 [[bin]]
 name = "measure-compaction"
 path = "src/bin/measure-compaction.rs"

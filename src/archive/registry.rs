@@ -10,6 +10,14 @@
 //! increment happen under one lock, as do the zero check and the setting of
 //! the flag.
 //!
+//! An `Archive::open` conversion holds the same kind of lock through its
+//! SQLite read connection, from its open until the copy is compared, and
+//! counts itself here for that time. A dendro descriptor opened on the file
+//! meanwhile (a `sniff`, the conversion cache's read of the file's head,
+//! step 1's `O_RDWR` check) is parked in the entry when its opener is done
+//! with it, and closed when the count reaches zero, so that its close does
+//! not release the reader's lock.
+//!
 //! What this cannot see: descriptors that code other than this dendro opens
 //! on the file, and a dendro open whose path is retargeted between its
 //! `stat` and its open (§14.3).
@@ -41,6 +49,9 @@ mod table {
     pub(super) struct Entry {
         pub(super) count: usize,
         pub(super) converting: bool,
+        /// Descriptors closed while the count was above zero, kept open
+        /// until it reaches zero.
+        pub(super) parked: Vec<std::fs::File>,
     }
 
     pub(super) struct Table {
@@ -87,13 +98,41 @@ impl Drop for Counted {
         if let Some(key) = self.key {
             let t = table::get();
             let mut map = table::lock(t);
+            let mut parked = Vec::new();
             if let Some(e) = map.get_mut(&key) {
                 e.count = e.count.saturating_sub(1);
+                if e.count == 0 {
+                    parked = std::mem::take(&mut e.parked);
+                }
             }
             table::tidy(&mut map, key);
             drop(map);
+            // Closed outside the table's lock: no dendro descriptor on the
+            // file is counted now, so no SQLite connection of this
+            // process's dendro holds a lock these closes would release.
+            drop(parked);
             t.changed.notify_all();
         }
+    }
+}
+
+impl Counted {
+    /// Close `file`, a descriptor this count was taken for, once no dendro
+    /// descriptor on the file is counted. Closing it now would release
+    /// every POSIX lock this process holds on the file, including those of
+    /// a SQLite connection another thread's conversion reads through
+    /// (FORMAT-v6.md §14.3, "In the same process").
+    pub(crate) fn park(&self, file: std::fs::File) {
+        #[cfg(unix)]
+        if let Some(key) = self.key {
+            let t = table::get();
+            let mut map = table::lock(t);
+            if let Some(e) = map.get_mut(&key) {
+                e.parked.push(file);
+                return;
+            }
+        }
+        drop(file);
     }
 }
 

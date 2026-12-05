@@ -62,16 +62,19 @@ pub fn sniff_bytes(bytes: &[u8]) -> Sniff {
 /// While an in-place conversion of the file runs in this process
 /// (FORMAT-v6.md §14.3), this waits for it, up to 5 s, then fails with
 /// [`Error::InUse`]: opening and closing a descriptor on the file would
-/// release the conversion's locks.
+/// release the conversion's locks. While another thread's `Archive::open`
+/// conversion reads the file, the descriptor stays open until that read
+/// ends, for the same reason.
 pub fn sniff(path: &Path) -> Result<Sniff> {
     use std::io::Read as _;
-    let _counted = super::registry::enter(path)?;
-    let file = File::open(path)
+    let counted = super::registry::enter(path)?;
+    let mut file = File::open(path)
         .map_err(|e| Error::Message(format!("failed to open {}: {e}", path.display())))?;
     let mut head = Vec::with_capacity(100);
-    file.take(100)
-        .read_to_end(&mut head)
-        .map_err(|e| Error::Message(format!("failed to read {}: {e}", path.display())))?;
+    let read = (&mut file).take(100).read_to_end(&mut head);
+    // Closed once no other dendro descriptor on the file is counted.
+    counted.park(file);
+    read.map_err(|e| Error::Message(format!("failed to read {}: {e}", path.display())))?;
     Ok(sniff_bytes(&head))
 }
 

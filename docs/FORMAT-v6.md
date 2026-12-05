@@ -1846,6 +1846,20 @@ writer's open removes them (§8.1).
   longer than 5 s (criterion R5), so an in-process open of that file fails
   with `Error::InUse` while it runs.
 
+  A reader's `Archive::open` conversion holds a POSIX lock on the source
+  through its SQLite read connection, and that lock is what refuses
+  another process's in-place conversion at step 4 (above). Closing any
+  other descriptor this process has on the file releases it. So the
+  reader counts itself in the table from before its SQLite open until the
+  connection closes, and an opener that is done with its descriptor while
+  the count is above one does not close it: the descriptor is kept in the
+  entry and closed when the count reaches zero. This covers `sniff`, the
+  conversion cache's read of the file's head, and step 1's `O_RDWR`
+  check. A §15 case tests it: an `Archive::open` conversion paused after
+  its first segment, the same process's `sniff`, a second `Archive::open`
+  and an `ArchiveMut::open` on the path, then another process's
+  `ArchiveMut::open` of it, which is refused with `Error::InUse`.
+
   Descriptors that code other than this dendro opens on the source during
   steps 4 to 8 also release the locks, and nothing in dendro can prevent
   it: the caller's own `std::fs` calls (reading the file for
