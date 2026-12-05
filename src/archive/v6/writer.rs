@@ -853,7 +853,9 @@ impl LogWriter {
             // rename may have failed before it was killed (§10.6). Sync the
             // directory before this writer reports any commit durable.
             if w.header.rebased_from.is_some() {
-                sys::sync_dir(path, &w.faults).map_err(io(path, "sync the directory of"))?;
+                // The rebase renamed in the directory of the resolved path.
+                let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                sys::sync_dir(&real, &w.faults).map_err(io(path, "sync the directory of"))?;
             }
             // A commit with operations as the last record has no marker after
             // it: its writer was killed between the sync and the marker, or

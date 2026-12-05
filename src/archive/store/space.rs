@@ -196,9 +196,14 @@ impl ArchiveMut {
     /// `space_stats().rebases_skipped` and `last_rebase_skipped` rather
     /// than returned: for a caller whose own work has committed and does
     /// not depend on the rebase.
+    /// An error after the rebase took effect (the directory sync after the
+    /// rename) is not a skipped rebase: it is counted in `rebases` only.
     pub(crate) fn rebase_or_count(&mut self) {
+        let before = self.file_uuid();
         if let Err(e) = self.rebase_with(false, None) {
-            self.count_skipped_rebase(&e.to_string());
+            if self.file_uuid() == before {
+                self.count_skipped_rebase(&e.to_string());
+            }
         }
     }
 
@@ -218,6 +223,7 @@ impl ArchiveMut {
         let due = matches!(&*self.db.state.borrow(), State::Writer(w) if w.rebase_due_at_close());
         let mut outcome = String::from(",\"close\":true,\"rebase\":\"not due\"");
         if due {
+            let before = self.file_uuid();
             let limits = self.close_limits;
             let live = self.live_bytes();
             let run = match live {
@@ -236,6 +242,14 @@ impl ArchiveMut {
                         run.live_bytes,
                         run.copied_bytes,
                         run.took.as_millis()
+                    );
+                }
+                Err(e) if self.file_uuid() != before => {
+                    // The rebase took effect; the directory sync after its
+                    // rename failed.
+                    outcome = format!(
+                        ",\"close\":true,\"rebase\":\"ran\",\"rebase_reason\":{}",
+                        json_string(&e.to_string())
                     );
                 }
                 Err(e) => {

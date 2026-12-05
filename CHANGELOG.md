@@ -110,9 +110,7 @@ cannot reach a failed release any other way.
   one's mode bits, and its owner and group only where `fchown` permits;
   extended attributes and ACLs are not copied.
 - Readers and writers of a version 6 archive should run the same
-  release. A reader from an unreleased build of main before the rebase
-  existed (a234042) has no code to follow a rebase: it stays on the
-  replaced file and sees no commit made after the rebase.
+  release.
 - A writer's open (`ArchiveMut::open`, `Writer::open`) reads the head,
   meta and tail of every record from the header on, to find the dead
   records a killed writer did not punch (FORMAT-v6.md §8.1), so its time
@@ -185,6 +183,9 @@ cannot reach a failed release any other way.
   `Superseded`), and only to a file with the same `lineage_uuid`; in the
   second case the file must also name the reader's file in its
   `rebased_from`, so an older copy restored over the path is not taken.
+  A reader that stays on its file this way, or after missing two rebases
+  in a row of which the first wrote no `Superseded`, sees no later commit
+  and `refresh` returns no error; open the path again.
 - `ArchiveMut::rebase`, the dense rewrite of FORMAT-v6.md §10.6 on
   request; `ArchiveMut::reclaim`, which writes an index so dead records
   are punched now; and `ArchiveMut::space_stats` with `SpaceStats`: the

@@ -1230,3 +1230,38 @@ fn compaction_keeps_the_archives_documents() {
     let reader = Archive::open(&path).unwrap();
     assert_eq!(reader.document_history("app.view", "main").unwrap(), before);
 }
+
+/// `compact`'s rebase counts a failure in `rebases_skipped` only when the
+/// archive was not replaced. A failure after the rename (its directory
+/// sync, or the old file's `Superseded` record) leaves the archive rebased,
+/// counted in `rebases`, and not skipped.
+#[test]
+fn a_rebase_failure_after_its_rename_is_not_counted_as_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let template = dir.path().join("t.dendro");
+    archive(&template, 40, 2, 4);
+    let path = dir.path().join("c.dendro");
+    let mut replaced = 0;
+    for k in 1..400u64 {
+        let _ = std::fs::remove_file(&path);
+        std::fs::copy(&template, &path).unwrap();
+        let faults = dendro::archive::Faults::new();
+        let mut db = ArchiveMut::open_with_faults(&path, &faults).unwrap();
+        let old = db.file_uuid();
+        faults.fail_in(k);
+        let done = compact(&mut db, &CompactSpec::to_rows(10_000));
+        let fired = faults.fired();
+        faults.clear();
+        if !fired {
+            done.unwrap();
+            break;
+        }
+        if done.is_err() || db.file_uuid() == old {
+            continue;
+        }
+        replaced += 1;
+        let st = db.space_stats().unwrap();
+        assert_eq!((st.rebases, st.rebases_skipped), (1, 0), "k={k}: {st:?}");
+    }
+    assert!(replaced >= 3, "{replaced} failures fell after the rename");
+}

@@ -547,6 +547,16 @@ impl Archive {
     /// view's last record is no longer at its offset, open the file again
     /// from its newest index. A writing handle's view is always current.
     ///
+    /// A reader opened by path moves to the file a rebase renamed over the
+    /// path (§10.6): when its file ends in `Superseded`, or when the path
+    /// names another file whose header names this one in `rebased_from`,
+    /// in both cases only within the same `lineage_uuid`. Otherwise it
+    /// stays on its file and `refresh` returns `Ok` without error, for
+    /// example when an older copy of the archive was restored over the path,
+    /// or when it missed two rebases and the first wrote no `Superseded`. It
+    /// then sees no later commit; open the path again to read the file
+    /// there.
+    ///
     /// Every read outside [`read_snapshot`](Self::read_snapshot) does this
     /// first, so a caller rarely needs to.
     pub fn refresh(&self) -> Result<()> {
@@ -575,7 +585,7 @@ impl Archive {
     /// §12.1). One `fstat` and one `stat` per refresh. `false` for an
     /// image in memory and a writing handle, when the `fstat` fails or the
     /// `stat` fails other than with `NotFound`, and on platforms where
-    /// [`sys::is_file_at`] cannot compare files. A missing path is `true`;
+    /// [`super::v6::sys::is_file_at`] cannot compare files. A missing path is `true`;
     /// the reopen then fails and the reader stays on its file.
     fn path_moved(&self) -> bool {
         let Some(path) = &self.path else {

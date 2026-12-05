@@ -980,11 +980,13 @@ fn readers_follow_a_rebase_whose_superseded_record_failed() {
             // directory again (its third call, after the write and the
             // sync), and fails while that fails.
             dir_sync_failed += 1;
-            f.faults.fail_in(3);
-            assert!(
-                f.db.insert_wal_rows(f.id, &[row("s", 99, 64)]).is_err(),
-                "k={k}"
-            );
+            for _ in 0..2 {
+                f.faults.fail_in(3);
+                assert!(
+                    f.db.insert_wal_rows(f.id, &[row("s", 99, 64)]).is_err(),
+                    "k={k}"
+                );
+            }
             f.faults.clear();
         }
         f.db.insert_wal_rows(f.id, &[row("s", 6, 64)]).unwrap();
@@ -1167,4 +1169,40 @@ fn readers_do_not_follow_an_older_copy_restored_over_the_path() {
     assert_eq!(rows(&reader), vec![1, 2, 3, 4]);
     assert_eq!(reader.file_uuid(), held);
     assert_eq!(plain.file_uuid(), held);
+}
+
+/// FORMAT-v6.md §7, §10.6: in a directory this process may not read, a
+/// directory sync cannot open the directory. The rebase, the appends after
+/// it and the next writer's open still succeed. Skipped as root, which
+/// reads any directory.
+#[test]
+fn a_rebase_in_a_directory_without_read_permission_keeps_the_archive_writable() {
+    use std::os::unix::fs::PermissionsExt;
+    let outer = tempfile::tempdir().unwrap();
+    let dir = outer.path().join("d");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("a.dendro");
+    let (db, e) = open_fixture(&path);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o311)).unwrap();
+    if std::fs::read_dir(&dir).is_ok() {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let mut db = db;
+    let old = db.file_uuid();
+    let result = db.rebase();
+    let after = db.insert_wal_rows(e.id, &[row("s", 43, 10)]);
+    drop(db);
+    let reopened =
+        ArchiveMut::open(&path).map(|mut db| db.insert_wal_rows(e.id, &[row("s", 44, 10)]));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    result.unwrap();
+    after.unwrap();
+    reopened.unwrap().unwrap();
+    assert_ne!(Archive::open(&path).unwrap().file_uuid(), old);
+    let want = Expected {
+        live: vec![41, 42, 43, 44],
+        ..clone(&e)
+    };
+    check(&path, &want);
 }

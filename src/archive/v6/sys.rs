@@ -117,7 +117,14 @@ fn sync_dir_of(path: &Path) -> io::Result<()> {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    sync_file(&File::open(dir)?, Durability::Full)
+    match File::open(dir) {
+        Ok(d) => sync_file(&d, Durability::Full),
+        // A directory this process may not read cannot be opened to sync
+        // it (FORMAT-v6.md §7). Failing would leave a writer that renamed
+        // into it unable to append at all (§10.6), so it is not synced.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 // Windows opens a directory only with backup semantics, which std does not

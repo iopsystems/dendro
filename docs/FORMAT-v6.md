@@ -878,6 +878,15 @@ commit failed are counted and readable (a new public counter; v5's
 `WriterHealth` in `src/writer.rs` is private and has none), and
 the consecutive-failure count resets only on a tick commit (audit finding 5).
 
+A directory sync (after a create's or a rebase's rename) opens the
+directory and syncs it with the same call as a full sync; Windows does
+not sync directories. A directory this process may not open, because it
+lacks read permission, is not synced and the call succeeds: no process
+without that permission can sync it, and failing would leave a writer
+that renamed into it unable to append (§10.6). Such a rename survives a
+power loss only as far as the filesystem's own metadata ordering makes
+it.
+
 ## 8. Locking and opening
 
 ### 8.1 The writer
@@ -1197,9 +1206,9 @@ before the rename. When the directory sync of step 3 fails, it skips step 4
 `Superseded` would refuse every writer, §8.1), returns the error, and
 keeps writing the new file; each later append syncs the directory after
 its own sync and fails if that fails, until one succeeds. A writer's open of a
-file whose header has `rebased_from` syncs the directory too, and fails
-if that fails, for a rebasing writer killed after its directory sync
-failed. A failed rebase that `rewrite::compact` requested is
+file whose header has `rebased_from` syncs the directory of the resolved
+path too, and fails if that fails, for a rebasing writer killed after its
+directory sync failed. A failed rebase that `rewrite::compact` requested is
 counted as skipped rather than failing the compaction.
 
 A consumer that re-opens an archive by path and refuses a replaced file
@@ -1348,7 +1357,9 @@ and takes the file only if its header also names the held file in
 `rebased_from`. An older copy of the archive restored over the path has
 the same lineage, and without this rule the reader would move back to it.
 A reader that missed two rebases in a row, the first without
-`Superseded`, therefore stays on its file.
+`Superseded`, therefore stays on its file. A reader that stays on its file for either
+reason sees no later commit, and its refresh returns no error; the
+caller opens the path again to read the file there.
 On platforms without inode numbers (Windows) the comparison is skipped,
 and such a reader moves only on `Superseded`.
 
