@@ -89,6 +89,9 @@ cannot reach a failed release any other way.
   archive that is being read. A second writer is still refused with
   `Error::InUse`.
 - `Archive::read_wal` returns live rows only (FORMAT-v6.md §5.1).
+- A read given a source id outside `0..=4294967295` (`u32`), which no
+  version 6 archive can hold, returns `Error::Message` naming the range;
+  before, it returned nothing.
 - `Archive::page_stats` reports the file's length in 4096-byte pages, with
   `free` always 0. Retention and compaction do not shrink the file in this
   release.

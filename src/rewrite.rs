@@ -779,8 +779,9 @@ pub fn shared_sources(a: &Archive, b: &Archive) -> Result<Vec<String>> {
 ///
 /// Each copied source keeps its source's `complete` flag. That flag answers
 /// whether data after the last row can be missing, which is a property of the DATA
-/// and survives being copied — a source recovered from a checkpoint rather
-/// than cleanly finalized is still truncated after a combine or a filter, and
+/// and survives being copied — a source whose writer was killed, and whose
+/// data after the last durable commit was lost, is still truncated after a
+/// combine or a filter, and
 /// claiming otherwise would hide the loss. Missing beats wrong.
 ///
 /// The one caller that overrides it is a ranged dump, which marks its copy

@@ -374,3 +374,20 @@ fn a_transaction_inserts_rows_then_deletes_the_newest_segment() {
     db.insert_wal_rows(id, &[row(12)]).unwrap();
     assert_eq!(live(&db, id), vec![12, 25, 26, 30]);
 }
+
+/// A source id no v6 archive can hold is refused by a read with an error
+/// naming the range, where a version 5 archive answered with nothing.
+#[test]
+fn a_read_of_a_source_id_outside_u32_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    ArchiveMut::create(&path).unwrap();
+    let db = Archive::open(&path).unwrap();
+    for id in [-1, i64::from(u32::MAX) + 1] {
+        match db.live_wal(id, "s") {
+            Err(Error::Message(m)) => assert!(m.contains("0 to 4294967295"), "{m}"),
+            other => panic!("{id}: {other:?}"),
+        }
+    }
+    assert!(db.live_wal(0, "s").unwrap().is_empty());
+}

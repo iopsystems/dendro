@@ -298,11 +298,11 @@ pub struct SourceSegments {
 ///
 /// Two things differ from a mechanical transcription of the catalog:
 ///
-/// * Streams are enumerated with [`Archive::all_streams`], which unions the
-///   `segments` and `wal` tables. Enumerating `segments` alone would miss a
-///   stream still inside its first seal period (16 of 26 in the production
-///   measurement that motivated this container), which is the data the WAL
-///   exists to keep.
+/// * Streams are enumerated with [`Archive::all_streams`], which lists
+///   streams with segments and streams with live rows. Enumerating segments
+///   alone would miss a stream still inside its first seal period (16 of 26
+///   in the production measurement that motivated this container), which is
+///   the data live rows exist to keep.
 /// * Each stream's live WAL tail is materialized into an in-memory parquet
 ///   segment and appended as the NEWEST segment. [`Archive::live_wal`]'s watermark
 ///   (`ts > MAX(last_ts)` of that stream's own segments) is what guarantees the

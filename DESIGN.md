@@ -373,9 +373,12 @@ through the sidecar without pausing the writer.
 ## What a row costs to write
 
 This section measures version 5. On version 6 a row is written once in a
-commit record and once in its segment, each commit is followed by a data
-sync, and a full sync runs at least every `CHECKPOINT_INTERVAL` (FORMAT-v6.md
-§7). Version 6's cost per row has not been measured.
+commit record and once in its segment. Each commit is followed by a data
+sync and a 64-byte sync marker written without a sync (FORMAT-v6.md §2.4). A
+full sync runs at most once per `DURABLE_INTERVAL` (10 s), when a record was
+appended since the last one; an idle writer checks for a due one every
+`CHECKPOINT_INTERVAL`, so the worst case is about 20 s at the default
+(FORMAT-v6.md §7). Version 6's cost per row has not been measured.
 
 Measured in the page-size sweep, on the mixed workload the container was tuned
 for: 26 streams, 1,925 bytes per row, one commit per tick, seals staggered,

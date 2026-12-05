@@ -1515,9 +1515,8 @@ impl SourceWriter {
     /// with that seal's retries, so the rows it seals can be evicted. After
     /// the first deferred stream whose retry fails with a retryable error,
     /// the remaining ones are not tried, so a pass waits for at most one
-    /// retry schedule before its own transaction, which waits up to one
-    /// busy timeout; those stay deferred and are retried before the next
-    /// pass. A stream whose retried seal fails with an error that is not
+    /// retry schedule before its own commit; those stay deferred and are
+    /// retried before the next pass. A stream whose retried seal fails with an error that is not
     /// retryable, such as an encoder error, is logged and no longer
     /// deferred. Either way the pass evicts the stream's segments and keeps
     /// its live rows, as for any stream. This applies to every eviction
@@ -2787,11 +2786,11 @@ fn writer_loop(
                 refresh_newest(db, &mut newest, source_id, "retention");
                 caller_floors.retain(|(source, _), _| *source != source_id);
                 // Same rule for the reclaim that follows: the caller was just
-                // told retention succeeded, and it did. Handing pages back is
-                // an optimization; a failure here is the next pass's problem,
-                // not the recording's.
+                // told retention succeeded, and it did. On version 6 the
+                // reclaim does nothing; a failure would be the next pass's
+                // problem, not the recording's.
                 if let Err(e) = reclaim_if_fragmented(db) {
-                    warn!("reclaiming freed pages after retention failed ({e}); skipped");
+                    warn!("reclaiming space after retention failed ({e}); skipped");
                 }
             }
             Ok(Msg::DiscardLive {

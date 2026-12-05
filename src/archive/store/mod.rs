@@ -321,7 +321,7 @@ struct Mismatch;
 pub(crate) fn source_id_u32(source_id: i64) -> Result<u32> {
     u32::try_from(source_id).map_err(|_| {
         Error::Message(format!(
-            "source id {source_id} is outside the range a v6 archive holds (1 to {})",
+            "source id {source_id} is outside the range a v6 archive holds (0 to {})",
             u32::MAX
         ))
     })

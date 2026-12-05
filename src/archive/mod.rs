@@ -27,8 +27,9 @@ pub struct SegmentMeta {
     pub last_ts: i64,
 }
 
-/// A row of the `wal` table: one timestamped payload on one stream, keyed by
-/// `(source_id, stream, ts)`.
+/// A live row: one timestamped payload on one stream, keyed by
+/// `(source_id, stream, ts)`, held until a segment covers it
+/// (FORMAT-v6.md §5.1).
 ///
 /// `row` is opaque. dendro stores and returns it; only the caller's
 /// [`SegmentEncoder`](crate::segment::SegmentEncoder) decodes it. A row is
