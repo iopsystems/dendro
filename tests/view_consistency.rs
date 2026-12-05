@@ -320,3 +320,57 @@ fn a_caller_row_rewritten_between_listing_and_reading_is_evicted() {
     assert!(matches!(err, Error::Evicted { .. }), "{err:?}");
     assert!(err.is_retryable());
 }
+
+/// Segments 0 (last ts 10) and 1 (last ts 20) on stream `s`.
+fn two_segments(path: &std::path::Path) -> (ArchiveMut, i64) {
+    let mut db = ArchiveMut::create(path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    for (seq, ts) in [(0u64, 10i64), (1, 20)] {
+        db.insert_segment(id, "s", seq, &segment(ts), b"x").unwrap();
+    }
+    (db, id)
+}
+
+/// One transaction may delete a stream's newest segment and insert rows on
+/// that stream, in either order. Deleting first lowers the floor to 10, so
+/// rows 15 and 25 are live.
+#[test]
+fn a_transaction_deletes_the_newest_segment_then_inserts_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t1.dendro");
+    let (mut db, id) = two_segments(&path);
+    db.insert_wal_rows(id, &[row(30)]).unwrap();
+    db.transaction(|tx| {
+        tx.delete_segment(id, "s", 1)?;
+        tx.insert_wal_rows(id, &[row(15), row(25)])
+    })
+    .unwrap();
+    assert_eq!(live(&db, id), vec![15, 25, 30]);
+    assert_eq!(live(&Archive::open(&path).unwrap(), id), vec![15, 25, 30]);
+    assert_eq!(db.read_segments(id, "s").unwrap().len(), 1);
+}
+
+/// Inserting first: row 25 is above the floor of 20 and stays live when
+/// the delete lowers the floor to 10; a row the reset carries keeps its
+/// bytes.
+#[test]
+fn a_transaction_inserts_rows_then_deletes_the_newest_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t2.dendro");
+    let (mut db, id) = two_segments(&path);
+    db.insert_wal_rows(id, &[row(30)]).unwrap();
+    db.transaction(|tx| {
+        tx.insert_wal_rows(id, &[row(25)])?;
+        tx.delete_segment(id, "s", 1)?;
+        tx.insert_wal_rows(id, &[row(26)])
+    })
+    .unwrap();
+    for reader in [&*db, &Archive::open(&path).unwrap()] {
+        assert_eq!(live(reader, id), vec![25, 26, 30]);
+        assert_eq!(reader.read_segments(id, "s").unwrap().len(), 1);
+        let rows = reader.live_wal(id, "s").unwrap();
+        assert!(rows.iter().all(|r| r.row == row(r.ts).row), "{rows:?}");
+    }
+    db.insert_wal_rows(id, &[row(12)]).unwrap();
+    assert_eq!(live(&db, id), vec![12, 25, 26, 30]);
+}

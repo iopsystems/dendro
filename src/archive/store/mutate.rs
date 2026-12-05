@@ -193,7 +193,7 @@ impl ArchiveMut {
     pub fn transaction<T>(&mut self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let tx = Transaction::new(&self.db);
         let out = f(&tx)?;
-        let ops = tx.finish(&self.db)?;
+        let ops = tx.finish()?;
         self.commit_ops(&ops)?;
         Ok(out)
     }
@@ -206,7 +206,7 @@ impl ArchiveMut {
     ) -> Result<T> {
         let tx = Transaction::new(&self.db);
         let out = f(&tx, &self.db)?;
-        let ops = tx.finish(&self.db)?;
+        let ops = tx.finish()?;
         self.commit_ops(&ops)?;
         Ok(out)
     }
@@ -481,10 +481,6 @@ impl ArchiveMut {
 pub struct Transaction<'a> {
     staged: RefCell<Catalog>,
     ops: RefCell<Vec<Op<Vec<u8>>>>,
-    /// Streams `delete_segment` dropped a segment of: when the commit ends
-    /// with the stream's floor above its newest remaining segment, the
-    /// floor is lowered to it (FORMAT-v6.md §5.1).
-    dropped: RefCell<BTreeSet<(u32, u32)>>,
     /// The offset the record will be written at, which the staged catalog
     /// records as each row's record.
     record_at: u64,
@@ -698,7 +694,6 @@ impl<'a> Transaction<'a> {
         Transaction {
             staged: RefCell::new(catalog),
             ops: RefCell::new(Vec::new()),
-            dropped: RefCell::new(BTreeSet::new()),
             record_at,
             db,
         }
@@ -774,59 +769,94 @@ impl<'a> Transaction<'a> {
         self.staged.borrow().sources.get(&id)?.stream_id(name)
     }
 
-    /// The operations to write, with the floor lowered on each stream whose
-    /// newest segment `delete_segment` dropped (FORMAT-v6.md §5.1): a
-    /// `ResetStream` to the newest remaining segment's `last_ts`, and a
+    /// The operations to write.
+    fn finish(self) -> Result<Vec<Op<Vec<u8>>>> {
+        Ok(self.ops.take())
+    }
+
+    /// After `delete_segment` dropped a segment of the stream: when the
+    /// floor is now above the newest remaining segment, lower it to that
+    /// segment's `last_ts` (FORMAT-v6.md §5.1) with a `ResetStream`, and a
     /// `CarryRows` of the stream's live rows, which the reset would
     /// otherwise retire.
-    fn finish(self, db: &Archive) -> Result<Vec<Op<Vec<u8>>>> {
-        let dropped = self.dropped.take();
-        for (sid, stid) in dropped {
-            let (newest, floor, live) = {
-                let staged = self.staged.borrow();
-                let Some(st) = staged.sources.get(&sid).and_then(|s| s.streams.get(&stid)) else {
-                    continue;
-                };
-                (
-                    st.segments.values().map(|g| g.last_ts).max(),
-                    st.wal_floor,
-                    st.live
-                        .iter()
-                        .map(|(&ts, r)| (ts, r.wall_offset, r.record))
-                        .collect::<Vec<_>>(),
-                )
+    ///
+    /// A record may hold no row of a stream before that stream's
+    /// `ResetStream` (§6). Rows this commit already added to the stream are
+    /// live in the staged catalog, so the carry holds them, and they are
+    /// taken out of the earlier operations, with any earlier reset and
+    /// carry of the stream. Rows added after this go after the reset.
+    fn lower_floor(&self, sid: u32, stid: u32) -> Result<()> {
+        let (newest, floor, live) = {
+            let staged = self.staged.borrow();
+            let Some(st) = staged.sources.get(&sid).and_then(|s| s.streams.get(&stid)) else {
+                return Ok(());
             };
-            let lower = match (floor, newest) {
-                (Some(f), Some(n)) => f > n,
-                (Some(_), None) => true,
-                (None, _) => false,
-            };
-            if !lower {
-                continue;
-            }
-            let mut rows = Vec::with_capacity(live.len());
-            for (ts, wall_offset, record) in live {
-                rows.push(CarryRowOp {
-                    ts,
-                    wall_offset,
-                    row: self.row_bytes(db, sid, stid, ts, record)?,
-                });
-            }
-            self.push(Op::ResetStream {
+            (
+                st.segments.values().map(|g| g.last_ts).max(),
+                st.wal_floor,
+                st.live
+                    .iter()
+                    .map(|(&ts, r)| (ts, r.wall_offset, r.record))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let lower = match (floor, newest) {
+            (Some(f), Some(n)) => f > n,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if !lower {
+            return Ok(());
+        }
+        let mut rows = Vec::with_capacity(live.len());
+        for (ts, wall_offset, record) in live {
+            rows.push(CarryRowOp {
+                ts,
+                wall_offset,
+                row: self.row_bytes(self.db, sid, stid, ts, record)?,
+            });
+        }
+        self.push_reset(sid, stid, newest)?;
+        if let Some(through) = rows.iter().map(|r| r.ts).max() {
+            self.push(Op::CarryRows {
                 source_id: sid,
                 stream_id: stid,
-                floor: newest,
+                through_ts: through,
+                rows,
             })?;
-            if let Some(through) = rows.iter().map(|r| r.ts).max() {
-                self.push(Op::CarryRows {
-                    source_id: sid,
-                    stream_id: stid,
-                    through_ts: through,
-                    rows,
-                })?;
-            }
         }
-        Ok(self.ops.take())
+        Ok(())
+    }
+
+    /// Push a `ResetStream` of the stream to `floor`. A record may hold no
+    /// row of a stream before that stream's `ResetStream` (§6), and the
+    /// reset retires every live row of the stream, so the rows this commit
+    /// added to the stream earlier, and any earlier reset and carry of it,
+    /// are taken out of the operations first. A caller that keeps some of
+    /// those rows carries them after this.
+    fn push_reset(&self, sid: u32, stid: u32, floor: Option<i64>) -> Result<()> {
+        self.ops.borrow_mut().retain_mut(|op| match op {
+            Op::WalRows { source_id, rows } if *source_id == sid => {
+                rows.retain(|r| r.stream_id != stid);
+                !rows.is_empty()
+            }
+            Op::CarryRows {
+                source_id,
+                stream_id,
+                ..
+            }
+            | Op::ResetStream {
+                source_id,
+                stream_id,
+                ..
+            } => (*source_id, *stream_id) != (sid, stid),
+            _ => true,
+        });
+        self.push(Op::ResetStream {
+            source_id: sid,
+            stream_id: stid,
+            floor,
+        })
     }
 
     /// The bytes of a live row: from this commit's operations when it was
@@ -980,8 +1010,7 @@ impl<'a> Transaction<'a> {
             source_id: id,
             segments: vec![(stream_id, seq)],
         })?;
-        self.dropped.borrow_mut().insert((id, stream_id));
-        Ok(())
+        self.lower_floor(id, stream_id)
     }
 
     /// Record the stream's newest row, live or sealed, as its bound, when
@@ -1115,11 +1144,7 @@ impl<'a> Transaction<'a> {
         let Some(stream_id) = self.existing_stream(id, stream) else {
             return Ok(());
         };
-        self.push(Op::ResetStream {
-            source_id: id,
-            stream_id,
-            floor,
-        })
+        self.push_reset(id, stream_id, floor)
     }
 
     /// A `ResetStream` of a stream to `floor`, then a `CarryRows` of its
@@ -1145,11 +1170,7 @@ impl<'a> Transaction<'a> {
                 feature: "retiring live rows above other live rows of the same stream".into(),
             });
         }
-        self.push(Op::ResetStream {
-            source_id: id,
-            stream_id,
-            floor,
-        })
+        self.push_reset(id, stream_id, floor)
     }
 
     /// Insert one tick's rows for one source. A row at or below its
