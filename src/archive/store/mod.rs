@@ -197,6 +197,14 @@ impl ReadAt for Io {
             }
         }
     }
+    fn data_from(&self, offset: u64) -> std::io::Result<u64> {
+        match self {
+            Io::File(f) => f.data_from(offset),
+            Io::Bytes(_) => Ok(offset),
+            #[cfg(test)]
+            Io::Scripted(f, _) => f.data_from(offset),
+        }
+    }
 }
 
 /// A reader's view (§12.1): the catalog as of the last record it read, and

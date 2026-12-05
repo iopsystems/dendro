@@ -26,12 +26,20 @@ pub(crate) enum FaultPoint {
     /// Removing a temporary file. Not counted: it is cleanup, which a crash
     /// prevents but which is not itself a step of the protocol.
     Remove,
+    /// Preallocating, or releasing what was preallocated (§10.1). Not
+    /// counted: a failure costs space, not data, and the writer carries on.
+    Allocate,
+    /// Punching a hole (§10.3). Not counted, for the same reason.
+    Punch,
 }
 
 #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 impl FaultPoint {
     fn counted(self) -> bool {
-        self != FaultPoint::Remove
+        !matches!(
+            self,
+            FaultPoint::Remove | FaultPoint::Allocate | FaultPoint::Punch
+        )
     }
 }
 

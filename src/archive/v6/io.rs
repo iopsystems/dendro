@@ -11,6 +11,12 @@ pub(crate) trait ReadAt {
     /// Fill `buf` from `offset`, or fail with `UnexpectedEof` when the
     /// source is shorter.
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
+    /// The first offset at or after `offset` that may hold data: past a
+    /// punched hole where the source can say (`SEEK_DATA` on a file),
+    /// `offset` itself otherwise.
+    fn data_from(&self, offset: u64) -> io::Result<u64> {
+        Ok(offset)
+    }
 }
 
 impl ReadAt for [u8] {
@@ -40,6 +46,10 @@ impl ReadAt for Vec<u8> {
 impl ReadAt for File {
     fn len_now(&self) -> io::Result<u64> {
         Ok(self.metadata()?.len())
+    }
+
+    fn data_from(&self, offset: u64) -> io::Result<u64> {
+        super::sys::data_from(self, offset)
     }
 
     #[cfg(unix)]
@@ -95,6 +105,9 @@ impl ReadAt for Capped<'_> {
             .filter(|&e| e <= self.end)
             .ok_or(io::ErrorKind::UnexpectedEof)?;
         self.inner.read_exact_at(buf, offset)
+    }
+    fn data_from(&self, offset: u64) -> io::Result<u64> {
+        Ok(self.inner.data_from(offset)?.min(self.end))
     }
 }
 

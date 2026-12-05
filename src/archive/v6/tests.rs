@@ -677,6 +677,9 @@ proptest! {
         let dir = tempfile::tempdir().unwrap();
         let path = archive_path(&dir);
         let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+        // The forward scan below reads every record from the header, which
+        // a punch would zero (§10.3).
+        w.stop_punching();
         // Two sources of two streams each, so most steps have something to
         // act on.
         for id in 1..=2 {

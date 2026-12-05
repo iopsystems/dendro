@@ -7,7 +7,7 @@ use super::super::v6::catalog::Catalog;
 use super::super::v6::codec::Ref;
 use super::super::v6::io::{Capped, ReadAt};
 use super::super::v6::log;
-use super::super::v6::record::{read_framed, Kind, HEADER_OFFSET};
+use super::super::v6::record::{Kind, HEADER_OFFSET};
 use super::{listed, read_ref, run_rows, Archive};
 use crate::error::{Error, Result};
 
@@ -104,52 +104,80 @@ fn catalog_problems(c: &Catalog, problems: &mut Vec<Problem>) {
     }
 }
 
-/// `Depth::Full`'s walk: every record from the header forward to the end
-/// of the log must check, and each must be numbered one more than the one
-/// before it. A v6 file whose writer has punched nothing holds no gap.
+/// `Depth::Full`'s walk (FORMAT-v6.md §12.5): every record from the header
+/// forward to the end of the log that is not punched must check and
+/// decode, and each must be numbered one more than the record before it
+/// unless a punched range lies between them. A range between two records
+/// that does not frame is accepted as punched only when it holds a hole
+/// the filesystem reports, or a 4096-byte page of zeros at a multiple of
+/// 4096: a punch frees whole blocks (§10.3), so a punched run holds at
+/// least one, and the bytes beside it are the dead fragments a punch
+/// leaves. A damaged record between two whole ones holds neither.
 fn scan_records<R: ReadAt + ?Sized>(r: &R, end: u64, problems: &mut Vec<Problem>) {
-    let mut at = HEADER_OFFSET;
-    let mut number = 0u64;
-    let mut first = true;
-    while at < end {
-        match read_framed(r, at, end) {
-            Ok(Some(f)) => {
-                if !first && f.head.number != number + 1 {
+    let walked = match super::super::v6::space::walk(r, HEADER_OFFSET, end) {
+        Ok(w) => w,
+        Err(e) => {
+            problems.push(Problem::Corrupt(format!("reading the records: {e}")));
+            return;
+        }
+    };
+    for g in &walked.gaps {
+        let punched = g.parts.iter().any(|&(_, _, hole)| hole)
+            || g.parts
+                .iter()
+                .any(|&(lo, hi, _)| holds_zero_page(r, lo, hi));
+        if !punched || g.hi >= end {
+            problems.push(Problem::Corrupt(format!(
+                "the bytes from offset {} to {}, before the end of the log at {end}, are not \
+                 a record and not punched",
+                g.lo, g.hi
+            )));
+            return;
+        }
+    }
+    let mut prev: Option<(u64, u64)> = None;
+    for f in &walked.records {
+        let at = f.offset;
+        match prev {
+            None => {
+                if at != HEADER_OFFSET || f.head.kind != Kind::Header as u8 {
+                    problems.push(Problem::Corrupt(
+                        "the record after the magic is not a header".into(),
+                    ));
+                }
+            }
+            Some((end_of_prev, number)) => {
+                if end_of_prev == at && f.head.number != number + 1 {
                     problems.push(Problem::Corrupt(format!(
                         "record at offset {at} is numbered {}, after record {number}",
                         f.head.number
                     )));
                 }
-                if first && f.head.kind != Kind::Header as u8 {
-                    problems.push(Problem::Corrupt(
-                        "the record after the magic is not a header".into(),
-                    ));
-                }
-                if let Err(e) = log::decode(&f) {
-                    problems.push(Problem::Corrupt(format!(
-                        "record {} at offset {at} does not decode: {e:?}",
-                        f.head.number
-                    )));
-                }
-                first = false;
-                number = f.head.number;
-                at = f.end();
-            }
-            Ok(None) => {
-                problems.push(Problem::Corrupt(format!(
-                    "the record at offset {at}, before the end of the log at {end}, does not \
-                     check"
-                )));
-                return;
-            }
-            Err(e) => {
-                problems.push(Problem::Corrupt(format!(
-                    "reading the record at offset {at}: {e}"
-                )));
-                return;
             }
         }
+        if let Err(e) = log::decode(f) {
+            problems.push(Problem::Corrupt(format!(
+                "record {} at offset {at} does not decode: {e:?}",
+                f.head.number
+            )));
+        }
+        prev = Some((f.end(), f.head.number));
     }
+}
+
+/// Whether `[lo, hi)` holds a 4096-byte page of zeros at a multiple of
+/// 4096.
+fn holds_zero_page<R: ReadAt + ?Sized>(r: &R, lo: u64, hi: u64) -> bool {
+    const PAGE: u64 = 4096;
+    let mut at = lo.next_multiple_of(PAGE);
+    let mut page = vec![0u8; PAGE as usize];
+    while at + PAGE <= hi {
+        if r.read_exact_at(&mut page, at).is_ok() && page.iter().all(|&b| b == 0) {
+            return true;
+        }
+        at += PAGE;
+    }
+    false
 }
 
 pub(super) fn verify(db: &Archive, depth: Depth) -> Result<Report> {

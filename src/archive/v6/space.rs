@@ -1,0 +1,843 @@
+//! The writer's space accounting (FORMAT-v6.md §10): which records are dead
+//! (§10.2), which runs of them to punch (§10.3), and what `space_stats`
+//! reports (§10.7).
+//!
+//! A record's live content is counted as pins: a byte offset inside the
+//! record that the catalog still names. A live row's `ref`, a segment's data
+//! and caller index `ref`s, a caller-row run's record offset, and a
+//! stream's `carry` and `rows_from` record offsets are pins. A record with
+//! no pin, no `PutDocument` and not the header or the newest index holds
+//! nothing the catalog needs; it is "content-dead", and that never reverses,
+//! because every later pin is in a later record. A content-dead record is
+//! dead once it lies before the newest durable index and that index's
+//! `LiveRecords` does not list it; until then it is awaiting an index.
+//!
+//! The writer knows every record it appends. A writer that opens a file
+//! learns the records before the newest index by walking the file from the
+//! header ([`walk`]), stepping over punched holes and the dead fragments
+//! beside them.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::catalog::{Catalog, Stream};
+use super::io::ReadAt;
+use super::ops::Op;
+use super::record::{read_framed, Framed, Kind, SYNC};
+
+/// §10.1: the preallocation chunk.
+pub(crate) const CHUNK: u64 = 16 << 20;
+/// §10.3: after a commit that kills records, a run is punched once its whole
+/// blocks not yet punched total this much.
+pub(crate) const PUNCH_RUN: u64 = 1 << 20;
+/// §4.3: an index once `punchable_bytes` reaches this.
+pub(crate) const INDEX_PUNCHABLE: u64 = 4 << 20;
+/// §10.4: rows are carried forward once the records holding live rows total
+/// more than this and more than [`CARRY_FACTOR`] times the live rows in them.
+pub(crate) const CARRY_FLOOR: u64 = 64 << 20;
+/// §10.4.
+pub(crate) const CARRY_FACTOR: u64 = 4;
+
+fn round_up(n: u64, block: u64) -> u64 {
+    n.div_ceil(block).saturating_mul(block)
+}
+
+fn round_down(n: u64, block: u64) -> u64 {
+    n / block * block
+}
+
+/// Disjoint byte ranges, merged when they touch, with the total of their
+/// lengths and of the whole blocks inside each.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RangeSet {
+    map: BTreeMap<u64, u64>,
+    block: u64,
+    len: u64,
+    whole: u64,
+}
+
+impl RangeSet {
+    pub(crate) fn new(block: u64) -> Self {
+        RangeSet {
+            map: BTreeMap::new(),
+            block,
+            len: 0,
+            whole: 0,
+        }
+    }
+
+    fn whole_of(&self, lo: u64, hi: u64) -> u64 {
+        round_down(hi, self.block).saturating_sub(round_up(lo, self.block))
+    }
+
+    /// Add `[lo, hi)`, merging it with every range it overlaps or touches.
+    pub(crate) fn insert(&mut self, mut lo: u64, mut hi: u64) {
+        if lo >= hi {
+            return;
+        }
+        let touching: Vec<(u64, u64)> = self
+            .map
+            .range(..=hi)
+            .rev()
+            .take_while(|(_, &e)| e >= lo)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (s, e) in touching {
+            self.map.remove(&s);
+            self.len -= e - s;
+            self.whole -= self.whole_of(s, e);
+            lo = lo.min(s);
+            hi = hi.max(e);
+        }
+        self.add(lo, hi);
+    }
+
+    fn add(&mut self, lo: u64, hi: u64) {
+        if lo < hi {
+            self.map.insert(lo, hi);
+            self.len += hi - lo;
+            self.whole += self.whole_of(lo, hi);
+        }
+    }
+
+    /// Take `[lo, hi)` out.
+    pub(crate) fn remove(&mut self, lo: u64, hi: u64) {
+        if lo >= hi {
+            return;
+        }
+        let overlapping: Vec<(u64, u64)> = self
+            .map
+            .range(..hi)
+            .rev()
+            .take_while(|(_, &e)| e > lo)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (s, e) in overlapping {
+            self.map.remove(&s);
+            self.len -= e - s;
+            self.whole -= self.whole_of(s, e);
+            self.add(s, lo.min(e));
+            self.add(hi.max(s), e);
+        }
+    }
+
+    /// The total length.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// The bytes of whole blocks inside the ranges.
+    pub(crate) fn whole(&self) -> u64 {
+        self.whole
+    }
+
+    /// The whole-block span of each range holding at least `min` bytes of
+    /// whole blocks, as `[lo, hi)`.
+    pub(crate) fn whole_spans(&self, min: u64) -> Vec<(u64, u64)> {
+        let min = min.max(1);
+        self.map
+            .iter()
+            .filter(|&(&s, &e)| self.whole_of(s, e) >= min)
+            .map(|(&s, &e)| (round_up(s, self.block), round_down(e, self.block)))
+            .collect()
+    }
+}
+
+/// A content pin's kind: a live row counts toward §10.4 and §10.7's
+/// `wal_record_bytes`; anything else keeps the record live outright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Pin {
+    Row(u32),
+    Other,
+}
+
+/// Every pin of one stream, as `(file offset, pin)`.
+fn stream_pins(st: &Stream, out: &mut Vec<(u64, Pin)>) {
+    for seg in st.segments.values() {
+        out.push((seg.data.offset, Pin::Other));
+        if let Some(i) = seg.index {
+            out.push((i.offset, Pin::Other));
+        }
+    }
+    for r in st.live.values() {
+        out.push((r.row.offset, Pin::Row(r.row.len)));
+    }
+    if let Some((at, _)) = st.carry {
+        out.push((at, Pin::Other));
+    }
+    if let Some(at) = st.rows_from {
+        out.push((at, Pin::Other));
+    }
+}
+
+/// What a commit can change the pins of.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Touched {
+    Stream(u32, u32),
+    Caller(u32, String),
+}
+
+fn touched_pins(c: &Catalog, t: &Touched, out: &mut Vec<(u64, Pin)>) {
+    match t {
+        Touched::Stream(source, stream) => {
+            if let Some(st) = c.sources.get(source).and_then(|s| s.streams.get(stream)) {
+                stream_pins(st, out);
+            }
+        }
+        Touched::Caller(source, name) => {
+            if let Some(n) = c.sources.get(source).and_then(|s| s.caller.get(name)) {
+                out.extend(n.runs.iter().map(|r| (r.record, Pin::Other)));
+            }
+        }
+    }
+}
+
+/// Every pin of a catalog.
+pub(crate) fn all_pins(c: &Catalog) -> Vec<(u64, Pin)> {
+    let mut out = Vec::new();
+    for s in c.sources.values() {
+        for st in s.streams.values() {
+            stream_pins(st, &mut out);
+        }
+        for n in s.caller.values() {
+            out.extend(n.runs.iter().map(|r| (r.record, Pin::Other)));
+        }
+    }
+    out
+}
+
+fn touched_by<B>(ops: &[Op<B>]) -> BTreeSet<Touched> {
+    let mut t = BTreeSet::new();
+    for op in ops {
+        match op {
+            Op::WalRows { source_id, rows } => {
+                for r in rows {
+                    t.insert(Touched::Stream(*source_id, r.stream_id));
+                }
+            }
+            Op::CarryRows {
+                source_id,
+                stream_id,
+                ..
+            }
+            | Op::SegmentIndex {
+                source_id,
+                stream_id,
+                ..
+            }
+            | Op::RetireRows {
+                source_id,
+                stream_id,
+                ..
+            }
+            | Op::ResetStream {
+                source_id,
+                stream_id,
+                ..
+            } => {
+                t.insert(Touched::Stream(*source_id, *stream_id));
+            }
+            Op::Segment(s) => {
+                t.insert(Touched::Stream(s.source_id, s.stream_id));
+            }
+            Op::DropSegments {
+                source_id,
+                segments,
+            } => {
+                for (stream_id, _) in segments {
+                    t.insert(Touched::Stream(*source_id, *stream_id));
+                }
+            }
+            Op::CallerRows {
+                source_id, name, ..
+            }
+            | Op::DropCallerRows {
+                source_id, name, ..
+            } => {
+                t.insert(Touched::Caller(*source_id, name.clone()));
+            }
+            _ => {}
+        }
+    }
+    t
+}
+
+/// Whether a record holds a `PutDocument`: document revisions are kept
+/// forever (§10.2).
+pub(crate) fn holds_document<B>(ops: &[Op<B>]) -> bool {
+    ops.iter().any(|op| matches!(op, Op::PutDocument(_)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Live,
+    Awaiting,
+}
+
+#[derive(Debug, Clone)]
+struct Rec {
+    len: u64,
+    kind: u8,
+    keep: bool,
+    rows: u32,
+    others: u32,
+    status: Status,
+}
+
+impl Rec {
+    fn pinned(&self) -> bool {
+        self.rows > 0 || self.others > 0 || self.keep || self.kind == Kind::Header as u8
+    }
+}
+
+/// Counts of refused and failed space calls, rebases, and the reason the
+/// last rebase at close was skipped (§10.7).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Counts {
+    pub(crate) preallocations_refused: u64,
+    pub(crate) preallocations_failed: u64,
+    pub(crate) punches_refused: u64,
+    pub(crate) punches_failed: u64,
+    pub(crate) rebases: u64,
+    pub(crate) rebases_skipped: u64,
+    pub(crate) last_rebase_skipped: Option<String>,
+}
+
+/// The writer's space state between steps (§10.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stats {
+    pub(crate) live_bytes: u64,
+    pub(crate) wal_record_bytes: u64,
+    pub(crate) oldest_wal_record_ts: Option<i64>,
+    pub(crate) awaiting_index_bytes: u64,
+    pub(crate) dead_bytes: u64,
+    pub(crate) punched_bytes: u64,
+    pub(crate) punchable_bytes: u64,
+    pub(crate) last_commit_punchable_increase: u64,
+    pub(crate) block: u64,
+    pub(crate) counts: Counts,
+}
+
+/// The writer's record table and dead-record state for one file.
+#[derive(Debug, Clone)]
+pub(crate) struct Space {
+    pub(crate) block: u64,
+    /// Every record not yet dead, by offset.
+    records: BTreeMap<u64, Rec>,
+    awaiting: BTreeSet<u64>,
+    /// Dead bytes not yet punched.
+    dead: RangeSet,
+    /// Dead or awaiting bytes not yet punched.
+    gone: RangeSet,
+    newest_index: u64,
+    /// The newest durable index's `LiveRecords`.
+    durable_live: BTreeSet<u64>,
+    punched: u64,
+    live_bytes: u64,
+    awaiting_bytes: u64,
+    /// Bytes of the records holding at least one live row, and of the live
+    /// rows themselves (§10.4).
+    row_record_bytes: u64,
+    row_bytes: u64,
+    /// Records holding a live row, oldest first.
+    row_records: BTreeSet<u64>,
+    /// Where the preallocated range ends (§10.1).
+    pub(crate) prealloc_end: u64,
+    pub(crate) can_prealloc: bool,
+    pub(crate) can_punch: bool,
+    pub(crate) counts: Counts,
+    last_increase: u64,
+}
+
+/// A record the walk or an append adds to the table.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Added {
+    pub(crate) offset: u64,
+    pub(crate) len: u64,
+    pub(crate) kind: u8,
+    pub(crate) keep: bool,
+}
+
+impl Space {
+    /// The state of a new file: the header and the empty index after it.
+    pub(crate) fn fresh(block: u64, header_len: u64, index_at: u64, index_len: u64) -> Space {
+        let mut s = Space::empty(block, index_at + index_len);
+        s.add(Added {
+            offset: index_at - header_len,
+            len: header_len,
+            kind: Kind::Header as u8,
+            keep: true,
+        });
+        s.add(Added {
+            offset: index_at,
+            len: index_len,
+            kind: Kind::Index as u8,
+            keep: false,
+        });
+        s.newest_index = index_at;
+        s
+    }
+
+    fn empty(block: u64, end: u64) -> Space {
+        Space {
+            block,
+            records: BTreeMap::new(),
+            awaiting: BTreeSet::new(),
+            dead: RangeSet::new(block),
+            gone: RangeSet::new(block),
+            newest_index: 0,
+            durable_live: BTreeSet::new(),
+            punched: 0,
+            live_bytes: 0,
+            awaiting_bytes: 0,
+            row_record_bytes: 0,
+            row_bytes: 0,
+            row_records: BTreeSet::new(),
+            prealloc_end: end,
+            can_prealloc: true,
+            can_punch: true,
+            counts: Counts::default(),
+            last_increase: 0,
+        }
+    }
+
+    /// The state of an opened file: `walked` is every record the walk found
+    /// from the header to the end of the log, in order; `gaps` the byte
+    /// ranges between them, each split into the parts that are holes and
+    /// the parts that hold bytes; `pins` the catalog's pins; `index_at` and
+    /// `durable_live` the newest index and its `LiveRecords`.
+    ///
+    /// A gap holding a pin is left alone: the walk could not frame a record
+    /// the catalog names, and nothing near it is punched.
+    pub(crate) fn opened(
+        block: u64,
+        end: u64,
+        walked: &[Added],
+        gaps: &[Gap],
+        pins: &[(u64, Pin)],
+        index_at: u64,
+        durable_live: BTreeSet<u64>,
+    ) -> Space {
+        let mut s = Space::empty(block, end);
+        s.newest_index = index_at;
+        s.durable_live = durable_live;
+        for a in walked {
+            s.add(*a);
+        }
+        let mut sorted: Vec<u64> = pins.iter().map(|p| p.0).collect();
+        sorted.sort_unstable();
+        let holds_pin = |lo: u64, hi: u64| {
+            let i = sorted.partition_point(|&p| p < lo);
+            sorted.get(i).is_some_and(|&p| p < hi)
+        };
+        for g in gaps {
+            if holds_pin(g.lo, g.hi) {
+                continue;
+            }
+            for &(lo, hi, hole) in &g.parts {
+                if hole {
+                    s.punched += hi - lo;
+                } else {
+                    s.dead.insert(lo, hi);
+                    s.gone.insert(lo, hi);
+                }
+            }
+        }
+        for &(at, pin) in pins {
+            s.pin(at, pin, 1);
+        }
+        let offsets: Vec<u64> = s.records.keys().copied().collect();
+        for at in offsets {
+            s.evaluate(at);
+        }
+        s
+    }
+
+    fn add(&mut self, a: Added) {
+        self.records.insert(
+            a.offset,
+            Rec {
+                len: a.len,
+                kind: a.kind,
+                keep: a.keep,
+                rows: 0,
+                others: 0,
+                status: Status::Live,
+            },
+        );
+        self.live_bytes += a.len;
+    }
+
+    /// The offset of the record holding byte `at`, if the table has one.
+    fn holder(&self, at: u64) -> Option<u64> {
+        let (&off, r) = self.records.range(..=at).next_back()?;
+        (at < off + r.len).then_some(off)
+    }
+
+    /// Add (`n == 1`) or remove (`n == -1`) a pin.
+    fn pin(&mut self, at: u64, pin: Pin, n: i32) {
+        if let Pin::Row(len) = pin {
+            if n > 0 {
+                self.row_bytes += u64::from(len);
+            } else {
+                self.row_bytes = self.row_bytes.saturating_sub(u64::from(len));
+            }
+        }
+        let Some(off) = self.holder(at) else { return };
+        let r = self.records.get_mut(&off).expect("holder is in the table");
+        match pin {
+            Pin::Row(_) => {
+                let before = r.rows;
+                r.rows = r.rows.saturating_add_signed(n);
+                if before == 0 && r.rows > 0 {
+                    self.row_record_bytes += r.len;
+                    self.row_records.insert(off);
+                } else if before > 0 && r.rows == 0 {
+                    self.row_record_bytes -= r.len;
+                    self.row_records.remove(&off);
+                }
+            }
+            Pin::Other => r.others = r.others.saturating_add_signed(n),
+        }
+    }
+
+    /// Classify the record at `at` after its pins changed.
+    fn evaluate(&mut self, at: u64) {
+        let Some(r) = self.records.get(&at) else {
+            return;
+        };
+        if r.pinned() || at == self.newest_index {
+            return;
+        }
+        let len = r.len;
+        let was = r.status;
+        if at < self.newest_index && !self.durable_live.contains(&at) {
+            self.records.remove(&at);
+            match was {
+                Status::Live => self.live_bytes -= len,
+                Status::Awaiting => {
+                    self.awaiting_bytes -= len;
+                    self.awaiting.remove(&at);
+                }
+            }
+            self.dead.insert(at, at + len);
+            self.gone.insert(at, at + len);
+        } else if was == Status::Live {
+            self.records.get_mut(&at).expect("present").status = Status::Awaiting;
+            self.live_bytes -= len;
+            self.awaiting_bytes += len;
+            self.awaiting.insert(at);
+            self.gone.insert(at, at + len);
+        }
+    }
+
+    /// Account for a commit appended at `offset`: its record, then the pins
+    /// it added and removed between `before` and `after`.
+    pub(crate) fn on_commit<B>(
+        &mut self,
+        added: Added,
+        ops: &[Op<B>],
+        before: &Catalog,
+        after: &Catalog,
+    ) {
+        let start = self.gone.whole();
+        self.add(added);
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for t in touched_by(ops) {
+            touched_pins(before, &t, &mut old);
+            touched_pins(after, &t, &mut new);
+        }
+        old.sort_unstable();
+        new.sort_unstable();
+        let (mut i, mut j) = (0, 0);
+        let mut removed = Vec::new();
+        while i < old.len() || j < new.len() {
+            match (old.get(i), new.get(j)) {
+                (Some(a), Some(b)) if a == b => {
+                    i += 1;
+                    j += 1;
+                }
+                (Some(a), Some(b)) if a < b => {
+                    removed.push(*a);
+                    i += 1;
+                }
+                (Some(a), None) => {
+                    removed.push(*a);
+                    i += 1;
+                }
+                (_, Some(b)) => {
+                    self.pin(b.0, b.1, 1);
+                    j += 1;
+                }
+                (None, None) => unreachable!(),
+            }
+        }
+        let mut check = vec![added.offset];
+        for (at, pin) in removed {
+            self.pin(at, pin, -1);
+            if let Some(off) = self.holder(at) {
+                check.push(off);
+            }
+        }
+        for at in check {
+            self.evaluate(at);
+        }
+        self.last_increase = self.gone.whole().saturating_sub(start);
+    }
+
+    /// Account for a record that holds nothing the catalog names: a sync
+    /// marker, `Closed`, `Superseded`.
+    pub(crate) fn on_empty(&mut self, added: Added) {
+        let start = self.gone.whole();
+        self.add(added);
+        self.evaluate(added.offset);
+        self.last_increase = self.gone.whole().saturating_sub(start);
+    }
+
+    /// Account for an index appended and synced at `added.offset` whose
+    /// `LiveRecords` is `live`: the index before it, and every record
+    /// awaiting an index that `live` does not list, are now dead.
+    pub(crate) fn on_index(&mut self, added: Added, live: BTreeSet<u64>) {
+        let start = self.gone.whole();
+        self.add(added);
+        let old = std::mem::replace(&mut self.newest_index, added.offset);
+        self.durable_live = live;
+        self.evaluate(old);
+        let waiting: Vec<u64> = self.awaiting.iter().copied().collect();
+        for at in waiting {
+            self.evaluate(at);
+        }
+        self.last_increase = self.gone.whole().saturating_sub(start);
+    }
+
+    /// The runs to punch now: after a commit, those with at least
+    /// [`PUNCH_RUN`] bytes of whole blocks not yet punched; after an index,
+    /// every run with a whole block (§10.3).
+    pub(crate) fn to_punch(&self, after_index: bool) -> Vec<(u64, u64)> {
+        if !self.can_punch {
+            return Vec::new();
+        }
+        self.dead
+            .whole_spans(if after_index { self.block } else { PUNCH_RUN })
+    }
+
+    /// Record that `[lo, hi)` was punched.
+    pub(crate) fn punched(&mut self, lo: u64, hi: u64) {
+        self.dead.remove(lo, hi);
+        self.gone.remove(lo, hi);
+        self.punched += hi - lo;
+    }
+
+    /// After an index whose punching ran, §10.7's increase is zero.
+    pub(crate) fn index_punched(&mut self) {
+        self.last_increase = 0;
+    }
+
+    /// §10.7's `punchable_bytes`.
+    pub(crate) fn punchable(&self) -> u64 {
+        self.gone.whole()
+    }
+
+    /// Bytes of the records not dead and not awaiting an index.
+    pub(crate) fn live_bytes(&self) -> u64 {
+        self.live_bytes
+    }
+
+    pub(crate) fn punched_bytes(&self) -> u64 {
+        self.punched
+    }
+
+    /// §10.4's test: the records holding live rows exceed the floor and
+    /// [`CARRY_FACTOR`] times the rows in them.
+    pub(crate) fn carry_due(&self, floor: u64) -> bool {
+        self.row_record_bytes > floor.max(CARRY_FACTOR.saturating_mul(self.row_bytes))
+    }
+
+    /// The oldest record holding a live row.
+    pub(crate) fn oldest_row_record(&self) -> Option<u64> {
+        self.row_records.first().copied()
+    }
+
+    /// §10.7's fields, from this state and `catalog`.
+    pub(crate) fn stats(&self, catalog: &Catalog) -> Stats {
+        let mut wal_bytes = 0;
+        let mut oldest = None;
+        for &at in &self.row_records {
+            let r = &self.records[&at];
+            if r.others == 0 && !r.keep {
+                wal_bytes += r.len;
+                if oldest.is_none() {
+                    oldest = Some(at);
+                }
+            }
+        }
+        let oldest_wal_record_ts = oldest.and_then(|at| {
+            catalog
+                .sources
+                .values()
+                .flat_map(|s| s.streams.values())
+                .flat_map(|st| st.live.iter())
+                .filter(|(_, r)| r.record == at)
+                .map(|(&ts, _)| ts)
+                .max()
+        });
+        Stats {
+            live_bytes: self.live_bytes,
+            wal_record_bytes: wal_bytes,
+            oldest_wal_record_ts,
+            awaiting_index_bytes: self.awaiting_bytes,
+            dead_bytes: self.dead.len(),
+            punched_bytes: self.punched,
+            punchable_bytes: self.gone.whole(),
+            last_commit_punchable_increase: self.last_increase,
+            block: self.block,
+            counts: self.counts.clone(),
+        }
+    }
+}
+
+/// A byte range between two records the walk framed, as `(lo, hi, hole)`
+/// parts: `hole` when the filesystem reports no data there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Gap {
+    pub(crate) lo: u64,
+    pub(crate) hi: u64,
+    pub(crate) parts: Vec<(u64, u64, bool)>,
+}
+
+/// What [`walk`] found.
+#[derive(Debug, Default)]
+pub(crate) struct Walked {
+    pub(crate) records: Vec<Framed>,
+    pub(crate) gaps: Vec<Gap>,
+}
+
+/// How far a walk scans for the next record in one read.
+const SCAN_CHUNK: usize = 1 << 20;
+
+/// Walk the records from `from` to `end`, stepping over what does not
+/// frame: punched holes (found with [`ReadAt::data_from`]) and the dead fragments
+/// a punch leaves at a run's ends (§10.3). After a byte range that does
+/// not frame, the next record is the first 8-aligned offset holding a
+/// record that frames and is numbered above the last one found.
+///
+/// Used by the writer's open to rebuild its record table (§8.1) and by
+/// `verify(Full)` (§12.5). Neither trusts it beyond that: the writer
+/// punches nothing near a byte the catalog names, and `verify` reports a
+/// gap that holds no punched block.
+pub(crate) fn walk<R: ReadAt + ?Sized>(r: &R, from: u64, end: u64) -> std::io::Result<Walked> {
+    let mut out = Walked::default();
+    let mut at = from;
+    let mut last: Option<u64> = None;
+    while at < end {
+        if let Some(f) = read_framed(r, at, end)? {
+            if last.is_none_or(|n| f.head.number > n) {
+                last = Some(f.head.number);
+                at = f.end();
+                out.records.push(f);
+                continue;
+            }
+        }
+        let lo = at;
+        let mut parts = Vec::new();
+        let mut p = at;
+        let found = loop {
+            let d = r.data_from(p)?.min(end);
+            let d = d.next_multiple_of(8).min(end).max(p);
+            if d > p {
+                parts.push((p, d, true));
+                p = d;
+            }
+            if p >= end {
+                break None;
+            }
+            match scan(r, p, end, last)? {
+                Some(f) => {
+                    if f.offset > p {
+                        parts.push((p, f.offset, false));
+                    }
+                    break Some(f);
+                }
+                None => {
+                    parts.push((p, end, false));
+                    break None;
+                }
+            }
+        };
+        let hi = found.as_ref().map_or(end, |f| f.offset);
+        out.gaps.push(Gap { lo, hi, parts });
+        match found {
+            Some(f) => {
+                last = Some(f.head.number);
+                at = f.end();
+                out.records.push(f);
+            }
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
+/// The first 8-aligned offset after `from` (or at it, when `from` is not
+/// where the walk failed) holding a record that frames and is numbered
+/// above `last`.
+fn scan<R: ReadAt + ?Sized>(
+    r: &R,
+    from: u64,
+    end: u64,
+    last: Option<u64>,
+) -> std::io::Result<Option<Framed>> {
+    let sync = SYNC.to_le_bytes();
+    let mut at = from.next_multiple_of(8);
+    let mut buf = vec![0u8; SCAN_CHUNK];
+    while at < end {
+        let n = usize::try_from((end - at).min(SCAN_CHUNK as u64)).expect("at most a chunk");
+        r.read_exact_at(&mut buf[..n], at)?;
+        let mut i = 0;
+        while i + 4 <= n {
+            if buf[i..i + 4] == sync {
+                let off = at + i as u64;
+                if let Some(f) = read_framed(r, off, end)? {
+                    if last.is_none_or(|l| f.head.number > l) {
+                        return Ok(Some(f));
+                    }
+                }
+            }
+            i += 8;
+        }
+        at += n as u64;
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_range_set_merges_touching_ranges_and_counts_whole_blocks() {
+        let mut s = RangeSet::new(4096);
+        s.insert(100, 5000);
+        assert_eq!((s.len(), s.whole()), (4900, 0));
+        s.insert(5000, 9000);
+        assert_eq!((s.len(), s.whole()), (8900, 4096));
+        s.insert(9000, 9000);
+        assert_eq!(s.whole_spans(1), vec![(4096, 8192)]);
+        s.remove(4096, 8192);
+        assert_eq!((s.len(), s.whole()), (8900 - 4096, 0));
+        // A later range beside a leftover fragment brings its block back.
+        s.insert(9000, 12288);
+        assert_eq!(s.whole_spans(1), vec![(8192, 12288)]);
+        s.insert(0, 20000);
+        assert_eq!((s.len(), s.whole()), (20000, 16384));
+    }
+
+    #[test]
+    fn removing_from_the_middle_of_a_range_leaves_both_ends() {
+        let mut s = RangeSet::new(10);
+        s.insert(0, 100);
+        s.remove(20, 50);
+        assert_eq!(s.len(), 70);
+        assert_eq!(s.whole_spans(1), vec![(0, 20), (50, 100)]);
+    }
+}

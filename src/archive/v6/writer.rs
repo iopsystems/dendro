@@ -14,9 +14,11 @@ use super::io::ReadAt;
 use super::log::{self, Opened};
 use super::ops::{decode_commit, encode_commit, Op};
 use super::record::{
-    encode, encode_closed, HeaderMeta, Kind, Layout, FORMAT_VERSION, MAGIC, MAX_META,
+    encode, encode_closed, encode_superseded, read_framed, HeaderMeta, Kind, Layout,
+    FORMAT_VERSION, HEADER_OFFSET, MAGIC, MAX_META,
 };
-use super::sys::{self, Durability};
+use super::space::{self, Added, Space};
+use super::sys::{self, Durability, SpaceCall};
 use crate::error::{Error, Result};
 
 /// The longest a writer goes without a full sync (§7) while it is appending.
@@ -41,6 +43,26 @@ fn io(what: &Path, doing: &str) -> impl FnOnce(std::io::Error) -> Error {
         what,
         doing,
         source,
+    }
+}
+
+/// The temporary name a rebase writes under: `<path>.dendro-rebase`
+/// (§10.6).
+pub(crate) fn rebase_path(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_os_string();
+    p.push(".dendro-rebase");
+    PathBuf::from(p)
+}
+
+/// §8.1 and §10.6 step 1: remove a `<path>.dendro-rebase` that a killed
+/// rebase left, when no running rebase holds its lock. Best effort.
+pub(crate) fn remove_stale_rebase(path: &Path, faults: &Faults) {
+    let tmp = rebase_path(path);
+    let Ok(f) = OpenOptions::new().read(true).write(true).open(&tmp) else {
+        return;
+    };
+    if sys::try_lock(&f).unwrap_or(false) {
+        let _ = sys::remove(&tmp, faults);
     }
 }
 
@@ -220,6 +242,12 @@ impl ReadAt for Media {
             Media::Memory(v) => v.read_exact_at(buf, offset),
         }
     }
+    fn data_from(&self, offset: u64) -> std::io::Result<u64> {
+        match self {
+            Media::File(f) => f.data_from(offset),
+            Media::Memory(_) => Ok(offset),
+        }
+    }
 }
 
 /// A writing handle on a v6 log. It holds the writer lock for its life.
@@ -255,6 +283,16 @@ pub(crate) struct LogWriter {
     unsynced: bool,
     /// `close` ran: a later `close` writes nothing.
     closed: bool,
+    /// The record table and dead-record state of §10 for a file; `None`
+    /// for an in-memory archive, which neither preallocates nor punches.
+    space: Option<Space>,
+    /// §10.4's floor; [`space::CARRY_FLOOR`] except in tests.
+    carry_floor: u64,
+    /// A carry is being written, so its own commit does not start another.
+    carrying: bool,
+    /// A commit after this instant fails: the rebase at close stops at its
+    /// deadline (§10.6).
+    deadline: Option<Instant>,
 }
 
 impl LogWriter {
@@ -339,7 +377,8 @@ impl LogWriter {
         sys::sync_dir(path, &faults)
             .map_err(io(path, "sync the directory of"))
             .map_err(|e| (e, true))?;
-        Ok(Self::fresh(
+        let block = sys::block_size(&file);
+        let mut w = Self::fresh(
             Media::File(file),
             path,
             faults,
@@ -347,7 +386,14 @@ impl LogWriter {
             catalog,
             index_at,
             index.len() as u64,
-        ))
+        );
+        w.space = Some(Space::fresh(
+            block,
+            index_at - HEADER_OFFSET,
+            index_at,
+            index.len() as u64,
+        ));
+        Ok(w)
     }
 
     /// The magic and header record, and the empty index after them, of a
@@ -404,6 +450,10 @@ impl LogWriter {
             unsynced: false,
             torn_tail: false,
             closed: false,
+            space: None,
+            carry_floor: space::CARRY_FLOOR,
+            carrying: false,
+            deadline: None,
         }
     }
 
@@ -476,6 +526,11 @@ impl LogWriter {
             w.marker_due = log::commit_ending_at(&w.media, w.end)
                 .map_err(io(path, "read"))?
                 .is_some_and(|(_, c)| !c.ops.is_empty());
+            // §8.1: rebuild the liveness state, punch what a crashed writer
+            // left dead, and remove a stale rebase file.
+            w.rebuild_space()?;
+            w.punch(true);
+            remove_stale_rebase(path, &w.faults);
             return Ok(w);
         }
         Err(Error::Message(format!(
@@ -503,6 +558,10 @@ impl LogWriter {
             unsynced: true,
             torn_tail: false,
             closed: false,
+            space: None,
+            carry_floor: space::CARRY_FLOOR,
+            carrying: false,
+            deadline: None,
         }
     }
 
@@ -570,6 +629,7 @@ impl LogWriter {
             Durability::Commit
         };
         let end = self.end;
+        self.preallocate(end + record.len() as u64);
         let written = self
             .media
             .write_at(&self.faults, record, end)
@@ -609,6 +669,15 @@ impl LogWriter {
             body.len() as u64,
         )
         .ok_or_else(|| Error::Message("commit too large".into()))?;
+        if self
+            .deadline
+            .is_some_and(|d| monotonic_now().is_some_and(|n| n >= d))
+        {
+            return Err(Error::Message(format!(
+                "{}: the rebase passed its deadline",
+                self.path.display()
+            )));
+        }
         let mut staged = self.catalog.clone();
         staged.apply_commit(self.end, self.end + layout.body_start, &decoded.ops)?;
         let record = encode(
@@ -618,21 +687,211 @@ impl LogWriter {
             &meta,
             &body,
         );
+        let at = self.end;
         self.append(&record)?;
-        self.catalog = staged;
+        let before = std::mem::replace(&mut self.catalog, staged);
+        if let Some(sp) = &mut self.space {
+            sp.on_commit(
+                Added {
+                    offset: at,
+                    len: record.len() as u64,
+                    kind: Kind::Commit as u8,
+                    keep: space::holds_document(&decoded.ops),
+                },
+                &decoded.ops,
+                &before,
+                &self.catalog,
+            );
+        }
+        drop(before);
+        // §10.3: the commit is durable, so the records it killed may go.
+        self.punch(false);
         self.marker_due = !decoded.ops.is_empty();
         self.since_index_records += 1;
         self.since_index_bytes += record.len() as u64;
-        if self.since_index_bytes >= INDEX_EVERY_BYTES.max(4 * self.last_index_len)
-            || self.since_index_records >= INDEX_EVERY_RECORDS
-        {
+        if self.index_due() {
             // The commit is durable already, so a failed index does not fail
             // it. The counters still say an index is due, and the next
             // commit tries again after truncating what this one left.
             let _ = self.write_index();
         }
+        if !self.carrying {
+            // A failed carry fails nothing: the commit is durable, and the
+            // next commit tries again.
+            let _ = self.carry_if_due();
+        }
         if self.sync_markers && self.marker_due {
             self.mark_synced();
+        }
+        Ok(())
+    }
+
+    /// §4.3: an index once the records since the last one are large or
+    /// many enough, or once `punchable_bytes` reaches
+    /// [`space::INDEX_PUNCHABLE`] on a handle that has had no punch
+    /// refused.
+    fn index_due(&self) -> bool {
+        self.since_index_bytes >= INDEX_EVERY_BYTES.max(4 * self.last_index_len)
+            || self.since_index_records >= INDEX_EVERY_RECORDS
+            || self
+                .space
+                .as_ref()
+                .is_some_and(|s| s.can_punch && s.punchable() >= space::INDEX_PUNCHABLE)
+    }
+
+    /// §10.1: before an append that would end past the preallocated range,
+    /// allocate up to the next multiple of [`space::CHUNK`] past it.
+    fn preallocate(&mut self, need: u64) {
+        let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
+            return;
+        };
+        if need <= sp.prealloc_end || !sp.can_prealloc {
+            return;
+        }
+        let from = sp.prealloc_end.max(self.end);
+        let to = need.div_ceil(space::CHUNK) * space::CHUNK;
+        match sys::preallocate(f, &self.faults, from, to - from) {
+            SpaceCall::Done => sp.prealloc_end = to,
+            SpaceCall::Refused => {
+                sp.can_prealloc = false;
+                sp.counts.preallocations_refused += 1;
+            }
+            SpaceCall::Failed => sp.counts.preallocations_failed += 1,
+        }
+    }
+
+    /// §10.3: punch the runs of dead records that are due, every run with
+    /// a whole block when `after_index`. A refused punch is counted and
+    /// stops punching for this handle; the rebase is then what returns the
+    /// space (§10.6).
+    fn punch(&mut self, after_index: bool) {
+        let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
+            return;
+        };
+        for (lo, hi) in sp.to_punch(after_index) {
+            match sys::punch(f, &self.faults, lo, hi - lo) {
+                SpaceCall::Done => sp.punched(lo, hi),
+                SpaceCall::Refused => {
+                    sp.can_punch = false;
+                    sp.counts.punches_refused += 1;
+                    return;
+                }
+                SpaceCall::Failed => {
+                    sp.counts.punches_failed += 1;
+                    return;
+                }
+            }
+        }
+        if after_index {
+            sp.index_punched();
+        }
+    }
+
+    /// Rebuild the record table of §10.2 for a file this handle opened
+    /// (§8.1): walk the records from the header, then classify each against
+    /// the catalog and the newest index's `LiveRecords`.
+    fn rebuild_space(&mut self) -> Result<()> {
+        let Media::File(f) = &self.media else {
+            return Ok(());
+        };
+        let path = self.path.clone();
+        let walked = space::walk(f, HEADER_OFFSET, self.end).map_err(io(&path, "read"))?;
+        let index = read_framed(f, self.newest_index, self.end)
+            .map_err(io(&path, "read"))?
+            .and_then(|fr| super::index::decode_index(&fr.meta).ok())
+            .ok_or_else(|| {
+                Error::Message(format!(
+                    "{}: the newest index no longer reads",
+                    path.display()
+                ))
+            })?;
+        let mut added = Vec::with_capacity(walked.records.len());
+        for fr in &walked.records {
+            let keep = fr.head.kind == Kind::Header as u8
+                || (fr.head.kind == Kind::Commit as u8
+                    && decode_commit(&fr.meta, fr.head.body_len)
+                        .is_ok_and(|c| space::holds_document(&c.ops)));
+            added.push(Added {
+                offset: fr.offset,
+                len: fr.layout.record_len,
+                kind: fr.head.kind,
+                keep,
+            });
+        }
+        let pins = space::all_pins(&self.catalog);
+        self.space = Some(Space::opened(
+            sys::block_size(f),
+            self.end,
+            &added,
+            &walked.gaps,
+            &pins,
+            self.newest_index,
+            index.live_records,
+        ));
+        Ok(())
+    }
+
+    /// §10.4: while the records holding live rows total more than
+    /// max(64 MiB, 4 × the live rows in them), append a `Commit` of
+    /// `CarryRows` restating the live rows of every stream with a row in
+    /// the oldest of those records, so it and the records like it die.
+    fn carry_if_due(&mut self) -> Result<()> {
+        // Each pass carries every stream of the oldest record holding a
+        // live row, so that record dies; the bound stops a loop that
+        // cannot shrink the total, which a carry of rows larger than
+        // their records would be.
+        for _ in 0..64 {
+            let Some(sp) = &self.space else { return Ok(()) };
+            if !sp.carry_due(self.carry_floor) {
+                return Ok(());
+            }
+            let Some(oldest) = sp.oldest_row_record() else {
+                return Ok(());
+            };
+            let mut ops = Vec::new();
+            for (&sid, s) in &self.catalog.sources {
+                for (&stid, st) in &s.streams {
+                    if !st.live.values().any(|r| r.record == oldest) {
+                        continue;
+                    }
+                    let mut rows = Vec::with_capacity(st.live.len());
+                    for (&ts, r) in &st.live {
+                        let mut row = vec![0u8; r.row.len as usize];
+                        self.media
+                            .read_exact_at(&mut row, r.row.offset)
+                            .map_err(io(&self.path, "read"))?;
+                        if crc32c::crc32c(&row) != r.row.crc {
+                            return Err(Error::Corrupt {
+                                what: self.path.display().to_string(),
+                                detail: format!(
+                                    "a live row at offset {} does not match its CRC",
+                                    r.row.offset
+                                ),
+                            });
+                        }
+                        rows.push(super::ops::CarryRowOp {
+                            ts,
+                            wall_offset: r.wall_offset,
+                            row,
+                        });
+                    }
+                    let newest = *st.live.keys().next_back().expect("a live row");
+                    let through = st.carry.map_or(newest, |(_, t)| t.max(newest));
+                    ops.push(Op::CarryRows {
+                        source_id: sid,
+                        stream_id: stid,
+                        through_ts: through,
+                        rows,
+                    });
+                }
+            }
+            if ops.is_empty() {
+                return Ok(());
+            }
+            self.carrying = true;
+            let r = self.commit(&ops);
+            self.carrying = false;
+            r?;
         }
         Ok(())
     }
@@ -681,6 +940,14 @@ impl LogWriter {
             return;
         }
         self.unsynced = true;
+        if let Some(sp) = &mut self.space {
+            sp.on_empty(Added {
+                offset: self.end,
+                len: record.len() as u64,
+                kind: Kind::Commit as u8,
+                keep: false,
+            });
+        }
         // Counted in bytes but not as a record toward `INDEX_EVERY_RECORDS`,
         // so markers do not halve the commits between indexes. An open
         // counts every record after the newest index, markers included,
@@ -718,7 +985,20 @@ impl LogWriter {
 
     /// Append an `Index` record of the catalog as of the last record (§4.1).
     pub(crate) fn write_index(&mut self) -> Result<()> {
-        self.write_index_meta(encode_index(&self.catalog, self.end))
+        let live = self.catalog.live_records();
+        self.write_index_meta(
+            super::index::encode_index_listing(&self.catalog, live.clone(), self.end),
+            live,
+        )
+    }
+
+    /// Punch nothing from now on, for tests that read every record from
+    /// the header.
+    #[cfg(test)]
+    pub(crate) fn stop_punching(&mut self) {
+        if let Some(sp) = &mut self.space {
+            sp.can_punch = false;
+        }
     }
 
     /// Append an `Index` whose `LiveRecords` also lists `extra`, as §4.1's
@@ -737,11 +1017,10 @@ impl LogWriter {
         &mut self,
         live: std::collections::BTreeSet<u64>,
     ) -> Result<()> {
-        self.write_index_meta(super::index::encode_index_listing(
-            &self.catalog,
+        self.write_index_meta(
+            super::index::encode_index_listing(&self.catalog, live.clone(), self.end),
             live,
-            self.end,
-        ))
+        )
     }
 
     /// Append an `Index` whose meta is the catalog's, changed by `edit`,
@@ -750,10 +1029,16 @@ impl LogWriter {
     pub(crate) fn write_index_with(&mut self, edit: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
         let mut meta = encode_index(&self.catalog, self.end);
         edit(&mut meta);
-        self.write_index_meta(meta)
+        self.write_index_meta(meta, self.catalog.live_records())
     }
 
-    fn write_index_meta(&mut self, meta: Vec<u8>) -> Result<()> {
+    /// Append an `Index` record with `meta`, whose `LiveRecords` is `live`,
+    /// and punch what it made dead (§10.3).
+    fn write_index_meta(
+        &mut self,
+        meta: Vec<u8>,
+        live: std::collections::BTreeSet<u64>,
+    ) -> Result<()> {
         let at = self.end;
         check_meta(&meta)?;
         let record = encode(
@@ -768,6 +1053,18 @@ impl LogWriter {
         self.last_index_len = record.len() as u64;
         self.since_index_records = 0;
         self.since_index_bytes = 0;
+        if let Some(sp) = &mut self.space {
+            sp.on_index(
+                Added {
+                    offset: at,
+                    len: record.len() as u64,
+                    kind: Kind::Index as u8,
+                    keep: false,
+                },
+                live,
+            );
+        }
+        self.punch(true);
         Ok(())
     }
 
@@ -792,10 +1089,35 @@ impl LogWriter {
             &encode_closed(finished),
             &[],
         );
+        let at = self.end;
         self.append(&record)?;
+        if let Some(sp) = &mut self.space {
+            sp.on_empty(Added {
+                offset: at,
+                len: record.len() as u64,
+                kind: Kind::Closed as u8,
+                keep: false,
+            });
+        }
+        self.release_preallocation();
         self.media
             .sync(&self.faults, Durability::Full)
             .map_err(io(&self.path, "sync"))
+    }
+
+    /// §10.1 at close: free what was preallocated past the end of file.
+    fn release_preallocation(&mut self) {
+        let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
+            return;
+        };
+        if sp.prealloc_end <= self.end {
+            return;
+        }
+        match sys::release_past(f, &self.faults, self.end, sp.prealloc_end, sp.block) {
+            SpaceCall::Done => sp.prealloc_end = self.end,
+            SpaceCall::Refused => sp.counts.punches_refused += 1,
+            SpaceCall::Failed => sp.counts.punches_failed += 1,
+        }
     }
 }
 
