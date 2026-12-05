@@ -76,21 +76,6 @@ impl ReadAt for File {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_slice_read_past_its_end_is_unexpected_eof() {
-        let bytes = [1u8, 2, 3];
-        let mut buf = [0u8; 2];
-        let err = bytes[..].read_exact_at(&mut buf, 2).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
-        bytes[..].read_exact_at(&mut buf, 1).unwrap();
-        assert_eq!(buf, [2, 3]);
-    }
-}
-
 /// A source read only up to `end`: `len_now` is at most `end`, and a read
 /// that reaches past `end` fails with `UnexpectedEof`. `verify` opens the
 /// file through this so the catalog it builds describes the bytes of the
@@ -110,5 +95,20 @@ impl ReadAt for Capped<'_> {
             .filter(|&e| e <= self.end)
             .ok_or(io::ErrorKind::UnexpectedEof)?;
         self.inner.read_exact_at(buf, offset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slice_read_past_its_end_is_unexpected_eof() {
+        let bytes = [1u8, 2, 3];
+        let mut buf = [0u8; 2];
+        let err = bytes[..].read_exact_at(&mut buf, 2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        bytes[..].read_exact_at(&mut buf, 1).unwrap();
+        assert_eq!(buf, [2, 3]);
     }
 }

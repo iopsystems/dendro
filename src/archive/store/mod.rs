@@ -1113,8 +1113,7 @@ impl Archive {
             &self.what,
             id,
             name,
-            start,
-            end,
+            start..=end,
         )
     }
 
@@ -1151,8 +1150,7 @@ impl Archive {
                 &self.what,
                 id,
                 name,
-                ts,
-                ts,
+                ts..=ts,
             )?
         };
         if !held.iter().any(|(_, x)| *x == r) {
@@ -1264,9 +1262,9 @@ fn caller_refs(
     what: &str,
     source_id: u32,
     name: &str,
-    start: i64,
-    end: i64,
+    span: std::ops::RangeInclusive<i64>,
 ) -> Result<Vec<(i64, Ref)>> {
+    let (start, end) = (*span.start(), *span.end());
     let runs: Vec<CallerRun> = catalog
         .sources
         .get(&source_id)
