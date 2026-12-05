@@ -9,11 +9,16 @@
 //! (bytes 24 to 27) a rollback-journal commit increments, and the first 32
 //! bytes of `-wal`, whose salts change when a writer restarts the WAL. On a
 //! filesystem whose timestamps are coarser than the interval between two
-//! commits, those catch a commit that leaves every size and time as it was.
-//! The directory the copy is in is part of the key, so
+//! commits, those catch a rollback-journal commit and the first commit
+//! after a WAL restart that leave every size and time as they were. Any
+//! other WAL commit within one tick that does not extend the `-wal` (after
+//! a restart, or over frames a rolled-back transaction left) is not
+//! caught (FORMAT-v6.md §14.3 lists it). The directory the copy
+//! is in, canonicalized, is part of the key, so
 //! `Archive::open_converting_in` reuses only a copy in the directory it
-//! names. It is observed before the source's SQLite open, and the entry is kept
-//! only when a second observation after the connection closes equals it.
+//! names. The key is observed before the source's SQLite open, and the
+//! entry is kept only when a second observation after the connection
+//! closes equals it.
 //! At most four copies are kept, least recently used evicted first. An
 //! entry holds a descriptor on its unlinked copy; each handle reads through
 //! its own, so a copy is gone once its entry is evicted and its handles
@@ -41,7 +46,7 @@ pub(super) struct Key {
 impl Key {
     /// The key of a copy written to `dir` (`None` for the default).
     pub(super) fn in_dir(mut self, dir: Option<&Path>) -> Key {
-        self.dir = dir.map(Path::to_path_buf);
+        self.dir = dir.map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
         self
     }
 }

@@ -1601,14 +1601,21 @@ which §15 case (m) tests:
 - A source that changed since its copy was made, by a commit or by a
   replacement at the path, misses, with two exceptions. A change within
   one timestamp tick of the filesystem that leaves every size unchanged
-  can hit: after a WAL reset, any commit that does not extend the `-wal`,
-  or in a rollback-journal file any commit that does not grow the file.
-  On NFS, `stat` can return attributes cached for up to the mount's
-  `acregmax` (60 s by default). Such a hit returns what the path held
+  can hit: a WAL commit that does not extend the `-wal`, because it
+  follows a reset or overwrites frames a rolled-back transaction left,
+  other than the first commit after a reset. (That commit rewrites the
+  `-wal` header's salts, and a rollback-journal commit increments the
+  file's change counter, both of which the key holds.) On NFS, `stat` can
+  return attributes cached for up to the mount's `acregmax` (60 s by
+  default). Such a hit returns what the path held
   earlier: an earlier commit, or a file since replaced.
-- The suggested key is the file's `(st_dev, st_ino)` and the size,
-  `st_mtime` and `st_ctime` in nanoseconds of the file, `<resolved>-wal`
-  and `<resolved>-journal`. `st_ctime` cannot be set by `utimensat`, so a
+- The key is the file's `(st_dev, st_ino)`; the size, `st_mtime` and
+  `st_ctime` in nanoseconds of the file, `<resolved>-wal` and
+  `<resolved>-journal`; the file's first 100 bytes, which hold the change
+  counter at bytes 24 to 27; the first 32 bytes of a non-empty `-wal`,
+  which hold its salts; and the directory the copy is in, so
+  `Archive::open_converting_in` reuses only a copy in the directory it
+  names. `st_ctime` cannot be set by `utimensat`, so a
   file created at a reused inode number with a copied size and mtime
   (`cp -p`, `rsync -t`) misses unless it falls within one tick of the
   original's last change.

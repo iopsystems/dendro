@@ -6,9 +6,9 @@
 //! `tests/open_bytes_v5.rs`).
 //!
 //! Two differences from the row: the reader is in the test's process, not
-//! another one; and the row's mutation (a copy without its final `Index`)
-//! leaves a file this build still opens, so the check that turns red under
-//! it is the synced-view assertion in the crate's
+//! another one; and a copy without its final `Index` and `Closed` records,
+//! the row's mutation, still opens in this build, so the check that turns
+//! red under it is the synced-view assertion in the crate's
 //! `copy_forward_writes_a_v6_file_and_leaves_the_source` unit test.
 #![cfg(all(feature = "write", feature = "read-v5"))]
 
