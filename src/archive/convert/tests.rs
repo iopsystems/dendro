@@ -321,3 +321,113 @@ fn the_copy_forward_read_changes_neither_the_file_nor_its_wal() {
         "copy_forward changed the source"
     );
 }
+
+/// Finding 2 (d): a finished v5 file with an existing `-lock`, in a
+/// directory the reader cannot write on a writable filesystem, is refused
+/// by `Archive::open` and `rewrite::copy_forward` at the SQLite open:
+/// `immutable=1` is only for a read-only mount. Skipped as root, which
+/// can write the directory anyway.
+#[cfg(unix)]
+#[test]
+fn a_v5_file_in_an_unwritable_directory_is_refused_at_the_sqlite_open() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: running as root");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("ro");
+    std::fs::create_dir(&sub).unwrap();
+    let path = sub.join("v5.dendro");
+    v5_file(&path);
+    let mut db = sqlite::ArchiveMut::open(&path).unwrap();
+    db.mark_complete(1).unwrap();
+    drop(db);
+    assert!(sidecar(&path, "-lock").exists());
+    assert!(!sidecar(&path, "-wal").exists());
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let opened = Archive::open(&path).map(drop);
+    let copied = crate::rewrite::copy_forward(&path, &dir.path().join("copy.dendro"));
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (what, r) in [("Archive::open", opened), ("copy_forward", copied)] {
+        let e = r.expect_err(what);
+        assert!(
+            matches!(
+                e.sqlite_code(),
+                Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen)
+            ),
+            "{what}: {e}"
+        );
+    }
+}
+
+/// Finding 2 (h): a rollback-journal copy (`vacuum_into`) with a hot
+/// `-journal` on a writable filesystem. `Archive::open` refuses it with
+/// SQLite's error rather than read the torn file through `immutable=1`;
+/// `ArchiveMut::open` converts it in place, which rolls the journal back:
+/// the `-journal` is gone and the rows are those before the transaction.
+///
+/// The hot journal is made by copying the file and its `-journal` while a
+/// transaction that spilled pages into the file is open, which leaves the
+/// pair as a writer killed at that point would.
+#[cfg(unix)]
+#[test]
+fn a_hot_journal_is_refused_by_a_read_and_rolled_back_by_a_writing_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.dendro");
+    v5_file(&path);
+    let copy = dir.path().join("copy.dendro");
+    sqlite::Archive::open_for_copy(&path, None)
+        .unwrap()
+        .vacuum_into(&copy)
+        .unwrap();
+    let want = contents_v5(&copy);
+
+    let conn = rusqlite::Connection::open(&copy).unwrap();
+    conn.execute_batch("PRAGMA cache_size=1; PRAGMA cache_spill=1; BEGIN IMMEDIATE")
+        .unwrap();
+    let mut n = 0;
+    loop {
+        conn.execute(
+            "INSERT INTO caller_rows(source_id, stream, ts, blob) VALUES (1, 'spill', ?1, zeroblob(3000))",
+            [n],
+        )
+        .unwrap();
+        conn.execute("UPDATE segments SET bytes = zeroblob(5000)", [])
+            .unwrap();
+        n += 1;
+        let spilled = unsafe {
+            let (mut cur, mut hi) = (0, 0);
+            rusqlite::ffi::sqlite3_db_status(
+                conn.handle(),
+                rusqlite::ffi::SQLITE_DBSTATUS_CACHE_SPILL,
+                &mut cur,
+                &mut hi,
+                0,
+            );
+            cur
+        };
+        if spilled > 0 || n > 1000 {
+            break;
+        }
+    }
+    let hot = dir.path().join("hot.dendro");
+    std::fs::copy(&copy, &hot).unwrap();
+    std::fs::copy(sidecar(&copy, "-journal"), sidecar(&hot, "-journal")).unwrap();
+    drop(conn);
+    let journal = std::fs::read(sidecar(&hot, "-journal")).unwrap();
+    assert_eq!(
+        &journal[..8],
+        &[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7],
+        "the -journal is hot"
+    );
+
+    let e = Archive::open(&hot).expect_err("a read of a hot journal");
+    assert!(e.sqlite_code().is_some(), "{e}");
+    assert!(sidecar(&hot, "-journal").exists());
+
+    drop(ArchiveMut::open(&hot).unwrap());
+    assert!(!sidecar(&hot, "-journal").exists());
+    assert_eq!(sniff(&hot).unwrap(), Sniff::Stamped { version: 6 });
+    assert_eq!(contents!(&Archive::open(&hot).unwrap()), want);
+}
