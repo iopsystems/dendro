@@ -12,11 +12,14 @@
 //!
 //! An `Archive::open` conversion holds the same kind of lock through its
 //! SQLite read connection, from its open until the copy is compared, and
-//! counts itself here for that time. A dendro descriptor opened on the file
-//! meanwhile (a `sniff`, the conversion cache's read of the file's head,
-//! step 1's `O_RDWR` check) is parked in the entry when its opener is done
-//! with it, and closed when the count reaches zero, so that its close does
-//! not release the reader's lock.
+//! marks itself as a reader of the entry for that time
+//! ([`Counted::reading`]). A dendro open that is done with its descriptor
+//! goes through [`Counted::with_file`]: while the file has a reader, the
+//! descriptor is kept in the entry (one read-only and one read-write, each
+//! reused by later calls) and closed when the last reader leaves; with no
+//! reader it is closed at once, and a reader that starts meanwhile waits for
+//! that close before its SQLite open. So no dendro close releases a
+//! reader's lock, and at most two descriptors per file stay open.
 //!
 //! What this cannot see: descriptors that code other than this dendro opens
 //! on the file, and a dendro open whose path is retargeted between its
@@ -49,9 +52,13 @@ mod table {
     pub(super) struct Entry {
         pub(super) count: usize,
         pub(super) converting: bool,
-        /// Descriptors closed while the count was above zero, kept open
-        /// until it reaches zero.
-        pub(super) parked: Vec<std::fs::File>,
+        /// SQLite read connections open on the file ([`super::Reading`]).
+        pub(super) readers: usize,
+        /// Openers using a descriptor they will close, with no reader.
+        pub(super) transient: usize,
+        /// The read-only and the read-write descriptor kept while there
+        /// are readers.
+        pub(super) kept: [Option<std::fs::File>; 2],
     }
 
     pub(super) struct Table {
@@ -100,14 +107,6 @@ impl Drop for Counted {
             let mut map = table::lock(t);
             if let Some(e) = map.get_mut(&key) {
                 e.count = e.count.saturating_sub(1);
-                if e.count == 0 {
-                    // No dendro descriptor on the file is counted now, so no
-                    // SQLite connection of this process's dendro holds a
-                    // lock these closes would release. Closed under the
-                    // table's lock, so that no opener can count itself and
-                    // take a SQLite lock before they are closed.
-                    e.parked.clear();
-                }
             }
             table::tidy(&mut map, key);
             drop(map);
@@ -116,24 +115,117 @@ impl Drop for Counted {
     }
 }
 
-impl Counted {
-    /// Close `file`, a descriptor this count was taken for, once no dendro
-    /// descriptor on the file is counted. Closing it now would release
-    /// every POSIX lock this process holds on the file, including those of
-    /// a SQLite connection another thread's conversion reads through
-    /// (FORMAT-v6.md §14.3, "In the same process").
-    pub(crate) fn park(&self, file: std::fs::File) {
+/// A SQLite read connection counted on a file; see [`Counted::reading`].
+#[must_use]
+pub(crate) struct Reading {
+    #[cfg(unix)]
+    key: Option<table::Key>,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
         #[cfg(unix)]
         if let Some(key) = self.key {
             let t = table::get();
             let mut map = table::lock(t);
             if let Some(e) = map.get_mut(&key) {
-                e.parked.push(file);
-                return;
+                e.readers = e.readers.saturating_sub(1);
+                if e.readers == 0 {
+                    // Closed under the table's lock, so that no reader can
+                    // start and take a SQLite lock before they are closed.
+                    e.kept = [None, None];
+                }
             }
+            drop(map);
+            t.changed.notify_all();
         }
-        drop(file);
     }
+}
+
+impl Counted {
+    /// Mark a SQLite read connection about to be opened on the file, until
+    /// the guard drops, which must be after the connection closes. Waits
+    /// for openers with a descriptor they are about to close.
+    pub(crate) fn reading(&self) -> Reading {
+        #[cfg(unix)]
+        {
+            let Some(key) = self.key else {
+                return Reading { key: None };
+            };
+            let t = table::get();
+            let map = table::lock(t);
+            let mut map = t
+                .changed
+                .wait_while(map, |m| m.get(&key).is_some_and(|e| e.transient > 0))
+                .unwrap_or_else(|p| p.into_inner());
+            map.entry(key).or_default().readers += 1;
+            Reading { key: Some(key) }
+        }
+        #[cfg(not(unix))]
+        Reading {}
+    }
+
+    /// Run `f` on a descriptor on the file, opened by `open` (read-write
+    /// when `write`). While the file has a reader, the descriptor is the
+    /// one kept for that mode, opened by `open` if there is none yet, and
+    /// `f` runs under the table's lock; it stays open until the last
+    /// reader leaves, since closing it would release the reader's SQLite
+    /// lock (FORMAT-v6.md §14.3, "In the same process"). Otherwise the
+    /// descriptor is closed after `f`. `f` reads with positioned reads, as
+    /// a kept descriptor is shared.
+    pub(crate) fn with_file<R>(
+        &self,
+        write: bool,
+        open: impl FnOnce() -> std::io::Result<std::fs::File>,
+        f: impl FnOnce(&std::fs::File) -> R,
+    ) -> std::io::Result<R> {
+        #[cfg(unix)]
+        if let Some(key) = self.key {
+            let t = table::get();
+            let mut map = table::lock(t);
+            let e = map.entry(key).or_default();
+            if e.readers > 0 {
+                let slot = &mut e.kept[usize::from(write)];
+                if slot.is_none() {
+                    *slot = Some(open()?);
+                }
+                return Ok(f(slot.as_ref().expect("filled above")));
+            }
+            e.transient += 1;
+            drop(map);
+            let r = open().map(|file| f(&file));
+            let mut map = table::lock(t);
+            if let Some(e) = map.get_mut(&key) {
+                e.transient -= 1;
+            }
+            drop(map);
+            t.changed.notify_all();
+            return r;
+        }
+        open().map(|file| f(&file))
+    }
+}
+
+/// Up to the first `n` bytes of `file`, by positioned reads where the
+/// platform has them, so that a descriptor [`Counted::with_file`] keeps is
+/// read from the start each time.
+pub(crate) fn read_head(file: &std::fs::File, n: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; n];
+    let mut got = 0;
+    while got < n {
+        #[cfg(unix)]
+        let k = std::os::unix::fs::FileExt::read_at(file, &mut buf[got..], got as u64);
+        #[cfg(not(unix))]
+        let k = std::io::Read::read(&mut &*file, &mut buf[got..]);
+        match k {
+            Ok(0) => break,
+            Ok(k) => got += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    buf.truncate(got);
+    Ok(buf)
 }
 
 /// Count a descriptor about to be opened on `path`, waiting up to 5 s while

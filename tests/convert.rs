@@ -672,6 +672,22 @@ fn a_link_made_during_an_in_place_conversion_is_refused_before_the_stamp() {
     }
 }
 
+/// `ArchiveMut::open`, retried while it is refused with `InUse`. The
+/// conversion before it closed every descriptor holding the v6 file's
+/// flock, but a child process that another test thread is spawning at that
+/// moment holds a copy of the descriptor until its exec closes it, and the
+/// lock with it. On macOS, with four threads spawning `/usr/bin/true`, an
+/// open-lock-close loop on one file met a held lock 618 times in 20000.
+fn open_mut_retrying(path: &Path) -> ArchiveMut {
+    for _ in 0..100 {
+        match ArchiveMut::open(path) {
+            Err(Error::InUse { .. }) => std::thread::sleep(Duration::from_millis(20)),
+            r => return r.unwrap(),
+        }
+    }
+    panic!("{} stayed in use for 2 s", path.display());
+}
+
 /// §15 (k), through the fault hook: an in-place conversion of the fixture
 /// with each of its writes, syncs, truncates, renames and directory syncs
 /// failed in turn, once as a crash (that call and every later one fail,
@@ -722,7 +738,7 @@ fn an_in_place_conversion_interrupted_at_any_call_loses_nothing() {
             );
             assert_eq!(rows(&Archive::open(&path).unwrap()), want, "{case}");
             dendro::archive::clear_conversion_cache();
-            drop(ArchiveMut::open(&path).unwrap());
+            drop(open_mut_retrying(&path));
             assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 6 });
             assert_eq!(
                 listing(dir.path()),

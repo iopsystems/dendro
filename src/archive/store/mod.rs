@@ -66,15 +66,15 @@ pub fn sniff_bytes(bytes: &[u8]) -> Sniff {
 /// conversion reads the file, the descriptor stays open until that read
 /// ends, for the same reason.
 pub fn sniff(path: &Path) -> Result<Sniff> {
-    use std::io::Read as _;
     let counted = super::registry::enter(path)?;
-    let mut file = File::open(path)
-        .map_err(|e| Error::Message(format!("failed to open {}: {e}", path.display())))?;
-    let mut head = Vec::with_capacity(100);
-    let read = (&mut file).take(100).read_to_end(&mut head);
-    // Closed once no other dendro descriptor on the file is counted.
-    counted.park(file);
-    read.map_err(|e| Error::Message(format!("failed to read {}: {e}", path.display())))?;
+    let head = counted
+        .with_file(
+            false,
+            || File::open(path),
+            |f| super::registry::read_head(f, 100),
+        )
+        .map_err(|e| Error::Message(format!("failed to open {}: {e}", path.display())))?
+        .map_err(|e| Error::Message(format!("failed to read {}: {e}", path.display())))?;
     Ok(sniff_bytes(&head))
 }
 

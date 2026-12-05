@@ -192,21 +192,23 @@ fn check_writable(
     resolved: &Path,
     counted: &registry::Counted,
 ) -> Result<(u64, u64, std::fs::Metadata)> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(resolved)
+    // Through the registry: an `Archive::open` conversion in another
+    // thread may be reading the file, and this descriptor's close must not
+    // release its lock. While it reads, a read-write descriptor an earlier
+    // check opened is reused.
+    let meta = counted
+        .with_file(
+            true,
+            || OpenOptions::new().read(true).write(true).open(resolved),
+            |f| f.metadata(),
+        )
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
                 Error::ReadOnly(ReadOnly::Media)
             }
             _ => io(path, "open")(e),
-        })?;
-    let meta = file.metadata();
-    // Closed once no other dendro descriptor on the file is counted: an
-    // `Archive::open` conversion in another thread may be reading it.
-    counted.park(file);
-    let meta = meta.map_err(io(path, "stat"))?;
+        })?
+        .map_err(io(path, "stat"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

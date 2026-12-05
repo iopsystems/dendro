@@ -480,11 +480,13 @@ pub(crate) fn open_path(path: &Path, version: i64, dir: Option<&Path>) -> Result
             return Ok(Some(Archive::reader_of_file(what, file, Some(version))?));
         }
     }
+    let reading = counted.reading();
     let src = match source::open(path) {
         Ok(s) => s,
         // An in-place conversion holds the file, or renamed a v6 file over
         // the path between the sniff and this open (§14.3): sniff again.
         Err(Error::InUse { .. } | Error::NotAnArchive { .. }) => {
+            drop(reading);
             drop(counted);
             return match super::store::sniff(path)? {
                 super::types::Sniff::Stamped { version: 6 } => Ok(None),
@@ -519,6 +521,7 @@ pub(crate) fn open_path(path: &Path, version: i64, dir: Option<&Path>) -> Result
     // The SQLite connection closes, and the shared lock of §14.2's fallback
     // is released, only once the copy is compared.
     drop(src);
+    drop(reading);
     hooks::converted(path);
     if let Some(key) = observed {
         // Cached only when nothing changed while the copy was made
@@ -555,7 +558,8 @@ pub(crate) fn to_path(src_path: &Path, dest: &Path) -> Result<()> {
         return Err(Error::AlreadyExists(dest.to_path_buf()));
     }
     let what = src_path.display().to_string();
-    let _counted = super::registry::enter(src_path)?;
+    let counted = super::registry::enter(src_path)?;
+    let reading = counted.reading();
     let src = source::open(src_path)?;
     let tmp = temp::sibling(dest, "dendro-copy")?;
     let result = (|| {
@@ -592,6 +596,8 @@ pub(crate) fn to_path(src_path: &Path, dest: &Path) -> Result<()> {
             source: e,
         })
     })();
+    // After the closure, which owns `src`, has closed the connection.
+    drop(reading);
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
