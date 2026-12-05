@@ -216,6 +216,8 @@ impl Counted {
             t.changed.notify_all();
             return r;
         }
+        #[cfg(not(unix))]
+        let _ = write;
         open().map(|file| f(&file))
     }
 }
