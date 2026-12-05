@@ -113,6 +113,39 @@ fn a_64_mib_seal_evicted_gives_its_blocks_back() {
     assert!(r.verify(dendro::archive::Depth::Full).unwrap().is_sound());
 }
 
+/// §10.2, §10.3: tick records an index lists in `LiveRecords` wait for the
+/// next index after their rows die, and that index's punch frees them. Here
+/// eight 2 MiB ticks pass §4.3's 16 MiB bound, so an index lists them; the
+/// seal that retires their rows makes 16 MiB punchable, which brings the
+/// next index (§4.3's 4 MiB) and its punch, in the seal's own call.
+#[test]
+fn records_listed_by_an_index_are_punched_after_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    for ts in 1..=8i64 {
+        db.insert_wal_rows(id, &[row("s", ts, 2 << 20)]).unwrap();
+    }
+    let st = db.space_stats().unwrap();
+    assert!(st.wal_record_bytes >= 16 << 20, "{st:?}");
+    let before = allocated(&path);
+    db.insert_segment(id, "s", 1, &segment(1, 8), b"seg")
+        .unwrap();
+    let st = db.space_stats().unwrap();
+    assert!(st.punched_bytes >= 15 << 20, "{st:?}");
+    assert_eq!(st.wal_record_bytes, 0);
+    assert!(
+        st.awaiting_index_bytes + st.punchable_bytes < 1 << 20,
+        "{st:?}"
+    );
+    assert!(
+        allocated(&path) + (15 << 20) <= before,
+        "{before} -> {}",
+        allocated(&path)
+    );
+}
+
 /// §10.4: a stream that never seals, beside one that seals every ten
 /// ticks, would keep every tick record alive. The writer carries the
 /// unsealed stream's rows forward once the records holding live rows pass
@@ -299,13 +332,13 @@ fn a_rebase_crashed_at_every_call_leaves_a_valid_archive() {
         if replaced && renamed_at.is_none() {
             renamed_at = Some(k);
         }
-        // The next writer removes what the killed rebase left.
-        drop(ArchiveMut::open(&path).unwrap());
-        assert_eq!(
-            names(work.path()),
-            vec!["r.dendro".to_string()],
-            "after k={k}"
-        );
+        // The next writer's open removes what the killed rebase left
+        // (§8.1), before its own close may rebase again.
+        let next = ArchiveMut::open(&path).unwrap();
+        let only = vec!["r.dendro".to_string()];
+        assert_eq!(names(work.path()), only, "open after k={k}");
+        drop(next);
+        assert_eq!(names(work.path()), only, "close after k={k}");
         check(&path, &e);
     }
     assert!(finished, "the rebase never ran to the end");
@@ -509,4 +542,64 @@ fn a_publisher_across_punches_and_a_rebase_ships_only_synced_commits() {
     sent.extend(shipped(&publisher.next(&reader).unwrap()));
     assert_eq!(sent, vec![1, 2, 3, 4, 5, 7]);
     assert_eq!(reader.file_uuid(), db.file_uuid(), "the reader followed");
+}
+
+/// §12.5: `verify(Full)`, which steps over punched ranges, still reports a
+/// damaged record between two whole ones: a range that does not frame and
+/// holds no punched block. Here the damaged record is a dead `AddSource`
+/// before the newest index, which no open reads, so `Depth::Quick` passes.
+#[test]
+fn verify_full_reports_a_damaged_dead_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d.dendro");
+    {
+        let mut db = ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&meta()).unwrap();
+        db.insert_wal_rows(id, &[row("s", 1, 64)]).unwrap();
+    }
+    let mut bytes = std::fs::read(&path).unwrap();
+    let sync = 0x5244_4e44u32.to_le_bytes();
+    let records: Vec<usize> = (8..bytes.len() - 4)
+        .step_by(8)
+        .filter(|&i| bytes[i..i + 4] == sync)
+        .collect();
+    // The header, create's index, then the `AddSource` commit.
+    let add_source = records[2];
+    bytes[add_source + 44] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+    let r = Archive::open(&path).unwrap();
+    assert!(r.verify(dendro::archive::Depth::Quick).unwrap().is_sound());
+    let report = r.verify(dendro::archive::Depth::Full).unwrap();
+    assert!(!report.is_sound(), "{report:?}");
+}
+
+/// §8.1: a writer killed after an index made records dead and before it
+/// punched them leaves them allocated; the next writer's open punches them.
+#[test]
+fn the_next_writer_punches_what_a_killed_writer_left_dead() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("k.dendro");
+    let faults = Faults::new();
+    let mut db = ArchiveMut::create_with_faults(&path, &faults).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    db.insert_wal_rows(id, &[row("s", 1, 64)]).unwrap();
+    db.insert_segment(id, "s", 1, &segment(1, 1), &vec![3u8; 8 << 20])
+        .unwrap();
+    // The eviction's write (1) and sync (2) succeed; the index §4.3 then
+    // writes (3) lands, and the process dies at its sync (4), before the
+    // punch that follows it.
+    faults.crash_in(4, None);
+    let _ = db.evict_before(id, 2);
+    assert!(faults.fired());
+    drop(db);
+    let before = allocated(&path);
+    let db = ArchiveMut::open(&path).unwrap();
+    let st = db.space_stats().unwrap();
+    assert!(st.punched_bytes >= 7 << 20, "{st:?}");
+    assert!(
+        allocated(&path) + (7 << 20) <= before,
+        "{before} -> {}",
+        allocated(&path)
+    );
+    assert!(db.read_segment_meta(id, "s").unwrap().is_empty());
 }
