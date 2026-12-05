@@ -45,8 +45,8 @@ pub type StreamFilter = Box<dyn Fn(&str) -> bool + Send>;
 
 /// A [`CallerRowFloor`](crate::archive::CallerRowFloor) the writer thread
 /// can own: boxed and `Send` for the same reason as [`StreamFilter`]. It runs
-/// on the writer thread while the pass holds the write lock, so it must not
-/// call back into the writer.
+/// on the writer thread while the pass builds its commit, so it must not call
+/// back into the writer.
 pub type CallerRowFloorFn = Box<dyn Fn(&str, Option<i64>) -> i64 + Send>;
 
 enum Msg {
@@ -76,15 +76,14 @@ enum Msg {
         reply: SyncSender<Result<Resumed>>,
     },
     /// One tick's WAL rows for every source in the archive, across all
-    /// their streams — one transaction, and therefore one fsync at
-    /// `synchronous=FULL`.
+    /// their streams: one commit, and therefore one sync.
     ///
     /// Per tick rather than per source, because the cost is paid on the
     /// append loop: `wal`/`wal_tick` is a blocking send on a bound-1 channel
     /// from inside the tick, and a commit per source made that cost scale
     /// linearly with endpoint count. `seal_batch` already refused the same
-    /// trade ("12 implicit commits would be 12 fsyncs at `synchronous=FULL`
-    /// against a ~46 ms tick"); this carries the argument across sources.
+    /// trade (a commit per stream would be a sync per stream against a
+    /// ~46 ms tick); this carries the argument across sources.
     Wal { ticks: Vec<(i64, Vec<WalRow>)> },
     /// One seal batch for one source = one transaction. `max_rows` is the
     /// most WAL rows one segment may hold; `usize::MAX` for an uncapped
@@ -534,7 +533,7 @@ impl Writer {
         // Bound 1: the hand-off blocks while the writer is busy,
         // which is the intended backpressure signal. One slot for the archive
         // rather than per source, deliberately — the writer is a single
-        // thread against a single write lock, so a deeper queue would only
+        // thread writing one file, so a deeper queue would only
         // move the wait, and one source falling behind SHOULD apply
         // backpressure to the shared append loop rather than growing a buffer.
         let sources = match db.read_sources() {
@@ -553,7 +552,7 @@ impl Writer {
         let shadowed: ShadowCounts = Arc::new(Mutex::new(BTreeMap::new()));
         let thread_shadowed = Arc::clone(&shadowed);
         let encoder_version = encoder.version().map(str::to_string);
-        // A spawn failure removes the file, sidecars included. It leaves a
+        // A spawn failure removes the file. It leaves a
         // VALID empty source at the caller's chosen path — which used to be
         // the argument for keeping it — but valid is not the same as useful:
         // it holds nothing, and the writer refuses to overwrite an existing
@@ -2395,14 +2394,14 @@ fn writer_loop(
     // pass, as any stream does. A seal that commits takes its streams off
     // the list.
     let mut deferred: BTreeMap<i64, BTreeMap<String, usize>> = BTreeMap::new();
-    // How many sources were opened, and how many closed cleanly. Reclaim at
-    // exit only when they match: an unclean exit is the recovery artifact and
-    // must not pay for a vacuum on the way down.
+    // How many sources were opened, and how many closed cleanly.
+    // `reclaim_all` runs at exit only when they match; on version 6 it does
+    // nothing.
     let mut added: usize = 0;
     let mut finalized: usize = 0;
-    // When the sidecar was last folded into the archive. Advanced on every
-    // checkpoint, including ones taken while idle — the guarantee is about
-    // elapsed time, not about arriving messages.
+    // When the writer last checked for a due full sync (FORMAT-v6.md §7).
+    // Advanced on every check, including ones taken while idle: the bound is
+    // on elapsed time, not on arriving messages.
     let mut last_checkpoint = Instant::now();
     let mut health = WriterHealth::default();
     // Sources that are replicated copies (`Msg::Replicate`).
@@ -2410,8 +2409,7 @@ fn writer_loop(
 
     loop {
         // `recv_timeout`, not `recv`: a writer with nothing to do still has to
-        // wake and checkpoint. A source that has gone quiet is exactly when
-        // someone copies it.
+        // wake to beat and to run a due full sync.
         let waited = rx.recv_timeout(
             checkpoint_every
                 .saturating_sub(last_checkpoint.elapsed())
@@ -2445,7 +2443,7 @@ fn writer_loop(
         }
         let received = match waited {
             Ok(msg) => Ok(msg),
-            // Nothing arrived within the checkpoint window: go round again.
+            // Nothing arrived within the wait: go round again.
             Err(RecvTimeoutError::Timeout) => continue,
             // Every handle is gone. Falls into the same arm the blocking
             // `recv` used to reach.

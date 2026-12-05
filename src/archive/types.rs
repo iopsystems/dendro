@@ -245,9 +245,9 @@ pub struct CallerRow {
 /// caller's knowledge, so the function holds it.
 ///
 /// It runs on the thread doing the eviction (the writer thread, for
-/// [`SourceWriter`](crate::writer::SourceWriter)) while the pass holds the
-/// write lock, so it should be a lookup, and it must not call back into the
-/// writer.
+/// [`SourceWriter`](crate::writer::SourceWriter)) while the pass builds its
+/// commit, and nothing else commits meanwhile, so it should be a lookup, and
+/// it must not call back into the writer.
 pub type CallerRowFloor<'a> = &'a dyn Fn(&str, Option<i64>) -> i64;
 
 /// What one retention pass removed. Returned rather than logged so a caller

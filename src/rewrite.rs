@@ -315,9 +315,8 @@ pub fn compact_stream_with<M: MetadataMerge + ?Sized>(
             continue;
         }
 
-        // Read and re-encode BEFORE the transaction opens, as `seal_batch`
-        // does: both are proportional to segment size and would otherwise
-        // hold the write lock for their whole duration.
+        // Read and re-encode before the commit is built, as `seal_batch`
+        // does: both are proportional to segment size.
         let seqs: Vec<u64> = metas[at..end].iter().map(|(seq, _)| *seq).collect();
         let fetch = |seq: u64| db.read_segment_bytes(source_id, stream, seq);
         let (merged, consumed) =
