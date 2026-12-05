@@ -826,9 +826,11 @@ impl LogWriter {
             w.marker_due = log::commit_ending_at(&w.media, w.end)
                 .map_err(io(path, "read"))?
                 .is_some_and(|(_, c)| !c.ops.is_empty());
-            // §8.1: rebuild the liveness state, punch what a crashed writer
-            // left dead, and remove a stale rebase file.
+            // §8.1: rebuild the liveness state, release what a killed
+            // writer preallocated, punch what it left dead, and remove a
+            // stale rebase file.
             w.rebuild_space()?;
+            w.release_stale_preallocation();
             w.punch(true);
             remove_stale_rebase(path, &w.faults);
             return Ok(w);
@@ -1408,6 +1410,26 @@ impl LogWriter {
             .map_err(io(&self.path, "sync"))
     }
 
+    /// §8.1: free the blocks a writer that did not close preallocated past
+    /// the end of file. macOS preallocates from the physical end of file,
+    /// so without this every killed session's chunk would stay allocated
+    /// and the next one would add another. Done only when the file holds
+    /// more blocks than its length needs.
+    fn release_stale_preallocation(&mut self) {
+        let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
+            return;
+        };
+        let needed = self.end.next_multiple_of(sp.block);
+        if !sys::allocated_bytes(f).is_ok_and(|a| a.is_some_and(|a| a > needed)) {
+            return;
+        }
+        match sys::release_past(f, &self.faults, self.end) {
+            SpaceCall::Done => sp.prealloc_end = self.end,
+            SpaceCall::Refused => sp.counts.punches_refused += 1,
+            SpaceCall::Failed => sp.counts.punches_failed += 1,
+        }
+    }
+
     /// §10.1 at close: free what was preallocated past the end of file.
     fn release_preallocation(&mut self) {
         let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
@@ -1416,7 +1438,7 @@ impl LogWriter {
         if sp.prealloc_end <= self.end {
             return;
         }
-        match sys::release_past(f, &self.faults, self.end, sp.prealloc_end, sp.block) {
+        match sys::release_past(f, &self.faults, self.end) {
             SpaceCall::Done => sp.prealloc_end = self.end,
             SpaceCall::Refused => sp.counts.punches_refused += 1,
             SpaceCall::Failed => sp.counts.punches_failed += 1,

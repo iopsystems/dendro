@@ -8,6 +8,7 @@ use super::super::v6::codec::Ref;
 use super::super::v6::io::{Capped, ReadAt};
 use super::super::v6::log;
 use super::super::v6::record::{Kind, HEADER_OFFSET};
+use super::super::v6::space::Gap;
 use super::{listed, read_ref, run_rows, Archive};
 use crate::error::{Error, Result};
 
@@ -108,11 +109,14 @@ fn catalog_problems(c: &Catalog, problems: &mut Vec<Problem>) {
 /// forward to the end of the log that is not punched must check and
 /// decode, and each must be numbered one more than the record before it
 /// unless a punched range lies between them. A range between two records
-/// that does not frame is accepted as punched only when it holds a hole
-/// the filesystem reports, or a 4096-byte page of zeros at a multiple of
-/// 4096: a punch frees whole blocks (§10.3), so a punched run holds at
-/// least one, and the bytes beside it are the dead fragments a punch
-/// leaves. A damaged record between two whole ones holds neither.
+/// that does not frame is accepted as punched only when it holds at least
+/// one whole block (the filesystem's, as the writer punched them) and every
+/// whole block in it is a hole the filesystem reports or reads as zeros:
+/// a punch frees whole blocks (§10.3), and only the partial blocks at the
+/// range's two ends keep the bytes of the records a punch cut. Damage that
+/// leaves a nonzero byte in a whole block of such a range is reported; a
+/// damaged record whose whole blocks all read as zeros cannot be told from
+/// a punched one and passes.
 fn scan_records<R: ReadAt + ?Sized>(r: &R, end: u64, problems: &mut Vec<Problem>) {
     let walked = match super::super::v6::space::walk(r, HEADER_OFFSET, end) {
         Ok(w) => w,
@@ -121,12 +125,9 @@ fn scan_records<R: ReadAt + ?Sized>(r: &R, end: u64, problems: &mut Vec<Problem>
             return;
         }
     };
+    let block = r.block_size();
     for g in &walked.gaps {
-        let punched = g.parts.iter().any(|&(_, _, hole)| hole)
-            || g.parts
-                .iter()
-                .any(|&(lo, hi, _)| holds_zero_page(r, lo, hi));
-        if !punched || g.hi >= end {
+        if g.hi >= end || !punched(r, g, block) {
             problems.push(Problem::Corrupt(format!(
                 "the bytes from offset {} to {}, before the end of the log at {end}, are not \
                  a record and not punched",
@@ -165,19 +166,36 @@ fn scan_records<R: ReadAt + ?Sized>(r: &R, end: u64, problems: &mut Vec<Problem>
     }
 }
 
-/// Whether `[lo, hi)` holds a 4096-byte page of zeros at a multiple of
-/// 4096.
-fn holds_zero_page<R: ReadAt + ?Sized>(r: &R, lo: u64, hi: u64) -> bool {
-    const PAGE: u64 = 4096;
-    let mut at = lo.next_multiple_of(PAGE);
-    let mut page = vec![0u8; PAGE as usize];
-    while at + PAGE <= hi {
-        if r.read_exact_at(&mut page, at).is_ok() && page.iter().all(|&b| b == 0) {
-            return true;
-        }
-        at += PAGE;
+/// Whether `g` reads as a punched range: at least one whole `block`, and
+/// every whole block either in a hole part or all zeros.
+fn punched<R: ReadAt + ?Sized>(r: &R, g: &Gap, block: u64) -> bool {
+    let lo = g.lo.next_multiple_of(block);
+    let hi = g.hi / block * block;
+    if lo >= hi {
+        return false;
     }
-    false
+    g.parts
+        .iter()
+        .filter(|&&(_, _, hole)| !hole)
+        .all(|&(a, b, _)| {
+            let (a, b) = (a.max(lo), b.min(hi));
+            a >= b || reads_zeros(r, a, b)
+        })
+}
+
+/// Whether `[lo, hi)` reads as zeros.
+fn reads_zeros<R: ReadAt + ?Sized>(r: &R, lo: u64, hi: u64) -> bool {
+    const CHUNK: u64 = 1 << 20;
+    let mut buf = vec![0u8; CHUNK.min(hi - lo) as usize];
+    let mut at = lo;
+    while at < hi {
+        let n = (hi - at).min(CHUNK) as usize;
+        if r.read_exact_at(&mut buf[..n], at).is_err() || buf[..n].iter().any(|&b| b != 0) {
+            return false;
+        }
+        at += n as u64;
+    }
+    true
 }
 
 /// How many times [`verify`] re-reads a view a writer punched under before
@@ -188,17 +206,24 @@ const TRIES: u32 = 3;
 /// in another handle punches the records an index stops listing, so a view
 /// older than the file's newest index can name bytes that are gone. When
 /// the view has problems and a fresh open finds an index past the view's
-/// end, the view is refreshed and verified again; inside
+/// end, the view is refreshed and verified again. The same problems in two
+/// views in a row are reported: they are damage, not a punch. Inside
 /// [`read_snapshot`](Archive::read_snapshot), whose view cannot move, and
-/// after [`TRIES`] views, that is [`Error::Evicted`]. Problems in a view the
-/// file has not moved past are reported.
+/// after [`TRIES`] views with differing problems, the result is
+/// [`Error::Evicted`]. Problems in a view the file has not moved past are
+/// reported.
 pub(super) fn verify(db: &Archive, depth: Depth) -> Result<Report> {
     let mut tries = 0;
+    let mut previous: Option<Vec<Problem>> = None;
     loop {
         let report = verify_view(db, depth)?;
-        if report.problems.is_empty() || !db.index_past_view()? {
+        if report.problems.is_empty()
+            || previous.as_ref() == Some(&report.problems)
+            || !db.index_past_view()?
+        {
             return Ok(report);
         }
+        previous = Some(report.problems);
         tries += 1;
         if db.pinned.get() > 0 || tries == TRIES {
             return Err(Error::Evicted {

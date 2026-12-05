@@ -17,6 +17,11 @@ pub(crate) trait ReadAt {
     fn data_from(&self, offset: u64) -> io::Result<u64> {
         Ok(offset)
     }
+    /// The block a writer punches whole (§10.3): the filesystem's
+    /// `f_frsize` for a file, 4096 otherwise.
+    fn block_size(&self) -> u64 {
+        4096
+    }
 }
 
 impl ReadAt for [u8] {
@@ -50,6 +55,10 @@ impl ReadAt for File {
 
     fn data_from(&self, offset: u64) -> io::Result<u64> {
         super::sys::data_from(self, offset)
+    }
+
+    fn block_size(&self) -> u64 {
+        super::sys::block_size(self)
     }
 
     #[cfg(unix)]
@@ -108,6 +117,9 @@ impl ReadAt for Capped<'_> {
     }
     fn data_from(&self, offset: u64) -> io::Result<u64> {
         Ok(self.inner.data_from(offset)?.min(self.end))
+    }
+    fn block_size(&self) -> u64 {
+        self.inner.block_size()
     }
 }
 

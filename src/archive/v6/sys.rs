@@ -387,40 +387,22 @@ fn punch_impl(_file: &File, _offset: u64, _len: u64) -> SpaceCall {
     SpaceCall::Refused
 }
 
-/// Release the blocks allocated past `len`, the end of the file (§10.1, at
-/// close). On Linux a punch from `len` rounded up to a block to
-/// `allocated_end`, as §10.1 says. APFS ignores a punch past the end of
-/// file (measured: `F_PUNCHHOLE` returns 0 and `st_blocks` is unchanged), and
-/// any `ftruncate` to a new length frees the preallocated blocks past the
-/// new end, so on macOS the file is grown by one byte and cut back to
-/// `len`. A crash between the two leaves one zero byte after the last
-/// record, a torn tail that readers ignore and the next writer removes
-/// (§2.4). Not a counted fault point; a crash fault stops it.
-pub(crate) fn release_past(
-    file: &File,
-    faults: &Faults,
-    len: u64,
-    allocated_end: u64,
-    block: u64,
-) -> SpaceCall {
+/// Release the blocks allocated past `len`, the end of the file (§10.1).
+/// The file is grown by one byte and cut back to `len`: a shrinking
+/// `ftruncate` frees every block past the new end, preallocated ones
+/// included. A punch past the end of file does not: APFS ignores it
+/// (measured: `F_PUNCHHOLE` returns 0 and `st_blocks` is unchanged), and
+/// ext4 returns 0 without freeing anything for an offset at or past the
+/// file size. A crash between the two calls leaves one zero byte after the
+/// last record, a torn tail that readers ignore and the next writer
+/// removes (§2.4). Not a counted fault point; a crash fault stops it.
+pub(crate) fn release_past(file: &File, faults: &Faults, len: u64) -> SpaceCall {
     if faults.check(FaultPoint::Allocate).is_err() {
         return SpaceCall::Failed;
     }
-    #[cfg(target_vendor = "apple")]
-    {
-        let _ = (allocated_end, block);
-        match file.set_len(len + 1).and_then(|()| file.set_len(len)) {
-            Ok(()) => SpaceCall::Done,
-            Err(_) => SpaceCall::Failed,
-        }
-    }
-    #[cfg(not(target_vendor = "apple"))]
-    {
-        let from = len.div_ceil(block) * block;
-        if allocated_end <= from {
-            return SpaceCall::Done;
-        }
-        punch_impl(file, from, allocated_end - from)
+    match file.set_len(len + 1).and_then(|()| file.set_len(len)) {
+        Ok(()) => SpaceCall::Done,
+        Err(_) => SpaceCall::Failed,
     }
 }
 

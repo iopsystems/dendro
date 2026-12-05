@@ -1192,7 +1192,8 @@ punching.
   rebases run and rebases skipped at close, with the reason.
 
 On a file a writer opened, punched bytes start at what `SEEK_DATA` reports
-as holes between the header and the end of the log.
+as holes between the header and the end of the log, in ranges that hold no
+record the catalog names.
 
 The criteria use allocated bytes as "bytes on disk".
 
@@ -1280,11 +1281,13 @@ a rewrite of its last record: the next refresh drops it. The cost is one
 record before the end of the file, the records after its view were punched
 after a newer index was written, and it rebuilds its view from the newest
 index (§4.2). Those bytes can also be a record still being written, or a
-torn tail; the refresh tells them apart by the file's last record: it
+torn tail; the refresh distinguishes them by the file's last record: it
 rebuilds when that record frames and is an index past the view's end, or
 names one there as its `index_offset`, and otherwise keeps its view. A
 `Superseded` record tells it to reopen by path: the refresh that reaches
 it opens the path again, and the synced view is built again on the new
+file. It takes the new file only when its `lineage_uuid` equals the old
+file's; a file of another lineage at the path leaves the handle on the old
 file. While a `read_snapshot` runs, the handle stays on the old file.
 
 A reader reads the same file the writer writes, so it can see a commit as
@@ -1406,19 +1409,23 @@ Because a blob is at a known file offset, a reader over HTTP range requests
   punched checks, decodes and is numbered one after the record before it,
   so damage in a dead record is found too. Two records with a punched range
   between them need not be numbered consecutively. A byte range between
-  two records that does not frame passes only when it holds a hole the
-  filesystem reports (`SEEK_DATA`) or a 4096-byte page of zeros at a
-  multiple of 4096: a punch frees whole blocks, and the bytes beside the
-  hole are the partial blocks of the run's end records. A damaged record
-  between two whole ones holds neither. The `index_offset` chain is not
+  two records that does not frame passes only when it holds at least one
+  whole block (the filesystem's `f_frsize`, the block the writer punches)
+  and every whole block in it is a hole the filesystem reports
+  (`SEEK_DATA`) or reads as zeros: a punch frees whole blocks, and only the
+  partial blocks at the range's ends keep the bytes of the records the
+  punch cut. Damage that leaves a nonzero byte in a whole block of such a
+  range is reported. A damaged record whose whole blocks all read as zeros
+  cannot be told from a punched one and passes. The `index_offset` chain is not
   walked separately in this build; the record walk covers every index.
 - Either depth, on a reader: a writer in another handle punches what a
   newer index stops listing (§10.3), so the handle's view can name bytes
   that are gone. When the view has problems and a fresh open finds an
   index past the view's end, `verify` refreshes and verifies again, up to
-  three views. Inside `read_snapshot`, whose view does not move, and after
-  the third, it returns `Evicted`, as a read does (§12.3). Problems in a
-  view the file has not moved past are reported.
+  three views. The same problems in two views in a row are reported.
+  Inside `read_snapshot`, whose view does not move, and after three views
+  with differing problems, it returns `Evicted`, as a read does (§12.3).
+  Problems in a view the file has not moved past are reported.
 
 ## 13. The replication stream
 

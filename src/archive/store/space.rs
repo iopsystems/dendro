@@ -9,8 +9,9 @@ use super::super::v6::writer::{rebase_path, LogWriter};
 use super::{dense, ArchiveMut, State};
 use crate::error::{Error, Result};
 
-/// §10.6: how long the rebase at close may run before it is abandoned and
-/// the archive closed as it is.
+/// §10.6: the deadline of the rebase at close. The copy checks it between
+/// its commits; past it, the rebase is abandoned and the archive closed as
+/// it is. The index, sync and rename after the copy do not check it.
 pub(crate) const REBASE_AT_CLOSE_BUDGET: Duration = Duration::from_secs(5);
 
 /// What a rebase did, for the close line of `DENDRO_SPACE_STATS`.
@@ -36,6 +37,11 @@ impl ArchiveMut {
     /// A failure before the rename leaves the archive as it was and removes
     /// the temporary file. A `<path>.dendro-rebase` whose lock is held is
     /// another rebase's, and this one fails with [`Error::InUse`].
+    ///
+    /// A symlinked path is resolved first, so the rename replaces the
+    /// archive and the link keeps pointing at it. A file with more than one
+    /// hard link is not rebased, and this returns an error: the other names
+    /// would stay on the replaced file.
     ///
     /// An archive in memory has no file to rebase; this returns an error.
     pub fn rebase(&mut self) -> Result<()> {
@@ -75,6 +81,7 @@ impl ArchiveMut {
                 live,
             )
         };
+        let path = rebase_target(&path)?;
         // Read only on a file: `Instant::now` panics on wasm32-unknown-unknown.
         let started = Instant::now();
         let mut nw = LogWriter::create_rebase(&path, &header, faults.clone())?;
@@ -108,7 +115,8 @@ impl ArchiveMut {
         match written {
             Ok(()) => {
                 // Step 4. A failure leaves readers of the old file on a
-                // complete archive that never tells them to reopen.
+                // complete archive with no `Superseded` record, so they do
+                // not reopen.
                 let _ = old.supersede(&new_uuid);
                 Ok(RebaseRun {
                     live_bytes,
@@ -121,6 +129,25 @@ impl ArchiveMut {
             // `Superseded` would then refuse every writer (§8.1). So the
             // old file gets nothing, and the error is reported.
             Err(e) => Err(e),
+        }
+    }
+
+    /// [`rebase`](Self::rebase), with a failure counted in
+    /// `space_stats().rebases_skipped` and `last_rebase_skipped` rather
+    /// than returned: for a caller whose own work has committed and does
+    /// not depend on the rebase.
+    pub(crate) fn rebase_or_count(&mut self) {
+        if let Err(e) = self.rebase_with(false, None) {
+            self.count_skipped_rebase(&e.to_string());
+        }
+    }
+
+    fn count_skipped_rebase(&mut self, reason: &str) {
+        if let State::Writer(w) = &mut *self.db.state.borrow_mut() {
+            if let Some(c) = w.counts_mut() {
+                c.rebases_skipped += 1;
+                c.last_rebase_skipped = Some(reason.to_string());
+            }
         }
     }
 
@@ -143,12 +170,7 @@ impl ArchiveMut {
                 }
                 Err(e) => {
                     let reason = e.to_string();
-                    if let State::Writer(w) = &mut *self.db.state.borrow_mut() {
-                        if let Some(c) = w.counts_mut() {
-                            c.rebases_skipped += 1;
-                            c.last_rebase_skipped = Some(reason.clone());
-                        }
-                    }
+                    self.count_skipped_rebase(&reason);
                     outcome = format!(
                         ",\"close\":true,\"rebase\":\"skipped\",\"rebase_reason\":{}",
                         json_string(&reason)
@@ -225,6 +247,34 @@ impl ArchiveMut {
             last_rebase_skipped: st.counts.last_rebase_skipped,
         })
     }
+}
+
+/// The file a rebase replaces: `path` with its symlinks resolved, so the
+/// rename lands on the archive and not on the link. A file with more than
+/// one hard link is refused: the rename would leave the other names on the
+/// old file, which ends in `Superseded` and refuses every writer.
+fn rebase_target(path: &std::path::Path) -> Result<std::path::PathBuf> {
+    let real = std::fs::canonicalize(path).map_err(|e| {
+        Error::Message(format!(
+            "{}: failed to resolve the path: {e}",
+            path.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let links = std::fs::metadata(&real)
+            .map_err(|e| Error::Message(format!("{}: {e}", real.display())))?
+            .nlink();
+        if links > 1 {
+            return Err(Error::Message(format!(
+                "{} has {links} hard links; a rebase would leave the other names on \
+                 the replaced file",
+                real.display()
+            )));
+        }
+    }
+    Ok(real)
 }
 
 /// `s` as a JSON string.

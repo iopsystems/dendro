@@ -206,6 +206,14 @@ impl ReadAt for Io {
             Io::Scripted(f, _) => f.data_from(offset),
         }
     }
+    fn block_size(&self) -> u64 {
+        match self {
+            Io::File(f) => ReadAt::block_size(f),
+            Io::Bytes(_) => 4096,
+            #[cfg(test)]
+            Io::Scripted(f, _) => ReadAt::block_size(f),
+        }
+    }
 }
 
 /// A reader's view (§12.1): the catalog as of the last record it read, and
@@ -516,7 +524,9 @@ impl Archive {
         let opened = log::open(&io, &what)?;
         let view = View::of(opened);
         let mut db = Self::from_state(what, State::Reader { io, view });
-        db.path = Some(path.to_path_buf());
+        // Absolute, so a later change of the working directory does not
+        // send the reopen after a rebase to another file.
+        db.path = Some(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
         Ok(db)
     }
 
@@ -572,7 +582,10 @@ impl Archive {
         };
         let io = Io::File(file);
         let opened = log::open(&io, &self.what)?;
-        if opened.last_kind == Kind::Superseded as u8 {
+        // Another archive at the path (renamed in after the rebase) is not
+        // this one's successor: stay on the old file, which is complete.
+        let lineage = self.state.borrow().header().lineage_uuid;
+        if opened.last_kind == Kind::Superseded as u8 || opened.header.lineage_uuid != lineage {
             return Ok(());
         }
         *self.state.borrow_mut() = State::Reader {
@@ -1191,7 +1204,8 @@ impl Archive {
     /// The file's size in 4096-byte pages. On a writing handle,
     /// [`free`](PageStats::free) counts the pages of records that are dead
     /// or awaiting an index and not yet punched (FORMAT-v6.md §10.2,
-    /// §10.7): what punching returns once an index follows them. A reader
+    /// §10.7), the partial blocks a punch leaves at a run's ends included.
+    /// A reader
     /// does not hold the writer's dead-record state, so for a reader it is
     /// 0.
     pub fn page_stats(&self) -> Result<PageStats> {
@@ -1267,9 +1281,11 @@ impl Archive {
     /// On a reading handle, a writer in another handle punches the records
     /// an index stops listing, so the view can name bytes that are gone.
     /// When the view has problems and the file holds an index past it, the
-    /// view is refreshed and verified again, up to three times; inside
+    /// view is refreshed and verified again, up to three times. The same
+    /// problems in two views in a row are reported. Inside
     /// [`read_snapshot`](Self::read_snapshot), whose view does not move,
-    /// and after the third, the result is [`Error::Evicted`]: call again.
+    /// and after three views with differing problems, the result is
+    /// [`Error::Evicted`]: call again.
     pub fn verify(&self, depth: Depth) -> Result<Report> {
         verify::verify(self, depth)
     }

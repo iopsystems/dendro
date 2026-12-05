@@ -310,6 +310,26 @@ fn the_archive_wide_pass_gives_the_space_back() {
     assert_eq!(names.len(), 2, "no temporary file is left: {names:?}");
 }
 
+/// The merges commit before the rebase, so a rebase that fails (here,
+/// `<path>.dendro-rebase` is a directory) leaves `compact` successful, the
+/// archive compacted in place, and the failure counted.
+#[test]
+fn a_failed_rebase_does_not_fail_the_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.dendro");
+    archive(&path, 40, 2, 8);
+    std::fs::create_dir(dir.path().join("c.dendro.dendro-rebase")).unwrap();
+    let mut db = ArchiveMut::open(&path).unwrap();
+    let done = compact(&mut db, &CompactSpec::to_rows(10_000)).unwrap();
+    assert!(done.merges > 0);
+    let st = db.space_stats().unwrap();
+    assert_eq!((st.rebases, st.rebases_skipped), (0, 1), "{st:?}");
+    assert!(st.last_rebase_skipped.is_some());
+    assert_eq!(db.read_segment_meta(1, "s").unwrap().len(), 1);
+    drop(db);
+    assert_eq!(timestamps(&path).len(), 40);
+}
+
 /// One stream at a time, leaving its siblings untouched.
 #[test]
 fn compacting_one_stream_leaves_the_others_alone() {

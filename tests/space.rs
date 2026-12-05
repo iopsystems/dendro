@@ -613,6 +613,47 @@ fn verify_full_reports_a_damaged_dead_record() {
     assert!(!report.is_sound(), "{report:?}");
 }
 
+/// §12.5: a range that does not frame passes `verify(Full)` only when every
+/// whole block in it is a hole or zeros. Here a dead 8 MiB segment record,
+/// left unpunched by a writer killed before its punch, has its sync word
+/// and one 4096-byte page zeroed: one zero page does not make the rest of
+/// its blocks punched.
+#[test]
+fn verify_full_reports_a_damaged_record_holding_one_zero_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("z.dendro");
+    let faults = Faults::new();
+    let mut db = ArchiveMut::create_with_faults(&path, &faults).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    db.insert_wal_rows(id, &[row("s", 1, 64)]).unwrap();
+    db.insert_segment(id, "s", 1, &segment(1, 1), &vec![3u8; 8 << 20])
+        .unwrap();
+    // As in the test below: the index lands, and the writer dies at its
+    // sync, before the punch.
+    faults.crash_in(4, None);
+    let _ = db.evict_before(id, 2);
+    assert!(faults.fired());
+    drop(db);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let page = (0..bytes.len() / 4096)
+        .map(|p| p * 4096)
+        .find(|&at| bytes[at..at + 4096].iter().all(|&b| b == 3))
+        .expect("a page of the segment");
+    let sync = 0x5244_4e44u32.to_le_bytes();
+    let record = (8..page)
+        .step_by(8)
+        .rev()
+        .find(|&i| bytes[i..i + 4] == sync)
+        .unwrap();
+    bytes[record] ^= 0xff;
+    bytes[page + 4096..page + 8192].fill(0);
+    std::fs::write(&path, &bytes).unwrap();
+    let r = Archive::open(&path).unwrap();
+    assert!(r.verify(dendro::archive::Depth::Quick).unwrap().is_sound());
+    let report = r.verify(dendro::archive::Depth::Full).unwrap();
+    assert!(!report.is_sound(), "{report:?}");
+}
+
 /// §8.1: a writer killed after an index made records dead and before it
 /// punched them leaves them allocated; the next writer's open punches them.
 #[test]
@@ -642,4 +683,101 @@ fn the_next_writer_punches_what_a_killed_writer_left_dead() {
         allocated(&path)
     );
     assert!(db.read_segment_meta(id, "s").unwrap().is_empty());
+}
+
+/// §8.1: a writer that opens a file a killed writer preallocated releases
+/// the blocks past the end of file, so killed sessions do not each leave a
+/// 16 MiB chunk allocated.
+#[test]
+fn killed_writers_do_not_accumulate_preallocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.dendro");
+    let id = {
+        let mut db = ArchiveMut::create(&path).unwrap();
+        db.insert_source(&meta()).unwrap()
+    };
+    let mut sizes = Vec::new();
+    for ts in 1..=5 {
+        let faults = Faults::new();
+        let mut db = ArchiveMut::open_with_faults(&path, &faults).unwrap();
+        db.insert_wal_rows(id, &[row("s", ts, 64)]).unwrap();
+        // The next call dies, so the drop writes nothing and the
+        // preallocation stays as a kill leaves it.
+        faults.crash_in(1, None);
+        let _ = db.insert_wal_rows(id, &[row("s", ts + 100, 64)]);
+        assert!(faults.fired());
+        drop(db);
+        sizes.push(allocated(&path));
+    }
+    let len = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        sizes[4] <= sizes[0] + len,
+        "allocated after each killed session: {sizes:?}"
+    );
+}
+
+/// §10.6: a rebase through a symlink replaces the archive the link names
+/// and leaves the link in place; a file with a second hard link is not
+/// rebased.
+#[cfg(unix)]
+#[test]
+fn a_rebase_replaces_the_target_of_a_symlink_and_refuses_a_hard_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real.dendro");
+    let link = dir.path().join("link.dendro");
+    let (db, e) = open_fixture(&real);
+    drop(db);
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    {
+        let mut db = ArchiveMut::open(&link).unwrap();
+        db.rebase().unwrap();
+        assert_eq!(db.space_stats().unwrap().rebases, 1);
+    }
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    check(&real, &e);
+    check(&link, &e);
+    drop(ArchiveMut::open(&real).unwrap());
+
+    let other = dir.path().join("other.dendro");
+    std::fs::hard_link(&real, &other).unwrap();
+    let mut db = ArchiveMut::open(&real).unwrap();
+    let before = db.file_uuid();
+    match db.rebase() {
+        Err(Error::Message(m)) => assert!(m.contains("hard links"), "{m}"),
+        other => panic!("rebase of a hard-linked file: {other:?}"),
+    }
+    assert_eq!(db.file_uuid(), before);
+}
+
+/// §12.1: a reader that reaches `Superseded` takes the file at the path only
+/// when it is of the same lineage. An archive created at the path after the
+/// rebased one was renamed away leaves the reader on the old file.
+#[test]
+fn a_reader_does_not_follow_a_rebase_to_another_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    db.insert_wal_rows(id, &[row("s", 1, 8)]).unwrap();
+    let lineage = db.lineage_uuid();
+    let reader = Archive::open(&path).unwrap();
+    db.rebase().unwrap();
+    drop(db);
+    std::fs::rename(&path, dir.path().join("rotated.dendro")).unwrap();
+    let mut other = ArchiveMut::create(&path).unwrap();
+    let other_id = other.insert_source(&meta()).unwrap();
+    other.insert_wal_rows(other_id, &[row("t", 7, 8)]).unwrap();
+    drop(other);
+    reader.refresh().unwrap();
+    assert_eq!(reader.lineage_uuid(), lineage);
+    let live: Vec<i64> = reader
+        .live_wal(id, "s")
+        .unwrap()
+        .iter()
+        .map(|w| w.ts)
+        .collect();
+    assert_eq!(live, vec![1]);
 }

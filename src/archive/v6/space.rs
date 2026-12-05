@@ -12,7 +12,7 @@
 //! dead once it lies before the newest durable index and that index's
 //! `LiveRecords` does not list it; until then it is awaiting an index.
 //!
-//! The writer knows every record it appends. A writer that opens a file
+//! The writer adds each record it appends to the table. A writer that opens a file
 //! learns the records before the newest index by walking the file from the
 //! header ([`walk`]), stepping over punched holes and the dead fragments
 //! beside them.
@@ -627,7 +627,9 @@ impl Space {
     /// [`PUNCH_RUN`] bytes of whole blocks not yet punched; after an index,
     /// every run with a whole block (§10.3).
     pub(crate) fn to_punch(&self, after_index: bool) -> Vec<(u64, u64)> {
-        if !self.can_punch {
+        // `whole` is kept as ranges change, so a commit with less than a
+        // run of whole blocks dead skips the scan of every range.
+        if !self.can_punch || (!after_index && self.dead.whole() < PUNCH_RUN) {
             return Vec::new();
         }
         self.dead
@@ -730,9 +732,9 @@ const SCAN_CHUNK: usize = 1 << 20;
 /// record that frames and is numbered above the last one found.
 ///
 /// Used by the writer's open to rebuild its record table (§8.1) and by
-/// `verify(Full)` (§12.5). Neither trusts it beyond that: the writer
-/// punches nothing near a byte the catalog names, and `verify` reports a
-/// gap that holds no punched block.
+/// `verify(Full)` (§12.5). The writer punches nothing in a gap that holds a
+/// byte the catalog names, and `verify` reports a gap whose whole blocks
+/// are not all holes or zeros.
 pub(crate) fn walk<R: ReadAt + ?Sized>(r: &R, from: u64, end: u64) -> std::io::Result<Walked> {
     let mut out = Walked::default();
     let mut at = from;

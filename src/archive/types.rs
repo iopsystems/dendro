@@ -447,7 +447,8 @@ pub struct SpaceStats {
     /// punched runs included.
     pub dead_bytes: u64,
     /// Bytes punched. For a file opened by this handle, what the filesystem
-    /// reported as holes at the open, plus what this handle punched.
+    /// reported as holes at the open in ranges that hold no record the
+    /// catalog names, plus what this handle punched.
     pub punched_bytes: u64,
     /// Bytes of whole filesystem blocks inside runs of records that are
     /// dead or awaiting an index, not yet punched: what the punch after the
@@ -462,7 +463,9 @@ pub struct SpaceStats {
     /// handle. The writer then appends without preallocating.
     pub preallocations_refused: u64,
     /// Punches the filesystem refused as unsupported, on this handle. The
-    /// writer then punches nothing more and relies on the rebase.
+    /// writer then punches nothing more; only
+    /// [`ArchiveMut::rebase`](crate::archive::ArchiveMut::rebase) and
+    /// `rewrite::compact` return the space.
     pub punches_refused: u64,
     /// Rebases this handle ran.
     pub rebases: u64,

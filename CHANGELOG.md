@@ -73,8 +73,9 @@ cannot reach a failed release any other way.
   outside `read_snapshot`, and in `snapshot_into` (FORMAT-v6.md §12.3).
   `Archive::verify` on a reader whose view the writer has punched under
   re-verifies a refreshed view, up to three times, and returns `Evicted`
-  inside `read_snapshot` or after the third; it does not report the
-  punched bytes as problems.
+  inside `read_snapshot` or after three views with differing problems; it
+  does not report the punched bytes as problems. The same problems in two
+  views in a row are reported.
 - A writer preallocates the file in 16 MiB chunks and releases what is
   left at close. It punches the blocks of records the catalog no longer
   names once an index follows them, so retention, discards, seals and
@@ -89,8 +90,9 @@ cannot reach a failed release any other way.
   complete and punched bytes are at least a quarter of the file's length:
   the live content is written to `<path>.dendro-rebase` and renamed over
   the archive, which keeps its `lineage_uuid` and gets a new `file_uuid`.
-  A rebase that has not finished in 5 s is abandoned, and the archive
-  closes as it was (§10.6). `rewrite::compact` rebases after merging, so
+  The copy checks a 5 s deadline between its commits; past it, the rebase
+  is abandoned, the temporary file removed, and the archive closes as it
+  was (§10.6). `rewrite::compact` rebases after merging, so
   the file shrinks; `compact_stream` frees blocks and keeps the length.
 - `Writer::create_checkpointing_every`, `Writer::open_checkpointing_every`
   and `writer::CHECKPOINT_INTERVAL` set how often an idle writer checks for
@@ -100,7 +102,9 @@ cannot reach a failed release any other way.
   have no effect. `writer::reclaim_if_fragmented` calls
   `ArchiveMut::reclaim`, so the records a retention pass killed are
   punched at once.
-- `Evicted::wal_rows` and `read::Overview::free_bytes` are always 0.
+- `Evicted::wal_rows` is always 0. `read::Overview::free_bytes` is 0 for a
+  reader and, for a writing handle, the pages of dead records not yet
+  punched.
 - `Archive::verify` with `Depth::Quick` checks every blob a read can return
   against its CRC and the records from the newest index on; `Depth::Full`
   also checks every record from the header on.
