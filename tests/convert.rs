@@ -483,3 +483,93 @@ fn archive_open_of_a_held_file_reads_one_commit() {
     }
     held.quit();
 }
+
+/// Gate 1 row C3: a 0.7.1 `Writer` on a rollback-journal file holds no
+/// SQLite lock between commits, so an in-place conversion admits it. A
+/// tick it sends while the conversion is paused after step 5 waits out its
+/// busy timeouts and is dropped; after the rename its next commit fails
+/// (`SQLITE_READONLY_DBMOVED`); its commit count never advances; and the
+/// v6 file holds exactly the ticks committed before step 4.
+#[test]
+#[ignore = "needs DENDRO_OLD_FORMAT_HELPER (tools/old-format-helper)"]
+fn an_older_writer_on_a_rollback_journal_file_writes_nothing_during_the_conversion() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = v5(dir.path(), "wal.dendro", 4, false);
+    let path = dir.path().join("journal.dendro");
+    let out = Command::new(helper_bin())
+        .args(["071", "vacuum-into", p(&wal), p(&path)])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut child = Command::new(helper_bin())
+        .args(["071", "hold", p(&path)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut held = Held {
+        stdin: child.stdin.take().unwrap(),
+        stdout: BufReader::new(child.stdout.take().unwrap()),
+        child,
+    };
+    assert_eq!(held.line(), "READY");
+    held.tick(1);
+    held.tick(1);
+    writeln!(held.stdin, "commits").unwrap();
+    let before = held.line();
+    let want = helper_rows(&path);
+
+    let held = Arc::new(std::sync::Mutex::new(held));
+    let h = held.clone();
+    test_hooks::set(Point::AfterStep5, &path, move |_: &Path| {
+        writeln!(h.lock().unwrap().stdin, "tick").unwrap();
+        // Four 5 s busy waits and 310 ms of backoff, plus a tick interval.
+        std::thread::sleep(Duration::from_secs(25));
+    });
+    let mut converted = None;
+    for _ in 0..5 {
+        match ArchiveMut::open(&path) {
+            Ok(db) => {
+                converted = Some(db);
+                break;
+            }
+            // Step 4 can meet a helper commit (1 s against its 5 s).
+            Err(Error::InUse { .. }) => std::thread::sleep(Duration::from_millis(200)),
+            Err(e) => panic!("{e}"),
+        }
+    }
+    drop(converted.expect("the conversion ran"));
+    test_hooks::clear(&path);
+    let mut held = Arc::try_unwrap(held).ok().unwrap().into_inner().unwrap();
+    let during = held.line();
+    assert!(
+        during.starts_with("ERR "),
+        "the tick during the pause: {during}"
+    );
+    writeln!(held.stdin, "tick").unwrap();
+    let after = held.line();
+    assert!(
+        after.starts_with("ERR "),
+        "the tick after the rename: {after}"
+    );
+    writeln!(held.stdin, "commits").unwrap();
+    // Measured on macOS: the count reads 0 here, below `before`. It does
+    // not advance; that it resets is 0.7.1's writer replacing its
+    // connection after the failed commits. The rows below are the check
+    // that nothing it sent reached the v6 file.
+    let count = |l: &str| -> u64 { l.strip_prefix("COMMITS ").unwrap().parse().unwrap() };
+    let now = held.line();
+    assert!(
+        count(&now) <= count(&before),
+        "the 0.7.1 writer's commit count advanced: {before} -> {now}"
+    );
+    writeln!(held.stdin, "quit").unwrap();
+    let _ = held.child.wait();
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(db.converted_from(), None);
+    assert_eq!(rows(&db), want);
+}
