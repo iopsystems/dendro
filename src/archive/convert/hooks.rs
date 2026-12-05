@@ -82,6 +82,28 @@ mod imp {
             .or_default() += 1;
     }
 
+    pub(super) fn sqlite_opened(path: &Path) {
+        *opens()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(key(path))
+            .or_default() += 1;
+    }
+
+    pub(super) fn sqlite_opens(path: &Path) -> u64 {
+        opens()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key(path))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn opens() -> &'static Mutex<HashMap<PathBuf, u64>> {
+        static C: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+        C.get_or_init(Default::default)
+    }
+
     pub(super) fn conversions(path: &Path) -> u64 {
         counts()
             .lock()
@@ -108,6 +130,14 @@ pub(crate) fn converted(path: &Path) {
     let _ = path;
 }
 
+/// Count one SQLite open of `path` by an in-place conversion (step 4).
+pub(crate) fn sqlite_opened(path: &Path) {
+    #[cfg(feature = "test-support")]
+    imp::sqlite_opened(path);
+    #[cfg(not(feature = "test-support"))]
+    let _ = path;
+}
+
 /// Test-only controls of the conversion (FORMAT-v6.md §15). Hooks and
 /// counts are keyed by the file's canonical path, so tests that run in
 /// parallel on different files do not see each other's.
@@ -125,6 +155,12 @@ pub mod test_hooks {
     /// Remove every hook on `path`.
     pub fn clear(path: &Path) {
         super::imp::clear(path);
+    }
+
+    /// How many times an in-place conversion has opened `path` with SQLite
+    /// (FORMAT-v6.md §14.3 step 4) in this process.
+    pub fn sqlite_opens(path: &Path) -> u64 {
+        super::imp::sqlite_opens(path)
     }
 
     /// How many times `Archive::open` (or `open_converting_in`) has copied

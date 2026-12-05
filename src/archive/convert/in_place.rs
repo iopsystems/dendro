@@ -71,6 +71,7 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
     let converting = registry::convert(&resolved)?;
 
     // Step 4.
+    hooks::sqlite_opened(path);
     let db = sqlite::Archive::open_for_in_place(&resolved)?;
     db.execute_batch("BEGIN EXCLUSIVE").map_err(|e| match e.sqlite_code() {
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
