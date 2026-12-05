@@ -254,7 +254,7 @@ pub(crate) fn is_file_at(file: &File, path: &Path) -> io::Result<bool> {
 /// beside its symlink-resolved path as SQLite names them. Only once
 /// `flock(LOCK_EX | LOCK_NB)` on `-lock` succeeds, held while removing, or
 /// at once when there is no `-lock`: a held `-lock` is an older writer's,
-/// and everything is left. Failures are ignored; the next writer's open
+/// and everything is left, as it is when `-lock` is not a regular file. Failures are ignored; the next writer's open
 /// tries again.
 pub(crate) fn remove_v5_sidecars(path: &Path) {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -264,17 +264,25 @@ pub(crate) fn remove_v5_sidecars(path: &Path) {
         std::path::PathBuf::from(p)
     };
     let lock = beside("-lock");
-    // Read-write first: on Linux NFS an exclusive `flock` needs it.
-    let held = match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lock)
-        .or_else(|_| File::open(&lock))
-    {
-        Ok(f) => match try_lock(&f) {
+    // Read-write first: on Linux NFS an exclusive `flock` needs it. Without
+    // following a symlink, and without blocking on a FIFO someone put
+    // under the name; anything but a regular file leaves everything.
+    let open = |write: bool| {
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true).write(write);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        o.open(&lock)
+    };
+    let held = match open(true).or_else(|_| open(false)) {
+        Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => match try_lock(&f) {
             Ok(true) => Some(f),
             _ => return,
         },
+        Ok(_) => return,
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(_) => return,
     };

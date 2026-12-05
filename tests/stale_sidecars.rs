@@ -92,3 +92,27 @@ fn nothing_is_removed_beside_a_file_that_is_not_an_archive() {
     assert!(ArchiveMut::open(&path).is_err());
     assert_eq!(present(&path), SIDECARS);
 }
+
+/// A FIFO under the `-lock` name, which nobody writes to, neither blocks
+/// the writer's open nor is removed, and the other sidecars stay with it.
+/// Opening it without `O_NONBLOCK` turns this red: the open never returns.
+#[test]
+fn a_fifo_under_the_lock_name_does_not_block_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    drop(ArchiveMut::create(&path).unwrap());
+    plant(&path);
+    let lock = beside(&path, "-lock");
+    std::fs::remove_file(&lock).unwrap();
+    let c = std::ffi::CString::new(lock.to_str().unwrap()).unwrap();
+    // SAFETY: a NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o444) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = path.clone();
+    std::thread::spawn(move || tx.send(ArchiveMut::open(&p).map(drop)).unwrap());
+    let r = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the writer's open blocked on the FIFO");
+    r.unwrap();
+    assert_eq!(present(&path), SIDECARS);
+}
