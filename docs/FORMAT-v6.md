@@ -878,14 +878,15 @@ commit failed are counted and readable (a new public counter; v5's
 `WriterHealth` in `src/writer.rs` is private and has none), and
 the consecutive-failure count resets only on a tick commit (audit finding 5).
 
-A directory sync (after a create's or a rebase's rename) opens the
+A directory sync (after the rename of a create, a rebase or
+`snapshot_into`, and at a writer's open of a rebased file) opens the
 directory and syncs it with the same call as a full sync; Windows does
-not sync directories. A directory this process may not open, because it
-lacks read permission, is not synced and the call succeeds: no process
-without that permission can sync it, and failing would leave a writer
-that renamed into it unable to append (§10.6). Such a rename survives a
-power loss only as far as the filesystem's own metadata ordering makes
-it.
+not sync directories. When opening the directory fails with
+`PermissionDenied` (no read permission, or a sandbox or mandatory access
+control refusing it), this build does not sync it another way and the
+call succeeds: failing would leave a writer that renamed into it unable
+to append (§10.6). Such a rename survives a power loss only as far as
+the filesystem's own metadata ordering makes it.
 
 ## 8. Locking and opening
 
@@ -1208,8 +1209,10 @@ keeps writing the new file; each later append syncs the directory after
 its own sync and fails if that fails, until one succeeds. A writer's open of a
 file whose header has `rebased_from` syncs the directory of the resolved
 path too, and fails if that fails, for a rebasing writer killed after its
-directory sync failed. A failed rebase that `rewrite::compact` requested is
-counted as skipped rather than failing the compaction.
+directory sync failed. A rebase that `rewrite::compact` requested and
+that fails before the rename is counted as skipped rather than failing
+the compaction; one whose directory sync fails after the rename is
+counted in `rebases` only.
 
 A consumer that re-opens an archive by path and refuses a replaced file
 (metriken-storage's `Reopen`) must accept a file whose `lineage_uuid` equals
@@ -1340,7 +1343,8 @@ names one there as its `index_offset`, and otherwise keeps its view. A
 `Superseded` record tells it to reopen by path: the refresh that reaches
 it opens the path again, and the synced view is built again on the new
 file. It takes the new file only when its `lineage_uuid` equals the old
-file's; a file of another lineage at the path, or one whose header does
+file's and it is the file the `Superseded` record names or names that
+file in `rebased_from`; a file of another lineage at the path, or one whose header does
 not read (including a header with flags this build does not support),
 leaves the handle on the old file. A file of the same lineage whose log
 does not open makes the refresh return that error, and the next refresh

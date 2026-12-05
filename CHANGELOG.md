@@ -110,7 +110,12 @@ cannot reach a failed release any other way.
   one's mode bits, and its owner and group only where `fchown` permits;
   extended attributes and ACLs are not copied.
 - Readers and writers of a version 6 archive should run the same
-  release.
+  release: the rules by which a reader moves to the file a rebase wrote
+  (FORMAT-v6.md §12.1) are in the reader.
+- A directory sync after a rename (create, rebase, `snapshot_into`)
+  that cannot open the directory because of `PermissionDenied` is skipped
+  and the call succeeds; that rename is then durable only as far as the
+  filesystem orders its metadata (FORMAT-v6.md §7).
 - A writer's open (`ArchiveMut::open`, `Writer::open`) reads the head,
   meta and tail of every record from the header on, to find the dead
   records a killed writer did not punch (FORMAT-v6.md §8.1), so its time
@@ -180,9 +185,11 @@ cannot reach a failed release any other way.
   a rebase replaced reopens the path at its next refresh. It moves when
   the old file ends in `Superseded`, or when the path names a file with
   another device and inode (a rebase that stopped before writing
-  `Superseded`), and only to a file with the same `lineage_uuid`; in the
-  second case the file must also name the reader's file in its
-  `rebased_from`, so an older copy restored over the path is not taken.
+  `Superseded`), and only to a file with the same `lineage_uuid` that a
+  rebase of the reader's file wrote: the file `Superseded` names (or one
+  rebased from it), or, without `Superseded`, a file naming the reader's
+  file in its `rebased_from`. An older copy restored over the path is
+  not taken.
   A reader that stays on its file this way, or after missing two rebases
   in a row of which the first wrote no `Superseded`, sees no later commit
   and `refresh` returns no error; open the path again.

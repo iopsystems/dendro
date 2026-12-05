@@ -54,6 +54,14 @@ pub(crate) fn rebase_path(path: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// `path` with its symlinks resolved: a rebase renames in the directory of
+/// the resolved path (§10.6), so that is the directory a writer's open of a
+/// rebased file syncs. A path that does not resolve is an error rather
+/// than a sync of the link's own directory.
+fn rebased_dir_path(path: &Path) -> Result<PathBuf> {
+    std::fs::canonicalize(path).map_err(io(path, "resolve the path of"))
+}
+
 /// §8.1 and §10.6 step 1: remove a `<path>.dendro-rebase` that a killed
 /// rebase left, when no running rebase holds its lock. Best effort.
 pub(crate) fn remove_stale_rebase(path: &Path, faults: &Faults) {
@@ -853,8 +861,7 @@ impl LogWriter {
             // rename may have failed before it was killed (§10.6). Sync the
             // directory before this writer reports any commit durable.
             if w.header.rebased_from.is_some() {
-                // The rebase renamed in the directory of the resolved path.
-                let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                let real = rebased_dir_path(path)?;
                 sys::sync_dir(&real, &w.faults).map_err(io(path, "sync the directory of"))?;
             }
             // A commit with operations as the last record has no marker after
@@ -1521,5 +1528,28 @@ mod clock_tests {
         w.unsynced = true;
         w.sync_if_due().unwrap();
         assert!(!w.unsynced);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod rebased_dir_tests {
+    use super::*;
+
+    /// A writer's open of a rebased file syncs the directory the rebase
+    /// renamed in: through a symlink, the target's directory, not the
+    /// link's. A path that does not resolve is an error.
+    #[test]
+    fn the_rebased_directory_is_the_resolved_paths() {
+        let outer = tempfile::tempdir().unwrap();
+        let a = outer.path().join("a");
+        let b = outer.path().join("b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        std::fs::write(b.join("real.dendro"), b"x").unwrap();
+        let link = a.join("link.dendro");
+        std::os::unix::fs::symlink(b.join("real.dendro"), &link).unwrap();
+        let got = rebased_dir_path(&link).unwrap();
+        assert_eq!(got.parent().unwrap(), std::fs::canonicalize(&b).unwrap());
+        assert!(rebased_dir_path(&a.join("missing.dendro")).is_err());
     }
 }

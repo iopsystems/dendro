@@ -70,13 +70,13 @@ impl ArchiveMut {
     /// sync after the rename. The handle then writes the new file at
     /// `<path>`, and its next append syncs the directory again and fails if
     /// that fails, so no later commit is reported durable until the rename
-    /// is. A later writer's open of a rebased file also syncs the
-    /// directory first. Until then a power loss may bring back the old file at `<path>`,
-    /// which holds the archive as it was when the rebase started. Check
-    /// [`file_uuid`](crate::archive::Archive::file_uuid) to tell this error from one before the
-    /// rename. A failed `Superseded` append to the old file is not
-    /// reported: readers of the old file move to the new one when they see
-    /// the path name another file.
+    /// is. Until then a power loss may bring back the old file at `<path>`,
+    /// which holds the archive as it was when the rebase started. A later
+    /// writer's open of the new file also syncs the directory first. Check
+    /// [`file_uuid`](crate::archive::Archive::file_uuid) to tell this error
+    /// from one before the rename. A failed `Superseded` append to the old
+    /// file is not reported: readers of the old file move to the new one
+    /// when they see the path name another file.
     ///
     /// A symlinked path is resolved first, so the rename replaces the
     /// archive and the link keeps pointing at it. The rebase returns an

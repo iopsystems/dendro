@@ -1139,6 +1139,17 @@ fn an_append_after_a_failed_one_preallocates_again() {
 /// neither loses a row it already returned nor ships the copy's rows.
 #[test]
 fn readers_do_not_follow_an_older_copy_restored_over_the_path() {
+    restored_copy(false);
+}
+
+/// The same after a rebase whose `Superseded` record is in the reader's
+/// file: the restored copy is not the file that record names.
+#[test]
+fn readers_do_not_follow_an_older_copy_restored_after_a_rebase() {
+    restored_copy(true);
+}
+
+fn restored_copy(rebase_first: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.dendro");
     let copy = dir.path().join("copy.dendro");
@@ -1156,6 +1167,9 @@ fn readers_do_not_follow_an_older_copy_restored_over_the_path() {
     sent.extend(shipped(&publisher.next(&reader).unwrap()));
     assert_eq!(sent, vec![1, 2, 3, 4]);
     let held = reader.file_uuid();
+    if rebase_first {
+        db.rebase().unwrap();
+    }
     drop(db);
     std::fs::rename(&copy, &path).unwrap();
     let mut db = ArchiveMut::open(&path).unwrap();
@@ -1175,6 +1189,7 @@ fn readers_do_not_follow_an_older_copy_restored_over_the_path() {
 /// directory sync cannot open the directory. The rebase, the appends after
 /// it and the next writer's open still succeed. Skipped as root, which
 /// reads any directory.
+#[cfg(unix)]
 #[test]
 fn a_rebase_in_a_directory_without_read_permission_keeps_the_archive_writable() {
     use std::os::unix::fs::PermissionsExt;

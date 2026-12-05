@@ -551,7 +551,7 @@ impl Archive {
     /// path (§10.6): when its file ends in `Superseded`, or when the path
     /// names another file whose header names this one in `rebased_from`,
     /// in both cases only within the same `lineage_uuid`. Otherwise it
-    /// stays on its file and `refresh` returns `Ok` without error, for
+    /// stays on its file and `refresh` returns `Ok`, for
     /// example when an older copy of the archive was restored over the path,
     /// or when it missed two rebases and the first wrote no `Superseded`. It
     /// then sees no later commit; open the path again to read the file
@@ -613,10 +613,11 @@ impl Archive {
     /// built again on its next use. A path `File::open` refuses, a file whose
     /// header does not read or names another lineage, and a path that still
     /// names the superseded file leave the handle on the old file, which
-    /// holds a complete archive. Without `Superseded` (`superseded` false),
-    /// so does a file whose header does not name the held file in
-    /// `rebased_from`: an older copy of the archive restored over the path
-    /// is not taken. A file of this lineage whose log does not
+    /// holds a complete archive. So does a file that is not the successor:
+    /// with `Superseded`, the file it names or one rebased from that file;
+    /// without it (`superseded` false), a file whose header names the held
+    /// file in `rebased_from`. An older copy of the archive restored over
+    /// the path is not taken. A file of this lineage whose log does not
     /// open returns the error; the next refresh tries again.
     fn follow_rebase(&self, superseded: bool) -> Result<()> {
         let Some(path) = &self.path else {
@@ -631,16 +632,26 @@ impl Archive {
         // this one's successor: stay on the old file, which is complete.
         // That costs one header read per refresh. A file of this lineage
         // whose log fails to open is an error, returned to the caller.
-        // Without `Superseded`, only a file rebased from the one this
-        // handle holds is taken: an older copy of the archive restored over
-        // the path has the same lineage and would move the reader back.
+        // Only the file the rebase wrote, or one rebased from it, is taken:
+        // an older copy of the archive restored over the path has the same
+        // lineage and would move the reader back. With `Superseded`, the
+        // rebase wrote the file that record names; without it, the file
+        // must name the held one in `rebased_from`.
         let (lineage, held) = {
             let state = self.state.borrow();
             (state.header().lineage_uuid, state.header().file_uuid)
         };
-        let successor = log::read_header(&io, &self.what).is_ok_and(|(_, h, _)| {
-            h.lineage_uuid == lineage && (superseded || h.rebased_from == Some(held))
-        });
+        let successor = if superseded {
+            let Some(named) = self.superseded_by() else {
+                return Ok(());
+            };
+            log::read_header(&io, &self.what).is_ok_and(|(_, h, _)| {
+                h.lineage_uuid == lineage && (h.file_uuid == named || h.rebased_from == Some(named))
+            })
+        } else {
+            log::read_header(&io, &self.what)
+                .is_ok_and(|(_, h, _)| h.lineage_uuid == lineage && h.rebased_from == Some(held))
+        };
         if !successor {
             return Ok(());
         }
@@ -654,6 +665,24 @@ impl Archive {
         };
         *self.synced.borrow_mut() = None;
         Ok(())
+    }
+
+    /// The `file_uuid` the held file's last record, a `Superseded`, names;
+    /// `None` when that record does not read. Nothing is written after
+    /// `Superseded`, so it is the last record of the file.
+    fn superseded_by(&self) -> Option<super::v6::codec::FileId> {
+        let state = self.state.borrow();
+        let State::Reader { io, .. } = &*state else {
+            return None;
+        };
+        let len = io.len_now().ok()?;
+        let tail = read_tail(io, len).ok()?;
+        let record_len = u64::from_le_bytes(tail[..8].try_into().ok()?);
+        let f = read_framed(io, len.checked_sub(record_len)?, len).ok()??;
+        match log::decode(&f).ok()?.0 {
+            log::Decoded::Superseded { new_file_uuid } => Some(new_file_uuid),
+            _ => None,
+        }
     }
 
     /// Apply the records after the view's end, up to the first that does
