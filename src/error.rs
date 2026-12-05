@@ -88,6 +88,19 @@ pub enum Error {
         what: String,
     },
 
+    /// A writing open of a v4 or v5 archive, which converts it in place
+    /// (FORMAT-v6.md §14.3), refused because another name links to the
+    /// same file: the conversion replaces the file at one name and would
+    /// leave the others on the old one. Not retryable.
+    /// [`rewrite::copy_forward`](crate::rewrite::copy_forward) to a writable
+    /// destination converts it to a new name.
+    HardLinked {
+        /// The file, as the caller named it.
+        what: String,
+        /// How many names the file has.
+        links: u64,
+    },
+
     /// The file is not a dendro archive: it lacks the v6 magic, or is a
     /// SQLite database without dendro's `application_id`. `what` names the
     /// file (or `<bytes>`), `reason` says which.
@@ -162,8 +175,9 @@ pub enum Error {
     /// lets a caller (the writer thread, mostly) tell a lock that will clear
     /// from a constraint that will not from a corrupt file that is fatal. See
     /// [`Error::is_retryable`] and [`Error::is_constraint`]. Present with the
-    /// `archive` feature.
-    #[cfg(feature = "archive")]
+    /// `read-v5` feature, which reads v4 and v5 archives to copy them
+    /// forward (FORMAT-v6.md §14.2).
+    #[cfg(feature = "read-v5")]
     Sqlite {
         /// What was being done, for the message. Empty for a bare conversion.
         context: String,
@@ -297,6 +311,12 @@ impl fmt::Display for Error {
                 f,
                 "a source with uuid {uuid} is already in the archive; a uuid names one source"
             ),
+            Error::HardLinked { what, links } => write!(
+                f,
+                "{what} is a v4 or v5 archive with {links} hard links; a writing open converts \
+                 it in place, which would leave the other names on the old file. Remove the \
+                 other names, or convert it to a new file with rewrite::copy_forward"
+            ),
             Error::InUse { what } => write!(
                 f,
                 "{what} is held by another connection: an exclusive open needs the file to \
@@ -354,9 +374,9 @@ impl fmt::Display for Error {
                 f,
                 "the archive writer thread exited before the source finished"
             ),
-            #[cfg(feature = "archive")]
+            #[cfg(feature = "read-v5")]
             Error::Sqlite { context, source } if context.is_empty() => write!(f, "{source}"),
-            #[cfg(feature = "archive")]
+            #[cfg(feature = "read-v5")]
             Error::Sqlite { context, source } => write!(f, "{context}: {source}"),
             Error::Message(m) => write!(f, "{m}"),
         }
@@ -369,7 +389,7 @@ impl std::error::Error for Error {
             Error::Encoder { source, .. } => Some(&**source),
             Error::Writer(e) => Some(&**e),
             Error::Io { source, .. } => Some(source),
-            #[cfg(feature = "archive")]
+            #[cfg(feature = "read-v5")]
             Error::Sqlite { source, .. } => Some(source),
             _ => None,
         }
@@ -390,7 +410,7 @@ impl From<&str> for Error {
     }
 }
 
-#[cfg(feature = "archive")]
+#[cfg(feature = "read-v5")]
 impl From<rusqlite::Error> for Error {
     fn from(source: rusqlite::Error) -> Self {
         Error::Sqlite {
@@ -403,7 +423,7 @@ impl From<rusqlite::Error> for Error {
 impl Error {
     /// `map_err` adapter for a SQLite call: `context` names what was being
     /// done, and the result code travels with it.
-    #[cfg(feature = "archive")]
+    #[cfg(feature = "read-v5")]
     pub fn sqlite(context: impl Into<String>) -> impl FnOnce(rusqlite::Error) -> Error {
         let context = context.into();
         move |source| Error::Sqlite { context, source }
@@ -412,7 +432,7 @@ impl Error {
     /// SQLite's primary result code, when this error (or the writer failure
     /// it wraps) is SQLite's. `None` for everything else, including a SQLite
     /// error that rusqlite raised without a code.
-    #[cfg(feature = "archive")]
+    #[cfg(feature = "read-v5")]
     pub fn sqlite_code(&self) -> Option<rusqlite::ErrorCode> {
         match self.root() {
             Error::Sqlite {
@@ -431,7 +451,7 @@ impl Error {
     /// supported. The SQLite codes listed in the source are retryable too;
     /// a v6 archive does not produce them.
     ///
-    /// Without the `archive` feature only [`Error::Evicted`] and
+    /// Without the `read-v5` feature only [`Error::Evicted`] and
     /// [`Error::Io`] can be retryable.
     pub fn is_retryable(&self) -> bool {
         match self.root() {
@@ -445,11 +465,11 @@ impl Error {
             }
             _ => {}
         }
-        #[cfg(not(feature = "archive"))]
+        #[cfg(not(feature = "read-v5"))]
         return false;
-        #[cfg(feature = "archive")]
+        #[cfg(feature = "read-v5")]
         use rusqlite::ErrorCode::*;
-        #[cfg(feature = "archive")]
+        #[cfg(feature = "read-v5")]
         matches!(
             self.sqlite_code(),
             Some(
@@ -468,11 +488,11 @@ impl Error {
     /// database is fine. For a tick batched across sources, that means one
     /// source's rows are bad and the others' are not.
     ///
-    /// Always false without the `archive` feature.
+    /// Always false without the `read-v5` feature.
     pub fn is_constraint(&self) -> bool {
-        #[cfg(not(feature = "archive"))]
+        #[cfg(not(feature = "read-v5"))]
         return false;
-        #[cfg(feature = "archive")]
+        #[cfg(feature = "read-v5")]
         matches!(
             self.sqlite_code(),
             Some(rusqlite::ErrorCode::ConstraintViolation)
@@ -500,7 +520,7 @@ impl From<Error> for String {
     }
 }
 
-#[cfg(all(test, feature = "archive"))]
+#[cfg(all(test, feature = "read-v5"))]
 mod tests {
     use super::*;
     use std::error::Error as _;

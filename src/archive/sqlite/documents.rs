@@ -41,6 +41,21 @@ CREATE INDEX documents_by_name ON documents(kind, name, id);
 
 const COLUMNS: &str = "id, uuid, kind, name, schema, body, created_wall_ns, supersedes";
 
+/// Every revision in the file, in id order; none in a v4 file.
+pub(super) fn all_revisions(conn: &rusqlite::Connection) -> Result<Vec<Revision>> {
+    if !has_documents(conn)? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(&format!("SELECT {COLUMNS} FROM documents ORDER BY id"))
+        .map_err(Error::sqlite("failed to query documents"))?;
+    let rows = stmt
+        .query_map([], revision_from_row)
+        .map_err(Error::sqlite("failed to query documents"))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Error::sqlite("failed to read a document"))
+}
+
 fn revision_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Revision> {
     let id: i64 = row.get(0)?;
     let uuid: String = row.get(1)?;

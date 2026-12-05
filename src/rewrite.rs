@@ -748,6 +748,36 @@ impl CopySpec<'_> {
     }
 }
 
+/// Copy the archive at `src` to a new v6 file at `dest`, which must not
+/// exist (FORMAT-v6.md §14.3). A v4 or v5 `src` (dendro 0.8 and earlier)
+/// is read as [`Archive::open`] reads one (§14.2): through one read-only
+/// SQLite connection, in one read transaction, adding no byte to it; the
+/// connection may leave `-wal` and `-shm` beside it. The copy is compared
+/// with `src` in that transaction, written under a temporary name in
+/// `dest`'s directory, synced, and renamed without replacing. `src` is
+/// left as it was, so this is how a caller keeps a v4 or v5 file and gets
+/// a v6 copy that persists, and how a hard-linked or read-only v4 or v5
+/// file is converted. A v6 `src` is copied by
+/// [`Archive::snapshot_into`]. Needs the `read-v5` feature for a v4 or v5
+/// `src`.
+pub fn copy_forward(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    #[cfg(feature = "read-v5")]
+    return crate::archive::copy_forward_path(src, dest);
+    #[cfg(not(feature = "read-v5"))]
+    {
+        crate::archive::sniff(src).and_then(|s| match s {
+            crate::archive::Sniff::Stamped { version: 6 } | crate::archive::Sniff::NotAnArchive => {
+                Archive::open(src)?.snapshot_into(dest)
+            }
+            crate::archive::Sniff::Stamped { version } => Err(Error::UnsupportedSchema {
+                found: version,
+                writes: 6,
+                reads: 6,
+            }),
+        })
+    }
+}
+
 /// The UUIDs of sources present in both archives — the same source, not two
 /// sources with the same labels. A caller assembling several archives into
 /// one asks this before copying: the same file given twice, or a copy

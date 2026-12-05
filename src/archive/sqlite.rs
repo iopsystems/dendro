@@ -11,6 +11,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 
 mod documents;
+mod export;
 
 /// Fixed at file creation and not changeable afterwards without leaving WAL
 /// mode and running a full `VACUUM`, so treat it as permanent.
@@ -89,39 +90,7 @@ const OLDEST_READ_SCHEMA_VERSION: i64 = 4;
 /// The first schema with the `documents` table.
 pub(crate) const DOCUMENTS_SCHEMA_VERSION: i64 = 5;
 
-/// `PRAGMA application_id`, stamped into the SQLite file header at creation:
-/// the ASCII bytes `dend`, four because the field is a 32-bit integer and the
-/// crate's name does not fit. It is what makes an archive recognizable as one
-/// and not merely as a SQLite database. [`sniff_bytes`](crate::archive::sniff_bytes) reads it from the
-/// first 100 bytes without opening the file, and every open refuses a file
-/// that does not carry it, SQLite's default `0` included. An archive is
-/// exactly a file with this stamp; nothing is inferred from a catalog.
-pub const APPLICATION_ID: u32 = 0x6465_6e64;
-
-/// Classify a file by its SQLite header alone: bytes `0..16` are the magic,
-/// the big-endian u32 at offset 68 is `application_id`, the one at offset 60
-/// is `user_version`. Needs at least the 100-byte header; fewer bytes is not
-/// an archive.
-pub fn sniff_bytes(bytes: &[u8]) -> Sniff {
-    const MAGIC: &[u8; 16] = b"SQLite format 3\0";
-    const HEADER_LEN: usize = 100;
-    const USER_VERSION_OFFSET: usize = 60;
-    const APPLICATION_ID_OFFSET: usize = 68;
-    if bytes.len() < HEADER_LEN || &bytes[..MAGIC.len()] != MAGIC {
-        return Sniff::NotAnArchive;
-    }
-    let be = |at: usize| {
-        let mut b = [0u8; 4];
-        b.copy_from_slice(&bytes[at..at + 4]);
-        u32::from_be_bytes(b)
-    };
-    match be(APPLICATION_ID_OFFSET) {
-        APPLICATION_ID => Sniff::Stamped {
-            version: i64::from(be(USER_VERSION_OFFSET)),
-        },
-        _ => Sniff::NotAnArchive,
-    }
-}
+pub use super::v5_header::{sniff_bytes, APPLICATION_ID};
 
 /// [`sniff_bytes`] over the first 100 bytes of the file at `path`. A file
 /// shorter than a header is not an archive; an I/O error is an error.
@@ -170,7 +139,7 @@ fn sidecar_len(path: &Path, suffix: &str) -> Option<u64> {
 /// `path` as a SQLite URI with `immutable=1`, or `None` for a path that is
 /// not UTF-8. Every byte outside the unreserved set is percent-encoded, so a
 /// `?` or `#` in a filename stays part of the filename.
-fn immutable_uri(path: &Path) -> Option<String> {
+pub(crate) fn immutable_uri(path: &Path) -> Option<String> {
     let path = path.to_str()?;
     let mut uri = String::with_capacity(path.len() + 24);
     uri.push_str("file:");
@@ -831,7 +800,9 @@ impl Archive {
                 "a SQLite database of another application (id {app:#x})"
             )));
         }
-        match self.pragma_i64("user_version")? {
+        // 1004 and 1005 are an in-place conversion's stamp (FORMAT-v6.md
+        // §14.3 step 6): the data is the v4 or v5 file's, unchanged.
+        match super::v5_header::unstamped(self.pragma_i64("user_version")?) {
             OLDEST_READ_SCHEMA_VERSION..=SCHEMA_VERSION => {}
             other => {
                 return Err(Error::UnsupportedSchema {
@@ -936,7 +907,7 @@ impl Archive {
     /// into a new archive through [`crate::rewrite`] makes a v5 one
     /// (FORMAT.md §8).
     pub fn schema_version(&self) -> Result<i64> {
-        self.pragma_i64("user_version")
+        Ok(super::v5_header::unstamped(self.pragma_i64("user_version")?))
     }
 
     /// A fresh random (version 4) UUID, in the canonical 8-4-4-4-12 form.

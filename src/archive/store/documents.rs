@@ -182,6 +182,22 @@ impl Archive {
             revs.iter().map(|(id, r)| self.revision(*id, r)).collect()
         })
     }
+
+    /// Every revision of every document, in id order, for the
+    /// copy-forward's comparison (FORMAT-v6.md §14.3).
+    #[cfg(feature = "read-v5")]
+    pub(crate) fn document_revisions(&self) -> Result<Vec<Revision>> {
+        self.one_view(|| {
+            let revs: Vec<(i64, Rev)> = self.with(|c| {
+                c.documents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| (i as i64 + 1, d.clone()))
+                    .collect()
+            })?;
+            revs.iter().map(|(id, r)| self.revision(*id, r)).collect()
+        })
+    }
 }
 
 impl ArchiveMut {

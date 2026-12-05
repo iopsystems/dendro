@@ -15,7 +15,7 @@ use super::super::v6::ops::{
 use super::super::v6::writer::LogWriter;
 use super::super::{SegmentMeta, WalRow};
 use super::{
-    corrupt, mint_uuid, read_ref, refuse_older, run_rows, sniff, source_id_u32, stream_of, Archive,
+    corrupt, format_of, mint_uuid, read_ref, run_rows, sniff, source_id_u32, stream_of, Archive,
     State,
 };
 use crate::error::{Error, Result};
@@ -109,15 +109,36 @@ impl ArchiveMut {
     /// the end of the log, and truncate a torn tail left by a writer that
     /// was killed. A held lock is [`Error::InUse`], and nothing is written.
     ///
-    /// A v4 or v5 archive is refused with [`Error::NotYetOnV6`]: this build
-    /// does not yet convert them in place (FORMAT-v6.md §14.3).
+    /// A v4 or v5 archive is converted in place, with the `read-v5`
+    /// feature (FORMAT-v6.md §14.3): the v6 copy is written beside it,
+    /// compared with it, and renamed over its symlink-resolved path, so the
+    /// writes land at the path the caller named. dendro 0.8 and earlier
+    /// cannot open the file afterwards. Refused, writing nothing, when the
+    /// file or its filesystem is read-only ([`Error::ReadOnly`]), when
+    /// another name links to it ([`Error::HardLinked`]), and while another
+    /// writer or reader holds it ([`Error::InUse`]);
+    /// [`rewrite::copy_forward`](crate::rewrite::copy_forward) to a writable
+    /// destination converts such a file. Without `read-v5`, a v4 or v5 file
+    /// is [`Error::UnsupportedSchema`].
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with(path, Faults::none())
     }
 
     pub(crate) fn open_with(path: &Path, faults: Faults) -> Result<Self> {
-        refuse_older(sniff(path)?)?;
-        let writer = LogWriter::open(path, faults).map_err(|e| match e {
+        let format = format_of(sniff(path)?)?;
+        #[cfg(feature = "read-v5")]
+        if let super::Format::Older(v) = format {
+            super::super::convert::hooks::reach(super::super::convert::hooks::Point::AfterSniff, path);
+            if let Some(w) = super::super::convert::in_place(path, v, faults.clone())? {
+                return Ok(Self::wrap(w));
+            }
+        }
+        let _ = format;
+        let writer = {
+            let _counted = super::super::registry::enter(path)?;
+            LogWriter::open(path, faults)
+        }
+        .map_err(|e| match e {
             // The file or the filesystem refuses writes: a reader opens it.
             Error::Io { ref source, .. }
                 if matches!(

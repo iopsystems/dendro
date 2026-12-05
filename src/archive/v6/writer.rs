@@ -255,6 +255,9 @@ pub(crate) struct LogWriter {
     unsynced: bool,
     /// `close` ran: a later `close` writes nothing.
     closed: bool,
+    /// Sync the file. Off for a conversion's private copy in a temporary
+    /// directory (FORMAT-v6.md §14.3), which nothing reads after a crash.
+    durable: bool,
 }
 
 impl LogWriter {
@@ -404,6 +407,44 @@ impl LogWriter {
             unsynced: false,
             torn_tail: false,
             closed: false,
+            durable: true,
+        }
+    }
+
+    /// A new archive written into `file`, which the caller created empty
+    /// and holds as it needs to (FORMAT-v6.md §14.3: a conversion's copy).
+    /// `name` stands in for a path in errors. With `durable` off, nothing
+    /// is synced.
+    #[cfg(feature = "read-v5")]
+    pub(crate) fn create_on(
+        file: File,
+        name: &Path,
+        faults: Faults,
+        durable: bool,
+    ) -> Result<LogWriter> {
+        let (header, catalog, head, index) = Self::first_records()?;
+        let index_at = head.len() as u64;
+        sys::write_at(&file, &faults, &head, 0).map_err(io(name, "write"))?;
+        sys::write_at(&file, &faults, &index, index_at).map_err(io(name, "write"))?;
+        let mut w = Self::fresh(
+            Media::File(file),
+            name,
+            faults,
+            header,
+            catalog,
+            index_at,
+            index.len() as u64,
+        );
+        w.durable = durable;
+        Ok(w)
+    }
+
+    /// The file of a writer on one, after [`close`](Self::close_in_place).
+    #[cfg(feature = "read-v5")]
+    pub(crate) fn into_file(self) -> Option<File> {
+        match self.media {
+            Media::File(f) => Some(f),
+            Media::Memory(_) => None,
         }
     }
 
@@ -440,12 +481,29 @@ impl LogWriter {
                 return Err(Error::InUse { what });
             }
             faults.locked();
+            match Self::adopt_locked(file, path, faults.clone())? {
+                Some(w) => return Ok(w),
+                None => continue,
+            }
+        }
+        Err(Error::Message(format!(
+            "{what} was replaced {REOPENS} times while opening it for writing"
+        )))
+    }
+
+    /// The rest of [`open`](Self::open) once the writer lock on `file` is
+    /// held: `None` when `file` is no longer the file at `path` or is
+    /// superseded. An in-place conversion (FORMAT-v6.md §14.3 step 8)
+    /// continues here with the lock it took on its copy.
+    pub(crate) fn adopt_locked(file: File, path: &Path, faults: Faults) -> Result<Option<LogWriter>> {
+        let what = path.display().to_string();
+        {
             if !sys::is_file_at(&file, path).map_err(io(path, "stat"))? {
-                continue;
+                return Ok(None);
             }
             let opened = log::open(&file, &what)?;
             if opened.last_kind == Kind::Superseded as u8 {
-                continue;
+                return Ok(None);
             }
             if opened.catalog.skipped_unknown || opened.header_extra {
                 return Err(Error::UnsupportedFeature {
@@ -476,11 +534,8 @@ impl LogWriter {
             w.marker_due = log::commit_ending_at(&w.media, w.end)
                 .map_err(io(path, "read"))?
                 .is_some_and(|(_, c)| !c.ops.is_empty());
-            return Ok(w);
+            Ok(Some(w))
         }
-        Err(Error::Message(format!(
-            "{what} was replaced {REOPENS} times while opening it for writing"
-        )))
     }
 
     fn from_opened(media: Media, path: &Path, faults: Faults, o: Opened) -> LogWriter {
@@ -503,6 +558,7 @@ impl LogWriter {
             unsynced: true,
             torn_tail: false,
             closed: false,
+            durable: true,
         }
     }
 
@@ -570,10 +626,17 @@ impl LogWriter {
             Durability::Commit
         };
         let end = self.end;
+        let durable = self.durable;
         let written = self
             .media
             .write_at(&self.faults, record, end)
-            .and_then(|()| self.media.sync(&self.faults, how));
+            .and_then(|()| {
+                if durable {
+                    self.media.sync(&self.faults, how)
+                } else {
+                    Ok(())
+                }
+            });
         if let Err(e) = written {
             self.torn_tail = true;
             let _ = self.truncate_tail();
@@ -793,6 +856,9 @@ impl LogWriter {
             &[],
         );
         self.append(&record)?;
+        if !self.durable {
+            return Ok(());
+        }
         self.media
             .sync(&self.faults, Durability::Full)
             .map_err(io(&self.path, "sync"))

@@ -75,7 +75,7 @@ getrandom-js = { package = "getrandom", version = "0.2.15", optional = true, fea
 js-sys = { version = "0.3", optional = true }
 
 [features]
-default = ["write"]
+default = ["write", "read-v5"]
 # The archive: the SQLite container, its catalog, segments, reads, rewrites
 # and the archive publisher. Off, the crate is the replication wire alone
 # (`replicate::{Frame, wire}`, the row types and `keys`), with no SQLite,
@@ -87,12 +87,17 @@ archive = [
     "dep:getrandom",
     "dep:libc",
     "dep:parquet",
-    "dep:rusqlite",
     "dep:serde_core",
     "dep:serde_json",
-    "dep:sqlite-wasm-rs",
     "dep:tracing",
 ]
+# Reading v4 and v5 archives (SQLite files) to copy them forward to v6
+# (FORMAT-v6.md §14.2, §14.3): `Archive::open`, `ArchiveMut::open`,
+# `Writer::open`, `Archive::open_bytes` and `rewrite::copy_forward` of such a
+# file. Builds on wasm32, where `open_bytes` converts an uploaded v5 image in
+# memory. Off, a v4 or v5 file is refused as an unsupported schema and the
+# crate links no SQLite.
+read-v5 = ["archive", "dep:rusqlite", "dep:sqlite-wasm-rs"]
 # The append side: the streaming writer, its checkpoint thread, and retention.
 # With it off (and `archive` on) the crate is a READER — container, catalog,
 # WAL-tail materialization — which is the configuration that compiles for
