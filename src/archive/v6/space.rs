@@ -419,8 +419,11 @@ impl Space {
     /// the parts that hold bytes; `pins` the catalog's pins; `index_at` and
     /// `durable_live` the newest index and its `LiveRecords`.
     ///
-    /// A gap holding a pin is left alone: the walk could not frame a record
-    /// the catalog names, and nothing near it is punched.
+    /// A gap is left alone (neither dead nor counted as punched, and
+    /// nothing in it is punched) when it holds a pin, when it ends after
+    /// the newest index starts, or when it holds an offset the newest
+    /// index lists in `LiveRecords`. In each case the walk could not frame
+    /// bytes the archive may still need.
     pub(crate) fn opened(
         block: u64,
         end: u64,
@@ -443,7 +446,10 @@ impl Space {
             sorted.get(i).is_some_and(|&p| p < hi)
         };
         for g in gaps {
-            if holds_pin(g.lo, g.hi) {
+            if holds_pin(g.lo, g.hi)
+                || g.hi > index_at
+                || s.durable_live.range(g.lo..g.hi).next().is_some()
+            {
                 continue;
             }
             for &(lo, hi, hole) in &g.parts {
@@ -844,5 +850,68 @@ mod tests {
         s.remove(20, 50);
         assert_eq!(s.len(), 70);
         assert_eq!(s.whole_spans(1), vec![(0, 20), (50, 100)]);
+    }
+
+    /// A file of block 4096 with a header at 0, an index at `index_at`,
+    /// and a gap of bytes (no holes) over blocks 1 and 2.
+    fn opened_with_gap(index_at: u64, pins: &[(u64, Pin)], live: &[u64]) -> Space {
+        let walked = [
+            Added {
+                offset: 0,
+                len: 100,
+                kind: Kind::Header as u8,
+                keep: true,
+            },
+            Added {
+                offset: index_at,
+                len: 100,
+                kind: Kind::Index as u8,
+                keep: false,
+            },
+        ];
+        let gaps = [Gap {
+            lo: 4096,
+            hi: 3 * 4096,
+            parts: vec![(4096, 3 * 4096, false)],
+        }];
+        Space::opened(
+            4096,
+            4 * 4096 + 100,
+            &walked,
+            &gaps,
+            pins,
+            index_at,
+            live.iter().copied().collect(),
+        )
+    }
+
+    #[test]
+    fn an_opened_gap_before_the_index_holding_nothing_named_is_dead() {
+        let s = opened_with_gap(4 * 4096, &[], &[]);
+        assert_eq!(s.to_punch(true), vec![(4096, 3 * 4096)]);
+        assert_eq!(s.punchable(), 2 * 4096);
+    }
+
+    #[test]
+    fn an_opened_gap_holding_a_pinned_byte_is_not_dead() {
+        let s = opened_with_gap(4 * 4096, &[(5000, Pin::Row(10))], &[]);
+        assert_eq!(s.to_punch(true), Vec::<(u64, u64)>::new());
+        assert_eq!(s.punchable(), 0);
+        let s = opened_with_gap(4 * 4096, &[(5000, Pin::Other)], &[]);
+        assert_eq!(s.to_punch(true), Vec::<(u64, u64)>::new());
+    }
+
+    #[test]
+    fn an_opened_gap_after_the_newest_index_is_not_dead() {
+        let s = opened_with_gap(1000, &[], &[]);
+        assert_eq!(s.to_punch(true), Vec::<(u64, u64)>::new());
+        assert_eq!(s.punchable(), 0);
+    }
+
+    #[test]
+    fn an_opened_gap_holding_a_listed_live_record_is_not_dead() {
+        let s = opened_with_gap(4 * 4096, &[], &[8192]);
+        assert_eq!(s.to_punch(true), Vec::<(u64, u64)>::new());
+        assert_eq!(s.punchable(), 0);
     }
 }

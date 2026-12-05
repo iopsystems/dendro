@@ -897,9 +897,11 @@ dead records a crashed writer had not punched yet. This build finds the
 records by walking the file from the header: it frames each record, steps
 over holes with `SEEK_DATA` and, after bytes that do not frame, takes the
 next 8-aligned record that frames and is numbered above the last. It
-punches nothing near a byte the catalog names that the walk could not
-place in a record. The walk reads the head, meta and tail of every record
-not punched, which is the cost of a writer's open. It releases the blocks
+punches nothing in bytes the walk could not place in a record when they
+hold a byte the catalog names or an offset the newest index lists in
+`LiveRecords`, or when they end after the newest index starts. The walk reads the head,
+meta and tail of every record not punched, which is the cost of a
+writer's open. It releases the blocks
 allocated past the end of file (§10.1). If `<path>.dendro-rebase`, with
 `<path>`'s symlinks resolved, exists and its lock can be taken, it removes
 it (§10.6 step 1). If a `<path>-wal`, `<path>-shm`, `<path>-journal` or
