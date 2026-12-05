@@ -203,7 +203,9 @@ cannot reach a failed release any other way.
 - Behind `test-support`: `archive::Faults`, which fails or crashes the
   archive's file operations at a chosen call, with
   `ArchiveMut::create_with_faults`, `ArchiveMut::open_with_faults`,
-  `Writer::create_with_faults` and `Writer::open_with_faults`.
+  `Writer::create_with_faults` and `Writer::open_with_faults`; and
+  `ArchiveMut::set_rebase_at_close_limits`, which sets the rebase at
+  close's deadline and size limit.
 
 ### Removed
 
