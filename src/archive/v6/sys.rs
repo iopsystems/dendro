@@ -108,6 +108,7 @@ fn sync_file(file: &File, _how: Durability) -> io::Result<()> {
 /// Sync the directory holding `path`, so a rename in it is durable.
 pub(crate) fn sync_dir(path: &Path, faults: &Faults) -> io::Result<()> {
     faults.check(FaultPoint::SyncDir)?;
+    faults.synced_dir(path);
     sync_dir_of(path)
 }
 
@@ -117,7 +118,14 @@ fn sync_dir_of(path: &Path) -> io::Result<()> {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    sync_file(&File::open(dir)?, Durability::Full)
+    match File::open(dir) {
+        Ok(d) => sync_file(&d, Durability::Full),
+        // A directory this process may not read cannot be opened to sync
+        // it (FORMAT-v6.md §7). Failing would leave a writer that renamed
+        // into it unable to append at all (§10.6), so it is not synced.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 // Windows opens a directory only with backup semantics, which std does not
@@ -247,6 +255,240 @@ pub(crate) fn is_file_at(file: &File, path: &Path) -> io::Result<bool> {
         let _ = (file, path);
         Ok(true)
     }
+}
+
+/// §10.6: refuse to rename a rebase over `path` unless `path` names `held`,
+/// the file the rebasing writer holds locked, and that file has no other
+/// hard link. Otherwise the rename would replace another file, or leave
+/// another name on the replaced one.
+pub(crate) fn check_rebase_target(held: &File, path: &Path) -> crate::error::Result<()> {
+    let refuse = |why: String| crate::error::Error::Message(format!("{}: {why}", path.display()));
+    if !is_file_at(held, path).map_err(|e| refuse(e.to_string()))? {
+        return Err(refuse(
+            "no longer names the file this handle writes; not rebased".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let links = held.metadata().map_err(|e| refuse(e.to_string()))?.nlink();
+        if links > 1 {
+            return Err(refuse(format!(
+                "has {links} hard links; a rebase would leave the other names on the \
+                 replaced file"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The outcome of a space call (§10.1, §10.3) that the filesystem may not
+/// support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpaceCall {
+    Done,
+    /// The filesystem or platform does not implement the call
+    /// (`EOPNOTSUPP` and its kin). The writer counts it and stops asking.
+    Refused,
+    /// The call failed for another reason (`ENOSPC`, an I/O error); the
+    /// writer counts it and asks again next time.
+    Failed,
+}
+
+#[cfg(unix)]
+fn space_result(rc: libc::c_int) -> SpaceCall {
+    if rc != -1 {
+        return SpaceCall::Done;
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) | Some(libc::EINVAL) => SpaceCall::Refused,
+        #[allow(unreachable_patterns)]
+        Some(libc::ENOTSUP) => SpaceCall::Refused,
+        _ => SpaceCall::Failed,
+    }
+}
+
+/// The filesystem's allocation block, from `fstatvfs`'s `f_frsize`; 4096
+/// where it cannot be read. A punch covers only whole blocks (§10.3).
+pub(crate) fn block_size(file: &File) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `statvfs` is plain data; `fstatvfs` fills it from an open
+        // descriptor that outlives the call.
+        let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::fstatvfs(file.as_raw_fd(), &mut sv) };
+        let frsize = sv.f_frsize as u64;
+        if rc == 0 && frsize.is_power_of_two() && (512..=(1 << 20)).contains(&frsize) {
+            return frsize;
+        }
+    }
+    let _ = file;
+    4096
+}
+
+/// Allocate `len` bytes at `offset` without changing the file's length
+/// (§10.1): `fallocate(FALLOC_FL_KEEP_SIZE)` on Linux, `F_PREALLOCATE` from
+/// the physical end of file on macOS. Elsewhere it is refused. Not a
+/// counted fault point; a crash fault stops it.
+pub(crate) fn preallocate(file: &File, faults: &Faults, offset: u64, len: u64) -> SpaceCall {
+    if faults.check(FaultPoint::Allocate).is_err() {
+        return SpaceCall::Failed;
+    }
+    preallocate_impl(file, offset, len)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn preallocate_impl(file: &File, offset: u64, len: u64) -> SpaceCall {
+    use std::os::fd::AsRawFd;
+    let (Ok(off), Ok(n)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
+        return SpaceCall::Failed;
+    };
+    // SAFETY: plain integer arguments on an open descriptor.
+    space_result(unsafe { libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, off, n) })
+}
+
+#[cfg(target_vendor = "apple")]
+fn preallocate_impl(file: &File, _offset: u64, len: u64) -> SpaceCall {
+    use std::os::fd::AsRawFd;
+    let Ok(n) = libc::off_t::try_from(len) else {
+        return SpaceCall::Failed;
+    };
+    let mut store = libc::fstore_t {
+        fst_flags: libc::F_ALLOCATEALL,
+        fst_posmode: libc::F_PEOFPOSMODE,
+        fst_offset: 0,
+        fst_length: n,
+        fst_bytesalloc: 0,
+    };
+    // SAFETY: `store` is a valid `fstore_t` that outlives the call.
+    space_result(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn preallocate_impl(_file: &File, _offset: u64, _len: u64) -> SpaceCall {
+    SpaceCall::Refused
+}
+
+/// Free the blocks of `[offset, offset + len)`, which must be whole blocks
+/// inside the file, without changing its length (§10.3): the range then
+/// reads as zeros. `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on
+/// Linux, `F_PUNCHHOLE` on macOS; refused elsewhere. Not a counted fault
+/// point; a crash fault stops it.
+pub(crate) fn punch(file: &File, faults: &Faults, offset: u64, len: u64) -> SpaceCall {
+    if faults.check(FaultPoint::Punch).is_err() {
+        return SpaceCall::Failed;
+    }
+    punch_impl(file, offset, len)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn punch_impl(file: &File, offset: u64, len: u64) -> SpaceCall {
+    use std::os::fd::AsRawFd;
+    let (Ok(off), Ok(n)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
+        return SpaceCall::Failed;
+    };
+    // SAFETY: plain integer arguments on an open descriptor.
+    space_result(unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            off,
+            n,
+        )
+    })
+}
+
+#[cfg(target_vendor = "apple")]
+fn punch_impl(file: &File, offset: u64, len: u64) -> SpaceCall {
+    use std::os::fd::AsRawFd;
+    let (Ok(off), Ok(n)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
+        return SpaceCall::Failed;
+    };
+    let mut hole = libc::fpunchhole_t {
+        fp_flags: 0,
+        reserved: 0,
+        fp_offset: off,
+        fp_length: n,
+    };
+    // SAFETY: `hole` is a valid `fpunchhole_t` that outlives the call.
+    space_result(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &mut hole) })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn punch_impl(_file: &File, _offset: u64, _len: u64) -> SpaceCall {
+    SpaceCall::Refused
+}
+
+/// Release the blocks allocated past `len`, the end of the file (§10.1).
+/// The file is grown by one byte and cut back to `len`: a shrinking
+/// `ftruncate` frees every block past the new end, preallocated ones
+/// included. A punch past the end of file does not: APFS ignores it
+/// (measured: `F_PUNCHHOLE` returns 0 and `st_blocks` is unchanged), and
+/// ext4 returns 0 without freeing anything for an offset at or past the
+/// file size. A crash between the two calls leaves one zero byte after the
+/// last record, a torn tail that readers ignore and the next writer
+/// removes (§2.4). Not a counted fault point; a crash fault stops it.
+pub(crate) fn release_past(file: &File, faults: &Faults, len: u64) -> SpaceCall {
+    if faults.check(FaultPoint::Allocate).is_err() {
+        return SpaceCall::Failed;
+    }
+    match file.set_len(len + 1).and_then(|()| file.set_len(len)) {
+        Ok(()) => SpaceCall::Done,
+        Err(_) => SpaceCall::Failed,
+    }
+}
+
+/// The first offset at or after `offset` that holds data, by
+/// `lseek(SEEK_DATA)`; `offset` itself where the platform or filesystem
+/// cannot say, and the file's length when only a hole follows. A walk over
+/// a punched file uses it to step over holes without reading them.
+pub(crate) fn data_from(file: &File, offset: u64) -> io::Result<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use std::os::fd::AsRawFd;
+        let Ok(off) = libc::off_t::try_from(offset) else {
+            return Ok(offset);
+        };
+        // SAFETY: plain integer arguments on an open descriptor. `lseek`
+        // moves the descriptor's offset, which nothing here uses: every
+        // read and write is positioned.
+        let rc = unsafe { libc::lseek(file.as_raw_fd(), off, libc::SEEK_DATA) };
+        if rc >= 0 {
+            return Ok(rc as u64);
+        }
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ENXIO) {
+            return file.metadata().map(|m| m.len().max(offset));
+        }
+        Ok(offset)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = file;
+        Ok(offset)
+    }
+}
+
+/// The bytes allocated to `file` (`st_blocks` × 512), or `None` where the
+/// platform does not say.
+pub(crate) fn allocated_bytes(file: &File) -> io::Result<Option<u64>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(Some(file.metadata()?.blocks() * 512))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(None)
+    }
+}
+
+/// Rename `from` over `to`, replacing it (§10.6 step 3).
+pub(crate) fn rename_replace(from: &Path, to: &Path, faults: &Faults) -> io::Result<()> {
+    faults.check(FaultPoint::Rename)?;
+    std::fs::rename(from, to)
 }
 
 /// Remove the `-wal`, `-shm`, `-journal` and `-lock` an in-place conversion

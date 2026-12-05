@@ -198,9 +198,9 @@ impl Overview {
         ))
     }
 
-    /// How much of the file is on the free list. Always 0 on archive format
-    /// version 6, which has no free list: space that dead records hold stays
-    /// in the file (FORMAT-v6.md §10.3).
+    /// On archive format version 6, which has no free list: 0 for a reader;
+    /// for a writing handle, the pages of records that are dead or awaiting
+    /// an index and not yet punched (FORMAT-v6.md §10.2, §10.7).
     pub fn free_bytes(&self) -> u64 {
         self.pages.free as u64 * self.pages.page_size as u64
     }
