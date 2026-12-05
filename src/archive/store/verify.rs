@@ -164,6 +164,7 @@ pub(super) fn verify(db: &Archive, depth: Depth) -> Result<Report> {
         end: state.end(),
     };
     let bytes: &dyn ReadAt = &capped;
+    let last = state.last_record();
     let mut problems = Vec::new();
     // Quick: the log from the newest index to the end checks, frame and
     // meta, and builds the catalog the handle holds.
@@ -210,7 +211,7 @@ pub(super) fn verify(db: &Archive, depth: Depth) -> Result<Report> {
     for (id, s) in &catalog.sources {
         for (name, n) in &s.caller {
             for run in &n.runs {
-                match run_rows(bytes, &db.what, run) {
+                match run_rows(bytes, last, &db.what, run) {
                     Ok(rows) => {
                         for (ts, r) in rows {
                             if run.reads(ts) && !matches!(read_ref(bytes, r), Ok(Ok(_))) {

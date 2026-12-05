@@ -1535,7 +1535,7 @@ impl<'a> Transaction<'a> {
                 continue;
             }
             let state = db.state.borrow();
-            for (ts, _) in run_rows(state.bytes(), &db.what, run)? {
+            for (ts, _) in run_rows(state.bytes(), state.last_record(), &db.what, run)? {
                 if run.reads(ts) {
                     held.push(ts);
                 }

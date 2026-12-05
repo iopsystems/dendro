@@ -139,6 +139,25 @@ impl View {
     }
 }
 
+impl View {
+    fn last_record(&self) -> LastRecord {
+        LastRecord {
+            end: self.end,
+            tail: self.last_tail,
+        }
+    }
+}
+
+/// Where a view's last record ends and its tail as the view read it. A
+/// writer whose append failed rewrites the file's last record at the same
+/// offset and number (§2.4), so a read that decodes that record again
+/// compares its tail first.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LastRecord {
+    end: u64,
+    tail: [u8; 12],
+}
+
 /// The record length and `meta_crc` of the record that ends at `end`.
 fn read_tail<R: ReadAt + ?Sized>(r: &R, end: u64) -> std::io::Result<[u8; 12]> {
     let mut tail = [0u8; 12];
@@ -184,6 +203,16 @@ impl State {
         match self {
             State::Reader { io, .. } => io,
             State::Writer(w) => w.media(),
+        }
+    }
+
+    /// A reader's last record, which is the only record a writer can
+    /// rewrite under the view (§2.4); `None` for a writing handle, whose
+    /// view is its own.
+    fn last_record(&self) -> Option<LastRecord> {
+        match self {
+            State::Reader { view, .. } => Some(view.last_record()),
+            State::Writer(_) => None,
         }
     }
 
@@ -1080,6 +1109,7 @@ impl Archive {
         caller_refs(
             state.catalog(),
             state.bytes(),
+            state.last_record(),
             &self.what,
             id,
             name,
@@ -1114,7 +1144,16 @@ impl Archive {
         let held = {
             let state = self.state.borrow();
             let id = source_id_u32(source_id)?;
-            caller_refs(&fresh.catalog, state.bytes(), &self.what, id, name, ts, ts)?
+            caller_refs(
+                &fresh.catalog,
+                state.bytes(),
+                Some(fresh.last_record()),
+                &self.what,
+                id,
+                name,
+                ts,
+                ts,
+            )?
         };
         if !held.iter().any(|(_, x)| *x == r) {
             return Err(Error::Evicted {
@@ -1221,6 +1260,7 @@ impl Archive {
 fn caller_refs(
     catalog: &Catalog,
     bytes: &dyn ReadAt,
+    last: Option<LastRecord>,
     what: &str,
     source_id: u32,
     name: &str,
@@ -1241,7 +1281,7 @@ fn caller_refs(
         .unwrap_or_default();
     let mut out = Vec::new();
     for run in runs {
-        for (ts, r) in run_rows(bytes, what, &run)? {
+        for (ts, r) in run_rows(bytes, last, what, &run)? {
             if ts >= start && ts <= end && run.reads(ts) {
                 out.push((ts, r));
             }
@@ -1341,8 +1381,17 @@ fn read_ref<R: ReadAt + ?Sized>(
     }
 }
 
-/// The rows of a caller-row run, from its record's meta.
-fn run_rows<R: ReadAt + ?Sized>(r: &R, what: &str, run: &CallerRun) -> Result<Vec<(i64, Ref)>> {
+/// The rows of a caller-row run, from its record's meta. The rows, and
+/// the CRC of each row's blob, are read from the file, so when the run's
+/// record is the view's last record (`last`) its tail must still be the
+/// one the view read: otherwise the writer rewrote it, and the rows
+/// decoded would be another commit's. That is `Evicted`.
+fn run_rows<R: ReadAt + ?Sized>(
+    r: &R,
+    last: Option<LastRecord>,
+    what: &str,
+    run: &CallerRun,
+) -> Result<Vec<(i64, Ref)>> {
     let len = r.len_now().map_err(|e| read_failed(what, e))?;
     let gone = || Error::Evicted {
         what: what.to_string(),
@@ -1350,6 +1399,11 @@ fn run_rows<R: ReadAt + ?Sized>(r: &R, what: &str, run: &CallerRun) -> Result<Ve
     let Some(f) = read_framed(r, run.record, len).map_err(|e| read_failed(what, e))? else {
         return Err(gone());
     };
+    if let Some(last) = last {
+        if f.end() == last.end && !read_tail(r, last.end).is_ok_and(|t| t == last.tail) {
+            return Err(gone());
+        }
+    }
     let c = decode_commit(&f.meta, f.head.body_len).map_err(|e| {
         corrupt(
             what,

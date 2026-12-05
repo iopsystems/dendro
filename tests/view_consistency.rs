@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 
-use dendro::archive::{Archive, ArchiveMut, Faults, SegmentMeta, SourceMeta, WalRow};
+use dendro::archive::{Archive, ArchiveMut, CallerRow, Faults, SegmentMeta, SourceMeta, WalRow};
 use dendro::Error;
 
 fn meta() -> SourceMeta {
@@ -220,4 +220,103 @@ fn deleting_the_newest_segment_lowers_the_floor() {
     db.insert_wal_rows(id, &[row(15)]).unwrap();
     assert_eq!(live(&db, id), vec![15]);
     assert_eq!(live(&Archive::open(&path).unwrap(), id), vec![15]);
+}
+
+fn caller(ts: i64, byte: u8) -> CallerRow {
+    CallerRow {
+        ts,
+        blob: vec![byte; 4096],
+    }
+}
+
+/// A caller row damaged on disk is `Corrupt`, and not retryable, whether
+/// `read_caller_rows` runs inside `read_snapshot` or outside it: a fresh
+/// open still holds the row at the same range and it still fails.
+#[test]
+fn a_damaged_caller_row_is_corrupt_inside_and_outside_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cr.dendro");
+    let id = {
+        let mut db = ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&meta()).unwrap();
+        db.insert_caller_rows(id, "c", &[caller(1, 0xcd)]).unwrap();
+        id
+    };
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(64)
+        .position(|w| w.iter().all(|b| *b == 0xcd))
+        .unwrap();
+    bytes[at + 100] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+    let db = Archive::open(&path).unwrap();
+    assert_corrupt("outside", db.read_caller_rows(id, "c", 0, 10));
+    assert_corrupt(
+        "inside",
+        db.read_snapshot(|r| r.read_caller_rows(id, "c", 0, 10)),
+    );
+}
+
+/// An archive holding caller row 1, then a commit of rows 2 and 3 whose
+/// write landed and whose sync and truncate failed: the record is in the
+/// file and the writer reported the commit as failed.
+fn failed_caller_commit_on_disk(path: &std::path::Path) -> (ArchiveMut, i64) {
+    let faults = Faults::new();
+    let mut db = ArchiveMut::create_with_faults(path, &faults).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    db.insert_caller_rows(id, "c", &[caller(1, 0x11)]).unwrap();
+    faults.fail_from_in(2);
+    db.insert_caller_rows(id, "c", &[caller(2, 0x22), caller(3, 0x23)])
+        .unwrap_err();
+    faults.clear();
+    (db, id)
+}
+
+/// Inside `read_snapshot`, caller rows whose record the writer rewrote
+/// after a failed commit are `Evicted`, and retryable, not the rewritten
+/// record's rows.
+#[test]
+fn a_rewritten_caller_row_inside_a_snapshot_is_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cw.dendro");
+    let (mut db, id) = failed_caller_commit_on_disk(&path);
+    let reader = Archive::open(&path).unwrap();
+    let err = reader
+        .read_snapshot(|r| {
+            assert_eq!(r.read_caller_rows(id, "c", 0, 10)?.len(), 3);
+            // The rewrite puts other rows where rows 2 and 3 were.
+            db.insert_caller_rows(id, "c", &[caller(4, 0x34), caller(5, 0x35)])
+                .unwrap();
+            r.read_caller_rows(id, "c", 0, 10)
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::Evicted { .. }), "{err:?}");
+    assert!(err.is_retryable());
+    let rows = reader.read_caller_rows(id, "c", 0, 10).unwrap();
+    assert_eq!(rows.iter().map(|r| r.ts).collect::<Vec<_>>(), vec![1, 4, 5]);
+}
+
+/// A caller row listed from the view and then rewritten before its blob is
+/// read fails its CRC; a fresh open no longer holds it, so the read is
+/// `Evicted`. `last_caller_row_at_or_before` reads row 3, calls the
+/// predicate (which lets the writer rewrite the record), then reads row 2.
+#[test]
+fn a_caller_row_rewritten_between_listing_and_reading_is_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cl.dendro");
+    let (db, id) = failed_caller_commit_on_disk(&path);
+    let reader = Archive::open(&path).unwrap();
+    let db = std::cell::RefCell::new(db);
+    let err = reader
+        .last_caller_row_at_or_before(id, "c", 10, |blob| {
+            if blob[0] == 0x23 {
+                db.borrow_mut()
+                    .insert_caller_rows(id, "c", &[caller(4, 0x34), caller(5, 0x35)])
+                    .unwrap();
+            }
+            false
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::Evicted { .. }), "{err:?}");
+    assert!(err.is_retryable());
 }
