@@ -1085,3 +1085,27 @@ fn an_archive_larger_than_the_rebase_at_close_limit_is_not_rebased_at_close() {
     drop(db);
     check(&path, &e);
 }
+
+/// §10.1: a failed append's truncate frees the preallocated blocks past
+/// the end of file, and the next append preallocates a chunk again.
+#[test]
+fn an_append_after_a_failed_one_preallocates_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.dendro");
+    let faults = Faults::new();
+    let mut db = ArchiveMut::create_with_faults(&path, &faults).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    db.insert_wal_rows(id, &[row("s", 1, 64)]).unwrap();
+    assert!(allocated(&path) >= 8 << 20, "a chunk is preallocated");
+    // The write lands, its sync fails, and the truncate after it runs.
+    faults.fail_in(2);
+    assert!(db.insert_wal_rows(id, &[row("s", 2, 64)]).is_err());
+    let size = std::fs::metadata(&path).unwrap().len();
+    assert!(allocated(&path) < 1 << 20, "the truncate freed the chunk");
+    db.insert_wal_rows(id, &[row("s", 3, 64)]).unwrap();
+    assert!(
+        allocated(&path) >= 8 << 20,
+        "allocated {} for a file of {size} bytes",
+        allocated(&path)
+    );
+}

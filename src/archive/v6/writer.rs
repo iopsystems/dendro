@@ -904,6 +904,12 @@ impl LogWriter {
         self.media
             .truncate(&self.faults, self.end)
             .map_err(io(&self.path, "truncate"))?;
+        // A shrinking truncate frees the blocks past the new end,
+        // preallocated ones included (§10.1), so the next append
+        // preallocates again.
+        if let Some(sp) = &mut self.space {
+            sp.prealloc_end = sp.prealloc_end.min(self.end);
+        }
         self.media
             .sync(&self.faults, Durability::Commit)
             .map_err(io(&self.path, "sync"))?;
