@@ -623,3 +623,51 @@ fn a_reader_conversion_keeps_its_lock_while_other_threads_sniff() {
     test_hooks::clear(&path);
     assert_eq!(std::fs::read(&path).unwrap(), FIXTURE);
 }
+
+/// Finding 2's hard-link window: a name linked to the file after step 1's
+/// check, while the conversion is paused after step 4 or after step 5, is
+/// refused with `HardLinked` before step 6's stamp; a link made after step
+/// 4 is refused before the copy starts. Both names then hold the
+/// unchanged v5 file, and no copy is left beside it. Removing the re-check
+/// before step 6 turns the step-5 half red: the conversion stamps the file
+/// and renames the copy over one name, and the other keeps the stamped v5
+/// file. Removing the re-check after step 4 turns the step-4 half red: the
+/// copy is made before the refusal.
+#[test]
+fn a_link_made_during_an_in_place_conversion_is_refused_before_the_stamp() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for point in [Point::AfterStep4, Point::AfterStep5] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.dendro");
+        let other = dir.path().join("b.dendro");
+        std::fs::write(&path, FIXTURE).unwrap();
+        let (from, to) = (path.clone(), other.clone());
+        test_hooks::set(point, &path, move |_: &Path| {
+            std::fs::hard_link(&from, &to).unwrap();
+        });
+        let copied = Arc::new(AtomicBool::new(false));
+        let c = copied.clone();
+        test_hooks::set(Point::AfterFirstSegment, &path, move |_: &Path| {
+            c.store(true, Ordering::SeqCst);
+        });
+        let r = ArchiveMut::open(&path).map(drop);
+        test_hooks::clear(&path);
+        assert!(
+            matches!(r, Err(Error::HardLinked { links: 2, .. })),
+            "{point:?}: {r:?}"
+        );
+        assert_eq!(
+            copied.load(Ordering::SeqCst),
+            point == Point::AfterStep5,
+            "{point:?}: whether the copy started"
+        );
+        for name in [&path, &other] {
+            assert_eq!(std::fs::read(name).unwrap(), FIXTURE, "{point:?}");
+        }
+        let left: Vec<String> = listing(dir.path())
+            .into_iter()
+            .filter(|n| n.contains("dendro-convert"))
+            .collect();
+        assert!(left.is_empty(), "{point:?}: {left:?}");
+    }
+}

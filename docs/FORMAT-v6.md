@@ -1690,7 +1690,8 @@ which §15 case (m) tests:
    (`Error::ReadOnly`). Refuse also when the file has more than one link
    (another name reaches the same file: `st_nlink`, or `nNumberOfLinks`
    from `GetFileInformationByHandle` on Windows), with
-   `Error::HardLinked` (a new error), which is not retryable. Each error names
+   `Error::HardLinked` (a new error), which is not retryable; the check is
+   repeated after steps 4 and 5 (see "Hard links" below). Each error names
    `rewrite::copy_forward` to a writable destination as the alternative.
    On Windows the `statvfs` check does not apply. A network filesystem is
    refused as §8.3 refuses a writer, with the same override.
@@ -1811,7 +1812,13 @@ writer's open removes them (§8.1).
   file.
 - **Hard links.** A file with more than one link is refused (step 1).
   `rewrite::copy_forward` converts it to a new name, leaving every name on
-  the v4 or v5 file.
+  the v4 or v5 file. A link made after step 1 is caught by the same check,
+  repeated after step 4 (before the copy) and after step 5 (before step
+  6's stamp), by `stat` of the resolved path, since opening a descriptor
+  would release the conversion's locks; the path must still name step 1's
+  `(st_dev, st_ino)`. A link made between that last check and step 7's
+  rename is not caught, and that name keeps the stamped v4 or v5 file. Not
+  on Windows, where steps 4 and 5 do not repeat the check.
 - **Older builds** cannot open the file afterwards (§14.5).
 - **In the same process,** a descriptor opened and closed on the source
   during steps 4 to 8 by anything other than SQLite releases the

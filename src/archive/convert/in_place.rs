@@ -84,6 +84,7 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
         })?;
     let wal = db.journal_mode()? == "wal";
     hooks::reach(Point::AfterStep4, path);
+    still_one_link(path, &resolved, dev, ino)?;
 
     // Step 5.
     let tmp = temp::sibling(&resolved, TEMP_TAG)?;
@@ -124,6 +125,7 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
         give_ownership(&ours, &meta, &tmp)?;
         sys::sync(&ours, &faults, sys::Durability::Full).map_err(io(&tmp, "sync"))?;
         hooks::reach(Point::AfterStep5, path);
+        still_one_link(path, &resolved, dev, ino)?;
 
         // Step 6.
         db.execute_batch(&format!(
@@ -216,6 +218,34 @@ fn check_writable(
     }
     #[cfg(not(unix))]
     Ok((0, 0, meta))
+}
+
+/// Step 1's link check again, after step 4 and before step 6's stamp
+/// (FORMAT-v6.md §14.3): a name linked to the file since step 1 would keep
+/// the stamped v4 or v5 file after the rename. By `stat` of the path, since
+/// opening and closing a descriptor on the file would release the
+/// conversion's locks; a path that no longer names step 1's file fails too.
+fn still_one_link(path: &Path, resolved: &Path, dev: u64, ino: u64) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(resolved).map_err(io(path, "stat"))?;
+        if (meta.dev(), meta.ino()) != (dev, ino) {
+            return Err(Error::Message(format!(
+                "{} was replaced while it was converted",
+                path.display()
+            )));
+        }
+        if meta.nlink() > 1 {
+            return Err(Error::HardLinked {
+                what: path.display().to_string(),
+                links: meta.nlink(),
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, resolved, dev, ino);
+    Ok(())
 }
 
 /// Step 3: remove `<resolved>.dendro-convert-<16 hex>` files whose writer
