@@ -67,18 +67,35 @@ cannot reach a failed release any other way.
 - Each public read answers from one view of the file, refreshed once when
   it is called. A read outside `read_snapshot` returns `Error::Evicted`
   only when the writer removed a record the read needed (after a failed
-  write or sync) between the refresh and the read; before, a read never
-  returned it. A blob that fails its CRC is `Error::Corrupt` inside and
+  write or sync) or punched it, between the refresh and the read; before,
+  a read never returned it. A reader holding a view inside `read_snapshot`
+  gets its view's bytes or `Evicted`. A blob that fails its CRC is `Error::Corrupt` inside and
   outside `read_snapshot`, and in `snapshot_into` (FORMAT-v6.md §12.3).
-- The archive file does not shrink under retention, discards or
-  compaction: dead records stay in the file, which grows with every byte
-  written. `rewrite::compact` merges segments but reclaims no space.
+- A writer preallocates the file in 16 MiB chunks and releases what is
+  left at close. It punches the blocks of records the catalog no longer
+  names once an index follows them, so retention, discards, seals and
+  compaction free disk blocks; the file's length (`archive_bytes`) still
+  grows with every byte written (FORMAT-v6.md §10.1 to §10.3, §10.5). A
+  stream that never seals beside streams that do no longer keeps every
+  tick's record allocated: its live rows are rewritten forward once the
+  records holding live rows pass 64 MiB and four times those rows
+  (§10.4). Where the filesystem refuses punching, the writer counts it and
+  stops trying.
+- Dropping a writing handle rebases the archive first when every source is
+  complete and punched bytes are at least a quarter of the file's length:
+  the live content is written to `<path>.dendro-rebase` and renamed over
+  the archive, which keeps its `lineage_uuid` and gets a new `file_uuid`.
+  A rebase that has not finished in 5 s is abandoned, and the archive
+  closes as it was (§10.6). `rewrite::compact` rebases after merging, so
+  the file shrinks; `compact_stream` frees blocks and keeps the length.
 - `Writer::create_checkpointing_every`, `Writer::open_checkpointing_every`
   and `writer::CHECKPOINT_INTERVAL` set how often an idle writer checks for
   a due full sync (`F_FULLFSYNC` on macOS). A full sync runs at most once
   per 10 s; every commit has its own data sync. Before, they set SQLite's
-  WAL checkpoint cadence. `RECLAIM_AT_CLOSE_BUDGET`,
-  `writer::reclaim_if_fragmented` and `should_reclaim` have no effect.
+  WAL checkpoint cadence. `RECLAIM_AT_CLOSE_BUDGET` and `should_reclaim`
+  have no effect. `writer::reclaim_if_fragmented` calls
+  `ArchiveMut::reclaim`, so the records a retention pass killed are
+  punched at once.
 - `Evicted::wal_rows` and `read::Overview::free_bytes` are always 0.
 - `Archive::verify` with `Depth::Quick` checks every blob a read can return
   against its CRC and the records from the newest index on; `Depth::Full`
@@ -99,9 +116,9 @@ cannot reach a failed release any other way.
 - A read given a source id outside `0..=4294967295` (`u32`), which no
   version 6 archive can hold, returns `Error::Message` naming the range;
   before, it returned nothing.
-- `Archive::page_stats` reports the file's length in 4096-byte pages, with
-  `free` always 0. Retention and compaction do not shrink the file in this
-  release.
+- `Archive::page_stats` reports the file's length in 4096-byte pages. On a
+  writing handle `free` counts the pages of records that are dead or
+  awaiting an index and not yet punched; on a reader it is 0.
 - `Archive::vacuum_into` writes a version 6 copy, the same as
   `snapshot_into`.
 - `Writer::wal_tick` refuses a tick naming a source the archive does not
@@ -130,7 +147,18 @@ cannot reach a failed release any other way.
   yet, and `Error::Io`, a failed file operation, retryable unless its kind
   is `PermissionDenied`, `ReadOnlyFilesystem`, `Unsupported` or `NotFound`.
 - `Archive::lineage_uuid`, `Archive::file_uuid`, `Archive::refresh`,
-  `Archive::snapshot_into` and `Archive::stream_bound`.
+  `Archive::snapshot_into` and `Archive::stream_bound`. A reader whose file
+  a rebase replaced reopens the path at its next refresh.
+- `ArchiveMut::rebase`, the dense rewrite of FORMAT-v6.md §10.6 on
+  request; `ArchiveMut::reclaim`, which writes an index so dead records
+  are punched now; and `ArchiveMut::space_stats` with `SpaceStats`: the
+  file's apparent and allocated bytes, live, awaiting, dead, punched and
+  punchable bytes, and counts of refused preallocations and punches and of
+  rebases run and skipped (§10.7).
+- With the environment variable `DENDRO_SPACE_STATS=1`, a writing handle
+  on a file appends a JSON line of those fields to `<path>.space-stats`
+  every 10 minutes and when it closes, the close line with the rebase's
+  outcome. It is measurement instrumentation and may change.
 - `SourceWriter::dropped_ticks`, the ticks dropped after their commit
   failed, and `SourceWriter::deferred_seals`, per stream the seals deferred
   since it last sealed.

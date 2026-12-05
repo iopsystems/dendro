@@ -893,7 +893,13 @@ between the header's block and the newest index that holds no byte of a
 record the newest index names, by `ref` (the blob's record) or by record
 offset (`LiveRecords`, `CallerRuns`, `Streams.carry` and `rows_from`),
 counting each named record from its head to its tail. Those blocks hold
-dead records a crashed writer had not punched yet. If `<path>.dendro-rebase`
+dead records a crashed writer had not punched yet. This build finds the
+records by walking the file from the header: it frames each record, steps
+over holes with `SEEK_DATA` and, after bytes that do not frame, takes the
+next 8-aligned record that frames and is numbered above the last. It
+punches nothing near a byte the catalog names that the walk could not
+place in a record. The walk reads the head, meta and tail of every record
+not punched, which is the cost of a writer's open. If `<path>.dendro-rebase`
 exists and its lock can be taken, it removes it (§10.6 step 1). If a
 `<path>-wal`, `<path>-shm`, `<path>-journal` or `<path>-lock` is beside the
 archive (left by an in-place conversion killed after its rename, or by an
@@ -1007,6 +1013,15 @@ allocated size is its data rounded up to a block. Criterion S1 checks it.
 Where `fallocate` is refused (`EOPNOTSUPP`), the
 writer appends without preallocating and counts it in `space_stats`.
 
+This build allocates up to the next multiple of 16 MiB of file offset past
+the append's end, so one append larger than a chunk allocates what it
+needs. On macOS it releases the range past the end of file differently:
+APFS ignores `F_PUNCHHOLE` past the end of file (measured: the call
+returns 0 and `st_blocks` is unchanged), and any `ftruncate` to a new length
+frees the preallocated blocks past the new end, so the writer grows the
+file by one byte and cuts it back. A kill between the two leaves one zero
+byte after `Closed`, a torn tail (§2.4).
+
 ### 10.2 Dead records
 
 The writer tracks each record's live content. A record is dead when:
@@ -1067,6 +1082,14 @@ overhead at a constant factor of v5's for any sealing pattern. rezolus seals
 every stream within `max_age`, so Gate 2's recordings are not expected to
 trigger it; a functional test must (entry, implementation scope).
 
+This build checks the condition after each commit. Each carry restates
+every live row of each stream holding a live row in the single oldest
+record that holds one, through that stream's newest live row (or its
+previous carry's `through_ts`, if higher), so that record dies; it repeats
+while the condition holds, at most 64 times per commit. The test that
+triggers it is `tests/space.rs`,
+`a_stream_that_never_seals_does_not_keep_every_tick_alive`.
+
 ### 10.5 Apparent size
 
 Punching frees blocks, not file length. A live or crashed archive's
@@ -1126,6 +1149,16 @@ When it runs:
   its deadline.
 - **On request**: `ArchiveMut::rebase`.
 
+This build runs the rebase at close and on request, and `rewrite::compact`
+requests one after merging. The two triggers while writing are not built;
+the journal entry's implementation scope lets the rolling rebase wait until
+after both gates. It reads "every source is complete and dead" as every
+source complete: a closing handle writes for no source after it. Its copy
+writes, per source, the source, its streams, clock observations and
+bounds, then each stream's segments and live rows, then caller rows, and
+documents last: the layout `snapshot_into` writes (§11.2). The order of
+step 2 is not needed for a correct archive.
+
 A consumer that re-opens an archive by path and refuses a replaced file
 (metriken-storage's `Reopen`) must accept a file whose `lineage_uuid` equals
 the one it opened, a change outside dendro (§14.4). A chain of
@@ -1157,6 +1190,9 @@ punching.
   recent record raised `punchable_bytes`;
 - counts, for this writing handle, of refused preallocations and punches,
   rebases run and rebases skipped at close, with the reason.
+
+On a file a writer opened, punched bytes start at what `SEEK_DATA` reports
+as holes between the header and the end of the log.
 
 The criteria use allocated bytes as "bytes on disk".
 
@@ -1243,7 +1279,13 @@ a rewrite of its last record: the next refresh drops it. The cost is one
 12-byte read per refresh. If a refresh meets bytes that are not a valid
 record before the end of the file, the records after its view were punched
 after a newer index was written, and it rebuilds its view from the newest
-index (§4.2). A `Superseded` record tells it to reopen by path.
+index (§4.2). Those bytes can also be a record still being written, or a
+torn tail; the refresh tells them apart by the file's last record: it
+rebuilds when that record frames and is an index past the view's end, or
+names one there as its `index_offset`, and otherwise keeps its view. A
+`Superseded` record tells it to reopen by path: the refresh that reaches
+it opens the path again, and the synced view is built again on the new
+file. While a `read_snapshot` runs, the handle stays on the old file.
 
 A reader reads the same file the writer writes, so it can see a commit as
 soon as the commit's write lands, before the writer's sync returns. If the
@@ -1297,10 +1339,15 @@ Bytes under a view change only when a writer truncates. It truncates to
 remove a failed append (§2.4), and when it opens a file whose tail is torn
 (§8.1). A torn tail is never in a view: its framing does not check, or it
 fails the check of the final record's blobs (§2.4), so a view ends before
-it. Punching (§10.3) is not implemented in this build. So a read outside `read_snapshot` returns
-`Evicted` only when, between its refresh and its read of a blob, the writer
-removed the record holding that blob after a failed write or sync. Inside
+it. Bytes under a view also change when a writer punches (§10.3): a record
+dies only once a commit after it has dropped what it held and an index
+after it is durable, so a view taken before that commit can still name
+it. So a read outside `read_snapshot` returns `Evicted` only when, between
+its refresh and its read of a blob, the writer removed the record holding
+that blob after a failed write or sync, or punched it. Inside
 `read_snapshot` the window runs from the snapshot's refresh to the read.
+A rebase does not change the old file's bytes before its `Superseded`
+record, so a reader still on the old file reads its view's answers there.
 
 On a network filesystem a reader should reopen the file and re-check once
 more before reporting `Corrupt` (§8.3); this build does not do that yet.
@@ -1357,7 +1404,13 @@ Because a blob is at a known file offset, a reader over HTTP range requests
   v5's `quick_check` read every page, so blob damage is found at this depth.
 - `Depth::Full`: also every record from the header forward that is not
   punched checks, decodes and is numbered one after the record before it,
-  so damage in a dead record is found too. The `index_offset` chain is not
+  so damage in a dead record is found too. Two records with a punched range
+  between them need not be numbered consecutively. A byte range between
+  two records that does not frame passes only when it holds a hole the
+  filesystem reports (`SEEK_DATA`) or a 4096-byte page of zeros at a
+  multiple of 4096: a punch frees whole blocks, and the bytes beside the
+  hole are the partial blocks of the run's end records. A damaged record
+  between two whole ones holds neither. The `index_offset` chain is not
   walked separately in this build; the record walk covers every index.
 
 ## 13. The replication stream

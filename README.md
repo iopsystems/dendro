@@ -215,8 +215,10 @@ integer and a string) unrelated to the telemetry dendro was extracted from.
   removed and kept; `evict_streams_before` restricts that to the streams a
   predicate accepts, so different streams can have different retention
   periods. `segment_sizes` and `archive_bytes` are what a size cap
-  consults. On version 6 the file does not shrink: evicted records stay in
-  it until a writer punches them, which this release does not do. A stream that
+  consults. On version 6 the writer punches the blocks of evicted records,
+  so allocated bytes come back while `archive_bytes`, the file's length,
+  keeps growing until a rebase (`ArchiveMut::rebase`, or at close for a
+  finished archive with enough holes). A stream that
   goes longer without sealing than the retention window (the span from the
   cutoff to the stream's newest row) keeps rows older than the cutoff;
   sealing each stream at least once per window, in row time, avoids that.
