@@ -221,21 +221,43 @@ power loss can, and a sync that fails makes the writer report the commit as
 failed and remove the record. v5's readers saw a commit only after SQLite's
 commit, which at `synchronous=FULL` follows the WAL sync.
 
-**Synced records.** A record is synced once the file holds any byte after
-it. A writer issues a record's write only after the previous record's sync
-returned, and a writer opening a file syncs it before its first append, so
-a record a killed writer left unsynced is made durable before anything
-follows it. After each commit's sync returns, the writer appends a sync
-marker: a `Commit` record with no operations, 64 bytes, written without a
-sync of its own. It changes no state; it puts bytes after the commit, so a
-reader can take the commit as synced without waiting for the next commit.
-A marker lost in a crash only delays that until the next record, and a
-marker whose write fails is truncated by the next append like any failed
-append. A reader that must see only synced commits (§12.1, §13) leaves out
-a last record that is a commit with operations and has nothing after it.
-Every v6 reader opens a file with markers, since a commit with no
-operations is valid. An in-memory archive (§11.2) has no sync and writes no
-markers.
+**Synced records.** A writer writes nothing after a commit until that
+commit's sync has returned, and it truncates a record whose append failed
+before it writes past it. A writer opening a file syncs it before its first
+append, so a record a killed writer left unsynced is made durable before
+anything follows it. The one record written without a sync of its own is
+the sync marker: a `Commit` record with no operations, 64 bytes, that the
+writer appends after a commit's sync returns. It changes no state; it puts
+bytes after the commit, so a reader can take the commit as synced without
+waiting for the next commit. A marker is written only while the commit is
+still the last record: when an index follows the commit, the index serves.
+
+So a commit with operations is synced once, read after the commit was
+framed, the file is longer than the commit and the record at the commit's
+offset is still the one framed (its `record_len` and `meta_crc` match). A
+reader that must see only synced commits (§12.1, §13) leaves out a last
+record that is a commit with operations and does not meet that test. The
+length is read after the frame because a length read before it can belong
+to a longer commit whose sync failed, which the writer has since truncated
+and replaced with a shorter commit whose sync has not returned. An image
+in memory (§12.4) holds nothing back: no writer is syncing it, and a
+serialized image is a complete copy. Every v6 reader opens a file with
+markers, since a commit with no operations is valid. An in-memory archive
+(§11.2) has no sync and writes no markers.
+
+A commit with no marker after it waits until something follows it:
+- A marker whose write fails is truncated by the next append, like any
+  failed append. If no record has followed the commit by the writer's next
+  periodic sync check (the call that runs §7's full sync when one is due;
+  `Writer` makes it every `CHECKPOINT_INTERVAL`, 10 s by default), that
+  check writes the marker. `ArchiveMut` has no thread and makes no such
+  call, so there the commit waits for the next commit or the next writer
+  open.
+- A writer opening a file whose last record is a commit with operations
+  writes a marker after its open sync.
+- A marker lost in a crash, or a writer killed between a commit's sync and
+  its marker, leaves that commit held back from a publisher until a writer
+  opens the file again.
 
 The cost of the marker, measured as the file's growth per `Writer` tick
 over 1000 ticks with no seals, before markers: 127 bytes with one 8-byte
@@ -808,7 +830,8 @@ Each rule below is `FORMAT.md`'s, restated against records:
 ## 7. Durability: what a commit's sync is
 
 A commit is durable when its record's sync returns. The writer issues the
-next record's write only after that.
+next record's write only after that. The sync marker (§2.4), which has no
+operations, is the one record written without a sync of its own.
 
 | platform | per commit | at close, at finalize, and at least every `DURABLE_INTERVAL` (10 s) |
 |---|---|---|
@@ -1210,7 +1233,10 @@ offset. A writer whose append failed truncates the record and writes its
 next record at the same offset and number (§2.4), so a refresh compares
 the last record's tail (its length and `meta_crc`, 12 bytes) with the
 view's copy even when the file length has not changed, and rebuilds the
-view from the newest index on a mismatch. A view therefore never outlives
+view from the newest index on a mismatch. The view's copy is the tail as
+read when the open or refresh that took the record framed it; a second read
+could pair one record's catalog with the tail of the record written in its
+place. A view therefore never outlives
 a rewrite of its last record: the next refresh drops it. The cost is one
 12-byte read per refresh. If a refresh meets bytes that are not a valid
 record before the end of the file, the records after its view were punched
@@ -1226,8 +1252,10 @@ disappear.
 
 `ArchivePublisher` reads a second view, the synced view, kept beside the
 handle's own. It is built and refreshed by the same rules, except that a
-last record that is a commit with operations and has no bytes after it is
-left out (§2.4, "Synced records"). Every frame the publisher builds comes
+last record that is a commit with operations is left out unless, read
+after the record was framed, the file is longer than the record and the
+record at its offset is still the one framed (§2.4, "Synced records"). An
+image in memory (`open_bytes`) leaves nothing out. Every frame the publisher builds comes
 from that view, so it ships only commits whose writer sync returned
 success: a commit whose sync failed is never framed, and the commit the
 writer writes in its place is. The synced view lags the handle's view by

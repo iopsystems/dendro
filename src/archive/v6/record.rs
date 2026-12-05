@@ -186,6 +186,8 @@ pub(crate) struct Framed {
     pub(crate) head: Head,
     pub(crate) layout: Layout,
     pub(crate) meta: Vec<u8>,
+    /// The `meta_crc` the framing checked.
+    pub(crate) meta_crc: u32,
 }
 
 impl Framed {
@@ -196,6 +198,14 @@ impl Framed {
     /// The file offset just past the record.
     pub(crate) fn end(&self) -> u64 {
         self.offset + self.layout.record_len
+    }
+    /// The first 12 bytes of the record's tail as the framing read them:
+    /// `record_len` and `meta_crc`.
+    pub(crate) fn tail(&self) -> [u8; 12] {
+        let mut t = [0u8; 12];
+        t[..8].copy_from_slice(&self.layout.record_len.to_le_bytes());
+        t[8..].copy_from_slice(&self.meta_crc.to_le_bytes());
+        t
     }
 }
 
@@ -290,6 +300,7 @@ impl Frame {
             head: self.head,
             layout: self.layout,
             meta,
+            meta_crc: self.stored_crc,
         }))
     }
 }

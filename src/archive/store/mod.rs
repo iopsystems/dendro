@@ -22,7 +22,7 @@ use super::v6::codec::Ref;
 use super::v6::io::{Capped, ReadAt};
 use super::v6::log::{self, Opened};
 use super::v6::ops::{decode_commit, CommitMeta, Op};
-use super::v6::record::{read_framed, HeaderMeta, Kind, MAGIC, TAIL_LEN};
+use super::v6::record::{read_framed, Framed, HeaderMeta, Kind, MAGIC, TAIL_LEN};
 use super::v6::writer::LogWriter;
 use super::{SegmentMeta, WalRow};
 use crate::error::{Error, Result};
@@ -94,6 +94,76 @@ fn refuse_older(sniffed: Sniff) -> Result<()> {
 enum Io {
     File(File),
     Bytes(Vec<u8>),
+    /// A file whose reads, once armed, run a closure at one of them
+    /// ([`Hook`]): a writer changing the file inside a read.
+    #[cfg(test)]
+    Scripted(File, Script),
+}
+
+/// When an [`Io::Scripted`] runs its closure once armed.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum When {
+    /// On the `at`th length read from arming (1 is the next), before it
+    /// measures when `before`, else after.
+    Len { at: u32, before: bool },
+    /// Before the `at`th 12-byte read from arming: a read of a record's
+    /// tail ([`read_tail`]).
+    TailRead { at: u32 },
+}
+
+#[cfg(test)]
+struct Hook {
+    when: When,
+    run: Box<dyn FnOnce() + Send>,
+}
+
+/// The armed [`Hook`] of an [`Io::Scripted`], if any.
+#[cfg(test)]
+#[derive(Default)]
+struct Script(RefCell<Option<Hook>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for Script {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Script")
+    }
+}
+
+#[cfg(test)]
+impl Script {
+    /// Count one length read; the closure, when this is its read and it
+    /// runs on this side of the measurement.
+    fn on_len(&self, before: bool) -> Option<Box<dyn FnOnce() + Send>> {
+        let mut slot = self.0.borrow_mut();
+        let hook = slot.as_mut()?;
+        let When::Len { at, before: b } = &mut hook.when else {
+            return None;
+        };
+        if *at != 1 || *b != before {
+            if !before {
+                *at -= 1;
+            }
+            return None;
+        }
+        slot.take().map(|h| h.run)
+    }
+
+    /// The closure, when it runs before a read of `n` bytes.
+    fn on_read(&self, n: usize) -> Option<Box<dyn FnOnce() + Send>> {
+        let mut slot = self.0.borrow_mut();
+        let When::TailRead { at } = &mut slot.as_mut()?.when else {
+            return None;
+        };
+        if n != 12 {
+            return None;
+        }
+        if *at > 1 {
+            *at -= 1;
+            return None;
+        }
+        slot.take().map(|h| h.run)
+    }
 }
 
 impl ReadAt for Io {
@@ -101,12 +171,30 @@ impl ReadAt for Io {
         match self {
             Io::File(f) => f.len_now(),
             Io::Bytes(b) => b.len_now(),
+            #[cfg(test)]
+            Io::Scripted(f, script) => {
+                if let Some(run) = script.on_len(true) {
+                    run();
+                }
+                let len = f.len_now();
+                if let Some(run) = script.on_len(false) {
+                    run();
+                }
+                len
+            }
         }
     }
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
         match self {
             Io::File(f) => f.read_exact_at(buf, offset),
             Io::Bytes(b) => b.read_exact_at(buf, offset),
+            #[cfg(test)]
+            Io::Scripted(f, script) => {
+                if let Some(run) = script.on_read(buf.len()) {
+                    run();
+                }
+                f.read_exact_at(buf, offset)
+            }
         }
     }
 }
@@ -126,16 +214,19 @@ struct View {
 }
 
 impl View {
-    fn of(io: &Io, what: &str, o: Opened) -> Result<View> {
-        let last_tail = read_tail(io, o.end).map_err(|e| read_failed(what, e))?;
-        Ok(View {
+    /// The tail comes from the open's own read of the last record, not a
+    /// second read: a writer may rewrite that record between the two
+    /// (§2.4), and a view must not pair one record's catalog with another
+    /// record's tail.
+    fn of(o: Opened) -> View {
+        View {
             header: o.header,
             catalog: o.catalog,
             end: o.end,
             last_number: o.last_number,
             last_kind: o.last_kind,
-            last_tail,
-        })
+            last_tail: o.last_tail,
+        }
     }
 }
 
@@ -182,37 +273,52 @@ fn refresh_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()
 }
 
 /// Open the file from its newest index. With `synced`, a last record that
-/// is a commit with operations and has no bytes after it is left out: the
-/// open is done again over the file cut at that record's start.
+/// [`held_back`] leaves out is left out: the open is done again over the
+/// file cut at that record's start. So is a last record that is no longer
+/// the one the open read, which a writer rewrites only after its append
+/// failed (§2.4).
 fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
-    let len = io.len_now().map_err(|e| read_failed(what, e))?;
     let opened = log::open(io, what)?;
-    if synced && opened.last_kind == Kind::Commit as u8 {
-        let mut tail = [0u8; 8];
-        io.read_exact_at(&mut tail, opened.end - TAIL_LEN)
-            .map_err(|e| read_failed(what, e))?;
-        let start = opened.end - u64::from_le_bytes(tail);
-        let f = read_framed(io, start, opened.end)
-            .map_err(|e| read_failed(what, e))?
-            .ok_or_else(|| corrupt(what, format!("the last record, at {start}, does not check")))?;
-        if let Ok((log::Decoded::Commit(c), _)) = log::decode(&f) {
-            if unsynced(opened.end, len, &c) {
-                let cut = Capped {
-                    inner: io,
-                    end: start,
-                };
-                let opened = log::open(&cut, what)?;
-                return View::of(io, what, opened);
-            }
-        }
+    if !synced || opened.last_kind != Kind::Commit as u8 {
+        return Ok(View::of(opened));
     }
-    View::of(io, what, opened)
+    let keep = match log::commit_ending_at(io, opened.end).map_err(|e| read_failed(what, e))? {
+        Some((f, c)) if f.tail() == opened.last_tail => {
+            !held_back(io, &f, &c).map_err(|e| read_failed(what, e))?
+        }
+        _ => false,
+    };
+    if keep {
+        return Ok(View::of(opened));
+    }
+    let record_len = u64::from_le_bytes(opened.last_tail[..8].try_into().expect("8 bytes"));
+    let cut = Capped {
+        inner: io,
+        end: opened.end - record_len,
+    };
+    Ok(View::of(log::open(&cut, what)?))
 }
 
-/// Whether a commit ending at `end`, in a file `len` long, may not have
-/// been synced: it has operations and nothing follows it (§12.1).
-fn unsynced(end: u64, len: u64, c: &CommitMeta) -> bool {
-    end >= len && !c.ops.is_empty()
+/// Whether a synced view leaves out the commit framed as `f`, with meta
+/// `c`, as the last record it would take (FORMAT-v6.md §2.4, §12.1). A
+/// writer appends a record only after the previous commit's sync returned,
+/// and truncates a record whose append failed before it writes past it.
+/// So a commit with operations is synced once the file holds bytes after
+/// it, read after the commit was framed, and the record at its offset is
+/// still the one framed. The length is read here, after the frame: a
+/// length read before it can belong to a longer record the writer has
+/// since truncated and replaced.
+///
+/// An image in memory holds nothing back: no writer syncs it, and a
+/// serialized image is a complete copy.
+fn held_back(io: &Io, f: &Framed, c: &CommitMeta) -> std::io::Result<bool> {
+    if c.ops.is_empty() || matches!(io, Io::Bytes(_)) {
+        return Ok(false);
+    }
+    if io.len_now()? <= f.end() {
+        return Ok(true);
+    }
+    Ok(!read_tail(io, f.end()).is_ok_and(|t| t == f.tail()))
 }
 
 /// The record length and `meta_crc` of the record that ends at `end`.
@@ -369,7 +475,7 @@ impl Archive {
             File::open(path).map_err(|e| Error::Message(format!("failed to open {what}: {e}")))?;
         let io = Io::File(file);
         let opened = log::open(&io, &what)?;
-        let view = View::of(&io, &what, opened)?;
+        let view = View::of(opened);
         Ok(Self::from_state(what, State::Reader { io, view }))
     }
 
@@ -381,7 +487,7 @@ impl Archive {
         let what = "<bytes>".to_string();
         let io = Io::Bytes(bytes);
         let opened = log::open(&io, &what)?;
-        let view = View::of(&io, &what, opened)?;
+        let view = View::of(opened);
         Ok(Self::from_state(what, State::Reader { io, view }))
     }
 
@@ -460,7 +566,7 @@ impl Archive {
         }
         if synced {
             if let (Some(f), Some(log::Decoded::Commit(c))) = (frames.last(), decoded.last()) {
-                if unsynced(f.end(), len, c) {
+                if held_back(io, f, c).map_err(|e| read_failed(what, e))? {
                     frames.pop();
                     decoded.pop();
                 }
@@ -484,7 +590,7 @@ impl Archive {
             view.end = f.end();
             view.last_number = f.head.number;
             view.last_kind = f.head.kind;
-            view.last_tail = read_tail(io, f.end()).map_err(|e| read_failed(what, e))?;
+            view.last_tail = f.tail();
         }
         Ok(true)
     }
@@ -620,7 +726,7 @@ impl Archive {
             return Ok(None);
         };
         let opened = log::open(io, &self.what)?;
-        Ok(Some(View::of(io, &self.what, opened)?))
+        Ok(Some(View::of(opened)))
     }
 
     /// Open the file again from its newest index, whatever the view holds.
@@ -628,7 +734,7 @@ impl Archive {
         let mut state = self.state.borrow_mut();
         if let State::Reader { io, view } = &mut *state {
             let opened = log::open(&*io, &self.what)?;
-            *view = View::of(io, &self.what, opened)?;
+            *view = View::of(opened);
         }
         Ok(())
     }
@@ -1609,5 +1715,255 @@ mod tests {
             before,
             "an open changed the file"
         );
+    }
+
+    fn seed() -> SourceMeta {
+        SourceMeta {
+            labels: BTreeMap::from([("source".to_string(), "a".to_string())]),
+            metadata: BTreeMap::new(),
+            clock_anchor_wall_ns: 0,
+        }
+    }
+
+    fn row(ts: i64, len: usize) -> WalRow {
+        WalRow {
+            stream: "s".to_string(),
+            ts,
+            wall_offset: 0,
+            row: vec![ts as u8; len],
+        }
+    }
+
+    /// Images of one file, each `base` with a record after it:
+    /// - `base`: row 1 committed, synced and followed by its marker;
+    /// - `x`: then a commit of row 2 (80 bytes) whose write landed and
+    ///   whose sync has not returned;
+    /// - `y`: that commit failed and was truncated, and a shorter commit
+    ///   of row 3 (64 bytes) is at the same offset, its sync not returned;
+    /// - `z`: that failed too, and a commit of row 4 (64 bytes) in a new
+    ///   stream `t`, as long as `x`'s, is at the same offset, its sync not
+    ///   returned.
+    fn rewritten_images(dir: &Path) -> Images {
+        use super::super::v6::fault::{Fault, Faults};
+        let path = dir.join("w.dendro");
+        let faults = Faults::none();
+        let mut db = ArchiveMut::create_with(&path, faults.clone()).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        db.insert_wal_rows(id, &[row(1, 64)]).unwrap();
+        let base = std::fs::read(&path).unwrap();
+        // The commit's write lands; its sync and the truncate after it fail.
+        faults.set(Some(Fault::FailFrom {
+            at: faults.count() + 2,
+        }));
+        assert!(db.insert_wal_rows(id, &[row(2, 80)]).is_err());
+        let x = std::fs::read(&path).unwrap();
+        // The next append truncates (a truncate and a sync), writes, and
+        // its sync and truncate fail.
+        faults.set(Some(Fault::FailFrom {
+            at: faults.count() + 4,
+        }));
+        assert!(db.insert_wal_rows(id, &[row(3, 64)]).is_err());
+        let y = std::fs::read(&path).unwrap();
+        // Once more, with a commit of row 4 as long as row 2's.
+        faults.set(Some(Fault::FailFrom {
+            at: faults.count() + 4,
+        }));
+        let mut other = row(4, 64);
+        other.stream = "t".to_string();
+        assert!(db.insert_wal_rows(id, &[other]).is_err());
+        let z = std::fs::read(&path).unwrap();
+        assert_eq!(z.len(), x.len());
+        assert_ne!(z, x);
+        assert!(x.len() > y.len() && y.len() > base.len(), "{base:?}");
+        assert_eq!(x[..base.len()], base[..]);
+        assert_eq!(y[..base.len()], base[..]);
+        // Short enough that a frame read bounded by `x`'s length finds
+        // nothing after `y`'s last record.
+        assert!(x.len() - y.len() < 60, "{} {}", x.len(), y.len());
+        faults.set(Some(Fault::FailFrom { at: 1 }));
+        Images { base, x, y, z }
+    }
+
+    struct Images {
+        base: Vec<u8>,
+        x: Vec<u8>,
+        y: Vec<u8>,
+        z: Vec<u8>,
+    }
+
+    /// A reader over `path` whose next length read, once armed with
+    /// [`rewrite_after_next_len`], changes the file after it has measured.
+    fn scripted(path: &Path) -> Archive {
+        let what = path.display().to_string();
+        let io = Io::Scripted(File::open(path).unwrap(), Script::default());
+        let opened = log::open(&io, &what).unwrap();
+        let view = View::of(opened);
+        Archive::from_state(what, State::Reader { io, view })
+    }
+
+    /// Arm `db`'s scripted reader: at `when`, `path` comes to hold `image`.
+    fn rewrite_at(db: &Archive, path: &Path, image: Vec<u8>, when: When) {
+        let State::Reader {
+            io: Io::Scripted(_, script),
+            ..
+        } = &*db.state.borrow()
+        else {
+            panic!("not a scripted reader");
+        };
+        let path = path.to_path_buf();
+        *script.0.borrow_mut() = Some(Hook {
+            when,
+            run: Box::new(move || std::fs::write(&path, image).unwrap()),
+        });
+    }
+
+    /// Arm `db`'s scripted reader: on its `at`th length read from now,
+    /// before it measures when `before` and after otherwise, `path` comes
+    /// to hold `image`.
+    fn rewrite_on_len(db: &Archive, path: &Path, image: Vec<u8>, at: u32, before: bool) {
+        rewrite_at(db, path, image, When::Len { at, before });
+    }
+
+    /// Arm `db`'s scripted reader: after its next length read, `path`
+    /// holds `image`.
+    fn rewrite_after_next_len(db: &Archive, path: &Path, image: Vec<u8>) {
+        rewrite_on_len(db, path, image, 1, false);
+    }
+
+    fn synced_rows(db: &Archive, id: i64) -> Vec<i64> {
+        db.read_synced(|a| a.live_wal(id, "s"))
+            .unwrap()
+            .iter()
+            .map(|r| r.ts)
+            .collect()
+    }
+
+    /// The synced view's first open reads the length while a long commit
+    /// whose sync has not returned is last. Before the frames are read,
+    /// that commit fails, is truncated, and a shorter commit takes its
+    /// offset, its own sync still running. The shorter commit ends before
+    /// the length read first, but nothing follows it, so it is held back.
+    #[test]
+    fn a_commit_rewritten_under_a_synced_open_is_held_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let Images { x, y, .. } = rewritten_images(dir.path());
+        let path = dir.path().join("r.dendro");
+        std::fs::write(&path, &x).unwrap();
+        let db = scripted(&path);
+        let id = db.with(|c| *c.sources.keys().next().unwrap()).unwrap() as i64;
+        rewrite_after_next_len(&db, &path, y);
+        assert_eq!(synced_rows(&db, id), vec![1]);
+    }
+
+    /// The same race on a refresh of a synced view that already holds
+    /// row 1: the length is read with the long commit last, and the frames
+    /// after the shorter commit replaced it.
+    #[test]
+    fn a_commit_rewritten_under_a_synced_refresh_is_held_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let Images { base, x, y, .. } = rewritten_images(dir.path());
+        let path = dir.path().join("r.dendro");
+        std::fs::write(&path, &base).unwrap();
+        let db = scripted(&path);
+        let id = db.with(|c| *c.sources.keys().next().unwrap()).unwrap() as i64;
+        assert_eq!(synced_rows(&db, id), vec![1]);
+        std::fs::write(&path, &x).unwrap();
+        rewrite_after_next_len(&db, &path, y);
+        assert_eq!(synced_rows(&db, id), vec![1]);
+    }
+
+    /// A marker whose write fails leaves the commit before it with nothing
+    /// after it, so a synced view holds it back. The writer's next idle
+    /// sync check writes the marker, and the commit is in the next synced
+    /// view.
+    #[test]
+    fn a_failed_marker_is_written_by_the_next_idle_sync_check() {
+        use super::super::v6::fault::{Fault, Faults};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.dendro");
+        let faults = Faults::none();
+        let mut db = ArchiveMut::create_with(&path, faults.clone()).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        db.insert_wal_rows(id, &[row(1, 64)]).unwrap();
+        // Call 1 is the commit's write, 2 its sync, 3 the marker's write,
+        // and 4 the truncate after it.
+        faults.set(Some(Fault::FailFrom {
+            at: faults.count() + 3,
+        }));
+        db.insert_wal_rows(id, &[row(2, 64)]).unwrap();
+        faults.set(None);
+        let reader = Archive::open(&path).unwrap();
+        assert_eq!(synced_rows(&reader, id), vec![1]);
+        db.sync_if_due().unwrap();
+        assert_eq!(synced_rows(&reader, id), vec![1, 2]);
+    }
+
+    /// A synced refresh frames a short commit whose sync has not returned.
+    /// Before the length is read again, that commit fails and a longer one
+    /// takes its offset, so the file is longer than the framed commit. The
+    /// record at its offset is no longer the one framed, so it is held
+    /// back.
+    #[test]
+    fn a_framed_commit_replaced_by_a_longer_one_is_held_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let Images { base, x, y, .. } = rewritten_images(dir.path());
+        let path = dir.path().join("r.dendro");
+        std::fs::write(&path, &base).unwrap();
+        let db = scripted(&path);
+        let id = db.with(|c| *c.sources.keys().next().unwrap()).unwrap() as i64;
+        assert_eq!(synced_rows(&db, id), vec![1]);
+        std::fs::write(&path, &y).unwrap();
+        // Length read 1 is the refresh's; read 2 is the hold-back check's.
+        rewrite_on_len(&db, &path, x, 2, true);
+        assert_eq!(synced_rows(&db, id), vec![1]);
+    }
+
+    /// A view keeps the last-record tail its own open read. The writer
+    /// replaces the open's last record (a commit of row 2 whose sync
+    /// failed) with one of the same length (row 4, in a new stream `t`)
+    /// after the open has read the records, before the next read of a
+    /// record's tail. The next refresh sees a different tail at the same
+    /// length, opens again, and the view does not keep row 2.
+    #[test]
+    fn a_view_never_pairs_one_records_catalog_with_anothers_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let Images { x, z, .. } = rewritten_images(dir.path());
+        let path = dir.path().join("r.dendro");
+        std::fs::write(&path, &x).unwrap();
+        let db = scripted(&path);
+        let id = db.with(|c| *c.sources.keys().next().unwrap()).unwrap() as i64;
+        rewrite_at(&db, &path, z, When::TailRead { at: 1 });
+        db.reopen().unwrap();
+        let live = |stream: &str| -> Vec<i64> {
+            db.live_wal(id, stream)
+                .unwrap()
+                .iter()
+                .map(|r| r.ts)
+                .collect()
+        };
+        // A catalog-only answer: a stale view would list `s` alone. Row
+        // reads check each row's CRC and open a fresh view on a mismatch,
+        // so they alone would not show it.
+        assert_eq!(db.all_streams(id).unwrap(), vec!["s", "t"]);
+        assert_eq!((live("s"), live("t")), (vec![1], vec![4]));
+    }
+
+    /// The same on a refresh that appends records to a view: the tail it
+    /// keeps is the one framed. The writer replaces the appended record
+    /// (row 2) with one of the same length (row 4, in a new stream `t`)
+    /// after the refresh framed it; the next refresh opens again.
+    #[test]
+    fn a_refreshed_view_keeps_the_tail_it_framed() {
+        let dir = tempfile::tempdir().unwrap();
+        let Images { base, x, z, .. } = rewritten_images(dir.path());
+        let path = dir.path().join("r.dendro");
+        std::fs::write(&path, &base).unwrap();
+        let db = scripted(&path);
+        let id = db.with(|c| *c.sources.keys().next().unwrap()).unwrap() as i64;
+        std::fs::write(&path, &x).unwrap();
+        // Tail read 1 is the refresh's check of the view's last record.
+        rewrite_at(&db, &path, z, When::TailRead { at: 2 });
+        db.refresh().unwrap();
+        assert_eq!(db.all_streams(id).unwrap(), vec!["s", "t"]);
     }
 }

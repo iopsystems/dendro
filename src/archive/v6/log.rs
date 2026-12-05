@@ -57,6 +57,30 @@ pub(crate) enum DecodeError {
     Unsupported(String),
 }
 
+/// The record that ends at `end`, when it is a `Commit` that frames and
+/// decodes: its frame and meta. `None` for another kind or a record that
+/// does not check.
+pub(crate) fn commit_ending_at<R: ReadAt + ?Sized>(
+    r: &R,
+    end: u64,
+) -> std::io::Result<Option<(Framed, CommitMeta)>> {
+    let mut len = [0u8; 8];
+    r.read_exact_at(&mut len, end - TAIL_LEN)?;
+    let Some(start) = end.checked_sub(u64::from_le_bytes(len)) else {
+        return Ok(None);
+    };
+    let Some(f) = read_framed(r, start, end)? else {
+        return Ok(None);
+    };
+    if f.end() != end {
+        return Ok(None);
+    }
+    Ok(match decode(&f) {
+        Ok((Decoded::Commit(c), _)) => Some((f, c)),
+        _ => None,
+    })
+}
+
 /// Decode a framed record's meta by its kind. Fields after the known ones,
 /// an unknown operation or an unknown section set the catalog's
 /// `skipped_unknown` once applied; here they are reported in the decoded
@@ -140,6 +164,10 @@ pub(crate) struct Opened {
     /// The last record's number and kind.
     pub(crate) last_number: u64,
     pub(crate) last_kind: u8,
+    /// The last record's `record_len` and `meta_crc` as this open read
+    /// them, so a reader can tell whether the record at `end` is still the
+    /// one the catalog was built from.
+    pub(crate) last_tail: [u8; 12],
     /// The records after the newest index: how many, and their bytes.
     pub(crate) since_index_records: u64,
     pub(crate) since_index_bytes: u64,
@@ -1115,6 +1143,7 @@ fn build<R: ReadAt + ?Sized>(
         end: last.end(),
         last_number: last.head.number,
         last_kind: last.head.kind,
+        last_tail: last.tail(),
         since_index_records: since.len() as u64,
         since_index_bytes: since.iter().map(|f| f.layout.record_len).sum(),
     })

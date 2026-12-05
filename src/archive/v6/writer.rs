@@ -245,6 +245,12 @@ pub(crate) struct LogWriter {
     /// A write or sync failed after `end`: the bytes there are not part of
     /// the log and are truncated before the next append.
     torn_tail: bool,
+    /// The last record is a commit with operations and no sync marker
+    /// follows it: its marker failed, or the file was opened so. With
+    /// `sync_markers`, the next idle sync check writes one
+    /// ([`sync_if_due`](Self::sync_if_due)), and so does the switch that
+    /// turns markers on ([`mark_synced_commits`](Self::mark_synced_commits)).
+    marker_due: bool,
     /// A record was appended after the last full sync.
     unsynced: bool,
     /// `close` ran: a later `close` writes nothing.
@@ -394,6 +400,7 @@ impl LogWriter {
             since_index_bytes: 0,
             last_full_sync: monotonic_now(),
             sync_markers: false,
+            marker_due: false,
             unsynced: false,
             torn_tail: false,
             closed: false,
@@ -462,6 +469,13 @@ impl LogWriter {
                     .sync(&w.faults, Durability::Commit)
                     .map_err(io(path, "sync"))?;
             }
+            // A commit with operations as the last record has no marker after
+            // it: its writer was killed between the sync and the marker, or
+            // the marker failed. Its marker goes in when markers are turned
+            // on, so a publisher can ship it (§2.4).
+            w.marker_due = log::commit_ending_at(&w.media, w.end)
+                .map_err(io(path, "read"))?
+                .is_some_and(|(_, c)| !c.ops.is_empty());
             return Ok(w);
         }
         Err(Error::Message(format!(
@@ -484,6 +498,7 @@ impl LogWriter {
             since_index_bytes: o.since_index_bytes,
             last_full_sync: monotonic_now(),
             sync_markers: false,
+            marker_due: false,
             // The previous writer may have stopped before a full sync.
             unsynced: true,
             torn_tail: false,
@@ -570,6 +585,8 @@ impl LogWriter {
         } else {
             self.unsynced = true;
         }
+        // Bytes now follow the record before this one.
+        self.marker_due = false;
         self.end += record.len() as u64;
         self.next_number += 1;
         Ok(())
@@ -603,6 +620,7 @@ impl LogWriter {
         );
         self.append(&record)?;
         self.catalog = staged;
+        self.marker_due = !decoded.ops.is_empty();
         self.since_index_records += 1;
         self.since_index_bytes += record.len() as u64;
         if self.since_index_bytes >= INDEX_EVERY_BYTES.max(4 * self.last_index_len)
@@ -613,15 +631,22 @@ impl LogWriter {
             // commit tries again after truncating what this one left.
             let _ = self.write_index();
         }
-        if self.sync_markers {
+        if self.sync_markers && self.marker_due {
             self.mark_synced();
         }
         Ok(())
     }
 
-    /// Append a sync marker after each later commit (§12.1), on a file.
+    /// Append a sync marker after each later commit (§12.1), on a file, and
+    /// now when the last record is a commit with operations and no marker:
+    /// an open of a file whose writer was killed between a commit's sync
+    /// and its marker. The open synced the file first, so that commit is
+    /// durable. A failure is left for the next idle sync check.
     pub(crate) fn mark_synced_commits(&mut self) {
         self.sync_markers = matches!(self.media, Media::File(_));
+        if self.sync_markers && self.marker_due {
+            self.mark_synced();
+        }
     }
 
     /// Append a sync marker (§2.4, §12.1): a `Commit` with no operations,
@@ -631,7 +656,9 @@ impl LogWriter {
     /// record is 64 bytes. It carries nothing, so it needs no sync of its
     /// own: lost in a crash, it only delays the commit before it until the
     /// next record. A failure is not the commit's: the marker is truncated
-    /// away by the next append, as a failed append is.
+    /// away by the next append, as a failed append is, and written again by
+    /// the next [`sync_if_due`](Self::sync_if_due) if no record follows the
+    /// commit by then.
     fn mark_synced(&mut self) {
         let (meta, body) = encode_commit::<Vec<u8>>(&[]);
         let record = encode(
@@ -661,12 +688,20 @@ impl LogWriter {
         self.since_index_bytes += record.len() as u64;
         self.end += record.len() as u64;
         self.next_number += 1;
+        self.marker_due = false;
     }
 
     /// A full sync when records were appended since the last one and
     /// [`DURABLE_INTERVAL`] has passed (§7). The writer has no thread of its
     /// own; whatever drives it calls this at least that often.
+    ///
+    /// First, a sync marker whose write failed after a commit is written
+    /// again (§2.4), so an idle writer's last commit becomes shippable at
+    /// the next check rather than at its next commit.
     pub(crate) fn sync_if_due(&mut self) -> Result<()> {
+        if self.sync_markers && self.marker_due {
+            self.mark_synced();
+        }
         if self.unsynced
             && self
                 .last_full_sync

@@ -134,3 +134,73 @@ fn a_writer_open_syncs_before_it_appends() {
     faults.clear();
     ArchiveMut::open_with_faults(&path, &faults).unwrap();
 }
+
+/// Every row a fresh publisher over `reader` frames, catching up from the
+/// start and then once more.
+fn publish_all(reader: &Archive) -> Vec<i64> {
+    let (mut publisher, opening) = ArchivePublisher::catching_up(reader, 0).unwrap();
+    let mut sent = shipped(&opening);
+    sent.extend(shipped(&publisher.next(reader).unwrap()));
+    sent
+}
+
+/// An archive holding rows 1 and 2, each committed and synced, whose
+/// marker after row 2 was never written: the writer crashed at the marker,
+/// so nothing it would have done after reaches the file. The writer is
+/// dropped, which releases its lock and writes nothing.
+fn synced_commit_without_marker(path: &std::path::Path) -> i64 {
+    let faults = Faults::new();
+    let mut db = ArchiveMut::create_with_faults(path, &faults).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    db.insert_wal_rows(id, &[row(1)]).unwrap();
+    // Call 1 is the commit's write, 2 its sync, 3 the marker's write.
+    faults.crash_in(3, None);
+    db.insert_wal_rows(id, &[row(2)]).unwrap();
+    assert!(faults.fired());
+    drop(db);
+    id
+}
+
+/// An image in memory holds nothing back: no writer is syncing it, and a
+/// serialized image is a complete copy. The file it was read from holds its
+/// last commit back, because no marker follows it.
+#[test]
+fn an_image_in_memory_publishes_every_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.dendro");
+    let id = synced_commit_without_marker(&path);
+    assert_eq!(publish_all(&Archive::open(&path).unwrap()), vec![1]);
+    let image = Archive::open_bytes(std::fs::read(&path).unwrap()).unwrap();
+    let live: Vec<i64> = image
+        .live_wal(id, "s")
+        .unwrap()
+        .iter()
+        .map(|r| r.ts)
+        .collect();
+    assert_eq!(live, vec![1, 2]);
+    assert_eq!(publish_all(&image), vec![1, 2]);
+}
+
+/// A writer killed between a commit's sync and its marker leaves that
+/// commit held back. The next writer open syncs the file and writes the
+/// marker, so the commit ships.
+#[test]
+fn a_reopened_writer_writes_the_missing_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    synced_commit_without_marker(&path);
+    let reader = Archive::open(&path).unwrap();
+    let (mut publisher, opening) = ArchivePublisher::catching_up(&reader, 0).unwrap();
+    let mut sent = shipped(&opening);
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    assert_eq!(sent, vec![1]);
+    let len = std::fs::metadata(&path).unwrap().len();
+    let _db = ArchiveMut::open(&path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        len + 64,
+        "the open appends one 64-byte marker"
+    );
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    assert_eq!(sent, vec![1, 2]);
+}
