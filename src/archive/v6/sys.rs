@@ -254,10 +254,19 @@ pub(crate) fn is_file_at(file: &File, path: &Path) -> io::Result<bool> {
 /// beside its symlink-resolved path as SQLite names them. Only once
 /// `flock(LOCK_EX | LOCK_NB)` on `-lock` succeeds, held while removing, or
 /// at once when there is no `-lock`: a held `-lock` is an older writer's,
-/// and everything is left, as it is when `-lock` is not a regular file. Failures are ignored; the next writer's open
-/// tries again.
-pub(crate) fn remove_v5_sidecars(path: &Path) {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+/// and everything is left, as it is when `-lock` is not a regular file.
+/// Failures are ignored; the next writer's open tries again.
+///
+/// `file` is the writer's locked descriptor; nothing is removed unless the
+/// resolved path still names it, so a symlink retargeted since the
+/// writer's identity check cannot point the removal at another file.
+pub(crate) fn remove_v5_sidecars(path: &Path, file: &File) {
+    let Ok(resolved) = std::fs::canonicalize(path) else {
+        return;
+    };
+    if !is_file_at(file, &resolved).unwrap_or(false) {
+        return;
+    }
     let beside = |suffix: &str| {
         let mut p = resolved.as_os_str().to_os_string();
         p.push(suffix);

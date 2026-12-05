@@ -626,6 +626,44 @@ fn a_reader_conversion_keeps_its_lock_while_other_threads_sniff() {
     assert_eq!(std::fs::read(&path).unwrap(), FIXTURE);
 }
 
+/// §15 (q) for `rewrite::copy_forward`: its read, paused after its first
+/// segment, holds its SQLite connection's lock on the source while this
+/// process's `sniff` and `ArchiveMut::open` open descriptors on it, so
+/// another process's in-place conversion is refused with `InUse`, and the
+/// source is unchanged. Not counting the copy's read as a reader turns
+/// this red.
+#[test]
+fn a_copy_forward_keeps_its_lock_while_other_threads_sniff() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    let dest = dir.path().join("b.dendro");
+    std::fs::write(&path, FIXTURE).unwrap();
+    let paused = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    let (p1, r1) = (paused.clone(), resume.clone());
+    test_hooks::set(Point::AfterFirstSegment, &path, move |_: &Path| {
+        p1.wait();
+        r1.wait();
+    });
+    let (src, to) = (path.clone(), dest.clone());
+    let copy = std::thread::spawn(move || dendro::rewrite::copy_forward(&src, &to));
+    paused.wait();
+
+    assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 5 });
+    assert!(matches!(ArchiveMut::open(&path), Err(Error::InUse { .. })));
+    assert_eq!(outcome(convert_open(&path, None)), "INUSE");
+
+    resume.wait();
+    copy.join().unwrap().unwrap();
+    test_hooks::clear(&path);
+    assert_eq!(std::fs::read(&path).unwrap(), FIXTURE);
+    assert_eq!(sniff(&dest).unwrap(), Sniff::Stamped { version: 6 });
+    assert_eq!(
+        rows(&Archive::open(&dest).unwrap()),
+        rows(&Archive::open_bytes(FIXTURE.to_vec()).unwrap())
+    );
+}
+
 /// FORMAT-v6.md §14.3, "Hard links": a name linked to the file after step 1's
 /// check, while the conversion is paused after step 4 or after step 5, is
 /// refused with `HardLinked` before step 6's stamp; a link made after step
@@ -698,12 +736,14 @@ fn open_mut_retrying(path: &Path) -> ArchiveMut {
 /// the v6 copy, an `Archive::open` of it returns the fixture's rows, and
 /// the next `ArchiveMut::open` succeeds and leaves only the archive in the
 /// directory. SQLite's own writes in step 6 (the stamp and its
-/// checkpoint) do not pass through the hook; the Gate 1 fault shim covers
-/// them. Renaming the copy over the path before copying into it turns
-/// this red, with the link re-check after step 5 removed (it otherwise
-/// refuses the replaced path in the fault-free run): a crash partway
-/// through the copy leaves a path that holds neither archive. (Writing the copy over the source itself, without a
-/// temporary file, corrupts the source with no fault at all.) Skipping
+/// checkpoint) do not pass through the hook; they need the Gate 1 fault
+/// shim, which this test does not run. Renaming the copy over the path
+/// before copying into it turns this red, with the link re-check after
+/// step 5 removed (it otherwise refuses the replaced path in the
+/// fault-free run): a crash partway through the copy leaves a path that
+/// holds neither archive. (Writing the copy over the source itself,
+/// without a temporary file, corrupts the source with no fault at all.)
+/// Skipping
 /// step 3's removal of stale copies turns it red too: a crashed
 /// conversion's copy stays in the directory.
 #[test]

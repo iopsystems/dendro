@@ -564,11 +564,16 @@ pub(crate) fn to_path(src_path: &Path, dest: &Path) -> Result<()> {
     let tmp = temp::sibling(dest, "dendro-copy")?;
     let result = (|| {
         let w = LogWriter::create(&tmp, Faults::none())?;
+        let mut first = true;
         copy_and_compare(
             &src.db,
             w,
             &what,
-            || {},
+            || {
+                if std::mem::take(&mut first) {
+                    hooks::reach(hooks::Point::AfterFirstSegment, src_path);
+                }
+            },
             |w| {
                 let file = w.into_file().expect("a writer on a file");
                 Ok((

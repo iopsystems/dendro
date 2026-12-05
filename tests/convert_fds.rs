@@ -18,9 +18,10 @@ fn open_fds() -> usize {
     std::fs::read_dir("/dev/fd").unwrap().count()
 }
 
-/// 1000 `sniff`s, 1000 conversion-cache hits and 2 refused
-/// `ArchiveMut::open`s of a file, first while a conversion of it is paused
-/// after its first segment, then with nothing reading it. Keeping every
+/// 1000 `sniff`s and 2 refused `ArchiveMut::open`s of a file while a
+/// conversion of it is paused after its first segment leave at most two
+/// more descriptors open, and the conversion's end closes them; afterwards
+/// 1000 conversion-cache hits on another file leave none. Keeping every
 /// descriptor until no open of the file is counted turns this red: the
 /// sniffs alone leave 1000 descriptors open.
 #[test]

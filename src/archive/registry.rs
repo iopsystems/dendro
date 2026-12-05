@@ -19,7 +19,9 @@
 //! reused by later calls) and closed when the last reader leaves; with no
 //! reader it is closed at once, and a reader that starts meanwhile waits for
 //! that close before its SQLite open. So no dendro close releases a
-//! reader's lock, and at most two descriptors per file stay open.
+//! reader's lock, and two descriptors per file stay open, plus one for each
+//! opener that opened its mode's first descriptor at the same moment as
+//! another.
 //!
 //! What this cannot see: descriptors that code other than this dendro opens
 //! on the file, and a dendro open whose path is retargeted between its
@@ -59,6 +61,9 @@ mod table {
         /// The read-only and the read-write descriptor kept while there
         /// are readers.
         pub(super) kept: [Option<std::fs::File>; 2],
+        /// Descriptors two openers opened at once for one mode while there
+        /// were readers, kept with `kept`.
+        pub(super) extra: Vec<std::fs::File>,
     }
 
     pub(super) struct Table {
@@ -80,7 +85,10 @@ mod table {
 
     /// Drop an entry that no longer counts anything.
     pub(super) fn tidy(map: &mut HashMap<Key, Entry>, key: Key) {
-        if map.get(&key).is_some_and(|e| e.count == 0 && !e.converting) {
+        if map
+            .get(&key)
+            .is_some_and(|e| e.count == 0 && !e.converting && e.readers == 0 && e.transient == 0)
+        {
             map.remove(&key);
         }
     }
@@ -124,12 +132,14 @@ impl Drop for Counted {
     allow(dead_code)
 )]
 #[must_use]
-pub(crate) struct Reading {
+pub(crate) struct Reading<'a> {
     #[cfg(unix)]
     key: Option<table::Key>,
+    /// Borrows the [`Counted`] it was taken from, so it drops first.
+    _counted: std::marker::PhantomData<&'a Counted>,
 }
 
-impl Drop for Reading {
+impl Drop for Reading<'_> {
     fn drop(&mut self) {
         #[cfg(unix)]
         if let Some(key) = self.key {
@@ -141,6 +151,7 @@ impl Drop for Reading {
                     // Closed under the table's lock, so that no reader can
                     // start and take a SQLite lock before they are closed.
                     e.kept = [None, None];
+                    e.extra.clear();
                 }
             }
             drop(map);
@@ -160,11 +171,14 @@ impl Counted {
     /// Mark a SQLite read connection about to be opened on the file, until
     /// the guard drops, which must be after the connection closes. Waits
     /// for openers with a descriptor they are about to close.
-    pub(crate) fn reading(&self) -> Reading {
+    pub(crate) fn reading(&self) -> Reading<'_> {
         #[cfg(unix)]
         {
             let Some(key) = self.key else {
-                return Reading { key: None };
+                return Reading {
+                    key: None,
+                    _counted: std::marker::PhantomData,
+                };
             };
             let t = table::get();
             let map = table::lock(t);
@@ -173,18 +187,24 @@ impl Counted {
                 .wait_while(map, |m| m.get(&key).is_some_and(|e| e.transient > 0))
                 .unwrap_or_else(|p| p.into_inner());
             map.entry(key).or_default().readers += 1;
-            Reading { key: Some(key) }
+            Reading {
+                key: Some(key),
+                _counted: std::marker::PhantomData,
+            }
         }
         #[cfg(not(unix))]
-        Reading {}
+        Reading {
+            _counted: std::marker::PhantomData,
+        }
     }
 
     /// Run `f` on a descriptor on the file, opened by `open` (read-write
     /// when `write`). While the file has a reader, the descriptor is the
-    /// one kept for that mode, opened by `open` if there is none yet, and
-    /// `f` runs under the table's lock; it stays open until the last
-    /// reader leaves, since closing it would release the reader's SQLite
-    /// lock (FORMAT-v6.md §14.3, "In the same process"). Otherwise the
+    /// one kept for that mode, opened by `open` (without the table's lock)
+    /// if there is none yet, and `f` runs under the table's lock; it stays
+    /// open until the last reader leaves, since closing it would release
+    /// the reader's SQLite lock (FORMAT-v6.md §14.3, "In the same
+    /// process"). Otherwise the
     /// descriptor is closed after `f`. `f` reads with positioned reads, as
     /// a kept descriptor is shared.
     pub(crate) fn with_file<R>(
@@ -198,12 +218,30 @@ impl Counted {
             let t = table::get();
             let mut map = table::lock(t);
             let e = map.entry(key).or_default();
+            let i = usize::from(write);
             if e.readers > 0 {
-                let slot = &mut e.kept[usize::from(write)];
-                if slot.is_none() {
-                    *slot = Some(open()?);
+                if let Some(file) = &e.kept[i] {
+                    return Ok(f(file));
                 }
-                return Ok(f(slot.as_ref().expect("filled above")));
+                // Opened without the table's lock, which a stalled open
+                // would otherwise hold for every file in the process.
+                drop(map);
+                let file = open()?;
+                let mut map = table::lock(t);
+                let e = map.entry(key).or_default();
+                let r = f(&file);
+                if e.readers == 0 {
+                    // The last reader left meanwhile; closed under the
+                    // lock, before any new reader can count itself.
+                    drop(file);
+                } else if e.kept[i].is_none() {
+                    e.kept[i] = Some(file);
+                } else {
+                    // Another opener kept one first; this one cannot be
+                    // closed while there is a reader.
+                    e.extra.push(file);
+                }
+                return Ok(r);
             }
             e.transient += 1;
             drop(map);

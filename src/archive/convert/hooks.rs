@@ -17,8 +17,8 @@ pub enum Point {
     /// An in-place conversion after step 5: the copy is written and
     /// compared, and the source is not yet stamped.
     AfterStep5,
-    /// An `Archive::open` conversion, or an in-place conversion's step 5,
-    /// after it copied its first segment.
+    /// An `Archive::open` conversion, `rewrite::copy_forward`'s copy, or an
+    /// in-place conversion's step 5, after it copied its first segment.
     AfterFirstSegment,
 }
 
