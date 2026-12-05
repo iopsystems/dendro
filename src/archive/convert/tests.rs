@@ -561,3 +561,21 @@ fn the_in_place_copy_is_owner_only_until_it_is_complete() {
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o644);
 }
+
+/// The cache reuses a copy only for an open that names the directory the
+/// copy is in.
+#[cfg(all(unix, feature = "test-support"))]
+#[test]
+fn the_cache_reuses_a_copy_only_in_the_directory_it_was_written_to() {
+    use crate::archive::test_hooks::conversions;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.dendro");
+    v5_file(&path);
+    let (x, y) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let start = conversions(&path);
+    drop(Archive::open_converting_in(&path, x.path()).unwrap());
+    drop(Archive::open_converting_in(&path, x.path()).unwrap());
+    assert_eq!(conversions(&path) - start, 1, "the second open in x");
+    drop(Archive::open_converting_in(&path, y.path()).unwrap());
+    assert_eq!(conversions(&path) - start, 2, "the open in y");
+}

@@ -466,7 +466,7 @@ pub(crate) fn open_bytes(bytes: Vec<u8>, version: i64) -> Result<Archive> {
 pub(crate) fn open_path(path: &Path, version: i64, dir: Option<&Path>) -> Result<Option<Archive>> {
     let what = path.display().to_string();
     let counted = super::registry::enter(path)?;
-    let observed = cache::observe(path);
+    let observed = cache::observe(path).map(|k| k.in_dir(dir));
     if let Some(key) = &observed {
         if let Some(file) = cache::lookup(key) {
             return Ok(Some(Archive::reader_of_file(what, file, Some(version))?));
@@ -493,8 +493,7 @@ pub(crate) fn open_path(path: &Path, version: i64, dir: Option<&Path>) -> Result
         }
         Err(e) => return Err(e),
     };
-    let dir = dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
-    let (file, name) = temp::create(&dir)?;
+    let (file, name) = temp::create(&dir.map_or_else(std::env::temp_dir, Path::to_path_buf))?;
     let w = LogWriter::create_on(file, &name, Faults::none(), false)?;
     let mut first = true;
     let (db, file) = copy_and_compare(
@@ -524,7 +523,7 @@ pub(crate) fn open_path(path: &Path, version: i64, dir: Option<&Path>) -> Result
     if let Some(key) = observed {
         // Cached only when nothing changed while the copy was made
         // (FORMAT-v6.md §14.3).
-        if cache::observe(path).as_ref() == Some(&key) {
+        if cache::observe(path).map(|k| k.in_dir(dir)).as_ref() == Some(&key) {
             cache::insert(key, file);
         }
     }

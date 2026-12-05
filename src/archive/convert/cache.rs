@@ -5,7 +5,14 @@
 //! The key is the file's `(st_dev, st_ino)` and the size, `st_mtime` and
 //! `st_ctime` in nanoseconds of the file, `<resolved>-wal` and
 //! `<resolved>-journal`, an empty or absent sidecar counting as absent.
-//! It is observed before the source's SQLite open, and the entry is kept
+//! It also holds the first 100 bytes of the file, whose change counter
+//! (bytes 24 to 27) a rollback-journal commit increments, and the first 32
+//! bytes of `-wal`, whose salts change when a writer restarts the WAL. On a
+//! filesystem whose timestamps are coarser than the interval between two
+//! commits, those catch a commit that leaves every size and time as it was.
+//! The directory the copy is in is part of the key, so
+//! `Archive::open_converting_in` reuses only a copy in the directory it
+//! names. It is observed before the source's SQLite open, and the entry is kept
 //! only when a second observation after the connection closes equals it.
 //! At most four copies are kept, least recently used evicted first. An
 //! entry holds a descriptor on its unlinked copy; each handle reads through
@@ -24,6 +31,19 @@ const ENTRIES: usize = 4;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Key {
     stamps: [Option<Stamp>; 3],
+    /// The file's first 100 bytes and `-wal`'s first 32, as far as each
+    /// file holds them.
+    heads: [Vec<u8>; 2],
+    /// The directory the copy is in: `None` for [`std::env::temp_dir`].
+    dir: Option<std::path::PathBuf>,
+}
+
+impl Key {
+    /// The key of a copy written to `dir` (`None` for the default).
+    pub(super) fn in_dir(mut self, dir: Option<&Path>) -> Key {
+        self.dir = dir.map(Path::to_path_buf);
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,8 +79,20 @@ pub(super) fn observe(path: &Path) -> Option<Key> {
             // creates an empty `-wal` beside a file that had none.
             stamp(Path::new(&p)).filter(|s| s.size > 0)
         };
+        let wal = sidecar("-wal");
+        let mut wal_path = resolved.as_os_str().to_os_string();
+        wal_path.push("-wal");
         Some(Key {
-            stamps: [Some(file), sidecar("-wal"), sidecar("-journal")],
+            stamps: [Some(file), wal, sidecar("-journal")],
+            heads: [
+                head(&resolved, 100)?,
+                if wal.is_some() {
+                    head(Path::new(&wal_path), 32).unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
+            ],
+            dir: None,
         })
     }
     #[cfg(not(unix))]
@@ -68,6 +100,19 @@ pub(super) fn observe(path: &Path) -> Option<Key> {
         let _ = path;
         None
     }
+}
+
+/// Up to the first `n` bytes of the file at `path`.
+#[cfg(unix)]
+fn head(path: &Path, n: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(n)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(buf)
 }
 
 #[cfg(unix)]
@@ -227,4 +272,45 @@ pub(super) fn begin(key: &Key) -> Inflight {
 pub fn clear_conversion_cache() {
     #[cfg(unix)]
     imp::clear();
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::observe;
+
+    /// A rollback-journal commit changes the file's head, and a writer
+    /// that restarts the WAL changes `-wal`'s head, whatever the sizes and
+    /// times do.
+    #[test]
+    fn the_key_holds_the_change_counter_and_the_wal_salts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v5.dendro");
+        super::super::tests::v5_file(&path);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        let before = observe(&path).unwrap();
+        conn.execute("UPDATE sources SET heartbeat = 9 WHERE id = 2", [])
+            .unwrap();
+        let after = observe(&path).unwrap();
+        assert_ne!(before.heads[0][24..28], after.heads[0][24..28]);
+
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        conn.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+        conn.execute("UPDATE sources SET heartbeat = 10 WHERE id = 2", [])
+            .unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+            .unwrap();
+        let before = observe(&path).unwrap();
+        conn.execute("UPDATE sources SET heartbeat = 11 WHERE id = 2", [])
+            .unwrap();
+        let after = observe(&path).unwrap();
+        assert_eq!(before.heads[1].len(), 32);
+        assert_ne!(before.heads[1], after.heads[1]);
+    }
 }

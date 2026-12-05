@@ -567,7 +567,8 @@ impl Archive {
 
     /// [`open`](Self::open), with a v4 or v5 file's copy written to
     /// `temp_dir` rather than [`std::env::temp_dir`] (FORMAT-v6.md §14.3).
-    /// A v6 file opens as with `open`.
+    /// The conversion cache reuses only a copy an earlier call made in the
+    /// same `temp_dir`. A v6 file opens as with `open`.
     #[cfg(feature = "read-v5")]
     pub fn open_converting_in(path: &Path, temp_dir: &Path) -> Result<Self> {
         if let Format::Older(v) = format_of(sniff(path)?)? {
