@@ -257,8 +257,9 @@ pub(crate) fn is_file_at(file: &File, path: &Path) -> io::Result<bool> {
 /// and everything is left, as it is when `-lock` is not a regular file.
 /// Failures are ignored; the next writer's open tries again.
 ///
-/// `file` is the writer's locked descriptor; nothing is removed unless the
-/// resolved path still names it, so a symlink retargeted since the
+/// `file` is the writer's locked descriptor; on unix nothing is removed
+/// unless the resolved path still names it (elsewhere [`is_file_at`]
+/// reports a match), so a symlink retargeted since the
 /// writer's identity check cannot point the removal at another file.
 pub(crate) fn remove_v5_sidecars(path: &Path, file: &File) {
     let Ok(resolved) = std::fs::canonicalize(path) else {

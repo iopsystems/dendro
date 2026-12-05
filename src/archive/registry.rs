@@ -230,19 +230,24 @@ impl Counted {
                 let file = open()?;
                 let mut map = table::lock(t);
                 let e = map.entry(key).or_default();
-                let r = f(&file);
                 if e.readers == 0 {
                     // The last reader left meanwhile; closed under the
                     // lock, before any new reader can count itself.
+                    let r = f(&file);
                     drop(file);
-                } else if e.kept[i].is_none() {
-                    e.kept[i] = Some(file);
+                    return Ok(r);
+                }
+                // Stored before `f` runs, so that a panic in `f` cannot
+                // close it while there is a reader.
+                let kept = if e.kept[i].is_none() {
+                    e.kept[i].insert(file)
                 } else {
                     // Another opener kept one first; this one cannot be
                     // closed while there is a reader.
                     e.extra.push(file);
-                }
-                return Ok(r);
+                    e.extra.last().expect("pushed above")
+                };
+                return Ok(f(kept));
             }
             e.transient += 1;
             drop(map);

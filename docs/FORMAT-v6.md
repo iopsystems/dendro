@@ -1841,8 +1841,8 @@ writer's open removes them (§8.1).
   check and step 2 sniff opened on the source before it waits for the
   count to reach zero (while an `Archive::open` conversion or a
   `rewrite::copy_forward` reads the file, they stay in the entry until it
-  ends, and the converter waits for the reader's count, up to 5 s, and is
-  otherwise refused); it keeps the `-lock` descriptor until step 8. The
+  ends, and the converter waits up to 5 s for the reader's count to reach
+  zero, then is refused); it keeps the `-lock` descriptor until step 8. The
   count is per open descriptor, not per call, so a converting
   `ArchiveMut::open` holds none while it waits.
 
