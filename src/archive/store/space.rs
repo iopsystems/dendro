@@ -72,7 +72,7 @@ impl ArchiveMut {
     /// that fails, so no later commit is reported durable until the rename
     /// is. Until then a power loss may bring back the old file at `<path>`,
     /// which holds the archive as it was when the rebase started. Check
-    /// [`file_uuid`](Self::file_uuid) to tell this error from one before the
+    /// [`file_uuid`](crate::archive::Archive::file_uuid) to tell this error from one before the
     /// rename. A failed `Superseded` append to the old file is not
     /// reported: readers of the old file move to the new one when they see
     /// the path name another file.
