@@ -1,6 +1,7 @@
 //! Dense copies of a view: `snapshot_into` and `serialize` (FORMAT-v6.md
 //! §11.2). The copy holds the view's content in commits of at most 64 MiB
-//! of blobs each, then an `Index` and `Closed`.
+//! of blobs each, live rows and caller rows before segments, then an
+//! `Index` and `Closed`.
 
 use std::path::{Path, PathBuf};
 
@@ -104,35 +105,6 @@ fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
                 }
             }
             for (&stid, st) in &s.streams {
-                for (&seq, g) in &st.segments {
-                    let seg = |c: &Catalog| {
-                        c.sources
-                            .get(&sid)
-                            .and_then(|s| s.streams.get(&stid))
-                            .and_then(|st| st.segments.get(&seq))
-                            .cloned()
-                    };
-                    let data = db.blob_at(g.data, |c| seg(c).map(|g| g.data))?;
-                    let index = match g.index {
-                        Some(r) => Some(db.blob_at(r, |c| seg(c).and_then(|g| g.index))?),
-                        None => None,
-                    };
-                    let n = data.len() + index.as_ref().map_or(0, Vec::len);
-                    b.push(
-                        Op::Segment(SegmentOp {
-                            source_id: sid,
-                            stream_id: stid,
-                            seq,
-                            rows: g.rows,
-                            first_ts: g.first_ts,
-                            last_ts: g.last_ts,
-                            dropped_leading: g.dropped_leading,
-                            data,
-                            index,
-                        }),
-                        n,
-                    )?;
-                }
                 let newest = st.segments.values().map(|g| g.last_ts).max();
                 if let Some(f) = st.wal_floor {
                     if newest.is_none_or(|n| f > n) {
@@ -190,6 +162,44 @@ fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
                             name: name.clone(),
                             rows,
                         },
+                        n,
+                    )?;
+                }
+            }
+        }
+        // Segments after every source's live rows and caller rows (§11.2):
+        // a seal followed by an index can punch tick records under a live
+        // archive within seconds, segments only retention and compaction
+        // punch. A segment's `last_ts` is below every live row of its
+        // stream, so committing it after them retires none.
+        for (&sid, s) in &catalog.sources {
+            for (&stid, st) in &s.streams {
+                for (&seq, g) in &st.segments {
+                    let seg = |c: &Catalog| {
+                        c.sources
+                            .get(&sid)
+                            .and_then(|s| s.streams.get(&stid))
+                            .and_then(|st| st.segments.get(&seq))
+                            .cloned()
+                    };
+                    let data = db.blob_at(g.data, |c| seg(c).map(|g| g.data))?;
+                    let index = match g.index {
+                        Some(r) => Some(db.blob_at(r, |c| seg(c).and_then(|g| g.index))?),
+                        None => None,
+                    };
+                    let n = data.len() + index.as_ref().map_or(0, Vec::len);
+                    b.push(
+                        Op::Segment(SegmentOp {
+                            source_id: sid,
+                            stream_id: stid,
+                            seq,
+                            rows: g.rows,
+                            first_ts: g.first_ts,
+                            last_ts: g.last_ts,
+                            dropped_leading: g.dropped_leading,
+                            data,
+                            index,
+                        }),
                         n,
                     )?;
                 }
