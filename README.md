@@ -321,6 +321,7 @@ A version 4 or 5 archive (a SQLite file) is refused by every open with
 |---|---|---|
 | `archive` | on | The archive container and everything that reads or writes it: `archive::{Archive, ArchiveMut, ...}`, `read`, `rewrite`, `segment`, `replicate::ArchivePublisher`. Off, the crate is the replication wire (`replicate::{Frame, wire}`, `keys`, `seal`, `archive::{WalRow, SegmentMeta}`) and has no dependencies. |
 | `write` | on | The writer thread. Implies `archive`. Off with `archive` on, the crate is a reader, which is the configuration that compiles for `wasm32-unknown-unknown`: `std::thread::spawn` builds for wasm32 and then panics at runtime. |
+| `wasm-js` | off | For a `wasm32-unknown-unknown` build that writes archives in a browser or Node.js. File and source uuids come from `crypto.getRandomValues` and wall-clock times from `Date.now()`, through wasm-bindgen; no `RUSTFLAGS` are needed. Implies `archive`. Without it on that target, uuids repeat between runs and wall-clock times are 0. No effect on other targets. |
 | `test-support` | off | Test-only accessors that downstream crates' tests need. |
 
 To check the reader and wire builds against wasm32, run `./scripts/check-wasm.sh`. It is

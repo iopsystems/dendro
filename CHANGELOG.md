@@ -72,9 +72,15 @@ cannot reach a failed release any other way.
 - `Archive::verify` with `Depth::Quick` checks every blob a read can return
   against its CRC and the records from the newest index on; `Depth::Full`
   also checks every record from the header on.
-- `Archive::mint_uuid` on `wasm32-unknown-unknown` returns values that
-  repeat between runs of one build, and `serialize` and `snapshot_into`
-  panic there in `SystemTime::now` (FORMAT-v6.md §12.4).
+- New `wasm-js` feature, off by default: on `wasm32-unknown-unknown`,
+  file and source uuids come from `crypto.getRandomValues` and wall-clock
+  times from `Date.now()`, through wasm-bindgen, with no `RUSTFLAGS`. A
+  browser build that writes archives (`ArchiveMut::create_in_memory`,
+  `serialize`) enables it. Without it on that target, `create_in_memory`
+  and `serialize` work, uuids (including `Archive::mint_uuid`'s) repeat
+  between runs of one build, and the header's and documents'
+  `created_wall_ns` and the publisher's `SourceUpdate` `ts` are 0
+  (FORMAT-v6.md §12.4). It has no effect on other targets.
 - A reader takes no lock and writes nothing, so a writer can open an
   archive that is being read. A second writer is still refused with
   `Error::InUse`.

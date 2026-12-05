@@ -116,6 +116,15 @@ set -- cargo rustc --no-default-features --features archive --target wasm32-unkn
 echo "+ $*"
 "$@"
 
+# The in-memory writer a browser build uses, with its random source and
+# clock (the `wasm-js` feature), checked and linked.
+set -- cargo check --no-default-features --features archive,wasm-js --target wasm32-unknown-unknown
+echo "+ $*"
+"$@"
+set -- cargo rustc --no-default-features --features archive,wasm-js --target wasm32-unknown-unknown --lib --crate-type cdylib
+echo "+ $*"
+"$@"
+
 # The wire alone, which a producer serving frames compiles.
 set -- cargo check --no-default-features --target wasm32-unknown-unknown
 echo "+ $*"

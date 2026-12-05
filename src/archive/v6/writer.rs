@@ -4,7 +4,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use super::catalog::Catalog;
 use super::codec::FileId;
@@ -64,27 +64,33 @@ pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     Ok(b)
 }
 
-/// On `wasm32-unknown-unknown` there is no OS random source this crate can
-/// reach without the final binary choosing a getrandom backend, which this
-/// crate leaves to the binary. These bytes come from `RandomState` keys and
-/// a counter. std on that target seeds the keys from the address of a stack
-/// local and of a heap allocation (`std/src/sys/random/unsupported.rs`),
-/// which are the same in every run of one build that reaches its first
-/// `RandomState::new` by the same path. So the bytes are distinct within a
-/// run and the sequence repeats from run to run: two browser sessions of
-/// one build mint the same uuids in the same order.
-///
-/// No image written on that target can carry them today: the in-memory
-/// writer reads the wall clock for the header's `created_wall_ns`, and
-/// `SystemTime::now` panics on that target (`std/src/sys/time/
-/// unsupported.rs`), so `Archive::serialize` and `snapshot_into` panic
-/// there. [`Archive::mint_uuid`](crate::archive::Archive::mint_uuid) does
-/// return these values. If a later build writes images on that target, two
-/// sessions' images would share `file_uuid`, `lineage_uuid` and source
-/// uuids: a consumer that reopens by lineage would accept one for the
-/// other, and a copy that matches sources by uuid would treat distinct
-/// sources as one.
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+/// `N` bytes from the browser's or Node.js's `crypto.getRandomValues`,
+/// through getrandom 0.2's `js` backend (the `wasm-js` feature).
+#[cfg(all(target_family = "wasm", target_os = "unknown", feature = "wasm-js"))]
+pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N]> {
+    let mut b = [0u8; N];
+    getrandom_js::getrandom(&mut b)
+        .map_err(|e| Error::Message(format!("crypto.getRandomValues failed: {e}")))?;
+    Ok(b)
+}
+
+/// On `wasm32-unknown-unknown` without the `wasm-js` feature there is no
+/// random source this crate can reach. These bytes come from `RandomState`
+/// keys and a counter. std on that target seeds the keys from the address
+/// of a stack local and of a heap allocation
+/// (`std/src/sys/random/unsupported.rs`), which are the same in every run
+/// of one build that reaches its first `RandomState::new` by the same path.
+/// So the bytes are distinct within a run and the sequence repeats from run
+/// to run: two browser sessions of one build mint the same uuids in the
+/// same order, and their images share `file_uuid`, `lineage_uuid` and
+/// source uuids. A consumer that reopens by lineage would accept one for
+/// the other, and a copy that matches sources by uuid would treat distinct
+/// sources as one. A browser build that writes archives enables `wasm-js`.
+#[cfg(all(
+    target_family = "wasm",
+    target_os = "unknown",
+    not(feature = "wasm-js")
+))]
 pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -100,10 +106,62 @@ pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     Ok(b)
 }
 
+/// The wall clock in nanoseconds since the Unix epoch.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub(crate) fn now_ns() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+}
+
+/// The wall clock from `Date.now()`, at millisecond resolution (the
+/// `wasm-js` feature). `SystemTime::now` panics on this target.
+#[cfg(all(target_family = "wasm", target_os = "unknown", feature = "wasm-js"))]
+pub(crate) fn now_ns() -> i64 {
+    ms_to_ns(js_sys::Date::now())
+}
+
+/// Without the `wasm-js` feature this target has no wall clock this crate
+/// can read (`SystemTime::now` panics, `std/src/sys/time/unsupported.rs`),
+/// so the times a writer stamps (the header's `created_wall_ns`, a
+/// document's `created_wall_ns`) are 0.
+#[cfg(all(
+    target_family = "wasm",
+    target_os = "unknown",
+    not(feature = "wasm-js")
+))]
+pub(crate) fn now_ns() -> i64 {
+    0
+}
+
+/// Milliseconds since the epoch, as `Date.now()` gives them, in
+/// nanoseconds; 0 for a value that is not finite.
+#[cfg_attr(
+    not(all(target_family = "wasm", target_os = "unknown", feature = "wasm-js")),
+    allow(dead_code)
+)]
+fn ms_to_ns(ms: f64) -> i64 {
+    if ms.is_finite() {
+        // `as` saturates at the i64 bounds.
+        (ms.trunc() as i64).saturating_mul(1_000_000)
+    } else {
+        0
+    }
+}
+
+/// `Instant::now`, or `None` on `wasm32-unknown-unknown`, where it panics.
+/// There the writer is in memory and a sync does nothing, so the full-sync
+/// timer has nothing to time.
+fn monotonic_now() -> Option<Instant> {
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    {
+        Some(Instant::now())
+    }
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    {
+        None
+    }
 }
 
 /// Where a writer's records go: a locked file, or a growable buffer for an
@@ -179,7 +237,7 @@ pub(crate) struct LogWriter {
     last_index_len: u64,
     since_index_records: u64,
     since_index_bytes: u64,
-    last_full_sync: Instant,
+    last_full_sync: Option<Instant>,
     /// A write or sync failed after `end`: the bytes there are not part of
     /// the log and are truncated before the next append.
     torn_tail: bool,
@@ -330,7 +388,7 @@ impl LogWriter {
             last_index_len: index_len,
             since_index_records: 0,
             since_index_bytes: 0,
-            last_full_sync: Instant::now(),
+            last_full_sync: monotonic_now(),
             unsynced: false,
             torn_tail: false,
             closed: false,
@@ -410,7 +468,7 @@ impl LogWriter {
             last_index_len: o.newest_index_len,
             since_index_records: o.since_index_records,
             since_index_bytes: o.since_index_bytes,
-            last_full_sync: Instant::now(),
+            last_full_sync: monotonic_now(),
             // The previous writer may have stopped before a full sync.
             unsynced: true,
             torn_tail: false,
@@ -473,7 +531,10 @@ impl LogWriter {
         if self.torn_tail {
             self.truncate_tail()?;
         }
-        let how = if self.last_full_sync.elapsed() >= DURABLE_INTERVAL {
+        let how = if self
+            .last_full_sync
+            .is_none_or(|t| t.elapsed() >= DURABLE_INTERVAL)
+        {
             Durability::Full
         } else {
             Durability::Commit
@@ -489,7 +550,7 @@ impl LogWriter {
             return Err(io(&self.path, "append to")(e));
         }
         if how == Durability::Full {
-            self.last_full_sync = Instant::now();
+            self.last_full_sync = monotonic_now();
             self.unsynced = false;
         } else {
             self.unsynced = true;
@@ -544,11 +605,15 @@ impl LogWriter {
     /// [`DURABLE_INTERVAL`] has passed (§7). The writer has no thread of its
     /// own; whatever drives it calls this at least that often.
     pub(crate) fn sync_if_due(&mut self) -> Result<()> {
-        if self.unsynced && self.last_full_sync.elapsed() >= DURABLE_INTERVAL {
+        if self.unsynced
+            && self
+                .last_full_sync
+                .is_none_or(|t| t.elapsed() >= DURABLE_INTERVAL)
+        {
             self.media
                 .sync(&self.faults, Durability::Full)
                 .map_err(io(&self.path, "sync"))?;
-            self.last_full_sync = Instant::now();
+            self.last_full_sync = monotonic_now();
             self.unsynced = false;
         }
         Ok(())
@@ -634,5 +699,34 @@ impl LogWriter {
         self.media
             .sync(&self.faults, Durability::Full)
             .map_err(io(&self.path, "sync"))
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    /// The `wasm-js` clock path's conversion of `Date.now()`, which this
+    /// host can run: whole milliseconds to nanoseconds, the fraction
+    /// dropped, and a value that is not finite as 0 rather than a panic.
+    #[test]
+    fn date_now_milliseconds_convert_to_nanoseconds() {
+        assert_eq!(ms_to_ns(1_700_000_000_123.0), 1_700_000_000_123_000_000);
+        assert_eq!(ms_to_ns(1.9), 1_000_000);
+        assert_eq!(ms_to_ns(f64::NAN), 0);
+        assert_eq!(ms_to_ns(f64::INFINITY), 0);
+        assert_eq!(ms_to_ns(1e300), i64::MAX);
+    }
+
+    /// The writer keeps no `Instant` where it cannot read one; a missing
+    /// reading counts as a full sync being due, which is harmless for the
+    /// in-memory writer that target uses.
+    #[test]
+    fn a_writer_with_no_monotonic_reading_syncs_when_asked() {
+        let mut w = LogWriter::create_in_memory("<m>", Faults::none()).unwrap();
+        w.last_full_sync = None;
+        w.unsynced = true;
+        w.sync_if_due().unwrap();
+        assert!(!w.unsynced);
     }
 }

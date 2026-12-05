@@ -571,10 +571,11 @@ impl Archive {
     /// from the OS random source. Public so a caller can name things the
     /// same way: a writer session, say.
     ///
-    /// On `wasm32-unknown-unknown` this crate has no OS random source; the
-    /// value is unique within the run, and the sequence repeats in every run
-    /// of the same build. Do not use it there as an identity that must
-    /// differ between sessions.
+    /// On `wasm32-unknown-unknown` the value comes from
+    /// `crypto.getRandomValues` when the `wasm-js` feature is on. Without it
+    /// the value is unique within the run, and the sequence repeats in every
+    /// run of the same build, so do not use it there as an identity that
+    /// must differ between sessions.
     pub fn mint_uuid(&self) -> Result<String> {
         mint_uuid()
     }
