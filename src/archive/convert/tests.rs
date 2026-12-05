@@ -440,3 +440,87 @@ fn a_hot_journal_is_refused_by_a_read_and_rolled_back_by_a_writing_open() {
     assert_eq!(sniff(&hot).unwrap(), Sniff::Stamped { version: 6 });
     assert_eq!(contents!(&Archive::open(&hot).unwrap()), want);
 }
+
+/// `compare` refuses a copy that differs from the source in any one of the
+/// things it checks. Each case copies a fresh v5 file into memory, changes
+/// one row of the source with SQL, and compares the changed source with the
+/// unchanged copy.
+#[test]
+fn compare_refuses_a_copy_that_differs_from_the_source() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "UPDATE sources SET heartbeat = 8 WHERE heartbeat = 7",
+            "source 2",
+        ),
+        ("UPDATE clock_offsets SET offset_ns = 18", "clock offsets"),
+        ("UPDATE bounds SET ts = 41", "bounds"),
+        (
+            "UPDATE segments SET rows = 4 WHERE seq = 0",
+            "the segments of cpu",
+        ),
+        (
+            "UPDATE segment_indexes SET bytes = x'00'",
+            "the segment indexes of cpu",
+        ),
+        (
+            "UPDATE segments SET bytes = x'00' WHERE seq = 1",
+            "segment 1 of cpu",
+        ),
+        (
+            "UPDATE wal SET row = x'00' WHERE ts = 7",
+            "the live rows of cpu",
+        ),
+        (
+            "UPDATE caller_rows SET blob = x'00' WHERE ts = 9",
+            "the caller rows of events",
+        ),
+        (
+            "UPDATE caller_rows SET stream = 'other' WHERE ts = 9",
+            "caller-row names",
+        ),
+        (
+            "UPDATE documents SET body = '{\"x\":3}' WHERE body = '{\"x\":2}'",
+            "the documents",
+        ),
+        ("", ""),
+    ];
+    for (sql, detail) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v5.dendro");
+        v5_file(&path);
+        let (copy, ids) = {
+            let src = sqlite::Archive::open_for_copy(&path, None).unwrap();
+            let mut w = crate::archive::v6::writer::LogWriter::create_in_memory(
+                "<m>",
+                crate::archive::v6::fault::Faults::none(),
+            )
+            .unwrap();
+            let ids = src
+                .read_snapshot(|s| super::copy(s, &mut w, || {}))
+                .unwrap();
+            w.close_in_place().unwrap();
+            let image = w.into_memory().unwrap();
+            (
+                Archive::reader_of_bytes("<m>".into(), image, Some(5)).unwrap(),
+                ids,
+            )
+        };
+        if !sql.is_empty() {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            assert_eq!(conn.execute(sql, []).unwrap(), 1, "{sql}");
+        }
+        let src = sqlite::Archive::open_for_copy(&path, None).unwrap();
+        let got = src.read_snapshot(|s| super::compare(s, &copy, &ids, "f"));
+        if sql.is_empty() {
+            got.unwrap();
+            continue;
+        }
+        match got {
+            Err(Error::Message(m)) => assert!(
+                m.contains("the copy differs from the source") && m.contains(detail),
+                "{sql}: {m}"
+            ),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+}
