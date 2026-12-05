@@ -524,3 +524,40 @@ fn compare_refuses_a_copy_that_differs_from_the_source() {
         }
     }
 }
+
+/// The in-place copy is readable only by its owner while it is written,
+/// whatever the umask; it takes the source's mode only once it is complete
+/// (FORMAT-v6.md §14.3 step 5).
+#[cfg(all(unix, feature = "test-support"))]
+#[test]
+fn the_in_place_copy_is_owner_only_until_it_is_complete() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.dendro");
+    v5_file(&path);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (d, s) = (dir.path().to_path_buf(), seen.clone());
+    let key = std::fs::canonicalize(&path).unwrap();
+    crate::archive::test_hooks::set(
+        crate::archive::test_hooks::Point::AfterFirstSegment,
+        &key,
+        move |_: &Path| {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let e = e.unwrap();
+                if e.file_name().to_string_lossy().contains(".dendro-convert-") {
+                    let mode = e.metadata().unwrap().permissions().mode() & 0o777;
+                    s.lock().unwrap().push(mode);
+                }
+            }
+        },
+    );
+    let db = ArchiveMut::open(&path);
+    crate::archive::test_hooks::clear(&key);
+    drop(db.unwrap());
+    assert_eq!(*seen.lock().unwrap(), vec![0o600]);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+}

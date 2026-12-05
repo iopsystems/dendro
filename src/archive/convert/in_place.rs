@@ -88,12 +88,16 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
     // Step 5.
     let tmp = temp::sibling(&resolved, TEMP_TAG)?;
     let result = (|| {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(io(&tmp, "create"))?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        // Owner-only until `give_ownership` copies the source's mode, so
+        // a source other users cannot read is not readable through its copy.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&tmp).map_err(io(&tmp, "create"))?;
         if !sys::try_lock(&file).map_err(io(&tmp, "lock"))? {
             return Err(Error::InUse {
                 what: tmp.display().to_string(),
@@ -102,11 +106,16 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
         let ours = file.try_clone().map_err(io(&tmp, "reopen"))?;
         let w = LogWriter::create_on(file, &tmp, faults.clone(), true)?;
         let what = path.display().to_string();
+        let mut first = true;
         super::copy_and_compare(
             &db,
             w,
             &what,
-            || {},
+            || {
+                if std::mem::take(&mut first) {
+                    hooks::reach(Point::AfterFirstSegment, path);
+                }
+            },
             |w| {
                 let file = w.into_file().expect("a writer on a file");
                 Ok((Archive::reader_of_file(what.clone(), file, None)?, ()))
