@@ -141,8 +141,9 @@ fn an_older_schema_is_refused_by_every_open_and_says_why() {
             match (version, result) {
                 (3, Err(Error::UnsupportedSchema { found: 3, .. })) => {}
                 #[cfg(feature = "read-v5")]
-                (4 | 5, Err(e)) => {
-                    assert!(!matches!(e, Error::NotYetOnV6 { .. }), "v{version}: {e}")
+                // The copy-forward's first query finds no `sources` table.
+                (4 | 5, Err(Error::Sqlite { context, .. })) => {
+                    assert_eq!(context, "failed to query sources", "v{version}")
                 }
                 #[cfg(not(feature = "read-v5"))]
                 (4 | 5, Err(Error::UnsupportedSchema { found, .. })) => {
