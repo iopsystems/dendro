@@ -94,10 +94,28 @@ cannot reach a failed release any other way.
   the archive, which keeps its `lineage_uuid` and gets a new `file_uuid`.
   A symlinked path is resolved first; a file with a second hard link, or a
   path that no longer names the file the handle writes, is not rebased.
-  The copy checks a 5 s deadline between its commits; past it, the rebase
-  is abandoned, the temporary file removed, and the archive closes as it
-  was (§10.6). `rewrite::compact` rebases after merging, so
+  An archive with more than 256 MiB of live bytes is not rebased at
+  close. The copy checks a 5 s deadline before each of its commits; past
+  it, the rebase is abandoned, the temporary file removed, and the archive
+  closes as it was (§10.6). The index, syncs, rename and directory sync
+  after the copy do not check the deadline, so a drop has no hard time
+  bound. `rewrite::compact` rebases after merging, so
   the file shrinks; `compact_stream` frees blocks and keeps the length.
+- A rebase, at close or on request, replaces the archive's inode. A
+  caller holding a descriptor or an inotify watch on the archive, or
+  comparing file identity, sees a different file afterwards;
+  a check that a reopened path is the same archive compares
+  `Archive::lineage_uuid`, not the inode. The new file gets the old
+  one's mode bits, and its owner and group only where `fchown` permits;
+  extended attributes and ACLs are not copied.
+- Readers must be upgraded with writers. A reader built from main before
+  the rebase existed (a234042) has no code to follow a rebase: it stays on
+  the replaced file, which ends in a `Superseded` record, and sees no
+  commit made after the rebase.
+- A writer's open (`ArchiveMut::open`, `Writer::open`) reads the head,
+  meta and tail of every record from the header on, to find the dead
+  records a killed writer did not punch (FORMAT-v6.md §8.1), so its time
+  grows with the file.
 - `Writer::create_checkpointing_every`, `Writer::open_checkpointing_every`
   and `writer::CHECKPOINT_INTERVAL` set how often an idle writer checks for
   a due full sync (`F_FULLFSYNC` on macOS). A full sync runs at most once
@@ -160,7 +178,10 @@ cannot reach a failed release any other way.
   is `PermissionDenied`, `ReadOnlyFilesystem`, `Unsupported` or `NotFound`.
 - `Archive::lineage_uuid`, `Archive::file_uuid`, `Archive::refresh`,
   `Archive::snapshot_into` and `Archive::stream_bound`. A reader whose file
-  a rebase replaced reopens the path at its next refresh.
+  a rebase replaced reopens the path at its next refresh. It moves when
+  the old file ends in `Superseded`, or when the path names a file with
+  another device and inode (a rebase that stopped before writing
+  `Superseded`), and only to a file with the same `lineage_uuid`.
 - `ArchiveMut::rebase`, the dense rewrite of FORMAT-v6.md §10.6 on
   request; `ArchiveMut::reclaim`, which writes an index so dead records
   are punched now; and `ArchiveMut::space_stats` with `SpaceStats`: the
