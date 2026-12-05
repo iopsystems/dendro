@@ -342,8 +342,9 @@ fn a_failed_append_is_not_in_the_log_and_the_next_one_is() {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
     LogWriter::create(&path, Faults::none()).unwrap();
-    // Open: no counted call. The first commit's write, then its sync.
-    for fault in [Fault::Fail { at: 1 }, Fault::Fail { at: 2 }] {
+    // Open: one counted call, its sync. The first commit's write, then its
+    // sync.
+    for fault in [Fault::Fail { at: 2 }, Fault::Fail { at: 3 }] {
         let mut w = LogWriter::open(&path, Faults::new(fault)).unwrap();
         let before = w.catalog().clone();
         let next = before.next_source_id;

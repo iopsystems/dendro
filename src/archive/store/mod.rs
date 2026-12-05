@@ -19,9 +19,9 @@ use std::path::Path;
 use super::types::*;
 use super::v6::catalog::{CallerRun, Catalog, Source, Stream};
 use super::v6::codec::Ref;
-use super::v6::io::ReadAt;
+use super::v6::io::{Capped, ReadAt};
 use super::v6::log::{self, Opened};
-use super::v6::ops::{decode_commit, Op};
+use super::v6::ops::{decode_commit, CommitMeta, Op};
 use super::v6::record::{read_framed, HeaderMeta, Kind, MAGIC, TAIL_LEN};
 use super::v6::writer::LogWriter;
 use super::{SegmentMeta, WalRow};
@@ -158,6 +158,63 @@ pub(super) struct LastRecord {
     tail: [u8; 12],
 }
 
+/// Bring `view` forward to what the file holds now (FORMAT-v6.md §12.1):
+/// apply the records appended since, or, when the view's last record is no
+/// longer at its offset, open the file again from its newest index. With
+/// `synced`, only records a writer's sync has covered.
+fn refresh_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()> {
+    let len = io.len_now().map_err(|e| read_failed(what, e))?;
+    // A writer whose append failed truncates and writes its next record
+    // at the same offset and number (§2.4), so an unchanged length does
+    // not mean an unchanged view. One 12-byte read of the last record's
+    // tail tells them apart.
+    if len == view.end && read_tail(io, view.end).is_ok_and(|t| t == view.last_tail) {
+        return Ok(());
+    }
+    let still_there = len > view.end
+        && read_tail(io, view.end).is_ok_and(|t| t == view.last_tail)
+        && view.last_kind != Kind::Superseded as u8;
+    if still_there && Archive::append_forward(io, view, len, what, synced)? {
+        return Ok(());
+    }
+    *view = open_view(io, what, synced)?;
+    Ok(())
+}
+
+/// Open the file from its newest index. With `synced`, a last record that
+/// is a commit with operations and has no bytes after it is left out: the
+/// open is done again over the file cut at that record's start.
+fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
+    let len = io.len_now().map_err(|e| read_failed(what, e))?;
+    let opened = log::open(io, what)?;
+    if synced && opened.last_kind == Kind::Commit as u8 {
+        let mut tail = [0u8; 8];
+        io.read_exact_at(&mut tail, opened.end - TAIL_LEN)
+            .map_err(|e| read_failed(what, e))?;
+        let start = opened.end - u64::from_le_bytes(tail);
+        let f = read_framed(io, start, opened.end)
+            .map_err(|e| read_failed(what, e))?
+            .ok_or_else(|| corrupt(what, format!("the last record, at {start}, does not check")))?;
+        if let Ok((log::Decoded::Commit(c), _)) = log::decode(&f) {
+            if unsynced(opened.end, len, &c) {
+                let cut = Capped {
+                    inner: io,
+                    end: start,
+                };
+                let opened = log::open(&cut, what)?;
+                return View::of(io, what, opened);
+            }
+        }
+    }
+    View::of(io, what, opened)
+}
+
+/// Whether a commit ending at `end`, in a file `len` long, may not have
+/// been synced: it has operations and nothing follows it (§12.1).
+fn unsynced(end: u64, len: u64, c: &CommitMeta) -> bool {
+    end >= len && !c.ops.is_empty()
+}
+
 /// The record length and `meta_crc` of the record that ends at `end`.
 fn read_tail<R: ReadAt + ?Sized>(r: &R, end: u64) -> std::io::Result<[u8; 12]> {
     let mut tail = [0u8; 12];
@@ -244,6 +301,9 @@ pub struct Archive {
     /// How many `read_snapshot` calls are running on this handle. While
     /// non-zero the view is not refreshed.
     pinned: Cell<u32>,
+    /// A reader's view of the synced commits only (FORMAT-v6.md §12.1), for
+    /// [`read_synced`](Self::read_synced); built on its first use.
+    synced: RefCell<Option<View>>,
 }
 
 impl std::fmt::Debug for Archive {
@@ -291,6 +351,7 @@ impl Archive {
             what,
             state: RefCell::new(state),
             pinned: Cell::new(0),
+            synced: RefCell::new(None),
         }
     }
 
@@ -339,29 +400,21 @@ impl Archive {
         let State::Reader { io, view } = &mut *state else {
             return Ok(());
         };
-        let len = io.len_now().map_err(|e| read_failed(&self.what, e))?;
-        // A writer whose append failed truncates and writes its next record
-        // at the same offset and number (§2.4), so an unchanged length does
-        // not mean an unchanged view. One 12-byte read of the last record's
-        // tail tells them apart.
-        if len == view.end && read_tail(io, view.end).is_ok_and(|t| t == view.last_tail) {
-            return Ok(());
-        }
-        let still_there = len > view.end
-            && read_tail(io, view.end).is_ok_and(|t| t == view.last_tail)
-            && view.last_kind != Kind::Superseded as u8;
-        if still_there && Self::append_forward(io, view, len, &self.what)? {
-            return Ok(());
-        }
-        let opened = log::open(&*io, &self.what)?;
-        *view = View::of(io, &self.what, opened)?;
-        Ok(())
+        refresh_view(io, view, &self.what, false)
     }
 
     /// Apply the records after the view's end, up to the first that does
     /// not check. `Ok(false)` when what follows the view is not the next
-    /// record of its log, so the caller opens the file again.
-    fn append_forward(io: &Io, view: &mut View, len: u64, what: &str) -> Result<bool> {
+    /// record of its log, so the caller opens the file again. With `synced`,
+    /// a last record that is a commit with operations and has no bytes
+    /// after it is left out (§12.1).
+    fn append_forward(
+        io: &Io,
+        view: &mut View,
+        len: u64,
+        what: &str,
+        synced: bool,
+    ) -> Result<bool> {
         let mut at = view.end;
         let mut frames = Vec::new();
         while let Some(f) = read_framed(io, at, len).map_err(|e| read_failed(what, e))? {
@@ -405,6 +458,14 @@ impl Archive {
                 decoded.pop();
             }
         }
+        if synced {
+            if let (Some(f), Some(log::Decoded::Commit(c))) = (frames.last(), decoded.last()) {
+                if unsynced(f.end(), len, c) {
+                    frames.pop();
+                    decoded.pop();
+                }
+            }
+        }
         let mut catalog = view.catalog.clone();
         for (f, d) in frames.iter().zip(&decoded) {
             if let log::Decoded::Commit(c) = d {
@@ -426,6 +487,49 @@ impl Archive {
             view.last_tail = read_tail(io, f.end()).map_err(|e| read_failed(what, e))?;
         }
         Ok(true)
+    }
+
+    /// Run `f` against a view of the commits whose writer sync returned
+    /// success (FORMAT-v6.md §12.1), fixed for the call as in
+    /// [`read_snapshot`](Self::read_snapshot). A commit is taken as synced
+    /// once the file holds bytes after it, because a writer appends a
+    /// record only after the previous one's sync returned, and after each
+    /// commit's sync it appends an empty commit as a marker. So the view
+    /// leaves out at most the last record, while its sync is running or
+    /// after it failed. On a writing handle this is `read_snapshot`: its
+    /// catalog takes a commit only after the sync returned.
+    ///
+    /// This handle's own view is put back afterwards; the synced view is
+    /// kept beside it and brought forward on each call.
+    pub(crate) fn read_synced<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        {
+            let mut state = self.state.borrow_mut();
+            let State::Reader { io, view } = &mut *state else {
+                drop(state);
+                return self.read_snapshot(f);
+            };
+            let mut slot = self.synced.borrow_mut();
+            match slot.as_mut() {
+                Some(s) => refresh_view(io, s, &self.what, true)?,
+                None => *slot = Some(open_view(io, &self.what, true)?),
+            }
+            std::mem::swap(view, slot.as_mut().expect("set above"));
+        }
+        struct Restore<'a>(&'a Archive);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let a = self.0;
+                a.pinned.set(a.pinned.get() - 1);
+                if let (State::Reader { view, .. }, Some(s)) =
+                    (&mut *a.state.borrow_mut(), a.synced.borrow_mut().as_mut())
+                {
+                    std::mem::swap(view, s);
+                }
+            }
+        }
+        self.pinned.set(self.pinned.get() + 1);
+        let _restore = Restore(self);
+        f(self)
     }
 
     /// Answer `f` from the current view, refreshed first.

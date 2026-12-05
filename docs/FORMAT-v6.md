@@ -217,11 +217,36 @@ invalid (its tail is absent or wrong) and stops before it.
 
 A reader can also see a whole record before the writer's sync of it returns.
 A process kill does not remove such a record (it is in the page cache), but a
-power loss can. v5's readers saw a commit only after SQLite's commit, which at
-`synchronous=FULL` follows the WAL sync. So a v6 reader, and a replication
-publisher reading through it, may act on a commit that a power loss later
-removes. This draft accepts that; a writer could publish a durable length if
-a consumer needs the stronger rule.
+power loss can, and a sync that fails makes the writer report the commit as
+failed and remove the record. v5's readers saw a commit only after SQLite's
+commit, which at `synchronous=FULL` follows the WAL sync.
+
+**Synced records.** A record is synced once the file holds any byte after
+it. A writer issues a record's write only after the previous record's sync
+returned, and a writer opening a file syncs it before its first append, so
+a record a killed writer left unsynced is made durable before anything
+follows it. After each commit's sync returns, the writer appends a sync
+marker: a `Commit` record with no operations, 64 bytes, written without a
+sync of its own. It changes no state; it puts bytes after the commit, so a
+reader can take the commit as synced without waiting for the next commit.
+A marker lost in a crash only delays that until the next record, and a
+marker whose write fails is truncated by the next append like any failed
+append. A reader that must see only synced commits (§12.1, §13) leaves out
+a last record that is a commit with operations and has nothing after it.
+Every v6 reader opens a file with markers, since a commit with no
+operations is valid. An in-memory archive (§11.2) has no sync and writes no
+markers.
+
+The cost of the marker, measured as the file's growth per `Writer` tick
+over 1000 ticks with no seals, before markers: 127 bytes with one 8-byte
+row, 375 with a 256-byte row, 2076 with 20 streams of 64-byte rows, 4207
+with a 4 KiB row, and 16449 with 100 streams of 128-byte rows. The marker
+adds 64 bytes to each (50%, 17%, 3.1%, 1.5% and 0.4%) and one write, and
+no sync. Markers count toward `INDEX_EVERY_BYTES` and not toward
+`INDEX_EVERY_RECORDS`, so they do not make indexes more frequent by count.
+A marker written only when the writer goes idle would save the bytes while
+commits arrive back to back, but a publisher would then lag one commit, and
+`ArchiveMut`, which has no thread, would need a new call to write it.
 
 **Zeros.** A punched range reads as zeros (§10.3). `sync` is non-zero, so a
 punched range never reads as a record.
@@ -1197,10 +1222,18 @@ soon as the commit's write lands, before the writer's sync returns. If the
 sync then fails, the writer reports the commit as failed and later
 truncates and rewrites that record, and the commit disappears from the
 reader's next view. A reader therefore can see a commit appear and then
-disappear. Anything that forwards what a reader sees, such as
-`ArchivePublisher`, can forward rows of a commit the writer reported as
-failed; a consumer that must see only synced commits has no way to tell
-them apart in this format.
+disappear.
+
+`ArchivePublisher` reads a second view, the synced view, kept beside the
+handle's own. It is built and refreshed by the same rules, except that a
+last record that is a commit with operations and has no bytes after it is
+left out (§2.4, "Synced records"). Every frame the publisher builds comes
+from that view, so it ships only commits whose writer sync returned
+success: a commit whose sync failed is never framed, and the commit the
+writer writes in its place is. The synced view lags the handle's view by
+at most that one record, and the handle's own view is unchanged by a
+publisher's call. A writing handle's catalog takes a commit only after the
+commit's sync returns, so on a writing handle the two views are one.
 
 A held view costs memory only. v5's warning that a held snapshot stops
 checkpoints has no counterpart.
@@ -1230,9 +1263,11 @@ longer holds the item, or holds it at another range, the read fails with
 rule applies inside and outside `read_snapshot`, so damage is never
 reported as retryable.
 
-Bytes under a view change only when a writer truncates a record, which it
-does only to remove a failed append (§2.4); punching (§10.3) is not
-implemented in this build. So a read outside `read_snapshot` returns
+Bytes under a view change only when a writer truncates. It truncates to
+remove a failed append (§2.4), and when it opens a file whose tail is torn
+(§8.1). A torn tail is never in a view: its framing does not check, or it
+fails the check of the final record's blobs (§2.4), so a view ends before
+it. Punching (§10.3) is not implemented in this build. So a read outside `read_snapshot` returns
 `Evicted` only when, between its refresh and its read of a blob, the writer
 removed the record holding that blob after a failed write or sync. Inside
 `read_snapshot` the window runs from the snapshot's refresh to the read.
@@ -1296,6 +1331,11 @@ sources, rows, segments, caller rows, clock observations and source updates,
 which are the same values in v6; the wire never carried SQLite pages. The
 publisher reads through the `Archive` read API (§12.2), and the subscriber
 writes through `Writer` and `ArchiveMut`, whose operations map as in §6.
+The publisher reads the synced view (§12.1), so it sends a replica no row
+of a commit whose writer sync has not returned success (owner decision,
+2026-12-04). The sync point is read from the file (§2.4, "Synced
+records"), so a publisher in another process than the writer follows the
+same rule.
 A subscriber that resumes into a v4 or v5 archive converts it in place when
 its `Writer` opens it (§14.3). A publisher over a v5 archive that an older
 build is still writing publishes the snapshot its `Archive::open` copied, and

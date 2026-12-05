@@ -51,8 +51,12 @@ cannot reach a failed release any other way.
   the writer's sync returns. When the write lands and the sync fails, the
   writer reports the commit as failed, and the commit disappears from the
   reader's next view once the writer truncates it (FORMAT-v6.md §12.1).
-  `ArchivePublisher` reads through the same API, so it can ship rows of a
-  commit the writer then reports as failed.
+- `ArchivePublisher` ships only commits whose writer sync returned
+  success, from a view that leaves out a last commit with nothing after it
+  (FORMAT-v6.md §12.1). After each commit's sync the writer appends a
+  64-byte empty commit, without a sync, so the newest commit ships without
+  waiting for another; `Writer::open` and `ArchiveMut::open` sync the file
+  once before appending. A failed sync at open fails the open.
 - Each public read answers from one view of the file, refreshed once when
   it is called. A read outside `read_snapshot` returns `Error::Evicted`
   only when the writer removed a record the read needed (after a failed

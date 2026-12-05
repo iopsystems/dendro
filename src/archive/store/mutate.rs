@@ -71,7 +71,8 @@ fn no_source(source_id: i64) -> Error {
 }
 
 impl ArchiveMut {
-    fn wrap(w: LogWriter) -> ArchiveMut {
+    fn wrap(mut w: LogWriter) -> ArchiveMut {
+        w.mark_synced_commits();
         let what = w.path().display().to_string();
         ArchiveMut {
             db: Archive::from_state(what, State::Writer(Box::new(w))),

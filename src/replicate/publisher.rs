@@ -179,6 +179,16 @@ struct SourceCursor {
 /// opening catch-up ships them, then its first `Rows` frame. A change that is undone between two
 /// polls is not seen.
 ///
+/// # Only synced commits
+///
+/// Every call reads a view of the archive that holds only commits whose
+/// writer sync returned success (FORMAT-v6.md §12.1), not the handle's own
+/// view, which can include a commit whose sync is running or failed. The
+/// handle's view is left as it was. A commit whose sync failed is never
+/// shipped; the commit the writer writes in its place is. The writer
+/// appends a marker after each sync, so the newest commit ships without
+/// waiting for another. On a writing handle the two views are one.
+///
 /// # Polling and the seal
 ///
 /// A tailing publisher reads the **live** WAL tail, which is by definition the
@@ -212,7 +222,7 @@ impl std::fmt::Debug for ArchivePublisher {
 impl ArchivePublisher {
     /// Handshake every source, then ship only what arrives after now.
     pub fn tailing(db: &Archive) -> Result<(Self, Vec<Frame>)> {
-        db.read_snapshot(|db| Self::open(db, None))
+        db.read_synced(|db| Self::open(db, None))
     }
 
     /// Handshake every source, ship everything from `since` onward as sealed
@@ -222,7 +232,7 @@ impl ArchivePublisher {
     /// segment overlapping it is shipped whole: the publisher does not open a
     /// segment, so it cannot trim one.
     pub fn catching_up(db: &Archive, since: i64) -> Result<(Self, Vec<Frame>)> {
-        db.read_snapshot(|db| Self::open(db, Some(since)))
+        db.read_synced(|db| Self::open(db, Some(since)))
     }
 
     /// Answer a copy's [`ResumeRequest`] with a protocol version 2 stream:
@@ -265,7 +275,7 @@ impl ArchivePublisher {
     /// stream has no sync point, which a copy whose segment boundaries are
     /// not this archive's can produce (WIRE.md §8.2).
     pub fn resuming(db: &Archive, request: &ResumeRequest) -> Result<(Self, Vec<Frame>)> {
-        db.read_snapshot(|db| Self::open_resumed(db, request))
+        db.read_synced(|db| Self::open_resumed(db, request))
     }
 
     /// Everything new since the last call, as frames.
@@ -326,7 +336,7 @@ impl ArchivePublisher {
         // takes one: a seal committing between two autocommit reads inserts a
         // segment the first did not see and shadows the rows the second would
         // have returned, and the seam then reads as a hole.
-        db.read_snapshot(|db| {
+        db.read_synced(|db| {
             let mut out = Vec::new();
             let mut records = db.read_sources()?;
             let mut polled_at = None;

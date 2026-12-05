@@ -238,6 +238,10 @@ pub(crate) struct LogWriter {
     since_index_records: u64,
     since_index_bytes: u64,
     last_full_sync: Option<Instant>,
+    /// Append a sync marker after each commit (§12.1). Set by the store's
+    /// writing handle on a file; off for an in-memory archive, which has no
+    /// sync and no other reader, and in this layer's own tests.
+    sync_markers: bool,
     /// A write or sync failed after `end`: the bytes there are not part of
     /// the log and are truncated before the next append.
     torn_tail: bool,
@@ -389,6 +393,7 @@ impl LogWriter {
             since_index_records: 0,
             since_index_bytes: 0,
             last_full_sync: monotonic_now(),
+            sync_markers: false,
             unsynced: false,
             torn_tail: false,
             closed: false,
@@ -446,7 +451,16 @@ impl LogWriter {
             let mut w = Self::from_opened(Media::File(file), path, faults, opened);
             let len = w.media.len_now().map_err(io(path, "stat"))?;
             if len > w.end {
+                // Syncs after truncating.
                 w.truncate_tail()?;
+            } else {
+                // The previous writer may have been killed between a
+                // commit's write and its sync. A reader takes every record
+                // that has bytes after it as synced (§12.1), so that record
+                // is made durable before anything is appended after it.
+                w.media
+                    .sync(&w.faults, Durability::Commit)
+                    .map_err(io(path, "sync"))?;
             }
             return Ok(w);
         }
@@ -469,6 +483,7 @@ impl LogWriter {
             since_index_records: o.since_index_records,
             since_index_bytes: o.since_index_bytes,
             last_full_sync: monotonic_now(),
+            sync_markers: false,
             // The previous writer may have stopped before a full sync.
             unsynced: true,
             torn_tail: false,
@@ -598,7 +613,54 @@ impl LogWriter {
             // commit tries again after truncating what this one left.
             let _ = self.write_index();
         }
+        if self.sync_markers {
+            self.mark_synced();
+        }
         Ok(())
+    }
+
+    /// Append a sync marker after each later commit (§12.1), on a file.
+    pub(crate) fn mark_synced_commits(&mut self) {
+        self.sync_markers = matches!(self.media, Media::File(_));
+    }
+
+    /// Append a sync marker (§2.4, §12.1): a `Commit` with no operations,
+    /// written without a sync after a commit's sync returned. A reader
+    /// takes a commit as synced only once bytes follow it, so this lets a
+    /// publisher ship the commit without waiting for the next one. Its
+    /// record is 64 bytes. It carries nothing, so it needs no sync of its
+    /// own: lost in a crash, it only delays the commit before it until the
+    /// next record. A failure is not the commit's: the marker is truncated
+    /// away by the next append, as a failed append is.
+    fn mark_synced(&mut self) {
+        let (meta, body) = encode_commit::<Vec<u8>>(&[]);
+        let record = encode(
+            Kind::Commit as u8,
+            self.next_number,
+            self.newest_index,
+            &meta,
+            &body,
+        );
+        if self.torn_tail && self.truncate_tail().is_err() {
+            return;
+        }
+        if self
+            .media
+            .write_at(&self.faults, &record, self.end)
+            .is_err()
+        {
+            self.torn_tail = true;
+            let _ = self.truncate_tail();
+            return;
+        }
+        self.unsynced = true;
+        // Counted in bytes but not as a record toward `INDEX_EVERY_RECORDS`,
+        // so markers do not halve the commits between indexes. An open
+        // counts every record after the newest index, markers included,
+        // which brings only the first index after it forward.
+        self.since_index_bytes += record.len() as u64;
+        self.end += record.len() as u64;
+        self.next_number += 1;
     }
 
     /// A full sync when records were appended since the last one and
