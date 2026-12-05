@@ -225,6 +225,9 @@ fn copy_forward_writes_a_v6_file_and_leaves_the_source() {
     let db = Archive::open(&dest).unwrap();
     assert_eq!(db.converted_from(), None);
     assert_eq!(contents!(&db), want);
+    // A publisher ships every converted commit: the synced view holds them
+    // all (FORMAT-v6.md §2.4), because the copy ends in an index.
+    assert_eq!(db.read_synced(|d| Ok(contents!(d))).unwrap(), want);
     // A destination that exists is refused.
     assert!(matches!(
         crate::rewrite::copy_forward(&path, &dest),
@@ -238,8 +241,14 @@ fn archive_mut_open_converts_in_place_and_leaves_only_the_archive() {
     let path = dir.path().join("v5.dendro");
     v5_file(&path);
     let want = contents_v5(&path);
+    let reader = {
+        let db = ArchiveMut::open(&path).unwrap();
+        assert_eq!(contents!(&*db), want);
+        drop(db);
+        Archive::open(&path).unwrap()
+    };
+    assert_eq!(reader.read_synced(|d| Ok(contents!(d))).unwrap(), want);
     let mut db = ArchiveMut::open(&path).unwrap();
-    assert_eq!(contents!(&*db), want);
     db.insert_wal_rows(1, &[row("cpu", 8)]).unwrap();
     drop(db);
     assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 6 });
