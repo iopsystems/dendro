@@ -1163,7 +1163,25 @@ This build runs the rebase at close and on request, and `rewrite::compact`
 requests one after merging. The two triggers while writing are not built;
 the journal entry's implementation scope lets the rolling rebase wait until
 after both gates. It reads "every source is complete and dead" as every
-source complete: a closing handle writes for no source after it. Its copy
+source complete: a closing handle writes for no source after it.
+
+This build also skips the rebase at close, counting it in
+`rebases_skipped`, when live bytes exceed `REBASE_AT_CLOSE_MAX_LIVE`
+(256 MiB). Without that limit, an archive too large to copy in the
+budget would start the copy, abandon it and leave its holes at every
+close, since nothing records the abandon and the condition still holds
+at the next close. The limit needs no state. Measured on an Apple M4 Max
+(APFS, release build, page cache warm), `rebase` of 1 GiB of live
+segments took 376 to 425 ms over four runs; 256 MiB of writes at the
+125 MB/s of an AWS gp3 volume's baseline would take about 2.1 s
+(computed). An archive under the limit on a slower device can still run
+out of budget, and then repeats the abandoned copy at each close. The
+copy checks the deadline before each of its commits, each at most 64 MiB
+of body or one larger blob; the index, full sync, rename and directory
+sync after the copy and the close's own `Index`, `Closed` and full sync
+do not check it, so a close has no hard time bound.
+
+Its copy
 writes, per source, the source, its streams, clock observations and
 bounds, then each stream's segments and live rows, then caller rows, and
 documents last: the layout `snapshot_into` writes (§11.2). The order of

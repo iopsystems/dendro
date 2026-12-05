@@ -1037,3 +1037,51 @@ fn readers_follow_a_rebase_killed_before_its_superseded_record() {
         "{after_rename} crashes fell after the rename"
     );
 }
+
+/// §10.6: a rebase at close that passes its deadline is abandoned. The
+/// archive is the old file with its content, no temporary file remains,
+/// and the next close with the default limits rebases it, which shows the
+/// rebase was due.
+#[test]
+fn a_rebase_at_close_past_its_deadline_leaves_the_archive_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d.dendro");
+    let (mut db, e) = open_fixture(&path);
+    let old = db.file_uuid();
+    db.set_rebase_at_close_limits(std::time::Duration::ZERO, u64::MAX);
+    drop(db);
+    assert_eq!(Archive::open(&path).unwrap().file_uuid(), old);
+    assert_eq!(names(dir.path()), vec!["d.dendro".to_string()]);
+    check(&path, &e);
+    drop(ArchiveMut::open(&path).unwrap());
+    assert_ne!(Archive::open(&path).unwrap().file_uuid(), old);
+    check(&path, &e);
+}
+
+/// §10.6: an archive with more live bytes than the rebase at close copies
+/// is not rebased at close, at this close or the next, and no temporary
+/// file is made. `rebase` on request still rebases it.
+#[test]
+fn an_archive_larger_than_the_rebase_at_close_limit_is_not_rebased_at_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("l.dendro");
+    let (mut db, e) = open_fixture(&path);
+    let old = db.file_uuid();
+    let live = db.space_stats().unwrap().live_bytes;
+    db.set_rebase_at_close_limits(std::time::Duration::from_secs(5), live - 1);
+    drop(db);
+    for _ in 0..2 {
+        assert_eq!(Archive::open(&path).unwrap().file_uuid(), old);
+        assert_eq!(names(dir.path()), vec!["l.dendro".to_string()]);
+        let mut db = ArchiveMut::open(&path).unwrap();
+        db.set_rebase_at_close_limits(std::time::Duration::from_secs(5), live - 1);
+        drop(db);
+    }
+    assert_eq!(Archive::open(&path).unwrap().file_uuid(), old);
+    check(&path, &e);
+    let mut db = ArchiveMut::open(&path).unwrap();
+    db.rebase().unwrap();
+    assert_ne!(db.file_uuid(), old);
+    drop(db);
+    check(&path, &e);
+}

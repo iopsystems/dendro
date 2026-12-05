@@ -9,10 +9,38 @@ use super::super::v6::writer::{rebase_path, LogWriter};
 use super::{dense, ArchiveMut, State};
 use crate::error::{Error, Result};
 
-/// §10.6: the deadline of the rebase at close. The copy checks it between
-/// its commits; past it, the rebase is abandoned and the archive closed as
-/// it is. The index, sync and rename after the copy do not check it.
+/// §10.6: the deadline of the rebase at close. The copy checks it before
+/// each of its commits; past it, the rebase is abandoned and the archive
+/// closed as it is. The index, sync, rename and directory sync after the
+/// copy do not check it.
 pub(crate) const REBASE_AT_CLOSE_BUDGET: Duration = Duration::from_secs(5);
+
+/// §10.6: the most live bytes the rebase at close copies. A larger archive
+/// is not rebased at close, so a close does not start a copy that cannot
+/// finish in [`REBASE_AT_CLOSE_BUDGET`] and then repeat it at every close.
+/// Measured on an Apple M4 Max (APFS, release build, page cache
+/// warm), `rebase` of 1 GiB of live segments took 376 to 425 ms over four
+/// runs, so 256 MiB takes about 0.1 s there; at the 125 MB/s of an AWS gp3
+/// volume's baseline its writes would take about 2.1 s (computed, not
+/// measured).
+pub(crate) const REBASE_AT_CLOSE_MAX_LIVE: u64 = 256 << 20;
+
+/// The limits of the rebase at close: [`REBASE_AT_CLOSE_BUDGET`] and
+/// [`REBASE_AT_CLOSE_MAX_LIVE`], except in tests.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CloseLimits {
+    pub(super) budget: Duration,
+    pub(super) max_live: u64,
+}
+
+impl Default for CloseLimits {
+    fn default() -> Self {
+        CloseLimits {
+            budget: REBASE_AT_CLOSE_BUDGET,
+            max_live: REBASE_AT_CLOSE_MAX_LIVE,
+        }
+    }
+}
 
 /// What a rebase did, for the close line of `DENDRO_SPACE_STATS`.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +90,17 @@ impl ArchiveMut {
         self.rebase_with(false, None).map(|_| ())
     }
 
+    /// The live and awaiting bytes a rebase copies (§10.7).
+    fn live_bytes(&self) -> Result<u64> {
+        let state = self.db.state.borrow();
+        let State::Writer(w) = &*state else {
+            unreachable!("an ArchiveMut holds a writer");
+        };
+        Ok(w.space_report()?
+            .2
+            .map_or(0, |s| s.live_bytes + s.awaiting_index_bytes))
+    }
+
     /// Whether the archive is a file (not in memory).
     pub(crate) fn on_file(&self) -> bool {
         matches!(&*self.db.state.borrow(), State::Writer(w) if w.on_file())
@@ -74,7 +113,7 @@ impl ArchiveMut {
         closing: bool,
         deadline: Option<Instant>,
     ) -> Result<RebaseRun> {
-        let (path, header, faults, live_bytes) = {
+        let (path, header, faults) = {
             let state = self.db.state.borrow();
             let State::Writer(w) = &*state else {
                 unreachable!("an ArchiveMut holds a writer");
@@ -84,17 +123,13 @@ impl ArchiveMut {
                     "an archive in memory has no file to rebase".into(),
                 ));
             }
-            let live = w
-                .space_report()?
-                .2
-                .map_or(0, |s| s.live_bytes + s.awaiting_index_bytes);
             (
                 w.path().to_path_buf(),
                 w.header().clone(),
                 w.faults().clone(),
-                live,
             )
         };
+        let live_bytes = self.live_bytes()?;
         let held = {
             let state = self.db.state.borrow();
             let State::Writer(w) = &*state else {
@@ -183,7 +218,17 @@ impl ArchiveMut {
         let due = matches!(&*self.db.state.borrow(), State::Writer(w) if w.rebase_due_at_close());
         let mut outcome = String::from(",\"close\":true,\"rebase\":\"not due\"");
         if due {
-            match self.rebase_with(true, Some(Instant::now() + REBASE_AT_CLOSE_BUDGET)) {
+            let limits = self.close_limits;
+            let live = self.live_bytes();
+            let run = match live {
+                Ok(n) if n > limits.max_live => Err(Error::Message(format!(
+                    "{n} live bytes, more than the {} the rebase at close copies",
+                    limits.max_live
+                ))),
+                Ok(_) => self.rebase_with(true, Some(Instant::now() + limits.budget)),
+                Err(e) => Err(e),
+            };
+            match run {
                 Ok(run) => {
                     outcome = format!(
                         ",\"close\":true,\"rebase\":\"ran\",\"rebase_live_bytes\":{},\
