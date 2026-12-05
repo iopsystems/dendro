@@ -16,6 +16,7 @@ pub(crate) mod io;
 pub(crate) mod log;
 pub(crate) mod ops;
 pub(crate) mod record;
+pub(crate) mod space;
 pub(crate) mod sys;
 pub(crate) mod writer;
 

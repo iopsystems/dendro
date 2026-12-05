@@ -14,9 +14,11 @@ use super::io::ReadAt;
 use super::log::{self, Opened};
 use super::ops::{decode_commit, encode_commit, Op};
 use super::record::{
-    encode, encode_closed, HeaderMeta, Kind, Layout, FORMAT_VERSION, MAGIC, MAX_META,
+    encode, encode_closed, encode_superseded, read_framed, HeaderMeta, Kind, Layout,
+    FORMAT_VERSION, HEADER_OFFSET, MAGIC, MAX_META,
 };
-use super::sys::{self, Durability};
+use super::space::{self, Added, Space};
+use super::sys::{self, Durability, SpaceCall};
 use crate::error::{Error, Result};
 
 /// The longest a writer goes without a full sync (§7) while it is appending.
@@ -41,6 +43,37 @@ fn io(what: &Path, doing: &str) -> impl FnOnce(std::io::Error) -> Error {
         what,
         doing,
         source,
+    }
+}
+
+/// The temporary name a rebase writes under: `<path>.dendro-rebase`
+/// (§10.6).
+pub(crate) fn rebase_path(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_os_string();
+    p.push(".dendro-rebase");
+    PathBuf::from(p)
+}
+
+/// `path` with its symlinks resolved: a rebase renames in the directory of
+/// the resolved path (§10.6), so that is the directory a writer's open of a
+/// rebased file syncs. A path that does not resolve is an error rather
+/// than a sync of the link's own directory.
+#[cfg(unix)]
+fn rebased_dir_path(path: &Path) -> Result<PathBuf> {
+    std::fs::canonicalize(path).map_err(io(path, "resolve the path of"))
+}
+
+/// §8.1 and §10.6 step 1: remove a `<path>.dendro-rebase` that a killed
+/// rebase left, when no running rebase holds its lock. Best effort.
+pub(crate) fn remove_stale_rebase(path: &Path, faults: &Faults) {
+    // A rebase names its file after the path with symlinks resolved.
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp = rebase_path(&real);
+    let Ok(f) = OpenOptions::new().read(true).write(true).open(&tmp) else {
+        return;
+    };
+    if sys::try_lock(&f).unwrap_or(false) {
+        let _ = sys::remove(&tmp, faults);
     }
 }
 
@@ -220,6 +253,12 @@ impl ReadAt for Media {
             Media::Memory(v) => v.read_exact_at(buf, offset),
         }
     }
+    fn data_from(&self, offset: u64) -> std::io::Result<u64> {
+        match self {
+            Media::File(f) => f.data_from(offset),
+            Media::Memory(_) => Ok(offset),
+        }
+    }
 }
 
 /// A writing handle on a v6 log. It holds the writer lock for its life.
@@ -245,6 +284,11 @@ pub(crate) struct LogWriter {
     /// A write or sync failed after `end`: the bytes there are not part of
     /// the log and are truncated before the next append.
     torn_tail: bool,
+    /// A rebase renamed this file over the path and the directory sync
+    /// after it failed (§10.6 step 3): the rename may not survive a power
+    /// loss. Each append syncs the directory after its own sync, and fails
+    /// if that fails, until one succeeds.
+    dir_unsynced: bool,
     /// The last record is a commit with operations and no sync marker
     /// follows it: its marker failed, or the file was opened so. With
     /// `sync_markers`, the next idle sync check writes one
@@ -255,6 +299,32 @@ pub(crate) struct LogWriter {
     unsynced: bool,
     /// `close` ran: a later `close` writes nothing.
     closed: bool,
+    /// The record table and dead-record state of §10 for a file; `None`
+    /// for an in-memory archive, which neither preallocates nor punches.
+    space: Option<Space>,
+    /// §10.4's floor; [`space::CARRY_FLOOR`] except in tests.
+    carry_floor: u64,
+    /// A carry is being written, so its own commit does not start another.
+    carrying: bool,
+    /// A commit after this instant fails: the rebase at close stops at its
+    /// deadline (§10.6).
+    deadline: Option<Instant>,
+    /// Where `DENDRO_SPACE_STATS=1` sends its lines, if it was set.
+    stats_out: Option<StatsOut>,
+}
+
+/// How often a writer with `DENDRO_SPACE_STATS=1` appends a line.
+const STATS_EVERY: Duration = Duration::from_secs(600);
+
+/// The space-stats lines of Gate 2's criterion S2: with the environment
+/// variable `DENDRO_SPACE_STATS=1`, a writing handle on a file appends one
+/// JSON line of §10.7's fields to `<path>.space-stats` every
+/// [`STATS_EVERY`], at a step boundary, and one when it closes. This is
+/// measurement instrumentation, not part of the format.
+#[derive(Debug, Clone)]
+struct StatsOut {
+    path: PathBuf,
+    last: Option<Instant>,
 }
 
 impl LogWriter {
@@ -339,7 +409,8 @@ impl LogWriter {
         sys::sync_dir(path, &faults)
             .map_err(io(path, "sync the directory of"))
             .map_err(|e| (e, true))?;
-        Ok(Self::fresh(
+        let block = sys::block_size(&file);
+        let mut w = Self::fresh(
             Media::File(file),
             path,
             faults,
@@ -347,7 +418,14 @@ impl LogWriter {
             catalog,
             index_at,
             index.len() as u64,
-        ))
+        );
+        w.space = Some(Space::fresh(
+            block,
+            index_at - HEADER_OFFSET,
+            index_at,
+            index.len() as u64,
+        ));
+        Ok(w)
     }
 
     /// The magic and header record, and the empty index after them, of a
@@ -403,8 +481,319 @@ impl LogWriter {
             marker_due: false,
             unsynced: false,
             torn_tail: false,
+            dir_unsynced: false,
             closed: false,
+            space: None,
+            carry_floor: space::CARRY_FLOOR,
+            carrying: false,
+            deadline: None,
+            stats_out: None,
         }
+    }
+
+    /// Start a rebase of the archive at `path`, whose header is `from`
+    /// (§10.6 steps 1 and 2): create `<path>.dendro-rebase` with
+    /// `O_CREAT | O_EXCL`, lock it, and write the magic and a `Header` with
+    /// a new `file_uuid`, `rebased_from` set to `from`'s and `from`'s
+    /// `lineage_uuid`. A leftover whose lock can be taken is a killed
+    /// rebase's and is removed first; one whose lock is held is another
+    /// rebase's, and this one is refused with [`Error::InUse`].
+    pub(crate) fn create_rebase(
+        path: &Path,
+        from: &HeaderMeta,
+        faults: Faults,
+    ) -> Result<LogWriter> {
+        let tmp = rebase_path(path);
+        for _ in 0..2 {
+            let file = match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let held = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&tmp)
+                        .map_err(io(&tmp, "open"))?;
+                    if !sys::try_lock(&held).map_err(io(&tmp, "lock"))? {
+                        return Err(Error::InUse {
+                            what: tmp.display().to_string(),
+                        });
+                    }
+                    sys::remove(&tmp, &faults).map_err(io(&tmp, "remove"))?;
+                    continue;
+                }
+                Err(e) => return Err(io(&tmp, "create")(e)),
+            };
+            if !sys::try_lock(&file).map_err(io(&tmp, "lock"))? {
+                return Err(Error::InUse {
+                    what: tmp.display().to_string(),
+                });
+            }
+            let file_uuid: FileId = random_bytes()?;
+            let header = HeaderMeta {
+                format_version: FORMAT_VERSION,
+                file_uuid,
+                rebased_from: Some(from.file_uuid),
+                lineage_uuid: from.lineage_uuid,
+                created_wall_ns: now_ns(),
+                created_by: format!("dendro {}", env!("CARGO_PKG_VERSION")),
+            };
+            let mut head = MAGIC.to_vec();
+            head.extend(encode(Kind::Header as u8, 0, 0, &header.encode(), &[]));
+            let header_len = head.len() as u64 - HEADER_OFFSET;
+            let block = sys::block_size(&file);
+            let mut w = LogWriter {
+                media: Media::File(file),
+                path: tmp.clone(),
+                faults,
+                header,
+                catalog: Catalog::new(file_uuid),
+                end: 0,
+                next_number: 1,
+                newest_index: 0,
+                last_index_len: 0,
+                since_index_records: 0,
+                since_index_bytes: 0,
+                last_full_sync: monotonic_now(),
+                sync_markers: false,
+                marker_due: false,
+                unsynced: true,
+                torn_tail: false,
+                dir_unsynced: false,
+                closed: false,
+                space: Some(Space::header_only(block, header_len)),
+                carry_floor: space::CARRY_FLOOR,
+                // A copy restates live rows; it never carries them.
+                carrying: true,
+                deadline: None,
+                stats_out: None,
+            };
+            if let Err(e) = w.media.write_at(&w.faults, &head, 0) {
+                // A crash fault refuses the removal, as a kill would.
+                let _ = sys::remove(&tmp, &w.faults);
+                return Err(io(&tmp, "write")(e));
+            }
+            w.end = head.len() as u64;
+            return Ok(w);
+        }
+        Err(Error::InUse {
+            what: tmp.display().to_string(),
+        })
+    }
+
+    /// Finish a rebase (§10.6 steps 2 and 3): an `Index`, and `Closed` when
+    /// `closing`; the mode bits (and owner, where permitted) of `path`; a
+    /// full sync; the rename over `path`; a sync of the directory. From
+    /// then on this handle is the writer of `path`. An error before the
+    /// rename leaves `path` as it was and the temporary file in place; the
+    /// caller removes it. A failed directory sync is returned after the
+    /// rename: this handle is then the writer of `path`, and its next append
+    /// syncs the directory again before it succeeds.
+    pub(crate) fn finish_rebase(
+        &mut self,
+        path: &Path,
+        closing: bool,
+        replaces: Option<&File>,
+    ) -> Result<()> {
+        let tmp = self.path.clone();
+        if closing {
+            self.close_in_place()?;
+        } else {
+            self.write_index()?;
+            self.media
+                .sync(&self.faults, Durability::Full)
+                .map_err(io(&tmp, "sync"))?;
+            self.last_full_sync = monotonic_now();
+            self.unsynced = false;
+        }
+        if let (Media::File(f), Ok(meta)) = (&self.media, std::fs::metadata(path)) {
+            let _ = f.set_permissions(meta.permissions());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                // Permitted only to root or to an owner already in the
+                // group; a refusal keeps this process's owner.
+                let _ = std::os::unix::fs::fchown(f, Some(meta.uid()), Some(meta.gid()));
+            }
+        }
+        if let Some(old) = replaces {
+            sys::check_rebase_target(old, path)?;
+        }
+        sys::rename_replace(&tmp, path, &self.faults).map_err(io(&tmp, "rename"))?;
+        self.path = path.to_path_buf();
+        self.carrying = false;
+        self.dir_unsynced = true;
+        sys::sync_dir(path, &self.faults).map_err(io(path, "sync the directory of"))?;
+        self.dir_unsynced = false;
+        Ok(())
+    }
+
+    /// §10.6 step 4: append `Superseded`, naming the file renamed over this
+    /// one, and sync. A reader still on this file then reopens by path.
+    /// Nothing is written after it.
+    pub(crate) fn supersede(&mut self, new_file_uuid: &FileId) -> Result<()> {
+        self.closed = true;
+        let record = encode(
+            Kind::Superseded as u8,
+            self.next_number,
+            self.newest_index,
+            &encode_superseded(new_file_uuid),
+            &[],
+        );
+        self.append(&record)
+    }
+
+    /// The fault hook this handle's calls pass through.
+    pub(crate) fn faults(&self) -> &Faults {
+        &self.faults
+    }
+
+    /// Fail any commit after `at` (the rebase at close, §10.6).
+    pub(crate) fn set_deadline(&mut self, at: Option<Instant>) {
+        self.deadline = at;
+    }
+
+    /// Whether the archive is on a file (not in memory).
+    pub(crate) fn on_file(&self) -> bool {
+        matches!(self.media, Media::File(_))
+    }
+
+    /// A second descriptor for the file this handle writes, for checks by
+    /// identity; `None` in memory.
+    pub(crate) fn file_clone(&self) -> Option<File> {
+        match &self.media {
+            Media::File(f) => f.try_clone().ok(),
+            Media::Memory(_) => None,
+        }
+    }
+
+    /// Carry the counts of refused calls and rebases, and the space-stats
+    /// output, from the handle this one replaces.
+    pub(crate) fn take_counts(&mut self, from: &LogWriter) {
+        if let (Some(sp), Some(old)) = (&mut self.space, &from.space) {
+            sp.counts = old.counts.clone();
+        }
+        self.stats_out = from.stats_out.clone();
+    }
+
+    /// §10.7: the file's apparent and allocated bytes, and the space state
+    /// (`None` for an archive in memory).
+    pub(crate) fn space_report(&self) -> Result<(u64, Option<u64>, Option<space::Stats>)> {
+        let apparent = self.media.len_now().map_err(io(&self.path, "stat"))?;
+        let allocated = match &self.media {
+            Media::File(f) => sys::allocated_bytes(f).map_err(io(&self.path, "stat"))?,
+            Media::Memory(_) => None,
+        };
+        Ok((
+            apparent,
+            allocated,
+            self.space.as_ref().map(|s| s.stats(&self.catalog)),
+        ))
+    }
+
+    /// Turn on the space-stats lines when `DENDRO_SPACE_STATS=1` is set and
+    /// the archive is a file.
+    pub(crate) fn space_stats_from_env(&mut self) {
+        if !self.on_file() || std::env::var_os("DENDRO_SPACE_STATS").is_none_or(|v| v != "1") {
+            return;
+        }
+        let mut p = self.path.as_os_str().to_os_string();
+        p.push(".space-stats");
+        self.stats_out = Some(StatsOut {
+            path: PathBuf::from(p),
+            last: monotonic_now(),
+        });
+    }
+
+    /// Append a space-stats line when one is due.
+    fn stats_if_due(&mut self) {
+        let due = self
+            .stats_out
+            .as_ref()
+            .is_some_and(|o| o.last.is_none_or(|t| t.elapsed() >= STATS_EVERY));
+        if due {
+            self.write_stats_line("");
+        }
+    }
+
+    /// Append one space-stats line, with `extra` (`,"key":value` pairs)
+    /// after the fields of §10.7. Best effort: a failure loses the line.
+    pub(crate) fn write_stats_line(&mut self, extra: &str) {
+        let Some(out) = &self.stats_out else { return };
+        let path = out.path.clone();
+        let Ok((apparent, allocated, Some(st))) = self.space_report() else {
+            return;
+        };
+        let newest_ts = self
+            .catalog
+            .sources
+            .values()
+            .flat_map(|s| s.streams.values())
+            .filter_map(|st| {
+                let live = st.live.keys().next_back().copied();
+                let seg = st.segments.values().map(|g| g.last_ts).max();
+                live.max(seg)
+            })
+            .max();
+        let opt = |v: Option<i64>| v.map_or("null".to_string(), |v| v.to_string());
+        let wall_ms = now_ns() / 1_000_000;
+        let line = format!(
+            "{{\"wall_ms\":{wall_ms},\"format\":6,\"apparent_bytes\":{apparent},\
+             \"allocated_bytes\":{},\"live_bytes\":{},\"wal_record_bytes\":{},\
+             \"oldest_wal_record_ts\":{},\"awaiting_index_bytes\":{},\"dead_bytes\":{},\
+             \"punched_bytes\":{},\"punchable_bytes\":{},\
+             \"last_commit_punchable_increase\":{},\"preallocations_refused\":{},\
+             \"punches_refused\":{},\"rebases\":{},\"rebases_skipped\":{},\
+             \"newest_ts\":{}{extra}}}\n",
+            allocated.map_or("null".to_string(), |a| a.to_string()),
+            st.live_bytes,
+            st.wal_record_bytes,
+            opt(st.oldest_wal_record_ts),
+            st.awaiting_index_bytes,
+            st.dead_bytes,
+            st.punched_bytes,
+            st.punchable_bytes,
+            st.last_commit_punchable_increase,
+            st.counts.preallocations_refused,
+            st.counts.punches_refused,
+            st.counts.rebases,
+            st.counts.rebases_skipped,
+            opt(newest_ts),
+        );
+        let written = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+        if written.is_ok() {
+            if let Some(o) = &mut self.stats_out {
+                o.last = monotonic_now();
+            }
+        }
+    }
+
+    /// The counts of §10.7, to update.
+    pub(crate) fn counts_mut(&mut self) -> Option<&mut space::Counts> {
+        self.space.as_mut().map(|s| &mut s.counts)
+    }
+
+    /// §10.6's test at close: every source complete, and punched bytes at
+    /// least a quarter of the apparent size.
+    pub(crate) fn rebase_due_at_close(&self) -> bool {
+        let (Media::File(f), Some(sp)) = (&self.media, &self.space) else {
+            return false;
+        };
+        let Ok(apparent) = f.len_now() else {
+            return false;
+        };
+        !self.closed
+            && self.catalog.sources.values().all(|s| s.complete)
+            && sp.punched_bytes().saturating_mul(4) >= apparent
+            && sp.punched_bytes() > 0
     }
 
     /// A new archive in a growable buffer (§11.2): no file, no lock, no
@@ -469,6 +858,15 @@ impl LogWriter {
                     .sync(&w.faults, Durability::Commit)
                     .map_err(io(path, "sync"))?;
             }
+            // A rebased file: the rebasing writer's directory sync after its
+            // rename may have failed before it was killed (§10.6). Sync the
+            // directory before this writer reports any commit durable.
+            // Windows does not sync directories (§7), so nothing is resolved.
+            #[cfg(unix)]
+            if w.header.rebased_from.is_some() {
+                let real = rebased_dir_path(path)?;
+                sys::sync_dir(&real, &w.faults).map_err(io(path, "sync the directory of"))?;
+            }
             // A commit with operations as the last record has no marker after
             // it: its writer was killed between the sync and the marker, or
             // the marker failed. Its marker goes in when markers are turned
@@ -476,6 +874,13 @@ impl LogWriter {
             w.marker_due = log::commit_ending_at(&w.media, w.end)
                 .map_err(io(path, "read"))?
                 .is_some_and(|(_, c)| !c.ops.is_empty());
+            // §8.1: rebuild the liveness state, release what a killed
+            // writer preallocated, punch what it left dead, and remove a
+            // stale rebase file.
+            w.rebuild_space()?;
+            w.release_stale_preallocation();
+            w.punch(true);
+            remove_stale_rebase(path, &w.faults);
             return Ok(w);
         }
         Err(Error::Message(format!(
@@ -502,7 +907,13 @@ impl LogWriter {
             // The previous writer may have stopped before a full sync.
             unsynced: true,
             torn_tail: false,
+            dir_unsynced: false,
             closed: false,
+            space: None,
+            carry_floor: space::CARRY_FLOOR,
+            carrying: false,
+            deadline: None,
+            stats_out: None,
         }
     }
 
@@ -511,6 +922,12 @@ impl LogWriter {
         self.media
             .truncate(&self.faults, self.end)
             .map_err(io(&self.path, "truncate"))?;
+        // A shrinking truncate frees the blocks past the new end,
+        // preallocated ones included (§10.1), so the next append
+        // preallocates again.
+        if let Some(sp) = &mut self.space {
+            sp.prealloc_end = sp.prealloc_end.min(self.end);
+        }
         self.media
             .sync(&self.faults, Durability::Commit)
             .map_err(io(&self.path, "sync"))?;
@@ -570,10 +987,18 @@ impl LogWriter {
             Durability::Commit
         };
         let end = self.end;
+        self.preallocate(end + record.len() as u64);
         let written = self
             .media
             .write_at(&self.faults, record, end)
-            .and_then(|()| self.media.sync(&self.faults, how));
+            .and_then(|()| self.media.sync(&self.faults, how))
+            .and_then(|()| {
+                if self.dir_unsynced {
+                    sys::sync_dir(&self.path, &self.faults)?;
+                    self.dir_unsynced = false;
+                }
+                Ok(())
+            });
         if let Err(e) = written {
             self.torn_tail = true;
             let _ = self.truncate_tail();
@@ -609,6 +1034,15 @@ impl LogWriter {
             body.len() as u64,
         )
         .ok_or_else(|| Error::Message("commit too large".into()))?;
+        if self
+            .deadline
+            .is_some_and(|d| monotonic_now().is_some_and(|n| n >= d))
+        {
+            return Err(Error::Message(format!(
+                "{}: the rebase passed its deadline",
+                self.path.display()
+            )));
+        }
         let mut staged = self.catalog.clone();
         staged.apply_commit(self.end, self.end + layout.body_start, &decoded.ops)?;
         let record = encode(
@@ -618,21 +1052,212 @@ impl LogWriter {
             &meta,
             &body,
         );
+        let at = self.end;
         self.append(&record)?;
-        self.catalog = staged;
+        let before = std::mem::replace(&mut self.catalog, staged);
+        if let Some(sp) = &mut self.space {
+            sp.on_commit(
+                Added {
+                    offset: at,
+                    len: record.len() as u64,
+                    kind: Kind::Commit as u8,
+                    keep: space::holds_document(&decoded.ops),
+                },
+                &decoded.ops,
+                &before,
+                &self.catalog,
+            );
+        }
+        drop(before);
+        // §10.3: the commit is durable, so the records it killed may go.
+        self.punch(false);
         self.marker_due = !decoded.ops.is_empty();
         self.since_index_records += 1;
         self.since_index_bytes += record.len() as u64;
-        if self.since_index_bytes >= INDEX_EVERY_BYTES.max(4 * self.last_index_len)
-            || self.since_index_records >= INDEX_EVERY_RECORDS
-        {
+        if self.index_due() {
             // The commit is durable already, so a failed index does not fail
             // it. The counters still say an index is due, and the next
             // commit tries again after truncating what this one left.
             let _ = self.write_index();
         }
+        if !self.carrying {
+            // A failed carry fails nothing: the commit is durable, and the
+            // next commit tries again.
+            let _ = self.carry_if_due();
+        }
         if self.sync_markers && self.marker_due {
             self.mark_synced();
+        }
+        self.stats_if_due();
+        Ok(())
+    }
+
+    /// §4.3: an index once the records since the last one are large or
+    /// many enough, or once `punchable_bytes` reaches
+    /// [`space::INDEX_PUNCHABLE`] on a handle that has had no punch
+    /// refused.
+    fn index_due(&self) -> bool {
+        self.since_index_bytes >= INDEX_EVERY_BYTES.max(4 * self.last_index_len)
+            || self.since_index_records >= INDEX_EVERY_RECORDS
+            || self
+                .space
+                .as_ref()
+                .is_some_and(|s| s.can_punch && s.punchable() >= space::INDEX_PUNCHABLE)
+    }
+
+    /// §10.1: before an append that would end past the preallocated range,
+    /// allocate up to the next multiple of [`space::CHUNK`] past it.
+    fn preallocate(&mut self, need: u64) {
+        let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
+            return;
+        };
+        if need <= sp.prealloc_end || !sp.can_prealloc {
+            return;
+        }
+        let from = sp.prealloc_end.max(self.end);
+        let to = need.div_ceil(space::CHUNK) * space::CHUNK;
+        match sys::preallocate(f, &self.faults, from, to - from) {
+            SpaceCall::Done => sp.prealloc_end = to,
+            SpaceCall::Refused => {
+                sp.can_prealloc = false;
+                sp.counts.preallocations_refused += 1;
+            }
+            SpaceCall::Failed => sp.counts.preallocations_failed += 1,
+        }
+    }
+
+    /// §10.3: punch the runs of dead records that are due, every run with
+    /// a whole block when `after_index`. A refused punch is counted and
+    /// stops punching for this handle; the rebase is then what returns the
+    /// space (§10.6).
+    fn punch(&mut self, after_index: bool) {
+        let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
+            return;
+        };
+        for (lo, hi) in sp.to_punch(after_index) {
+            match sys::punch(f, &self.faults, lo, hi - lo) {
+                SpaceCall::Done => sp.punched(lo, hi),
+                SpaceCall::Refused => {
+                    sp.can_punch = false;
+                    sp.counts.punches_refused += 1;
+                    return;
+                }
+                SpaceCall::Failed => {
+                    sp.counts.punches_failed += 1;
+                    return;
+                }
+            }
+        }
+        if after_index {
+            sp.index_punched();
+        }
+    }
+
+    /// Rebuild the record table of §10.2 for a file this handle opened
+    /// (§8.1): walk the records from the header, then classify each against
+    /// the catalog and the newest index's `LiveRecords`.
+    fn rebuild_space(&mut self) -> Result<()> {
+        let Media::File(f) = &self.media else {
+            return Ok(());
+        };
+        let path = self.path.clone();
+        let walked = space::walk(f, HEADER_OFFSET, self.end).map_err(io(&path, "read"))?;
+        let index = read_framed(f, self.newest_index, self.end)
+            .map_err(io(&path, "read"))?
+            .and_then(|fr| super::index::decode_index(&fr.meta).ok())
+            .ok_or_else(|| {
+                Error::Message(format!(
+                    "{}: the newest index no longer reads",
+                    path.display()
+                ))
+            })?;
+        let mut added = Vec::with_capacity(walked.records.len());
+        for fr in &walked.records {
+            let keep = fr.head.kind == Kind::Header as u8
+                || (fr.head.kind == Kind::Commit as u8
+                    && decode_commit(&fr.meta, fr.head.body_len)
+                        .is_ok_and(|c| space::holds_document(&c.ops)));
+            added.push(Added {
+                offset: fr.offset,
+                len: fr.layout.record_len,
+                kind: fr.head.kind,
+                keep,
+            });
+        }
+        let pins = space::all_pins(&self.catalog);
+        self.space = Some(Space::opened(
+            sys::block_size(f),
+            self.end,
+            &added,
+            &walked.gaps,
+            &pins,
+            self.newest_index,
+            index.live_records,
+        ));
+        Ok(())
+    }
+
+    /// §10.4: while the records holding live rows total more than
+    /// max(64 MiB, 4 × the live rows in them), append a `Commit` of
+    /// `CarryRows` restating the live rows of every stream with a row in
+    /// the oldest of those records, so it and the records like it die.
+    fn carry_if_due(&mut self) -> Result<()> {
+        // Each pass carries every stream of the oldest record holding a
+        // live row, so that record dies; the bound stops a loop that
+        // cannot shrink the total, which a carry of rows larger than
+        // their records would be.
+        for _ in 0..64 {
+            let Some(sp) = &self.space else { return Ok(()) };
+            if !sp.carry_due(self.carry_floor) {
+                return Ok(());
+            }
+            let Some(oldest) = sp.oldest_row_record() else {
+                return Ok(());
+            };
+            let mut ops = Vec::new();
+            for (&sid, s) in &self.catalog.sources {
+                for (&stid, st) in &s.streams {
+                    if !st.live.values().any(|r| r.record == oldest) {
+                        continue;
+                    }
+                    let mut rows = Vec::with_capacity(st.live.len());
+                    for (&ts, r) in &st.live {
+                        let mut row = vec![0u8; r.row.len as usize];
+                        self.media
+                            .read_exact_at(&mut row, r.row.offset)
+                            .map_err(io(&self.path, "read"))?;
+                        if crc32c::crc32c(&row) != r.row.crc {
+                            return Err(Error::Corrupt {
+                                what: self.path.display().to_string(),
+                                detail: format!(
+                                    "a live row at offset {} does not match its CRC",
+                                    r.row.offset
+                                ),
+                            });
+                        }
+                        rows.push(super::ops::CarryRowOp {
+                            ts,
+                            wall_offset: r.wall_offset,
+                            row,
+                        });
+                    }
+                    let newest = *st.live.keys().next_back().expect("a live row");
+                    let through = st.carry.map_or(newest, |(_, t)| t.max(newest));
+                    ops.push(Op::CarryRows {
+                        source_id: sid,
+                        stream_id: stid,
+                        through_ts: through,
+                        rows,
+                    });
+                }
+            }
+            if ops.is_empty() {
+                return Ok(());
+            }
+            self.carrying = true;
+            let r = self.commit(&ops);
+            self.carrying = false;
+            r?;
         }
         Ok(())
     }
@@ -681,6 +1306,14 @@ impl LogWriter {
             return;
         }
         self.unsynced = true;
+        if let Some(sp) = &mut self.space {
+            sp.on_empty(Added {
+                offset: self.end,
+                len: record.len() as u64,
+                kind: Kind::Commit as u8,
+                keep: false,
+            });
+        }
         // Counted in bytes but not as a record toward `INDEX_EVERY_RECORDS`,
         // so markers do not halve the commits between indexes. An open
         // counts every record after the newest index, markers included,
@@ -713,12 +1346,26 @@ impl LogWriter {
             self.last_full_sync = monotonic_now();
             self.unsynced = false;
         }
+        self.stats_if_due();
         Ok(())
     }
 
     /// Append an `Index` record of the catalog as of the last record (§4.1).
     pub(crate) fn write_index(&mut self) -> Result<()> {
-        self.write_index_meta(encode_index(&self.catalog, self.end))
+        let live = self.catalog.live_records();
+        self.write_index_meta(
+            super::index::encode_index_listing(&self.catalog, live.clone(), self.end),
+            live,
+        )
+    }
+
+    /// Punch nothing from now on, for tests that read every record from
+    /// the header.
+    #[cfg(test)]
+    pub(crate) fn stop_punching(&mut self) {
+        if let Some(sp) = &mut self.space {
+            sp.can_punch = false;
+        }
     }
 
     /// Append an `Index` whose `LiveRecords` also lists `extra`, as §4.1's
@@ -737,11 +1384,10 @@ impl LogWriter {
         &mut self,
         live: std::collections::BTreeSet<u64>,
     ) -> Result<()> {
-        self.write_index_meta(super::index::encode_index_listing(
-            &self.catalog,
+        self.write_index_meta(
+            super::index::encode_index_listing(&self.catalog, live.clone(), self.end),
             live,
-            self.end,
-        ))
+        )
     }
 
     /// Append an `Index` whose meta is the catalog's, changed by `edit`,
@@ -750,10 +1396,16 @@ impl LogWriter {
     pub(crate) fn write_index_with(&mut self, edit: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
         let mut meta = encode_index(&self.catalog, self.end);
         edit(&mut meta);
-        self.write_index_meta(meta)
+        self.write_index_meta(meta, self.catalog.live_records())
     }
 
-    fn write_index_meta(&mut self, meta: Vec<u8>) -> Result<()> {
+    /// Append an `Index` record with `meta`, whose `LiveRecords` is `live`,
+    /// and punch what it made dead (§10.3).
+    fn write_index_meta(
+        &mut self,
+        meta: Vec<u8>,
+        live: std::collections::BTreeSet<u64>,
+    ) -> Result<()> {
         let at = self.end;
         check_meta(&meta)?;
         let record = encode(
@@ -768,6 +1420,18 @@ impl LogWriter {
         self.last_index_len = record.len() as u64;
         self.since_index_records = 0;
         self.since_index_bytes = 0;
+        if let Some(sp) = &mut self.space {
+            sp.on_index(
+                Added {
+                    offset: at,
+                    len: record.len() as u64,
+                    kind: Kind::Index as u8,
+                    keep: false,
+                },
+                live,
+            );
+        }
+        self.punch(true);
         Ok(())
     }
 
@@ -792,10 +1456,52 @@ impl LogWriter {
             &encode_closed(finished),
             &[],
         );
+        let at = self.end;
         self.append(&record)?;
+        if let Some(sp) = &mut self.space {
+            sp.on_empty(Added {
+                offset: at,
+                len: record.len() as u64,
+                kind: Kind::Closed as u8,
+                keep: false,
+            });
+        }
+        self.release_preallocation();
         self.media
             .sync(&self.faults, Durability::Full)
             .map_err(io(&self.path, "sync"))
+    }
+
+    /// §8.1: free the blocks a writer that did not close preallocated past
+    /// the end of file. macOS preallocates from the physical end of file,
+    /// so without this every killed session's chunk would stay allocated
+    /// and the next one would add another. Done at every open: the
+    /// allocated size cannot show it on a file with holes, and the release
+    /// is two `ftruncate` calls.
+    fn release_stale_preallocation(&mut self) {
+        let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
+            return;
+        };
+        match sys::release_past(f, &self.faults, self.end) {
+            SpaceCall::Done => sp.prealloc_end = self.end,
+            SpaceCall::Refused => sp.counts.punches_refused += 1,
+            SpaceCall::Failed => sp.counts.punches_failed += 1,
+        }
+    }
+
+    /// §10.1 at close: free what was preallocated past the end of file.
+    fn release_preallocation(&mut self) {
+        let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
+            return;
+        };
+        if sp.prealloc_end <= self.end {
+            return;
+        }
+        match sys::release_past(f, &self.faults, self.end) {
+            SpaceCall::Done => sp.prealloc_end = self.end,
+            SpaceCall::Refused => sp.counts.punches_refused += 1,
+            SpaceCall::Failed => sp.counts.punches_failed += 1,
+        }
     }
 }
 
@@ -825,5 +1531,28 @@ mod clock_tests {
         w.unsynced = true;
         w.sync_if_due().unwrap();
         assert!(!w.unsynced);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod rebased_dir_tests {
+    use super::*;
+
+    /// A writer's open of a rebased file syncs the directory the rebase
+    /// renamed in: through a symlink, the target's directory, not the
+    /// link's. A path that does not resolve is an error.
+    #[test]
+    fn the_rebased_directory_is_the_resolved_paths() {
+        let outer = tempfile::tempdir().unwrap();
+        let a = outer.path().join("a");
+        let b = outer.path().join("b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        std::fs::write(b.join("real.dendro"), b"x").unwrap();
+        let link = a.join("link.dendro");
+        std::os::unix::fs::symlink(b.join("real.dendro"), &link).unwrap();
+        let got = rebased_dir_path(&link).unwrap();
+        assert_eq!(got.parent().unwrap(), std::fs::canonicalize(&b).unwrap());
+        assert!(rebased_dir_path(&a.join("missing.dendro")).is_err());
     }
 }

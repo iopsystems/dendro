@@ -263,34 +263,34 @@ fn compaction_is_a_no_op_when_there_is_nothing_to_gain() {
     assert_eq!(timestamps(&path), (1..=20).collect::<Vec<_>>());
 }
 
-/// Half of what compaction is for is size, and merging on its own delivers
-/// none of it: the replaced segments' records stay in the file until they
-/// are punched. The archive-wide entry point finishes the job; the
-/// per-stream one says it does not.
+/// Merging per stream frees blocks and keeps the file's length: the
+/// replaced segments' records die, the merged segment is appended, and the
+/// handle reports the dead records' pages until an index follows them
+/// (FORMAT-v6.md §10.2). The archive-wide entry point rebases after
+/// merging (§10.6), so its file is shorter than before.
 #[test]
-#[ignore = "space comes back by punching (FORMAT-v6.md §10.3), not yet built on v6"]
 fn the_archive_wide_pass_gives_the_space_back() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("c.dendro");
-    // Enough segments that the freed pages are a large fraction of the file.
+    // Enough segments that the replaced records are a large fraction of the
+    // file.
     archive(&path, 400, 2, 8);
     let before = Archive::open(&path).unwrap().archive_bytes().unwrap();
 
-    // Per stream: faster, and exactly as large.
+    // Per stream: the file does not get shorter.
     let mut db = ArchiveMut::open(&path).unwrap();
     compact_stream(&mut db, 1, "s", &CompactSpec::to_rows(10_000)).unwrap();
-    assert_eq!(
-        db.archive_bytes().unwrap(),
-        before,
-        "merging alone returns nothing to the filesystem"
+    assert!(
+        db.archive_bytes().unwrap() >= before,
+        "merging alone does not shorten the file"
     );
     assert!(
         db.page_stats().unwrap().free > 0,
-        "the pages it freed are on the free list"
+        "the replaced segments' records are reported, not yet punched"
     );
     drop(db);
 
-    // Archive-wide, on a fresh copy of the same fixture: smaller on disk.
+    // Archive-wide, on a fresh copy of the same fixture: shorter.
     let path2 = dir.path().join("d.dendro");
     archive(&path2, 400, 2, 8);
     let mut db = ArchiveMut::open(&path2).unwrap();
@@ -298,10 +298,36 @@ fn the_archive_wide_pass_gives_the_space_back() {
     let after = db.archive_bytes().unwrap();
     assert!(
         after < before,
-        "the archive-wide pass reclaims: {before} -> {after}"
+        "the archive-wide pass rebases: {before} -> {after}"
     );
+    assert_eq!(db.space_stats().unwrap().rebases, 1);
     drop(db);
     assert_eq!(timestamps(&path2).len(), 400, "and loses nothing doing it");
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 2, "no temporary file is left: {names:?}");
+}
+
+/// The merges commit before the rebase, so a rebase that fails (here,
+/// `<path>.dendro-rebase` is a directory) leaves `compact` successful, the
+/// archive compacted in place, and the failure counted.
+#[test]
+fn a_failed_rebase_does_not_fail_the_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.dendro");
+    archive(&path, 40, 2, 8);
+    std::fs::create_dir(dir.path().join("c.dendro.dendro-rebase")).unwrap();
+    let mut db = ArchiveMut::open(&path).unwrap();
+    let done = compact(&mut db, &CompactSpec::to_rows(10_000)).unwrap();
+    assert!(done.merges > 0);
+    let st = db.space_stats().unwrap();
+    assert_eq!((st.rebases, st.rebases_skipped), (0, 1), "{st:?}");
+    assert!(st.last_rebase_skipped.is_some());
+    assert_eq!(db.read_segment_meta(1, "s").unwrap().len(), 1);
+    drop(db);
+    assert_eq!(timestamps(&path).len(), 40);
 }
 
 /// One stream at a time, leaving its siblings untouched.
@@ -1203,4 +1229,39 @@ fn compaction_keeps_the_archives_documents() {
     drop(db);
     let reader = Archive::open(&path).unwrap();
     assert_eq!(reader.document_history("app.view", "main").unwrap(), before);
+}
+
+/// `compact`'s rebase counts a failure in `rebases_skipped` only when the
+/// archive was not replaced. When the directory sync after the rename fails,
+/// or the `Superseded` append fails (not reported), the archive is rebased,
+/// counted in `rebases`, and not skipped.
+#[test]
+fn a_rebase_failure_after_its_rename_is_not_counted_as_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let template = dir.path().join("t.dendro");
+    archive(&template, 40, 2, 4);
+    let path = dir.path().join("c.dendro");
+    let mut replaced = 0;
+    for k in 1..400u64 {
+        let _ = std::fs::remove_file(&path);
+        std::fs::copy(&template, &path).unwrap();
+        let faults = dendro::archive::Faults::new();
+        let mut db = ArchiveMut::open_with_faults(&path, &faults).unwrap();
+        let old = db.file_uuid();
+        faults.fail_in(k);
+        let done = compact(&mut db, &CompactSpec::to_rows(10_000));
+        let fired = faults.fired();
+        faults.clear();
+        if !fired {
+            done.unwrap();
+            break;
+        }
+        if done.is_err() || db.file_uuid() == old {
+            continue;
+        }
+        replaced += 1;
+        let st = db.space_stats().unwrap();
+        assert_eq!((st.rebases, st.rebases_skipped), (1, 0), "k={k}: {st:?}");
+    }
+    assert!(replaced >= 3, "{replaced} failures fell after the rename");
 }

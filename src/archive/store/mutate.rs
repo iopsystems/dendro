@@ -35,8 +35,18 @@ use crate::error::{Error, Result};
 /// Every write method, and every [`transaction`](Self::transaction), is one
 /// `Commit` record followed by a sync (§7). Dropping the handle writes an
 /// `Index` and a `Closed` record (§4.4).
+///
+/// Dropping the handle of a file first rebases it (§10.6) when every
+/// source is complete, punched bytes are at least a quarter of the file's
+/// size, and live bytes are at most 256 MiB. The rebase replaces the file
+/// at the path with a new inode. Its copy checks a 5 s deadline before each
+/// commit of at most 64 MiB of body (or one larger blob) and is abandoned
+/// past it. The index, syncs, rename and directory sync after the copy do
+/// not check the deadline, so the drop has no hard time bound.
 pub struct ArchiveMut {
-    db: Archive,
+    pub(super) db: Archive,
+    /// The budget and size limit of the rebase at close (FORMAT-v6.md §10.6).
+    pub(super) close_limits: super::space::CloseLimits,
     /// Committed records. See [`ArchiveMut::commits`].
     #[cfg(any(test, feature = "test-support"))]
     commits: std::cell::Cell<u64>,
@@ -57,12 +67,18 @@ impl std::fmt::Debug for ArchiveMut {
 
 impl Drop for ArchiveMut {
     /// Close cleanly (FORMAT-v6.md §4.4): an `Index`, then `Closed`, then a
-    /// full sync. A failure here is not reported; the archive's log is
-    /// whole without them.
+    /// full sync, after the rebase at close when its conditions hold
+    /// (§10.6). A failure here is not reported; the archive's log is whole
+    /// without them.
+    ///
+    /// `drop` has no hard time bound. The rebase at close runs only for an
+    /// archive with at most 256 MiB of live bytes, and checks its 5 s
+    /// deadline before each commit of its copy, each at most 64 MiB of body
+    /// or one larger blob. The index, full sync, rename and directory sync
+    /// after the copy, and the close's own `Index`, `Closed` and full sync,
+    /// do not check the deadline: `drop` returns when those calls return.
     fn drop(&mut self) {
-        if let State::Writer(w) = &mut *self.db.state.borrow_mut() {
-            let _ = w.close_in_place();
-        }
+        self.close_with_rebase();
     }
 }
 
@@ -73,9 +89,11 @@ fn no_source(source_id: i64) -> Error {
 impl ArchiveMut {
     fn wrap(mut w: LogWriter) -> ArchiveMut {
         w.mark_synced_commits();
+        w.space_stats_from_env();
         let what = w.path().display().to_string();
         ArchiveMut {
             db: Archive::from_state(what, State::Writer(Box::new(w))),
+            close_limits: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             commits: std::cell::Cell::new(0),
         }
@@ -150,6 +168,13 @@ impl ArchiveMut {
     #[cfg_attr(not(feature = "write"), allow(dead_code))]
     pub(crate) fn open_for_write(path: &Path) -> Result<Self> {
         Self::open(path)
+    }
+
+    /// Set the rebase at close's deadline and the most live bytes it
+    /// copies (FORMAT-v6.md §10.6), in place of 5 s and 256 MiB.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_rebase_at_close_limits(&mut self, budget: std::time::Duration, max_live: u64) {
+        self.close_limits = super::space::CloseLimits { budget, max_live };
     }
 
     /// How many `Commit` records this handle has written.

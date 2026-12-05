@@ -383,7 +383,6 @@ pub(crate) fn encode_closed(finished: bool) -> Vec<u8> {
 
 /// `Superseded` meta (§10.6): the `file_uuid` of the file renamed over this
 /// one.
-#[cfg(test)]
 pub(crate) fn encode_superseded(new_file_uuid: &FileId) -> Vec<u8> {
     let mut out = Vec::new();
     out.put_fileid(new_file_uuid);

@@ -677,6 +677,9 @@ proptest! {
         let dir = tempfile::tempdir().unwrap();
         let path = archive_path(&dir);
         let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+        // The forward scan below reads every record from the header, which
+        // a punch would zero (§10.3).
+        w.stop_punching();
         // Two sources of two streams each, so most steps have something to
         // act on.
         for id in 1..=2 {
@@ -2552,4 +2555,25 @@ fn a_damaged_live_record_in_a_growing_file_is_corrupt() {
         other => panic!("expected Corrupt, got {other:?}"),
     }
     assert_eq!(counts.restarts, 2);
+}
+
+/// §10.6: the check just before the rename. Another file renamed over the
+/// path after the rebase's copy started is not replaced: `finish_rebase`
+/// refuses, and the file at the path is the one renamed there.
+#[cfg(unix)]
+#[test]
+fn a_rebase_does_not_rename_over_a_file_renamed_to_the_path_during_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    let w = LogWriter::create(&path, Faults::none()).unwrap();
+    let held = w.file_clone().unwrap();
+    let mut nw = LogWriter::create_rebase(&path, w.header(), Faults::none()).unwrap();
+    let other = dir.path().join("b");
+    std::fs::write(&other, b"another file").unwrap();
+    std::fs::rename(&other, &path).unwrap();
+    match nw.finish_rebase(&path, false, Some(&held)) {
+        Err(Error::Message(m)) => assert!(m.contains("no longer names"), "{m}"),
+        other => panic!("finish_rebase over a replaced path: {other:?}"),
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"another file");
 }

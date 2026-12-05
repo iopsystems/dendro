@@ -32,6 +32,7 @@ mod documents;
 #[cfg(any(test, feature = "test-support"))]
 mod faults;
 mod mutate;
+mod space;
 mod verify;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -197,6 +198,22 @@ impl ReadAt for Io {
             }
         }
     }
+    fn data_from(&self, offset: u64) -> std::io::Result<u64> {
+        match self {
+            Io::File(f) => f.data_from(offset),
+            Io::Bytes(_) => Ok(offset),
+            #[cfg(test)]
+            Io::Scripted(f, _) => f.data_from(offset),
+        }
+    }
+    fn block_size(&self) -> u64 {
+        match self {
+            Io::File(f) => ReadAt::block_size(f),
+            Io::Bytes(_) => 4096,
+            #[cfg(test)]
+            Io::Scripted(f, _) => ReadAt::block_size(f),
+        }
+    }
 }
 
 /// A reader's view (§12.1): the catalog as of the last record it read, and
@@ -272,6 +289,26 @@ fn refresh_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()
     Ok(())
 }
 
+/// Whether `h`, the header of the file a reader's path names, is a file a
+/// rebase wrote after `held`, the header of the file the reader holds
+/// (FORMAT-v6.md §12.1). It has the same `lineage_uuid`, another
+/// `file_uuid`, and a `rebased_from`, and either names `held` in
+/// `rebased_from` or has a `created_wall_ns` later than `held`'s. A
+/// rebase stamps the new header with the time it ran, so the second rule
+/// follows a chain of rebases the reader missed, while an older copy
+/// restored over the path has an earlier time and is refused. Once a
+/// writer rebases that copy, the new file has a later time and is taken:
+/// the reader then reads the copy's history, which may lack commits it
+/// already returned. A rebase run with a wall clock behind the one that
+/// wrote the held file (stepped back, or another host's) can refuse a
+/// successor that does not name `held` in `rebased_from`.
+fn is_successor(held: &HeaderMeta, h: &HeaderMeta) -> bool {
+    h.lineage_uuid == held.lineage_uuid
+        && h.file_uuid != held.file_uuid
+        && h.rebased_from.is_some()
+        && (h.rebased_from == Some(held.file_uuid) || h.created_wall_ns > held.created_wall_ns)
+}
+
 /// Open the file from its newest index. With `synced`, a last record that
 /// [`held_back`] leaves out is left out: the open is done again over the
 /// file cut at that record's start. So is a last record that is no longer
@@ -319,6 +356,31 @@ fn held_back(io: &Io, f: &Framed, c: &CommitMeta) -> std::io::Result<bool> {
         return Ok(true);
     }
     Ok(!read_tail(io, f.end()).is_ok_and(|t| t == f.tail()))
+}
+
+/// Whether the record ending at `len`, the end of the file, is an index at
+/// or past `at`, or names one there as its `index_offset`. `false` when the
+/// file does not end in a record that frames (a write in progress, a torn
+/// tail).
+fn newer_index_past(io: &Io, at: u64, len: u64) -> std::io::Result<bool> {
+    if len < TAIL_LEN {
+        return Ok(false);
+    }
+    let mut tail = [0u8; TAIL_LEN as usize];
+    io.read_exact_at(&mut tail, len - TAIL_LEN)?;
+    let record_len = u64::from_le_bytes(tail[..8].try_into().expect("8 bytes"));
+    let Some(start) = len.checked_sub(record_len) else {
+        return Ok(false);
+    };
+    let Some(f) = read_framed(io, start, len)? else {
+        return Ok(false);
+    };
+    let newest = if f.head.kind == Kind::Index as u8 {
+        start
+    } else {
+        f.head.index_offset
+    };
+    Ok(newest >= at)
 }
 
 /// The record length and `meta_crc` of the record that ends at `end`.
@@ -403,6 +465,10 @@ impl State {
 /// `Send`, not `Sync`: one thread at a time uses a handle.
 pub struct Archive {
     what: String,
+    /// The path a reader opened, which it reopens when its file is
+    /// superseded by a rebase (§10.6, §12.1); `None` for an image in memory
+    /// and a writing handle.
+    path: Option<std::path::PathBuf>,
     state: RefCell<State>,
     /// How many `read_snapshot` calls are running on this handle. While
     /// non-zero the view is not refreshed.
@@ -455,6 +521,7 @@ impl Archive {
     fn from_state(what: String, state: State) -> Archive {
         Archive {
             what,
+            path: None,
             state: RefCell::new(state),
             pinned: Cell::new(0),
             synced: RefCell::new(None),
@@ -476,7 +543,11 @@ impl Archive {
         let io = Io::File(file);
         let opened = log::open(&io, &what)?;
         let view = View::of(opened);
-        Ok(Self::from_state(what, State::Reader { io, view }))
+        let mut db = Self::from_state(what, State::Reader { io, view });
+        // Absolute, so a later change of the working directory does not
+        // send the reopen after a rebase to another file.
+        db.path = Some(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+        Ok(db)
     }
 
     /// Open an archive image held in memory (FORMAT-v6.md §12.4): the same
@@ -496,17 +567,110 @@ impl Archive {
     /// view's last record is no longer at its offset, open the file again
     /// from its newest index. A writing handle's view is always current.
     ///
+    /// A reader opened by path moves to the file a rebase renamed over the
+    /// path (§10.6) when its file ends in `Superseded` or the path names
+    /// another file. It takes that file only when it has the same
+    /// `lineage_uuid`, a `rebased_from`, and either names this file in
+    /// `rebased_from` or has a later `created_wall_ns` than this file: a
+    /// chain of rebases the reader missed is followed, and an older copy of
+    /// the archive restored over the path is not, until a writer rebases
+    /// that copy: the reader then moves into the copy's history, which may
+    /// lack commits it already returned. Otherwise the reader stays on its
+    /// file and `refresh` returns `Ok`; it then sees no later commit, and
+    /// the caller opens the path again to read the file there. A rebase run
+    /// with a wall clock behind the one that wrote this file (stepped back,
+    /// or another host's) can leave a reader on its file this way.
+    ///
     /// Every read outside [`read_snapshot`](Self::read_snapshot) does this
     /// first, so a caller rarely needs to.
     pub fn refresh(&self) -> Result<()> {
         if self.pinned.get() > 0 {
             return Ok(());
         }
-        let mut state = self.state.borrow_mut();
-        let State::Reader { io, view } = &mut *state else {
+        let superseded = {
+            let mut state = self.state.borrow_mut();
+            let State::Reader { io, view } = &mut *state else {
+                return Ok(());
+            };
+            refresh_view(io, view, &self.what, false)?;
+            view.last_kind == Kind::Superseded as u8
+        };
+        if superseded || self.path_moved() {
+            self.follow_rebase()?;
+        }
+        Ok(())
+    }
+
+    /// Whether a reader's path names a file other than the one it holds:
+    /// a rebase renamed its file over the path and stopped, or failed,
+    /// before appending `Superseded` to the old one (FORMAT-v6.md §10.6,
+    /// §12.1). One `fstat` and one `stat` per refresh. `false` for an
+    /// image in memory and a writing handle, when the `fstat` fails or the
+    /// `stat` fails other than with `NotFound`, and on platforms where
+    /// [`super::v6::sys::is_file_at`] cannot compare files. A missing path is `true`;
+    /// the reopen then fails and the reader stays on its file.
+    fn path_moved(&self) -> bool {
+        let Some(path) = &self.path else {
+            return false;
+        };
+        let state = self.state.borrow();
+        let file = match &*state {
+            State::Reader {
+                io: Io::File(f), ..
+            } => f,
+            #[cfg(test)]
+            State::Reader {
+                io: Io::Scripted(f, _),
+                ..
+            } => f,
+            _ => return false,
+        };
+        super::v6::sys::is_file_at(file, path).is_ok_and(|same| !same)
+    }
+
+    /// The file this reader holds ends in `Superseded`, or the path names
+    /// another file ([`path_moved`](Self::path_moved)): a rebase renamed a
+    /// new file over the path (§10.6). Open the path again and read the new
+    /// file from here on. The synced view is dropped with the old file and
+    /// built again on its next use. A path `File::open` refuses, a file whose
+    /// header does not read or names another lineage, and a path that still
+    /// names the superseded file leave the handle on the old file, which
+    /// holds a complete archive. So does a file a rebase did not write after
+    /// the held one ([`is_successor`]), such as an older copy of the archive
+    /// restored over the path. A file of this lineage whose log does not
+    /// open returns the error; the next refresh tries again.
+    fn follow_rebase(&self) -> Result<()> {
+        let Some(path) = &self.path else {
             return Ok(());
         };
-        refresh_view(io, view, &self.what, false)
+        let Ok(file) = File::open(path) else {
+            return Ok(());
+        };
+        let io = Io::File(file);
+        // A file at the path whose header does not read, or names another
+        // lineage (an archive renamed in after the rebase), is not taken as
+        // this one's successor: stay on the old file, which is complete.
+        // That costs one header read per refresh. A file of this lineage
+        // whose log fails to open is an error, returned to the caller.
+        // Only a file a rebase wrote after the held one is taken: an older
+        // copy of the archive restored over the path has the same lineage
+        // and would move the reader back. See [`is_successor`].
+        let held = self.state.borrow().header().clone();
+        let successor =
+            log::read_header(&io, &self.what).is_ok_and(|(_, h, _)| is_successor(&held, &h));
+        if !successor {
+            return Ok(());
+        }
+        let opened = log::open(&io, &self.what)?;
+        if opened.last_kind == Kind::Superseded as u8 {
+            return Ok(());
+        }
+        *self.state.borrow_mut() = State::Reader {
+            io,
+            view: View::of(opened),
+        };
+        *self.synced.borrow_mut() = None;
+        Ok(())
     }
 
     /// Apply the records after the view's end, up to the first that does
@@ -536,8 +700,12 @@ impl Archive {
         }
         if frames.is_empty() {
             // The next record is still being written, or a torn tail the
-            // next writer removes (§2.4).
-            return Ok(true);
+            // next writer removes (§2.4), or it was punched (§10.3): the
+            // writer punches a record only once an index after it is
+            // durable, so that index lies past the view. The file's last
+            // record names the newest index; when it lies past the view,
+            // the caller opens the file again from it (§12.1).
+            return Ok(!newer_index_past(io, view.end, len).map_err(|e| read_failed(what, e))?);
         }
         let mut decoded = Vec::with_capacity(frames.len());
         for f in &frames {
@@ -611,17 +779,38 @@ impl Archive {
     /// This handle's own view is put back afterwards; the synced view is
     /// kept beside it and brought forward on each call.
     pub(crate) fn read_synced<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        // Twice at most: a synced view that reaches `Superseded` follows the
+        // rebase to the path's new file (which replaces the handle's own
+        // view too, since its offsets name the old file) and is built again
+        // there.
+        for attempt in 0..2 {
+            let superseded = {
+                let mut state = self.state.borrow_mut();
+                let State::Reader { io, .. } = &mut *state else {
+                    drop(state);
+                    return self.read_snapshot(f);
+                };
+                let mut slot = self.synced.borrow_mut();
+                match slot.as_mut() {
+                    Some(s) => refresh_view(io, s, &self.what, true)?,
+                    None => *slot = Some(open_view(io, &self.what, true)?),
+                }
+                slot.as_ref().expect("set above").last_kind == Kind::Superseded as u8
+            };
+            if attempt == 1 || self.pinned.get() > 0 {
+                break;
+            }
+            if !superseded && !self.path_moved() {
+                break;
+            }
+            self.follow_rebase()?;
+        }
         {
             let mut state = self.state.borrow_mut();
-            let State::Reader { io, view } = &mut *state else {
-                drop(state);
-                return self.read_snapshot(f);
+            let State::Reader { view, .. } = &mut *state else {
+                unreachable!("a reader above");
             };
             let mut slot = self.synced.borrow_mut();
-            match slot.as_mut() {
-                Some(s) => refresh_view(io, s, &self.what, true)?,
-                None => *slot = Some(open_view(io, &self.what, true)?),
-            }
             std::mem::swap(view, slot.as_mut().expect("set above"));
         }
         struct Restore<'a>(&'a Archive);
@@ -719,6 +908,18 @@ impl Archive {
             Ok(bytes) => Ok(bytes),
             Err(Mismatch) => Err(damaged()),
         }
+    }
+
+    /// Whether a fresh open of the file finds an index past the end of a
+    /// reading handle's view: the writer may have punched what the view
+    /// names (FORMAT-v6.md §10.3). `false` for a writing handle, whose view
+    /// is the file, and when the fresh open fails.
+    pub(super) fn index_past_view(&self) -> Result<bool> {
+        let state = self.state.borrow();
+        let State::Reader { io, view } = &*state else {
+            return Ok(false);
+        };
+        Ok(log::open(io, &self.what).is_ok_and(|o| o.newest_index >= view.end))
     }
 
     /// A view of the file as a fresh open finds it now, beside the handle's
@@ -1067,8 +1268,10 @@ impl Archive {
         })
     }
 
-    /// The file's length in bytes. Records are only appended, so this is
-    /// every byte a writer has written, live or not.
+    /// The file's length in bytes (its apparent size). Records are only
+    /// appended, and punching frees blocks without shortening the file
+    /// (FORMAT-v6.md §10.5), so this is every byte a writer has written
+    /// since the last rebase, live or not.
     pub fn archive_bytes(&self) -> Result<u64> {
         self.refresh()?;
         let state = self.state.borrow();
@@ -1078,16 +1281,26 @@ impl Archive {
             .map_err(|e| read_failed(&self.what, e))
     }
 
-    /// The file's size in 4096-byte pages. A v6 archive has no free list,
-    /// so [`free`](PageStats::free) is always 0; space held by dead records
-    /// is returned by punching (FORMAT-v6.md §10.3), which this build does
-    /// not do yet.
+    /// The file's size in 4096-byte pages. On a writing handle,
+    /// [`free`](PageStats::free) counts the pages of records that are dead
+    /// or awaiting an index and not yet punched (FORMAT-v6.md §10.2,
+    /// §10.7), the partial blocks a punch leaves at a run's ends included.
+    /// A reader
+    /// does not hold the writer's dead-record state, so for a reader it is
+    /// 0.
     pub fn page_stats(&self) -> Result<PageStats> {
         const PAGE: u64 = 4096;
         let len = self.archive_bytes()?;
+        let free = match &*self.state.borrow() {
+            State::Writer(w) => w
+                .space_report()?
+                .2
+                .map_or(0, |s| (s.dead_bytes + s.awaiting_index_bytes) / PAGE),
+            State::Reader { .. } => 0,
+        };
         Ok(PageStats {
             pages: u32::try_from(len.div_ceil(PAGE)).unwrap_or(u32::MAX),
-            free: 0,
+            free: u32::try_from(free).unwrap_or(u32::MAX),
             page_size: PAGE as u32,
         })
     }
@@ -1144,6 +1357,15 @@ impl Archive {
 
     /// How hard [`verify`](Self::verify) looks is [`Depth`]'s; see
     /// FORMAT-v6.md §12.5.
+    ///
+    /// On a reading handle, a writer in another handle punches the records
+    /// an index stops listing, so the view can name bytes that are gone.
+    /// When the view has problems and the file holds an index past it, the
+    /// view is refreshed and verified again, up to three times. The same
+    /// problems in two views in a row are reported. Inside
+    /// [`read_snapshot`](Self::read_snapshot), whose view does not move,
+    /// and after three views with differing problems, the result is
+    /// [`Error::Evicted`]: call again.
     pub fn verify(&self, depth: Depth) -> Result<Report> {
         verify::verify(self, depth)
     }
@@ -2015,5 +2237,132 @@ mod tests {
         rewrite_on_len(&reader, &path, z, 4, true);
         let report = reader.verify(Depth::Quick).unwrap();
         assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+    }
+
+    /// A writer's open of a rebased file syncs the directory (FORMAT-v6.md
+    /// §10.6), in case the rebasing writer's own directory sync failed
+    /// before it was killed. The open of a file never rebased does not.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_open_of_a_rebased_file_syncs_the_directory() {
+        use super::super::v6::fault::{FaultPoint, Faults};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.dendro");
+        let mut db = ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        drop(db);
+        let opened = |path: &Path| {
+            let faults = Faults::none();
+            drop(ArchiveMut::open_with(path, faults.clone()).unwrap());
+            faults.calls()
+        };
+        assert!(!opened(&path).contains(&FaultPoint::SyncDir));
+        let mut db = ArchiveMut::open(&path).unwrap();
+        db.insert_wal_rows(
+            id,
+            &[crate::archive::WalRow {
+                stream: "s".into(),
+                ts: 1,
+                wall_offset: 0,
+                row: vec![1; 8],
+            }],
+        )
+        .unwrap();
+        db.rebase().unwrap();
+        drop(db);
+        assert!(opened(&path).contains(&FaultPoint::SyncDir));
+    }
+
+    /// Each rule of [`is_successor`] on its own (FORMAT-v6.md §12.1).
+    #[test]
+    fn a_successor_is_a_later_rebase_of_the_same_lineage() {
+        let header = |file: u8, from: Option<u8>, at: i64| HeaderMeta {
+            format_version: 6,
+            file_uuid: [file; 16],
+            rebased_from: from.map(|f| [f; 16]),
+            lineage_uuid: [9; 16],
+            created_wall_ns: at,
+            created_by: "test".into(),
+        };
+        let held = header(1, None, 100);
+        // Rebased from the held file, even with an earlier clock.
+        assert!(is_successor(&held, &header(2, Some(1), 50)));
+        // Rebased from another file, later: a chain the reader missed.
+        assert!(is_successor(&held, &header(3, Some(2), 200)));
+        // Rebased from another file, earlier: an older copy.
+        assert!(!is_successor(&held, &header(3, Some(2), 50)));
+        // Never rebased, later: not a rebase's file.
+        assert!(!is_successor(&held, &header(4, None, 200)));
+        // The held file itself, even rebased and later.
+        let held = header(1, Some(0), 100);
+        assert!(!is_successor(&held, &header(1, Some(0), 200)));
+        // Another lineage.
+        let mut other = header(5, Some(1), 200);
+        other.lineage_uuid = [8; 16];
+        assert!(!is_successor(&held, &other));
+    }
+
+    /// A rebased archive with one row, at `path`.
+    fn rebased_archive(path: &Path) {
+        let mut db = ArchiveMut::create(path).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        db.insert_wal_rows(
+            id,
+            &[crate::archive::WalRow {
+                stream: "s".into(),
+                ts: 1,
+                wall_offset: 0,
+                row: vec![1; 8],
+            }],
+        )
+        .unwrap();
+        db.rebase().unwrap();
+    }
+
+    /// Through a symlink in another directory, a writer's open of a rebased
+    /// file syncs the directory the rebase renamed in, the target's.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_open_through_a_symlink_syncs_the_targets_directory() {
+        use super::super::v6::fault::Faults;
+        let outer = tempfile::tempdir().unwrap();
+        let (a, b) = (outer.path().join("a"), outer.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        rebased_archive(&b.join("real.dendro"));
+        let link = a.join("link.dendro");
+        std::os::unix::fs::symlink(b.join("real.dendro"), &link).unwrap();
+        let faults = Faults::none();
+        drop(ArchiveMut::open_with(&link, faults.clone()).unwrap());
+        let dirs: Vec<_> = faults
+            .synced_dirs()
+            .iter()
+            .map(|p| p.parent().unwrap().to_path_buf())
+            .collect();
+        assert_eq!(dirs, vec![std::fs::canonicalize(&b).unwrap()]);
+    }
+
+    /// A writer's open of a rebased file fails when its directory sync
+    /// fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_open_of_a_rebased_file_fails_when_the_directory_sync_does() {
+        use super::super::v6::fault::{Fault, FaultPoint, Faults};
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("1.dendro");
+        rebased_archive(&first);
+        let second = dir.path().join("2.dendro");
+        std::fs::copy(&first, &second).unwrap();
+        let faults = Faults::none();
+        drop(ArchiveMut::open_with(&first, faults.clone()).unwrap());
+        let at = faults
+            .calls()
+            .iter()
+            .position(|p| *p == FaultPoint::SyncDir)
+            .expect("the open syncs the directory") as u64
+            + 1;
+        let faults = Faults::new(Fault::Fail { at });
+        assert!(ArchiveMut::open_with(&second, faults.clone()).is_err());
+        assert!(faults.fired());
     }
 }

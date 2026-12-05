@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use dendro::archive::{Archive, ArchiveMut, Depth, Problem, SegmentMeta, SourceMeta, WalRow};
+use dendro::Error;
 
 fn meta() -> SourceMeta {
     SourceMeta {
@@ -248,7 +249,8 @@ fn damage_on_any_page_is_reported_not_returned_as_an_error() {
 
 /// `verify` on a reader while a writer appends describes the reader's view
 /// and reports no problem, outside `read_snapshot` and inside it, where the
-/// writer commits between the snapshot's refresh and the check.
+/// writer commits between the snapshot's refresh and the check. A view the
+/// writer has punched under is `Evicted`.
 #[test]
 fn verify_under_an_appending_writer_reports_nothing() {
     use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -276,21 +278,35 @@ fn verify_under_an_appending_writer_reports_nothing() {
     let mut problems = Vec::new();
     let mut calls = 0;
     let mut snapshot_saw_a_commit = 0;
+    let mut evicted = 0;
     while calls < 400 && start.elapsed() < std::time::Duration::from_secs(20) {
         for depth in [Depth::Quick, Depth::Full] {
-            problems.extend(reader.verify(depth).unwrap().problems);
-            let (before, report) = reader
-                .read_snapshot(|r| {
-                    let before = commits.load(Ordering::Relaxed);
-                    // Let the writer commit after the snapshot's refresh.
-                    while commits.load(Ordering::Relaxed) == before
-                        && start.elapsed() < std::time::Duration::from_secs(20)
-                    {
-                        std::thread::yield_now();
-                    }
-                    Ok((before, r.verify(depth)?))
-                })
-                .unwrap();
+            // A view the writer punched under is `Evicted` (FORMAT-v6.md
+            // §12.3), never a problem.
+            match reader.verify(depth) {
+                Ok(report) => problems.extend(report.problems),
+                Err(Error::Evicted { .. }) => evicted += 1,
+                Err(e) => panic!("{e}"),
+            }
+            let snap = reader.read_snapshot(|r| {
+                let before = commits.load(Ordering::Relaxed);
+                // Let the writer commit after the snapshot's refresh.
+                while commits.load(Ordering::Relaxed) == before
+                    && start.elapsed() < std::time::Duration::from_secs(20)
+                {
+                    std::thread::yield_now();
+                }
+                Ok((before, r.verify(depth)?))
+            });
+            let (before, report) = match snap {
+                Ok(v) => v,
+                Err(Error::Evicted { .. }) => {
+                    evicted += 1;
+                    calls += 2;
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
             if commits.load(Ordering::Relaxed) > before {
                 snapshot_saw_a_commit += 1;
             }
@@ -304,6 +320,7 @@ fn verify_under_an_appending_writer_reports_nothing() {
         snapshot_saw_a_commit > 0,
         "no commit landed inside a snapshot"
     );
+    assert!(evicted < calls, "every one of {calls} calls was evicted");
     assert!(
         problems.is_empty(),
         "{} problems in {calls} calls: {:?}",

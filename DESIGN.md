@@ -404,11 +404,13 @@ and 73% to 80% of the apparent large-page gain came from those knobs alone.
 ## Retention
 
 On version 6, eviction is a commit record that removes segments and rows
-from the catalog; their bytes stay in the file. Space comes back only by
-punching dead records (FORMAT-v6.md §10.3), which this build does not do, so
-the file does not shrink under retention and grows with every byte written.
-There is no free list, `auto_vacuum` or reclaim. The rest of this section is
-version 5.
+from the catalog. The records that held them die, and the writer punches
+their whole blocks once an index follows them (FORMAT-v6.md §10.2, §10.3):
+disk blocks come back, and the file's length keeps growing until a rebase
+rewrites it densely (§10.6), which happens at close for a finished archive
+with enough holes and at most 256 MiB of live bytes, on `ArchiveMut::rebase`, and after `rewrite::compact`.
+There is no free list or `auto_vacuum`. The rest of this section is version
+5.
 
 `evict_before` drops the segments wholly older than a cutoff and the WAL rows
 before it that a segment covers, and keeps live rows (FORMAT.md §3.3). A

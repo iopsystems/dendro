@@ -26,12 +26,20 @@ pub(crate) enum FaultPoint {
     /// Removing a temporary file. Not counted: it is cleanup, which a crash
     /// prevents but which is not itself a step of the protocol.
     Remove,
+    /// Preallocating, or releasing what was preallocated (§10.1). Not
+    /// counted: a failure costs space, not data, and the writer carries on.
+    Allocate,
+    /// Punching a hole (§10.3). Not counted, for the same reason.
+    Punch,
 }
 
 #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 impl FaultPoint {
     fn counted(self) -> bool {
-        self != FaultPoint::Remove
+        !matches!(
+            self,
+            FaultPoint::Remove | FaultPoint::Allocate | FaultPoint::Punch
+        )
     }
 }
 
@@ -82,6 +90,8 @@ mod imp {
     struct State {
         fault: Option<Fault>,
         calls: Vec<FaultPoint>,
+        /// The path given to each directory sync, in order.
+        dirs: Vec<std::path::PathBuf>,
         fired: bool,
         crashed: bool,
         on_lock: OnLock,
@@ -107,6 +117,7 @@ mod imp {
             Faults(Arc::new(Mutex::new(State {
                 fault: None,
                 calls: Vec::new(),
+                dirs: Vec::new(),
                 fired: false,
                 crashed: false,
                 on_lock: OnLock(None),
@@ -140,6 +151,21 @@ mod imp {
         #[cfg(test)]
         pub(crate) fn calls(&self) -> Vec<FaultPoint> {
             self.0.lock().expect("fault state").calls.clone()
+        }
+
+        /// Record the path a directory sync was given.
+        pub(crate) fn synced_dir(&self, path: &std::path::Path) {
+            self.0
+                .lock()
+                .expect("fault state")
+                .dirs
+                .push(path.to_path_buf());
+        }
+
+        /// The paths given to directory syncs so far, in order.
+        #[cfg(test)]
+        pub(crate) fn synced_dirs(&self) -> Vec<std::path::PathBuf> {
+            self.0.lock().expect("fault state").dirs.clone()
         }
 
         /// Whether the fault has fired.
@@ -221,6 +247,9 @@ mod imp {
 
         #[inline(always)]
         pub(crate) fn locked(&self) {}
+
+        #[inline(always)]
+        pub(crate) fn synced_dir(&self, _path: &std::path::Path) {}
     }
 }
 
