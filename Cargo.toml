@@ -76,10 +76,11 @@ js-sys = { version = "0.3", optional = true }
 
 [features]
 default = ["write", "read-v5"]
-# The archive: the SQLite container, its catalog, segments, reads, rewrites
-# and the archive publisher. Off, the crate is the replication wire alone
-# (`replicate::{Frame, wire}`, the row types and `keys`), with no SQLite,
-# arrow or parquet, for a producer that serves frames and stores nothing.
+# The archive: the version 6 container, its catalog, segments, reads,
+# rewrites and the archive publisher. It links no SQLite; `read-v5` adds
+# that. Off, the crate is the replication wire alone (`replicate::{Frame,
+# wire}`, the row types and `keys`), with no arrow or parquet, for a
+# producer that serves frames and stores nothing.
 archive = [
     "dep:arrow",
     "dep:bytes",

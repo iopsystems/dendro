@@ -484,7 +484,8 @@ fn archive_open_of_a_held_file_reads_one_commit() {
     held.quit();
 }
 
-/// Gate 1 row C3: a 0.7.1 `Writer` on a rollback-journal file holds no
+/// Gate 1 row C3 (docs/journal/2026-11-18-single-file-log-container.md):
+/// a 0.7.1 `Writer` on a rollback-journal file holds no
 /// SQLite lock between commits, so an in-place conversion admits it. A
 /// tick it sends while the conversion is paused after step 5 waits out its
 /// busy timeouts and is dropped; after the rename its next commit fails

@@ -118,8 +118,11 @@ impl ArchiveMut {
     /// another name links to it ([`Error::HardLinked`]), and while another
     /// writer or reader holds it ([`Error::InUse`]);
     /// [`rewrite::copy_forward`](crate::rewrite::copy_forward) to a writable
-    /// destination converts such a file. Without `read-v5`, a v4 or v5 file
-    /// is [`Error::UnsupportedSchema`].
+    /// destination converts such a file. A file owned by another user or
+    /// group is converted only when the process may give the copy that
+    /// owner; otherwise the conversion fails with [`Error::Io`] and the file
+    /// is left as it was. Without `read-v5`, a v4 or v5 file is
+    /// [`Error::UnsupportedSchema`].
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with(path, Faults::none())
     }

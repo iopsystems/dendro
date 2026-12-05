@@ -1,8 +1,15 @@
-//! Gate 1 row F3 for the copy-forward: the v6 file an in-place conversion
-//! leaves and a `rewrite::copy_forward` copy are each a file that a
-//! `Writer` opens and appends to while a reader refreshes and reads every
-//! appended tick. The v5 input is `tests/fixtures/v5-dendro-0.8.3.dendro`
-//! (see `tests/open_bytes_v5.rs`).
+//! Gate 1 row F3 (docs/journal/2026-11-18-single-file-log-container.md)
+//! for the copy-forward: the v6 file an in-place conversion leaves and a
+//! `rewrite::copy_forward` copy are each a file that a `Writer` opens and
+//! appends to while a reader refreshes and reads every appended tick. The
+//! v5 input is `tests/fixtures/v5-dendro-0.8.3.dendro` (see
+//! `tests/open_bytes_v5.rs`).
+//!
+//! Two differences from the row: the reader is in the test's process, not
+//! another one; and the row's mutation (a copy without its final `Index`)
+//! leaves a file this build still opens, so the check that turns red under
+//! it is the synced-view assertion in the crate's
+//! `copy_forward_writes_a_v6_file_and_leaves_the_source` unit test.
 #![cfg(all(feature = "write", feature = "read-v5"))]
 
 use std::path::Path;

@@ -37,7 +37,11 @@ cannot reach a failed release any other way.
 
 - Archives are format version 6 (`docs/FORMAT-v6.md`): one append-only
   file of checksummed records, with no `-wal`, `-shm` or `-lock` beside it
-  in any state. Every create writes version 6 and every open reads it.
+  in any state, except as left by an in-place conversion of a version 4 or
+  5 file (FORMAT-v6.md §14.3): a crash between its rename and its removal
+  of the old file's sidecars leaves them, and a reader that opened the old
+  file with SQLite before the rename can create `-wal` and `-shm` beside
+  the new one. Every create writes version 6 and every open reads it.
   `Error::SchemaTooOld` (a document written into a version 4 archive) is
   no longer returned. `Error::UnsupportedSchema` is returned for a stamped
   version other than 4, 5 or 6. No release before this one reads a
@@ -56,10 +60,16 @@ cannot reach a failed release any other way.
   reader holds (`Error::InUse`). `Archive::open_bytes` converts a version
   4 or 5 image in memory, on wasm32 too. `Archive::open` of a version 4 or
   5 file on a writable filesystem now needs to be able to create files
-  beside it, and on read-only media it is refused when a `-wal` or
-  `-journal` is beside it or a writer holds its `-lock` (FORMAT-v6.md
+  beside it. On read-only media, when SQLite cannot open the file read-only,
+  it is read with `immutable=1` only if no `-wal` or `-journal` is beside it
+  and no writer holds its `-lock`, and is refused otherwise (FORMAT-v6.md
   §14.2). `sniff` reports a file stamped 1004 or 1005, which an
-  interrupted in-place conversion leaves, as version 4 or 5.
+  interrupted in-place conversion leaves, as version 4 or 5. Within a
+  process, `sniff` and every open of a file that an in-place conversion
+  is converting wait up to 5 s for it to finish, then return
+  `Error::InUse`. An in-place conversion of a file owned by another user
+  or group fails with `Error::Io` unless the process may give the copy
+  that owner (`fchown`).
 - A failed write, sync, truncate or lock of the archive is `Error::Io`;
   before it was `Error::Sqlite`. `Error::sqlite_code` is `None` for every
   error a version 6 archive produces. A failure to read an archive is
