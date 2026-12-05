@@ -1,0 +1,90 @@
+//! A v6 reader whose path comes to name a v4 or v5 file must not release
+//! the SQLite locks of a conversion of that file running in another thread
+//! (FORMAT-v6.md §14.3, "In the same process"). The reader's refresh sees
+//! that the path names another file and reads its header to decide whether
+//! to follow (§12.1); it reads it through the registry's descriptor, so the
+//! close that would drop the conversion's locks does not happen.
+//!
+//! Reverting `follow_rebase` to a plain `File::open` of the path turns
+//! `a_reader_refresh_keeps_a_v5_conversions_lock` red: the other process's
+//! in-place conversion runs (`CONVERTED`) while the first conversion still
+//! reads the file.
+#![cfg(all(feature = "test-support", feature = "read-v5", unix))]
+
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Barrier};
+
+use dendro::archive::test_hooks::{self, Point};
+use dendro::archive::{Archive, ArchiveMut};
+
+const FIXTURE: &[u8] = include_bytes!("fixtures/v5-dendro-0.8.3.dendro");
+
+fn convert_open(path: &Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_convert-open"))
+        .arg(path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn outcome(c: Child) -> String {
+    let out = c.wait_with_output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A reader holds a v6 file at the path; a v5 file is renamed over it;
+/// another thread's `Archive::open` conversion of the path pauses after
+/// its first segment; optionally the reader refreshes; then another
+/// process tries an in-place conversion of the path. Returns that
+/// process's outcome and the paused open's result.
+fn run(refresh: bool) -> (String, Result<(), String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    std::fs::write(&path, FIXTURE).unwrap();
+    drop(ArchiveMut::open(&path).unwrap());
+    let reader = Archive::open(&path).unwrap();
+
+    let v5 = dir.path().join("restore.dendro");
+    std::fs::write(&v5, FIXTURE).unwrap();
+    std::fs::rename(&v5, &path).unwrap();
+
+    let paused = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    let (p, r) = (paused.clone(), resume.clone());
+    test_hooks::set(Point::AfterFirstSegment, &path, move |_: &Path| {
+        p.wait();
+        r.wait();
+    });
+    let opener_path = path.clone();
+    let opener = std::thread::spawn(move || {
+        Archive::open(&opener_path)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
+    paused.wait();
+    if refresh {
+        reader.refresh().unwrap();
+    }
+    let got = outcome(convert_open(&path));
+    resume.wait();
+    let opened = opener.join().unwrap();
+    test_hooks::clear(&path);
+    (got, opened)
+}
+
+/// Control: with no refresh, the conversion's lock refuses the other
+/// process.
+#[test]
+fn a_v5_conversions_lock_refuses_another_process() {
+    let (got, opened) = run(false);
+    assert!(got.starts_with("INUSE"), "{got}");
+    opened.unwrap();
+}
+
+#[test]
+fn a_reader_refresh_keeps_a_v5_conversions_lock() {
+    let (got, opened) = run(true);
+    assert!(got.starts_with("INUSE"), "{got}");
+    opened.unwrap();
+}

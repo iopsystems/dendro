@@ -1136,9 +1136,10 @@ over the archive:
    refuse.
 2. Write the magic, a `Header` with a new `file_uuid`, `rebased_from` set
    to the old one and the old `lineage_uuid`, then `Commit` records holding
-   the live content in this order: sources and streams; each stream's segments in `seq` order,
-   streams contiguous; live rows; caller rows; clock observations and bounds;
-   documents in id order. Each record's body is at most 64 MiB, or one blob
+   the live content in this order: per source, the source, its streams,
+   clock observations and bounds, live rows and caller rows; then every
+   source's segments, each stream's in `seq` order and streams contiguous;
+   documents in id order last. Each record's body is at most 64 MiB, or one blob
    when a blob is larger. Then an
    `Index`, and `Closed` if the handle is closing.
 3. Copy the old file's mode bits (and owner, where permitted). Sync the file,
@@ -1202,7 +1203,7 @@ do not check it, so a close has no hard time bound.
 
 Its copy
 writes, per source, the source, its streams, clock observations and
-bounds, then each stream's segments and live rows, then caller rows, and
+bounds, live rows and caller rows; then every source's segments; and
 documents last: the layout `snapshot_into` writes (§11.2). The order of
 step 2 is not needed for a correct archive. It resolves `<path>`'s
 symlinks first, so the temporary file sits beside the archive and the
@@ -2011,7 +2012,9 @@ writer's open removes them (§8.1).
   file through any path or bind mount. Each entry counts the dendro
   descriptors open on the file and has a flag set by a conversion. An
   opener (`sniff`, `Archive::open`, `ArchiveMut::open`, `Writer::open`,
-  `rewrite::copy_forward`, step 1's `O_RDWR` check) waits while the flag
+  `rewrite::copy_forward`, step 1's `O_RDWR` check, and a reader's refresh
+  that reads the header of the file now at its path to decide whether to
+  follow a rebase, §12.1) waits while the flag
   is set, up to 5 s, then fails with `Error::InUse`; otherwise it
   increments the count before it opens and decrements it after it closes.
   A converter, after step 3, waits up to 5 s for the count to reach zero

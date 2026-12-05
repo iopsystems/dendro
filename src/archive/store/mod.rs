@@ -769,10 +769,6 @@ impl Archive {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let Ok(file) = File::open(path) else {
-            return Ok(());
-        };
-        let io = Io::File(file);
         // A file at the path whose header does not read, or names another
         // lineage (an archive renamed in after the rebase), is not taken as
         // this one's successor: stay on the old file, which is complete.
@@ -781,12 +777,34 @@ impl Archive {
         // Only a file a rebase wrote after the held one is taken: an older
         // copy of the archive restored over the path has the same lineage
         // and would move the reader back. See [`is_successor`].
+        //
+        // The path may name a v4 or v5 file that another thread is
+        // converting, and closing a descriptor on it would release that
+        // conversion's SQLite locks (FORMAT-v6.md §14.3, "In the same
+        // process"). So the header is read through the registry's
+        // descriptor, and the reader keeps a duplicate of that descriptor
+        // only when it holds a v6 successor, which no conversion opens.
+        // While an in-place conversion of the file at the path runs in this
+        // process, the registry makes this wait for it, up to 5 s; then the
+        // reader stays on the old file until a later refresh.
         let held = self.state.borrow().header().clone();
-        let successor =
-            log::read_header(&io, &self.what).is_ok_and(|(_, h, _)| is_successor(&held, &h));
-        if !successor {
+        let Ok(counted) = super::registry::enter(path) else {
             return Ok(());
-        }
+        };
+        let what = &self.what;
+        let dup = counted.with_file(
+            false,
+            || File::open(path),
+            |f| match log::read_header(f, what) {
+                Ok((_, h, _)) if is_successor(&held, &h) => f.try_clone().ok(),
+                _ => None,
+            },
+        );
+        let Ok(Some(file)) = dup else {
+            return Ok(());
+        };
+        drop(counted);
+        let io = Io::File(file);
         let opened = log::open(&io, &self.what)?;
         if opened.last_kind == Kind::Superseded as u8 {
             return Ok(());
