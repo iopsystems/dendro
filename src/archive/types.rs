@@ -481,8 +481,9 @@ pub struct SpaceStats {
 pub struct PageStats {
     /// Pages in the file.
     pub pages: u32,
-    /// Of those, how many are free for reuse but not returned to the
-    /// filesystem. Always 0 for a v6 archive, which has no free list.
+    /// Of those, how many hold records that are dead or awaiting an index
+    /// and are not yet punched, on a writing handle; 0 on a reader. See
+    /// [`Archive::page_stats`].
     pub free: u32,
     /// Bytes per page: 4096.
     pub page_size: u32,

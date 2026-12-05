@@ -1,0 +1,512 @@
+//! Space on a v6 archive (FORMAT-v6.md §10): preallocation and punching
+//! bound the allocated bytes, live rows of a stream that never seals are
+//! carried forward, a rebase interrupted anywhere leaves a valid archive,
+//! and readers and publishers keep their guarantees across punches and a
+//! rebase.
+
+// The fault hook, which is behind `test-support`.
+#![cfg(feature = "test-support")]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use dendro::archive::{Archive, ArchiveMut, Faults, SegmentMeta, SourceMeta, WalRow};
+use dendro::replicate::{ArchivePublisher, Frame};
+use dendro::Error;
+
+fn meta() -> SourceMeta {
+    SourceMeta {
+        labels: BTreeMap::from([("source".to_string(), "a".to_string())]),
+        metadata: BTreeMap::new(),
+        clock_anchor_wall_ns: 0,
+    }
+}
+
+fn row(stream: &str, ts: i64, len: usize) -> WalRow {
+    WalRow {
+        stream: stream.to_string(),
+        ts,
+        wall_offset: 0,
+        row: vec![ts as u8; len],
+    }
+}
+
+/// Bytes allocated to the file at `path`.
+fn allocated(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).unwrap().blocks() * 512
+}
+
+/// The names in `dir`, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// A segment of `len` bytes, all `fill`, covering `[first, last]`.
+fn segment(first: i64, last: i64) -> SegmentMeta {
+    SegmentMeta {
+        rows: (last - first + 1) as u64,
+        first_ts: first,
+        last_ts: last,
+    }
+}
+
+/// Gate 1 row F4: one source, a 64 MiB seal, then the eviction of that
+/// segment and an `Index`. Allocated bytes after the index are at most the
+/// value before the seal plus one preallocation chunk (16 MiB) and two
+/// filesystem blocks, and the directory holds the archive alone while
+/// writing, after a crash and after a reopen. The crash is the fault hook's:
+/// every call from it on fails, as after a kill. A real SIGKILL is the
+/// crash probe's (Gate 1).
+#[test]
+fn a_64_mib_seal_evicted_gives_its_blocks_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f4.dendro");
+    let only = vec!["f4.dendro".to_string()];
+    let faults = Faults::new();
+    let mut db = ArchiveMut::create_with_faults(&path, &faults).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    db.insert_wal_rows(id, &[row("s", 1, 64)]).unwrap();
+    let block = db.space_stats().unwrap().block_size;
+    let before = allocated(&path);
+    assert_eq!(names(dir.path()), only);
+
+    let big = vec![7u8; 64 << 20];
+    db.insert_segment(id, "s", 1, &segment(1, 1), &big).unwrap();
+    assert!(allocated(&path) >= 64 << 20, "the seal is on disk");
+    assert_eq!(names(dir.path()), only);
+
+    db.evict_before(id, 2).unwrap();
+    // §4.3 writes an index once 4 MiB are punchable, and §10.3 punches
+    // after it; `reclaim` writes one if that has not happened.
+    db.reclaim().unwrap();
+    let after = allocated(&path);
+    let bound = before + (16 << 20) + 2 * block;
+    assert!(
+        after <= bound,
+        "allocated {after} after the eviction's index, above {before} + 16 MiB + 2 blocks"
+    );
+    let st = db.space_stats().unwrap();
+    assert!(st.punched_bytes >= 63 << 20, "{st:?}");
+    assert_eq!(st.punches_refused, 0);
+    assert_eq!(names(dir.path()), only);
+
+    // A crash: nothing after it reaches the file, and nothing is left
+    // beside it.
+    faults.crash_in(1, None);
+    let _ = db.insert_wal_rows(id, &[row("s", 3, 64)]);
+    drop(db);
+    assert_eq!(names(dir.path()), only);
+
+    let db = ArchiveMut::open(&path).unwrap();
+    assert_eq!(names(dir.path()), only);
+    assert!(db.read_segment_meta(id, "s").unwrap().is_empty());
+    drop(db);
+    assert!(allocated(&path) <= bound, "a reopen and close stay bounded");
+    assert_eq!(names(dir.path()), only);
+    let r = Archive::open(&path).unwrap();
+    assert!(r.verify(dendro::archive::Depth::Full).unwrap().is_sound());
+}
+
+/// §10.4: a stream that never seals, beside one that seals every ten
+/// ticks, would keep every tick record alive. The writer carries the
+/// unsealed stream's rows forward once the records holding live rows pass
+/// 64 MiB and four times the rows in them, so allocated bytes stay bounded
+/// while about 200 MiB are written, and every row of both streams still
+/// reads.
+#[test]
+fn a_stream_that_never_seals_does_not_keep_every_tick_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("carry.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    const ROW: usize = 64 << 10;
+    const TICKS: i64 = 3200;
+    let mut peak = 0;
+    for ts in 1..=TICKS {
+        db.insert_wal_rows(id, &[row("never", ts, 16), row("sealed", ts, ROW)])
+            .unwrap();
+        if ts % 10 == 0 {
+            // The segment's bytes are small: the test is about the tick
+            // records, not the sealed data.
+            db.insert_segment(id, "sealed", (ts / 10) as u64, &segment(ts - 9, ts), b"seg")
+                .unwrap();
+        }
+        peak = peak.max(allocated(&path));
+    }
+    let written = db.archive_bytes().unwrap();
+    assert!(written > 200 << 20, "{written} bytes written");
+    // The records holding live rows stay near 64 MiB, plus the
+    // preallocation chunk, the records awaiting an index and a seal batch.
+    assert!(
+        peak < 112 << 20,
+        "allocated peaked at {peak} while {written} bytes were written"
+    );
+    let st = db.space_stats().unwrap();
+    assert!(st.wal_record_bytes < 80 << 20, "{st:?}");
+    let never: Vec<i64> = db
+        .live_wal(id, "never")
+        .unwrap()
+        .iter()
+        .map(|r| r.ts)
+        .collect();
+    assert_eq!(never, (1..=TICKS).collect::<Vec<_>>());
+    drop(db);
+    let r = Archive::open(&path).unwrap();
+    let rows = r.live_wal(id, "never").unwrap();
+    assert_eq!(rows.len(), TICKS as usize);
+    assert!(rows.iter().all(|w| w.row == vec![w.ts as u8; 16]));
+    assert_eq!(r.read_segment_meta(id, "sealed").unwrap().len(), 320);
+    assert!(r.verify(dendro::archive::Depth::Full).unwrap().is_sound());
+}
+
+/// The control for the carry: the same workload with both streams sealing
+/// never carries, and is bounded by the seals alone.
+#[test]
+fn streams_that_all_seal_need_no_carry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sealed.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    for ts in 1..=600i64 {
+        db.insert_wal_rows(id, &[row("a", ts, 16), row("b", ts, 64 << 10)])
+            .unwrap();
+        if ts % 10 == 0 {
+            for s in ["a", "b"] {
+                db.insert_segment(id, s, (ts / 10) as u64, &segment(ts - 9, ts), b"seg")
+                    .unwrap();
+            }
+        }
+    }
+    let st = db.space_stats().unwrap();
+    assert!(st.wal_record_bytes < 1 << 20, "{st:?}");
+}
+
+/// What a rebase test checks the archive against.
+struct Expected {
+    id: i64,
+    live: Vec<i64>,
+    segments: Vec<u64>,
+    lineage: [u8; 16],
+}
+
+/// A finished archive with punched records: 40 ticks sealed every 5, the
+/// first six segments evicted, ticks 41 and 42 live, every source complete.
+/// The handle is returned open: dropping it rebases (§10.6).
+fn open_fixture(path: &Path) -> (ArchiveMut, Expected) {
+    let mut db = ArchiveMut::create(path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    for ts in 1..=40i64 {
+        db.insert_wal_rows(id, &[row("s", ts, 8 << 10)]).unwrap();
+        if ts % 5 == 0 {
+            let seg = vec![ts as u8; 256 << 10];
+            db.insert_segment(id, "s", (ts / 5) as u64, &segment(ts - 4, ts), &seg)
+                .unwrap();
+        }
+    }
+    db.evict_before(id, 31).unwrap();
+    db.insert_wal_rows(id, &[row("s", 41, 100), row("s", 42, 100)])
+        .unwrap();
+    db.mark_complete(id).unwrap();
+    db.reclaim().unwrap();
+    let lineage = db.lineage_uuid();
+    let e = Expected {
+        id,
+        live: vec![41, 42],
+        segments: vec![7, 8],
+        lineage,
+    };
+    (db, e)
+}
+
+/// [`open_fixture`], left with its holes: the handle is forgotten rather
+/// than dropped, so it neither closes nor rebases, as after a kill. Its
+/// descriptor and lock stay with the test process; the tests copy the file.
+fn rebase_fixture(path: &Path) -> Expected {
+    let (db, e) = open_fixture(path);
+    let st = db.space_stats().unwrap();
+    assert!(
+        st.punched_bytes * 4 >= st.apparent_bytes,
+        "the fixture has holes: {st:?}"
+    );
+    std::mem::forget(db);
+    e
+}
+
+/// Check the archive at `path` holds what `e` says, opened fresh.
+fn check(path: &Path, e: &Expected) {
+    let r = Archive::open(path).unwrap();
+    let live: Vec<i64> = r
+        .live_wal(e.id, "s")
+        .unwrap()
+        .iter()
+        .map(|w| w.ts)
+        .collect();
+    assert_eq!(live, e.live);
+    let segs: Vec<u64> = r
+        .read_segment_meta(e.id, "s")
+        .unwrap()
+        .iter()
+        .map(|(seq, _)| *seq)
+        .collect();
+    assert_eq!(segs, e.segments);
+    for seq in &e.segments {
+        let bytes = r.read_segment_bytes(e.id, "s", *seq).unwrap().unwrap();
+        assert_eq!(bytes, vec![(*seq * 5) as u8; 256 << 10]);
+    }
+    assert_eq!(r.lineage_uuid(), e.lineage);
+    assert!(r.verify(dendro::archive::Depth::Full).unwrap().is_sound());
+}
+
+/// §10.6: a rebase crashed at every write, sync, rename and directory sync
+/// leaves `<path>` a valid archive with the same content and lineage: the
+/// old file until the rename, the new one after. The next writer removes a
+/// stale `<path>.dendro-rebase`. Once the crash point is past the rebase's
+/// last call, the rebase finishes and the file is new.
+#[test]
+fn a_rebase_crashed_at_every_call_leaves_a_valid_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let template = dir.path().join("template.dendro");
+    let e = rebase_fixture(&template);
+    let old_uuid = Archive::open(&template).unwrap().file_uuid();
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("r.dendro");
+    let mut finished = false;
+    let mut renamed_at = None;
+    for k in 1..200u64 {
+        let _ = std::fs::remove_file(&path);
+        std::fs::copy(&template, &path).unwrap();
+        let faults = Faults::new();
+        let mut db = ArchiveMut::open_with_faults(&path, &faults).unwrap();
+        faults.crash_in(k, None);
+        let result = db.rebase();
+        let fired = faults.fired();
+        drop(db);
+        if !fired {
+            result.unwrap();
+            finished = true;
+            check(&path, &e);
+            assert_ne!(Archive::open(&path).unwrap().file_uuid(), old_uuid);
+            break;
+        }
+        check(&path, &e);
+        let replaced = Archive::open(&path).unwrap().file_uuid() != old_uuid;
+        if replaced && renamed_at.is_none() {
+            renamed_at = Some(k);
+        }
+        // The next writer removes what the killed rebase left.
+        drop(ArchiveMut::open(&path).unwrap());
+        assert_eq!(
+            names(work.path()),
+            vec!["r.dendro".to_string()],
+            "after k={k}"
+        );
+        check(&path, &e);
+    }
+    assert!(finished, "the rebase never ran to the end");
+    assert!(
+        renamed_at.is_some(),
+        "no crash point fell after the rename (the directory sync, the old file's \
+         Superseded record)"
+    );
+}
+
+/// A rebase whose call fails (not a crash) reports the error, leaves the
+/// archive as it was with no temporary file, and the handle keeps writing.
+#[test]
+fn a_rebase_that_fails_leaves_the_handle_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let template = dir.path().join("template.dendro");
+    let e = rebase_fixture(&template);
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("r.dendro");
+    for k in 1..6u64 {
+        let _ = std::fs::remove_file(&path);
+        std::fs::copy(&template, &path).unwrap();
+        let faults = Faults::new();
+        let mut db = ArchiveMut::open_with_faults(&path, &faults).unwrap();
+        faults.fail_in(k);
+        assert!(db.rebase().is_err(), "k={k}");
+        assert_eq!(names(work.path()), vec!["r.dendro".to_string()]);
+        db.insert_wal_rows(e.id, &[row("s", 43, 10)]).unwrap();
+        drop(db);
+        let mut want = Expected {
+            live: vec![41, 42, 43],
+            ..clone(&e)
+        };
+        want.segments = e.segments.clone();
+        check(&path, &want);
+    }
+}
+
+fn clone(e: &Expected) -> Expected {
+    Expected {
+        id: e.id,
+        live: e.live.clone(),
+        segments: e.segments.clone(),
+        lineage: e.lineage,
+    }
+}
+
+/// §10.6 at close: a finished archive whose punched bytes are a quarter of
+/// its size is rebased when the handle drops. The result is dense: its
+/// apparent size is close to its allocated size.
+#[test]
+fn a_finished_archive_with_holes_is_rebased_at_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.dendro");
+    let (db, e) = open_fixture(&path);
+    let before = std::fs::metadata(&path).unwrap().len();
+    drop(db);
+    let after = std::fs::metadata(&path).unwrap().len();
+    assert!(after * 2 < before, "{before} -> {after}");
+    check(&path, &e);
+    assert!(Archive::open(&path).unwrap().file_uuid() != [0; 16]);
+    assert_eq!(names(dir.path()), vec!["c.dendro".to_string()]);
+    assert!(allocated(&path) <= after + 2 * 4096 + (1 << 20));
+}
+
+/// Expect `Ok(bytes)` equal to `want`, or `Evicted`; anything else fails.
+fn view_answer_or_evicted(got: dendro::Result<Option<Vec<u8>>>, want: &[u8]) -> bool {
+    match got {
+        Ok(Some(b)) => {
+            assert_eq!(b, want, "a read returned bytes that are not its view's");
+            false
+        }
+        Ok(None) => panic!("the view holds the segment"),
+        Err(Error::Evicted { .. }) => true,
+        Err(e) => panic!("a read across a punch must be its view's answer or Evicted: {e}"),
+    }
+}
+
+/// §12.1, §12.3: a reader holding a view inside `read_snapshot` while the
+/// writer evicts and punches, then rebases, gets its view's bytes or
+/// `Evicted` for every segment, never `Corrupt` and never other bytes.
+/// Afterwards it follows the rebase to the new file.
+#[test]
+fn a_reader_holding_a_view_across_punches_and_a_rebase_gets_its_answer_or_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    let seg = |seq: u64| vec![seq as u8; 256 << 10];
+    for seq in 1..=8u64 {
+        let ts = seq as i64;
+        db.insert_wal_rows(id, &[row("s", ts, 8)]).unwrap();
+        db.insert_segment(id, "s", seq, &segment(ts, ts), &seg(seq))
+            .unwrap();
+    }
+    let reader = Archive::open(&path).unwrap();
+    let mut evicted = 0;
+    reader
+        .read_snapshot(|r| {
+            assert_eq!(r.read_segment_meta(id, "s")?.len(), 8);
+            db.evict_before(id, 5).unwrap();
+            db.reclaim().unwrap();
+            for seq in 1..=8 {
+                if view_answer_or_evicted(r.read_segment_bytes(id, "s", seq), &seg(seq)) {
+                    evicted += 1;
+                }
+            }
+            db.insert_wal_rows(id, &[row("s", 9, 8)]).unwrap();
+            db.rebase().unwrap();
+            for seq in 1..=8 {
+                view_answer_or_evicted(r.read_segment_bytes(id, "s", seq), &seg(seq));
+            }
+            assert_eq!(r.read_segment_meta(id, "s")?.len(), 8, "the view is fixed");
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        evicted >= 4,
+        "the punched segments read as Evicted: {evicted}"
+    );
+    // Outside the snapshot the reader refreshes, meets `Superseded` and
+    // reopens the path.
+    let segs: Vec<u64> = reader
+        .read_segment_meta(id, "s")
+        .unwrap()
+        .iter()
+        .map(|(s, _)| *s)
+        .collect();
+    assert_eq!(segs, vec![5, 6, 7, 8]);
+    assert_eq!(reader.file_uuid(), db.file_uuid());
+    for seq in 5..=8 {
+        assert_eq!(
+            reader.read_segment_bytes(id, "s", seq).unwrap().unwrap(),
+            seg(seq)
+        );
+    }
+    let live: Vec<i64> = reader
+        .live_wal(id, "s")
+        .unwrap()
+        .iter()
+        .map(|w| w.ts)
+        .collect();
+    assert_eq!(live, vec![9]);
+}
+
+fn shipped(frames: &[Frame]) -> Vec<i64> {
+    frames
+        .iter()
+        .flat_map(|f| match f {
+            Frame::Rows { rows, .. } => rows.iter().map(|r| r.ts).collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// §12.1, §13: a publisher reading while the writer punches and then
+/// rebases ships only commits whose sync returned success. A commit whose
+/// sync and truncate both failed stays in the old file, visible to the
+/// reader, until the rebase's `Superseded` append removes it; it is never
+/// framed, before the rebase or after the publisher follows it.
+#[test]
+fn a_publisher_across_punches_and_a_rebase_ships_only_synced_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.dendro");
+    let faults = Faults::new();
+    let mut db = ArchiveMut::create_with_faults(&path, &faults).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    let reader = Archive::open(&path).unwrap();
+    let (mut publisher, opening) = ArchivePublisher::catching_up(&reader, 0).unwrap();
+    let mut sent = shipped(&opening);
+    for ts in 1..=4i64 {
+        db.insert_wal_rows(id, &[row("s", ts, 64 << 10)]).unwrap();
+    }
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    // Seal ticks 1 to 4 into a large segment and evict it: the tick
+    // records and the segment's record are punched.
+    db.insert_segment(id, "s", 1, &segment(1, 4), &vec![1u8; 2 << 20])
+        .unwrap();
+    db.evict_before(id, 5).unwrap();
+    db.reclaim().unwrap();
+    assert!(db.space_stats().unwrap().punched_bytes > 2 << 20);
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    db.insert_wal_rows(id, &[row("s", 5, 64)]).unwrap();
+    // A commit whose write landed and whose sync and truncate failed.
+    faults.fail_from_in(2);
+    assert!(db.insert_wal_rows(id, &[row("s", 6, 64)]).is_err());
+    faults.clear();
+    let mine: Vec<i64> = db.live_wal(id, "s").unwrap().iter().map(|w| w.ts).collect();
+    assert_eq!(mine, vec![5], "the writer took only the synced commit");
+    let seen: Vec<i64> = reader
+        .live_wal(id, "s")
+        .unwrap()
+        .iter()
+        .map(|w| w.ts)
+        .collect();
+    assert_eq!(seen, vec![5, 6], "a reader sees the failed commit");
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    db.rebase().unwrap();
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    db.insert_wal_rows(id, &[row("s", 7, 64)]).unwrap();
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    assert_eq!(sent, vec![1, 2, 3, 4, 5, 7]);
+    assert_eq!(reader.file_uuid(), db.file_uuid(), "the reader followed");
+}

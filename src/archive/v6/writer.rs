@@ -554,9 +554,11 @@ impl LogWriter {
                 deadline: None,
                 stats_out: None,
             };
-            w.media
-                .write_at(&w.faults, &head, 0)
-                .map_err(io(&tmp, "write"))?;
+            if let Err(e) = w.media.write_at(&w.faults, &head, 0) {
+                // A crash fault refuses the removal, as a kill would.
+                let _ = sys::remove(&tmp, &w.faults);
+                return Err(io(&tmp, "write")(e));
+            }
             w.end = head.len() as u64;
             return Ok(w);
         }

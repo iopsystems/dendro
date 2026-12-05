@@ -330,6 +330,31 @@ fn held_back(io: &Io, f: &Framed, c: &CommitMeta) -> std::io::Result<bool> {
     Ok(!read_tail(io, f.end()).is_ok_and(|t| t == f.tail()))
 }
 
+/// Whether the record ending at `len`, the end of the file, is an index at
+/// or past `at`, or names one there as its `index_offset`. `false` when the
+/// file does not end in a record that frames (a write in progress, a torn
+/// tail).
+fn newer_index_past(io: &Io, at: u64, len: u64) -> std::io::Result<bool> {
+    if len < TAIL_LEN {
+        return Ok(false);
+    }
+    let mut tail = [0u8; TAIL_LEN as usize];
+    io.read_exact_at(&mut tail, len - TAIL_LEN)?;
+    let record_len = u64::from_le_bytes(tail[..8].try_into().expect("8 bytes"));
+    let Some(start) = len.checked_sub(record_len) else {
+        return Ok(false);
+    };
+    let Some(f) = read_framed(io, start, len)? else {
+        return Ok(false);
+    };
+    let newest = if f.head.kind == Kind::Index as u8 {
+        start
+    } else {
+        f.head.index_offset
+    };
+    Ok(newest >= at)
+}
+
 /// The record length and `meta_crc` of the record that ends at `end`.
 fn read_tail<R: ReadAt + ?Sized>(r: &R, end: u64) -> std::io::Result<[u8; 12]> {
     let mut tail = [0u8; 12];
@@ -585,8 +610,12 @@ impl Archive {
         }
         if frames.is_empty() {
             // The next record is still being written, or a torn tail the
-            // next writer removes (§2.4).
-            return Ok(true);
+            // next writer removes (§2.4), or it was punched (§10.3): the
+            // writer punches a record only once an index after it is
+            // durable, so that index lies past the view. The file's last
+            // record names the newest index; when it lies past the view,
+            // the caller opens the file again from it (§12.1).
+            return Ok(!newer_index_past(io, view.end, len).map_err(|e| read_failed(what, e))?);
         }
         let mut decoded = Vec::with_capacity(frames.len());
         for f in &frames {
@@ -1134,8 +1163,10 @@ impl Archive {
         })
     }
 
-    /// The file's length in bytes. Records are only appended, so this is
-    /// every byte a writer has written, live or not.
+    /// The file's length in bytes (its apparent size). Records are only
+    /// appended, and punching frees blocks without shortening the file
+    /// (FORMAT-v6.md §10.5), so this is every byte a writer has written
+    /// since the last rebase, live or not.
     pub fn archive_bytes(&self) -> Result<u64> {
         self.refresh()?;
         let state = self.state.borrow();
@@ -1145,16 +1176,25 @@ impl Archive {
             .map_err(|e| read_failed(&self.what, e))
     }
 
-    /// The file's size in 4096-byte pages. A v6 archive has no free list,
-    /// so [`free`](PageStats::free) is always 0; space held by dead records
-    /// is returned by punching (FORMAT-v6.md §10.3), which this build does
-    /// not do yet.
+    /// The file's size in 4096-byte pages. On a writing handle,
+    /// [`free`](PageStats::free) counts the pages of records that are dead
+    /// or awaiting an index and not yet punched (FORMAT-v6.md §10.2,
+    /// §10.7): what punching returns once an index follows them. A reader
+    /// does not hold the writer's dead-record state, so for a reader it is
+    /// 0.
     pub fn page_stats(&self) -> Result<PageStats> {
         const PAGE: u64 = 4096;
         let len = self.archive_bytes()?;
+        let free = match &*self.state.borrow() {
+            State::Writer(w) => w
+                .space_report()?
+                .2
+                .map_or(0, |s| (s.dead_bytes + s.awaiting_index_bytes) / PAGE),
+            State::Reader { .. } => 0,
+        };
         Ok(PageStats {
             pages: u32::try_from(len.div_ceil(PAGE)).unwrap_or(u32::MAX),
-            free: 0,
+            free: u32::try_from(free).unwrap_or(u32::MAX),
             page_size: PAGE as u32,
         })
     }

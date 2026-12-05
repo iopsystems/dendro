@@ -252,10 +252,11 @@ pub struct Compacted {
 /// inputs, dendro cannot combine two of them without knowing what they mean,
 /// and a wrong index is worse than none.
 ///
-/// **This does not shrink the file.** The segments it replaces are no
-/// longer referenced, but their bytes stay in the file until a writer
-/// punches them (FORMAT-v6.md §10.3), which this version does not do yet.
-/// The archive reads faster and occupies what it did.
+/// **This does not shorten the file.** The records holding the segments
+/// it replaces die, and the writer punches them once an index follows
+/// (FORMAT-v6.md §10.2, §10.3): their blocks are freed, the file's length
+/// stays, and the merged segment is appended after it. [`compact`] rebases
+/// after merging, which shortens it.
 ///
 /// **Concurrency.** In place, on this connection. A handle from
 /// [`ArchiveMut::open`](crate::archive::ArchiveMut::open) holds the file
@@ -356,12 +357,11 @@ pub fn compact_stream_with<M: MetadataMerge + ?Sized>(
     Ok(done)
 }
 
-/// [`compact_stream`] over every stream of every source.
-///
-/// On a v6 archive this does not shrink the file yet: the replaced
-/// segments' bytes stay until a writer punches them (FORMAT-v6.md §10.3),
-/// which this version does not do. On v5, merging 400 segments to one took
-/// a read from 12.10 ms to 643 µs.
+/// [`compact_stream`] over every stream of every source, then, when it
+/// merged anything, a rebase of the archive ([`ArchiveMut::rebase`],
+/// FORMAT-v6.md §10.6), so the file shrinks to its live content. An archive
+/// in memory is not rebased. On v5, merging 400 segments to one took a read
+/// from 12.10 ms to 643 µs.
 pub fn compact(db: &mut ArchiveMut, spec: &CompactSpec) -> Result<Compacted> {
     compact_with(db, spec, &IdenticalMetadata)
 }
@@ -383,6 +383,9 @@ pub fn compact_with<M: MetadataMerge + ?Sized>(
             total.after += one.after;
             total.merges += one.merges;
         }
+    }
+    if total.merges > 0 && db.on_file() {
+        db.rebase()?;
     }
     Ok(total)
 }

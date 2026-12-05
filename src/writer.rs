@@ -381,9 +381,9 @@ pub const RECLAIM_PAGES_PER_PASS: u32 = 100;
 pub const RECLAIM_FREELIST_DIVISOR: u32 = 10;
 
 /// Version 5's budget for returning freed pages at a clean close. A version 6
-/// archive has no free list, so a close spends no time on this; space held by
-/// dead records comes back only by punching (FORMAT-v6.md §10.3), which this
-/// build does not do.
+/// archive has no free list and nothing reads this: dead records are punched
+/// (FORMAT-v6.md §10.3), and the close's rebase has its own budget of 5 s
+/// (§10.6).
 pub const RECLAIM_AT_CLOSE_BUDGET: Duration = Duration::from_secs(2);
 
 /// Handle to the writer thread. Every fallible hand-off reports the writer's
@@ -2394,8 +2394,7 @@ fn writer_loop(
     // the list.
     let mut deferred: BTreeMap<i64, BTreeMap<String, usize>> = BTreeMap::new();
     // How many sources were opened, and how many closed cleanly.
-    // `reclaim_all` runs at exit only when they match; on version 6 it does
-    // nothing.
+    // `reclaim_all` runs at exit only when they match.
     let mut added: usize = 0;
     let mut finalized: usize = 0;
     // When the writer last checked for a due full sync (FORMAT-v6.md §7).
@@ -2786,9 +2785,10 @@ fn writer_loop(
                 refresh_newest(db, &mut newest, source_id, "retention");
                 caller_floors.retain(|(source, _), _| *source != source_id);
                 // Same rule for the reclaim that follows: the caller was just
-                // told retention succeeded, and it did. On version 6 the
-                // reclaim does nothing; a failure would be the next pass's
-                // problem, not the recording's.
+                // told retention succeeded, and it did. The reclaim writes an
+                // index so the records retention killed are punched now; a
+                // failure would be the next pass's problem, not the
+                // recording's.
                 if let Err(e) = reclaim_if_fragmented(db) {
                     warn!("reclaiming space after retention failed ({e}); skipped");
                 }
@@ -2997,7 +2997,6 @@ fn writer_loop(
             }
             // Asked to stop. Same accounting as the channel-close arm below:
             // `reclaim_all` only if every source opened was also finalized.
-            // On version 6 it does nothing (no free list).
             Ok(Msg::Shutdown) => {
                 if added > 0 && finalized == added {
                     reclaim_all(db)?;
@@ -3007,10 +3006,9 @@ fn writer_loop(
             // Every handle has been dropped, so no further work can arrive.
             //
             // If all the sources that were opened also finalized, this is a
-            // clean close, and `reclaim_all` runs after every `mark_complete`.
-            // On version 6 it does nothing: there is no free list, and the
-            // space dead records hold comes back only by punching, which this
-            // build does not do.
+            // clean close, and `reclaim_all` runs after every `mark_complete`:
+            // it punches what retention left awaiting an index, and the close
+            // that follows rebases when FORMAT-v6.md §10.6's conditions hold.
             //
             // Otherwise a handle was dropped without finalizing. The file is
             // already a valid archive holding every committed tick, with
@@ -3071,17 +3069,14 @@ fn add_source(
     })
 }
 
-/// Version 5's reclaim of freed pages. On version 6 it does nothing and
-/// returns `Ok`: there is no free list, and space comes back only by punching
-/// dead records (FORMAT-v6.md §10.3), which this build does not do. Kept so
-/// callers built against it still compile.
+/// The reclaim after a retention pass: [`ArchiveMut::reclaim`], which
+/// writes an index when the records retention killed hold whole blocks not
+/// yet punched, so they are punched now rather than at the next index of
+/// §4.3's cadence (FORMAT-v6.md §10.3).
 #[cfg_attr(not(any(test, feature = "test-support")), doc(hidden))]
 #[doc(hidden)]
 pub fn reclaim_if_fragmented(db: &mut ArchiveMut) -> Result<()> {
-    // A v6 archive has no free list: space comes back by punching dead
-    // records (FORMAT-v6.md §10.3), which this build does not do yet.
-    let _ = db;
-    Ok(())
+    db.reclaim().map(|_| ())
 }
 
 /// Version 5's reclaim threshold, as a function: whether `free_pages` is
@@ -3093,8 +3088,9 @@ pub fn should_reclaim(free_pages: u32, pages: u32) -> bool {
     free_pages.saturating_mul(RECLAIM_FREELIST_DIVISOR) > pages
 }
 
-/// The reclaim at a clean close: [`reclaim_if_fragmented`], which does
-/// nothing on version 6.
+/// The reclaim at a clean close: [`reclaim_if_fragmented`]. The close that
+/// follows writes an index and punches too, and rebases when FORMAT-v6.md
+/// §10.6's conditions hold.
 fn reclaim_all(db: &mut ArchiveMut) -> Result<()> {
     reclaim_if_fragmented(db)
 }

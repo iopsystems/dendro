@@ -42,6 +42,11 @@ impl ArchiveMut {
         self.rebase_with(false, None).map(|_| ())
     }
 
+    /// Whether the archive is a file (not in memory).
+    pub(crate) fn on_file(&self) -> bool {
+        matches!(&*self.db.state.borrow(), State::Writer(w) if w.on_file())
+    }
+
     /// The rebase, writing `Closed` after the index when `closing`, and
     /// abandoned at the first commit after `deadline`.
     pub(super) fn rebase_with(
@@ -155,6 +160,28 @@ impl ArchiveMut {
             let _ = w.close_in_place();
             w.write_stats_line(&outcome);
         }
+    }
+
+    /// Write an `Index` now when dead or awaiting records hold whole blocks
+    /// not yet punched, so the punch that follows every index (FORMAT-v6.md
+    /// §10.3) frees them without waiting for §4.3's cadence. Returns the
+    /// bytes punched. Does nothing, and returns 0, when nothing is
+    /// punchable, on a handle that has had a punch refused, and for an
+    /// archive in memory.
+    pub fn reclaim(&mut self) -> Result<u64> {
+        let mut state = self.db.state.borrow_mut();
+        let State::Writer(w) = &mut *state else {
+            unreachable!("an ArchiveMut holds a writer");
+        };
+        let Some(before) = w.space_report()?.2 else {
+            return Ok(0);
+        };
+        if before.punchable_bytes == 0 || before.counts.punches_refused > 0 {
+            return Ok(0);
+        }
+        w.write_index()?;
+        let after = w.space_report()?.2.map_or(0, |s| s.punched_bytes);
+        Ok(after.saturating_sub(before.punched_bytes))
     }
 
     /// The writer's space accounting (FORMAT-v6.md §10.7): apparent and
