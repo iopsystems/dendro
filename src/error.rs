@@ -29,6 +29,15 @@ pub enum Error {
     /// The handle cannot write, and this says which kind of cannot.
     ReadOnly(ReadOnly),
 
+    /// The file is a version 4 or 5 archive and this build was compiled
+    /// without the `read-v5` feature, which copies such a file forward. A
+    /// crate that depends on dendro with `default-features = false` enables
+    /// `read-v5` to open these files. Carries the version found.
+    ReadV5Disabled {
+        /// The version the file is stamped with: 4 or 5.
+        found: i64,
+    },
+
     /// The file's schema is one this build does not know. Carries the version
     /// found, so a caller can tell "too new, upgrade dendro" from "too old".
     UnsupportedSchema {
@@ -277,6 +286,11 @@ impl fmt::Display for Error {
             Error::ReadOnly(ReadOnly::Media) => write!(
                 f,
                 "this archive is on read-only media; open it with `Archive::open` to read it"
+            ),
+            Error::ReadV5Disabled { found } => write!(
+                f,
+                "archive format version {found} is a v4 or v5 archive, which this build cannot \
+                 open: enable dendro's read-v5 feature to open v4 and v5 archives"
             ),
             Error::UnsupportedSchema {
                 found,

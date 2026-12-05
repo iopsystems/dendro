@@ -122,7 +122,7 @@ impl ArchiveMut {
     /// group is converted only when the process may give the copy that
     /// owner; otherwise the conversion fails with [`Error::Io`] and the file
     /// is left as it was. Without `read-v5`, a v4 or v5 file is
-    /// [`Error::UnsupportedSchema`].
+    /// [`Error::ReadV5Disabled`].
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with(path, Faults::none())
     }

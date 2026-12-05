@@ -163,9 +163,11 @@ cannot reach a failed release any other way.
 - `Archive::lineage_uuid`, `Archive::file_uuid`, `Archive::refresh`,
   `Archive::snapshot_into` and `Archive::stream_bound`.
 - The `read-v5` feature, on by default, which reads version 4 and 5
-  archives to copy them forward and builds for wasm32. Without it a
-  version 4 or 5 file is `Error::UnsupportedSchema` and the crate links no
-  SQLite.
+  archives to copy them forward and builds for wasm32. Without it every
+  open of a version 4 or 5 file returns `Error::ReadV5Disabled`, whose
+  message names the feature, and the crate links no SQLite. A crate that
+  depends on dendro with `default-features = false` must enable `read-v5`
+  to open v4 or v5 files.
 - `rewrite::copy_forward(src, dest)`, which writes a version 6 copy of a
   version 4, 5 or 6 archive to a new path and leaves `src` as it was:
   how to keep a version 4 or 5 file, or convert one that is read-only or

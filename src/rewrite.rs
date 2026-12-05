@@ -769,6 +769,9 @@ pub fn copy_forward(src: &std::path::Path, dest: &std::path::Path) -> Result<()>
             crate::archive::Sniff::Stamped { version: 6 } | crate::archive::Sniff::NotAnArchive => {
                 Archive::open(src)?.snapshot_into(dest)
             }
+            crate::archive::Sniff::Stamped {
+                version: found @ (4 | 5),
+            } => Err(Error::ReadV5Disabled { found }),
             crate::archive::Sniff::Stamped { version } => Err(Error::UnsupportedSchema {
                 found: version,
                 writes: 6,

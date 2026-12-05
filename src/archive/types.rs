@@ -21,7 +21,8 @@ pub enum Sniff {
     /// SQLite file stamped with [`APPLICATION_ID`](crate::archive::APPLICATION_ID),
     /// and `version` is its `user_version` (1004 and 1005, an in-place
     /// conversion's stamp, are reported as 4 and 5). An open copies a
-    /// version 4 or 5 file forward with the `read-v5` feature and refuses
+    /// version 4 or 5 file forward with the `read-v5` feature (without it,
+    /// [`Error::ReadV5Disabled`](crate::Error::ReadV5Disabled)) and refuses
     /// any other version this build does not read with
     /// [`Error::UnsupportedSchema`](crate::Error::UnsupportedSchema).
     Stamped {

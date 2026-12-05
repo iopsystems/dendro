@@ -119,7 +119,8 @@ fn a_newer_schema_is_refused_by_name_on_every_open() {
 /// A SQLite file stamped as a v4 or v5 archive whose tables are not an
 /// archive's fails the copy-forward and is left as it was; one stamped 3
 /// (a `.rez` format number) is an unsupported schema. Without the
-/// `read-v5` feature a v4 or v5 stamp is an unsupported schema too.
+/// `read-v5` feature a v4 or v5 stamp is `ReadV5Disabled`, whose message
+/// names the feature.
 #[test]
 fn an_older_schema_is_refused_by_every_open_and_says_why() {
     let dir = tempfile::tempdir().unwrap();
@@ -146,11 +147,26 @@ fn an_older_schema_is_refused_by_every_open_and_says_why() {
                     assert_eq!(context, "failed to query sources", "v{version}")
                 }
                 #[cfg(not(feature = "read-v5"))]
-                (4 | 5, Err(Error::UnsupportedSchema { found, .. })) => {
-                    assert_eq!(found, version)
+                (4 | 5, Err(e @ Error::ReadV5Disabled { found })) => {
+                    assert_eq!(found, version);
+                    assert!(
+                        e.to_string().contains("enable dendro's read-v5 feature"),
+                        "{e}"
+                    );
                 }
                 (_, other) => panic!("v{version}: {other:?}"),
             }
+        }
+        #[cfg(not(feature = "read-v5"))]
+        {
+            let dest = dir.path().join(format!("v{version}-copy.dendro"));
+            let r = dendro::rewrite::copy_forward(&path, &dest);
+            match (version, r) {
+                (3, Err(Error::UnsupportedSchema { found: 3, .. })) => {}
+                (4 | 5, Err(Error::ReadV5Disabled { found })) => assert_eq!(found, version),
+                (_, other) => panic!("copy_forward of v{version}: {other:?}"),
+            }
+            assert!(!dest.exists());
         }
         assert!(
             std::fs::read(&path).unwrap() == before,

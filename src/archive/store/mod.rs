@@ -89,7 +89,7 @@ pub(super) enum Format {
 
 /// Refuse what an open cannot read: a stamped version other than 4, 5 and
 /// 6, and 4 or 5 in a build without the `read-v5` feature, which has no
-/// SQLite to copy them forward with.
+/// SQLite to copy them forward with ([`Error::ReadV5Disabled`]).
 pub(super) fn format_of(sniffed: Sniff) -> Result<Format> {
     match sniffed {
         Sniff::Stamped { version: 6 } | Sniff::NotAnArchive => Ok(Format::V6),
@@ -97,6 +97,10 @@ pub(super) fn format_of(sniffed: Sniff) -> Result<Format> {
         Sniff::Stamped {
             version: v @ (4 | 5),
         } => Ok(Format::Older(v)),
+        #[cfg(not(feature = "read-v5"))]
+        Sniff::Stamped {
+            version: found @ (4 | 5),
+        } => Err(Error::ReadV5Disabled { found }),
         Sniff::Stamped { version } => Err(Error::UnsupportedSchema {
             found: version,
             writes: 6,
@@ -555,7 +559,7 @@ impl Archive {
     /// filesystem the reader must be able to create files beside it, and on
     /// read-only media it is read with SQLite's `immutable=1` only when no
     /// `-wal` or `-journal` is beside it and no writer holds its `-lock`.
-    /// Without `read-v5`, such a file is [`Error::UnsupportedSchema`].
+    /// Without `read-v5`, such a file is [`Error::ReadV5Disabled`].
     pub fn open(path: &Path) -> Result<Self> {
         #[cfg(feature = "read-v5")]
         if let Format::Older(v) = format_of(sniff(path)?)? {
