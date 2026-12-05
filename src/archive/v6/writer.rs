@@ -495,7 +495,11 @@ impl LogWriter {
     /// held: `None` when `file` is no longer the file at `path` or is
     /// superseded. An in-place conversion (FORMAT-v6.md §14.3 step 8)
     /// continues here with the lock it took on its copy.
-    pub(crate) fn adopt_locked(file: File, path: &Path, faults: Faults) -> Result<Option<LogWriter>> {
+    pub(crate) fn adopt_locked(
+        file: File,
+        path: &Path,
+        faults: Faults,
+    ) -> Result<Option<LogWriter>> {
         let what = path.display().to_string();
         {
             if !sys::is_file_at(&file, path).map_err(io(path, "stat"))? {

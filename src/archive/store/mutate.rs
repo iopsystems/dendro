@@ -128,7 +128,10 @@ impl ArchiveMut {
         let format = format_of(sniff(path)?)?;
         #[cfg(feature = "read-v5")]
         if let super::Format::Older(v) = format {
-            super::super::convert::hooks::reach(super::super::convert::hooks::Point::AfterSniff, path);
+            super::super::convert::hooks::reach(
+                super::super::convert::hooks::Point::AfterSniff,
+                path,
+            );
             if let Some(w) = super::super::convert::in_place(path, v, faults.clone())? {
                 return Ok(Self::wrap(w));
             }

@@ -249,7 +249,14 @@ fn copy(src: &sqlite::Archive, w: &mut LogWriter, mut on_segment: impl FnMut()) 
                 d.created_wall_ns,
                 d.supersedes,
             ),
-            Revision::Delete(d) => (d.uuid, d.kind, d.name, None, d.created_wall_ns, d.supersedes),
+            Revision::Delete(d) => (
+                d.uuid,
+                d.kind,
+                d.name,
+                None,
+                d.created_wall_ns,
+                d.supersedes,
+            ),
         };
         let supersedes = match supersedes {
             Some(id) => Some(uuid_of.get(&id).cloned().ok_or_else(|| {
@@ -259,7 +266,9 @@ fn copy(src: &sqlite::Archive, w: &mut LogWriter, mut on_segment: impl FnMut()) 
             })?),
             None => None,
         };
-        let n = content.as_ref().map_or(0, |c: &(String, Vec<u8>)| c.1.len());
+        let n = content
+            .as_ref()
+            .map_or(0, |c: &(String, Vec<u8>)| c.1.len());
         b.push(
             Op::PutDocument(PutDocument {
                 uuid,
@@ -370,7 +379,14 @@ fn same_source(s: &SourceRow, o: &SourceRow) -> bool {
 #[allow(clippy::type_complexity)]
 fn documents_by_uuid(
     revs: Vec<Revision>,
-) -> Vec<(String, String, String, Option<(String, String)>, i64, Option<String>)> {
+) -> Vec<(
+    String,
+    String,
+    String,
+    Option<(String, String)>,
+    i64,
+    Option<String>,
+)> {
     let uuid_of: HashMap<i64, String> = revs
         .iter()
         .map(|r| (r.id(), revision_uuid(r).to_string()))
@@ -422,13 +438,19 @@ fn copy_and_compare<T>(
 pub(crate) fn open_bytes(bytes: Vec<u8>, version: i64) -> Result<Archive> {
     let src = sqlite::Archive::open_bytes(bytes)?;
     let w = LogWriter::create_in_memory("<bytes>", Faults::none())?;
-    let (db, ()) = copy_and_compare(&src, w, "<bytes>", || {}, |w| {
-        let image = w.into_memory().expect("an in-memory writer");
-        Ok((
-            Archive::reader_of_bytes("<bytes>".into(), image, Some(version))?,
-            (),
-        ))
-    })?;
+    let (db, ()) = copy_and_compare(
+        &src,
+        w,
+        "<bytes>",
+        || {},
+        |w| {
+            let image = w.into_memory().expect("an in-memory writer");
+            Ok((
+                Archive::reader_of_bytes("<bytes>".into(), image, Some(version))?,
+                (),
+            ))
+        },
+    )?;
     Ok(db)
 }
 
@@ -535,10 +557,19 @@ pub(crate) fn to_path(src_path: &Path, dest: &Path) -> Result<()> {
     let tmp = temp::sibling(dest, "dendro-copy")?;
     let result = (|| {
         let w = LogWriter::create(&tmp, Faults::none())?;
-        copy_and_compare(&src.db, w, &what, || {}, |w| {
-            let file = w.into_file().expect("a writer on a file");
-            Ok((Archive::reader_of_file(what.clone(), file, Some(version))?, ()))
-        })?;
+        copy_and_compare(
+            &src.db,
+            w,
+            &what,
+            || {},
+            |w| {
+                let file = w.into_file().expect("a writer on a file");
+                Ok((
+                    Archive::reader_of_file(what.clone(), file, Some(version))?,
+                    (),
+                ))
+            },
+        )?;
         drop(src);
         let faults = Faults::none();
         super::v6::sys::rename_noreplace(&tmp, dest, &faults).map_err(|e| {

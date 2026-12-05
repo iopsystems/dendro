@@ -21,7 +21,9 @@ use std::path::Path;
 #[cfg(unix)]
 use std::time::Duration;
 
-use crate::error::{Error, Result};
+#[cfg(unix)]
+use crate::error::Error;
+use crate::error::Result;
 
 /// How long an opener waits for a conversion, and a conversion for the
 /// openers, before [`Error::InUse`].
@@ -159,10 +161,7 @@ pub(crate) fn convert(path: &Path) -> Result<Converting> {
     #[cfg(unix)]
     {
         let Some(key) = key_of(path) else {
-            return Err(Error::Message(format!(
-                "failed to stat {}",
-                path.display()
-            )));
+            return Err(Error::Message(format!("failed to stat {}", path.display())));
         };
         let t = table::get();
         let map = table::lock(t);
@@ -204,7 +203,10 @@ mod tests {
         let p = path.clone();
         let t = std::thread::spawn(move || convert(&p).map(drop));
         std::thread::sleep(Duration::from_millis(100));
-        assert!(!t.is_finished(), "the conversion did not wait for the opener");
+        assert!(
+            !t.is_finished(),
+            "the conversion did not wait for the opener"
+        );
         drop(counted);
         t.join().unwrap().unwrap();
 
@@ -212,7 +214,10 @@ mod tests {
         let p = path.clone();
         let t = std::thread::spawn(move || enter(&p).map(drop));
         std::thread::sleep(Duration::from_millis(100));
-        assert!(!t.is_finished(), "the opener did not wait for the conversion");
+        assert!(
+            !t.is_finished(),
+            "the opener did not wait for the conversion"
+        );
         drop(flag);
         t.join().unwrap().unwrap();
     }

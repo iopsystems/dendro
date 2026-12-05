@@ -907,7 +907,9 @@ impl Archive {
     /// into a new archive through [`crate::rewrite`] makes a v5 one
     /// (FORMAT.md §8).
     pub fn schema_version(&self) -> Result<i64> {
-        Ok(super::v5_header::unstamped(self.pragma_i64("user_version")?))
+        Ok(super::v5_header::unstamped(
+            self.pragma_i64("user_version")?,
+        ))
     }
 
     /// A fresh random (version 4) UUID, in the canonical 8-4-4-4-12 form.

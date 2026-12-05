@@ -59,11 +59,11 @@ mod lock;
 mod convert;
 // The v4 and v5 container, read by the copy-forward. Its writing half is
 // kept for the tests that build v5 files in this process.
+#[cfg(feature = "archive")]
+mod registry;
 #[cfg(feature = "read-v5")]
 #[allow(dead_code, unused_imports)]
 pub(crate) mod sqlite;
-#[cfg(feature = "archive")]
-mod registry;
 #[cfg(feature = "archive")]
 mod store;
 #[cfg(feature = "archive")]
@@ -71,15 +71,15 @@ mod types;
 // The v6 log layer (docs/FORMAT-v6.md), which `store` builds the public
 // types on.
 #[cfg(feature = "archive")]
-pub(crate) mod v6;
-#[cfg(feature = "archive")]
 mod v5_header;
+#[cfg(feature = "archive")]
+pub(crate) mod v6;
 #[cfg(feature = "read-v5")]
 pub use convert::clear_conversion_cache;
-#[cfg(feature = "read-v5")]
-pub(crate) use convert::to_path as copy_forward_path;
 #[cfg(all(feature = "read-v5", feature = "test-support"))]
 pub use convert::test_hooks;
+#[cfg(feature = "read-v5")]
+pub(crate) use convert::to_path as copy_forward_path;
 #[cfg(feature = "archive")]
 pub use store::*;
 #[cfg(feature = "archive")]

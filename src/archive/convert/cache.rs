@@ -212,7 +212,9 @@ impl Drop for Inflight {
 /// this thread as converting it.
 pub(super) fn begin(key: &Key) -> Inflight {
     #[cfg(unix)]
-    return Inflight { at: imp::begin(key) };
+    return Inflight {
+        at: imp::begin(key),
+    };
     #[cfg(not(unix))]
     {
         let _ = key;

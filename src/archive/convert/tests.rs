@@ -98,11 +98,21 @@ pub(super) fn v5_file(path: &Path) {
     assert_eq!(sniff(path).unwrap(), Sniff::Stamped { version: 5 });
 }
 
+/// One stream as a reader returns it: the source's position, the name,
+/// the segments' metadata and bytes, and the live rows.
+type StreamContents = (
+    i64,
+    String,
+    Vec<(u64, SegmentMeta)>,
+    Vec<Vec<u8>>,
+    Vec<WalRow>,
+);
+
 /// Everything a reader returns, from either kind of handle.
 #[derive(Debug, PartialEq)]
 struct Contents {
     sources: Vec<(SourceMeta, Option<String>, bool, Option<i64>)>,
-    streams: Vec<(i64, String, Vec<(u64, SegmentMeta)>, Vec<Vec<u8>>, Vec<WalRow>)>,
+    streams: Vec<StreamContents>,
     caller: Vec<(i64, String, Vec<CallerRow>)>,
     offsets: Vec<Vec<(i64, i64)>>,
     documents: Vec<Option<Document>>,
@@ -123,10 +133,18 @@ macro_rules! contents {
                     .iter()
                     .map(|(seq, _)| db.read_segment_bytes(s.id, name, *seq).unwrap().unwrap())
                     .collect();
-                streams.push((pos, name.to_string(), metas, bytes, db.live_wal(s.id, name).unwrap()));
+                streams.push((
+                    pos,
+                    name.to_string(),
+                    metas,
+                    bytes,
+                    db.live_wal(s.id, name).unwrap(),
+                ));
             }
             for name in db.caller_row_streams(s.id).unwrap() {
-                let r = db.read_caller_rows(s.id, &name, i64::MIN, i64::MAX).unwrap();
+                let r = db
+                    .read_caller_rows(s.id, &name, i64::MIN, i64::MAX)
+                    .unwrap();
                 caller.push((pos, name, r));
             }
             offsets.push(db.read_clock_offsets(s.id).unwrap());
@@ -250,7 +268,6 @@ fn a_hard_linked_v5_file_is_refused_for_writing_and_left_alone() {
     assert_eq!(std::fs::read(&other).unwrap(), before);
 }
 
-
 fn sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
     let mut p = path.as_os_str().to_os_string();
     p.push(suffix);
@@ -271,8 +288,11 @@ fn the_copy_forward_read_changes_neither_the_file_nor_its_wal() {
     // A commit left in the `-wal`: a connection whose close does not
     // checkpoint, as a writer killed after its commit leaves one.
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-        .unwrap();
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .unwrap();
     conn.execute(
         "INSERT INTO wal(source_id, stream, ts, wall_offset, row) VALUES (1, 'cpu', 99, 0, x'01')",
         [],
@@ -281,7 +301,10 @@ fn the_copy_forward_read_changes_neither_the_file_nor_its_wal() {
     drop(conn);
     let wal = sidecar(&path, "-wal");
     let before = (std::fs::read(&path).unwrap(), std::fs::read(&wal).ok());
-    assert!(before.1.as_ref().is_some_and(|w| !w.is_empty()), "the -wal holds the commit");
+    assert!(
+        before.1.as_ref().is_some_and(|w| !w.is_empty()),
+        "the -wal holds the commit"
+    );
 
     let db = Archive::open(&path).unwrap();
     assert_eq!(db.live_wal(1, "cpu").unwrap().last().unwrap().ts, 99);

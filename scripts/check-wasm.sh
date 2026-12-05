@@ -125,6 +125,33 @@ set -- cargo rustc --no-default-features --features archive,wasm-js --target was
 echo "+ $*"
 "$@"
 
+# The reader that copies v4 and v5 images forward with SQLite
+# (`read-v5`, FORMAT-v6.md §12.4), checked and linked, with and without
+# `wasm-js`.
+for features in archive,read-v5 archive,read-v5,wasm-js; do
+    set -- cargo rustc --no-default-features --features "$features" --target wasm32-unknown-unknown --lib --crate-type cdylib
+    echo "+ $*"
+    "$@"
+done
+
+# Run the wasm tests under Node.js when wasm-bindgen-test-runner is
+# installed (CI installs it): `open_bytes` of a v5 image and the in-memory
+# writer, with and without `wasm-js`. Set DENDRO_WASM_TESTS=0 to skip.
+if [ "${DENDRO_WASM_TESTS:-1}" != 0 ]; then
+    if command -v wasm-bindgen-test-runner >/dev/null 2>&1; then
+        export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner
+        for features in archive,read-v5 archive,read-v5,wasm-js; do
+            set -- cargo test --no-default-features --features "$features" --target wasm32-unknown-unknown --test open_bytes_v5 --test wasm_write
+            echo "+ $*"
+            "$@"
+        done
+    else
+        echo "wasm-bindgen-test-runner is not installed; the wasm tests did not run." >&2
+        echo "  cargo install wasm-bindgen-cli --version <the wasm-bindgen in Cargo.lock>" >&2
+        exit 1
+    fi
+fi
+
 # The wire alone, which a producer serving frames compiles.
 set -- cargo check --no-default-features --target wasm32-unknown-unknown
 echo "+ $*"

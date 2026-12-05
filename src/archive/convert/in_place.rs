@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use super::hooks::{self, Point};
 use super::temp;
 use crate::archive::lock::{lock_path, WriterLock};
+use crate::archive::registry;
 use crate::archive::sqlite;
 use crate::archive::store::Archive;
 use crate::archive::types::Sniff;
 use crate::archive::v5_header::CONVERTED_STAMP;
 use crate::archive::v6::fault::Faults;
-use crate::archive::v6::writer::LogWriter;
 use crate::archive::v6::sys;
-use crate::archive::registry;
+use crate::archive::v6::writer::LogWriter;
 use crate::error::{Error, ReadOnly, Result};
 
 const TEMP_TAG: &str = "dendro-convert";
@@ -73,14 +73,15 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
     // Step 4.
     hooks::sqlite_opened(path);
     let db = sqlite::Archive::open_for_in_place(&resolved)?;
-    db.execute_batch("BEGIN EXCLUSIVE").map_err(|e| match e.sqlite_code() {
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
-            Error::InUse {
-                what: path.display().to_string(),
+    db.execute_batch("BEGIN EXCLUSIVE")
+        .map_err(|e| match e.sqlite_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                Error::InUse {
+                    what: path.display().to_string(),
+                }
             }
-        }
-        _ => e,
-    })?;
+            _ => e,
+        })?;
     let wal = db.journal_mode()? == "wal";
     hooks::reach(Point::AfterStep4, path);
 
@@ -101,10 +102,16 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
         let ours = file.try_clone().map_err(io(&tmp, "reopen"))?;
         let w = LogWriter::create_on(file, &tmp, faults.clone(), true)?;
         let what = path.display().to_string();
-        super::copy_and_compare(&db, w, &what, || {}, |w| {
-            let file = w.into_file().expect("a writer on a file");
-            Ok((Archive::reader_of_file(what.clone(), file, None)?, ()))
-        })?;
+        super::copy_and_compare(
+            &db,
+            w,
+            &what,
+            || {},
+            |w| {
+                let file = w.into_file().expect("a writer on a file");
+                Ok((Archive::reader_of_file(what.clone(), file, None)?, ()))
+            },
+        )?;
         give_ownership(&ours, &meta, &tmp)?;
         sys::sync(&ours, &faults, sys::Durability::Full).map_err(io(&tmp, "sync"))?;
         hooks::reach(Point::AfterStep5, path);

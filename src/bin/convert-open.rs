@@ -17,7 +17,10 @@ use dendro::Error;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let path = PathBuf::from(args.first().expect("usage: convert-open <path> [--pause-after-sniff <gate>]"));
+    let path = PathBuf::from(
+        args.first()
+            .expect("usage: convert-open <path> [--pause-after-sniff <gate>]"),
+    );
     if let Some(i) = args.iter().position(|a| a == "--pause-after-sniff") {
         let gate = PathBuf::from(&args[i + 1]);
         test_hooks::set(Point::AfterSniff, &path, move |_: &Path| {

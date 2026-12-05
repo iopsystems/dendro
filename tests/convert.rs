@@ -72,10 +72,11 @@ fn rows(db: &Archive) -> BTreeSet<String> {
     for s in db.read_sources().unwrap() {
         for stream in db.all_streams(s.id).unwrap() {
             for seg in db.read_segments(s.id, &stream).unwrap() {
-                let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(seg.bytes))
-                    .unwrap()
-                    .build()
-                    .unwrap();
+                let reader =
+                    ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(seg.bytes))
+                        .unwrap()
+                        .build()
+                        .unwrap();
                 for batch in reader {
                     let batch = batch.unwrap();
                     let ts = batch
@@ -264,7 +265,10 @@ fn two_writing_opens_convert_once() {
     assert_eq!(outcome(second), "OPENED");
     std::fs::remove_file(&gate).unwrap();
     std::fs::remove_file(&reached).unwrap();
-    assert_eq!(listing(dir.path()), BTreeSet::from(["a.dendro".to_string()]));
+    assert_eq!(
+        listing(dir.path()),
+        BTreeSet::from(["a.dendro".to_string()])
+    );
 
     let template = v5(dir.path(), "t.dendro", 4, true);
     for i in 0..100 {
@@ -309,10 +313,23 @@ fn an_older_writer_waiting_on_the_conversion_meets_the_stamp() {
     let db = ArchiveMut::open(&path).unwrap();
     drop(db);
     test_hooks::clear(&path);
-    let out = child.lock().unwrap().take().unwrap().wait_with_output().unwrap();
+    let out = child
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "the helper's writer opened: {}", String::from_utf8_lossy(&out.stdout));
-    assert!(stderr.contains("1005") || stderr.to_lowercase().contains("schema"), "{stderr}");
+    assert!(
+        !out.status.success(),
+        "the helper's writer opened: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("1005") || stderr.to_lowercase().contains("schema"),
+        "{stderr}"
+    );
     let db = Archive::open(&path).unwrap();
     assert_eq!(db.converted_from(), None);
     assert_eq!(rows(&db), want);
@@ -347,7 +364,10 @@ fn the_conversion_cache_converts_an_unchanged_file_once() {
     let ts = ack.split(' ').nth(3).unwrap().to_string();
     let c = Archive::open(&path).unwrap();
     assert_eq!(test_hooks::conversions(&path), 2);
-    assert!(rows(&c).iter().any(|r| r.split(' ').nth(3) == Some(&ts)), "{ack}");
+    assert!(
+        rows(&c).iter().any(|r| r.split(' ').nth(3) == Some(&ts)),
+        "{ack}"
+    );
     held.quit();
 
     // Five distinct files evict the first.
@@ -455,7 +475,11 @@ fn archive_open_of_a_held_file_reads_one_commit() {
             .collect();
         new.sort();
         assert_eq!(new, acked[..new.len()].to_vec(), "round {round}");
-        assert_eq!(new.len(), acked.len(), "round {round}: every acked tick was committed");
+        assert_eq!(
+            new.len(),
+            acked.len(),
+            "round {round}: every acked tick was committed"
+        );
     }
     held.quit();
 }
