@@ -1232,8 +1232,8 @@ fn compaction_keeps_the_archives_documents() {
 }
 
 /// `compact`'s rebase counts a failure in `rebases_skipped` only when the
-/// archive was not replaced. A failure after the rename (its directory
-/// sync, or the old file's `Superseded` record) leaves the archive rebased,
+/// archive was not replaced. When the directory sync after the rename fails,
+/// or the `Superseded` append fails (not reported), the archive is rebased,
 /// counted in `rebases`, and not skipped.
 #[test]
 fn a_rebase_failure_after_its_rename_is_not_counted_as_skipped() {

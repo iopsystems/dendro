@@ -66,9 +66,9 @@ fn the_close_line_holds_the_space_fields() {
     a_rebase_at_close_that_took_effect_reports_ran();
 }
 
-/// A rebase at close whose call fails after its rename (the directory sync,
-/// or the old file's `Superseded`) replaced the archive: its close line
-/// says "ran" and `rebases_skipped` stays 0. One before the rename says
+/// A rebase at close whose directory sync after the rename fails, or whose
+/// `Superseded` append fails (not reported), replaced the archive: its
+/// close line says "ran" and `rebases_skipped` stays 0. One before the rename says
 /// "skipped". Part of the one test above, since the variable is
 /// process-wide.
 #[cfg(feature = "test-support")]

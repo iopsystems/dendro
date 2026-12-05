@@ -879,7 +879,8 @@ commit failed are counted and readable (a new public counter; v5's
 the consecutive-failure count resets only on a tick commit (audit finding 5).
 
 A directory sync (after the rename of a create, a rebase or
-`snapshot_into`, and at a writer's open of a rebased file) opens the
+`snapshot_into`, at a writer's open of a rebased file, and in each
+append after a rebase whose own directory sync failed, §10.6) opens the
 directory and syncs it with the same call as a full sync; Windows does
 not sync directories. When opening the directory fails with
 `PermissionDenied` (no read permission, or a sandbox or mandatory access
@@ -1342,12 +1343,16 @@ rebuilds when that record frames and is an index past the view's end, or
 names one there as its `index_offset`, and otherwise keeps its view. A
 `Superseded` record tells it to reopen by path: the refresh that reaches
 it opens the path again, and the synced view is built again on the new
-file. It takes the new file only when its `lineage_uuid` equals the old
-file's and it is the file the `Superseded` record names or names that
-file in `rebased_from`; a file of another lineage at the path, or one whose header does
-not read (including a header with flags this build does not support),
-leaves the handle on the old file. A file of the same lineage whose log
-does not open makes the refresh return that error, and the next refresh
+file. It takes the new file only when that file is a successor of the
+old one: the same `lineage_uuid`, another `file_uuid`, a `rebased_from`,
+and either `rebased_from` naming the old file or a `created_wall_ns`
+later than the old file's. A rebase stamps the new header with the time
+it ran, so this follows a chain of rebases the reader missed, and refuses
+an older copy of the archive restored over the path, whose time is
+earlier. A file that is not a successor, or whose header does not read
+(including a header with flags this build does not support), leaves the
+handle on the old file. A successor whose log does not open makes the
+refresh return that error, and the next refresh
 tries again. While a `read_snapshot` runs, the handle stays on the old
 file.
 
@@ -1356,13 +1361,10 @@ file: the writer is killed, or the append fails. The old file then ends
 without `Superseded` and gets no more records. So each refresh of a reader
 opened by path also compares the device and inode of the file it holds
 with those the path names now (one `fstat` and one `stat`), and when they
-differ it opens the path again by the same rules as for `Superseded`,
-and takes the file only if its header also names the held file in
-`rebased_from`. An older copy of the archive restored over the path has
-the same lineage, and without this rule the reader would move back to it.
-A reader that missed two rebases in a row, the first without
-`Superseded`, therefore stays on its file. A reader that stays on its file for either
-reason sees no later commit, and its refresh returns no error; the
+differ it opens the path again by the same rules as for `Superseded`.
+A reader that stays on its file, because the path names a file that is
+not a successor or because the wall clock stepped back between two
+rebases, sees no later commit, and its refresh returns no error; the
 caller opens the path again to read the file there.
 On platforms without inode numbers (Windows) the comparison is skipped,
 and such a reader moves only on `Superseded`.

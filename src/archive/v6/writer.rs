@@ -58,6 +58,7 @@ pub(crate) fn rebase_path(path: &Path) -> PathBuf {
 /// the resolved path (§10.6), so that is the directory a writer's open of a
 /// rebased file syncs. A path that does not resolve is an error rather
 /// than a sync of the link's own directory.
+#[cfg(unix)]
 fn rebased_dir_path(path: &Path) -> Result<PathBuf> {
     std::fs::canonicalize(path).map_err(io(path, "resolve the path of"))
 }
@@ -860,6 +861,8 @@ impl LogWriter {
             // A rebased file: the rebasing writer's directory sync after its
             // rename may have failed before it was killed (§10.6). Sync the
             // directory before this writer reports any commit durable.
+            // Windows does not sync directories (§7), so nothing is resolved.
+            #[cfg(unix)]
             if w.header.rebased_from.is_some() {
                 let real = rebased_dir_path(path)?;
                 sys::sync_dir(&real, &w.faults).map_err(io(path, "sync the directory of"))?;

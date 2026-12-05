@@ -108,6 +108,7 @@ fn sync_file(file: &File, _how: Durability) -> io::Result<()> {
 /// Sync the directory holding `path`, so a rename in it is durable.
 pub(crate) fn sync_dir(path: &Path, faults: &Faults) -> io::Result<()> {
     faults.check(FaultPoint::SyncDir)?;
+    faults.synced_dir(path);
     sync_dir_of(path)
 }
 

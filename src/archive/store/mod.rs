@@ -289,6 +289,22 @@ fn refresh_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()
     Ok(())
 }
 
+/// Whether `h`, the header of the file a reader's path names, is a file a
+/// rebase wrote after `held`, the header of the file the reader holds
+/// (FORMAT-v6.md §12.1). It has the same `lineage_uuid`, another
+/// `file_uuid`, and a `rebased_from`, and either names `held` in
+/// `rebased_from` or has a `created_wall_ns` later than `held`'s. A
+/// rebase stamps the new header with the time it ran, so the second rule
+/// follows a chain of rebases the reader missed, while an older copy restored over the path
+/// has an earlier time and is refused. A wall clock stepped back between
+/// two rebases can refuse a successor; the reader then stays on its file.
+fn is_successor(held: &HeaderMeta, h: &HeaderMeta) -> bool {
+    h.lineage_uuid == held.lineage_uuid
+        && h.file_uuid != held.file_uuid
+        && h.rebased_from.is_some()
+        && (h.rebased_from == Some(held.file_uuid) || h.created_wall_ns > held.created_wall_ns)
+}
+
 /// Open the file from its newest index. With `synced`, a last record that
 /// [`held_back`] leaves out is left out: the open is done again over the
 /// file cut at that record's start. So is a last record that is no longer
@@ -548,14 +564,16 @@ impl Archive {
     /// from its newest index. A writing handle's view is always current.
     ///
     /// A reader opened by path moves to the file a rebase renamed over the
-    /// path (§10.6): when its file ends in `Superseded`, or when the path
-    /// names another file whose header names this one in `rebased_from`,
-    /// in both cases only within the same `lineage_uuid`. Otherwise it
-    /// stays on its file and `refresh` returns `Ok`, for
-    /// example when an older copy of the archive was restored over the path,
-    /// or when it missed two rebases and the first wrote no `Superseded`. It
-    /// then sees no later commit; open the path again to read the file
-    /// there.
+    /// path (§10.6) when its file ends in `Superseded` or the path names
+    /// another file. It takes that file only when it has the same
+    /// `lineage_uuid`, a `rebased_from`, and either names this file in
+    /// `rebased_from` or has a later `created_wall_ns` than this file: a
+    /// chain of rebases the reader missed is followed, and an older copy of
+    /// the archive restored over the path is not. Otherwise the reader stays
+    /// on its file and `refresh` returns `Ok`; it then sees no later commit,
+    /// and the caller opens the path again to read the file there. A wall
+    /// clock stepped back between two rebases can leave a reader on its
+    /// file this way.
     ///
     /// Every read outside [`read_snapshot`](Self::read_snapshot) does this
     /// first, so a caller rarely needs to.
@@ -571,10 +589,8 @@ impl Archive {
             refresh_view(io, view, &self.what, false)?;
             view.last_kind == Kind::Superseded as u8
         };
-        if superseded {
-            self.follow_rebase(true)?;
-        } else if self.path_moved() {
-            self.follow_rebase(false)?;
+        if superseded || self.path_moved() {
+            self.follow_rebase()?;
         }
         Ok(())
     }
@@ -613,13 +629,11 @@ impl Archive {
     /// built again on its next use. A path `File::open` refuses, a file whose
     /// header does not read or names another lineage, and a path that still
     /// names the superseded file leave the handle on the old file, which
-    /// holds a complete archive. So does a file that is not the successor:
-    /// with `Superseded`, the file it names or one rebased from that file;
-    /// without it (`superseded` false), a file whose header names the held
-    /// file in `rebased_from`. An older copy of the archive restored over
-    /// the path is not taken. A file of this lineage whose log does not
+    /// holds a complete archive. So does a file a rebase did not write after
+    /// the held one ([`is_successor`]), such as an older copy of the archive
+    /// restored over the path. A file of this lineage whose log does not
     /// open returns the error; the next refresh tries again.
-    fn follow_rebase(&self, superseded: bool) -> Result<()> {
+    fn follow_rebase(&self) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -632,26 +646,12 @@ impl Archive {
         // this one's successor: stay on the old file, which is complete.
         // That costs one header read per refresh. A file of this lineage
         // whose log fails to open is an error, returned to the caller.
-        // Only the file the rebase wrote, or one rebased from it, is taken:
-        // an older copy of the archive restored over the path has the same
-        // lineage and would move the reader back. With `Superseded`, the
-        // rebase wrote the file that record names; without it, the file
-        // must name the held one in `rebased_from`.
-        let (lineage, held) = {
-            let state = self.state.borrow();
-            (state.header().lineage_uuid, state.header().file_uuid)
-        };
-        let successor = if superseded {
-            let Some(named) = self.superseded_by() else {
-                return Ok(());
-            };
-            log::read_header(&io, &self.what).is_ok_and(|(_, h, _)| {
-                h.lineage_uuid == lineage && (h.file_uuid == named || h.rebased_from == Some(named))
-            })
-        } else {
-            log::read_header(&io, &self.what)
-                .is_ok_and(|(_, h, _)| h.lineage_uuid == lineage && h.rebased_from == Some(held))
-        };
+        // Only a file a rebase wrote after the held one is taken: an older
+        // copy of the archive restored over the path has the same lineage
+        // and would move the reader back. See [`is_successor`].
+        let held = self.state.borrow().header().clone();
+        let successor =
+            log::read_header(&io, &self.what).is_ok_and(|(_, h, _)| is_successor(&held, &h));
         if !successor {
             return Ok(());
         }
@@ -665,24 +665,6 @@ impl Archive {
         };
         *self.synced.borrow_mut() = None;
         Ok(())
-    }
-
-    /// The `file_uuid` the held file's last record, a `Superseded`, names;
-    /// `None` when that record does not read. Nothing is written after
-    /// `Superseded`, so it is the last record of the file.
-    fn superseded_by(&self) -> Option<super::v6::codec::FileId> {
-        let state = self.state.borrow();
-        let State::Reader { io, .. } = &*state else {
-            return None;
-        };
-        let len = io.len_now().ok()?;
-        let tail = read_tail(io, len).ok()?;
-        let record_len = u64::from_le_bytes(tail[..8].try_into().ok()?);
-        let f = read_framed(io, len.checked_sub(record_len)?, len).ok()??;
-        match log::decode(&f).ok()?.0 {
-            log::Decoded::Superseded { new_file_uuid } => Some(new_file_uuid),
-            _ => None,
-        }
     }
 
     /// Apply the records after the view's end, up to the first that does
@@ -812,13 +794,10 @@ impl Archive {
             if attempt == 1 || self.pinned.get() > 0 {
                 break;
             }
-            if superseded {
-                self.follow_rebase(true)?;
-            } else if self.path_moved() {
-                self.follow_rebase(false)?;
-            } else {
+            if !superseded && !self.path_moved() {
                 break;
             }
+            self.follow_rebase()?;
         }
         {
             let mut state = self.state.borrow_mut();
@@ -2257,6 +2236,7 @@ mod tests {
     /// A writer's open of a rebased file syncs the directory (FORMAT-v6.md
     /// §10.6), in case the rebasing writer's own directory sync failed
     /// before it was killed. The open of a file never rebased does not.
+    #[cfg(unix)]
     #[test]
     fn a_writer_open_of_a_rebased_file_syncs_the_directory() {
         use super::super::v6::fault::{FaultPoint, Faults};
@@ -2285,5 +2265,98 @@ mod tests {
         db.rebase().unwrap();
         drop(db);
         assert!(opened(&path).contains(&FaultPoint::SyncDir));
+    }
+
+    /// Each rule of [`is_successor`] on its own (FORMAT-v6.md §12.1).
+    #[test]
+    fn a_successor_is_a_later_rebase_of_the_same_lineage() {
+        let header = |file: u8, from: Option<u8>, at: i64| HeaderMeta {
+            format_version: 6,
+            file_uuid: [file; 16],
+            rebased_from: from.map(|f| [f; 16]),
+            lineage_uuid: [9; 16],
+            created_wall_ns: at,
+            created_by: "test".into(),
+        };
+        let held = header(1, None, 100);
+        // Rebased from the held file, even with an earlier clock.
+        assert!(is_successor(&held, &header(2, Some(1), 50)));
+        // Rebased from another file, later: a chain the reader missed.
+        assert!(is_successor(&held, &header(3, Some(2), 200)));
+        // Rebased from another file, earlier: an older copy.
+        assert!(!is_successor(&held, &header(3, Some(2), 50)));
+        // Never rebased, later: not a rebase's file.
+        assert!(!is_successor(&held, &header(4, None, 200)));
+        // The held file itself, even rebased and later.
+        let held = header(1, Some(0), 100);
+        assert!(!is_successor(&held, &header(1, Some(0), 200)));
+        // Another lineage.
+        let mut other = header(5, Some(1), 200);
+        other.lineage_uuid = [8; 16];
+        assert!(!is_successor(&held, &other));
+    }
+
+    /// A rebased archive with one row, at `path`.
+    fn rebased_archive(path: &Path) {
+        let mut db = ArchiveMut::create(path).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        db.insert_wal_rows(
+            id,
+            &[crate::archive::WalRow {
+                stream: "s".into(),
+                ts: 1,
+                wall_offset: 0,
+                row: vec![1; 8],
+            }],
+        )
+        .unwrap();
+        db.rebase().unwrap();
+    }
+
+    /// Through a symlink in another directory, a writer's open of a rebased
+    /// file syncs the directory the rebase renamed in, the target's.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_open_through_a_symlink_syncs_the_targets_directory() {
+        use super::super::v6::fault::Faults;
+        let outer = tempfile::tempdir().unwrap();
+        let (a, b) = (outer.path().join("a"), outer.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        rebased_archive(&b.join("real.dendro"));
+        let link = a.join("link.dendro");
+        std::os::unix::fs::symlink(b.join("real.dendro"), &link).unwrap();
+        let faults = Faults::none();
+        drop(ArchiveMut::open_with(&link, faults.clone()).unwrap());
+        let dirs: Vec<_> = faults
+            .synced_dirs()
+            .iter()
+            .map(|p| p.parent().unwrap().to_path_buf())
+            .collect();
+        assert_eq!(dirs, vec![std::fs::canonicalize(&b).unwrap()]);
+    }
+
+    /// A writer's open of a rebased file fails when its directory sync
+    /// fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_open_of_a_rebased_file_fails_when_the_directory_sync_does() {
+        use super::super::v6::fault::{Fault, FaultPoint, Faults};
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("1.dendro");
+        rebased_archive(&first);
+        let second = dir.path().join("2.dendro");
+        std::fs::copy(&first, &second).unwrap();
+        let faults = Faults::none();
+        drop(ArchiveMut::open_with(&first, faults.clone()).unwrap());
+        let at = faults
+            .calls()
+            .iter()
+            .position(|p| *p == FaultPoint::SyncDir)
+            .expect("the open syncs the directory") as u64
+            + 1;
+        let faults = Faults::new(Fault::Fail { at });
+        assert!(ArchiveMut::open_with(&second, faults.clone()).is_err());
+        assert!(faults.fired());
     }
 }

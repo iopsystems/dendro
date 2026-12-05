@@ -185,14 +185,13 @@ cannot reach a failed release any other way.
   a rebase replaced reopens the path at its next refresh. It moves when
   the old file ends in `Superseded`, or when the path names a file with
   another device and inode (a rebase that stopped before writing
-  `Superseded`), and only to a file with the same `lineage_uuid` that a
-  rebase of the reader's file wrote: the file `Superseded` names (or one
-  rebased from it), or, without `Superseded`, a file naming the reader's
-  file in its `rebased_from`. An older copy restored over the path is
-  not taken.
-  A reader that stays on its file this way, or after missing two rebases
-  in a row of which the first wrote no `Superseded`, sees no later commit
-  and `refresh` returns no error; open the path again.
+  `Superseded`). It takes only a file of the same `lineage_uuid` with a
+  `rebased_from` that either names the reader's file or carries a later
+  header `created_wall_ns`, so it follows a chain of rebases it missed and
+  refuses an older copy restored over the path. A reader that stays on
+  its file this way, or because the wall clock stepped back between two
+  rebases, sees no later commit and `refresh` returns no error; open the
+  path again.
 - `ArchiveMut::rebase`, the dense rewrite of FORMAT-v6.md §10.6 on
   request; `ArchiveMut::reclaim`, which writes an index so dead records
   are punched now; and `ArchiveMut::space_stats` with `SpaceStats`: the

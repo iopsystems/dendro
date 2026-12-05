@@ -1221,3 +1221,65 @@ fn a_rebase_in_a_directory_without_read_permission_keeps_the_archive_writable() 
     };
     check(&path, &want);
 }
+
+/// §12.1: a reader and a publisher that miss several rebases in a row,
+/// each with its `Superseded` record, move to the writer's file at their
+/// next read and ship each row once.
+#[test]
+fn readers_follow_a_chain_of_rebases_they_missed() {
+    for n in 1..=4i64 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.dendro");
+        let mut db = ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&meta()).unwrap();
+        db.insert_wal_rows(id, &[row("s", 1, 64)]).unwrap();
+        let reader = Archive::open(&path).unwrap();
+        let plain = Archive::open(&path).unwrap();
+        let (mut publisher, opening) = ArchivePublisher::catching_up(&reader, 0).unwrap();
+        let mut sent = shipped(&opening);
+        sent.extend(shipped(&publisher.next(&reader).unwrap()));
+        for ts in 2..=n + 1 {
+            db.rebase().unwrap();
+            db.insert_wal_rows(id, &[row("s", ts, 64)]).unwrap();
+        }
+        let want: Vec<i64> = (1..=n + 1).collect();
+        let rows = |r: &Archive| -> Vec<i64> {
+            r.live_wal(id, "s").unwrap().iter().map(|w| w.ts).collect()
+        };
+        assert_eq!(rows(&plain), want, "n={n}");
+        assert_eq!(plain.file_uuid(), db.file_uuid(), "n={n}");
+        sent.extend(shipped(&publisher.next(&reader).unwrap()));
+        assert_eq!(sent, want, "n={n}");
+        assert_eq!(reader.file_uuid(), db.file_uuid(), "n={n}");
+    }
+}
+
+/// §12.1: a copy of an earlier rebased file of the archive, restored over
+/// the path, has the same lineage and a `rebased_from` but was written
+/// before the reader's file. The reader stays on its file.
+#[test]
+fn readers_do_not_follow_an_earlier_rebased_copy_restored_over_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("e.dendro");
+    let copy = dir.path().join("copy.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    db.insert_wal_rows(id, &[row("s", 1, 64)]).unwrap();
+    db.rebase().unwrap();
+    std::fs::copy(&path, &copy).unwrap();
+    // Header times are wall-clock nanoseconds; make the next rebase's
+    // later on any clock resolution.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    db.insert_wal_rows(id, &[row("s", 2, 64)]).unwrap();
+    db.rebase().unwrap();
+    db.insert_wal_rows(id, &[row("s", 3, 64)]).unwrap();
+    let reader = Archive::open(&path).unwrap();
+    let held = reader.file_uuid();
+    let rows =
+        |r: &Archive| -> Vec<i64> { r.live_wal(id, "s").unwrap().iter().map(|w| w.ts).collect() };
+    assert_eq!(rows(&reader), vec![1, 2, 3]);
+    drop(db);
+    std::fs::rename(&copy, &path).unwrap();
+    assert_eq!(rows(&reader), vec![1, 2, 3]);
+    assert_eq!(reader.file_uuid(), held);
+}
