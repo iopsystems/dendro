@@ -303,3 +303,49 @@ pub(crate) fn remove_v5_sidecars(path: &Path, file: &File) {
         let _ = std::fs::remove_file(&lock);
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A symlink retargeted after the writer's identity check, from the
+    /// writer's file to another file with sidecars beside it: nothing
+    /// beside the other file is removed. Removing the `is_file_at` check
+    /// turns this red: the other file's sidecars are deleted.
+    #[test]
+    fn a_retargeted_symlink_removes_nothing_beside_its_new_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = dir.path().join("a.dendro");
+        let other = dir.path().join("b.dendro");
+        std::fs::write(&ours, b"the writer's file").unwrap();
+        std::fs::write(&other, b"another file").unwrap();
+        let link = dir.path().join("link.dendro");
+        std::os::unix::fs::symlink(&ours, &link).unwrap();
+        let locked = File::open(&link).unwrap();
+
+        // Retargeted between the writer's check and the removal.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        let beside = |suffix: &str| {
+            let mut p = other.as_os_str().to_os_string();
+            p.push(suffix);
+            std::path::PathBuf::from(p)
+        };
+        for s in ["-wal", "-shm", "-journal"] {
+            std::fs::write(beside(s), b"live").unwrap();
+        }
+
+        remove_v5_sidecars(&link, &locked);
+        for s in ["-wal", "-shm", "-journal"] {
+            assert!(beside(s).exists(), "{s} beside the other file was removed");
+        }
+        // The same call through the writer's own path removes them.
+        remove_v5_sidecars(&other, &File::open(&other).unwrap());
+        for s in ["-wal", "-shm", "-journal"] {
+            assert!(
+                !beside(s).exists(),
+                "{s} was not removed (positive control)"
+            );
+        }
+    }
+}
