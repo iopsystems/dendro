@@ -65,10 +65,25 @@ pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N]> {
 }
 
 /// On `wasm32-unknown-unknown` there is no OS random source this crate can
-/// reach without the final binary choosing a backend, and the only writer
-/// there is an in-memory one. Its identities come from std's per-process
-/// hash keys and a counter: distinct within the process, not across
-/// processes.
+/// reach without the final binary choosing a getrandom backend, which this
+/// crate leaves to the binary. These bytes come from `RandomState` keys and
+/// a counter. std on that target seeds the keys from the address of a stack
+/// local and of a heap allocation (`std/src/sys/random/unsupported.rs`),
+/// which are the same in every run of one build that reaches its first
+/// `RandomState::new` by the same path. So the bytes are distinct within a
+/// run and the sequence repeats from run to run: two browser sessions of
+/// one build mint the same uuids in the same order.
+///
+/// No image written on that target can carry them today: the in-memory
+/// writer reads the wall clock for the header's `created_wall_ns`, and
+/// `SystemTime::now` panics on that target (`std/src/sys/time/
+/// unsupported.rs`), so `Archive::serialize` and `snapshot_into` panic
+/// there. [`Archive::mint_uuid`](crate::archive::Archive::mint_uuid) does
+/// return these values. If a later build writes images on that target, two
+/// sessions' images would share `file_uuid`, `lineage_uuid` and source
+/// uuids: a consumer that reopens by lineage would accept one for the
+/// other, and a copy that matches sources by uuid would treat distinct
+/// sources as one.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     use std::hash::{BuildHasher, Hasher};

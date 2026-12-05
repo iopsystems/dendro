@@ -773,7 +773,7 @@ Each rule below is `FORMAT.md`'s, restated against records:
 | `serialize`, `create_in_memory` | a dense image; a writer over a growable buffer (§11.2, §12.4) |
 | `page_stats`, `archive_bytes`, `Overview::free_bytes` | `space_stats`: apparent, allocated, live and dead bytes (§10.7) |
 | `ensure_heartbeat_columns`, `set_busy_timeout` | removed: no optional columns, no busy lock |
-| `mint_uuid` (SQLite `randomblob`) | the OS random source. A reader-only build does not mint; a wasm32 build that writes (rezolus's report-save copies in the browser) needs `getrandom`'s wasm support |
+| `mint_uuid` (SQLite `randomblob`) | the OS random source. A reader-only build does not mint; a wasm32 build that writes (rezolus's report-save copies in the browser) needs `getrandom`'s wasm support, which this build does not use: on `wasm32-unknown-unknown` the values repeat between runs (§12.4) |
 
 ## 7. Durability: what a commit's sync is
 
@@ -1245,6 +1245,15 @@ allocator. A live or crashed archive's bytes read the same as on disk, holes
 as zeros. The v6 reader is pure Rust, so a wasm32 build that reads only v6
 needs no C toolchain. A build that accepts v4 or v5 images keeps SQLite there,
 to copy them forward in memory before reading (§14.3).
+
+Writing on `wasm32-unknown-unknown` does not work in this build. The
+in-memory writer behind `serialize` and `snapshot_into` reads the wall clock
+for the header's `created_wall_ns`, and `SystemTime::now` panics on that
+target. Its identities would also repeat between runs: with no getrandom
+backend chosen by the final binary, `random_bytes` falls back to
+`RandomState` keys, which std seeds there from a stack and a heap address
+that are the same in every run of one build. Both need a decision before a
+browser build can save an image (the `mint_uuid` row of §6).
 
 Because a blob is at a known file offset, a reader over HTTP range requests
 (the tail, the index, then segments) is possible. Not built or measured.

@@ -533,6 +533,11 @@ impl Archive {
     /// A fresh random (version 4) UUID, in the canonical 8-4-4-4-12 form,
     /// from the OS random source. Public so a caller can name things the
     /// same way: a writer session, say.
+    ///
+    /// On `wasm32-unknown-unknown` this crate has no OS random source; the
+    /// value is unique within the run, and the sequence repeats in every run
+    /// of the same build. Do not use it there as an identity that must
+    /// differ between sessions.
     pub fn mint_uuid(&self) -> Result<String> {
         mint_uuid()
     }
