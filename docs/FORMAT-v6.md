@@ -203,7 +203,9 @@ there after taking the lock (§8.1). Nothing is repaired before a read.
 
 **Only the final record's blobs need checking before its meta is used.** The
 writer issues each record's write only after the previous record's sync has
-returned, and §7's sync on every platform orders the device's writes. So a
+returned, except after a sync marker ("Synced records" below), which has no
+blobs and no sync of its own; the next record's sync covers the marker's
+write too. §7's sync on every platform orders the device's writes. So a
 valid record followed by another valid record is whole on disk, blobs
 included. The final valid record may have been torn inside its body with its
 tail intact. A reader therefore checks every blob CRC of the final record
@@ -217,11 +219,58 @@ invalid (its tail is absent or wrong) and stops before it.
 
 A reader can also see a whole record before the writer's sync of it returns.
 A process kill does not remove such a record (it is in the page cache), but a
-power loss can. v5's readers saw a commit only after SQLite's commit, which at
-`synchronous=FULL` follows the WAL sync. So a v6 reader, and a replication
-publisher reading through it, may act on a commit that a power loss later
-removes. This draft accepts that; a writer could publish a durable length if
-a consumer needs the stronger rule.
+power loss can, and a sync that fails makes the writer report the commit as
+failed and remove the record. v5's readers saw a commit only after SQLite's
+commit, which at `synchronous=FULL` follows the WAL sync.
+
+**Synced records.** A writer writes nothing after a commit until that
+commit's sync has returned, and it truncates a record whose append failed
+before it writes past it. A writer opening a file syncs it before its first
+append, so a record a killed writer left unsynced is made durable before
+anything follows it. The one record written without a sync of its own is
+the sync marker: a `Commit` record with no operations, 64 bytes, that the
+writer appends after a commit's sync returns. It changes no state; it puts
+bytes after the commit, so a reader can take the commit as synced without
+waiting for the next commit. A marker is written only while the commit is
+still the last record: when an index follows the commit, the index serves.
+
+So a commit with operations is synced once, read after the commit was
+framed, the file is longer than the commit and the record at the commit's
+offset is still the one framed (its `record_len` and `meta_crc` match). A
+reader that must see only synced commits (§12.1, §13) leaves out a last
+record that is a commit with operations and does not meet that test. The
+length is read after the frame because a length read before it can belong
+to a longer commit whose sync failed, which the writer has since truncated
+and replaced with a shorter commit whose sync has not returned. An image
+in memory (§12.4) holds nothing back: no writer is syncing it, and a
+serialized image is a complete copy. Every v6 reader opens a file with
+markers, since a commit with no operations is valid. An in-memory archive
+(§11.2) has no sync and writes no markers.
+
+A commit with no marker after it waits until something follows it:
+- A marker whose write fails is truncated by the next append, like any
+  failed append. If no record has followed the commit by the writer's next
+  periodic sync check (the call that runs §7's full sync when one is due;
+  `Writer` makes it every `CHECKPOINT_INTERVAL`, 10 s by default), that
+  check writes the marker. `ArchiveMut` has no thread and makes no such
+  call, so there the commit waits for the next commit or the next writer
+  open.
+- A writer opening a file whose last record is a commit with operations
+  writes a marker after its open sync.
+- A marker lost in a crash, or a writer killed between a commit's sync and
+  its marker, leaves that commit held back from a publisher until a writer
+  opens the file again.
+
+The cost of the marker, measured as the file's growth per `Writer` tick
+over 1000 ticks with no seals, before markers: 127 bytes with one 8-byte
+row, 375 with a 256-byte row, 2076 with 20 streams of 64-byte rows, 4207
+with a 4 KiB row, and 16449 with 100 streams of 128-byte rows. The marker
+adds 64 bytes to each (50%, 17%, 3.1%, 1.5% and 0.4%) and one write, and
+no sync. Markers count toward `INDEX_EVERY_BYTES` and not toward
+`INDEX_EVERY_RECORDS`, so they do not make indexes more frequent by count.
+A marker written only when the writer goes idle would save the bytes while
+commits arrive back to back, but a publisher would then lag one commit, and
+`ArchiveMut`, which has no thread, would need a new call to write it.
 
 **Zeros.** A punched range reads as zeros (§10.3). `sync` is non-zero, so a
 punched range never reads as a record.
@@ -516,21 +565,39 @@ while it opens.
   Restart at step 2. If the length read again after the short read
   differs from the length read in step 2, the file changed during the
   attempt, as with the restarts above. If the last two attempts each read
-  short and each found the length unchanged when it read it again, the
-  restart limit below reports the read error. That happens on a
+  short of the same length, and each found the length unchanged when it
+  read it again, the restart limit below reports the read error. That happens on a
   filesystem that reports a length it does not hold, or if a writer
   truncates and regrows the file to the same length within each of the
   last two attempts.
 
 **Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
-§12.3) if the file's length changed during the last attempt (a restart of
-step 6 or of "Errors and the length", or a short read whose length read again
-differed), or if the file's size or the candidate's offset differs between
-the last two attempts. Otherwise, on a network filesystem, reopen the file
-and try once more (the reason is §8.3's: a client's cached pages can be
-stale); then fail with `Error::Corrupt`, or, when the last two attempts
-each read short of a length that did not change during them, with that
-read error.
+§12.3) if the file's length changed during either of the last two attempts
+(a restart of step 6 or of "Errors and the length", or a short read whose
+length read again differed), or if the file's size or the candidate's
+offset differs between the last two attempts. Otherwise, on a network
+filesystem, reopen the file and try once more (the reason is §8.3's: a
+client's cached pages can be stale); then fail with `Error::Corrupt`, or,
+when the last two attempts each read short of a length that did not change
+during them, with that read error.
+
+Two consecutive attempts that each restart because the same record does
+not check, at the same offset, fail with `Error::Corrupt` at once when
+the file's length differs between them. The record is one the forward
+read of step 4 or 5 reached, one `LiveRecords` lists (step 5), or the
+record at the end of the log that a later record of the log follows ("The
+end of the log"). A record punched under the open is named by no index
+newer than the one the attempt read, and the next attempt reads a length
+that holds such an index, so it does not meet the record again. A writer
+changes the bytes of a written record in one other way: after a failed
+append it truncates that record and writes its next record at the same
+offset (§2.4). The truncated record is the last in the log, no later record
+follows it and no index names it, because the writer appends nothing else
+before the truncate. So an attempt that meets it treats it as the end of
+the log, and this rule never counts it. Without this rule,
+a damaged record in a file a writer keeps appending to gives
+`Error::Evicted` on every open while the writer runs, because each attempt
+reads a different length.
 
 **The end of the log.** Say the reading of step 5 stops at offset E, after
 the record numbered n, and the index is at offset I. A candidate set aside
@@ -760,12 +827,13 @@ Each rule below is `FORMAT.md`'s, restated against records:
 | `serialize`, `create_in_memory` | a dense image; a writer over a growable buffer (§11.2, §12.4) |
 | `page_stats`, `archive_bytes`, `Overview::free_bytes` | `space_stats`: apparent, allocated, live and dead bytes (§10.7) |
 | `ensure_heartbeat_columns`, `set_busy_timeout` | removed: no optional columns, no busy lock |
-| `mint_uuid` (SQLite `randomblob`) | the OS random source. A reader-only build does not mint; a wasm32 build that writes (rezolus's report-save copies in the browser) needs `getrandom`'s wasm support |
+| `mint_uuid` (SQLite `randomblob`) | the OS random source. A reader-only build does not mint; a wasm32 build that writes (rezolus's report-save copies in the browser) enables the `wasm-js` feature, which takes them from `crypto.getRandomValues`; without it, on `wasm32-unknown-unknown` the values repeat between runs (§12.4) |
 
 ## 7. Durability: what a commit's sync is
 
 A commit is durable when its record's sync returns. The writer issues the
-next record's write only after that.
+next record's write only after that. The sync marker (§2.4), which has no
+operations, is the one record written without a sync of its own.
 
 | platform | per commit | at close, at finalize, and at least every `DURABLE_INTERVAL` (10 s) |
 |---|---|---|
@@ -1154,15 +1222,48 @@ copy writes to it, because that open converts a v4 or v5 file in place.
 
 A reader's catalog is a view: the state as of one record number. Every
 catalog answer comes from one view, which is `FORMAT.md` §4 rule 2 with no
-transaction to hold. `read_snapshot(f)` refreshes the view and runs `f`
-against it; nothing inside `f` refreshes, so every answer `f` gets comes
-from one view, and an eviction under it fails `f` with `Error::Evicted`
-instead of mixing two views. `Archive::refresh` reads the records appended since the view and
-applies them; a reader following a live archive calls it instead of
-reopening. If it meets bytes that are not a valid record before the end of
-the file, the records after its view were punched after a newer index was
-written, and it rebuilds its view from the newest index (§4.2). A
-`Superseded` record tells it to reopen by path.
+transaction to hold. Each public read refreshes the view once when it is
+called and answers every part of the call from that view, so one call never
+mixes two views. `read_snapshot(f)` extends that to a closure: it refreshes
+the view and runs `f` against it; nothing inside `f` refreshes, so every
+answer `f` gets comes from one view.
+
+`Archive::refresh` reads the records appended since the view and applies
+them; a reader following a live archive calls it instead of reopening. A
+view is current only while its last record is still the record at that
+offset. A writer whose append failed truncates the record and writes its
+next record at the same offset and number (§2.4), so a refresh compares
+the last record's tail (its length and `meta_crc`, 12 bytes) with the
+view's copy even when the file length has not changed, and rebuilds the
+view from the newest index on a mismatch. The view's copy is the tail as
+read when the open or refresh that took the record framed it; a second read
+could pair one record's catalog with the tail of the record written in its
+place. A view therefore never outlives
+a rewrite of its last record: the next refresh drops it. The cost is one
+12-byte read per refresh. If a refresh meets bytes that are not a valid
+record before the end of the file, the records after its view were punched
+after a newer index was written, and it rebuilds its view from the newest
+index (§4.2). A `Superseded` record tells it to reopen by path.
+
+A reader reads the same file the writer writes, so it can see a commit as
+soon as the commit's write lands, before the writer's sync returns. If the
+sync then fails, the writer reports the commit as failed and later
+truncates and rewrites that record, and the commit disappears from the
+reader's next view. A reader therefore can see a commit appear and then
+disappear.
+
+`ArchivePublisher` reads a second view, the synced view, kept beside the
+handle's own. It is built and refreshed by the same rules, except that a
+last record that is a commit with operations is left out unless, read
+after the record was framed, the file is longer than the record and the
+record at its offset is still the one framed (§2.4, "Synced records"). An
+image in memory (`open_bytes`) leaves nothing out. Every frame the publisher builds comes
+from that view, so it ships only commits whose writer sync returned
+success: a commit whose sync failed is never framed, and the commit the
+writer writes in its place is. The synced view lags the handle's view by
+at most that one record, and the handle's own view is unchanged by a
+publisher's call. A writing handle's catalog takes a commit only after the
+commit's sync returns, so on a writing handle the two views are one.
 
 A held view costs memory only. v5's warning that a held snapshot stops
 checkpoints has no counterpart.
@@ -1183,13 +1284,28 @@ referenced ranges, checked against their CRCs.
 
 ### 12.3 Evicted under the reader
 
-Outside `read_snapshot`, a blob read that fails its CRC is re-checked
-against a refreshed view. If the refreshed view no longer holds the item, the
-read fails with `Error::Evicted` (a new error; retryable: refresh and ask
-again). If it still holds it, the archive is
-damaged (`Error::Corrupt`). On a network filesystem a reader reopens the
-file and re-checks once more before reporting `Corrupt` (§8.3). v5's snapshot isolation kept evicted pages
-readable until the snapshot ended; v6 does not.
+A blob read that fails its CRC is re-checked against a fresh open of the
+file, built beside the view the read answers from; that view is not
+changed. If the fresh view holds the item at the same range and the bytes
+still fail, the archive is damaged (`Error::Corrupt`). If the fresh view no
+longer holds the item, or holds it at another range, the read fails with
+`Error::Evicted` (a new error; retryable: refresh and ask again). The same
+rule applies inside and outside `read_snapshot`, so damage is never
+reported as retryable.
+
+Bytes under a view change only when a writer truncates. It truncates to
+remove a failed append (§2.4), and when it opens a file whose tail is torn
+(§8.1). A torn tail is never in a view: its framing does not check, or it
+fails the check of the final record's blobs (§2.4), so a view ends before
+it. Punching (§10.3) is not implemented in this build. So a read outside `read_snapshot` returns
+`Evicted` only when, between its refresh and its read of a blob, the writer
+removed the record holding that blob after a failed write or sync. Inside
+`read_snapshot` the window runs from the snapshot's refresh to the read.
+
+On a network filesystem a reader should reopen the file and re-check once
+more before reporting `Corrupt` (§8.3); this build does not do that yet.
+v5's snapshot isolation kept evicted pages readable until the snapshot
+ended; v6 does not.
 
 ### 12.4 `open_bytes` and wasm32
 
@@ -1200,17 +1316,49 @@ as zeros. The v6 reader is pure Rust, so a wasm32 build that reads only v6
 needs no C toolchain. A build that accepts v4 or v5 images keeps SQLite there,
 to copy them forward in memory before reading (§14.3).
 
+Writing on `wasm32-unknown-unknown` (`ArchiveMut::create_in_memory`,
+`serialize`) works in memory. `snapshot_into` writes a temporary file beside
+its destination, and std has no filesystem on that target, so it returns an
+error there. The writer takes no reading
+of `Instant` there, because `Instant::now` panics on that target and an
+in-memory writer has no sync to time. The wall clock and the identities
+depend on the crate's `wasm-js` feature:
+
+- With `wasm-js`, identities come from `crypto.getRandomValues` (getrandom
+  0.2's `js` backend), and wall-clock times (the header's
+  `created_wall_ns`, a document's `created_wall_ns`, the `ts` of the
+  publisher's `SourceUpdate`) from `Date.now()`, at millisecond resolution.
+  Both need a JavaScript host with wasm-bindgen: a browser or Node.js. No
+  `RUSTFLAGS` are needed.
+- Without it, those wall-clock times are 0, since `SystemTime::now` panics
+  on that target. Identities repeat between runs: `random_bytes` falls back
+  to `RandomState` keys, which std seeds there from a stack and a heap
+  address that are the same in every run of one build. Two sessions'
+  images then share `file_uuid`, `lineage_uuid` and source uuids.
+
+A browser build that saves images enables `wasm-js`. `tests/wasm_write.rs`
+runs under Node.js. With the feature it asserts that two archives created
+in one run have different `lineage_uuid`s and that a document's
+`created_wall_ns` is not 0; without it, that the same value is 0. It prints
+the lineage and a minted uuid, so a person can compare two runs to see that
+they repeat without the feature.
+
 Because a blob is at a known file offset, a reader over HTTP range requests
 (the tail, the index, then segments) is possible. Not built or measured.
 
 ### 12.5 `verify`
 
 - `Depth::Quick`: framing and `meta_crc` of every record from the newest index
-  to the end; the index's references fall inside valid records; the rules of
-  §5.2 hold in the catalog.
-- `Depth::Full`: also every live blob's CRC, the `index_offset` chain from
-  the newest index back to the first index that was punched, and every
-  record from the header forward that is not punched.
+  to the end of the handle's view (a writer may have appended more since);
+  the catalog they build matches the handle's; every reference
+  falls inside the log; the rules of §5.1 and §5.2 hold in the catalog; and
+  every blob a read can return (segments, their indexes, live rows, caller
+  rows, document bodies) matches its CRC. That reads every live byte, as
+  v5's `quick_check` read every page, so blob damage is found at this depth.
+- `Depth::Full`: also every record from the header forward that is not
+  punched checks, decodes and is numbered one after the record before it,
+  so damage in a dead record is found too. The `index_offset` chain is not
+  walked separately in this build; the record walk covers every index.
 
 ## 13. The replication stream
 
@@ -1219,6 +1367,12 @@ sources, rows, segments, caller rows, clock observations and source updates,
 which are the same values in v6; the wire never carried SQLite pages. The
 publisher reads through the `Archive` read API (§12.2), and the subscriber
 writes through `Writer` and `ArchiveMut`, whose operations map as in §6.
+The publisher reads the synced view (§12.1), so it sends a replica no row
+of a commit whose writer sync has not returned success. The sync point is
+read from the file (§2.4, "Synced records"), so a publisher in another
+process than the writer follows the same rule. A writer killed between a
+commit's sync and its marker holds that commit back from the publisher
+until a writer opens the file again.
 A subscriber that resumes into a v4 or v5 archive converts it in place when
 its `Writer` opens it (§14.3). A publisher over a v5 archive that an older
 build is still writing publishes the snapshot its `Archive::open` copied, and
@@ -1811,12 +1965,12 @@ A change an older reader would misread uses a high-bit code, or a new head
 `flags` bit that does not change framing: the older reader refuses it by
 name instead of misreading it. A `flags` bit is refused only on a record
 the reader decodes (§2.2: open decodes the header, the newest index, the
-records after it and the records its `LiveRecords` lists). A change to records open does
-not decode, such as a commit holding segment blobs that a later read
-reaches by offset, also needs a high-bit index section, so that open
-refuses the archive. Anything else, a
-change to framing or to an existing field's meaning, is version 7, and ships
-as v6 did (§14): a reader for the previous version and a copy-forward.
+records after it and the records its `LiveRecords` lists). A change to
+records open does not decode, such as a commit holding segment blobs that
+a later read reaches by offset, also needs a high-bit index section, so
+that open refuses the archive. Anything else, a change to framing or to an
+existing field's meaning, is version 7, and ships as v6 did (§14): a
+reader for the previous version and a copy-forward.
 
 One case of this is named because a flag could otherwise express it: a head
 flag, or any other change, that alters how an `Index` record's section

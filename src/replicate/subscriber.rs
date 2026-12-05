@@ -211,8 +211,8 @@ struct Held {
 /// [`resume`](Self::resume) continues the sources an archive holds.
 ///
 /// Owns a [`Writer`], because the subscriber's archive is written the way every
-/// other archive is: one writer, one file, with the checkpoint thread,
-/// retention and seal machinery it already has. What arrives over the wire
+/// other archive is: one writer, one file, with the sync cadence, retention
+/// and seal machinery it already has. What arrives over the wire
 /// changes what is written, not how.
 ///
 /// **It does not seal.** dendro never seals on its own, and a subscriber is not

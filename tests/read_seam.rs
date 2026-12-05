@@ -7,7 +7,7 @@
 //! second.
 //!
 //! These tests stage that interleaving deterministically by committing from a
-//! second connection while the reader is mid-answer.
+//! write handle while the reader is mid-answer.
 
 // The archive, which the wire-only build (`--no-default-features`) leaves out.
 #![cfg(feature = "archive")]
@@ -65,39 +65,42 @@ fn unsealed(path: &std::path::Path) -> i64 {
     id
 }
 
-/// What a competing writer does mid-read: seal those rows, then prune them.
+/// What a competing writer does mid-read: seal those rows, which retires
+/// them from the live rows (FORMAT-v6.md §5.1).
 ///
-/// On its own connection, so the reader's snapshot is what is under test rather
-/// than the borrow checker.
-///
-/// A raw connection rather than a [`ArchiveMut`]: the write handle takes the file
-/// exclusively and would be refused while the reader under test holds it,
-/// and what this stands in for is the writer thread, which shares.
+/// Through a write handle of its own: a reader takes no lock, so the handle
+/// opens while the reader under test holds its view, as the writer thread
+/// would.
 fn seal_concurrently(path: &std::path::Path, id: i64) {
-    let other = rusqlite::Connection::open(path).unwrap();
+    let mut other = ArchiveMut::open(path).unwrap();
     other
-        .execute(
-            "INSERT INTO segments(source_id, stream, seq, rows, first_ts, last_ts, bytes) \
-             VALUES (?1, 's', 0, 3, 1, 3, ?2)",
-            rusqlite::params![id, b"1,2,3".as_slice()],
-        )
-        .unwrap();
-    other
-        .execute(
-            "DELETE FROM wal WHERE source_id = ?1 AND stream = 's' AND ts <= 3",
-            [id],
+        .insert_segment(
+            id,
+            "s",
+            0,
+            &dendro::archive::SegmentMeta {
+                rows: 3,
+                first_ts: 1,
+                last_ts: 3,
+            },
+            b"1,2,3",
         )
         .unwrap();
 }
 
-/// One WAL row for stream `s`, committed from a raw connection for the same
-/// reason as [`seal_concurrently`].
+/// One live row for stream `s`, committed through a write handle of its own
+/// for the same reason as [`seal_concurrently`].
 fn append_concurrently(path: &std::path::Path, id: i64, ts: i64) {
-    rusqlite::Connection::open(path)
+    ArchiveMut::open(path)
         .unwrap()
-        .execute(
-            "INSERT INTO wal(source_id, stream, ts, wall_offset, row) VALUES (?1, 's', ?2, 0, x'01')",
-            rusqlite::params![id, ts],
+        .insert_wal_rows(
+            id,
+            &[WalRow {
+                stream: "s".to_string(),
+                ts,
+                wall_offset: 0,
+                row: vec![1],
+            }],
         )
         .unwrap();
 }

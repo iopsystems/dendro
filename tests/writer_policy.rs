@@ -1,8 +1,8 @@
 // Drives the writer and its test-only hooks, so it needs both features.
 #![cfg(all(feature = "write", feature = "test-support"))]
 
-//! The writer's recovery policy: what is retried, what is isolated to one
-//! source, and what still stops the archive.
+//! The writer's recovery policy: what is retried, what is counted, and what
+//! still stops the archive.
 //!
 //! Each of these failed on the writer as it was before the policy existed —
 //! a single `?` per message — which is why they are here rather than argued.
@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use dendro::archive::{Archive, SegmentMeta, SourceMeta, WalRow};
+use dendro::archive::{Archive, Faults, SegmentMeta, SourceMeta, WalRow};
 use dendro::segment::{EncodeContext, EncodeResult, Segment, SegmentEncoder};
 use dendro::writer::Writer;
 use dendro::Error;
@@ -59,57 +59,224 @@ fn wal_ts(db: &Archive, id: i64) -> Vec<i64> {
         .collect()
 }
 
-/// A source whose tick collides with a row already in the WAL loses that
-/// tick and nobody else's. The batched commit used to turn it into a dead
-/// writer for every source in the archive; now the colliding rows are dropped,
-/// the other source's land, and the writer keeps going. The writer drops a
-/// repeat of a row it committed before it reaches the WAL, so the colliding
-/// row here is written behind its back by a raw connection.
+/// A tick naming a source the archive does not hold is refused whole: the
+/// error names the source, and the known source's rows in the same tick are
+/// not written. The file is unchanged, and the writer keeps going.
 #[test]
-fn a_sources_colliding_tick_is_dropped_without_taking_the_archive_down() {
+fn a_tick_naming_an_unknown_source_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("two.dendro");
+    let path = dir.path().join("unknown.dendro");
+    let faults = Faults::new();
+    let mut archive = Writer::create_with_faults(&path, Box::new(Tags), &faults).unwrap();
+    let mut a = archive.add_source(source("a")).unwrap();
+    let ia = a.source_id();
+    archive.wal_tick(vec![(ia, vec![row(1_000)])]).unwrap();
+    a.sync().unwrap();
+
+    let (calls, len) = (faults.calls(), std::fs::metadata(&path).unwrap().len());
+    let err = archive
+        .wal_tick(vec![(ia, vec![row(2_000)]), (ia + 41, vec![row(2_000)])])
+        .unwrap_err();
+    assert!(
+        err.to_string().contains(&format!("source {}", ia + 41)),
+        "{err}"
+    );
+    a.sync().unwrap();
+    assert_eq!(faults.calls(), calls, "the refused tick reached the file");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+
+    archive.wal_tick(vec![(ia, vec![row(3_000)])]).unwrap();
+    a.sync().unwrap();
+    drop(a);
+    archive.join().unwrap();
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(wal_ts(&db, ia), vec![1_000, 3_000]);
+}
+
+/// A source id the format cannot hold (above `u32::MAX`, FORMAT-v6.md §3)
+/// is refused, by the writer and by the archive, rather than wrapped onto
+/// another source.
+#[test]
+fn a_source_id_above_u32_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wide.dendro");
     let mut archive = Writer::create(&path, Box::new(Tags)).unwrap();
     let mut a = archive.add_source(source("a")).unwrap();
-    let b = archive.add_source(source("b")).unwrap();
-    let (ia, ib) = (a.source_id(), b.source_id());
-
-    archive
-        .wal_tick(vec![(ia, vec![row(1_000)]), (ib, vec![row(1_000)])])
-        .unwrap();
+    let wide = a.source_id() + (1i64 << 32);
+    assert!(archive.wal_tick(vec![(wide, vec![row(1_000)])]).is_err());
     a.sync().unwrap();
-    let raw = rusqlite::Connection::open(&path).unwrap();
-    raw.busy_timeout(Duration::from_secs(5)).unwrap();
-    raw.execute(
-            "INSERT INTO wal (source_id, stream, ts, wall_offset, row) VALUES (?1, 's', 2000, 0, x'02')",
-            [ia],
-        )
-        .unwrap();
-    // Tick 2: A's row collides with the one written above; B is fine.
-    archive
-        .wal_tick(vec![(ia, vec![row(2_000)]), (ib, vec![row(2_000)])])
-        .unwrap();
-    // Tick 3: a normal tick for both. The writer must still be alive.
-    archive
-        .wal_tick(vec![(ia, vec![row(3_000)]), (ib, vec![row(3_000)])])
-        .unwrap();
-    a.sync().unwrap();
-
-    let db = Archive::open(&path).unwrap();
-    let a_rows: Vec<(i64, Vec<u8>)> = db
-        .read_wal(ia, "s")
-        .unwrap()
-        .into_iter()
-        .map(|r| (r.ts, r.row))
-        .collect();
-    assert_eq!(
-        a_rows,
-        vec![(1_000, vec![1]), (2_000, vec![2]), (3_000, vec![1])],
-        "A lost only its colliding tick; the row at 2000 is the raw one"
-    );
-    assert_eq!(wal_ts(&db, ib), vec![1_000, 2_000, 3_000], "B lost nothing");
-    drop(b);
     drop(a);
+    archive.join().unwrap();
+
+    let mut db = dendro::archive::ArchiveMut::open(&path).unwrap();
+    assert!(db.insert_wal_rows(wide, &[row(1_000)]).is_err());
+    assert!(db.read_wal(wide, "s").is_err());
+    assert!(db.read_segments(wide, "s").is_err());
+}
+
+/// A tick whose commit fails after the retries is counted in
+/// `dropped_ticks`, and only a tick that commits ends a run of them: a clock
+/// offset that commits between failed ticks does not, so 30 failed ticks in
+/// a row stop the writer however many other commits land between them.
+#[test]
+fn dropped_ticks_are_counted_and_only_a_tick_resets_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dropped.dendro");
+    let faults = Faults::new();
+    let mut archive = Writer::create_with_faults(&path, Box::new(Tags), &faults).unwrap();
+    let mut w = archive.add_source(source("a")).unwrap();
+    let id = w.source_id();
+    w.wal(vec![row(1)]).unwrap();
+    w.sync().unwrap();
+
+    let mut stopped = None;
+    for i in 0..30i64 {
+        faults.fail_from_next();
+        let sent = w.wal(vec![row(1_000 + i)]);
+        archive.commits_for_test();
+        faults.clear();
+        let offset = w.clock_offset(1_000 + i, 0);
+        archive.commits_for_test();
+        if let Err(e) = sent.and(offset) {
+            stopped = Some((i, e));
+            break;
+        }
+    }
+    let err = match stopped {
+        Some((_, e)) => e,
+        None => w.sync().unwrap_err(),
+    };
+    assert!(err.to_string().contains("30 consecutive"), "{err}");
+    assert_eq!(w.dropped_ticks(), 30);
+    drop(w);
+    let _ = archive.join();
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(
+        wal_ts(&db, id),
+        vec![1],
+        "only the tick before the failures"
+    );
+}
+
+/// A panic in the caller's stream filter is caught on the writer thread:
+/// the call returns an error that names the panic, nothing is written, and
+/// the writer keeps accepting ticks.
+#[test]
+fn a_panicking_stream_filter_is_an_error_naming_the_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("filter.dendro");
+    let mut archive = Writer::create(&path, Box::new(Tags)).unwrap();
+    let mut w = archive.add_source(source("a")).unwrap();
+    let id = w.source_id();
+    w.wal(vec![row(1_000)]).unwrap();
+    w.seal(vec!["s".to_string()]).unwrap();
+    w.wal(vec![row(2_000)]).unwrap();
+    w.sync().unwrap();
+
+    let err = w
+        .evict_streams_before(5_000, Box::new(|_: &str| panic!("the filter gave up")))
+        .unwrap_err();
+    assert!(err.to_string().contains("the filter gave up"), "{err}");
+    let err = w
+        .discard_live_rows(Box::new(|_: &str| panic!("the discard gave up")))
+        .unwrap_err();
+    assert!(err.to_string().contains("the discard gave up"), "{err}");
+
+    w.wal(vec![row(3_000)]).unwrap();
+    w.sync().unwrap();
+    drop(w);
+    archive.join().unwrap();
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(db.read_segments(id, "s").unwrap().len(), 1);
+    assert_eq!(wal_ts(&db, id), vec![2_000, 3_000]);
+}
+
+/// A seal batch naming a stream twice seals it once, and the writer keeps
+/// going. Sealing it twice would write two segments at one `seq`, which the
+/// format refuses.
+#[test]
+fn a_stream_named_twice_in_a_seal_is_sealed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("twice.dendro");
+    let mut archive = Writer::create(&path, Box::new(Tags)).unwrap();
+    let mut w = archive.add_source(source("a")).unwrap();
+    let id = w.source_id();
+    w.wal(vec![row(1_000)]).unwrap();
+    w.wal(vec![row(2_000)]).unwrap();
+    w.seal(vec!["s".to_string(), "s".to_string()]).unwrap();
+    w.wal(vec![row(3_000)]).unwrap();
+    w.sync().unwrap();
+    drop(w);
+    archive.join().unwrap();
+    let db = Archive::open(&path).unwrap();
+    let segs = db.read_segments(id, "s").unwrap();
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].bytes, b"1000,2000");
+    assert_eq!(wal_ts(&db, id), vec![3_000]);
+}
+
+/// An encoder that fails every seal of one stream: that stream's
+/// deferred-seal count rises with each attempt, the other stream seals,
+/// and a seal that commits clears the count.
+#[test]
+fn a_stream_whose_encoder_keeps_failing_counts_its_deferred_seals() {
+    struct RefusesBad;
+    impl SegmentEncoder for RefusesBad {
+        fn encode(&self, ctx: &EncodeContext<'_>, rows: &[WalRow]) -> EncodeResult {
+            if ctx.stream == "bad" {
+                return Err("cannot encode bad".into());
+            }
+            Tags.encode(ctx, rows)
+        }
+    }
+    let at = |stream: &str, ts: i64| WalRow {
+        stream: stream.to_string(),
+        ..row(ts)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deferred.dendro");
+    let mut archive = Writer::create(&path, Box::new(RefusesBad)).unwrap();
+    let mut w = archive.add_source(source("a")).unwrap();
+    let id = w.source_id();
+    for n in 1..=3i64 {
+        w.wal(vec![at("good", n * 1_000), at("bad", n * 1_000)])
+            .unwrap();
+        w.seal(vec!["good".to_string(), "bad".to_string()]).unwrap();
+        w.sync().unwrap();
+        assert_eq!(
+            w.deferred_seals(),
+            BTreeMap::from([("bad".to_string(), n as u64)])
+        );
+    }
+    w.sync().unwrap();
+    drop(w);
+    archive.join().unwrap();
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(db.read_segments(id, "good").unwrap().len(), 3);
+    assert_eq!(db.read_segments(id, "bad").unwrap().len(), 0);
+    assert_eq!(db.read_wal(id, "bad").unwrap().len(), 3);
+}
+
+/// A seal deferred by failing writes counts too, and the seal that later
+/// commits clears it.
+#[test]
+fn a_seal_deferred_by_failing_writes_is_counted_until_it_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("writes.dendro");
+    let faults = Faults::new();
+    let mut archive = Writer::create_with_faults(&path, Box::new(Tags), &faults).unwrap();
+    let mut w = archive.add_source(source("a")).unwrap();
+    w.wal(vec![row(1_000)]).unwrap();
+    w.sync().unwrap();
+    faults.fail_from_next();
+    w.seal(vec!["s".to_string()]).unwrap();
+    archive.commits_for_test();
+    faults.clear();
+    assert_eq!(w.deferred_seals(), BTreeMap::from([("s".to_string(), 1)]));
+    w.seal(vec!["s".to_string()]).unwrap();
+    w.sync().unwrap();
+    assert_eq!(w.deferred_seals(), BTreeMap::new());
+    drop(w);
     archive.join().unwrap();
 }
 
@@ -200,54 +367,44 @@ fn a_repeat_across_two_entries_of_one_tick_is_counted() {
     archive.join().unwrap();
 }
 
-/// Another connection holding the write lock is a condition that clears, so
-/// the writer retries it rather than dying on it — for a tick and for a seal.
-/// The writer's `busy_timeout` is shortened so the wait is observable in
-/// milliseconds; the retry schedule is what carries it past the lock. A seal
-/// retried this way reuses its sequence number: the stream ends with `seq 0`,
-/// not a hole per attempt.
+/// Fail every write from now on, and stop failing them `ms` later.
+fn fail_for(faults: &Faults, ms: u64) -> std::thread::JoinHandle<()> {
+    faults.fail_from_next();
+    let faults = faults.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        faults.clear();
+    })
+}
+
+/// A failed write is a condition that can clear, so the writer retries it
+/// rather than dying on it, for a tick and for a seal. The writes fail for
+/// 30 ms, inside the retry schedule of 10, 50 and 250 ms. A seal retried
+/// this way reuses its sequence number: the stream ends with `seq 0`, not a
+/// hole per attempt.
 #[test]
-fn a_busy_database_is_retried_rather_than_fatal() {
+fn a_failed_write_is_retried_rather_than_fatal() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("busy.dendro");
-    let mut archive = Writer::create_with_busy_timeout(
-        &path,
-        Box::new(Tags),
-        Duration::from_secs(10),
-        Duration::from_millis(20),
-    )
-    .unwrap();
+    let faults = Faults::new();
+    let mut archive = Writer::create_with_faults(&path, Box::new(Tags), &faults).unwrap();
     let mut w = archive.add_source(source("a")).unwrap();
     let id = w.source_id();
-
-    // Hold the write lock from a second connection for longer than the busy
-    // timeout plus the first two retries, and release it before the schedule
-    // runs out.
-    let hold = |ms: u64| {
-        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        let lock_path = path.clone();
-        let holder = std::thread::spawn(move || {
-            let conn = rusqlite::Connection::open(&lock_path).unwrap();
-            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-            locked_tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(ms));
-            conn.execute_batch("COMMIT").unwrap();
-        });
-        locked_rx.recv().unwrap();
-        holder
-    };
-
-    let holder = hold(150);
-    w.wal(vec![row(1_000)]).unwrap();
-    // Blocks until the tick is committed — i.e. until a retry got past the
-    // lock. A writer that died would make this an `Err`.
     w.sync().unwrap();
-    holder.join().unwrap();
 
-    let holder = hold(150);
+    let clearer = fail_for(&faults, 30);
+    w.wal(vec![row(1_000)]).unwrap();
+    // Blocks until the tick is committed, which is after a retry got past
+    // the failing writes. A writer that died would make this an `Err`.
+    w.sync().unwrap();
+    clearer.join().unwrap();
+    assert!(faults.fired(), "the tick met a failed write");
+
+    let clearer = fail_for(&faults, 30);
     w.seal(vec!["s".to_string()]).unwrap();
     w.sync().unwrap();
-    holder.join().unwrap();
+    clearer.join().unwrap();
+    assert!(faults.fired(), "the seal met a failed write");
 
     let db = Archive::open(&path).unwrap();
     let seqs: Vec<u64> = db
@@ -262,139 +419,53 @@ fn a_busy_database_is_retried_rather_than_fatal() {
     archive.join().unwrap();
 }
 
-/// A retention pass, and a discard of live rows, that meets another
-/// connection's write lock waits for it through the busy timeout. Each
-/// transaction begins with a read (bounds, the live-row count), and a
-/// deferred transaction upgraded to a write under a held lock failed with
-/// `SQLITE_BUSY` at once. Retention is not retried, so the pass returned
-/// that error; a discard is, so its lock is held past the retry schedule
-/// (about 310 ms). Both eviction spellings, whole source and per stream.
+/// A discard of live rows that meets failing writes is retried, and gets
+/// through once they succeed again.
 #[test]
-fn a_retention_pass_waits_for_a_held_write_lock() {
+fn a_discard_is_retried_through_a_failed_write() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("evict-busy.dendro");
-    let mut archive = Writer::create_with_busy_timeout(
-        &path,
-        Box::new(Tags),
-        Duration::from_secs(10),
-        Duration::from_millis(2_000),
-    )
-    .unwrap();
+    let path = dir.path().join("discard-retry.dendro");
+    let faults = Faults::new();
+    let mut archive = Writer::create_with_faults(&path, Box::new(Tags), &faults).unwrap();
     let mut w = archive.add_source(source("a")).unwrap();
     let id = w.source_id();
-    w.wal(
-        vec![row(1_000), row(2_000)]
-            .into_iter()
-            .map(|mut r| {
-                r.stream = "s".to_string();
-                r
-            })
-            .collect(),
-    )
-    .unwrap();
-    w.seal(vec!["s".to_string()]).unwrap();
-    w.wal(vec![row(3_000)]).unwrap();
+    w.wal(vec![row(1_000)]).unwrap();
     w.sync().unwrap();
 
-    let hold = |ms: u64| {
-        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        let lock_path = path.clone();
-        let holder = std::thread::spawn(move || {
-            let conn = rusqlite::Connection::open(&lock_path).unwrap();
-            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-            locked_tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(ms));
-            conn.execute_batch("COMMIT").unwrap();
-        });
-        locked_rx.recv().unwrap();
-        holder
-    };
-
-    let holder = hold(150);
-    let evicted = w
-        .evict_streams_before(2_500, Box::new(|s: &str| s == "s"))
-        .unwrap();
-    holder.join().unwrap();
-    assert_eq!(evicted.segments, 1, "{evicted:?}");
-
-    let holder = hold(150);
-    w.evict_before(2_500).unwrap();
-    holder.join().unwrap();
-
-    // `discard_live_rows` begins with a read too. Held past the writer's
-    // retries, so only a transaction that waits for the lock gets through.
-    let holder = hold(600);
+    let clearer = fail_for(&faults, 30);
     assert_eq!(
         w.discard_live_rows(Box::new(|s: &str| s == "s")).unwrap(),
         1
     );
-    holder.join().unwrap();
+    clearer.join().unwrap();
+    assert!(faults.fired(), "the discard met a failed write");
 
     let db = Archive::open(&path).unwrap();
-    assert!(db.read_segment_meta(id, "s").unwrap().is_empty());
     assert_eq!(wal_ts(&db, id), Vec::<i64>::new());
     drop(w);
     archive.join().unwrap();
 }
 
-/// Holds another connection's write lock until the returned sender fires or
-/// 20 s pass, whichever is first.
-fn hold_write_lock(
-    path: &std::path::Path,
-) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
-    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let lock_path = path.to_path_buf();
-    let holder = std::thread::spawn(move || {
-        let conn = rusqlite::Connection::open(&lock_path).unwrap();
-        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-        locked_tx.send(()).unwrap();
-        let _ = release_rx.recv_timeout(Duration::from_secs(20));
-        conn.execute_batch("COMMIT").unwrap();
-    });
-    locked_rx.recv().unwrap();
-    (release_tx, holder)
-}
-
-/// Operations with nothing to write do not wait for another connection's
-/// write lock: a seal of a stream with no live rows, and a discard whose
-/// filter matches no stream. An IMMEDIATE transaction would wait out the
-/// busy timeout for them.
+/// Operations with nothing to write write nothing: a seal of a stream with
+/// no live rows, and a discard whose filter matches no stream, make no
+/// call to the filesystem.
 #[test]
-fn operations_with_nothing_to_write_do_not_wait_for_a_held_write_lock() {
+fn operations_with_nothing_to_write_write_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nothing.dendro");
-    let mut archive = Writer::create_with_busy_timeout(
-        &path,
-        Box::new(Tags),
-        Duration::from_secs(10),
-        Duration::from_millis(2_000),
-    )
-    .unwrap();
+    let faults = Faults::new();
+    let mut archive = Writer::create_with_faults(&path, Box::new(Tags), &faults).unwrap();
     let mut w = archive.add_source(source("a")).unwrap();
     w.wal(vec![row(1_000)]).unwrap();
     w.seal(vec!["s".to_string()]).unwrap();
     w.sync().unwrap();
 
-    let (release, holder) = hold_write_lock(&path);
-    let started = std::time::Instant::now();
+    let before = faults.calls();
     w.seal(vec!["s".to_string()]).unwrap();
     w.sync().unwrap();
-    let sealed = started.elapsed();
-    let started = std::time::Instant::now();
-    let discarded = w.discard_live_rows(Box::new(|_: &str| false));
-    let discard_took = started.elapsed();
-    let _ = release.send(());
-    holder.join().unwrap();
-    assert!(
-        sealed < Duration::from_millis(1_000),
-        "an empty seal waited {sealed:?} for the lock"
-    );
-    assert!(
-        discard_took < Duration::from_millis(1_000),
-        "an empty discard waited {discard_took:?} for the lock"
-    );
-    assert_eq!(discarded.unwrap(), 0);
+    assert_eq!(faults.calls(), before, "an empty seal wrote");
+    assert_eq!(w.discard_live_rows(Box::new(|_: &str| false)).unwrap(), 0);
+    assert_eq!(faults.calls(), before, "an empty discard wrote");
     drop(w);
     archive.join().unwrap();
 }

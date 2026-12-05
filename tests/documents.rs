@@ -6,7 +6,6 @@
 //! written before the table existed.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use dendro::archive::{Archive, ArchiveMut, Revision, SourceMeta, WalRow};
 use dendro::rewrite::{copy_documents_into, copy_sources_into, CopySpec};
@@ -71,30 +70,6 @@ fn chain(db: &Archive, kind: &str, name: &str) -> Vec<Option<String>> {
         .iter()
         .map(|r| r.supersedes().map(uuid_of))
         .collect()
-}
-
-/// A v4 archive, as releases up to 0.5.1 create it: this build's schema
-/// without the `documents` and `segment_indexes` tables, with the index as
-/// the last column of `segments`, stamped 4. Those are the differences
-/// between the two schemas.
-fn v4_archive(path: &Path) {
-    let mut db = ArchiveMut::create(path).unwrap();
-    db.insert_source(&source()).unwrap();
-    drop(db);
-    let raw = rusqlite::Connection::open(path).unwrap();
-    raw.execute_batch(
-        "DROP TABLE documents; DROP TABLE segment_indexes; \
-         ALTER TABLE segments ADD COLUMN caller_index BLOB; PRAGMA user_version = 4;",
-    )
-    .unwrap();
-    let left: i64 = raw
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'documents%'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(left, 0, "the table and its index are gone");
 }
 
 #[test]
@@ -318,21 +293,15 @@ fn documents_survive_reopening_and_the_exact_copies() {
         .is_sound());
 }
 
-/// `serialize` copies through SQLite's backup API, so the copy must carry
-/// commits still in the `-wal` file of a live, file-backed archive, and the
-/// bytes must open with `open_bytes`.
+/// `serialize` of a live, file-backed archive carries every commit its
+/// writer has made, and the bytes open with `open_bytes`.
 #[test]
-fn serializing_a_live_archive_carries_its_wal_frames() {
+fn serializing_a_live_archive_carries_its_last_commits() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.dendro");
     let mut db = ArchiveMut::create(&path).unwrap();
     db.put_document(KIND, "main", SCHEMA, "1").unwrap();
     db.put_document(KIND, "main", SCHEMA, "2").unwrap();
-    let wal = dir.path().join("a.dendro-wal");
-    assert!(
-        std::fs::metadata(&wal).unwrap().len() > 0,
-        "the commits must still be in the WAL for this test to cover it"
-    );
     let want = revisions(&db, KIND, "main");
     assert_eq!(want.len(), 2);
 
@@ -456,124 +425,23 @@ fn two_edited_copies_combine_into_one_history_with_the_last_input_current() {
 }
 
 #[test]
-fn a_new_archive_is_schema_5_with_the_table() {
+fn a_new_archive_is_schema_6_and_holds_documents() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("new.dendro");
-    drop(ArchiveMut::create(&path).unwrap());
+    let mut db = ArchiveMut::create(&path).unwrap();
+    db.put_document(KIND, "main", SCHEMA, "1").unwrap();
+    drop(db);
     assert_eq!(
         dendro::archive::sniff(&path).unwrap(),
-        dendro::archive::Sniff::Stamped { version: 5 }
+        dendro::archive::Sniff::Stamped { version: 6 }
     );
-    assert_eq!(Archive::open(&path).unwrap().schema_version().unwrap(), 5);
-    let in_memory = ArchiveMut::create_in_memory().unwrap();
-    assert_eq!(in_memory.schema_version().unwrap(), 5);
-    let reopened = Archive::open_bytes(in_memory.serialize().unwrap()).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 5);
-}
-
-#[test]
-fn a_v4_archive_reads_as_holding_no_documents_and_refuses_them() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("v4.dendro");
-    v4_archive(&path);
-
     let reader = Archive::open(&path).unwrap();
-    assert_eq!(reader.schema_version().unwrap(), 4);
-    assert_eq!(reader.document(KIND, "main").unwrap(), None);
-    assert!(reader.documents(KIND).unwrap().is_empty());
-    assert!(reader.document_kinds().unwrap().is_empty());
-    assert!(reader.document_history(KIND, "main").unwrap().is_empty());
-    assert_eq!(reader.read_sources().unwrap().len(), 1);
-    drop(reader);
-
-    let mut db = ArchiveMut::open(&path).unwrap();
-    // Nothing to delete, so nothing written.
-    assert_eq!(db.delete_document(KIND, "main").unwrap(), None);
-    match db.put_document(KIND, "main", SCHEMA, "1") {
-        Err(Error::SchemaTooOld { found, needs }) => assert_eq!((found, needs), (4, 5)),
-        other => panic!("expected SchemaTooOld, got {other:?}"),
-    }
-    // What v4 holds can still be written, and the file stays v4.
-    let id = db.read_sources().unwrap()[0].id;
-    db.patch_source_metadata(id, &BTreeMap::from([("k".to_string(), "v".to_string())]))
-        .unwrap();
-    drop(db);
-
-    let reader = Archive::open(&path).unwrap();
-    assert_eq!(reader.schema_version().unwrap(), 4);
-    let tables: i64 = rusqlite::Connection::open(&path)
-        .unwrap()
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'documents%'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(tables, 0, "never migrated in place");
-    assert!(reader
-        .verify(dendro::archive::Depth::Full)
-        .unwrap()
-        .is_sound());
-}
-
-#[test]
-fn a_v4_archive_copied_forward_is_v5_and_takes_documents() {
-    let dir = tempfile::tempdir().unwrap();
-    let old = dir.path().join("v4.dendro");
-    v4_archive(&old);
-    let src = Archive::open(&old).unwrap();
-
-    let new = dir.path().join("v5.dendro");
-    let mut dst = ArchiveMut::create(&new).unwrap();
-    let copied = dst
-        .transaction(|tx| {
-            let docs = copy_documents_into(&src, tx)?;
-            let sources = copy_sources_into(&src, tx, &CopySpec::everything(), &Never)?;
-            Ok((docs, sources))
-        })
-        .unwrap();
-    assert_eq!(copied.0.inserted, 0);
-    assert_eq!(copied.1, 1);
-    dst.put_document(KIND, "main", SCHEMA, "1").unwrap();
-    drop(dst);
-
-    let reader = Archive::open(&new).unwrap();
-    assert_eq!(reader.schema_version().unwrap(), 5);
-    assert_eq!(reader.read_sources().unwrap().len(), 1);
+    assert_eq!(reader.schema_version().unwrap(), 6);
     assert_eq!(reader.document(KIND, "main").unwrap().unwrap().body, "1");
-}
-
-#[test]
-fn a_copy_of_documents_into_a_v4_archive_is_refused_and_writes_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let old = dir.path().join("v4.dendro");
-    v4_archive(&old);
-
-    let mut src = ArchiveMut::create_in_memory().unwrap();
-    src.put_document(KIND, "main", SCHEMA, "1").unwrap();
-    let with_docs = Archive::open_bytes(src.serialize().unwrap()).unwrap();
-    let without =
-        Archive::open_bytes(ArchiveMut::create_in_memory().unwrap().serialize().unwrap()).unwrap();
-
-    let mut db = ArchiveMut::open(&old).unwrap();
-    // A source with no documents copies into v4: nothing v5 is written.
-    db.transaction(|tx| copy_sources_into(&without, tx, &CopySpec::everything(), &Never))
-        .unwrap();
-    let got = db.transaction(|tx| copy_documents_into(&with_docs, tx));
-    assert!(
-        matches!(got, Err(Error::SchemaTooOld { found: 4, needs: 5 })),
-        "{got:?}"
-    );
-    // Through copy_sources_into too, and the whole transaction rolls back.
-    let mut with_source = ArchiveMut::create_in_memory().unwrap();
-    with_source.insert_source(&source()).unwrap();
-    with_source.put_document(KIND, "main", SCHEMA, "1").unwrap();
-    let with_source = Archive::open_bytes(with_source.serialize().unwrap()).unwrap();
-    let got =
-        db.transaction(|tx| copy_sources_into(&with_source, tx, &CopySpec::everything(), &Never));
-    assert!(matches!(got, Err(Error::SchemaTooOld { .. })), "{got:?}");
-    assert_eq!(db.read_sources().unwrap().len(), 1, "only the v4 source");
-    assert_eq!(db.schema_version().unwrap(), 4);
+    let in_memory = ArchiveMut::create_in_memory().unwrap();
+    assert_eq!(in_memory.schema_version().unwrap(), 6);
+    let reopened = Archive::open_bytes(in_memory.serialize().unwrap()).unwrap();
+    assert_eq!(reopened.schema_version().unwrap(), 6);
 }
 
 #[test]
@@ -773,35 +641,6 @@ fn an_unrelated_document_of_several_revisions_under_a_deleted_name_is_not_a_fork
     assert_eq!(dst.document(KIND, "main").unwrap().unwrap().body, "2");
 }
 
-#[test]
-fn a_revision_held_with_different_contents_refuses_the_copy() {
-    let dir = tempfile::tempdir().unwrap();
-    let src_path = dir.path().join("src.dendro");
-    let mut src = ArchiveMut::create(&src_path).unwrap();
-    src.put_document(KIND, "main", SCHEMA, "1").unwrap();
-    drop(src);
-
-    // Each field the comparison covers, altered in turn in a copy.
-    for column in ["kind", "name", "schema", "body"] {
-        let dst_path = dir.path().join(format!("dst-{column}.dendro"));
-        let src = Archive::open(&src_path).unwrap();
-        let mut dst = ArchiveMut::create(&dst_path).unwrap();
-        dst.transaction(|tx| copy_documents_into(&src, tx)).unwrap();
-        drop(dst);
-        let raw = rusqlite::Connection::open(&dst_path).unwrap();
-        raw.execute(&format!("UPDATE documents SET {column} = '2'"), [])
-            .unwrap();
-        drop(raw);
-
-        let mut dst = ArchiveMut::open(&dst_path).unwrap();
-        let got = dst.transaction(|tx| copy_documents_into(&src, tx));
-        assert!(
-            matches!(&got, Err(Error::Message(m)) if m.contains("different contents")),
-            "{column}: {got:?}"
-        );
-    }
-}
-
 #[cfg(feature = "write")]
 mod during_a_recording {
     use super::*;
@@ -875,39 +714,5 @@ mod during_a_recording {
                 .len(),
             3
         );
-    }
-
-    #[test]
-    fn a_writer_resuming_a_v4_archive_records_and_refuses_documents() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("v4.dendro");
-        v4_archive(&path);
-        let id = Archive::open(&path).unwrap().read_sources().unwrap()[0].id;
-
-        let mut archive = Writer::open(&path, Box::new(Never)).unwrap();
-        let (mut w, _) = archive.resume_source(id, 1_000).unwrap();
-        match archive.put_document(KIND, "main", SCHEMA, "1") {
-            Err(Error::SchemaTooOld { found, needs }) => assert_eq!((found, needs), (4, 5)),
-            other => panic!("expected SchemaTooOld, got {other:?}"),
-        }
-        // The recording is unaffected by the refusal.
-        w.wal(vec![row(2_000)]).unwrap();
-        w.finalize((2_000, 0)).unwrap();
-        archive.join().unwrap();
-
-        let reader = Archive::open(&path).unwrap();
-        assert_eq!(reader.schema_version().unwrap(), 4);
-        assert_eq!(reader.live_wal(id, "s").unwrap().len(), 1);
-        assert_eq!(reader.document(KIND, "main").unwrap(), None);
-        // Opening a v4 archive to write gives it no v5 structure.
-        let tables: i64 = rusqlite::Connection::open(&path)
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'documents%'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(tables, 0);
     }
 }

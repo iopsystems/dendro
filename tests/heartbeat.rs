@@ -267,25 +267,15 @@ fn a_copy_of_a_running_source_reads_as_stopped() {
     assert_eq!(live_across_a_beat(&path, &mut original), WriterState::Live);
 }
 
-/// A file from before the columns reads as unknown, and a writer that
-/// reopens it adds them and beats a resumed source.
+/// A source no writer has beaten (inserted through `ArchiveMut`) reads as
+/// unknown, and a writer that resumes it sets the interval and beats it.
 #[test]
-fn an_archive_without_the_columns_reads_as_unknown_until_a_writer_resumes_it() {
+fn a_source_with_no_heartbeat_reads_as_unknown_until_a_writer_resumes_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("old.dendro");
-    let mut writer = Writer::create(&path, Box::new(Never)).unwrap();
-    let handle = writer.add_source(meta()).unwrap();
-    drop(handle);
-    writer.join().unwrap();
-    drop(writer);
-    {
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "ALTER TABLE sources DROP COLUMN heartbeat; \
-             ALTER TABLE sources DROP COLUMN heartbeat_interval_ns;",
-        )
-        .unwrap();
-    }
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    drop(db);
     let old = source(&path);
     assert_eq!((old.heartbeat, old.heartbeat_interval_ns), (None, None));
     assert_eq!(
@@ -294,7 +284,7 @@ fn an_archive_without_the_columns_reads_as_unknown_until_a_writer_resumes_it() {
     );
 
     let mut writer = Writer::open(&path, Box::new(Never)).unwrap();
-    let _resumed = writer.resume_source(old.id, 3_000).unwrap();
+    let _resumed = writer.resume_source(id, 3_000).unwrap();
     let resumed = source(&path);
     assert!(resumed.heartbeat.is_some());
     assert_eq!(
@@ -323,58 +313,6 @@ fn a_resumed_source_continues_its_count() {
     assert_eq!(source(&path).heartbeat, Some(before + 1));
 }
 
-/// A copy into an archive without the columns succeeds, and its sources
-/// read as unknown.
-#[test]
-fn a_copy_into_an_older_archive_reads_as_unknown() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("running.dendro");
-    let mut writer = Writer::create_beating_every(&path, Box::new(Never), BEAT).unwrap();
-    let _handle = writer.add_source(meta()).unwrap();
-    std::thread::sleep(BEAT);
-
-    let copied = dir.path().join("older.dendro");
-    drop(ArchiveMut::create(&copied).unwrap());
-    rusqlite::Connection::open(&copied)
-        .unwrap()
-        .execute_batch(
-            "ALTER TABLE sources DROP COLUMN heartbeat; \
-             ALTER TABLE sources DROP COLUMN heartbeat_interval_ns;",
-        )
-        .unwrap();
-    let src = Archive::open(&path).unwrap();
-    let mut dst = ArchiveMut::open(&copied).unwrap();
-    dst.transaction(|tx| copy_sources_into(&src, tx, &CopySpec::everything(), &Never))
-        .unwrap();
-    drop(dst);
-    assert_eq!(
-        HeartbeatWatch::new().observe(&source(&copied), Instant::now()),
-        WriterState::Unknown
-    );
-}
-
-/// A file with one of the two columns reads, and a writer that reopens it
-/// adds the other.
-#[test]
-fn half_of_the_columns_still_reads_and_is_completed_on_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("half.dendro");
-    let mut writer = Writer::create(&path, Box::new(Never)).unwrap();
-    drop(writer.add_source(meta()).unwrap());
-    writer.join().unwrap();
-    drop(writer);
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute_batch("ALTER TABLE sources DROP COLUMN heartbeat_interval_ns;")
-        .unwrap();
-    let half = source(&path);
-    assert_eq!(half.heartbeat_interval_ns, None);
-
-    let mut writer = Writer::open(&path, Box::new(Never)).unwrap();
-    let _resumed = writer.resume_source(half.id, 3_000).unwrap();
-    assert!(source(&path).heartbeat_interval_ns.is_some());
-}
-
 /// An interval of zero or less is not a heartbeat a reader can judge.
 #[test]
 fn a_nonpositive_interval_reads_as_unknown() {
@@ -382,13 +320,18 @@ fn a_nonpositive_interval_reads_as_unknown() {
     let path = dir.path().join("zero.dendro");
     let mut writer = Writer::create_beating_every(&path, Box::new(Never), BEAT).unwrap();
     let handle = writer.add_source(meta()).unwrap();
-    writer.finalize_single(handle, (2_000, 0)).unwrap();
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute_batch("UPDATE sources SET complete = 0, heartbeat_interval_ns = 0;")
+    let id = handle.source_id();
+    drop(handle);
+    writer.join().unwrap();
+    drop(writer);
+    let mut db = ArchiveMut::open(&path).unwrap();
+    db.transaction(|tx| tx.set_heartbeat_interval(id, 0))
         .unwrap();
+    drop(db);
     let mut watch = HeartbeatWatch::new();
     let row = source(&path);
+    assert!(!row.complete);
+    assert_eq!(row.heartbeat_interval_ns, Some(0));
     assert_eq!(watch.observe(&row, Instant::now()), WriterState::Unknown);
     assert_eq!(
         watch.observe(&row, Instant::now() + Duration::from_secs(60)),

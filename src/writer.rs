@@ -3,19 +3,19 @@
 //! One dedicated thread behind a bounded channel. Encoding a large segment
 //! cannot skew the caller's append cadence and a disk that cannot keep up
 //! applies backpressure instead of growing memory. One bounded exception: a
-//! seal batch is encoded whole before its transaction opens, so its segments'
-//! bytes are all resident at once (see `seal_batch`).
+//! seal batch is encoded whole before its commit is written, so its
+//! segments' bytes are all resident at once (see `seal_batch`).
 //!
-//! **A seal batch is one transaction.** The file at `path` is a valid,
-//! openable archive from the moment [`Writer::create`](crate::writer::Writer::create) returns. There is no
-//! staging file, no rename, and no separate manifest to keep in step — the
-//! catalog IS the database, so the container gets transactions instead of
-//! imitating them.
+//! **A seal batch is one commit.** The file at `path` is a valid, openable
+//! archive from the moment [`Writer::create`](crate::writer::Writer::create)
+//! returns. There is no staging file, no rename, and no separate manifest to
+//! keep in step: each commit is one checksummed record that lands whole or
+//! not at all (FORMAT-v6.md §2.4).
 //!
-//! **There is one writing connection.** A second stalls on SQLite's write lock
-//! for `busy_timeout` before failing, which against a steady append cadence
-//! reads as a hang. Every mutation therefore goes through this thread's
-//! channel, including ones a caller could in principle do itself.
+//! **There is one writing handle.** It holds a lock on the file for its
+//! life, and a second is refused with [`Error::InUse`]. Every mutation
+//! therefore goes through this thread's channel, including ones a caller
+//! could in principle do itself.
 //!
 //! The writer is panic-free: every fallible operation returns `Err`. A caller that
 //! installs a panic hook exiting the process before unwinding would otherwise
@@ -45,18 +45,16 @@ pub type StreamFilter = Box<dyn Fn(&str) -> bool + Send>;
 
 /// A [`CallerRowFloor`](crate::archive::CallerRowFloor) the writer thread
 /// can own: boxed and `Send` for the same reason as [`StreamFilter`]. It runs
-/// on the writer thread while the pass holds the write lock, so it must not
-/// call back into the writer.
+/// on the writer thread while the pass builds its commit, so it must not call
+/// back into the writer.
 pub type CallerRowFloorFn = Box<dyn Fn(&str, Option<i64>) -> i64 + Send>;
 
 enum Msg {
     /// Insert a `sources` row and hand its id back.
     ///
     /// Goes through the channel rather than being done by the caller because
-    /// the writer thread OWNS the connection — the whole design rests on there
-    /// being exactly one writing connection, since a second stalls on SQLite's
-    /// write lock for `busy_timeout` before failing, which against a tick reads
-    /// as a hang. The reply channel is the same shape `Sync` already uses.
+    /// the writer thread owns the one writing handle the file's lock allows.
+    /// The reply channel is the same shape `Sync` already uses.
     AddSource {
         seed: Box<SourceMeta>,
         /// The identity the source already has, when it comes from somewhere
@@ -78,15 +76,14 @@ enum Msg {
         reply: SyncSender<Result<Resumed>>,
     },
     /// One tick's WAL rows for every source in the archive, across all
-    /// their streams — one transaction, and therefore one fsync at
-    /// `synchronous=FULL`.
+    /// their streams: one commit, and therefore one sync.
     ///
     /// Per tick rather than per source, because the cost is paid on the
     /// append loop: `wal`/`wal_tick` is a blocking send on a bound-1 channel
     /// from inside the tick, and a commit per source made that cost scale
     /// linearly with endpoint count. `seal_batch` already refused the same
-    /// trade ("12 implicit commits would be 12 fsyncs at `synchronous=FULL`
-    /// against a ~46 ms tick"); this carries the argument across sources.
+    /// trade (a commit per stream would be a sync per stream against a
+    /// ~46 ms tick); this carries the argument across sources.
     Wal { ticks: Vec<(i64, Vec<WalRow>)> },
     /// One seal batch for one source = one transaction. `max_rows` is the
     /// most WAL rows one segment may hold; `usize::MAX` for an uncapped
@@ -111,9 +108,9 @@ enum Msg {
         /// watermark already covers, which a reconnect produces normally.
         reply: SyncSender<Result<bool>>,
     },
-    /// Retention: drop segments wholly older than `cutoff_ts` and the WAL rows
-    /// before it that a segment covers, then trickle freed pages back if the
-    /// free list has grown. Only a caller with a retention policy sends this.
+    /// Retention: drop segments wholly older than `cutoff_ts` and the live
+    /// rows before it that a segment covers, in one commit. Only a caller
+    /// with a retention policy sends this.
     ///
     /// `streams` restricts the pass, so different streams can be worth
     /// different amounts of time; `None` is the whole source. It is boxed
@@ -280,8 +277,9 @@ type ErrorSlot = Arc<Mutex<Option<Arc<Error>>>>;
 /// never, and read only when a caller asks.
 type ShadowCounts = Arc<Mutex<BTreeMap<i64, Dropped>>>;
 
-/// One source's out-of-order drops.
-#[derive(Clone, Copy, Default)]
+/// One source's drops: rows out of order, ticks whose commit failed, and
+/// seals deferred.
+#[derive(Clone, Default)]
 struct Dropped {
     /// WAL rows; [`SourceWriter::dropped_out_of_order`].
     rows: u64,
@@ -290,6 +288,51 @@ struct Dropped {
     /// A replicated copy's source the writer dropped something for, and
     /// whose later writes it refuses; [`SourceWriter::poisoned`].
     poisoned: bool,
+    /// Ticks carrying rows of this source whose commit failed after
+    /// retries; [`SourceWriter::dropped_ticks`].
+    ticks: u64,
+    /// Per stream, the seals deferred since the stream last sealed;
+    /// [`SourceWriter::deferred_seals`].
+    deferred_seals: BTreeMap<String, u64>,
+}
+
+/// Count a dropped tick against every source it carried rows for.
+fn count_dropped_tick(shadowed: &ShadowCounts, ticks: &[(i64, Vec<WalRow>)]) {
+    if let Ok(mut counts) = shadowed.lock() {
+        let sources: BTreeSet<i64> = ticks.iter().map(|(id, _)| *id).collect();
+        for id in sources {
+            counts.entry(id).or_default().ticks += 1;
+        }
+    }
+}
+
+/// Count a deferred seal of each of `streams`.
+fn count_deferred_seals<'s>(
+    shadowed: &ShadowCounts,
+    source_id: i64,
+    streams: impl IntoIterator<Item = &'s String>,
+) {
+    if let Ok(mut counts) = shadowed.lock() {
+        let pending = &mut counts.entry(source_id).or_default().deferred_seals;
+        for stream in streams {
+            *pending.entry(stream.clone()).or_default() += 1;
+        }
+    }
+}
+
+/// Clear the deferred-seal count of each of `streams`, which sealed.
+fn clear_deferred_seals<'s>(
+    shadowed: &ShadowCounts,
+    source_id: i64,
+    streams: impl IntoIterator<Item = &'s String>,
+) {
+    if let Ok(mut counts) = shadowed.lock() {
+        if let Some(d) = counts.get_mut(&source_id) {
+            for stream in streams {
+                d.deferred_seals.remove(stream);
+            }
+        }
+    }
 }
 
 /// What a [`Msg::SyncStream`] did, in rows.
@@ -326,26 +369,21 @@ fn poisoned_error(source_id: i64) -> Error {
     ))
 }
 
-/// Reclaim at most this many pages per retention pass — sized to fit inside a
-/// tick. The point of a cap at all is that a shrunken working set drains back
-/// to the filesystem gradually; a full `VACUUM` would return the same space in
-/// one step and stall the source for seconds doing it.
+/// Version 5's cap on pages reclaimed per retention pass. A version 6
+/// archive has no free list and nothing reads this.
 #[doc(hidden)]
 pub const RECLAIM_PAGES_PER_PASS: u32 = 100;
 
-/// Reclaim only once the free list exceeds this fraction of the file, as a
-/// divisor: `freelist_count * RECLAIM_FREELIST_DIVISOR > page_count`.
-///
-/// Steady-state eviction reuses freed pages, so the free list stays a rounding
-/// error on a healthy rolling buffer and never pays for a reclaim it does not
-/// need. This fires only when the working set genuinely shrank and left the
-/// file many times larger than its contents, which is the one situation where
-/// handing pages back is worth anything.
+/// Version 5's threshold for a reclaim, as a divisor:
+/// `freelist_count * RECLAIM_FREELIST_DIVISOR > page_count`. Only
+/// [`should_reclaim`] reads it; a version 6 archive has no free list.
 #[doc(hidden)]
 pub const RECLAIM_FREELIST_DIVISOR: u32 = 10;
 
-/// How long a clean close spends returning freed pages before giving up and
-/// leaving the rest to a later retention pass. See `reclaim_all`.
+/// Version 5's budget for returning freed pages at a clean close. A version 6
+/// archive has no free list, so a close spends no time on this; space held by
+/// dead records comes back only by punching (FORMAT-v6.md §10.3), which this
+/// build does not do.
 pub const RECLAIM_AT_CLOSE_BUDGET: Duration = Duration::from_secs(2);
 
 /// Handle to the writer thread. Every fallible hand-off reports the writer's
@@ -361,6 +399,10 @@ pub struct Writer {
     /// The encoder's [`version`](SegmentEncoder::version), copied before the
     /// encoder moves to the writer thread.
     encoder_version: Option<String>,
+    /// The sources the archive holds: those in the file when it opened,
+    /// and each `add_source` since. `wal_tick` refuses a tick naming any
+    /// other before handing it to the writer thread.
+    sources: BTreeSet<i64>,
 }
 
 impl Writer {
@@ -377,12 +419,10 @@ impl Writer {
         Self::create_checkpointing_every(path, encoder, CHECKPOINT_INTERVAL)
     }
 
-    /// [`create`](Self::create) with the WAL checkpoint cadence chosen by the
-    /// caller.
-    ///
-    /// Exists so the staleness bound is testable: asserting it through
-    /// `create` would mean a test that sleeps [`CHECKPOINT_INTERVAL`].
-    /// Production takes the constant.
+    /// [`create`](Self::create) with the idle-sync cadence chosen by the
+    /// caller: how often a writer with nothing to commit wakes to check
+    /// whether a full sync is due (see [`CHECKPOINT_INTERVAL`]). Production
+    /// takes the constant.
     pub fn create_checkpointing_every(
         path: &Path,
         encoder: Box<dyn SegmentEncoder + Send>,
@@ -426,15 +466,14 @@ impl Writer {
         Self::open_checkpointing_every(path, encoder, CHECKPOINT_INTERVAL)
     }
 
-    /// [`open`](Self::open) with the WAL checkpoint cadence chosen by the
-    /// caller.
+    /// [`open`](Self::open) with the idle-sync cadence chosen by the caller,
+    /// as [`create_checkpointing_every`](Self::create_checkpointing_every).
     pub fn open_checkpointing_every(
         path: &Path,
         encoder: Box<dyn SegmentEncoder + Send>,
         checkpoint_every: Duration,
     ) -> Result<Self> {
         let db = ArchiveMut::open_for_write(path)?;
-        db.ensure_heartbeat_columns()?;
         Self::spawn(
             db,
             path,
@@ -444,27 +483,40 @@ impl Writer {
         )
     }
 
-    /// [`create_checkpointing_every`](Self::create_checkpointing_every) with
-    /// the writer connection's `busy_timeout` chosen by the caller.
-    ///
-    /// Exists so the writer's retry path is testable: with rusqlite's 5 s
-    /// default, a test that holds the write lock from a second connection
-    /// would wait five seconds per attempt to see the writer notice.
+    /// [`create`](Self::create), with the archive's writes, syncs,
+    /// truncates and renames passing through `faults`, so a test can fail
+    /// or crash the writer at any one of them.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn create_with_busy_timeout(
+    pub fn create_with_faults(
         path: &Path,
         encoder: Box<dyn SegmentEncoder + Send>,
-        checkpoint_every: Duration,
-        busy_timeout: Duration,
+        faults: &crate::archive::Faults,
     ) -> Result<Self> {
-        let db = ArchiveMut::create(path)?;
-        db.set_busy_timeout(busy_timeout)?;
+        let db = ArchiveMut::create_with_faults(path, faults)?;
         Self::spawn(
             db,
             path,
             encoder,
-            Cadence::checkpointing_every(checkpoint_every),
+            Cadence::checkpointing_every(CHECKPOINT_INTERVAL),
             true,
+        )
+    }
+
+    /// [`open`](Self::open), with the archive's writes, syncs and truncates
+    /// passing through `faults`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_with_faults(
+        path: &Path,
+        encoder: Box<dyn SegmentEncoder + Send>,
+        faults: &crate::archive::Faults,
+    ) -> Result<Self> {
+        let db = ArchiveMut::open_with_faults(path, faults)?;
+        Self::spawn(
+            db,
+            path,
+            encoder,
+            Cadence::checkpointing_every(CHECKPOINT_INTERVAL),
+            false,
         )
     }
 
@@ -481,16 +533,26 @@ impl Writer {
         // Bound 1: the hand-off blocks while the writer is busy,
         // which is the intended backpressure signal. One slot for the archive
         // rather than per source, deliberately — the writer is a single
-        // thread against a single write lock, so a deeper queue would only
+        // thread writing one file, so a deeper queue would only
         // move the wait, and one source falling behind SHOULD apply
         // backpressure to the shared append loop rather than growing a buffer.
+        let sources = match db.read_sources() {
+            Ok(rows) => rows.into_iter().map(|s| s.id).collect(),
+            Err(e) => {
+                drop(db);
+                if created {
+                    Archive::remove_archive(path);
+                }
+                return Err(e);
+            }
+        };
         let (tx, rx) = sync_channel(1);
         let err: ErrorSlot = Arc::new(Mutex::new(None));
         let thread_err = Arc::clone(&err);
         let shadowed: ShadowCounts = Arc::new(Mutex::new(BTreeMap::new()));
         let thread_shadowed = Arc::clone(&shadowed);
         let encoder_version = encoder.version().map(str::to_string);
-        // A spawn failure removes the file, sidecars included. It leaves a
+        // A spawn failure removes the file. It leaves a
         // VALID empty source at the caller's chosen path — which used to be
         // the argument for keeping it — but valid is not the same as useful:
         // it holds nothing, and the writer refuses to overwrite an existing
@@ -522,6 +584,7 @@ impl Writer {
             err,
             shadowed,
             encoder_version,
+            sources,
         })
     }
 
@@ -588,6 +651,7 @@ impl Writer {
             // The writer died between accepting the message and replying.
             Err(_) => return Err(self.take_error()),
         };
+        self.sources.insert(source_id);
         Ok(SourceWriter {
             tx: tx.clone(),
             source_id,
@@ -832,14 +896,18 @@ impl Writer {
     ///
     /// The multi-source counterpart to [`SourceWriter::wal`]. Each
     /// source's rows come from the caller's staging; this hands them
-    /// over together so the archive pays one commit — one fsync at
-    /// `synchronous=FULL` — per tick rather than one per endpoint.
+    /// over together so the archive pays one commit, and one sync, per tick
+    /// rather than one per endpoint.
     ///
     /// The hand-off is a blocking send on a
     /// bound-1 channel from inside the append, so a per-source commit
     /// put a linear-in-endpoint-count fsync bill on the loop that has to keep
     /// up with the sampling interval. `seal_batch` already refused exactly this
     /// trade within one source; this is the same argument across them.
+    ///
+    /// The tick commits for every source in it or for none. A tick naming a
+    /// source the archive does not hold returns an error naming it, and
+    /// nothing in the tick is written.
     ///
     /// An empty batch does not send: it still checks the writer is alive, so a
     /// tick where nothing advanced cannot mask a dead writer.
@@ -850,6 +918,14 @@ impl Writer {
             .collect();
         if ticks.is_empty() {
             return self.check_alive();
+        }
+        // The whole tick or none of it: a tick naming a source the archive
+        // does not hold is refused here, and no source's rows are written.
+        if let Some((unknown, _)) = ticks.iter().find(|(id, _)| !self.sources.contains(id)) {
+            return Err(Error::Message(format!(
+                "the tick names source {unknown}, which the archive does not hold; \
+                 nothing in the tick was written"
+            )));
         }
         let Some(tx) = self.tx.as_ref() else {
             return Err("the archive writer thread has already been joined".into());
@@ -1090,11 +1166,44 @@ impl SourceWriter {
         self.dropped().caller_rows
     }
 
+    /// How many ticks carrying rows of this source have been dropped
+    /// because their commit failed after the writer's retries.
+    ///
+    /// An acknowledged append is not yet durable: a tick is committed on the
+    /// writer thread after the call returns, and a commit that keeps failing
+    /// (a disk returning `EIO`, a full filesystem) is dropped and counted
+    /// here. The writer stops after 30 dropped commits in a row; only a
+    /// tick that commits resets that run. A tick naming several sources
+    /// counts once for each. Read it after a [`sync`](Self::sync) for a
+    /// count that includes everything handed over so far.
+    pub fn dropped_ticks(&self) -> u64 {
+        self.dropped().ticks
+    }
+
+    /// Per stream of this source, how many seals have been deferred since
+    /// the stream last sealed.
+    ///
+    /// A seal is deferred when its commit fails after the writer's retries,
+    /// or when the encoder returns an error for the stream. The stream's
+    /// rows stay live, and seal with the next seal that names the stream; a
+    /// seal that commits removes the stream from the map. The other streams
+    /// of a batch seal whatever the encoder does with one of them. A count
+    /// that keeps rising is a seal that will not succeed.
+    ///
+    /// Deferral has no cap. While an encoder keeps refusing a stream, every
+    /// seal that names it reads and encodes all of the stream's live rows
+    /// again, so the work per seal and the live rows held in the file grow
+    /// with the time since the stream last sealed, and a reader of the tail
+    /// materializes them all. Watch this count to bound that.
+    pub fn deferred_seals(&self) -> BTreeMap<String, u64> {
+        self.dropped().deferred_seals
+    }
+
     fn dropped(&self) -> Dropped {
         self.shadowed
             .lock()
             .ok()
-            .and_then(|c| c.get(&self.source_id).copied())
+            .and_then(|c| c.get(&self.source_id).cloned())
             .unwrap_or_default()
     }
 
@@ -1406,9 +1515,8 @@ impl SourceWriter {
     /// with that seal's retries, so the rows it seals can be evicted. After
     /// the first deferred stream whose retry fails with a retryable error,
     /// the remaining ones are not tried, so a pass waits for at most one
-    /// retry schedule before its own transaction, which waits up to one
-    /// busy timeout; those stay deferred and are retried before the next
-    /// pass. A stream whose retried seal fails with an error that is not
+    /// retry schedule before its own commit; those stay deferred and are
+    /// retried before the next pass. A stream whose retried seal fails with an error that is not
     /// retryable, such as an encoder error, is logged and no longer
     /// deferred. Either way the pass evicts the stream's segments and keeps
     /// its live rows, as for any stream. This applies to every eviction
@@ -1634,6 +1742,20 @@ const RETRY_BACKOFF: [Duration; 3] = [
 /// errors to stay up is worse than one that stops.
 const MAX_CONSECUTIVE_DROPPED_TICKS: u32 = 30;
 
+/// Run `op`, which calls the caller's code on the writer thread (a stream
+/// filter, a caller-row floor), and return a panic in it as an error that
+/// names the panic. Without this the panic ends the writer thread, and every
+/// handle reports only that the writer is gone. A panic inside a
+/// transaction's closure drops the transaction, so nothing is written.
+fn guarded<T>(what: &str, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(op)).unwrap_or_else(|payload| {
+        Err(Error::Message(format!(
+            "{what} failed: the caller's closure panicked: {}",
+            crate::segment::panic_message(&*payload)
+        )))
+    })
+}
+
 /// Run `op`, retrying on a retryable failure per [`RETRY_BACKOFF`]. Any other
 /// failure — and a retryable one that outlasts the schedule — is returned as
 /// is, for the caller to classify.
@@ -1659,9 +1781,6 @@ fn with_retries<T>(what: &str, mut op: impl FnMut() -> Result<T>) -> Result<T> {
 #[derive(Default)]
 struct WriterHealth {
     consecutive_dropped: u32,
-    /// Sources already warned about for a colliding tick, so a producer that
-    /// repeats a timestamp every tick does not log every tick.
-    warned_collisions: BTreeSet<i64>,
     /// Likewise for a resumed source whose rows fall at or before its floor.
     warned_floors: BTreeSet<i64>,
     /// Streams already warned about for an out-of-order append, so a
@@ -1718,6 +1837,9 @@ impl CallerFloor {
 }
 
 impl WriterHealth {
+    /// A tick committed. Only a tick ends a run of dropped ticks: a clock
+    /// offset or caller rows committing between failed ticks says nothing
+    /// about whether ticks can land.
     fn committed(&mut self) {
         self.consecutive_dropped = 0;
     }
@@ -1965,48 +2087,19 @@ fn commit_tick(
     if ticks.is_empty() {
         return Ok(());
     }
+    // One commit for the whole tick, every source's rows in it (FORMAT-v6.md
+    // §6): a tick lands for every source or for none. A tick naming a source
+    // the archive does not hold is refused before anything is written, and
+    // stops the writer with an error naming the source.
     match with_retries("committing a tick", || db.insert_wal_rows_batch(ticks)) {
         Ok(()) => {
             advance(newest, ticks);
             health.committed();
             Ok(())
         }
-        Err(e) if e.is_constraint() => {
-            let mut any = false;
-            for (source_id, rows) in ticks {
-                match with_retries("committing a source's tick", || {
-                    db.insert_wal_rows(*source_id, rows)
-                }) {
-                    Ok(()) => {
-                        any = true;
-                        advance(newest, std::slice::from_ref(&(*source_id, rows.clone())));
-                    }
-                    Err(e) if e.is_constraint() => {
-                        if replicas.contains(source_id) {
-                            poison(shadowed, *source_id);
-                        }
-                        if health.warned_collisions.insert(*source_id) {
-                            warn!(
-                                "source {source_id}: a tick was dropped because its rows \
-                                 collide with rows already committed ({e}); later collisions \
-                                 for this source are not logged"
-                            );
-                        }
-                    }
-                    Err(e) if e.is_retryable() => {
-                        poison_replicas(std::slice::from_ref(&(*source_id, Vec::new())));
-                        health.dropped(e)?
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            if any {
-                health.committed();
-            }
-            Ok(())
-        }
         Err(e) if e.is_retryable() => {
             poison_replicas(ticks);
+            count_dropped_tick(shadowed, ticks);
             health.dropped(e)
         }
         Err(e) => Err(e),
@@ -2033,17 +2126,17 @@ fn refresh_newest(
     }
 }
 
-/// Append a writer session to a source's `WRITER_SESSIONS` metadata — and,
-/// for a resume, a `writer_session` event under `EVENTS` at the new anchor.
-fn record_session(
-    db: &mut ArchiveMut,
-    source_id: i64,
+/// The metadata keys that append a writer session to a source whose
+/// metadata is `metadata`: `WRITER_SESSIONS` with the session added, and,
+/// for a resume, `EVENTS` with a `writer_session` event at the new anchor.
+fn session_patch(
+    db: &ArchiveMut,
+    metadata: &BTreeMap<String, String>,
     clock_anchor_wall_ns: i64,
     resumed_after_ts: Option<Option<i64>>,
-) -> Result<()> {
+) -> Result<BTreeMap<String, String>> {
     use crate::keys;
     let session = db.mint_uuid()?;
-    let metadata = db.source_metadata(source_id)?;
     let mut sessions: Vec<serde_json::Value> = metadata
         .get(keys::WRITER_SESSIONS)
         .and_then(|v| serde_json::from_str(v).ok())
@@ -2088,7 +2181,7 @@ fn record_session(
         keys::WRITER_SESSIONS.to_string(),
         serde_json::Value::Array(sessions).to_string(),
     );
-    db.patch_source_metadata(source_id, &patch)
+    Ok(patch)
 }
 
 /// The writer-thread half of [`Writer::resume_source`].
@@ -2097,6 +2190,7 @@ fn resume_source(
     source_id: i64,
     clock_anchor_wall_ns: i64,
     encoder: &(dyn SegmentEncoder + Send),
+    heartbeat_every: Duration,
 ) -> Result<Resumed> {
     let Some(src) = db.read_sources()?.into_iter().find(|s| s.id == source_id) else {
         return Err(Error::Message(format!(
@@ -2119,8 +2213,15 @@ fn resume_source(
             });
         }
     }
-    db.transaction(|tx| tx.mark_incomplete(source_id))?;
-    record_session(db, source_id, clock_anchor_wall_ns, Some(last_ts))?;
+    // One commit (FORMAT-v6.md §6), so a crash leaves the resume wholly
+    // applied or not at all: incomplete, the session entry, and the beat.
+    let patch = session_patch(db, &src.meta.metadata, clock_anchor_wall_ns, Some(last_ts))?;
+    db.transaction(|tx| {
+        tx.mark_incomplete(source_id)?;
+        tx.patch_metadata(source_id, &patch, &[])?;
+        tx.set_heartbeat_interval(source_id, interval_ns(heartbeat_every))?;
+        tx.beat(&[source_id])
+    })?;
     Ok(Resumed {
         labels: src.meta.labels,
         last_ts: floor_ts,
@@ -2193,27 +2294,22 @@ fn writer_thread(
     }
 }
 
-/// How stale a plain copy of a live archive is allowed to be.
+/// How often a writer with nothing to commit wakes to check whether a full
+/// sync is due (FORMAT-v6.md §7).
 ///
-/// SQLite commits into a `<file>-wal` sidecar and folds it into the archive at
-/// a checkpoint, so a copy of the archive alone — which is what anyone who
-/// `cp`s one, or uploads one to a browser, ends up with — is a consistent view
-/// as of the last checkpoint and nothing after it. That copy is not corrupt; it
-/// ends early, and nothing about it says so.
+/// Every commit is followed by a data sync (`fdatasync` on Linux,
+/// `F_BARRIERFSYNC` on macOS), so a committed record survives a process kill
+/// and a kernel panic. A full sync (`F_FULLFSYNC` on macOS, the same call as
+/// the data sync elsewhere) also flushes the drive's cache. The writer runs
+/// one with the first commit after 10 s have passed since the last, and,
+/// when it is not committing, at the first wake on this cadence after those
+/// 10 s. So with this at 10 s, a record waits at most about 20 s for its
+/// full sync; a shorter value does not make full syncs more frequent than
+/// once per 10 s.
 ///
-/// [`crate::archive`]'s autocheckpoint bounds how many bytes can accumulate
-/// (4 MiB). It cannot bound how much TIME they represent: a busy source
-/// crosses 4 MiB in seconds, a quiet one in hours, and the quiet one is the
-/// case where a copy is silently useless. Measured before this existed: 123
-/// ticks — about two minutes at a 1s interval — missing from a plain copy of a
-/// 2000-tick source.
-///
-/// 10s is chosen to be short against the window anyone reasons about (an
-/// incident, a benchmark run) and long against the work: a passive checkpoint
-/// of one interval's frames is a few tens of KiB at a typical cadence,
-/// and it runs on the writer thread rather than the append loop. It does not
-/// make a copy exact — [`Archive::vacuum_into`] does that — it makes what a
-/// copy loses bounded and small.
+/// The name is from version 5, where this was SQLite's WAL checkpoint
+/// cadence. A plain copy of a version 6 file needs no checkpoint: it holds
+/// every record written before the copy.
 pub const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How often a writer bumps each open source's heartbeat (FORMAT.md §3.1),
@@ -2297,14 +2393,14 @@ fn writer_loop(
     // pass, as any stream does. A seal that commits takes its streams off
     // the list.
     let mut deferred: BTreeMap<i64, BTreeMap<String, usize>> = BTreeMap::new();
-    // How many sources were opened, and how many closed cleanly. Reclaim at
-    // exit only when they match: an unclean exit is the recovery artifact and
-    // must not pay for a vacuum on the way down.
+    // How many sources were opened, and how many closed cleanly.
+    // `reclaim_all` runs at exit only when they match; on version 6 it does
+    // nothing.
     let mut added: usize = 0;
     let mut finalized: usize = 0;
-    // When the sidecar was last folded into the archive. Advanced on every
-    // checkpoint, including ones taken while idle — the guarantee is about
-    // elapsed time, not about arriving messages.
+    // When the writer last checked for a due full sync (FORMAT-v6.md §7).
+    // Advanced on every check, including ones taken while idle: the bound is
+    // on elapsed time, not on arriving messages.
     let mut last_checkpoint = Instant::now();
     let mut health = WriterHealth::default();
     // Sources that are replicated copies (`Msg::Replicate`).
@@ -2312,8 +2408,7 @@ fn writer_loop(
 
     loop {
         // `recv_timeout`, not `recv`: a writer with nothing to do still has to
-        // wake and checkpoint. A source that has gone quiet is exactly when
-        // someone copies it.
+        // wake to beat and to run a due full sync.
         let waited = rx.recv_timeout(
             checkpoint_every
                 .saturating_sub(last_checkpoint.elapsed())
@@ -2336,18 +2431,18 @@ fn writer_loop(
             last_beat = Instant::now();
         }
         if last_checkpoint.elapsed() >= checkpoint_every {
-            // Best-effort: a checkpoint that cannot proceed (a reader is
-            // holding an older snapshot) is not an error, and failing the
-            // writer over one would trade every subsequent tick for a copy's
-            // freshness.
-            if let Err(e) = db.checkpoint_passive() {
-                warn!("failed to checkpoint the WAL: {e}");
+            // Best-effort: the full sync of FORMAT-v6.md §7 for a writer that
+            // has stopped appending. Every commit already had its own sync,
+            // so failing the writer over this one would trade every later
+            // tick for the drive-cache flush.
+            if let Err(e) = db.sync_if_due() {
+                warn!("failed to sync the archive: {e}");
             }
             last_checkpoint = Instant::now();
         }
         let received = match waited {
             Ok(msg) => Ok(msg),
-            // Nothing arrived within the checkpoint window: go round again.
+            // Nothing arrived within the wait: go round again.
             Err(RecvTimeoutError::Timeout) => continue,
             // Every handle is gone. Falls into the same arm the blocking
             // `recv` used to reach.
@@ -2365,20 +2460,7 @@ fn writer_loop(
                 alive,
                 reply,
             }) => {
-                let inserted = db
-                    .insert_source_with_uuid(&seed, uuid.as_deref())
-                    .and_then(|id| {
-                        record_session(db, id, seed.clock_anchor_wall_ns, None)?;
-                        start_heartbeat(db, id, heartbeat_every);
-                        // The encoder that will write this source's rows, so a
-                        // reader can tell whether its own would decode them.
-                        if let Some(version) = encoder.version() {
-                            let mut patch = BTreeMap::new();
-                            patch.insert(crate::keys::ENCODER.to_string(), version.to_string());
-                            db.patch_source_metadata(id, &patch)?;
-                        }
-                        Ok(id)
-                    });
+                let inserted = add_source(db, &seed, uuid.as_deref(), encoder, heartbeat_every);
                 // A failed insert is reported to the caller and does NOT kill
                 // the writer: an archive's other sources are still valid,
                 // and the caller decides whether to give up.
@@ -2394,10 +2476,13 @@ fn writer_loop(
                 alive,
                 reply,
             }) => {
-                let resumed = resume_source(db, source_id, clock_anchor_wall_ns, encoder);
-                if resumed.is_ok() {
-                    start_heartbeat(db, source_id, heartbeat_every);
-                }
+                let resumed = resume_source(
+                    db,
+                    source_id,
+                    clock_anchor_wall_ns,
+                    encoder,
+                    heartbeat_every,
+                );
                 if let Ok(Resumed {
                     last_ts: Some(floor),
                     ..
@@ -2435,7 +2520,9 @@ fn writer_loop(
                 // and go out with the next batch that seals those streams,
                 // or with the retry the next `Evict` makes first.
                 // Nothing has to be undone — `seq` is advanced only by a
-                // commit. An encoder failure is not retried: it will recur.
+                // commit. An encoder that returns an error for a stream is not
+                // retried, since it will recur: that stream is deferred and
+                // counted, and the batch's other streams seal.
                 match with_retries("sealing a segment batch", || {
                     seal_batch(
                         db,
@@ -2447,12 +2534,23 @@ fn writer_loop(
                         encoder,
                     )
                 }) {
-                    Ok(()) => {
+                    Ok(refused) => {
+                        for (stream, e) in &refused {
+                            warn!(
+                                "seal of stream `{stream}` for source {source_id} deferred: \
+                                 {e}; its rows stay live and seal with the next seal of it"
+                            );
+                        }
+                        let refused: BTreeSet<&String> = refused.iter().map(|(s, _)| s).collect();
+                        let sealed: Vec<&String> =
+                            batch.iter().filter(|s| !refused.contains(s)).collect();
                         if let Some(pending) = deferred.get_mut(&source_id) {
-                            for stream in &batch {
-                                pending.remove(stream);
+                            for stream in &sealed {
+                                pending.remove(*stream);
                             }
                         }
+                        clear_deferred_seals(shadowed, source_id, sealed);
+                        count_deferred_seals(shadowed, source_id, refused);
                     }
                     Err(e) if e.is_retryable() => {
                         warn!(
@@ -2461,6 +2559,8 @@ fn writer_loop(
                              before the next retention pass",
                             batch.len()
                         );
+                        let named: BTreeSet<&String> = batch.iter().collect();
+                        count_deferred_seals(shadowed, source_id, named);
                         let pending = deferred.entry(source_id).or_default();
                         for stream in batch {
                             let cap = pending.entry(stream).or_insert(max_rows);
@@ -2617,6 +2717,7 @@ fn writer_loop(
                     &mut next_seq,
                     &mut watermarks,
                     encoder,
+                    shadowed,
                 );
                 if !unsealed.is_empty() {
                     warn!(
@@ -2627,18 +2728,29 @@ fn writer_loop(
                         unsealed
                     );
                 }
-                let evicted = match streams {
-                    Some(keep) => match &floor {
-                        Some(floor) => db.evict_streams_before_with_floor(
-                            source_id, cutoff_ts, &*keep, &**floor,
-                        ),
-                        None => db.evict_streams_before(source_id, cutoff_ts, &*keep),
-                    },
-                    None => match &floor {
-                        Some(floor) => db.evict_before_with_floor(source_id, cutoff_ts, &**floor),
-                        None => db.evict_before(source_id, cutoff_ts),
-                    },
-                };
+                // Retried like a tick or a seal: a failed write can clear
+                // (FORMAT-v6.md §6), and the commit either landed whole or
+                // left nothing.
+                //
+                // The stream filter and the floor are the caller's code. A
+                // panic in either is caught, nothing is written, and the
+                // caller's `evict` call returns an error naming the panic.
+                let evicted = guarded("retention", || {
+                    with_retries("retention", || match &streams {
+                        Some(keep) => match &floor {
+                            Some(floor) => db.evict_streams_before_with_floor(
+                                source_id, cutoff_ts, &**keep, &**floor,
+                            ),
+                            None => db.evict_streams_before(source_id, cutoff_ts, &**keep),
+                        },
+                        None => match &floor {
+                            Some(floor) => {
+                                db.evict_before_with_floor(source_id, cutoff_ts, &**floor)
+                            }
+                            None => db.evict_before(source_id, cutoff_ts),
+                        },
+                    })
+                });
                 if let Ok(e) = &evicted {
                     if e.kept_live_rows > 0 {
                         warn!(
@@ -2674,11 +2786,11 @@ fn writer_loop(
                 refresh_newest(db, &mut newest, source_id, "retention");
                 caller_floors.retain(|(source, _), _| *source != source_id);
                 // Same rule for the reclaim that follows: the caller was just
-                // told retention succeeded, and it did. Handing pages back is
-                // an optimization; a failure here is the next pass's problem,
-                // not the recording's.
+                // told retention succeeded, and it did. On version 6 the
+                // reclaim does nothing; a failure would be the next pass's
+                // problem, not the recording's.
                 if let Err(e) = reclaim_if_fragmented(db) {
-                    warn!("reclaiming freed pages after retention failed ({e}); skipped");
+                    warn!("reclaiming space after retention failed ({e}); skipped");
                 }
             }
             Ok(Msg::DiscardLive {
@@ -2687,16 +2799,26 @@ fn writer_loop(
                 reply,
             }) => {
                 // Never fatal, as a failed retention pass is not: the caller
-                // has the error and the rows are still there.
-                let discarded = with_retries("discarding live rows", || {
-                    db.discard_live_rows(source_id, &*streams)
-                });
-                // A deferred seal of a discarded stream would find no live
-                // rows, and warn about it if the stream never sealed.
-                if discarded.is_ok() {
+                // has the error and the rows are still there. A panic in the
+                // caller's filter is caught as in `Evict`.
+                let discarded = guarded("discarding live rows", || {
+                    let n = with_retries("discarding live rows", || {
+                        db.discard_live_rows(source_id, &*streams)
+                    })?;
+                    // A deferred seal of a discarded stream would find no
+                    // live rows, and warn about it if the stream never
+                    // sealed.
                     if let Some(pending) = deferred.get_mut(&source_id) {
                         pending.retain(|stream, _| !streams(stream));
                     }
+                    if let Ok(mut counts) = shadowed.lock() {
+                        if let Some(d) = counts.get_mut(&source_id) {
+                            d.deferred_seals.retain(|stream, _| !streams(stream));
+                        }
+                    }
+                    Ok(n)
+                });
+                if discarded.is_ok() {
                     refresh_newest(db, &mut newest, source_id, "discarding live rows");
                 }
                 let _ = reply.send(discarded);
@@ -2761,7 +2883,8 @@ fn writer_loop(
                 match with_retries("committing a clock offset", || {
                     db.transaction(|tx| tx.insert_clock_offset(source_id, ts, offset_ns))
                 }) {
-                    Ok(()) => health.committed(),
+                    // Only a tick that commits ends a run of dropped ticks.
+                    Ok(()) => {}
                     Err(e) if e.is_retryable() => health.dropped(e)?,
                     Err(e) => return Err(e),
                 }
@@ -2826,7 +2949,6 @@ fn writer_loop(
                     db.insert_caller_rows(source_id, &stream, &rows)
                 }) {
                     Ok(()) => {
-                        health.committed();
                         let newest = rows.iter().map(|r| r.ts).max().expect("not empty");
                         caller_floors.insert((source_id, stream), floor.after(newest));
                     }
@@ -2874,7 +2996,8 @@ fn writer_loop(
                 // loop's exit below.
             }
             // Asked to stop. Same accounting as the channel-close arm below:
-            // reclaim only if every source opened was also finalized.
+            // `reclaim_all` only if every source opened was also finalized.
+            // On version 6 it does nothing (no free list).
             Ok(Msg::Shutdown) => {
                 if added > 0 && finalized == added {
                     reclaim_all(db)?;
@@ -2884,18 +3007,14 @@ fn writer_loop(
             // Every handle has been dropped, so no further work can arrive.
             //
             // If all the sources that were opened also finalized, this is a
-            // clean close and the free list is drained once, here — the place
-            // the single-source writer did it inside its `Finalize` arm.
-            // AFTER every `mark_complete`, deliberately: reclaiming space is an
-            // optimization, and a crash partway through it must leave complete
-            // sources that are merely larger than they needed to be, never
-            // incomplete ones that happen to be compact.
+            // clean close, and `reclaim_all` runs after every `mark_complete`.
+            // On version 6 it does nothing: there is no free list, and the
+            // space dead records hold comes back only by punching, which this
+            // build does not do.
             //
-            // Otherwise a handle was dropped without finalizing. Nothing to
-            // clean up and nothing to reclaim: the file is already a valid
-            // archive holding every committed tick, with `complete` still 0 —
-            // that is the recovery artifact, and a shutdown that may be a kill
-            // must not pay for a vacuum on the way down.
+            // Otherwise a handle was dropped without finalizing. The file is
+            // already a valid archive holding every committed tick, with
+            // `complete` still 0: that is the recovery artifact.
             Err(_) => {
                 if added > 0 && finalized == added {
                     reclaim_all(db)?;
@@ -2907,69 +3026,77 @@ fn writer_loop(
 }
 
 /// Record that this writer beats `source_id` every `every`, and give it its
-/// first beat. Best-effort, like the beats that follow: the source has
-/// already been added or resumed, and a source whose interval could not be
-/// set reads as unknown rather than as stopped.
+/// first beat. Best-effort, like the beats that follow: the replicated
+/// source is already open, and a source whose interval could not be set
+/// reads as unknown rather than as stopped.
 fn start_heartbeat(db: &mut ArchiveMut, source_id: i64, every: Duration) {
-    let interval_ns = i64::try_from(every.as_nanos()).unwrap_or(i64::MAX);
     if let Err(e) = db.transaction(|tx| {
-        tx.set_heartbeat_interval(source_id, interval_ns)?;
+        tx.set_heartbeat_interval(source_id, interval_ns(every))?;
         tx.beat(&[source_id])
     }) {
         warn!("failed to start the heartbeat of source {source_id}: {e}");
     }
 }
 
-/// Hand freed pages back to the filesystem, but only once the free list is a
-/// noticeable fraction of the file. See the two constants for why the guard is
-/// there: without it this would run every pass for no gain, and without the
-/// reclaim a buffer that shrank would keep its high-water size forever.
+/// A heartbeat interval as the catalog holds it, in nanoseconds.
+fn interval_ns(every: Duration) -> i64 {
+    i64::try_from(every.as_nanos()).unwrap_or(i64::MAX)
+}
+
+/// The writer-thread half of [`Writer::add_source`]: the source, its
+/// writer session and encoder metadata, its heartbeat interval and its
+/// first beat, as one commit (FORMAT-v6.md §6), so a crash leaves the
+/// source whole or absent.
+fn add_source(
+    db: &mut ArchiveMut,
+    seed: &SourceMeta,
+    uuid: Option<&str>,
+    encoder: &(dyn SegmentEncoder + Send),
+    heartbeat_every: Duration,
+) -> Result<i64> {
+    let mut seed = seed.clone();
+    let patch = session_patch(db, &seed.metadata, seed.clock_anchor_wall_ns, None)?;
+    seed.metadata.extend(patch);
+    // The encoder that will write this source's rows, so a reader can tell
+    // whether its own would decode them.
+    if let Some(version) = encoder.version() {
+        seed.metadata
+            .insert(crate::keys::ENCODER.to_string(), version.to_string());
+    }
+    db.transaction(|tx| {
+        let id = tx.insert_source_with_uuid(&seed, uuid)?;
+        tx.set_heartbeat_interval(id, interval_ns(heartbeat_every))?;
+        tx.beat(&[id])?;
+        Ok(id)
+    })
+}
+
+/// Version 5's reclaim of freed pages. On version 6 it does nothing and
+/// returns `Ok`: there is no free list, and space comes back only by punching
+/// dead records (FORMAT-v6.md §10.3), which this build does not do. Kept so
+/// callers built against it still compile.
 #[cfg_attr(not(any(test, feature = "test-support")), doc(hidden))]
 #[doc(hidden)]
 pub fn reclaim_if_fragmented(db: &mut ArchiveMut) -> Result<()> {
-    if should_reclaim(
-        db.pragma_u32("freelist_count")?,
-        db.pragma_u32("page_count")?,
-    ) {
-        db.incremental_vacuum(RECLAIM_PAGES_PER_PASS)?;
-    }
+    // A v6 archive has no free list: space comes back by punching dead
+    // records (FORMAT-v6.md §10.3), which this build does not do yet.
+    let _ = db;
     Ok(())
 }
 
-/// The guard, as a decision rather than a branch — because it is a decision
-/// about cost, not outcome: reclaiming an unfragmented file is a no-op
-/// either way, so the only way to test the threshold is to ask it directly.
+/// Version 5's reclaim threshold, as a function: whether `free_pages` is
+/// more than [`RECLAIM_FREELIST_DIVISOR`]th of `pages`. Nothing on version 6
+/// calls it.
 #[cfg_attr(not(any(test, feature = "test-support")), doc(hidden))]
 #[doc(hidden)]
 pub fn should_reclaim(free_pages: u32, pages: u32) -> bool {
     free_pages.saturating_mul(RECLAIM_FREELIST_DIVISOR) > pages
 }
 
-/// Hand freed pages back to the filesystem at a clean close, in passes of
-/// [`RECLAIM_PAGES_PER_PASS`], until the free list is empty or
-/// [`RECLAIM_AT_CLOSE_BUDGET`] is spent.
-///
-/// Bounded, unlike the `u32::MAX` this used to pass: it runs on the way out,
-/// inside `Drop` for a caller that never joined explicitly, and a rolling
-/// buffer that evicted heavily can hold a free list that takes seconds to
-/// return. Whatever is left is reclaimed by the next retention pass on the
-/// next open; nothing is lost by stopping early, only space not yet given
-/// back.
+/// The reclaim at a clean close: [`reclaim_if_fragmented`], which does
+/// nothing on version 6.
 fn reclaim_all(db: &mut ArchiveMut) -> Result<()> {
-    let started = Instant::now();
-    while db.pragma_u32("freelist_count")? > 0 {
-        db.incremental_vacuum(RECLAIM_PAGES_PER_PASS)?;
-        if started.elapsed() >= RECLAIM_AT_CLOSE_BUDGET {
-            warn!(
-                "stopped reclaiming freed pages after {:?}; {} page(s) remain on the free list \
-                 and will be reclaimed by a later retention pass",
-                RECLAIM_AT_CLOSE_BUDGET,
-                db.pragma_u32("freelist_count")?
-            );
-            break;
-        }
-    }
-    Ok(())
+    reclaim_if_fragmented(db)
 }
 
 /// Seal `source_id`'s deferred streams, each in its own transaction and
@@ -2999,6 +3126,7 @@ fn retry_deferred_seals(
     next_seq: &mut BTreeMap<(i64, String), u64>,
     watermarks: &mut BTreeMap<i64, BTreeMap<String, i64>>,
     encoder: &(dyn SegmentEncoder + Send),
+    shadowed: &ShadowCounts,
 ) -> BTreeSet<String> {
     let Some(listed) = deferred.remove(&source_id) else {
         return BTreeSet::new();
@@ -3020,14 +3148,28 @@ fn retry_deferred_seals(
                 encoder,
             )
         }) {
-            Ok(()) => {}
+            Ok(refused) if refused.is_empty() => {
+                clear_deferred_seals(shadowed, source_id, [&stream]);
+            }
+            Ok(refused) => {
+                let (_, e) = &refused[0];
+                count_deferred_seals(shadowed, source_id, [&stream]);
+                warn!(
+                    "sealing deferred stream `{stream}` of source {source_id} before retention \
+                     failed ({e}); its segments are evicted and its live rows are kept"
+                );
+            }
             Err(e) if e.is_retryable() => {
+                count_deferred_seals(shadowed, source_id, [&stream]);
                 still.insert(stream, cap);
             }
-            Err(e) => warn!(
-                "sealing deferred stream `{stream}` of source {source_id} before retention \
-                 failed ({e}); its segments are evicted and its live rows are kept"
-            ),
+            Err(e) => {
+                count_deferred_seals(shadowed, source_id, [&stream]);
+                warn!(
+                    "sealing deferred stream `{stream}` of source {source_id} before retention \
+                     failed ({e}); its segments are evicted and its live rows are kept"
+                )
+            }
         }
     }
     let streams = still.keys().cloned().collect();
@@ -3224,9 +3366,8 @@ fn sync_stream(
         .unwrap_or(0);
 
     with_retries("syncing a stream", || {
-        // Immediate: the first statement, the `CREATE TABLE IF NOT EXISTS
-        // bounds` that recording a bound or deleting a segment begins with,
-        // reads.
+        // One commit: the bound, the deleted segments and the stream's new
+        // rows land together or not at all.
         db.transaction_immediate(|tx| {
             if let Some(newest) = held_newest.filter(|n| *n > at) {
                 tx.record_stream_bound(source_id, stream, newest)?;
@@ -3234,11 +3375,12 @@ fn sync_stream(
             for (seq, _) in &removed {
                 tx.delete_segment(source_id, stream, *seq)?;
             }
-            // 2. Delete every WAL row of the stream: the rows above `at` are
-            // replaced, the live rows at or below it are sealed above or
-            // counted unsealable, and the rest are at or below `w1`, where a
-            // segment covers them.
-            tx.delete_wal_range(source_id, stream, None, None)?;
+            // 2. Retire every live row of the stream and set its floor to
+            // `w1`, the newest row a kept segment holds: the rows above `at`
+            // are replaced, and the live rows at or below it are sealed
+            // below or counted unsealable. The floor may go down, so the
+            // rows the publisher sends again above `at` are live.
+            tx.reset_stream(source_id, stream, w1)?;
             if let Some(segment) = &sealed {
                 tx.insert_segment_with_index(
                     source_id,
@@ -3356,7 +3498,7 @@ fn adopt_segments_after(
 }
 
 /// Encode one batch's segments, then insert them, record the batch's clock
-/// observation and delete the WAL rows they cover, all in one transaction.
+/// observation and retire the live rows they cover, all in one commit.
 fn seal_batch(
     db: &mut ArchiveMut,
     source_id: i64,
@@ -3365,9 +3507,19 @@ fn seal_batch(
     batch: Vec<String>,
     max_rows: usize,
     encoder: &(dyn SegmentEncoder + Send),
-) -> Result<()> {
-    // Read and encode BEFORE the transaction opens. Both are proportional to
-    // segment size and would hold the write lock for their whole duration.
+) -> Result<Vec<(String, Error)>> {
+    // A stream named twice is sealed once: a second pass would encode the
+    // same rows at the same `seq`, and §5.2 refuses the second `Segment`.
+    let mut named = BTreeSet::new();
+    let batch: Vec<String> = batch
+        .into_iter()
+        .filter(|s| named.insert(s.clone()))
+        .collect();
+    // Streams whose encoder returned an error. Each is left out of the
+    // commit, its rows stay live, and the other streams seal.
+    let mut refused: Vec<(String, Error)> = Vec::new();
+    // Read and encode before the commit is built. Both are proportional to
+    // segment size, and the writer thread commits nothing else meanwhile.
     //
     // `live_wal` is what defines the segment: its watermark returns exactly the
     // rows past this stream's newest sealed segment, and because the ingest
@@ -3406,7 +3558,14 @@ fn seal_batch(
         // Split into parts of at most `max_rows`, each its own segment; see
         // `split_seal`.
         let ctx = EncodeContext::new(source_id, &stream).with_source_uuid(uuid.as_deref());
-        let parts = split_seal(encoder, &ctx, &rows, max_rows)?;
+        let parts = match split_seal(encoder, &ctx, &rows, max_rows) {
+            Ok(parts) => parts,
+            Err(e) if is_encoder_refusal(&e) => {
+                refused.push((stream, e));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let Some(tail) = parts.last() else {
             continue;
         };
@@ -3444,27 +3603,25 @@ fn seal_batch(
         }
     }
 
-    // ONE transaction for the whole batch. A real workload seals a dozen
-    // streams in lockstep, and a dozen implicit commits would be a dozen
-    // fsyncs at `synchronous=FULL` against a ~46 ms append interval.
+    // One commit record for the whole batch. A real workload seals a dozen
+    // streams in lockstep, and a commit per stream would be a sync per
+    // stream against a ~46 ms append interval.
     //
-    // The batch's clock observation rides along inside it, for free: no extra
-    // commit, no extra fsync, and it lands iff the segments it was derived
-    // from do. It is a `clock_offsets` ROW rather than something a reader has
-    // to dig out of a segment, which is what keeps drift readable from the
-    // catalog alone — including on a source that is killed before it ever
-    // finalizes, where these are the only observations there will be.
+    // The batch's clock observation is an operation in the same commit, so
+    // it costs no extra sync and lands if and only if the segments it was
+    // derived from do. It is a clock observation in the catalog rather than
+    // something a reader has to dig out of a segment, which keeps drift
+    // readable from the catalog alone, including on a source killed before
+    // it finalizes, where these are the only observations there will be.
     //
-    // The WAL rows the segments cover are deleted in the same transaction,
-    // so a committed seal leaves no row at or below its watermark and a
-    // failed one leaves the stream as it was. Each stream is deleted only up
-    // to its OWN newest segment's `last_ts`: rows it ingested after the
+    // Each `Segment` raises its stream's floor to its `last_ts` in the same
+    // commit, retiring the live rows it covers (FORMAT-v6.md §5.1), so a
+    // committed seal leaves no live row at or below its watermark and a
+    // failed one leaves the stream as it was. Each stream's floor moves only
+    // to its own newest segment's `last_ts`: rows it ingested after the
     // sealed span, and every other stream's rows, stay live. A split
     // stream's parts are consecutive in `encoded`, oldest first, so its last
-    // part carries the newest `last_ts`. Measured on macOS, the delete here
-    // was no slower than in a commit of its own after the seal, and faster
-    // for 12 streams of 100 rows; Linux is not measured
-    // (docs/journal/2026-11-14-the-live-tail.md).
+    // part carries the newest `last_ts`.
     db.transaction(|tx| {
         for e in &encoded {
             tx.insert_segment_with_index(
@@ -3499,7 +3656,15 @@ fn seal_batch(
             .or_default()
             .insert(e.stream.clone(), e.meta.last_ts);
     }
-    Ok(())
+    Ok(refused)
+}
+
+/// Whether `e` is an encoder returning an error, which defers its stream's
+/// seal. A panicking encoder, and a segment that breaks the encoder
+/// contract, are not: those stop the writer.
+fn is_encoder_refusal(e: &Error) -> bool {
+    matches!(e, Error::Encoder { source, .. }
+        if source.downcast_ref::<crate::segment::EncoderPanicked>().is_none())
 }
 
 /// One part of a stream's seal, numbered and cataloged.

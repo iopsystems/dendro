@@ -1,0 +1,258 @@
+//! [`Archive::verify`] on v6 (FORMAT-v6.md §12.5).
+
+use std::collections::BTreeMap;
+
+use super::super::types::*;
+use super::super::v6::catalog::Catalog;
+use super::super::v6::codec::Ref;
+use super::super::v6::io::{Capped, ReadAt};
+use super::super::v6::log;
+use super::super::v6::record::{read_framed, Kind, HEADER_OFFSET};
+use super::{listed, read_ref, run_rows, Archive};
+use crate::error::{Error, Result};
+
+/// Every blob the catalog names that a read can return, with what it is.
+fn live_blobs(c: &Catalog) -> Vec<(String, Ref)> {
+    let mut out = Vec::new();
+    for (id, s) in &c.sources {
+        for st in s.streams.values() {
+            for (seq, g) in &st.segments {
+                out.push((
+                    format!("source {id}, stream {}, segment {seq}", st.name),
+                    g.data,
+                ));
+                if let Some(i) = g.index {
+                    out.push((
+                        format!("source {id}, stream {}, segment {seq}'s index", st.name),
+                        i,
+                    ));
+                }
+            }
+            for (ts, r) in &st.live {
+                out.push((
+                    format!("source {id}, stream {}, live row {ts}", st.name),
+                    r.row,
+                ));
+            }
+        }
+    }
+    for (i, d) in c.documents.iter().enumerate() {
+        if let Some((_, body)) = &d.content {
+            out.push((format!("document revision {}", i + 1), *body));
+        }
+    }
+    out
+}
+
+/// The rules of §5.2 and §5.1 that the catalog must hold.
+fn catalog_problems(c: &Catalog, problems: &mut Vec<Problem>) {
+    let mut by_uuid: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+    for (&id, s) in &c.sources {
+        by_uuid.entry(&s.uuid).or_default().push(i64::from(id));
+        for st in s.streams.values() {
+            let mut prev: Option<(u64, i64)> = None;
+            for (&seq, g) in &st.segments {
+                let mut bad = Vec::new();
+                if g.first_ts > g.last_ts {
+                    bad.push(format!(
+                        "spans [{}, {}], which runs backwards",
+                        g.first_ts, g.last_ts
+                    ));
+                }
+                if g.rows == 0 {
+                    bad.push("claims no rows; such a segment should not exist".to_string());
+                }
+                if let Some((pseq, plast)) = prev {
+                    if g.first_ts <= plast {
+                        bad.push(format!(
+                            "starts at {}, not after segment {pseq}'s last row at {plast}",
+                            g.first_ts
+                        ));
+                    }
+                }
+                prev = Some((seq, g.last_ts));
+                for detail in bad {
+                    problems.push(Problem::Segment {
+                        source_id: i64::from(id),
+                        stream: st.name.clone(),
+                        seq,
+                        detail,
+                    });
+                }
+            }
+            let unreadable = st
+                .live
+                .keys()
+                .filter(|&&ts| st.wal_floor.is_some_and(|f| ts <= f))
+                .count();
+            if unreadable > 0 {
+                problems.push(Problem::UnreadableWalRows {
+                    source_id: i64::from(id),
+                    stream: st.name.clone(),
+                    rows: unreadable,
+                });
+            }
+        }
+    }
+    for (uuid, source_ids) in by_uuid {
+        if source_ids.len() > 1 {
+            problems.push(Problem::DuplicateUuid {
+                uuid: uuid.to_string(),
+                source_ids,
+            });
+        }
+    }
+}
+
+/// `Depth::Full`'s walk: every record from the header forward to the end
+/// of the log must check, and each must be numbered one more than the one
+/// before it. A v6 file whose writer has punched nothing holds no gap.
+fn scan_records<R: ReadAt + ?Sized>(r: &R, end: u64, problems: &mut Vec<Problem>) {
+    let mut at = HEADER_OFFSET;
+    let mut number = 0u64;
+    let mut first = true;
+    while at < end {
+        match read_framed(r, at, end) {
+            Ok(Some(f)) => {
+                if !first && f.head.number != number + 1 {
+                    problems.push(Problem::Corrupt(format!(
+                        "record at offset {at} is numbered {}, after record {number}",
+                        f.head.number
+                    )));
+                }
+                if first && f.head.kind != Kind::Header as u8 {
+                    problems.push(Problem::Corrupt(
+                        "the record after the magic is not a header".into(),
+                    ));
+                }
+                if let Err(e) = log::decode(&f) {
+                    problems.push(Problem::Corrupt(format!(
+                        "record {} at offset {at} does not decode: {e:?}",
+                        f.head.number
+                    )));
+                }
+                first = false;
+                number = f.head.number;
+                at = f.end();
+            }
+            Ok(None) => {
+                problems.push(Problem::Corrupt(format!(
+                    "the record at offset {at}, before the end of the log at {end}, does not \
+                     check"
+                )));
+                return;
+            }
+            Err(e) => {
+                problems.push(Problem::Corrupt(format!(
+                    "reading the record at offset {at}: {e}"
+                )));
+                return;
+            }
+        }
+    }
+}
+
+pub(super) fn verify(db: &Archive, depth: Depth) -> Result<Report> {
+    db.refresh()?;
+    let state = db.state.borrow();
+    // Read only the bytes of the handle's view. A writer in another handle
+    // can append after the refresh above (or after a `read_snapshot`'s), and
+    // an open of the whole file would then build a newer catalog than the
+    // one the handle holds.
+    let capped = Capped {
+        inner: state.bytes(),
+        end: state.end(),
+    };
+    let bytes: &dyn ReadAt = &capped;
+    let last = state.last_record();
+    let mut problems = Vec::new();
+    // Quick: the log from the newest index to the end checks, frame and
+    // meta, and builds the catalog the handle holds.
+    let opened = match log::open(bytes, &db.what) {
+        Ok(o) => Some(o),
+        Err(e @ (Error::Corrupt { .. } | Error::UnsupportedFeature { .. })) => {
+            problems.push(Problem::Corrupt(e.to_string()));
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    let catalog = state.catalog();
+    if let Some(o) = &opened {
+        if &o.catalog != catalog {
+            problems.push(Problem::Corrupt(
+                "the catalog built from the file differs from the handle's view".into(),
+            ));
+        }
+    }
+    let end = opened
+        .as_ref()
+        .map_or_else(|| bytes.len_now().unwrap_or(0), |o| o.end);
+    // Every reference falls inside the log.
+    for (what, r) in live_blobs(catalog) {
+        if r.offset < HEADER_OFFSET || r.offset.saturating_add(u64::from(r.len)) > end {
+            problems.push(Problem::Corrupt(format!(
+                "{what} at offset {} runs past the end of the log at {end}",
+                r.offset
+            )));
+        }
+    }
+    catalog_problems(catalog, &mut problems);
+    // Both depths: every blob a read can return matches its CRC.
+    for (what, r) in live_blobs(catalog) {
+        match read_ref(bytes, r) {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => problems.push(Problem::Corrupt(format!(
+                "{what} at offset {} does not match its CRC",
+                r.offset
+            ))),
+            Err(e) => return Err(super::read_failed(&db.what, e)),
+        }
+    }
+    for (id, s) in &catalog.sources {
+        for (name, n) in &s.caller {
+            for run in &n.runs {
+                match run_rows(bytes, last, &db.what, run) {
+                    Ok(rows) => {
+                        for (ts, r) in rows {
+                            if run.reads(ts) && !matches!(read_ref(bytes, r), Ok(Ok(_))) {
+                                problems.push(Problem::Corrupt(format!(
+                                    "source {id}, caller row {name} at {ts} does not match \
+                                     its CRC"
+                                )));
+                            }
+                        }
+                    }
+                    Err(e) => problems.push(Problem::Corrupt(e.to_string())),
+                }
+            }
+        }
+    }
+    if depth == Depth::Full {
+        scan_records(bytes, end, &mut problems);
+    }
+    let streams = catalog
+        .sources
+        .values()
+        .flat_map(|s| s.streams.values())
+        .filter(|st| listed(st))
+        .count();
+    let segments = catalog
+        .sources
+        .values()
+        .flat_map(|s| s.streams.values())
+        .map(|st| st.segments.len())
+        .sum();
+    let wal_rows = catalog
+        .sources
+        .values()
+        .flat_map(|s| s.streams.values())
+        .map(|st| st.live.len())
+        .sum();
+    Ok(Report {
+        sources: catalog.sources.len(),
+        streams,
+        segments,
+        wal_rows,
+        problems,
+    })
+}

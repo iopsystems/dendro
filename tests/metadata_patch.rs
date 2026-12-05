@@ -93,27 +93,30 @@ fn a_patch_lands_in_order_with_the_ticks_and_without_a_finalize() {
     assert_eq!(after.len(), 4);
 }
 
-/// Metadata is not the recording: a patch that cannot be applied is logged
-/// and skipped, and the ticks around it are unaffected.
+/// Metadata is not the recording: a patch whose commit cannot be written
+/// is logged and skipped, and the ticks after it are unaffected.
 #[test]
 fn a_patch_that_cannot_land_does_not_stop_the_writer() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("m.dendro");
-    let mut archive = Writer::create(&path, Box::new(Never)).unwrap();
+    let faults = dendro::archive::Faults::new();
+    let mut archive = Writer::create_with_faults(&path, Box::new(Never), &faults).unwrap();
     let mut w = archive.add_source(source()).unwrap();
     let id = w.source_id();
-    // Delete the source's row out from under the writer, so its patch has no
-    // row to land on. A raw second connection, deliberately: the point is the
-    // writer's reaction, and the write handle would refuse a file the writer
-    // holds.
     w.sync().unwrap();
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute("DELETE FROM sources WHERE id = ?1", [id])
-        .unwrap();
+    // Every write fails, past the writer's retries, while the patch is
+    // handled.
+    faults.fail_from_next();
     w.update_metadata(patch("k", "v")).unwrap();
-    // Still alive: the next hand-off is answered, not refused.
+    w.sync().unwrap();
+    faults.clear();
+    assert!(faults.fired(), "the patch met the failing writes");
+    // Still alive: the next tick commits.
+    w.wal(vec![row(1_000)]).unwrap();
     w.sync().unwrap();
     drop(w);
     archive.join().unwrap();
+    let db = Archive::open(&path).unwrap();
+    assert!(!db.source_metadata(id).unwrap().contains_key("k"));
+    assert_eq!(db.live_wal(id, "s").unwrap().len(), 1);
 }

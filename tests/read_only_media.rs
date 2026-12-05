@@ -1,9 +1,9 @@
-//! `Archive::open_read_only` on read-only media.
+//! `Archive::open` on read-only media.
 //!
-//! WAL mode creates a `-shm` sidecar beside the archive, and read-only media
-//! refuses to. Every document names `open_read_only` as the open for that
-//! case, so this is where the claim is checked: a directory nothing can write
-//! to, with and without the sidecars a killed writer leaves behind.
+//! A reader opens the archive read-only and creates nothing beside it
+//! (FORMAT-v6.md §12), so it reads from a directory nothing can write to: a
+//! finished archive, and one a killed writer left. A write handle there is
+//! refused by name.
 
 #![cfg(all(unix, feature = "write", feature = "test-support"))]
 
@@ -64,8 +64,8 @@ fn write_clean(path: &Path) {
     archive.join().expect("join");
 }
 
-/// The same five rows, committed by a writer that is then killed: the
-/// archive plus the two sidecars, with the last two rows only in the sidecar.
+/// The same five rows, committed by a writer that is then killed before it
+/// finalizes.
 fn write_then_kill(path: &Path) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_append-until-killed"))
         .arg(path)
@@ -80,12 +80,6 @@ fn write_then_kill(path: &Path) {
     assert_eq!(line.trim(), "ready");
     child.kill().expect("kill");
     child.wait().expect("reap");
-}
-
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    let mut p = path.as_os_str().to_os_string();
-    p.push(suffix);
-    PathBuf::from(p)
 }
 
 fn rows_of(db: &Archive) -> Vec<String> {
@@ -129,9 +123,8 @@ impl Drop for ReadOnlyDir {
     }
 }
 
-/// A finalized archive on read-only media: no sidecars exist and none can be
-/// created, so this is the `immutable=1` path. It opens, reads every row,
-/// and leaves no sidecar behind. `Archive::open` fails, as documented.
+/// A finalized archive on read-only media opens and reads every row. A
+/// write handle is refused as `ReadOnly::Media`.
 #[test]
 fn a_clean_archive_opens_on_read_only_media() {
     let dir = tempfile::tempdir().unwrap();
@@ -145,8 +138,6 @@ fn a_clean_archive_opens_on_read_only_media() {
     let db = Archive::open(&path).expect("read-only media opens read-only");
     assert_eq!(rows_of(&db), vec!["1,2,3".to_string(), "4,5".to_string()]);
     drop(db);
-    assert!(!sidecar(&path, "-wal").exists());
-    assert!(!sidecar(&path, "-shm").exists());
 
     let err = ArchiveMut::open(&path).expect_err("a write handle on read-only media is refused");
     assert!(
@@ -155,53 +146,31 @@ fn a_clean_archive_opens_on_read_only_media() {
     );
 }
 
-/// A killed archive whose sidecars survived, on read-only media: SQLite reads
-/// the existing `-wal` through the existing `-shm`, so the rows only the
-/// sidecar holds are read, and nothing is folded in or deleted.
+/// A killed archive on read-only media opens, and every committed row is
+/// read: the commits are in the archive itself.
 #[test]
-fn a_killed_archive_with_its_sidecars_opens_on_read_only_media() {
+fn a_killed_archive_opens_on_read_only_media() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("killed.dendro");
     write_then_kill(&path);
-    assert!(sidecar(&path, "-wal").exists());
-    assert!(sidecar(&path, "-shm").exists());
     let Some(_guard) = ReadOnlyDir::new(dir.path()) else {
         eprintln!("running as root; read-only media cannot be staged");
         return;
     };
 
-    let db = Archive::open(&path).expect("sidecars present: opens");
+    let db = Archive::open(&path).expect("a killed archive opens");
     assert_eq!(
         rows_of(&db),
         vec!["1,2,3".to_string(), "4,5".to_string()],
-        "the rows only the sidecar holds are read"
+        "every committed row is read"
     );
-    drop(db);
-    assert!(
-        sidecar(&path, "-wal").exists(),
-        "a read-only open does not fold the sidecar in"
-    );
-}
-
-/// A killed archive whose `-wal` survived but whose `-shm` did not, on
-/// read-only media. SQLite cannot create the `-shm`, and `immutable=1` would
-/// read the archive without the commits in the `-wal`. That is refused
-/// rather than read short.
-#[test]
-fn a_wal_sidecar_without_shm_is_refused_rather_than_read_short() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("killed.dendro");
-    write_then_kill(&path);
-    std::fs::remove_file(sidecar(&path, "-shm")).unwrap();
-    let Some(_guard) = ReadOnlyDir::new(dir.path()) else {
-        eprintln!("running as root; read-only media cannot be staged");
-        return;
-    };
-
-    let err = Archive::open(&path).expect_err("a -wal that cannot be read is refused");
-    assert_eq!(
-        err.sqlite_code(),
-        Some(rusqlite::ErrorCode::CannotOpen),
-        "the refusal is SQLite's own, not a short read: {err}"
-    );
+    assert!(!db.read_sources().unwrap()[0].complete);
+    #[cfg(feature = "write")]
+    {
+        let err = Writer::open(&path, Box::new(Tags)).expect_err("refused");
+        assert!(
+            matches!(err, dendro::Error::ReadOnly(dendro::ReadOnly::Media)),
+            "{err}"
+        );
+    }
 }

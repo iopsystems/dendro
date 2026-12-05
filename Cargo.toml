@@ -30,10 +30,6 @@ arrow = { version = "60.0.0", optional = true }
 # The v6 record checksum (FORMAT-v6.md §2.1): hardware CRC32C on x86-64 and
 # AArch64, a software table elsewhere, wasm32 included.
 crc32c = { version = "0.6.8", optional = true }
-# The OS random source for v6 file identities (FORMAT-v6.md §2.1). Writer
-# only: a reader mints nothing, and on wasm32 getrandom needs a backend chosen
-# by the final binary.
-getrandom = { version = "0.3", optional = true }
 bytes = { version = "1", optional = true }
 parquet = { version = "60.0.0", default-features = false, optional = true, features = [
     "arrow",
@@ -58,9 +54,25 @@ tracing = { version = "0.1", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
 
+# The OS random source for v6 file identities (FORMAT-v6.md §2.1). Not on
+# wasm32-unknown-unknown, where getrandom has no default backend: the
+# `wasm-js` feature brings one there (below), and without it the in-memory
+# writer mints identities that repeat between runs.
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
+getrandom = { version = "0.3", optional = true }
+
 # Below 0.6, which rusqlite 0.41 allows but which links only with host-supplied `rust_sqlite_wasm_host_*` symbols.
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 sqlite-wasm-rs = { version = ">=0.5.1, <0.6", optional = true, default-features = false }
+# The `wasm-js` feature: identities from `crypto.getRandomValues` and the
+# wall clock from `Date.now()`. getrandom 0.2's `js` feature alone selects
+# that backend on this target, with no `RUSTFLAGS`. It is 0.2 rather than
+# the 0.3 used elsewhere because Cargo refuses one version of a crate under
+# two names, and 0.3 cannot be named here unconditionally: `archive` turns
+# it on, and on this target 0.3 does not compile without its `wasm_js`
+# feature, which only `wasm-js` may enable.
+getrandom-js = { package = "getrandom", version = "0.2.15", optional = true, features = ["js"] }
+js-sys = { version = "0.3", optional = true }
 
 [features]
 default = ["write"]
@@ -72,6 +84,8 @@ archive = [
     "dep:arrow",
     "dep:bytes",
     "dep:crc32c",
+    "dep:getrandom",
+    "dep:libc",
     "dep:parquet",
     "dep:rusqlite",
     "dep:serde_core",
@@ -83,7 +97,16 @@ archive = [
 # With it off (and `archive` on) the crate is a READER — container, catalog,
 # WAL-tail materialization — which is the configuration that compiles for
 # `wasm32-unknown-unknown`.
-write = ["archive", "dep:getrandom", "dep:libc"]
+write = ["archive"]
+# For a build for `wasm32-unknown-unknown` that runs in a browser or Node.js
+# and writes archives (`ArchiveMut::create_in_memory`, `serialize`). It makes
+# file and source uuids come from `crypto.getRandomValues` through getrandom's
+# `js` backend, and the header's and documents' wall-clock times from
+# `Date.now()` through js-sys, which both need a JavaScript host with
+# wasm-bindgen. No `RUSTFLAGS` are needed. On every other target it changes
+# nothing. Without it, on that target, identities repeat between runs of one
+# build and wall-clock times are written as 0 (FORMAT-v6.md §12.4).
+wasm-js = ["archive", "dep:getrandom-js", "dep:js-sys"]
 # Test-only accessors (commit counters, fixture builders) that downstream
 # crates' tests need. Not `#[cfg(test)]`: a `#[cfg(test)]` item here is
 # invisible to a crate that depends on dendro.
@@ -116,6 +139,14 @@ required-features = ["test-support"]
 # Raw connections in tests that stage a concurrent writer beside a live
 # reader (`tests/read_seam.rs`), and a hand-built foreign database.
 rusqlite = { version = "0.41", features = ["bundled"] }
-# Property tests of the v6 record framing and catalog (`src/archive/v6/`).
-proptest = "1"
 tempfile = "3"
+
+# Property tests of the v6 record framing and catalog (`src/archive/v6/`).
+# Not on wasm32-unknown-unknown, where its `wait-timeout` dependency does not
+# build, so that tests/wasm_write.rs can.
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies]
+proptest = "1"
+
+# tests/wasm_write.rs, run under Node.js by `wasm-pack test --node`.
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dev-dependencies]
+wasm-bindgen-test = "0.3"

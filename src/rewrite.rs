@@ -252,11 +252,10 @@ pub struct Compacted {
 /// inputs, dendro cannot combine two of them without knowing what they mean,
 /// and a wrong index is worse than none.
 ///
-/// **This does not shrink the file.** The segments it replaces are deleted,
-/// and SQLite keeps their pages on the free list rather than returning them,
-/// so the archive reads faster and occupies exactly what it did. [`compact`]
-/// reclaims at the end; a caller driving streams individually must finish
-/// with [`ArchiveMut::incremental_vacuum`](crate::archive::ArchiveMut::incremental_vacuum).
+/// **This does not shrink the file.** The segments it replaces are no
+/// longer referenced, but their bytes stay in the file until a writer
+/// punches them (FORMAT-v6.md §10.3), which this version does not do yet.
+/// The archive reads faster and occupies what it did.
 ///
 /// **Concurrency.** In place, on this connection. A handle from
 /// [`ArchiveMut::open`](crate::archive::ArchiveMut::open) holds the file
@@ -316,9 +315,8 @@ pub fn compact_stream_with<M: MetadataMerge + ?Sized>(
             continue;
         }
 
-        // Read and re-encode BEFORE the transaction opens, as `seal_batch`
-        // does: both are proportional to segment size and would otherwise
-        // hold the write lock for their whole duration.
+        // Read and re-encode before the commit is built, as `seal_batch`
+        // does: both are proportional to segment size.
         let seqs: Vec<u64> = metas[at..end].iter().map(|(seq, _)| *seq).collect();
         let fetch = |seq: u64| db.read_segment_bytes(source_id, stream, seq);
         let (merged, consumed) =
@@ -358,21 +356,12 @@ pub fn compact_stream_with<M: MetadataMerge + ?Sized>(
     Ok(done)
 }
 
-/// [`compact_stream`] over every stream of every source, then hand the freed
-/// pages back to the filesystem.
+/// [`compact_stream`] over every stream of every source.
 ///
-/// **The reclaim is the difference between this and calling
-/// `compact_stream` in a loop, and it is not a detail.** Merging deletes the
-/// segments it replaced, and SQLite does not return deleted pages to the
-/// filesystem — they go on the free list, to be reused. So compaction on its
-/// own makes an archive faster to read and exactly as large as it was:
-/// measured at 400 segments merged to one, read 12.10 ms to 643 µs, file
-/// 9.92 MB to 9.92 MB. Since half of what compaction is for is size, the
-/// whole-archive entry point finishes the job.
-///
-/// Uncapped, unlike the writer's reclaim, which is bounded because it runs on
-/// the append path. There is no append path here: compaction already
-/// requires that nothing else is writing.
+/// On a v6 archive this does not shrink the file yet: the replaced
+/// segments' bytes stay until a writer punches them (FORMAT-v6.md §10.3),
+/// which this version does not do. On v5, merging 400 segments to one took
+/// a read from 12.10 ms to 643 µs.
 pub fn compact(db: &mut ArchiveMut, spec: &CompactSpec) -> Result<Compacted> {
     compact_with(db, spec, &IdenticalMetadata)
 }
@@ -394,9 +383,6 @@ pub fn compact_with<M: MetadataMerge + ?Sized>(
             total.after += one.after;
             total.merges += one.merges;
         }
-    }
-    if total.merges > 0 {
-        db.incremental_vacuum(u32::MAX)?;
     }
     Ok(total)
 }
@@ -793,8 +779,9 @@ pub fn shared_sources(a: &Archive, b: &Archive) -> Result<Vec<String>> {
 ///
 /// Each copied source keeps its source's `complete` flag. That flag answers
 /// whether data after the last row can be missing, which is a property of the DATA
-/// and survives being copied — a source recovered from a checkpoint rather
-/// than cleanly finalized is still truncated after a combine or a filter, and
+/// and survives being copied — a source whose writer was killed, and whose
+/// data after the last durable commit was lost, is still truncated after a
+/// combine or a filter, and
 /// claiming otherwise would hide the loss. Missing beats wrong.
 ///
 /// The one caller that overrides it is a ranged dump, which marks its copy
@@ -1265,60 +1252,5 @@ mod tests {
             .map(|f| f.name().clone())
             .collect();
         assert_eq!(fields, vec!["timestamp", "a"]);
-    }
-
-    use crate::archive::ArchiveMut;
-
-    /// Every table in the schema is either copied by
-    /// [`copy_sources_into`] or deliberately not carried, and this
-    /// test is what makes that a decision rather than an oversight.
-    ///
-    /// The weakness of copying instead of deleting is exactly here: a delete
-    /// preserves whatever it does not remove, so schema growth is free, while
-    /// a copy only carries what it was told to. Adding a table to the schema
-    /// without teaching the copy about it would silently drop that table from
-    /// every combined, filtered or dumped archive — a data-loss bug with no
-    /// error and no symptom until someone queries for what is missing.
-    ///
-    /// So: adding a table here fails this test. Either copy it in
-    /// [`copy_sources_into`] or add it to `NOT_CARRIED` with the reason.
-    #[test]
-    fn every_schema_table_is_either_copied_or_deliberately_dropped() {
-        /// Carried across by [`copy_sources_into`].
-        const COPIED: &[&str] = &[
-            "sources",
-            "segments",
-            "wal",
-            "clock_offsets",
-            "caller_rows",
-            "documents",
-            // With its segment: `SegmentRow::caller_index`.
-            "segment_indexes",
-            // As each carried stream's newest row, original bounds included.
-            "bounds",
-        ];
-        /// Not carried, and correct not to be. Empty today: the schema version
-        /// lives in the header stamp, not in a table.
-        const NOT_CARRIED: &[&str] = &[];
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("schema.dendro");
-        let db = ArchiveMut::create(&path).unwrap();
-
-        let mut actual = db.user_table_names().unwrap();
-        actual.sort();
-        let mut expected: Vec<String> = COPIED
-            .iter()
-            .chain(NOT_CARRIED)
-            .map(|s| s.to_string())
-            .collect();
-        expected.sort();
-
-        assert_eq!(
-            actual, expected,
-            "the schema changed. [`copy_sources_into`] copies a fixed set of tables, so a \
-             new one is silently dropped from every combined/filtered/dumped archive until it \
-             is handled. Copy it, or list it in NOT_CARRIED with the reason."
-        );
     }
 }

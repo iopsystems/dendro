@@ -1,5 +1,6 @@
 //! The SQLite container behind [`Archive`] and [`ArchiveMut`].
 
+use super::types::*;
 use super::{SegmentMeta, WalRow};
 use crate::error::{Error, ReadOnly, Result};
 use std::collections::BTreeMap;
@@ -10,9 +11,6 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 
 mod documents;
-pub use documents::{
-    CopiedDocuments, Deletion, Document, Fork, Revision, RevisionId, RESERVED_KIND_PREFIX,
-};
 
 /// Fixed at file creation and not changeable afterwards without leaving WAL
 /// mode and running a full `VACUUM`, so treat it as permanent.
@@ -94,29 +92,11 @@ pub(crate) const DOCUMENTS_SCHEMA_VERSION: i64 = 5;
 /// `PRAGMA application_id`, stamped into the SQLite file header at creation:
 /// the ASCII bytes `dend`, four because the field is a 32-bit integer and the
 /// crate's name does not fit. It is what makes an archive recognizable as one
-/// and not merely as a SQLite database. [`sniff_bytes`] reads it from the
+/// and not merely as a SQLite database. [`sniff_bytes`](crate::archive::sniff_bytes) reads it from the
 /// first 100 bytes without opening the file, and every open refuses a file
 /// that does not carry it, SQLite's default `0` included. An archive is
 /// exactly a file with this stamp; nothing is inferred from a catalog.
 pub const APPLICATION_ID: u32 = 0x6465_6e64;
-
-/// The information about a file available from its first 100 bytes. See [`sniff_bytes`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Fields are added without a major version; construct one only by
-/// asking dendro for it, and match with a wildcard arm.
-#[non_exhaustive]
-pub enum Sniff {
-    /// A stamped archive; `version` is its `user_version`, which an open
-    /// still gates (a version this build does not read is refused there, by
-    /// name).
-    Stamped {
-        /// The file's `user_version`.
-        version: i64,
-    },
-    /// Not SQLite, or a SQLite database without the stamp: another
-    /// application's, or a `.rez` recording from before dendro.
-    NotAnArchive,
-}
 
 /// Classify a file by its SQLite header alone: bytes `0..16` are the magic,
 /// the big-endian u32 at offset 68 is `application_id`, the one at offset 60
@@ -206,225 +186,6 @@ fn immutable_uri(path: &Path) -> Option<String> {
     Some(uri)
 }
 
-/// One source's identity: everything known when the source starts.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SourceMeta {
-    /// What distinguishes this source from the others: one producer, one
-    /// clock domain, one label set.
-    pub labels: BTreeMap<String, String>,
-    /// The caller's metadata map. dendro reads none of it; see
-    /// [`crate::keys`] for the keys with an agreed meaning across callers.
-    pub metadata: BTreeMap<String, String>,
-    /// Wall-clock reading (ns since epoch) at source start. Row timestamps
-    /// are `anchor + monotonic elapsed`, so this pins the timeline to wall time.
-    pub clock_anchor_wall_ns: i64,
-}
-
-/// A row of the `sources` table.
-#[derive(Clone, Debug, PartialEq)]
-/// Fields are added without a major version; construct one only by
-/// asking dendro for it, and match with a wildcard arm.
-#[non_exhaustive]
-pub struct SourceRow {
-    /// The row id, which names this source within one archive.
-    pub id: i64,
-    /// The identity the source was started with.
-    pub meta: SourceMeta,
-    /// The row's name across files: a v4 UUID minted when the row was
-    /// inserted and carried verbatim by a copy, so whether two archives hold
-    /// the same source is a comparison rather than a guess from labels. A
-    /// copy made with [`copy_sources_into_as_copies`](crate::rewrite::copy_sources_into_as_copies)
-    /// of a source the destination holds is minted one instead (see
-    /// [`origin`](Self::origin)). `None` for an archive written before the
-    /// column existed.
-    pub uuid: Option<String>,
-    /// Whether the source was cleanly finalized. This is what replaced the
-    /// `.partial` filename convention: an archive is a valid file from creation,
-    /// so "was it finished" has to be a queryable property.
-    pub complete: bool,
-    /// A counter a running writer bumps every
-    /// [`heartbeat_interval_ns`](Self::heartbeat_interval_ns). It changes
-    /// while a writer has the source open and stays fixed once the writer
-    /// finalizes, stops, or the file is a copy. `None` where no writer since
-    /// the column existed has written the source. See [`HeartbeatWatch`].
-    pub heartbeat: Option<i64>,
-    /// How often the writer bumps [`heartbeat`](Self::heartbeat), in ns.
-    pub heartbeat_interval_ns: Option<i64>,
-    /// For a source copied in under a fresh uuid because the destination
-    /// already held its own ([`copy_sources_into_as_copies`](crate::rewrite::copy_sources_into_as_copies)),
-    /// and for any copy of such a source, the uuid of the first source in
-    /// that chain of copies; `None` for any other source, and in an archive
-    /// without the column. See [`identity`](Self::identity).
-    pub origin: Option<String>,
-}
-
-impl SourceRow {
-    /// The uuid of the source this row records: its [`origin`](Self::origin)
-    /// when it is a copy kept under a fresh uuid, else its own
-    /// [`uuid`](Self::uuid). Two rows with one identity hold rows of one
-    /// source, as two copies of a source under one uuid did before an
-    /// archive held a source once.
-    pub fn identity(&self) -> Option<&str> {
-        self.origin.as_deref().or(self.uuid.as_deref())
-    }
-}
-
-/// Whether a source's writer is running, judged from its heartbeat across
-/// successive reads of the catalog.
-///
-/// A running writer bumps [`SourceRow::heartbeat`] every
-/// [`SourceRow::heartbeat_interval_ns`]. One read cannot tell a live writer
-/// from a stopped one, so the watch keeps the last value it saw and when it
-/// first saw it. A heartbeat that has not changed for
-/// [`STOPPED_AFTER_INTERVALS`] intervals of the reader's own clock is a
-/// stopped writer: one that was killed, or a file that is a copy. The rule
-/// compares values the file holds, not the writer's clock with the reader's,
-/// so clock skew between hosts does not affect it.
-///
-/// A watch serves one source. The first observation of a source that is not
-/// complete is [`WriterState::Live`] until the heartbeat has had time to
-/// change. The caller supplies the time; on `wasm32-unknown-unknown`, where
-/// `Instant::now` panics, it has to come from the host.
-#[derive(Clone, Debug, Default)]
-pub struct HeartbeatWatch {
-    seen: Option<(i64, std::time::Instant)>,
-}
-
-/// What [`HeartbeatWatch::observe`] concludes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum WriterState {
-    /// The source was finalized; nothing more will be appended.
-    Complete,
-    /// The heartbeat changed, or has been watched for fewer than
-    /// [`STOPPED_AFTER_INTERVALS`] intervals.
-    Live,
-    /// The heartbeat has not changed for [`STOPPED_AFTER_INTERVALS`]
-    /// intervals: the writer was killed, the source's handle was dropped
-    /// without finalizing, this file is a copy, or a writer is blocked for
-    /// that long (a stalled disk). A later observation that
-    /// finds the heartbeat changed returns [`Live`](Self::Live) again.
-    Stopped,
-    /// The source has no heartbeat: no writer since the columns existed has
-    /// written it.
-    Unknown,
-}
-
-/// How many heartbeat intervals without a change make a writer
-/// [`WriterState::Stopped`].
-pub const STOPPED_AFTER_INTERVALS: u32 = 3;
-
-impl HeartbeatWatch {
-    /// A watch that has seen nothing yet.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Fold in one read of `source` taken at `now`.
-    pub fn observe(&mut self, source: &SourceRow, now: std::time::Instant) -> WriterState {
-        if source.complete {
-            return WriterState::Complete;
-        }
-        let (Some(beat), Some(interval)) = (source.heartbeat, source.heartbeat_interval_ns) else {
-            return WriterState::Unknown;
-        };
-        if interval <= 0 {
-            return WriterState::Unknown;
-        }
-        match self.seen {
-            Some((seen, since)) if seen == beat => {
-                let interval = std::time::Duration::from_nanos(interval.max(0) as u64);
-                if now.saturating_duration_since(since) >= interval * STOPPED_AFTER_INTERVALS {
-                    WriterState::Stopped
-                } else {
-                    WriterState::Live
-                }
-            }
-            _ => {
-                self.seen = Some((beat, now));
-                WriterState::Live
-            }
-        }
-    }
-}
-
-/// A row of the `segments` table for one `(source, stream)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-/// Fields are added without a major version; construct one only by
-/// asking dendro for it, and match with a wildcard arm.
-#[non_exhaustive]
-pub struct SegmentRow {
-    /// Position in the stream, oldest first. Segments are read in this order.
-    pub seq: u64,
-    /// What the catalog knows about the segment.
-    pub meta: SegmentMeta,
-    /// The segment itself: one parquet file.
-    pub bytes: Vec<u8>,
-    /// The caller's index over this segment, as it was written — see
-    /// [`Segment::index`](crate::segment::Segment::index). Carried here so a
-    /// copy can move it with the bytes it describes; a caller that only
-    /// wants indexes uses
-    /// [`read_segment_indexes`](Archive::read_segment_indexes), which reads no
-    /// payload.
-    pub caller_index: Option<Vec<u8>>,
-}
-
-/// A row of the `caller_rows` table: one timestamped payload on one stream
-/// that the archive stores and never decodes.
-///
-/// The caller's time-keyed store. The archive knows a segment's stream and
-/// span and nothing about what is inside it, and the per-segment
-/// [`Segment::index`](crate::segment::Segment::index) is dropped by a merge
-/// and by a column projection because an index over one input cannot
-/// describe two. Anything a caller needs to keep against *time* rather than
-/// against a segment, such as which series a column slot meant from when,
-/// lives here: keyed by `(source, stream, ts)`, unaffected by compaction and
-/// projection, carried verbatim by every copy, and evicted by the same
-/// cutoff that evicts segments unless the caller supplies a floor
-/// ([`CallerRowFloor`]). Several rows may share a timestamp; they
-/// read back in insertion order.
-///
-/// A row here does not make a stream exist. `all_streams` is still the
-/// union of `segments` and `wal`, so a series kept under a name no stream
-/// uses appears in no stream listing and is evicted by whole-source
-/// retention only.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CallerRow {
-    /// The row's timestamp, in the unit the caller's row timestamps use.
-    pub ts: i64,
-    /// The payload. Opaque to dendro.
-    pub blob: Vec<u8>,
-}
-
-/// Where a retention pass may cut one name's caller rows, for a caller whose
-/// rows depend on earlier rows.
-///
-/// A retention pass cuts a name's caller rows at the row cutoff by default.
-/// That is right for rows that stand alone and wrong for a log of deltas: a
-/// delta means nothing without the full statement before it, and that full
-/// statement can be older than the cutoff while rows it describes are not.
-///
-/// The pass calls this once for every name it touches, inside its
-/// transaction and after the segment and WAL deletes, with the name and the
-/// timestamp of the oldest row that name still holds (the older of its
-/// oldest segment's `first_ts` and its oldest WAL row), or `None` when it
-/// holds none. That timestamp can be older than the cutoff: a segment is
-/// deleted only when its newest row is, so a segment spanning the cutoff
-/// keeps older rows. The function returns the floor, and the pass deletes the
-/// name's caller rows only below `min(floor, cutoff_ts)`.
-///
-/// A log of deltas returns the timestamp of its latest full statement at or
-/// before the oldest surviving row, or `i64::MIN` when it has none, which
-/// keeps the name's whole history. Returning `i64::MAX` gives the default
-/// cut. dendro does not read the rows; which row is a full statement is the
-/// caller's knowledge, so the function holds it.
-///
-/// It runs on the thread doing the eviction (the writer thread, for
-/// [`SourceWriter`](crate::writer::SourceWriter)) while the pass holds the
-/// write lock, so it should be a lookup, and it must not call back into the
-/// writer.
-pub type CallerRowFloor<'a> = &'a dyn Fn(&str, Option<i64>) -> i64;
-
 /// The oldest row `stream` still holds, segments and WAL together.
 fn oldest_row(tx: &rusqlite::Transaction<'_>, source_id: i64, stream: &str) -> Result<Option<i64>> {
     tx.query_row(
@@ -463,45 +224,6 @@ fn evict_caller_rows(
     )))
 }
 
-/// What one retention pass removed. Returned rather than logged so a caller
-/// can tell "the window moved" from "nothing was old enough yet" — and so a
-/// test can assert the WAL rows went with their segments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-/// Fields are added without a major version; construct one only by
-/// asking dendro for it, and match with a wildcard arm.
-#[non_exhaustive]
-pub struct Evicted {
-    /// Sealed segments deleted.
-    pub segments: usize,
-    /// WAL rows deleted. Every one was covered by a sealed segment.
-    pub wal_rows: usize,
-    /// Live WAL rows (FORMAT.md §3.3) stamped before the cutoff, which the
-    /// pass kept. Retention never deletes a row no segment holds: such a row
-    /// stays until a seal puts it in a segment and a later pass evicts that
-    /// segment. A stream that goes longer without sealing than the retention
-    /// window keeps rows older than the cutoff this way until it seals. To
-    /// delete live rows, call [`ArchiveMut::discard_live_rows`].
-    pub kept_live_rows: usize,
-    /// Rows of the caller's time-keyed store deleted; see [`CallerRow`].
-    pub caller_rows: usize,
-}
-
-/// How many rows a table holds and what time span they cover, answered from
-/// catalog columns alone — no segment or WAL payload is read. `first_ts` and
-/// `last_ts` are `None` when `rows` is 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Fields are added without a major version; construct one only by
-/// asking dendro for it, and match with a wildcard arm.
-#[non_exhaustive]
-pub struct Span {
-    /// How many rows.
-    pub rows: u64,
-    /// The oldest row's timestamp; `None` when `rows` is 0.
-    pub first_ts: Option<i64>,
-    /// The newest row's timestamp; `None` when `rows` is 0.
-    pub last_ts: Option<i64>,
-}
-
 /// The recovery rule, as a `WHERE` clause: a WAL row is live iff its `ts` is
 /// past the watermark of the sealed segments **for its own stream in its own
 /// source**. Written once and shared by `live_wal` and `live_wal_span` so a
@@ -522,147 +244,6 @@ const LIVE_WAL_PREDICATE_FOR_ROW: &str = "\
              WHERE s.source_id = wal.source_id AND s.stream = wal.stream) \
        OR NOT EXISTS (SELECT 1 FROM segments s \
                       WHERE s.source_id = wal.source_id AND s.stream = wal.stream)";
-
-/// How hard [`Archive::verify`] looks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Depth {
-    /// SQLite's `quick_check`, foreign keys, and the catalog's own
-    /// invariants.
-    ///
-    /// `quick_check` still walks the whole database and still finds a
-    /// damaged page — what it skips is cross-checking each index entry
-    /// against the row it points at, along with the `UNIQUE`/`NOT NULL` constraint
-    /// verification that goes with it. So this is the cheaper pass, not a
-    /// structural-only one, and for detecting bit-rot it is very nearly as
-    /// good.
-    Quick,
-    /// Everything `Quick` does, with `integrity_check` in place of
-    /// `quick_check`: the index-versus-table cross-check as well. The
-    /// archive carries one index (`segments_by_time`), so what this adds is
-    /// confidence that range reads and retention are looking at the same
-    /// segments the table holds.
-    Full,
-}
-
-/// What [`Archive::verify`] found. Empty `problems` is a sound archive.
-#[derive(Debug, Clone, PartialEq, Eq)]
-/// Fields are added without a major version; construct one only by
-/// asking dendro for it, and match with a wildcard arm.
-#[non_exhaustive]
-pub struct Report {
-    /// Sources in the archive.
-    pub sources: usize,
-    /// Streams across every source.
-    pub streams: usize,
-    /// Sealed segments across every stream.
-    pub segments: usize,
-    /// WAL rows the archive holds, whether or not a reader can see them.
-    pub wal_rows: usize,
-    /// Everything wrong that was found. Empty is a sound archive.
-    pub problems: Vec<Problem>,
-}
-
-impl Report {
-    /// Nothing wrong was found. Note what that does and does not mean: a
-    /// [`Depth::Quick`] pass that finds nothing has not read the segment
-    /// payloads, and no pass at any depth opens a segment — what is *inside*
-    /// one is the encoder's, and only the caller can check it.
-    pub fn is_sound(&self) -> bool {
-        self.problems.is_empty()
-    }
-}
-
-/// One thing wrong with an archive.
-#[derive(Debug, Clone, PartialEq, Eq)]
-/// Fields are added without a major version; construct one only by
-/// asking dendro for it, and match with a wildcard arm.
-#[non_exhaustive]
-pub enum Problem {
-    /// SQLite says the database itself is damaged; the string is its own
-    /// wording, one per line it reported.
-    Corrupt(String),
-    /// A row points at a source that is not there. Only reachable in an
-    /// archive written before foreign keys were enforced.
-    ForeignKey(String),
-    /// A segment whose catalog entry contradicts itself.
-    Segment {
-        /// The source it belongs to.
-        source_id: i64,
-        /// The stream it belongs to.
-        stream: String,
-        /// Its position in that stream.
-        seq: u64,
-        /// How the entry contradicts itself.
-        detail: String,
-    },
-    /// WAL rows that no read path can reach: at or below their stream's
-    /// sealed watermark, so the watermark shadows them exactly as it shadows
-    /// an already-sealed row. Space spent on nothing. A current writer drops
-    /// such an append; an archive written before it did carries them.
-    UnreadableWalRows {
-        /// The source holding them.
-        source_id: i64,
-        /// The stream holding them.
-        stream: String,
-        /// How many.
-        rows: usize,
-    },
-    /// Several sources carry one uuid, so they claim to be one source. Only
-    /// reachable in an archive created before the uuid index, written by a
-    /// build that did not check (FORMAT.md §3.1).
-    DuplicateUuid {
-        /// The uuid.
-        uuid: String,
-        /// The sources carrying it.
-        source_ids: Vec<i64>,
-    },
-}
-
-impl std::fmt::Display for Problem {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Problem::Corrupt(m) => write!(f, "corrupt: {m}"),
-            Problem::ForeignKey(m) => write!(f, "dangling reference: {m}"),
-            Problem::Segment {
-                source_id,
-                stream,
-                seq,
-                detail,
-            } => write!(
-                f,
-                "source {source_id}, stream {stream}, segment {seq}: {detail}"
-            ),
-            Problem::UnreadableWalRows {
-                source_id,
-                stream,
-                rows,
-            } => write!(
-                f,
-                "source {source_id}, stream {stream}: {rows} WAL row(s) at or below the \
-                 sealed watermark, which no read path can reach"
-            ),
-            Problem::DuplicateUuid { uuid, source_ids } => write!(
-                f,
-                "sources {source_ids:?} all carry uuid {uuid}, so they claim to be one source"
-            ),
-        }
-    }
-}
-
-/// How an archive's pages stand. See [`Archive::page_stats`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Fields are added without a major version; construct one only by
-/// asking dendro for it, and match with a wildcard arm.
-#[non_exhaustive]
-pub struct PageStats {
-    /// Pages in the file.
-    pub pages: u32,
-    /// Of those, how many are on the free list: reusable, but not yet returned
-    /// to the filesystem.
-    pub free: u32,
-    /// Bytes per page, welded into the file at creation.
-    pub page_size: u32,
-}
 
 /// An open handle on a dendro archive.
 pub struct Archive {

@@ -179,6 +179,25 @@ struct SourceCursor {
 /// opening catch-up ships them, then its first `Rows` frame. A change that is undone between two
 /// polls is not seen.
 ///
+/// # Only synced commits
+///
+/// Every call reads a view of the archive that holds only commits whose
+/// writer sync returned success (FORMAT-v6.md §12.1), not the handle's own
+/// view, which can include a commit whose sync is running or failed. The
+/// handle's view is left as it was. A commit whose sync failed is never
+/// shipped; the commit the writer writes in its place is. The writer
+/// appends a marker after each commit's sync, so the newest commit ships
+/// without waiting for another. On a writing handle the two views are one,
+/// and over an image in memory ([`Archive::open_bytes`]) nothing is held
+/// back.
+///
+/// A commit with no marker after it waits until something follows it
+/// (FORMAT-v6.md §2.4). A marker whose write failed is written again at
+/// the writer's next periodic sync check (every `CHECKPOINT_INTERVAL` for
+/// a [`Writer`](crate::writer::Writer)), and a writer open writes a missing
+/// one. A writer killed between a commit's sync and its marker holds that
+/// commit back until a writer opens the file again.
+///
 /// # Polling and the seal
 ///
 /// A tailing publisher reads the **live** WAL tail, which is by definition the
@@ -212,7 +231,7 @@ impl std::fmt::Debug for ArchivePublisher {
 impl ArchivePublisher {
     /// Handshake every source, then ship only what arrives after now.
     pub fn tailing(db: &Archive) -> Result<(Self, Vec<Frame>)> {
-        db.read_snapshot(|db| Self::open(db, None))
+        db.read_synced(|db| Self::open(db, None))
     }
 
     /// Handshake every source, ship everything from `since` onward as sealed
@@ -222,7 +241,7 @@ impl ArchivePublisher {
     /// segment overlapping it is shipped whole: the publisher does not open a
     /// segment, so it cannot trim one.
     pub fn catching_up(db: &Archive, since: i64) -> Result<(Self, Vec<Frame>)> {
-        db.read_snapshot(|db| Self::open(db, Some(since)))
+        db.read_synced(|db| Self::open(db, Some(since)))
     }
 
     /// Answer a copy's [`ResumeRequest`] with a protocol version 2 stream:
@@ -265,7 +284,7 @@ impl ArchivePublisher {
     /// stream has no sync point, which a copy whose segment boundaries are
     /// not this archive's can produce (WIRE.md §8.2).
     pub fn resuming(db: &Archive, request: &ResumeRequest) -> Result<(Self, Vec<Frame>)> {
-        db.read_snapshot(|db| Self::open_resumed(db, request))
+        db.read_synced(|db| Self::open_resumed(db, request))
     }
 
     /// Everything new since the last call, as frames.
@@ -302,12 +321,11 @@ impl ArchivePublisher {
     /// none), only after a reconnect with [`catching_up`](Self::catching_up),
     /// because the seal moves the watermark past the cursor. A seal leaves the row live when the encoder returns no
     /// segment or one that ends before the row, and deletes it without sealing
-    /// it when the segment starts after it. A `seal` or `seal_capped` the
-    /// encoder refuses stops the writer for every source: the row stays live,
-    /// every `SourceWriter` call that reaches the writer after that returns the
-    /// encoder's error, and the row is removed with
-    /// `ArchiveMut::discard_live_rows` after `Writer::join`. An oversized
-    /// segment on version 1 is removed by evicting it.
+    /// it when the segment starts after it. A `seal` or `seal_capped` whose
+    /// encoder returns an error for the row's stream is deferred: the row stays
+    /// live, `SourceWriter::deferred_seals` counts the attempt, and the row is
+    /// removed with `SourceWriter::discard_live_rows`. An oversized segment on
+    /// version 1 is removed by evicting it.
     pub fn next(&mut self, db: &Archive) -> Result<Vec<Frame>> {
         // A call that fails returns no frames, so it must not move any cursor
         // either: the frames it built for earlier sources, and the index and
@@ -327,7 +345,7 @@ impl ArchivePublisher {
         // takes one: a seal committing between two autocommit reads inserts a
         // segment the first did not see and shadows the rows the second would
         // have returned, and the seam then reads as a hole.
-        db.read_snapshot(|db| {
+        db.read_synced(|db| {
             let mut out = Vec::new();
             let mut records = db.read_sources()?;
             let mut polled_at = None;

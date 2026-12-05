@@ -124,10 +124,12 @@ fn describe_answers_the_whole_archive_in_one_call() {
     assert_eq!(overview.rows(), 8, "sealed and live, everywhere");
     assert_eq!(overview.span(), Some((1, 9)));
     assert!(overview.bytes > 0, "the file has a size");
-    assert_eq!(
-        overview.bytes,
-        overview.pages.pages as u64 * overview.pages.page_size as u64,
-        "the size and the page accounting agree, being one snapshot"
+    let paged = overview.pages.pages as u64 * overview.pages.page_size as u64;
+    assert!(
+        paged >= overview.bytes && paged - overview.bytes < overview.pages.page_size as u64,
+        "the size and the page accounting agree to within a page, being one snapshot: \
+         {} bytes, {paged} in pages",
+        overview.bytes
     );
     assert!(overview.free_bytes() <= overview.bytes);
 
@@ -265,4 +267,47 @@ fn segment_bytes_resolve_lazily_by_path_and_by_shared_connection() {
     ));
     let by_conn = SegmentBytes::shared(shared, id, "a".to_string());
     assert_eq!(by_conn.all(&Tags).unwrap(), full);
+}
+
+/// A segment at `seq = u64::MAX` is written, indexed, reopened and copied
+/// by `snapshot_into` without its number wrapping.
+#[test]
+fn the_largest_seq_round_trips_through_reopen_and_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seq.dendro");
+    let copy = dir.path().join("copy.dendro");
+    let id = {
+        let mut db = ArchiveMut::create(&path).unwrap();
+        let id = db
+            .insert_source(&SourceMeta {
+                labels: BTreeMap::new(),
+                metadata: BTreeMap::new(),
+                clock_anchor_wall_ns: 0,
+            })
+            .unwrap();
+        db.insert_segment(
+            id,
+            "s",
+            u64::MAX,
+            &SegmentMeta {
+                rows: 1,
+                first_ts: 5,
+                last_ts: 5,
+            },
+            b"5",
+        )
+        .unwrap();
+        id
+    };
+    let read = |p: &std::path::Path| {
+        let db = Archive::open(p).unwrap();
+        db.read_segments(id, "s")
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.seq, s.bytes))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(read(&path), vec![(u64::MAX, b"5".to_vec())]);
+    Archive::open(&path).unwrap().snapshot_into(&copy).unwrap();
+    assert_eq!(read(&copy), vec![(u64::MAX, b"5".to_vec())]);
 }

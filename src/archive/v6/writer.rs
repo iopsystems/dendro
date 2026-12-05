@@ -4,12 +4,13 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use super::catalog::Catalog;
 use super::codec::FileId;
-use super::fault::Faults;
+use super::fault::{FaultPoint, Faults};
 use super::index::encode_index;
+use super::io::ReadAt;
 use super::log::{self, Opened};
 use super::ops::{decode_commit, encode_commit, Op};
 use super::record::{
@@ -36,7 +37,11 @@ const REOPENS: usize = 3;
 fn io(what: &Path, doing: &str) -> impl FnOnce(std::io::Error) -> Error {
     let what = what.display().to_string();
     let doing = doing.to_string();
-    move |e| Error::Message(format!("failed to {doing} {what}: {e}"))
+    move |source| Error::Io {
+        what,
+        doing,
+        source,
+    }
 }
 
 /// Refuse a meta larger than a reader accepts ([`MAX_META`]).
@@ -50,23 +55,177 @@ fn check_meta(meta: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn random_bytes<const N: usize>() -> Result<[u8; N]> {
+/// `N` bytes from the OS random source (§2.1).
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     let mut b = [0u8; N];
     getrandom::fill(&mut b)
         .map_err(|e| Error::Message(format!("the OS random source failed: {e}")))?;
     Ok(b)
 }
 
-fn now_ns() -> i64 {
+/// `N` bytes from the browser's or Node.js's `crypto.getRandomValues`,
+/// through getrandom 0.2's `js` backend (the `wasm-js` feature).
+#[cfg(all(target_family = "wasm", target_os = "unknown", feature = "wasm-js"))]
+pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N]> {
+    let mut b = [0u8; N];
+    getrandom_js::getrandom(&mut b)
+        .map_err(|e| Error::Message(format!("crypto.getRandomValues failed: {e}")))?;
+    Ok(b)
+}
+
+/// On `wasm32-unknown-unknown` without the `wasm-js` feature there is no
+/// random source this crate can reach. These bytes come from `RandomState`
+/// keys and a counter. std on that target seeds the keys from the address
+/// of a stack local and of a heap allocation
+/// (`std/src/sys/random/unsupported.rs`), which are the same in every run
+/// of one build that reaches its first `RandomState::new` by the same path.
+/// So the bytes are distinct within a run and the sequence repeats from run
+/// to run: two browser sessions of one build mint the same uuids in the
+/// same order, and their images share `file_uuid`, `lineage_uuid` and
+/// source uuids. A consumer that reopens by lineage would accept one for
+/// the other, and a copy that matches sources by uuid would treat distinct
+/// sources as one. A browser build that writes archives enables `wasm-js`.
+#[cfg(all(
+    target_family = "wasm",
+    target_os = "unknown",
+    not(feature = "wasm-js")
+))]
+pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N]> {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let state = std::collections::hash_map::RandomState::new();
+    let mut b = [0u8; N];
+    for chunk in b.chunks_mut(8) {
+        let mut h = state.build_hasher();
+        h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+        let v = h.finish().to_le_bytes();
+        chunk.copy_from_slice(&v[..chunk.len()]);
+    }
+    Ok(b)
+}
+
+/// The wall clock in nanoseconds since the Unix epoch.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) fn now_ns() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
 }
 
+/// The wall clock from `Date.now()`, at millisecond resolution (the
+/// `wasm-js` feature). `SystemTime::now` panics on this target.
+#[cfg(all(target_family = "wasm", target_os = "unknown", feature = "wasm-js"))]
+pub(crate) fn now_ns() -> i64 {
+    ms_to_ns(js_sys::Date::now())
+}
+
+/// Without the `wasm-js` feature this target has no wall clock this crate
+/// can read (`SystemTime::now` panics, `std/src/sys/time/unsupported.rs`),
+/// so the times a writer stamps (the header's `created_wall_ns`, a
+/// document's `created_wall_ns`) are 0.
+#[cfg(all(
+    target_family = "wasm",
+    target_os = "unknown",
+    not(feature = "wasm-js")
+))]
+pub(crate) fn now_ns() -> i64 {
+    0
+}
+
+/// Milliseconds since the epoch, as `Date.now()` gives them, in
+/// nanoseconds; 0 for a value that is not finite.
+#[cfg_attr(
+    not(all(target_family = "wasm", target_os = "unknown", feature = "wasm-js")),
+    allow(dead_code)
+)]
+fn ms_to_ns(ms: f64) -> i64 {
+    if ms.is_finite() {
+        // `as` saturates at the i64 bounds.
+        (ms.trunc() as i64).saturating_mul(1_000_000)
+    } else {
+        0
+    }
+}
+
+/// `Instant::now`, or `None` on `wasm32-unknown-unknown`, where it panics.
+/// There the writer is in memory and a sync does nothing, so the full-sync
+/// timer has nothing to time.
+fn monotonic_now() -> Option<Instant> {
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    {
+        Some(Instant::now())
+    }
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    {
+        None
+    }
+}
+
+/// Where a writer's records go: a locked file, or a growable buffer for an
+/// in-memory archive (§11.2), which has no lock and no sync.
+#[derive(Debug)]
+pub(crate) enum Media {
+    File(File),
+    Memory(Vec<u8>),
+}
+
+impl Media {
+    fn write_at(&mut self, faults: &Faults, buf: &[u8], offset: u64) -> std::io::Result<()> {
+        match self {
+            Media::File(f) => sys::write_at(f, faults, buf, offset),
+            Media::Memory(v) => {
+                faults.check(FaultPoint::Write)?;
+                let start = usize::try_from(offset).map_err(std::io::Error::other)?;
+                let end = start + buf.len();
+                if v.len() < end {
+                    v.resize(end, 0);
+                }
+                v[start..end].copy_from_slice(buf);
+                Ok(())
+            }
+        }
+    }
+
+    fn sync(&self, faults: &Faults, how: Durability) -> std::io::Result<()> {
+        match self {
+            Media::File(f) => sys::sync(f, faults, how),
+            Media::Memory(_) => Ok(()),
+        }
+    }
+
+    fn truncate(&mut self, faults: &Faults, len: u64) -> std::io::Result<()> {
+        match self {
+            Media::File(f) => sys::truncate(f, faults, len),
+            Media::Memory(v) => {
+                v.truncate(usize::try_from(len).map_err(std::io::Error::other)?);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl ReadAt for Media {
+    fn len_now(&self) -> std::io::Result<u64> {
+        match self {
+            Media::File(f) => f.len_now(),
+            Media::Memory(v) => v.len_now(),
+        }
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        match self {
+            Media::File(f) => f.read_exact_at(buf, offset),
+            Media::Memory(v) => v.read_exact_at(buf, offset),
+        }
+    }
+}
+
 /// A writing handle on a v6 log. It holds the writer lock for its life.
 #[derive(Debug)]
 pub(crate) struct LogWriter {
-    file: File,
+    media: Media,
     path: PathBuf,
     faults: Faults,
     header: HeaderMeta,
@@ -78,12 +237,24 @@ pub(crate) struct LogWriter {
     last_index_len: u64,
     since_index_records: u64,
     since_index_bytes: u64,
-    last_full_sync: Instant,
+    last_full_sync: Option<Instant>,
+    /// Append a sync marker after each commit (§12.1). Set by the store's
+    /// writing handle on a file; off for an in-memory archive, which has no
+    /// sync and no other reader, and in this layer's own tests.
+    sync_markers: bool,
     /// A write or sync failed after `end`: the bytes there are not part of
     /// the log and are truncated before the next append.
     torn_tail: bool,
+    /// The last record is a commit with operations and no sync marker
+    /// follows it: its marker failed, or the file was opened so. With
+    /// `sync_markers`, the next idle sync check writes one
+    /// ([`sync_if_due`](Self::sync_if_due)), and so does the switch that
+    /// turns markers on ([`mark_synced_commits`](Self::mark_synced_commits)).
+    marker_due: bool,
     /// A record was appended after the last full sync.
     unsynced: bool,
+    /// `close` ran: a later `close` writes nothing.
+    closed: bool,
 }
 
 impl LogWriter {
@@ -147,26 +318,8 @@ impl LogWriter {
                 what: tmp.display().to_string(),
             }));
         }
-        let file_uuid: FileId = random_bytes().map_err(early)?;
-        let header = HeaderMeta {
-            format_version: FORMAT_VERSION,
-            file_uuid,
-            rebased_from: None,
-            lineage_uuid: random_bytes().map_err(early)?,
-            created_wall_ns: now_ns(),
-            created_by: format!("dendro {}", env!("CARGO_PKG_VERSION")),
-        };
-        let catalog = Catalog::new(file_uuid);
-        let mut head = MAGIC.to_vec();
-        head.extend(encode(Kind::Header as u8, 0, 0, &header.encode(), &[]));
+        let (header, catalog, head, index) = Self::first_records().map_err(early)?;
         let index_at = head.len() as u64;
-        let index = encode(
-            Kind::Index as u8,
-            1,
-            0,
-            &encode_index(&catalog, index_at),
-            &[],
-        );
         sys::write_at(&file, &faults, &head, 0)
             .map_err(io(tmp, "write"))
             .map_err(early)?;
@@ -186,23 +339,89 @@ impl LogWriter {
         sys::sync_dir(path, &faults)
             .map_err(io(path, "sync the directory of"))
             .map_err(|e| (e, true))?;
-        let end = index_at + index.len() as u64;
-        Ok(LogWriter {
-            file,
+        Ok(Self::fresh(
+            Media::File(file),
+            path,
+            faults,
+            header,
+            catalog,
+            index_at,
+            index.len() as u64,
+        ))
+    }
+
+    /// The magic and header record, and the empty index after them, of a
+    /// new file (§9 step 2), with a new `file_uuid` and `lineage_uuid`.
+    #[allow(clippy::type_complexity)]
+    fn first_records() -> Result<(HeaderMeta, Catalog, Vec<u8>, Vec<u8>)> {
+        let file_uuid: FileId = random_bytes()?;
+        let header = HeaderMeta {
+            format_version: FORMAT_VERSION,
+            file_uuid,
+            rebased_from: None,
+            lineage_uuid: random_bytes()?,
+            created_wall_ns: now_ns(),
+            created_by: format!("dendro {}", env!("CARGO_PKG_VERSION")),
+        };
+        let catalog = Catalog::new(file_uuid);
+        let mut head = MAGIC.to_vec();
+        head.extend(encode(Kind::Header as u8, 0, 0, &header.encode(), &[]));
+        let index_at = head.len() as u64;
+        let index = encode(
+            Kind::Index as u8,
+            1,
+            0,
+            &encode_index(&catalog, index_at),
+            &[],
+        );
+        Ok((header, catalog, head, index))
+    }
+
+    fn fresh(
+        media: Media,
+        path: &Path,
+        faults: Faults,
+        header: HeaderMeta,
+        catalog: Catalog,
+        index_at: u64,
+        index_len: u64,
+    ) -> LogWriter {
+        LogWriter {
+            media,
             path: path.to_path_buf(),
             faults,
             header,
             catalog,
-            end,
+            end: index_at + index_len,
             next_number: 2,
             newest_index: index_at,
-            last_index_len: index.len() as u64,
+            last_index_len: index_len,
             since_index_records: 0,
             since_index_bytes: 0,
-            last_full_sync: Instant::now(),
+            last_full_sync: monotonic_now(),
+            sync_markers: false,
+            marker_due: false,
             unsynced: false,
             torn_tail: false,
-        })
+            closed: false,
+        }
+    }
+
+    /// A new archive in a growable buffer (§11.2): no file, no lock, no
+    /// sync. `name` stands in for a path in errors.
+    pub(crate) fn create_in_memory(name: &str, faults: Faults) -> Result<LogWriter> {
+        let (header, catalog, mut head, index) = Self::first_records()?;
+        let index_at = head.len() as u64;
+        head.extend_from_slice(&index);
+        Ok(Self::fresh(
+            Media::Memory(head),
+            Path::new(name),
+            faults,
+            header,
+            catalog,
+            index_at,
+            index.len() as u64,
+        ))
     }
 
     /// Open the archive at `path` for writing (§8.1): open it read-write,
@@ -236,12 +455,27 @@ impl LogWriter {
                         .into(),
                 });
             }
-            let mut w = Self::from_opened(file, path, faults, opened);
-            let len = std::io::Seek::seek(&mut &w.file, std::io::SeekFrom::End(0))
-                .map_err(io(path, "stat"))?;
+            let mut w = Self::from_opened(Media::File(file), path, faults, opened);
+            let len = w.media.len_now().map_err(io(path, "stat"))?;
             if len > w.end {
+                // Syncs after truncating.
                 w.truncate_tail()?;
+            } else {
+                // The previous writer may have been killed between a
+                // commit's write and its sync. A reader takes every record
+                // that has bytes after it as synced (§12.1), so that record
+                // is made durable before anything is appended after it.
+                w.media
+                    .sync(&w.faults, Durability::Commit)
+                    .map_err(io(path, "sync"))?;
             }
+            // A commit with operations as the last record has no marker after
+            // it: its writer was killed between the sync and the marker, or
+            // the marker failed. Its marker goes in when markers are turned
+            // on, so a publisher can ship it (§2.4).
+            w.marker_due = log::commit_ending_at(&w.media, w.end)
+                .map_err(io(path, "read"))?
+                .is_some_and(|(_, c)| !c.ops.is_empty());
             return Ok(w);
         }
         Err(Error::Message(format!(
@@ -249,9 +483,9 @@ impl LogWriter {
         )))
     }
 
-    fn from_opened(file: File, path: &Path, faults: Faults, o: Opened) -> LogWriter {
+    fn from_opened(media: Media, path: &Path, faults: Faults, o: Opened) -> LogWriter {
         LogWriter {
-            file,
+            media,
             path: path.to_path_buf(),
             faults,
             header: o.header,
@@ -262,17 +496,24 @@ impl LogWriter {
             last_index_len: o.newest_index_len,
             since_index_records: o.since_index_records,
             since_index_bytes: o.since_index_bytes,
-            last_full_sync: Instant::now(),
+            last_full_sync: monotonic_now(),
+            sync_markers: false,
+            marker_due: false,
             // The previous writer may have stopped before a full sync.
             unsynced: true,
             torn_tail: false,
+            closed: false,
         }
     }
 
     /// Remove bytes after the end of the log (§2.4, §8.1) and sync.
     fn truncate_tail(&mut self) -> Result<()> {
-        sys::truncate(&self.file, &self.faults, self.end).map_err(io(&self.path, "truncate"))?;
-        sys::sync(&self.file, &self.faults, Durability::Commit).map_err(io(&self.path, "sync"))?;
+        self.media
+            .truncate(&self.faults, self.end)
+            .map_err(io(&self.path, "truncate"))?;
+        self.media
+            .sync(&self.faults, Durability::Commit)
+            .map_err(io(&self.path, "sync"))?;
         self.torn_tail = false;
         Ok(())
     }
@@ -283,6 +524,25 @@ impl LogWriter {
 
     pub(crate) fn header(&self) -> &HeaderMeta {
         &self.header
+    }
+
+    /// The bytes the records are in, for reading blobs back.
+    pub(crate) fn media(&self) -> &Media {
+        &self.media
+    }
+
+    /// The bytes of an in-memory archive; `None` for a file.
+    pub(crate) fn into_memory(self) -> Option<Vec<u8>> {
+        match self.media {
+            Media::Memory(v) => Some(v),
+            Media::File(_) => None,
+        }
+    }
+
+    /// The path the writer opened or created; the name it was given for an
+    /// in-memory archive.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 
     /// The offset just past the last record.
@@ -301,24 +561,32 @@ impl LogWriter {
         if self.torn_tail {
             self.truncate_tail()?;
         }
-        let how = if self.last_full_sync.elapsed() >= DURABLE_INTERVAL {
+        let how = if self
+            .last_full_sync
+            .is_none_or(|t| t.elapsed() >= DURABLE_INTERVAL)
+        {
             Durability::Full
         } else {
             Durability::Commit
         };
-        let written = sys::write_at(&self.file, &self.faults, record, self.end)
-            .and_then(|()| sys::sync(&self.file, &self.faults, how));
+        let end = self.end;
+        let written = self
+            .media
+            .write_at(&self.faults, record, end)
+            .and_then(|()| self.media.sync(&self.faults, how));
         if let Err(e) = written {
             self.torn_tail = true;
             let _ = self.truncate_tail();
             return Err(io(&self.path, "append to")(e));
         }
         if how == Durability::Full {
-            self.last_full_sync = Instant::now();
+            self.last_full_sync = monotonic_now();
             self.unsynced = false;
         } else {
             self.unsynced = true;
         }
+        // Bytes now follow the record before this one.
+        self.marker_due = false;
         self.end += record.len() as u64;
         self.next_number += 1;
         Ok(())
@@ -352,6 +620,7 @@ impl LogWriter {
         );
         self.append(&record)?;
         self.catalog = staged;
+        self.marker_due = !decoded.ops.is_empty();
         self.since_index_records += 1;
         self.since_index_bytes += record.len() as u64;
         if self.since_index_bytes >= INDEX_EVERY_BYTES.max(4 * self.last_index_len)
@@ -362,17 +631,86 @@ impl LogWriter {
             // commit tries again after truncating what this one left.
             let _ = self.write_index();
         }
+        if self.sync_markers && self.marker_due {
+            self.mark_synced();
+        }
         Ok(())
+    }
+
+    /// Append a sync marker after each later commit (§12.1), on a file, and
+    /// now when the last record is a commit with operations and no marker:
+    /// an open of a file whose writer was killed between a commit's sync
+    /// and its marker. The open synced the file first, so that commit is
+    /// durable. A failure is left for the next idle sync check.
+    pub(crate) fn mark_synced_commits(&mut self) {
+        self.sync_markers = matches!(self.media, Media::File(_));
+        if self.sync_markers && self.marker_due {
+            self.mark_synced();
+        }
+    }
+
+    /// Append a sync marker (§2.4, §12.1): a `Commit` with no operations,
+    /// written without a sync after a commit's sync returned. A reader
+    /// takes a commit as synced only once bytes follow it, so this lets a
+    /// publisher ship the commit without waiting for the next one. Its
+    /// record is 64 bytes. It carries nothing, so it needs no sync of its
+    /// own: lost in a crash, it only delays the commit before it until the
+    /// next record. A failure is not the commit's: the marker is truncated
+    /// away by the next append, as a failed append is, and written again by
+    /// the next [`sync_if_due`](Self::sync_if_due) if no record follows the
+    /// commit by then.
+    fn mark_synced(&mut self) {
+        let (meta, body) = encode_commit::<Vec<u8>>(&[]);
+        let record = encode(
+            Kind::Commit as u8,
+            self.next_number,
+            self.newest_index,
+            &meta,
+            &body,
+        );
+        if self.torn_tail && self.truncate_tail().is_err() {
+            return;
+        }
+        if self
+            .media
+            .write_at(&self.faults, &record, self.end)
+            .is_err()
+        {
+            self.torn_tail = true;
+            let _ = self.truncate_tail();
+            return;
+        }
+        self.unsynced = true;
+        // Counted in bytes but not as a record toward `INDEX_EVERY_RECORDS`,
+        // so markers do not halve the commits between indexes. An open
+        // counts every record after the newest index, markers included,
+        // which brings only the first index after it forward.
+        self.since_index_bytes += record.len() as u64;
+        self.end += record.len() as u64;
+        self.next_number += 1;
+        self.marker_due = false;
     }
 
     /// A full sync when records were appended since the last one and
     /// [`DURABLE_INTERVAL`] has passed (§7). The writer has no thread of its
     /// own; whatever drives it calls this at least that often.
+    ///
+    /// First, a sync marker whose write failed after a commit is written
+    /// again (§2.4), so an idle writer's last commit becomes shippable at
+    /// the next check rather than at its next commit.
     pub(crate) fn sync_if_due(&mut self) -> Result<()> {
-        if self.unsynced && self.last_full_sync.elapsed() >= DURABLE_INTERVAL {
-            sys::sync(&self.file, &self.faults, Durability::Full)
+        if self.sync_markers && self.marker_due {
+            self.mark_synced();
+        }
+        if self.unsynced
+            && self
+                .last_full_sync
+                .is_none_or(|t| t.elapsed() >= DURABLE_INTERVAL)
+        {
+            self.media
+                .sync(&self.faults, Durability::Full)
                 .map_err(io(&self.path, "sync"))?;
-            self.last_full_sync = Instant::now();
+            self.last_full_sync = monotonic_now();
             self.unsynced = false;
         }
         Ok(())
@@ -435,6 +773,16 @@ impl LogWriter {
 
     /// Close cleanly (§4.4): an `Index`, then `Closed`, then a full sync.
     pub(crate) fn close(mut self) -> Result<()> {
+        self.close_in_place()
+    }
+
+    /// [`close`](Self::close) without consuming the handle, for a `Drop`.
+    /// Once it has run, a second call writes nothing.
+    pub(crate) fn close_in_place(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
         self.write_index()?;
         let finished = self.catalog.sources.values().all(|s| s.complete);
         let record = encode(
@@ -445,6 +793,37 @@ impl LogWriter {
             &[],
         );
         self.append(&record)?;
-        sys::sync(&self.file, &self.faults, Durability::Full).map_err(io(&self.path, "sync"))
+        self.media
+            .sync(&self.faults, Durability::Full)
+            .map_err(io(&self.path, "sync"))
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    /// The `wasm-js` clock path's conversion of `Date.now()`, which this
+    /// host can run: whole milliseconds to nanoseconds, the fraction
+    /// dropped, and a value that is not finite as 0 rather than a panic.
+    #[test]
+    fn date_now_milliseconds_convert_to_nanoseconds() {
+        assert_eq!(ms_to_ns(1_700_000_000_123.0), 1_700_000_000_123_000_000);
+        assert_eq!(ms_to_ns(1.9), 1_000_000);
+        assert_eq!(ms_to_ns(f64::NAN), 0);
+        assert_eq!(ms_to_ns(f64::INFINITY), 0);
+        assert_eq!(ms_to_ns(1e300), i64::MAX);
+    }
+
+    /// The writer keeps no `Instant` where it cannot read one; a missing
+    /// reading counts as a full sync being due, which is harmless for the
+    /// in-memory writer that target uses.
+    #[test]
+    fn a_writer_with_no_monotonic_reading_syncs_when_asked() {
+        let mut w = LogWriter::create_in_memory("<m>", Faults::none()).unwrap();
+        w.last_full_sync = None;
+        w.unsynced = true;
+        w.sync_if_due().unwrap();
+        assert!(!w.unsynced);
     }
 }

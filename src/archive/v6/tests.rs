@@ -342,8 +342,9 @@ fn a_failed_append_is_not_in_the_log_and_the_next_one_is() {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
     LogWriter::create(&path, Faults::none()).unwrap();
-    // Open: no counted call. The first commit's write, then its sync.
-    for fault in [Fault::Fail { at: 1 }, Fault::Fail { at: 2 }] {
+    // Open: one counted call, its sync. The first commit's write, then its
+    // sync.
+    for fault in [Fault::Fail { at: 2 }, Fault::Fail { at: 3 }] {
         let mut w = LogWriter::open(&path, Faults::new(fault)).unwrap();
         let before = w.catalog().clone();
         let next = before.next_source_id;
@@ -2502,4 +2503,53 @@ fn a_short_read_after_a_changed_error_attempt_is_evicted() {
     let (res, counts) = log::open_counting(&r, "scripted");
     assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
     assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
+}
+
+// §4.2 "Restarts": a record the newest index lists in `LiveRecords` that
+// does not check, in a file a writer keeps appending to. Each attempt reads
+// a length holding one more record, so the attempts' lengths all differ;
+// the second attempt to restart on the same damaged record reports it as
+// `Corrupt`, naming its offset, rather than `Evicted` at the restart limit.
+#[test]
+fn a_damaged_live_record_in_a_growing_file_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1]),
+    ])
+    .unwrap();
+    let live_at = w.catalog().live_records().into_iter().next().unwrap();
+    w.write_index().unwrap();
+    let mut ends = Vec::new();
+    for ts in 2..8 {
+        w.commit(&[rows(1, 1, &[ts])]).unwrap();
+        ends.push(w.end());
+    }
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[(live_at + HEAD_LEN) as usize] ^= 0x01;
+    // The header's read, then one length per attempt, one record longer
+    // each time.
+    let mut lens = vec![ends[0]];
+    lens.extend(ends.iter().copied());
+    let r = ScriptedLengths {
+        bytes: &bytes,
+        lens,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "growing");
+    match res {
+        Err(Error::Corrupt { detail, .. }) => {
+            assert!(detail.contains(&format!("offset {live_at}")), "{detail}")
+        }
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    assert_eq!(counts.restarts, 2);
 }

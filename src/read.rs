@@ -161,8 +161,7 @@ fn catalog_snapshotted(db: &Archive) -> Result<Vec<SourceCatalog>> {
 /// asking dendro for it, and match with a wildcard arm.
 #[non_exhaustive]
 pub struct Overview {
-    /// The archive's size on disk, as SQLite accounts it. Excludes the
-    /// `-wal` sidecar, which is not part of the artifact.
+    /// The archive file's length in bytes, live records and dead ones.
     pub bytes: u64,
     /// How the archive's pages stand: how many, how many free, how big one is.
     pub pages: crate::archive::PageStats,
@@ -199,9 +198,9 @@ impl Overview {
         ))
     }
 
-    /// How much of the file is on the free list: space eviction released
-    /// that has not gone back to the filesystem. A large fraction means the
-    /// working set shrank — see `writer::reclaim_if_fragmented`.
+    /// How much of the file is on the free list. Always 0 on archive format
+    /// version 6, which has no free list: space that dead records hold stays
+    /// in the file (FORMAT-v6.md §10.3).
     pub fn free_bytes(&self) -> u64 {
         self.pages.free as u64 * self.pages.page_size as u64
     }
@@ -299,11 +298,11 @@ pub struct SourceSegments {
 ///
 /// Two things differ from a mechanical transcription of the catalog:
 ///
-/// * Streams are enumerated with [`Archive::all_streams`], which unions the
-///   `segments` and `wal` tables. Enumerating `segments` alone would miss a
-///   stream still inside its first seal period (16 of 26 in the production
-///   measurement that motivated this container), which is the data the WAL
-///   exists to keep.
+/// * Streams are enumerated with [`Archive::all_streams`], which lists
+///   streams with segments and streams with live rows. Enumerating segments
+///   alone would miss a stream still inside its first seal period (16 of 26
+///   in the production measurement that motivated this container), which is
+///   the data live rows exist to keep.
 /// * Each stream's live WAL tail is materialized into an in-memory parquet
 ///   segment and appended as the NEWEST segment. [`Archive::live_wal`]'s watermark
 ///   (`ts > MAX(last_ts)` of that stream's own segments) is what guarantees the
@@ -485,12 +484,11 @@ pub enum SegmentBytes {
     /// The [`Archive`](Self::AtPath) arm above reopens the file per lazy read, which a
     /// byte-backed archive cannot do — there is no path, and re-deserializing
     /// the image per stream would copy the whole archive once per stream. So
-    /// this arm shares one connection instead. The `Mutex` is what makes that
-    /// legal: `rusqlite::Connection` is `Send` but not `Sync`, and a reader is
-    /// read from several threads on the native probe path.
+    /// this arm shares one handle instead. The `Mutex` is what makes that
+    /// legal: [`Archive`] is `Send` but not `Sync`, and a reader is read from
+    /// several threads on the native probe path.
     Shared {
-        /// The one open connection every stream of this archive fetches
-        /// through.
+        /// The one open handle every stream of this archive fetches through.
         db: Arc<std::sync::Mutex<Archive>>,
         /// The source the stream belongs to.
         source_id: i64,

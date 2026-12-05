@@ -120,7 +120,7 @@ pub enum Frame {
         blob: Vec<u8>,
     },
 
-    /// Live observations, bound for the `wal` table.
+    /// Live observations, written as the copy's live rows.
     Rows {
         /// Which source, by handshake ordinal.
         source: u32,

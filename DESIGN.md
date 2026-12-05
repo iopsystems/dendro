@@ -7,7 +7,23 @@ format was extracted from, on a production fleet. The page-size and
 write-amplification figures are from that repository's journal entry
 `docs/journal/2026-08-12-rez-sqlite-container.md`.
 
+This build writes and opens archive format version 6, one append-only file
+of checksummed records ([docs/FORMAT-v6.md](docs/FORMAT-v6.md)), and refuses
+version 4 and 5 archives (SQLite files) with `Error::NotYetOnV6`. Much of
+this document was written for version 5. Every section that describes
+version 5 opens with a paragraph saying what version 6 does instead; the
+rest of such a section is the version 5 reasoning and measurement, kept
+because the conversion from version 5 is still to come and because v6's
+design answers it.
+
 ## Where dendro sits
+
+On version 6 the memtable is the archive's live rows: `WalRows` operations
+in commit records of the one file (FORMAT-v6.md §5.1). Any process on the
+host reads them by reading the file, and the writer is not involved. A
+reader sees one view per call, not a snapshot held by a database
+(FORMAT-v6.md §12.1). The paragraphs below describe version 5, where the
+memtable was the `wal` table.
 
 dendro is a two-level log-structured merge tree. The `wal` table is the
 memtable and the write-ahead log at once: rows are inserted there, and a
@@ -29,7 +45,22 @@ which is why the seal seam needs one watermark rule and no de-duplication.
 The archive is one file, the same property Fossil gets from using SQLite as
 its repository format.
 
-**What it gives up.** Four costs follow from the design.
+**What it gives up.** Four costs follow from the version 5 design; on
+version 6 they change as follows.
+
+- Cost 1: one writer, enforced by a `flock` on the archive. Readers need no
+  shared memory, but this build reads a live archive only on a local
+  filesystem: the reopen that FORMAT-v6.md §4.2 describes for a network
+  filesystem is not implemented.
+- Cost 2 is unchanged: live rows are opaque bytes until an encoder seals
+  them.
+- Cost 3: a row is written once in its commit record and once more in the
+  segment that seals it. There is no sidecar and no checkpoint copy. Not
+  measured on version 6.
+- Cost 4: a blob is one contiguous byte range in the file, with no overflow
+  pages. Not measured on version 6.
+
+The list below is the version 5 text.
 
 1. **One host, one writer, a local filesystem.** SQLite's WAL mode needs
    shared memory, so the writer and every reader of a live archive must be on
@@ -118,6 +149,12 @@ stream still inside its first seal period is not invisible.
 
 ## Why SQLite
 
+Version 6 does not use SQLite. It keeps the three properties below by other
+means: a commit is one checksummed record, so it lands whole or not at all
+(FORMAT-v6.md §2.4, §6); the catalog is built in memory from the log and an
+index record (§4); and readers read the file beside the writer, with no lock
+and no shared memory (§8, §12.1). This section is the version 5 reasoning.
+
 The container needs three things that a directory or a tar does not give you:
 
 1. **Transactions.** A seal inserts its segments, records a clock
@@ -199,11 +236,17 @@ WAL tail. Nothing de-duplicates that seam, and nothing needs to, because of one
 rule: reads use `live_wal`, which selects `ts > MAX(last_ts)` over that
 stream's *own* segments.
 
-A seal deletes the WAL rows it covers in its own transaction, so the writer
-leaves no row at or below a stream's watermark. An archive written before
-0.8.0 can still hold such rows, and the watermark keeps them out of reads.
+On version 6 a seal raises the stream's floor to the segment's `last_ts` in
+the same commit record, which retires the live rows at or below it
+(FORMAT-v6.md §5.1). On version 5 a seal deleted the WAL rows it covered in
+its own transaction; an archive written before 0.8.0 can still hold such
+rows, and the watermark keeps them out of reads.
 
 ## How many files an archive is
+
+On version 6, one in every state: there is no sidecar and no lock file. The
+writer holds a `flock` on the archive itself, and a reader takes no lock and
+writes nothing (FORMAT-v6.md §8). The rest of this section is version 5.
 
 One, once a finished archive is closed, plus the empty `-lock` file that any
 write open leaves beside it. Three while anyone has it open, plus `-lock`. The
@@ -298,6 +341,11 @@ cannot write is not handed out.
 
 ## Staleness of a copy
 
+On version 6 there is no sidecar to miss: a copy of the file of a writer
+that is not running is the log up to the last whole record, and
+`Archive::snapshot_into` copies a live archive (FORMAT-v6.md §11). The rest
+of this section is version 5.
+
 SQLite commits into the `-wal` sidecar, so a plain `cp` of just the archive
 silently ends early, sometimes very early. Two mechanisms bound this, and they
 answer different questions:
@@ -324,6 +372,15 @@ through the sidecar without pausing the writer.
 
 ## What a row costs to write
 
+This section measures version 5. On version 6 a row is written once in a
+commit record and once in its segment. Each commit is followed by a data
+sync and, unless an index follows it, a 64-byte sync marker written without
+a sync (FORMAT-v6.md §2.4). A
+full sync runs at most once per `DURABLE_INTERVAL` (10 s), when a record was
+appended since the last one; an idle writer checks for a due one every
+`CHECKPOINT_INTERVAL`, so the worst case is about 20 s at the default
+(FORMAT-v6.md §7). Version 6's cost per row has not been measured.
+
 Measured in the page-size sweep, on the mixed workload the container was tuned
 for: 26 streams, 1,925 bytes per row, one commit per tick, seals staggered,
 each prune in a commit of its own after its seal, averaged over 2,500 ticks.
@@ -346,6 +403,13 @@ and 73% to 80% of the apparent large-page gain came from those knobs alone.
 
 ## Retention
 
+On version 6, eviction is a commit record that removes segments and rows
+from the catalog; their bytes stay in the file. Space comes back only by
+punching dead records (FORMAT-v6.md §10.3), which this build does not do, so
+the file does not shrink under retention and grows with every byte written.
+There is no free list, `auto_vacuum` or reclaim. The rest of this section is
+version 5.
+
 `evict_before` drops the segments wholly older than a cutoff and the WAL rows
 before it that a segment covers, and keeps live rows (FORMAT.md §3.3). A
 stream that goes longer without sealing than the retention window (the span
@@ -364,6 +428,10 @@ details make a rolling buffer of bounded size work:
   file, that is, only when the working set shrank.
 
 ## One writing connection
+
+On version 6 a second writer is refused at open with `Error::InUse`, since
+the first holds a `flock` on the archive; nothing stalls. The reasoning
+below for routing every mutation through the writer thread still holds.
 
 Every mutation goes through the writer thread's channel, including ones a
 caller could in principle perform itself. A second writing connection stalls
@@ -434,11 +502,12 @@ Neither choice affects read speed. Query time tracks segment *count*, which is
 
 | version | written by | notes |
 |---|---|---|
-| 5 | dendro | Current. Archive documents and the `segment_indexes` table. |
-| 4 | dendro | Read, and written in place without adding any schema-5 structure (FORMAT.md §8). |
+| 6 | dendro | Current. One append-only file of checksummed records; the version is in the header record (FORMAT-v6.md §2.3). |
+| 5 | dendro | SQLite. Archive documents and the `segment_indexes` table. Refused with `Error::NotYetOnV6` until the conversion lands. |
+| 4 | dendro | SQLite. Refused with `Error::NotYetOnV6`, as version 5. |
 | 1 to 3 | rezolus `.rez` | Not read. rezolus upgrades a `.rez` recording to a dendro archive. |
 
-An archive is stamped in its SQLite header at creation: `application_id` is
+A version 4 or 5 archive is stamped in its SQLite header at creation: `application_id` is
 `0x6465_6e64` (`dend`) and `user_version` is the schema version, so
 `archive::sniff` classifies a file from its first 100 bytes without opening
 it, and every open refuses anything else as `Error::NotAnArchive`: a file
@@ -458,8 +527,9 @@ dendro archive through `ArchiveMut::create` and a transaction, which is the
 same operation as any other assembly. Keeping that path out of dendro is
 what makes "is this file mine" a header comparison rather than a guess.
 
-Every source carries a `uuid`, minted at insert from SQLite's own
-`randomblob` (so the reader build needs no random source) and carried
+Every source carries a `uuid`, minted at insert (on version 6 from the OS
+random source, FORMAT-v6.md §2.1; on version 5 from SQLite's
+`randomblob`) and carried
 verbatim by every copy. Labels are a source's *name*; the uuid is its
 identity, and an archive holds at most one source per uuid: a copy of a
 source the destination holds is refused, and `rewrite::shared_sources` is how

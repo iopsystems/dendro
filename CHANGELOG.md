@@ -33,11 +33,124 @@ cannot reach a failed release any other way.
 
 ## [Unreleased]
 
+### Changed
+
+- Archives are format version 6 (`docs/FORMAT-v6.md`): one append-only
+  file of checksummed records, with no `-wal`, `-shm` or `-lock` beside it
+  in any state. Every create writes version 6 and every open reads it. A
+  version 4 or 5 archive, which earlier releases opened, is refused by
+  every open with `Error::NotYetOnV6`, so `Error::SchemaTooOld` (a document
+  written into a version 4 archive) is no longer returned.
+  `Error::UnsupportedSchema` is returned for a stamped version other than
+  4, 5 or 6. No release before this one reads a version 6 file.
+- A failed write, sync, truncate or lock of the archive is `Error::Io`;
+  before it was `Error::Sqlite`. `Error::sqlite_code` is `None` for every
+  error a version 6 archive produces. A failure to read an archive is
+  `Error::Message`.
+- A reader reads the file the writer writes, so it can see a commit before
+  the writer's sync returns. When the write lands and the sync fails, the
+  writer reports the commit as failed, and the commit disappears from the
+  reader's next view once the writer truncates it (FORMAT-v6.md §12.1).
+- `ArchivePublisher` ships only commits whose writer sync returned
+  success, from a view that leaves out a last commit with operations
+  unless the file, read after the commit, is longer and still holds that
+  commit at its offset (FORMAT-v6.md §2.4, §12.1). After each commit's
+  sync the writer appends a 64-byte empty commit, without a sync, so the
+  newest commit ships without waiting for another. `Writer::open` and
+  `ArchiveMut::open` sync the file once before appending, and write that
+  marker when the last commit lacks one; a failed sync at open fails the
+  open. A marker whose write failed is written again by the writer's next
+  periodic sync check (`CHECKPOINT_INTERVAL`). A writer killed between a
+  commit's sync and its marker holds that commit back from publishers
+  until a writer opens the file. A publisher over `Archive::open_bytes`
+  ships every commit.
+- Each public read answers from one view of the file, refreshed once when
+  it is called. A read outside `read_snapshot` returns `Error::Evicted`
+  only when the writer removed a record the read needed (after a failed
+  write or sync) between the refresh and the read; before, a read never
+  returned it. A blob that fails its CRC is `Error::Corrupt` inside and
+  outside `read_snapshot`, and in `snapshot_into` (FORMAT-v6.md §12.3).
+- The archive file does not shrink under retention, discards or
+  compaction: dead records stay in the file, which grows with every byte
+  written. `rewrite::compact` merges segments but reclaims no space.
+- `Writer::create_checkpointing_every`, `Writer::open_checkpointing_every`
+  and `writer::CHECKPOINT_INTERVAL` set how often an idle writer checks for
+  a due full sync (`F_FULLFSYNC` on macOS). A full sync runs at most once
+  per 10 s; every commit has its own data sync. Before, they set SQLite's
+  WAL checkpoint cadence. `RECLAIM_AT_CLOSE_BUDGET`,
+  `writer::reclaim_if_fragmented` and `should_reclaim` have no effect.
+- `Evicted::wal_rows` and `read::Overview::free_bytes` are always 0.
+- `Archive::verify` with `Depth::Quick` checks every blob a read can return
+  against its CRC and the records from the newest index on; `Depth::Full`
+  also checks every record from the header on.
+- New `wasm-js` feature, off by default: on `wasm32-unknown-unknown`,
+  file and source uuids come from `crypto.getRandomValues` and wall-clock
+  times from `Date.now()`, through wasm-bindgen, with no `RUSTFLAGS`. A
+  browser build that writes archives (`ArchiveMut::create_in_memory`,
+  `serialize`) enables it. Without it on that target, `create_in_memory`
+  and `serialize` work, uuids (including `Archive::mint_uuid`'s) repeat
+  between runs of one build, and the header's and documents'
+  `created_wall_ns` and the publisher's `SourceUpdate` `ts` are 0
+  (FORMAT-v6.md §12.4). It has no effect on other targets.
+- A reader takes no lock and writes nothing, so a writer can open an
+  archive that is being read. A second writer is still refused with
+  `Error::InUse`.
+- `Archive::read_wal` returns live rows only (FORMAT-v6.md §5.1).
+- A read given a source id outside `0..=4294967295` (`u32`), which no
+  version 6 archive can hold, returns `Error::Message` naming the range;
+  before, it returned nothing.
+- `Archive::page_stats` reports the file's length in 4096-byte pages, with
+  `free` always 0. Retention and compaction do not shrink the file in this
+  release.
+- `Archive::vacuum_into` writes a version 6 copy, the same as
+  `snapshot_into`.
+- `Writer::wal_tick` refuses a tick naming a source the archive does not
+  hold, with an error naming it, and writes nothing in that tick. A tick
+  now commits for every source in it or for none; before, a tick whose
+  commit failed was retried one source at a time.
+- An encoder that returns `Err` during a seal defers that stream's seal,
+  and the other streams in the batch seal. Before, it stopped the writer.
+  A panicking encoder still stops it. Deferral has no cap: each later seal
+  of the stream re-encodes all its live rows, which keep growing until the
+  encoder accepts them; `SourceWriter::deferred_seals` counts the deferrals.
+- A clock offset or caller rows committing between failed ticks no longer
+  resets the run of dropped ticks that stops the writer at 30.
+- The writer retries a retention pass whose write fails, as it retries a
+  tick or a seal.
+- A write open on read-only media is `Error::ReadOnly(ReadOnly::Media)`.
+- `Writer::add_source` and `Writer::resume_source` each write one commit.
+- `getrandom` and `libc` are dependencies of the `archive` feature.
+
 ### Added
 
 - `Error::Corrupt`, `Error::UnsupportedFeature` and `Error::Evicted`, the
-  errors of archive format version 6 (`docs/FORMAT-v6.md`). No operation
-  returns them yet. `Error::is_retryable` is true for `Evicted`.
+  errors of archive format version 6. `Error::is_retryable` is true for
+  `Evicted`.
+- `Error::NotYetOnV6`, for an operation this build does not do on version 6
+  yet, and `Error::Io`, a failed file operation, retryable unless its kind
+  is `PermissionDenied`, `ReadOnlyFilesystem`, `Unsupported` or `NotFound`.
+- `Archive::lineage_uuid`, `Archive::file_uuid`, `Archive::refresh`,
+  `Archive::snapshot_into` and `Archive::stream_bound`.
+- `SourceWriter::dropped_ticks`, the ticks dropped after their commit
+  failed, and `SourceWriter::deferred_seals`, per stream the seals deferred
+  since it last sealed.
+- A panic in a `StreamFilter` or `CallerRowFloorFn` is returned by the
+  retention or discard call as an error naming the panic; before, it ended
+  the writer thread.
+- A seal batch that names a stream twice seals it once; before, it stopped
+  the writer.
+- Behind `test-support`: `archive::Faults`, which fails or crashes the
+  archive's file operations at a chosen call, with
+  `ArchiveMut::create_with_faults`, `ArchiveMut::open_with_faults`,
+  `Writer::create_with_faults` and `Writer::open_with_faults`.
+
+### Removed
+
+- `Writer::create_with_busy_timeout` and `ArchiveMut::set_busy_timeout`
+  (use `Writer::create_with_faults` to test failing writes),
+  `ArchiveMut::checkpoint_passive`, `ArchiveMut::ensure_heartbeat_columns`,
+  `ArchiveMut::incremental_vacuum` and `archive::PAGE_SIZE`. Each is a
+  SQLite operation or constant a version 6 archive does not have.
 
 ## [0.8.3] - 2026-11-24
 

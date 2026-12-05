@@ -63,16 +63,16 @@ fn a_healthy_archive_is_sound_and_counted() {
     }
 }
 
-/// The finding worth having: rows the watermark shadows. A current writer
-/// drops such an append, but an archive written before it did is carrying
-/// space spent on rows nothing can read, and nothing said so.
+/// Rows a segment covers are not live (FORMAT-v6.md §5.1): the segment's
+/// commit retires them, so the archive holds no row a read cannot reach,
+/// and verify counts only the live row.
 #[test]
-fn wal_rows_no_read_path_can_reach_are_reported() {
+fn rows_a_segment_covers_are_retired_and_the_archive_is_sound() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v.dendro");
     let mut db = ArchiveMut::create(&path).unwrap();
     let id = db.insert_source(&meta()).unwrap();
-    // Rows at 1 and 2, then a segment sealing through 2: both are shadowed.
+    // Rows at 1 and 2, then a segment sealing through 2.
     db.insert_wal_rows(id, &[row(1), row(2), row(9)]).unwrap();
     db.insert_segment(
         id,
@@ -87,35 +87,28 @@ fn wal_rows_no_read_path_can_reach_are_reported() {
     )
     .unwrap();
 
-    let report = db.verify(Depth::Quick).unwrap();
-    assert_eq!(
-        report.problems,
-        vec![Problem::UnreadableWalRows {
-            source_id: id,
-            stream: "s".to_string(),
-            rows: 2,
-        }]
-    );
-    assert_eq!(report.wal_rows, 3, "all three are stored; only one is live");
-    assert!(report.problems[0]
-        .to_string()
-        .contains("no read path can reach"));
-
-    // Pruning them is what fixes it, and verify then says so.
-    db.prune_wal(id, "s", 2).unwrap();
-    assert!(db.verify(Depth::Quick).unwrap().is_sound());
+    for depth in [Depth::Quick, Depth::Full] {
+        let report = db.verify(depth).unwrap();
+        assert!(report.is_sound(), "{:?}", report.problems);
+        assert_eq!(report.wal_rows, 1, "only the row at 9 is live");
+    }
+    assert_eq!(db.live_wal(id, "s").unwrap().len(), 1);
 }
 
-/// A segment whose catalog entry contradicts itself. Not reachable through
-/// the writer, which validates the encoder; reachable by hand, and by a
-/// future bug, which is what the check is for.
+/// A segment whose catalog facts contradict themselves. One running
+/// backwards is refused when it is inserted (FORMAT-v6.md §5.2), and
+/// nothing is written; one claiming no rows is valid in the format and
+/// reported by verify. Not reachable through the writer, which validates
+/// the encoder; reachable by hand, and by a future bug, which is what the
+/// check is for.
 #[test]
-fn a_self_contradicting_segment_is_reported() {
+fn a_self_contradicting_segment_is_refused_or_reported() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v.dendro");
     let mut db = ArchiveMut::create(&path).unwrap();
     let id = db.insert_source(&meta()).unwrap();
-    db.insert_segment(
+    let before = db.archive_bytes().unwrap();
+    let backwards = db.insert_segment(
         id,
         "backwards",
         0,
@@ -125,8 +118,10 @@ fn a_self_contradicting_segment_is_reported() {
             last_ts: 1,
         },
         b"x",
-    )
-    .unwrap();
+    );
+    assert!(backwards.is_err(), "{backwards:?}");
+    assert_eq!(db.archive_bytes().unwrap(), before);
+
     db.insert_segment(
         id,
         "empty",
@@ -139,28 +134,22 @@ fn a_self_contradicting_segment_is_reported() {
         b"x",
     )
     .unwrap();
-
-    let report = db.verify(Depth::Quick).unwrap();
-    assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
-    let text: Vec<String> = report.problems.iter().map(|p| p.to_string()).collect();
-    assert!(
-        text.iter().any(|t| t.contains("runs backwards")),
-        "{text:?}"
-    );
-    assert!(
-        text.iter().any(|t| t.contains("claims no rows")),
-        "{text:?}"
-    );
+    for depth in [Depth::Quick, Depth::Full] {
+        let report = db.verify(depth).unwrap();
+        assert!(
+            matches!(
+                report.problems.as_slice(),
+                [Problem::Segment { stream, seq: 0, detail, .. }]
+                    if stream == "empty" && detail.contains("no rows")
+            ),
+            "{depth:?}: {:?}",
+            report.problems
+        );
+    }
 }
 
-/// Damage to the file itself is SQLite's to find, and both depths find it.
-///
-/// Worth pinning at both, because it is easy to assume otherwise — this test
-/// was first written asserting the quick pass would MISS a scribbled page,
-/// and it failed, which is the useful kind of failure. `quick_check` walks
-/// the whole database too; what it skips is cross-checking index entries
-/// against table rows, not reading pages. So the depth parameter buys index
-/// consistency, and for bit-rot the cheap pass is very nearly as good.
+/// Damage inside a blob is found at either depth: both check every blob a
+/// read can return against its CRC (FORMAT-v6.md §12.5).
 #[test]
 fn damage_inside_the_file_is_found_at_either_depth() {
     let dir = tempfile::tempdir().unwrap();
@@ -183,7 +172,6 @@ fn damage_inside_the_file_is_found_at_either_depth() {
             )
             .unwrap();
         }
-        db.checkpoint_passive().unwrap();
     }
 
     // Scribble over the middle of the file, well past page 1.
@@ -195,33 +183,25 @@ fn damage_inside_the_file_is_found_at_either_depth() {
     std::fs::write(&path, &bytes).unwrap();
 
     let db = Archive::open(&path).unwrap();
-    let report = db.verify(Depth::Full).unwrap();
-    assert!(
-        report
-            .problems
-            .iter()
-            .any(|p| matches!(p, Problem::Corrupt(_))),
-        "the deep check must notice a scribbled page: {:?}",
-        report.problems
-    );
-    let quick = db.verify(Depth::Quick).unwrap();
-    assert!(
-        quick
-            .problems
-            .iter()
-            .any(|p| matches!(p, Problem::Corrupt(_))),
-        "the cheap pass walks the database too, and must not miss this: {:?}",
-        quick.problems
-    );
+    for depth in [Depth::Quick, Depth::Full] {
+        let report = db.verify(depth).unwrap();
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| matches!(p, Problem::Corrupt(m) if m.contains("does not match its CRC"))),
+            "{depth:?} must notice a scribbled blob: {:?}",
+            report.problems
+        );
+    }
 }
 
 /// Damage anywhere in the file is a finding, never an `Err`.
 ///
-/// SQLite's integrity check can itself run into the damage it is walking and
-/// fail partway with `SQLITE_CORRUPT`, depending on which page is hit; that
-/// used to escape `verify` as an `Err` instead of a `Problem::Corrupt`. Which
-/// page does it depends on the file's layout, so rather than one scribble this
-/// sweeps a damaged page across the file.
+/// A check can run into the damage it is walking and fail partway; that
+/// must be reported as a `Problem::Corrupt`, not escape as an `Err`. Which
+/// record a scribble hits depends on the file's layout, so rather than one
+/// scribble this sweeps a damaged page across the file.
 #[test]
 fn damage_on_any_page_is_reported_not_returned_as_an_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -243,7 +223,6 @@ fn damage_on_any_page_is_reported_not_returned_as_an_error() {
             )
             .unwrap();
         }
-        db.checkpoint_passive().unwrap();
     }
     let bytes = std::fs::read(&clean).unwrap();
     let pages = bytes.len() / 4096;
@@ -265,4 +244,70 @@ fn damage_on_any_page_is_reported_not_returned_as_an_error() {
             }
         }
     }
+}
+
+/// `verify` on a reader while a writer appends describes the reader's view
+/// and reports no problem, outside `read_snapshot` and inside it, where the
+/// writer commits between the snapshot's refresh and the check.
+#[test]
+fn verify_under_an_appending_writer_reports_nothing() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let commits = Arc::new(AtomicI64::new(0));
+    let writer = {
+        let (stop, commits) = (Arc::clone(&stop), Arc::clone(&commits));
+        std::thread::spawn(move || {
+            let mut ts: i64 = 0;
+            while !stop.load(Ordering::Relaxed) {
+                db.insert_wal_rows(id, &[row(ts)]).unwrap();
+                ts += 1;
+                commits.store(ts, Ordering::Relaxed);
+            }
+        })
+    };
+    let reader = Archive::open(&path).unwrap();
+    let start = std::time::Instant::now();
+    let mut problems = Vec::new();
+    let mut calls = 0;
+    let mut snapshot_saw_a_commit = 0;
+    while calls < 400 && start.elapsed() < std::time::Duration::from_secs(20) {
+        for depth in [Depth::Quick, Depth::Full] {
+            problems.extend(reader.verify(depth).unwrap().problems);
+            let (before, report) = reader
+                .read_snapshot(|r| {
+                    let before = commits.load(Ordering::Relaxed);
+                    // Let the writer commit after the snapshot's refresh.
+                    while commits.load(Ordering::Relaxed) == before
+                        && start.elapsed() < std::time::Duration::from_secs(20)
+                    {
+                        std::thread::yield_now();
+                    }
+                    Ok((before, r.verify(depth)?))
+                })
+                .unwrap();
+            if commits.load(Ordering::Relaxed) > before {
+                snapshot_saw_a_commit += 1;
+            }
+            problems.extend(report.problems);
+            calls += 2;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    assert!(
+        snapshot_saw_a_commit > 0,
+        "no commit landed inside a snapshot"
+    );
+    assert!(
+        problems.is_empty(),
+        "{} problems in {calls} calls: {:?}",
+        problems.len(),
+        &problems[..problems.len().min(3)]
+    );
 }

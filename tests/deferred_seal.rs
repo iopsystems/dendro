@@ -7,14 +7,14 @@
 //! to decode (a schema stated at a segment's start).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use dendro::archive::{Archive, Evicted, SourceMeta, WalRow};
+use dendro::archive::{Archive, Evicted, Faults, SourceMeta, WalRow};
 use dendro::segment::{EncodeContext, EncodeResult, Segment, SegmentEncoder};
 use dendro::writer::{SourceWriter, Writer};
 
@@ -95,20 +95,15 @@ impl SegmentEncoder for Anchored {
     }
 }
 
-/// Take the write lock from a second connection, return once it is held,
-/// and release it when `release` yields.
-fn hold_lock(path: &Path, release: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
-    let path: PathBuf = path.to_path_buf();
-    let (locked_tx, locked_rx) = channel();
-    let holder = std::thread::spawn(move || {
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-        locked_tx.send(()).unwrap();
+/// Fail every write the archive makes from now on, and stop failing them
+/// when `release` yields.
+fn fail_until(faults: &Faults, release: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
+    faults.fail_from_next();
+    let faults = faults.clone();
+    std::thread::spawn(move || {
         release();
-        conn.execute_batch("COMMIT").unwrap();
-    });
-    locked_rx.recv().unwrap();
-    holder
+        faults.clear();
+    })
 }
 
 /// Each segment of `s` as `(first_ts, last_ts)`, and its bytes.
@@ -135,19 +130,15 @@ fn wal_rows(path: &Path) -> i64 {
     wal_rows_of(path, "s")
 }
 
+/// The live rows of `stream` of the archive's one source.
 fn wal_rows_of(path: &Path, stream: &str) -> i64 {
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .query_row(
-            "SELECT COUNT(*) FROM wal WHERE stream = ?1",
-            [stream],
-            |r| r.get(0),
-        )
-        .unwrap()
+    let db = Archive::open(path).unwrap();
+    let id = db.read_sources().unwrap()[0].id;
+    db.read_wal(id, stream).unwrap().len() as i64
 }
 
-/// A seal deferred by another connection's lock, then a retention pass
-/// after the lock clears: the pass seals the stream first, so the anchor
+/// A seal deferred by failing writes, then a retention pass after the
+/// writes succeed again: the pass seals the stream first, so the anchor
 /// at 1000 is in a segment and the rows after the cutoff decode. Before,
 /// the pass deleted the live rows at 1000 and 2000 and the next seal of
 /// 3000 decoded nothing.
@@ -155,13 +146,9 @@ fn wal_rows_of(path: &Path, stream: &str) -> i64 {
 fn eviction_seals_a_deferred_stream_first() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("deferred.dendro");
-    let mut archive = Writer::create_with_busy_timeout(
-        &path,
-        Box::new(Anchored::new(None)),
-        Duration::from_secs(10),
-        Duration::from_millis(20),
-    )
-    .unwrap();
+    let faults = Faults::new();
+    let mut archive =
+        Writer::create_with_faults(&path, Box::new(Anchored::new(None)), &faults).unwrap();
     let mut w = archive.add_source(source()).unwrap();
     let id = w.source_id();
     for ts in 1..=3 {
@@ -169,10 +156,10 @@ fn eviction_seals_a_deferred_stream_first() {
     }
     w.sync().unwrap();
 
-    let holder = hold_lock(&path, || std::thread::sleep(Duration::from_millis(1_500)));
+    faults.fail_from_next();
     w.seal(vec!["s".to_string()]).unwrap();
     w.sync().unwrap();
-    holder.join().unwrap();
+    faults.clear();
     assert_eq!(segments(&path, id).0, [], "the seal was deferred");
 
     let evicted = w.evict_before(2_500).unwrap();
@@ -232,23 +219,18 @@ fn an_encoder_failure_in_the_retry_is_not_retried_at_the_next_pass() {
     // retried and fail again rather than seal.
     encoder.fail_from = Some((5, "s"));
     let calls = Arc::clone(&encoder.count);
-    let mut archive = Writer::create_with_busy_timeout(
-        &path,
-        Box::new(encoder),
-        Duration::from_secs(10),
-        Duration::from_millis(20),
-    )
-    .unwrap();
+    let faults = Faults::new();
+    let mut archive = Writer::create_with_faults(&path, Box::new(encoder), &faults).unwrap();
     let mut w = archive.add_source(source()).unwrap();
     for ts in 1..=3 {
         w.wal(vec![row(ts * 1_000, ts == 1)]).unwrap();
     }
     w.sync().unwrap();
 
-    let holder = hold_lock(&path, || std::thread::sleep(Duration::from_millis(1_500)));
+    faults.fail_from_next();
     w.seal(vec!["s".to_string()]).unwrap();
     w.sync().unwrap();
-    holder.join().unwrap();
+    faults.clear();
 
     let evicted = w.evict_before(2_500).unwrap();
     assert_eq!(evicted.kept_live_rows, 2, "{evicted:?}");
@@ -280,13 +262,8 @@ fn an_encoder_failure_in_one_stream_does_not_hold_another() {
     let path = dir.path().join("two.dendro");
     let mut encoder = Anchored::new(None);
     encoder.fail_from = Some((9, "s"));
-    let mut archive = Writer::create_with_busy_timeout(
-        &path,
-        Box::new(encoder),
-        Duration::from_secs(10),
-        Duration::from_millis(20),
-    )
-    .unwrap();
+    let faults = Faults::new();
+    let mut archive = Writer::create_with_faults(&path, Box::new(encoder), &faults).unwrap();
     let mut w = archive.add_source(source()).unwrap();
     let id = w.source_id();
     for ts in 1..=3 {
@@ -298,10 +275,10 @@ fn an_encoder_failure_in_one_stream_does_not_hold_another() {
     }
     w.sync().unwrap();
 
-    let holder = hold_lock(&path, || std::thread::sleep(Duration::from_millis(1_500)));
+    faults.fail_from_next();
     w.seal(vec!["s".to_string(), "t".to_string()]).unwrap();
     w.sync().unwrap();
-    holder.join().unwrap();
+    faults.clear();
 
     let evicted = w.evict_before(2_500).unwrap();
     assert_eq!(
@@ -318,17 +295,17 @@ fn an_encoder_failure_in_one_stream_does_not_hold_another() {
     archive.join().unwrap();
 }
 
-/// The retry before the pass also fails, and the lock clears only after
-/// it: the pass still evicts the stream's segment before the cutoff and
-/// keeps its live rows, which seal whole with the next seal.
+/// The retry before the pass also fails, and writes succeed again only
+/// after it: the pass still evicts the stream's segment before the cutoff
+/// and keeps its live rows, which seal whole with the next seal.
 ///
-/// The lock is released between the retry's last attempt and the pass. The
-/// encoder runs once per attempt, before the attempt's transaction, so the
-/// ninth call (one for the first seal, four attempts for the deferred seal,
-/// four for the retry) starts the last attempt; it waits out the 400 ms
-/// busy timeout and fails, and the pass that follows waits up to another
-/// 400 ms. Releasing 600 ms after the ninth call lands in the middle of the
-/// pass's wait.
+/// The writes start succeeding between the retry's last attempt and the
+/// end of the pass's retries. The encoder runs once per attempt, before the
+/// attempt's commit, so the ninth call (one for the first seal, four
+/// attempts for the deferred seal, four for the retry) starts the last
+/// attempt, whose commit fails at once. The pass that follows retries for
+/// 10 + 50 + 250 ms, so clearing the fault 150 ms after the ninth call
+/// lands inside the pass's retries.
 #[test]
 fn eviction_keeps_the_live_rows_of_a_stream_whose_seal_still_cannot_commit() {
     still_deferred(|w, cutoff| w.evict_before(cutoff).unwrap(), true);
@@ -366,13 +343,10 @@ fn still_deferred(evict: fn(&mut SourceWriter, i64) -> Evicted, named: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("deferred.dendro");
     let (calls_tx, calls_rx): (Sender<usize>, Receiver<usize>) = channel();
-    let mut archive = Writer::create_with_busy_timeout(
-        &path,
-        Box::new(Anchored::new(Some(calls_tx))),
-        Duration::from_secs(10),
-        Duration::from_millis(400),
-    )
-    .unwrap();
+    let faults = Faults::new();
+    let mut archive =
+        Writer::create_with_faults(&path, Box::new(Anchored::new(Some(calls_tx))), &faults)
+            .unwrap();
     let mut w = archive.add_source(source()).unwrap();
     let id = w.source_id();
     w.wal(vec![row(100, true)]).unwrap();
@@ -384,9 +358,9 @@ fn still_deferred(evict: fn(&mut SourceWriter, i64) -> Evicted, named: bool) {
     w.sync().unwrap();
     assert_eq!(segments(&path, id).0, [(100, 200)]);
 
-    let holder = hold_lock(&path, move || {
+    let holder = fail_until(&faults, move || {
         while calls_rx.recv().unwrap() < 9 {}
-        std::thread::sleep(Duration::from_millis(600));
+        std::thread::sleep(Duration::from_millis(150));
     });
     w.seal(vec!["s".to_string()]).unwrap();
     let evicted = evict(&mut w, 2_500);
@@ -410,12 +384,11 @@ fn still_deferred(evict: fn(&mut SourceWriter, i64) -> Evicted, named: bool) {
     }
 }
 
-/// Two streams deferred, and the retry of the first fails on the lock:
-/// the second is not tried, so a pass costs one retry
-/// schedule however many streams are deferred. Calls 1 to 8 are the
-/// deferred seal's four attempts at both streams and 9 to 12 the retry of
-/// `s`; the lock is released 600 ms after call 12, inside the pass's wait,
-/// as in [`still_deferred`].
+/// Two streams deferred, and the retry of the first fails on its writes:
+/// the second is not tried, so a pass costs one retry schedule however many
+/// streams are deferred. Calls 1 to 8 are the deferred seal's four attempts
+/// at both streams and 9 to 12 the retry of `s`; the fault clears 150 ms
+/// after call 12, inside the pass's retries, as in [`still_deferred`].
 #[test]
 fn after_one_retry_fails_the_rest_are_not_tried() {
     let dir = tempfile::tempdir().unwrap();
@@ -423,13 +396,8 @@ fn after_one_retry_fails_the_rest_are_not_tried() {
     let (calls_tx, calls_rx): (Sender<usize>, Receiver<usize>) = channel();
     let encoder = Anchored::new(Some(calls_tx));
     let calls = Arc::clone(&encoder.count);
-    let mut archive = Writer::create_with_busy_timeout(
-        &path,
-        Box::new(encoder),
-        Duration::from_secs(10),
-        Duration::from_millis(400),
-    )
-    .unwrap();
+    let faults = Faults::new();
+    let mut archive = Writer::create_with_faults(&path, Box::new(encoder), &faults).unwrap();
     let mut w = archive.add_source(source()).unwrap();
     for ts in 1..=3 {
         w.wal(vec![
@@ -440,9 +408,9 @@ fn after_one_retry_fails_the_rest_are_not_tried() {
     }
     w.sync().unwrap();
 
-    let holder = hold_lock(&path, move || {
+    let holder = fail_until(&faults, move || {
         while calls_rx.recv().unwrap() < 12 {}
-        std::thread::sleep(Duration::from_millis(600));
+        std::thread::sleep(Duration::from_millis(150));
     });
     w.seal(vec!["s".to_string(), "t".to_string()]).unwrap();
     let evicted = w.evict_before(2_500).unwrap();

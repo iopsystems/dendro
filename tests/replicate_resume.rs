@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use dendro::archive::{Archive, ArchiveMut, SegmentMeta, SourceMeta, WalRow};
+use dendro::archive::{Archive, ArchiveMut, Faults, SegmentMeta, SourceMeta, WalRow};
 use dendro::replicate::wire::{FrameReader, FrameWriter, PROTOCOL_VERSION_2};
 use dendro::replicate::{Applied, ArchivePublisher, Frame, ResumeRequest, Subscriber};
 use dendro::segment::{EncodeContext, EncodeResult, Segment, SegmentEncoder};
@@ -156,10 +156,19 @@ fn resume_copy_with(
     copy: &Path,
     encoder: fn() -> Box<dyn SegmentEncoder + Send>,
 ) -> (Subscriber, ResumeRequest) {
+    resume_copy_faulted(copy, encoder, &Faults::new())
+}
+
+/// [`resume_copy_with`], with the copy's writes passing through `faults`.
+fn resume_copy_faulted(
+    copy: &Path,
+    encoder: fn() -> Box<dyn SegmentEncoder + Send>,
+    faults: &Faults,
+) -> (Subscriber, ResumeRequest) {
     let writer = if copy.exists() {
-        Writer::open(copy, encoder()).unwrap()
+        Writer::open_with_faults(copy, encoder(), faults).unwrap()
     } else {
-        Writer::create(copy, encoder()).unwrap()
+        Writer::create_with_faults(copy, encoder(), faults).unwrap()
     };
     let (sub, request) = Subscriber::resume(writer).unwrap();
     let request = ResumeRequest::decode(&request.encode().unwrap()).unwrap();
@@ -185,7 +194,17 @@ fn connect_with(
     copy: &Path,
     encoder: fn() -> Box<dyn SegmentEncoder + Send>,
 ) -> Link {
-    let (mut sub, request) = resume_copy_with(copy, encoder);
+    connect_faulted(origin, copy, encoder, &Faults::new())
+}
+
+/// [`connect_with`], with the copy's writes passing through `faults`.
+fn connect_faulted(
+    origin: &Path,
+    copy: &Path,
+    encoder: fn() -> Box<dyn SegmentEncoder + Send>,
+    faults: &Faults,
+) -> Link {
+    let (mut sub, request) = resume_copy_faulted(copy, encoder, faults);
     let db = Archive::open(origin).unwrap();
     let (mut publisher, mut frames) = ArchivePublisher::resuming(&db, &request).unwrap();
     frames.extend(publisher.next(&db).unwrap());
@@ -618,13 +637,11 @@ fn a_merge_across_the_copys_watermark_syncs_below_it() {
     }
 }
 
-/// A `Sync` whose delete of the copy's covered WAL rows fails changes
-/// nothing: the segments it would remove stay and the rows stay. The copy
-/// holds covered rows at 1 and 2, below its segment [1, 2], as an archive
-/// written before a seal deleted its rows in its own transaction can, and a
-/// trigger refuses deleting them.
+/// A `Sync` whose commit fails changes nothing: the segments it would
+/// remove stay and the live rows stay. A retry after the fault clears
+/// leaves the copy holding what the origin holds.
 #[test]
-fn a_sync_whose_covered_row_delete_fails_changes_nothing_and_a_retry_deletes_them() {
+fn a_sync_whose_commit_fails_changes_nothing_and_a_retry_applies_it() {
     let dir = tempfile::tempdir().unwrap();
     let (o, c) = (dir.path().join("o"), dir.path().join("c"));
     let mut origin = Origin::create(&o);
@@ -638,26 +655,13 @@ fn a_sync_whose_covered_row_delete_fails_changes_nothing_and_a_retry_deletes_the
     origin.close();
     // Merge [3, 4] and [5, 6] into [3, 6] across the copy's watermark 4, and
     // add rows past it, so the resume ships a `Sync` at 2.
-    put(&o, &[3, 5], &[(100, 3, 6)]);
+    put(&o, &[3, 5], &[(1, 3, 6)]);
     {
         let mut db = ArchiveMut::open(&o).unwrap();
         let id = db.read_sources().unwrap()[0].id;
         let rows: Vec<WalRow> = (7..=8).map(|t| row("s", t)).collect();
         db.transaction(|tx| tx.insert_wal_rows(id, &rows)).unwrap();
     }
-    {
-        let mut db = ArchiveMut::open(&c).unwrap();
-        let id = db.read_sources().unwrap()[0].id;
-        let rows: Vec<WalRow> = (1..=2).map(|t| row("s", t)).collect();
-        db.transaction(|tx| tx.insert_wal_rows(id, &rows)).unwrap();
-    }
-    let raw = rusqlite::Connection::open(&c).unwrap();
-    raw.execute_batch(
-        "CREATE TRIGGER refuse_covered_delete BEFORE DELETE ON wal WHEN OLD.ts <= 2 \
-         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-    )
-    .unwrap();
-    drop(raw);
     let segments = |p: &Path| -> Vec<(i64, i64)> {
         let db = Archive::open(p).unwrap();
         let id = db.read_sources().unwrap()[0].id;
@@ -673,33 +677,37 @@ fn a_sync_whose_covered_row_delete_fails_changes_nothing_and_a_retry_deletes_the
         db.read_wal(id, "s").unwrap().iter().map(|r| r.ts).collect()
     };
     assert_eq!(segments(&c), vec![(1, 2), (3, 4)]);
-    assert_eq!(wal(&c), vec![1, 2, 5, 6]);
+    assert_eq!(wal(&c), vec![5, 6]);
 
-    let (mut sub, request) = resume_copy(&c);
+    let faults = dendro::archive::Faults::new();
+    let writer = Writer::open_with_faults(&c, Box::new(Tags), &faults).unwrap();
+    let (mut sub, request) = Subscriber::resume(writer).unwrap();
+    let request = ResumeRequest::decode(&request.encode().unwrap()).unwrap();
     let db = Archive::open(&o).unwrap();
     let (mut publisher, mut frames) = ArchivePublisher::resuming(&db, &request).unwrap();
     frames.extend(publisher.next(&db).unwrap());
+    let sync_at = frames
+        .iter()
+        .position(|f| matches!(f, Frame::Sync { at: 2, .. }))
+        .unwrap_or_else(|| panic!("{frames:?}"));
+    // Every write of the `Sync` fails, past the writer's retries.
+    sub.apply_all(frames[..sync_at].to_vec()).unwrap();
+    sub.sync().unwrap();
+    faults.fail_from_next();
+    let err = sub.apply(frames[sync_at].clone()).unwrap_err().to_string();
     assert!(
-        frames
-            .iter()
-            .any(|f| matches!(f, Frame::Sync { at: 2, .. })),
-        "{frames:?}"
+        err.contains("injected fault"),
+        "the failed commit fails the sync: {err}"
     );
-    assert!(
-        sub.apply_all(frames).is_err(),
-        "the refused delete fails the sync"
-    );
+    faults.clear();
+    assert!(faults.fired());
     drop(sub);
 
     assert_eq!(segments(&c), vec![(1, 2), (3, 4)], "a segment went");
-    assert_eq!(wal(&c), vec![1, 2, 5, 6], "a row went");
+    assert_eq!(wal(&c), vec![5, 6], "a row went");
 
-    // Without the fault, the same resume deletes the covered rows with the
-    // rest of the stream's WAL, and the copy holds what the origin holds.
-    rusqlite::Connection::open(&c)
-        .unwrap()
-        .execute_batch("DROP TRIGGER refuse_covered_delete;")
-        .unwrap();
+    // Without the fault, the same resume applies the sync, and the copy
+    // holds what the origin holds.
     connect(&o, &c).close();
     assert_eq!(readable(&c), readable(&o));
     assert_eq!(wal(&c), vec![7, 8]);
@@ -1538,7 +1546,9 @@ fn a_merge_of_the_origins_oldest_segments_ships_nothing() {
     Origin::create(&o).close();
     put(&o, &[], &[(0, 1, 2), (1, 3, 4), (2, 5, 6)]);
     let mut link = connect(&o, &c);
-    put(&o, &[1, 3], &[(3, 1, 4)]);
+    // Under the first merged segment's seq, as compaction does: a segment's
+    // seq orders it in time among the stream's others (FORMAT-v6.md §5.2).
+    put(&o, &[1, 3], &[(0, 1, 4)]);
     let (applied, frames) = link.poll(&o);
     assert_eq!(
         count(&frames, is_sync) + count(&frames, is_segment_after),
@@ -1835,9 +1845,8 @@ fn an_oversized_row_on_an_unshipped_stream_is_cleared_by_sealing_it() {
 }
 
 /// A seal the encoder refuses leaves the oversized row live, so `next` keeps
-/// failing. The writer has stopped, so its `discard_live_rows` returns the
-/// encoder's error; after the join, `ArchiveMut::discard_live_rows` removes
-/// the row and `next` succeeds.
+/// failing. The seal is deferred and counted, and the writer stays up, so
+/// its `discard_live_rows` removes the row and `next` succeeds.
 #[test]
 fn an_oversized_row_the_encoder_refuses_to_seal_stays_live() {
     let dir = tempfile::tempdir().unwrap();
@@ -1854,8 +1863,11 @@ fn an_oversized_row_the_encoder_refuses_to_seal_stays_live() {
     assert!(err.contains("a row makes a"), "{err}");
 
     origin.w.seal(vec!["s".to_string()]).unwrap();
-    let refused = origin.w.sync().unwrap_err().to_string();
-    assert!(refused.contains("do not encode"), "{refused}");
+    origin.w.sync().unwrap();
+    assert_eq!(
+        origin.w.deferred_seals(),
+        BTreeMap::from([("s".to_string(), 1)])
+    );
     let db = Archive::open(&o).unwrap();
     let id = db.read_sources().unwrap()[0].id;
     let live: Vec<i64> = db.live_wal(id, "s").unwrap().iter().map(|r| r.ts).collect();
@@ -1864,22 +1876,19 @@ fn an_oversized_row_the_encoder_refuses_to_seal_stays_live() {
     let err = poll_error(&mut link, &o);
     assert!(err.contains("a row makes a"), "{err}");
 
-    let mut w = origin.w;
-    let stopped = w
-        .discard_live_rows(Box::new(|s: &str| s == "s"))
-        .unwrap_err()
-        .to_string();
-    assert!(stopped.contains("do not encode"), "{stopped}");
-    drop(w);
-    let mut archive = origin.archive;
-    assert!(archive.join().is_err());
-
-    let mut db = ArchiveMut::open(&o).unwrap();
-    assert_eq!(db.discard_live_rows(id, &|s: &str| s == "s").unwrap(), 1);
-    drop(db);
+    assert_eq!(
+        origin
+            .w
+            .discard_live_rows(Box::new(|s: &str| s == "s"))
+            .unwrap(),
+        1
+    );
+    assert_eq!(origin.w.deferred_seals(), BTreeMap::new());
+    origin.w.sync().unwrap();
     let (_, frames) = link.poll(&o);
     assert!(shipped_rows(&frames, "s").is_empty());
     link.close();
+    origin.close();
 }
 
 /// An encoder whose rows depend on an earlier row, as metriken-storage's
@@ -2088,11 +2097,21 @@ fn capped_seal(o: &Path, c: &Path) -> (Origin, Link, Vec<Frame>) {
 
 /// [`capped_seal`], with parts of at most `max_rows` rows.
 fn capped_seal_by(o: &Path, c: &Path, max_rows: usize) -> (Origin, Link, Vec<Frame>) {
+    capped_seal_faulted(o, c, max_rows, &Faults::new())
+}
+
+/// [`capped_seal_by`], with the copy's writes passing through `faults`.
+fn capped_seal_faulted(
+    o: &Path,
+    c: &Path,
+    max_rows: usize,
+    faults: &Faults,
+) -> (Origin, Link, Vec<Frame>) {
     let mut origin = Origin::create_with(o, anchored());
     run(&mut origin, 1..=3, true);
     origin.seal(&["s"]);
     run(&mut origin, 4..=13, true);
-    let link = connect_with(o, c, anchored);
+    let link = connect_faulted(o, c, anchored, faults);
     assert_eq!(decodable(c), (1..=13).collect::<Vec<_>>());
     origin
         .w
@@ -2256,39 +2275,97 @@ fn a_group_with_a_refused_part_adopts_none() {
     origin.close();
 }
 
-/// A group whose later part fails inside the adopting transaction commits
-/// none of its parts: a trigger on the copy refuses the insert of [9, 13]
-/// after [4, 8] has been inserted and 4..=8 deleted in the same
-/// transaction.
-#[test]
-fn a_group_whose_later_insert_fails_commits_no_part() {
+/// The segments the copy holds of stream `s`, as `(first_ts, last_ts)`.
+fn held_spans(c: &Path) -> Vec<(i64, i64)> {
+    let copy = Archive::open(c).unwrap();
+    let source = copy.read_sources().unwrap()[0].id;
+    copy.segments_overlapping(source, "s", i64::MIN, i64::MAX)
+        .unwrap()
+        .iter()
+        .map(|s| (s.meta.first_ts, s.meta.last_ts))
+        .collect()
+}
+
+/// Adopt a group's frames, `frames[last]` completing the commit, with the
+/// copy's writes failing as `arm` sets them, and check the commit lands
+/// whole or not at all: the copy then holds `[1, 3]` and every part, or
+/// `[1, 3]` alone, and every row decodes either way. `held` is how many
+/// frames before `frames[last]` the subscriber holds staged; `max_rows`
+/// sizes the parts. Returns whether the adopt succeeded, whether the fault
+/// fired, and how many calls the copy's writer made during the adopt.
+fn adopt_with_faults(
+    max_rows: usize,
+    staging_limit: Option<usize>,
+    last: impl Fn(&[Frame]) -> usize,
+    arm: impl Fn(&Faults),
+) -> (bool, bool, u64) {
     let dir = tempfile::tempdir().unwrap();
     let (o, c) = (dir.path().join("o"), dir.path().join("c"));
-    let (origin, mut link, frames) = capped_seal(&o, &c);
-    let raw = rusqlite::Connection::open(&c).unwrap();
-    raw.execute_batch(
-        "CREATE TRIGGER refuse_second_part BEFORE INSERT ON segments \
-         WHEN NEW.first_ts = 9 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-    )
-    .unwrap();
-    drop(raw);
-    let second = frames.iter().rposition(is_segment_after).unwrap();
-    pump(frames[..second].to_vec(), &mut link.sub);
-    let err = link
-        .sub
-        .apply(frames[second].clone())
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("refused"), "{err}");
-    assert!(link.sub.finish().is_err());
-    let copy = Archive::open(&c).unwrap();
-    let source = copy.read_sources().unwrap()[0].id;
-    let held = copy
-        .segments_overlapping(source, "s", i64::MIN, i64::MAX)
-        .unwrap();
-    assert_eq!(held.len(), 1, "only [1, 3]");
+    let faults = Faults::new();
+    let (origin, mut link, frames) = capped_seal_faulted(&o, &c, max_rows, &faults);
+    if let Some(limit) = staging_limit {
+        link.sub.set_group_staging_limit(limit);
+    }
+    let last = last(&frames);
+    pump(frames[..last].to_vec(), &mut link.sub);
+    link.sub.sync().unwrap();
+    let parts = frames[..=last]
+        .iter()
+        .filter(|f| is_segment_after(f))
+        .count();
+    let before = faults.calls();
+    arm(&faults);
+    let result = link.sub.apply(frames[last].clone());
+    faults.clear();
+    let calls = faults.calls() - before;
+    let fired = faults.fired();
+    let ok = result.is_ok();
+    if ok {
+        link.sub.apply_all(frames[last + 1..].to_vec()).unwrap();
+        link.close();
+    } else {
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("injected fault"), "{err}");
+        assert!(link.sub.finish().is_err());
+    }
+    let held = held_spans(&c);
+    assert!(
+        held.len() == 1 || (ok && held.len() > parts),
+        "a partial group: {held:?} after {result_kind}",
+        result_kind = if ok { "success" } else { "failure" }
+    );
+    if !ok {
+        assert_eq!(held, vec![(1, 3)]);
+    }
     assert_eq!(decodable(&c), (1..=13).collect::<Vec<_>>());
     origin.close();
+    (ok, fired, calls)
+}
+
+/// [`adopt_with_faults`] with every write failing, then with one failure
+/// at each call a clean adopt makes, in turn.
+fn adopt_sweep(max_rows: usize, staging_limit: Option<usize>, last: impl Fn(&[Frame]) -> usize) {
+    let (ok, fired, _) = adopt_with_faults(max_rows, staging_limit, &last, Faults::fail_from_next);
+    assert!(
+        !ok && fired,
+        "a commit that cannot be written fails the adopt"
+    );
+    let (ok, _, calls) = adopt_with_faults(max_rows, staging_limit, &last, |_| {});
+    assert!(ok && calls >= 2, "a clean adopt commits: {calls} call(s)");
+    for k in 1..=calls {
+        let (_, fired, _) = adopt_with_faults(max_rows, staging_limit, &last, |f| f.fail_in(k));
+        assert!(fired, "call {k} of {calls}");
+    }
+}
+
+/// A group whose commit fails, past the writer's retries, commits none of
+/// its parts; and a single failure at any call of the adopt leaves the
+/// group whole or absent, never [4, 8] without [9, 13].
+#[test]
+fn a_group_whose_commit_fails_commits_no_part() {
+    adopt_sweep(5, None, |frames: &[Frame]| {
+        frames.iter().rposition(is_segment_after).unwrap()
+    });
 }
 
 /// A limit crossed with more than one frame held adopts the frames held
@@ -2327,42 +2404,23 @@ fn a_group_crossing_the_staging_limit_adopts_the_frames_held_together() {
     origin.close();
 }
 
-/// The frames held when the limit is crossed commit together: a trigger
-/// refuses the insert of the second, [7, 9], so the first, [4, 6], is not
-/// committed either.
+/// The frames held when the limit is crossed commit together: when their
+/// commit fails, [4, 6] is not committed without [7, 9].
 #[test]
 fn a_group_crossing_the_limit_commits_the_frames_held_together() {
-    let dir = tempfile::tempdir().unwrap();
-    let (o, c) = (dir.path().join("o"), dir.path().join("c"));
-    let (origin, mut link, frames) = capped_seal_by(&o, &c, 3);
-    let group = frames.iter().position(is_segment_group).unwrap();
-    let Frame::SegmentAfter { bytes, .. } = &frames[group + 1] else {
-        panic!("a SegmentAfter follows the group");
+    let crossing = |frames: &[Frame]| frames.iter().position(is_segment_group).unwrap() + 2;
+    let limit = {
+        let dir = tempfile::tempdir().unwrap();
+        let (o, c) = (dir.path().join("o"), dir.path().join("c"));
+        let (origin, _link, frames) = capped_seal_by(&o, &c, 3);
+        let group = frames.iter().position(is_segment_group).unwrap();
+        let Frame::SegmentAfter { bytes, .. } = &frames[group + 1] else {
+            panic!("a SegmentAfter follows the group");
+        };
+        origin.close();
+        bytes.len()
     };
-    link.sub.set_group_staging_limit(bytes.len());
-    let raw = rusqlite::Connection::open(&c).unwrap();
-    raw.execute_batch(
-        "CREATE TRIGGER refuse_second_part BEFORE INSERT ON segments \
-         WHEN NEW.first_ts = 7 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-    )
-    .unwrap();
-    drop(raw);
-    pump(frames[..=group + 1].to_vec(), &mut link.sub);
-    let err = link
-        .sub
-        .apply(frames[group + 2].clone())
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("refused"), "{err}");
-    assert!(link.sub.finish().is_err());
-    let copy = Archive::open(&c).unwrap();
-    let source = copy.read_sources().unwrap()[0].id;
-    let held = copy
-        .segments_overlapping(source, "s", i64::MIN, i64::MAX)
-        .unwrap();
-    assert_eq!(held.len(), 1, "only [1, 3]");
-    assert_eq!(decodable(&c), (1..=13).collect::<Vec<_>>());
-    origin.close();
+    adopt_sweep(3, Some(limit), crossing);
 }
 
 /// Past the staging limit the copy adopts a group's frames as they arrive,

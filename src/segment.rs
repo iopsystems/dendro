@@ -300,14 +300,9 @@ pub(crate) fn materialize_after(
             })
         }
         Err(payload) => {
-            let what = payload
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "non-string panic payload".to_string());
             return Err(Error::Encoder {
                 stream: stream.to_string(),
-                source: format!("the encoder panicked: {what}").into(),
+                source: Box::new(EncoderPanicked(panic_message(&*payload))),
             });
         }
     };
@@ -351,6 +346,30 @@ pub(crate) fn materialize_after(
         });
     }
     Ok(Some(segment))
+}
+
+/// The `source` of an [`Error::Encoder`] whose encoder panicked. Displays as
+/// "the encoder panicked: {message}". The writer stops on a panic and defers
+/// a seal whose encoder returned an error, and tells the two apart by this
+/// type.
+#[derive(Debug)]
+pub(crate) struct EncoderPanicked(String);
+
+impl std::fmt::Display for EncoderPanicked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the encoder panicked: {}", self.0)
+    }
+}
+
+impl std::error::Error for EncoderPanicked {}
+
+/// The message of a caught panic: its payload when that is a string.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_string())
 }
 
 /// What an encoder returns.

@@ -28,6 +28,7 @@ pub(crate) enum FaultPoint {
     Remove,
 }
 
+#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 impl FaultPoint {
     fn counted(self) -> bool {
         self != FaultPoint::Remove
@@ -35,6 +36,7 @@ impl FaultPoint {
 }
 
 /// Which counted call to interrupt, and how.
+#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fault {
     /// Fail the `at`th counted call with an I/O error; later calls succeed.
@@ -43,9 +45,13 @@ pub(crate) enum Fault {
     /// first `short` bytes (none when `None`), and every call after it
     /// fails.
     Crash { at: u64, short: Option<usize> },
+    /// Fail the `at`th counted call and every counted call after it, as on
+    /// media that has become read-only. Nothing is torn.
+    FailFrom { at: u64 },
 }
 
 /// What a checked call may do.
+#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Allow {
     /// The whole call.
@@ -107,13 +113,31 @@ mod imp {
             })))
         }
 
+        #[cfg(test)]
         pub(crate) fn new(fault: Fault) -> Self {
             let f = Faults::none();
             f.0.lock().expect("fault state").fault = Some(fault);
             f
         }
 
+        /// Replace the fault; `None` clears it. Arming a fault resets
+        /// [`fired`](Self::fired); clearing one does not. A crash that has
+        /// already fired stays in force.
+        pub(crate) fn set(&self, fault: Option<Fault>) {
+            let mut s = self.0.lock().expect("fault state");
+            if fault.is_some() {
+                s.fired = false;
+            }
+            s.fault = fault;
+        }
+
+        /// How many counted calls there have been.
+        pub(crate) fn count(&self) -> u64 {
+            self.0.lock().expect("fault state").calls.len() as u64
+        }
+
         /// The counted calls so far, in order.
+        #[cfg(test)]
         pub(crate) fn calls(&self) -> Vec<FaultPoint> {
             self.0.lock().expect("fault state").calls.clone()
         }
@@ -126,6 +150,7 @@ mod imp {
         /// Run `f` once, the next time a writer holding this hook has taken
         /// its lock and before it checks the file is the one at its path
         /// (§8.1): a test replaces the file there.
+        #[cfg(test)]
         pub(crate) fn on_lock(&self, f: impl FnOnce() + Send + 'static) {
             self.0.lock().expect("fault state").on_lock = OnLock(Some(Box::new(f)));
         }
@@ -150,6 +175,10 @@ mod imp {
             s.calls.push(point);
             let n = s.calls.len() as u64;
             match s.fault {
+                Some(Fault::FailFrom { at }) if n >= at => {
+                    s.fired = true;
+                    Err(injected(point))
+                }
                 Some(Fault::Fail { at }) if at == n => {
                     s.fired = true;
                     Err(injected(point))
@@ -173,7 +202,7 @@ mod imp {
     use super::*;
 
     /// The hook, compiled out: every call is allowed.
-    #[derive(Debug, Clone, Copy, Default)]
+    #[derive(Debug, Clone, Default)]
     pub(crate) struct Faults;
 
     pub(crate) fn injected(point: FaultPoint) -> io::Error {
@@ -212,6 +241,17 @@ mod tests {
         assert!(f.check(FaultPoint::Sync).is_err());
         assert!(f.check(FaultPoint::Remove).is_err());
         assert!(f.fired());
+    }
+
+    #[test]
+    fn a_fail_from_fails_every_call_until_cleared() {
+        let f = Faults::new(Fault::FailFrom { at: 2 });
+        assert_eq!(f.check(FaultPoint::Write).unwrap(), Allow::All);
+        assert!(f.check(FaultPoint::Write).is_err());
+        assert!(f.check(FaultPoint::Sync).is_err());
+        f.set(None);
+        assert_eq!(f.check(FaultPoint::Sync).unwrap(), Allow::All);
+        assert_eq!(f.count(), 4);
     }
 
     #[test]
