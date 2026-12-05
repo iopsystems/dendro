@@ -289,8 +289,8 @@ impl fmt::Display for Error {
             ),
             Error::ReadV5Disabled { found } => write!(
                 f,
-                "archive format version {found} is a v4 or v5 archive, which this build cannot \
-                 open: enable dendro's read-v5 feature to open v4 and v5 archives"
+                "this file is a version {found} archive, which this build cannot open: enable \
+                 dendro's read-v5 feature to open v4 and v5 archives"
             ),
             Error::UnsupportedSchema {
                 found,

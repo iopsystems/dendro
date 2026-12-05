@@ -1,6 +1,7 @@
 //! The copy-forward of v5 archives written, held and resumed by dendro
 //! 0.8.3 in another process (FORMAT-v6.md §14.3; §15 conversion cases (i),
-//! (j), (l), (m), (o), and finding 2's (c) and (g)).
+//! (j), (k), (l), (m), (o), (q), and finding 2's (c) and (g)), and the
+//! hard-link re-checks of §14.3, "Hard links".
 //!
 //! The v5 writer is `tools/old-format-helper`, a crate outside the
 //! workspace. Build it and point `DENDRO_OLD_FORMAT_HELPER` at the binary:
@@ -11,8 +12,9 @@
 //!   cargo test --features test-support --test convert -- --include-ignored
 //! ```
 //!
-//! Every test here is `#[ignore]`d, so a plain `cargo test` without the
-//! helper skips them by name rather than passing them silently.
+//! Every test that runs the helper is `#[ignore]`d, so a plain `cargo
+//! test` without it skips them by name rather than passing them silently.
+//! The tests on `tests/fixtures/v5-dendro-0.8.3.dendro` alone always run.
 #![cfg(all(feature = "test-support", feature = "read-v5", unix))]
 
 use std::collections::BTreeSet;
@@ -577,17 +579,17 @@ fn an_older_writer_on_a_rollback_journal_file_writes_nothing_during_the_conversi
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/v5-dendro-0.8.3.dendro");
 
-/// FORMAT-v6.md §14.3, "Concurrent openers": an `Archive::open` conversion
-/// paused after its first segment holds its SQLite read connection's lock
-/// on the source. Meanwhile this process's `sniff`, a second
-/// `Archive::open` (which observes the conversion-cache key and then waits
-/// for the first) and an `ArchiveMut::open` (whose step 1 opens the file
-/// read-write, and which is refused with `InUse` at the in-process
-/// registry) each open and close a descriptor on the file. None of those
-/// closes releases the lock, so another process's in-place conversion is
-/// refused with `InUse` at step 4. Closing any of the three descriptors
-/// at once, rather than parking it in the registry, turns this red: the
-/// other process converts the file under the reader.
+/// §15 (q): an `Archive::open` conversion paused after its first segment
+/// holds its SQLite read connection's lock on the source. Meanwhile this
+/// process's `sniff`, a second `Archive::open` (which reads the file's head
+/// for the conversion-cache key and then waits for the first) and an
+/// `ArchiveMut::open` (whose step 1 opens the file read-write, and which is
+/// refused with `InUse` at the in-process registry) each open a descriptor
+/// on the file. None of them closes it while the reader reads, so another
+/// process's in-place conversion is refused with `InUse` at step 4.
+/// Closing any of the three descriptors at once, or not counting the
+/// paused conversion as a reader, turns this red: the other process
+/// converts the file under the reader.
 #[test]
 fn a_reader_conversion_keeps_its_lock_while_other_threads_sniff() {
     let dir = tempfile::tempdir().unwrap();
@@ -624,7 +626,7 @@ fn a_reader_conversion_keeps_its_lock_while_other_threads_sniff() {
     assert_eq!(std::fs::read(&path).unwrap(), FIXTURE);
 }
 
-/// Finding 2's hard-link window: a name linked to the file after step 1's
+/// FORMAT-v6.md §14.3, "Hard links": a name linked to the file after step 1's
 /// check, while the conversion is paused after step 4 or after step 5, is
 /// refused with `HardLinked` before step 6's stamp; a link made after step
 /// 4 is refused before the copy starts. Both names then hold the
@@ -698,8 +700,9 @@ fn open_mut_retrying(path: &Path) -> ArchiveMut {
 /// directory. SQLite's own writes in step 6 (the stamp and its
 /// checkpoint) do not pass through the hook; the Gate 1 fault shim covers
 /// them. Renaming the copy over the path before copying into it turns
-/// this red: a crash partway through the copy leaves a path that holds
-/// neither archive. (Writing the copy over the source itself, without a
+/// this red, with the link re-check after step 5 removed (it otherwise
+/// refuses the replaced path in the fault-free run): a crash partway
+/// through the copy leaves a path that holds neither archive. (Writing the copy over the source itself, without a
 /// temporary file, corrupts the source with no fault at all.) Skipping
 /// step 3's removal of stale copies turns it red too: a crashed
 /// conversion's copy stays in the directory.

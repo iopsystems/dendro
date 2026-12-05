@@ -41,7 +41,9 @@ cannot reach a failed release any other way.
   5 file (FORMAT-v6.md §14.3): a crash between its rename and its removal
   of the old file's sidecars leaves them, and a reader that opened the old
   file with SQLite before the rename can create `-wal` and `-shm` beside
-  the new one. Every create writes version 6 and every open reads it.
+  the new one. `ArchiveMut::open` and `Writer::open` of a version 6 file
+  remove a `-wal`, `-shm`, `-journal` or `-lock` beside it, unless the
+  `-lock` is locked. Every create writes version 6 and every open reads it.
   `Error::SchemaTooOld` (a document written into a version 4 archive) is
   no longer returned. `Error::UnsupportedSchema` is returned for a stamped
   version other than 4, 5 or 6. No release before this one reads a
