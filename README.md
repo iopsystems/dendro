@@ -313,8 +313,17 @@ is not running gives a valid archive. To copy a live one, use
 `Archive::snapshot_into`. See
 [docs/FORMAT-v6.md](docs/FORMAT-v6.md) §7, §8 and §11.
 
-A version 4 or 5 archive (a SQLite file) is refused by every open with
-`Error::NotYetOnV6`; the conversion to version 6 is not in this release.
+A version 4 or 5 archive (a SQLite file, written by dendro 0.8.3 and
+earlier) is copied forward to version 6 when it is opened
+([docs/FORMAT-v6.md](docs/FORMAT-v6.md) §14.3). `Archive::open` reads a
+private copy in an unlinked temporary file and adds no byte to the file;
+SQLite may leave `-wal` and `-shm` beside it, and on a writable filesystem
+the reader must be able to create them. `ArchiveMut::open` and
+`Writer::open` convert the file in place, after which dendro 0.8.3 and
+earlier cannot open it, and refuse a read-only or hard-linked file.
+`rewrite::copy_forward` writes a version 6 copy to a new path and leaves
+the original as it was. `Archive::open_bytes` converts a version 4 or 5
+image in memory.
 
 ## Features
 
@@ -322,6 +331,7 @@ A version 4 or 5 archive (a SQLite file) is refused by every open with
 |---|---|---|
 | `archive` | on | The archive container and everything that reads or writes it: `archive::{Archive, ArchiveMut, ...}`, `read`, `rewrite`, `segment`, `replicate::ArchivePublisher`. Off, the crate is the replication wire (`replicate::{Frame, wire}`, `keys`, `seal`, `archive::{WalRow, SegmentMeta}`) and has no dependencies. |
 | `write` | on | The writer thread. Implies `archive`. Off with `archive` on, the crate is a reader, which is the configuration that compiles for `wasm32-unknown-unknown`: `std::thread::spawn` builds for wasm32 and then panics at runtime. |
+| `read-v5` | on | Reading version 4 and 5 archives, which are SQLite files, to copy them forward to version 6 on open. Implies `archive`, links SQLite, and builds for `wasm32-unknown-unknown`, where `Archive::open_bytes` converts an uploaded image. Off, a version 4 or 5 file is `Error::UnsupportedSchema`. |
 | `wasm-js` | off | For a `wasm32-unknown-unknown` build that writes archives in a browser or Node.js. File and source uuids come from `crypto.getRandomValues` and wall-clock times from `Date.now()`, through wasm-bindgen; no `RUSTFLAGS` are needed. Implies `archive`. Without it on that target, uuids repeat between runs and wall-clock times are 0. No effect on other targets. |
 | `test-support` | off | Test-only accessors that downstream crates' tests need. |
 

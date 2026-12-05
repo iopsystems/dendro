@@ -170,8 +170,12 @@
 //! anything pointed at a live buffer, at an artifact you do not own, or at
 //! read-only media, where `ArchiveMut::open` is refused by name.
 //!
-//! A version 4 or 5 archive, which is a SQLite file, is refused by every
-//! open with [`Error::NotYetOnV6`]; this release does not convert it.
+//! A version 4 or 5 archive, which is a SQLite file written by dendro 0.8.3
+//! and earlier, is copied forward to version 6 when it is opened, with the
+//! default `read-v5` feature: [`archive::Archive::open`] reads a private
+//! copy and adds no byte to the file, `ArchiveMut::open` and `Writer::open`
+//! convert it in place, and [`rewrite::copy_forward`] writes a copy to a new
+//! path (`docs/FORMAT-v6.md` §14.3).
 //!
 //! # Where dendro sits
 //!

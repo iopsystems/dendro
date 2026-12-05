@@ -8,13 +8,14 @@ write-amplification figures are from that repository's journal entry
 `docs/journal/2026-08-12-rez-sqlite-container.md`.
 
 This build writes and opens archive format version 6, one append-only file
-of checksummed records ([docs/FORMAT-v6.md](docs/FORMAT-v6.md)), and refuses
-version 4 and 5 archives (SQLite files) with `Error::NotYetOnV6`. Much of
+of checksummed records ([docs/FORMAT-v6.md](docs/FORMAT-v6.md)), and copies
+version 4 and 5 archives (SQLite files) forward to version 6 when it opens
+them (FORMAT-v6.md §14.3). Much of
 this document was written for version 5. Every section that describes
 version 5 opens with a paragraph saying what version 6 does instead; the
 rest of such a section is the version 5 reasoning and measurement, kept
-because the conversion from version 5 is still to come and because v6's
-design answers it.
+because the conversion reads version 5 files and because v6's design
+answers it.
 
 ## Where dendro sits
 
@@ -503,8 +504,8 @@ Neither choice affects read speed. Query time tracks segment *count*, which is
 | version | written by | notes |
 |---|---|---|
 | 6 | dendro | Current. One append-only file of checksummed records; the version is in the header record (FORMAT-v6.md §2.3). |
-| 5 | dendro | SQLite. Archive documents and the `segment_indexes` table. Refused with `Error::NotYetOnV6` until the conversion lands. |
-| 4 | dendro | SQLite. Refused with `Error::NotYetOnV6`, as version 5. |
+| 5 | dendro | SQLite. Archive documents and the `segment_indexes` table. Copied forward to version 6 on open (FORMAT-v6.md §14.3). |
+| 4 | dendro | SQLite. Copied forward to version 6 on open, as version 5. |
 | 1 to 3 | rezolus `.rez` | Not read. rezolus upgrades a `.rez` recording to a dendro archive. |
 
 A version 4 or 5 archive is stamped in its SQLite header at creation: `application_id` is

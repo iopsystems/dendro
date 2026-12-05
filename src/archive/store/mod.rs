@@ -491,6 +491,7 @@ impl Archive {
 
     /// A reader over a v6 file already open, for the copy-forward.
     #[cfg(feature = "read-v5")]
+    #[cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(dead_code))]
     pub(crate) fn reader_of_file(
         what: String,
         file: File,

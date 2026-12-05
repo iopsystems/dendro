@@ -9,6 +9,10 @@
 //! `Closed`), and, in the same transaction, compares the copy with the
 //! source before the copy is used.
 
+// On wasm32 there is no filesystem: only `open_bytes` converts, and the
+// file paths below are compiled for their types alone.
+#![cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(dead_code))]
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 

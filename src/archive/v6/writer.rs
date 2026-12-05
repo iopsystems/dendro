@@ -416,6 +416,7 @@ impl LogWriter {
     /// `name` stands in for a path in errors. With `durable` off, nothing
     /// is synced.
     #[cfg(feature = "read-v5")]
+    #[cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(dead_code))]
     pub(crate) fn create_on(
         file: File,
         name: &Path,
@@ -441,6 +442,7 @@ impl LogWriter {
 
     /// The file of a writer on one, after [`close`](Self::close_in_place).
     #[cfg(feature = "read-v5")]
+    #[cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(dead_code))]
     pub(crate) fn into_file(self) -> Option<File> {
         match self.media {
             Media::File(f) => Some(f),

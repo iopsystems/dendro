@@ -129,7 +129,13 @@ pub(crate) fn enter(path: &Path) -> Result<Counted> {
 }
 
 /// An in-place conversion's flag on a file; cleared when dropped.
-#[cfg_attr(not(feature = "read-v5"), allow(dead_code))]
+#[cfg_attr(
+    any(
+        not(feature = "read-v5"),
+        all(target_family = "wasm", target_os = "unknown")
+    ),
+    allow(dead_code)
+)]
 #[must_use]
 pub(crate) struct Converting {
     #[cfg(unix)]
@@ -156,7 +162,13 @@ impl Drop for Converting {
 /// the conversion flag (FORMAT-v6.md §14.3, before step 4). Another
 /// conversion's flag, or descriptors still open after the wait, are
 /// [`Error::InUse`].
-#[cfg_attr(not(feature = "read-v5"), allow(dead_code))]
+#[cfg_attr(
+    any(
+        not(feature = "read-v5"),
+        all(target_family = "wasm", target_os = "unknown")
+    ),
+    allow(dead_code)
+)]
 pub(crate) fn convert(path: &Path) -> Result<Converting> {
     #[cfg(unix)]
     {

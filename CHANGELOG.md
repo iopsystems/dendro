@@ -37,12 +37,29 @@ cannot reach a failed release any other way.
 
 - Archives are format version 6 (`docs/FORMAT-v6.md`): one append-only
   file of checksummed records, with no `-wal`, `-shm` or `-lock` beside it
-  in any state. Every create writes version 6 and every open reads it. A
-  version 4 or 5 archive, which earlier releases opened, is refused by
-  every open with `Error::NotYetOnV6`, so `Error::SchemaTooOld` (a document
-  written into a version 4 archive) is no longer returned.
-  `Error::UnsupportedSchema` is returned for a stamped version other than
-  4, 5 or 6. No release before this one reads a version 6 file.
+  in any state. Every create writes version 6 and every open reads it.
+  `Error::SchemaTooOld` (a document written into a version 4 archive) is
+  no longer returned. `Error::UnsupportedSchema` is returned for a stamped
+  version other than 4, 5 or 6. No release before this one reads a
+  version 6 file.
+- A version 4 or 5 archive (a SQLite file, written by 0.8.3 and earlier) is
+  copied forward to version 6 when it is opened (FORMAT-v6.md §14.3).
+  `Archive::open` reads a copy in an unlinked temporary file and adds no
+  byte to the file it read; SQLite's read-only connection may leave `-wal`
+  and `-shm` beside it. Within a process, and not on Windows, a reopen of
+  an unchanged file reuses the copy. The handle is a snapshot as of one
+  commit: a caller following a file that an older build is still writing
+  reopens it to see later commits. `ArchiveMut::open` and `Writer::open`
+  convert the file in place, after which 0.8.3 and earlier cannot open
+  it; they refuse a read-only file (`Error::ReadOnly`), a file with
+  another hard link (`Error::HardLinked`), and a file another writer or
+  reader holds (`Error::InUse`). `Archive::open_bytes` converts a version
+  4 or 5 image in memory, on wasm32 too. `Archive::open` of a version 4 or
+  5 file on a writable filesystem now needs to be able to create files
+  beside it, and on read-only media it is refused when a `-wal` or
+  `-journal` is beside it or a writer holds its `-lock` (FORMAT-v6.md
+  §14.2). `sniff` reports a file stamped 1004 or 1005, which an
+  interrupted in-place conversion leaves, as version 4 or 5.
 - A failed write, sync, truncate or lock of the archive is `Error::Io`;
   before it was `Error::Sqlite`. `Error::sqlite_code` is `None` for every
   error a version 6 archive produces. A failure to read an archive is
@@ -120,6 +137,10 @@ cannot reach a failed release any other way.
 - A write open on read-only media is `Error::ReadOnly(ReadOnly::Media)`.
 - `Writer::add_source` and `Writer::resume_source` each write one commit.
 - `getrandom` and `libc` are dependencies of the `archive` feature.
+  `rusqlite` is a dependency of the new `read-v5` feature, not of
+  `archive`, and `Error::Sqlite`, `Error::sqlite` and `Error::sqlite_code`
+  exist only with `read-v5`. `archive::APPLICATION_ID` stays under
+  `archive`.
 
 ### Added
 
@@ -131,6 +152,20 @@ cannot reach a failed release any other way.
   is `PermissionDenied`, `ReadOnlyFilesystem`, `Unsupported` or `NotFound`.
 - `Archive::lineage_uuid`, `Archive::file_uuid`, `Archive::refresh`,
   `Archive::snapshot_into` and `Archive::stream_bound`.
+- The `read-v5` feature, on by default, which reads version 4 and 5
+  archives to copy them forward and builds for wasm32. Without it a
+  version 4 or 5 file is `Error::UnsupportedSchema` and the crate links no
+  SQLite.
+- `rewrite::copy_forward(src, dest)`, which writes a version 6 copy of a
+  version 4, 5 or 6 archive to a new path and leaves `src` as it was:
+  how to keep a version 4 or 5 file, or convert one that is read-only or
+  hard-linked.
+- `Archive::converted_from`, the version (4 or 5) of the file a handle
+  reads a copy of; `Archive::open_converting_in`, `Archive::open` with the
+  copy in a directory the caller names; `archive::clear_conversion_cache`;
+  and `Error::HardLinked`.
+- Behind `test-support`: `archive::test_hooks`, which pauses a conversion
+  at a named point and counts conversions per file.
 - `SourceWriter::dropped_ticks`, the ticks dropped after their commit
   failed, and `SourceWriter::deferred_seals`, per stream the seals deferred
   since it last sealed.

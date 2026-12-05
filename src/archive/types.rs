@@ -19,9 +19,11 @@ pub enum Sniff {
     /// gates. A version 6 archive carries the v6 magic and its version in
     /// the header record (FORMAT-v6.md §2.3); a version 4 or 5 archive is a
     /// SQLite file stamped with [`APPLICATION_ID`](crate::archive::APPLICATION_ID),
-    /// and `version` is its `user_version`. An open refuses a version this
-    /// build does not read, by name: 4 and 5 are
-    /// [`Error::NotYetOnV6`](crate::Error::NotYetOnV6).
+    /// and `version` is its `user_version` (1004 and 1005, an in-place
+    /// conversion's stamp, are reported as 4 and 5). An open copies a
+    /// version 4 or 5 file forward with the `read-v5` feature and refuses
+    /// any other version this build does not read with
+    /// [`Error::UnsupportedSchema`](crate::Error::UnsupportedSchema).
     Stamped {
         /// The file's format version.
         version: i64,
