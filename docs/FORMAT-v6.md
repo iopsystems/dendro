@@ -902,7 +902,8 @@ once `flock(LOCK_EX | LOCK_NB)` on `<path>-lock` succeeds, or at once when
 there is no `-lock`; a held `-lock` leaves all four. They belong to a
 replaced v4 or v5 file (§14.3). `<path>` here is the symlink-resolved path,
 where SQLite creates them, and nothing is removed unless that path still
-names the file the writer locked. This happens only after the file has been read
+names the file the writer locked (on unix; elsewhere the identity check
+reports a match). This happens only after the file has been read
 as a v6 archive: beside any other file, a `-wal` may be live. A reader's
 open removes nothing.
 
@@ -1840,7 +1841,8 @@ writer's open removes them (§8.1).
   check and step 2 sniff opened on the source before it waits for the
   count to reach zero (while an `Archive::open` conversion or a
   `rewrite::copy_forward` reads the file, they stay in the entry until it
-  ends, and the converter is refused because the reader holds a count); it keeps the `-lock` descriptor until step 8. The
+  ends, and the converter waits for the reader's count, up to 5 s, and is
+  otherwise refused); it keeps the `-lock` descriptor until step 8. The
   count is per open descriptor, not per call, so a converting
   `ArchiveMut::open` holds none while it waits.
 

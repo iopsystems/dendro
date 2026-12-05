@@ -19,9 +19,9 @@
 //! reused by later calls) and closed when the last reader leaves; with no
 //! reader it is closed at once, and a reader that starts meanwhile waits for
 //! that close before its SQLite open. So no dendro close releases a
-//! reader's lock, and two descriptors per file stay open, plus one for each
-//! opener that opened its mode's first descriptor at the same moment as
-//! another.
+//! reader's lock, and at most two descriptors per file stay open while it
+//! has a reader, plus one for each opener that opened its mode's first
+//! descriptor at the same moment as another.
 //!
 //! What this cannot see: descriptors that code other than this dendro opens
 //! on the file, and a dendro open whose path is retargeted between its
@@ -201,10 +201,11 @@ impl Counted {
     /// Run `f` on a descriptor on the file, opened by `open` (read-write
     /// when `write`). While the file has a reader, the descriptor is the
     /// one kept for that mode, opened by `open` (without the table's lock)
-    /// if there is none yet, and `f` runs under the table's lock; it stays
-    /// open until the last reader leaves, since closing it would release
-    /// the reader's SQLite lock (FORMAT-v6.md §14.3, "In the same
-    /// process"). Otherwise the
+    /// if there is none yet, or, when another opener kept one first, the
+    /// one this call opened, which is then kept in `extra`; `f` runs under
+    /// the table's lock. Such a descriptor stays open until the last reader
+    /// leaves, since closing it would release the reader's SQLite lock
+    /// (FORMAT-v6.md §14.3, "In the same process"). With no reader, the
     /// descriptor is closed after `f`. `f` reads with positioned reads, as
     /// a kept descriptor is shared.
     pub(crate) fn with_file<R>(
@@ -245,14 +246,23 @@ impl Counted {
             }
             e.transient += 1;
             drop(map);
-            let r = open().map(|file| f(&file));
-            let mut map = table::lock(t);
-            if let Some(e) = map.get_mut(&key) {
-                e.transient -= 1;
+            /// Undoes the increment even if `open` or `f` panics, which
+            /// would otherwise leave every later reader waiting.
+            struct Transient(table::Key);
+            impl Drop for Transient {
+                fn drop(&mut self) {
+                    let t = table::get();
+                    let mut map = table::lock(t);
+                    if let Some(e) = map.get_mut(&self.0) {
+                        e.transient -= 1;
+                    }
+                    table::tidy(&mut map, self.0);
+                    drop(map);
+                    t.changed.notify_all();
+                }
             }
-            drop(map);
-            t.changed.notify_all();
-            return r;
+            let _transient = Transient(key);
+            return open().map(|file| f(&file));
         }
         #[cfg(not(unix))]
         let _ = write;

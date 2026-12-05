@@ -33,6 +33,7 @@ fn opens_during_a_reader_conversion_keep_at_most_two_descriptors() {
     let cached = dir.path().join("b.dendro");
     std::fs::write(&cached, FIXTURE).unwrap();
     drop(Archive::open(&cached).unwrap());
+    let start = open_fds();
 
     let paused = Arc::new(Barrier::new(2));
     let resume = Arc::new(Barrier::new(2));
@@ -61,9 +62,9 @@ fn opens_during_a_reader_conversion_keep_at_most_two_descriptors() {
     resume.wait();
     reader.join().unwrap();
     test_hooks::clear(&path);
-    // The cache keeps one descriptor on the finished copy.
+    // The cache keeps one descriptor on the finished copy of `path`.
     let after = open_fds();
-    assert!(after <= before + 1, "{before} before, {after} after");
+    assert!(after <= start + 1, "{start} at the start, {after} after");
 
     for _ in 0..1000 {
         drop(Archive::open(&cached).unwrap());

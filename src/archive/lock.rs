@@ -24,8 +24,8 @@
 //! file is v4 or v5, not even by a create that fails: removing it would let
 //! a writer that opened the old file and one that created a new one both
 //! hold a lock. Once a v6 file has replaced the old one, step 8 of an
-//! in-place conversion and a v6 writer's open remove it (FORMAT-v6.md §8.1,
-//! §14.3).
+//! in-place conversion, step 2 of a conversion that finds a v6 file, and a
+//! v6 writer's open remove it (FORMAT-v6.md §8.1, §14.3).
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
