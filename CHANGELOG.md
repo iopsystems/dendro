@@ -69,17 +69,19 @@ cannot reach a failed release any other way.
   only when the writer removed a record the read needed (after a failed
   write or sync) or punched it, between the refresh and the read; before,
   a read never returned it. A reader holding a view inside `read_snapshot`
-  gets its view's bytes or `Evicted`. A blob that fails its CRC is `Error::Corrupt` inside and
-  outside `read_snapshot`, and in `snapshot_into` (FORMAT-v6.md §12.3).
+  gets its view's bytes or `Evicted`. A blob that fails its CRC is
+  `Error::Corrupt` inside and outside `read_snapshot`, and in
+  `snapshot_into` (FORMAT-v6.md §12.3).
   `Archive::verify` on a reader whose view the writer has punched under
   re-verifies a refreshed view, up to three times, and returns `Evicted`
   inside `read_snapshot` or after three views with differing problems; it
   does not report the punched bytes as problems. The same problems in two
   views in a row are reported.
 - A writer preallocates the file in 16 MiB chunks and releases what is
-  left at close, and at the next writer open after a kill. It punches the blocks of records the catalog no longer
-  names once an index follows them, so retention, discards, seals and
-  compaction free disk blocks; the file's length (`archive_bytes`) still
+  left at close and at every writer open, which frees what a killed
+  writer preallocated. It punches the blocks of records the catalog no
+  longer names once an index follows them, so retention, discards, seals
+  and compaction free disk blocks; the file's length (`archive_bytes`) still
   grows with every byte written (FORMAT-v6.md §10.1 to §10.3, §10.5). A
   stream that never seals beside streams that do no longer keeps every
   tick's record allocated: its live rows are rewritten forward once the

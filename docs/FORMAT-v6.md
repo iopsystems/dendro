@@ -902,10 +902,10 @@ place in a record. The walk reads the head, meta and tail of every record
 not punched, which is the cost of a writer's open. It releases the blocks
 allocated past the end of file (§10.1). If `<path>.dendro-rebase`, with
 `<path>`'s symlinks resolved, exists and its lock can be taken, it removes
-it (§10.6 step 1). If a
-`<path>-wal`, `<path>-shm`, `<path>-journal` or `<path>-lock` is beside the
-archive (left by an in-place conversion killed after its rename, or by an
-older build's opener that held the replaced file, §14.3), it removes them
+it (§10.6 step 1). If a `<path>-wal`, `<path>-shm`, `<path>-journal` or
+`<path>-lock` is beside the archive (left by an in-place conversion
+killed after its rename, or by an older build's opener that held the
+replaced file, §14.3), it removes them
 once `flock(LOCK_EX | LOCK_NB)` on `<path>-lock` succeeds, or at once when
 there is no `-lock`. They belong to a replaced v4 or v5 file (§14.3).
 
@@ -1436,8 +1436,9 @@ Because a blob is at a known file offset, a reader over HTTP range requests
   memory. Verified where that block is larger than the one the writer
   punched with (a copy on another filesystem, or an image of a file punched
   in blocks larger than 4096), a healthy file's punched range can hold a
-  whole block of a cut record's bytes and is reported. The `index_offset` chain is not
-  walked separately in this build; the record walk covers every index.
+  whole block of a cut record's bytes and is reported. The `index_offset`
+  chain is not walked separately in this build; the record walk covers
+  every index.
 - Either depth, on a reader: a writer in another handle punches what a
   newer index stops listing (§10.3), so the handle's view can name bytes
   that are gone. When the view has problems and a fresh open finds an

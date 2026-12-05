@@ -581,17 +581,16 @@ impl Archive {
             return Ok(());
         };
         let io = Io::File(file);
-        // Another archive at the path (renamed in after the rebase), or a
-        // file that does not open, is not this one's successor: stay on the
-        // old file, which is complete. The header alone shows the lineage,
-        // so a refused file costs one record read per refresh, not an open.
+        // A file at the path whose header does not read, or names another
+        // lineage (an archive renamed in after the rebase), is not this
+        // one's successor: stay on the old file, which is complete. That
+        // costs one header read per refresh. A successor of this lineage
+        // that fails to open is an error, returned to the caller.
         let lineage = self.state.borrow().header().lineage_uuid;
         if !log::read_header(&io, &self.what).is_ok_and(|(_, h, _)| h.lineage_uuid == lineage) {
             return Ok(());
         }
-        let Ok(opened) = log::open(&io, &self.what) else {
-            return Ok(());
-        };
+        let opened = log::open(&io, &self.what)?;
         if opened.last_kind == Kind::Superseded as u8 {
             return Ok(());
         }
