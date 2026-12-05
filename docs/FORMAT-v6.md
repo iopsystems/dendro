@@ -1412,6 +1412,13 @@ Because a blob is at a known file offset, a reader over HTTP range requests
   hole are the partial blocks of the run's end records. A damaged record
   between two whole ones holds neither. The `index_offset` chain is not
   walked separately in this build; the record walk covers every index.
+- Either depth, on a reader: a writer in another handle punches what a
+  newer index stops listing (§10.3), so the handle's view can name bytes
+  that are gone. When the view has problems and a fresh open finds an
+  index past the view's end, `verify` refreshes and verifies again, up to
+  three views. Inside `read_snapshot`, whose view does not move, and after
+  the third, it returns `Evicted`, as a read does (§12.3). Problems in a
+  view the file has not moved past are reported.
 
 ## 13. The replication stream
 

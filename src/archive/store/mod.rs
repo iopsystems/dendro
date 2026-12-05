@@ -817,6 +817,18 @@ impl Archive {
         }
     }
 
+    /// Whether a fresh open of the file finds an index past the end of a
+    /// reading handle's view: the writer may have punched what the view
+    /// names (FORMAT-v6.md §10.3). `false` for a writing handle, whose view
+    /// is the file, and when the fresh open fails.
+    pub(super) fn index_past_view(&self) -> Result<bool> {
+        let state = self.state.borrow();
+        let State::Reader { io, view } = &*state else {
+            return Ok(false);
+        };
+        Ok(log::open(io, &self.what).is_ok_and(|o| o.newest_index >= view.end))
+    }
+
     /// A view of the file as a fresh open finds it now, beside the handle's
     /// own view, which is left as it is. `None` for a writing handle.
     fn fresh_view(&self) -> Result<Option<View>> {
@@ -1251,6 +1263,13 @@ impl Archive {
 
     /// How hard [`verify`](Self::verify) looks is [`Depth`]'s; see
     /// FORMAT-v6.md §12.5.
+    ///
+    /// On a reading handle, a writer in another handle punches the records
+    /// an index stops listing, so the view can name bytes that are gone.
+    /// When the view has problems and the file holds an index past it, the
+    /// view is refreshed and verified again, up to three times; inside
+    /// [`read_snapshot`](Self::read_snapshot), whose view does not move,
+    /// and after the third, the result is [`Error::Evicted`]: call again.
     pub fn verify(&self, depth: Depth) -> Result<Report> {
         verify::verify(self, depth)
     }

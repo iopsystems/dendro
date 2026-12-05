@@ -484,6 +484,46 @@ fn a_reader_holding_a_view_across_punches_and_a_rebase_gets_its_answer_or_evicte
     assert_eq!(live, vec![9]);
 }
 
+/// `verify` on a reader whose view the writer punched under (FORMAT-v6.md
+/// §12.3): `Evicted` inside `read_snapshot`, whose view cannot move, and no
+/// problem outside it, where the reader refreshes past the punch.
+#[test]
+fn verify_on_a_view_punched_under_is_evicted_not_damaged() {
+    use dendro::archive::Depth;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    for seq in 1..=8u64 {
+        let ts = seq as i64;
+        db.insert_wal_rows(id, &[row("s", ts, 8)]).unwrap();
+        db.insert_segment(id, "s", seq, &segment(ts, ts), &vec![seq as u8; 256 << 10])
+            .unwrap();
+    }
+    let reader = Archive::open(&path).unwrap();
+    for depth in [Depth::Quick, Depth::Full] {
+        assert!(reader.verify(depth).unwrap().problems.is_empty());
+    }
+    reader
+        .read_snapshot(|r| {
+            db.evict_before(id, 5).unwrap();
+            assert!(db.reclaim().unwrap() > 0, "the eviction punched nothing");
+            for depth in [Depth::Quick, Depth::Full] {
+                match r.verify(depth) {
+                    Err(Error::Evicted { .. }) => {}
+                    other => panic!("verify({depth:?}) under a punch: {other:?}"),
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    for depth in [Depth::Quick, Depth::Full] {
+        let report = reader.verify(depth).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.segments, 4);
+    }
+}
+
 fn shipped(frames: &[Frame]) -> Vec<i64> {
     frames
         .iter()

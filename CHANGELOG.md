@@ -71,6 +71,10 @@ cannot reach a failed release any other way.
   a read never returned it. A reader holding a view inside `read_snapshot`
   gets its view's bytes or `Evicted`. A blob that fails its CRC is `Error::Corrupt` inside and
   outside `read_snapshot`, and in `snapshot_into` (FORMAT-v6.md §12.3).
+  `Archive::verify` on a reader whose view the writer has punched under
+  re-verifies a refreshed view, up to three times, and returns `Evicted`
+  inside `read_snapshot` or after the third; it does not report the
+  punched bytes as problems.
 - A writer preallocates the file in 16 MiB chunks and releases what is
   left at close. It punches the blocks of records the catalog no longer
   names once an index follows them, so retention, discards, seals and

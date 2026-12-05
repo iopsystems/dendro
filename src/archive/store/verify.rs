@@ -180,7 +180,35 @@ fn holds_zero_page<R: ReadAt + ?Sized>(r: &R, lo: u64, hi: u64) -> bool {
     false
 }
 
+/// How many times [`verify`] re-reads a view a writer punched under before
+/// it reports [`Error::Evicted`].
+const TRIES: u32 = 3;
+
+/// [`verify_view`], re-checked as reads are (FORMAT-v6.md §12.3): a writer
+/// in another handle punches the records an index stops listing, so a view
+/// older than the file's newest index can name bytes that are gone. When
+/// the view has problems and a fresh open finds an index past the view's
+/// end, the view is refreshed and verified again; inside
+/// [`read_snapshot`](Archive::read_snapshot), whose view cannot move, and
+/// after [`TRIES`] views, that is [`Error::Evicted`]. Problems in a view the
+/// file has not moved past are reported.
 pub(super) fn verify(db: &Archive, depth: Depth) -> Result<Report> {
+    let mut tries = 0;
+    loop {
+        let report = verify_view(db, depth)?;
+        if report.problems.is_empty() || !db.index_past_view()? {
+            return Ok(report);
+        }
+        tries += 1;
+        if db.pinned.get() > 0 || tries == TRIES {
+            return Err(Error::Evicted {
+                what: db.what.clone(),
+            });
+        }
+    }
+}
+
+fn verify_view(db: &Archive, depth: Depth) -> Result<Report> {
     db.refresh()?;
     let state = db.state.borrow();
     // Read only the bytes of the handle's view. A writer in another handle
