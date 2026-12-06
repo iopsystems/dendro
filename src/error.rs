@@ -29,6 +29,15 @@ pub enum Error {
     /// The handle cannot write, and this says which kind of cannot.
     ReadOnly(ReadOnly),
 
+    /// The file is a version 4 or 5 archive and this build was compiled
+    /// without the `read-v5` feature, which copies such a file forward. A
+    /// crate that depends on dendro with `default-features = false` enables
+    /// `read-v5` to open these files. Carries the version found.
+    ReadV5Disabled {
+        /// The version the file is stamped with: 4 or 5.
+        found: i64,
+    },
+
     /// The file's schema is one this build does not know. Carries the version
     /// found, so a caller can tell "too new, upgrade dendro" from "too old".
     UnsupportedSchema {
@@ -86,6 +95,19 @@ pub enum Error {
     InUse {
         /// The file, as the caller named it.
         what: String,
+    },
+
+    /// A writing open of a v4 or v5 archive, which converts it in place
+    /// (FORMAT-v6.md §14.3), refused because another name links to the
+    /// same file: the conversion replaces the file at one name and would
+    /// leave the others on the old one. Not retryable.
+    /// [`rewrite::copy_forward`](crate::rewrite::copy_forward) to a writable
+    /// destination converts it to a new name.
+    HardLinked {
+        /// The file, as the caller named it.
+        what: String,
+        /// How many names the file has.
+        links: u64,
     },
 
     /// The file is not a dendro archive: it lacks the v6 magic, or is a
@@ -162,8 +184,9 @@ pub enum Error {
     /// lets a caller (the writer thread, mostly) tell a lock that will clear
     /// from a constraint that will not from a corrupt file that is fatal. See
     /// [`Error::is_retryable`] and [`Error::is_constraint`]. Present with the
-    /// `archive` feature.
-    #[cfg(feature = "archive")]
+    /// `read-v5` feature, which reads v4 and v5 archives to copy them
+    /// forward (FORMAT-v6.md §14.2).
+    #[cfg(feature = "read-v5")]
     Sqlite {
         /// What was being done, for the message. Empty for a bare conversion.
         context: String,
@@ -264,6 +287,11 @@ impl fmt::Display for Error {
                 f,
                 "this archive is on read-only media; open it with `Archive::open` to read it"
             ),
+            Error::ReadV5Disabled { found } => write!(
+                f,
+                "this file is a version {found} archive, which this build cannot open: enable \
+                 dendro's read-v5 feature to open v4 and v5 archives"
+            ),
             Error::UnsupportedSchema {
                 found,
                 writes,
@@ -296,6 +324,12 @@ impl fmt::Display for Error {
             Error::DuplicateSource { uuid } => write!(
                 f,
                 "a source with uuid {uuid} is already in the archive; a uuid names one source"
+            ),
+            Error::HardLinked { what, links } => write!(
+                f,
+                "{what} is a v4 or v5 archive with {links} hard links; a writing open converts \
+                 it in place, which would leave the other names on the old file. Remove the \
+                 other names, or convert it to a new file with rewrite::copy_forward"
             ),
             Error::InUse { what } => write!(
                 f,
@@ -354,9 +388,9 @@ impl fmt::Display for Error {
                 f,
                 "the archive writer thread exited before the source finished"
             ),
-            #[cfg(feature = "archive")]
+            #[cfg(feature = "read-v5")]
             Error::Sqlite { context, source } if context.is_empty() => write!(f, "{source}"),
-            #[cfg(feature = "archive")]
+            #[cfg(feature = "read-v5")]
             Error::Sqlite { context, source } => write!(f, "{context}: {source}"),
             Error::Message(m) => write!(f, "{m}"),
         }
@@ -369,7 +403,7 @@ impl std::error::Error for Error {
             Error::Encoder { source, .. } => Some(&**source),
             Error::Writer(e) => Some(&**e),
             Error::Io { source, .. } => Some(source),
-            #[cfg(feature = "archive")]
+            #[cfg(feature = "read-v5")]
             Error::Sqlite { source, .. } => Some(source),
             _ => None,
         }
@@ -390,7 +424,7 @@ impl From<&str> for Error {
     }
 }
 
-#[cfg(feature = "archive")]
+#[cfg(feature = "read-v5")]
 impl From<rusqlite::Error> for Error {
     fn from(source: rusqlite::Error) -> Self {
         Error::Sqlite {
@@ -403,7 +437,7 @@ impl From<rusqlite::Error> for Error {
 impl Error {
     /// `map_err` adapter for a SQLite call: `context` names what was being
     /// done, and the result code travels with it.
-    #[cfg(feature = "archive")]
+    #[cfg(feature = "read-v5")]
     pub fn sqlite(context: impl Into<String>) -> impl FnOnce(rusqlite::Error) -> Error {
         let context = context.into();
         move |source| Error::Sqlite { context, source }
@@ -412,7 +446,7 @@ impl Error {
     /// SQLite's primary result code, when this error (or the writer failure
     /// it wraps) is SQLite's. `None` for everything else, including a SQLite
     /// error that rusqlite raised without a code.
-    #[cfg(feature = "archive")]
+    #[cfg(feature = "read-v5")]
     pub fn sqlite_code(&self) -> Option<rusqlite::ErrorCode> {
         match self.root() {
             Error::Sqlite {
@@ -431,7 +465,7 @@ impl Error {
     /// supported. The SQLite codes listed in the source are retryable too;
     /// a v6 archive does not produce them.
     ///
-    /// Without the `archive` feature only [`Error::Evicted`] and
+    /// Without the `read-v5` feature only [`Error::Evicted`] and
     /// [`Error::Io`] can be retryable.
     pub fn is_retryable(&self) -> bool {
         match self.root() {
@@ -445,11 +479,11 @@ impl Error {
             }
             _ => {}
         }
-        #[cfg(not(feature = "archive"))]
+        #[cfg(not(feature = "read-v5"))]
         return false;
-        #[cfg(feature = "archive")]
+        #[cfg(feature = "read-v5")]
         use rusqlite::ErrorCode::*;
-        #[cfg(feature = "archive")]
+        #[cfg(feature = "read-v5")]
         matches!(
             self.sqlite_code(),
             Some(
@@ -468,11 +502,11 @@ impl Error {
     /// database is fine. For a tick batched across sources, that means one
     /// source's rows are bad and the others' are not.
     ///
-    /// Always false without the `archive` feature.
+    /// Always false without the `read-v5` feature.
     pub fn is_constraint(&self) -> bool {
-        #[cfg(not(feature = "archive"))]
+        #[cfg(not(feature = "read-v5"))]
         return false;
-        #[cfg(feature = "archive")]
+        #[cfg(feature = "read-v5")]
         matches!(
             self.sqlite_code(),
             Some(rusqlite::ErrorCode::ConstraintViolation)
@@ -500,7 +534,7 @@ impl From<Error> for String {
     }
 }
 
-#[cfg(all(test, feature = "archive"))]
+#[cfg(all(test, feature = "read-v5"))]
 mod tests {
     use super::*;
     use std::error::Error as _;

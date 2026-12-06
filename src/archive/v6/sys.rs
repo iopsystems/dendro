@@ -490,3 +490,104 @@ pub(crate) fn rename_replace(from: &Path, to: &Path, faults: &Faults) -> io::Res
     faults.check(FaultPoint::Rename)?;
     std::fs::rename(from, to)
 }
+
+/// Remove the `-wal`, `-shm`, `-journal` and `-lock` an in-place conversion
+/// of a v4 or v5 file can leave beside the v6 file at `path` (§8.1, §14.3),
+/// beside its symlink-resolved path as SQLite names them. Only once
+/// `flock(LOCK_EX | LOCK_NB)` on `-lock` succeeds, held while removing, or
+/// at once when there is no `-lock`: a held `-lock` is an older writer's,
+/// and everything is left, as it is when `-lock` is not a regular file.
+/// Failures are ignored; the next writer's open tries again.
+///
+/// `file` is the writer's locked descriptor; on unix nothing is removed
+/// unless the resolved path still names it (elsewhere [`is_file_at`]
+/// reports a match), so a symlink retargeted since the
+/// writer's identity check cannot point the removal at another file.
+pub(crate) fn remove_v5_sidecars(path: &Path, file: &File) {
+    let Ok(resolved) = std::fs::canonicalize(path) else {
+        return;
+    };
+    if !is_file_at(file, &resolved).unwrap_or(false) {
+        return;
+    }
+    let beside = |suffix: &str| {
+        let mut p = resolved.as_os_str().to_os_string();
+        p.push(suffix);
+        std::path::PathBuf::from(p)
+    };
+    let lock = beside("-lock");
+    // Read-write first: on Linux NFS an exclusive `flock` needs it. Without
+    // following a symlink, and without blocking on a FIFO someone put
+    // under the name; anything but a regular file leaves everything.
+    let open = |write: bool| {
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true).write(write);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        o.open(&lock)
+    };
+    let held = match open(true).or_else(|_| open(false)) {
+        Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => match try_lock(&f) {
+            Ok(true) => Some(f),
+            _ => return,
+        },
+        Ok(_) => return,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return,
+    };
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(beside(suffix));
+    }
+    if held.is_some() {
+        let _ = std::fs::remove_file(&lock);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A symlink retargeted after the writer's identity check, from the
+    /// writer's file to another file with sidecars beside it: nothing
+    /// beside the other file is removed. Removing the `is_file_at` check
+    /// turns this red: the other file's sidecars are deleted.
+    #[test]
+    fn a_retargeted_symlink_removes_nothing_beside_its_new_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = dir.path().join("a.dendro");
+        let other = dir.path().join("b.dendro");
+        std::fs::write(&ours, b"the writer's file").unwrap();
+        std::fs::write(&other, b"another file").unwrap();
+        let link = dir.path().join("link.dendro");
+        std::os::unix::fs::symlink(&ours, &link).unwrap();
+        let locked = File::open(&link).unwrap();
+
+        // Retargeted between the writer's check and the removal.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        let beside = |suffix: &str| {
+            let mut p = other.as_os_str().to_os_string();
+            p.push(suffix);
+            std::path::PathBuf::from(p)
+        };
+        for s in ["-wal", "-shm", "-journal"] {
+            std::fs::write(beside(s), b"live").unwrap();
+        }
+
+        remove_v5_sidecars(&link, &locked);
+        for s in ["-wal", "-shm", "-journal"] {
+            assert!(beside(s).exists(), "{s} beside the other file was removed");
+        }
+        // The same call through the writer's own path removes them.
+        remove_v5_sidecars(&other, &File::open(&other).unwrap());
+        for s in ["-wal", "-shm", "-journal"] {
+            assert!(
+                !beside(s).exists(),
+                "{s} was not removed (positive control)"
+            );
+        }
+    }
+}

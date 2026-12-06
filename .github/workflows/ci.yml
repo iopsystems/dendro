@@ -32,6 +32,12 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      # wasm-bindgen-test-runner, at the wasm-bindgen version Cargo.lock
+      # pins (the runner refuses a mismatch), for the wasm tests the script
+      # runs under Node.js.
+      - run: |
+          v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          cargo install wasm-bindgen-cli --version "$v" --locked
       # zstd and SQLite are compiled from C, so the wasm build needs a clang
       # that can target wasm32. Ubuntu's can; Apple's cannot, which is why the
       # script exists and why CI runs it rather than the bare cargo command.
@@ -50,8 +56,28 @@ jobs:
       # `--all-targets`: a plain `check` compiles the lib only, so a test that
       # names a `write`-gated item builds green here and breaks for anyone
       # actually using the reader build.
+      - run: cargo clippy --all-targets --no-default-features --features archive,read-v5 -- -D warnings
+      - run: cargo test --no-default-features --features archive,read-v5
+      # Without `read-v5`: no SQLite, and a v4 or v5 file is refused.
       - run: cargo clippy --all-targets --no-default-features --features archive -- -D warnings
       - run: cargo test --no-default-features --features archive
+
+  # The copy-forward against a v5 writer in another process: dendro 0.8.3,
+  # through tools/old-format-helper, which is outside the workspace.
+  old-format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            tools/old-format-helper
+      - run: cargo build --release --manifest-path tools/old-format-helper/Cargo.toml
+      - run: cargo test --features test-support --test convert -- --include-ignored
+        env:
+          DENDRO_OLD_FORMAT_HELPER: tools/old-format-helper/target/release/old-format-helper
 
   # No features: the replication wire alone, with no SQLite, arrow or
   # parquet. What a producer that serves frames compiles.
@@ -92,6 +118,7 @@ jobs:
       # not just the library.
       - run: cargo check --all-targets --all-features
       - run: cargo check --all-targets --no-default-features --features archive
+      - run: cargo check --all-targets --no-default-features --features archive,read-v5
       - run: cargo check --all-targets --no-default-features
 
   # What `cargo publish` will actually do, minus the upload: packaging, then

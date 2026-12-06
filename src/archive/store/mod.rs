@@ -54,33 +54,54 @@ pub fn sniff_bytes(bytes: &[u8]) -> Sniff {
             None => Sniff::NotAnArchive,
         };
     }
-    super::sqlite::sniff_bytes(bytes)
+    super::v5_header::sniff_bytes(bytes)
 }
 
 /// [`sniff_bytes`] over the first 100 bytes of the file at `path`, or all
 /// of it when it is shorter. An I/O error is an error.
+///
+/// While an in-place conversion of the file runs in this process
+/// (FORMAT-v6.md §14.3), this waits for it, up to 5 s, then fails with
+/// [`Error::InUse`]: opening and closing a descriptor on the file would
+/// release the conversion's locks. While another thread's `Archive::open`
+/// conversion reads the file, the descriptor stays open until that read
+/// ends, for the same reason.
 pub fn sniff(path: &Path) -> Result<Sniff> {
-    use std::io::Read as _;
-    let file = File::open(path)
-        .map_err(|e| Error::Message(format!("failed to open {}: {e}", path.display())))?;
-    let mut head = Vec::with_capacity(100);
-    file.take(100)
-        .read_to_end(&mut head)
+    let counted = super::registry::enter(path)?;
+    let head = counted
+        .with_file(
+            false,
+            || File::open(path),
+            |f| super::registry::read_head(f, 100),
+        )
+        .map_err(|e| Error::Message(format!("failed to open {}: {e}", path.display())))?
         .map_err(|e| Error::Message(format!("failed to read {}: {e}", path.display())))?;
     Ok(sniff_bytes(&head))
 }
 
-/// Refuse what is not a v6 archive before the log layer reads it: a v4 or
-/// v5 archive names the conversion this build does not have yet (FORMAT-v6
-/// §14.3), and another stamped version is unsupported.
-fn refuse_older(sniffed: Sniff) -> Result<()> {
+/// What an open does with a file, from its sniff.
+pub(super) enum Format {
+    /// v6, or not an archive (which the log layer's open reports).
+    V6,
+    /// v4 or v5: copied forward (FORMAT-v6.md §14.3).
+    #[cfg_attr(not(feature = "read-v5"), allow(dead_code))]
+    Older(i64),
+}
+
+/// Refuse what an open cannot read: a stamped version other than 4, 5 and
+/// 6, and 4 or 5 in a build without the `read-v5` feature, which has no
+/// SQLite to copy them forward with ([`Error::ReadV5Disabled`]).
+pub(super) fn format_of(sniffed: Sniff) -> Result<Format> {
     match sniffed {
-        Sniff::Stamped { version: 6 } | Sniff::NotAnArchive => Ok(()),
+        Sniff::Stamped { version: 6 } | Sniff::NotAnArchive => Ok(Format::V6),
+        #[cfg(feature = "read-v5")]
         Sniff::Stamped {
             version: v @ (4 | 5),
-        } => Err(Error::NotYetOnV6 {
-            feature: format!("opening a v{v} archive, which converts it to v6,"),
-        }),
+        } => Ok(Format::Older(v)),
+        #[cfg(not(feature = "read-v5"))]
+        Sniff::Stamped {
+            version: found @ (4 | 5),
+        } => Err(Error::ReadV5Disabled { found }),
         Sniff::Stamped { version } => Err(Error::UnsupportedSchema {
             found: version,
             writes: 6,
@@ -476,6 +497,9 @@ pub struct Archive {
     /// A reader's view of the synced commits only (FORMAT-v6.md §12.1), for
     /// [`read_synced`](Self::read_synced); built on its first use.
     synced: RefCell<Option<View>>,
+    /// The schema version of the v4 or v5 file this handle reads a v6 copy
+    /// of (FORMAT-v6.md §14.3).
+    converted_from: Option<i64>,
 }
 
 impl std::fmt::Debug for Archive {
@@ -525,7 +549,61 @@ impl Archive {
             state: RefCell::new(state),
             pinned: Cell::new(0),
             synced: RefCell::new(None),
+            converted_from: None,
         }
+    }
+
+    /// A reader over `io`, the copy of a v4 or v5 file when
+    /// `converted_from` is set.
+    fn reader(what: String, io: Io, converted_from: Option<i64>) -> Result<Archive> {
+        let opened = log::open(&io, &what)?;
+        let view = View::of(opened);
+        let mut db = Self::from_state(what, State::Reader { io, view });
+        db.converted_from = converted_from;
+        Ok(db)
+    }
+
+    /// A reader over a v6 file already open, for the copy-forward.
+    #[cfg(feature = "read-v5")]
+    #[cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(dead_code))]
+    pub(crate) fn reader_of_file(
+        what: String,
+        file: File,
+        converted_from: Option<i64>,
+    ) -> Result<Archive> {
+        Self::reader(what, Io::File(file), converted_from)
+    }
+
+    /// A reader over a v6 image, for the copy-forward.
+    #[cfg(feature = "read-v5")]
+    pub(crate) fn reader_of_bytes(
+        what: String,
+        bytes: Vec<u8>,
+        converted_from: Option<i64>,
+    ) -> Result<Archive> {
+        Self::reader(what, Io::Bytes(bytes), converted_from)
+    }
+
+    /// `(kind, name, ts)` of every bound of a source, for the
+    /// copy-forward's comparison (FORMAT-v6.md §14.3).
+    #[cfg(feature = "read-v5")]
+    pub(crate) fn bounds_of(&self, source_id: i64) -> Result<Vec<(u8, String, i64)>> {
+        let id = source_id_u32(source_id)?;
+        self.with(|c| {
+            c.bounds
+                .iter()
+                .filter(|((sid, _, _), _)| *sid == id)
+                .map(|((_, k, n), &ts)| (*k, n.clone(), ts))
+                .collect()
+        })
+    }
+
+    /// The schema version, 4 or 5, of the file this handle reads a v6 copy
+    /// of: [`open`](Self::open) and [`open_bytes`](Self::open_bytes) of a v4
+    /// or v5 archive copy it forward and read the copy (FORMAT-v6.md §14.3).
+    /// `None` for a v6 file.
+    pub fn converted_from(&self) -> Option<i64> {
+        self.converted_from
     }
 
     /// Open an existing archive for reading (FORMAT-v6.md §8.2): read-only,
@@ -533,33 +611,81 @@ impl Archive {
     /// needs no write access to the file or its directory. A finished
     /// archive and a live one open the same way.
     ///
-    /// A v4 or v5 archive is refused with [`Error::NotYetOnV6`]: this build
-    /// does not yet copy them forward to v6 (FORMAT-v6.md §14.3).
+    /// A v4 or v5 archive (a SQLite file, written by dendro 0.8 and
+    /// earlier) is copied forward to v6 (FORMAT-v6.md §14.3), with the
+    /// `read-v5` feature: into an unlinked file in
+    /// [`std::env::temp_dir`], which the returned handle reads and which is
+    /// gone when the handle drops. The source file gains no byte; SQLite's
+    /// read-only connection may leave `-wal` and `-shm` beside it. The
+    /// handle is a snapshot as of one commit of the source:
+    /// [`refresh`](Self::refresh) finds nothing new, and
+    /// [`converted_from`](Self::converted_from) returns 4 or 5. Within a
+    /// process, and not on Windows, a reopen of an unchanged source reuses
+    /// the copy ([`clear_conversion_cache`](crate::archive::clear_conversion_cache)).
+    /// The source is read by the rules of FORMAT-v6.md §14.2: on a writable
+    /// filesystem the reader must be able to create files beside it, and on
+    /// read-only media it is read with SQLite's `immutable=1` only when no
+    /// `-wal` or `-journal` is beside it and no writer holds its `-lock`.
+    /// Without `read-v5`, such a file is [`Error::ReadV5Disabled`].
     pub fn open(path: &Path) -> Result<Self> {
-        refuse_older(sniff(path)?)?;
+        #[cfg(feature = "read-v5")]
+        if let Format::Older(v) = format_of(sniff(path)?)? {
+            if let Some(db) = super::convert::open_path(path, v, None)? {
+                return Ok(db);
+            }
+        }
+        #[cfg(not(feature = "read-v5"))]
+        format_of(sniff(path)?)?;
+        Self::open_v6(path)
+    }
+
+    /// [`open`](Self::open), with a v4 or v5 file's copy written to
+    /// `temp_dir` rather than [`std::env::temp_dir`] (FORMAT-v6.md §14.3).
+    /// The conversion cache reuses only a copy an earlier call made in the
+    /// same `temp_dir`. A v6 file opens as with `open`.
+    #[cfg(feature = "read-v5")]
+    pub fn open_converting_in(path: &Path, temp_dir: &Path) -> Result<Self> {
+        if let Format::Older(v) = format_of(sniff(path)?)? {
+            if let Some(db) = super::convert::open_path(path, v, Some(temp_dir))? {
+                return Ok(db);
+            }
+        }
+        Self::open_v6(path)
+    }
+
+    /// The open of a v6 file.
+    pub(crate) fn open_v6(path: &Path) -> Result<Self> {
         let what = path.display().to_string();
-        let file =
-            File::open(path).map_err(|e| Error::Message(format!("failed to open {what}: {e}")))?;
-        let io = Io::File(file);
-        let opened = log::open(&io, &what)?;
-        let view = View::of(opened);
-        let mut db = Self::from_state(what, State::Reader { io, view });
+        // Counted while it opens. The descriptor outlives the count; a v6
+        // file is never converted, so no conversion waits on it.
+        let file = {
+            let _counted = super::registry::enter(path)?;
+            File::open(path).map_err(|e| Error::Message(format!("failed to open {what}: {e}")))?
+        };
+        let mut db = Self::reader(what, Io::File(file), None)?;
         // Absolute, so a later change of the working directory does not
-        // send the reopen after a rebase to another file.
+        // send the reopen after a rebase to another file. Only a reader of
+        // the file at `path` follows it; a converted copy's reader has no
+        // path.
         db.path = Some(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
         Ok(db)
     }
 
     /// Open an archive image held in memory (FORMAT-v6.md §12.4): the same
     /// open as [`open`](Self::open), over the bytes. Every read is a slice
-    /// of them. A v4 or v5 image is refused with [`Error::NotYetOnV6`].
+    /// of them. A v4 or v5 image is copied forward in memory with the
+    /// `read-v5` feature (FORMAT-v6.md §14.3), which builds on wasm32: the
+    /// image is deserialized into an in-memory SQLite database, copied to a
+    /// v6 image, and the SQLite database is dropped, so peak memory is the
+    /// input, the SQLite image and the v6 image.
     pub fn open_bytes(bytes: Vec<u8>) -> Result<Self> {
-        refuse_older(sniff_bytes(&bytes))?;
-        let what = "<bytes>".to_string();
-        let io = Io::Bytes(bytes);
-        let opened = log::open(&io, &what)?;
-        let view = View::of(opened);
-        Ok(Self::from_state(what, State::Reader { io, view }))
+        #[cfg(feature = "read-v5")]
+        if let Format::Older(v) = format_of(sniff_bytes(&bytes))? {
+            return super::convert::open_bytes(bytes, v);
+        }
+        #[cfg(not(feature = "read-v5"))]
+        format_of(sniff_bytes(&bytes))?;
+        Self::reader("<bytes>".to_string(), Io::Bytes(bytes), None)
     }
 
     /// Bring the view forward to what the file holds now (FORMAT-v6.md
@@ -637,16 +763,14 @@ impl Archive {
     /// names the superseded file leave the handle on the old file, which
     /// holds a complete archive. So does a file a rebase did not write after
     /// the held one ([`is_successor`]), such as an older copy of the archive
-    /// restored over the path. A file of this lineage whose log does not
-    /// open returns the error; the next refresh tries again.
+    /// restored over the path, and a file that an in-place conversion in
+    /// this process is converting (FORMAT-v6.md §14.3), which is not waited
+    /// for. A file of this lineage whose log does not open returns the
+    /// error; the next refresh tries again.
     fn follow_rebase(&self) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let Ok(file) = File::open(path) else {
-            return Ok(());
-        };
-        let io = Io::File(file);
         // A file at the path whose header does not read, or names another
         // lineage (an archive renamed in after the rebase), is not taken as
         // this one's successor: stay on the old file, which is complete.
@@ -655,12 +779,35 @@ impl Archive {
         // Only a file a rebase wrote after the held one is taken: an older
         // copy of the archive restored over the path has the same lineage
         // and would move the reader back. See [`is_successor`].
+        //
+        // The path may name a v4 or v5 file that another thread is
+        // converting, and closing a descriptor on it would release that
+        // conversion's SQLite locks (FORMAT-v6.md §14.3, "In the same
+        // process"). So the header is read through the registry's
+        // descriptor, and the reader keeps a duplicate of that descriptor
+        // only when it holds a v6 successor, which no conversion opens.
+        // While an in-place conversion of the file at the path runs in this
+        // process, this does not wait for it: the file is v4 or v5, and the
+        // file a conversion writes has a new lineage and no `rebased_from`,
+        // so neither is a successor. The reader stays on its file.
         let held = self.state.borrow().header().clone();
-        let successor =
-            log::read_header(&io, &self.what).is_ok_and(|(_, h, _)| is_successor(&held, &h));
-        if !successor {
+        let Ok(counted) = super::registry::enter_within(path, std::time::Duration::ZERO) else {
             return Ok(());
-        }
+        };
+        let what = &self.what;
+        let dup = counted.with_file(
+            false,
+            || File::open(path),
+            |f| match log::read_header(f, what) {
+                Ok((_, h, _)) if is_successor(&held, &h) => f.try_clone().ok(),
+                _ => None,
+            },
+        );
+        let Ok(Some(file)) = dup else {
+            return Ok(());
+        };
+        drop(counted);
+        let io = Io::File(file);
         let opened = log::open(&io, &self.what)?;
         if opened.last_kind == Kind::Superseded as u8 {
             return Ok(());
@@ -1887,62 +2034,6 @@ pub(crate) fn wall_now_ms_ns() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// An encoder that never makes a segment.
-    #[cfg(feature = "write")]
-    struct NoSegments;
-
-    #[cfg(feature = "write")]
-    impl crate::segment::SegmentEncoder for NoSegments {
-        fn encode(
-            &self,
-            _ctx: &crate::segment::EncodeContext<'_>,
-            _rows: &[WalRow],
-        ) -> crate::segment::EncodeResult {
-            Ok(None)
-        }
-    }
-
-    /// A v5 archive, written by the SQLite store this build keeps for the
-    /// converter, is refused by every open with `NotYetOnV6`, and the open
-    /// leaves the file as it was.
-    #[test]
-    fn every_open_of_a_v5_archive_is_refused_as_not_yet_on_v6() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("v5.dendro");
-        let mut db = super::super::sqlite::ArchiveMut::create(&path).unwrap();
-        db.insert_source(&SourceMeta {
-            labels: BTreeMap::new(),
-            metadata: BTreeMap::new(),
-            clock_anchor_wall_ns: 0,
-        })
-        .unwrap();
-        drop(db);
-        assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 5 });
-        let before = std::fs::read(&path).unwrap();
-        let not_yet = |what: &str, e: Error| {
-            assert!(
-                matches!(&e, Error::NotYetOnV6 { feature } if feature.contains("v5")),
-                "{what}: {e:?}"
-            );
-        };
-        not_yet("Archive::open", Archive::open(&path).unwrap_err());
-        not_yet("ArchiveMut::open", ArchiveMut::open(&path).unwrap_err());
-        not_yet(
-            "Archive::open_bytes",
-            Archive::open_bytes(before.clone()).unwrap_err(),
-        );
-        #[cfg(feature = "write")]
-        not_yet(
-            "Writer::open",
-            crate::writer::Writer::open(&path, Box::new(NoSegments)).unwrap_err(),
-        );
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            before,
-            "an open changed the file"
-        );
-    }
 
     fn seed() -> SourceMeta {
         SourceMeta {

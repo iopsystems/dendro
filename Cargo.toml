@@ -75,11 +75,12 @@ getrandom-js = { package = "getrandom", version = "0.2.15", optional = true, fea
 js-sys = { version = "0.3", optional = true }
 
 [features]
-default = ["write"]
-# The archive: the SQLite container, its catalog, segments, reads, rewrites
-# and the archive publisher. Off, the crate is the replication wire alone
-# (`replicate::{Frame, wire}`, the row types and `keys`), with no SQLite,
-# arrow or parquet, for a producer that serves frames and stores nothing.
+default = ["write", "read-v5"]
+# The archive: the version 6 container, its catalog, segments, reads,
+# rewrites and the archive publisher. It links no SQLite; `read-v5` adds
+# that. Off, the crate is the replication wire alone (`replicate::{Frame,
+# wire}`, the row types and `keys`), with no arrow or parquet, for a
+# producer that serves frames and stores nothing.
 archive = [
     "dep:arrow",
     "dep:bytes",
@@ -87,12 +88,17 @@ archive = [
     "dep:getrandom",
     "dep:libc",
     "dep:parquet",
-    "dep:rusqlite",
     "dep:serde_core",
     "dep:serde_json",
-    "dep:sqlite-wasm-rs",
     "dep:tracing",
 ]
+# Reading v4 and v5 archives (SQLite files) to copy them forward to v6
+# (FORMAT-v6.md §14.2, §14.3): `Archive::open`, `ArchiveMut::open`,
+# `Writer::open`, `Archive::open_bytes` and `rewrite::copy_forward` of such a
+# file. Builds on wasm32, where `open_bytes` converts an uploaded v5 image in
+# memory. Off, an open of a v4 or v5 file fails with `Error::ReadV5Disabled`
+# and the crate links no SQLite.
+read-v5 = ["archive", "dep:rusqlite", "dep:sqlite-wasm-rs"]
 # The append side: the streaming writer, its checkpoint thread, and retention.
 # With it off (and `archive` on) the crate is a READER — container, catalog,
 # WAL-tail materialization — which is the configuration that compiles for
@@ -127,6 +133,14 @@ required-features = ["test-support"]
 name = "resume-until-killed"
 path = "src/bin/resume-until-killed.rs"
 required-features = ["test-support"]
+
+# `ArchiveMut::open` in its own process, so a test can run two in-place
+# conversions of one file at once (FORMAT-v6.md §15 conversion case (j)).
+# Behind `test-support` for its pause hooks, and `read-v5` to convert.
+[[bin]]
+name = "convert-open"
+path = "src/bin/convert-open.rs"
+required-features = ["test-support", "read-v5"]
 
 # The compaction gate's measurement: does read cost track segment count?
 # Behind `test-support` for `Archive::single`, and because nothing ships it.

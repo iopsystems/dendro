@@ -97,6 +97,18 @@ beating anyway.
 printf 'tick\nquit\n' | old-format-helper 083 resume /tmp/a.dendro --source 1
 ```
 
+`writer-first <path> [--sources N] [--streams M] [--ticks K]` calls
+`Writer::open` before anything else opens the file, prints `OPENED`, resumes
+sources 1 to N (default 1) with M streams each (default 1), appends K ticks
+(default 1) and prints their `ACK` lines. `write`, `hold` and `resume` read
+the archive read-only before `Writer::open`, so a test of what that open does
+with a file another process holds would see the read-only open fail first.
+The sources are not read from the file, so they must match it.
+
+```
+old-format-helper 083 writer-first /tmp/a.dendro --sources 2 --streams 3 --ticks 1
+```
+
 `vacuum-into <src> <dest>` writes a `vacuum_into` copy of `src`. The copy is
 a rollback-journal file even when `src` is WAL. `dest` must not exist.
 

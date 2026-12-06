@@ -462,6 +462,11 @@ impl Writer {
     /// wants to continue one calls next. Segment numbering continues from
     /// what the file holds. A second writer of this file is refused as
     /// [`Error::InUse`].
+    ///
+    /// The writer lock is an `flock`, which a child process forked while a
+    /// handle holds it shares until the child execs or exits. So a program
+    /// that spawns processes can see a transient [`Error::InUse`] when it
+    /// reopens an archive it has just dropped (FORMAT-v6.md §8.1).
     pub fn open(path: &Path, encoder: Box<dyn SegmentEncoder + Send>) -> Result<Self> {
         Self::open_checkpointing_every(path, encoder, CHECKPOINT_INTERVAL)
     }

@@ -306,3 +306,23 @@ fn a_071_tick_after_a_timestamp_collision_moves_past_the_newest() {
     b.quit();
     assert_eq!(rows("071", Path::new(p)), acks_as_rows(&acks));
 }
+
+/// `writer-first` opens the writer without reading the file first, and
+/// its ticks read back.
+#[test]
+fn writer_first_appends_ticks_that_read_back() {
+    for v in VERSIONS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.dendro");
+        let p = path.to_str().unwrap();
+        helper(v, &["create", p, "--sources", "2", "--streams", "2"]);
+        let out = helper(
+            v,
+            &["writer-first", p, "--sources", "2", "--streams", "2", "--ticks", "3"],
+        );
+        assert!(out.starts_with("OPENED\n"), "{v}: {out}");
+        let acks = lines(&out, "ACK");
+        assert_eq!(acks.len(), 12, "{v}: {out}");
+        assert_eq!(rows(v, &path), acks_as_rows(&acks), "{v}");
+    }
+}

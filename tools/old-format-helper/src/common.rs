@@ -334,6 +334,46 @@ pub fn run(args: &[String]) -> Result<(), String> {
             s.live.clear();
             s.w.join().map_err(|e| format!("join: {e}"))
         }
+        "writer-first" => {
+            // `Writer::open` before any read-only open, for a test whose
+            // subject is what that open does (FORMAT-v6 §15 conversion case
+            // (l)). The sources and their stream counts come from the
+            // command line, since reading them would open the file first.
+            let path = path_arg(0)?;
+            let o = Opts(rest[1..].to_vec());
+            o.check(&["--sources", "--streams", "--ticks"], &[])?;
+            let n = o.value("--sources")?.unwrap_or(1);
+            let m = o.value("--streams")?.unwrap_or(1) as usize;
+            let ticks = o.value("--ticks")?.unwrap_or(1);
+            let mut w = Writer::open(path, encoder()).map_err(|e| format!("Writer::open: {e}"))?;
+            say(&mut out, "OPENED");
+            let mut next_ts = 1;
+            let mut live = Vec::new();
+            for id in 1..=n {
+                let (sw, last) = w
+                    .resume_source(id, now_ns())
+                    .map_err(|e| format!("resume_source {id}: {e}"))?;
+                if let Some(l) = last {
+                    next_ts = i64::max(next_ts, l + 1);
+                }
+                live.push(sw);
+            }
+            let srcs: Vec<Src> = (1..=n).map(|id| Src { id, streams: m }).collect();
+            let mut s = Session {
+                path: path.to_path_buf(),
+                w,
+                srcs,
+                next_ts,
+                live,
+            };
+            for _ in 0..ticks {
+                for line in s.tick()? {
+                    say(&mut out, &line);
+                }
+            }
+            s.live.clear();
+            s.w.join().map_err(|e| format!("join: {e}"))
+        }
         "hold" | "resume" => {
             let path = path_arg(0)?;
             let o = Opts(rest[1..].to_vec());

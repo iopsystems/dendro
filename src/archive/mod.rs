@@ -50,11 +50,18 @@ pub struct WalRow {
     pub row: Vec<u8>,
 }
 
-#[cfg(feature = "archive")]
+// The `-lock` file of a v5 writer, which an in-place conversion takes
+// (FORMAT-v6.md §14.3 step 2).
+#[cfg(feature = "read-v5")]
 mod lock;
-// The v4 and v5 container. Nothing opens it until the copy-forward of
-// FORMAT-v6.md §14 is built on it; its own tests keep running meanwhile.
+// The copy-forward of v4 and v5 files to v6 (FORMAT-v6.md §14.2, §14.3).
+#[cfg(feature = "read-v5")]
+mod convert;
+// The v4 and v5 container, read by the copy-forward. Its writing half is
+// kept for the tests that build v5 files in this process.
 #[cfg(feature = "archive")]
+mod registry;
+#[cfg(feature = "read-v5")]
 #[allow(dead_code, unused_imports)]
 pub(crate) mod sqlite;
 #[cfg(feature = "archive")]
@@ -64,10 +71,18 @@ mod types;
 // The v6 log layer (docs/FORMAT-v6.md), which `store` builds the public
 // types on.
 #[cfg(feature = "archive")]
-pub(crate) mod v6;
+mod v5_header;
 #[cfg(feature = "archive")]
-pub use sqlite::APPLICATION_ID;
+pub(crate) mod v6;
+#[cfg(feature = "read-v5")]
+pub use convert::clear_conversion_cache;
+#[cfg(all(feature = "read-v5", feature = "test-support"))]
+pub use convert::test_hooks;
+#[cfg(feature = "read-v5")]
+pub(crate) use convert::to_path as copy_forward_path;
 #[cfg(feature = "archive")]
 pub use store::*;
 #[cfg(feature = "archive")]
 pub use types::*;
+#[cfg(feature = "archive")]
+pub use v5_header::APPLICATION_ID;

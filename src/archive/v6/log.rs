@@ -1241,6 +1241,25 @@ fn rebuild_live<R: ReadAt + ?Sized>(
     Ok(None)
 }
 
+/// Every operation of every commit from the header forward, in file order,
+/// for tests that check the order a writer committed them in.
+#[cfg(test)]
+pub(crate) fn ops_from_start(
+    bytes: &[u8],
+) -> Vec<crate::archive::v6::ops::Op<crate::archive::v6::codec::Blob>> {
+    let len = bytes.len() as u64;
+    let (header_rec, _, _) = read_header(bytes, "scan").unwrap();
+    let mut at = header_rec.end();
+    let mut ops = Vec::new();
+    while let Some(f) = read_framed(bytes, at, len).unwrap() {
+        if let (Decoded::Commit(c), _) = decode(&f).unwrap() {
+            ops.extend(c.ops);
+        }
+        at = f.end();
+    }
+    ops
+}
+
 /// Build the catalog by applying every record from the header forward, for
 /// tests that compare it with [`open`]'s. Only valid on a file nothing has
 /// punched. Each index met on the way must equal the catalog it follows.
