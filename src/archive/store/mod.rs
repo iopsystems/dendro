@@ -765,8 +765,8 @@ impl Archive {
     /// the held one ([`is_successor`]), such as an older copy of the archive
     /// restored over the path, and a file that an in-place conversion in
     /// this process is converting (FORMAT-v6.md §14.3), which is not waited
-    /// for. A file of this lineage whose log does not
-    /// open returns the error; the next refresh tries again.
+    /// for. A file of this lineage whose log does not open returns the
+    /// error; the next refresh tries again.
     fn follow_rebase(&self) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());

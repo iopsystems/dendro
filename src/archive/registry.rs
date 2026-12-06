@@ -6,9 +6,10 @@
 //! file releases them. So each dendro open counts the descriptor it opens
 //! on a file here, keyed by `(st_dev, st_ino)` from `stat` (which opens no
 //! descriptor), and a conversion waits for the count to reach zero and then
-//! sets a flag that makes every later opener wait. The flag check and the
-//! increment happen under one lock, as do the zero check and the setting of
-//! the flag.
+//! sets a flag that makes every later opener wait, except a reader's refresh,
+//! which passes a zero bound to [`enter_within`] and stays on its file. The
+//! flag check and the increment happen under one lock, as do the zero check
+//! and the setting of the flag.
 //!
 //! An `Archive::open` conversion holds the same kind of lock through its
 //! SQLite read connection, from its open until the copy is compared, and
@@ -31,8 +32,8 @@
 //! on the file, and a dendro open whose path is retargeted between its
 //! `stat` and its open (§14.3).
 //!
-//! Only on unix, where std exposes the inode. Elsewhere [`enter`] and
-//! [`convert`] count nothing.
+//! Only on unix, where std exposes the inode. Elsewhere [`enter`],
+//! [`enter_within`] and [`convert`] count nothing.
 
 use std::path::Path;
 use std::time::Duration;
