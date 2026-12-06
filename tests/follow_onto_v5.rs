@@ -88,3 +88,51 @@ fn a_reader_refresh_keeps_a_v5_conversions_lock() {
     assert!(got.starts_with("INUSE"), "{got}");
     opened.unwrap();
 }
+
+/// While an in-place conversion of the file at its path runs in this
+/// process, a reader's refresh does not wait for it: it stays on its file
+/// at once. Waiting (the registry's 5 s bound) turns this red: each
+/// refresh takes 5 s.
+#[test]
+fn a_refresh_does_not_wait_for_an_in_place_conversion_of_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    std::fs::write(&path, FIXTURE).unwrap();
+    drop(ArchiveMut::open(&path).unwrap());
+    let reader = Archive::open(&path).unwrap();
+    let before = reader.read_sources().unwrap();
+
+    let v5 = dir.path().join("restore.dendro");
+    std::fs::write(&v5, FIXTURE).unwrap();
+    std::fs::rename(&v5, &path).unwrap();
+
+    let paused = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    let (p, r) = (paused.clone(), resume.clone());
+    test_hooks::set(Point::AfterStep4, &path, move |_: &Path| {
+        p.wait();
+        r.wait();
+    });
+    let writer_path = path.clone();
+    let writer = std::thread::spawn(move || {
+        ArchiveMut::open(&writer_path)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    paused.wait();
+    let start = std::time::Instant::now();
+    for _ in 0..3 {
+        reader.refresh().unwrap();
+    }
+    let after = reader.read_sources().unwrap();
+    let took = start.elapsed();
+    resume.wait();
+    writer.join().unwrap().unwrap();
+    test_hooks::clear(&path);
+    // 3 refreshes and a read; a wait would take 5 s each.
+    assert!(
+        took < std::time::Duration::from_secs(2),
+        "refreshes took {took:?}"
+    );
+    assert_eq!(before.len(), after.len(), "the reader stays on its file");
+}

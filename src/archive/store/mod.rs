@@ -763,7 +763,9 @@ impl Archive {
     /// names the superseded file leave the handle on the old file, which
     /// holds a complete archive. So does a file a rebase did not write after
     /// the held one ([`is_successor`]), such as an older copy of the archive
-    /// restored over the path. A file of this lineage whose log does not
+    /// restored over the path, and a file that an in-place conversion in
+    /// this process is converting (FORMAT-v6.md §14.3), which is not waited
+    /// for. A file of this lineage whose log does not
     /// open returns the error; the next refresh tries again.
     fn follow_rebase(&self) -> Result<()> {
         let Some(path) = &self.path else {
@@ -785,10 +787,11 @@ impl Archive {
         // descriptor, and the reader keeps a duplicate of that descriptor
         // only when it holds a v6 successor, which no conversion opens.
         // While an in-place conversion of the file at the path runs in this
-        // process, the registry makes this wait for it, up to 5 s; then the
-        // reader stays on the old file until a later refresh.
+        // process, this does not wait for it: the file is v4 or v5, and the
+        // file a conversion writes has a new lineage and no `rebased_from`,
+        // so neither is a successor. The reader stays on its file.
         let held = self.state.borrow().header().clone();
-        let Ok(counted) = super::registry::enter(path) else {
+        let Ok(counted) = super::registry::enter_within(path, std::time::Duration::ZERO) else {
             return Ok(());
         };
         let what = &self.what;

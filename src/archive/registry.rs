@@ -35,7 +35,6 @@
 //! [`convert`] count nothing.
 
 use std::path::Path;
-#[cfg(unix)]
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -44,7 +43,6 @@ use crate::error::Result;
 
 /// How long an opener waits for a conversion, and a conversion for the
 /// openers, before [`Error::InUse`].
-#[cfg(unix)]
 const WAIT: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
@@ -379,6 +377,13 @@ pub(crate) fn read_head(file: &std::fs::File, n: usize) -> std::io::Result<Vec<u
 /// the guard until the descriptor is closed. A path that does not exist
 /// counts nothing; the open then fails on its own.
 pub(crate) fn enter(path: &Path) -> Result<Counted> {
+    enter_within(path, WAIT)
+}
+
+/// [`enter`] with its wait for an in-place conversion bounded by `wait`
+/// rather than 5 s. A reader's refresh passes zero: while the flag is set
+/// the file at the path is v4 or v5, which it would not follow anyway.
+pub(crate) fn enter_within(path: &Path, wait: Duration) -> Result<Counted> {
     #[cfg(unix)]
     {
         let Some(key) = key_of(path) else {
@@ -392,7 +397,7 @@ pub(crate) fn enter(path: &Path) -> Result<Counted> {
         let map = table::lock(t);
         let (mut map, timeout) = t
             .changed
-            .wait_timeout_while(map, WAIT, |m| m.get(&key).is_some_and(|e| e.converting))
+            .wait_timeout_while(map, wait, |m| m.get(&key).is_some_and(|e| e.converting))
             .unwrap_or_else(|p| p.into_inner());
         if timeout.timed_out() && map.get(&key).is_some_and(|e| e.converting) {
             return Err(Error::InUse {
@@ -408,7 +413,7 @@ pub(crate) fn enter(path: &Path) -> Result<Counted> {
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = (path, wait);
         Ok(Counted {})
     }
 }

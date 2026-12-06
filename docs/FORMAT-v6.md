@@ -2012,11 +2012,14 @@ writer's open removes them (§8.1).
   file through any path or bind mount. Each entry counts the dendro
   descriptors open on the file and has a flag set by a conversion. An
   opener (`sniff`, `Archive::open`, `ArchiveMut::open`, `Writer::open`,
-  `rewrite::copy_forward`, step 1's `O_RDWR` check, and a reader's refresh
-  that reads the header of the file now at its path to decide whether to
-  follow a rebase, §12.1) waits while the flag
+  `rewrite::copy_forward`, step 1's `O_RDWR` check) waits while the flag
   is set, up to 5 s, then fails with `Error::InUse`; otherwise it
   increments the count before it opens and decrements it after it closes.
+  A reader's refresh that reads the header of the file now at its path, to
+  decide whether to follow a rebase (§12.1), counts the same way but does
+  not wait: while the flag is set it stays on its file and returns no
+  error, since neither the v4 or v5 file nor the copy a conversion writes
+  (a new lineage, no `rebased_from`) is a file it would follow.
   A converter, after step 3, waits up to 5 s for the count to reach zero
   (then fails with `Error::InUse`), sets the flag before step 4, and clears
   it after step 8. Both checks happen under one lock: an opener checks the
@@ -2041,8 +2044,9 @@ writer's open removes them (§8.1).
   for that close before its SQLite open. While a reader waits, new
   openers keep their descriptors as they would for a reader, so the wait
   ends once the openers already in flight close theirs. This
-  covers `sniff`, the conversion cache's read of the file's head, and step
-  1's `O_RDWR` check. §15 case (q) tests it.
+  covers `sniff`, the conversion cache's read of the file's head, step
+  1's `O_RDWR` check, and a reader's refresh reading the header of the
+  file at its path. §15 case (q) tests it.
 
   Descriptors that code other than this dendro opens on the source during
   steps 4 to 8 also release the locks, and nothing in dendro can prevent
