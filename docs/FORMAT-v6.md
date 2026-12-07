@@ -1300,11 +1300,12 @@ refreshes its view and starts again, at most three times, then fails with
 no sync, no punching; its `serialize` is its buffer after a rebase.
 
 A copy made by `snapshot_into` or `serialize` has a new `file_uuid` and a
-new `lineage_uuid`, and `generation` 0 (§2.3). No copy dendro
-writes keeps the source's lineage, so a reader of the source never
-compares its generation with a copy's (§12.1); a plain copy of the file
-(§11.1) keeps the whole header, generation included. It is the same
-format as its source with no mode to reset (audit requirement 3).
+new `lineage_uuid`, and `generation` 0 (§2.3). Neither keeps the
+source's lineage, so a reader of the source never compares its
+generation with one of them (§12.1). A plain copy of the file (§11.1)
+keeps the whole header, generation included. A `snapshot_into` or
+`serialize` copy is the same format as its source with no mode to reset
+(audit requirement 3).
 
 ### 11.3 `copy_sources_into` and `copy_sources_into_as_copies`
 

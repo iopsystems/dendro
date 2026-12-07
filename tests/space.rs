@@ -1133,10 +1133,10 @@ fn an_append_after_a_failed_one_preallocates_again() {
     );
 }
 
-/// §12.1: an older copy of the archive renamed over the path has the same
-/// lineage but was not rebased from the reader's file. A reader and a
-/// publisher stay on their file rather than move back to the copy, so
-/// neither loses a row it already returned nor ships the copy's rows.
+/// §12.1: an older copy of the reader's own file renamed over the path has
+/// the same `file_uuid` and no `rebased_from`, so it is not a successor. A
+/// reader and a publisher stay on their file rather than move back to the
+/// copy, so neither loses a row it already returned nor ships the copy's rows.
 /// Once a writer rebases the copy, its generation is one more than the
 /// reader's and the reader follows it: the limit §12.1 states.
 #[test]
@@ -1145,7 +1145,7 @@ fn readers_do_not_follow_an_older_copy_restored_over_the_path() {
 }
 
 /// The same after a rebase whose `Superseded` record is in the reader's
-/// file: the restored copy is not the file that record names.
+/// file: the restored copy has generation 0, no larger than the reader's.
 /// A reader opened after the rebase holds generation 1, and stays on its
 /// file when the copy (generation 0) is restored and when it is rebased
 /// (generation 1, with a later wall clock).

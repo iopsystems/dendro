@@ -550,7 +550,10 @@ impl LogWriter {
         faults: Faults,
     ) -> Result<LogWriter> {
         let generation = from.generation.checked_add(1).ok_or_else(|| {
-            Error::Message("the archive's rebase generation is at its maximum".into())
+            Error::Message(format!(
+                "{}: the archive's rebase generation is at its maximum",
+                path.display()
+            ))
         })?;
         let tmp = rebase_path(path);
         for _ in 0..2 {

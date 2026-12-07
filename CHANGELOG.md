@@ -223,11 +223,11 @@ cannot reach a failed release any other way.
   `rebased_from` and a larger header `generation`, a counter that is 0 at
   create and conversion and that each rebase sets to the replaced file's
   plus one. So it follows a chain of rebases it missed, whatever the wall
-  clocks of the hosts that ran them read, and refuses a copy restored over
-  the path that was taken at the reader's generation or an earlier one. A
-  copy taken at the reader's generation and rebased after it is restored
-  has a larger generation and is taken; the reader then moves into the
-  copy's history, which may lack commits it already returned. A reader
+  clocks of the hosts that ran them read. It refuses a copy restored over
+  the path while the copy's generation is at most the reader's. Each rebase
+  of the restored copy raises its generation by one, and once it is larger
+  than the reader's the reader moves into the copy's history, which may
+  lack commits it already returned. A reader
   that stays on its file, because the path names a file that is not a
   successor, sees no later commit and `refresh` returns no error; open
   the path again.
