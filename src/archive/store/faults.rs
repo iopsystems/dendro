@@ -88,6 +88,16 @@ impl Faults {
         self.0.set_wall_ns(ns);
     }
 
+    /// Fail the `n`th call of the next rebase (FORMAT-v6.md §10.6), counted
+    /// from that rebase's start (1 is its first call, the write of the new
+    /// file's header), then let later calls through. The fault is armed on
+    /// the thread that runs the rebase when it starts, so calls the writer
+    /// makes before then (a heartbeat, a due full sync) do not take it.
+    pub fn fail_in_next_rebase(&self, n: u64) {
+        assert!(n >= 1, "fail_in_next_rebase counts from 1");
+        self.0.fail_in_next_rebase(n);
+    }
+
     /// Report every hole punch (FORMAT-v6.md §10.3) from now on as refused,
     /// as on a filesystem that does not support punching; `false` goes back
     /// to the filesystem's answer. The writer counts the refusal in

@@ -101,6 +101,9 @@ mod imp {
         /// Report every punch as refused, as on a filesystem without hole
         /// punching (§10.3).
         refuse_punches: bool,
+        /// Fail this counted call of the next rebase, counted from its start
+        /// (1 is its first).
+        rebase_fault: Option<u64>,
     }
 
     /// The hook. Clones share one counter.
@@ -129,6 +132,7 @@ mod imp {
                 on_lock: OnLock(None),
                 wall_ns: None,
                 refuse_punches: false,
+                rebase_fault: None,
             })))
         }
 
@@ -211,6 +215,22 @@ mod imp {
             self.0.lock().expect("fault state").refuse_punches
         }
 
+        /// Fail the `n`th counted call of the next rebase (1 is its first).
+        pub(crate) fn fail_in_next_rebase(&self, n: u64) {
+            self.0.lock().expect("fault state").rebase_fault = Some(n);
+        }
+
+        /// Called by a rebase before its first counted call: arms the fault
+        /// set by [`fail_in_next_rebase`](Self::fail_in_next_rebase).
+        pub(crate) fn rebase_started(&self) {
+            let mut s = self.0.lock().expect("fault state");
+            if let Some(n) = s.rebase_fault.take() {
+                let at = s.calls.len() as u64 + n;
+                s.fault = Some(Fault::Fail { at });
+                s.fired = false;
+            }
+        }
+
         /// Called by the writer once it holds the lock.
         pub(crate) fn locked(&self) {
             let f = self.0.lock().expect("fault state").on_lock.0.take();
@@ -277,6 +297,9 @@ mod imp {
 
         #[inline(always)]
         pub(crate) fn locked(&self) {}
+
+        #[inline(always)]
+        pub(crate) fn rebase_started(&self) {}
 
         #[inline(always)]
         pub(crate) fn synced_dir(&self, _path: &std::path::Path) {}

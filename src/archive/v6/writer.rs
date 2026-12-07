@@ -549,6 +549,7 @@ impl LogWriter {
         from: &HeaderMeta,
         faults: Faults,
     ) -> Result<LogWriter> {
+        faults.rebase_started();
         let generation = from.generation.checked_add(1).ok_or_else(|| {
             Error::Message(format!(
                 "{}: the archive's rebase generation is at its maximum",

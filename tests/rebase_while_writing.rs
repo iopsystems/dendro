@@ -327,7 +327,9 @@ fn a_failed_rebase_while_writing_drops_no_tick() {
     let id = s.source_id();
     let mut ts = 0;
     // Fill to just under the bound with the triggers off, then arm a
-    // failure of the rebase's first write (the new file's header).
+    // failure of the next rebase's first write (the new file's header).
+    // It is armed when that rebase starts, so a heartbeat or a due full
+    // sync before it cannot take the fault.
     w.set_rebase_while_writing(never()).unwrap();
     while {
         let st = w.space_stats().unwrap();
@@ -335,7 +337,7 @@ fn a_failed_rebase_while_writing_drops_no_tick() {
     } {
         ts = round(&mut s, ts);
     }
-    faults.fail_in(1);
+    faults.fail_in_next_rebase(1);
     w.set_rebase_while_writing(limits).unwrap();
     // Rounds that keep the trigger holding: a try after each would rebase.
     for _ in 0..4 {
@@ -360,4 +362,97 @@ fn a_failed_rebase_while_writing_drops_no_tick() {
     drop(s);
     w.join().unwrap();
     assert_window(&held(&path, id), ts);
+}
+
+/// Run rounds until trigger 1 holds for `limits`, with the triggers off
+/// until then. Returns the newest tick.
+fn fill_to_trigger(w: &mut Writer, s: &mut SourceWriter, limits: &RebaseWhileWriting) -> i64 {
+    let mut ts = 0;
+    w.set_rebase_while_writing(never()).unwrap();
+    while {
+        let st = w.space_stats().unwrap();
+        st.apparent_bytes <= limits.min_apparent.max(limits.live_factor * st.live_bytes)
+    } {
+        ts = round(s, ts);
+    }
+    ts
+}
+
+/// §10.6: a rebase while writing whose copy passes its deadline is
+/// abandoned and counted as skipped, and no tick is dropped for it. A
+/// budget of zero puts the deadline before the copy's first commit.
+#[test]
+fn a_rebase_while_writing_past_its_deadline_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d.dendro");
+    let limits = RebaseWhileWriting {
+        min_apparent: 1 << 20,
+        live_factor: 4,
+        min_unpunched: u64::MAX,
+        budget: Duration::ZERO,
+        retry_after: Duration::from_secs(3600),
+        ..RebaseWhileWriting::default()
+    };
+    let (mut w, mut s) = rolling(&path, &Faults::new(), never());
+    let id = s.source_id();
+    let mut ts = fill_to_trigger(&mut w, &mut s, &limits);
+    let dropped = s.dropped_ticks();
+    w.set_rebase_while_writing(limits).unwrap();
+    for _ in 0..4 {
+        ts = round(&mut s, ts);
+    }
+    let st = w.space_stats().unwrap();
+    assert_eq!(st.rebases, 0, "{st:?}");
+    assert_eq!(st.rebases_skipped, 1, "one try, then the wait: {st:?}");
+    assert!(
+        st.last_rebase_skipped
+            .as_deref()
+            .is_some_and(|r| r.contains("while writing (apparent)") && r.contains("deadline")),
+        "{st:?}"
+    );
+    assert_eq!(s.dropped_ticks(), dropped);
+    assert_eq!(dropped, 0);
+    drop(s);
+    w.join().unwrap();
+    assert_window(&held(&path, id), ts);
+}
+
+/// §10.6: while a rebase keeps being skipped, each skip in a row doubles
+/// the wait before the next try. With a 250 ms first wait, the tries in
+/// the 3 s after the first come at about 0.25, 0.75 and 1.75 s; without
+/// the doubling there would be about twelve.
+#[test]
+fn skipped_rebases_while_writing_back_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.dendro");
+    let limits = RebaseWhileWriting {
+        min_apparent: 1 << 20,
+        live_factor: 4,
+        min_unpunched: u64::MAX,
+        budget: Duration::ZERO,
+        retry_after: Duration::from_millis(250),
+        max_retry_after: Duration::from_secs(3600),
+        ..RebaseWhileWriting::default()
+    };
+    let (mut w, mut s) = rolling(&path, &Faults::new(), never());
+    fill_to_trigger(&mut w, &mut s, &limits);
+    w.set_rebase_while_writing(limits).unwrap();
+    // The first try runs before the writer takes its next message.
+    assert_eq!(w.space_stats().unwrap().rebases_skipped, 1);
+    let start = std::time::Instant::now();
+    // Keep the writer taking messages, so it checks the trigger often.
+    while start.elapsed() < Duration::from_secs(3) {
+        w.space_stats().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let st = w.space_stats().unwrap();
+    assert_eq!(st.rebases, 0, "{st:?}");
+    assert!(
+        (2..=5).contains(&st.rebases_skipped),
+        "{} tries in about 3 s: {st:?}",
+        st.rebases_skipped
+    );
+    assert_eq!(s.dropped_ticks(), 0);
+    drop(s);
+    w.join().unwrap();
 }
