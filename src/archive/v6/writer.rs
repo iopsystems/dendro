@@ -441,6 +441,7 @@ impl LogWriter {
             file_uuid,
             rebased_from: None,
             lineage_uuid: random_bytes()?,
+            generation: 0,
             created_wall_ns: now_ns(),
             created_by: format!("dendro {}", env!("CARGO_PKG_VERSION")),
         };
@@ -537,15 +538,20 @@ impl LogWriter {
     /// Start a rebase of the archive at `path`, whose header is `from`
     /// (§10.6 steps 1 and 2): create `<path>.dendro-rebase` with
     /// `O_CREAT | O_EXCL`, lock it, and write the magic and a `Header` with
-    /// a new `file_uuid`, `rebased_from` set to `from`'s and `from`'s
-    /// `lineage_uuid`. A leftover whose lock can be taken is a killed
-    /// rebase's and is removed first; one whose lock is held is another
-    /// rebase's, and this one is refused with [`Error::InUse`].
+    /// a new `file_uuid`, `rebased_from` set to `from`'s, `from`'s
+    /// `lineage_uuid`, and `from`'s `generation` plus one. A `from` at
+    /// `u64::MAX` is refused before anything is created. A leftover whose
+    /// lock can be taken is a killed rebase's and is removed first; one
+    /// whose lock is held is another rebase's, and this one is refused with
+    /// [`Error::InUse`].
     pub(crate) fn create_rebase(
         path: &Path,
         from: &HeaderMeta,
         faults: Faults,
     ) -> Result<LogWriter> {
+        let generation = from.generation.checked_add(1).ok_or_else(|| {
+            Error::Message("the archive's rebase generation is at its maximum".into())
+        })?;
         let tmp = rebase_path(path);
         for _ in 0..2 {
             let file = match OpenOptions::new()
@@ -582,7 +588,8 @@ impl LogWriter {
                 file_uuid,
                 rebased_from: Some(from.file_uuid),
                 lineage_uuid: from.lineage_uuid,
-                created_wall_ns: now_ns(),
+                generation,
+                created_wall_ns: faults.wall_ns().unwrap_or_else(now_ns),
                 created_by: format!("dendro {}", env!("CARGO_PKG_VERSION")),
             };
             let mut head = MAGIC.to_vec();

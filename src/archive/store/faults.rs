@@ -80,6 +80,14 @@ impl Faults {
         }));
     }
 
+    /// Make a rebase stamp `ns`, nanoseconds since the Unix epoch, as the
+    /// new header's `created_wall_ns` instead of reading the system clock
+    /// (FORMAT-v6.md §10.6), as after the clock is stepped. `None` goes back
+    /// to the system clock.
+    pub fn set_wall_clock_ns(&self, ns: Option<i64>) {
+        self.0.set_wall_ns(ns);
+    }
+
     /// Disarm the hook. A crash that has fired stays in force, and
     /// [`fired`](Self::fired) keeps its answer.
     pub fn clear(&self) {
