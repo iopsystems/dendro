@@ -220,14 +220,17 @@ cannot reach a failed release any other way.
   the old file ends in `Superseded`, or when the path names a file with
   another device and inode (a rebase that stopped before writing
   `Superseded`). It takes only a file of the same `lineage_uuid` with a
-  `rebased_from` that either names the reader's file or carries a later
-  header `created_wall_ns`, so it follows a chain of rebases it missed and
-  refuses an older copy restored over the path until a writer rebases
-  that copy; it then moves into the copy's history, which may lack
-  commits it already returned. A reader that stays on its file, because
-  the path names a file that is not a successor or because a rebase ran
-  with a wall clock behind the one that wrote the reader's file, sees no
-  later commit and `refresh` returns no error; open the path again.
+  `rebased_from` and a larger header `generation`, a counter that is 0 at
+  create and conversion and that each rebase sets to the replaced file's
+  plus one. So it follows a chain of rebases it missed, whatever the wall
+  clocks of the hosts that ran them read, and refuses a copy restored over
+  the path that was taken at the reader's generation or an earlier one. A
+  copy taken at the reader's generation and rebased after it is restored
+  has a larger generation and is taken; the reader then moves into the
+  copy's history, which may lack commits it already returned. A reader
+  that stays on its file, because the path names a file that is not a
+  successor, sees no later commit and `refresh` returns no error; open
+  the path again.
 - `ArchiveMut::rebase`, the dense rewrite of FORMAT-v6.md §10.6 on
   request; `ArchiveMut::reclaim`, which writes an index so dead records
   are punched now; and `ArchiveMut::space_stats` with `SpaceStats`: the
@@ -263,9 +266,11 @@ cannot reach a failed release any other way.
 - A seal batch that names a stream twice seals it once; before, it stopped
   the writer.
 - Behind `test-support`: `archive::Faults`, which fails or crashes the
-  archive's file operations at a chosen call, with
+  archive's file operations at a chosen call, and whose
+  `set_wall_clock_ns` sets the wall clock a rebase stamps in its header;
   `ArchiveMut::create_with_faults`, `ArchiveMut::open_with_faults`,
-  `Writer::create_with_faults` and `Writer::open_with_faults`; and
+  `Writer::create_with_faults` and `Writer::open_with_faults`, which pass
+  a `Faults` to the writer; and
   `ArchiveMut::set_rebase_at_close_limits`, which sets the rebase at
   close's deadline and size limit.
 

@@ -181,6 +181,7 @@ u16  reserved         0
 fileid file_uuid      new for every physical file: create, snapshot, rebase
 opt<fileid> rebased_from  the file_uuid of the file a rebase replaced
 fileid lineage_uuid   minted at create, kept by a rebase and a plain file copy; new for `snapshot_into` and `serialize`; `copy_sources_into` writes into an existing archive and leaves its lineage unchanged
+u64  generation       0 at create, at an in-place or copy-forward conversion (§14.3), and for `snapshot_into` and `serialize`; the replaced file's plus one at a rebase (§10.6)
 i64  created_wall_ns
 str  created_by       crate name and version, e.g. "dendro 0.9.0"; provenance only
 ```
@@ -188,6 +189,13 @@ str  created_by       crate name and version, e.g. "dendro 0.9.0"; provenance on
 `format_version` is at file bytes 48 and 49 (after the 8-byte magic and the
 40-byte head), so `sniff` classifies a file from its first 64 bytes without
 parsing further.
+
+`generation` orders the files of one lineage: a reader that finds another
+file at its path follows it only when that file's `generation` is larger
+than its own file's (§12.1). It does not wrap: a rebase of a file at
+`u64::MAX` fails. `created_wall_ns` is the wall clock of the writer that
+wrote the header, kept as provenance; no rule of this format
+compares it.
 
 ### 2.4 Validity and the end of the log
 
@@ -1135,7 +1143,8 @@ over the archive:
    remove it and retry. If its lock is held, another rebase is running:
    refuse.
 2. Write the magic, a `Header` with a new `file_uuid`, `rebased_from` set
-   to the old one and the old `lineage_uuid`, then `Commit` records holding
+   to the old one and the old `lineage_uuid`, `generation` set to the old
+   one plus one, then `Commit` records holding
    the live content in this order: per source, the source, its streams,
    clock observations and bounds, live rows and caller rows; then every
    source's segments, each stream's in `seq` order and streams contiguous;
@@ -1291,7 +1300,10 @@ refreshes its view and starts again, at most three times, then fails with
 no sync, no punching; its `serialize` is its buffer after a rebase.
 
 A copy made by `snapshot_into` or `serialize` has a new `file_uuid` and a
-new `lineage_uuid`. It is the same
+new `lineage_uuid`, and `generation` 0 (§2.3). No copy dendro
+writes keeps the source's lineage, so a reader of the source never
+compares its generation with a copy's (§12.1); a plain copy of the file
+(§11.1) keeps the whole header, generation included. It is the same
 format as its source with no mode to reset (audit requirement 3).
 
 ### 11.3 `copy_sources_into` and `copy_sources_into_as_copies`
@@ -1354,15 +1366,26 @@ names one there as its `index_offset`, and otherwise keeps its view. A
 it opens the path again, and the synced view is built again on the new
 file. It takes the new file only when that file is a successor of the
 old one: the same `lineage_uuid`, another `file_uuid`, a `rebased_from`,
-and either `rebased_from` naming the old file or a `created_wall_ns`
-later than the old file's. A rebase stamps the new header with the time
-it ran, so this follows a chain of rebases the reader missed, and refuses
-an older copy of the archive restored over the path, whose time is
-earlier. Once a writer rebases that copy, the new file has a later time
-and is taken: the reader then reads the copy's history, which may lack
-commits it already returned. Telling that rebase from a successor needs
-the header to record how far into the old file the rebase copied, which
-this format does not. A file that is not a successor, or whose header does not read
+and a `generation` larger than the old file's. Each rebase writes the
+replaced file's generation plus one (§10.6), so this follows a chain of
+rebases the reader missed whatever the wall clocks of the writers that
+ran them read (stepped back, or another host's), and refuses a copy of
+the archive restored over the path whose generation is the reader's or
+an earlier one: a copy of the reader's file, or of any file of the
+lineage before it. The header's `created_wall_ns` is not compared.
+
+The counter refuses only copies taken before the last rebase the reader
+saw. A copy taken at the reader's generation (a backup of the file the
+reader holds, made before any later rebase), restored over the path and
+then rebased by a writer, has the reader's generation plus one and is
+taken: the reader then reads the copy's history, which may lack commits
+it already returned. Telling that rebase from a successor needs the
+header to record how far into the old file the rebase copied, which this
+format does not. A copy taken at an earlier generation is refused while
+its generation, raised by one at each rebase after the restore, is at
+most the reader's, and taken once it passes it.
+
+A file that is not a successor, or whose header does not read
 (including a header with flags this build does not support), leaves the
 handle on the old file. A successor whose log does not open makes the
 refresh return that error, and the next refresh
@@ -1375,10 +1398,9 @@ without `Superseded` and gets no more records. So each refresh of a reader
 opened by path also compares the device and inode of the file it holds
 with those the path names now (one `fstat` and one `stat`), and when they
 differ it opens the path again by the same rules as for `Superseded`.
-A reader that stays on its file, because the path names a file that is
-not a successor or because a rebase ran with a wall clock behind the one
-that wrote the reader's file (stepped back, or another host's), sees no later commit, and its refresh returns no error; the
-caller opens the path again to read the file there.
+A reader that stays on its file because the path names a file that is
+not a successor sees no later commit, and its refresh returns no error;
+the caller opens the path again to read the file there.
 On platforms without inode numbers (Windows) the comparison is skipped,
 and such a reader moves only on `Superseded`.
 
