@@ -2599,3 +2599,20 @@ fn a_rebase_writes_the_replaced_files_generation_plus_one() {
     };
     assert_eq!(nnw.header().generation, 2);
 }
+
+/// §10.6: a rebase of a file whose generation is `u64::MAX` is refused
+/// before `<path>.dendro-rebase` is created.
+#[cfg(unix)]
+#[test]
+fn a_rebase_at_the_largest_generation_is_refused_and_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    let w = LogWriter::create(&path, Faults::none()).unwrap();
+    let mut from = w.header().clone();
+    from.generation = u64::MAX;
+    match LogWriter::create_rebase(&path, &from, Faults::none()) {
+        Err(Error::Message(m)) => assert!(m.contains("generation"), "{m}"),
+        other => panic!("a rebase at u64::MAX: {:?}", other.map(|_| ())),
+    }
+    assert!(!super::writer::rebase_path(&path).exists());
+}
