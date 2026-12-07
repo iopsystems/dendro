@@ -241,6 +241,21 @@ cannot reach a failed release any other way.
   on a file appends a JSON line of those fields to `<path>.space-stats`
   every 10 minutes and when it closes, the close line with the rebase's
   outcome. It is measurement instrumentation and may change.
+- The background `Writer` rebases the archive while writing (FORMAT-v6.md
+  §10.6), between messages, when its live bytes are at most 256 MiB and
+  either its length passes max(1 GiB, 16 × live bytes) or, after the
+  filesystem refused a punch, the bytes that are not live pass
+  max(64 MiB, live bytes). A rolling buffer's file length then stays
+  bounded, and on a filesystem without hole punching so does its disk
+  use. Appends wait on the writer during the rebase, as they do during a
+  commit: no tick is dropped for it. The copy has a 5 s deadline; a
+  rebase that fails before its rename is counted in `rebases_skipped`,
+  with a reason starting "while writing", and the next try waits 60 s.
+  With `DENDRO_SPACE_STATS=1` each attempt appends a line with `rebase`
+  and `rebase_trigger` (`apparent` or `unpunched`). The file's inode
+  changes at each rebase, as for any rebase.
+- `Writer::space_stats`, the archive's `SpaceStats` from the writer
+  thread.
 - The `read-v5` feature, on by default, which reads version 4 and 5
   archives to copy them forward and builds for wasm32. Without it every
   open of a version 4 or 5 file returns `Error::ReadV5Disabled`, whose
@@ -270,9 +285,13 @@ cannot reach a failed release any other way.
   `set_wall_clock_ns` sets the wall clock a rebase stamps in its header;
   `ArchiveMut::create_with_faults`, `ArchiveMut::open_with_faults`,
   `Writer::create_with_faults` and `Writer::open_with_faults`, which pass
-  a `Faults` to the writer; and
+  a `Faults` to the writer;
   `ArchiveMut::set_rebase_at_close_limits`, which sets the rebase at
-  close's deadline and size limit.
+  close's deadline and size limit;
+  `archive::RebaseWhileWriting` and `Writer::set_rebase_while_writing`,
+  which set the thresholds, deadline and retry wait of the rebase while
+  writing; and
+  `Faults::refuse_punches`, which reports every punch as refused.
 
 ### Removed
 

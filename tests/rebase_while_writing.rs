@@ -337,10 +337,15 @@ fn a_failed_rebase_while_writing_drops_no_tick() {
     }
     faults.fail_in(1);
     w.set_rebase_while_writing(limits).unwrap();
-    for t in ts + 1..=ts + 4 * ROUND {
-        s.wal(vec![row(t)]).unwrap();
+    // Rounds that keep the trigger holding: a try after each would rebase.
+    for _ in 0..4 {
+        ts = round(&mut s, ts);
+        let st = w.space_stats().unwrap();
+        assert!(
+            st.apparent_bytes > limits.min_apparent.max(limits.live_factor * st.live_bytes),
+            "the trigger holds: {st:?}"
+        );
     }
-    ts += 4 * ROUND;
     let st = w.space_stats().unwrap();
     assert!(faults.fired());
     assert_eq!(st.rebases, 0, "{st:?}");
@@ -352,15 +357,7 @@ fn a_failed_rebase_while_writing_drops_no_tick() {
         "{st:?}"
     );
     assert_eq!(s.dropped_ticks(), 0);
-    s.sync().unwrap();
-    let live: Vec<i64> = Archive::open(&path)
-        .unwrap()
-        .live_wal(id, "s")
-        .unwrap()
-        .iter()
-        .map(|r| r.ts)
-        .collect();
-    assert_eq!(live, (ts - 4 * ROUND + 1..=ts).collect::<Vec<_>>());
     drop(s);
     w.join().unwrap();
+    assert_window(&held(&path, id), ts);
 }

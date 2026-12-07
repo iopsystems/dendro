@@ -387,7 +387,7 @@ impl ArchiveMut {
     /// Set the thresholds of the rebase while writing (FORMAT-v6.md
     /// §10.6), in place of [`RebaseWhileWriting::default`].
     #[cfg(any(test, feature = "test-support"))]
-    pub fn set_rebase_while_writing(&mut self, limits: RebaseWhileWriting) {
+    pub(crate) fn set_rebase_while_writing(&mut self, limits: RebaseWhileWriting) {
         self.writing_rebase = WritingRebase {
             limits,
             retry_at: None,

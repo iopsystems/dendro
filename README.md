@@ -217,8 +217,12 @@ integer and a string) unrelated to the telemetry dendro was extracted from.
   periods. `segment_sizes` and `archive_bytes` are what a size cap
   consults. On version 6 the writer punches the blocks of evicted records,
   so allocated bytes come back while `archive_bytes`, the file's length,
-  keeps growing until a rebase (`ArchiveMut::rebase`, or at close for a
-  finished archive with enough holes and at most 256 MiB live). A stream that
+  keeps growing until a rebase: `ArchiveMut::rebase`; at close for a
+  finished archive with enough holes and at most 256 MiB live; and, in the
+  background `Writer`, while writing once the length passes
+  max(1 GiB, 16 × live bytes), or, where the filesystem refuses punching,
+  once the bytes that are not live pass max(64 MiB, live bytes), in both
+  cases for at most 256 MiB live (FORMAT-v6.md §10.6). A stream that
   goes longer without sealing than the retention window (the span from the
   cutoff to the stream's newest row) keeps rows older than the cutoff;
   sealing each stream at least once per window, in row time, avoids that.
