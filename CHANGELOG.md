@@ -33,27 +33,31 @@ cannot reach a failed release any other way.
 
 ## [Unreleased]
 
+## [0.9.0-alpha.1] - 2026-12-07
+
 ### Changed
 
-- Archives are format version 6 (`docs/FORMAT-v6.md`): one append-only
-  file of checksummed records, with no `-wal`, `-shm` or `-lock` beside it
+- Archives are format version 6 (`docs/FORMAT-v6.md`). dendro 0.8.3 and
+  earlier cannot open a version 6 file. Every create writes version 6 and
+  every open reads it. A version 6 archive is one append-only file of
+  checksummed records, with no `-wal`, `-shm` or `-lock` beside it
   in any state, except as left by an in-place conversion of a version 4 or
   5 file (FORMAT-v6.md §14.3): a crash between its rename and its removal
   of the old file's sidecars leaves them, and a reader that opened the old
   file with SQLite before the rename can create `-wal` and `-shm` beside
   the new one. `ArchiveMut::open` and `Writer::open` of a version 6 file
   remove a `-wal`, `-shm`, `-journal` or `-lock` beside it, unless the
-  `-lock` is locked. Every create writes version 6 and every open reads it.
-  `Error::SchemaTooOld` (a document written into a version 4 archive) is
-  no longer returned. `Error::UnsupportedSchema` is returned for a stamped
-  version other than 4, 5 or 6. No release before this one reads a
-  version 6 file.
+  `-lock` is locked. `Error::SchemaTooOld` (a document written into a
+  version 4 archive) is no longer returned. `Error::UnsupportedSchema` is
+  returned for a stamped version other than 4, 5 or 6.
 - A version 4 or 5 archive (a SQLite file, written by 0.8.3 and earlier) is
   copied forward to version 6 when it is opened (FORMAT-v6.md §14.3).
-  `Archive::open` reads a copy in an unlinked temporary file and adds no
-  byte to the file it read; SQLite's read-only connection may leave `-wal`
-  and `-shm` beside it. Within a process, and not on Windows, a reopen of
-  an unchanged file reuses the copy. The handle is a snapshot as of one
+  `Archive::open` writes a full version 6 copy into an unlinked file in
+  `std::env::temp_dir()` (`Archive::open_converting_in` names another
+  directory), reads that, and adds no byte to the file it read; SQLite's
+  read-only connection may leave `-wal` and `-shm` beside it. Within a
+  process, and not on Windows, a reopen of an unchanged file reuses the
+  copy. The handle is a snapshot as of one
   commit: a caller following a file that an older build is still writing
   reopens it to see later commits. `ArchiveMut::open` and `Writer::open`
   convert the file in place, after which 0.8.3 and earlier cannot open
@@ -74,8 +78,11 @@ cannot reach a failed release any other way.
   that owner (`fchown`).
 - A failed write, sync, truncate or lock of the archive is `Error::Io`;
   before it was `Error::Sqlite`. `Error::sqlite_code` is `None` for every
-  error a version 6 archive produces. A failure to read an archive is
-  `Error::Message`.
+  error a version 6 archive produces, so `Error::is_constraint` is false
+  for all of them: a second live row at one `(stream, ts)` passed to
+  `insert_wal_rows` is `Error::Message`, where 0.8.3 returned
+  `Error::Sqlite` with `is_constraint` true. A failure to read an archive
+  is `Error::Message`.
 - A reader reads the file the writer writes, so it can see a commit before
   the writer's sync returns. When the write lands and the sync fails, the
   writer reports the commit as failed, and the commit disappears from the
@@ -106,7 +113,8 @@ cannot reach a failed release any other way.
   re-verifies a refreshed view, up to three times, and returns `Evicted`
   inside `read_snapshot` or after three views with differing problems; it
   does not report the punched bytes as problems. The same problems in two
-  views in a row are reported.
+  views in a row are reported. An open returns `Evicted` when a writer
+  kept changing the file across its attempts; open again.
 - A writer preallocates the file in 16 MiB chunks and releases what is
   left at close and at every writer open, which frees what a killed
   writer preallocated. It punches the blocks of records the catalog no
@@ -158,21 +166,10 @@ cannot reach a failed release any other way.
   have no effect. `writer::reclaim_if_fragmented` calls
   `ArchiveMut::reclaim`, so the records a retention pass killed are
   punched at once.
-- `Evicted::wal_rows` is always 0. `read::Overview::free_bytes` is 0 for a
-  reader and, for a writing handle, the pages of dead records not yet
-  punched.
+- `Evicted::wal_rows` is always 0.
 - `Archive::verify` with `Depth::Quick` checks every blob a read can return
   against its CRC and the records from the newest index on; `Depth::Full`
   also checks every record from the header on.
-- New `wasm-js` feature, off by default: on `wasm32-unknown-unknown`,
-  file and source uuids come from `crypto.getRandomValues` and wall-clock
-  times from `Date.now()`, through wasm-bindgen, with no `RUSTFLAGS`. A
-  browser build that writes archives (`ArchiveMut::create_in_memory`,
-  `serialize`) enables it. Without it on that target, `create_in_memory`
-  and `serialize` work, uuids (including `Archive::mint_uuid`'s) repeat
-  between runs of one build, and the header's and documents'
-  `created_wall_ns` and the publisher's `SourceUpdate` `ts` are 0
-  (FORMAT-v6.md §12.4). It has no effect on other targets.
 - A reader takes no lock and writes nothing, so a writer can open an
   archive that is being read. A second writer is still refused with
   `Error::InUse`.
@@ -182,9 +179,15 @@ cannot reach a failed release any other way.
   before, it returned nothing.
 - `Archive::page_stats` reports the file's length in 4096-byte pages. On a
   writing handle `free` counts the pages of records that are dead or
-  awaiting an index and not yet punched; on a reader it is 0.
+  awaiting an index and not yet punched, and `read::Overview::free_bytes`
+  is `free` in bytes; on a reader both are 0.
 - `Archive::vacuum_into` writes a version 6 copy, the same as
   `snapshot_into`.
+- `Archive::serialize` returns a version 6 image, which 0.8.3 and earlier
+  cannot open.
+- `Archive::schema_version` is 6 for every handle, including one reading a
+  converted version 4 or 5 file; `Archive::converted_from` gives that
+  file's version.
 - `Writer::wal_tick` refuses a tick naming a source the archive does not
   hold, with an error naming it, and writes nothing in that tick. A tick
   now commits for every source in it or for none; before, a tick whose
@@ -194,14 +197,14 @@ cannot reach a failed release any other way.
   A panicking encoder still stops it. Deferral has no cap: each later seal
   of the stream re-encodes all its live rows, which keep growing until the
   encoder accepts them; `SourceWriter::deferred_seals` counts the deferrals.
-- A clock offset or caller rows committing between failed ticks no longer
-  resets the run of dropped ticks that stops the writer at 30.
 - The writer retries a retention pass whose write fails, as it retries a
   tick or a seal.
-- A write open on read-only media is `Error::ReadOnly(ReadOnly::Media)`.
 - `Writer::add_source` and `Writer::resume_source` each write one commit.
-- `getrandom` and `libc` are dependencies of the `archive` feature.
-  `rusqlite` is a dependency of the new `read-v5` feature, not of
+- `crc32c` is a dependency of the `archive` feature, as are `libc` (unix
+  only) and `getrandom` 0.3 (every target except
+  `wasm32-unknown-unknown`). On `wasm32-unknown-unknown`, `wasm-js`
+  adds `getrandom` 0.2 and `js-sys`. `rusqlite` (and `sqlite-wasm-rs`
+  on wasm32) is a dependency of the new `read-v5` feature, not of
   `archive`, and `Error::Sqlite`, `Error::sqlite` and `Error::sqlite_code`
   exist only with `read-v5`. `archive::APPLICATION_ID` stays under
   `archive`.
@@ -211,8 +214,7 @@ cannot reach a failed release any other way.
 - `Error::Corrupt`, `Error::UnsupportedFeature` and `Error::Evicted`, the
   errors of archive format version 6. `Error::is_retryable` is true for
   `Evicted`.
-- `Error::NotYetOnV6`, for an operation this build does not do on version 6
-  yet, and `Error::Io`, a failed file operation, retryable unless its kind
+- `Error::Io`, a failed file operation, retryable unless its kind
   is `PermissionDenied`, `ReadOnlyFilesystem`, `Unsupported` or `NotFound`.
 - `Archive::lineage_uuid`, `Archive::file_uuid`, `Archive::refresh`,
   `Archive::snapshot_into` and `Archive::stream_bound`. A reader whose file
@@ -222,15 +224,13 @@ cannot reach a failed release any other way.
   `Superseded`). It takes only a file of the same `lineage_uuid` with a
   `rebased_from` and a larger header `generation`, a counter that is 0 at
   create and conversion and that each rebase sets to the replaced file's
-  plus one. So it follows a chain of rebases it missed, whatever the wall
-  clocks of the hosts that ran them read. It refuses a plain copy of the
-  file restored over the path while the copy's generation is at most the
-  reader's. Each rebase of the restored copy raises its generation by one,
-  and once it is larger than the reader's the reader moves into the copy's
-  history, which may lack commits it already returned. A reader that stays
-  on its file, because the path names a file that is not a successor,
-  sees no later commit and `refresh` returns no error; open the path
-  again.
+  plus one. It refuses a plain copy of the file restored over the path
+  while the copy's generation is at most the reader's. Each rebase of the
+  restored copy raises its generation by one, and once it is larger than
+  the reader's the reader moves into the copy's history, which may lack
+  commits it already returned. A reader that stays on its file, because
+  the path names a file that is not a successor, sees no later commit and
+  `refresh` returns no error; open the path again.
 - `ArchiveMut::rebase`, the dense rewrite of FORMAT-v6.md §10.6 on
   request; `ArchiveMut::reclaim`, which writes an index so dead records
   are punched now; and `ArchiveMut::space_stats` with `SpaceStats`: the
@@ -247,6 +247,15 @@ cannot reach a failed release any other way.
   message names the feature, and the crate links no SQLite. A crate that
   depends on dendro with `default-features = false` must enable `read-v5`
   to open v4 or v5 files.
+- New `wasm-js` feature, off by default: on `wasm32-unknown-unknown`,
+  file and source uuids come from `crypto.getRandomValues` and wall-clock
+  times from `Date.now()`, through wasm-bindgen, with no `RUSTFLAGS`. A
+  browser build that writes archives (`ArchiveMut::create_in_memory`,
+  `serialize`) enables it. Without it on that target, `create_in_memory`
+  and `serialize` work, uuids (including `Archive::mint_uuid`'s) repeat
+  between runs of one build, and the header's and documents'
+  `created_wall_ns` and the publisher's `SourceUpdate` `ts` are 0
+  (FORMAT-v6.md §12.4). It has no effect on other targets.
 - `rewrite::copy_forward(src, dest)`, which writes a version 6 copy of a
   version 4, 5 or 6 archive to a new path and leaves `src` as it was:
   how to keep a version 4 or 5 file, or convert one that is read-only or
@@ -260,11 +269,6 @@ cannot reach a failed release any other way.
 - `SourceWriter::dropped_ticks`, the ticks dropped after their commit
   failed, and `SourceWriter::deferred_seals`, per stream the seals deferred
   since it last sealed.
-- A panic in a `StreamFilter` or `CallerRowFloorFn` is returned by the
-  retention or discard call as an error naming the panic; before, it ended
-  the writer thread.
-- A seal batch that names a stream twice seals it once; before, it stopped
-  the writer.
 - Behind `test-support`: `archive::Faults`, which fails or crashes the
   archive's file operations at a chosen call, and whose
   `set_wall_clock_ns` sets the wall clock a rebase stamps in its header;
@@ -273,6 +277,18 @@ cannot reach a failed release any other way.
   a `Faults` to the writer; and
   `ArchiveMut::set_rebase_at_close_limits`, which sets the rebase at
   close's deadline and size limit.
+
+### Fixed
+
+- A writer stops after 30 failed commits of ticks, clock offsets or caller
+  rows with no tick committing between them. In 0.8.3 a clock offset or
+  caller rows committing between those failures reset the count, so a
+  writer kept dropping ticks without stopping.
+- A panic in a `StreamFilter` or `CallerRowFloorFn` is returned by the
+  retention or discard call as an error naming the panic; before, it ended
+  the writer thread.
+- A seal batch that names a stream twice seals it once; before, it stopped
+  the writer.
 
 ### Removed
 
