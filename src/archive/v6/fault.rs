@@ -95,6 +95,9 @@ mod imp {
         fired: bool,
         crashed: bool,
         on_lock: OnLock,
+        /// The wall clock a rebase stamps in its header, in place of the
+        /// system's (§10.6), so a test can step the clock back.
+        wall_ns: Option<i64>,
     }
 
     /// The hook. Clones share one counter.
@@ -121,6 +124,7 @@ mod imp {
                 fired: false,
                 crashed: false,
                 on_lock: OnLock(None),
+                wall_ns: None,
             })))
         }
 
@@ -179,6 +183,17 @@ mod imp {
         #[cfg(test)]
         pub(crate) fn on_lock(&self, f: impl FnOnce() + Send + 'static) {
             self.0.lock().expect("fault state").on_lock = OnLock(Some(Box::new(f)));
+        }
+
+        /// Make a rebase stamp `ns` as its header's `created_wall_ns`;
+        /// `None` goes back to the system clock.
+        pub(crate) fn set_wall_ns(&self, ns: Option<i64>) {
+            self.0.lock().expect("fault state").wall_ns = ns;
+        }
+
+        /// The wall clock set by [`set_wall_ns`](Self::set_wall_ns).
+        pub(crate) fn wall_ns(&self) -> Option<i64> {
+            self.0.lock().expect("fault state").wall_ns
         }
 
         /// Called by the writer once it holds the lock.
@@ -250,6 +265,11 @@ mod imp {
 
         #[inline(always)]
         pub(crate) fn synced_dir(&self, _path: &std::path::Path) {}
+
+        #[inline(always)]
+        pub(crate) fn wall_ns(&self) -> Option<i64> {
+            None
+        }
     }
 }
 

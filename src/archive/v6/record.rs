@@ -328,6 +328,9 @@ pub(crate) struct HeaderMeta {
     pub(crate) file_uuid: FileId,
     pub(crate) rebased_from: Option<FileId>,
     pub(crate) lineage_uuid: FileId,
+    /// 0 at create and conversion; a rebase writes the replaced file's
+    /// plus one (§2.3, §10.6). A reader follows only a larger one (§12.1).
+    pub(crate) generation: u64,
     pub(crate) created_wall_ns: i64,
     pub(crate) created_by: String,
 }
@@ -340,6 +343,7 @@ impl HeaderMeta {
         out.put_fileid(&self.file_uuid);
         put_opt(&mut out, self.rebased_from.as_ref(), |o, v| o.put_fileid(v));
         out.put_fileid(&self.lineage_uuid);
+        out.put_u64(self.generation);
         out.put_i64(self.created_wall_ns);
         out.put_str(&self.created_by);
         out
@@ -358,6 +362,7 @@ impl HeaderMeta {
         let file_uuid = g.fileid("file_uuid")?;
         let rebased_from = g.opt("rebased_from", |g| g.fileid("rebased_from"))?;
         let lineage_uuid = g.fileid("lineage_uuid")?;
+        let generation = g.u64("generation")?;
         let created_wall_ns = g.i64("created_wall_ns")?;
         let created_by = g.string("created_by")?;
         Ok((
@@ -366,6 +371,7 @@ impl HeaderMeta {
                 file_uuid,
                 rebased_from,
                 lineage_uuid,
+                generation,
                 created_wall_ns,
                 created_by,
             },
@@ -442,11 +448,63 @@ mod tests {
             file_uuid: [1; 16],
             rebased_from: None,
             lineage_uuid: [2; 16],
+            generation: 0,
             created_wall_ns: 0,
             created_by: "dendro test".into(),
         };
         let mut file = MAGIC.to_vec();
         file.extend(encode(Kind::Header as u8, 0, 0, &header.encode(), &[]));
         assert_eq!(u16::from_le_bytes([file[48], file[49]]), 6);
+    }
+
+    proptest! {
+        // Every header field, `generation` included, survives encode then
+        // decode, with no trailing fields reported.
+        #[test]
+        fn a_header_round_trips_with_its_generation(
+            file_uuid in any::<[u8; 16]>(),
+            rebased_from in proptest::option::of(any::<[u8; 16]>()),
+            lineage_uuid in any::<[u8; 16]>(),
+            generation in any::<u64>(),
+            created_wall_ns in any::<i64>(),
+            created_by in ".{0,40}",
+        ) {
+            let header = HeaderMeta {
+                format_version: FORMAT_VERSION,
+                file_uuid,
+                rebased_from,
+                lineage_uuid,
+                generation,
+                created_wall_ns,
+                created_by,
+            };
+            let (back, trailing) = HeaderMeta::decode(&header.encode()).unwrap();
+            prop_assert_eq!(back, header);
+            prop_assert!(!trailing);
+        }
+    }
+
+    /// `generation` is a little-endian u64 straight after `lineage_uuid`
+    /// (§2.3), in the base layout and not a trailing 6.x field.
+    #[test]
+    fn the_generation_follows_the_lineage_uuid() {
+        let header = HeaderMeta {
+            format_version: FORMAT_VERSION,
+            file_uuid: [1; 16],
+            rebased_from: None,
+            lineage_uuid: [2; 16],
+            generation: 0x0102_0304_0506_0708,
+            created_wall_ns: 0,
+            created_by: String::new(),
+        };
+        let meta = header.encode();
+        // u16 format_version, u16 reserved, fileid file_uuid, opt<fileid>
+        // rebased_from (absent: one byte), fileid lineage_uuid.
+        let at = 2 + 2 + 16 + 1 + 16;
+        assert_eq!(meta[at - 16..at], [2; 16]);
+        assert_eq!(
+            u64::from_le_bytes(meta[at..at + 8].try_into().unwrap()),
+            0x0102_0304_0506_0708
+        );
     }
 }

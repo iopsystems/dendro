@@ -58,9 +58,10 @@ impl ArchiveMut {
     /// the new file's own, which is synced and renamed over the archive.
     /// The old file then gets a `Superseded` record, so a reader still on
     /// it reopens by path. The new file keeps the archive's
-    /// `lineage_uuid`, has a new `file_uuid`, and names the old one in
-    /// `rebased_from`. Its apparent size is its live content: every punched
-    /// hole and dead record is gone.
+    /// `lineage_uuid`, has a new `file_uuid`, names the old one in
+    /// `rebased_from`, and has the old one's `generation` plus one, which a
+    /// reader compares to decide whether to follow it (§12.1). Its apparent
+    /// size is its live content: every punched hole and dead record is gone.
     ///
     /// A failure before the rename leaves the archive as it was and removes
     /// the temporary file. A `<path>.dendro-rebase` whose lock is held is

@@ -2577,3 +2577,42 @@ fn a_rebase_does_not_rename_over_a_file_renamed_to_the_path_during_the_copy() {
     }
     assert_eq!(std::fs::read(&path).unwrap(), b"another file");
 }
+
+/// §2.3, §10.6: a new file has generation 0, and each rebase writes the
+/// replaced file's generation plus one, whatever the wall clock reads.
+#[cfg(unix)]
+#[test]
+fn a_rebase_writes_the_replaced_files_generation_plus_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    let w = LogWriter::create(&path, Faults::none()).unwrap();
+    assert_eq!(w.header().generation, 0);
+    let faults = Faults::none();
+    faults.set_wall_ns(Some(w.header().created_wall_ns - 1_000_000_000));
+    let nw = LogWriter::create_rebase(&path, w.header(), faults).unwrap();
+    assert_eq!(nw.header().generation, 1);
+    assert_eq!(nw.header().rebased_from, Some(w.header().file_uuid));
+    assert!(nw.header().created_wall_ns < w.header().created_wall_ns);
+    let nnw = {
+        let _ = std::fs::remove_file(super::writer::rebase_path(&path));
+        LogWriter::create_rebase(&path, nw.header(), Faults::none()).unwrap()
+    };
+    assert_eq!(nnw.header().generation, 2);
+}
+
+/// §10.6: a rebase of a file whose generation is `u64::MAX` is refused
+/// before `<path>.dendro-rebase` is created.
+#[cfg(unix)]
+#[test]
+fn a_rebase_at_the_largest_generation_is_refused_and_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    let w = LogWriter::create(&path, Faults::none()).unwrap();
+    let mut from = w.header().clone();
+    from.generation = u64::MAX;
+    match LogWriter::create_rebase(&path, &from, Faults::none()) {
+        Err(Error::Message(m)) => assert!(m.contains("generation"), "{m}"),
+        other => panic!("a rebase at u64::MAX: {:?}", other.map(|_| ())),
+    }
+    assert!(!super::writer::rebase_path(&path).exists());
+}

@@ -313,21 +313,19 @@ fn refresh_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()
 /// Whether `h`, the header of the file a reader's path names, is a file a
 /// rebase wrote after `held`, the header of the file the reader holds
 /// (FORMAT-v6.md §12.1). It has the same `lineage_uuid`, another
-/// `file_uuid`, and a `rebased_from`, and either names `held` in
-/// `rebased_from` or has a `created_wall_ns` later than `held`'s. A
-/// rebase stamps the new header with the time it ran, so the second rule
-/// follows a chain of rebases the reader missed, while an older copy
-/// restored over the path has an earlier time and is refused. Once a
-/// writer rebases that copy, the new file has a later time and is taken:
-/// the reader then reads the copy's history, which may lack commits it
-/// already returned. A rebase run with a wall clock behind the one that
-/// wrote the held file (stepped back, or another host's) can refuse a
-/// successor that does not name `held` in `rebased_from`.
+/// `file_uuid`, a `rebased_from`, and a larger `generation`. Each rebase
+/// writes the replaced file's generation plus one, so a chain of rebases
+/// the reader missed is followed whatever the wall clock did. A plain copy
+/// of the file (FORMAT-v6.md §11.1) restored over the path is refused
+/// while its generation is at most the held one. Each rebase of the
+/// restored copy raises its generation by one, and once it is larger than
+/// the held one the copy is taken: the reader then reads the copy's
+/// history, which may lack commits it already returned.
 fn is_successor(held: &HeaderMeta, h: &HeaderMeta) -> bool {
     h.lineage_uuid == held.lineage_uuid
         && h.file_uuid != held.file_uuid
         && h.rebased_from.is_some()
-        && (h.rebased_from == Some(held.file_uuid) || h.created_wall_ns > held.created_wall_ns)
+        && h.generation > held.generation
 }
 
 /// Open the file from its newest index. With `synced`, a last record that
@@ -696,16 +694,16 @@ impl Archive {
     /// A reader opened by path moves to the file a rebase renamed over the
     /// path (§10.6) when its file ends in `Superseded` or the path names
     /// another file. It takes that file only when it has the same
-    /// `lineage_uuid`, a `rebased_from`, and either names this file in
-    /// `rebased_from` or has a later `created_wall_ns` than this file: a
-    /// chain of rebases the reader missed is followed, and an older copy of
-    /// the archive restored over the path is not, until a writer rebases
-    /// that copy: the reader then moves into the copy's history, which may
-    /// lack commits it already returned. Otherwise the reader stays on its
-    /// file and `refresh` returns `Ok`; it then sees no later commit, and
-    /// the caller opens the path again to read the file there. A rebase run
-    /// with a wall clock behind the one that wrote this file (stepped back,
-    /// or another host's) can leave a reader on its file this way.
+    /// `lineage_uuid`, a `rebased_from`, and a larger `generation` than
+    /// this file: a chain of rebases the reader missed is followed. A plain
+    /// copy of the file (FORMAT-v6.md §11.1) restored over the path is
+    /// refused while its generation is at most this file's. Each rebase of
+    /// the restored copy raises its generation by one, and once it is larger
+    /// than this file's the reader takes it and moves into the copy's
+    /// history, which may lack commits it already returned. Otherwise the
+    /// reader stays on its file and `refresh` returns `Ok`; it then sees no
+    /// later commit, and the caller opens the path again to read the file
+    /// there.
     ///
     /// Every read outside [`read_snapshot`](Self::read_snapshot) does this
     /// first, so a caller rarely needs to.
@@ -777,8 +775,8 @@ impl Archive {
         // That costs one header read per refresh. A file of this lineage
         // whose log fails to open is an error, returned to the caller.
         // Only a file a rebase wrote after the held one is taken: an older
-        // copy of the archive restored over the path has the same lineage
-        // and would move the reader back. See [`is_successor`].
+        // plain copy of the file (FORMAT-v6.md §11.1) restored over the path
+        // has the same lineage and would move the reader back. See [`is_successor`].
         //
         // The path may name a v4 or v5 file that another thread is
         // converting, and closing a descriptor on it would release that
@@ -2367,28 +2365,36 @@ mod tests {
     /// Each rule of [`is_successor`] on its own (FORMAT-v6.md §12.1).
     #[test]
     fn a_successor_is_a_later_rebase_of_the_same_lineage() {
-        let header = |file: u8, from: Option<u8>, at: i64| HeaderMeta {
+        let header = |file: u8, from: Option<u8>, generation: u64, at: i64| HeaderMeta {
             format_version: 6,
             file_uuid: [file; 16],
             rebased_from: from.map(|f| [f; 16]),
             lineage_uuid: [9; 16],
+            generation,
             created_wall_ns: at,
             created_by: "test".into(),
         };
-        let held = header(1, None, 100);
-        // Rebased from the held file, even with an earlier clock.
-        assert!(is_successor(&held, &header(2, Some(1), 50)));
-        // Rebased from another file, later: a chain the reader missed.
-        assert!(is_successor(&held, &header(3, Some(2), 200)));
-        // Rebased from another file, earlier: an older copy.
-        assert!(!is_successor(&held, &header(3, Some(2), 50)));
-        // Never rebased, later: not a rebase's file.
-        assert!(!is_successor(&held, &header(4, None, 200)));
-        // The held file itself, even rebased and later.
-        let held = header(1, Some(0), 100);
-        assert!(!is_successor(&held, &header(1, Some(0), 200)));
+        let held = header(1, None, 0, 100);
+        // Rebased from the held file, with an earlier clock.
+        assert!(is_successor(&held, &header(2, Some(1), 1, 50)));
+        // Rebased from another file, later generation, earlier clock: a
+        // chain the reader missed, written after the clock stepped back.
+        assert!(is_successor(&held, &header(3, Some(2), 2, 50)));
+        let held = header(3, Some(2), 2, 100);
+        // Rebased from another file, earlier generation, later clock: an
+        // older copy.
+        assert!(!is_successor(&held, &header(4, Some(1), 1, 200)));
+        // The same generation, later clock: a copy taken before the held
+        // file's rebase and rebased once, alongside it.
+        assert!(!is_successor(&held, &header(4, Some(1), 2, 200)));
+        // The same generation, even naming the held file in `rebased_from`.
+        assert!(!is_successor(&held, &header(4, Some(3), 2, 200)));
+        // Never rebased, later generation and clock: not a rebase's file.
+        assert!(!is_successor(&held, &header(4, None, 3, 200)));
+        // The held file itself, even with a later generation and clock.
+        assert!(!is_successor(&held, &header(3, Some(2), 3, 200)));
         // Another lineage.
-        let mut other = header(5, Some(1), 200);
+        let mut other = header(5, Some(3), 3, 200);
         other.lineage_uuid = [8; 16];
         assert!(!is_successor(&held, &other));
     }

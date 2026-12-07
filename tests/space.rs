@@ -1133,17 +1133,22 @@ fn an_append_after_a_failed_one_preallocates_again() {
     );
 }
 
-/// §12.1: an older copy of the archive renamed over the path has the same
-/// lineage but was not rebased from the reader's file. A reader and a
-/// publisher stay on their file rather than move back to the copy, so
-/// neither loses a row it already returned nor ships the copy's rows.
+/// §12.1: an older copy of the reader's own file renamed over the path has
+/// the same `file_uuid` and no `rebased_from`, so it is not a successor. A
+/// reader and a publisher stay on their file rather than move back to the
+/// copy, so neither loses a row it already returned nor ships the copy's rows.
+/// Once a writer rebases the copy, its generation is one more than the
+/// reader's and the reader follows it: the limit §12.1 states.
 #[test]
 fn readers_do_not_follow_an_older_copy_restored_over_the_path() {
     restored_copy(false);
 }
 
 /// The same after a rebase whose `Superseded` record is in the reader's
-/// file: the restored copy is not the file that record names.
+/// file: the restored copy has generation 0, no larger than the reader's.
+/// A reader opened after the rebase holds generation 1, and stays on its
+/// file when the copy (generation 0) is restored and when it is rebased
+/// (generation 1, with a later wall clock).
 #[test]
 fn readers_do_not_follow_an_older_copy_restored_after_a_rebase() {
     restored_copy(true);
@@ -1167,9 +1172,14 @@ fn restored_copy(rebase_first: bool) {
     sent.extend(shipped(&publisher.next(&reader).unwrap()));
     assert_eq!(sent, vec![1, 2, 3, 4]);
     let held = reader.file_uuid();
-    if rebase_first {
+    let late = if rebase_first {
         db.rebase().unwrap();
-    }
+        let late = Archive::open(&path).unwrap();
+        let uuid = late.file_uuid();
+        Some((late, uuid))
+    } else {
+        None
+    };
     drop(db);
     std::fs::rename(&copy, &path).unwrap();
     let mut db = ArchiveMut::open(&path).unwrap();
@@ -1177,12 +1187,33 @@ fn restored_copy(rebase_first: bool) {
         .unwrap();
     let rows =
         |r: &Archive| -> Vec<i64> { r.live_wal(id, "s").unwrap().iter().map(|w| w.ts).collect() };
+    if let Some((late, uuid)) = &late {
+        assert_eq!(rows(late), vec![1, 2, 3, 4]);
+        assert_eq!(late.file_uuid(), *uuid);
+    }
     assert_eq!(rows(&plain), vec![1, 2, 3, 4]);
     sent.extend(shipped(&publisher.next(&reader).unwrap()));
     assert_eq!(sent, vec![1, 2, 3, 4]);
     assert_eq!(rows(&reader), vec![1, 2, 3, 4]);
     assert_eq!(reader.file_uuid(), held);
     assert_eq!(plain.file_uuid(), held);
+    // A writer rebases the restored copy: the new file has the copy's
+    // generation plus one, and a later wall clock than any file before it.
+    // `reader` and `plain` hold the file the copy was taken from, at the
+    // copy's generation, so they follow the copy's rebase into the copy's
+    // history (the limit in §12.1). `late`, opened after the rebase, holds
+    // the copy's generation plus one too, and stays on its file.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    db.rebase().unwrap();
+    let rebased = db.file_uuid();
+    assert_eq!(rows(&plain), vec![1, 2, 3, 6]);
+    assert_eq!(plain.file_uuid(), rebased);
+    assert_eq!(rows(&reader), vec![1, 2, 3, 6]);
+    assert_eq!(reader.file_uuid(), rebased);
+    if let Some((late, late_uuid)) = late {
+        assert_eq!(rows(&late), vec![1, 2, 3, 4]);
+        assert_eq!(late.file_uuid(), late_uuid);
+    }
 }
 
 /// FORMAT-v6.md §7, §10.6: in a directory this process may not read, a
@@ -1238,9 +1269,15 @@ fn readers_follow_a_chain_of_rebases_they_missed() {
         let (mut publisher, opening) = ArchivePublisher::catching_up(&reader, 0).unwrap();
         let mut sent = shipped(&opening);
         sent.extend(shipped(&publisher.next(&reader).unwrap()));
+        let mut mid = None;
         for ts in 2..=n + 1 {
             db.rebase().unwrap();
             db.insert_wal_rows(id, &[row("s", ts, 64)]).unwrap();
+            // A reader that holds a file from the middle of the chain, at a
+            // generation between the first reader's and the writer's.
+            if ts == 2 {
+                mid = Some(Archive::open(&path).unwrap());
+            }
         }
         let want: Vec<i64> = (1..=n + 1).collect();
         let rows = |r: &Archive| -> Vec<i64> {
@@ -1251,6 +1288,9 @@ fn readers_follow_a_chain_of_rebases_they_missed() {
         sent.extend(shipped(&publisher.next(&reader).unwrap()));
         assert_eq!(sent, want, "n={n}");
         assert_eq!(reader.file_uuid(), db.file_uuid(), "n={n}");
+        let mid = mid.unwrap();
+        assert_eq!(rows(&mid), want, "n={n}");
+        assert_eq!(mid.file_uuid(), db.file_uuid(), "n={n}");
     }
 }
 
@@ -1282,4 +1322,51 @@ fn readers_do_not_follow_an_earlier_rebased_copy_restored_over_the_path() {
     std::fs::rename(&copy, &path).unwrap();
     assert_eq!(rows(&reader), vec![1, 2, 3]);
     assert_eq!(reader.file_uuid(), held);
+    // A writer opens the restored copy (generation 1) and rebases it. The
+    // new file has generation 2, the reader's, and a later wall clock than
+    // the reader's file: the reader still stays on its file.
+    let mut db = ArchiveMut::open(&path).unwrap();
+    db.insert_wal_rows(id, &[row("s", 7, 64)]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    db.rebase().unwrap();
+    assert_ne!(db.file_uuid(), held);
+    assert_eq!(rows(&reader), vec![1, 2, 3]);
+    assert_eq!(reader.file_uuid(), held);
+}
+
+/// §12.1: a chain of rebases run with the wall clock stepped back behind
+/// the one that wrote the reader's file. Neither rebase's file is newer by
+/// the clock, and the second does not name the reader's file in
+/// `rebased_from`. The reader and a publisher still follow the chain, by
+/// generation.
+#[test]
+fn readers_follow_a_chain_of_rebases_run_with_the_clock_stepped_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.dendro");
+    let faults = Faults::new();
+    let mut db = ArchiveMut::create_with_faults(&path, &faults).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    db.insert_wal_rows(id, &[row("s", 1, 64)]).unwrap();
+    let reader = Archive::open(&path).unwrap();
+    let plain = Archive::open(&path).unwrap();
+    let (mut publisher, opening) = ArchivePublisher::catching_up(&reader, 0).unwrap();
+    let mut sent = shipped(&opening);
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let hour = 3_600_000_000_000i64;
+    for (ts, wall) in [(2, now - 2 * hour), (3, now - hour)] {
+        faults.set_wall_clock_ns(Some(wall));
+        db.rebase().unwrap();
+        db.insert_wal_rows(id, &[row("s", ts, 64)]).unwrap();
+    }
+    let rows =
+        |r: &Archive| -> Vec<i64> { r.live_wal(id, "s").unwrap().iter().map(|w| w.ts).collect() };
+    assert_eq!(rows(&plain), vec![1, 2, 3]);
+    assert_eq!(plain.file_uuid(), db.file_uuid());
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    assert_eq!(sent, vec![1, 2, 3]);
+    assert_eq!(reader.file_uuid(), db.file_uuid());
 }
