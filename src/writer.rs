@@ -393,6 +393,14 @@ pub const RECLAIM_AT_CLOSE_BUDGET: Duration = Duration::from_secs(2);
 
 /// Handle to the writer thread. Every fallible hand-off reports the writer's
 /// stored error, in the required order: send-failure → join → report.
+///
+/// While it runs, the writer thread may rebase the archive (FORMAT-v6.md
+/// §10.6): it writes the live content to a new file and renames it over the
+/// path, so the file (inode) at the path and its
+/// [`file_uuid`](crate::archive::Archive::file_uuid) change. A caller that
+/// checks whether a file is still this archive compares
+/// [`lineage_uuid`](crate::archive::Archive::lineage_uuid), which a rebase
+/// keeps.
 pub struct Writer {
     /// The master sender. Kept only to clone per-source handles from, and
     /// dropped by `join` so the writer's channel can actually close.
@@ -2453,10 +2461,12 @@ fn writer_loop(
     loop {
         // FORMAT-v6.md §10.6: the rebase while writing, between messages, so
         // it never splits a commit. Its pause blocks the handles' sends on the
-        // bound-1 channel, which is backpressure: no tick is dropped for it,
-        // and a failed rebase is counted in `rebases_skipped`, never as a
-        // dropped tick. The pause is bounded by the copy's deadline and the
-        // syncs and rename after it.
+        // bound-1 channel, which is backpressure: the pause drops no tick, and
+        // a failed rebase is counted in `rebases_skipped`, never as a dropped
+        // tick. The copy stops at its deadline; the index, full sync, rename
+        // and directory sync after it have none. If that directory sync
+        // fails, later appends re-sync the directory and fail while it fails,
+        // and those ticks are dropped, as after any rebase.
         if let Some((trigger, Err(e))) = db.rebase_while_writing_if_due() {
             warn!("the rebase while writing ({trigger}) failed: {e}");
         }

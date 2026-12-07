@@ -42,18 +42,29 @@ cannot reach a failed release any other way.
   max(64 MiB, live bytes). A rolling buffer's file length then stays
   bounded, and on a filesystem without hole punching so does its disk
   use. Appends wait on the writer during the rebase, as they do during a
-  commit: no tick is dropped for it. The copy has a 5 s deadline; a
-  rebase that fails before its rename is counted in `rebases_skipped`,
-  with a reason starting "while writing", and the next try waits 60 s.
-  With `DENDRO_SPACE_STATS=1` each attempt appends a line with `rebase`
-  and `rebase_trigger` (`apparent` or `unpunched`). The file's inode
-  changes at each rebase, as for any rebase.
+  commit, and the pause itself drops no tick. If the directory sync after
+  the rename fails, later ticks fail and count as dropped while the
+  directory cannot be synced, as after any rebase. The copy stops at a
+  5 s deadline; the sync and rename after it have none, and a rebase that
+  starts just before SIGTERM delays the shutdown seals by up to 5 s plus
+  those steps. A
+  rebase that fails before its rename, or passes its deadline, is counted
+  in `rebases_skipped` with a reason starting "while writing"; the next
+  try waits 60 s, doubling with each further skip in a row up to 1 h. A
+  copy that never finishes in 5 s therefore stalls appends for about 5 s,
+  and writes and deletes up to 256 MiB, once an hour. With
+  `DENDRO_SPACE_STATS=1` each attempt appends a line with `rebase` and
+  `rebase_trigger` (`apparent` or `unpunched`). The file (inode) at the
+  path changes at each rebase; compare `Archive::lineage_uuid` to check
+  identity. While a rebase runs, its temporary file adds up to the live
+  bytes to disk use.
 - `Writer::space_stats`, the archive's `SpaceStats` from the writer
   thread.
 - Behind `test-support`: `archive::RebaseWhileWriting` and
   `Writer::set_rebase_while_writing`, which set the thresholds, deadline
-  and retry wait of the rebase while writing, and `Faults::refuse_punches`,
-  which reports every punch as refused.
+  and retry waits of the rebase while writing, `Faults::refuse_punches`,
+  which reports every punch as refused, and `Faults::fail_in_next_rebase`,
+  which fails a call of the next rebase.
 
 ## [0.9.0-alpha.1] - 2026-12-07
 
