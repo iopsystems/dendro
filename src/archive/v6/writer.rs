@@ -855,6 +855,7 @@ impl LogWriter {
     /// (`st_size`), the live bytes, and whether punching still works on
     /// this handle. `None` in memory, after close, and when the size
     /// cannot be read.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
     pub(crate) fn rebase_inputs(&self) -> Option<(u64, u64, bool)> {
         let (Media::File(f), Some(sp)) = (&self.media, &self.space) else {
             return None;

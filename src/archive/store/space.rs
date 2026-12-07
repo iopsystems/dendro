@@ -89,6 +89,7 @@ impl Default for RebaseWhileWriting {
 }
 
 /// Which of §10.6's triggers while writing holds.
+#[cfg_attr(not(feature = "write"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Trigger {
     /// The apparent size passed its bound.
@@ -97,6 +98,7 @@ pub(crate) enum Trigger {
     Unpunched,
 }
 
+#[cfg_attr(not(feature = "write"), allow(dead_code))]
 impl Trigger {
     fn name(self) -> &'static str {
         match self {
@@ -106,6 +108,7 @@ impl Trigger {
     }
 }
 
+#[cfg_attr(not(feature = "write"), allow(dead_code))]
 impl RebaseWhileWriting {
     /// The trigger that holds for an archive of `apparent` bytes with
     /// `live` live bytes, on a handle that can still punch or not.
@@ -124,6 +127,7 @@ impl RebaseWhileWriting {
 }
 
 /// The rebase while writing's thresholds and when it may next run.
+#[cfg_attr(not(feature = "write"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct WritingRebase {
     pub(super) limits: RebaseWhileWriting,
@@ -328,6 +332,7 @@ impl ArchiveMut {
     /// sync) is counted in `rebases` only, as for any rebase. Neither is
     /// returned as an error: the archive's committed content is unchanged
     /// either way.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
     pub(crate) fn rebase_while_writing_if_due(&mut self) -> Option<(&'static str, Result<()>)> {
         if self
             .writing_rebase
@@ -386,6 +391,7 @@ impl ArchiveMut {
 
     /// Set the thresholds of the rebase while writing (FORMAT-v6.md
     /// §10.6), in place of [`RebaseWhileWriting::default`].
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_rebase_while_writing(&mut self, limits: RebaseWhileWriting) {
         self.writing_rebase = WritingRebase {

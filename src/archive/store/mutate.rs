@@ -49,6 +49,7 @@ pub struct ArchiveMut {
     pub(super) close_limits: super::space::CloseLimits,
     /// The thresholds of the rebase while writing, and when it may next
     /// run (FORMAT-v6.md §10.6).
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
     pub(super) writing_rebase: super::space::WritingRebase,
     /// Committed records. See [`ArchiveMut::commits`].
     #[cfg(any(test, feature = "test-support"))]

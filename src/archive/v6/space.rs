@@ -664,6 +664,7 @@ impl Space {
     }
 
     /// §10.7's `live_bytes`: records not dead and not awaiting an index.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
     pub(crate) fn live_bytes(&self) -> u64 {
         self.live_bytes
     }
