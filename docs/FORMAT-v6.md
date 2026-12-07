@@ -1375,9 +1375,9 @@ the archive restored over the path whose generation is the reader's or
 an earlier one: a copy of the reader's file, or of any file of the
 lineage before it. The header's `created_wall_ns` is not compared.
 
-The counter refuses a restored copy only while the copy's generation is
-at most the reader's, and each rebase after the restore raises it by
-one. A copy taken at the reader's generation (a backup of the file the
+The counter refuses a plain copy of the file (§11.1) restored over the
+path only while the copy's generation is at most the reader's, and each
+rebase after the restore raises it by one. A copy taken at the reader's generation (a backup of the file the
 reader holds, made before any later rebase), restored over the path and
 then rebased by a writer, has the reader's generation plus one and is
 taken: the reader then reads the copy's history, which may lack commits

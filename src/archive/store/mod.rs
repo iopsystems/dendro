@@ -775,8 +775,8 @@ impl Archive {
         // That costs one header read per refresh. A file of this lineage
         // whose log fails to open is an error, returned to the caller.
         // Only a file a rebase wrote after the held one is taken: an older
-        // copy of the archive restored over the path has the same lineage
-        // and would move the reader back. See [`is_successor`].
+        // plain copy of the file (FORMAT-v6.md §11.1) restored over the path
+        // has the same lineage and would move the reader back. See [`is_successor`].
         //
         // The path may name a v4 or v5 file that another thread is
         // converting, and closing a descriptor on it would release that
