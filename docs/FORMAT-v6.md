@@ -1210,7 +1210,7 @@ and is refused again. Its decisions:
   heartbeat (`HEARTBEAT_INTERVAL`, 5 s) falls due during a long pause and
   is written after it; a reader calls the writer stopped only after
   `STOPPED_AFTER_INTERVALS` (3) intervals without a change.
-- **The deadline of the rebase at close.** The copy checks
+- **A deadline, as at close.** The copy checks
   `REBASE_WHILE_WRITING_BUDGET` (5 s, the same as `REBASE_AT_CLOSE_BUDGET`)
   before each of its commits, and the index, syncs, rename and directory
   sync after the copy do not, so the pause has no hard bound.

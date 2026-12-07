@@ -469,7 +469,7 @@ pub struct SpaceStats {
     /// writer then punches nothing more; only a rebase returns the space:
     /// [`ArchiveMut::rebase`](crate::archive::ArchiveMut::rebase),
     /// `rewrite::compact`, the rebase at close, and the background
-    /// [`Writer`](crate::writer::Writer)'s rebase while writing
+    /// `Writer`'s rebase while writing
     /// (FORMAT-v6.md §10.6).
     pub punches_refused: u64,
     /// Rebases this handle ran.
