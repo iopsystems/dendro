@@ -315,12 +315,12 @@ fn refresh_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()
 /// (FORMAT-v6.md §12.1). It has the same `lineage_uuid`, another
 /// `file_uuid`, a `rebased_from`, and a larger `generation`. Each rebase
 /// writes the replaced file's generation plus one, so a chain of rebases
-/// the reader missed is followed whatever the wall clock did. A copy of
-/// the archive restored over the path is refused while its generation is
-/// at most the held one. Each rebase of the restored copy raises its
-/// generation by one, and once it is larger than the held one the copy is
-/// taken: the reader then reads the copy's history, which may lack commits
-/// it already returned.
+/// the reader missed is followed whatever the wall clock did. A plain copy
+/// of the file (FORMAT-v6.md §11.1) restored over the path is refused
+/// while its generation is at most the held one. Each rebase of the
+/// restored copy raises its generation by one, and once it is larger than
+/// the held one the copy is taken: the reader then reads the copy's
+/// history, which may lack commits it already returned.
 fn is_successor(held: &HeaderMeta, h: &HeaderMeta) -> bool {
     h.lineage_uuid == held.lineage_uuid
         && h.file_uuid != held.file_uuid
@@ -695,14 +695,15 @@ impl Archive {
     /// path (§10.6) when its file ends in `Superseded` or the path names
     /// another file. It takes that file only when it has the same
     /// `lineage_uuid`, a `rebased_from`, and a larger `generation` than
-    /// this file: a chain of rebases the reader missed is followed. A copy
-    /// of the archive restored over the path is refused while its
-    /// generation is at most this file's. Each rebase of the restored copy
-    /// raises its generation by one, and once it is larger than this file's
-    /// the reader takes it and moves into the copy's history, which may lack
-    /// commits it already returned. Otherwise the reader stays on its file and `refresh`
-    /// returns `Ok`; it then sees no later commit, and the caller opens the
-    /// path again to read the file there.
+    /// this file: a chain of rebases the reader missed is followed. A plain
+    /// copy of the file (FORMAT-v6.md §11.1) restored over the path is
+    /// refused while its generation is at most this file's. Each rebase of
+    /// the restored copy raises its generation by one, and once it is larger
+    /// than this file's the reader takes it and moves into the copy's
+    /// history, which may lack commits it already returned. Otherwise the
+    /// reader stays on its file and `refresh` returns `Ok`; it then sees no
+    /// later commit, and the caller opens the path again to read the file
+    /// there.
     ///
     /// Every read outside [`read_snapshot`](Self::read_snapshot) does this
     /// first, so a caller rarely needs to.
