@@ -1104,7 +1104,7 @@ fn copy_sources_snapshotted(
 }
 
 /// Copy every document revision in `src` into the open destination
-/// transaction, and say what changed. FORMAT.md §3.6.
+/// transaction, and say what changed. FORMAT-v6.md §3.2 (`PutDocument`).
 ///
 /// [`copy_sources_into`] calls this, so a caller copying sources need not.
 /// It is public for an assembly that builds its sources some other way, and
@@ -1123,10 +1123,11 @@ fn copy_sources_snapshotted(
 /// destination already held it; then an older revision the input brought
 /// becomes current, and [`CopiedDocuments::forked`] names the document.
 ///
-/// `src` is read with one statement, which is one snapshot of it, and one
-/// body at a time. `src` may be a v4 archive, which holds none. A v4
-/// destination is refused as [`Error::SchemaTooOld`] when `src` holds any
-/// revision, since a v4 archive is never given documents (FORMAT.md §8).
+/// A revision whose `supersedes` names a revision neither archive holds is
+/// copied as superseding nothing, with a warning.
+///
+/// `src` is read in one [`Archive::read_snapshot`], one body at a time.
+/// `src` may be a converted v4 archive, which holds none.
 pub fn copy_documents_into(src: &Archive, tx: &Transaction<'_>) -> Result<CopiedDocuments> {
     tx.copy_documents_from(src)
 }

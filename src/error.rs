@@ -139,11 +139,9 @@ pub enum Error {
         detail: String,
     },
 
-    /// The archive's schema predates what the write needs: a document
-    /// written into a v4 archive, which has no `documents` table. An archive
-    /// is never migrated in place (FORMAT.md §8); copy it into a new archive
-    /// with [`rewrite::copy_sources_into`](crate::rewrite::copy_sources_into),
-    /// which writes the current schema, and write there.
+    /// Not returned by this release: every write goes to a version 6
+    /// archive, which holds documents. Earlier releases returned it for a
+    /// document written into a version 4 archive.
     SchemaTooOld {
         /// The `user_version` the archive carries.
         found: i64,
@@ -227,16 +225,19 @@ pub enum Error {
     /// A read returns it when a blob fails its CRC and a fresh open of the
     /// file no longer holds the item at the same range (§12.3). In this
     /// build that happens only when the writer removed the record holding
-    /// the blob, after a failed write or sync, between the view's refresh
-    /// and the read. Retryable: open or refresh again.
+    /// the blob (after a failed write or sync) or punched it, between the
+    /// view's refresh and the read. Retryable: open or refresh again.
     Evicted {
         /// The file.
         what: String,
     },
 
-    /// An operation this build does not implement on archive format v6 yet:
-    /// opening a v4 or v5 archive (which converts it to v6), or the other
-    /// operation `feature` names. The archive is unchanged.
+    /// An operation this build does not implement on archive format v6 yet,
+    /// named by `feature`: retiring a stream's live rows while keeping
+    /// older live rows of the same stream. The archive is unchanged. No
+    /// public call returns it: its one caller, segment adoption, refuses a
+    /// live row at or below the adopted range first.
+    #[doc(hidden)]
     NotYetOnV6 {
         /// The operation.
         feature: String,
@@ -498,9 +499,9 @@ impl Error {
         )
     }
 
-    /// A uniqueness or other constraint violation: the row is wrong, the
-    /// database is fine. For a tick batched across sources, that means one
-    /// source's rows are bad and the others' are not.
+    /// A SQLite uniqueness or other constraint violation while reading a
+    /// version 4 or 5 file. False for every error a version 6 archive
+    /// produces, and always false without the `read-v5` feature.
     ///
     /// Always false without the `read-v5` feature.
     pub fn is_constraint(&self) -> bool {
