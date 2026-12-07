@@ -235,8 +235,9 @@ pub enum Error {
     /// An operation this build does not implement on archive format v6 yet,
     /// named by `feature`: retiring a stream's live rows while keeping
     /// older live rows of the same stream. The archive is unchanged. No
-    /// public call returns it: its one caller, segment adoption, refuses a
-    /// live row at or below the adopted range first.
+    /// public call returns it: segment adoption refuses a live row at or
+    /// below the adopted range first, and a seal retires every live row up
+    /// to its `last_ts`.
     #[doc(hidden)]
     NotYetOnV6 {
         /// The operation.
@@ -499,11 +500,11 @@ impl Error {
         )
     }
 
-    /// A SQLite uniqueness or other constraint violation while reading a
-    /// version 4 or 5 file. False for every error a version 6 archive
-    /// produces, and always false without the `read-v5` feature.
-    ///
-    /// Always false without the `read-v5` feature.
+    /// Whether this is a SQLite constraint violation. This release returns
+    /// SQLite errors only from reading a version 4 or 5 file to convert it,
+    /// which writes no row, so it is false in practice and for every error a
+    /// version 6 archive produces. Always false without the `read-v5`
+    /// feature.
     pub fn is_constraint(&self) -> bool {
         #[cfg(not(feature = "read-v5"))]
         return false;
