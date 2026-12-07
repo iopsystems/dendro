@@ -663,6 +663,11 @@ impl Space {
         self.punched
     }
 
+    /// §10.7's `live_bytes`: records not dead and not awaiting an index.
+    pub(crate) fn live_bytes(&self) -> u64 {
+        self.live_bytes
+    }
+
     /// §10.4's test: the records holding live rows exceed the floor and
     /// [`CARRY_FACTOR`] times the rows in them.
     pub(crate) fn carry_due(&self, floor: u64) -> bool {

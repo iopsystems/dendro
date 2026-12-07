@@ -88,6 +88,15 @@ impl Faults {
         self.0.set_wall_ns(ns);
     }
 
+    /// Report every hole punch (FORMAT-v6.md §10.3) from now on as refused,
+    /// as on a filesystem that does not support punching; `false` goes back
+    /// to the filesystem's answer. The writer counts the refusal in
+    /// `space_stats().punches_refused` and stops punching. Not undone by
+    /// [`clear`](Self::clear).
+    pub fn refuse_punches(&self, refuse: bool) {
+        self.0.set_refuse_punches(refuse);
+    }
+
     /// Disarm the hook. A crash that has fired stays in force, and
     /// [`fired`](Self::fired) keeps its answer.
     pub fn clear(&self) {

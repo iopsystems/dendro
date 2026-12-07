@@ -851,6 +851,21 @@ impl LogWriter {
             && sp.punched_bytes() > 0
     }
 
+    /// What §10.6's tests while writing read: the apparent size
+    /// (`st_size`), the live bytes, and whether punching still works on
+    /// this handle. `None` in memory, after close, and when the size
+    /// cannot be read.
+    pub(crate) fn rebase_inputs(&self) -> Option<(u64, u64, bool)> {
+        let (Media::File(f), Some(sp)) = (&self.media, &self.space) else {
+            return None;
+        };
+        if self.closed {
+            return None;
+        }
+        let apparent = f.len_now().ok()?;
+        Some((apparent, sp.live_bytes(), sp.can_punch))
+    }
+
     /// A new archive in a growable buffer (§11.2): no file, no lock, no
     /// sync. `name` stands in for a path in errors.
     pub(crate) fn create_in_memory(name: &str, faults: Faults) -> Result<LogWriter> {

@@ -245,6 +245,11 @@ enum Msg {
     /// can count a tick's commits without racing the writer.
     #[cfg(any(test, feature = "test-support"))]
     Commits(SyncSender<u64>),
+    /// Answer with the archive's space accounting (FORMAT-v6.md §10.7).
+    SpaceStats(SyncSender<Result<crate::archive::SpaceStats>>),
+    /// Replace the thresholds of the rebase while writing, then answer.
+    #[cfg(any(test, feature = "test-support"))]
+    RebaseWhileWriting(crate::archive::RebaseWhileWriting, SyncSender<()>),
 }
 
 /// A document write crossing to the writer thread. Boxed in [`Msg`] so the
@@ -957,6 +962,41 @@ impl Writer {
             return 0;
         }
         rx.recv().unwrap_or(0)
+    }
+
+    /// The archive's space accounting (FORMAT-v6.md §10.7), as
+    /// [`ArchiveMut::space_stats`](crate::archive::ArchiveMut::space_stats)
+    /// reports it: apparent, allocated, live, dead and punched bytes, and the
+    /// counts of refused punches and of rebases, including those the writer
+    /// ran while writing (§10.6). The answer reflects every message queued
+    /// ahead of this one.
+    pub fn space_stats(&mut self) -> Result<crate::archive::SpaceStats> {
+        let (tx, rx) = sync_channel(0);
+        let Some(sender) = self.tx.as_ref() else {
+            return Err("the archive writer thread has already been joined".into());
+        };
+        if sender.send(Msg::SpaceStats(tx)).is_err() {
+            return Err(take_writer_error(&self.err));
+        }
+        rx.recv().map_err(|_| take_writer_error(&self.err))?
+    }
+
+    /// Replace the thresholds of the rebase while writing (FORMAT-v6.md
+    /// §10.6), so a test can trigger it on a small archive. Returns once the
+    /// writer has them; messages queued ahead are handled first.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_rebase_while_writing(
+        &mut self,
+        limits: crate::archive::RebaseWhileWriting,
+    ) -> Result<()> {
+        let (tx, rx) = sync_channel(0);
+        let Some(sender) = self.tx.as_ref() else {
+            return Err("the archive writer thread has already been joined".into());
+        };
+        if sender.send(Msg::RebaseWhileWriting(limits, tx)).is_err() || rx.recv().is_err() {
+            return Err(take_writer_error(&self.err));
+        }
+        Ok(())
     }
 
     /// Whether the writer thread is still alive, without writing anything.
@@ -2411,6 +2451,15 @@ fn writer_loop(
     let mut replicas: BTreeSet<i64> = BTreeSet::new();
 
     loop {
+        // FORMAT-v6.md §10.6: the rebase while writing, between messages, so
+        // it never splits a commit. Its pause blocks the handles' sends on the
+        // bound-1 channel, which is backpressure: no tick is dropped for it,
+        // and a failed rebase is counted in `rebases_skipped`, never as a
+        // dropped tick. The pause is bounded by the copy's deadline and the
+        // syncs and rename after it.
+        if let Some((trigger, Err(e))) = db.rebase_while_writing_if_due() {
+            warn!("the rebase while writing ({trigger}) failed: {e}");
+        }
         // `recv_timeout`, not `recv`: a writer with nothing to do still has to
         // wake to beat and to run a due full sync.
         let waited = rx.recv_timeout(
@@ -2512,6 +2561,14 @@ fn writer_loop(
             #[cfg(any(test, feature = "test-support"))]
             Ok(Msg::Commits(reply)) => {
                 let _ = reply.send(db.commits());
+            }
+            Ok(Msg::SpaceStats(reply)) => {
+                let _ = reply.send(db.space_stats());
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            Ok(Msg::RebaseWhileWriting(limits, reply)) => {
+                db.set_rebase_while_writing(limits);
+                let _ = reply.send(());
             }
             Ok(Msg::Seal {
                 source_id,

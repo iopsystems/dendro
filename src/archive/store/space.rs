@@ -25,6 +25,112 @@ pub(crate) const REBASE_AT_CLOSE_BUDGET: Duration = Duration::from_secs(5);
 /// measured).
 pub(crate) const REBASE_AT_CLOSE_MAX_LIVE: u64 = 256 << 20;
 
+/// §10.6, trigger while writing: the apparent size past which a rebase
+/// runs, when it is also more than [`REBASE_WHILE_WRITING_LIVE_FACTOR`]
+/// times the live bytes.
+pub(crate) const REBASE_WHILE_WRITING_MIN_APPARENT: u64 = 1 << 30;
+
+/// §10.6, trigger while writing: the apparent size, as a multiple of the
+/// live bytes, past which a rebase runs (with
+/// [`REBASE_WHILE_WRITING_MIN_APPARENT`]).
+pub(crate) const REBASE_WHILE_WRITING_LIVE_FACTOR: u64 = 16;
+
+/// §10.6, both triggers while writing: the most live bytes a rebase while
+/// writing copies. The same limit as the rebase at close.
+pub(crate) const REBASE_WHILE_WRITING_MAX_LIVE: u64 = REBASE_AT_CLOSE_MAX_LIVE;
+
+/// §10.6, trigger where punching is unavailable: the bytes that are not
+/// live must exceed this as well as the live bytes. Without it, an archive
+/// with little live data rebases every time it appends that little again.
+pub(crate) const REBASE_UNPUNCHED_MIN_DEAD: u64 = 64 << 20;
+
+/// §10.6: the deadline of a rebase while writing, checked as at close.
+pub(crate) const REBASE_WHILE_WRITING_BUDGET: Duration = REBASE_AT_CLOSE_BUDGET;
+
+/// §10.6: after a rebase while writing is skipped (it failed before its
+/// rename, or ran past its deadline), the writer does not try again for
+/// this long, so a condition that still holds does not start a copy after
+/// every message.
+pub(crate) const REBASE_WHILE_WRITING_RETRY: Duration = Duration::from_secs(60);
+
+/// The thresholds of the rebase while writing (FORMAT-v6.md §10.6), for
+/// tests that need it to run on a small archive. [`Default`] gives the
+/// values the writer uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RebaseWhileWriting {
+    /// Trigger 1 holds when the apparent size exceeds the larger of this
+    /// and `live_factor` times the live bytes. 1 GiB.
+    pub min_apparent: u64,
+    /// See `min_apparent`. 16.
+    pub live_factor: u64,
+    /// Neither trigger holds when live bytes exceed this. 256 MiB.
+    pub max_live: u64,
+    /// Trigger 2, on a handle that has had a punch refused, holds when the
+    /// bytes that are not live (apparent minus live) exceed the larger of
+    /// this and the live bytes. 64 MiB.
+    pub min_unpunched: u64,
+    /// The deadline of the copy. 5 s.
+    pub budget: Duration,
+    /// The wait after a skipped rebase before the next try. 60 s.
+    pub retry_after: Duration,
+}
+
+impl Default for RebaseWhileWriting {
+    fn default() -> Self {
+        RebaseWhileWriting {
+            min_apparent: REBASE_WHILE_WRITING_MIN_APPARENT,
+            live_factor: REBASE_WHILE_WRITING_LIVE_FACTOR,
+            max_live: REBASE_WHILE_WRITING_MAX_LIVE,
+            min_unpunched: REBASE_UNPUNCHED_MIN_DEAD,
+            budget: REBASE_WHILE_WRITING_BUDGET,
+            retry_after: REBASE_WHILE_WRITING_RETRY,
+        }
+    }
+}
+
+/// Which of §10.6's triggers while writing holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Trigger {
+    /// The apparent size passed its bound.
+    Apparent,
+    /// Punching was refused, and the bytes that are not live passed theirs.
+    Unpunched,
+}
+
+impl Trigger {
+    fn name(self) -> &'static str {
+        match self {
+            Trigger::Apparent => "apparent",
+            Trigger::Unpunched => "unpunched",
+        }
+    }
+}
+
+impl RebaseWhileWriting {
+    /// The trigger that holds for an archive of `apparent` bytes with
+    /// `live` live bytes, on a handle that can still punch or not.
+    pub(crate) fn trigger(&self, apparent: u64, live: u64, can_punch: bool) -> Option<Trigger> {
+        if live > self.max_live {
+            return None;
+        }
+        if apparent > self.min_apparent.max(self.live_factor.saturating_mul(live)) {
+            return Some(Trigger::Apparent);
+        }
+        if !can_punch && apparent.saturating_sub(live) > self.min_unpunched.max(live) {
+            return Some(Trigger::Unpunched);
+        }
+        None
+    }
+}
+
+/// The rebase while writing's thresholds and when it may next run.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct WritingRebase {
+    pub(super) limits: RebaseWhileWriting,
+    /// After a skipped rebase: no try before this.
+    pub(super) retry_at: Option<Instant>,
+}
+
 /// The limits of the rebase at close: [`REBASE_AT_CLOSE_BUDGET`] and
 /// [`REBASE_AT_CLOSE_MAX_LIVE`], except in tests.
 #[derive(Debug, Clone, Copy)]
@@ -207,6 +313,85 @@ impl ArchiveMut {
                 self.count_skipped_rebase(&e.to_string());
             }
         }
+    }
+
+    /// §10.6's rebase while writing: when one of its triggers holds, rebase
+    /// with [`RebaseWhileWriting::budget`] as the deadline of the copy.
+    /// For a writer that owns the handle between its own commits (the
+    /// background [`Writer`](crate::writer::Writer)), called between
+    /// messages. Returns the trigger and what the rebase did, or `None` when
+    /// no trigger holds or a skipped rebase's wait has not passed.
+    ///
+    /// A failure before the rename is counted in `rebases_skipped` and
+    /// `last_rebase_skipped` and starts the wait of
+    /// [`RebaseWhileWriting::retry_after`]; one after it (the directory
+    /// sync) is counted in `rebases` only, as for any rebase. Neither is
+    /// returned as an error: the archive's committed content is unchanged
+    /// either way.
+    pub(crate) fn rebase_while_writing_if_due(&mut self) -> Option<(&'static str, Result<()>)> {
+        if self
+            .writing_rebase
+            .retry_at
+            .is_some_and(|t| Instant::now() < t)
+        {
+            return None;
+        }
+        let limits = self.writing_rebase.limits;
+        let trigger = {
+            let state = self.db.state.borrow();
+            let State::Writer(w) = &*state else {
+                return None;
+            };
+            let (apparent, live, can_punch) = w.rebase_inputs()?;
+            limits.trigger(apparent, live, can_punch)?
+        };
+        let before = self.file_uuid();
+        let run = self.rebase_with(false, Some(Instant::now() + limits.budget));
+        let outcome = match &run {
+            Ok(run) => {
+                self.writing_rebase.retry_at = None;
+                format!(
+                    ",\"rebase\":\"ran\",\"rebase_trigger\":\"{}\",\"rebase_live_bytes\":{},\
+                     \"rebase_copied_bytes\":{},\"rebase_ms\":{}",
+                    trigger.name(),
+                    run.live_bytes,
+                    run.copied_bytes,
+                    run.took.as_millis()
+                )
+            }
+            Err(e) if self.file_uuid() != before => {
+                self.writing_rebase.retry_at = None;
+                format!(
+                    ",\"rebase\":\"ran\",\"rebase_trigger\":\"{}\",\"rebase_reason\":{}",
+                    trigger.name(),
+                    json_string(&e.to_string())
+                )
+            }
+            Err(e) => {
+                let reason = format!("while writing ({}): {e}", trigger.name());
+                self.count_skipped_rebase(&reason);
+                self.writing_rebase.retry_at = Some(Instant::now() + limits.retry_after);
+                format!(
+                    ",\"rebase\":\"skipped\",\"rebase_trigger\":\"{}\",\"rebase_reason\":{}",
+                    trigger.name(),
+                    json_string(&reason)
+                )
+            }
+        };
+        if let State::Writer(w) = &mut *self.db.state.borrow_mut() {
+            w.write_stats_line(&outcome);
+        }
+        Some((trigger.name(), run.map(|_| ())))
+    }
+
+    /// Set the thresholds of the rebase while writing (FORMAT-v6.md
+    /// §10.6), in place of [`RebaseWhileWriting::default`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_rebase_while_writing(&mut self, limits: RebaseWhileWriting) {
+        self.writing_rebase = WritingRebase {
+            limits,
+            retry_at: None,
+        };
     }
 
     fn count_skipped_rebase(&mut self, reason: &str) {

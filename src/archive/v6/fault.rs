@@ -98,6 +98,9 @@ mod imp {
         /// The wall clock a rebase stamps in its header, in place of the
         /// system's (§10.6), so a test can step the clock back.
         wall_ns: Option<i64>,
+        /// Report every punch as refused, as on a filesystem without hole
+        /// punching (§10.3).
+        refuse_punches: bool,
     }
 
     /// The hook. Clones share one counter.
@@ -125,6 +128,7 @@ mod imp {
                 crashed: false,
                 on_lock: OnLock(None),
                 wall_ns: None,
+                refuse_punches: false,
             })))
         }
 
@@ -194,6 +198,17 @@ mod imp {
         /// The wall clock set by [`set_wall_ns`](Self::set_wall_ns).
         pub(crate) fn wall_ns(&self) -> Option<i64> {
             self.0.lock().expect("fault state").wall_ns
+        }
+
+        /// Report every punch from now on as refused (`false` goes back to
+        /// the filesystem's answer).
+        pub(crate) fn set_refuse_punches(&self, refuse: bool) {
+            self.0.lock().expect("fault state").refuse_punches = refuse;
+        }
+
+        /// Whether punches are to be reported as refused.
+        pub(crate) fn refuses_punches(&self) -> bool {
+            self.0.lock().expect("fault state").refuse_punches
         }
 
         /// Called by the writer once it holds the lock.
@@ -269,6 +284,11 @@ mod imp {
         #[inline(always)]
         pub(crate) fn wall_ns(&self) -> Option<i64> {
             None
+        }
+
+        #[inline(always)]
+        pub(crate) fn refuses_punches(&self) -> bool {
+            false
         }
     }
 }
