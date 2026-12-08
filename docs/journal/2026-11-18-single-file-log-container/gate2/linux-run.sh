@@ -3,6 +3,8 @@
 #   linux-run.sh <mode> <fs> <set> <bin dir> <out dir> [input]
 # mode:
 #   i1     W1, W2: gate2bench tick, 15 trials, arms v5a v5b v5c v6a
+#   i1diag W1 diagnosis: 8 trials, the i1 arms and v6 without its sync
+#          marker, without preallocation, and without both
 #   i2     I2: four `rezolus record` (v5a v5b v5c v6a) for 4 h; S2 samples,
 #          R2 opens at 1 h, 2 h, 4 h, W3 stops, S1 on the finished files
 #   i3     I3: four `rezolus hindsight` for 4 h; S3 samples; SIGKILL at the end
@@ -86,6 +88,12 @@ case $MODE in
 i1)
   setup_fs
   "$BIN/gate2bench" tick --dir $MNT --trials "${G2_TRIALS:-15}" --set "$SET" --arms v5a,v5b,v5c,v6a
+  ;;
+i1diag)
+  # W1 diagnosis, not a gate run: v6 without its sync marker, without
+  # preallocation, and without both, beside the gate's arms.
+  setup_fs
+  "$BIN/gate2bench" tick --dir $MNT --trials 8 --set "$SET" --arms v5a,v5b,v5c,v6a,v6nomark,v6noprealloc,v6nomarknoprealloc
   ;;
 i2)
   setup_fs
