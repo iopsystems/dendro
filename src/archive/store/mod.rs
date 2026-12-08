@@ -341,7 +341,13 @@ fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
     if !synced || opened.last_kind != Kind::Commit as u8 {
         return Ok(View::of(opened));
     }
-    let keep = match log::commit_ending_at(io, opened.end).map_err(|e| read_failed(what, e))? {
+    // A read past the end of the file means the writer truncated the
+    // commit after its sync failed (§2.4): it is held back.
+    let framed = match log::commit_ending_at(io, opened.end) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
+        r => r.map_err(|e| read_failed(what, e))?,
+    };
+    let keep = match framed {
         Some((f, c)) if f.tail() == opened.last_tail => {
             !held_back(io, &f, &c).map_err(|e| read_failed(what, e))?
         }
@@ -835,7 +841,17 @@ impl Archive {
     ) -> Result<bool> {
         let mut at = view.end;
         let mut frames = Vec::new();
-        while let Some(f) = read_framed(io, at, len).map_err(|e| read_failed(what, e))? {
+        // `len` was read before the frames. A read past the end of the file
+        // means the writer has since truncated a record whose append failed
+        // (§2.4): open the file again, as for any record that changed.
+        let eof = |e: &std::io::Error| e.kind() == std::io::ErrorKind::UnexpectedEof;
+        loop {
+            let f = match read_framed(io, at, len) {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(e) if eof(&e) => return Ok(false),
+                Err(e) => return Err(read_failed(what, e)),
+            };
             if f.head.number != view.last_number + 1 + frames.len() as u64 {
                 return Ok(false);
             }
@@ -853,7 +869,11 @@ impl Archive {
             // durable, so that index lies past the view. The file's last
             // record names the newest index; when it lies past the view,
             // the caller opens the file again from it (§12.1).
-            return Ok(!newer_index_past(io, view.end, len).map_err(|e| read_failed(what, e))?);
+            return match newer_index_past(io, view.end, len) {
+                Ok(newer) => Ok(!newer),
+                Err(e) if eof(&e) => Ok(false),
+                Err(e) => Err(read_failed(what, e)),
+            };
         }
         let mut decoded = Vec::with_capacity(frames.len());
         for f in &frames {
@@ -2240,6 +2260,58 @@ mod tests {
             assert_eq!(read_tail(&file, view.end).unwrap(), view.last_tail);
         }
         assert_eq!(synced_rows(&db, id), vec![1]);
+    }
+
+    /// The synced view's first open frames a commit whose sync has not
+    /// returned (row 2). Its sync fails and the writer truncates it before
+    /// [`log::commit_ending_at`] reads its length, which then reads past
+    /// the end of the file. The commit is held back, as on a refresh,
+    /// instead of failing the read.
+    #[test]
+    fn a_commit_truncated_under_a_synced_open_is_held_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let Images { base, x, .. } = rewritten_images(dir.path());
+        let path = dir.path().join("r.dendro");
+        std::fs::write(&path, &x).unwrap();
+        let db = scripted(&path);
+        let id = db.with(|c| *c.sources.keys().next().unwrap()).unwrap() as i64;
+        let at = reads_in_open(&path, 8) + 1;
+        rewrite_at(&db, &path, base, When::Read { n: 8, at });
+        assert_eq!(synced_rows(&db, id), vec![1]);
+    }
+
+    /// A refresh measures the file while a commit whose sync has not
+    /// returned (row 2) follows the view, and the writer truncates it
+    /// before the refresh frames it. The refresh opens the file again
+    /// instead of failing the read.
+    #[test]
+    fn a_commit_truncated_under_a_refresh_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let Images { base, x, .. } = rewritten_images(dir.path());
+        let path = dir.path().join("r.dendro");
+        std::fs::write(&path, &base).unwrap();
+        let db = scripted(&path);
+        let id = db.with(|c| *c.sources.keys().next().unwrap()).unwrap() as i64;
+        assert_eq!(synced_rows(&db, id), vec![1]);
+        std::fs::write(&path, &x).unwrap();
+        rewrite_after_next_len(&db, &path, base.clone());
+        assert_eq!(synced_rows(&db, id), vec![1]);
+        std::fs::write(&path, &x).unwrap();
+        rewrite_after_next_len(&db, &path, base.clone());
+        db.refresh().unwrap();
+        let live = || -> Vec<i64> { db.live_wal(id, "s").unwrap().iter().map(|r| r.ts).collect() };
+        assert_eq!(live(), vec![1]);
+        // The writer has begun its next record after the truncate: the
+        // bytes after the view do not frame, and the file is shorter than
+        // the length the refresh read, so the read of the record that ends
+        // there (for its newest index) is past the end.
+        let mut torn = base;
+        torn.extend_from_slice(&[0u8; 48]);
+        assert!(torn.len() < x.len());
+        std::fs::write(&path, &x).unwrap();
+        rewrite_after_next_len(&db, &path, torn);
+        db.refresh().unwrap();
+        assert_eq!(live(), vec![1]);
     }
 
     /// A marker whose write fails leaves the commit before it with nothing
