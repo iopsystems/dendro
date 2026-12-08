@@ -2661,6 +2661,35 @@ mod tests {
         assert_eq!(reader.file_uuid(), held.file_uuid);
     }
 
+    /// FORMAT-v6.md §2.4: a sync marker follows a commit only while the
+    /// commit is the last record. A commit large enough to make an index
+    /// due is followed by that index and no marker. Control: a small
+    /// commit is followed by a marker.
+    #[test]
+    fn no_marker_follows_a_commit_an_index_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("i.dendro");
+        let mut db = ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        db.insert_wal_rows(id, &[row(1, 64)]).unwrap();
+        let last = |path: &Path| {
+            let opened = log::open(&File::open(path).unwrap(), "i").unwrap();
+            let (f, c) = log::commit_ending_at(&File::open(path).unwrap(), opened.end)
+                .unwrap()
+                .map_or((None, None), |(f, c)| (Some(f), Some(c)));
+            (opened.last_kind, f.is_some() && c.unwrap().ops.is_empty())
+        };
+        assert_eq!(last(&path), (Kind::Commit as u8, true), "a marker");
+        let meta = SegmentMeta {
+            rows: 1,
+            first_ts: 1,
+            last_ts: 1,
+        };
+        db.insert_segment(id, "s", 1, &meta, &vec![7u8; 17 << 20])
+            .unwrap();
+        assert_eq!(last(&path), (Kind::Index as u8, false), "an index");
+    }
+
     /// A rebased archive with one row, at `path`.
     fn rebased_archive(path: &Path) {
         let mut db = ArchiveMut::create(path).unwrap();
