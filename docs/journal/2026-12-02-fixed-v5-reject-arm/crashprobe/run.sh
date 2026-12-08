@@ -6,7 +6,7 @@
 # create, ioerr, gate1, twouser. Groups for Gate 1 on v6: plan, sweep (the
 # scenario in $SCEN, the modes in $MODES, default "kill short"), ioerr6,
 # twouser6, refused6, cargo (the library's tests on the filesystem), romount
-# (tests/read_only_mount.rs alone).
+# (tests/read_only_mount.rs alone), procs (view and copies, no shim).
 #
 # Expects the dendro checkout at $DENDRO (default /tmp/job/dendro) with this
 # directory inside it at docs/journal/2026-12-02-fixed-v5-reject-arm/crashprobe.
@@ -202,6 +202,14 @@ ioerr6)
     grep -q '^SUMMARY.* fail=0 ' "$OUT/$1-$2.txt" || rc=1
   done
   grep -q 'limit_error_reported=true' "$OUT/eio-from-sync.txt" || { echo "L6: no limit error"; rc=1; }
+  ;;
+procs)
+  # F2 (b) and F3 with the writer or reader in another process: view and
+  # copies, no shim.
+  "$BIN" view /mnt/t/view.dendro 20 2>&1 | tee "$OUT/view.txt"
+  grep -q '^VIEW ok=true' "$OUT/view.txt" || rc=1
+  "$BIN" copies /mnt/t/copies 2>&1 | tee "$OUT/copies.txt"
+  grep -q '^COPIES ok=true' "$OUT/copies.txt" || rc=1
   ;;
 romount)
   # F2 (e) and (f) alone, as root: tests/read_only_mount.rs.

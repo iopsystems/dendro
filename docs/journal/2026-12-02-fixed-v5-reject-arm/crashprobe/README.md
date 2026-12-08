@@ -250,6 +250,7 @@ at 3dc5c1b for `$V5BIN` and the old-format helper for `$HELPER`), and
 | `twouser6` | row L7, cases A to D (D needs `$HELPER`) |
 | `cargo` | clippy and the library's tests, ignored ones included, with the temporary directory on the filesystem under test, as root and (for finding 2's case (d)) as an unprivileged user |
 | `romount` | `tests/read_only_mount.rs` alone, as root (finding 2's cases (e) and (f)) |
+| `procs` | `view` and `copies` (rows F2 (b) and F3, the other party in another process), no shim |
 | `ctest` | one library test, `$CTEST`, six times with the temporary directory on the filesystem under test |
 
 `mutations/` holds one patch per Gate 1 mutation, named for its row
