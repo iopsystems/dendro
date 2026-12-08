@@ -993,6 +993,18 @@ fn problems(db: &Archive, depth: Depth) -> String {
 /// What a fault left: recover, verify, compare with the acknowledged ticks,
 /// and check that the next writer can append. One line of `key=value`.
 fn check(scenario: &str, path: &Path, acks: &BTreeSet<i64>, cutoff: i64, lines: &[String]) -> (bool, String) {
+    // A kill before create's rename leaves nothing at the path (row F10: "a
+    // valid archive or nothing"; `random` can be killed that early too). That
+    // passes when nothing was acknowledged and `create` of the path then
+    // succeeds; a `.dendro-create-*` file may remain.
+    if matches!(scenario, "create" | "random") && path.symlink_metadata().is_err() {
+        let recreate = match Writer::create(path, Box::new(Rows)).and_then(|mut a| a.join()) {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("error: {e}"),
+        };
+        let ok = acks.is_empty() && recreate == "ok";
+        return (ok, format!("nothing_at_path acked={} recreate=[{recreate}] left={:?}", acks.len(), leftovers(path)));
+    }
     let mut notes = Vec::new();
     let mut ok = true;
     let mut corrupt = 0;
@@ -1582,8 +1594,9 @@ fn is_bracketed_op(line: &str) -> bool {
 /// marker (64 bytes); its `index_offset` is the last `Index` written before
 /// it. Counts the punches that ran (not the call the fault hit) on the
 /// archive file, before any rename onto the archive (a rebase replaces the
-/// file, and offsets after it are in the new file), whose range starts at or
-/// after that `Index`. Returns `(index_offset, punches, punches after it,
+/// file, and offsets after it are in the new file), whose range reaches past
+/// the start of that `Index`: bytes between it and the eviction commit, which
+/// a punch before the next `Index` would leave as zeros inside the log. Returns `(index_offset, punches, punches after it,
 /// rebased)`, or `None` when the log holds no eviction commit.
 fn fmt_punch(p: Option<(u64, usize, usize, bool)>) -> String {
     match p {
@@ -1609,7 +1622,8 @@ fn punches_after_index(log: &str) -> Option<(u64, usize, usize, bool)> {
         let acted = l.ends_with(" KILL") || l.ends_with(" EIO") || l.contains(" SHORT=");
         if l.split(' ').nth(1) == Some("fallocate") && l.contains("PUNCH_HOLE") && l.split(' ').nth(2) == Some("(main)") && !acted {
             punches += 1;
-            if field_num(l, "off=").is_some_and(|o| o >= 0 && o as u64 >= at) {
+            let end = field_num(l, "off=").zip(field_num(l, "len=")).map(|(o, n)| o + n);
+            if end.is_some_and(|e| e > 0 && e as u64 > at) {
                 after += 1;
             }
         }

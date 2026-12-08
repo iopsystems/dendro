@@ -59,7 +59,9 @@ truncate -s 8G /tmp/job/fs.img
 LOOP=$(losetup --direct-io=on -f --show /tmp/job/fs.img)
 if [ "$FS" = xfs ]; then mkfs.xfs -q -f "$LOOP"; else mkfs.ext4 -q -F "$LOOP"; fi
 mkdir -p /mnt/t
-mount "$LOOP" /mnt/t || { echo "MOUNT FAILED"; exit 1; }
+# discard: the filesystem returns freed blocks to the sparse image, which
+# otherwise grows toward 8 GiB over a long sweep and fills the host's root.
+mount -o discard "$LOOP" /mnt/t || { echo "MOUNT FAILED"; exit 1; }
 mount | grep /mnt/t
 
 rc=0
@@ -177,6 +179,7 @@ sweep)
     echo "== sweep $SCEN, FAULT_MODE=$m"
     FAULT_MODE=$m "$BIN" sweep "$SCEN" "/mnt/t/$SCEN-$m" "$SHIM" 2>&1 | tee "$OUT/$SCEN-$m.txt"
     cp "/mnt/t/$SCEN-$m/$SCEN-trace.log" "$OUT/$SCEN-$m-trace.log" 2>/dev/null
+    df -h / /mnt/t | tail -2
     S=$(grep '^SUMMARY' "$OUT/$SCEN-$m.txt")
     echo "$S" | grep -q ' fail=0 ' || rc=1
     echo "$S" | grep -q 'FAILED' && rc=1
@@ -262,7 +265,13 @@ cargo)
   # ignored by default and run with --include-ignored.
   export DENDRO_OLD_FORMAT_HELPER=$HELPER
   mkdir -p /mnt/t/tmp && chmod 1777 /mnt/t/tmp
+  # The host's root has about 5 GiB free: drop the probe's build and keep
+  # debug info out of the test build.
+  rm -rf "$P/target"
+  export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+  rustup component add clippy >/dev/null 2>&1 || echo "CLIPPY INSTALL FAILED"
   cd "$DENDRO"
+  df -h /
   echo "== clippy (Linux)"
   cargo clippy -q --all-targets --all-features -- -D warnings 2>&1 | tail -30
   [ "${PIPESTATUS[0]}" = 0 ] || { echo "CLIPPY FAILED"; rc=1; }

@@ -34,8 +34,10 @@ for i in 1 2 3 4 5 6; do command -v git >/dev/null && command -v cc >/dev/null &
 curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal >/dev/null 2>&1
 export PATH="$HOME/.cargo/bin:$PATH"
 # The v5 probe (convert's input), built against dendro 3dc5c1b (v5).
+if [ "{GROUP}" != cargo ]; then
 git clone -q https://github.com/iopsystems/dendro /tmp/job/v5 && git -C /tmp/job/v5 checkout -q 3dc5c1b || { echo CLONE FAILED; exit 0; }
 (cd /tmp/job/v5/docs/journal/2026-12-02-fixed-v5-reject-arm/crashprobe && cargo build --release -q 2>&1 | tail -5)
+fi
 export V5BIN=/tmp/job/v5/docs/journal/2026-12-02-fixed-v5-reject-arm/crashprobe/target/release/crashprobe
 if [ "{GROUP}" = twouser6 ] || [ "{GROUP}" = cargo ]; then
   (cd /tmp/job/dendro/tools/old-format-helper && cargo build --release -q 2>&1 | tail -5)
