@@ -212,6 +212,21 @@ romount)
   [ "${PIPESTATUS[0]}" = 0 ] || rc=1
   grep -q '^test result: ok. 3 passed' "$OUT/romount.txt" || rc=1
   ;;
+ctest)
+  # One library test, $CTEST ("<cargo target args> <filter>"), five times
+  # alone with the temporary directory on the filesystem under test, then
+  # once with --test-threads=1.
+  export DENDRO_OLD_FORMAT_HELPER=$HELPER CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+  cd "$DENDRO"
+  TMPDIR=/mnt/t/tmp; mkdir -p $TMPDIR && chmod 1777 $TMPDIR; export TMPDIR
+  for i in 1 2 3 4 5 6; do
+    extra=""; [ $i = 6 ] && extra="--test-threads=1"
+    cargo test -q --all-features $CTEST -- --include-ignored --nocapture $extra > "$OUT/ctest-$i.txt" 2>&1
+    r=$?
+    echo "CTEST run=$i rc=$r $(grep -E '^test result' "$OUT/ctest-$i.txt" | tail -1) $(grep -m1 -A3 'panicked at' "$OUT/ctest-$i.txt" | tr '\n' ' ')"
+    [ $r = 0 ] || rc=1
+  done
+  ;;
 refused6)
   # Row F1 on Linux: the trace run is the test; repeated five times.
   for i in 1 2 3 4 5; do

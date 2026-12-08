@@ -1041,7 +1041,11 @@ fn check(scenario: &str, path: &Path, acks: &BTreeSet<i64>, cutoff: i64, lines: 
             // `tick2` and `addresume` write more than one.
             let live: usize = live_rows_all(&mut db).unwrap_or(r.live_rows);
             let held = db.verify(Depth::Quick).map(|rep| rep.wal_rows).unwrap_or(usize::MAX);
-            let hidden = held.saturating_sub(live) as i64;
+            // On v6 `verify` counts the catalog's live rows, the same rows
+            // `live_wal` returns, so the difference is always 0 there; a
+            // covered row is a live row at or below a segment's `last_ts`.
+            let covered = covered_live_rows(&mut db).unwrap_or(0);
+            let hidden = held.saturating_sub(live).max(covered) as i64;
             // The scenario's own check of the recovered archive.
             let (extra_ok, line) = match scenario {
                 "addresume" => check_addresume(&db, lines),
@@ -1178,6 +1182,24 @@ fn live_rows_all(db: &mut Archive) -> dendro::Result<usize> {
     for src in sources {
         for st in &src.streams {
             n += retrying(db, &mut retries, |db| db.live_wal(src.id, &st.name))?.len();
+        }
+    }
+    Ok(n)
+}
+
+/// Live rows, over every source and stream, at or below the `last_ts` of the
+/// stream's newest segment: rows a seal should have retired in the commit
+/// that wrote the segment (a half-applied seal, row L1).
+fn covered_live_rows(db: &mut Archive) -> dendro::Result<usize> {
+    let mut retries = 0;
+    let sources = retrying(db, &mut retries, read::catalog)?;
+    let mut n = 0;
+    for src in sources {
+        for st in &src.streams {
+            let segs = retrying(db, &mut retries, |db| db.segments_overlapping(src.id, &st.name, i64::MIN, i64::MAX))?;
+            let Some(top) = segs.iter().map(|g| g.meta.last_ts).max() else { continue };
+            let live = retrying(db, &mut retries, |db| db.live_wal(src.id, &st.name))?;
+            n += live.iter().filter(|r| r.ts <= top).count();
         }
     }
     Ok(n)
@@ -2033,11 +2055,20 @@ fn twouser_read(path: &Path, secs: u64, reopen: bool) {
             held.as_mut().unwrap()
         };
         passes += 1;
-        let v = problems(db, Depth::Quick);
+        // `verify` under a live writer may return `Evicted` (the file changed
+        // under it, for example by a rebase), which tells the reader to
+        // refresh: counted with the evicted passes, not as unsound.
+        let v = match db.verify(Depth::Quick) {
+            Ok(r) if r.problems.is_empty() => "ok".to_string(),
+            Ok(r) => format!("{} problem(s): {:?}", r.problems.len(), r.problems.first()),
+            Err(dendro::Error::Evicted { .. }) => "evicted".to_string(),
+            Err(e) => format!("verify error: {e}"),
+        };
         let s = scan(db);
         match (&v[..], &s) {
             ("ok", Ok(Some(_))) => sound += 1,
             ("ok", Ok(None)) => evicted += 1,
+            ("evicted", Ok(_)) => evicted += 1,
             _ => {
                 let key = if v != "ok" { v.clone() } else { s.clone().unwrap_err() };
                 let key: String = key.chars().take(160).collect();

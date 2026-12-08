@@ -9,7 +9,8 @@ GROUP = "plan"
 SCEN = "none"
 MODES = "kill short"
 SRC = "dendro-src.tgz"
-# A patch in mutations/ to apply before building ("none" for no mutation),
+# A patch in mutations/ to apply before building ("none" for no mutation;
+# a diag-* patch adds output and does not invert the verdict),
 # the points for a sweep ("" for the full plan), and an extra environment
 # assignment for the probe.
 MUT = "none"
@@ -44,7 +45,7 @@ fi
 curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal >/dev/null 2>&1
 export PATH="$HOME/.cargo/bin:$PATH"
 # The v5 probe (convert's input), built against dendro 3dc5c1b (v5).
-if [ "{GROUP}" != cargo ] && [ "{GROUP}" != romount ]; then
+if [ "{GROUP}" != cargo ] && [ "{GROUP}" != romount ] && [ "{GROUP}" != ctest ]; then
 git clone -q https://github.com/iopsystems/dendro /tmp/job/v5 && git -C /tmp/job/v5 checkout -q 3dc5c1b || { echo CLONE FAILED; exit 0; }
 (cd /tmp/job/v5/docs/journal/2026-12-02-fixed-v5-reject-arm/crashprobe && cargo build --release -q 2>&1 | tail -5)
 # Keep the binaries, drop the build directories: the host's root has about
@@ -53,7 +54,7 @@ install -m 0755 /tmp/job/v5/docs/journal/2026-12-02-fixed-v5-reject-arm/crashpro
 rm -rf /tmp/job/v5
 fi
 export V5BIN=/tmp/job/v5probe
-if [ "{GROUP}" = twouser6 ] || [ "{GROUP}" = cargo ] || [ "{GROUP}" = romount ]; then
+if [ "{GROUP}" = twouser6 ] || [ "{GROUP}" = cargo ] || [ "{GROUP}" = romount ] || [ "{GROUP}" = ctest ]; then
   (cd /tmp/job/dendro/tools/old-format-helper && cargo build --release -q 2>&1 | tail -5)
   install -m 0755 /tmp/job/dendro/tools/old-format-helper/target/release/old-format-helper /tmp/job/old-format-helper
   rm -rf /tmp/job/dendro/tools/old-format-helper/target
@@ -61,12 +62,12 @@ if [ "{GROUP}" = twouser6 ] || [ "{GROUP}" = cargo ] || [ "{GROUP}" = romount ];
 fi
 export SCEN="{SCEN}" MODES="{MODES}" PTS="{PTS}" DENDRO=/tmp/job/dendro "{ENV}"
 bash /tmp/job/dendro/docs/journal/2026-12-02-fixed-v5-reject-arm/crashprobe/run.sh {FS} {GROUP} /tmp/job/out 2>&1 | tee /tmp/job/out/run.log | grep -v '^RUN .* ok=true'
-grep -E '^(SUMMARY|PLAN|VERDICT|SHIMTEST|READER|TRACE_PUNCH)' /tmp/job/out/run.log
+grep -E '^(SUMMARY|PLAN|VERDICT|SHIMTEST|READER|TRACE_PUNCH|CTEST)' /tmp/job/out/run.log
 # Under a mutation the group must fail: the job succeeds when it did.
-if [ "{MUT}" != none ]; then
+case "{MUT}" in none|diag-*) ;; *)
   if [ "$(cat /tmp/job/out/status)" = 0 ]; then echo "MUTATION {MUT} NOT RED"; echo 1 > /tmp/job/out/status
   else echo "MUTATION {MUT} RED"; echo 0 > /tmp/job/out/status; fi
-fi
+;; esac
 cd /tmp/job/out && tar -czf /tmp/job/out.tgz .
 exit 0
 '''
