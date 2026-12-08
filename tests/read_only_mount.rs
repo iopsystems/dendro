@@ -212,7 +212,8 @@ fn convert_open(path: &Path) -> String {
 }
 
 /// The helper's `Writer::open` of `path` (its `hold` command), which takes
-/// `-lock` exclusively: `READY` when admitted, else the error it printed.
+/// `-lock` exclusively: `READY` when admitted, `INUSE` when 0.8.3 refused it
+/// for the lock (its `Error::InUse`), else the error it printed.
 fn helper_hold(path: &Path) -> String {
     let mut child: Child = Command::new(helper_bin())
         .args(["083", "hold", p(path)])
@@ -227,10 +228,13 @@ fn helper_hold(path: &Path) -> String {
         .unwrap();
     drop(child.stdin.take());
     let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if line.trim() == "READY" {
         "READY".to_string()
+    } else if stderr.contains("is held by another connection") {
+        "INUSE".to_string()
     } else {
-        String::from_utf8_lossy(&out.stderr).trim().to_string()
+        stderr
     }
 }
 
@@ -317,10 +321,10 @@ fn a_v5_archive_through_a_read_only_bind_mount_is_read_and_held() {
 
     for read in [&through, &link] {
         let got = while_reading(read, || {
-            let hold = helper_hold(&path);
-            assert_ne!(
-                hold, "READY",
-                "{read:?}: the helper's Writer::open was admitted"
+            assert_eq!(
+                helper_hold(&path),
+                "INUSE",
+                "{read:?}: the helper's Writer::open"
             );
             assert_eq!(
                 convert_open(&path),

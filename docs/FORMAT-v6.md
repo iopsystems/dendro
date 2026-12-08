@@ -1925,7 +1925,7 @@ which §15 case (m) tests:
   counter at bytes 24 to 27; the first 32 bytes of a non-empty `-wal`,
   which hold its salts; and the directory the copy is in, so
   `Archive::open_converting_in` reuses only a copy in the directory it
-  names. `st_ctime` cannot be set by `utimensat`, so a
+  names. For the file itself, `st_ctime` cannot be set by `utimensat`, so a
   file created at a reused inode number with a copied size and mtime
   (`cp -p`, `rsync -t`) misses unless it falls within one tick of the
   original's last change.

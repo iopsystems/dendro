@@ -812,10 +812,9 @@ impl Subscriber {
     /// [`apply`](Self::apply) is fire-and-forget for rows and index entries,
     /// the same way [`SourceWriter::wal`] is, so a reader opened immediately
     /// after one may not see them yet. This is the point at which they are on
-    /// disk.
-    ///
-    /// On a [`resume`](Self::resume)d subscriber, a source whose writer
-    /// dropped a write is an error here.
+    /// disk, apart from a write the writer dropped after its retries: on a
+    /// [`resume`](Self::resume)d subscriber that source is an error here, and
+    /// on a fresh one the drop is not reported.
     pub fn sync(&mut self) -> Result<()> {
         for st in self.sources.values_mut() {
             st.writer.barrier()?;

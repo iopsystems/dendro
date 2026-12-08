@@ -1687,12 +1687,16 @@ impl SourceWriter {
 
     /// Block until everything handed off so far has been committed.
     ///
-    /// Returns an error when a tick of this source sent before the call was
-    /// dropped since the previous `sync` (its commit failed after the
-    /// writer's retries; [`dropped_ticks`](Self::dropped_ticks) counts it),
-    /// so an `Ok` means every tick sent since the previous `sync` is in the
-    /// file. The writer goes on after such an error; it stops after 30
-    /// dropped ticks in a row, and then this returns the writer's error.
+    /// Returns an error when a tick of this source, sent through any handle
+    /// before the call, was dropped since the previous `sync` (its commit
+    /// failed after the writer's retries;
+    /// [`dropped_ticks`](Self::dropped_ticks) counts it). So an `Ok` means no
+    /// tick of this source sent since the previous `sync` was dropped for a
+    /// failed commit. Rows dropped as out of order are counted by
+    /// [`dropped_out_of_order`](Self::dropped_out_of_order) and do not make
+    /// `sync` an error. The writer goes on after such an error; it stops
+    /// after 30 dropped ticks in a row, and then this returns the writer's
+    /// error.
     ///
     /// **It exists because the file lags the caller.** The append hand-offs
     /// queue work and return immediately, so a caller that hands off an ingest and
@@ -1737,8 +1741,9 @@ impl SourceWriter {
 
     /// [`sync`](Self::sync) without its check for dropped ticks: block until
     /// everything handed off so far has been handled, and return the
-    /// writer's error if it exited. The replication subscriber reports a
-    /// dropped write its own way (a resumed source stops; a fresh one goes on).
+    /// writer's error if it exited. The replication subscriber uses it: a
+    /// resumed source stops on a dropped write, and a fresh source's dropped
+    /// write is not reported.
     pub(crate) fn barrier(&mut self) -> Result<()> {
         let (tx, rx) = sync_channel(0);
         self.send(Msg::Sync(tx))?;
@@ -1764,6 +1769,10 @@ impl SourceWriter {
     /// "recovery artifact".
     ///
     /// A barrier costs nothing here: this is the last thing a source does.
+    ///
+    /// A tick dropped since the last [`sync`](Self::sync) is not reported
+    /// here, and the handle is consumed; call `sync` before `finalize` to
+    /// learn of it.
     pub fn finalize(self, clock_offset: (i64, i64)) -> Result<()> {
         self.finalize_with(Some(clock_offset))
     }
@@ -1781,8 +1790,8 @@ impl SourceWriter {
         })?;
         // The handle still holds its sender until this returns, so the writer
         // cannot exit on the last-handle rule before answering. The barrier,
-        // not `sync`: the finalize itself has committed by now, and a drop
-        // before it is the caller's to read from `sync` or `dropped_ticks`.
+        // not `sync`: the finalize itself has committed by now. A drop
+        // before it is reported only by a `sync` called before `finalize`.
         self.barrier()
     }
 

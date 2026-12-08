@@ -12,7 +12,7 @@ index c5fcd40..3c98831 100644
              heads: [
                  file_head,
 -                if wal.is_some() {
-+                // MUTATION C1m-1b (diagnostic): the -wal head left out too
++                // MUTATION C1m-1b: the -wal head left out too
 +                if false && wal.is_some() {
                      head(Path::new(&wal_path), 32).unwrap_or_default()
                  } else {

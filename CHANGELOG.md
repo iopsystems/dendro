@@ -83,7 +83,7 @@ cannot reach a failed release any other way.
   before the call was dropped since the previous `sync` (its commit failed
   after the writer's retries, as on a full or failing disk). Before, `sync`
   returned `Ok` for such a tick, so a caller that took `Ok` as the tick
-  being in the file lost it unknowingly (storage audit finding 5). The
+  being in the file lost it unknowingly. The
   writer goes on after the error and `dropped_ticks` still counts the tick;
   30 dropped ticks in a row still stop the writer. `SourceWriter::finalize`
   and the replication `Subscriber`'s `sync` and `finish` do not report it.
@@ -93,8 +93,8 @@ cannot reach a failed release any other way.
 - `Archive::open` run as root converted a v5 file that has a `-wal` again
   on every open instead of reusing the cached copy: SQLite running as root
   calls `fchown` on the `-wal` it opens, which changes its ctime, and the
-  cache key held the `-wal`'s ctime. The key now holds a sidecar's size
-  and mtime only. Present in 0.9.0-alpha.1.
+  cache key held the `-wal`'s ctime. The key no longer holds a
+  sidecar's ctime. Present in 0.9.0-alpha.1.
 - A synced view (the one `ArchivePublisher` reads) whose open framed a
   commit that the writer then truncated after its sync failed returned
   the non-retryable `Error::Message("failed to read ...: failed to fill
