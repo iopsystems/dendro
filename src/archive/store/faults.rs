@@ -88,8 +88,33 @@ impl Faults {
         self.0.set_wall_ns(ns);
     }
 
+    /// Fail the `n`th call of the next rebase (FORMAT-v6.md §10.6), counted
+    /// from that rebase's start (1 is its first call, the write of the new
+    /// file's header), then let later calls through. The fault is armed on
+    /// the thread that runs the rebase when it starts, so calls the writer
+    /// makes before then (a heartbeat, a due full sync) do not take it.
+    /// Arming it replaces any fault set before. The count runs through the
+    /// rebase's last step, `Superseded` on the old file. If the rebase
+    /// stops before its `n`th call, the fault is disarmed, and no later
+    /// call fails.
+    pub fn fail_in_next_rebase(&self, n: u64) {
+        assert!(n >= 1, "fail_in_next_rebase counts from 1");
+        self.0.fail_in_next_rebase(n);
+    }
+
+    /// Report every hole punch (FORMAT-v6.md §10.3) from now on as refused,
+    /// as on a filesystem that does not support punching; `false` goes back
+    /// to the filesystem's answer. The writer counts the refusal in
+    /// `space_stats().punches_refused` and stops punching. Not undone by
+    /// [`clear`](Self::clear).
+    pub fn refuse_punches(&self, refuse: bool) {
+        self.0.set_refuse_punches(refuse);
+    }
+
     /// Disarm the hook. A crash that has fired stays in force, and
-    /// [`fired`](Self::fired) keeps its answer.
+    /// [`fired`](Self::fired) keeps its answer. A fault set by
+    /// [`fail_in_next_rebase`](Self::fail_in_next_rebase) that no rebase
+    /// has armed yet is dropped too.
     pub fn clear(&self) {
         self.0.set(None);
     }

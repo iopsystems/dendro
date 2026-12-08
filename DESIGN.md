@@ -409,7 +409,11 @@ from the catalog. The records that held them die, and the writer punches
 their whole blocks once an index follows them (FORMAT-v6.md §10.2, §10.3):
 disk blocks come back, and the file's length keeps growing until a rebase
 rewrites it densely (§10.6), which happens at close for a finished archive
-with enough holes and at most 256 MiB of live bytes, on `ArchiveMut::rebase`, and after `rewrite::compact`.
+with enough holes and at most 256 MiB of live bytes, on `ArchiveMut::rebase`,
+after `rewrite::compact`, and in the background `Writer` while writing, when
+the length passes max(1 GiB, 16 × live bytes), or, where punching is refused,
+when the bytes that are not live pass max(64 MiB, live bytes), for at most
+256 MiB of live bytes.
 There is no free list or `auto_vacuum`. The rest of this section is version
 5.
 

@@ -47,6 +47,10 @@ pub struct ArchiveMut {
     pub(super) db: Archive,
     /// The budget and size limit of the rebase at close (FORMAT-v6.md §10.6).
     pub(super) close_limits: super::space::CloseLimits,
+    /// The thresholds of the rebase while writing, and when it may next
+    /// run (FORMAT-v6.md §10.6).
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(super) writing_rebase: super::space::WritingRebase,
     /// Committed records. See [`ArchiveMut::commits`].
     #[cfg(any(test, feature = "test-support"))]
     commits: std::cell::Cell<u64>,
@@ -94,6 +98,7 @@ impl ArchiveMut {
         ArchiveMut {
             db: Archive::from_state(what, State::Writer(Box::new(w))),
             close_limits: Default::default(),
+            writing_rebase: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             commits: std::cell::Cell::new(0),
         }

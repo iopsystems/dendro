@@ -1181,18 +1181,91 @@ When it runs:
   so the largest archive this rebases at close.
 - **While writing, when apparent size exceeds max(1 GiB, 16 × live bytes)
   and live bytes are at most 256 MiB** (this draft). This keeps a rolling
-  buffer's apparent size bounded at a pause bounded by copying 256 MiB.
-- **Where punching is unavailable**, when dead bytes exceed live bytes and
-  live bytes are at most 256 MiB; a larger archive grows until a rebase on
-  request, or at close if the conditions above hold and it finishes within
-  its deadline.
+  buffer's apparent size bounded. The cost is a pause in which the writer
+  copies at most 256 MiB; the copy stops at its 5 s deadline, and the
+  index, full sync, rename and directory sync after it have no deadline.
+- **Where punching is unavailable**, when the bytes that are not live
+  (apparent size minus live bytes: dead records, records awaiting an index,
+  and framing between them) exceed max(64 MiB, live bytes), and live bytes
+  are at most 256 MiB (this draft); a larger archive grows until a rebase
+  on request, or at close if the conditions above hold and it finishes
+  within its deadline.
 - **On request**: `ArchiveMut::rebase`.
 
-This build runs the rebase at close and on request, and `rewrite::compact`
-requests one after merging. The two triggers while writing are not built;
-the journal entry's implementation scope lets the rolling rebase wait until
-after both gates. It reads "every source is complete and dead" as every
-source complete: a closing handle writes for no source after it.
+This build runs all four. `rewrite::compact` also requests one after
+merging. It reads "every source is complete and dead" as every source
+complete: a closing handle writes for no source after it.
+
+The two triggers while writing run in the background `Writer`. The
+writer thread checks them before it takes each message from its channel,
+so a rebase never falls inside a commit, a seal or a retention pass.
+"Live bytes" is §10.7's `live_bytes`; "punching is unavailable" means
+this handle has had a punch refused (§10.3), and the handle that a
+rebase opens starts punching again and is refused again. Its decisions:
+
+- **On the writer thread, between messages.** It does not overlap
+  commits. While it runs, every handle's next send waits on the bound-1
+  channel, as it does behind a slow commit, so the rebase's pause drops no
+  tick and adds none to `dropped_ticks`. The pause shows up as append
+  latency. A heartbeat (`HEARTBEAT_INTERVAL`, 5 s) falls due during a long
+  pause and is written after it; a reader calls the writer stopped only
+  after `STOPPED_AFTER_INTERVALS` (3) intervals without a change. One case
+  after the pause does drop ticks: when the directory sync after the
+  rename fails, each later append syncs the directory again and fails if
+  that fails (below). A tick whose commit fails that way counts in
+  `dropped_ticks`, and `MAX_CONSECUTIVE_DROPPED_TICKS` (30) in a row stop
+  the writer, as after any rebase whose directory sync failed.
+- **A deadline on the copy, as at close.** The copy checks
+  `REBASE_WHILE_WRITING_BUDGET` (5 s, the same as `REBASE_AT_CLOSE_BUDGET`)
+  before each of its commits and stops once past it. The index, full sync,
+  rename and directory sync after the copy do not check it, so the pause
+  is the copy's time, at most about 5 s, plus those steps, which have no
+  bound.
+- **A rebase at shutdown delays it.** A rebase that starts just before
+  SIGTERM runs to its end before the writer takes the seals and the close
+  queued behind it, which takes up to 5 s plus the steps after the copy
+  out of the "order of ten seconds" that `SealPolicy` plans for.
+- **A skipped rebase waits, longer each time.** One that fails before its
+  rename, or runs past its deadline, is counted in `rebases_skipped` with a
+  reason starting "while writing (apparent)" or "while writing
+  (unpunched)", and the writer does not try again for
+  `REBASE_WHILE_WRITING_RETRY` (60 s), so a condition that still holds
+  does not start a copy after every message. Each further skip in a row
+  doubles the wait, up to `REBASE_WHILE_WRITING_MAX_RETRY` (1 h), and a
+  rebase that runs resets it. An archive whose copy never finishes in 5 s
+  (a slow device) then costs a pause of about 5 s, and up to 256 MiB
+  written to `<path>.dendro-rebase` and deleted, once an hour after the
+  first hour. One whose directory sync fails after the rename is counted
+  in `rebases`, as for any rebase, and the writer keeps writing the new
+  file.
+- **No interval after a rebase that ran.** The thresholds give the
+  hysteresis: after a rebase the apparent size is about the live bytes, so
+  trigger 1 next holds after at least 1 GiB minus 256 MiB of appends, and
+  trigger 2 after at least 64 MiB of bytes that are not live.
+- **The 64 MiB floor of trigger 2 is this build's.** Without it an archive
+  with little live data rebases each time it appends that much again: at
+  1 MiB live, every 1 MiB. With it, the file without punching is bounded
+  by about live + max(64 MiB, live) bytes plus one preallocation chunk
+  (§10.1) between rebases. While a rebase runs, `<path>.dendro-rebase`
+  adds up to the live bytes. After the rename the old file's blocks stay
+  allocated until every reader holding it has moved to the new file
+  (§12.1). "Not live" counts records awaiting an index as well as dead
+  ones: with punching refused no punch brings an index forward (§4.3).
+- **The file is replaced.** Each rebase gives the archive a new file
+  (inode) and `file_uuid` at the same path. `lineage_uuid` stays the
+  same across a rebase, as it does across a plain copy of the file
+  (§11.1).
+- **Observed** in `space_stats` (`rebases`, `rebases_skipped`,
+  `last_rebase_skipped`, `punches_refused`), in `Writer::space_stats`, and,
+  with `DENDRO_SPACE_STATS=1`, in a line for each attempt with `"rebase"`
+  (`"ran"` or `"skipped"`), `"rebase_trigger"` (`"apparent"` or
+  `"unpunched"`), and the live bytes, copied bytes and milliseconds of a
+  rebase that ran, or the reason for one that did not.
+
+Readers and publishers follow a rebase while writing as any other: by the
+`Superseded` record or the path and the header's `generation` (§12.1).
+The tests are `tests/rebase_while_writing.rs`. An `ArchiveMut` the caller
+drives itself does not rebase while writing.
 
 This build also skips the rebase at close, counting it in
 `rebases_skipped`, when live bytes exceed `REBASE_AT_CLOSE_MAX_LIVE`

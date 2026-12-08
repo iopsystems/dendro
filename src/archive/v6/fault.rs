@@ -98,6 +98,14 @@ mod imp {
         /// The wall clock a rebase stamps in its header, in place of the
         /// system's (§10.6), so a test can step the clock back.
         wall_ns: Option<i64>,
+        /// Report every punch as refused, as on a filesystem without hole
+        /// punching (§10.3).
+        refuse_punches: bool,
+        /// Fail this counted call of the next rebase, counted from its start
+        /// (1 is its first).
+        rebase_fault: Option<u64>,
+        /// The fault armed by the rebase running now, if it has not fired.
+        rebase_armed: Option<Fault>,
     }
 
     /// The hook. Clones share one counter.
@@ -125,6 +133,9 @@ mod imp {
                 crashed: false,
                 on_lock: OnLock(None),
                 wall_ns: None,
+                refuse_punches: false,
+                rebase_fault: None,
+                rebase_armed: None,
             })))
         }
 
@@ -142,7 +153,10 @@ mod imp {
             let mut s = self.0.lock().expect("fault state");
             if fault.is_some() {
                 s.fired = false;
+            } else {
+                s.rebase_fault = None;
             }
+            s.rebase_armed = None;
             s.fault = fault;
         }
 
@@ -194,6 +208,49 @@ mod imp {
         /// The wall clock set by [`set_wall_ns`](Self::set_wall_ns).
         pub(crate) fn wall_ns(&self) -> Option<i64> {
             self.0.lock().expect("fault state").wall_ns
+        }
+
+        /// Report every punch from now on as refused (`false` goes back to
+        /// the filesystem's answer).
+        pub(crate) fn set_refuse_punches(&self, refuse: bool) {
+            self.0.lock().expect("fault state").refuse_punches = refuse;
+        }
+
+        /// Whether punches are to be reported as refused.
+        pub(crate) fn refuses_punches(&self) -> bool {
+            self.0.lock().expect("fault state").refuse_punches
+        }
+
+        /// Fail the `n`th counted call of the next rebase (1 is its first).
+        pub(crate) fn fail_in_next_rebase(&self, n: u64) {
+            self.0.lock().expect("fault state").rebase_fault = Some(n);
+        }
+
+        /// Called by a rebase before its first counted call: arms the fault
+        /// set by [`fail_in_next_rebase`](Self::fail_in_next_rebase), in
+        /// place of any fault armed before.
+        pub(crate) fn rebase_started(&self) {
+            let mut s = self.0.lock().expect("fault state");
+            if let Some(n) = s.rebase_fault.take() {
+                let fault = Fault::Fail {
+                    at: s.calls.len() as u64 + n,
+                };
+                s.fault = Some(fault);
+                s.fired = false;
+                s.rebase_armed = Some(fault);
+            }
+        }
+
+        /// Called when a rebase stops, before its rename or after it:
+        /// disarms the fault [`rebase_started`](Self::rebase_started) armed
+        /// if the rebase made fewer calls than it counted, so no call after
+        /// the rebase takes it.
+        pub(crate) fn rebase_ended(&self) {
+            let mut s = self.0.lock().expect("fault state");
+            let armed = s.rebase_armed.take();
+            if armed.is_some() && !s.fired && s.fault == armed {
+                s.fault = None;
+            }
         }
 
         /// Called by the writer once it holds the lock.
@@ -264,11 +321,22 @@ mod imp {
         pub(crate) fn locked(&self) {}
 
         #[inline(always)]
+        pub(crate) fn rebase_started(&self) {}
+
+        #[inline(always)]
+        pub(crate) fn rebase_ended(&self) {}
+
+        #[inline(always)]
         pub(crate) fn synced_dir(&self, _path: &std::path::Path) {}
 
         #[inline(always)]
         pub(crate) fn wall_ns(&self) -> Option<i64> {
             None
+        }
+
+        #[inline(always)]
+        pub(crate) fn refuses_punches(&self) -> bool {
+            false
         }
     }
 }

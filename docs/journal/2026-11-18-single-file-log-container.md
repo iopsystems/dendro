@@ -1261,6 +1261,14 @@ for Gate 2, not part of the format.
 4 hours. The measured build leaves the rolling rebase (FORMAT-v6 §10.6) out, so
 apparent size grows for the whole run; report it.
 
+(2026-12-07) The rebase while writing is now built, ahead of this scope
+(owner decision; FORMAT-v6 §10.6). On a build that has it, `v6a` rebases
+once its apparent size passes max(1 GiB, 16 × live bytes), so apparent
+and allocated size drop at each rebase; `rebases` and the
+`"rebase_trigger"` lines of `DENDRO_SPACE_STATS` show when. To measure
+punching alone, run S3 on a build without it, or read only the samples
+before the first rebase.
+
 - Pass: at every sample, `v6a` allocated is within the floor plus B of v5,
   with B as in S2 from `v6a`'s `DENDRO_SPACE_STATS` line; and `v6a`'s growth
   from 2 h to 4 h, as a fraction of its 2 h value, is within 2 percentage

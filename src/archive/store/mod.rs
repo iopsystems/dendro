@@ -38,6 +38,8 @@ mod verify;
 #[cfg(any(test, feature = "test-support"))]
 pub use faults::Faults;
 pub use mutate::{ArchiveMut, Transaction};
+#[cfg(any(test, feature = "test-support"))]
+pub use space::RebaseWhileWriting;
 
 /// What the first bytes of a file say it is.
 ///

@@ -379,6 +379,9 @@ pub(crate) fn punch(file: &File, faults: &Faults, offset: u64, len: u64) -> Spac
     if faults.check(FaultPoint::Punch).is_err() {
         return SpaceCall::Failed;
     }
+    if faults.refuses_punches() {
+        return SpaceCall::Refused;
+    }
     punch_impl(file, offset, len)
 }
 

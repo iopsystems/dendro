@@ -549,6 +549,7 @@ impl LogWriter {
         from: &HeaderMeta,
         faults: Faults,
     ) -> Result<LogWriter> {
+        faults.rebase_started();
         let generation = from.generation.checked_add(1).ok_or_else(|| {
             Error::Message(format!(
                 "{}: the archive's rebase generation is at its maximum",
@@ -849,6 +850,22 @@ impl LogWriter {
             && self.catalog.sources.values().all(|s| s.complete)
             && sp.punched_bytes().saturating_mul(4) >= apparent
             && sp.punched_bytes() > 0
+    }
+
+    /// What §10.6's tests while writing read: the apparent size
+    /// (`st_size`), the live bytes, and whether punching still works on
+    /// this handle. `None` in memory, after close, and when the size
+    /// cannot be read.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn rebase_inputs(&self) -> Option<(u64, u64, bool)> {
+        let (Media::File(f), Some(sp)) = (&self.media, &self.space) else {
+            return None;
+        };
+        if self.closed {
+            return None;
+        }
+        let apparent = f.len_now().ok()?;
+        Some((apparent, sp.live_bytes(), sp.can_punch))
     }
 
     /// A new archive in a growable buffer (§11.2): no file, no lock, no

@@ -25,6 +25,161 @@ pub(crate) const REBASE_AT_CLOSE_BUDGET: Duration = Duration::from_secs(5);
 /// measured).
 pub(crate) const REBASE_AT_CLOSE_MAX_LIVE: u64 = 256 << 20;
 
+/// §10.6, trigger while writing: the apparent size past which a rebase
+/// runs, when it is also more than [`REBASE_WHILE_WRITING_LIVE_FACTOR`]
+/// times the live bytes.
+pub(crate) const REBASE_WHILE_WRITING_MIN_APPARENT: u64 = 1 << 30;
+
+/// §10.6, trigger while writing: the apparent size, as a multiple of the
+/// live bytes, past which a rebase runs (with
+/// [`REBASE_WHILE_WRITING_MIN_APPARENT`]).
+pub(crate) const REBASE_WHILE_WRITING_LIVE_FACTOR: u64 = 16;
+
+/// §10.6, both triggers while writing: the most live bytes a rebase while
+/// writing copies. The same limit as the rebase at close.
+pub(crate) const REBASE_WHILE_WRITING_MAX_LIVE: u64 = REBASE_AT_CLOSE_MAX_LIVE;
+
+/// §10.6, trigger where punching is unavailable: the bytes that are not
+/// live must exceed this as well as the live bytes. Without it, an archive
+/// with little live data rebases every time it appends that little again.
+pub(crate) const REBASE_UNPUNCHED_MIN_DEAD: u64 = 64 << 20;
+
+/// §10.6: the deadline of a rebase while writing, checked as at close.
+pub(crate) const REBASE_WHILE_WRITING_BUDGET: Duration = REBASE_AT_CLOSE_BUDGET;
+
+/// §10.6: after a rebase while writing is skipped (it failed before its
+/// rename, or ran past its deadline), the writer does not try again for
+/// this long, so a condition that still holds does not start a copy after
+/// every message. Each further skip in a row doubles the wait, up to
+/// [`REBASE_WHILE_WRITING_MAX_RETRY`]; a rebase that runs resets it.
+pub(crate) const REBASE_WHILE_WRITING_RETRY: Duration = Duration::from_secs(60);
+
+/// §10.6: the longest wait between tries of a rebase while writing that
+/// keeps being skipped. A copy that never finishes in
+/// [`REBASE_WHILE_WRITING_BUDGET`] then costs one pause of about that
+/// budget, and up to [`REBASE_WHILE_WRITING_MAX_LIVE`] bytes written and
+/// deleted, per hour.
+pub(crate) const REBASE_WHILE_WRITING_MAX_RETRY: Duration = Duration::from_secs(3600);
+
+/// The thresholds of the rebase while writing (FORMAT-v6.md §10.6), for
+/// tests that need it to run on a small archive. [`Default`] gives the
+/// values the writer uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RebaseWhileWriting {
+    /// Trigger 1 holds when the apparent size exceeds the larger of this
+    /// and `live_factor` times the live bytes. 1 GiB.
+    pub min_apparent: u64,
+    /// See `min_apparent`. 16.
+    pub live_factor: u64,
+    /// Neither trigger holds when live bytes exceed this. 256 MiB.
+    pub max_live: u64,
+    /// Trigger 2, on a handle that has had a punch refused, holds when the
+    /// bytes that are not live (apparent minus live) exceed the larger of
+    /// this and the live bytes. 64 MiB.
+    pub min_unpunched: u64,
+    /// The deadline of the copy. 5 s.
+    pub budget: Duration,
+    /// The wait after a skipped rebase before the next try. 60 s. It
+    /// doubles with each further skip in a row, up to `max_retry_after`,
+    /// and a rebase that runs resets it.
+    pub retry_after: Duration,
+    /// The longest wait between tries. 1 h.
+    pub max_retry_after: Duration,
+}
+
+impl Default for RebaseWhileWriting {
+    fn default() -> Self {
+        RebaseWhileWriting {
+            min_apparent: REBASE_WHILE_WRITING_MIN_APPARENT,
+            live_factor: REBASE_WHILE_WRITING_LIVE_FACTOR,
+            max_live: REBASE_WHILE_WRITING_MAX_LIVE,
+            min_unpunched: REBASE_UNPUNCHED_MIN_DEAD,
+            budget: REBASE_WHILE_WRITING_BUDGET,
+            retry_after: REBASE_WHILE_WRITING_RETRY,
+            max_retry_after: REBASE_WHILE_WRITING_MAX_RETRY,
+        }
+    }
+}
+
+/// Which of §10.6's triggers while writing holds.
+#[cfg_attr(not(feature = "write"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Trigger {
+    /// The apparent size passed its bound.
+    Apparent,
+    /// Punching was refused, and the bytes that are not live passed theirs.
+    Unpunched,
+}
+
+#[cfg_attr(not(feature = "write"), allow(dead_code))]
+impl Trigger {
+    fn name(self) -> &'static str {
+        match self {
+            Trigger::Apparent => "apparent",
+            Trigger::Unpunched => "unpunched",
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "write"), allow(dead_code))]
+impl RebaseWhileWriting {
+    /// The trigger that holds for an archive of `apparent` bytes with
+    /// `live` live bytes, on a handle that can still punch or not.
+    pub(crate) fn trigger(&self, apparent: u64, live: u64, can_punch: bool) -> Option<Trigger> {
+        if live > self.max_live {
+            return None;
+        }
+        if apparent > self.min_apparent.max(self.live_factor.saturating_mul(live)) {
+            return Some(Trigger::Apparent);
+        }
+        if !can_punch && apparent.saturating_sub(live) > self.min_unpunched.max(live) {
+            return Some(Trigger::Unpunched);
+        }
+        None
+    }
+}
+
+/// The rebase while writing's thresholds and when it may next run.
+#[cfg_attr(not(feature = "write"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct WritingRebase {
+    pub(super) limits: RebaseWhileWriting,
+    /// After a skipped rebase: no try before this.
+    pub(super) retry_at: Option<Instant>,
+    /// Rebases skipped in a row since the last that ran.
+    pub(super) skips: u32,
+}
+
+#[cfg_attr(not(feature = "write"), allow(dead_code))]
+impl WritingRebase {
+    /// The wait after the `skips`th skipped rebase in a row (1 is the
+    /// first): `retry_after` doubled `skips - 1` times, at most
+    /// `max_retry_after`.
+    fn wait_after(limits: &RebaseWhileWriting, skips: u32) -> Duration {
+        let doublings = skips.saturating_sub(1).min(31);
+        limits
+            .retry_after
+            .checked_mul(1 << doublings)
+            .map_or(limits.max_retry_after, |w| w.min(limits.max_retry_after))
+    }
+
+    /// A rebase was skipped at `now`: wait longer before the next try.
+    fn skipped(&mut self, now: Instant) {
+        self.skips = self.skips.saturating_add(1);
+        // A wait too long to add (`Duration::MAX`) means no retry this run.
+        self.retry_at = Some(
+            now.checked_add(Self::wait_after(&self.limits, self.skips))
+                .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 24 * 3600)),
+        );
+    }
+
+    /// A rebase ran: the next may run as soon as a trigger holds.
+    fn ran(&mut self) {
+        self.skips = 0;
+        self.retry_at = None;
+    }
+}
+
 /// The limits of the rebase at close: [`REBASE_AT_CLOSE_BUDGET`] and
 /// [`REBASE_AT_CLOSE_MAX_LIVE`], except in tests.
 #[derive(Debug, Clone, Copy)]
@@ -143,7 +298,10 @@ impl ArchiveMut {
         let path = rebase_target(&path, &held)?;
         // Read only on a file: `Instant::now` panics on wasm32-unknown-unknown.
         let started = Instant::now();
-        let mut nw = LogWriter::create_rebase(&path, &header, faults.clone())?;
+        let mut nw =
+            LogWriter::create_rebase(&path, &header, faults.clone()).inspect_err(|_| {
+                faults.rebase_ended();
+            })?;
         nw.set_deadline(deadline);
         let written = dense::copy(&self.db, &mut nw).and_then(|()| {
             nw.set_deadline(None);
@@ -154,6 +312,7 @@ impl ArchiveMut {
             // Not yet renamed: the archive is as it was. A crash fault
             // refuses the removal, as a kill would leave the file.
             let _ = sys::remove(&rebase_path(&path), &faults);
+            faults.rebase_ended();
             return Err(written.err().unwrap_or_else(|| {
                 Error::Message(format!("{}: the rebase did not rename", path.display()))
             }));
@@ -177,6 +336,7 @@ impl ArchiveMut {
                 // `Superseded`; its readers move when they see the path name
                 // another file (§12.1).
                 let _ = old.supersede(&new_uuid);
+                faults.rebase_ended();
                 Ok(RebaseRun {
                     live_bytes,
                     copied_bytes,
@@ -190,7 +350,10 @@ impl ArchiveMut {
             // handle writes the new file, whose next append syncs the
             // directory again; readers of the old file move when they see
             // the path name another file (§12.1).
-            Err(e) => Err(e),
+            Err(e) => {
+                faults.rebase_ended();
+                Err(e)
+            }
         }
     }
 
@@ -207,6 +370,89 @@ impl ArchiveMut {
                 self.count_skipped_rebase(&e.to_string());
             }
         }
+    }
+
+    /// §10.6's rebase while writing: when one of its triggers holds, rebase
+    /// with [`RebaseWhileWriting::budget`] as the deadline of the copy.
+    /// For a writer that owns the handle between its own commits (the
+    /// background [`Writer`](crate::writer::Writer)), called between
+    /// messages. Returns the trigger and what the rebase did, or `None` when
+    /// no trigger holds or a skipped rebase's wait has not passed.
+    ///
+    /// A failure before the rename is counted in `rebases_skipped` and
+    /// `last_rebase_skipped` and starts the wait before the next try:
+    /// [`RebaseWhileWriting::retry_after`], doubled for each further skip
+    /// in a row, up to [`RebaseWhileWriting::max_retry_after`]. A failure
+    /// after the rename (the directory sync) is counted in `rebases` only,
+    /// as for any rebase. Neither is returned as an error: the archive's
+    /// committed content is unchanged either way.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn rebase_while_writing_if_due(&mut self) -> Option<(&'static str, Result<()>)> {
+        if self
+            .writing_rebase
+            .retry_at
+            .is_some_and(|t| Instant::now() < t)
+        {
+            return None;
+        }
+        let limits = self.writing_rebase.limits;
+        let trigger = {
+            let state = self.db.state.borrow();
+            let State::Writer(w) = &*state else {
+                return None;
+            };
+            let (apparent, live, can_punch) = w.rebase_inputs()?;
+            limits.trigger(apparent, live, can_punch)?
+        };
+        let before = self.file_uuid();
+        let run = self.rebase_with(false, Some(Instant::now() + limits.budget));
+        let outcome = match &run {
+            Ok(run) => {
+                self.writing_rebase.ran();
+                format!(
+                    ",\"rebase\":\"ran\",\"rebase_trigger\":\"{}\",\"rebase_live_bytes\":{},\
+                     \"rebase_copied_bytes\":{},\"rebase_ms\":{}",
+                    trigger.name(),
+                    run.live_bytes,
+                    run.copied_bytes,
+                    run.took.as_millis()
+                )
+            }
+            Err(e) if self.file_uuid() != before => {
+                self.writing_rebase.ran();
+                format!(
+                    ",\"rebase\":\"ran\",\"rebase_trigger\":\"{}\",\"rebase_reason\":{}",
+                    trigger.name(),
+                    json_string(&e.to_string())
+                )
+            }
+            Err(e) => {
+                let reason = format!("while writing ({}): {e}", trigger.name());
+                self.count_skipped_rebase(&reason);
+                self.writing_rebase.skipped(Instant::now());
+                format!(
+                    ",\"rebase\":\"skipped\",\"rebase_trigger\":\"{}\",\"rebase_reason\":{}",
+                    trigger.name(),
+                    json_string(&reason)
+                )
+            }
+        };
+        if let State::Writer(w) = &mut *self.db.state.borrow_mut() {
+            w.write_stats_line(&outcome);
+        }
+        Some((trigger.name(), run.map(|_| ())))
+    }
+
+    /// Set the thresholds of the rebase while writing (FORMAT-v6.md
+    /// §10.6), in place of [`RebaseWhileWriting::default`].
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_rebase_while_writing(&mut self, limits: RebaseWhileWriting) {
+        self.writing_rebase = WritingRebase {
+            limits,
+            retry_at: None,
+            skips: 0,
+        };
     }
 
     fn count_skipped_rebase(&mut self, reason: &str) {
@@ -353,4 +599,48 @@ fn rebase_target(path: &std::path::Path, held: &std::fs::File) -> Result<std::pa
 /// `s` as a JSON string.
 fn json_string(s: &str) -> String {
     serde_json::Value::String(s.to_string()).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// §10.6: each skip in a row doubles the wait, up to the cap, and a
+    /// rebase that runs resets it.
+    #[test]
+    fn the_wait_after_skipped_rebases_doubles_to_its_cap() {
+        let limits = RebaseWhileWriting {
+            retry_after: Duration::from_secs(60),
+            max_retry_after: Duration::from_secs(300),
+            ..RebaseWhileWriting::default()
+        };
+        let mut r = WritingRebase {
+            limits,
+            ..WritingRebase::default()
+        };
+        let now = Instant::now();
+        let mut waits = Vec::new();
+        for _ in 0..5 {
+            r.skipped(now);
+            waits.push(r.retry_at.unwrap() - now);
+        }
+        let secs: Vec<u64> = waits.iter().map(Duration::as_secs).collect();
+        assert_eq!(secs, [60, 120, 240, 300, 300]);
+        r.ran();
+        assert_eq!(r.retry_at, None);
+        r.skipped(now);
+        assert_eq!(r.retry_at.unwrap() - now, Duration::from_secs(60));
+        // No overflow however many skips there have been.
+        r.skips = u32::MAX - 1;
+        r.skipped(now);
+        assert_eq!(r.retry_at.unwrap() - now, Duration::from_secs(300));
+        assert_eq!(
+            WritingRebase::wait_after(&RebaseWhileWriting::default(), 1),
+            REBASE_WHILE_WRITING_RETRY
+        );
+        assert_eq!(
+            WritingRebase::wait_after(&RebaseWhileWriting::default(), 100),
+            REBASE_WHILE_WRITING_MAX_RETRY
+        );
+    }
 }

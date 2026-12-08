@@ -466,14 +466,17 @@ pub struct SpaceStats {
     /// handle. The writer then appends without preallocating.
     pub preallocations_refused: u64,
     /// Punches the filesystem refused as unsupported, on this handle. The
-    /// writer then punches nothing more; only
-    /// [`ArchiveMut::rebase`](crate::archive::ArchiveMut::rebase) and
-    /// `rewrite::compact` return the space.
+    /// writer then punches nothing more; only a rebase returns the space:
+    /// [`ArchiveMut::rebase`](crate::archive::ArchiveMut::rebase),
+    /// `rewrite::compact`, the rebase at close, and the background
+    /// `Writer`'s rebase while writing
+    /// (FORMAT-v6.md §10.6).
     pub punches_refused: u64,
     /// Rebases this handle ran.
     pub rebases: u64,
-    /// Rebases that did not finish: at close, when its conditions held, and
-    /// after `rewrite::compact`. An explicit
+    /// Rebases that did not finish: at close, when its conditions held,
+    /// after `rewrite::compact`, and while writing (the reason then starts
+    /// with "while writing"). An explicit
     /// [`ArchiveMut::rebase`](crate::archive::ArchiveMut::rebase) returns
     /// its error instead.
     pub rebases_skipped: u64,
