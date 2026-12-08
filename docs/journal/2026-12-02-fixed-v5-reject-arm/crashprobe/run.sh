@@ -218,7 +218,7 @@ romount)
   TMPDIR=/mnt/t/tmp; mkdir -p $TMPDIR && chmod 1777 $TMPDIR; export TMPDIR
   timeout 1800 cargo test -q --all-features --test read_only_mount -- --include-ignored --test-threads=1 2>&1 | tee "$OUT/romount.txt" | grep -E '^test |^test result|panicked|left|right' | head -40
   [ "${PIPESTATUS[0]}" = 0 ] || rc=1
-  grep -q '^test result: ok. 3 passed' "$OUT/romount.txt" || rc=1
+  grep -q '^test result: ok. 2 passed' "$OUT/romount.txt" || rc=1  # the third test is macOS's
   ;;
 ctest)
   # One library test, $CTEST ("<cargo target args> <filter>"), five times
