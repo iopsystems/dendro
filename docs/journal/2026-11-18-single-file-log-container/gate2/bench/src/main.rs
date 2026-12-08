@@ -551,10 +551,20 @@ fn main() {
                 let (seg, live, nseg, nlive) =
                     if is_v5(arm) { a5::live_payload(p) } else { a6::live_payload(p) };
                 let (il, _, _, _) = if is_v5(arm) { (0, 0, 0, 0) } else { a6::last_open() };
+                // v6: the live records' lengths from the catalog and their
+                // heads, the segment blobs, and the newest index record.
+                let (nrec, rec_bytes, nblob, blob_bytes) = if is_v5(arm) {
+                    (0, 0, 0, 0)
+                } else {
+                    let ar = dendro6::archive::Archive::open(p).expect("open");
+                    ar.gate2_live_records(p).expect("live records")
+                };
+                let l = rec_bytes + blob_bytes + il;
                 println!(
                     "RESULT crit=live arm={arm} alloc={alloc} apparent={app} seg_bytes={seg} live_row_bytes={live} \
-                     segments={nseg} live_rows={nlive} index_len={il} L={}",
-                    seg + live + il
+                     segments={nseg} live_rows={nlive} index_len={il} row_records={nrec} row_record_bytes={rec_bytes} \
+                     blobs={nblob} blob_bytes={blob_bytes} L={l} live_records={}",
+                    nrec + nblob + 1
                 );
             }
         }
