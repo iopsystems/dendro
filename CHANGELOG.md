@@ -90,6 +90,11 @@ cannot reach a failed release any other way.
 
 ### Fixed
 
+- `Archive::open` run as root converted a v5 file that has a `-wal` again
+  on every open instead of reusing the cached copy: SQLite running as root
+  calls `fchown` on the `-wal` it opens, which changes its ctime, and the
+  cache key held the `-wal`'s ctime. The key now holds a sidecar's size
+  and mtime only. Present in 0.9.0-alpha.1.
 - A synced view (the one `ArchivePublisher` reads) whose open framed a
   commit that the writer then truncated after its sync failed returned
   the non-retryable `Error::Message("failed to read ...: failed to fill
