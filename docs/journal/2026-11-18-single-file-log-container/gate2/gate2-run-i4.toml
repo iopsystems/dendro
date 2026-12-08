@@ -33,7 +33,7 @@ path = "bins.tgz"
 uses = "systemslab/download-artifact"
 label = "fetch the I4 input"
 name = "{INPUT}"
-path = "/tmp/job/input.tar.zst"
+path = "input.tar.zst"
 
 [[jobs.steps]]
 uses = "systemslab/shell"
@@ -50,7 +50,7 @@ echo "dendro $(cat /tmp/job/src/DENDRO_COMMIT)" | tee /tmp/job/out/commit.txt
 cat /tmp/job/bin/COMMITS | tee -a /tmp/job/out/commit.txt
 G=/tmp/job/src/docs/journal/2026-11-18-single-file-log-container/gate2
 export G2_HOURS={HOURS} G2_HOUR_S={HOUR_S}
-bash $G/linux-run.sh {MODE} {FS} {SET} /tmp/job/bin /tmp/job/out /tmp/job/input.tar.zst > /tmp/job/out/run.log 2>&1 &
+bash $G/linux-run.sh {MODE} {FS} {SET} /tmp/job/bin /tmp/job/out "$PWD/input.tar.zst" > /tmp/job/out/run.log 2>&1 &
 RUN=$!
 # Progress to the job log as it goes.
 tail -n +1 -f /tmp/job/out/run.log --pid=$RUN | grep --line-buffered -E '^(RESULT|[0-9]{4}-|MOUNT|AGENT|unknown)'
