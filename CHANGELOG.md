@@ -95,6 +95,13 @@ cannot reach a failed release any other way.
   could happen mid-recording. Those errors are now treated as the
   filesystem not syncing directories, as `PermissionDenied` on opening the
   directory already was. Present in 0.9.0-alpha.1.
+- `Archive::open` or `ArchiveMut::open` of a v6 file that a v4 or v5 file
+  replaced between the open's sniff and its open, while another thread's
+  `Archive::open` was converting that v4 or v5 file, closed a descriptor on
+  it and so released that conversion's SQLite lock, letting another
+  process convert the file in place under it. The open now reads the
+  header through the in-process registry's descriptor and keeps a
+  descriptor only on a v6 file. Present in 0.9.0-alpha.1.
 
 ## [0.9.0-alpha.1] - 2026-12-07
 

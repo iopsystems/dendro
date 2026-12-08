@@ -36,6 +36,10 @@ const INDEX_EVERY_RECORDS: u64 = 4096;
 /// locked is no longer the one there (§8.1).
 const REOPENS: usize = 3;
 
+fn open_rw(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().read(true).write(true).open(path)
+}
+
 fn io(what: &Path, doing: &str) -> impl FnOnce(std::io::Error) -> Error {
     let what = what.display().to_string();
     let doing = doing.to_string();
@@ -890,13 +894,48 @@ impl LogWriter {
     /// and not superseded, find the end of the log, and truncate a torn
     /// tail. A held lock is [`Error::InUse`], and nothing is written.
     pub(crate) fn open(path: &Path, faults: Faults) -> Result<LogWriter> {
+        Self::open_by(path, faults, || open_rw(path).map_err(io(path, "open")))
+    }
+
+    /// [`open`](Self::open) with a descriptor counted by `counted`, the
+    /// registry's count of an open of `path` (FORMAT-v6.md §14.3, "In the
+    /// same process"). Between the caller's sniff and this open, the path
+    /// can come to name a v4 or v5 file that a conversion in this process
+    /// reads, and closing a descriptor on it would release that
+    /// conversion's SQLite locks. So the file is first opened through the
+    /// registry, which keeps that descriptor open while a conversion reads,
+    /// and the open is refused unless its header is a v6 header. The writer
+    /// then opens the path again for a descriptor of its own, so that its
+    /// `flock` is not shared with a descriptor the registry lends to others.
+    /// That descriptor is checked too. When it is not a v6 file, the path
+    /// was renamed over twice within this open, which the registry does not
+    /// cover (FORMAT-v6.md §14.3).
+    pub(crate) fn open_counted(
+        path: &Path,
+        faults: Faults,
+        counted: &crate::archive::registry::Counted,
+    ) -> Result<LogWriter> {
+        let what = path.display().to_string();
+        Self::open_by(path, faults, || {
+            counted
+                .with_file(
+                    true,
+                    || open_rw(path),
+                    |lent| -> Result<File> {
+                        log::read_header(lent, &what)?;
+                        let own = open_rw(path).map_err(io(path, "open"))?;
+                        log::read_header(&own, &what)?;
+                        Ok(own)
+                    },
+                )
+                .map_err(io(path, "open"))?
+        })
+    }
+
+    fn open_by(path: &Path, faults: Faults, open: impl Fn() -> Result<File>) -> Result<LogWriter> {
         let what = path.display().to_string();
         for _ in 0..REOPENS {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .map_err(io(path, "open"))?;
+            let file = open()?;
             if !sys::try_lock(&file).map_err(io(path, "lock"))? {
                 return Err(Error::InUse { what });
             }

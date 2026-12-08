@@ -666,6 +666,8 @@ impl Archive {
         }
         #[cfg(not(feature = "read-v5"))]
         format_of(sniff(path)?)?;
+        #[cfg(feature = "read-v5")]
+        super::convert::hooks::reach(super::convert::hooks::Point::AfterV6Sniff, path);
         Self::open_v6(path)
     }
 
@@ -686,11 +688,27 @@ impl Archive {
     /// The open of a v6 file.
     pub(crate) fn open_v6(path: &Path) -> Result<Self> {
         let what = path.display().to_string();
-        // Counted while it opens. The descriptor outlives the count; a v6
-        // file is never converted, so no conversion waits on it.
+        // Counted while it opens. Between the sniff and this open the path
+        // can come to name a v4 or v5 file that a conversion in this
+        // process reads, and closing a descriptor on it would release that
+        // conversion's SQLite locks (FORMAT-v6.md §14.3, "In the same
+        // process"). So the file is opened through the registry, which keeps
+        // that descriptor open while a conversion reads, and the reader
+        // keeps a duplicate only of a file with a v6 header. A v6 file is
+        // never converted, so the duplicate outlives the count and no
+        // conversion waits on it.
         let file = {
-            let _counted = super::registry::enter(path)?;
-            File::open(path).map_err(|e| Error::Message(format!("failed to open {what}: {e}")))?
+            let counted = super::registry::enter(path)?;
+            counted
+                .with_file(
+                    false,
+                    || File::open(path),
+                    |f| -> Result<File> {
+                        log::read_header(f, &what)?;
+                        f.try_clone().map_err(|e| read_failed(&what, e))
+                    },
+                )
+                .map_err(|e| Error::Message(format!("failed to open {what}: {e}")))??
         };
         let mut db = Self::reader(what, Io::File(file), None)?;
         // Absolute, so a later change of the working directory does not

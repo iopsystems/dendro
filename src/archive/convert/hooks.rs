@@ -11,6 +11,10 @@ pub enum Point {
     /// `ArchiveMut::open` of a v4 or v5 file, after its first sniff and
     /// before the in-place conversion's step 1.
     AfterSniff,
+    /// `Archive::open` or `ArchiveMut::open` of a file its sniff found to be
+    /// v6, before it opens the file.
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    AfterV6Sniff,
     /// An in-place conversion after step 4: SQLite's exclusive lock is
     /// held and nothing is copied yet.
     AfterStep4,
