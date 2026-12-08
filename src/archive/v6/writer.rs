@@ -892,12 +892,16 @@ impl LogWriter {
     /// Open the archive at `path` for writing (§8.1): open it read-write,
     /// take the writer lock, check the locked file is the one at the path
     /// and not superseded, find the end of the log, and truncate a torn
-    /// tail. A held lock is [`Error::InUse`], and nothing is written.
+    /// tail. A held lock is [`Error::InUse`], and nothing is written. Every
+    /// open outside the unit tests goes through
+    /// [`open_counted`](Self::open_counted).
+    #[cfg(test)]
     pub(crate) fn open(path: &Path, faults: Faults) -> Result<LogWriter> {
         Self::open_by(path, faults, || open_rw(path).map_err(io(path, "open")))
     }
 
-    /// [`open`](Self::open) with a descriptor counted by `counted`, the
+    /// Open the archive at `path` for writing, as `open` does, with a
+    /// descriptor counted by `counted`, the
     /// registry's count of an open of `path` (FORMAT-v6.md §14.3, "In the
     /// same process"). Between the caller's sniff and this open, the path
     /// can come to name a v4 or v5 file that a conversion in this process
