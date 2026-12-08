@@ -79,6 +79,13 @@ cannot reach a failed release any other way.
   generation at most the reader's applied only to a copy renamed over the
   path. A copy of the reader's own file, with its `file_uuid` and
   generation, is still read as that file.
+- `SourceWriter::sync` returns an error when a tick of its source sent
+  before the call was dropped since the previous `sync` (its commit failed
+  after the writer's retries, as on a full or failing disk). Before, `sync`
+  returned `Ok` for such a tick, so a caller that took `Ok` as the tick
+  being in the file lost it unknowingly (storage audit finding 5). The
+  writer goes on after the error and `dropped_ticks` still counts the tick;
+  30 dropped ticks in a row still stop the writer.
 
 ### Fixed
 

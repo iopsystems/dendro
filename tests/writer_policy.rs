@@ -158,6 +158,38 @@ fn dropped_ticks_are_counted_and_only_a_tick_resets_the_run() {
     );
 }
 
+/// A tick dropped after the retries makes the next `sync` of its source an
+/// error, so a tick acknowledged by `sync` is in the file (storage audit
+/// finding 5; Gate 1 rows F5 and L6). The writer goes on: the `sync` after
+/// a tick that commits is `Ok` again. Red when `sync` reports only the
+/// barrier, as v5 did.
+#[test]
+fn a_sync_after_a_dropped_tick_is_an_error_and_the_writer_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dropped.dendro");
+    let faults = Faults::new();
+    let mut archive = Writer::create_with_faults(&path, Box::new(Tags), &faults).unwrap();
+    let mut w = archive.add_source(source("a")).unwrap();
+    let id = w.source_id();
+    w.wal(vec![row(1)]).unwrap();
+    w.sync().unwrap();
+
+    faults.fail_from_next();
+    w.wal(vec![row(2)]).unwrap();
+    archive.commits_for_test();
+    faults.clear();
+    let err = w.sync().unwrap_err();
+    assert!(err.to_string().contains("1 tick(s)"), "{err}");
+    assert_eq!(w.dropped_ticks(), 1);
+
+    w.wal(vec![row(3)]).unwrap();
+    w.sync().unwrap();
+    drop(w);
+    archive.join().unwrap();
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(wal_ts(&db, id), vec![1, 3]);
+}
+
 /// A panic in the caller's stream filter is caught on the writer thread:
 /// the call returns an error that names the panic, nothing is written, and
 /// the writer keeps accepting ticks.

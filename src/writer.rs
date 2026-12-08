@@ -676,6 +676,7 @@ impl Writer {
             err: Arc::clone(&self.err),
             path: self.path.clone(),
             floor_ts: None,
+            synced_dropped: dropped_ticks_of(&self.shadowed, source_id),
             shadowed: Arc::clone(&self.shadowed),
             _alive: alive,
         })
@@ -733,6 +734,7 @@ impl Writer {
                 err: Arc::clone(&self.err),
                 path: self.path.clone(),
                 floor_ts: resumed.last_ts,
+                synced_dropped: dropped_ticks_of(&self.shadowed, source_id),
                 shadowed: Arc::clone(&self.shadowed),
                 _alive: alive,
             },
@@ -773,6 +775,7 @@ impl Writer {
             err: Arc::clone(&self.err),
             path: self.path.clone(),
             floor_ts: None,
+            synced_dropped: dropped_ticks_of(&self.shadowed, source_id),
             shadowed: Arc::clone(&self.shadowed),
             _alive: alive,
         })
@@ -1080,6 +1083,20 @@ struct Resumed {
     last_ts: Option<i64>,
 }
 
+/// The drop counts of `source_id`.
+fn dropped_of(shadowed: &ShadowCounts, source_id: i64) -> Dropped {
+    shadowed
+        .lock()
+        .ok()
+        .and_then(|c| c.get(&source_id).cloned())
+        .unwrap_or_default()
+}
+
+/// The ticks of `source_id` dropped so far.
+fn dropped_ticks_of(shadowed: &ShadowCounts, source_id: i64) -> u64 {
+    dropped_of(shadowed, source_id).ticks
+}
+
 /// One source's handle onto a shared archive writer.
 ///
 /// Cheap and cloneable-in-spirit: it is a sender plus an id. Dropping it
@@ -1103,6 +1120,10 @@ pub struct SourceWriter {
     /// source, against an archive that holds at most a handful.
     path: PathBuf,
     shadowed: ShadowCounts,
+    /// This source's `dropped_ticks` as of the last [`sync`](Self::sync)
+    /// (or the handle's creation), so `sync` can report the ticks dropped
+    /// since then.
+    synced_dropped: u64,
     /// Held only to be dropped with the handle. The writer keeps a `Weak` to
     /// it and stops this source's heartbeat once it cannot upgrade, so a
     /// handle dropped without `finalize` reads as a stopped writer, not a
@@ -1224,8 +1245,9 @@ impl SourceWriter {
     /// An acknowledged append is not yet durable: a tick is committed on the
     /// writer thread after the call returns, and a commit that keeps failing
     /// (a disk returning `EIO`, a full filesystem) is dropped and counted
-    /// here. The writer stops after 30 dropped commits in a row; only a
-    /// tick that commits resets that run. A tick naming several sources
+    /// here, and the next [`sync`](Self::sync) returns an error for it. The
+    /// writer stops after 30 dropped commits in a row; only a tick that
+    /// commits resets that run. A tick naming several sources
     /// counts once for each. Read it after a [`sync`](Self::sync) for a
     /// count that includes everything handed over so far.
     pub fn dropped_ticks(&self) -> u64 {
@@ -1252,11 +1274,7 @@ impl SourceWriter {
     }
 
     fn dropped(&self) -> Dropped {
-        self.shadowed
-            .lock()
-            .ok()
-            .and_then(|c| c.get(&self.source_id).cloned())
-            .unwrap_or_default()
+        dropped_of(&self.shadowed, self.source_id)
     }
 
     /// Hand one seal batch (= one transaction) to the writer, as the streams
@@ -1669,6 +1687,13 @@ impl SourceWriter {
 
     /// Block until everything handed off so far has been committed.
     ///
+    /// Returns an error when a tick of this source sent before the call was
+    /// dropped since the previous `sync` (its commit failed after the
+    /// writer's retries; [`dropped_ticks`](Self::dropped_ticks) counts it),
+    /// so an `Ok` means every tick sent since the previous `sync` is in the
+    /// file. The writer goes on after such an error; it stops after 30
+    /// dropped ticks in a row, and then this returns the writer's error.
+    ///
     /// **It exists because the file lags the caller.** The append hand-offs
     /// queue work and return immediately, so a caller that hands off an ingest and
     /// then opens a SECOND connection to look at the file, for a status report
@@ -1699,7 +1724,22 @@ impl SourceWriter {
         // about. Discarding it — `let _ = rx.recv()` — made `sync` report
         // success for work that was never committed, so a failed seal reached
         // the caller as `Ok(())` and only surfaced on some later send.
-        rx.recv().map_err(|_| take_writer_error(&self.err))
+        rx.recv().map_err(|_| take_writer_error(&self.err))?;
+        // A tick whose commit failed after the retries is dropped and the
+        // writer goes on, so the barrier alone would report `Ok` for it: the
+        // storage audit's finding 5. The count was raised before the writer
+        // replied to the barrier, so it covers every tick sent before it.
+        let now = self.dropped_ticks();
+        let dropped = now.saturating_sub(self.synced_dropped);
+        self.synced_dropped = now;
+        if dropped > 0 {
+            return Err(Error::Message(format!(
+                "{dropped} tick(s) of source {} were dropped since the last sync: their \
+                 commits failed after the writer's retries (see dropped_ticks)",
+                self.source_id
+            )));
+        }
+        Ok(())
     }
 
     /// Record this source's final clock offset and mark it complete.
