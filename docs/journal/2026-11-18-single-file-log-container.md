@@ -967,7 +967,7 @@ named test failed at the line given.
 | F2 (b) | `F2b` (blob CRC check removed) | macOS, library test and `view` | `space.rs:411`; `view`: 711 reads returned bytes that are not the view's |
 | F2 (c) | `F2c` (`-lock` not taken) | macOS | `convert.rs:448`: the refusal now comes from SQLite (`sqlite_opens` 1) |
 | F2 (d) | `F2d` (today's fallback restored) | macOS | `convert/tests.rs:367` |
-| F2 (e) | `F2e-1`, `F2e-2` | Linux 01a25738-cc48-71df-147a-378863760776, 01a25738-cce7-7123-0e1f-9de5b37d5ff2 | `read_only_mount.rs:321`: the helper's `Writer::open` admitted while the copy reads (`F2e-1`), and through the symlink (`F2e-2`) |
+| F2 (e) | `F2e-1`, `F2e-2` | Linux 01a25738-cc48-71df-147a-378863760776, 01a25738-cce7-7123-0e1f-9de5b37d5ff2 | `read_only_mount.rs:321` at d91035b: the helper's `Writer::open` admitted while the copy reads (`F2e-1`), and through the symlink (`F2e-2`) |
 | F2 (f) | `F2f-1`, `F2f-2`, `F2f-3` | Linux 01a25738-cd87-717e-2e47-22527e4b9402, 01a25738-ce2f-71c9-047e-f0f2ddd7d547, 01a25738-cecf-71ab-06ce-db293ee5f53f | `read_only_mount.rs:468`: `Archive::open` reads the `-wal` file (`F2f-1`) and the symlink (`F2f-2`); `:469`: the hot `-journal` gives a SQLite malformed error, not a refusal (`F2f-3`) |
 | F2 (g) | `F2g` (shared lock on every open) | macOS | `convert.rs:471`: `InUse` |
 | F2 (h) | `F2h-2` (fallback restored and `-journal` check dropped) | macOS | `convert/tests.rs:439` |
