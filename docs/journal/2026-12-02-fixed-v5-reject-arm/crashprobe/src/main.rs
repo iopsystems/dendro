@@ -422,6 +422,9 @@ fn child(scenario: &str, path: &Path) {
                 commit(&mut w, ts);
             }
             shim_arm(false);
+            // Row L6: the writer's count of dropped ticks, read after a sync.
+            let _ = w.sync();
+            say(&format!("D dropped={}", w.dropped_ticks()));
             drop(w);
             let mut archive = archive;
             match archive.join() {
@@ -1003,6 +1006,7 @@ fn check(scenario: &str, path: &Path, acks: &BTreeSet<i64>, cutoff: i64, lines: 
             let (extra_ok, line) = match scenario {
                 "addresume" => check_addresume(&db, lines),
                 "tick2" => check_tick2(&mut db, acks),
+                "ioerr" => check_ioerr(&r, lines),
                 _ => (true, String::new()),
             };
             if !extra_ok {
@@ -1217,6 +1221,33 @@ fn check_addresume(db: &Archive, lines: &[String]) -> (bool, String) {
         }
     };
     (ok, format!("added=[{added}] resumed=[{resumed}]"))
+}
+
+/// Rows L5 and L6: the writer's `dropped_ticks` equals the ticks it accepted
+/// (`wal` returned `Ok`) that are not in the file, and once it has dropped 30
+/// in a row some call reports the consecutive-failure error. Judged when the
+/// child reached its `D` line; the error is required only when 30 or more
+/// ticks were dropped.
+fn check_ioerr(r: &Read, lines: &[String]) -> (bool, String) {
+    let Some(dropped) = lines.iter().find_map(|l| l.strip_prefix("D dropped=")).and_then(|v| v.parse::<usize>().ok()) else {
+        return (true, "ioerr=[not reached]".to_string());
+    };
+    let refused: BTreeSet<i64> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("X ")?.split_once(" wal ").map(|(ts, _)| ts.parse().ok()))
+        .flatten()
+        .collect();
+    let present: BTreeSet<i64> = r.rows.get("s0").map(|v| v.iter().copied().collect()).unwrap_or_default();
+    let accepted_absent = (1..=300).filter(|ts| !refused.contains(ts) && !present.contains(ts)).count();
+    let reported = lines.iter().any(|l| l.starts_with("X ") && l.contains("consecutive"));
+    let ok = dropped == accepted_absent && (dropped < 30 || reported);
+    (
+        ok,
+        format!(
+            "ioerr=[dropped_ticks={dropped} accepted_not_in_file={accepted_absent} refused_by_wal={} limit_error_reported={reported}]",
+            refused.len()
+        ),
+    )
 }
 
 /// Row F13: every tick 1 to `TICK2_LAST` has rows in all four streams of
