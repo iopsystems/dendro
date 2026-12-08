@@ -2584,6 +2584,58 @@ mod tests {
         }
     }
 
+    /// `follow_rebase` does not move a reader onto a successor that itself
+    /// ends in `Superseded`: that file gets no more commits, and the reader
+    /// stays on its own superseded file, which follows the path again at
+    /// each refresh. Here the path names a copy of the first rebase's file
+    /// taken after the second rebase superseded it.
+    #[test]
+    fn a_reader_does_not_move_onto_a_superseded_successor() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.dendro");
+        let mut db = ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        db.insert_wal_rows(
+            id,
+            &[crate::archive::WalRow {
+                stream: "s".into(),
+                ts: 1,
+                wall_offset: 0,
+                row: vec![1; 8],
+            }],
+        )
+        .unwrap();
+        let reader = Archive::open(&path).unwrap();
+        let held = reader.state.borrow().header().clone();
+        db.rebase().unwrap();
+        let middle = Archive::open(&path).unwrap();
+        db.rebase().unwrap();
+        drop(db);
+        // The first rebase's file, now ending in `Superseded`.
+        let mut bytes = Vec::new();
+        {
+            let state = middle.state.borrow();
+            let State::Reader {
+                io: Io::File(f), ..
+            } = &*state
+            else {
+                panic!("a file reader");
+            };
+            let mut f = f.try_clone().unwrap();
+            std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0)).unwrap();
+            f.read_to_end(&mut bytes).unwrap();
+        }
+        let copy = dir.path().join("copy.dendro");
+        std::fs::write(&copy, &bytes).unwrap();
+        let opened = log::open(&Io::Bytes(bytes), "copy").unwrap();
+        assert!(is_successor(&held, &opened.header));
+        assert_eq!(opened.last_kind, Kind::Superseded as u8);
+        std::fs::rename(&copy, &path).unwrap();
+        reader.refresh().unwrap();
+        assert_eq!(reader.file_uuid(), held.file_uuid);
+    }
+
     /// A rebased archive with one row, at `path`.
     fn rebased_archive(path: &Path) {
         let mut db = ArchiveMut::create(path).unwrap();
