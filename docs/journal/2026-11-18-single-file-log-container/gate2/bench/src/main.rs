@@ -489,6 +489,14 @@ fn main() {
                 std::fs::write(dump, out[0].join("\n")).unwrap();
             }
         }
+        // Correctness check 1, second half: convert a byte copy in place
+        // (`ArchiveMut::open` in the v6 build).
+        "inplace" => {
+            let p = PathBuf::from(a.s("path", ""));
+            let t = std::time::Instant::now();
+            drop(dendro6::archive::ArchiveMut::open(&p).expect("open in place"));
+            println!("RESULT crit=inplace s={:.3}", t.elapsed().as_secs_f64());
+        }
         "copyforward" => {
             let src = PathBuf::from(a.s("src", ""));
             let dst = PathBuf::from(a.s("dst", ""));
