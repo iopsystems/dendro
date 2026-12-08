@@ -131,9 +131,10 @@ enum When {
     /// On the `at`th length read from arming (1 is the next), before it
     /// measures when `before`, else after.
     Len { at: u32, before: bool },
-    /// Before the `at`th 12-byte read from arming: a read of a record's
-    /// tail ([`read_tail`]).
-    TailRead { at: u32 },
+    /// Before the `at`th read of `n` bytes from arming. A read of 12 bytes
+    /// is a read of a record's tail ([`read_tail`]); one of 8 bytes is a
+    /// read of a record's length alone, as in [`log::commit_ending_at`].
+    Read { n: usize, at: u32 },
 }
 
 #[cfg(test)]
@@ -176,10 +177,10 @@ impl Script {
     /// The closure, when it runs before a read of `n` bytes.
     fn on_read(&self, n: usize) -> Option<Box<dyn FnOnce() + Send>> {
         let mut slot = self.0.borrow_mut();
-        let When::TailRead { at } = &mut slot.as_mut()?.when else {
+        let When::Read { n: size, at } = &mut slot.as_mut()?.when else {
             return None;
         };
-        if n != 12 {
+        if n != *size {
             return None;
         }
         if *at > 1 {
@@ -2190,6 +2191,57 @@ mod tests {
         assert_eq!(synced_rows(&db, id), vec![1]);
     }
 
+    /// How many reads of `n` bytes [`log::open`] makes on the file at
+    /// `path`.
+    fn reads_in_open(path: &Path, n: usize) -> u32 {
+        let script = Script::default();
+        *script.0.borrow_mut() = Some(Hook {
+            when: When::Read { n, at: u32::MAX },
+            run: Box::new(|| {}),
+        });
+        let io = Io::Scripted(File::open(path).unwrap(), script);
+        log::open(&io, "count").unwrap();
+        let Io::Scripted(_, script) = &io else {
+            unreachable!()
+        };
+        let Some(Hook {
+            when: When::Read { at, .. },
+            ..
+        }) = &*script.0.borrow()
+        else {
+            panic!("the hook ran");
+        };
+        u32::MAX - at
+    }
+
+    /// The synced view's first open frames a commit whose sync failed (row
+    /// 2) as the last record. At the 8-byte length read with which
+    /// [`log::commit_ending_at`] frames that record again, the writer has
+    /// replaced it with a commit of the same length (row 4) and written
+    /// 64 bytes after it. The commit framed the second time is followed by
+    /// bytes, so it is not held back, but it is not the record the open
+    /// read: the view must not keep the open's catalog with that tail.
+    #[test]
+    fn a_synced_open_drops_a_last_record_replaced_before_its_second_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let Images { x, mut z, .. } = rewritten_images(dir.path());
+        let path = dir.path().join("r.dendro");
+        std::fs::write(&path, &x).unwrap();
+        let db = scripted(&path);
+        let id = db.with(|c| *c.sources.keys().next().unwrap()).unwrap() as i64;
+        z.extend_from_slice(&[0u8; 64]);
+        let at = reads_in_open(&path, 8) + 1;
+        rewrite_at(&db, &path, z, When::Read { n: 8, at });
+        db.read_synced(|_| Ok(())).unwrap();
+        {
+            let synced = db.synced.borrow();
+            let view = synced.as_ref().expect("a synced view");
+            let file = File::open(&path).unwrap();
+            assert_eq!(read_tail(&file, view.end).unwrap(), view.last_tail);
+        }
+        assert_eq!(synced_rows(&db, id), vec![1]);
+    }
+
     /// A marker whose write fails leaves the commit before it with nothing
     /// after it, so a synced view holds it back. The writer's next idle
     /// sync check writes the marker, and the commit is in the next synced
@@ -2250,7 +2302,7 @@ mod tests {
         std::fs::write(&path, &x).unwrap();
         let db = scripted(&path);
         let id = db.with(|c| *c.sources.keys().next().unwrap()).unwrap() as i64;
-        rewrite_at(&db, &path, z, When::TailRead { at: 1 });
+        rewrite_at(&db, &path, z, When::Read { n: 12, at: 1 });
         db.reopen().unwrap();
         let live = |stream: &str| -> Vec<i64> {
             db.live_wal(id, stream)
@@ -2280,7 +2332,7 @@ mod tests {
         let id = db.with(|c| *c.sources.keys().next().unwrap()).unwrap() as i64;
         std::fs::write(&path, &x).unwrap();
         // Tail read 1 is the refresh's check of the view's last record.
-        rewrite_at(&db, &path, z, When::TailRead { at: 2 });
+        rewrite_at(&db, &path, z, When::Read { n: 12, at: 2 });
         db.refresh().unwrap();
         assert_eq!(db.all_streams(id).unwrap(), vec!["s", "t"]);
     }
