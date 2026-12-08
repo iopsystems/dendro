@@ -1,5 +1,5 @@
 diff --git a/src/archive/v6/catalog.rs b/src/archive/v6/catalog.rs
-index a299c73..477b546 100644
+index a299c73..2209a0c 100644
 --- a/src/archive/v6/catalog.rs
 +++ b/src/archive/v6/catalog.rs
 @@ -429,7 +429,7 @@ impl Catalog {
@@ -7,34 +7,23 @@ index a299c73..477b546 100644
                      },
                  );
 -                stream.raise_floor(s.last_ts);
-+                // MUTATION L1: the Segment operation does not raise wal_floor; a RetireRows record after it does (LogWriter::commit).
++                // MUTATION L1: the Segment operation does not raise wal_floor.
              }
              Op::SegmentIndex {
                  source_id,
-diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
-index 0898dad..8d10cf9 100644
---- a/src/archive/v6/writer.rs
-+++ b/src/archive/v6/writer.rs
-@@ -1190,6 +1190,22 @@ impl LogWriter {
-             self.mark_synced();
+diff --git a/src/writer.rs b/src/writer.rs
+index 1b89b54..a13b680 100644
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -3753,6 +3753,11 @@ fn seal_batch(
+         if let Some((ts, offset)) = observation {
+             tx.insert_clock_offset(source_id, ts, offset)?;
          }
-         self.stats_if_due();
-+        // MUTATION L1: the live rows a Segment covers are retired by a second record, a RetireRows after the Segment's commit.
-+        let retire: Vec<Op<Vec<u8>>> = decoded
-+            .ops
-+            .iter()
-+            .filter_map(|op| match op {
-+                Op::Segment(s) => Some(Op::RetireRows {
-+                    source_id: s.source_id,
-+                    stream_id: s.stream_id,
-+                    through_ts: s.last_ts,
-+                }),
-+                _ => None,
-+            })
-+            .collect();
-+        if !retire.is_empty() {
-+            self.commit(&retire)?;
-+        }
-         Ok(())
-     }
- 
++        Ok(())
++    })?;
++    // MUTATION L1: the live rows the segments cover are retired by a second
++    // commit, a RetireRows after the Segment's.
++    db.transaction(|tx| {
+         for (i, e) in encoded.iter().enumerate() {
+             if encoded
+                 .get(i + 1)
