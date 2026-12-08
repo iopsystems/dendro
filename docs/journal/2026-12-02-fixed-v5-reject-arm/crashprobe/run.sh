@@ -5,7 +5,7 @@
 # Groups for the fixed-v5 entry (v5, at 3dc5c1b and earlier): kill, targeted,
 # create, ioerr, gate1, twouser. Groups for Gate 1 on v6: plan, sweep (the
 # scenario in $SCEN, the modes in $MODES, default "kill short"), ioerr6,
-# twouser6, refused6.
+# twouser6, refused6, cargo (the library's tests on the filesystem).
 #
 # Expects the dendro checkout at $DENDRO (default /tmp/job/dendro) with this
 # directory inside it at docs/journal/2026-12-02-fixed-v5-reject-arm/crashprobe.
@@ -254,6 +254,29 @@ twouser6)
   cat "$OUT/twouser-D-reader.txt"
   grep -c '^ACK' "$OUT/twouser-D-writer.txt"
   grep -q '^READER .* passes=0 ' "$OUT/twouser-D-reader.txt" && grep -q '^READER open refused' "$OUT/twouser-D-reader.txt" || rc=1
+  ;;
+cargo)
+  # The library's tests with the temporary directory on the filesystem under
+  # test: as root (F2 (e) and (f) mount; everything else), then as an
+  # unprivileged user (F2 (d) skips as root). The helper-based tests are
+  # ignored by default and run with --include-ignored.
+  export DENDRO_OLD_FORMAT_HELPER=$HELPER
+  mkdir -p /mnt/t/tmp && chmod 1777 /mnt/t/tmp
+  cd "$DENDRO"
+  echo "== clippy (Linux)"
+  cargo clippy -q --all-targets --all-features -- -D warnings 2>&1 | tail -30
+  [ "${PIPESTATUS[0]}" = 0 ] || { echo "CLIPPY FAILED"; rc=1; }
+  echo "== cargo test as root, TMPDIR=/mnt/t/tmp"
+  TMPDIR=/mnt/t/tmp cargo test -q --all-features -- --include-ignored 2>&1 | tee "$OUT/cargo-root.txt" | grep -E '^test result|FAILED|panicked|^failures' | sort | uniq -c
+  [ "${PIPESTATUS[0]}" = 0 ] || rc=1
+  echo "== cargo test as an unprivileged user"
+  useradd -m tester 2>/dev/null
+  chmod -R a+rX "$DENDRO"; chmod a+x /root; chmod -R a+rwX /root/.cargo /root/.rustup
+  chown -R tester "$DENDRO/target"
+  runuser -u tester -- env PATH="$PATH" HOME=/home/tester CARGO_HOME=/root/.cargo RUSTUP_HOME=/root/.rustup TMPDIR=/mnt/t/tmp DENDRO_OLD_FORMAT_HELPER=$HELPER \
+    cargo test -q --all-features --lib archive::convert::tests::a_v5_file_in_an_unwritable_directory_is_refused_at_the_sqlite_open -- --nocapture 2>&1 | tee "$OUT/cargo-user.txt" | tail -5
+  [ "${PIPESTATUS[0]}" = 0 ] || rc=1
+  grep -q skipped "$OUT/cargo-user.txt" && { echo "F2 (d) skipped as the user"; rc=1; }
   ;;
 esac
 

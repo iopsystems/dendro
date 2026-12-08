@@ -1,0 +1,59 @@
+# Gate 1 (resilience) of the single-file container, one group of the crash
+# probe on a fresh filesystem. The source is a tarball of the dendro tree under
+# test, with its commit in DENDRO_COMMIT.
+name = "dendro-gate1-{GROUP}-{SCEN}-{FS}"
+
+[params]
+FS = "ext4"
+GROUP = "plan"
+SCEN = "none"
+MODES = "kill short"
+SRC = "dendro-src.tgz"
+
+[[jobs]]
+name = "probe"
+tags = ["ec2-c7i-xlarge"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the source"
+name = "{SRC}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "build and run {GROUP} {SCEN} on {FS}"
+run = '''
+set +e
+export HOME=/root
+mkdir -p /tmp/job/out /tmp/job/dendro
+echo 1 > /tmp/job/out/status
+tar -xzf src.tgz -C /tmp/job/dendro || { echo UNTAR FAILED; exit 0; }
+echo "dendro commit $(cat /tmp/job/dendro/DENDRO_COMMIT)" | tee /tmp/job/out/commit.txt
+for i in 1 2 3 4 5 6; do command -v git >/dev/null && command -v cc >/dev/null && break; apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq git build-essential xfsprogs curl >/dev/null 2>&1 || sleep 20; done
+curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal >/dev/null 2>&1
+export PATH="$HOME/.cargo/bin:$PATH"
+# The v5 probe (convert's input), built against dendro 3dc5c1b (v5).
+git clone -q https://github.com/iopsystems/dendro /tmp/job/v5 && git -C /tmp/job/v5 checkout -q 3dc5c1b || { echo CLONE FAILED; exit 0; }
+(cd /tmp/job/v5/docs/journal/2026-12-02-fixed-v5-reject-arm/crashprobe && cargo build --release -q 2>&1 | tail -5)
+export V5BIN=/tmp/job/v5/docs/journal/2026-12-02-fixed-v5-reject-arm/crashprobe/target/release/crashprobe
+if [ "{GROUP}" = twouser6 ] || [ "{GROUP}" = cargo ]; then
+  (cd /tmp/job/dendro/tools/old-format-helper && cargo build --release -q 2>&1 | tail -5)
+  export HELPER=/tmp/job/dendro/tools/old-format-helper/target/release/old-format-helper
+fi
+export SCEN="{SCEN}" MODES="{MODES}" DENDRO=/tmp/job/dendro
+bash /tmp/job/dendro/docs/journal/2026-12-02-fixed-v5-reject-arm/crashprobe/run.sh {FS} {GROUP} /tmp/job/out 2>&1 | tee /tmp/job/out/run.log | grep -v '^RUN .* ok=true'
+grep -E '^(SUMMARY|PLAN|VERDICT|SHIMTEST|READER|TRACE_PUNCH)' /tmp/job/out/run.log
+cd /tmp/job/out && tar -czf /tmp/job/out.tgz .
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+label = "upload results"
+path = "/tmp/job/out.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "re-raise the work's status"
+run = 'rc=$(cat /tmp/job/out/status); echo "work exited $rc"; exit "$rc"'
