@@ -21,7 +21,7 @@ index 86d3fae..da03f7f 100644
  
  /// What an open did, summed over every attempt: the meta and blob bytes it
 diff --git a/src/archive/v6/sys.rs b/src/archive/v6/sys.rs
-index f2f40f2..61da25c 100644
+index f2f40f2..13444dd 100644
 --- a/src/archive/v6/sys.rs
 +++ b/src/archive/v6/sys.rs
 @@ -65,6 +65,9 @@ fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
@@ -34,11 +34,18 @@ index f2f40f2..61da25c 100644
      sync_file(file, how)
  }
  
-@@ -91,6 +94,8 @@ fn sync_file(file: &File, how: Durability) -> io::Result<()> {
+@@ -91,6 +94,15 @@ fn sync_file(file: &File, how: Durability) -> io::Result<()> {
      match how {
          // A filesystem without barrier support refuses `F_BARRIERFSYNC`;
          // `F_FULLFSYNC` is stronger and keeps the ordering §2.4 needs.
-+        Durability::Commit if crate::gate2::commit_sync() == 1 => file.sync_all(),
++        Durability::Commit if crate::gate2::commit_sync() == 1 => {
++            // fsync(2) itself: `File::sync_all` is `F_FULLFSYNC` on Apple targets.
++            if unsafe { libc::fsync(file.as_raw_fd()) } == -1 {
++                Err(io::Error::last_os_error())
++            } else {
++                Ok(())
++            }
++        }
 +        Durability::Commit if crate::gate2::commit_sync() == 2 => full(),
          Durability::Commit => {
              fcntl(libc::F_BARRIERFSYNC).or_else(|e| if refused(&e) { full() } else { Err(e) })
