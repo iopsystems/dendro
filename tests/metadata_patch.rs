@@ -1,5 +1,5 @@
-// Drives the writer, so it needs the `write` feature.
-#![cfg(feature = "write")]
+// Drives the writer through test-support hooks, so it needs `write` and `test-support`.
+#![cfg(all(feature = "write", feature = "test-support"))]
 
 //! Metadata written DURING a recording, ordered with the ticks and durable
 //! without a finalize — what a producer needs to record an epoch change or a

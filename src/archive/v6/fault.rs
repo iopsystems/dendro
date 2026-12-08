@@ -106,6 +106,9 @@ mod imp {
         rebase_fault: Option<u64>,
         /// The fault armed by the rebase running now, if it has not fired.
         rebase_armed: Option<Fault>,
+        /// The OS error every directory sync gets in place of its own
+        /// result, as on a filesystem that refuses to sync a directory.
+        dir_sync_errno: Option<i32>,
     }
 
     /// The hook. Clones share one counter.
@@ -136,6 +139,7 @@ mod imp {
                 refuse_punches: false,
                 rebase_fault: None,
                 rebase_armed: None,
+                dir_sync_errno: None,
             })))
         }
 
@@ -184,6 +188,18 @@ mod imp {
         #[cfg(test)]
         pub(crate) fn synced_dirs(&self) -> Vec<std::path::PathBuf> {
             self.0.lock().expect("fault state").dirs.clone()
+        }
+
+        /// Make every directory sync fail with the OS error `code` after its
+        /// counted call, as the filesystem would; `None` clears it.
+        #[cfg(test)]
+        pub(crate) fn set_dir_sync_errno(&self, code: Option<i32>) {
+            self.0.lock().expect("fault state").dir_sync_errno = code;
+        }
+
+        /// The OS error set by [`set_dir_sync_errno`](Self::set_dir_sync_errno).
+        pub(crate) fn dir_sync_errno(&self) -> Option<i32> {
+            self.0.lock().expect("fault state").dir_sync_errno
         }
 
         /// Whether the fault has fired.
@@ -328,6 +344,11 @@ mod imp {
 
         #[inline(always)]
         pub(crate) fn synced_dir(&self, _path: &std::path::Path) {}
+
+        #[inline(always)]
+        pub(crate) fn dir_sync_errno(&self) -> Option<i32> {
+            None
+        }
 
         #[inline(always)]
         pub(crate) fn wall_ns(&self) -> Option<i64> {

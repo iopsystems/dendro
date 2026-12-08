@@ -1,5 +1,5 @@
-// Drives the writer, so it needs the `write` feature.
-#![cfg(feature = "write")]
+// Drives the writer through test-support hooks, so it needs `write` and `test-support`.
+#![cfg(all(feature = "write", feature = "test-support"))]
 
 //! The encoder version marker: the one thing that turns a silent
 //! disagreement between the writing and reading encoder into an error.

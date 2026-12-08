@@ -242,11 +242,12 @@ bytes after the commit, so a reader can take the commit as synced without
 waiting for the next commit. A marker is written only while the commit is
 still the last record: when an index follows the commit, the index serves.
 
-So a commit with operations is synced once, read after the commit was
-framed, the file is longer than the commit and the record at the commit's
-offset is still the one framed (its `record_len` and `meta_crc` match). A
-reader that must see only synced commits (§12.1, §13) leaves out a last
-record that is a commit with operations and does not meet that test. The
+So a reader takes a commit with operations as synced when, read after
+the commit was framed, the file is longer than the commit and the record
+at the commit's offset is still the one framed (its `record_len` and
+`meta_crc` match). A reader that must see only synced commits (§12.1,
+§13) leaves out a last record that is a commit with operations and does
+not meet that test. The
 length is read after the frame because a length read before it can belong
 to a longer commit whose sync failed, which the writer has since truncated
 and replaced with a shorter commit whose sync has not returned. An image
@@ -255,14 +256,29 @@ serialized image is a complete copy. Every v6 reader opens a file with
 markers, since a commit with no operations is valid. An in-memory archive
 (§11.2) has no sync and writes no markers.
 
+The test is what a reader can check, and it can take a commit whose sync
+did not return success:
+- A commit's sync fails (`EIO`) and the truncate that would remove it
+  fails too. The writer reports the commit as failed and retries the
+  truncate before its next append. If it is killed first, or its close
+  fails because the retried truncate fails again, the next writer to open
+  the file syncs it, finds the commit is the last
+  record, and writes its marker. The commit is then durable and ships to
+  publishers, although its caller was told it failed.
+- After a power loss, a truncate that was not made durable can leave the
+  file at the length it had before: a shorter commit the writer wrote at
+  the truncated record's offset is then followed by the old record's
+  remaining bytes, and a reader takes it as synced whether or not its own
+  sync returned.
+
 A commit with no marker after it waits until something follows it:
 - A marker whose write fails is truncated by the next append, like any
   failed append. If no record has followed the commit by the writer's next
   periodic sync check (the call that runs §7's full sync when one is due;
   `Writer` makes it every `CHECKPOINT_INTERVAL`, 10 s by default), that
   check writes the marker. `ArchiveMut` has no thread and makes no such
-  call, so there the commit waits for the next commit or the next writer
-  open.
+  call, so there the commit waits for the next commit, the handle's
+  close (which appends an `Index` and `Closed`), or the next writer open.
 - A writer opening a file whose last record is a commit with operations
   writes a marker after its open sync.
 - A marker lost in a crash, or a writer killed between a commit's sync and
@@ -894,8 +910,12 @@ not sync directories. When opening the directory fails with
 `PermissionDenied` (no read permission, or a sandbox or mandatory access
 control refusing it), this build does not sync it another way and the
 call succeeds: failing would leave a writer that renamed into it unable
-to append (§10.6). Such a rename survives a power loss only as far as
-the filesystem's own metadata ordering makes it.
+to append (§10.6). The same holds when the directory's sync fails with
+`EINVAL`, `ENOTSUP` or `EOPNOTSUPP`, as on some network and FUSE
+filesystems that do not sync directories; SQLite ignores the result of its
+own directory sync. Such a rename survives a power loss only as far as
+the filesystem's own metadata ordering makes it. Any other error from the
+directory sync fails the call.
 
 ## 8. Locking and opening
 
@@ -1444,11 +1464,11 @@ and a `generation` larger than the old file's. Each rebase writes the
 replaced file's generation plus one (§10.6), so this follows a chain of
 rebases the reader missed whatever the wall clocks of the writers that
 ran them read (stepped back, or another host's), and refuses a copy of
-the archive restored over the path whose generation is the reader's or
+the archive renamed over the path whose generation is the reader's or
 an earlier one: a copy of the reader's file, or of any file of the
 lineage before it. The header's `created_wall_ns` is not compared.
 
-The counter refuses a plain copy of the file (§11.1) restored over the
+The counter refuses a plain copy of the file (§11.1) renamed over the
 path only while the copy's generation is at most the reader's, and each
 rebase after the restore raises it by one. A copy taken at the reader's generation (a backup of the file the
 reader holds, made before any later rebase), restored over the path and
@@ -1459,6 +1479,21 @@ header to record how far into the old file the rebase copied, which this
 format does not. A copy taken at an earlier generation is refused while
 its generation, raised by one at each rebase after the restore, is at
 most the reader's, and taken once it passes it.
+
+A copy written into the file the reader holds, rather than renamed over
+the path (`cp backup.dendro a.dendro` onto an existing path, `rsync
+--inplace`), truncates and rewrites that file. The path still names the
+held file, so no successor check runs; the refresh finds the view's last
+record gone and opens the file again from its newest index. No writer
+changes a file's `file_uuid` or `generation` (a rebase and a conversion
+write a new file and rename it over the path), so when that open reads a
+`file_uuid` or `generation` other than the view's, the refresh returns
+`Error::Evicted` and keeps its view. Every later read of the handle
+returns `Evicted` too, and so does a publisher on it; opening the path
+again reads the copy. A copy of the held file itself has its `file_uuid`
+and `generation` and is not told apart from the writer's own truncates:
+the reader reads it from its newest index, and may lose commits it
+already returned.
 
 A file that is not a successor, or whose header does not read
 (including a header with flags this build does not support), leaves the
@@ -1475,7 +1510,13 @@ with those the path names now (one `fstat` and one `stat`), and when they
 differ it opens the path again by the same rules as for `Superseded`.
 A reader that stays on its file because the path names a file that is
 not a successor sees no later commit, and its refresh returns no error;
-the caller opens the path again to read the file there.
+the caller opens the path again to read the file there. Until it does,
+each refresh of that reader, and each publisher call on it, costs more
+than the `fstat` and `stat`: when the path is missing, an `open` that
+fails; when the path names a file that is not an archive, of another
+lineage, or not a successor, an `open` of that file, a read of its
+header, and a `close`; when the path names a successor that ends in
+`Superseded`, an open of that file from its newest index.
 On platforms without inode numbers (Windows) the comparison is skipped,
 and such a reader moves only on `Superseded`.
 
@@ -1492,9 +1533,10 @@ last record that is a commit with operations is left out unless, read
 after the record was framed, the file is longer than the record and the
 record at its offset is still the one framed (§2.4, "Synced records"). An
 image in memory (`open_bytes`) leaves nothing out. Every frame the publisher builds comes
-from that view, so it ships only commits whose writer sync returned
-success: a commit whose sync failed is never framed, and the commit the
-writer writes in its place is. The synced view lags the handle's view by
+from that view, so it ships only commits the view takes as synced: a
+commit whose sync failed and which the writer truncated is never framed,
+and the commit the writer writes in its place is. §2.4 lists the cases
+where a commit whose sync failed is taken as synced. The synced view lags the handle's view by
 at most that one record, and the handle's own view is unchanged by a
 publisher's call. A writing handle's catalog takes a commit only after the
 commit's sync returns, so on a writing handle the two views are one.
@@ -1540,6 +1582,9 @@ that blob after a failed write or sync, or punched it. Inside
 `read_snapshot` the window runs from the snapshot's refresh to the read.
 A rebase does not change the old file's bytes before its `Superseded`
 record, so a reader still on the old file reads its view's answers there.
+Another archive copied into the held file in place changes its bytes
+too; when its `file_uuid` or `generation` differs from the view's, the
+refresh that sees it returns `Evicted` (§12.1).
 
 On a network filesystem a reader should reopen the file and re-check once
 more before reporting `Corrupt` (§8.3); this build does not do that yet.
@@ -1630,7 +1675,8 @@ which are the same values in v6; the wire never carried SQLite pages. The
 publisher reads through the `Archive` read API (§12.2), and the subscriber
 writes through `Writer` and `ArchiveMut`, whose operations map as in §6.
 The publisher reads the synced view (§12.1), so it sends a replica no row
-of a commit whose writer sync has not returned success. The sync point is
+of a commit the view does not take as synced (§2.4 lists where that differs
+from the commits whose writer sync returned success). The sync point is
 read from the file (§2.4, "Synced records"), so a publisher in another
 process than the writer follows the same rule. A writer killed between a
 commit's sync and its marker holds that commit back from the publisher
@@ -2142,16 +2188,23 @@ writer's open removes them (§8.1).
   openers keep their descriptors as they would for a reader, so the wait
   ends once the openers already in flight close theirs. This
   covers `sniff`, the conversion cache's read of the file's head, step
-  1's `O_RDWR` check, and a reader's refresh reading the header of the
-  file at its path. §15 cases (q) and (r) test it.
+  1's `O_RDWR` check, a reader's refresh reading the header of the
+  file at its path, and the open of a file that `Archive::open` or
+  `ArchiveMut::open` sniffed as v6, which the path may name no longer.
+  That open reads the header through the registry's descriptor and keeps
+  a descriptor only on a v6 file: a reader keeps a duplicate of it, and a
+  writer opens the path again for a descriptor of its own, whose `flock`
+  is not shared, and checks that one's header too. §15 cases (q) and (r)
+  test it.
 
   Descriptors that code other than this dendro opens on the source during
   steps 4 to 8 also release the locks, and nothing in dendro can prevent
   it: the caller's own `std::fs` calls (reading the file for
   `open_bytes`, hashing it), another crate, a second, semver-incompatible
-  dendro linked into the process, or a dendro open whose path is
-  retargeted (a symlink changed) between its `stat` and its open, so that
-  it opens the file under conversion without having counted itself.
+  dendro linked into the process, or a dendro open whose path is renamed
+  over or retargeted (a symlink changed) between its `stat` and its open,
+  so that it opens the file under conversion without having counted
+  itself.
 
 **`open_bytes` of a v4 or v5 image** deserializes it into an in-memory
 SQLite database, as today, copies it forward into an in-memory v6 image,
@@ -2316,4 +2369,4 @@ that turns it red and where it runs; the tests below are its source.
 | 16, `clock_offsets` holds caller pairs | §3.2 | documented; no test |
 | 17, retention reads one page per segment | §10.3 | retention reads no body: count `pread`s into bodies during an eviction (zero) |
 | 18, catalog reads not index-only | §4 | after open, `read::catalog` reads no body (zero `pread`s into bodies); open itself reads only the final record's blobs (§2.4) |
-| conversion on open (not an audit finding) | §14.3 | (i) `Archive::open` of a finished v5 archive with no sidecar leaves the file's bytes and its mtime unchanged, and the directory listing unchanged except for the `-wal` and `-shm` its read-only connection may create (§14.1), returns the same rows as the 0.8.3 helper reads, and leaves nothing in the temporary directory once the handle drops. The same for a finished archive whose `-wal` still holds commits, and for an unfinished one, except that the read open may leave `-wal` and `-shm` beside it (§14.1): the rows the helper reads afterwards are unchanged. Writing the copy beside the input turns (i) red. (j) Two processes call `ArchiveMut::open` on one v5 archive, with a test-support hook that pauses the second after its first sniff until the first has returned its handle and dropped it: the second then opens the v6 file, and no `-wal`, `-shm`, `-lock` or `.dendro-convert-*` file remains. Also run 100 times with no hook: each time exactly one converts and the other is refused with `Error::InUse` or opens the v6 file. Dropping step 2's second sniff turns the hooked case red: the second opener reaches the SQLite open with a v6 file. (k) SIGKILL at every write, sync, truncate and rename of an in-place conversion (the fault shim of the entry's Gate 1): after each kill the path holds either the v5 archive (stamped 1004 or 1005 after step 6) with every committed row, read by the v6 build, or the v6 copy with the same rows, and the next `ArchiveMut::open` succeeds and leaves only the archive. The in-process fault hook reaches the copy's writes, syncs and truncates, the rename and the directory sync, as a crash or a single failure; SQLite's writes in step 6 (the stamp and its checkpoint) need the shim. Renaming the copy over the path before copying into it, with the link re-check after step 5 removed (it otherwise refuses the replaced path before any fault), turns (k) red: a crash during the copy leaves a path that holds neither archive. (Writing the copy over the source itself corrupts the source with no fault at all, so it cannot be the mutation.) (l) The conversion paused by a test-support hook after step 4; the 0.8.3 helper starts `Writer::open` of the path, which waits on SQLite's lock; the conversion resumes within the helper's 5 s busy timeout. The helper's open fails with an unsupported schema version, and the v6 file holds no row from it. Skipping step 6's stamp turns (l) red: the helper opens the replaced file, its ticks are acknowledged, and none is in the v6 file. (m) The conversion cache: two `Archive::open` calls in one process on an unchanged v5 file convert once (a test-support conversion counter reads 1), and both handles return the same rows, for a finished file with no sidecar, for an unfinished file with no sidecar, and for a file the helper holds live with a `-wal` (a helper holding no live `SourceWriter`, already checkpointed, so that nothing commits between the two opens: 0.8.3 bumps heartbeats every 5 s only for sources with a live `SourceWriter`, and checkpoints every 10 s); after the 0.8.3 helper resumes the source with `resume_source` and commits one more tick, the next `Archive::open` converts again and returns that tick; five distinct files evict the first entry, and its temporary copy is gone once its last handle drops. Leaving the `-wal`'s stamp (size, mtime and ctime) out of the key turns (m) red: the reopen after the helper's commit returns the old copy without the tick. Treating a created empty `-wal` as a change turns the unfinished half red: the read-only connection leaves a 0-byte `-wal`, and the counter reads 2. (n) A v5 file with a second hard link: `ArchiveMut::open` is refused with `Error::HardLinked`, and both names still hold the unchanged v5 file. Removing step 1's link check turns (n) red. (o) An in-place conversion paused by a test-support hook after step 4; another thread of the same process calls `sniff` and `Archive::open` on the path, and each waits and then fails with `Error::InUse` or returns after the conversion; while the conversion is still paused, a child process's SQLite open of the source is refused. Letting `sniff` bypass the registry turns (o) red: its close releases the conversion's lock and the child's open succeeds. (p) A finished v5 file whose `-wal` holds commits, opened and dropped by `Archive::open` and by `rewrite::copy_forward`, leaves the file and its `-wal` byte-for-byte unchanged. Reading the source through a read-write connection whose close checkpoints, as fd5f378's `open_finished_read_write` and its `Drop` did, turns (p) red. Clearing the flag on the read-only connection alone does not, because a read-only connection cannot checkpoint; the flag is kept so that a change to the open's flags cannot bring the fold back. (q) An `Archive::open` conversion paused after its first segment; in the same process a `sniff`, a second `Archive::open` and an `ArchiveMut::open` of the path, then another process's `ArchiveMut::open`, which is refused with `Error::InUse`, and the file is unchanged. Closing the descriptor of any of the three at once, or not counting the paused conversion as a reader, turns (q) red: the other process converts the file under the reader. The same for `rewrite::copy_forward` paused after its first segment, with a `sniff` and an `ArchiveMut::open`; not counting its read as a reader turns that half red. Also 1000 `sniff`s and two refused `ArchiveMut::open`s during the pause leave at most two more descriptors open, and afterwards 1000 conversion-cache hits on another file leave none; keeping every descriptor until no open of the file is counted turns that red. (r) A v6 reader whose path comes to name a v5 file that another thread's `Archive::open` conversion is reading refreshes; another process's `ArchiveMut::open` is still refused with `Error::InUse` (`tests/follow_onto_v5.rs`). Reading the header with a descriptor of the refresh's own turns (r) red: the other process converts the file. During a paused in-place conversion of the path, three refreshes and a read return within 2 s and the reader stays on its file; passing the registry's 5 s wait to the refresh turns that red. |
+| conversion on open (not an audit finding) | §14.3 | (i) `Archive::open` of a finished v5 archive with no sidecar leaves the file's bytes and its mtime unchanged, and the directory listing unchanged except for the `-wal` and `-shm` its read-only connection may create (§14.1), returns the same rows as the 0.8.3 helper reads, and leaves nothing in the temporary directory once the handle drops. The same for a finished archive whose `-wal` still holds commits, and for an unfinished one, except that the read open may leave `-wal` and `-shm` beside it (§14.1): the rows the helper reads afterwards are unchanged. Writing the copy beside the input turns (i) red. (j) Two processes call `ArchiveMut::open` on one v5 archive, with a test-support hook that pauses the second after its first sniff until the first has returned its handle and dropped it: the second then opens the v6 file, and no `-wal`, `-shm`, `-lock` or `.dendro-convert-*` file remains. Also run 100 times with no hook: each time exactly one converts and the other is refused with `Error::InUse` or opens the v6 file. Dropping step 2's second sniff turns the hooked case red: the second opener reaches the SQLite open with a v6 file. (k) SIGKILL at every write, sync, truncate and rename of an in-place conversion (the fault shim of the entry's Gate 1): after each kill the path holds either the v5 archive (stamped 1004 or 1005 after step 6) with every committed row, read by the v6 build, or the v6 copy with the same rows, and the next `ArchiveMut::open` succeeds and leaves only the archive. The in-process fault hook reaches the copy's writes, syncs and truncates, the rename and the directory sync, as a crash or a single failure; SQLite's writes in step 6 (the stamp and its checkpoint) need the shim. Renaming the copy over the path before copying into it, with the link re-check after step 5 removed (it otherwise refuses the replaced path before any fault), turns (k) red: a crash during the copy leaves a path that holds neither archive. (Writing the copy over the source itself corrupts the source with no fault at all, so it cannot be the mutation.) (l) The conversion paused by a test-support hook after step 4; the 0.8.3 helper starts `Writer::open` of the path, which waits on SQLite's lock; the conversion resumes within the helper's 5 s busy timeout. The helper's open fails with an unsupported schema version, and the v6 file holds no row from it. Skipping step 6's stamp turns (l) red: the helper opens the replaced file, its ticks are acknowledged, and none is in the v6 file. (m) The conversion cache: two `Archive::open` calls in one process on an unchanged v5 file convert once (a test-support conversion counter reads 1), and both handles return the same rows, for a finished file with no sidecar, for an unfinished file with no sidecar, and for a file the helper holds live with a `-wal` (a helper holding no live `SourceWriter`, already checkpointed, so that nothing commits between the two opens: 0.8.3 bumps heartbeats every 5 s only for sources with a live `SourceWriter`, and checkpoints every 10 s); after the 0.8.3 helper resumes the source with `resume_source` and commits one more tick, the next `Archive::open` converts again and returns that tick; five distinct files evict the first entry, and its temporary copy is gone once its last handle drops. Leaving the `-wal`'s stamp (size, mtime and ctime) out of the key turns (m) red: the reopen after the helper's commit returns the old copy without the tick. Treating a created empty `-wal` as a change turns the unfinished half red: the read-only connection leaves a 0-byte `-wal`, and the counter reads 2. (n) A v5 file with a second hard link: `ArchiveMut::open` is refused with `Error::HardLinked`, and both names still hold the unchanged v5 file. Removing step 1's link check turns (n) red. (o) An in-place conversion paused by a test-support hook after step 4; another thread of the same process calls `sniff` and `Archive::open` on the path, and each waits and then fails with `Error::InUse` or returns after the conversion; while the conversion is still paused, a child process's SQLite open of the source is refused. Letting `sniff` bypass the registry turns (o) red: its close releases the conversion's lock and the child's open succeeds. (p) A finished v5 file whose `-wal` holds commits, opened and dropped by `Archive::open` and by `rewrite::copy_forward`, leaves the file and its `-wal` byte-for-byte unchanged. Reading the source through a read-write connection whose close checkpoints, as fd5f378's `open_finished_read_write` and its `Drop` did, turns (p) red. Clearing the flag on the read-only connection alone does not, because a read-only connection cannot checkpoint; the flag is kept so that a change to the open's flags cannot bring the fold back. (q) An `Archive::open` conversion paused after its first segment; in the same process a `sniff`, a second `Archive::open` and an `ArchiveMut::open` of the path, then another process's `ArchiveMut::open`, which is refused with `Error::InUse`, and the file is unchanged. Closing the descriptor of any of the three at once, or not counting the paused conversion as a reader, turns (q) red: the other process converts the file under the reader. The same for `rewrite::copy_forward` paused after its first segment, with a `sniff` and an `ArchiveMut::open`; not counting its read as a reader turns that half red. Also 1000 `sniff`s and two refused `ArchiveMut::open`s during the pause leave at most two more descriptors open, and afterwards 1000 conversion-cache hits on another file leave none; keeping every descriptor until no open of the file is counted turns that red. (r) A v6 reader whose path comes to name a v5 file that another thread's `Archive::open` conversion is reading refreshes; another process's `ArchiveMut::open` is still refused with `Error::InUse` (`tests/follow_onto_v5.rs`). Reading the header with a descriptor of the refresh's own turns (r) red: the other process converts the file. During a paused in-place conversion of the path, three refreshes and a read return within 2 s and the reader stays on its file; passing the registry's 5 s wait to the refresh turns that red. An `Archive::open` and an `ArchiveMut::open` that sniff the path as v6 and are paused by a test-support hook before they open it, while a v5 file is renamed over the path and another thread's `Archive::open` conversion reads it, fail; another process's `ArchiveMut::open` is still refused with `Error::InUse`. Opening the file outside the registry in either turns that red. |

@@ -131,9 +131,10 @@ enum When {
     /// On the `at`th length read from arming (1 is the next), before it
     /// measures when `before`, else after.
     Len { at: u32, before: bool },
-    /// Before the `at`th 12-byte read from arming: a read of a record's
-    /// tail ([`read_tail`]).
-    TailRead { at: u32 },
+    /// Before the `at`th read of `n` bytes from arming. A read of 12 bytes
+    /// is a read of a record's tail ([`read_tail`]); one of 8 bytes is a
+    /// read of a record's length alone, as in [`log::commit_ending_at`].
+    Read { n: usize, at: u32 },
 }
 
 #[cfg(test)]
@@ -176,10 +177,10 @@ impl Script {
     /// The closure, when it runs before a read of `n` bytes.
     fn on_read(&self, n: usize) -> Option<Box<dyn FnOnce() + Send>> {
         let mut slot = self.0.borrow_mut();
-        let When::TailRead { at } = &mut slot.as_mut()?.when else {
+        let When::Read { n: size, at } = &mut slot.as_mut()?.when else {
             return None;
         };
-        if n != 12 {
+        if n != *size {
             return None;
         }
         if *at > 1 {
@@ -308,7 +309,28 @@ fn refresh_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()
     if still_there && Archive::append_forward(io, view, len, what, synced)? {
         return Ok(());
     }
-    *view = open_view(io, what, synced)?;
+    let fresh = open_view(io, what, synced)?;
+    same_file(&view.header, &fresh.header, what)?;
+    *view = fresh;
+    Ok(())
+}
+
+/// Check that a fresh open of the file a reader holds read the same file as
+/// its view (FORMAT-v6.md §12.1). No dendro writer changes a file's
+/// `file_uuid` or `generation`: a rebase and a conversion write a new file
+/// and rename it over the path. So a header that differs means another
+/// archive was copied into the held file in place (`cp backup.dendro
+/// a.dendro` onto an existing path), and the path still names the held
+/// file, so no successor check ran. That is [`Error::Evicted`]: an open of
+/// the path reads the copy. A copy of the same file, which has its
+/// `file_uuid` and `generation`, is not told apart from the writer's own
+/// appends and truncates; the reader reads it.
+fn same_file(held: &HeaderMeta, now: &HeaderMeta, what: &str) -> Result<()> {
+    if now.file_uuid != held.file_uuid || now.generation != held.generation {
+        return Err(Error::Evicted {
+            what: what.to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -318,11 +340,13 @@ fn refresh_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()
 /// `file_uuid`, a `rebased_from`, and a larger `generation`. Each rebase
 /// writes the replaced file's generation plus one, so a chain of rebases
 /// the reader missed is followed whatever the wall clock did. A plain copy
-/// of the file (FORMAT-v6.md §11.1) restored over the path is refused
+/// of the file (FORMAT-v6.md §11.1) renamed over the path is refused
 /// while its generation is at most the held one. Each rebase of the
 /// restored copy raises its generation by one, and once it is larger than
 /// the held one the copy is taken: the reader then reads the copy's
-/// history, which may lack commits it already returned.
+/// history, which may lack commits it already returned. A copy written
+/// into the held file in place is not checked here, since the path still
+/// names the held file; [`same_file`] covers it.
 fn is_successor(held: &HeaderMeta, h: &HeaderMeta) -> bool {
     h.lineage_uuid == held.lineage_uuid
         && h.file_uuid != held.file_uuid
@@ -340,7 +364,13 @@ fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
     if !synced || opened.last_kind != Kind::Commit as u8 {
         return Ok(View::of(opened));
     }
-    let keep = match log::commit_ending_at(io, opened.end).map_err(|e| read_failed(what, e))? {
+    // A read past the end of the file means the writer truncated the
+    // commit after its sync failed (§2.4): it is held back.
+    let framed = match log::commit_ending_at(io, opened.end) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
+        r => r.map_err(|e| read_failed(what, e))?,
+    };
+    let keep = match framed {
         Some((f, c)) if f.tail() == opened.last_tail => {
             !held_back(io, &f, &c).map_err(|e| read_failed(what, e))?
         }
@@ -361,11 +391,14 @@ fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
 /// `c`, as the last record it would take (FORMAT-v6.md §2.4, §12.1). A
 /// writer appends a record only after the previous commit's sync returned,
 /// and truncates a record whose append failed before it writes past it.
-/// So a commit with operations is synced once the file holds bytes after
-/// it, read after the commit was framed, and the record at its offset is
-/// still the one framed. The length is read here, after the frame: a
-/// length read before it can belong to a longer record the writer has
-/// since truncated and replaced.
+/// So a reader takes a commit with operations as synced when the file
+/// holds bytes after it, read after the commit was framed, and the record
+/// at its offset is still the one framed. The length is read here, after
+/// the frame: a length read before it can belong to a longer record the
+/// writer has since truncated and replaced. A commit whose sync failed is
+/// taken as synced when its truncate failed too and a later writer open
+/// wrote its marker, or when a power loss undid a truncate
+/// (FORMAT-v6.md §2.4).
 ///
 /// An image in memory holds nothing back: no writer syncs it, and a
 /// serialized image is a complete copy.
@@ -636,6 +669,8 @@ impl Archive {
         }
         #[cfg(not(feature = "read-v5"))]
         format_of(sniff(path)?)?;
+        #[cfg(feature = "read-v5")]
+        super::convert::hooks::reach(super::convert::hooks::Point::AfterV6Sniff, path);
         Self::open_v6(path)
     }
 
@@ -656,11 +691,27 @@ impl Archive {
     /// The open of a v6 file.
     pub(crate) fn open_v6(path: &Path) -> Result<Self> {
         let what = path.display().to_string();
-        // Counted while it opens. The descriptor outlives the count; a v6
-        // file is never converted, so no conversion waits on it.
+        // Counted while it opens. Between the sniff and this open the path
+        // can come to name a v4 or v5 file that a conversion in this
+        // process reads, and closing a descriptor on it would release that
+        // conversion's SQLite locks (FORMAT-v6.md §14.3, "In the same
+        // process"). So the file is opened through the registry, which keeps
+        // that descriptor open while a conversion reads, and the reader
+        // keeps a duplicate only of a file with a v6 header. A v6 file is
+        // never converted, so the duplicate outlives the count and no
+        // conversion waits on it.
         let file = {
-            let _counted = super::registry::enter(path)?;
-            File::open(path).map_err(|e| Error::Message(format!("failed to open {what}: {e}")))?
+            let counted = super::registry::enter(path)?;
+            counted
+                .with_file(
+                    false,
+                    || File::open(path),
+                    |f| -> Result<File> {
+                        log::read_header(f, &what)?;
+                        f.try_clone().map_err(|e| read_failed(&what, e))
+                    },
+                )
+                .map_err(|e| Error::Message(format!("failed to open {what}: {e}")))??
         };
         let mut db = Self::reader(what, Io::File(file), None)?;
         // Absolute, so a later change of the working directory does not
@@ -698,7 +749,7 @@ impl Archive {
     /// another file. It takes that file only when it has the same
     /// `lineage_uuid`, a `rebased_from`, and a larger `generation` than
     /// this file: a chain of rebases the reader missed is followed. A plain
-    /// copy of the file (FORMAT-v6.md §11.1) restored over the path is
+    /// copy of the file (FORMAT-v6.md §11.1) renamed over the path is
     /// refused while its generation is at most this file's. Each rebase of
     /// the restored copy raises its generation by one, and once it is larger
     /// than this file's the reader takes it and moves into the copy's
@@ -706,6 +757,14 @@ impl Archive {
     /// reader stays on its file and `refresh` returns `Ok`; it then sees no
     /// later commit, and the caller opens the path again to read the file
     /// there.
+    ///
+    /// A copy written into this handle's file in place (`cp backup.dendro
+    /// a.dendro` onto an existing path) leaves the path naming the same
+    /// file. When the file then holds a `file_uuid` or `generation` other
+    /// than the view's, `refresh` returns [`Error::Evicted`], as does every
+    /// later read of the handle; the caller opens the path again to read
+    /// the copy. A copy of this same file is read as this file, from its
+    /// newest index, and may lack commits the handle already returned.
     ///
     /// Every read outside [`read_snapshot`](Self::read_snapshot) does this
     /// first, so a caller rarely needs to.
@@ -730,7 +789,12 @@ impl Archive {
     /// Whether a reader's path names a file other than the one it holds:
     /// a rebase renamed its file over the path and stopped, or failed,
     /// before appending `Superseded` to the old one (FORMAT-v6.md §10.6,
-    /// §12.1). One `fstat` and one `stat` per refresh. `false` for an
+    /// §12.1). One `fstat` and one `stat` per refresh; while it is `true`
+    /// and the reader stays on its file, each refresh also tries to open
+    /// the path and read its header, and, when the path names a successor
+    /// that ends in `Superseded`, open that file from its newest index
+    /// ([`follow_rebase`](Self::follow_rebase)).
+    /// `false` for an
     /// image in memory and a writing handle, when the `fstat` fails or the
     /// `stat` fails other than with `NotFound`, and on platforms where
     /// [`super::v6::sys::is_file_at`] cannot compare files. A missing path is `true`;
@@ -834,7 +898,17 @@ impl Archive {
     ) -> Result<bool> {
         let mut at = view.end;
         let mut frames = Vec::new();
-        while let Some(f) = read_framed(io, at, len).map_err(|e| read_failed(what, e))? {
+        // `len` was read before the frames. A read past the end of the file
+        // means the writer has since truncated a record whose append failed
+        // (§2.4): open the file again, as for any record that changed.
+        let eof = |e: &std::io::Error| e.kind() == std::io::ErrorKind::UnexpectedEof;
+        loop {
+            let f = match read_framed(io, at, len) {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(e) if eof(&e) => return Ok(false),
+                Err(e) => return Err(read_failed(what, e)),
+            };
             if f.head.number != view.last_number + 1 + frames.len() as u64 {
                 return Ok(false);
             }
@@ -852,7 +926,11 @@ impl Archive {
             // durable, so that index lies past the view. The file's last
             // record names the newest index; when it lies past the view,
             // the caller opens the file again from it (§12.1).
-            return Ok(!newer_index_past(io, view.end, len).map_err(|e| read_failed(what, e))?);
+            return match newer_index_past(io, view.end, len) {
+                Ok(newer) => Ok(!newer),
+                Err(e) if eof(&e) => Ok(false),
+                Err(e) => Err(read_failed(what, e)),
+            };
         }
         let mut decoded = Vec::with_capacity(frames.len());
         for f in &frames {
@@ -910,15 +988,16 @@ impl Archive {
         Ok(true)
     }
 
-    /// Run `f` against a view of the commits whose writer sync returned
-    /// success (FORMAT-v6.md §12.1), fixed for the call as in
+    /// Run `f` against a view of the commits a reader takes as synced
+    /// (FORMAT-v6.md §2.4, §12.1), fixed for the call as in
     /// [`read_snapshot`](Self::read_snapshot). A writer writes nothing after
     /// a commit until its sync returned, and truncates a failed record
     /// before writing past it; after each commit's sync it appends a sync
     /// marker, an empty commit and the one record written without a sync of
-    /// its own. So a commit with operations is taken as synced once the
-    /// file holds bytes after it and the record at its offset is still the
-    /// one framed ([`held_back`]). The view leaves out at most the last
+    /// its own (unless an index follows the commit). So a commit with
+    /// operations is taken as synced once the file holds bytes after it and
+    /// the record at its offset is still the one framed ([`held_back`]),
+    /// which §2.4 lists two exceptions to. The view leaves out at most the last
     /// record, while its sync is running, after it failed, or when its
     /// marker is missing. On a writing handle this is `read_snapshot`: its
     /// catalog takes a commit only after the sync returned.
@@ -933,14 +1012,18 @@ impl Archive {
         for attempt in 0..2 {
             let superseded = {
                 let mut state = self.state.borrow_mut();
-                let State::Reader { io, .. } = &mut *state else {
+                let State::Reader { io, view } = &mut *state else {
                     drop(state);
                     return self.read_snapshot(f);
                 };
                 let mut slot = self.synced.borrow_mut();
                 match slot.as_mut() {
                     Some(s) => refresh_view(io, s, &self.what, true)?,
-                    None => *slot = Some(open_view(io, &self.what, true)?),
+                    None => {
+                        let fresh = open_view(io, &self.what, true)?;
+                        same_file(&view.header, &fresh.header, &self.what)?;
+                        *slot = Some(fresh);
+                    }
                 }
                 slot.as_ref().expect("set above").last_kind == Kind::Superseded as u8
             };
@@ -1085,6 +1168,7 @@ impl Archive {
         let mut state = self.state.borrow_mut();
         if let State::Reader { io, view } = &mut *state {
             let opened = log::open(&*io, &self.what)?;
+            same_file(&view.header, &opened.header, &self.what)?;
             *view = View::of(opened);
         }
         Ok(())
@@ -2190,6 +2274,109 @@ mod tests {
         assert_eq!(synced_rows(&db, id), vec![1]);
     }
 
+    /// How many reads of `n` bytes [`log::open`] makes on the file at
+    /// `path`.
+    fn reads_in_open(path: &Path, n: usize) -> u32 {
+        let script = Script::default();
+        *script.0.borrow_mut() = Some(Hook {
+            when: When::Read { n, at: u32::MAX },
+            run: Box::new(|| {}),
+        });
+        let io = Io::Scripted(File::open(path).unwrap(), script);
+        log::open(&io, "count").unwrap();
+        let Io::Scripted(_, script) = &io else {
+            unreachable!()
+        };
+        let Some(Hook {
+            when: When::Read { at, .. },
+            ..
+        }) = &*script.0.borrow()
+        else {
+            panic!("the hook ran");
+        };
+        u32::MAX - at
+    }
+
+    /// The synced view's first open frames a commit whose sync failed (row
+    /// 2) as the last record. At the 8-byte length read with which
+    /// [`log::commit_ending_at`] frames that record again, the writer has
+    /// replaced it with a commit of the same length (row 4) and written
+    /// 64 bytes after it. The commit framed the second time is followed by
+    /// bytes, so it is not held back, but it is not the record the open
+    /// read: the view must not keep the open's catalog with that tail.
+    #[test]
+    fn a_synced_open_drops_a_last_record_replaced_before_its_second_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let Images { x, mut z, .. } = rewritten_images(dir.path());
+        let path = dir.path().join("r.dendro");
+        std::fs::write(&path, &x).unwrap();
+        let db = scripted(&path);
+        let id = db.with(|c| *c.sources.keys().next().unwrap()).unwrap() as i64;
+        z.extend_from_slice(&[0u8; 64]);
+        let at = reads_in_open(&path, 8) + 1;
+        rewrite_at(&db, &path, z, When::Read { n: 8, at });
+        db.read_synced(|_| Ok(())).unwrap();
+        {
+            let synced = db.synced.borrow();
+            let view = synced.as_ref().expect("a synced view");
+            let file = File::open(&path).unwrap();
+            assert_eq!(read_tail(&file, view.end).unwrap(), view.last_tail);
+        }
+        assert_eq!(synced_rows(&db, id), vec![1]);
+    }
+
+    /// The synced view's first open frames a commit whose sync has not
+    /// returned (row 2). Its sync fails and the writer truncates it before
+    /// [`log::commit_ending_at`] reads its length, which then reads past
+    /// the end of the file. The commit is held back, as on a refresh,
+    /// instead of failing the read.
+    #[test]
+    fn a_commit_truncated_under_a_synced_open_is_held_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let Images { base, x, .. } = rewritten_images(dir.path());
+        let path = dir.path().join("r.dendro");
+        std::fs::write(&path, &x).unwrap();
+        let db = scripted(&path);
+        let id = db.with(|c| *c.sources.keys().next().unwrap()).unwrap() as i64;
+        let at = reads_in_open(&path, 8) + 1;
+        rewrite_at(&db, &path, base, When::Read { n: 8, at });
+        assert_eq!(synced_rows(&db, id), vec![1]);
+    }
+
+    /// A refresh measures the file while a commit whose sync has not
+    /// returned (row 2) follows the view, and the writer truncates it
+    /// before the refresh frames it. The refresh opens the file again
+    /// instead of failing the read.
+    #[test]
+    fn a_commit_truncated_under_a_refresh_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let Images { base, x, .. } = rewritten_images(dir.path());
+        let path = dir.path().join("r.dendro");
+        std::fs::write(&path, &base).unwrap();
+        let db = scripted(&path);
+        let id = db.with(|c| *c.sources.keys().next().unwrap()).unwrap() as i64;
+        assert_eq!(synced_rows(&db, id), vec![1]);
+        std::fs::write(&path, &x).unwrap();
+        rewrite_after_next_len(&db, &path, base.clone());
+        assert_eq!(synced_rows(&db, id), vec![1]);
+        std::fs::write(&path, &x).unwrap();
+        rewrite_after_next_len(&db, &path, base.clone());
+        db.refresh().unwrap();
+        let live = || -> Vec<i64> { db.live_wal(id, "s").unwrap().iter().map(|r| r.ts).collect() };
+        assert_eq!(live(), vec![1]);
+        // The writer has begun its next record after the truncate: the
+        // bytes after the view do not frame, and the file is shorter than
+        // the length the refresh read, so the read of the record that ends
+        // there (for its newest index) is past the end.
+        let mut torn = base;
+        torn.extend_from_slice(&[0u8; 48]);
+        assert!(torn.len() < x.len());
+        std::fs::write(&path, &x).unwrap();
+        rewrite_after_next_len(&db, &path, torn);
+        db.refresh().unwrap();
+        assert_eq!(live(), vec![1]);
+    }
+
     /// A marker whose write fails leaves the commit before it with nothing
     /// after it, so a synced view holds it back. The writer's next idle
     /// sync check writes the marker, and the commit is in the next synced
@@ -2250,7 +2437,7 @@ mod tests {
         std::fs::write(&path, &x).unwrap();
         let db = scripted(&path);
         let id = db.with(|c| *c.sources.keys().next().unwrap()).unwrap() as i64;
-        rewrite_at(&db, &path, z, When::TailRead { at: 1 });
+        rewrite_at(&db, &path, z, When::Read { n: 12, at: 1 });
         db.reopen().unwrap();
         let live = |stream: &str| -> Vec<i64> {
             db.live_wal(id, stream)
@@ -2280,7 +2467,7 @@ mod tests {
         let id = db.with(|c| *c.sources.keys().next().unwrap()).unwrap() as i64;
         std::fs::write(&path, &x).unwrap();
         // Tail read 1 is the refresh's check of the view's last record.
-        rewrite_at(&db, &path, z, When::TailRead { at: 2 });
+        rewrite_at(&db, &path, z, When::Read { n: 12, at: 2 });
         db.refresh().unwrap();
         assert_eq!(db.all_streams(id).unwrap(), vec!["s", "t"]);
     }
@@ -2401,6 +2588,110 @@ mod tests {
         assert!(!is_successor(&held, &other));
     }
 
+    /// Each rule of [`same_file`]: a fresh open of the held file that
+    /// reads another `file_uuid` or another `generation` is `Evicted`.
+    #[test]
+    fn a_held_file_with_another_header_is_evicted() {
+        let header = |file: u8, generation: u64| HeaderMeta {
+            format_version: 6,
+            file_uuid: [file; 16],
+            rebased_from: Some([0; 16]),
+            lineage_uuid: [9; 16],
+            generation,
+            created_wall_ns: 100,
+            created_by: "test".into(),
+        };
+        let held = header(1, 2);
+        assert!(same_file(&held, &header(1, 2), "f").is_ok());
+        for other in [header(2, 2), header(1, 1), header(1, 3)] {
+            assert!(matches!(
+                same_file(&held, &other, "f"),
+                Err(Error::Evicted { .. })
+            ));
+        }
+    }
+
+    /// `follow_rebase` does not move a reader onto a successor that itself
+    /// ends in `Superseded`: that file gets no more commits, and the reader
+    /// stays on its own superseded file, which follows the path again at
+    /// each refresh. Here the path names a copy of the first rebase's file
+    /// taken after the second rebase superseded it.
+    #[test]
+    fn a_reader_does_not_move_onto_a_superseded_successor() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.dendro");
+        let mut db = ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        db.insert_wal_rows(
+            id,
+            &[crate::archive::WalRow {
+                stream: "s".into(),
+                ts: 1,
+                wall_offset: 0,
+                row: vec![1; 8],
+            }],
+        )
+        .unwrap();
+        let reader = Archive::open(&path).unwrap();
+        let held = reader.state.borrow().header().clone();
+        db.rebase().unwrap();
+        let middle = Archive::open(&path).unwrap();
+        db.rebase().unwrap();
+        drop(db);
+        // The first rebase's file, now ending in `Superseded`.
+        let mut bytes = Vec::new();
+        {
+            let state = middle.state.borrow();
+            let State::Reader {
+                io: Io::File(f), ..
+            } = &*state
+            else {
+                panic!("a file reader");
+            };
+            let mut f = f.try_clone().unwrap();
+            std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0)).unwrap();
+            f.read_to_end(&mut bytes).unwrap();
+        }
+        let copy = dir.path().join("copy.dendro");
+        std::fs::write(&copy, &bytes).unwrap();
+        let opened = log::open(&Io::Bytes(bytes), "copy").unwrap();
+        assert!(is_successor(&held, &opened.header));
+        assert_eq!(opened.last_kind, Kind::Superseded as u8);
+        std::fs::rename(&copy, &path).unwrap();
+        reader.refresh().unwrap();
+        assert_eq!(reader.file_uuid(), held.file_uuid);
+    }
+
+    /// FORMAT-v6.md §2.4: a sync marker follows a commit only while the
+    /// commit is the last record. A commit large enough to make an index
+    /// due is followed by that index and no marker. Control: a small
+    /// commit is followed by a marker.
+    #[test]
+    fn no_marker_follows_a_commit_an_index_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("i.dendro");
+        let mut db = ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        db.insert_wal_rows(id, &[row(1, 64)]).unwrap();
+        let last = |path: &Path| {
+            let opened = log::open(&File::open(path).unwrap(), "i").unwrap();
+            let (f, c) = log::commit_ending_at(&File::open(path).unwrap(), opened.end)
+                .unwrap()
+                .map_or((None, None), |(f, c)| (Some(f), Some(c)));
+            (opened.last_kind, f.is_some() && c.unwrap().ops.is_empty())
+        };
+        assert_eq!(last(&path), (Kind::Commit as u8, true), "a marker");
+        let meta = SegmentMeta {
+            rows: 1,
+            first_ts: 1,
+            last_ts: 1,
+        };
+        db.insert_segment(id, "s", 1, &meta, &vec![7u8; 17 << 20])
+            .unwrap();
+        assert_eq!(last(&path), (Kind::Index as u8, false), "an index");
+    }
+
     /// A rebased archive with one row, at `path`.
     fn rebased_archive(path: &Path) {
         let mut db = ArchiveMut::create(path).unwrap();
@@ -2439,6 +2730,42 @@ mod tests {
             .map(|p| p.parent().unwrap().to_path_buf())
             .collect();
         assert_eq!(dirs, vec![std::fs::canonicalize(&b).unwrap()]);
+    }
+
+    /// FORMAT-v6.md §7: a filesystem that refuses to sync a directory with
+    /// `EINVAL` or `ENOTSUP` leaves a rebased archive writable: the rebase,
+    /// the appends after it and a writer's open of the rebased file
+    /// succeed. `EIO` still fails them.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_sync_refused_by_the_filesystem_keeps_a_rebased_archive_writable() {
+        use super::super::v6::fault::Faults;
+        let wal = |ts| crate::archive::WalRow {
+            stream: "s".into(),
+            ts,
+            wall_offset: 0,
+            row: vec![1; 8],
+        };
+        let run = |code: i32| -> [bool; 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("e.dendro");
+            let faults = Faults::none();
+            let mut db = ArchiveMut::create_with(&path, faults.clone()).unwrap();
+            let id = db.insert_source(&seed()).unwrap();
+            db.insert_wal_rows(id, &[wal(1)]).unwrap();
+            faults.set_dir_sync_errno(Some(code));
+            let rebased = db.rebase().is_ok();
+            let appended = db.insert_wal_rows(id, &[wal(2)]).is_ok();
+            drop(db);
+            let faults = Faults::none();
+            faults.set_dir_sync_errno(Some(code));
+            let opened = ArchiveMut::open_with(&path, faults).is_ok();
+            [rebased, appended, opened]
+        };
+        assert_eq!(run(libc::EINVAL), [true; 3]);
+        assert_eq!(run(libc::ENOTSUP), [true; 3]);
+        assert_eq!(run(libc::EOPNOTSUPP), [true; 3]);
+        assert_eq!(run(libc::EIO), [false; 3]);
     }
 
     /// A writer's open of a rebased file fails when its directory sync

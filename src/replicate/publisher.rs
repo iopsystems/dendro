@@ -181,11 +181,16 @@ struct SourceCursor {
 ///
 /// # Only synced commits
 ///
-/// Every call reads a view of the archive that holds only commits whose
-/// writer sync returned success (FORMAT-v6.md §12.1), not the handle's own
-/// view, which can include a commit whose sync is running or failed. The
-/// handle's view is left as it was. A commit whose sync failed is never
-/// shipped; the commit the writer writes in its place is. The writer
+/// Every call reads a view of the archive that holds only commits a reader
+/// takes as synced (FORMAT-v6.md §2.4, §12.1): a last commit counts once
+/// the file holds bytes after it and the record at its offset is still the
+/// one read. That is not the handle's own view, which can include a commit
+/// whose sync is running or failed. The handle's view is left as it was.
+/// A commit whose sync failed and which the writer truncated is never
+/// shipped; the commit the writer writes in its place is. FORMAT-v6.md
+/// §2.4 lists the cases where a commit whose sync failed is taken as
+/// synced: its truncate failed too and a later writer open marked it, or
+/// a power loss undid a truncate. The writer
 /// appends a marker after each commit's sync, so the newest commit ships
 /// without waiting for another. On a writing handle the two views are one,
 /// and over an image in memory ([`Archive::open_bytes`]) nothing is held

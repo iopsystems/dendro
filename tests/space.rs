@@ -1216,6 +1216,70 @@ fn restored_copy(rebase_first: bool) {
     }
 }
 
+/// §12.1: `cp backup.dendro a.dendro` onto an existing path truncates and
+/// rewrites the file a reader holds, so the path still names that file
+/// and no successor check runs. A copy whose `file_uuid` or `generation`
+/// differs from the held file's is another file: the reader's refresh, its
+/// reads and a publisher on it return `Evicted` rather than read the
+/// copy's log, and an open of the path reads the copy.
+#[test]
+fn a_reader_is_evicted_when_another_file_is_copied_into_its_file() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    let copy = dir.path().join("copy.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    db.insert_wal_rows(id, &[row("s", 1, 64), row("s", 2, 64)])
+        .unwrap();
+    std::fs::copy(&path, &copy).unwrap();
+    db.insert_wal_rows(id, &[row("s", 3, 64), row("s", 4, 64)])
+        .unwrap();
+    db.rebase().unwrap();
+    drop(db);
+    let rows =
+        |r: &Archive| -> Vec<i64> { r.live_wal(id, "s").unwrap().iter().map(|w| w.ts).collect() };
+    let reader = Archive::open(&path).unwrap();
+    let (mut publisher, opening) = ArchivePublisher::catching_up(&reader, 0).unwrap();
+    let mut sent = shipped(&opening);
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    assert_eq!(sent, vec![1, 2, 3, 4]);
+    assert_eq!(rows(&reader), vec![1, 2, 3, 4]);
+    // A reader with no synced view yet: its first publisher builds one.
+    let unpublished = Archive::open(&path).unwrap();
+    // A reader whose `serialize` retries an `Evicted` read after opening
+    // its file again.
+    let serializing = Archive::open(&path).unwrap();
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        let ino = || std::fs::metadata(&path).unwrap().ino();
+        (ino(), ino)
+    };
+    let backup = std::fs::read(&copy).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    f.write_all(&backup).unwrap();
+    drop(f);
+    #[cfg(unix)]
+    assert_eq!((ino.1)(), ino.0, "the copy went into the same file");
+    let evicted = |r: dendro::Result<()>| matches!(r, Err(Error::Evicted { .. }));
+    match reader.refresh() {
+        Err(e @ Error::Evicted { .. }) => assert!(e.is_retryable()),
+        other => panic!("the refresh must return Evicted: {other:?}"),
+    }
+    assert!(evicted(reader.live_wal(id, "s").map(|_| ())));
+    assert!(evicted(publisher.next(&reader).map(|_| ())));
+    assert!(evicted(
+        ArchivePublisher::catching_up(&unpublished, 0).map(|_| ())
+    ));
+    assert!(evicted(serializing.serialize().map(|_| ())));
+    assert_eq!(rows(&Archive::open(&path).unwrap()), vec![1, 2]);
+}
+
 /// FORMAT-v6.md §7, §10.6: in a directory this process may not read, a
 /// directory sync cannot open the directory. The rebase, the appends after
 /// it and the next writer's open still succeed. Skipped as root, which

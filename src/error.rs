@@ -226,7 +226,12 @@ pub enum Error {
     /// file no longer holds the item at the same range (§12.3). In this
     /// build that happens only when the writer removed the record holding
     /// the blob (after a failed write or sync) or punched it, between the
-    /// view's refresh and the read. Retryable: open or refresh again.
+    /// view's refresh and the read. Retryable: refresh or open again.
+    ///
+    /// A refresh returns it when another archive was copied into the file
+    /// a reader holds, in place (FORMAT-v6.md §12.1): the file then holds
+    /// another `file_uuid` or `generation`. Every later read of that handle
+    /// returns it too; open the path again.
     Evicted {
         /// The file.
         what: String,
@@ -469,6 +474,10 @@ impl Error {
     ///
     /// Without the `read-v5` feature only [`Error::Evicted`] and
     /// [`Error::Io`] can be retryable.
+    ///
+    /// An [`Error::Evicted`] from a refresh of a file that had another
+    /// archive copied into it in place does not clear on the same handle:
+    /// a retry must open the path again.
     pub fn is_retryable(&self) -> bool {
         match self.root() {
             Error::Evicted { .. } => return true,

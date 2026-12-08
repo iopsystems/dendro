@@ -154,6 +154,20 @@ fn a_reader_that_outlived_the_writer_sees_it_finish() {
     assert!(sidecars(&path).is_empty(), "{:?}", sidecars(&path));
 }
 
+/// `ArchiveMut::open`, retried while it is refused with `InUse`. The writer
+/// that wrote the archive closed its descriptor, but a child process that
+/// another test thread is spawning at that moment holds a copy of the
+/// descriptor, and its `flock`, until its exec closes it.
+fn open_mut_retrying(path: &Path) -> ArchiveMut {
+    for _ in 0..100 {
+        match ArchiveMut::open(path) {
+            Err(Error::InUse { .. }) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            r => return r.unwrap(),
+        }
+    }
+    panic!("{} stayed in use for 2 s", path.display());
+}
+
 /// A reader takes no lock, so a write handle opens while it reads, and the
 /// reader sees what the writer commits once it refreshes.
 #[test]
@@ -164,7 +178,7 @@ fn a_write_handle_opens_while_a_finished_archive_is_read() {
 
     let reader = Archive::open(&path).unwrap();
     assert_eq!(rows(&reader), 5);
-    let mut db = ArchiveMut::open(&path).unwrap();
+    let mut db = open_mut_retrying(&path);
     db.insert_source(&seed()).unwrap();
     // A second write handle is refused: the writer holds the lock.
     match ArchiveMut::open(&path) {

@@ -66,6 +66,66 @@ cannot reach a failed release any other way.
   which reports every punch as refused, and `Faults::fail_in_next_rebase`,
   which fails a call of the next rebase.
 
+### Changed
+
+- A reader whose file had another archive copied into it in place
+  (`cp backup.dendro a.dendro` onto an existing path, or `rsync --inplace`)
+  now gets `Error::Evicted` from its next refresh and every read after it,
+  as does a publisher on it, when the copy has another `file_uuid` or
+  header `generation` than the file it held. Open the path again to read
+  the copy. In 0.9.0-alpha.1 the reader read the copy's log through the
+  file it held, whatever the copy's generation, so a backup restored this
+  way moved it back in history. The refusal of a restored copy with a
+  generation at most the reader's applied only to a copy renamed over the
+  path. A copy of the reader's own file, with its `file_uuid` and
+  generation, is still read as that file.
+
+### Fixed
+
+- A synced view (the one `ArchivePublisher` reads) whose open framed a
+  commit that the writer then truncated after its sync failed returned
+  the non-retryable `Error::Message("failed to read ...: failed to fill
+  whole buffer")`. It now leaves that commit out. A refresh that measured
+  the file before such a truncate failed the same way; it now opens the
+  file again. Present in 0.9.0-alpha.1.
+- On a filesystem whose directory `fsync` fails with `EINVAL`, `ENOTSUP`
+  or `EOPNOTSUPP` (some network and FUSE filesystems),
+  `ArchiveMut::create`, an in-place conversion, `copy_forward` and
+  `snapshot_into` returned that error after their rename, and every
+  append after a rebase and every writer open of a rebased file failed.
+  Those errors are now treated as the filesystem not syncing directories,
+  as `PermissionDenied` on opening the directory already was. Present in
+  0.9.0-alpha.1.
+- `Archive::open` or `ArchiveMut::open` of a v6 file that a v4 or v5 file
+  replaced between the open's sniff and its open, while another thread's
+  `Archive::open` was converting that v4 or v5 file, closed a descriptor on
+  it and so released that conversion's SQLite lock, letting another
+  process convert the file in place under it. The open now reads the
+  header through the in-process registry's descriptor and keeps a
+  descriptor only on a v6 file. This narrows the window without closing
+  it: a rename over the path between the registry's `stat` of it and an
+  open, including a writer open's second open of the path, is not covered
+  (FORMAT-v6.md §14.3). Present in 0.9.0-alpha.1.
+- Corrections to the 0.9.0-alpha.1 notes:
+  - `ArchivePublisher` ships the commits a reader takes as synced, which
+    are not always the commits whose writer sync returned success
+    (FORMAT-v6.md §2.4). A commit whose sync failed with `EIO` and whose
+    truncate failed too is shipped once a later writer open syncs the file
+    and writes its marker, although its caller was told it failed. After a
+    power loss, a truncate that was not made durable can leave the file
+    long enough that a shorter commit written in the truncated record's
+    place counts as synced.
+  - The writer appends a sync marker after a commit's sync only while the
+    commit is the last record. When it appends an index or a carry commit
+    right after the commit, no marker follows that commit; the record
+    after it puts bytes there.
+  - `SpaceStats` also has `wal_record_bytes`, `oldest_wal_record_ts`,
+    `last_commit_punchable_increase` and `block_size`.
+  - A writer killed during a rebase leaves `<path>.dendro-rebase`, up to
+    the archive's live bytes (at most 256 MiB for a rebase while writing
+    and at close). Only a later writer's open, or a later rebase, removes
+    it, so beside a finished archive that no writer opens again it stays.
+
 ## [0.9.0-alpha.1] - 2026-12-07
 
 ### Changed

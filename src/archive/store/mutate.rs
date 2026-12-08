@@ -168,9 +168,14 @@ impl ArchiveMut {
             }
         }
         let _ = format;
+        #[cfg(feature = "read-v5")]
+        super::super::convert::hooks::reach(
+            super::super::convert::hooks::Point::AfterV6Sniff,
+            path,
+        );
         let writer = {
-            let _counted = super::super::registry::enter(path)?;
-            LogWriter::open(path, faults)
+            let counted = super::super::registry::enter(path)?;
+            LogWriter::open_counted(path, faults, &counted)
         }
         .map_err(|e| match e {
             // The file or the filesystem refuses writes: a reader opens it.

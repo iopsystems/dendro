@@ -36,6 +36,10 @@ const INDEX_EVERY_RECORDS: u64 = 4096;
 /// locked is no longer the one there (§8.1).
 const REOPENS: usize = 3;
 
+fn open_rw(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().read(true).write(true).open(path)
+}
+
 fn io(what: &Path, doing: &str) -> impl FnOnce(std::io::Error) -> Error {
     let what = what.display().to_string();
     let doing = doing.to_string();
@@ -888,15 +892,55 @@ impl LogWriter {
     /// Open the archive at `path` for writing (§8.1): open it read-write,
     /// take the writer lock, check the locked file is the one at the path
     /// and not superseded, find the end of the log, and truncate a torn
-    /// tail. A held lock is [`Error::InUse`], and nothing is written.
+    /// tail. A held lock is [`Error::InUse`], and nothing is written. Every
+    /// open outside the unit tests goes through
+    /// [`open_counted`](Self::open_counted).
+    #[cfg(test)]
     pub(crate) fn open(path: &Path, faults: Faults) -> Result<LogWriter> {
+        Self::open_by(path, faults, || open_rw(path).map_err(io(path, "open")))
+    }
+
+    /// Open the archive at `path` for writing, as `open` does, with a
+    /// descriptor counted by `counted`, the
+    /// registry's count of an open of `path` (FORMAT-v6.md §14.3, "In the
+    /// same process"). Between the caller's sniff and this open, the path
+    /// can come to name a v4 or v5 file that a conversion in this process
+    /// reads, and closing a descriptor on it would release that
+    /// conversion's SQLite locks. So the file is first opened through the
+    /// registry, which keeps that descriptor open while a conversion reads,
+    /// and the open is refused unless its header is a v6 header. The writer
+    /// then opens the path again for a descriptor of its own, so that its
+    /// `flock` is not shared with a descriptor the registry lends to others.
+    /// That descriptor is checked too. When it is not a v6 file, the path
+    /// was renamed over between the two opens. Closing it releases the
+    /// locks of a conversion of that file in this process, which the
+    /// registry does not prevent (FORMAT-v6.md §14.3).
+    pub(crate) fn open_counted(
+        path: &Path,
+        faults: Faults,
+        counted: &crate::archive::registry::Counted,
+    ) -> Result<LogWriter> {
+        let what = path.display().to_string();
+        Self::open_by(path, faults, || {
+            counted
+                .with_file(
+                    true,
+                    || open_rw(path),
+                    |lent| -> Result<File> {
+                        log::read_header(lent, &what)?;
+                        let own = open_rw(path).map_err(io(path, "open"))?;
+                        log::read_header(&own, &what)?;
+                        Ok(own)
+                    },
+                )
+                .map_err(io(path, "open"))?
+        })
+    }
+
+    fn open_by(path: &Path, faults: Faults, open: impl Fn() -> Result<File>) -> Result<LogWriter> {
         let what = path.display().to_string();
         for _ in 0..REOPENS {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .map_err(io(path, "open"))?;
+            let file = open()?;
             if !sys::try_lock(&file).map_err(io(path, "lock"))? {
                 return Err(Error::InUse { what });
             }
@@ -1364,7 +1408,7 @@ impl LogWriter {
     }
 
     /// Append a sync marker after each later commit (§12.1), on a file, and
-    /// now when the last record is a commit with operations and no marker:
+    /// at once when the last record is a commit with operations and no marker:
     /// an open of a file whose writer was killed between a commit's sync
     /// and its marker. The open synced the file first, so that commit is
     /// durable. A failure is left for the next idle sync check.
