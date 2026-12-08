@@ -982,12 +982,12 @@ named test failed at the line given.
 | F13 | `F13-1` (a commit per source); `F13-2` (and the up-front refusal removed) | Linux 01a256db-842e-716c-b12f-c4f8eaad9203; macOS | `tick2`: 150 of 301 points torn; `writer_policy.rs:79` and probe `tick2` under `F13-2` |
 | F14 | `F14` (`source_id` conversion as `as`) | macOS | `writer_policy.rs:112`, `view_consistency.rs:389` |
 | L1 | `L1` | Linux 01a256db-7c45-7125-7d13-cf674dc07e43 | 3 of 76 points per mode: 2,400 live rows a segment covers |
-| L2 | `L2` | Linux 01a256db-7d04-716e-84f5-5852d2f575e8; macOS | 8,774 of 9,024 `short` points fail on the torn `Index` (2 more on the transient `InUse`); `requirement=[FAILED torn_final_index=0]`; `v6/tests.rs:107` |
+| L2 | `L2` | Linux 01a256db-7d04-716e-84f5-5852d2f575e8; macOS | 495 `short` points fail on the torn final record (2 of them also met the transient `InUse` at the next writer), against 248 that pass; the other 8,281 failed at `create` with `ENOSPC` once the failed points' files filled the 8 GiB device; `requirement=[FAILED torn_final_index=0]`; `v6/tests.rs:107` |
 | L3 | `L3` | Linux 01a256db-7dbe-715a-bb11-70f45a69a04b | 13 of 1,021 points: every open, the next writer's included, reports the archive damaged at a punched record, and 400 acknowledged ticks are missing |
 | L4 | `L4` | Linux 01a256db-7e80-7171-eac4-8111548bb211 | 1 of 17 points per mode: the path holds a file shorter than the magic (or no index), 800 ticks missing, and a `.dendro-rebase` file left |
 | L5 | `L5` | Linux 01a256db-7f30-712a-e1b2-b91fdb1d7b74 | `EIO` once at sync 1, 2, 3, 10: `verify(Full)` finds 7,928 bytes that are neither a record nor punched |
 | L6 | `L6`; `L6-sync` | Linux 01a256db-7ff1-7190-0c75-51e3fe7b636b, 01a256db-80ce-7198-d14d-1170472f681d; macOS | `L6`: 800 rows missing, `dropped_ticks` 0 against 200 not in the file. `L6-sync`: the syncs after ticks 101 to 129 return `Ok`; `writer_policy.rs:181` |
-| L7 | `L7-AB`; `L4` for case B; `L7-D` | Linux 01a256db-816f-71a4-d32d-a2b50eb48083; 01a25750-26bc-712a-262b-c8280d0db4dc at 60e43fa; 01a256db-822e-71f2-1184-411901f00b2f | `L7-AB`: A 1 of 422 passes `Corrupt`, C 2 of 414, B sound (304 of 304). `L4`: B 1 of 194 passes `Corrupt` (A 2 of 627, C 2 of 631). `L7-D`: D1 40 of 40 opens admitted |
+| L7 | `L7-AB`; `L4` for case B; `L7-D` | Linux 01a256db-816f-71a4-d32d-a2b50eb48083; 01a25750-26bc-712a-262b-c8280d0db4dc at 60e43fa; 01a256db-822e-71f2-1184-411901f00b2f | `L7-AB`: A 1 of 422 passes `Corrupt`, C 2 of 414, B sound (304 of 304). `L4`: B 1 of 194 passes `Corrupt`; A 2 of 627 and C 2 of 631 unsound (`L4` damages the file for every reader, the control included). `L7-D`: D1 40 of 40 opens admitted |
 | C1 (i), (j), (l), (n), (o) | `C1i`, `C1j`, `C1l`, `C1n`, `C1o` | macOS | `convert.rs:228`, `:267`, `:326`; `convert/tests.rs:280`; `convert.rs:421` |
 | C1 (k) | `C1k` | Linux 01a256db-82d9-7170-9e38-045b24db6838 | 3 of 42 points per mode leave no readable archive |
 | C1 (m) | `C1m-1b`; `C1m-2` | macOS | `convert.rs:368`; `convert.rs:349` |
@@ -1023,8 +1023,9 @@ Mutations that did not turn the row red as named:
 - L3: the named mutation alone punched nothing before the `Index`, because
   the commit-time punch only takes runs of 1 MiB and the scenario's dead
   ranges are about 778 KB. `L3.patch` also drops that threshold.
-- L7 B: removing the blob CRC check (`L7-AB`) left B sound, 304 of 304,
-  because a fresh handle per pass never met a punched range. Removing the
+- L7 B: removing the blob CRC check (`L7-AB`) left B sound, 304 of 304.
+  Inferred, not observed: no pass met a punched range, since B reported no
+  `Evicted`. Removing the
   final record's blob check (`F2a-3`, experiment
   01a25750-2617-71e1-1428-138bf9d528e6) also left B sound, 248 of 248. The
   rebase written over the path in place (`L4.patch`) turns B red.

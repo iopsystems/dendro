@@ -212,8 +212,8 @@ fn convert_open(path: &Path) -> String {
 }
 
 /// The helper's `Writer::open` of `path` (its `hold` command), which takes
-/// `-lock` exclusively: `READY` when admitted, `INUSE` when 0.8.3 refused it
-/// for the lock (its `Error::InUse`), else the error it printed.
+/// `-lock` exclusively: `READY` when admitted, `INUSE` when 0.8.3 returned
+/// `Error::InUse`, else the error it printed.
 fn helper_hold(path: &Path) -> String {
     let mut child: Child = Command::new(helper_bin())
         .args(["083", "hold", p(path)])

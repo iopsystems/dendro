@@ -1688,15 +1688,16 @@ impl SourceWriter {
     /// Block until everything handed off so far has been committed.
     ///
     /// Returns an error when a tick of this source, sent through any handle
-    /// before the call, was dropped since the previous `sync` (its commit
-    /// failed after the writer's retries;
+    /// or [`Writer::wal_tick`] before the call, was dropped since the
+    /// previous `sync` (its commit failed after the writer's retries;
     /// [`dropped_ticks`](Self::dropped_ticks) counts it). So an `Ok` means no
     /// tick of this source sent since the previous `sync` was dropped for a
     /// failed commit. Rows dropped as out of order are counted by
     /// [`dropped_out_of_order`](Self::dropped_out_of_order) and do not make
-    /// `sync` an error. The writer goes on after such an error; it stops
-    /// after 30 dropped ticks in a row, and then this returns the writer's
-    /// error.
+    /// `sync` an error. Caller rows and clock offsets whose commit failed
+    /// after the retries are not reported here either. The writer goes on
+    /// after such an error; it stops after 30 dropped ticks in a row, and
+    /// then this returns the writer's error.
     ///
     /// **It exists because the file lags the caller.** The append hand-offs
     /// queue work and return immediately, so a caller that hands off an ingest and

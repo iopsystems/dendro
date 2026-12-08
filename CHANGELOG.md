@@ -86,7 +86,8 @@ cannot reach a failed release any other way.
   being in the file lost it unknowingly. The
   writer goes on after the error and `dropped_ticks` still counts the tick;
   30 dropped ticks in a row still stop the writer. `SourceWriter::finalize`
-  and the replication `Subscriber`'s `sync` and `finish` do not report it.
+  does not report it. The replication `Subscriber`'s `sync` and `finish`
+  report it only for a resumed subscriber, as before.
 
 ### Fixed
 
