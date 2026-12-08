@@ -1,0 +1,15 @@
+diff --git a/src/archive/v6/space.rs b/src/archive/v6/space.rs
+index 3c99610..8d840b0 100644
+--- a/src/archive/v6/space.rs
++++ b/src/archive/v6/space.rs
+@@ -529,7 +529,9 @@ impl Space {
+         }
+         let len = r.len;
+         let was = r.status;
+-        if at < self.newest_index && !self.durable_live.contains(&at) {
++        // MUTATION L3: a record is dead once the commit that kills it is written, without waiting for an Index after it (§10.2); only the last record is spared.
++        let last = self.records.keys().next_back().copied();
++        if Some(at) != last && !self.durable_live.contains(&at) {
+             self.records.remove(&at);
+             match was {
+                 Status::Live => self.live_bytes -= len,

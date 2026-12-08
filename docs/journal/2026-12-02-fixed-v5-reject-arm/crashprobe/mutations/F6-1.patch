@@ -1,0 +1,15 @@
+diff --git a/src/writer.rs b/src/writer.rs
+index a7f2543..d0f38aa 100644
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -1800,6 +1800,10 @@ const MAX_CONSECUTIVE_DROPPED_TICKS: u32 = 30;
+ /// handle reports only that the writer is gone. A panic inside a
+ /// transaction's closure drops the transaction, so nothing is written.
+ fn guarded<T>(what: &str, op: impl FnOnce() -> Result<T>) -> Result<T> {
++    // MUTATION F6-1: no catch_unwind around caller closures
++    let _ = what;
++    return op();
++    #[allow(unreachable_code)]
+     std::panic::catch_unwind(std::panic::AssertUnwindSafe(op)).unwrap_or_else(|payload| {
+         Err(Error::Message(format!(
+             "{what} failed: the caller's closure panicked: {}",

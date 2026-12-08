@@ -1,0 +1,26 @@
+diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
+index 0898dad..137d4f4 100644
+--- a/src/archive/v6/writer.rs
++++ b/src/archive/v6/writer.rs
+@@ -943,8 +943,10 @@ impl LogWriter {
+             let mut w = Self::from_opened(Media::File(file), path, faults, opened);
+             let len = w.media.len_now().map_err(io(path, "stat"))?;
+             if len > w.end {
+-                // Syncs after truncating.
+-                w.truncate_tail()?;
++                // MUTATION C2: the torn tail is not truncated; this writer appends after it (see the end of adopt_locked).
++                w.media
++                    .sync(&w.faults, Durability::Commit)
++                    .map_err(io(path, "sync"))?;
+             } else {
+                 // The previous writer may have been killed between a
+                 // commit's write and its sync. A reader takes every record
+@@ -977,6 +979,8 @@ impl LogWriter {
+             w.release_stale_preallocation();
+             w.punch(true);
+             remove_stale_rebase(path, &w.faults);
++            // MUTATION C2: the first append lands at the file length, after the torn bytes.
++            w.end = w.end.max(len);
+             Ok(Some(w))
+         }
+     }

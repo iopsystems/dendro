@@ -5,7 +5,8 @@
 # Groups for the fixed-v5 entry (v5, at 3dc5c1b and earlier): kill, targeted,
 # create, ioerr, gate1, twouser. Groups for Gate 1 on v6: plan, sweep (the
 # scenario in $SCEN, the modes in $MODES, default "kill short"), ioerr6,
-# twouser6, refused6, cargo (the library's tests on the filesystem).
+# twouser6, refused6, cargo (the library's tests on the filesystem), romount
+# (tests/read_only_mount.rs alone).
 #
 # Expects the dendro checkout at $DENDRO (default /tmp/job/dendro) with this
 # directory inside it at docs/journal/2026-12-02-fixed-v5-reject-arm/crashprobe.
@@ -173,11 +174,12 @@ plan)
   done
   ;;
 sweep)
-  # One scenario, every mode in $MODES; four points at a time.
+  # One scenario, every mode in $MODES; four points at a time. $PTS, when
+  # set, gives the points (a mutation run).
   export CRASHPROBE_JOBS=${CRASHPROBE_JOBS:-4}
   for m in ${MODES:-kill short}; do
     echo "== sweep $SCEN, FAULT_MODE=$m"
-    FAULT_MODE=$m "$BIN" sweep "$SCEN" "/mnt/t/$SCEN-$m" "$SHIM" 2>&1 | tee "$OUT/$SCEN-$m.txt"
+    FAULT_MODE=$m "$BIN" sweep "$SCEN" "/mnt/t/$SCEN-$m" "$SHIM" ${PTS:+"$PTS"} 2>&1 | tee "$OUT/$SCEN-$m.txt"
     cp "/mnt/t/$SCEN-$m/$SCEN-trace.log" "$OUT/$SCEN-$m-trace.log" 2>/dev/null
     df -h / /mnt/t | tail -2
     S=$(grep '^SUMMARY' "$OUT/$SCEN-$m.txt")
@@ -197,6 +199,16 @@ ioerr6)
     grep -q '^SUMMARY.* fail=0 ' "$OUT/$1-$2.txt" || rc=1
   done
   grep -q 'limit_error_reported=true' "$OUT/eio-from-sync.txt" || { echo "L6: no limit error"; rc=1; }
+  ;;
+romount)
+  # F2 (e) and (f) alone, as root: tests/read_only_mount.rs.
+  export DENDRO_OLD_FORMAT_HELPER=$HELPER CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+  rm -rf "$P/target"
+  cd "$DENDRO"
+  TMPDIR=/mnt/t/tmp; mkdir -p $TMPDIR && chmod 1777 $TMPDIR; export TMPDIR
+  cargo test -q --all-features --test read_only_mount -- --include-ignored --test-threads=1 2>&1 | tee "$OUT/romount.txt" | grep -E '^test |^test result|panicked|left|right' | head -40
+  [ "${PIPESTATUS[0]}" = 0 ] || rc=1
+  grep -q '^test result: ok. 3 passed' "$OUT/romount.txt" || rc=1
   ;;
 refused6)
   # Row F1 on Linux: the trace run is the test; repeated five times.

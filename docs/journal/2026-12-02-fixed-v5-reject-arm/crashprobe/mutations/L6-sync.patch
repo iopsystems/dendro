@@ -1,0 +1,14 @@
+diff --git a/src/writer.rs b/src/writer.rs
+index d04e11a..fc9a88e 100644
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -1732,7 +1732,8 @@ impl SourceWriter {
+         let now = self.dropped_ticks();
+         let dropped = now.saturating_sub(self.synced_dropped);
+         self.synced_dropped = now;
+-        if dropped > 0 {
++        // MUTATION L6-sync: sync acknowledges ticks dropped since the last sync.
++        if dropped > 0 && false {
+             return Err(Error::Message(format!(
+                 "{dropped} tick(s) of source {} were dropped since the last sync: their \
+                  commits failed after the writer's retries (see dropped_ticks)",

@@ -1,0 +1,14 @@
+diff --git a/src/archive/convert/source.rs b/src/archive/convert/source.rs
+index faf2e18..2294c31 100644
+--- a/src/archive/convert/source.rs
++++ b/src/archive/convert/source.rs
+@@ -53,7 +53,8 @@ fn fallback(path: &Path, e: Error) -> Result<Source> {
+         Ok(p) => p,
+         Err(_) => return Err(e),
+     };
+-    if !read_only_mount(&resolved) {
++    // MUTATION L7-D: today's immutable=1 fallback restored on a writable filesystem: the read-only-mount gate removed.
++    if false && !read_only_mount(&resolved) {
+         return Err(e);
+     }
+     let shared = shared_lock(path, &resolved)?;

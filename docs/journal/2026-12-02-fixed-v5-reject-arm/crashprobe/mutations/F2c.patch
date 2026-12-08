@@ -1,0 +1,14 @@
+diff --git a/src/archive/convert/in_place.rs b/src/archive/convert/in_place.rs
+index 41634eb..0b59197 100644
+--- a/src/archive/convert/in_place.rs
++++ b/src/archive/convert/in_place.rs
+@@ -48,7 +48,8 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
+     };
+ 
+     // Step 2.
+-    let lock = WriterLock::acquire(&resolved, path)?;
++    // MUTATION F2c
++    let lock = ();
+     match crate::archive::store::sniff(&resolved)? {
+         Sniff::Stamped { version: 6 } => {
+             // Removing it is safe for the reason step 8 gives.

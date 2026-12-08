@@ -1,0 +1,18 @@
+diff --git a/src/archive/convert/in_place.rs b/src/archive/convert/in_place.rs
+index 41634eb..c41a2fd 100644
+--- a/src/archive/convert/in_place.rs
++++ b/src/archive/convert/in_place.rs
+@@ -128,10 +128,9 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
+         still_one_link(path, &resolved, dev, ino)?;
+ 
+         // Step 6.
+-        db.execute_batch(&format!(
+-            "PRAGMA user_version = {}; COMMIT",
+-            CONVERTED_STAMP + version
+-        ))?;
++        // MUTATION C1l: step 6's stamp skipped (the transaction still ends)
++        let _ = (CONVERTED_STAMP, version);
++        db.execute_batch("COMMIT")?;
+         if wal && !db.checkpoint_truncate()? {
+             return Err(Error::Message(format!(
+                 "{}: the checkpoint of the converted stamp did not complete",

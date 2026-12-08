@@ -1,0 +1,14 @@
+diff --git a/src/archive/v6/record.rs b/src/archive/v6/record.rs
+index f532c60..466d61c 100644
+--- a/src/archive/v6/record.rs
++++ b/src/archive/v6/record.rs
+@@ -292,7 +292,8 @@ impl Frame {
+     pub(crate) fn verify<R: ReadAt + ?Sized>(&self, r: &R) -> std::io::Result<Option<Framed>> {
+         let mut meta = vec![0u8; self.head.meta_len as usize];
+         r.read_exact_at(&mut meta, self.offset + HEAD_LEN)?;
+-        if crc32c::crc32c_append(self.head_crc, &meta) != self.stored_crc {
++        // MUTATION F2a-1
++        if false && crc32c::crc32c_append(self.head_crc, &meta) != self.stored_crc {
+             return Ok(None);
+         }
+         Ok(Some(Framed {

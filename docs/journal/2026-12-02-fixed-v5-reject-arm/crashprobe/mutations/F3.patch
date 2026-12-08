@@ -1,0 +1,15 @@
+diff --git a/src/archive/store/dense.rs b/src/archive/store/dense.rs
+index f480bba..38836c0 100644
+--- a/src/archive/store/dense.rs
++++ b/src/archive/store/dense.rs
+@@ -273,7 +273,9 @@ pub(super) fn snapshot_into(db: &Archive, dest: &Path) -> Result<()> {
+         let _ = std::fs::remove_file(&tmp);
+         let mut w = LogWriter::create(&tmp, Faults::none())?;
+         copy(db, &mut w)?;
+-        w.close()
++        // MUTATION F3: snapshot_into writes no final Index (or Closed)
++        drop(w);
++        Ok(())
+     })
+     .and_then(|()| {
+         let faults = Faults::none();

@@ -1,0 +1,14 @@
+diff --git a/src/archive/store/mod.rs b/src/archive/store/mod.rs
+index 43183c7..c175285 100644
+--- a/src/archive/store/mod.rs
++++ b/src/archive/store/mod.rs
+@@ -1955,7 +1955,8 @@ fn read_ref<R: ReadAt + ?Sized>(
+         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(Err(Mismatch)),
+         Err(e) => return Err(e),
+     }
+-    if crc32c::crc32c(&buf) == at.crc {
++    // MUTATION L7-AB: the blob CRC check removed, so a punched range reads as zeros.
++    if crc32c::crc32c(&buf) == at.crc || true {
+         Ok(Ok(buf))
+     } else {
+         Ok(Err(Mismatch))

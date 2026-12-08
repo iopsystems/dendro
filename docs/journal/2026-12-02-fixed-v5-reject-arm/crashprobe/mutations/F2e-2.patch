@@ -1,0 +1,15 @@
+diff --git a/src/archive/convert/source.rs b/src/archive/convert/source.rs
+index faf2e18..3e72008 100644
+--- a/src/archive/convert/source.rs
++++ b/src/archive/convert/source.rs
+@@ -97,7 +97,9 @@ pub(super) fn read_only_mount(path: &Path) -> bool {
+ #[cfg(unix)]
+ fn shared_lock(path: &Path, resolved: &Path) -> Result<Option<std::fs::File>> {
+     use std::os::unix::io::AsRawFd;
+-    let lock = crate::archive::lock::lock_path(resolved);
++    // MUTATION F2e-2: -lock looked up beside the path as given.
++    let _ = resolved;
++    let lock = crate::archive::lock::lock_path(path);
+     let file = match std::fs::File::open(&lock) {
+         Ok(f) => f,
+         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

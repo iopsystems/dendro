@@ -1,0 +1,17 @@
+diff --git a/src/archive/convert/source.rs b/src/archive/convert/source.rs
+index faf2e18..920cb99 100644
+--- a/src/archive/convert/source.rs
++++ b/src/archive/convert/source.rs
+@@ -35,8 +35,11 @@ fn is_readonly_media(e: &Error) -> bool {
+ }
+ 
+ pub(super) fn open(path: &Path) -> Result<Source> {
++    // MUTATION F2g: the shared lock taken on every open
++    let resolved = std::fs::canonicalize(path).map_err(|e| Error::Message(e.to_string()))?;
++    let shared = shared_lock(path, &resolved)?;
+     match sqlite::Archive::open_for_copy(path, None) {
+-        Ok(db) => Ok(Source { db, _shared: None }),
++        Ok(db) => Ok(Source { db, _shared: shared }),
+         Err(e) if is_readonly_media(&e) => fallback(path, e),
+         Err(e) => Err(e),
+     }

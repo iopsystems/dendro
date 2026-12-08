@@ -1,0 +1,13 @@
+diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
+index 0898dad..cf1e3c5 100644
+--- a/src/archive/v6/writer.rs
++++ b/src/archive/v6/writer.rs
+@@ -1532,7 +1532,7 @@ impl LogWriter {
+                 live,
+             );
+         }
+-        self.punch(true);
++        // MUTATION F4: no punch after the Index
+         Ok(())
+     }
+ 

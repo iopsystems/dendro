@@ -1,0 +1,14 @@
+diff --git a/src/archive/v6/log.rs b/src/archive/v6/log.rs
+index 86d3fae..2b62dad 100644
+--- a/src/archive/v6/log.rs
++++ b/src/archive/v6/log.rs
+@@ -832,7 +832,8 @@ fn blobs_check<R: ReadAt + ?Sized>(
+         buf.resize(b.len as usize, 0);
+         s.r.read_exact_at(&mut buf, f.body_start() + b.offset)
+             .map_err(|e| read_err(s.what, e))?;
+-        if crc32c::crc32c(&buf) != b.crc {
++        // MUTATION F2a-3
++        if false && crc32c::crc32c(&buf) != b.crc {
+             return Ok(false);
+         }
+     }

@@ -1,0 +1,36 @@
+diff --git a/src/archive/store/mutate.rs b/src/archive/store/mutate.rs
+index 739344b..9364e25 100644
+--- a/src/archive/store/mutate.rs
++++ b/src/archive/store/mutate.rs
+@@ -353,12 +353,11 @@ impl ArchiveMut {
+     /// One tick's rows for several sources, in one commit: atomic across
+     /// sources (FORMAT-v6.md §6, the tick).
+     pub fn insert_wal_rows_batch(&mut self, ticks: &[(i64, Vec<WalRow>)]) -> Result<()> {
+-        self.transaction(|tx| {
+-            for (source_id, rows) in ticks {
+-                tx.insert_wal_rows(*source_id, rows)?;
+-            }
+-            Ok(())
+-        })
++        // MUTATION F13-1: each source's rows as their own commit
++        for (source_id, rows) in ticks {
++            self.transaction(|tx| tx.insert_wal_rows(*source_id, rows))?;
++        }
++        Ok(())
+     }
+ 
+     /// Retire the live rows of `(source_id, stream)` at or below `upto_ts`,
+diff --git a/src/writer.rs b/src/writer.rs
+index a7f2543..dbf231b 100644
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -938,7 +938,8 @@ impl Writer {
+         }
+         // The whole tick or none of it: a tick naming a source the archive
+         // does not hold is refused here, and no source's rows are written.
+-        if let Some((unknown, _)) = ticks.iter().find(|(id, _)| !self.sources.contains(id)) {
++        // MUTATION F13-2: the up-front unknown-source refusal removed too
++        if let Some((unknown, _)) = ticks.iter().find(|(id, _)| false && !self.sources.contains(id)) {
+             return Err(Error::Message(format!(
+                 "the tick names source {unknown}, which the archive does not hold; \
+                  nothing in the tick was written"

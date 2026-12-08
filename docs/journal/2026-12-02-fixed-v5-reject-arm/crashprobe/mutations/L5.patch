@@ -1,0 +1,13 @@
+diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
+index 0898dad..2cbbc1a 100644
+--- a/src/archive/v6/writer.rs
++++ b/src/archive/v6/writer.rs
+@@ -1101,6 +1101,8 @@ impl LogWriter {
+                 Ok(())
+             });
+         if let Err(e) = written {
++            // MUTATION L5: after a failed write the append offset advances past the record, which is not rewritten; the next record lands after a gap.
++            self.end += record.len() as u64;
+             self.torn_tail = true;
+             let _ = self.truncate_tail();
+             return Err(io(&self.path, "append to")(e));

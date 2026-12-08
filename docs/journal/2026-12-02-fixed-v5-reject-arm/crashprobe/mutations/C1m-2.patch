@@ -1,0 +1,14 @@
+diff --git a/src/archive/convert/cache.rs b/src/archive/convert/cache.rs
+index c5fcd40..3284c69 100644
+--- a/src/archive/convert/cache.rs
++++ b/src/archive/convert/cache.rs
+@@ -82,7 +82,8 @@ pub(super) fn observe(path: &Path) -> Option<Key> {
+             p.push(suffix);
+             // An empty sidecar holds nothing: the read-only connection
+             // creates an empty `-wal` beside a file that had none.
+-            stamp(Path::new(&p)).filter(|s| s.size > 0)
++            // MUTATION C1m-2: an empty sidecar treated as a change
++            stamp(Path::new(&p))
+         };
+         let wal = sidecar("-wal");
+         let mut wal_path = resolved.as_os_str().to_os_string();

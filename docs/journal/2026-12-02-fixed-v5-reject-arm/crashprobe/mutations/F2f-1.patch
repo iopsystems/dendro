@@ -1,0 +1,14 @@
+diff --git a/src/archive/convert/source.rs b/src/archive/convert/source.rs
+index faf2e18..fe75cef 100644
+--- a/src/archive/convert/source.rs
++++ b/src/archive/convert/source.rs
+@@ -63,7 +63,8 @@ fn fallback(path: &Path, e: Error) -> Result<Source> {
+         std::path::PathBuf::from(p).symlink_metadata().is_ok()
+     };
+     // `immutable=1` ignores both, and would read the file short or torn.
+-    if beside("-wal") || beside("-journal") {
++    // MUTATION F2f-1: the -wal check dropped.
++    if beside("-journal") {
+         return Err(e);
+     }
+     let Some(uri) = sqlite::immutable_uri(&resolved) else {
