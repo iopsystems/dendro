@@ -258,6 +258,40 @@ fn shim_count() -> Option<i64> {
     }
 }
 
+/// The shim's count of calls made on the calling thread, or `None` when it
+/// is not preloaded.
+fn shim_thread_count() -> Option<i64> {
+    let name = c"faultshim_thread_count";
+    // SAFETY: as in `shim_arm`; the symbol is `long faultshim_thread_count(void)`.
+    unsafe {
+        let f = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+        if f.is_null() {
+            return None;
+        }
+        let f: extern "C" fn() -> libc::c_long = std::mem::transmute(f);
+        Some(f() as i64)
+    }
+}
+
+/// Wait until the shim's count has not moved for `quiet`, up to `limit`.
+/// Returns whether it went quiet. With no shim, returns at once.
+fn wait_idle(quiet: Duration, limit: Duration) -> bool {
+    let Some(mut last) = shim_count() else { return true };
+    let start = Instant::now();
+    let mut since = Instant::now();
+    while start.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(10));
+        let now = shim_count().unwrap_or(last);
+        if now != last {
+            last = now;
+            since = Instant::now();
+        } else if since.elapsed() >= quiet {
+            return true;
+        }
+    }
+    false
+}
+
 fn fmt_count(c: Option<i64>) -> String {
     c.map_or("n/a".to_string(), |c| c.to_string())
 }
@@ -443,9 +477,13 @@ fn child(scenario: &str, path: &Path) {
 /// one must be refused with `InUse`; then the writer appends again. Each
 /// result is an `R` line, which `scenario_verdict` judges. The shim, when
 /// preloaded, is armed from tick 100 (the control, whose count must be above
-/// 0) through the opens; `counted_calls` is taken around the opens alone
-/// (the second process's count is exact; this process's includes any
-/// heartbeat the writer thread wrote meanwhile).
+/// 0) through the opens; `counted_calls` is taken around the opens alone,
+/// in a window where the writer is idle: after tick 100's sync, the probe
+/// waits until the shim's count has not moved for 500 ms (the sync marker
+/// the writer appends after a sync has then been written), so a non-zero
+/// count is a call the opens made, unless a heartbeat or the 10 s idle sync
+/// fell inside the window. `thread_calls` (calls counted on the threads that
+/// ran the opens, from the shim's per-thread count) tells those apart.
 fn child_refused_open(path: &Path) {
     let (archive, mut w) = match Writer::single(path, Box::new(Rows), seed("crash")) {
         Ok(x) => x,
@@ -468,13 +506,15 @@ fn child_refused_open(path: &Path) {
         "R same-process control_calls {}",
         fmt_count(shim_count().zip(c0).map(|(a, b)| a - b))
     ));
+    let idle = wait_idle(Duration::from_millis(500), Duration::from_secs(5));
     let before = shim_count();
+    let main_before = shim_thread_count();
     let p = path.to_path_buf();
-    let (f, s, a) = std::thread::spawn(move || {
+    let (f, s, a, thread_calls) = std::thread::spawn(move || {
         let f = std::fs::File::open(&p).map(drop).map_err(|e| e.to_string());
         let s = dendro::archive::sniff(&p).map(|s| format!("{s:?}")).map_err(|e| e.to_string());
         let a = Archive::open(&p).map(drop).map_err(|e| e.to_string());
-        (f, s, a)
+        (f, s, a, shim_thread_count())
     })
     .join()
     .expect("thread");
@@ -488,9 +528,14 @@ fn child_refused_open(path: &Path) {
     say(&format!("R same-process archivemut-open {}", refusal(ArchiveMut::open(path))));
     say(&format!("R same-process writer-open {}", refusal(Writer::open(path, Box::new(Rows)))));
     let after = shim_count();
+    let main_after = shim_thread_count();
     say(&format!(
         "R same-process counted_calls {}",
         fmt_count(after.zip(before).map(|(a, b)| a - b))
+    ));
+    say(&format!(
+        "I same-process idle_before={idle} thread_calls={}",
+        fmt_count(main_after.zip(main_before).map(|(a, b)| a - b).zip(thread_calls).map(|(m, t)| m + t))
     ));
     shim_arm(false);
     let exe = std::env::current_exe().expect("exe");
@@ -606,6 +651,39 @@ fn sizes(path: &Path) -> (u64, u64) {
     (len(path), len(Path::new(&wal)))
 }
 
+/// The last v6 record of the file at `path`, found from its tail (FORMAT-v6
+/// §2.2: the last 16 bytes are `record_len`, `meta_crc` and `end_sync`
+/// "RDND"), as its offset and bytes. `None` when the file is not v6 or its
+/// end is not a record's tail.
+fn last_record(path: &Path) -> Option<(u64, Vec<u8>)> {
+    let bytes = std::fs::read(path).ok()?;
+    if !is_v6(path) || bytes.len() < 16 {
+        return None;
+    }
+    let t = &bytes[bytes.len() - 16..];
+    if &t[12..16] != b"RDND" {
+        return None;
+    }
+    let len = u64::from_le_bytes(t[0..8].try_into().unwrap()) as usize;
+    if len < 56 || len > bytes.len() {
+        return None;
+    }
+    let at = bytes.len() - len;
+    (&bytes[at..at + 4] == b"DNDR").then(|| (at as u64, bytes[at..].to_vec()))
+}
+
+/// `<offset>:<len>:<kind>:<fnv1a of the bytes>` of the last record, or
+/// `none`.
+fn last_record_id(path: &Path) -> String {
+    match last_record(path) {
+        Some((at, b)) => {
+            let h = b.iter().fold(0xcbf29ce484222325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100000001b3));
+            format!("{at}:{}:{}:{h:016x}", b.len(), b[4])
+        }
+        None => "none".to_string(),
+    }
+}
+
 /// Row F13. Two sources; 10 two-source ticks, then, armed, 50 more through
 /// `Writer::wal_tick` (ts 11 to 60), each acknowledged by a `sync`. Then,
 /// unarmed, a tick at ts 61 naming the first source and a source id the
@@ -673,9 +751,11 @@ fn child_tick2(path: &Path) {
     // The unknown source.
     let unknown = ia.max(ib) + 1000;
     let before = sizes(path);
+    let last_before = last_record_id(path);
     let queued = archive.wal_tick(vec![(ia, tick(TICK2_LAST + 1)), (unknown, tick(TICK2_LAST + 1))]);
     let synced = a.sync();
     let after = sizes(path);
+    let last_after = last_record_id(path);
     let written = match Archive::open(path) {
         Ok(db) => all_streams()
             .iter()
@@ -695,7 +775,7 @@ fn child_tick2(path: &Path) {
     let names = !err.is_empty() && err.contains(&unknown.to_string());
     say(&format!(
         "U unknown={unknown} wal_tick={} sync={} error_names_source={names} known_rows_written={written} \
-         size_before={} size_after={} wal_before={} wal_after={} format={}",
+         size_before={} size_after={} wal_before={} wal_after={} last_before={last_before} last_after={last_after} format={}",
         if queued.is_ok() { "ok" } else { "err" },
         if synced.is_ok() { "ok" } else { "err" },
         before.0,
@@ -1199,7 +1279,8 @@ fn scenario_verdict(scenario: &str, lines: &[String], shim_given: bool) -> Optio
                     ("same-process", "control_calls") => {
                         result.parse::<i64>().is_ok_and(|n| n > 0) || (!shim_given && result == "n/a")
                     }
-                    ("same-process", "counted_calls") => true, // the writer thread may write meanwhile
+                    // Taken while the writer is idle (`child_refused_open`).
+                    ("same-process", "counted_calls") => result == "0" || (!shim_given && result == "n/a"),
                     _ => false,
                 };
                 if !good {
@@ -1220,9 +1301,14 @@ fn scenario_verdict(scenario: &str, lines: &[String], shim_given: bool) -> Optio
                 u.split(' ').find_map(|f| f.strip_prefix(&format!("{k}="))).unwrap_or("").to_string()
             };
             let mut ok = field("known_rows_written") == "0" && field("error_names_source") == "true";
-            // One file on v6, so its size must not move; v5's tick lands in
-            // the `-wal` and is judged by its rows.
-            if field("format") == "v6" && field("size_before") != field("size_after") {
+            // One file on v6, so its size must not move and its last record
+            // must be the same record, byte for byte; v5's tick lands in the
+            // `-wal` and is judged by its rows.
+            if field("format") == "v6"
+                && (field("size_before") != field("size_after")
+                    || field("last_before") == "none"
+                    || field("last_before") != field("last_after"))
+            {
                 ok = false;
             }
             Some((ok, format!("unknown_source=[{}]", u.trim_start_matches("U "))))
@@ -1277,7 +1363,8 @@ fn scenario_env(s: &str) -> ScenarioEnv {
         "tick2" => ScenarioEnv { ops: ALL_OPS, every: true, ..base },
         "index" => ScenarioEnv { ops: ALL_OPS, v6_only: true, ..base },
         "punch" => ScenarioEnv { ops: ALL_OPS, cutoff: 901, v6_only: true, ..base },
-        "rebase" => ScenarioEnv { ops: ALL_OPS, every: true, v6_only: true, ..base },
+        // Ticks 1 to 800 are evicted before the armed window.
+        "rebase" => ScenarioEnv { ops: ALL_OPS, cutoff: 801, every: true, v6_only: true, ..base },
         "convert" => ScenarioEnv { ops: ALL_OPS, every: true, v6_only: true, ..base },
         other => {
             eprintln!("unknown scenario {other}; see the README for the list");
@@ -1367,6 +1454,80 @@ fn torn_final(path: &Path, line: &str) -> String {
     format!("{} file={} off={off} len={len} written={written} size={size}", if torn { "yes" } else { "no" }, suffix)
 }
 
+/// The bytes of a shim log line's `head=` field (a write's first bytes).
+fn head_bytes(line: &str) -> Option<Vec<u8>> {
+    let h = line.split(' ').find_map(|f| f.strip_prefix("head="))?;
+    (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect()
+}
+
+/// The v6 record kind of a logged write that starts a record (FORMAT-v6
+/// §2.2: `sync` "DNDR" at 0, `kind` at 4): 2 `Commit`, 3 `Index`, ...
+fn record_kind(line: &str) -> Option<u8> {
+    let b = head_bytes(line)?;
+    (b.len() >= 5 && &b[0..4] == b"DNDR").then(|| b[4])
+}
+
+/// The `index_offset` field (bytes 16 to 23) of a logged record write.
+fn record_index_offset(line: &str) -> Option<u64> {
+    let b = head_bytes(line)?;
+    (b.len() >= 24 && &b[0..4] == b"DNDR").then(|| u64::from_le_bytes(b[16..24].try_into().unwrap()))
+}
+
+fn field_num(line: &str, key: &str) -> Option<i64> {
+    line.split(' ').find_map(|f| f.strip_prefix(key)).and_then(|v| v.parse().ok())
+}
+
+/// The shim log's operation (second field) is one of the classes Gate 1
+/// makes a fault point with its neighbours: sync, truncate (`fallocate`
+/// included) and name.
+fn is_bracketed_op(line: &str) -> bool {
+    matches!(
+        line.split(' ').nth(1).unwrap_or(""),
+        "fsync" | "fdatasync" | "ftruncate" | "fallocate" | "rename" | "renameat" | "renameat2" | "link" | "linkat"
+            | "unlink" | "unlinkat"
+    )
+}
+
+/// Row L3, from one child's shim log: the eviction commit is the first
+/// `Commit` written to the archive in the window that is longer than a sync
+/// marker (64 bytes); its `index_offset` is the last `Index` written before
+/// it. Counts the punches that ran (not the call the fault hit) on the
+/// archive file, before any rename onto the archive (a rebase replaces the
+/// file, and offsets after it are in the new file), whose range starts at or
+/// after that `Index`. Returns `(index_offset, punches, punches after it,
+/// rebased)`, or `None` when the log holds no eviction commit.
+fn fmt_punch(p: Option<(u64, usize, usize, bool)>) -> String {
+    match p {
+        Some((at, punches, after, rebased)) => {
+            format!("index_before_eviction={at} punches={punches} after_index={after} rebased={rebased}")
+        }
+        None => "no eviction commit in the log".to_string(),
+    }
+}
+
+fn punches_after_index(log: &str) -> Option<(u64, usize, usize, bool)> {
+    let lines: Vec<&str> = log.lines().collect();
+    let evict = lines.iter().position(|l| {
+        l.split(' ').nth(2) == Some("(main)") && record_kind(l) == Some(2) && field_num(l, "len=").is_some_and(|n| n > 64)
+    })?;
+    let at = record_index_offset(lines[evict])?;
+    let (mut punches, mut after, mut rebased) = (0, 0, false);
+    for l in &lines[evict..] {
+        if l.contains(" to=(main)") {
+            rebased = true;
+            break;
+        }
+        let acted = l.ends_with(" KILL") || l.ends_with(" EIO") || l.contains(" SHORT=");
+        if l.split(' ').nth(1) == Some("fallocate") && l.contains("PUNCH_HOLE") && l.split(' ').nth(2) == Some("(main)") && !acted {
+            punches += 1;
+            if field_num(l, "off=").is_some_and(|o| o >= 0 && o as u64 >= at) {
+                after += 1;
+            }
+        }
+    }
+    Some((at, punches, after, rebased))
+}
+
 /// Refuse a v6-only scenario unless an archive this build creates sniffs as
 /// `Stamped { version: 6 }`.
 fn require_v6(scenario: &str, dir: &Path) {
@@ -1387,11 +1548,16 @@ fn require_v6(scenario: &str, dir: &Path) {
 }
 
 /// `convert`'s input: a finished v5 archive, made once by a child with
-/// DENDRO_FORMAT=5, and the ticks it acknowledged.
+/// DENDRO_FORMAT=5, and the ticks it acknowledged. With `CRASHPROBE_V5_BIN`
+/// set, the child is that binary instead: this probe built against a v5
+/// dendro (the commit before the v6 stages, 3dc5c1b), for a v6 build that
+/// cannot write v5.
 fn convert_template(dir: &Path) -> (PathBuf, BTreeSet<i64>) {
     let template = dir.join("convert-template.dendro");
     remove(&template);
-    let exe = std::env::current_exe().expect("exe");
+    let exe = std::env::var_os("CRASHPROBE_V5_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_exe().expect("exe"));
     let out = Command::new(exe)
         .arg("convert-setup")
         .arg(&template)
@@ -1484,6 +1650,9 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
         Some(p) => p.split(',').map(|s| s.parse().unwrap()).collect(),
         None if env.trace_only => vec![],
         None => {
+            // Gate 1's rule: calls 1 to 20, 60 more spread over the rest,
+            // every sync, truncate (`fallocate` included) and name call with
+            // the call before and after it, and the control after the last.
             let max = 80u64;
             if k < max || env.every {
                 (1..=k + 1).collect()
@@ -1492,30 +1661,52 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
                 for i in 0..(max - 20) {
                     v.insert(21 + i * (k - 20) / (max - 20));
                 }
+                for l in calls.lines() {
+                    if is_bracketed_op(l) {
+                        if let Some(n) = l.split(' ').next().and_then(|n| n.parse::<u64>().ok()) {
+                            v.extend([n.saturating_sub(1).max(1), n, n + 1]);
+                        }
+                    }
+                }
                 v.insert(k + 1);
-                v.into_iter().collect()
+                v.into_iter().filter(|n| *n <= k + 1).collect()
             }
         }
     };
-    let mut pass = 0;
-    let mut fail = 0;
-    let mut torn_points = 0;
-    for n in ns {
+    // CRASHPROBE_PLAN=1: report the points the sweep would run, and stop.
+    if std::env::var_os("CRASHPROBE_PLAN").is_some() {
+        let ops: BTreeMap<&str, usize> = calls.lines().fold(BTreeMap::new(), |mut m, l| {
+            *m.entry(l.split(' ').nth(1).unwrap_or("?")).or_default() += 1;
+            m
+        });
+        println!("PLAN scenario={scenario} mode={mode} counted_calls={k} points={} ops={ops:?}", ns.len());
+        return;
+    }
+    // Row L3: what the trace's punches were (reported; the requirement is
+    // judged on the kill points below).
+    if scenario == "punch" {
+        println!("TRACE_PUNCH {}", fmt_punch(punches_after_index(&calls)));
+    }
+    let workers: usize = std::env::var("CRASHPROBE_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let tally = std::sync::Mutex::new((0usize, 0usize, 0usize, 0usize, 0usize));
+    let run_point = |n: u64| {
         let path = dir.join(format!("{scenario}-{n}.dendro"));
         let log = dir.join(format!("{scenario}-{n}.log"));
         prepare(&path);
         let _ = std::fs::remove_file(&log);
         let o = run_child(scenario, &path, shim, n, &log);
-        let at_call = std::fs::read_to_string(&log)
-            .unwrap_or_default()
+        let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+        let at_call = log_text
             .lines()
             .find(|l| l.ends_with(" KILL") || l.ends_with(" EIO") || l.contains(" SHORT="))
             .unwrap_or("(not reached)")
             .to_string();
         let torn = if at_call.contains(" SHORT=") { torn_final(&path, &at_call) } else { "n/a".to_string() };
-        if torn.starts_with("yes") {
-            torn_points += 1;
-        }
+        let torn_yes = torn.starts_with("yes");
+        // Row L2: the torn final write is an `Index` record.
+        let torn_index = torn_yes && record_kind(&at_call) == Some(3);
+        let punch = (scenario == "punch").then(|| punches_after_index(&log_text));
         if std::env::var("CRASHPROBE_MUTATE").as_deref() == Ok("drop-wal") {
             // The checker's own mutation test: lose the sidecar after the
             // kill, as finding 1 does, and expect missing rows.
@@ -1533,23 +1724,51 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
             ok &= vok;
             line = format!("{v} {line}");
         }
-        if ok { pass += 1 } else { fail += 1 }
-        println!(
-            "RUN scenario={scenario} mode={mode} n={n} ok={ok} killed={} fault=[{at_call}] torn_final_write=[{torn}] child={:?} {line}",
-            o.signalled, o.lines
-        );
+        let kind = record_kind(&at_call).map_or(String::new(), |k| format!(" fault_record_kind={k}"));
+        let punch_line = punch.map_or(String::new(), |p| format!(" punch=[{}]", fmt_punch(p)));
+        {
+            let mut t = tally.lock().unwrap();
+            if ok { t.0 += 1 } else { t.1 += 1 }
+            t.2 += torn_yes as usize;
+            t.3 += torn_index as usize;
+            t.4 += punch.flatten().is_some_and(|(_, _, after, _)| after > 0) as usize;
+            println!(
+                "RUN scenario={scenario} mode={mode} n={n} ok={ok} killed={} fault=[{at_call}]{kind} torn_final_write=[{torn}]{punch_line} child={:?} {line}",
+                o.signalled, o.lines
+            );
+        }
         // Keep failures for inspection; remove passes to bound disk use.
         if ok {
             remove(&path);
+            let _ = std::fs::remove_file(&log);
         }
-    }
+    };
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&n) = ns.get(i) else { break };
+                run_point(n);
+            });
+        }
+    });
+    let (mut pass, mut fail, torn_points, torn_index_points, l3_points) = tally.into_inner().unwrap();
     if env.trace_only && points.is_none() {
         // The trace run is the test: count it.
         if trace_failed { fail += 1 } else { pass += 1 }
         trace_failed = false;
     }
+    // The scenario's requirement on the sweep as a whole: L2 needs a `short`
+    // point that left a torn final `Index`; L3 needs a point (or the trace)
+    // at which a punch ran after the last `Index` written before the
+    // eviction commit.
+    let requirement = match (scenario, mode.as_str()) {
+        ("index", "short") => format!(" requirement=[{} torn_final_index={torn_index_points}]", if torn_index_points > 0 { "ok" } else { "FAILED" }),
+        ("punch", _) => format!(" requirement=[{} punch_after_index_points={l3_points}]", if l3_points > 0 { "ok" } else { "FAILED" }),
+        _ => String::new(),
+    };
     println!(
-        "SUMMARY scenario={scenario} mode={mode} pass={pass} fail={fail} torn_final_writes={torn_points}{}",
+        "SUMMARY scenario={scenario} mode={mode} pass={pass} fail={fail} torn_final_writes={torn_points} torn_final_index={torn_index_points}{requirement}{}",
         if trace_failed { " trace_check=FAILED" } else { "" }
     );
 }
