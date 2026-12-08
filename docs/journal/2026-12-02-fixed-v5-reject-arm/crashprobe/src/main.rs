@@ -1896,6 +1896,8 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
     // at which a punch ran after the last `Index` written before the
     // eviction commit.
     let requirement = match (scenario, mode.as_str()) {
+        // Both are read from the shim's log; without it there is nothing to judge.
+        ("index", "short") | ("punch", _) if !shim.exists() => " requirement=[n/a without the shim]".to_string(),
         ("index", "short") => format!(" requirement=[{} torn_final_index={torn_index_points}]", if torn_index_points > 0 { "ok" } else { "FAILED" }),
         ("punch", _) => format!(" requirement=[{} punch_after_index_points={l3_points}]", if l3_points > 0 { "ok" } else { "FAILED" }),
         _ => String::new(),
