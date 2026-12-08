@@ -28,8 +28,14 @@ nproc
 df -h /
 
 echo "== packages"
-apt-get update -qq >/dev/null 2>&1
-apt-get install -y -qq build-essential xfsprogs curl git >/dev/null 2>&1 || { echo "APT FAILED"; exit 1; }
+# Retried: on a freshly booted host the package lock may be held for a while.
+apt_ok=0
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  apt-get update -qq >/dev/null 2>&1
+  apt-get install -y -qq build-essential xfsprogs curl git >/dev/null 2>&1 && { apt_ok=1; break; }
+  sleep 20
+done
+[ "$apt_ok" = 1 ] || { echo "APT FAILED"; exit 1; }
 if ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
   curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal >/dev/null 2>&1 || { echo "RUSTUP FAILED"; exit 1; }
 fi
