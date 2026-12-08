@@ -146,14 +146,29 @@ impl ReadOnly {
         run(
             "hdiutil",
             &[
-                "create", "-quiet", "-srcfolder", p(src), "-format", "UDRO", "-fs", "APFS",
+                "create",
+                "-quiet",
+                "-srcfolder",
+                p(src),
+                "-format",
+                "UDRO",
+                "-fs",
+                "APFS",
                 p(&image),
             ],
         );
         std::fs::create_dir_all(at).unwrap();
         run(
             "hdiutil",
-            &["attach", "-quiet", "-readonly", "-nobrowse", "-mountpoint", p(at), p(&image)],
+            &[
+                "attach",
+                "-quiet",
+                "-readonly",
+                "-nobrowse",
+                "-mountpoint",
+                p(at),
+                p(&image),
+            ],
         );
         ReadOnly {
             at: at.into(),
@@ -280,8 +295,15 @@ fn a_v5_archive_through_a_read_only_bind_mount_is_read_and_held() {
     for read in [&through, &link] {
         let got = while_reading(read, || {
             let hold = helper_hold(&path);
-            assert_ne!(hold, "READY", "{read:?}: the helper's Writer::open was admitted");
-            assert_eq!(convert_open(&path), "INUSE", "{read:?}: the in-place conversion");
+            assert_ne!(
+                hold, "READY",
+                "{read:?}: the helper's Writer::open was admitted"
+            );
+            assert_eq!(
+                convert_open(&path),
+                "INUSE",
+                "{read:?}: the in-place conversion"
+            );
         });
         assert_eq!(got, want, "{read:?}");
     }
