@@ -1105,8 +1105,21 @@ fn check(scenario: &str, path: &Path, acks: &BTreeSet<i64>, cutoff: i64, lines: 
     // Its tick must read back: a next writer that appended after a torn tail
     // without truncating it would leave its record where no read reaches
     // (row C2's mutation).
+    // An `flock` is shared with a child that another sweep worker forks
+    // while this worker holds the lock, until the child execs (FORMAT-v6
+    // §8.1), so the open can meet a transient `InUse`. Retry it for up to
+    // a second and report the retries; a lock still held after that fails.
+    let mut inuse_retries = 0usize;
     let next = (|| -> dendro::Result<()> {
-        let mut archive = Writer::open(path, Box::new(Rows))?;
+        let mut archive = loop {
+            match Writer::open(path, Box::new(Rows)) {
+                Err(e) if variant(&e) == "InUse" && inuse_retries < 50 => {
+                    inuse_retries += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                r => break r?,
+            }
+        };
         let mut w = archive.add_source(seed("next"))?;
         w.wal(tick(1))?;
         w.sync()?;
@@ -1123,6 +1136,9 @@ fn check(scenario: &str, path: &Path, acks: &BTreeSet<i64>, cutoff: i64, lines: 
         }
         Ok(())
     })();
+    if inuse_retries > 0 {
+        notes.push(format!("next writer retried InUse {inuse_retries} time(s)"));
+    }
     let next = match next {
         Ok(()) => "ok".to_string(),
         Err(e) => {
