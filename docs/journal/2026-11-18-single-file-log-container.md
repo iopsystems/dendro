@@ -871,7 +871,8 @@ rows fail, with the counts below.
   080d488 retries that open for up to a second and records the retries in
   `notes`. The `index` sweep at 62affef, run before this change, met no
   such point (9,024 of 9,024 in each mode on both filesystems); `index`
-  and `create` were run again at 080d488.
+  and `create` were run again at 080d488 with the same counts, and no
+  point needed the retry.
 
 **Results.** Counts are passing points of all points, per kill mode
 (`kill` / `short`) where the row runs both. A point passes the common
@@ -918,7 +919,7 @@ Experiments, v6 at 62affef unless noted:
 | twouser6 (L7) | 01a256db-686c-71e2-93db-d75fb737ce9f | 01a256db-7236-7177-82b0-cbaf02206ca6 |
 | sweep create (F10) | 01a256db-69d7-7151-62f2-27e127429b41; 01a25701-716f-7101-2b37-f58af26f5c53 at 080d488 | 01a256db-73b8-71e4-9059-7b98d32acfdf; 01a25701-730a-71ce-7f14-8ee32376a0ca at 080d488 |
 | sweep seal (L1) | 01a256db-6a81-7114-4eb9-9802e8ba48c5 | 01a256db-7456-71f2-a32d-ca59b199cb5f |
-| sweep index (L2) | 01a256db-6b28-7130-1d44-ae2609350327 | 01a256db-7502-71d8-1299-ce279ef84c32 |
+| sweep index (L2) | 01a256db-6b28-7130-1d44-ae2609350327; 01a25701-70a2-7116-c0db-c7ea62fa2bd9 at 080d488 | 01a256db-7502-71d8-1299-ce279ef84c32; 01a25701-7238-7159-2e7d-e9d07da5eb92 at 080d488 |
 | sweep punch (L3) | 01a256db-6bdd-7139-ec44-92b6d71edf25 | 01a256db-75a2-7195-b9cd-ce8241a163f1 |
 | sweep rebase (L4) | 01a256db-6c8a-7173-5215-d477fc6e28f6 | 01a256db-7660-711f-175e-cc5883f37d93 |
 | sweep convert (C1 (k)) | 01a256db-6d26-71e2-1834-6f2d576cade6 | 01a256db-7701-7173-9d83-dec30f91648b |
