@@ -818,7 +818,7 @@ impl Subscriber {
     /// dropped a write is an error here.
     pub fn sync(&mut self) -> Result<()> {
         for st in self.sources.values_mut() {
-            st.writer.sync()?;
+            st.writer.barrier()?;
         }
         for (ordinal, st) in &self.sources {
             Self::check_poisoned(*ordinal, st)?;
@@ -849,7 +849,7 @@ impl Subscriber {
         for (ordinal, mut st) in std::mem::take(&mut self.sources) {
             // A write still queued may be the one the writer drops.
             if st.replica {
-                st.writer.sync()?;
+                st.writer.barrier()?;
             }
             if let Err(e) = Self::check_poisoned(ordinal, &st) {
                 stopped.get_or_insert(e);

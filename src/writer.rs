@@ -1717,14 +1717,7 @@ impl SourceWriter {
     /// without a barrier they race the writer. Give this a `cfg`-free home the
     /// moment a real caller needs to see its own last tick.
     pub fn sync(&mut self) -> Result<()> {
-        let (tx, rx) = sync_channel(0);
-        self.send(Msg::Sync(tx))?;
-        // A closed reply channel means the writer exited before it reached this
-        // barrier, which is exactly the case a caller is syncing to find out
-        // about. Discarding it — `let _ = rx.recv()` — made `sync` report
-        // success for work that was never committed, so a failed seal reached
-        // the caller as `Ok(())` and only surfaced on some later send.
-        rx.recv().map_err(|_| take_writer_error(&self.err))?;
+        self.barrier()?;
         // A tick whose commit failed after the retries is dropped and the
         // writer goes on, so the barrier alone would report `Ok` for it: the
         // storage audit's finding 5. The count was raised before the writer
@@ -1740,6 +1733,21 @@ impl SourceWriter {
             )));
         }
         Ok(())
+    }
+
+    /// [`sync`](Self::sync) without its check for dropped ticks: block until
+    /// everything handed off so far has been handled, and return the
+    /// writer's error if it exited. The replication subscriber reports a
+    /// dropped write its own way (a resumed source stops; a fresh one goes on).
+    pub(crate) fn barrier(&mut self) -> Result<()> {
+        let (tx, rx) = sync_channel(0);
+        self.send(Msg::Sync(tx))?;
+        // A closed reply channel means the writer exited before it reached this
+        // barrier, which is exactly the case a caller is syncing to find out
+        // about. Discarding it — `let _ = rx.recv()` — made `sync` report
+        // success for work that was never committed, so a failed seal reached
+        // the caller as `Ok(())` and only surfaced on some later send.
+        rx.recv().map_err(|_| take_writer_error(&self.err))
     }
 
     /// Record this source's final clock offset and mark it complete.
@@ -1772,8 +1780,10 @@ impl SourceWriter {
             clock_offset,
         })?;
         // The handle still holds its sender until this returns, so the writer
-        // cannot exit on the last-handle rule before answering.
-        self.sync()
+        // cannot exit on the last-handle rule before answering. The barrier,
+        // not `sync`: the finalize itself has committed by now, and a drop
+        // before it is the caller's to read from `sync` or `dropped_ticks`.
+        self.barrier()
     }
 
     /// Report a writer that has already failed, on a hand-off that sends

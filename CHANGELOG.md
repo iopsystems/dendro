@@ -85,7 +85,8 @@ cannot reach a failed release any other way.
   returned `Ok` for such a tick, so a caller that took `Ok` as the tick
   being in the file lost it unknowingly (storage audit finding 5). The
   writer goes on after the error and `dropped_ticks` still counts the tick;
-  30 dropped ticks in a row still stop the writer.
+  30 dropped ticks in a row still stop the writer. `SourceWriter::finalize`
+  and the replication `Subscriber`'s `sync` and `finish` do not report it.
 
 ### Fixed
 
