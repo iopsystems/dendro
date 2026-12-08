@@ -1196,14 +1196,12 @@ This build runs all four. `rewrite::compact` also requests one after
 merging. It reads "every source is complete and dead" as every source
 complete: a closing handle writes for no source after it.
 
-The two triggers while writing run in the background `Writer` (owner,
-2026-12-07, ahead of the journal entry's implementation scope, which had
-deferred them until after both gates). The writer thread checks them
-before it takes each message from its channel, so a rebase never falls
-inside a commit, a seal or a retention pass. "Live bytes" is §10.7's
-`live_bytes`; "punching is unavailable" means this handle has had a punch
-refused (§10.3), and the handle that a rebase opens starts punching again
-and is refused again. Its decisions:
+The two triggers while writing run in the background `Writer`. The
+writer thread checks them before it takes each message from its channel,
+so a rebase never falls inside a commit, a seal or a retention pass.
+"Live bytes" is §10.7's `live_bytes`; "punching is unavailable" means
+this handle has had a punch refused (§10.3), and the handle that a
+rebase opens starts punching again and is refused again. Its decisions:
 
 - **On the writer thread, between messages.** It does not overlap
   commits. While it runs, every handle's next send waits on the bound-1
@@ -1254,8 +1252,9 @@ and is refused again. Its decisions:
   (§12.1). "Not live" counts records awaiting an index as well as dead
   ones: with punching refused no punch brings an index forward (§4.3).
 - **The file is replaced.** Each rebase gives the archive a new file
-  (inode) and `file_uuid` at the same path. A caller that checks the
-  archive's identity across a rebase compares `lineage_uuid`.
+  (inode) and `file_uuid` at the same path. `lineage_uuid` stays the
+  same across a rebase, as it does across a plain copy of the file
+  (§11.1).
 - **Observed** in `space_stats` (`rebases`, `rebases_skipped`,
   `last_rebase_skipped`, `punches_refused`), in `Writer::space_stats`, and,
   with `DENDRO_SPACE_STATS=1`, in a line for each attempt with `"rebase"`

@@ -397,10 +397,9 @@ pub const RECLAIM_AT_CLOSE_BUDGET: Duration = Duration::from_secs(2);
 /// While it runs, the writer thread may rebase the archive (FORMAT-v6.md
 /// §10.6): it writes the live content to a new file and renames it over the
 /// path, so the file (inode) at the path and its
-/// [`file_uuid`](crate::archive::Archive::file_uuid) change. A caller that
-/// checks whether a file is still this archive compares
-/// [`lineage_uuid`](crate::archive::Archive::lineage_uuid), which a rebase
-/// keeps.
+/// [`file_uuid`](crate::archive::Archive::file_uuid) change.
+/// [`lineage_uuid`](crate::archive::Archive::lineage_uuid) stays the same
+/// across a rebase, as it does across a plain copy of the file.
 pub struct Writer {
     /// The master sender. Kept only to clone per-source handles from, and
     /// dropped by `join` so the writer's channel can actually close.

@@ -104,6 +104,8 @@ mod imp {
         /// Fail this counted call of the next rebase, counted from its start
         /// (1 is its first).
         rebase_fault: Option<u64>,
+        /// The fault armed by the rebase running now, if it has not fired.
+        rebase_armed: Option<Fault>,
     }
 
     /// The hook. Clones share one counter.
@@ -133,6 +135,7 @@ mod imp {
                 wall_ns: None,
                 refuse_punches: false,
                 rebase_fault: None,
+                rebase_armed: None,
             })))
         }
 
@@ -150,7 +153,10 @@ mod imp {
             let mut s = self.0.lock().expect("fault state");
             if fault.is_some() {
                 s.fired = false;
+            } else {
+                s.rebase_fault = None;
             }
+            s.rebase_armed = None;
             s.fault = fault;
         }
 
@@ -221,13 +227,29 @@ mod imp {
         }
 
         /// Called by a rebase before its first counted call: arms the fault
-        /// set by [`fail_in_next_rebase`](Self::fail_in_next_rebase).
+        /// set by [`fail_in_next_rebase`](Self::fail_in_next_rebase), in
+        /// place of any fault armed before.
         pub(crate) fn rebase_started(&self) {
             let mut s = self.0.lock().expect("fault state");
             if let Some(n) = s.rebase_fault.take() {
-                let at = s.calls.len() as u64 + n;
-                s.fault = Some(Fault::Fail { at });
+                let fault = Fault::Fail {
+                    at: s.calls.len() as u64 + n,
+                };
+                s.fault = Some(fault);
                 s.fired = false;
+                s.rebase_armed = Some(fault);
+            }
+        }
+
+        /// Called when a rebase stops, before its rename or after it:
+        /// disarms the fault [`rebase_started`](Self::rebase_started) armed
+        /// if the rebase made fewer calls than it counted, so no call after
+        /// the rebase takes it.
+        pub(crate) fn rebase_ended(&self) {
+            let mut s = self.0.lock().expect("fault state");
+            let armed = s.rebase_armed.take();
+            if armed.is_some() && !s.fired && s.fault == armed {
+                s.fault = None;
             }
         }
 
@@ -300,6 +322,9 @@ mod imp {
 
         #[inline(always)]
         pub(crate) fn rebase_started(&self) {}
+
+        #[inline(always)]
+        pub(crate) fn rebase_ended(&self) {}
 
         #[inline(always)]
         pub(crate) fn synced_dir(&self, _path: &std::path::Path) {}

@@ -166,7 +166,11 @@ impl WritingRebase {
     /// A rebase was skipped at `now`: wait longer before the next try.
     fn skipped(&mut self, now: Instant) {
         self.skips = self.skips.saturating_add(1);
-        self.retry_at = Some(now + Self::wait_after(&self.limits, self.skips));
+        // A wait too long to add (`Duration::MAX`) means no retry this run.
+        self.retry_at = Some(
+            now.checked_add(Self::wait_after(&self.limits, self.skips))
+                .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 24 * 3600)),
+        );
     }
 
     /// A rebase ran: the next may run as soon as a trigger holds.
@@ -294,7 +298,10 @@ impl ArchiveMut {
         let path = rebase_target(&path, &held)?;
         // Read only on a file: `Instant::now` panics on wasm32-unknown-unknown.
         let started = Instant::now();
-        let mut nw = LogWriter::create_rebase(&path, &header, faults.clone())?;
+        let mut nw =
+            LogWriter::create_rebase(&path, &header, faults.clone()).inspect_err(|_| {
+                faults.rebase_ended();
+            })?;
         nw.set_deadline(deadline);
         let written = dense::copy(&self.db, &mut nw).and_then(|()| {
             nw.set_deadline(None);
@@ -305,6 +312,7 @@ impl ArchiveMut {
             // Not yet renamed: the archive is as it was. A crash fault
             // refuses the removal, as a kill would leave the file.
             let _ = sys::remove(&rebase_path(&path), &faults);
+            faults.rebase_ended();
             return Err(written.err().unwrap_or_else(|| {
                 Error::Message(format!("{}: the rebase did not rename", path.display()))
             }));
@@ -328,6 +336,7 @@ impl ArchiveMut {
                 // `Superseded`; its readers move when they see the path name
                 // another file (§12.1).
                 let _ = old.supersede(&new_uuid);
+                faults.rebase_ended();
                 Ok(RebaseRun {
                     live_bytes,
                     copied_bytes,
@@ -341,7 +350,10 @@ impl ArchiveMut {
             // handle writes the new file, whose next append syncs the
             // directory again; readers of the old file move when they see
             // the path name another file (§12.1).
-            Err(e) => Err(e),
+            Err(e) => {
+                faults.rebase_ended();
+                Err(e)
+            }
         }
     }
 
@@ -368,11 +380,12 @@ impl ArchiveMut {
     /// no trigger holds or a skipped rebase's wait has not passed.
     ///
     /// A failure before the rename is counted in `rebases_skipped` and
-    /// `last_rebase_skipped` and starts the wait of
-    /// [`RebaseWhileWriting::retry_after`]; one after it (the directory
-    /// sync) is counted in `rebases` only, as for any rebase. Neither is
-    /// returned as an error: the archive's committed content is unchanged
-    /// either way.
+    /// `last_rebase_skipped` and starts the wait before the next try:
+    /// [`RebaseWhileWriting::retry_after`], doubled for each further skip
+    /// in a row, up to [`RebaseWhileWriting::max_retry_after`]. A failure
+    /// after the rename (the directory sync) is counted in `rebases` only,
+    /// as for any rebase. Neither is returned as an error: the archive's
+    /// committed content is unchanged either way.
     #[cfg_attr(not(feature = "write"), allow(dead_code))]
     pub(crate) fn rebase_while_writing_if_due(&mut self) -> Option<(&'static str, Result<()>)> {
         if self

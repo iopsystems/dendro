@@ -47,17 +47,17 @@ cannot reach a failed release any other way.
   directory cannot be synced, as after any rebase. The copy stops at a
   5 s deadline; the sync and rename after it have none, and a rebase that
   starts just before SIGTERM delays the shutdown seals by up to 5 s plus
-  those steps. A
-  rebase that fails before its rename, or passes its deadline, is counted
-  in `rebases_skipped` with a reason starting "while writing"; the next
-  try waits 60 s, doubling with each further skip in a row up to 1 h. A
-  copy that never finishes in 5 s therefore stalls appends for about 5 s,
-  and writes and deletes up to 256 MiB, once an hour. With
+  those steps. A rebase that fails before its rename, or passes its
+  deadline, is counted in `rebases_skipped` with a reason starting "while
+  writing"; the next try waits 60 s, doubling with each further skip in a
+  row up to 1 h. A copy that never finishes in 5 s therefore stalls
+  appends for about 5 s, and writes and deletes up to 256 MiB, six times
+  in the first hour and about once an hour after that. With
   `DENDRO_SPACE_STATS=1` each attempt appends a line with `rebase` and
   `rebase_trigger` (`apparent` or `unpunched`). The file (inode) at the
-  path changes at each rebase; compare `Archive::lineage_uuid` to check
-  identity. While a rebase runs, its temporary file adds up to the live
-  bytes to disk use.
+  path changes at each rebase. `Archive::lineage_uuid` stays the same
+  across a rebase, as it does across a plain copy of the file. While a
+  rebase runs, its temporary file adds up to the live bytes to disk use.
 - `Writer::space_stats`, the archive's `SpaceStats` from the writer
   thread.
 - Behind `test-support`: `archive::RebaseWhileWriting` and

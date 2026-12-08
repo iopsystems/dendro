@@ -418,9 +418,10 @@ fn a_rebase_while_writing_past_its_deadline_is_skipped() {
 }
 
 /// §10.6: while a rebase keeps being skipped, each skip in a row doubles
-/// the wait before the next try. With a 250 ms first wait, the tries in
-/// the 3 s after the first come at about 0.25, 0.75 and 1.75 s; without
-/// the doubling there would be about twelve.
+/// the wait before the next try. With a 250 ms first wait, the tries come
+/// at about 0, 0.25, 0.75 and 1.75 s, four in all, and the next at 3.75 s;
+/// 2 to 5 leaves room for a loaded runner. Without the doubling there are
+/// about thirteen.
 #[test]
 fn skipped_rebases_while_writing_back_off() {
     let dir = tempfile::tempdir().unwrap();
@@ -455,4 +456,45 @@ fn skipped_rebases_while_writing_back_off() {
     assert_eq!(s.dropped_ticks(), 0);
     drop(s);
     w.join().unwrap();
+}
+
+/// `Faults::fail_in_next_rebase` counts from the rebase's start. A rebase
+/// that stops before the counted call (here at its deadline, after the
+/// header write) disarms it, so no commit after the rebase fails.
+#[test]
+fn a_rebase_fault_past_the_rebases_last_call_fails_nothing_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f.dendro");
+    let limits = RebaseWhileWriting {
+        min_apparent: 1 << 20,
+        live_factor: 4,
+        min_unpunched: u64::MAX,
+        budget: Duration::ZERO,
+        retry_after: Duration::from_secs(3600),
+        ..RebaseWhileWriting::default()
+    };
+    let faults = Faults::new();
+    let (mut w, mut s) = rolling(&path, &faults, never());
+    let id = s.source_id();
+    let mut ts = fill_to_trigger(&mut w, &mut s, &limits);
+    const N: u64 = 5;
+    faults.fail_in_next_rebase(N);
+    let before = faults.calls();
+    w.set_rebase_while_writing(limits).unwrap();
+    for _ in 0..4 {
+        ts = round(&mut s, ts);
+    }
+    let st = w.space_stats().unwrap();
+    assert_eq!(st.rebases_skipped, 1, "{st:?}");
+    // The rounds after the rebase made calls past the one the fault named.
+    assert!(
+        faults.calls() > before + 2 * N,
+        "{}",
+        faults.calls() - before
+    );
+    assert!(!faults.fired());
+    assert_eq!(s.dropped_ticks(), 0);
+    drop(s);
+    w.join().unwrap();
+    assert_window(&held(&path, id), ts);
 }
