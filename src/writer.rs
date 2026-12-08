@@ -1694,18 +1694,20 @@ impl SourceWriter {
     /// was created (its commit failed after the writer's retries;
     /// [`dropped_ticks`](Self::dropped_ticks) counts it). So an `Ok` means
     /// no tick of this source sent since then was dropped for a failed
-    /// commit. Rows dropped
-    /// as out of order are counted by
+    /// commit. A tick sent from another thread while `sync` runs may be
+    /// reported by this `sync` instead of the next. Rows dropped as out of
+    /// order are counted by
     /// [`dropped_out_of_order`](Self::dropped_out_of_order) and do not make
     /// `sync` an error. Caller rows and clock offsets whose commit failed
     /// after the retries are not reported here either. The writer goes on
-    /// after [`Error::DroppedTicks`]. 30 failed commits in a row (ticks,
-    /// caller rows or clock offsets) stop the writer, and then this returns
-    /// the writer's error.
+    /// after [`Error::DroppedTicks`]. 30 failures in a row of commits (ticks,
+    /// caller rows or clock offsets) or of caller-row floor reads stop the
+    /// writer, and then this returns the writer's error.
     ///
     /// The append hand-offs queue work and return immediately, so a caller
-    /// that opens a second handle on the file right after one, for a status
-    /// report or a dump, can see the state from before its own last call.
+    /// that opens a second handle on the file right after a hand-off, for a
+    /// status report or a dump, can see the state from before its own last
+    /// call.
     /// `sync` waits until the writer has handled every message sent before
     /// it: the channel is FIFO and the writer is single-threaded, so the
     /// reply is sent only after every earlier message, including other
@@ -1836,7 +1838,8 @@ const RETRY_BACKOFF: [Duration; 3] = [
     Duration::from_millis(250),
 ];
 
-/// How many consecutive ticks the writer may drop before it stops. A lock or
+/// How many consecutive failed commits (ticks, caller rows or clock offsets)
+/// the writer allows before it stops. A lock or
 /// a full disk that clears within a few seconds costs those ticks and nothing
 /// else; one that does not clear is a failure the caller must hear about
 /// rather than an archive that holds nothing without reporting it. A writer that swallows
@@ -1995,17 +1998,19 @@ impl WriterHealth {
         }
     }
 
-    /// A tick was dropped after retries. `Err` once that has happened
+    /// A commit (a tick, caller rows or a clock offset) or a caller-row
+    /// floor read failed after retries. `Err` once that has happened
     /// [`MAX_CONSECUTIVE_DROPPED_TICKS`] times in a row.
     fn dropped(&mut self, e: Error) -> Result<()> {
         self.consecutive_dropped += 1;
         warn!(
-            "a tick was dropped after retries ({e}); {} consecutive",
+            "a commit failed after retries ({e}); {} consecutive",
             self.consecutive_dropped
         );
         if self.consecutive_dropped >= MAX_CONSECUTIVE_DROPPED_TICKS {
             return Err(Error::Message(format!(
-                "the archive writer dropped {} consecutive ticks; last error: {e}",
+                "the archive writer had {} consecutive failed commits (ticks, caller rows \
+                 or clock offsets); last error: {e}",
                 self.consecutive_dropped
             )));
         }

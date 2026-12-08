@@ -807,8 +807,13 @@ as written;
 
 **What ran.** The library at 62affef: `main` at bb6d963 plus this entry's
 two fixes. Commits after it change the probe, `run.sh` and
-`tests/read_only_mount.rs` (a hang in the test, below), and docs only in
-`src/` (rustdoc), CHANGELOG.md and FORMAT-v6.md. Linux runs are
+`tests/read_only_mount.rs` (a hang in the test, below), rustdoc,
+CHANGELOG.md, README.md and FORMAT-v6.md. 6951080 and the commits after it
+also change the error `SourceWriter::sync` returns for a dropped tick
+(`Error::DroppedTicks` instead of `Error::Message`), the writer's text for
+its consecutive-failure stop, and the test of the dropped-tick `sync`; the
+`L6-sync` mutation, rebuilt on that code, is red at `writer_policy.rs:181`
+on macOS. Linux runs are
 experiments on the iop SystemsLab instance, context
 01a2567c-fbf2-70a3-9c81-454703d3035d, tag `ec2-c7i-xlarge`, ext4 and xfs
 each made fresh on an 8 GiB loop device. Each job builds the probe from a

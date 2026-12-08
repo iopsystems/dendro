@@ -237,7 +237,7 @@ pub enum Error {
         what: String,
     },
 
-    /// [`SourceWriter::sync`](crate::SourceWriter::sync) returns it when
+    /// [`SourceWriter::sync`](crate::writer::SourceWriter::sync) returns it when
     /// `count` ticks of the source were dropped since the previous `sync` on
     /// that handle, or since the handle was created: each tick's commit
     /// failed after the writer's retries, and the tick is not in the file.

@@ -65,6 +65,9 @@ cannot reach a failed release any other way.
   and retry waits of the rebase while writing, `Faults::refuse_punches`,
   which reports every punch as refused, and `Faults::fail_in_next_rebase`,
   which fails a call of the next rebase.
+- `Error::DroppedTicks { source_id, count }`, returned by
+  `SourceWriter::sync` for ticks of its source dropped after their commit
+  failed. `Error::is_retryable` is false for it.
 
 ### Changed
 
@@ -89,7 +92,8 @@ cannot reach a failed release any other way.
   failed commits in a row (ticks, caller rows or clock offsets) still stop
   the writer. `SourceWriter::finalize`
   does not report it. The replication `Subscriber`'s `sync` and `finish`
-  report it only for a resumed subscriber, as before.
+  report it, as an `Error::Message` naming the source, only for a resumed
+  subscriber, as before.
 
 ### Fixed
 

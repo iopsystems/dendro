@@ -1919,8 +1919,8 @@ which §15 case (m) tests:
   default). A `-wal` rewritten in place with its size and first 32 bytes
   unchanged and its mtime restored (by `touch -r`, or by `cp -p` or
   `rsync -t --inplace` onto the existing `-wal`) can hit, because a
-  sidecar's `st_ctime` is not in the key. Such a hit returns what the path held earlier: an earlier
-  commit, or a file since replaced.
+  sidecar's `st_ctime` is not in the key. Such a hit returns what the
+  path held earlier: an earlier commit, or a file since replaced.
 - The key is the file's `(st_dev, st_ino)`; the size, `st_mtime` and
   `st_ctime` in nanoseconds of the file; the size and `st_mtime` of
   `<resolved>-wal` and `<resolved>-journal` (not their `st_ctime`: SQLite
