@@ -88,20 +88,24 @@ cannot reach a failed release any other way.
   whole buffer")`. It now leaves that commit out. A refresh that measured
   the file before such a truncate failed the same way; it now opens the
   file again. Present in 0.9.0-alpha.1.
-- On a filesystem whose directory `fsync` fails with `EINVAL` or `ENOTSUP`
-  (some network and FUSE filesystems), an archive became unwritable after
-  its first rebase: every append and every writer open of the rebased file
-  failed, and since the background `Writer` rebases while writing this
-  could happen mid-recording. Those errors are now treated as the
-  filesystem not syncing directories, as `PermissionDenied` on opening the
-  directory already was. Present in 0.9.0-alpha.1.
+- On a filesystem whose directory `fsync` fails with `EINVAL`, `ENOTSUP`
+  or `EOPNOTSUPP` (some network and FUSE filesystems),
+  `ArchiveMut::create`, an in-place conversion, `copy_forward` and
+  `snapshot_into` returned that error after their rename, and every
+  append after a rebase and every writer open of a rebased file failed.
+  Those errors are now treated as the filesystem not syncing directories,
+  as `PermissionDenied` on opening the directory already was. Present in
+  0.9.0-alpha.1.
 - `Archive::open` or `ArchiveMut::open` of a v6 file that a v4 or v5 file
   replaced between the open's sniff and its open, while another thread's
   `Archive::open` was converting that v4 or v5 file, closed a descriptor on
   it and so released that conversion's SQLite lock, letting another
   process convert the file in place under it. The open now reads the
   header through the in-process registry's descriptor and keeps a
-  descriptor only on a v6 file. Present in 0.9.0-alpha.1.
+  descriptor only on a v6 file. This narrows the window without closing
+  it: a rename over the path between the registry's `stat` of it and an
+  open, including a writer open's second open of the path, is not covered
+  (FORMAT-v6.md §14.3). Present in 0.9.0-alpha.1.
 - Corrections to the 0.9.0-alpha.1 notes:
   - `ArchivePublisher` ships the commits a reader takes as synced, which
     are not always the commits whose writer sync returned success
@@ -117,8 +121,8 @@ cannot reach a failed release any other way.
     after it puts bytes there.
   - `SpaceStats` also has `wal_record_bytes`, `oldest_wal_record_ts`,
     `last_commit_punchable_increase` and `block_size`.
-  - A writer killed during a rebase leaves `<path>.dendro-rebase`, as large
-    as the archive's live bytes (at most 256 MiB for a rebase while writing
+  - A writer killed during a rebase leaves `<path>.dendro-rebase`, up to
+    the archive's live bytes (at most 256 MiB for a rebase while writing
     and at close). Only a later writer's open, or a later rebase, removes
     it, so beside a finished archive that no writer opens again it stays.
 

@@ -260,8 +260,9 @@ The test is what a reader can check, and it can take a commit whose sync
 did not return success:
 - A commit's sync fails (`EIO`) and the truncate that would remove it
   fails too. The writer reports the commit as failed and retries the
-  truncate before its next append. If it is closed or killed first, the
-  next writer to open the file syncs it, finds the commit is the last
+  truncate before its next append. If it is killed first, or its close
+  fails because the retried truncate fails again, the next writer to open
+  the file syncs it, finds the commit is the last
   record, and writes its marker. The commit is then durable and ships to
   publishers, although its caller was told it failed.
 - After a power loss, a truncate that was not made durable can leave the
@@ -1514,7 +1515,8 @@ each refresh of that reader, and each publisher call on it, costs more
 than the `fstat` and `stat`: when the path is missing, an `open` that
 fails; when the path names a file that is not an archive, of another
 lineage, or not a successor, an `open` of that file, a read of its
-header, and a `close`.
+header, and a `close`; when the path names a successor that ends in
+`Superseded`, an open of that file from its newest index.
 On platforms without inode numbers (Windows) the comparison is skipped,
 and such a reader moves only on `Superseded`.
 
@@ -1581,7 +1583,8 @@ that blob after a failed write or sync, or punched it. Inside
 A rebase does not change the old file's bytes before its `Superseded`
 record, so a reader still on the old file reads its view's answers there.
 Another archive copied into the held file in place changes its bytes
-too; the refresh that sees it returns `Evicted` (§12.1).
+too; when its `file_uuid` or `generation` differs from the view's, the
+refresh that sees it returns `Evicted` (§12.1).
 
 On a network filesystem a reader should reopen the file and re-check once
 more before reporting `Corrupt` (§8.3); this build does not do that yet.
@@ -2198,9 +2201,10 @@ writer's open removes them (§8.1).
   steps 4 to 8 also release the locks, and nothing in dendro can prevent
   it: the caller's own `std::fs` calls (reading the file for
   `open_bytes`, hashing it), another crate, a second, semver-incompatible
-  dendro linked into the process, or a dendro open whose path is
-  retargeted (a symlink changed) between its `stat` and its open, so that
-  it opens the file under conversion without having counted itself.
+  dendro linked into the process, or a dendro open whose path is renamed
+  over or retargeted (a symlink changed) between its `stat` and its open,
+  so that it opens the file under conversion without having counted
+  itself.
 
 **`open_bytes` of a v4 or v5 image** deserializes it into an in-memory
 SQLite database, as today, copies it forward into an in-memory v6 image,

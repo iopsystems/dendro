@@ -157,9 +157,7 @@ fn a_reader_that_outlived_the_writer_sees_it_finish() {
 /// `ArchiveMut::open`, retried while it is refused with `InUse`. The writer
 /// that wrote the archive closed its descriptor, but a child process that
 /// another test thread is spawning at that moment holds a copy of the
-/// descriptor, and its `flock`, until its exec closes it. On macOS, with
-/// another thread spawning `/usr/bin/true` in a loop, an open right after
-/// `write` was refused 18 times in 600, and 0 times in 600 without it.
+/// descriptor, and its `flock`, until its exec closes it.
 fn open_mut_retrying(path: &Path) -> ArchiveMut {
     for _ in 0..100 {
         match ArchiveMut::open(path) {

@@ -912,8 +912,9 @@ impl LogWriter {
     /// then opens the path again for a descriptor of its own, so that its
     /// `flock` is not shared with a descriptor the registry lends to others.
     /// That descriptor is checked too. When it is not a v6 file, the path
-    /// was renamed over twice within this open, which the registry does not
-    /// cover (FORMAT-v6.md §14.3).
+    /// was renamed over between the two opens. Closing it releases the
+    /// locks of a conversion of that file in this process, which the
+    /// registry does not prevent (FORMAT-v6.md §14.3).
     pub(crate) fn open_counted(
         path: &Path,
         faults: Faults,

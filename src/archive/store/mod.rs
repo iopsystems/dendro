@@ -397,7 +397,7 @@ fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
 /// the frame: a length read before it can belong to a longer record the
 /// writer has since truncated and replaced. A commit whose sync failed is
 /// taken as synced when its truncate failed too and a later writer open
-/// wrote its marker, and after a power loss undid a truncate
+/// wrote its marker, or when a power loss undid a truncate
 /// (FORMAT-v6.md §2.4).
 ///
 /// An image in memory holds nothing back: no writer syncs it, and a
@@ -791,7 +791,9 @@ impl Archive {
     /// before appending `Superseded` to the old one (FORMAT-v6.md §10.6,
     /// §12.1). One `fstat` and one `stat` per refresh; while it is `true`
     /// and the reader stays on its file, each refresh also tries to open
-    /// the path and read its header ([`follow_rebase`](Self::follow_rebase)).
+    /// the path and read its header, and, when the path names a successor
+    /// that ends in `Superseded`, open that file from its newest index
+    /// ([`follow_rebase`](Self::follow_rebase)).
     /// `false` for an
     /// image in memory and a writing handle, when the `fstat` fails or the
     /// `stat` fails other than with `NotFound`, and on platforms where
