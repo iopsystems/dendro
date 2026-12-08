@@ -216,7 +216,7 @@ romount)
   export DENDRO_OLD_FORMAT_HELPER=$HELPER CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
   cd "$DENDRO"
   TMPDIR=/mnt/t/tmp; mkdir -p $TMPDIR && chmod 1777 $TMPDIR; export TMPDIR
-  cargo test -q --all-features --test read_only_mount -- --include-ignored --test-threads=1 2>&1 | tee "$OUT/romount.txt" | grep -E '^test |^test result|panicked|left|right' | head -40
+  timeout 1800 cargo test -q --all-features --test read_only_mount -- --include-ignored --test-threads=1 2>&1 | tee "$OUT/romount.txt" | grep -E '^test |^test result|panicked|left|right' | head -40
   [ "${PIPESTATUS[0]}" = 0 ] || rc=1
   grep -q '^test result: ok. 3 passed' "$OUT/romount.txt" || rc=1
   ;;
@@ -317,7 +317,7 @@ cargo)
   cargo clippy -q --all-targets --all-features -- -D warnings 2>&1 | tail -30
   [ "${PIPESTATUS[0]}" = 0 ] || { echo "CLIPPY FAILED"; rc=1; }
   echo "== cargo test as root, TMPDIR=/mnt/t/tmp"
-  TMPDIR=/mnt/t/tmp cargo test -q --all-features -- --include-ignored 2>&1 | tee "$OUT/cargo-root.txt" | grep -E '^test result|FAILED|panicked|^failures' | sort | uniq -c
+  TMPDIR=/mnt/t/tmp timeout 3600 cargo test -q --all-features -- --include-ignored 2>&1 | tee "$OUT/cargo-root.txt" | grep -E '^test result|FAILED|panicked|^failures' | sort | uniq -c
   [ "${PIPESTATUS[0]}" = 0 ] || rc=1
   echo "== cargo test as an unprivileged user"
   useradd -m tester 2>/dev/null

@@ -25,7 +25,8 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Barrier};
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
 
 use dendro::archive::test_hooks::{self, Point};
 use dendro::archive::Archive;
@@ -235,24 +236,46 @@ fn helper_hold(path: &Path) -> String {
 
 /// Opens `read` with `Archive::open` in a thread paused after its first
 /// segment, runs `during` while it is paused, then lets it finish and
-/// returns its row counts.
+/// returns its row counts. The conversion cache is cleared first: an
+/// earlier open of the same file would otherwise be a cache hit, which
+/// copies nothing and never reaches the hook. A reader that does not reach
+/// the hook within 60 s fails the test rather than leaving it waiting.
 fn while_reading(read: &Path, during: impl FnOnce()) -> BTreeSet<String> {
+    dendro::archive::clear_conversion_cache();
     let key = std::fs::canonicalize(read).unwrap();
-    let paused = Arc::new(Barrier::new(2));
-    let resume = Arc::new(Barrier::new(2));
-    let (p1, r1) = (paused.clone(), resume.clone());
+    let (paused_tx, paused_rx) = mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let paused_tx = Mutex::new(paused_tx);
+    let resume_rx = Mutex::new(resume_rx);
     test_hooks::set(Point::AfterFirstSegment, &key, move |_: &Path| {
-        p1.wait();
-        r1.wait();
+        let _ = paused_tx.lock().unwrap().send(());
+        let _ = resume_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(120));
     });
     let path = read.to_path_buf();
     let reader = std::thread::spawn(move || row_counts(&Archive::open(&path).unwrap()));
-    paused.wait();
-    during();
-    resume.wait();
-    let got = reader.join().unwrap();
+    if paused_rx.recv_timeout(Duration::from_secs(60)).is_err() {
+        test_hooks::clear(&key);
+        let how = if reader.is_finished() {
+            match reader.join() {
+                Ok(_) => "returned without converting".to_string(),
+                Err(_) => "panicked".to_string(),
+            }
+        } else {
+            "is still running after 60 s".to_string()
+        };
+        panic!("{read:?}: the paused Archive::open never reached its first segment; it {how}");
+    }
+    let during = std::panic::catch_unwind(std::panic::AssertUnwindSafe(during));
+    let _ = resume_tx.send(());
+    let got = reader.join();
     test_hooks::clear(&key);
-    got
+    if let Err(p) = during {
+        std::panic::resume_unwind(p);
+    }
+    got.unwrap()
 }
 
 /// Finding 2 (e), Linux: a finished v5 archive (with its `-lock`) seen
