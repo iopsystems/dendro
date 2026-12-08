@@ -38,8 +38,12 @@ $G/prepare.sh /tmp/job/src /tmp/job/dendro-git || { echo PREPARE FAILED; exit 0;
 install -m 0755 $G/bench/target/release/gate2bench /tmp/job/bin/ || { echo BENCH BUILD FAILED; exit 0; }
 rm -rf $G/bench/target
 # LTO off and 16 codegen units, for build time; both arms are built alike.
-export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-G2_REZOLUS=1 $G/query-build.sh /tmp/job/rezolus /tmp/job/bin 2>&1 | grep -v '^warning\|^ *|\|^ *=\|^$' | tail -30
+# No debuginfo: with it the target directory outgrows the root filesystem.
+export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_DEBUG=0
+df -h / /tmp
+G2_REZOLUS=1 $G/query-build.sh /tmp/job/rezolus /tmp/job/bin > /tmp/job/rz-build.log 2>&1
+grep -E "^error|LLVM ERROR|No space|^dendro v" /tmp/job/rz-build.log | head -20; tail -5 /tmp/job/rz-build.log
+df -h /
 rm -rf /tmp/job/rezolus/target
 cc -O2 -pthread -o /tmp/job/bin/loadgen /tmp/job/src/docs/journal/2026-11-19-segment-encoding/probe/rack/loadgen.c
 { echo "dendro $(cat /tmp/job/src/DENDRO_COMMIT)"; echo "v5 3dc5c1b"; echo "rezolus 34b1e426d57bd9036eb5b8300d8c3f8598a560e0"; rustc --version; } > /tmp/job/bin/COMMITS
