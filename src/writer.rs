@@ -1246,8 +1246,8 @@ impl SourceWriter {
     /// writer thread after the call returns, and a commit that keeps failing
     /// (a disk returning `EIO`, a full filesystem) is dropped and counted
     /// here, and the next [`sync`](Self::sync) returns an error for it. The
-    /// writer stops after 30 failed commits in a row; only a tick that
-    /// commits resets that run. A tick naming several sources
+    /// writer stops after 30 failures in a row of commits or caller-row
+    /// floor reads; only a tick that commits resets that run. A tick naming several sources
     /// counts once for each. Read it after a [`sync`](Self::sync) for a
     /// count that includes everything handed over so far.
     pub fn dropped_ticks(&self) -> u64 {
@@ -1838,12 +1838,12 @@ const RETRY_BACKOFF: [Duration; 3] = [
     Duration::from_millis(250),
 ];
 
-/// How many consecutive failed commits (ticks, caller rows or clock offsets)
-/// the writer allows before it stops. A lock or
-/// a full disk that clears within a few seconds costs those ticks and nothing
+/// How many failures in a row of commits (ticks, caller rows or clock
+/// offsets) or caller-row floor reads the writer allows before it stops;
+/// only a tick commit resets the count. A lock or a full disk that clears
+/// within a few seconds costs the data those failures held and nothing
 /// else; one that does not clear is a failure the caller must hear about
-/// rather than an archive that holds nothing without reporting it. A writer that swallows
-/// errors to stay up is worse than one that stops.
+/// rather than an archive that holds nothing without reporting it.
 const MAX_CONSECUTIVE_DROPPED_TICKS: u32 = 30;
 
 /// Run `op`, which calls the caller's code on the writer thread (a stream
@@ -1941,7 +1941,7 @@ impl CallerFloor {
 }
 
 impl WriterHealth {
-    /// A tick committed. Only a tick ends a run of dropped ticks: a clock
+    /// A tick committed. Only a tick ends a run of failures: a clock
     /// offset or caller rows committing between failed ticks says nothing
     /// about whether ticks can land.
     fn committed(&mut self) {
@@ -2004,13 +2004,13 @@ impl WriterHealth {
     fn dropped(&mut self, e: Error) -> Result<()> {
         self.consecutive_dropped += 1;
         warn!(
-            "a commit failed after retries ({e}); {} consecutive",
+            "a write failed after retries ({e}); {} consecutive",
             self.consecutive_dropped
         );
         if self.consecutive_dropped >= MAX_CONSECUTIVE_DROPPED_TICKS {
             return Err(Error::Message(format!(
-                "the archive writer had {} consecutive failed commits (ticks, caller rows \
-                 or clock offsets); last error: {e}",
+                "the archive writer had {} consecutive failures (commits of ticks, caller \
+                 rows or clock offsets, or caller-row floor reads); last error: {e}",
                 self.consecutive_dropped
             )));
         }
@@ -3008,7 +3008,7 @@ fn writer_loop(
                 match with_retries("committing a clock offset", || {
                     db.transaction(|tx| tx.insert_clock_offset(source_id, ts, offset_ns))
                 }) {
-                    // Only a tick that commits ends a run of dropped ticks.
+                    // Only a tick that commits ends a run of failures.
                     Ok(()) => {}
                     Err(e) if e.is_retryable() => health.dropped(e)?,
                     Err(e) => return Err(e),

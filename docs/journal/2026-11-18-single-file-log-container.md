@@ -840,7 +840,8 @@ rows fail, with the counts below.
 - Rows F5 and L6: `SourceWriter::sync` returned `Ok` after a tick of its
   source had been dropped (its commit failed after the writer's retries).
   On a full 64 MiB APFS RAM disk, 29 ticks acknowledged by `sync` were not
-  in the file (reproduced on 62affef with the `L6-sync` patch, which restores
+  in the file (reproduced on 62affef with the `L6-sync` patch as it stood before
+  6ffb801, which restores
   the old `sync`: `missing_acked=29`). 71b2a4f makes `sync` return an error for ticks of its
   source dropped since the previous `sync`; the writer goes on,
   `dropped_ticks` still counts them, and 30 consecutive drops still stop

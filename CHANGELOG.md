@@ -89,8 +89,8 @@ cannot reach a failed release any other way.
   disk). Before, `sync` returned `Ok` for such a tick, so a caller that
   took `Ok` as the tick being in the file lost it unknowingly. The writer
   goes on after the error and `dropped_ticks` still counts the tick; 30
-  failed commits in a row (ticks, caller rows or clock offsets) still stop
-  the writer. `SourceWriter::finalize`
+  failures in a row of commits (ticks, caller rows or clock offsets) or
+  caller-row floor reads still stop the writer. `SourceWriter::finalize`
   does not report it. The replication `Subscriber`'s `sync` and `finish`
   report it, as an `Error::Message` naming the source, only for a resumed
   subscriber, as before.

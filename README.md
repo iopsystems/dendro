@@ -104,8 +104,8 @@ surprise a caller; the rest are boundaries.
 - **An encoder panic ends the recording for every source.** A failed
   write, such as a full disk, is retried and then the tick is dropped,
   counted in `SourceWriter::dropped_ticks` and reported by the next
-  `SourceWriter::sync` as `Error::DroppedTicks`; 30 failed commits in a row
-  stop the writer. A tick commits for every source in it or for none. An encoder
+  `SourceWriter::sync` as `Error::DroppedTicks`; 30 failed writes in a row
+  (commits, or caller-row floor reads) stop the writer. A tick commits for every source in it or for none. An encoder
   that returns `Err` for a stream defers that stream's seal, counted in
   `SourceWriter::deferred_seals`, and its rows stay live. An encoder that
   panics, or returns a segment that breaks the encoder contract, exits the
