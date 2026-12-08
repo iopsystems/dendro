@@ -1,0 +1,21 @@
+[package]
+name = "gate2bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Not part of the dendro workspace; CI does not build it. `prepare.sh` puts
+# the two patched dendro trees in build/: v5 is dendro at 3dc5c1b, v6 the
+# tree this directory ships in, each with ../v5.patch or ../v6.patch applied.
+[workspace]
+exclude = ["build"]
+
+[dependencies]
+dendro5 = { package = "dendro", path = "build/v5" }
+dendro6 = { package = "dendro", path = "build/v6" }
+arrow = { version = "60.0.0", default-features = false }
+parquet = { version = "60.0.0", default-features = false, features = ["arrow", "zstd"] }
+libc = "0.2"
+
+[profile.release]
+debug = 1

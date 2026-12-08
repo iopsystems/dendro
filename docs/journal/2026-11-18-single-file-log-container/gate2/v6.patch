@@ -1,0 +1,194 @@
+diff --git a/src/archive/v6/log.rs b/src/archive/v6/log.rs
+index 86d3fae..da03f7f 100644
+--- a/src/archive/v6/log.rs
++++ b/src/archive/v6/log.rs
+@@ -298,7 +298,16 @@ pub(crate) fn read_header<R: ReadAt + ?Sized>(
+ /// Open the log in `r` (§4.2) and build its catalog. `what` names the file
+ /// in errors.
+ pub(crate) fn open<R: ReadAt + ?Sized>(r: &R, what: &str) -> Result<Opened> {
+-    open_counting(r, what).0
++    let (res, counts) = open_counting(r, what);
++    if let Ok(o) = &res {
++        crate::gate2::record_open(
++            o.newest_index_len,
++            o.since_index_records,
++            o.since_index_bytes,
++            counts.restarts,
++        );
++    }
++    res
+ }
+ 
+ /// What an open did, summed over every attempt: the meta and blob bytes it
+diff --git a/src/archive/v6/sys.rs b/src/archive/v6/sys.rs
+index f2f40f2..61da25c 100644
+--- a/src/archive/v6/sys.rs
++++ b/src/archive/v6/sys.rs
+@@ -65,6 +65,9 @@ fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+ /// Sync `file` (§7).
+ pub(crate) fn sync(file: &File, faults: &Faults, how: Durability) -> io::Result<()> {
+     faults.check(FaultPoint::Sync)?;
++    if matches!(how, Durability::Full) {
++        crate::gate2::count(&crate::gate2::TIMER_SYNCS, 1);
++    }
+     sync_file(file, how)
+ }
+ 
+@@ -91,6 +94,8 @@ fn sync_file(file: &File, how: Durability) -> io::Result<()> {
+     match how {
+         // A filesystem without barrier support refuses `F_BARRIERFSYNC`;
+         // `F_FULLFSYNC` is stronger and keeps the ordering §2.4 needs.
++        Durability::Commit if crate::gate2::commit_sync() == 1 => file.sync_all(),
++        Durability::Commit if crate::gate2::commit_sync() == 2 => full(),
+         Durability::Commit => {
+             fcntl(libc::F_BARRIERFSYNC).or_else(|e| if refused(&e) { full() } else { Err(e) })
+         }
+diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
+index bb932b0..f8f1e92 100644
+--- a/src/archive/v6/writer.rs
++++ b/src/archive/v6/writer.rs
+@@ -1280,7 +1280,11 @@ impl LogWriter {
+             return;
+         };
+         for (lo, hi) in sp.to_punch(after_index) {
+-            match sys::punch(f, &self.faults, lo, hi - lo) {
++            let g2_t = std::time::Instant::now();
++            let g2_p = sys::punch(f, &self.faults, lo, hi - lo);
++            crate::gate2::count(&crate::gate2::PUNCH_NS, g2_t.elapsed().as_nanos() as u64);
++            crate::gate2::count(&crate::gate2::PUNCHES, 1);
++            match g2_p {
+                 SpaceCall::Done => sp.punched(lo, hi),
+                 SpaceCall::Refused => {
+                     sp.can_punch = false;
+diff --git a/src/lib.rs b/src/lib.rs
+index 5ece669..dffbeb2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -345,3 +345,70 @@ pub use error::{Error, ReadOnly, Result};
+ /// passing.
+ #[cfg(feature = "write")]
+ pub mod writer;
++
++/// Gate 2 measurement hooks (docs/journal/2026-11-18-single-file-log-container.md,
++/// "Gate 2"). Not part of the library; applied by a patch for the measurement
++/// build only. Nothing is recorded unless [`gate2::ON`] is set.
++#[doc(hidden)]
++pub mod gate2 {
++    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++    use std::sync::Mutex;
++    use std::time::Duration;
++
++    /// Record iteration and seal times only while set.
++    pub static ON: AtomicBool = AtomicBool::new(false);
++    /// Writer-loop iterations: (kind, ns). Kind 0 timer (the wait timed
++    /// out), 1 tick (`Msg::Wal`), 2 seal (`Msg::Seal`), 3 other.
++    pub static ITERS: Mutex<Vec<(u8, u64)>> = Mutex::new(Vec::new());
++    /// Per seal batch, the time of its commit after encoding, in ns.
++    pub static SEALS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++    /// v6: total ns spent in punch calls, and the number of punch calls.
++    pub static PUNCH_NS: AtomicU64 = AtomicU64::new(0);
++    pub static PUNCHES: AtomicU64 = AtomicU64::new(0);
++    /// v5: passive checkpoints run; v6: `Durability::Full` syncs run.
++    pub static TIMER_SYNCS: AtomicU64 = AtomicU64::new(0);
++
++    pub fn on() -> bool {
++        ON.load(Ordering::Relaxed)
++    }
++    pub fn iter(kind: u8, d: Duration) {
++        if on() {
++            ITERS.lock().unwrap().push((kind, d.as_nanos() as u64));
++        }
++    }
++    pub fn seal(d: Duration) {
++        if on() {
++            SEALS.lock().unwrap().push(d.as_nanos() as u64);
++        }
++    }
++    pub fn count(c: &AtomicU64, n: u64) {
++        if on() {
++            c.fetch_add(n, Ordering::Relaxed);
++        }
++    }
++    /// Take everything recorded and reset.
++    pub fn take() -> (Vec<(u8, u64)>, Vec<u64>, u64, u64, u64) {
++        (
++            std::mem::take(&mut *ITERS.lock().unwrap()),
++            std::mem::take(&mut *SEALS.lock().unwrap()),
++            PUNCH_NS.swap(0, Ordering::Relaxed),
++            PUNCHES.swap(0, Ordering::Relaxed),
++            TIMER_SYNCS.swap(0, Ordering::Relaxed),
++        )
++    }
++    /// The last `Archive` open's index record length, records and bytes after
++    /// the index, and restarts (v6 only; recorded whether or not `ON` is set).
++    pub static OPEN: Mutex<(u64, u64, u64, u64)> = Mutex::new((0, 0, 0, 0));
++    pub fn record_open(index_len: u64, since_records: u64, since_bytes: u64, restarts: u64) {
++        *OPEN.lock().unwrap() = (index_len, since_records, since_bytes, restarts);
++    }
++    pub fn last_open() -> (u64, u64, u64, u64) {
++        *OPEN.lock().unwrap()
++    }
++    /// v6 on macOS: what a `Commit` sync calls. 0 `F_BARRIERFSYNC` (as
++    /// shipped), 1 `fsync`, 2 `F_FULLFSYNC`.
++    pub static COMMIT_SYNC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++    pub fn commit_sync() -> u8 {
++        COMMIT_SYNC.load(Ordering::Relaxed)
++    }
++}
+diff --git a/src/writer.rs b/src/writer.rs
+index d4c8cea..e199546 100644
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -2510,6 +2510,7 @@ fn writer_loop(
+     let mut health = WriterHealth::default();
+     // Sources that are replicated copies (`Msg::Replicate`).
+     let mut replicas: BTreeSet<i64> = BTreeSet::new();
++    let mut g2_iter: Option<(Instant, u8)> = None;
+ 
+     loop {
+         // FORMAT-v6.md §10.6: the rebase while writing, between messages, so
+@@ -2525,11 +2526,23 @@ fn writer_loop(
+         }
+         // `recv_timeout`, not `recv`: a writer with nothing to do still has to
+         // wake to beat and to run a due full sync.
++        if let Some((s, k)) = g2_iter.take() {
++            crate::gate2::iter(k, s.elapsed());
++        }
+         let waited = rx.recv_timeout(
+             checkpoint_every
+                 .saturating_sub(last_checkpoint.elapsed())
+                 .min(heartbeat_every.saturating_sub(last_beat.elapsed())),
+         );
++        g2_iter = Some((
++            Instant::now(),
++            match &waited {
++                Err(RecvTimeoutError::Timeout) => 0,
++                Ok(Msg::Wal { .. }) => 1,
++                Ok(Msg::Seal { .. }) => 2,
++                _ => 3,
++            },
++        ));
+         if last_beat.elapsed() >= heartbeat_every {
+             // Best-effort, like the checkpoint: a missed beat is one a reader
+             // tolerates (it waits several intervals), and failing the writer
+@@ -3743,7 +3756,8 @@ fn seal_batch(
+     // sealed span, and every other stream's rows, stay live. A split
+     // stream's parts are consecutive in `encoded`, oldest first, so its last
+     // part carries the newest `last_ts`.
+-    db.transaction(|tx| {
++    let g2_t = Instant::now();
++    let g2_r = db.transaction(|tx| {
+         for e in &encoded {
+             tx.insert_segment_with_index(
+                 source_id,
+@@ -3766,7 +3780,9 @@ fn seal_batch(
+             }
+         }
+         Ok(())
+-    })?;
++    });
++    crate::gate2::seal(g2_t.elapsed());
++    g2_r?;
+     for e in &encoded {
+         next_seq.insert((source_id, e.stream.clone()), e.seq + 1);
+         // The watermark moves with the segment that set it, and only after
