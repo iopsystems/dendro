@@ -132,8 +132,13 @@ fn main() {
             all.sort();
             all.dedup();
             for q in all {
-                let r = data.query_range(&q, start, end, 1.0);
-                let s = format!("{r:?}");
+                // Canonical: JSON with object keys sorted (serde_json's map is
+                // ordered) and every array sorted, since a series' labels and
+                // the order of series come from hash maps.
+                let s = match data.query_range(&q, start, end, 1.0) {
+                    Ok(r) => canonical(serde_json::to_value(&r).unwrap()).to_string(),
+                    Err(e) => format!("error {e}"),
+                };
                 println!("answer {:016x} {}\t{q}", fnv(s.as_bytes()), s.len());
             }
         }
@@ -161,5 +166,25 @@ fn main() {
             println!("RESULT crit=Q2 set={set} trial={trial} pos={pos} arm={arm} ms={ms:.3} ok={}", r.is_ok());
         }
         _ => panic!("unknown command"),
+    }
+}
+
+fn canonical(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Array(items) => {
+            let mut items: Vec<serde_json::Value> = items.into_iter().map(canonical).collect();
+            items.sort_by_key(|x| x.to_string());
+            serde_json::Value::Array(items)
+        }
+        serde_json::Value::Object(m) => {
+            serde_json::Value::Object(m.into_iter().map(|(k, v)| (k, canonical(v))).collect())
+        }
+        // Ten significant digits: a sum over series is taken in hash order,
+        // so its last bits differ from run to run.
+        serde_json::Value::Number(n) => match n.as_f64() {
+            Some(f) if !n.is_i64() && !n.is_u64() => serde_json::Value::String(format!("{f:.9e}")),
+            _ => serde_json::Value::Number(n),
+        },
+        other => other,
     }
 }
