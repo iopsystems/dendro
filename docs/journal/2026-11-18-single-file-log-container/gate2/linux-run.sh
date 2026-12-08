@@ -14,6 +14,8 @@
 set -u
 MODE=$1 FS=$2 SET=$3 BIN=$4 OUT=$5 INPUT=${6:-}
 HOURS=${G2_HOURS:-4}
+# Seconds in an "hour" of the schedule: 3600 except in a smoke run.
+HS=${G2_HOUR_S:-3600}
 MNT=/mnt/t
 mkdir -p "$OUT"
 log() { echo "$(date -u +%FT%TZ) $*"; }
@@ -88,7 +90,7 @@ i1)
 i2)
   setup_fs
   start_agent
-  start_loadgen $(( HOURS * 3600 + 1200 ))
+  start_loadgen $(( HOURS * HS + 1200 ))
   declare -A PID
   for arm in v5a v5b v5c v6a; do
     DENDRO_SPACE_STATS=1 "$(arm_bin $arm)" record --url http://127.0.0.1:4241 -o $MNT/$arm.dendro -i 1s > "$OUT/rec-$arm.log" 2>&1 &
@@ -100,13 +102,13 @@ i2)
   SAMPLER=$!
   for h in $(seq 1 "$HOURS"); do
     if [ "$h" = 1 ] || [ "$h" = 2 ] || [ "$h" = "$HOURS" ]; then
-      sleep_until $(( T0 + h * 3600 - 60 ))
+      sleep_until $(( T0 + h * HS - 60 ))
       log "R2 opens at ${h}h"
       "$BIN/gate2bench" opens --n 15 --spread-s 120 --point ${h}h --seed $(( SET * 10 + h )) \
         v5a=$MNT/v5a.dendro v5b=$MNT/v5b.dendro v5c=$MNT/v5c.dendro v6a=$MNT/v6a.dendro
     fi
   done
-  sleep_until $(( T0 + HOURS * 3600 + 90 ))
+  sleep_until $(( T0 + HOURS * HS + 90 ))
   for arm in v5a v5b v5c v6a; do kill -0 ${PID[$arm]} 2>/dev/null || echo "RESULT crit=early_exit arm=$arm"; done
   # W3: stop one at a time, 2 minutes apart, the order rotated by set.
   ARMS=(v5a v5b v5c v6a)
@@ -133,7 +135,7 @@ i2)
 i3)
   setup_fs
   start_agent
-  start_loadgen $(( HOURS * 3600 + 1200 ))
+  start_loadgen $(( HOURS * HS + 1200 ))
   declare -A PID
   for arm in v5a v5b v5c v6a; do
     mkdir -p $MNT/$arm
@@ -145,7 +147,7 @@ i3)
   log "hindsight started at $T0: ${PID[*]}"
   sampler "$MNT/v6a/*/hindsight.dendro.space-stats" v5a="$MNT/v5a/*/hindsight.dendro" v5b="$MNT/v5b/*/hindsight.dendro" v5c="$MNT/v5c/*/hindsight.dendro" v6a="$MNT/v6a/*/hindsight.dendro" &
   SAMPLER=$!
-  while [ $(date +%s) -lt $(( T0 + HOURS * 3600 + 120 )) ]; do
+  while [ $(date +%s) -lt $(( T0 + HOURS * HS + 120 )) ]; do
     for arm in v5a v5b v5c v6a; do
       if [ -n "${PID[$arm]}" ] && ! kill -0 ${PID[$arm]} 2>/dev/null; then
         wait ${PID[$arm]}; rc=$?
@@ -165,8 +167,8 @@ i3)
 i4src)
   setup_fs
   start_agent
-  start_loadgen $(( HOURS * 3600 + 600 ))
-  "$BIN/rezolus-v5" record --url http://127.0.0.1:4241 -o $MNT/src.dendro -i 1s -d $(( HOURS * 3600 ))s > "$OUT/rec-src.log" 2>&1
+  start_loadgen $(( HOURS * HS + 600 ))
+  "$BIN/rezolus-v5" record --url http://127.0.0.1:4241 -o $MNT/src.dendro -i 1s -d $(( HOURS * HS ))s > "$OUT/rec-src.log" 2>&1
   echo "RESULT crit=i4src exit=$?"
   kill $LOADGEN $AGENT 2>/dev/null
   ls -ls $MNT
