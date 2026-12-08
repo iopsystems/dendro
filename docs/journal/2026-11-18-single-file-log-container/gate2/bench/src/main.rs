@@ -333,7 +333,8 @@ fn main() {
                          seal_iters={} other_iters={} \
                          seal_n={} seal_med_us={:.1} seal_p90_us={:.1} \
                          seal_e2e_med_us={:.1} seal_e2e_p90_us={:.1} \
-                         punch_ms={:.3} punches={} timer_syncs={} alloc={alloc} apparent={app}",
+                         punch_ms={:.3} punches={} timer_syncs={} alloc={alloc} apparent={app} \
+                         tick_sum_ms={:.3} seal_iter_sum_ms={:.3} busy_ms={:.3}",
                         o.tick_us.len(),
                         median(&o.tick_us),
                         pct(&o.tick_us, 0.99),
@@ -350,6 +351,9 @@ fn main() {
                         o.punch_ns as f64 / 1e6,
                         o.punches,
                         o.timer_syncs,
+                        o.tick_us.iter().sum::<f64>() / 1e3,
+                        o.seal_iter_us.iter().sum::<f64>() / 1e3,
+                        (o.tick_us.iter().sum::<f64>() + o.timer_us.iter().sum::<f64>() + o.seal_iter_us.iter().sum::<f64>()) / 1e3,
                     );
                 }
             }
