@@ -22,6 +22,7 @@
 //!   twouser-read <path> <secs>       hold one read handle, verify it in a loop
 //!   twouser-reopen <path> <secs>     a fresh read handle per iteration
 //!   view <path> <secs>               row F2 (b): a held view while another process writes
+//!   copies <dir>                     row F3: four kinds of copy, each written to while another process reads
 //!
 //! Scenarios: create, seal, checkpoint, vacuum, ioerr (the fixed-v5 entry's
 //! section 2); refused-open, addresume, tick2 (Gate 1 rows F1, F8, F13; they
@@ -2110,6 +2111,128 @@ fn view(path: &Path, secs: u64) {
     }
 }
 
+// ---------------------------------------------------------------- copies
+
+/// The reader of `copies`, in its own process: refreshes and reads the
+/// source labelled `crash` until every stream holds `count` rows ending at
+/// `last`, or 60 s pass. Prints `COPYREADER ok=...`.
+fn copies_reader(path: &Path, count: usize, last: i64) {
+    let mut db = match Archive::open(path) {
+        Ok(db) => db,
+        Err(e) => {
+            println!("COPYREADER ok=false open error: {e}");
+            return;
+        }
+    };
+    let start = Instant::now();
+    let mut seen = (0usize, 0i64);
+    let mut errors = BTreeMap::<String, u64>::new();
+    while start.elapsed() < Duration::from_secs(60) {
+        let r = collect(&mut db, "crash");
+        for e in &r.errors {
+            *errors.entry(e.chars().take(120).collect()).or_default() += 1;
+        }
+        let per: Vec<(usize, i64)> = all_streams()
+            .iter()
+            .map(|s| r.rows.get(s).map_or((0, 0), |v| (v.len(), v.iter().copied().max().unwrap_or(0))))
+            .collect();
+        seen = per[0];
+        if r.bad_content == 0 && per.iter().all(|x| *x == (count, last)) {
+            println!("COPYREADER ok=true rows_per_stream={count} last={last} errors={errors:?}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = refresh(&mut db);
+    }
+    println!("COPYREADER ok=false seen={seen:?} want=({count}, {last}) errors={errors:?}");
+}
+
+/// Gate 1 row F3: a `snapshot_into` copy of a live archive, a `serialize`
+/// image written to a file, the file an in-place conversion of a v5 archive
+/// leaves, and a `rewrite::copy_forward` copy of it. Each is a v6 file that a
+/// `Writer` opens and appends 50 ticks to (resuming the source labelled
+/// `crash`), while a reader in another process, opened before the writer,
+/// refreshes and reads every appended tick. The v5 input comes from
+/// `convert-setup` run by `CRASHPROBE_V5_BIN` (or this binary with
+/// `DENDRO_FORMAT=5`). Prints one `COPY` line per kind and exits 1 unless
+/// all pass.
+fn copies(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("dir");
+    let dir = &std::fs::canonicalize(dir).expect("canonicalize");
+    // A live source archive: 300 ticks sealed every 100, writer still open.
+    let live = dir.join("live.dendro");
+    remove(&live);
+    let (live_writer, mut w) = Writer::single(&live, Box::new(Rows), seed("crash")).expect("create");
+    for ts in 1..=300 {
+        commit(&mut w, ts);
+        if ts % 100 == 0 {
+            w.seal(all_streams()).expect("seal");
+        }
+    }
+    let (v5, _) = convert_template(dir);
+    let mut ok_all = true;
+    let kinds: [(&str, Box<dyn Fn(&Path) -> dendro::Result<()>>); 4] = [
+        ("snapshot_into", Box::new(|d: &Path| Archive::open(&live)?.snapshot_into(d))),
+        ("serialize", Box::new(|d: &Path| {
+            let image = Archive::open(&live)?.serialize()?;
+            std::fs::write(d, image).map_err(|e| dendro::Error::Message(e.to_string()))
+        })),
+        ("in-place conversion", Box::new(|d: &Path| {
+            copy_archive(&v5, d);
+            ArchiveMut::open(d).map(drop)
+        })),
+        ("copy_forward", Box::new(|d: &Path| dendro::rewrite::copy_forward(&v5, d))),
+    ];
+    for (kind, make) in kinds.iter() {
+        let path = dir.join(format!("copy-{}.dendro", kind.replace([' ', '_'], "-")));
+        remove(&path);
+        let line = (|| -> Result<String, String> {
+            make(&path).map_err(|e| format!("making the copy: {e}"))?;
+            let format = version_of(&path);
+            let db = Archive::open(&path).map_err(|e| format!("open: {e}"))?;
+            let id = read::catalog(&db)
+                .map_err(|e| format!("catalog: {e}"))?
+                .into_iter()
+                .find(|s| s.labels.get("source").map(String::as_str) == Some("crash"))
+                .ok_or("no source labelled crash")?
+                .id;
+            let before = collect(&mut Archive::open(&path).map_err(|e| e.to_string())?, "crash");
+            let had = before.rows.get("s0").map_or(0, Vec::len);
+            let newest = before.rows.get("s0").and_then(|v| v.iter().copied().max()).unwrap_or(0);
+            drop(db);
+            let exe = std::env::current_exe().expect("exe");
+            let reader = Command::new(exe)
+                .arg("copies-reader")
+                .arg(&path)
+                .arg((had + 50).to_string())
+                .arg((newest + 50).to_string())
+                .stdout(Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            std::thread::sleep(Duration::from_millis(300));
+            let mut writer = Writer::open(&path, Box::new(Rows)).map_err(|e| format!("Writer::open: {e}"))?;
+            let (mut sw, last) = writer.resume_source(id, now_ns()).map_err(|e| format!("resume_source: {e}"))?;
+            let mut acked = 0;
+            for ts in newest + 1..=newest + 50 {
+                acked += commit(&mut sw, ts) as usize;
+            }
+            drop(sw);
+            writer.join().map_err(|e| format!("join: {e}"))?;
+            let out = reader.wait_with_output().map_err(|e| e.to_string())?;
+            let r = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let ok = acked == 50 && r.starts_with("COPYREADER ok=true") && last == Some(newest);
+            Ok(format!("ok={ok} format={format} rows_before={had} last_before={newest} resumed_last={last:?} acked={acked} reader=[{r}]"))
+        })();
+        let line = line.unwrap_or_else(|e| format!("ok=false error={e}"));
+        ok_all &= line.starts_with("ok=true");
+        println!("COPY kind={kind} {line}");
+    }
+    std::mem::forget(w);
+    std::mem::forget(live_writer);
+    println!("COPIES ok={ok_all}");
+    std::process::exit(if ok_all { 0 } else { 1 });
+}
+
 // ---------------------------------------------------------------- shim self-test
 
 /// The calls `shimtest` makes on `<dir>/st.dendro` and its names, through
@@ -2247,6 +2370,8 @@ fn main() {
         }
         ["twouser-create", p] => twouser_create(Path::new(p)),
         ["view", p, s] => view(Path::new(p), s.parse().unwrap()),
+        ["copies", d] => copies(Path::new(d)),
+        ["copies-reader", p, n, last] => copies_reader(Path::new(p), n.parse().unwrap(), last.parse().unwrap()),
         ["twouser-resume", p, s] => twouser_resume(Path::new(p), s.parse().unwrap()),
         ["twouser-read", p, s] => twouser_read(Path::new(p), s.parse().unwrap(), false),
         ["twouser-reopen", p, s] => twouser_read(Path::new(p), s.parse().unwrap(), true),
