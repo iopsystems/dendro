@@ -1,5 +1,5 @@
-// Drives the writer, so it needs the `write` feature.
-#![cfg(feature = "write")]
+// Drives the writer through test-support hooks, so it needs `write` and `test-support`.
+#![cfg(all(feature = "write", feature = "test-support"))]
 
 //! Reopening an archive for append: a source continues as a new writer
 //! session rather than colliding with its own past.

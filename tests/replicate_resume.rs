@@ -1,5 +1,5 @@
-// Drives writers on both sides, so it needs the append side.
-#![cfg(feature = "write")]
+// Drives writers on both sides through test-support hooks, so it needs `write` and `test-support`.
+#![cfg(all(feature = "write", feature = "test-support"))]
 
 //! Resuming a replicated copy end to end: an origin written by a `Writer`,
 //! an `ArchivePublisher::resuming` answering the copy's `ResumeRequest`, the
