@@ -1,0 +1,36 @@
+# Gate 1's v5 arm: the crash probe as it was at 3dc5c1b, built against dendro
+# 3dc5c1b (archive format v5), one run.sh group on a fresh filesystem.
+name = "dendro-gate1-v5-{GROUP}-{FS}"
+
+[params]
+FS = "ext4"
+GROUP = "gate1"
+
+[[jobs]]
+name = "probe"
+tags = ["ec2-c7i-xlarge"]
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "run the v5 probe group {GROUP} on {FS}"
+run = '''
+set +e
+export HOME=/root
+mkdir -p /tmp/job/out
+echo 1 > /tmp/job/out/status
+for i in 1 2 3 4 5 6 7 8 9 10; do command -v git >/dev/null && break; apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq git >/dev/null 2>&1 || sleep 20; done
+git clone -q https://github.com/iopsystems/dendro /tmp/job/dendro && git -C /tmp/job/dendro checkout -q 3dc5c1b || { echo CLONE FAILED; exit 0; }
+bash /tmp/job/dendro/docs/journal/2026-12-02-fixed-v5-reject-arm/crashprobe/run.sh {FS} {GROUP} /tmp/job/out 2>&1 | tee /tmp/job/out/run.log | grep -v '^RUN .* ok=true'
+cd /tmp/job/out && tar -czf /tmp/job/out.tgz .
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+label = "upload results"
+path = "/tmp/job/out.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "re-raise the work's status"
+run = 'rc=$(cat /tmp/job/out/status); echo "work exited $rc"; exit "$rc"'
