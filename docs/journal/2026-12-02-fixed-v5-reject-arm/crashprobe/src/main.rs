@@ -21,6 +21,7 @@
 //!   twouser-resume <path> <secs>     resume it and write for <secs>
 //!   twouser-read <path> <secs>       hold one read handle, verify it in a loop
 //!   twouser-reopen <path> <secs>     a fresh read handle per iteration
+//!   view <path> <secs>               row F2 (b): a held view while another process writes
 //!
 //! Scenarios: create, seal, checkpoint, vacuum, ioerr (the fixed-v5 entry's
 //! section 2); refused-open, addresume, tick2 (Gate 1 rows F1, F8, F13; they
@@ -2026,6 +2027,89 @@ fn twouser_read(path: &Path, secs: u64, reopen: bool) {
     }
 }
 
+// ---------------------------------------------------------------- held view
+
+/// One read of every row of the source labelled `crash` through `db`, with
+/// no refresh: `Ok(rows per stream)`, or `Err(variant)` of the first error.
+/// Rows whose bytes are not the bytes written are an `Err("WrongBytes")`.
+fn read_view(db: &Archive) -> Result<BTreeMap<String, Vec<i64>>, String> {
+    let mut out = BTreeMap::new();
+    let sources = read::catalog(db).map_err(|e| variant(&e))?;
+    for src in sources.iter().filter(|s| s.labels.get("source").map(String::as_str) == Some("crash")) {
+        for st in &src.streams {
+            let k: usize = st.name.trim_start_matches('s').parse().unwrap_or(99);
+            let mut got = Vec::new();
+            for seg in db.read_segments(src.id, &st.name).map_err(|e| variant(&e))? {
+                for (ts, b) in decode(&seg.bytes).map_err(|_| "WrongBytes".to_string())? {
+                    if b != row_bytes(k, ts) {
+                        return Err("WrongBytes".to_string());
+                    }
+                    got.push(ts);
+                }
+            }
+            for r in db.live_wal(src.id, &st.name).map_err(|e| variant(&e))? {
+                if r.row != row_bytes(k, r.ts) {
+                    return Err("WrongBytes".to_string());
+                }
+                got.push(r.ts);
+            }
+            out.insert(st.name.clone(), got);
+        }
+    }
+    Ok(out)
+}
+
+/// Gate 1 row F2 (b): a reader holds one view of a finished archive (inside
+/// one `read_snapshot`, entered before the writer starts: each public read
+/// outside one refreshes, FORMAT-v6 §12.1) while a writer in another process
+/// (`twouser-resume`) resumes it and writes for `secs` with seals, retention
+/// every 250 ticks (whose punches follow the next `Index`) and any rebase the
+/// writer makes. Every read must return the view's first answer or
+/// `Error::Evicted`; at least one must be `Evicted`. Prints one `VIEW` line
+/// and exits 1 unless it passes.
+fn view(path: &Path, secs: u64) {
+    remove(path);
+    twouser_create(path);
+    let db = Archive::open(path).expect("open the view");
+    let exe = std::env::current_exe().expect("exe");
+    let mut writer = None;
+    let counts = db.read_snapshot(|v| {
+        let first = read_view(v).expect("the first read of the view");
+        writer = Some(
+            Command::new(&exe)
+                .arg("twouser-resume")
+                .arg(path)
+                .arg(secs.to_string())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn the writer"),
+        );
+        let w = writer.as_mut().unwrap();
+        let (mut same, mut evicted, mut other) = (0u64, 0u64, BTreeMap::<String, u64>::new());
+        while w.try_wait().expect("try_wait").is_none() {
+            match read_view(v) {
+                Ok(r) if r == first => same += 1,
+                Ok(_) => *other.entry("DifferentRows".to_string()).or_default() += 1,
+                Err(e) if e == "Evicted" => evicted += 1,
+                Err(e) => *other.entry(e).or_default() += 1,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok((same, evicted, other))
+    });
+    let (same, evicted, other) = counts.expect("read_snapshot");
+    let out = writer.expect("writer").wait_with_output().expect("writer output");
+    let ok = other.is_empty() && evicted > 0 && out.status.success();
+    println!(
+        "VIEW ok={ok} reads_same={same} reads_evicted={evicted} reads_other={other:?} writer=[{}] writer_status={}",
+        String::from_utf8_lossy(&out.stdout).trim(),
+        out.status
+    );
+    if !ok {
+        std::process::exit(1);
+    }
+}
+
 // ---------------------------------------------------------------- shim self-test
 
 /// The calls `shimtest` makes on `<dir>/st.dendro` and its names, through
@@ -2162,6 +2246,7 @@ fn main() {
             }
         }
         ["twouser-create", p] => twouser_create(Path::new(p)),
+        ["view", p, s] => view(Path::new(p), s.parse().unwrap()),
         ["twouser-resume", p, s] => twouser_resume(Path::new(p), s.parse().unwrap()),
         ["twouser-read", p, s] => twouser_read(Path::new(p), s.parse().unwrap(), false),
         ["twouser-reopen", p, s] => twouser_read(Path::new(p), s.parse().unwrap(), true),
