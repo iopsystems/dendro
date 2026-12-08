@@ -114,10 +114,20 @@ index f2f40f2..13444dd 100644
              fcntl(libc::F_BARRIERFSYNC).or_else(|e| if refused(&e) { full() } else { Err(e) })
          }
 diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
-index bb932b0..f8f1e92 100644
+index bb932b0..9e0e4dc 100644
 --- a/src/archive/v6/writer.rs
 +++ b/src/archive/v6/writer.rs
-@@ -1280,7 +1280,11 @@ impl LogWriter {
+@@ -1253,6 +1253,9 @@ impl LogWriter {
+     /// §10.1: before an append that would end past the preallocated range,
+     /// allocate up to the next multiple of [`space::CHUNK`] past it.
+     fn preallocate(&mut self, need: u64) {
++        if crate::gate2::NO_PREALLOC.load(std::sync::atomic::Ordering::Relaxed) {
++            return;
++        }
+         let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
+             return;
+         };
+@@ -1280,7 +1283,11 @@ impl LogWriter {
              return;
          };
          for (lo, hi) in sp.to_punch(after_index) {
@@ -130,11 +140,22 @@ index bb932b0..f8f1e92 100644
                  SpaceCall::Done => sp.punched(lo, hi),
                  SpaceCall::Refused => {
                      sp.can_punch = false;
+@@ -1430,6 +1437,10 @@ impl LogWriter {
+     /// the next [`sync_if_due`](Self::sync_if_due) if no record follows the
+     /// commit by then.
+     fn mark_synced(&mut self) {
++        if crate::gate2::NO_MARKERS.load(std::sync::atomic::Ordering::Relaxed) {
++            self.marker_due = false;
++            return;
++        }
+         let (meta, body) = encode_commit::<Vec<u8>>(&[]);
+         let record = encode(
+             Kind::Commit as u8,
 diff --git a/src/lib.rs b/src/lib.rs
-index 5ece669..dffbeb2 100644
+index 5ece669..cee63bf 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -345,3 +345,70 @@ pub use error::{Error, ReadOnly, Result};
+@@ -345,3 +345,74 @@ pub use error::{Error, ReadOnly, Result};
  /// passing.
  #[cfg(feature = "write")]
  pub mod writer;
@@ -200,6 +221,10 @@ index 5ece669..dffbeb2 100644
 +    }
 +    /// v6 on macOS: what a `Commit` sync calls. 0 `F_BARRIERFSYNC` (as
 +    /// shipped), 1 `fsync`, 2 `F_FULLFSYNC`.
++    /// Diagnostics for W1 (v6 only): no sync marker after a commit, and no
++    /// preallocation.
++    pub static NO_MARKERS: AtomicBool = AtomicBool::new(false);
++    pub static NO_PREALLOC: AtomicBool = AtomicBool::new(false);
 +    pub static COMMIT_SYNC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 +    pub fn commit_sync() -> u8 {
 +        COMMIT_SYNC.load(Ordering::Relaxed)

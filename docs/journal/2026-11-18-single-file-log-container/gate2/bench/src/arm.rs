@@ -61,8 +61,18 @@ pub fn take_hooks() -> (Vec<(u8, u64)>, Vec<u64>, u64, u64, u64) {
 
 /// I1 for one arm: create a fresh archive at `path`, run `warm` untimed and
 /// `ticks` timed ticks paced at `pace`, sealing per `SealPolicy::default()`.
-pub fn tick_trial(path: &Path, warm: usize, ticks: usize, pace: Duration, commit_sync: u8) -> TickOut {
+pub fn tick_trial(
+    path: &Path,
+    warm: usize,
+    ticks: usize,
+    pace: Duration,
+    commit_sync: u8,
+    no_markers: bool,
+    no_prealloc: bool,
+) -> TickOut {
     dendro::gate2::COMMIT_SYNC.store(commit_sync, Ordering::Relaxed);
+    dendro::gate2::NO_MARKERS.store(no_markers, Ordering::Relaxed);
+    dendro::gate2::NO_PREALLOC.store(no_prealloc, Ordering::Relaxed);
     dendro::gate2::ON.store(false, Ordering::Relaxed);
     let mut w = Writer::create(path, Box::new(Enc)).expect("create");
     let mut labels = BTreeMap::new();

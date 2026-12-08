@@ -1,8 +1,8 @@
 diff --git a/src/lib.rs b/src/lib.rs
-index 9808ca6..eff83a8 100644
+index 9808ca6..166067a 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -356,3 +356,70 @@ pub use error::{Error, ReadOnly, Result};
+@@ -356,3 +356,74 @@ pub use error::{Error, ReadOnly, Result};
  /// passing.
  #[cfg(feature = "write")]
  pub mod writer;
@@ -68,6 +68,10 @@ index 9808ca6..eff83a8 100644
 +    }
 +    /// v6 on macOS: what a `Commit` sync calls. 0 `F_BARRIERFSYNC` (as
 +    /// shipped), 1 `fsync`, 2 `F_FULLFSYNC`.
++    /// Diagnostics for W1 (v6 only): no sync marker after a commit, and no
++    /// preallocation.
++    pub static NO_MARKERS: AtomicBool = AtomicBool::new(false);
++    pub static NO_PREALLOC: AtomicBool = AtomicBool::new(false);
 +    pub static COMMIT_SYNC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 +    pub fn commit_sync() -> u8 {
 +        COMMIT_SYNC.load(Ordering::Relaxed)

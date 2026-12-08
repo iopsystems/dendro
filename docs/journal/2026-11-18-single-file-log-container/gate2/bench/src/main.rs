@@ -320,9 +320,9 @@ fn main() {
                     let path = dir.join(format!("g2-{arm}.dendro"));
                     remove_archive(&path);
                     let o = if is_v5(arm) {
-                        a5::tick_trial(&path, warm, ticks, pace, 0)
+                        a5::tick_trial(&path, warm, ticks, pace, 0, false, false)
                     } else {
-                        a6::tick_trial(&path, warm, ticks, pace, commit_sync(arm))
+                        a6::tick_trial(&path, warm, ticks, pace, commit_sync(arm), arm.contains("nomark"), arm.contains("noprealloc"))
                     };
                     let (alloc, app) = archive_space(&path);
                     remove_archive(&path);
