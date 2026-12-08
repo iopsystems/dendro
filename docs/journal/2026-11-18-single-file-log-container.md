@@ -796,6 +796,227 @@ real failed `fsync`, where the kernel may drop the dirty pages (the shim
 fails the call without running it; a device that fails writes, such as
 `dm-flakey`, would test it); and the shim's rows on macOS.
 
+### Gate 1 results (2026-12-08)
+
+Every row passed on every platform it names, and every row has a mutation
+that turned it red. Two rows found defects in v6 (F5 and L6; C1 (m)); both
+were fixed before the final runs and are described below. For six rows the
+mutation named in the table above did not turn the test red as written;
+"Mutations" below says which, why, and what turned the row red instead.
+
+**What ran.** The library at 62affef: `main` at bb6d963 plus this entry's
+two fixes. Commits after it change only the probe, `run.sh` and
+`tests/read_only_mount.rs` (a hang in the test, below). Linux runs are
+experiments on the iop SystemsLab instance, context
+01a2567c-fbf2-70a3-9c81-454703d3035d, tag `ec2-c7i-xlarge`, ext4 and xfs
+each made fresh on an 8 GiB loop device. Each job builds the probe from a
+tarball of the commit it names, recorded in `commit.txt` in its artifact.
+macOS is an Apple M4 Max on macOS 27.2.1 (APFS): the full suite,
+`cargo test --all-features -- --include-ignored` with the old-format helper
+from `tools/old-format-helper` (661 passed, 0 failed), and the probe's
+scenarios without the shim.
+
+The fault points follow the rule above (calls 1 to 20, 60 spread over the
+rest, every sync, truncate, `fallocate` and `name` call with its
+neighbours, and the control), taken from each run's own trace, so no call
+number is fixed in advance; the `targeted` lists are used only by the v5
+groups.
+
+**The v5 arm.** `main` has no measurement branch with a `DENDRO_FORMAT`
+switch, so the v5 column is the probe at 3dc5c1b built against dendro at
+3dc5c1b (format v5, WAL mode), run by `crashprobe/gate1-v5-spec.toml` on
+the same tag and filesystems. It agrees with the fixed-v5 entry: the same
+rows fail, with the counts below.
+
+**Defects found and fixed.**
+
+- Rows F5 and L6: `SourceWriter::sync` returned `Ok` after a tick of its
+  source had been dropped (its commit failed after the writer's retries).
+  On a full 64 MiB APFS RAM disk, 29 ticks acknowledged by `sync` were not
+  in the file. 71b2a4f makes `sync` return an error for ticks of its
+  source dropped since the previous `sync`; the writer goes on,
+  `dropped_ticks` still counts them, and 30 consecutive drops still stop
+  the writer. After the fix no acknowledged tick was missing (macOS
+  `fulldisk`; Linux `ioerr6`, `eio-from`). Test:
+  `writer_policy::a_sync_after_a_dropped_tick_is_an_error_and_the_writer_goes_on`.
+  e6b6678 keeps `Subscriber::sync`, `finish` and `finalize` on a barrier
+  without the check, so they behave as before. This changes what `sync`
+  returns; the CHANGELOG entry is under `[Unreleased]`.
+- Row C1 (m): the conversion cache key held each sidecar's ctime. SQLite
+  running as root calls `fchown` on each `-wal` and `-journal` it opens,
+  which sets the ctime, so every `Archive::open` by root of a live v5 file
+  converted it again. `tests/convert.rs:362` failed 6 of 6 runs as root on
+  ext4 (experiment 01a256c4-9e6d-718e-37d3-6a2e8391c2e0, at d280b7f).
+  29e182a leaves the ctime out; the key keeps each sidecar's size and
+  mtime and the first 32 bytes of `-wal`.
+
+**Harness faults found during the runs.**
+
+- `tests/read_only_mount.rs` (F2 (e)) hung on Linux. Its paused read
+  waited on a barrier that only the conversion's `AfterFirstSegment` hook
+  reaches, and the test had opened the same file just before, so the
+  paused open was a conversion cache hit that copied nothing. Every Linux
+  run of the file hung until cancelled, including the `cargo` group once
+  `tests/convert.rs` stopped failing ahead of it. The same wait hung in a
+  scratch test on macOS. d91035b clears the cache before the paused read
+  and fails the test if the hook is not reached in 60 s; `run.sh` puts a
+  timeout on the Linux `cargo test` runs.
+- Round 2's ext4 `index` sweep (experiment
+  01a2569a-84f4-71a4-651e-4fb5374a7c9d, at b14688e) failed one point in
+  each kill mode: the check's next writer got `Error::InUse` after the
+  child had been killed and reaped. The sweep runs four points at a time
+  in one process, and a child that one worker spawns holds, until it
+  execs, the `flock` that another worker's check holds at that moment
+  (FORMAT-v6 §8.1). The same appeared in the F10 and L2 mutation runs.
+  080d488 retries that open for up to a second and records the retries in
+  `notes`. The `index` sweep at 62affef, run before this change, met no
+  such point (9,024 of 9,024 in each mode on both filesystems); `index`
+  and `create` were run again at 080d488.
+
+**Results.** Counts are passing points of all points, per kill mode
+(`kill` / `short`) where the row runs both. A point passes the common
+check (no acknowledged tick missing, no duplicate or wrong row, the
+read-only open, recovery open, `verify(Full)` and the next writer clean)
+and the scenario's own check.
+
+| Row | v6, Linux ext4 | v6, Linux xfs | v6, macOS | v5, Linux ext4 and xfs |
+|---|---|---|---|---|
+| F1 | 5 of 5 runs: the thread's opens succeed, all four writing opens are `InUse`, `counted_calls 0` in both processes (same-process count taken idle, `thread_calls=0`), no tick lost | 5 of 5 | pass | fails: the second process's open loses ticks (1 of 1 run per filesystem) |
+| F2 (a), (c), (d), (g), (h) | pass (suite as root, 662 passed, 0 failed; (d) as an unprivileged user) | pass (same) | pass (suite) | audit finding 2 |
+| F2 (b) | `view`: 5 reads equal to the view, 812 `Evicted`, 0 other bytes, while the writer in another process committed 78,461 ticks | 5 equal, 777 `Evicted`, 0 other | 5 equal, 769 `Evicted`, 0 other; library test passes | audit finding 2 |
+| F2 (e), (f) | `tests/read_only_mount.rs` as root: 2 of 2 pass | 2 of 2 pass | (e) disk-image half passes | audit finding 2 |
+| F3 | `copies`: each copy opens and takes appends that a reader in another process reads; suite passes | same | `copies` and `convert_writable` pass | audit finding 3 |
+| F4 | pass (suite) | pass (suite) | `space::a_64_mib_seal_evicted_gives_its_blocks_back` passes | 21,218,032-byte `-wal` (audit) |
+| F5 | as L6 | as L6 | full 64 MiB RAM disk: 2,099 acknowledged, 30 dropped, `dropped_ticks` 30 = ticks not in the file, 0 acknowledged missing, 29 clock-offset commits between failures did not reset the count | 29 acknowledged ticks missing |
+| F6, F7, F9 | pass (suite) | pass (suite) | pass | audit findings 6, 7, 9 |
+| F8 | 7 / 7 points | 7 / 7 | addresume control passes | 9 of 24 pass |
+| F10 | 25 / 25, and 25 / 25 at 080d488 | 25 / 25, and 25 / 25 at 080d488 | (Linux only) | 30 of 81 pass |
+| F13 | 151 / 151, no torn tick; unknown-source tick writes nothing and leaves the last record | 151 / 151 | unknown-source test and `tick2` control pass | two-source ticks 894 of 894; the unknown-source tick writes the known source's rows |
+| F14 | pass (suite) | pass (suite) | pass | audit finding 14 |
+| L1 | 73 / 73 | 73 / 73 | (Linux only) | 81 of 81, 10 of 10 targeted |
+| L2 | 9,024 / 9,024; 2 `short` points left a torn final `Index` | 9,024 / 9,024; 2 torn final `Index` | (Linux only) | checkpoint: 81 of 81, 116 of 116 targeted |
+| L3 | 71 / 71; 61 points with a punch past the pre-eviction `Index` | 71 / 71; 61 | (Linux only) | vacuum: 81 of 81, 13 of 13 targeted |
+| L4 | 16 / 16 | 16 / 16 | (Linux only) | no rebase in v5 |
+| L5 | `EIO` once: sync 4 of 4, write 3 of 3; `EIO` then kill 4 of 4 | same | (Linux only) | 4 of 4, 3 of 3, 4 of 4 |
+| L6 | 1 of 1: every acknowledged tick present, `dropped_ticks` equals the ticks not in the file, limit error reported | 1 of 1 | (Linux only) | fails |
+| L7 | A 446 of 446 passes sound; B 288 of 288; C 367 of 367; D1 40 of 40 opens refused by SQLite; D2 279 of 279 sound | A 341 of 341; B 144 of 144; C 405 of 405; D1 40 of 40; D2 279 of 279 | (Linux only) | A: 57 of 876 sound (ext4), 57 of 878 (xfs); B 448 of 449, 446 of 447; C all sound |
+| C1 (i), (j), (l), (m), (n), (o) | pass (suite, as root) | pass (suite, as root) | pass | no counterpart |
+| C1 (k) | 42 / 42 | 42 / 42 | (Linux only) | no counterpart |
+| C3 | pass (suite) | pass (suite) | pass | no counterpart |
+| C2 | 100 / 100 runs | 100 / 100 | 100 of 100 runs | no failure |
+
+The `short` mode left a torn final write at many points (for example 6,010
+of 9,024 in `index`, 44 of 73 in `seal`); every one recovered.
+
+Experiments, v6 at 62affef unless noted:
+
+| Group | ext4 | xfs |
+|---|---|---|
+| plan | 01a256db-663d-713f-dd0f-d1b2b2fa611f | 01a256db-7039-7151-9783-81727e0d8f83 |
+| ioerr6 (L5, L6) | 01a256db-670c-71b1-3cbd-5788ea24948a | 01a256db-70e6-7156-58a4-60c1b10645f0 |
+| refused6 (F1) | 01a256db-67bf-71dc-0c82-235a7a099260 | 01a256db-719a-71bf-70d6-15013b53fcf6 |
+| twouser6 (L7) | 01a256db-686c-71e2-93db-d75fb737ce9f | 01a256db-7236-7177-82b0-cbaf02206ca6 |
+| sweep create (F10) | 01a256db-69d7-7151-62f2-27e127429b41; 01a25701-716f-7101-2b37-f58af26f5c53 at 080d488 | 01a256db-73b8-71e4-9059-7b98d32acfdf; 01a25701-730a-71ce-7f14-8ee32376a0ca at 080d488 |
+| sweep seal (L1) | 01a256db-6a81-7114-4eb9-9802e8ba48c5 | 01a256db-7456-71f2-a32d-ca59b199cb5f |
+| sweep index (L2) | 01a256db-6b28-7130-1d44-ae2609350327 | 01a256db-7502-71d8-1299-ce279ef84c32 |
+| sweep punch (L3) | 01a256db-6bdd-7139-ec44-92b6d71edf25 | 01a256db-75a2-7195-b9cd-ce8241a163f1 |
+| sweep rebase (L4) | 01a256db-6c8a-7173-5215-d477fc6e28f6 | 01a256db-7660-711f-175e-cc5883f37d93 |
+| sweep convert (C1 (k)) | 01a256db-6d26-71e2-1834-6f2d576cade6 | 01a256db-7701-7173-9d83-dec30f91648b |
+| sweep addresume (F8) | 01a256db-6e1c-718b-793b-68be35dddc7c | 01a256db-77f1-7128-cfbd-02bc109057a8 |
+| sweep tick2 (F13) | 01a256db-6ecf-710b-05bc-0be2a0f32159 | 01a256db-788e-71f5-6459-fd61fc28bf49 |
+| sweep random (C2) | 01a256db-6f8b-719a-6e38-671c3ce013cb | 01a256db-7940-710f-4c90-6e67408b30ca |
+| procs (F2 (b), F3), at 47eed9b | 01a256f5-6485-71ca-6e5a-f4cfdddee6dc | 01a256f5-652b-7112-f035-96b5b8d71b23 |
+| cargo (suite, clippy), at d91035b | 01a25738-ca53-710f-3cf5-3c1ea7be3c6d | 01a25738-cb9f-7186-586f-1f5bf3df7d73 |
+| romount (F2 (e), (f)), at d91035b and da7d9ba | 01a25738-c9ab-7120-ee4b-df07b96aa30b; 01a25741-c7fd-7192-fb45-f9a769f43685 | 01a25738-cafa-714f-9719-1db3eb2ab01c; 01a25741-c8a3-71c2-87a5-651efa974d8f |
+
+The romount runs at d91035b report failure because `run.sh` expected three
+tests; Linux compiles two, and both passed. da7d9ba corrects the count.
+
+v5 at 3dc5c1b (`gate1-v5-spec.toml`):
+
+| Group | ext4 | xfs |
+|---|---|---|
+| kill (L1, L2, L3) | 01a2568d-9082-7185-7968-c261ded351dc | 01a2568d-94a3-7182-ccd1-262df314a6ea |
+| targeted | 01a2568d-9131-7158-7a2e-2e9e54947d38 | 01a2568d-9549-71e7-777e-cde010bbf0ae |
+| create (F10) | 01a2568d-91cf-7160-4d40-789ceae28893 | 01a2568d-9605-7198-96b6-ff65373a6171 |
+| ioerr (L5, L6) | 01a2568d-92b2-713c-3aff-58060b008a3e | 01a2568d-96ca-71e8-9a9b-54671b09a809 |
+| gate1 (F1, F8, F13) | 01a2568d-9352-71bf-911d-e1ead3313497 | 01a2568d-97bd-71c2-537c-e9f91a998226 |
+| twouser (L7) | 01a2568d-93f6-713c-00bb-ba82bc7b56d4 | 01a2568d-988c-71a5-4846-703f9e20872d |
+
+**Mutations.** Each patch is in `crashprobe/mutations/`, named for its row.
+Probe rows ran on ext4 with the spec's `MUT` parameter, which inverts the
+verdict, and each log was read to confirm the row's own check failed.
+Library-test rows ran on macOS under `cargo test --features test-support`
+with the patch applied to a copy of the tree at 62affef; red means the
+named test failed at the line given.
+
+| Row | Patch | Where it ran | Red as |
+|---|---|---|---|
+| F1 | `F1` (`fcntl(F_SETLK)` in place of `flock`) | Linux 01a256db-7a41-711f-6680-0745b995ba59; macOS probe | Linux: 5 of 5 runs fail; all four writing opens admitted, each making 28 counted calls. macOS: all four admitted after the thread's `close()` |
+| F2 (a) | `F2a-1`, `F2a-2`, `F2a-3` (one CRC check each) | macOS | each turns a different test red: `a_flipped_byte_in_any_record_kind_fails_its_checksum`, `view_consistency` `damaged` (2 tests), `a_final_record_torn_inside_its_body_reads_as_the_end_of_the_log` |
+| F2 (b) | `F2b` (blob CRC check removed) | macOS, library test and `view` | `space.rs:411`; `view`: 711 reads returned bytes that are not the view's |
+| F2 (c) | `F2c` (`-lock` not taken) | macOS | `convert.rs:448`: the refusal now comes from SQLite (`sqlite_opens` 1) |
+| F2 (d) | `F2d` (today's fallback restored) | macOS | `convert/tests.rs:367` |
+| F2 (e) | `F2e-1`, `F2e-2` | Linux 01a25738-cc48-71df-147a-378863760776, 01a25738-cce7-7123-0e1f-9de5b37d5ff2 | `read_only_mount.rs:321`: the helper's `Writer::open` admitted while the copy reads (`F2e-1`), and through the symlink (`F2e-2`) |
+| F2 (f) | `F2f-1`, `F2f-2`, `F2f-3` | Linux 01a25738-cd87-717e-2e47-22527e4b9402, 01a25738-ce2f-71c9-047e-f0f2ddd7d547, 01a25738-cecf-71ab-06ce-db293ee5f53f | `read_only_mount.rs:468`: `Archive::open` reads the `-wal` file (`F2f-1`) and the symlink (`F2f-2`); `:469`: the hot `-journal` gives a SQLite malformed error, not a refusal (`F2f-3`) |
+| F2 (g) | `F2g` (shared lock on every open) | macOS | `convert.rs:471`: `InUse` |
+| F2 (h) | `F2h-2` (fallback restored and `-journal` check dropped) | macOS | `convert/tests.rs:439` |
+| F3 | `F3-alt` (copy left under its temporary name) | macOS `copies` | `COPIES ok=false` |
+| F4 | `F4-alt` (no punch after the `Index`, nor after the commit) | macOS | `space.rs:90` |
+| F5 | `F5-1` (any commit resets the run), `F5-2` (dropped tick not counted) | macOS | `writer_policy.rs:149`, `:150` |
+| F6 | `F6-1` (no `catch_unwind` around closures), `F6-2` (none around the encoder) | macOS | `writer_policy.rs:209`, `:516` |
+| F7 | `F7` | macOS | `writer_policy.rs:240` |
+| F8 | `F8` (`AddSource` and the heartbeat in two records) | Linux 01a256db-7af2-7120-f260-c9ac545bf31f | 3 of 10 points leave the added source without its heartbeat interval and beat |
+| F9 | `F9` | macOS | `writer_policy.rs:278` |
+| F10 | `F10` (written at `<path>`, no rename) | Linux 01a256db-7b97-7130-9755-d63cea509e8b | 3 of 24 points leave a file no open accepts |
+| F13 | `F13-1` (a commit per source); `F13-2` (and the up-front refusal removed) | Linux 01a256db-842e-716c-b12f-c4f8eaad9203; macOS | `tick2`: 150 of 301 points torn; `writer_policy.rs:79` and probe `tick2` under `F13-2` |
+| F14 | `F14` (`source_id` conversion as `as`) | macOS | `writer_policy.rs:112`, `view_consistency.rs:389` |
+| L1 | `L1` | Linux 01a256db-7c45-7125-7d13-cf674dc07e43 | 3 of 76 points per mode: 2,400 live rows a segment covers |
+| L2 | `L2` | Linux 01a256db-7d04-716e-84f5-5852d2f575e8; macOS | 8,776 of 9,024 `short` points; `requirement=[FAILED torn_final_index=0]`; `v6/tests.rs:107` |
+| L3 | `L3` | Linux 01a256db-7dbe-715a-bb11-70f45a69a04b | 13 of 1,021 points: every open, the next writer's included, reports the archive damaged at a punched record, and 400 acknowledged ticks are missing |
+| L4 | `L4` | Linux 01a256db-7e80-7171-eac4-8111548bb211 | 1 of 17 points per mode: the path holds a file shorter than the magic (or no index), 800 ticks missing, and a `.dendro-rebase` file left |
+| L5 | `L5` | Linux 01a256db-7f30-712a-e1b2-b91fdb1d7b74 | `EIO` once at sync 1, 2, 3, 10: `verify(Full)` finds 7,928 bytes that are neither a record nor punched |
+| L6 | `L6`; `L6-sync` | Linux 01a256db-7ff1-7190-0c75-51e3fe7b636b, 01a256db-80ce-7198-d14d-1170472f681d; macOS | `L6`: 800 rows missing, `dropped_ticks` 0 against 200 not in the file. `L6-sync`: the syncs after ticks 101 to 129 return `Ok`; `writer_policy.rs:181` |
+| L7 | `L7-AB`; `L7-D` | Linux 01a256db-816f-71a4-d32d-a2b50eb48083, 01a256db-822e-71f2-1184-411901f00b2f | A: 1 of 422 passes `Corrupt`, C: 2 of 414. D1: 40 of 40 opens admitted |
+| C1 (i), (j), (l), (n), (o) | `C1i`, `C1j`, `C1l`, `C1n`, `C1o` | macOS | `convert.rs:228`, `:267`, `:326`; `convert/tests.rs:280`; `convert.rs:421` |
+| C1 (k) | `C1k` | Linux 01a256db-82d9-7170-9e38-045b24db6838 | 3 of 42 points per mode leave no readable archive |
+| C1 (m) | `C1m-1b`; `C1m-2` | macOS | `convert.rs:368`; `convert.rs:349` |
+| C3 | `C3` | macOS | `convert.rs:552` |
+| C2 | `C2` | Linux 01a256db-8387-7184-7307-1c0103baf43b | 22 of 100 `short` runs: the next writer's tick reads back in none of the four streams |
+
+Mutations that did not turn the row red as named:
+
+- F3: `snapshot_into` writing no final `Index` (`F3.patch`). A copy with
+  no final `Index` still opens, by scanning, and appends, so neither the
+  library tests nor `copies` fail. The row's requirement (each copy is a
+  v6 file a writer opens and a reader in another process reads) holds
+  without that `Index`. `F3-alt` (the copy never renamed to its name)
+  turns `copies` red.
+- F4: skipping the punch after the `Index` (`F4.patch`). The 64 MiB are
+  freed by the punch at the eviction commit (src/archive/v6/writer.rs, the
+  commit-path `punch`), since the evicted segment is dead once that commit
+  is written. Removing both punches (`F4-alt`) turns the test red.
+- F13: a commit per source alone (`F13-1`) turns `tick2` red on Linux, but
+  not the unknown-source test, because `wal_tick` refuses the unknown
+  source before any commit. `F13-2` also removes that refusal.
+- F14: the `seq` half. On v6, `seq` is `u64` from the API to the file, so
+  there is no checked conversion to replace with `as`; only the
+  `source_id` half has a mutation.
+- F2 (h): restoring the fallback alone (`F2h-1`) stays green, because the
+  `-journal` check refuses the hot journal; `F2h-2` drops both.
+- C1 (m): the `-wal` stamp left out of the key (`C1m-1`) stays green,
+  because the key's copy of the `-wal` header changes when the 0.8.3
+  writer restarts the WAL. `C1m-1b` leaves out the header too and is red.
+- L1: the named mutation (the `Segment` operation not raising `wal_floor`)
+  changed nothing alone, because the seal retires the covered rows in its
+  own commit. `L1.patch` also moves that retirement into a second commit.
+- L3: the named mutation alone punched nothing before the `Index`, because
+  the commit-time punch only takes runs of 1 MiB and the scenario's dead
+  ranges are about 778 KB. `L3.patch` also drops that threshold.
+- L7 D: restoring the `immutable=1` fallback made bob's 40 opens succeed
+  (D1 red), but the reads during the 0.8.3 writer's run in D2 stayed
+  sound, unlike v5's case A.
+
 ### Gate 2: performance and size
 
 The W, R, Q and S criteria below are acceptance thresholds. v6 must not be
@@ -1342,5 +1563,6 @@ What the implementation must have before each gate runs, and what may wait:
 Open. The probe ran on 2026-11-18 and 2026-11-19; see the verdict above.
 On 2026-12-02 the owner adopted the format for rezolus 6.0.0. It is
 specified in [docs/FORMAT-v6.md](../FORMAT-v6.md), and its two acceptance
-gates are written above (2026-12-02). Next: build the implementation, pass
-Gate 1, then Gate 2. Nothing in `src/` has changed.
+gates are written above (2026-12-02). The implementation is on `main`
+(0.9.0-alpha.1). Gate 1 passed on 2026-12-08 (see "Gate 1 results"),
+after two fixes to the library. Next: Gate 2.
