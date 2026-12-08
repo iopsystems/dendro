@@ -23,6 +23,7 @@
 //!   twouser-reopen <path> <secs>     a fresh read handle per iteration
 //!   view <path> <secs>               row F2 (b): a held view while another process writes
 //!   copies <dir>                     row F3: four kinds of copy, each written to while another process reads
+//!   fulldisk <APFS|HFS+>             row F5 on macOS: a writer on a full RAM disk
 //!
 //! Scenarios: create, seal, checkpoint, vacuum, ioerr (the fixed-v5 entry's
 //! section 2); refused-open, addresume, tick2 (Gate 1 rows F1, F8, F13; they
@@ -2233,6 +2234,125 @@ fn copies(dir: &Path) {
     std::process::exit(if ok_all { 0 } else { 1 });
 }
 
+// ---------------------------------------------------------------- full disk
+
+/// Gate 1 row F5 on macOS: a writer on a full RAM disk. `fs` is `APFS` or
+/// `HFS+`. The probe attaches a 64 MiB RAM disk, writes 50 ticks, fills the
+/// rest of the volume with a filler file until `ENOSPC`, then appends ticks
+/// (each followed by `sync`) until the writer refuses them; after every
+/// failed tick it sends a `clock_offset` commit, which is small enough to
+/// land in the last block's slack, and syncs. Then it removes the filler,
+/// reads the archive back and judges: no tick acknowledged by `sync` is
+/// missing; `dropped_ticks` equals the accepted ticks not in the file; and
+/// the writer stopped after 30 dropped ticks in a row counted from the last
+/// tick that committed, whether or not a non-tick commit succeeded between
+/// them. Prints one `FULLDISK` line; exits 1 unless it passes.
+#[cfg(target_os = "macos")]
+fn fulldisk(fs: &str) {
+    let out = Command::new("hdiutil").args(["attach", "-nomount", "ram://131072"]).output().expect("hdiutil");
+    let dev = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let name = format!("dendrofull{}", std::process::id());
+    let st = Command::new("diskutil").args(["erasevolume", fs, &name, &dev]).stdout(Stdio::null()).status().expect("diskutil");
+    assert!(st.success(), "diskutil erasevolume {fs} {dev}");
+    let mnt = PathBuf::from(format!("/Volumes/{name}"));
+    let path = mnt.join("a.dendro");
+    let verdict = std::panic::catch_unwind(|| fulldisk_run(&path));
+    let _ = Command::new("hdiutil").args(["detach", "-force", &dev]).stdout(Stdio::null()).status();
+    match verdict {
+        Ok(true) => {}
+        Ok(false) => std::process::exit(1),
+        Err(_) => {
+            println!("FULLDISK ok=false panicked");
+            std::process::exit(1)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn fulldisk_run(path: &Path) -> bool {
+    use std::io::Write as _;
+    let (archive, mut w) = Writer::single(path, Box::new(Rows), seed("crash")).expect("create");
+    let mut acked = BTreeSet::new();
+    let mut refused = BTreeSet::new();
+    for ts in 1..=50 {
+        if commit(&mut w, ts) {
+            acked.insert(ts);
+        }
+    }
+    // Fill the volume.
+    let filler = path.with_file_name("filler");
+    let mut f = std::fs::File::create(&filler).expect("filler");
+    let mut filled = 0u64;
+    for chunk in [1 << 20, 64 << 10, 4 << 10, 512] {
+        let buf = vec![0xa5u8; chunk];
+        while f.write_all(&buf).and_then(|()| f.sync_all()).is_ok() {
+            filled += chunk as u64;
+        }
+    }
+    let mut first_failed = None;
+    let mut offsets_ok_between = 0usize;
+    let mut last_err = String::new();
+    for ts in 51..=20_000 {
+        if let Err(e) = w.wal(tick(ts)) {
+            refused.insert(ts);
+            last_err = e.to_string();
+            break;
+        }
+        match w.sync() {
+            Ok(()) => {
+                acked.insert(ts);
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                first_failed.get_or_insert(ts);
+            }
+        }
+        if first_failed.is_some() {
+            if w.clock_offset(ts, 1).and_then(|()| w.sync()).is_ok() {
+                offsets_ok_between += 1;
+            }
+        }
+    }
+    let dropped = w.dropped_ticks() as usize;
+    drop(f);
+    let _ = std::fs::remove_file(&filler);
+    drop(w);
+    let mut archive = archive;
+    let joined = archive.join().map_err(|e| e.to_string());
+    let mut db = match Archive::open(path) {
+        Ok(db) => db,
+        Err(e) => {
+            println!("FULLDISK ok=false reopen error: {e}");
+            return false;
+        }
+    };
+    let r = collect(&mut db, "crash");
+    let present: BTreeSet<i64> = r.rows.get("s0").map(|v| v.iter().copied().collect()).unwrap_or_default();
+    let missing_acked = acked.difference(&present).count();
+    let max_ts = refused.iter().next().copied().unwrap_or(20_001) - 1;
+    let accepted_absent = (1..=max_ts).filter(|ts| !present.contains(ts)).count();
+    let last_committed = present.iter().copied().max().unwrap_or(0);
+    let run_after_last = (last_committed + 1..=max_ts).filter(|ts| !present.contains(ts)).count();
+    let stopped = !refused.is_empty();
+    let ok = missing_acked == 0
+        && r.errors.is_empty()
+        && r.bad_content == 0
+        && dropped == accepted_absent
+        && stopped
+        && run_after_last == 30
+        && first_failed.is_some();
+    println!(
+        "FULLDISK ok={ok} filler_bytes={filled} acked={} first_failed_tick={first_failed:?} refused_from={:?} \
+         dropped_ticks={dropped} accepted_not_in_file={accepted_absent} missing_acked={missing_acked} \
+         dropped_after_last_committed_tick={run_after_last} clock_offset_commits_ok_between_failures={offsets_ok_between} \
+         last_error=[{last_err}] join=[{joined:?}] read_errors={:?}",
+        acked.len(),
+        refused.iter().next(),
+        r.errors
+    );
+    ok
+}
+
 // ---------------------------------------------------------------- shim self-test
 
 /// The calls `shimtest` makes on `<dir>/st.dendro` and its names, through
@@ -2371,6 +2491,8 @@ fn main() {
         ["twouser-create", p] => twouser_create(Path::new(p)),
         ["view", p, s] => view(Path::new(p), s.parse().unwrap()),
         ["copies", d] => copies(Path::new(d)),
+        #[cfg(target_os = "macos")]
+        ["fulldisk", fs] => fulldisk(fs),
         ["copies-reader", p, n, last] => copies_reader(Path::new(p), n.parse().unwrap(), last.parse().unwrap()),
         ["twouser-resume", p, s] => twouser_resume(Path::new(p), s.parse().unwrap()),
         ["twouser-read", p, s] => twouser_read(Path::new(p), s.parse().unwrap(), false),
