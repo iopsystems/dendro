@@ -20,8 +20,14 @@ log() { echo "$(date -u +%FT%TZ) $*"; }
 now_ms() { date +%s%3N; }
 
 setup_fs() {
-  truncate -s 24G /tmp/job/fs.img
-  LOOP=$(losetup --direct-io=on -f --show /tmp/job/fs.img)
+  # On the root filesystem (EBS): /tmp on these hosts is a tmpfs, which
+  # would put the filesystem under test in memory.
+  IMG=/var/tmp/gate2-fs.img
+  rm -f $IMG
+  truncate -s 24G $IMG
+  echo "RESULT crit=image path=$IMG backing=$(findmnt -n -o SOURCE,FSTYPE -T $IMG | tr -s " " :) avail=$(df --output=avail -B1 /var/tmp | tail -1)"
+  case "$(findmnt -n -o FSTYPE -T $IMG)" in tmpfs|ramfs) echo "IMAGE ON TMPFS"; exit 1;; esac
+  LOOP=$(losetup --direct-io=on -f --show $IMG)
   if [ "$FS" = xfs ]; then mkfs.xfs -q -f "$LOOP"; else mkfs.ext4 -q -F "$LOOP"; fi
   mkdir -p $MNT
   mount -o discard "$LOOP" $MNT || { echo "MOUNT FAILED"; exit 1; }
@@ -180,10 +186,10 @@ i4)
   A="v5a1=$MNT/v5a1.dendro v5a2=$MNT/v5a2.dendro v5a3=$MNT/v5a3.dendro v6c=$MNT/v6c.dendro"
   # Correctness 1: copy-forward and an in-place conversion, each against the source.
   "$BIN/gate2bench" fingerprint v5a1=$MNT/v5a1.dendro v6c=$MNT/v6c.dendro
-  cp $MNT/v5a1.dendro /tmp/job/inplace.dendro
-  "$BIN/gate2bench" inplace --path /tmp/job/inplace.dendro
-  "$BIN/gate2bench" fingerprint v5a1=$MNT/v5a1.dendro v6i=/tmp/job/inplace.dendro
-  rm -f /tmp/job/inplace.dendro*
+  cp $MNT/v5a1.dendro $MNT/inplace.dendro
+  "$BIN/gate2bench" inplace --path $MNT/inplace.dendro
+  "$BIN/gate2bench" fingerprint v5a1=$MNT/v5a1.dendro v6i=$MNT/inplace.dendro
+  rm -f $MNT/inplace.dendro*
   # Correctness 2: the same answers.
   "$BIN/gate2query-v5" answers $MNT/v5a1.dendro > "$OUT/answers-v5.txt"
   "$BIN/gate2query-v6" answers $MNT/v6c.dendro > "$OUT/answers-v6.txt"
