@@ -102,6 +102,25 @@ cannot reach a failed release any other way.
   process convert the file in place under it. The open now reads the
   header through the in-process registry's descriptor and keeps a
   descriptor only on a v6 file. Present in 0.9.0-alpha.1.
+- Corrections to the 0.9.0-alpha.1 notes:
+  - `ArchivePublisher` ships the commits a reader takes as synced, which
+    are not always the commits whose writer sync returned success
+    (FORMAT-v6.md §2.4). A commit whose sync failed with `EIO` and whose
+    truncate failed too is shipped once a later writer open syncs the file
+    and writes its marker, although its caller was told it failed. After a
+    power loss, a truncate that was not made durable can leave the file
+    long enough that a shorter commit written in the truncated record's
+    place counts as synced.
+  - The writer appends a sync marker after a commit's sync only while the
+    commit is the last record. When it appends an index or a carry commit
+    right after the commit, no marker follows that commit; the record
+    after it puts bytes there.
+  - `SpaceStats` also has `wal_record_bytes`, `oldest_wal_record_ts`,
+    `last_commit_punchable_increase` and `block_size`.
+  - A writer killed during a rebase leaves `<path>.dendro-rebase`, as large
+    as the archive's live bytes (at most 256 MiB for a rebase while writing
+    and at close). Only a later writer's open, or a later rebase, removes
+    it, so beside a finished archive that no writer opens again it stays.
 
 ## [0.9.0-alpha.1] - 2026-12-07
 

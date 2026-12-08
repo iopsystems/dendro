@@ -1403,7 +1403,7 @@ impl LogWriter {
     }
 
     /// Append a sync marker after each later commit (§12.1), on a file, and
-    /// now when the last record is a commit with operations and no marker:
+    /// at once when the last record is a commit with operations and no marker:
     /// an open of a file whose writer was killed between a commit's sync
     /// and its marker. The open synced the file first, so that commit is
     /// durable. A failure is left for the next idle sync check.

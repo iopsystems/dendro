@@ -242,11 +242,12 @@ bytes after the commit, so a reader can take the commit as synced without
 waiting for the next commit. A marker is written only while the commit is
 still the last record: when an index follows the commit, the index serves.
 
-So a commit with operations is synced once, read after the commit was
-framed, the file is longer than the commit and the record at the commit's
-offset is still the one framed (its `record_len` and `meta_crc` match). A
-reader that must see only synced commits (§12.1, §13) leaves out a last
-record that is a commit with operations and does not meet that test. The
+So a reader takes a commit with operations as synced when, read after
+the commit was framed, the file is longer than the commit and the record
+at the commit's offset is still the one framed (its `record_len` and
+`meta_crc` match). A reader that must see only synced commits (§12.1,
+§13) leaves out a last record that is a commit with operations and does
+not meet that test. The
 length is read after the frame because a length read before it can belong
 to a longer commit whose sync failed, which the writer has since truncated
 and replaced with a shorter commit whose sync has not returned. An image
@@ -255,14 +256,28 @@ serialized image is a complete copy. Every v6 reader opens a file with
 markers, since a commit with no operations is valid. An in-memory archive
 (§11.2) has no sync and writes no markers.
 
+The test is what a reader can check, and it can take a commit whose sync
+did not return success:
+- A commit's sync fails (`EIO`) and the truncate that would remove it
+  fails too. The writer reports the commit as failed and retries the
+  truncate before its next append. If it is closed or killed first, the
+  next writer to open the file syncs it, finds the commit is the last
+  record, and writes its marker. The commit is then durable and ships to
+  publishers, although its caller was told it failed.
+- After a power loss, a truncate that was not made durable can leave the
+  file at the length it had before: a shorter commit the writer wrote at
+  the truncated record's offset is then followed by the old record's
+  remaining bytes, and a reader takes it as synced whether or not its own
+  sync returned.
+
 A commit with no marker after it waits until something follows it:
 - A marker whose write fails is truncated by the next append, like any
   failed append. If no record has followed the commit by the writer's next
   periodic sync check (the call that runs §7's full sync when one is due;
   `Writer` makes it every `CHECKPOINT_INTERVAL`, 10 s by default), that
   check writes the marker. `ArchiveMut` has no thread and makes no such
-  call, so there the commit waits for the next commit or the next writer
-  open.
+  call, so there the commit waits for the next commit, the handle's
+  close (which appends an `Index` and `Closed`), or the next writer open.
 - A writer opening a file whose last record is a commit with operations
   writes a marker after its open sync.
 - A marker lost in a crash, or a writer killed between a commit's sync and
@@ -1494,7 +1509,12 @@ with those the path names now (one `fstat` and one `stat`), and when they
 differ it opens the path again by the same rules as for `Superseded`.
 A reader that stays on its file because the path names a file that is
 not a successor sees no later commit, and its refresh returns no error;
-the caller opens the path again to read the file there.
+the caller opens the path again to read the file there. Until it does,
+each refresh of that reader, and each publisher call on it, costs more
+than the `fstat` and `stat`: when the path is missing, an `open` that
+fails; when the path names a file that is not an archive, of another
+lineage, or not a successor, an `open` of that file, a read of its
+header, and a `close`.
 On platforms without inode numbers (Windows) the comparison is skipped,
 and such a reader moves only on `Superseded`.
 
@@ -1511,9 +1531,10 @@ last record that is a commit with operations is left out unless, read
 after the record was framed, the file is longer than the record and the
 record at its offset is still the one framed (§2.4, "Synced records"). An
 image in memory (`open_bytes`) leaves nothing out. Every frame the publisher builds comes
-from that view, so it ships only commits whose writer sync returned
-success: a commit whose sync failed is never framed, and the commit the
-writer writes in its place is. The synced view lags the handle's view by
+from that view, so it ships only commits the view takes as synced: a
+commit whose sync failed and which the writer truncated is never framed,
+and the commit the writer writes in its place is. §2.4 lists the cases
+where a commit whose sync failed is taken as synced. The synced view lags the handle's view by
 at most that one record, and the handle's own view is unchanged by a
 publisher's call. A writing handle's catalog takes a commit only after the
 commit's sync returns, so on a writing handle the two views are one.
@@ -1651,7 +1672,8 @@ which are the same values in v6; the wire never carried SQLite pages. The
 publisher reads through the `Archive` read API (§12.2), and the subscriber
 writes through `Writer` and `ArchiveMut`, whose operations map as in §6.
 The publisher reads the synced view (§12.1), so it sends a replica no row
-of a commit whose writer sync has not returned success. The sync point is
+of a commit the view does not take as synced (§2.4 lists where that differs
+from the commits whose writer sync returned success). The sync point is
 read from the file (§2.4, "Synced records"), so a publisher in another
 process than the writer follows the same rule. A writer killed between a
 commit's sync and its marker holds that commit back from the publisher

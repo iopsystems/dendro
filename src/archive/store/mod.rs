@@ -391,11 +391,14 @@ fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
 /// `c`, as the last record it would take (FORMAT-v6.md §2.4, §12.1). A
 /// writer appends a record only after the previous commit's sync returned,
 /// and truncates a record whose append failed before it writes past it.
-/// So a commit with operations is synced once the file holds bytes after
-/// it, read after the commit was framed, and the record at its offset is
-/// still the one framed. The length is read here, after the frame: a
-/// length read before it can belong to a longer record the writer has
-/// since truncated and replaced.
+/// So a reader takes a commit with operations as synced when the file
+/// holds bytes after it, read after the commit was framed, and the record
+/// at its offset is still the one framed. The length is read here, after
+/// the frame: a length read before it can belong to a longer record the
+/// writer has since truncated and replaced. A commit whose sync failed is
+/// taken as synced when its truncate failed too and a later writer open
+/// wrote its marker, and after a power loss undid a truncate
+/// (FORMAT-v6.md §2.4).
 ///
 /// An image in memory holds nothing back: no writer syncs it, and a
 /// serialized image is a complete copy.
@@ -786,7 +789,10 @@ impl Archive {
     /// Whether a reader's path names a file other than the one it holds:
     /// a rebase renamed its file over the path and stopped, or failed,
     /// before appending `Superseded` to the old one (FORMAT-v6.md §10.6,
-    /// §12.1). One `fstat` and one `stat` per refresh. `false` for an
+    /// §12.1). One `fstat` and one `stat` per refresh; while it is `true`
+    /// and the reader stays on its file, each refresh also tries to open
+    /// the path and read its header ([`follow_rebase`](Self::follow_rebase)).
+    /// `false` for an
     /// image in memory and a writing handle, when the `fstat` fails or the
     /// `stat` fails other than with `NotFound`, and on platforms where
     /// [`super::v6::sys::is_file_at`] cannot compare files. A missing path is `true`;
@@ -980,15 +986,16 @@ impl Archive {
         Ok(true)
     }
 
-    /// Run `f` against a view of the commits whose writer sync returned
-    /// success (FORMAT-v6.md §12.1), fixed for the call as in
+    /// Run `f` against a view of the commits a reader takes as synced
+    /// (FORMAT-v6.md §2.4, §12.1), fixed for the call as in
     /// [`read_snapshot`](Self::read_snapshot). A writer writes nothing after
     /// a commit until its sync returned, and truncates a failed record
     /// before writing past it; after each commit's sync it appends a sync
     /// marker, an empty commit and the one record written without a sync of
-    /// its own. So a commit with operations is taken as synced once the
-    /// file holds bytes after it and the record at its offset is still the
-    /// one framed ([`held_back`]). The view leaves out at most the last
+    /// its own (unless an index follows the commit). So a commit with
+    /// operations is taken as synced once the file holds bytes after it and
+    /// the record at its offset is still the one framed ([`held_back`]),
+    /// which §2.4 lists two exceptions to. The view leaves out at most the last
     /// record, while its sync is running, after it failed, or when its
     /// marker is missing. On a writing handle this is `read_snapshot`: its
     /// catalog takes a commit only after the sync returned.
