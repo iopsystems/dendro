@@ -227,6 +227,11 @@ pub enum Error {
     /// build that happens only when the writer removed the record holding
     /// the blob (after a failed write or sync) or punched it, between the
     /// view's refresh and the read. Retryable: open or refresh again.
+    ///
+    /// A refresh returns it when another archive was copied into the file
+    /// a reader holds, in place (FORMAT-v6.md §12.1): the file then holds
+    /// another `file_uuid` or `generation`. Every later read of that handle
+    /// returns it too; open the path again.
     Evicted {
         /// The file.
         what: String,

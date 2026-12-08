@@ -309,7 +309,28 @@ fn refresh_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()
     if still_there && Archive::append_forward(io, view, len, what, synced)? {
         return Ok(());
     }
-    *view = open_view(io, what, synced)?;
+    let fresh = open_view(io, what, synced)?;
+    same_file(&view.header, &fresh.header, what)?;
+    *view = fresh;
+    Ok(())
+}
+
+/// Check that a fresh open of the file a reader holds read the same file as
+/// its view (FORMAT-v6.md §12.1). No dendro writer changes a file's
+/// `file_uuid` or `generation`: a rebase and a conversion write a new file
+/// and rename it over the path. So a header that differs means another
+/// archive was copied into the held file in place (`cp backup.dendro
+/// a.dendro` onto an existing path), and the path still names the held
+/// file, so no successor check ran. That is [`Error::Evicted`]: an open of
+/// the path reads the copy. A copy of the same file, which has its
+/// `file_uuid` and `generation`, is not told apart from the writer's own
+/// appends and truncates; the reader reads it.
+fn same_file(held: &HeaderMeta, now: &HeaderMeta, what: &str) -> Result<()> {
+    if now.file_uuid != held.file_uuid || now.generation != held.generation {
+        return Err(Error::Evicted {
+            what: what.to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -319,11 +340,13 @@ fn refresh_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()
 /// `file_uuid`, a `rebased_from`, and a larger `generation`. Each rebase
 /// writes the replaced file's generation plus one, so a chain of rebases
 /// the reader missed is followed whatever the wall clock did. A plain copy
-/// of the file (FORMAT-v6.md §11.1) restored over the path is refused
+/// of the file (FORMAT-v6.md §11.1) renamed over the path is refused
 /// while its generation is at most the held one. Each rebase of the
 /// restored copy raises its generation by one, and once it is larger than
 /// the held one the copy is taken: the reader then reads the copy's
-/// history, which may lack commits it already returned.
+/// history, which may lack commits it already returned. A copy written
+/// into the held file in place is not checked here, since the path still
+/// names the held file; [`same_file`] covers it.
 fn is_successor(held: &HeaderMeta, h: &HeaderMeta) -> bool {
     h.lineage_uuid == held.lineage_uuid
         && h.file_uuid != held.file_uuid
@@ -705,7 +728,7 @@ impl Archive {
     /// another file. It takes that file only when it has the same
     /// `lineage_uuid`, a `rebased_from`, and a larger `generation` than
     /// this file: a chain of rebases the reader missed is followed. A plain
-    /// copy of the file (FORMAT-v6.md §11.1) restored over the path is
+    /// copy of the file (FORMAT-v6.md §11.1) renamed over the path is
     /// refused while its generation is at most this file's. Each rebase of
     /// the restored copy raises its generation by one, and once it is larger
     /// than this file's the reader takes it and moves into the copy's
@@ -713,6 +736,14 @@ impl Archive {
     /// reader stays on its file and `refresh` returns `Ok`; it then sees no
     /// later commit, and the caller opens the path again to read the file
     /// there.
+    ///
+    /// A copy written into this handle's file in place (`cp backup.dendro
+    /// a.dendro` onto an existing path) leaves the path naming the same
+    /// file. When the file then holds a `file_uuid` or `generation` other
+    /// than the view's, `refresh` returns [`Error::Evicted`], as does every
+    /// later read of the handle; the caller opens the path again to read
+    /// the copy. A copy of this same file is read as this file, from its
+    /// newest index, and may lack commits the handle already returned.
     ///
     /// Every read outside [`read_snapshot`](Self::read_snapshot) does this
     /// first, so a caller rarely needs to.
@@ -954,14 +985,18 @@ impl Archive {
         for attempt in 0..2 {
             let superseded = {
                 let mut state = self.state.borrow_mut();
-                let State::Reader { io, .. } = &mut *state else {
+                let State::Reader { io, view } = &mut *state else {
                     drop(state);
                     return self.read_snapshot(f);
                 };
                 let mut slot = self.synced.borrow_mut();
                 match slot.as_mut() {
                     Some(s) => refresh_view(io, s, &self.what, true)?,
-                    None => *slot = Some(open_view(io, &self.what, true)?),
+                    None => {
+                        let fresh = open_view(io, &self.what, true)?;
+                        same_file(&view.header, &fresh.header, &self.what)?;
+                        *slot = Some(fresh);
+                    }
                 }
                 slot.as_ref().expect("set above").last_kind == Kind::Superseded as u8
             };
@@ -1106,6 +1141,7 @@ impl Archive {
         let mut state = self.state.borrow_mut();
         if let State::Reader { io, view } = &mut *state {
             let opened = log::open(&*io, &self.what)?;
+            same_file(&view.header, &opened.header, &self.what)?;
             *view = View::of(opened);
         }
         Ok(())
@@ -2523,6 +2559,29 @@ mod tests {
         let mut other = header(5, Some(3), 3, 200);
         other.lineage_uuid = [8; 16];
         assert!(!is_successor(&held, &other));
+    }
+
+    /// Each rule of [`same_file`]: a fresh open of the held file that
+    /// reads another `file_uuid` or another `generation` is `Evicted`.
+    #[test]
+    fn a_held_file_with_another_header_is_evicted() {
+        let header = |file: u8, generation: u64| HeaderMeta {
+            format_version: 6,
+            file_uuid: [file; 16],
+            rebased_from: Some([0; 16]),
+            lineage_uuid: [9; 16],
+            generation,
+            created_wall_ns: 100,
+            created_by: "test".into(),
+        };
+        let held = header(1, 2);
+        assert!(same_file(&held, &header(1, 2), "f").is_ok());
+        for other in [header(2, 2), header(1, 1), header(1, 3)] {
+            assert!(matches!(
+                same_file(&held, &other, "f"),
+                Err(Error::Evicted { .. })
+            ));
+        }
     }
 
     /// A rebased archive with one row, at `path`.

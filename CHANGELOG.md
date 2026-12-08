@@ -66,6 +66,20 @@ cannot reach a failed release any other way.
   which reports every punch as refused, and `Faults::fail_in_next_rebase`,
   which fails a call of the next rebase.
 
+### Changed
+
+- A reader whose file had another archive copied into it in place
+  (`cp backup.dendro a.dendro` onto an existing path, or `rsync --inplace`)
+  now gets `Error::Evicted` from its next refresh and every read after it,
+  as does a publisher on it, when the copy has another `file_uuid` or
+  header `generation` than the file it held. Open the path again to read
+  the copy. In 0.9.0-alpha.1 the reader read the copy's log through the
+  file it held, whatever the copy's generation, so a backup restored this
+  way moved it back in history. The refusal of a restored copy with a
+  generation at most the reader's applied only to a copy renamed over the
+  path. A copy of the reader's own file, with its `file_uuid` and
+  generation, is still read as that file.
+
 ## [0.9.0-alpha.1] - 2026-12-07
 
 ### Changed

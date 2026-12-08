@@ -1444,11 +1444,11 @@ and a `generation` larger than the old file's. Each rebase writes the
 replaced file's generation plus one (§10.6), so this follows a chain of
 rebases the reader missed whatever the wall clocks of the writers that
 ran them read (stepped back, or another host's), and refuses a copy of
-the archive restored over the path whose generation is the reader's or
+the archive renamed over the path whose generation is the reader's or
 an earlier one: a copy of the reader's file, or of any file of the
 lineage before it. The header's `created_wall_ns` is not compared.
 
-The counter refuses a plain copy of the file (§11.1) restored over the
+The counter refuses a plain copy of the file (§11.1) renamed over the
 path only while the copy's generation is at most the reader's, and each
 rebase after the restore raises it by one. A copy taken at the reader's generation (a backup of the file the
 reader holds, made before any later rebase), restored over the path and
@@ -1459,6 +1459,21 @@ header to record how far into the old file the rebase copied, which this
 format does not. A copy taken at an earlier generation is refused while
 its generation, raised by one at each rebase after the restore, is at
 most the reader's, and taken once it passes it.
+
+A copy written into the file the reader holds, rather than renamed over
+the path (`cp backup.dendro a.dendro` onto an existing path, `rsync
+--inplace`), truncates and rewrites that file. The path still names the
+held file, so no successor check runs; the refresh finds the view's last
+record gone and opens the file again from its newest index. No writer
+changes a file's `file_uuid` or `generation` (a rebase and a conversion
+write a new file and rename it over the path), so when that open reads a
+`file_uuid` or `generation` other than the view's, the refresh returns
+`Error::Evicted` and keeps its view. Every later read of the handle
+returns `Evicted` too, and so does a publisher on it; opening the path
+again reads the copy. A copy of the held file itself has its `file_uuid`
+and `generation` and is not told apart from the writer's own truncates:
+the reader reads it from its newest index, and may lose commits it
+already returned.
 
 A file that is not a successor, or whose header does not read
 (including a header with flags this build does not support), leaves the
@@ -1540,6 +1555,8 @@ that blob after a failed write or sync, or punched it. Inside
 `read_snapshot` the window runs from the snapshot's refresh to the read.
 A rebase does not change the old file's bytes before its `Superseded`
 record, so a reader still on the old file reads its view's answers there.
+Another archive copied into the held file in place changes its bytes
+too; the refresh that sees it returns `Evicted` (§12.1).
 
 On a network filesystem a reader should reopen the file and re-check once
 more before reporting `Corrupt` (§8.3); this build does not do that yet.
