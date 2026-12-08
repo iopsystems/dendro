@@ -249,6 +249,16 @@ at 3dc5c1b for `$V5BIN` and the old-format helper for `$HELPER`), and
 | `refused6` | row F1, five times |
 | `twouser6` | row L7, cases A to D (D needs `$HELPER`) |
 | `cargo` | clippy and the library's tests, ignored ones included, with the temporary directory on the filesystem under test, as root and (for finding 2's case (d)) as an unprivileged user |
+| `romount` | `tests/read_only_mount.rs` alone, as root (finding 2's cases (e) and (f)) |
+| `ctest` | one library test, `$CTEST`, six times with the temporary directory on the filesystem under test |
+
+`mutations/` holds one patch per Gate 1 mutation, named for its row
+(`F2e-1.patch`; a row with several mutations has several). The spec's `MUT`
+parameter applies one to the source before building, runs the group, and
+inverts the verdict: the experiment succeeds, with `MUTATION <name> RED` in
+its log, when the group failed. Read the log to confirm that the row's own
+check is what failed. Rows whose test is a library test run their patch
+under `cargo test` on macOS instead.
 
 The v5 groups (`kill`, `targeted`, `create`, `ioerr`, `gate1`, `twouser`)
 are the fixed-v5 entry's; their `targeted` call numbers come from the
