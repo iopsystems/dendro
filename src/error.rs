@@ -237,6 +237,20 @@ pub enum Error {
         what: String,
     },
 
+    /// [`SourceWriter::sync`](crate::SourceWriter::sync) returns it when
+    /// `count` ticks of the source were dropped since the previous `sync` on
+    /// that handle, or since the handle was created: each tick's commit
+    /// failed after the writer's retries, and the tick is not in the file.
+    /// The writer goes on, and the next `sync` reports only ticks dropped
+    /// after this one. Not retryable: a second `sync` returns `Ok` without
+    /// putting the ticks in the file.
+    DroppedTicks {
+        /// The source.
+        source_id: i64,
+        /// The ticks dropped.
+        count: u64,
+    },
+
     /// An operation this build does not implement on archive format v6 yet,
     /// named by `feature`: retiring a stream's live rows while keeping
     /// older live rows of the same stream. The archive is unchanged. No
@@ -382,6 +396,11 @@ impl fmt::Display for Error {
             Error::Evicted { what } => {
                 write!(f, "{what} changed under the read; open or refresh it again")
             }
+            Error::DroppedTicks { source_id, count } => write!(
+                f,
+                "{count} tick(s) of source {source_id} were dropped: their commits failed \
+                 after the writer's retries, and they are not in the file"
+            ),
             Error::Io {
                 what,
                 doing,

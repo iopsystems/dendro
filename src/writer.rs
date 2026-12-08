@@ -1246,7 +1246,7 @@ impl SourceWriter {
     /// writer thread after the call returns, and a commit that keeps failing
     /// (a disk returning `EIO`, a full filesystem) is dropped and counted
     /// here, and the next [`sync`](Self::sync) returns an error for it. The
-    /// writer stops after 30 dropped commits in a row; only a tick that
+    /// writer stops after 30 failed commits in a row; only a tick that
     /// commits resets that run. A tick naming several sources
     /// counts once for each. Read it after a [`sync`](Self::sync) for a
     /// count that includes everything handed over so far.
@@ -1685,57 +1685,46 @@ impl SourceWriter {
         rx.recv().map_err(|_| take_writer_error(&self.err))?
     }
 
-    /// Block until everything handed off so far has been committed.
+    /// Block until everything handed off so far has been handled, and
+    /// report ticks of this source that were dropped.
     ///
-    /// Returns an error when a tick of this source, sent through any handle
-    /// or [`Writer::wal_tick`] before the call, was dropped since the
-    /// previous `sync` (its commit failed after the writer's retries;
-    /// [`dropped_ticks`](Self::dropped_ticks) counts it). So an `Ok` means no
-    /// tick of this source sent since the previous `sync` was dropped for a
-    /// failed commit. Rows dropped as out of order are counted by
+    /// Returns [`Error::DroppedTicks`] when a tick of this source, sent
+    /// through any handle or [`Writer::wal_tick`] before the call, was
+    /// dropped since the previous `sync` on this handle, or since the handle
+    /// was created (its commit failed after the writer's retries;
+    /// [`dropped_ticks`](Self::dropped_ticks) counts it). So an `Ok` means
+    /// no tick of this source sent since then was dropped for a failed
+    /// commit. Rows dropped
+    /// as out of order are counted by
     /// [`dropped_out_of_order`](Self::dropped_out_of_order) and do not make
     /// `sync` an error. Caller rows and clock offsets whose commit failed
     /// after the retries are not reported here either. The writer goes on
-    /// after such an error; it stops after 30 dropped ticks in a row, and
-    /// then this returns the writer's error.
+    /// after [`Error::DroppedTicks`]. 30 failed commits in a row (ticks,
+    /// caller rows or clock offsets) stop the writer, and then this returns
+    /// the writer's error.
     ///
-    /// **It exists because the file lags the caller.** The append hand-offs
-    /// queue work and return immediately, so a caller that hands off an ingest and
-    /// then opens a SECOND connection to look at the file, for a status report
-    /// or a dump, can observe the state from before its own last call. That is
-    /// fine for a status reading and fatal for an assertion.
-    ///
-    /// Ordering is what makes this work rather than any locking: the channel is
-    /// FIFO and the writer is single-threaded, so the reply cannot be sent
-    /// until every earlier message has been fully handled. With several
-    /// sources sharing one writer that is *stronger* than it was, not
-    /// weaker: the barrier covers the other sources' queued work too.
-    ///
-    /// A dropped reply channel is treated as success — it means the writer
-    /// exited, and its error surfaces through the usual hand-off path rather
-    /// than here.
-    ///
-    /// **Test-only, and that is a statement about the callers rather than the
-    /// mechanism.** Nothing in production asserts on the file immediately after
-    /// handing off a tick: a status report showing retention a tick behind is
-    /// inherent to an asynchronous writer and harmless. Tests do assert it, and
-    /// without a barrier they race the writer. Give this a `cfg`-free home the
-    /// moment a real caller needs to see its own last tick.
+    /// The append hand-offs queue work and return immediately, so a caller
+    /// that opens a second handle on the file right after one, for a status
+    /// report or a dump, can see the state from before its own last call.
+    /// `sync` waits until the writer has handled every message sent before
+    /// it: the channel is FIFO and the writer is single-threaded, so the
+    /// reply is sent only after every earlier message, including other
+    /// sources' queued work on a shared writer.
     pub fn sync(&mut self) -> Result<()> {
         self.barrier()?;
         // A tick whose commit failed after the retries is dropped and the
-        // writer goes on, so the barrier alone would report `Ok` for it: the
-        // storage audit's finding 5. The count was raised before the writer
-        // replied to the barrier, so it covers every tick sent before it.
+        // writer goes on, so the barrier alone would report `Ok` for it
+        // (finding 5 of docs/journal/2026-11-18-storage-audit.md). The count
+        // was raised before the writer replied to the barrier, so it covers
+        // every tick sent before it.
         let now = self.dropped_ticks();
         let dropped = now.saturating_sub(self.synced_dropped);
         self.synced_dropped = now;
         if dropped > 0 {
-            return Err(Error::Message(format!(
-                "{dropped} tick(s) of source {} were dropped since the last sync: their \
-                 commits failed after the writer's retries (see dropped_ticks)",
-                self.source_id
-            )));
+            return Err(Error::DroppedTicks {
+                source_id: self.source_id,
+                count: dropped,
+            });
         }
         Ok(())
     }

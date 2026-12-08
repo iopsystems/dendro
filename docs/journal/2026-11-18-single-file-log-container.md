@@ -806,8 +806,9 @@ as written;
 "Mutations" below says which, why, and what turned the row red instead.
 
 **What ran.** The library at 62affef: `main` at bb6d963 plus this entry's
-two fixes. Commits after it change only the probe, `run.sh` and
-`tests/read_only_mount.rs` (a hang in the test, below). Linux runs are
+two fixes. Commits after it change the probe, `run.sh` and
+`tests/read_only_mount.rs` (a hang in the test, below), and docs only in
+`src/` (rustdoc), CHANGELOG.md and FORMAT-v6.md. Linux runs are
 experiments on the iop SystemsLab instance, context
 01a2567c-fbf2-70a3-9c81-454703d3035d, tag `ec2-c7i-xlarge`, ext4 and xfs
 each made fresh on an 8 GiB loop device. Each job builds the probe from a
@@ -989,7 +990,7 @@ named test failed at the line given.
 | L6 | `L6`; `L6-sync` | Linux 01a256db-7ff1-7190-0c75-51e3fe7b636b, 01a256db-80ce-7198-d14d-1170472f681d; macOS | `L6`: 800 rows missing, `dropped_ticks` 0 against 200 not in the file. `L6-sync`: the syncs after ticks 101 to 129 return `Ok`; `writer_policy.rs:181` |
 | L7 | `L7-AB`; `L4` for case B; `L7-D` | Linux 01a256db-816f-71a4-d32d-a2b50eb48083; 01a25750-26bc-712a-262b-c8280d0db4dc at 60e43fa; 01a256db-822e-71f2-1184-411901f00b2f | `L7-AB`: A 1 of 422 passes `Corrupt`, C 2 of 414, B sound (304 of 304). `L4`: B 1 of 194 passes `Corrupt`; A 2 of 627 and C 2 of 631 unsound (`L4` damages the file for every reader, the control included). `L7-D`: D1 40 of 40 opens admitted |
 | C1 (i), (j), (l), (n), (o) | `C1i`, `C1j`, `C1l`, `C1n`, `C1o` | macOS | `convert.rs:228`, `:267`, `:326`; `convert/tests.rs:280`; `convert.rs:421` |
-| C1 (k) | `C1k` | Linux 01a256db-82d9-7170-9e38-045b24db6838 | 3 of 42 points per mode leave no readable archive |
+| C1 (k) | `C1k` | Linux 01a256db-82d9-7170-9e38-045b24db6838 | per mode, 2 of 42 points leave no readable archive and 1 a readable archive with none of the 450 acknowledged ticks |
 | C1 (m) | `C1m-1b`; `C1m-2` | macOS | `convert.rs:368`; `convert.rs:349` |
 | C3 | `C3` | macOS | `convert.rs:552` |
 | C2 | `C2` | Linux 01a256db-8387-7184-7307-1c0103baf43b | 22 of 100 `short` runs: the next writer's tick reads back in none of the four streams |

@@ -179,7 +179,11 @@ fn a_sync_after_a_dropped_tick_is_an_error_and_the_writer_goes_on() {
     archive.commits_for_test();
     faults.clear();
     let err = w.sync().unwrap_err();
-    assert!(err.to_string().contains("1 tick(s)"), "{err}");
+    assert!(
+        matches!(err, Error::DroppedTicks { source_id, count: 1 } if source_id == id),
+        "{err}"
+    );
+    assert!(!err.is_retryable());
     assert_eq!(w.dropped_ticks(), 1);
 
     w.wal(vec![row(3)]).unwrap();

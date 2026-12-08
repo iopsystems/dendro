@@ -79,13 +79,15 @@ cannot reach a failed release any other way.
   generation at most the reader's applied only to a copy renamed over the
   path. A copy of the reader's own file, with its `file_uuid` and
   generation, is still read as that file.
-- `SourceWriter::sync` returns an error when a tick of its source sent
-  before the call was dropped since the previous `sync` (its commit failed
-  after the writer's retries, as on a full or failing disk). Before, `sync`
-  returned `Ok` for such a tick, so a caller that took `Ok` as the tick
-  being in the file lost it unknowingly. The
-  writer goes on after the error and `dropped_ticks` still counts the tick;
-  30 dropped ticks in a row still stop the writer. `SourceWriter::finalize`
+- `SourceWriter::sync` returns the new `Error::DroppedTicks { source_id,
+  count }` when a tick of its source sent before the call was dropped
+  since the previous `sync` on that handle, or since the handle was created
+  (its commit failed after the writer's retries, as on a full or failing
+  disk). Before, `sync` returned `Ok` for such a tick, so a caller that
+  took `Ok` as the tick being in the file lost it unknowingly. The writer
+  goes on after the error and `dropped_ticks` still counts the tick; 30
+  failed commits in a row (ticks, caller rows or clock offsets) still stop
+  the writer. `SourceWriter::finalize`
   does not report it. The replication `Subscriber`'s `sync` and `finish`
   report it only for a resumed subscriber, as before.
 
