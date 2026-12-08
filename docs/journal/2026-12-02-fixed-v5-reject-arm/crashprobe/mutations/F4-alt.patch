@@ -1,0 +1,22 @@
+diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
+index 0898dad..c829fe3 100644
+--- a/src/archive/v6/writer.rs
++++ b/src/archive/v6/writer.rs
+@@ -1171,7 +1171,7 @@ impl LogWriter {
+         }
+         drop(before);
+         // §10.3: the commit is durable, so the records it killed may go.
+-        self.punch(false);
++        // MUTATION F4-alt: no punch after the commit either.
+         self.marker_due = !decoded.ops.is_empty();
+         self.since_index_records += 1;
+         self.since_index_bytes += record.len() as u64;
+@@ -1532,7 +1532,7 @@ impl LogWriter {
+                 live,
+             );
+         }
+-        self.punch(true);
++        // MUTATION F4: no punch after the Index
+         Ok(())
+     }
+ 

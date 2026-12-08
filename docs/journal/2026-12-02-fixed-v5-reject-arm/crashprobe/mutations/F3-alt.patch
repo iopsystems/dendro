@@ -1,0 +1,15 @@
+diff --git a/src/archive/store/dense.rs b/src/archive/store/dense.rs
+index f480bba..e765875 100644
+--- a/src/archive/store/dense.rs
++++ b/src/archive/store/dense.rs
+@@ -277,6 +277,10 @@ pub(super) fn snapshot_into(db: &Archive, dest: &Path) -> Result<()> {
+     })
+     .and_then(|()| {
+         let faults = Faults::none();
++        // MUTATION F3-alt: the copy is left under its temporary name, never renamed to `dest`.
++        if true {
++            return Ok(());
++        }
+         super::super::v6::sys::rename_noreplace(&tmp, dest, &faults).map_err(|e| {
+             if e.kind() == std::io::ErrorKind::AlreadyExists {
+                 Error::AlreadyExists(dest.to_path_buf())
