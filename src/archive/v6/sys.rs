@@ -106,10 +106,34 @@ fn sync_file(file: &File, _how: Durability) -> io::Result<()> {
 }
 
 /// Sync the directory holding `path`, so a rename in it is durable.
+///
+/// A filesystem that refuses to sync a directory with `EINVAL` or
+/// `ENOTSUP` (some network and FUSE filesystems) is not synced, as SQLite
+/// ignores the result of its own directory sync (FORMAT-v6.md §7). Failing
+/// would leave every append after a rebase, and every writer open of a
+/// rebased file, failing on that filesystem (§10.6).
 pub(crate) fn sync_dir(path: &Path, faults: &Faults) -> io::Result<()> {
     faults.check(FaultPoint::SyncDir)?;
     faults.synced_dir(path);
-    sync_dir_of(path)
+    let synced = match faults.dir_sync_errno() {
+        Some(code) => Err(io::Error::from_raw_os_error(code)),
+        None => sync_dir_of(path),
+    };
+    match synced {
+        Err(e) if refuses_dir_sync(&e) => Ok(()),
+        other => other,
+    }
+}
+
+#[cfg(unix)]
+fn refuses_dir_sync(e: &io::Error) -> bool {
+    e.raw_os_error()
+        .is_some_and(|c| c == libc::EINVAL || c == libc::ENOTSUP || c == libc::EOPNOTSUPP)
+}
+
+#[cfg(not(unix))]
+fn refuses_dir_sync(_e: &io::Error) -> bool {
+    false
 }
 
 #[cfg(unix)]

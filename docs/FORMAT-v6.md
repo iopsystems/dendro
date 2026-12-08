@@ -894,8 +894,12 @@ not sync directories. When opening the directory fails with
 `PermissionDenied` (no read permission, or a sandbox or mandatory access
 control refusing it), this build does not sync it another way and the
 call succeeds: failing would leave a writer that renamed into it unable
-to append (§10.6). Such a rename survives a power loss only as far as
-the filesystem's own metadata ordering makes it.
+to append (§10.6). The same holds when the directory's sync fails with
+`EINVAL`, `ENOTSUP` or `EOPNOTSUPP`, as on some network and FUSE
+filesystems that do not sync directories; SQLite ignores the result of its
+own directory sync. Such a rename survives a power loss only as far as
+the filesystem's own metadata ordering makes it. Any other error from the
+directory sync fails the call.
 
 ## 8. Locking and opening
 

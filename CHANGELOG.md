@@ -88,6 +88,13 @@ cannot reach a failed release any other way.
   whole buffer")`. It now leaves that commit out. A refresh that measured
   the file before such a truncate failed the same way; it now opens the
   file again. Present in 0.9.0-alpha.1.
+- On a filesystem whose directory `fsync` fails with `EINVAL` or `ENOTSUP`
+  (some network and FUSE filesystems), an archive became unwritable after
+  its first rebase: every append and every writer open of the rebased file
+  failed, and since the background `Writer` rebases while writing this
+  could happen mid-recording. Those errors are now treated as the
+  filesystem not syncing directories, as `PermissionDenied` on opening the
+  directory already was. Present in 0.9.0-alpha.1.
 
 ## [0.9.0-alpha.1] - 2026-12-07
 

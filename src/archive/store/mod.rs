@@ -2624,6 +2624,42 @@ mod tests {
         assert_eq!(dirs, vec![std::fs::canonicalize(&b).unwrap()]);
     }
 
+    /// FORMAT-v6.md §7: a filesystem that refuses to sync a directory with
+    /// `EINVAL` or `ENOTSUP` leaves a rebased archive writable: the rebase,
+    /// the appends after it and a writer's open of the rebased file
+    /// succeed. `EIO` still fails them.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_sync_refused_by_the_filesystem_keeps_a_rebased_archive_writable() {
+        use super::super::v6::fault::Faults;
+        let wal = |ts| crate::archive::WalRow {
+            stream: "s".into(),
+            ts,
+            wall_offset: 0,
+            row: vec![1; 8],
+        };
+        let run = |code: i32| -> [bool; 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("e.dendro");
+            let faults = Faults::none();
+            let mut db = ArchiveMut::create_with(&path, faults.clone()).unwrap();
+            let id = db.insert_source(&seed()).unwrap();
+            db.insert_wal_rows(id, &[wal(1)]).unwrap();
+            faults.set_dir_sync_errno(Some(code));
+            let rebased = db.rebase().is_ok();
+            let appended = db.insert_wal_rows(id, &[wal(2)]).is_ok();
+            drop(db);
+            let faults = Faults::none();
+            faults.set_dir_sync_errno(Some(code));
+            let opened = ArchiveMut::open_with(&path, faults).is_ok();
+            [rebased, appended, opened]
+        };
+        assert_eq!(run(libc::EINVAL), [true; 3]);
+        assert_eq!(run(libc::ENOTSUP), [true; 3]);
+        assert_eq!(run(libc::EOPNOTSUPP), [true; 3]);
+        assert_eq!(run(libc::EIO), [false; 3]);
+    }
+
     /// A writer's open of a rebased file fails when its directory sync
     /// fails.
     #[cfg(unix)]
