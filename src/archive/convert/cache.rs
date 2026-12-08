@@ -3,8 +3,10 @@
 //! has not changed since.
 //!
 //! The key is the file's `(st_dev, st_ino)` and the size, `st_mtime` and
-//! `st_ctime` in nanoseconds of the file, `<resolved>-wal` and
-//! `<resolved>-journal`, an empty or absent sidecar counting as absent.
+//! `st_ctime` in nanoseconds of the file, and the same without `st_ctime`
+//! of `<resolved>-wal` and `<resolved>-journal`, an empty or absent sidecar
+//! counting as absent. (SQLite running as root `fchown`s each sidecar it
+//! opens, which sets its ctime.)
 //! It also holds the first 100 bytes of the file, whose change counter
 //! (bytes 24 to 27) a rollback-journal commit increments, and the first 32
 //! bytes of `-wal`, whose salts change when a writer restarts the WAL. On a
@@ -81,8 +83,14 @@ pub(super) fn observe(path: &Path) -> Option<Key> {
             let mut p = resolved.as_os_str().to_os_string();
             p.push(suffix);
             // An empty sidecar holds nothing: the read-only connection
-            // creates an empty `-wal` beside a file that had none.
-            stamp(Path::new(&p)).filter(|s| s.size > 0)
+            // creates an empty `-wal` beside a file that had none. A
+            // sidecar's ctime is left out: SQLite running as root calls
+            // `fchown` on each `-wal` and `-journal` it opens, which sets the
+            // ctime, so every open by root, the source's own included, would
+            // change the key.
+            stamp(Path::new(&p))
+                .filter(|s| s.size > 0)
+                .map(|s| Stamp { ctime: (0, 0), ..s })
         };
         let wal = sidecar("-wal");
         let mut wal_path = resolved.as_os_str().to_os_string();

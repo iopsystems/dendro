@@ -1,0 +1,15 @@
+diff --git a/src/archive/convert/source.rs b/src/archive/convert/source.rs
+index faf2e18..5991a0d 100644
+--- a/src/archive/convert/source.rs
++++ b/src/archive/convert/source.rs
+@@ -53,9 +53,7 @@ fn fallback(path: &Path, e: Error) -> Result<Source> {
+         Ok(p) => p,
+         Err(_) => return Err(e),
+     };
+-    if !read_only_mount(&resolved) {
+-        return Err(e);
+-    }
++    // MUTATION F2d (today's fallback restored: no read-only-mount check)
+     let shared = shared_lock(path, &resolved)?;
+     let beside = |suffix: &str| {
+         let mut p = resolved.as_os_str().to_os_string();

@@ -1,0 +1,18 @@
+diff --git a/src/archive/convert/in_place.rs b/src/archive/convert/in_place.rs
+index 41634eb..e7ffd73 100644
+--- a/src/archive/convert/in_place.rs
++++ b/src/archive/convert/in_place.rs
+@@ -215,12 +215,7 @@ fn check_writable(
+         if super::source::read_only_mount(resolved) {
+             return Err(Error::ReadOnly(ReadOnly::Media));
+         }
+-        if meta.nlink() > 1 {
+-            return Err(Error::HardLinked {
+-                what: path.display().to_string(),
+-                links: meta.nlink(),
+-            });
+-        }
++        // MUTATION C1n: step 1's link check removed
+         Ok((meta.dev(), meta.ino(), meta))
+     }
+     #[cfg(not(unix))]

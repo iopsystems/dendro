@@ -1,0 +1,19 @@
+diff --git a/src/archive/convert/cache.rs b/src/archive/convert/cache.rs
+index c5fcd40..3c98831 100644
+--- a/src/archive/convert/cache.rs
++++ b/src/archive/convert/cache.rs
+@@ -100,10 +100,12 @@ pub(super) fn observe(path: &Path) -> Option<Key> {
+             .ok()?
+             .ok()?;
+         Some(Key {
+-            stamps: [Some(file), wal, sidecar("-journal")],
++            // MUTATION C1m-1: the -wal stamp left out of the cache key
++            stamps: [Some(file), None, sidecar("-journal")],
+             heads: [
+                 file_head,
+-                if wal.is_some() {
++                // MUTATION C1m-1b: the -wal head left out too
++                if false && wal.is_some() {
+                     head(Path::new(&wal_path), 32).unwrap_or_default()
+                 } else {
+                     Vec::new()

@@ -676,6 +676,7 @@ impl Writer {
             err: Arc::clone(&self.err),
             path: self.path.clone(),
             floor_ts: None,
+            synced_dropped: dropped_ticks_of(&self.shadowed, source_id),
             shadowed: Arc::clone(&self.shadowed),
             _alive: alive,
         })
@@ -733,6 +734,7 @@ impl Writer {
                 err: Arc::clone(&self.err),
                 path: self.path.clone(),
                 floor_ts: resumed.last_ts,
+                synced_dropped: dropped_ticks_of(&self.shadowed, source_id),
                 shadowed: Arc::clone(&self.shadowed),
                 _alive: alive,
             },
@@ -773,6 +775,7 @@ impl Writer {
             err: Arc::clone(&self.err),
             path: self.path.clone(),
             floor_ts: None,
+            synced_dropped: dropped_ticks_of(&self.shadowed, source_id),
             shadowed: Arc::clone(&self.shadowed),
             _alive: alive,
         })
@@ -1080,6 +1083,20 @@ struct Resumed {
     last_ts: Option<i64>,
 }
 
+/// The drop counts of `source_id`.
+fn dropped_of(shadowed: &ShadowCounts, source_id: i64) -> Dropped {
+    shadowed
+        .lock()
+        .ok()
+        .and_then(|c| c.get(&source_id).cloned())
+        .unwrap_or_default()
+}
+
+/// The ticks of `source_id` dropped so far.
+fn dropped_ticks_of(shadowed: &ShadowCounts, source_id: i64) -> u64 {
+    dropped_of(shadowed, source_id).ticks
+}
+
 /// One source's handle onto a shared archive writer.
 ///
 /// Cheap and cloneable-in-spirit: it is a sender plus an id. Dropping it
@@ -1103,6 +1120,10 @@ pub struct SourceWriter {
     /// source, against an archive that holds at most a handful.
     path: PathBuf,
     shadowed: ShadowCounts,
+    /// This source's `dropped_ticks` as of the last [`sync`](Self::sync)
+    /// (or the handle's creation), so `sync` can report the ticks dropped
+    /// since then.
+    synced_dropped: u64,
     /// Held only to be dropped with the handle. The writer keeps a `Weak` to
     /// it and stops this source's heartbeat once it cannot upgrade, so a
     /// handle dropped without `finalize` reads as a stopped writer, not a
@@ -1224,8 +1245,9 @@ impl SourceWriter {
     /// An acknowledged append is not yet durable: a tick is committed on the
     /// writer thread after the call returns, and a commit that keeps failing
     /// (a disk returning `EIO`, a full filesystem) is dropped and counted
-    /// here. The writer stops after 30 dropped commits in a row; only a
-    /// tick that commits resets that run. A tick naming several sources
+    /// here, and the next [`sync`](Self::sync) returns an error for it. The
+    /// writer stops after 30 failures in a row of commits or caller-row
+    /// floor reads; only a tick that commits resets that run. A tick naming several sources
     /// counts once for each. Read it after a [`sync`](Self::sync) for a
     /// count that includes everything handed over so far.
     pub fn dropped_ticks(&self) -> u64 {
@@ -1252,11 +1274,7 @@ impl SourceWriter {
     }
 
     fn dropped(&self) -> Dropped {
-        self.shadowed
-            .lock()
-            .ok()
-            .and_then(|c| c.get(&self.source_id).cloned())
-            .unwrap_or_default()
+        dropped_of(&self.shadowed, self.source_id)
     }
 
     /// Hand one seal batch (= one transaction) to the writer, as the streams
@@ -1667,31 +1685,58 @@ impl SourceWriter {
         rx.recv().map_err(|_| take_writer_error(&self.err))?
     }
 
-    /// Block until everything handed off so far has been committed.
+    /// Block until everything handed off so far has been handled, and
+    /// report ticks of this source that were dropped.
     ///
-    /// **It exists because the file lags the caller.** The append hand-offs
-    /// queue work and return immediately, so a caller that hands off an ingest and
-    /// then opens a SECOND connection to look at the file, for a status report
-    /// or a dump, can observe the state from before its own last call. That is
-    /// fine for a status reading and fatal for an assertion.
+    /// Returns [`Error::DroppedTicks`] when a tick of this source, sent
+    /// through any handle or [`Writer::wal_tick`] before the call, was
+    /// dropped since the previous `sync` on this handle, or since the handle
+    /// was created (its commit failed after the writer's retries;
+    /// [`dropped_ticks`](Self::dropped_ticks) counts it). So an `Ok` means
+    /// no tick of this source sent since then was dropped for a failed
+    /// commit. A tick sent from another thread while `sync` runs may be
+    /// reported by this `sync` instead of the next. Rows dropped as out of
+    /// order are counted by
+    /// [`dropped_out_of_order`](Self::dropped_out_of_order) and do not make
+    /// `sync` an error. Caller rows and clock offsets whose commit failed
+    /// after the retries are not reported here either. The writer goes on
+    /// after [`Error::DroppedTicks`]. 30 failures in a row of commits (ticks,
+    /// caller rows or clock offsets) or of caller-row floor reads stop the
+    /// writer, and then this returns the writer's error.
     ///
-    /// Ordering is what makes this work rather than any locking: the channel is
-    /// FIFO and the writer is single-threaded, so the reply cannot be sent
-    /// until every earlier message has been fully handled. With several
-    /// sources sharing one writer that is *stronger* than it was, not
-    /// weaker: the barrier covers the other sources' queued work too.
-    ///
-    /// A dropped reply channel is treated as success — it means the writer
-    /// exited, and its error surfaces through the usual hand-off path rather
-    /// than here.
-    ///
-    /// **Test-only, and that is a statement about the callers rather than the
-    /// mechanism.** Nothing in production asserts on the file immediately after
-    /// handing off a tick: a status report showing retention a tick behind is
-    /// inherent to an asynchronous writer and harmless. Tests do assert it, and
-    /// without a barrier they race the writer. Give this a `cfg`-free home the
-    /// moment a real caller needs to see its own last tick.
+    /// The append hand-offs queue work and return immediately, so a caller
+    /// that opens a second handle on the file right after a hand-off, for a
+    /// status report or a dump, can see the state from before its own last
+    /// call.
+    /// `sync` waits until the writer has handled every message sent before
+    /// it: the channel is FIFO and the writer is single-threaded, so the
+    /// reply is sent only after every earlier message, including other
+    /// sources' queued work on a shared writer.
     pub fn sync(&mut self) -> Result<()> {
+        self.barrier()?;
+        // A tick whose commit failed after the retries is dropped and the
+        // writer goes on, so the barrier alone would report `Ok` for it
+        // (finding 5 of docs/journal/2026-11-18-storage-audit.md). The count
+        // was raised before the writer replied to the barrier, so it covers
+        // every tick sent before it.
+        let now = self.dropped_ticks();
+        let dropped = now.saturating_sub(self.synced_dropped);
+        self.synced_dropped = now;
+        if dropped > 0 {
+            return Err(Error::DroppedTicks {
+                source_id: self.source_id,
+                count: dropped,
+            });
+        }
+        Ok(())
+    }
+
+    /// [`sync`](Self::sync) without its check for dropped ticks: block until
+    /// everything handed off so far has been handled, and return the
+    /// writer's error if it exited. The replication subscriber uses it: a
+    /// resumed source stops on a dropped write, and a fresh source's dropped
+    /// write is not reported.
+    pub(crate) fn barrier(&mut self) -> Result<()> {
         let (tx, rx) = sync_channel(0);
         self.send(Msg::Sync(tx))?;
         // A closed reply channel means the writer exited before it reached this
@@ -1716,6 +1761,10 @@ impl SourceWriter {
     /// "recovery artifact".
     ///
     /// A barrier costs nothing here: this is the last thing a source does.
+    ///
+    /// A tick dropped since the last [`sync`](Self::sync) is not reported
+    /// here, and the handle is consumed; call `sync` before `finalize` to
+    /// learn of it.
     pub fn finalize(self, clock_offset: (i64, i64)) -> Result<()> {
         self.finalize_with(Some(clock_offset))
     }
@@ -1732,8 +1781,10 @@ impl SourceWriter {
             clock_offset,
         })?;
         // The handle still holds its sender until this returns, so the writer
-        // cannot exit on the last-handle rule before answering.
-        self.sync()
+        // cannot exit on the last-handle rule before answering. The barrier,
+        // not `sync`: the finalize itself has committed by now. A drop
+        // before it is reported only by a `sync` called before `finalize`.
+        self.barrier()
     }
 
     /// Report a writer that has already failed, on a hand-off that sends
@@ -1787,11 +1838,12 @@ const RETRY_BACKOFF: [Duration; 3] = [
     Duration::from_millis(250),
 ];
 
-/// How many consecutive ticks the writer may drop before it stops. A lock or
-/// a full disk that clears within a few seconds costs those ticks and nothing
+/// How many failures in a row of commits (ticks, caller rows or clock
+/// offsets) or caller-row floor reads the writer allows before it stops;
+/// only a tick commit resets the count. A lock or a full disk that clears
+/// within a few seconds costs the data those failures held and nothing
 /// else; one that does not clear is a failure the caller must hear about
-/// rather than an archive that holds nothing without reporting it. A writer that swallows
-/// errors to stay up is worse than one that stops.
+/// rather than an archive that holds nothing without reporting it.
 const MAX_CONSECUTIVE_DROPPED_TICKS: u32 = 30;
 
 /// Run `op`, which calls the caller's code on the writer thread (a stream
@@ -1889,7 +1941,7 @@ impl CallerFloor {
 }
 
 impl WriterHealth {
-    /// A tick committed. Only a tick ends a run of dropped ticks: a clock
+    /// A tick committed. Only a tick ends a run of failures: a clock
     /// offset or caller rows committing between failed ticks says nothing
     /// about whether ticks can land.
     fn committed(&mut self) {
@@ -1946,17 +1998,19 @@ impl WriterHealth {
         }
     }
 
-    /// A tick was dropped after retries. `Err` once that has happened
+    /// A commit (a tick, caller rows or a clock offset) or a caller-row
+    /// floor read failed after retries. `Err` once that has happened
     /// [`MAX_CONSECUTIVE_DROPPED_TICKS`] times in a row.
     fn dropped(&mut self, e: Error) -> Result<()> {
         self.consecutive_dropped += 1;
         warn!(
-            "a tick was dropped after retries ({e}); {} consecutive",
+            "a write failed after retries ({e}); {} consecutive",
             self.consecutive_dropped
         );
         if self.consecutive_dropped >= MAX_CONSECUTIVE_DROPPED_TICKS {
             return Err(Error::Message(format!(
-                "the archive writer dropped {} consecutive ticks; last error: {e}",
+                "the archive writer had {} consecutive failures (commits of ticks, caller \
+                 rows or clock offsets, or caller-row floor reads); last error: {e}",
                 self.consecutive_dropped
             )));
         }
@@ -2954,7 +3008,7 @@ fn writer_loop(
                 match with_retries("committing a clock offset", || {
                     db.transaction(|tx| tx.insert_clock_offset(source_id, ts, offset_ns))
                 }) {
-                    // Only a tick that commits ends a run of dropped ticks.
+                    // Only a tick that commits ends a run of failures.
                     Ok(()) => {}
                     Err(e) if e.is_retryable() => health.dropped(e)?,
                     Err(e) => return Err(e),

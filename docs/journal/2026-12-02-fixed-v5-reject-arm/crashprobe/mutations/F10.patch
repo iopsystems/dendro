@@ -1,0 +1,31 @@
+diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
+index 0898dad..3da2c0a 100644
+--- a/src/archive/v6/writer.rs
++++ b/src/archive/v6/writer.rs
+@@ -355,6 +355,9 @@ impl LogWriter {
+             tmp.push(format!("{b:02x}"));
+         }
+         let tmp = PathBuf::from(tmp);
++        // MUTATION F10: create writes the magic, header and index directly at <path>, with no temporary name and no rename.
++        let _ = tmp;
++        let tmp = path.to_path_buf();
+         let file = OpenOptions::new()
+             .read(true)
+             .write(true)
+@@ -402,13 +405,14 @@ impl LogWriter {
+         sys::sync(&file, &faults, Durability::Full)
+             .map_err(io(tmp, "sync"))
+             .map_err(early)?;
+-        match sys::rename_noreplace(tmp, path, &faults) {
++        // MUTATION F10: no rename; the file was written at <path>.
++        if tmp != path { match sys::rename_noreplace(tmp, path, &faults) {
+             Ok(()) => {}
+             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                 return Err(early(Error::AlreadyExists(path.to_path_buf())));
+             }
+             Err(e) => return Err(early(io(tmp, "rename")(e))),
+-        }
++        } }
+         sys::sync_dir(path, &faults)
+             .map_err(io(path, "sync the directory of"))
+             .map_err(|e| (e, true))?;

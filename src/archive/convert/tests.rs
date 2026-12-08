@@ -273,6 +273,11 @@ fn a_hard_linked_v5_file_is_refused_for_writing_and_left_alone() {
         ArchiveMut::open(&path),
         Err(Error::HardLinked { links: 2, .. })
     ));
+    // Refused at step 1, before step 4's SQLite open: the re-check after
+    // step 4 would refuse it too, and leave the bytes unchanged, so only
+    // this tells the two apart (FORMAT-v6.md §15 (n)).
+    #[cfg(feature = "test-support")]
+    assert_eq!(crate::archive::test_hooks::sqlite_opens(&path), 0);
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(std::fs::read(&other).unwrap(), before);
 }

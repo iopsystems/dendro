@@ -1,0 +1,33 @@
+diff --git a/src/archive/v6/space.rs b/src/archive/v6/space.rs
+index 3c99610..5e0a84c 100644
+--- a/src/archive/v6/space.rs
++++ b/src/archive/v6/space.rs
+@@ -529,7 +529,9 @@ impl Space {
+         }
+         let len = r.len;
+         let was = r.status;
+-        if at < self.newest_index && !self.durable_live.contains(&at) {
++        // MUTATION L3: a record is dead once the commit that kills it is written, without waiting for an Index after it (§10.2); only the last record is spared.
++        let last = self.records.keys().next_back().copied();
++        if Some(at) != last && !self.durable_live.contains(&at) {
+             self.records.remove(&at);
+             match was {
+                 Status::Live => self.live_bytes -= len,
+@@ -635,11 +637,14 @@ impl Space {
+     pub(crate) fn to_punch(&self, after_index: bool) -> Vec<(u64, u64)> {
+         // `whole` is kept as ranges change, so a commit with less than a
+         // run of whole blocks dead skips the scan of every range.
+-        if !self.can_punch || (!after_index && self.dead.whole() < PUNCH_RUN) {
++        // MUTATION L3: the commit-time punch takes every whole block, as the
++        // one after an Index does; with its 1 MiB run the scenario's ~778 KB
++        // dead ranges would wait for the Index anyway.
++        let _ = (after_index, PUNCH_RUN);
++        if !self.can_punch {
+             return Vec::new();
+         }
+-        self.dead
+-            .whole_spans(if after_index { self.block } else { PUNCH_RUN })
++        self.dead.whole_spans(self.block)
+     }
+ 
+     /// Record that `[lo, hi)` was punched.

@@ -1,0 +1,29 @@
+diff --git a/src/archive/v6/catalog.rs b/src/archive/v6/catalog.rs
+index a299c73..2209a0c 100644
+--- a/src/archive/v6/catalog.rs
++++ b/src/archive/v6/catalog.rs
+@@ -429,7 +429,7 @@ impl Catalog {
+                         index: s.index.map(|i| i.at(body_start)),
+                     },
+                 );
+-                stream.raise_floor(s.last_ts);
++                // MUTATION L1: the Segment operation does not raise wal_floor.
+             }
+             Op::SegmentIndex {
+                 source_id,
+diff --git a/src/writer.rs b/src/writer.rs
+index 1b89b54..a13b680 100644
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -3753,6 +3753,11 @@ fn seal_batch(
+         if let Some((ts, offset)) = observation {
+             tx.insert_clock_offset(source_id, ts, offset)?;
+         }
++        Ok(())
++    })?;
++    // MUTATION L1: the live rows the segments cover are retired by a second
++    // commit, a RetireRows after the Segment's.
++    db.transaction(|tx| {
+         for (i, e) in encoded.iter().enumerate() {
+             if encoded
+                 .get(i + 1)

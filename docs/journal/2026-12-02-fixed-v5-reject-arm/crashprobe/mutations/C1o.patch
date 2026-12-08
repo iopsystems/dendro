@@ -1,0 +1,22 @@
+diff --git a/src/archive/store/mod.rs b/src/archive/store/mod.rs
+index 43183c7..1ce3b62 100644
+--- a/src/archive/store/mod.rs
++++ b/src/archive/store/mod.rs
+@@ -69,6 +69,17 @@ pub fn sniff_bytes(bytes: &[u8]) -> Sniff {
+ /// conversion reads the file, the descriptor stays open until that read
+ /// ends, for the same reason.
+ pub fn sniff(path: &Path) -> Result<Sniff> {
++    // MUTATION C1o: sniff bypasses the conversion registry
++    if true {
++        use std::io::Read;
++        let mut head = Vec::new();
++        File::open(path)
++            .map_err(|e| Error::Message(format!("failed to open {}: {e}", path.display())))?
++            .take(100)
++            .read_to_end(&mut head)
++            .map_err(|e| Error::Message(format!("failed to read {}: {e}", path.display())))?;
++        return Ok(sniff_bytes(&head));
++    }
+     let counted = super::registry::enter(path)?;
+     let head = counted
+         .with_file(

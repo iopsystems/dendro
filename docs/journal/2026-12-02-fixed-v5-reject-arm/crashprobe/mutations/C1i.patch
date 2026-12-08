@@ -1,0 +1,21 @@
+diff --git a/src/archive/convert/mod.rs b/src/archive/convert/mod.rs
+index 5ff0ac3..8be8990 100644
+--- a/src/archive/convert/mod.rs
++++ b/src/archive/convert/mod.rs
+@@ -495,7 +495,15 @@ pub(crate) fn open_path(path: &Path, version: i64, dir: Option<&Path>) -> Result
+         }
+         Err(e) => return Err(e),
+     };
+-    let (file, name) = temp::create(&dir.map_or_else(std::env::temp_dir, Path::to_path_buf))?;
++    // MUTATION C1i: the copy written beside the input, under a name, not unlinked
++    let _ = dir;
++    let name = temp::sibling(path, "mutation-copy")?;
++    let file = std::fs::OpenOptions::new()
++        .read(true)
++        .write(true)
++        .create_new(true)
++        .open(&name)
++        .map_err(|e| Error::Message(format!("mutation copy: {e}")))?;
+     let w = LogWriter::create_on(file, &name, Faults::none(), false)?;
+     let mut first = true;
+     let (db, file) = copy_and_compare(

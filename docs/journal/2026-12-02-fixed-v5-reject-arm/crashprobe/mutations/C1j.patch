@@ -1,0 +1,15 @@
+diff --git a/src/archive/convert/in_place.rs b/src/archive/convert/in_place.rs
+index 41634eb..4a9db05 100644
+--- a/src/archive/convert/in_place.rs
++++ b/src/archive/convert/in_place.rs
+@@ -49,7 +49,9 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
+ 
+     // Step 2.
+     let lock = WriterLock::acquire(&resolved, path)?;
+-    match crate::archive::store::sniff(&resolved)? {
++    // MUTATION C1j: step 2's second sniff dropped
++    #[allow(unreachable_code)]
++    match (Sniff::Stamped { version: 5 }) {
+         Sniff::Stamped { version: 6 } => {
+             // Removing it is safe for the reason step 8 gives.
+             let _ = std::fs::remove_file(lock_path(&resolved));

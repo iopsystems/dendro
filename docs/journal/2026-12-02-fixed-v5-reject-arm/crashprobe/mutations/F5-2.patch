@@ -1,0 +1,13 @@
+diff --git a/src/writer.rs b/src/writer.rs
+index a7f2543..4fa0bcc 100644
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -2151,7 +2151,7 @@ fn commit_tick(
+         }
+         Err(e) if e.is_retryable() => {
+             poison_replicas(ticks);
+-            count_dropped_tick(shadowed, ticks);
++            // MUTATION F5-2: a dropped tick not counted
+             health.dropped(e)
+         }
+         Err(e) => Err(e),

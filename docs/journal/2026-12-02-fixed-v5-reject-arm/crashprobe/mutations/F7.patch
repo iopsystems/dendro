@@ -1,0 +1,18 @@
+diff --git a/src/writer.rs b/src/writer.rs
+index a7f2543..921a8ec 100644
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -3577,11 +3577,8 @@ fn seal_batch(
+ ) -> Result<Vec<(String, Error)>> {
+     // A stream named twice is sealed once: a second pass would encode the
+     // same rows at the same `seq`, and §5.2 refuses the second `Segment`.
+-    let mut named = BTreeSet::new();
+-    let batch: Vec<String> = batch
+-        .into_iter()
+-        .filter(|s| named.insert(s.clone()))
+-        .collect();
++    // MUTATION F7: no deduplication of the seal batch
++    let batch: Vec<String> = batch;
+     // Streams whose encoder returned an error. Each is left out of the
+     // commit, its rows stay live, and the other streams seal.
+     let mut refused: Vec<(String, Error)> = Vec::new();

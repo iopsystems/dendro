@@ -1,0 +1,14 @@
+diff --git a/src/writer.rs b/src/writer.rs
+index a7f2543..5f5ecd3 100644
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -320,7 +320,8 @@ fn count_deferred_seals<'s>(
+     if let Ok(mut counts) = shadowed.lock() {
+         let pending = &mut counts.entry(source_id).or_default().deferred_seals;
+         for stream in streams {
+-            *pending.entry(stream.clone()).or_default() += 1;
++            // MUTATION F9: the deferred-seal count not incremented
++            let _ = pending.entry(stream.clone()).or_default();
+         }
+     }
+ }

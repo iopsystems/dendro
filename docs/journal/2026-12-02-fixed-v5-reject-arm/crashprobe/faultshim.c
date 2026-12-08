@@ -42,6 +42,10 @@
  *                 The line is "<count> <op> <file suffix> off=<o> len=<n>",
  *                 then the call's detail (fallocate mode, rename target),
  *                 then KILL, SHORT=<bytes written> or EIO when it acted.
+ *                 A write's detail is head=<hex of its first bytes, up to
+ *                 24> (the first vector entry's, for writev and pwritev),
+ *                 so a reader can tell a v6 record's kind (byte 4) and its
+ *                 index_offset (bytes 16 to 23) from the log.
  *   FAULT_ARMED   "1" counts from process start; otherwise counting starts
  *                 when the program calls faultshim_arm(1).
  *
@@ -71,6 +75,7 @@ enum { RUN = 0, FAIL_EIO = 1, RUN_SHORT = 3 };
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static int armed = -1; /* -1: not initialised */
 static long count = 0;
+static __thread long thread_count = 0; /* calls counted on this thread */
 static long fault_at = 0;
 static int mode = M_KILL;
 static int main_only = 0;
@@ -134,6 +139,9 @@ void faultshim_arm(int on) {
 
 long faultshim_count(void) { return count; }
 
+/* Calls counted on the calling thread since it started. */
+long faultshim_thread_count(void) { return thread_count; }
+
 static ssize_t (*real_write_fn)(int, const void *, size_t);
 
 static void log_line(const char *s) {
@@ -196,6 +204,7 @@ static int count_call(int cls, const char *op, const char *what, long long off, 
         return RUN;
     }
     long c = ++count;
+    thread_count++;
     int act = RUN; /* 2: kill now */
     if (fault_at > 0) {
         if ((mode == M_KILL || mode == M_SHORT) && c == fault_at)
@@ -291,6 +300,15 @@ static int halve_iov(const struct iovec *iov, int cnt, struct iovec *out, int ca
     return k;
 }
 
+/* "head=<hex>" of the first bytes of a write, up to 24. */
+static const char *head_of(const void *buf, size_t n, char *out, size_t cap) {
+    const unsigned char *b = buf;
+    size_t k = n < 24 ? n : 24;
+    size_t at = (size_t)snprintf(out, cap, "head=");
+    for (size_t i = 0; i < k && at + 3 < cap; i++) at += (size_t)snprintf(out + at, cap - at, "%02x", b[i]);
+    return out;
+}
+
 static long long iov_total(const struct iovec *iov, int cnt) {
     long long total = 0;
     for (int i = 0; i < cnt; i++) total += (long long)iov[i].iov_len;
@@ -299,7 +317,8 @@ static long long iov_total(const struct iovec *iov, int cnt) {
 
 ssize_t write(int fd, const void *buf, size_t n) {
     REAL(write);
-    int d = decide(fd, C_WRITE, "write", -1, (long long)n, NULL);
+    char hd[64];
+    int d = decide(fd, C_WRITE, "write", -1, (long long)n, head_of(buf, n, hd, sizeof hd));
     if (d == FAIL_EIO) { errno = EIO; return -1; }
     if (d == RUN_SHORT) kill_after_short(real_write(fd, buf, n / 2));
     return real_write(fd, buf, n);
@@ -307,7 +326,8 @@ ssize_t write(int fd, const void *buf, size_t n) {
 
 ssize_t pwrite(int fd, const void *buf, size_t n, off_t off) {
     REAL(pwrite);
-    int d = decide(fd, C_WRITE, "pwrite", (long long)off, (long long)n, NULL);
+    char hd[64];
+    int d = decide(fd, C_WRITE, "pwrite", (long long)off, (long long)n, head_of(buf, n, hd, sizeof hd));
     if (d == FAIL_EIO) { errno = EIO; return -1; }
     if (d == RUN_SHORT) kill_after_short(real_pwrite(fd, buf, n / 2, off));
     return real_pwrite(fd, buf, n, off);
@@ -315,7 +335,8 @@ ssize_t pwrite(int fd, const void *buf, size_t n, off_t off) {
 
 ssize_t pwrite64(int fd, const void *buf, size_t n, off64_t off) {
     REAL(pwrite64);
-    int d = decide(fd, C_WRITE, "pwrite", (long long)off, (long long)n, NULL);
+    char hd[64];
+    int d = decide(fd, C_WRITE, "pwrite", (long long)off, (long long)n, head_of(buf, n, hd, sizeof hd));
     if (d == FAIL_EIO) { errno = EIO; return -1; }
     if (d == RUN_SHORT) kill_after_short(real_pwrite64(fd, buf, n / 2, off));
     return real_pwrite64(fd, buf, n, off);
@@ -324,7 +345,9 @@ ssize_t pwrite64(int fd, const void *buf, size_t n, off64_t off) {
 /* For writev and pwritev, len= in the log is the vector's total bytes. */
 ssize_t writev(int fd, const struct iovec *iov, int cnt) {
     REAL(writev);
-    int d = decide(fd, C_WRITE, "writev", -1, iov_total(iov, cnt), NULL);
+    char hd[64];
+    int d = decide(fd, C_WRITE, "writev", -1, iov_total(iov, cnt),
+                   head_of(cnt ? iov[0].iov_base : "", cnt ? iov[0].iov_len : 0, hd, sizeof hd));
     if (d == FAIL_EIO) { errno = EIO; return -1; }
     if (d == RUN_SHORT) {
         static struct iovec half[IOV_CAP]; /* used under the mutex */
@@ -336,7 +359,9 @@ ssize_t writev(int fd, const struct iovec *iov, int cnt) {
 
 ssize_t pwritev(int fd, const struct iovec *iov, int cnt, off_t off) {
     REAL(pwritev);
-    int d = decide(fd, C_WRITE, "pwritev", (long long)off, iov_total(iov, cnt), NULL);
+    char hd[64];
+    int d = decide(fd, C_WRITE, "pwritev", (long long)off, iov_total(iov, cnt),
+                   head_of(cnt ? iov[0].iov_base : "", cnt ? iov[0].iov_len : 0, hd, sizeof hd));
     if (d == FAIL_EIO) { errno = EIO; return -1; }
     if (d == RUN_SHORT) {
         static struct iovec half[IOV_CAP]; /* used under the mutex */
@@ -348,7 +373,9 @@ ssize_t pwritev(int fd, const struct iovec *iov, int cnt, off_t off) {
 
 ssize_t pwritev64(int fd, const struct iovec *iov, int cnt, off64_t off) {
     REAL(pwritev64);
-    int d = decide(fd, C_WRITE, "pwritev", (long long)off, iov_total(iov, cnt), NULL);
+    char hd[64];
+    int d = decide(fd, C_WRITE, "pwritev", (long long)off, iov_total(iov, cnt),
+                   head_of(cnt ? iov[0].iov_base : "", cnt ? iov[0].iov_len : 0, hd, sizeof hd));
     if (d == FAIL_EIO) { errno = EIO; return -1; }
     if (d == RUN_SHORT) {
         static struct iovec half[IOV_CAP]; /* used under the mutex */

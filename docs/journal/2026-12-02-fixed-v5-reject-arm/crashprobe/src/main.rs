@@ -21,6 +21,9 @@
 //!   twouser-resume <path> <secs>     resume it and write for <secs>
 //!   twouser-read <path> <secs>       hold one read handle, verify it in a loop
 //!   twouser-reopen <path> <secs>     a fresh read handle per iteration
+//!   view <path> <secs>               row F2 (b): a held view while another process writes
+//!   copies <dir>                     row F3: four kinds of copy, each written to while another process reads
+//!   fulldisk <APFS|HFS+>             row F5 on macOS: a writer on a full RAM disk
 //!
 //! Scenarios: create, seal, checkpoint, vacuum, ioerr (the fixed-v5 entry's
 //! section 2); refused-open, addresume, tick2 (Gate 1 rows F1, F8, F13; they
@@ -258,6 +261,40 @@ fn shim_count() -> Option<i64> {
     }
 }
 
+/// The shim's count of calls made on the calling thread, or `None` when it
+/// is not preloaded.
+fn shim_thread_count() -> Option<i64> {
+    let name = c"faultshim_thread_count";
+    // SAFETY: as in `shim_arm`; the symbol is `long faultshim_thread_count(void)`.
+    unsafe {
+        let f = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+        if f.is_null() {
+            return None;
+        }
+        let f: extern "C" fn() -> libc::c_long = std::mem::transmute(f);
+        Some(f() as i64)
+    }
+}
+
+/// Wait until the shim's count has not moved for `quiet`, up to `limit`.
+/// Returns whether it went quiet. With no shim, returns at once.
+fn wait_idle(quiet: Duration, limit: Duration) -> bool {
+    let Some(mut last) = shim_count() else { return true };
+    let start = Instant::now();
+    let mut since = Instant::now();
+    while start.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(10));
+        let now = shim_count().unwrap_or(last);
+        if now != last {
+            last = now;
+            since = Instant::now();
+        } else if since.elapsed() >= quiet {
+            return true;
+        }
+    }
+    false
+}
+
 fn fmt_count(c: Option<i64>) -> String {
     c.map_or("n/a".to_string(), |c| c.to_string())
 }
@@ -325,21 +362,33 @@ fn child(scenario: &str, path: &Path) {
             }
         }
         // 600 ticks live, then one seal of all four streams (about 1.15 MB
-        // of segment each, so the commit spans many WAL frames and is
-        // followed by an autocheckpoint). Armed for the seal and its sync.
+        // of segment each). Armed for the seal and its sync, the 20 ticks
+        // after it and the join: v6 punches the tick records the seal
+        // retired only after an `Index` follows the seal (FORMAT-v6 §10.3),
+        // and the join writes one, so the window holds the punch.
         "seal" => {
             for ts in 1..=600 {
                 commit(&mut w, ts);
             }
             shim_arm(true);
             let r = w.seal(all_streams()).and_then(|()| w.sync());
-            shim_arm(false);
             match r {
                 Ok(()) => say("S"),
                 Err(e) => say(&format!("X seal {e}")),
             }
             for ts in 601..=620 {
                 commit(&mut w, ts);
+            }
+            drop(w);
+            let mut archive = archive;
+            match archive.join() {
+                Ok(()) => say("J ok"),
+                Err(e) => say(&format!("J err {e}")),
+            }
+            shim_arm(false);
+            say("DONE");
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
             }
         }
         // Armed from the start with FAULT_FILES=main: in WAL mode only a
@@ -388,6 +437,9 @@ fn child(scenario: &str, path: &Path) {
                 commit(&mut w, ts);
             }
             shim_arm(false);
+            // Row L6: the writer's count of dropped ticks, read after a sync.
+            let _ = w.sync();
+            say(&format!("D dropped={}", w.dropped_ticks()));
             drop(w);
             let mut archive = archive;
             match archive.join() {
@@ -431,6 +483,19 @@ fn child(scenario: &str, path: &Path) {
             }
             shim_arm(false);
         }
+        // Row C2: append, sealing every 250, until killed. sweep kills it
+        // after a random delay (and, on Linux in `short` mode, at a random
+        // call).
+        "random" => {
+            shim_arm(true);
+            for ts in 1..=3000 {
+                commit(&mut w, ts);
+                if ts % 250 == 0 {
+                    let _ = w.seal(all_streams());
+                }
+            }
+            shim_arm(false);
+        }
         other => panic!("unknown scenario {other}"),
     }
     say("DONE");
@@ -443,9 +508,13 @@ fn child(scenario: &str, path: &Path) {
 /// one must be refused with `InUse`; then the writer appends again. Each
 /// result is an `R` line, which `scenario_verdict` judges. The shim, when
 /// preloaded, is armed from tick 100 (the control, whose count must be above
-/// 0) through the opens; `counted_calls` is taken around the opens alone
-/// (the second process's count is exact; this process's includes any
-/// heartbeat the writer thread wrote meanwhile).
+/// 0) through the opens; `counted_calls` is taken around the opens alone,
+/// in a window where the writer is idle: after tick 100's sync, the probe
+/// waits until the shim's count has not moved for 500 ms (the sync marker
+/// the writer appends after a sync has then been written), so a non-zero
+/// count is a call the opens made, unless a heartbeat or the 10 s idle sync
+/// fell inside the window. `thread_calls` (calls counted on the threads that
+/// ran the opens, from the shim's per-thread count) tells those apart.
 fn child_refused_open(path: &Path) {
     let (archive, mut w) = match Writer::single(path, Box::new(Rows), seed("crash")) {
         Ok(x) => x,
@@ -468,13 +537,15 @@ fn child_refused_open(path: &Path) {
         "R same-process control_calls {}",
         fmt_count(shim_count().zip(c0).map(|(a, b)| a - b))
     ));
+    let idle = wait_idle(Duration::from_millis(500), Duration::from_secs(5));
     let before = shim_count();
+    let main_before = shim_thread_count();
     let p = path.to_path_buf();
-    let (f, s, a) = std::thread::spawn(move || {
+    let (f, s, a, thread_calls) = std::thread::spawn(move || {
         let f = std::fs::File::open(&p).map(drop).map_err(|e| e.to_string());
         let s = dendro::archive::sniff(&p).map(|s| format!("{s:?}")).map_err(|e| e.to_string());
         let a = Archive::open(&p).map(drop).map_err(|e| e.to_string());
-        (f, s, a)
+        (f, s, a, shim_thread_count())
     })
     .join()
     .expect("thread");
@@ -488,9 +559,14 @@ fn child_refused_open(path: &Path) {
     say(&format!("R same-process archivemut-open {}", refusal(ArchiveMut::open(path))));
     say(&format!("R same-process writer-open {}", refusal(Writer::open(path, Box::new(Rows)))));
     let after = shim_count();
+    let main_after = shim_thread_count();
     say(&format!(
         "R same-process counted_calls {}",
         fmt_count(after.zip(before).map(|(a, b)| a - b))
+    ));
+    say(&format!(
+        "I same-process idle_before={idle} thread_calls={}",
+        fmt_count(main_after.zip(main_before).map(|(a, b)| a - b).zip(thread_calls).map(|(m, t)| m + t))
     ));
     shim_arm(false);
     let exe = std::env::current_exe().expect("exe");
@@ -606,6 +682,39 @@ fn sizes(path: &Path) -> (u64, u64) {
     (len(path), len(Path::new(&wal)))
 }
 
+/// The last v6 record of the file at `path`, found from its tail (FORMAT-v6
+/// §2.2: the last 16 bytes are `record_len`, `meta_crc` and `end_sync`
+/// "RDND"), as its offset and bytes. `None` when the file is not v6 or its
+/// end is not a record's tail.
+fn last_record(path: &Path) -> Option<(u64, Vec<u8>)> {
+    let bytes = std::fs::read(path).ok()?;
+    if !is_v6(path) || bytes.len() < 16 {
+        return None;
+    }
+    let t = &bytes[bytes.len() - 16..];
+    if &t[12..16] != b"RDND" {
+        return None;
+    }
+    let len = u64::from_le_bytes(t[0..8].try_into().unwrap()) as usize;
+    if len < 56 || len > bytes.len() {
+        return None;
+    }
+    let at = bytes.len() - len;
+    (&bytes[at..at + 4] == b"DNDR").then(|| (at as u64, bytes[at..].to_vec()))
+}
+
+/// `<offset>:<len>:<kind>:<fnv1a of the bytes>` of the last record, or
+/// `none`.
+fn last_record_id(path: &Path) -> String {
+    match last_record(path) {
+        Some((at, b)) => {
+            let h = b.iter().fold(0xcbf29ce484222325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100000001b3));
+            format!("{at}:{}:{}:{h:016x}", b.len(), b[4])
+        }
+        None => "none".to_string(),
+    }
+}
+
 /// Row F13. Two sources; 10 two-source ticks, then, armed, 50 more through
 /// `Writer::wal_tick` (ts 11 to 60), each acknowledged by a `sync`. Then,
 /// unarmed, a tick at ts 61 naming the first source and a source id the
@@ -673,9 +782,11 @@ fn child_tick2(path: &Path) {
     // The unknown source.
     let unknown = ia.max(ib) + 1000;
     let before = sizes(path);
+    let last_before = last_record_id(path);
     let queued = archive.wal_tick(vec![(ia, tick(TICK2_LAST + 1)), (unknown, tick(TICK2_LAST + 1))]);
     let synced = a.sync();
     let after = sizes(path);
+    let last_after = last_record_id(path);
     let written = match Archive::open(path) {
         Ok(db) => all_streams()
             .iter()
@@ -695,7 +806,7 @@ fn child_tick2(path: &Path) {
     let names = !err.is_empty() && err.contains(&unknown.to_string());
     say(&format!(
         "U unknown={unknown} wal_tick={} sync={} error_names_source={names} known_rows_written={written} \
-         size_before={} size_after={} wal_before={} wal_after={} format={}",
+         size_before={} size_after={} wal_before={} wal_after={} last_before={last_before} last_after={last_after} format={}",
         if queued.is_ok() { "ok" } else { "err" },
         if synced.is_ok() { "ok" } else { "err" },
         before.0,
@@ -882,6 +993,18 @@ fn problems(db: &Archive, depth: Depth) -> String {
 /// What a fault left: recover, verify, compare with the acknowledged ticks,
 /// and check that the next writer can append. One line of `key=value`.
 fn check(scenario: &str, path: &Path, acks: &BTreeSet<i64>, cutoff: i64, lines: &[String]) -> (bool, String) {
+    // A kill before create's rename leaves nothing at the path (row F10: "a
+    // valid archive or nothing"; `random` can be killed that early too). That
+    // passes when nothing was acknowledged and `create` of the path then
+    // succeeds; a `.dendro-create-*` file may remain.
+    if matches!(scenario, "create" | "random") && path.symlink_metadata().is_err() {
+        let recreate = match Writer::create(path, Box::new(Rows)).and_then(|mut a| a.join()) {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("error: {e}"),
+        };
+        let ok = acks.is_empty() && recreate == "ok";
+        return (ok, format!("nothing_at_path acked={} recreate=[{recreate}] left={:?}", acks.len(), leftovers(path)));
+    }
     let mut notes = Vec::new();
     let mut ok = true;
     let mut corrupt = 0;
@@ -918,11 +1041,16 @@ fn check(scenario: &str, path: &Path, acks: &BTreeSet<i64>, cutoff: i64, lines: 
             // `tick2` and `addresume` write more than one.
             let live: usize = live_rows_all(&mut db).unwrap_or(r.live_rows);
             let held = db.verify(Depth::Quick).map(|rep| rep.wal_rows).unwrap_or(usize::MAX);
-            let hidden = held.saturating_sub(live) as i64;
+            // On v6 `verify` counts the catalog's live rows, the same rows
+            // `live_wal` returns, so the difference is always 0 there; a
+            // covered row is a live row at or below a segment's `last_ts`.
+            let covered = covered_live_rows(&mut db).unwrap_or(0);
+            let hidden = held.saturating_sub(live).max(covered) as i64;
             // The scenario's own check of the recovered archive.
             let (extra_ok, line) = match scenario {
                 "addresume" => check_addresume(&db, lines),
                 "tick2" => check_tick2(&mut db, acks),
+                "ioerr" => check_ioerr(&r, lines),
                 _ => (true, String::new()),
             };
             if !extra_ok {
@@ -974,14 +1102,43 @@ fn check(scenario: &str, path: &Path, acks: &BTreeSet<i64>, cutoff: i64, lines: 
         ok = false;
     }
     // 4. The next writer opens, appends and closes cleanly.
+    // Its tick must read back: a next writer that appended after a torn tail
+    // without truncating it would leave its record where no read reaches
+    // (row C2's mutation).
+    // An `flock` is shared with a child that another sweep worker forks
+    // while this worker holds the lock, until the child execs (FORMAT-v6
+    // §8.1), so the open can meet a transient `InUse`. Retry it for up to
+    // a second and report the retries; a lock still held after that fails.
+    let mut inuse_retries = 0usize;
     let next = (|| -> dendro::Result<()> {
-        let mut archive = Writer::open(path, Box::new(Rows))?;
+        let mut archive = loop {
+            match Writer::open(path, Box::new(Rows)) {
+                Err(e) if variant(&e) == "InUse" && inuse_retries < 50 => {
+                    inuse_retries += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                r => break r?,
+            }
+        };
         let mut w = archive.add_source(seed("next"))?;
         w.wal(tick(1))?;
         w.sync()?;
         drop(w);
-        archive.join()
+        archive.join()?;
+        let mut db = Archive::open(path)?;
+        let r = collect(&mut db, "next");
+        let n: usize = r.rows.values().map(|v| v.iter().filter(|ts| **ts == 1).count()).sum();
+        if n != STREAMS || !r.errors.is_empty() {
+            return Err(dendro::Error::Message(format!(
+                "the next writer's tick reads back in {n} of {STREAMS} streams ({:?})",
+                r.errors
+            )));
+        }
+        Ok(())
     })();
+    if inuse_retries > 0 {
+        notes.push(format!("next writer retried InUse {inuse_retries} time(s)"));
+    }
     let next = match next {
         Ok(()) => "ok".to_string(),
         Err(e) => {
@@ -1041,6 +1198,24 @@ fn live_rows_all(db: &mut Archive) -> dendro::Result<usize> {
     for src in sources {
         for st in &src.streams {
             n += retrying(db, &mut retries, |db| db.live_wal(src.id, &st.name))?.len();
+        }
+    }
+    Ok(n)
+}
+
+/// Live rows, over every source and stream, at or below the `last_ts` of the
+/// stream's newest segment: rows a seal should have retired in the commit
+/// that wrote the segment (a half-applied seal, row L1).
+fn covered_live_rows(db: &mut Archive) -> dendro::Result<usize> {
+    let mut retries = 0;
+    let sources = retrying(db, &mut retries, read::catalog)?;
+    let mut n = 0;
+    for src in sources {
+        for st in &src.streams {
+            let segs = retrying(db, &mut retries, |db| db.segments_overlapping(src.id, &st.name, i64::MIN, i64::MAX))?;
+            let Some(top) = segs.iter().map(|g| g.meta.last_ts).max() else { continue };
+            let live = retrying(db, &mut retries, |db| db.live_wal(src.id, &st.name))?;
+            n += live.iter().filter(|r| r.ts <= top).count();
         }
     }
     Ok(n)
@@ -1139,6 +1314,33 @@ fn check_addresume(db: &Archive, lines: &[String]) -> (bool, String) {
     (ok, format!("added=[{added}] resumed=[{resumed}]"))
 }
 
+/// Rows L5 and L6: the writer's `dropped_ticks` equals the ticks it accepted
+/// (`wal` returned `Ok`) that are not in the file, and once it has dropped 30
+/// in a row some call reports the consecutive-failure error. Judged when the
+/// child reached its `D` line; the error is required only when 30 or more
+/// ticks were dropped.
+fn check_ioerr(r: &Read, lines: &[String]) -> (bool, String) {
+    let Some(dropped) = lines.iter().find_map(|l| l.strip_prefix("D dropped=")).and_then(|v| v.parse::<usize>().ok()) else {
+        return (true, "ioerr=[not reached]".to_string());
+    };
+    let refused: BTreeSet<i64> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("X ")?.split_once(" wal ").map(|(ts, _)| ts.parse().ok()))
+        .flatten()
+        .collect();
+    let present: BTreeSet<i64> = r.rows.get("s0").map(|v| v.iter().copied().collect()).unwrap_or_default();
+    let accepted_absent = (1..=300).filter(|ts| !refused.contains(ts) && !present.contains(ts)).count();
+    let reported = lines.iter().any(|l| l.starts_with("X ") && l.contains("consecutive"));
+    let ok = dropped == accepted_absent && (dropped < 30 || reported);
+    (
+        ok,
+        format!(
+            "ioerr=[dropped_ticks={dropped} accepted_not_in_file={accepted_absent} refused_by_wal={} limit_error_reported={reported}]",
+            refused.len()
+        ),
+    )
+}
+
 /// Row F13: every tick 1 to `TICK2_LAST` has rows in all four streams of
 /// both sources, or in none of either; and every acknowledged tick is in the
 /// second source too (the common check covers the first).
@@ -1199,7 +1401,8 @@ fn scenario_verdict(scenario: &str, lines: &[String], shim_given: bool) -> Optio
                     ("same-process", "control_calls") => {
                         result.parse::<i64>().is_ok_and(|n| n > 0) || (!shim_given && result == "n/a")
                     }
-                    ("same-process", "counted_calls") => true, // the writer thread may write meanwhile
+                    // Taken while the writer is idle (`child_refused_open`).
+                    ("same-process", "counted_calls") => result == "0" || (!shim_given && result == "n/a"),
                     _ => false,
                 };
                 if !good {
@@ -1220,9 +1423,14 @@ fn scenario_verdict(scenario: &str, lines: &[String], shim_given: bool) -> Optio
                 u.split(' ').find_map(|f| f.strip_prefix(&format!("{k}="))).unwrap_or("").to_string()
             };
             let mut ok = field("known_rows_written") == "0" && field("error_names_source") == "true";
-            // One file on v6, so its size must not move; v5's tick lands in
-            // the `-wal` and is judged by its rows.
-            if field("format") == "v6" && field("size_before") != field("size_after") {
+            // One file on v6, so its size must not move and its last record
+            // must be the same record, byte for byte; v5's tick lands in the
+            // `-wal` and is judged by its rows.
+            if field("format") == "v6"
+                && (field("size_before") != field("size_after")
+                    || field("last_before") == "none"
+                    || field("last_before") != field("last_after"))
+            {
                 ok = false;
             }
             Some((ok, format!("unknown_source=[{}]", u.trim_start_matches("U "))))
@@ -1264,11 +1472,13 @@ fn scenario_env(s: &str) -> ScenarioEnv {
         v6_only: false,
         trace_only: false,
     };
-    // The fixed-v5 entry's scenarios keep the classes they counted at
-    // fd5f378, so their `targeted` call numbers still apply on v5.
+    // The fixed-v5 entry's v5 runs use this probe as it was at 3dc5c1b, whose
+    // scenarios count the classes they counted at fd5f378. Here `create` and
+    // `seal` count all four, since Gate 1's rows F10 and L1 need create's
+    // rename and directory sync.
     match s {
-        "create" => ScenarioEnv { armed_at_start: true, ..base },
-        "seal" => base,
+        "create" => ScenarioEnv { armed_at_start: true, ops: ALL_OPS, ..base },
+        "seal" => ScenarioEnv { ops: ALL_OPS, ..base },
         "checkpoint" => ScenarioEnv { files: "main", ..base },
         "vacuum" => ScenarioEnv { cutoff: 901, ..base },
         "ioerr" => ScenarioEnv { ops: "sync", mode: "eio", ..base },
@@ -1277,8 +1487,10 @@ fn scenario_env(s: &str) -> ScenarioEnv {
         "tick2" => ScenarioEnv { ops: ALL_OPS, every: true, ..base },
         "index" => ScenarioEnv { ops: ALL_OPS, v6_only: true, ..base },
         "punch" => ScenarioEnv { ops: ALL_OPS, cutoff: 901, v6_only: true, ..base },
-        "rebase" => ScenarioEnv { ops: ALL_OPS, every: true, v6_only: true, ..base },
+        // Ticks 1 to 800 are evicted before the armed window.
+        "rebase" => ScenarioEnv { ops: ALL_OPS, cutoff: 801, every: true, v6_only: true, ..base },
         "convert" => ScenarioEnv { ops: ALL_OPS, every: true, v6_only: true, ..base },
+        "random" => ScenarioEnv { ops: ALL_OPS, ..base },
         other => {
             eprintln!("unknown scenario {other}; see the README for the list");
             std::process::exit(2);
@@ -1298,6 +1510,11 @@ struct Outcome {
 }
 
 fn run_child(scenario: &str, path: &Path, shim: &Path, at: u64, log: &Path) -> Outcome {
+    run_child_killed(scenario, path, shim, at, log, None)
+}
+
+/// `run_child`, with the child also sent SIGKILL after `kill_after` (row C2).
+fn run_child_killed(scenario: &str, path: &Path, shim: &Path, at: u64, log: &Path, kill_after: Option<Duration>) -> Outcome {
     let env = scenario_env(scenario);
     let get = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
     let exe = std::env::current_exe().expect("exe");
@@ -1318,6 +1535,15 @@ fn run_child(scenario: &str, path: &Path, shim: &Path, at: u64, log: &Path) -> O
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn child");
+    if let Some(d) = kill_after {
+        let pid = child.id() as libc::pid_t;
+        std::thread::spawn(move || {
+            std::thread::sleep(d);
+            // SAFETY: kill(2) on the child's pid; it is not reaped until the
+            // parent's wait below, so the pid is not reused before this.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        });
+    }
     let out = BufReader::new(child.stdout.take().unwrap());
     let mut acks = BTreeSet::new();
     let mut lines = Vec::new();
@@ -1367,6 +1593,82 @@ fn torn_final(path: &Path, line: &str) -> String {
     format!("{} file={} off={off} len={len} written={written} size={size}", if torn { "yes" } else { "no" }, suffix)
 }
 
+/// The bytes of a shim log line's `head=` field (a write's first bytes).
+fn head_bytes(line: &str) -> Option<Vec<u8>> {
+    let h = line.split(' ').find_map(|f| f.strip_prefix("head="))?;
+    (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect()
+}
+
+/// The v6 record kind of a logged write that starts a record (FORMAT-v6
+/// §2.2: `sync` "DNDR" at 0, `kind` at 4): 2 `Commit`, 3 `Index`, ...
+fn record_kind(line: &str) -> Option<u8> {
+    let b = head_bytes(line)?;
+    (b.len() >= 5 && &b[0..4] == b"DNDR").then(|| b[4])
+}
+
+/// The `index_offset` field (bytes 16 to 23) of a logged record write.
+fn record_index_offset(line: &str) -> Option<u64> {
+    let b = head_bytes(line)?;
+    (b.len() >= 24 && &b[0..4] == b"DNDR").then(|| u64::from_le_bytes(b[16..24].try_into().unwrap()))
+}
+
+fn field_num(line: &str, key: &str) -> Option<i64> {
+    line.split(' ').find_map(|f| f.strip_prefix(key)).and_then(|v| v.parse().ok())
+}
+
+/// The shim log's operation (second field) is one of the classes Gate 1
+/// makes a fault point with its neighbours: sync, truncate (`fallocate`
+/// included) and name.
+fn is_bracketed_op(line: &str) -> bool {
+    matches!(
+        line.split(' ').nth(1).unwrap_or(""),
+        "fsync" | "fdatasync" | "ftruncate" | "fallocate" | "rename" | "renameat" | "renameat2" | "link" | "linkat"
+            | "unlink" | "unlinkat"
+    )
+}
+
+/// Row L3, from one child's shim log: the eviction commit is the first
+/// `Commit` written to the archive in the window that is longer than a sync
+/// marker (64 bytes); its `index_offset` is the last `Index` written before
+/// it. Counts the punches that ran (not the call the fault hit) on the
+/// archive file, before any rename onto the archive (a rebase replaces the
+/// file, and offsets after it are in the new file), whose range reaches past
+/// the start of that `Index`: bytes between it and the eviction commit, which
+/// a punch before the next `Index` would leave as zeros inside the log. Returns `(index_offset, punches, punches after it,
+/// rebased)`, or `None` when the log holds no eviction commit.
+fn fmt_punch(p: Option<(u64, usize, usize, bool)>) -> String {
+    match p {
+        Some((at, punches, after, rebased)) => {
+            format!("index_before_eviction={at} punches={punches} after_index={after} rebased={rebased}")
+        }
+        None => "no eviction commit in the log".to_string(),
+    }
+}
+
+fn punches_after_index(log: &str) -> Option<(u64, usize, usize, bool)> {
+    let lines: Vec<&str> = log.lines().collect();
+    let evict = lines.iter().position(|l| {
+        l.split(' ').nth(2) == Some("(main)") && record_kind(l) == Some(2) && field_num(l, "len=").is_some_and(|n| n > 64)
+    })?;
+    let at = record_index_offset(lines[evict])?;
+    let (mut punches, mut after, mut rebased) = (0, 0, false);
+    for l in &lines[evict..] {
+        if l.contains(" to=(main)") {
+            rebased = true;
+            break;
+        }
+        let acted = l.ends_with(" KILL") || l.ends_with(" EIO") || l.contains(" SHORT=");
+        if l.split(' ').nth(1) == Some("fallocate") && l.contains("PUNCH_HOLE") && l.split(' ').nth(2) == Some("(main)") && !acted {
+            punches += 1;
+            let end = field_num(l, "off=").zip(field_num(l, "len=")).map(|(o, n)| o + n);
+            if end.is_some_and(|e| e > 0 && e as u64 > at) {
+                after += 1;
+            }
+        }
+    }
+    Some((at, punches, after, rebased))
+}
+
 /// Refuse a v6-only scenario unless an archive this build creates sniffs as
 /// `Stamped { version: 6 }`.
 fn require_v6(scenario: &str, dir: &Path) {
@@ -1387,11 +1689,16 @@ fn require_v6(scenario: &str, dir: &Path) {
 }
 
 /// `convert`'s input: a finished v5 archive, made once by a child with
-/// DENDRO_FORMAT=5, and the ticks it acknowledged.
+/// DENDRO_FORMAT=5, and the ticks it acknowledged. With `CRASHPROBE_V5_BIN`
+/// set, the child is that binary instead: this probe built against a v5
+/// dendro (the commit before the v6 stages, 3dc5c1b), for a v6 build that
+/// cannot write v5.
 fn convert_template(dir: &Path) -> (PathBuf, BTreeSet<i64>) {
     let template = dir.join("convert-template.dendro");
     remove(&template);
-    let exe = std::env::current_exe().expect("exe");
+    let exe = std::env::var_os("CRASHPROBE_V5_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_exe().expect("exe"));
     let out = Command::new(exe)
         .arg("convert-setup")
         .arg(&template)
@@ -1455,7 +1762,9 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
     let trace_log = dir.join(format!("{scenario}-trace.log"));
     prepare(&trace_path);
     let _ = std::fs::remove_file(&trace_log);
+    let trace_started = Instant::now();
     let t = run_child(scenario, &trace_path, shim, 0, &trace_log);
+    let trace_secs = trace_started.elapsed().as_secs_f64();
     let calls = std::fs::read_to_string(&trace_log).unwrap_or_default();
     let k = calls.lines().count() as u64;
     println!("TRACE scenario={scenario} mode={mode} counted_calls={k} acked={} child_lines={:?}", t.acks.len(), t.lines);
@@ -1480,10 +1789,38 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
     }
     println!("TRACE_CHECK ok={ok} {line}");
     let mut trace_failed = !ok;
+    // Row C2: CRASHPROBE_RUNS runs (default 100), each killed after a
+    // random delay up to the trace's duration and, with the shim in `short`
+    // or `kill` mode, at a random call of the trace. The seed is printed.
+    let seed = std::env::var("CRASHPROBE_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| now_ns() as u64 | 1);
+    let mut rng = seed;
+    let mut next_rand = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let random_plan: BTreeMap<u64, (u64, Duration)> = if scenario == "random" {
+        let runs: u64 = std::env::var("CRASHPROBE_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+        println!("RANDOM seed={seed} runs={runs} trace_secs={trace_secs:.2}");
+        (1..=runs)
+            .map(|i| {
+                let at = if k > 0 { 1 + next_rand() % k } else { 0 };
+                let ms = next_rand() % ((trace_secs * 1000.0) as u64).max(1);
+                (i, (at, Duration::from_millis(ms)))
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     let ns: Vec<u64> = match points {
+        None if scenario == "random" => random_plan.keys().copied().collect(),
         Some(p) => p.split(',').map(|s| s.parse().unwrap()).collect(),
         None if env.trace_only => vec![],
         None => {
+            // Gate 1's rule: calls 1 to 20, 60 more spread over the rest,
+            // every sync, truncate (`fallocate` included) and name call with
+            // the call before and after it, and the control after the last.
             let max = 80u64;
             if k < max || env.every {
                 (1..=k + 1).collect()
@@ -1492,30 +1829,55 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
                 for i in 0..(max - 20) {
                     v.insert(21 + i * (k - 20) / (max - 20));
                 }
+                for l in calls.lines() {
+                    if is_bracketed_op(l) {
+                        if let Some(n) = l.split(' ').next().and_then(|n| n.parse::<u64>().ok()) {
+                            v.extend([n.saturating_sub(1).max(1), n, n + 1]);
+                        }
+                    }
+                }
                 v.insert(k + 1);
-                v.into_iter().collect()
+                v.into_iter().filter(|n| *n <= k + 1).collect()
             }
         }
     };
-    let mut pass = 0;
-    let mut fail = 0;
-    let mut torn_points = 0;
-    for n in ns {
+    // CRASHPROBE_PLAN=1: report the points the sweep would run, and stop.
+    if std::env::var_os("CRASHPROBE_PLAN").is_some() {
+        let ops: BTreeMap<&str, usize> = calls.lines().fold(BTreeMap::new(), |mut m, l| {
+            *m.entry(l.split(' ').nth(1).unwrap_or("?")).or_default() += 1;
+            m
+        });
+        println!("PLAN scenario={scenario} mode={mode} counted_calls={k} points={} ops={ops:?}", ns.len());
+        return;
+    }
+    // Row L3: what the trace's punches were (reported; the requirement is
+    // judged on the kill points below).
+    if scenario == "punch" {
+        println!("TRACE_PUNCH {}", fmt_punch(punches_after_index(&calls)));
+    }
+    let workers: usize = std::env::var("CRASHPROBE_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let tally = std::sync::Mutex::new((0usize, 0usize, 0usize, 0usize, 0usize));
+    let run_point = |n: u64| {
         let path = dir.join(format!("{scenario}-{n}.dendro"));
         let log = dir.join(format!("{scenario}-{n}.log"));
         prepare(&path);
         let _ = std::fs::remove_file(&log);
-        let o = run_child(scenario, &path, shim, n, &log);
-        let at_call = std::fs::read_to_string(&log)
-            .unwrap_or_default()
+        let o = match random_plan.get(&n) {
+            Some(&(at, after)) => run_child_killed(scenario, &path, shim, at, &log, Some(after)),
+            None => run_child(scenario, &path, shim, n, &log),
+        };
+        let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+        let at_call = log_text
             .lines()
             .find(|l| l.ends_with(" KILL") || l.ends_with(" EIO") || l.contains(" SHORT="))
             .unwrap_or("(not reached)")
             .to_string();
         let torn = if at_call.contains(" SHORT=") { torn_final(&path, &at_call) } else { "n/a".to_string() };
-        if torn.starts_with("yes") {
-            torn_points += 1;
-        }
+        let torn_yes = torn.starts_with("yes");
+        // Row L2: the torn final write is an `Index` record.
+        let torn_index = torn_yes && record_kind(&at_call) == Some(3);
+        let punch = (scenario == "punch").then(|| punches_after_index(&log_text));
         if std::env::var("CRASHPROBE_MUTATE").as_deref() == Ok("drop-wal") {
             // The checker's own mutation test: lose the sidecar after the
             // kill, as finding 1 does, and expect missing rows.
@@ -1533,23 +1895,53 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
             ok &= vok;
             line = format!("{v} {line}");
         }
-        if ok { pass += 1 } else { fail += 1 }
-        println!(
-            "RUN scenario={scenario} mode={mode} n={n} ok={ok} killed={} fault=[{at_call}] torn_final_write=[{torn}] child={:?} {line}",
-            o.signalled, o.lines
-        );
+        let kind = record_kind(&at_call).map_or(String::new(), |k| format!(" fault_record_kind={k}"));
+        let punch_line = punch.map_or(String::new(), |p| format!(" punch=[{}]", fmt_punch(p)));
+        {
+            let mut t = tally.lock().unwrap();
+            if ok { t.0 += 1 } else { t.1 += 1 }
+            t.2 += torn_yes as usize;
+            t.3 += torn_index as usize;
+            t.4 += punch.flatten().is_some_and(|(_, _, after, _)| after > 0) as usize;
+            println!(
+                "RUN scenario={scenario} mode={mode} n={n} ok={ok} killed={} fault=[{at_call}]{kind} torn_final_write=[{torn}]{punch_line} child={:?} {line}",
+                o.signalled, o.lines
+            );
+        }
         // Keep failures for inspection; remove passes to bound disk use.
         if ok {
             remove(&path);
+            let _ = std::fs::remove_file(&log);
         }
-    }
+    };
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&n) = ns.get(i) else { break };
+                run_point(n);
+            });
+        }
+    });
+    let (mut pass, mut fail, torn_points, torn_index_points, l3_points) = tally.into_inner().unwrap();
     if env.trace_only && points.is_none() {
         // The trace run is the test: count it.
         if trace_failed { fail += 1 } else { pass += 1 }
         trace_failed = false;
     }
+    // The scenario's requirement on the sweep as a whole: L2 needs a `short`
+    // point that left a torn final `Index`; L3 needs a point (or the trace)
+    // at which a punch ran after the last `Index` written before the
+    // eviction commit.
+    let requirement = match (scenario, mode.as_str()) {
+        // Both are read from the shim's log; without it there is nothing to judge.
+        ("index", "short") | ("punch", _) if !shim.exists() => " requirement=[n/a without the shim]".to_string(),
+        ("index", "short") => format!(" requirement=[{} torn_final_index={torn_index_points}]", if torn_index_points > 0 { "ok" } else { "FAILED" }),
+        ("punch", _) => format!(" requirement=[{} punch_after_index_points={l3_points}]", if l3_points > 0 { "ok" } else { "FAILED" }),
+        _ => String::new(),
+    };
     println!(
-        "SUMMARY scenario={scenario} mode={mode} pass={pass} fail={fail} torn_final_writes={torn_points}{}",
+        "SUMMARY scenario={scenario} mode={mode} pass={pass} fail={fail} torn_final_writes={torn_points} torn_final_index={torn_index_points}{requirement}{}",
         if trace_failed { " trace_check=FAILED" } else { "" }
     );
 }
@@ -1679,11 +2071,20 @@ fn twouser_read(path: &Path, secs: u64, reopen: bool) {
             held.as_mut().unwrap()
         };
         passes += 1;
-        let v = problems(db, Depth::Quick);
+        // `verify` under a live writer may return `Evicted` (the file changed
+        // under it, for example by a rebase), which tells the reader to
+        // refresh: counted with the evicted passes, not as unsound.
+        let v = match db.verify(Depth::Quick) {
+            Ok(r) if r.problems.is_empty() => "ok".to_string(),
+            Ok(r) => format!("{} problem(s): {:?}", r.problems.len(), r.problems.first()),
+            Err(dendro::Error::Evicted { .. }) => "evicted".to_string(),
+            Err(e) => format!("verify error: {e}"),
+        };
         let s = scan(db);
         match (&v[..], &s) {
             ("ok", Ok(Some(_))) => sound += 1,
             ("ok", Ok(None)) => evicted += 1,
+            ("evicted", Ok(_)) => evicted += 1,
             _ => {
                 let key = if v != "ok" { v.clone() } else { s.clone().unwrap_err() };
                 let key: String = key.chars().take(160).collect();
@@ -1703,6 +2104,330 @@ fn twouser_read(path: &Path, secs: u64, reopen: bool) {
     for (k, v) in open_errors {
         println!("READER open refused x{v}: {k}");
     }
+}
+
+// ---------------------------------------------------------------- held view
+
+/// One read of every row of the source labelled `crash` through `db`, with
+/// no refresh: `Ok(rows per stream)`, or `Err(variant)` of the first error.
+/// Rows whose bytes are not the bytes written are an `Err("WrongBytes")`.
+fn read_view(db: &Archive) -> Result<BTreeMap<String, Vec<i64>>, String> {
+    let mut out = BTreeMap::new();
+    let sources = read::catalog(db).map_err(|e| variant(&e))?;
+    for src in sources.iter().filter(|s| s.labels.get("source").map(String::as_str) == Some("crash")) {
+        for st in &src.streams {
+            let k: usize = st.name.trim_start_matches('s').parse().unwrap_or(99);
+            let mut got = Vec::new();
+            for seg in db.read_segments(src.id, &st.name).map_err(|e| variant(&e))? {
+                for (ts, b) in decode(&seg.bytes).map_err(|_| "WrongBytes".to_string())? {
+                    if b != row_bytes(k, ts) {
+                        return Err("WrongBytes".to_string());
+                    }
+                    got.push(ts);
+                }
+            }
+            for r in db.live_wal(src.id, &st.name).map_err(|e| variant(&e))? {
+                if r.row != row_bytes(k, r.ts) {
+                    return Err("WrongBytes".to_string());
+                }
+                got.push(r.ts);
+            }
+            out.insert(st.name.clone(), got);
+        }
+    }
+    Ok(out)
+}
+
+/// Gate 1 row F2 (b): a reader holds one view of a finished archive (inside
+/// one `read_snapshot`, entered before the writer starts: each public read
+/// outside one refreshes, FORMAT-v6 §12.1) while a writer in another process
+/// (`twouser-resume`) resumes it and writes for `secs` with seals, retention
+/// every 250 ticks (whose punches follow the next `Index`) and any rebase the
+/// writer makes. Every read must return the view's first answer or
+/// `Error::Evicted`; at least one must be `Evicted`. Prints one `VIEW` line
+/// and exits 1 unless it passes.
+fn view(path: &Path, secs: u64) {
+    remove(path);
+    twouser_create(path);
+    let db = Archive::open(path).expect("open the view");
+    let exe = std::env::current_exe().expect("exe");
+    let mut writer = None;
+    let counts = db.read_snapshot(|v| {
+        let first = read_view(v).expect("the first read of the view");
+        writer = Some(
+            Command::new(&exe)
+                .arg("twouser-resume")
+                .arg(path)
+                .arg(secs.to_string())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn the writer"),
+        );
+        let w = writer.as_mut().unwrap();
+        let (mut same, mut evicted, mut other) = (0u64, 0u64, BTreeMap::<String, u64>::new());
+        while w.try_wait().expect("try_wait").is_none() {
+            match read_view(v) {
+                Ok(r) if r == first => same += 1,
+                Ok(_) => *other.entry("DifferentRows".to_string()).or_default() += 1,
+                Err(e) if e == "Evicted" => evicted += 1,
+                Err(e) => *other.entry(e).or_default() += 1,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok((same, evicted, other))
+    });
+    let (same, evicted, other) = counts.expect("read_snapshot");
+    let out = writer.expect("writer").wait_with_output().expect("writer output");
+    let ok = other.is_empty() && evicted > 0 && out.status.success();
+    println!(
+        "VIEW ok={ok} reads_same={same} reads_evicted={evicted} reads_other={other:?} writer=[{}] writer_status={}",
+        String::from_utf8_lossy(&out.stdout).trim(),
+        out.status
+    );
+    if !ok {
+        std::process::exit(1);
+    }
+}
+
+// ---------------------------------------------------------------- copies
+
+/// The reader of `copies`, in its own process: refreshes and reads the
+/// source labelled `crash` until every stream holds `count` rows ending at
+/// `last`, or 60 s pass. Prints `COPYREADER ok=...`.
+fn copies_reader(path: &Path, count: usize, last: i64) {
+    let mut db = match Archive::open(path) {
+        Ok(db) => db,
+        Err(e) => {
+            println!("COPYREADER ok=false open error: {e}");
+            return;
+        }
+    };
+    let start = Instant::now();
+    let mut seen = (0usize, 0i64);
+    let mut errors = BTreeMap::<String, u64>::new();
+    while start.elapsed() < Duration::from_secs(60) {
+        let r = collect(&mut db, "crash");
+        for e in &r.errors {
+            *errors.entry(e.chars().take(120).collect()).or_default() += 1;
+        }
+        let per: Vec<(usize, i64)> = all_streams()
+            .iter()
+            .map(|s| r.rows.get(s).map_or((0, 0), |v| (v.len(), v.iter().copied().max().unwrap_or(0))))
+            .collect();
+        seen = per[0];
+        if r.bad_content == 0 && per.iter().all(|x| *x == (count, last)) {
+            println!("COPYREADER ok=true rows_per_stream={count} last={last} errors={errors:?}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = refresh(&mut db);
+    }
+    println!("COPYREADER ok=false seen={seen:?} want=({count}, {last}) errors={errors:?}");
+}
+
+/// Gate 1 row F3: a `snapshot_into` copy of a live archive, a `serialize`
+/// image written to a file, the file an in-place conversion of a v5 archive
+/// leaves, and a `rewrite::copy_forward` copy of it. Each is a v6 file that a
+/// `Writer` opens and appends 50 ticks to (resuming the source labelled
+/// `crash`), while a reader in another process, opened before the writer,
+/// refreshes and reads every appended tick. The v5 input comes from
+/// `convert-setup` run by `CRASHPROBE_V5_BIN` (or this binary with
+/// `DENDRO_FORMAT=5`). Prints one `COPY` line per kind and exits 1 unless
+/// all pass.
+fn copies(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("dir");
+    let dir = &std::fs::canonicalize(dir).expect("canonicalize");
+    // A live source archive: 300 ticks sealed every 100, writer still open.
+    let live = dir.join("live.dendro");
+    remove(&live);
+    let (live_writer, mut w) = Writer::single(&live, Box::new(Rows), seed("crash")).expect("create");
+    for ts in 1..=300 {
+        commit(&mut w, ts);
+        if ts % 100 == 0 {
+            w.seal(all_streams()).expect("seal");
+        }
+    }
+    let (v5, _) = convert_template(dir);
+    let mut ok_all = true;
+    let kinds: [(&str, Box<dyn Fn(&Path) -> dendro::Result<()>>); 4] = [
+        ("snapshot_into", Box::new(|d: &Path| Archive::open(&live)?.snapshot_into(d))),
+        ("serialize", Box::new(|d: &Path| {
+            let image = Archive::open(&live)?.serialize()?;
+            std::fs::write(d, image).map_err(|e| dendro::Error::Message(e.to_string()))
+        })),
+        ("in-place conversion", Box::new(|d: &Path| {
+            copy_archive(&v5, d);
+            ArchiveMut::open(d).map(drop)
+        })),
+        ("copy_forward", Box::new(|d: &Path| dendro::rewrite::copy_forward(&v5, d))),
+    ];
+    for (kind, make) in kinds.iter() {
+        let path = dir.join(format!("copy-{}.dendro", kind.replace([' ', '_'], "-")));
+        remove(&path);
+        let line = (|| -> Result<String, String> {
+            make(&path).map_err(|e| format!("making the copy: {e}"))?;
+            let format = version_of(&path);
+            let db = Archive::open(&path).map_err(|e| format!("open: {e}"))?;
+            let id = read::catalog(&db)
+                .map_err(|e| format!("catalog: {e}"))?
+                .into_iter()
+                .find(|s| s.labels.get("source").map(String::as_str) == Some("crash"))
+                .ok_or("no source labelled crash")?
+                .id;
+            let before = collect(&mut Archive::open(&path).map_err(|e| e.to_string())?, "crash");
+            let had = before.rows.get("s0").map_or(0, Vec::len);
+            let newest = before.rows.get("s0").and_then(|v| v.iter().copied().max()).unwrap_or(0);
+            drop(db);
+            let exe = std::env::current_exe().expect("exe");
+            let reader = Command::new(exe)
+                .arg("copies-reader")
+                .arg(&path)
+                .arg((had + 50).to_string())
+                .arg((newest + 50).to_string())
+                .stdout(Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            std::thread::sleep(Duration::from_millis(300));
+            let mut writer = Writer::open(&path, Box::new(Rows)).map_err(|e| format!("Writer::open: {e}"))?;
+            let (mut sw, last) = writer.resume_source(id, now_ns()).map_err(|e| format!("resume_source: {e}"))?;
+            let mut acked = 0;
+            for ts in newest + 1..=newest + 50 {
+                acked += commit(&mut sw, ts) as usize;
+            }
+            drop(sw);
+            writer.join().map_err(|e| format!("join: {e}"))?;
+            let out = reader.wait_with_output().map_err(|e| e.to_string())?;
+            let r = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let ok = acked == 50 && r.starts_with("COPYREADER ok=true") && last == Some(newest);
+            Ok(format!("ok={ok} format={format} rows_before={had} last_before={newest} resumed_last={last:?} acked={acked} reader=[{r}]"))
+        })();
+        let line = line.unwrap_or_else(|e| format!("ok=false error={e}"));
+        ok_all &= line.starts_with("ok=true");
+        println!("COPY kind={kind} {line}");
+    }
+    std::mem::forget(w);
+    std::mem::forget(live_writer);
+    println!("COPIES ok={ok_all}");
+    std::process::exit(if ok_all { 0 } else { 1 });
+}
+
+// ---------------------------------------------------------------- full disk
+
+/// Gate 1 row F5 on macOS: a writer on a full RAM disk. `fs` is `APFS` or
+/// `HFS+`. The probe attaches a 64 MiB RAM disk, writes 50 ticks, fills the
+/// rest of the volume with a filler file until `ENOSPC`, then appends ticks
+/// (each followed by `sync`) until the writer refuses them; after every
+/// failed tick it sends a `clock_offset` commit, which is small enough to
+/// land in the last block's slack, and syncs. Then it removes the filler,
+/// reads the archive back and judges: no tick acknowledged by `sync` is
+/// missing; `dropped_ticks` equals the accepted ticks not in the file; and
+/// the writer stopped after 30 dropped ticks in a row counted from the last
+/// tick that committed, whether or not a non-tick commit succeeded between
+/// them. Prints one `FULLDISK` line; exits 1 unless it passes.
+#[cfg(target_os = "macos")]
+fn fulldisk(fs: &str) {
+    let out = Command::new("hdiutil").args(["attach", "-nomount", "ram://131072"]).output().expect("hdiutil");
+    let dev = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let name = format!("dendrofull{}", std::process::id());
+    let st = Command::new("diskutil").args(["erasevolume", fs, &name, &dev]).stdout(Stdio::null()).status().expect("diskutil");
+    assert!(st.success(), "diskutil erasevolume {fs} {dev}");
+    let mnt = PathBuf::from(format!("/Volumes/{name}"));
+    let path = mnt.join("a.dendro");
+    let verdict = std::panic::catch_unwind(|| fulldisk_run(&path));
+    let _ = Command::new("hdiutil").args(["detach", "-force", &dev]).stdout(Stdio::null()).status();
+    match verdict {
+        Ok(true) => {}
+        Ok(false) => std::process::exit(1),
+        Err(_) => {
+            println!("FULLDISK ok=false panicked");
+            std::process::exit(1)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn fulldisk_run(path: &Path) -> bool {
+    use std::io::Write as _;
+    let (archive, mut w) = Writer::single(path, Box::new(Rows), seed("crash")).expect("create");
+    let mut acked = BTreeSet::new();
+    let mut refused = BTreeSet::new();
+    for ts in 1..=50 {
+        if commit(&mut w, ts) {
+            acked.insert(ts);
+        }
+    }
+    // Fill the volume.
+    let filler = path.with_file_name("filler");
+    let mut f = std::fs::File::create(&filler).expect("filler");
+    let mut filled = 0u64;
+    for chunk in [1 << 20, 64 << 10, 4 << 10, 512] {
+        let buf = vec![0xa5u8; chunk];
+        while f.write_all(&buf).and_then(|()| f.sync_all()).is_ok() {
+            filled += chunk as u64;
+        }
+    }
+    let mut first_failed = None;
+    let mut offsets_ok_between = 0usize;
+    let mut last_err = String::new();
+    for ts in 51..=20_000 {
+        if let Err(e) = w.wal(tick(ts)) {
+            refused.insert(ts);
+            last_err = e.to_string();
+            break;
+        }
+        match w.sync() {
+            Ok(()) => {
+                acked.insert(ts);
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                first_failed.get_or_insert(ts);
+            }
+        }
+        if first_failed.is_some() {
+            if w.clock_offset(ts, 1).and_then(|()| w.sync()).is_ok() {
+                offsets_ok_between += 1;
+            }
+        }
+    }
+    let dropped = w.dropped_ticks() as usize;
+    drop(f);
+    let _ = std::fs::remove_file(&filler);
+    drop(w);
+    let mut archive = archive;
+    let joined = archive.join().map_err(|e| e.to_string());
+    let mut db = match Archive::open(path) {
+        Ok(db) => db,
+        Err(e) => {
+            println!("FULLDISK ok=false reopen error: {e}");
+            return false;
+        }
+    };
+    let r = collect(&mut db, "crash");
+    let present: BTreeSet<i64> = r.rows.get("s0").map(|v| v.iter().copied().collect()).unwrap_or_default();
+    let missing_acked = acked.difference(&present).count();
+    let max_ts = refused.iter().next().copied().unwrap_or(20_001) - 1;
+    let accepted_absent = (1..=max_ts).filter(|ts| !present.contains(ts)).count();
+    let last_committed = present.iter().copied().max().unwrap_or(0);
+    let run_after_last = (last_committed + 1..=max_ts).filter(|ts| !present.contains(ts)).count();
+    let stopped = !refused.is_empty();
+    let ok = missing_acked == 0
+        && r.errors.is_empty()
+        && r.bad_content == 0
+        && dropped == accepted_absent
+        && stopped
+        && run_after_last == 30
+        && first_failed.is_some();
+    println!(
+        "FULLDISK ok={ok} filler_bytes={filled} acked={} first_failed_tick={first_failed:?} refused_from={:?} \
+         dropped_ticks={dropped} accepted_not_in_file={accepted_absent} missing_acked={missing_acked} \
+         dropped_after_last_committed_tick={run_after_last} clock_offset_commits_ok_between_failures={offsets_ok_between} \
+         last_error=[{last_err}] join=[{joined:?}] read_errors={:?}",
+        acked.len(),
+        refused.iter().next(),
+        r.errors
+    );
+    ok
 }
 
 // ---------------------------------------------------------------- shim self-test
@@ -1841,6 +2566,11 @@ fn main() {
             }
         }
         ["twouser-create", p] => twouser_create(Path::new(p)),
+        ["view", p, s] => view(Path::new(p), s.parse().unwrap()),
+        ["copies", d] => copies(Path::new(d)),
+        #[cfg(target_os = "macos")]
+        ["fulldisk", fs] => fulldisk(fs),
+        ["copies-reader", p, n, last] => copies_reader(Path::new(p), n.parse().unwrap(), last.parse().unwrap()),
         ["twouser-resume", p, s] => twouser_resume(Path::new(p), s.parse().unwrap()),
         ["twouser-read", p, s] => twouser_read(Path::new(p), s.parse().unwrap(), false),
         ["twouser-reopen", p, s] => twouser_read(Path::new(p), s.parse().unwrap(), true),

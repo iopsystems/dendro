@@ -1,0 +1,14 @@
+diff --git a/src/writer.rs b/src/writer.rs
+index 75761c4..c309a28 100644
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -1720,7 +1720,8 @@ impl SourceWriter {
+         let now = self.dropped_ticks();
+         let dropped = now.saturating_sub(self.synced_dropped);
+         self.synced_dropped = now;
+-        if dropped > 0 {
++        // MUTATION L6-sync: sync acknowledges ticks dropped since the last sync.
++        if dropped > 0 && false {
+             return Err(Error::DroppedTicks {
+                 source_id: self.source_id,
+                 count: dropped,

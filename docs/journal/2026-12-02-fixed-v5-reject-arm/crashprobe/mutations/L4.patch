@@ -1,0 +1,43 @@
+diff --git a/src/archive/store/space.rs b/src/archive/store/space.rs
+index d6e54b4..06d8509 100644
+--- a/src/archive/store/space.rs
++++ b/src/archive/store/space.rs
+@@ -335,7 +335,10 @@ impl ArchiveMut {
+                 // Step 4. A failure leaves the old file complete and without
+                 // `Superseded`; its readers move when they see the path name
+                 // another file (§12.1).
+-                let _ = old.supersede(&new_uuid);
++                // MUTATION L4: the old file is now the new one, rewritten in place; no Superseded is appended to it.
++                if false {
++                    let _ = old.supersede(&new_uuid);
++                }
+                 faults.rebase_ended();
+                 Ok(RebaseRun {
+                     live_bytes,
+diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
+index 0898dad..91b407c 100644
+--- a/src/archive/v6/writer.rs
++++ b/src/archive/v6/writer.rs
+@@ -679,7 +679,21 @@ impl LogWriter {
+         if let Some(old) = replaces {
+             sys::check_rebase_target(old, path)?;
+         }
+-        sys::rename_replace(&tmp, path, &self.faults).map_err(io(&tmp, "rename"))?;
++        // MUTATION L4: the rebased content is written over <path> in place (truncate, rewrite, sync), not renamed over it.
++        let old = replaces
++            .ok_or_else(|| Error::Message("MUTATION L4 needs the replaced file".into()))?
++            .try_clone()
++            .map_err(io(path, "duplicate"))?;
++        let bytes = std::fs::read(&tmp).map_err(io(&tmp, "read"))?;
++        let content = &bytes[..(self.end as usize).min(bytes.len())];
++        sys::truncate(&old, &self.faults, 0).map_err(io(path, "truncate"))?;
++        sys::write_at(&old, &self.faults, content, 0).map_err(io(path, "write"))?;
++        sys::sync(&old, &self.faults, Durability::Full).map_err(io(path, "sync"))?;
++        let _ = sys::remove(&tmp, &self.faults);
++        self.media = Media::File(old);
++        if false {
++            sys::rename_replace(&tmp, path, &self.faults).map_err(io(&tmp, "rename"))?;
++        }
+         self.path = path.to_path_buf();
+         self.carrying = false;
+         self.dir_unsynced = true;

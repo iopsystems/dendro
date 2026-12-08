@@ -1,0 +1,35 @@
+diff --git a/src/archive/v6/sys.rs b/src/archive/v6/sys.rs
+index 339d4db..efc5342 100644
+--- a/src/archive/v6/sys.rs
++++ b/src/archive/v6/sys.rs
+@@ -228,7 +228,30 @@ fn rename_excl(_from: &Path, _to: &Path) -> io::Result<()> {
+ /// for the one byte at `0x7fff_ffff_ffff_fffe` so readers are not blocked:
+ /// §8.1's Windows byte lock is not implemented, and no CI runs Windows.
+ pub(crate) fn try_lock(file: &File) -> io::Result<bool> {
++    // MUTATION F1: the writer lock taken with fcntl(F_SETLK), a per-process POSIX record lock, instead of flock.
++    #[cfg(unix)]
++    {
++        use std::os::fd::AsRawFd;
++        // SAFETY: a zeroed flock is a valid argument; the fields set below are the ones fcntl reads.
++        let mut fl: libc::flock = unsafe { std::mem::zeroed() };
++        fl.l_type = libc::F_WRLCK as _;
++        fl.l_whence = libc::SEEK_SET as _;
++        fl.l_start = 0;
++        fl.l_len = 0;
++        // SAFETY: the descriptor is open for the call and `fl` outlives it.
++        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &fl) };
++        if rc == -1 {
++            let e = io::Error::last_os_error();
++            return match e.raw_os_error() {
++                Some(libc::EAGAIN) | Some(libc::EACCES) => Ok(false),
++                _ => Err(e),
++            };
++        }
++        return Ok(true);
++    }
++    #[allow(unreachable_code)]
+     match file.try_lock() {
++
+         Ok(()) => Ok(true),
+         Err(TryLockError::WouldBlock) => Ok(false),
+         Err(TryLockError::Error(e)) => Err(e),

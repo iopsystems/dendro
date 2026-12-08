@@ -1,0 +1,14 @@
+diff --git a/src/writer.rs b/src/writer.rs
+index a7f2543..71a71fd 100644
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -2955,7 +2955,8 @@ fn writer_loop(
+                     db.transaction(|tx| tx.insert_clock_offset(source_id, ts, offset_ns))
+                 }) {
+                     // Only a tick that commits ends a run of dropped ticks.
+-                    Ok(()) => {}
++                    // MUTATION F5-1: any commit resets the run
++                    Ok(()) => health.committed(),
+                     Err(e) if e.is_retryable() => health.dropped(e)?,
+                     Err(e) => return Err(e),
+                 }

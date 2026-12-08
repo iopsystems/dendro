@@ -1,0 +1,15 @@
+diff --git a/src/writer.rs b/src/writer.rs
+index a7f2543..63b6b6a 100644
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -3132,8 +3132,9 @@ fn add_source(
+         seed.metadata
+             .insert(crate::keys::ENCODER.to_string(), version.to_string());
+     }
++    // MUTATION F8: AddSource in one commit record, SetHeartbeatInterval and Beat in a second.
++    let id = db.transaction(|tx| tx.insert_source_with_uuid(&seed, uuid))?;
+     db.transaction(|tx| {
+-        let id = tx.insert_source_with_uuid(&seed, uuid)?;
+         tx.set_heartbeat_interval(id, interval_ns(heartbeat_every))?;
+         tx.beat(&[id])?;
+         Ok(id)

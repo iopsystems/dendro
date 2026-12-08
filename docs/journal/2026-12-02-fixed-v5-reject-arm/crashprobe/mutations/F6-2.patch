@@ -1,0 +1,24 @@
+diff --git a/src/segment.rs b/src/segment.rs
+index 1ef4807..82bab81 100644
+--- a/src/segment.rs
++++ b/src/segment.rs
+@@ -283,13 +283,12 @@ pub(crate) fn materialize_after(
+     let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+         return Ok(None);
+     };
+-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+-        if before.is_empty() {
+-            encoder.encode(ctx, rows)
+-        } else {
+-            encoder.encode_after(ctx, before, rows)
+-        }
+-    }));
++    // MUTATION F6-2: no catch_unwind around the encoder
++    let outcome: std::thread::Result<_> = Ok(if before.is_empty() {
++        encoder.encode(ctx, rows)
++    } else {
++        encoder.encode_after(ctx, before, rows)
++    });
+     let segment = match outcome {
+         Ok(Ok(Some(segment))) => segment,
+         Ok(Ok(None)) => return Ok(None),

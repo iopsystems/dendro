@@ -1,0 +1,15 @@
+diff --git a/src/archive/v6/log.rs b/src/archive/v6/log.rs
+index 86d3fae..c9d673a 100644
+--- a/src/archive/v6/log.rs
++++ b/src/archive/v6/log.rs
+@@ -954,6 +954,10 @@ fn attempt_at<R: ReadAt + ?Sized>(
+             )
+             .into());
+         };
++        // MUTATION L2: a torn last record is Corrupt; no search back for the last valid one.
++        if search_end == len && cand.end != len {
++            return Err(corrupt(what, "the last record is torn").into());
++        }
+         search_end = cand.end - 8;
+         // Step 3. A record's index lies before it; one that names an offset
+         // at or after itself, or none, is record-shaped bytes inside a blob.

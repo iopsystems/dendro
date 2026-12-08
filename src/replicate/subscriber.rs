@@ -812,13 +812,13 @@ impl Subscriber {
     /// [`apply`](Self::apply) is fire-and-forget for rows and index entries,
     /// the same way [`SourceWriter::wal`] is, so a reader opened immediately
     /// after one may not see them yet. This is the point at which they are on
-    /// disk.
-    ///
-    /// On a [`resume`](Self::resume)d subscriber, a source whose writer
-    /// dropped a write is an error here.
+    /// disk, apart from a tick or caller rows the writer dropped after its
+    /// retries: on a [`resume`](Self::resume)d subscriber that source is an
+    /// error here, and on a fresh one the drop is not reported. A dropped
+    /// clock offset is not reported.
     pub fn sync(&mut self) -> Result<()> {
         for st in self.sources.values_mut() {
-            st.writer.sync()?;
+            st.writer.barrier()?;
         }
         for (ordinal, st) in &self.sources {
             Self::check_poisoned(*ordinal, st)?;
@@ -849,7 +849,7 @@ impl Subscriber {
         for (ordinal, mut st) in std::mem::take(&mut self.sources) {
             // A write still queued may be the one the writer drops.
             if st.replica {
-                st.writer.sync()?;
+                st.writer.barrier()?;
             }
             if let Err(e) = Self::check_poisoned(ordinal, &st) {
                 stopped.get_or_insert(e);

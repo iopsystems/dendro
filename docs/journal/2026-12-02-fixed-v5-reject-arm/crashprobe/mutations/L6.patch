@@ -1,0 +1,19 @@
+diff --git a/src/writer.rs b/src/writer.rs
+index a7f2543..037af19 100644
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -2151,8 +2151,12 @@ fn commit_tick(
+         }
+         Err(e) if e.is_retryable() => {
+             poison_replicas(ticks);
+-            count_dropped_tick(shadowed, ticks);
+-            health.dropped(e)
++            // MUTATION L6: a tick whose commit failed is acknowledged, as v5 did: not counted in dropped_ticks, and no consecutive-failure error.
++            let _ = (e, &mut *health);
++            if false {
++                count_dropped_tick(shadowed, ticks);
++            }
++            Ok(())
+         }
+         Err(e) => Err(e),
+     }

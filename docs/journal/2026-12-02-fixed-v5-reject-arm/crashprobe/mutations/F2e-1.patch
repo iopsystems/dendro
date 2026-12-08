@@ -1,0 +1,15 @@
+diff --git a/src/archive/convert/source.rs b/src/archive/convert/source.rs
+index faf2e18..3c4550d 100644
+--- a/src/archive/convert/source.rs
++++ b/src/archive/convert/source.rs
+@@ -56,7 +56,9 @@ fn fallback(path: &Path, e: Error) -> Result<Source> {
+     if !read_only_mount(&resolved) {
+         return Err(e);
+     }
+-    let shared = shared_lock(path, &resolved)?;
++    // MUTATION F2e-1: the shared lock released before the copy has read the source.
++    drop(shared_lock(path, &resolved)?);
++    let shared: Option<std::fs::File> = None;
+     let beside = |suffix: &str| {
+         let mut p = resolved.as_os_str().to_os_string();
+         p.push(suffix);
