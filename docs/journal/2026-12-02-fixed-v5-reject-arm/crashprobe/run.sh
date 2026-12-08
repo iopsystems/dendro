@@ -49,9 +49,12 @@ git -C "$DENDRO" rev-parse HEAD
 cd "$P" || exit 1
 cargo build --release -q 2>&1 | tail -20
 [ -x target/release/crashprobe ] || { echo "BUILD FAILED"; exit 1; }
+# The host's root has about 5 GiB free and holds the loop image: keep the
+# binary and drop the build directory.
+install -m 0755 target/release/crashprobe /tmp/job/crashprobe && rm -rf target
 cc -O2 -shared -fPIC -o faultshim.so faultshim.c -ldl || { echo "SHIM BUILD FAILED"; exit 1; }
 grep -A1 'name = "libsqlite3-sys"' "$DENDRO/Cargo.lock" | head -2
-BIN=$P/target/release/crashprobe
+BIN=/tmp/job/crashprobe
 export CRASHPROBE_V5_BIN=${V5BIN:-}
 SHIM=$P/faultshim.so
 
@@ -203,7 +206,6 @@ ioerr6)
 romount)
   # F2 (e) and (f) alone, as root: tests/read_only_mount.rs.
   export DENDRO_OLD_FORMAT_HELPER=$HELPER CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-  rm -rf "$P/target"
   cd "$DENDRO"
   TMPDIR=/mnt/t/tmp; mkdir -p $TMPDIR && chmod 1777 $TMPDIR; export TMPDIR
   cargo test -q --all-features --test read_only_mount -- --include-ignored --test-threads=1 2>&1 | tee "$OUT/romount.txt" | grep -E '^test |^test result|panicked|left|right' | head -40
@@ -219,9 +221,11 @@ refused6)
   ;;
 twouser6)
   # Row L7 on v6. A, B: bob reads alice's v6 archive while alice writes
-  # (seals, retention, rebases); C: alice reads (the control); D: bob's
+  # (seals, retention, rebases); C: alice reads (the control). D1: bob's
   # Archive::open of alice's finished v5 archive (0.8.3 helper) is refused
-  # while alice's helper writes it.
+  # with SQLite's error. D2: while alice's helper writes it, bob's opens are
+  # refused or read sound rows (with -wal and -shm present SQLite can read
+  # it read-only); none is unsound.
   useradd -M alice 2>/dev/null; useradd -M bob 2>/dev/null
   install -m 0755 "$BIN" /usr/local/bin/crashprobe
   [ -n "$HELPER" ] && install -m 0755 "$HELPER" /usr/local/bin/old-format-helper
@@ -256,11 +260,15 @@ twouser6)
   wait $RD
   cat "$OUT/twouser-C-reader.txt"
   grep -q '^READER .* unsound=0$' "$OUT/twouser-C-reader.txt" || rc=1
-  echo "== D: bob opens alice's finished v5 archive while alice's 0.8.3 helper writes it"
+  echo "== D1: bob opens alice's finished v5 archive"
   D=/mnt/t/tu/d.dendro
   runuser -u alice -- old-format-helper 083 create "$D" --sources 1 --streams 4
   runuser -u alice -- old-format-helper 083 write "$D" --ticks 400 --seal-every 100 --finish > /dev/null
   ls -la /mnt/t/tu
+  runuser -u bob -- crashprobe twouser-reopen "$D" 2 > "$OUT/twouser-D1-reader.txt" 2>&1
+  cat "$OUT/twouser-D1-reader.txt"
+  grep -q '^READER .* passes=0 ' "$OUT/twouser-D1-reader.txt" && grep -q '^READER open refused' "$OUT/twouser-D1-reader.txt" || { echo "D1 FAILED"; rc=1; }
+  echo "== D2: the same while alice's 0.8.3 helper writes it"
   ( for i in $(seq 1 400); do echo tick; sleep 0.05; done; echo quit ) | runuser -u alice -- old-format-helper 083 hold "$D" > "$OUT/twouser-D-writer.txt" 2>&1 &
   WR=$!
   sleep 1
@@ -268,7 +276,7 @@ twouser6)
   wait $WR
   cat "$OUT/twouser-D-reader.txt"
   grep -c '^ACK' "$OUT/twouser-D-writer.txt"
-  grep -q '^READER .* passes=0 ' "$OUT/twouser-D-reader.txt" && grep -q '^READER open refused' "$OUT/twouser-D-reader.txt" || rc=1
+  grep -q '^READER .* unsound=0$' "$OUT/twouser-D-reader.txt" || { echo "D2 FAILED"; rc=1; }
   ;;
 cargo)
   # The library's tests with the temporary directory on the filesystem under
@@ -277,9 +285,7 @@ cargo)
   # ignored by default and run with --include-ignored.
   export DENDRO_OLD_FORMAT_HELPER=$HELPER
   mkdir -p /mnt/t/tmp && chmod 1777 /mnt/t/tmp
-  # The host's root has about 5 GiB free: drop the probe's build and keep
-  # debug info out of the test build.
-  rm -rf "$P/target"
+  # Keep debug info out of the test build (the host's root is small).
   export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
   rustup component add clippy >/dev/null 2>&1 || echo "CLIPPY INSTALL FAILED"
   cd "$DENDRO"
