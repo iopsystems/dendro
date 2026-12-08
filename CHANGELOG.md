@@ -80,6 +80,15 @@ cannot reach a failed release any other way.
   path. A copy of the reader's own file, with its `file_uuid` and
   generation, is still read as that file.
 
+### Fixed
+
+- A synced view (the one `ArchivePublisher` reads) whose open framed a
+  commit that the writer then truncated after its sync failed returned
+  the non-retryable `Error::Message("failed to read ...: failed to fill
+  whole buffer")`. It now leaves that commit out. A refresh that measured
+  the file before such a truncate failed the same way; it now opens the
+  file again. Present in 0.9.0-alpha.1.
+
 ## [0.9.0-alpha.1] - 2026-12-07
 
 ### Changed
