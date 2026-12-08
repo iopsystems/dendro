@@ -468,6 +468,19 @@ fn child(scenario: &str, path: &Path) {
             }
             shim_arm(false);
         }
+        // Row C2: append, sealing every 250, until killed. sweep kills it
+        // after a random delay (and, on Linux in `short` mode, at a random
+        // call).
+        "random" => {
+            shim_arm(true);
+            for ts in 1..=3000 {
+                commit(&mut w, ts);
+                if ts % 250 == 0 {
+                    let _ = w.seal(all_streams());
+                }
+            }
+            shim_arm(false);
+        }
         other => panic!("unknown scenario {other}"),
     }
     say("DONE");
@@ -1058,13 +1071,26 @@ fn check(scenario: &str, path: &Path, acks: &BTreeSet<i64>, cutoff: i64, lines: 
         ok = false;
     }
     // 4. The next writer opens, appends and closes cleanly.
+    // Its tick must read back: a next writer that appended after a torn tail
+    // without truncating it would leave its record where no read reaches
+    // (row C2's mutation).
     let next = (|| -> dendro::Result<()> {
         let mut archive = Writer::open(path, Box::new(Rows))?;
         let mut w = archive.add_source(seed("next"))?;
         w.wal(tick(1))?;
         w.sync()?;
         drop(w);
-        archive.join()
+        archive.join()?;
+        let mut db = Archive::open(path)?;
+        let r = collect(&mut db, "next");
+        let n: usize = r.rows.values().map(|v| v.iter().filter(|ts| **ts == 1).count()).sum();
+        if n != STREAMS || !r.errors.is_empty() {
+            return Err(dendro::Error::Message(format!(
+                "the next writer's tick reads back in {n} of {STREAMS} streams ({:?})",
+                r.errors
+            )));
+        }
+        Ok(())
     })();
     let next = match next {
         Ok(()) => "ok".to_string(),
@@ -1397,6 +1423,7 @@ fn scenario_env(s: &str) -> ScenarioEnv {
         // Ticks 1 to 800 are evicted before the armed window.
         "rebase" => ScenarioEnv { ops: ALL_OPS, cutoff: 801, every: true, v6_only: true, ..base },
         "convert" => ScenarioEnv { ops: ALL_OPS, every: true, v6_only: true, ..base },
+        "random" => ScenarioEnv { ops: ALL_OPS, ..base },
         other => {
             eprintln!("unknown scenario {other}; see the README for the list");
             std::process::exit(2);
@@ -1416,6 +1443,11 @@ struct Outcome {
 }
 
 fn run_child(scenario: &str, path: &Path, shim: &Path, at: u64, log: &Path) -> Outcome {
+    run_child_killed(scenario, path, shim, at, log, None)
+}
+
+/// `run_child`, with the child also sent SIGKILL after `kill_after` (row C2).
+fn run_child_killed(scenario: &str, path: &Path, shim: &Path, at: u64, log: &Path, kill_after: Option<Duration>) -> Outcome {
     let env = scenario_env(scenario);
     let get = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
     let exe = std::env::current_exe().expect("exe");
@@ -1436,6 +1468,15 @@ fn run_child(scenario: &str, path: &Path, shim: &Path, at: u64, log: &Path) -> O
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn child");
+    if let Some(d) = kill_after {
+        let pid = child.id() as libc::pid_t;
+        std::thread::spawn(move || {
+            std::thread::sleep(d);
+            // SAFETY: kill(2) on the child's pid; it is not reaped until the
+            // parent's wait below, so the pid is not reused before this.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        });
+    }
     let out = BufReader::new(child.stdout.take().unwrap());
     let mut acks = BTreeSet::new();
     let mut lines = Vec::new();
@@ -1652,7 +1693,9 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
     let trace_log = dir.join(format!("{scenario}-trace.log"));
     prepare(&trace_path);
     let _ = std::fs::remove_file(&trace_log);
+    let trace_started = Instant::now();
     let t = run_child(scenario, &trace_path, shim, 0, &trace_log);
+    let trace_secs = trace_started.elapsed().as_secs_f64();
     let calls = std::fs::read_to_string(&trace_log).unwrap_or_default();
     let k = calls.lines().count() as u64;
     println!("TRACE scenario={scenario} mode={mode} counted_calls={k} acked={} child_lines={:?}", t.acks.len(), t.lines);
@@ -1677,7 +1720,32 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
     }
     println!("TRACE_CHECK ok={ok} {line}");
     let mut trace_failed = !ok;
+    // Row C2: CRASHPROBE_RUNS runs (default 100), each killed after a
+    // random delay up to the trace's duration and, with the shim in `short`
+    // or `kill` mode, at a random call of the trace. The seed is printed.
+    let seed = std::env::var("CRASHPROBE_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| now_ns() as u64 | 1);
+    let mut rng = seed;
+    let mut next_rand = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let random_plan: BTreeMap<u64, (u64, Duration)> = if scenario == "random" {
+        let runs: u64 = std::env::var("CRASHPROBE_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+        println!("RANDOM seed={seed} runs={runs} trace_secs={trace_secs:.2}");
+        (1..=runs)
+            .map(|i| {
+                let at = if k > 0 { 1 + next_rand() % k } else { 0 };
+                let ms = next_rand() % ((trace_secs * 1000.0) as u64).max(1);
+                (i, (at, Duration::from_millis(ms)))
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     let ns: Vec<u64> = match points {
+        None if scenario == "random" => random_plan.keys().copied().collect(),
         Some(p) => p.split(',').map(|s| s.parse().unwrap()).collect(),
         None if env.trace_only => vec![],
         None => {
@@ -1726,7 +1794,10 @@ fn sweep(scenario: &str, dir: &Path, shim: &Path, points: Option<&str>) {
         let log = dir.join(format!("{scenario}-{n}.log"));
         prepare(&path);
         let _ = std::fs::remove_file(&log);
-        let o = run_child(scenario, &path, shim, n, &log);
+        let o = match random_plan.get(&n) {
+            Some(&(at, after)) => run_child_killed(scenario, &path, shim, at, &log, Some(after)),
+            None => run_child(scenario, &path, shim, n, &log),
+        };
         let log_text = std::fs::read_to_string(&log).unwrap_or_default();
         let at_call = log_text
             .lines()
