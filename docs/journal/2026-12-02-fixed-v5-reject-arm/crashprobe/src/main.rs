@@ -362,21 +362,33 @@ fn child(scenario: &str, path: &Path) {
             }
         }
         // 600 ticks live, then one seal of all four streams (about 1.15 MB
-        // of segment each, so the commit spans many WAL frames and is
-        // followed by an autocheckpoint). Armed for the seal and its sync.
+        // of segment each). Armed for the seal and its sync, the 20 ticks
+        // after it and the join: v6 punches the tick records the seal
+        // retired only after an `Index` follows the seal (FORMAT-v6 §10.3),
+        // and the join writes one, so the window holds the punch.
         "seal" => {
             for ts in 1..=600 {
                 commit(&mut w, ts);
             }
             shim_arm(true);
             let r = w.seal(all_streams()).and_then(|()| w.sync());
-            shim_arm(false);
             match r {
                 Ok(()) => say("S"),
                 Err(e) => say(&format!("X seal {e}")),
             }
             for ts in 601..=620 {
                 commit(&mut w, ts);
+            }
+            drop(w);
+            let mut archive = archive;
+            match archive.join() {
+                Ok(()) => say("J ok"),
+                Err(e) => say(&format!("J err {e}")),
+            }
+            shim_arm(false);
+            say("DONE");
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
             }
         }
         // Armed from the start with FAULT_FILES=main: in WAL mode only a
@@ -1410,11 +1422,13 @@ fn scenario_env(s: &str) -> ScenarioEnv {
         v6_only: false,
         trace_only: false,
     };
-    // The fixed-v5 entry's scenarios keep the classes they counted at
-    // fd5f378, so their `targeted` call numbers still apply on v5.
+    // The fixed-v5 entry's v5 runs use this probe as it was at 3dc5c1b, whose
+    // scenarios count the classes they counted at fd5f378. Here `create` and
+    // `seal` count all four, since Gate 1's rows F10 and L1 need create's
+    // rename and directory sync.
     match s {
-        "create" => ScenarioEnv { armed_at_start: true, ..base },
-        "seal" => base,
+        "create" => ScenarioEnv { armed_at_start: true, ops: ALL_OPS, ..base },
+        "seal" => ScenarioEnv { ops: ALL_OPS, ..base },
         "checkpoint" => ScenarioEnv { files: "main", ..base },
         "vacuum" => ScenarioEnv { cutoff: 901, ..base },
         "ioerr" => ScenarioEnv { ops: "sync", mode: "eio", ..base },
