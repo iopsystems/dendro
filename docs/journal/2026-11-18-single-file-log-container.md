@@ -799,9 +799,10 @@ fails the call without running it; a device that fails writes, such as
 ### Gate 1 results (2026-12-08)
 
 Every row passed on every platform it names, and every row has a mutation
-that turned it red. Two rows found defects in v6 (F5 and L6; C1 (m)); both
-were fixed before the final runs and are described below. For six rows the
-mutation named in the table above did not turn the test red as written;
+that turned it red. Two defects in v6 were found (by rows F5 and L6, and by
+row C1 (m)) and fixed before the final runs; they are described below. For
+nine rows the mutation named in the table above did not turn the test red
+as written;
 "Mutations" below says which, why, and what turned the row red instead.
 
 **What ran.** The library at 62affef: `main` at bb6d963 plus this entry's
@@ -833,7 +834,8 @@ rows fail, with the counts below.
 - Rows F5 and L6: `SourceWriter::sync` returned `Ok` after a tick of its
   source had been dropped (its commit failed after the writer's retries).
   On a full 64 MiB APFS RAM disk, 29 ticks acknowledged by `sync` were not
-  in the file. 71b2a4f makes `sync` return an error for ticks of its
+  in the file (reproduced on 62affef with the `L6-sync` patch, which restores
+  the old `sync`: `missing_acked=29`). 71b2a4f makes `sync` return an error for ticks of its
   source dropped since the previous `sync`; the writer goes on,
   `dropped_ticks` still counts them, and 30 consecutive drops still stop
   the writer. After the fix no acknowledged tick was missing (macOS
@@ -845,10 +847,13 @@ rows fail, with the counts below.
 - Row C1 (m): the conversion cache key held each sidecar's ctime. SQLite
   running as root calls `fchown` on each `-wal` and `-journal` it opens,
   which sets the ctime, so every `Archive::open` by root of a live v5 file
-  converted it again. `tests/convert.rs:362` failed 6 of 6 runs as root on
-  ext4 (experiment 01a256c4-9e6d-718e-37d3-6a2e8391c2e0, at d280b7f).
+  converted it again. `tests/convert.rs:362` failed 6 of 6 runs on ext4 as
+  root (SystemsLab jobs run as root; experiment
+  01a256c4-9e6d-718e-37d3-6a2e8391c2e0, at d280b7f, with a diagnostic patch
+  that printed the key, since removed).
   29e182a leaves the ctime out; the key keeps each sidecar's size and
-  mtime and the first 32 bytes of `-wal`.
+  mtime and the first 32 bytes of `-wal`. The gate table's C1 (m) text
+  describes the key as it was before this change.
 
 **Harness faults found during the runs.**
 
@@ -856,7 +861,8 @@ rows fail, with the counts below.
   waited on a barrier that only the conversion's `AfterFirstSegment` hook
   reaches, and the test had opened the same file just before, so the
   paused open was a conversion cache hit that copied nothing. Every Linux
-  run of the file hung until cancelled, including the `cargo` group once
+  run of the file hung until cancelled (experiments 01a256a2-5708 to
+  01a256a2-5a45 ran for over two hours), including the `cargo` group once
   `tests/convert.rs` stopped failing ahead of it. The same wait hung in a
   scratch test on macOS. d91035b clears the cache before the paused read
   and fails the test if the hook is not reached in 60 s; `run.sh` puts a
@@ -928,10 +934,13 @@ Experiments, v6 at 62affef unless noted:
 | sweep random (C2) | 01a256db-6f8b-719a-6e38-671c3ce013cb | 01a256db-7940-710f-4c90-6e67408b30ca |
 | procs (F2 (b), F3), at 47eed9b | 01a256f5-6485-71ca-6e5a-f4cfdddee6dc | 01a256f5-652b-7112-f035-96b5b8d71b23 |
 | cargo (suite, clippy), at d91035b | 01a25738-ca53-710f-3cf5-3c1ea7be3c6d | 01a25738-cb9f-7186-586f-1f5bf3df7d73 |
-| romount (F2 (e), (f)), at d91035b and da7d9ba | 01a25738-c9ab-7120-ee4b-df07b96aa30b; 01a25741-c7fd-7192-fb45-f9a769f43685 | 01a25738-cafa-714f-9719-1db3eb2ab01c; 01a25741-c8a3-71c2-87a5-651efa974d8f |
+| romount (F2 (e), (f)), at d91035b, da7d9ba and 60e43fa | 01a25738-c9ab-7120-ee4b-df07b96aa30b; 01a25741-c7fd-7192-fb45-f9a769f43685; 01a25750-2768-71c1-05d7-89b44a127a5a | 01a25738-cafa-714f-9719-1db3eb2ab01c; 01a25741-c8a3-71c2-87a5-651efa974d8f; 01a25750-2809-71da-7b1e-786a7b0f215b |
 
 The romount runs at d91035b report failure because `run.sh` expected three
 tests; Linux compiles two, and both passed. da7d9ba corrects the count.
+At 60e43fa the test requires the helper's refusal to be 0.8.3's `InUse`
+(before, any helper failure counted); it passes, and `F2e-1` is red at
+line 324 (experiment 01a25750-28a4-71cb-5a58-f89c70d714cb).
 
 v5 at 3dc5c1b (`gate1-v5-spec.toml`):
 
@@ -969,16 +978,16 @@ named test failed at the line given.
 | F7 | `F7` | macOS | `writer_policy.rs:240` |
 | F8 | `F8` (`AddSource` and the heartbeat in two records) | Linux 01a256db-7af2-7120-f260-c9ac545bf31f | 3 of 10 points leave the added source without its heartbeat interval and beat |
 | F9 | `F9` | macOS | `writer_policy.rs:278` |
-| F10 | `F10` (written at `<path>`, no rename) | Linux 01a256db-7b97-7130-9755-d63cea509e8b | 3 of 24 points leave a file no open accepts |
+| F10 | `F10` (written at `<path>`, no rename) | Linux 01a256db-7b97-7130-9755-d63cea509e8b | 2 of 24 points leave a file no open accepts (a third failed on the transient `InUse` that 080d488 retries) |
 | F13 | `F13-1` (a commit per source); `F13-2` (and the up-front refusal removed) | Linux 01a256db-842e-716c-b12f-c4f8eaad9203; macOS | `tick2`: 150 of 301 points torn; `writer_policy.rs:79` and probe `tick2` under `F13-2` |
 | F14 | `F14` (`source_id` conversion as `as`) | macOS | `writer_policy.rs:112`, `view_consistency.rs:389` |
 | L1 | `L1` | Linux 01a256db-7c45-7125-7d13-cf674dc07e43 | 3 of 76 points per mode: 2,400 live rows a segment covers |
-| L2 | `L2` | Linux 01a256db-7d04-716e-84f5-5852d2f575e8; macOS | 8,776 of 9,024 `short` points; `requirement=[FAILED torn_final_index=0]`; `v6/tests.rs:107` |
+| L2 | `L2` | Linux 01a256db-7d04-716e-84f5-5852d2f575e8; macOS | 8,774 of 9,024 `short` points fail on the torn `Index` (2 more on the transient `InUse`); `requirement=[FAILED torn_final_index=0]`; `v6/tests.rs:107` |
 | L3 | `L3` | Linux 01a256db-7dbe-715a-bb11-70f45a69a04b | 13 of 1,021 points: every open, the next writer's included, reports the archive damaged at a punched record, and 400 acknowledged ticks are missing |
 | L4 | `L4` | Linux 01a256db-7e80-7171-eac4-8111548bb211 | 1 of 17 points per mode: the path holds a file shorter than the magic (or no index), 800 ticks missing, and a `.dendro-rebase` file left |
 | L5 | `L5` | Linux 01a256db-7f30-712a-e1b2-b91fdb1d7b74 | `EIO` once at sync 1, 2, 3, 10: `verify(Full)` finds 7,928 bytes that are neither a record nor punched |
 | L6 | `L6`; `L6-sync` | Linux 01a256db-7ff1-7190-0c75-51e3fe7b636b, 01a256db-80ce-7198-d14d-1170472f681d; macOS | `L6`: 800 rows missing, `dropped_ticks` 0 against 200 not in the file. `L6-sync`: the syncs after ticks 101 to 129 return `Ok`; `writer_policy.rs:181` |
-| L7 | `L7-AB`; `L7-D` | Linux 01a256db-816f-71a4-d32d-a2b50eb48083, 01a256db-822e-71f2-1184-411901f00b2f | A: 1 of 422 passes `Corrupt`, C: 2 of 414. D1: 40 of 40 opens admitted |
+| L7 | `L7-AB`; `L4` for case B; `L7-D` | Linux 01a256db-816f-71a4-d32d-a2b50eb48083; 01a25750-26bc-712a-262b-c8280d0db4dc at 60e43fa; 01a256db-822e-71f2-1184-411901f00b2f | `L7-AB`: A 1 of 422 passes `Corrupt`, C 2 of 414, B sound (304 of 304). `L4`: B 1 of 194 passes `Corrupt` (A 2 of 627, C 2 of 631). `L7-D`: D1 40 of 40 opens admitted |
 | C1 (i), (j), (l), (n), (o) | `C1i`, `C1j`, `C1l`, `C1n`, `C1o` | macOS | `convert.rs:228`, `:267`, `:326`; `convert/tests.rs:280`; `convert.rs:421` |
 | C1 (k) | `C1k` | Linux 01a256db-82d9-7170-9e38-045b24db6838 | 3 of 42 points per mode leave no readable archive |
 | C1 (m) | `C1m-1b`; `C1m-2` | macOS | `convert.rs:368`; `convert.rs:349` |
@@ -1014,6 +1023,11 @@ Mutations that did not turn the row red as named:
 - L3: the named mutation alone punched nothing before the `Index`, because
   the commit-time punch only takes runs of 1 MiB and the scenario's dead
   ranges are about 778 KB. `L3.patch` also drops that threshold.
+- L7 B: removing the blob CRC check (`L7-AB`) left B sound, 304 of 304,
+  because a fresh handle per pass never met a punched range. Removing the
+  final record's blob check (`F2a-3`, experiment
+  01a25750-2617-71e1-1428-138bf9d528e6) also left B sound, 248 of 248. The
+  rebase written over the path in place (`L4.patch`) turns B red.
 - L7 D: restoring the `immutable=1` fallback made bob's 40 opens succeed
   (D1 red), but the reads during the 0.8.3 writer's run in D2 stayed
   sound, unlike v5's case A.
