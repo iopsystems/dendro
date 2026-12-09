@@ -1526,9 +1526,10 @@ impl Archive {
     /// appended, and punching frees blocks without shortening the file
     /// (FORMAT-v6.md §10.5), so this is every byte a writer has written
     /// since the last rebase, live or not, plus, while a writer runs or
-    /// after one was killed, the zeros it keeps after the log: up to 8 MiB
-    /// plus 4 KiB, plus a block per index or writer reopen since the log
-    /// last crossed an 8 MiB boundary (§10.1).
+    /// after one was killed, the zeros it keeps after the log: less than
+    /// 8 MiB plus 4 KiB, plus one block for each index, failed append and
+    /// writer open since an append last ended past the largest length the
+    /// writing handle had seen (§10.5).
     pub fn archive_bytes(&self) -> Result<u64> {
         self.refresh()?;
         let state = self.state.borrow();

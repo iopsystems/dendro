@@ -1165,10 +1165,9 @@ not come back.
 
 **Each handle adds its own offset.** The lengths a handle extends to are
 the next multiple of 8 MiB plus an offset the handle draws at random once,
-a multiple of 8 from 8 to 4088 bytes (then one block per index, and one
-for a writer that opens a killed writer's file, whose length it starts
-from). A clean
-close truncates the file to its log (§4.4), and the next writer starts from
+a multiple of 8 from 8 to 4088 bytes, or one block past the largest
+length the handle has seen when that is further (§10.5 gives the bound
+on the zeros this leaves). A clean close truncates the file to its log (§4.4), and the next writer starts from
 there, so without the offset it would extend to the same lengths as the
 writer before it, and a reader that read one of those lengths before the
 close would take the new writer's for no change (§4.2, residual cases;
@@ -1315,10 +1314,15 @@ triggers it is `tests/space.rs`,
 
 Punching frees blocks, not file length. A live or crashed archive's
 `st_size` grows with every byte ever appended, plus the zeros after the
-log (§10.1: up to 8 MiB plus 4 KiB, plus a block per index or writer
-reopen since the log last crossed an 8 MiB boundary), and a copy without
-sparse support copies the holes as zeros. A closed archive has no zeros after its log (§4.4). Rebasing (§10.6)
-gives the dense file wherever that matters.
+log, and a copy without sparse support copies the holes as zeros. The
+zeros come to less than 8 MiB plus 4 KiB, plus one block for each index,
+failed append and writer open since an append last ended past the
+largest length the writing handle had seen (§10.1). That length starts at
+the file's length at the handle's open, which after a kill is the length
+the killed writer left, and a failed append's truncate does not lower it.
+Indexes written with no append in between therefore add a block each,
+with no limit. A closed archive has no zeros after its log (§4.4).
+Rebasing (§10.6) gives the dense file wherever that matters.
 
 ### 10.6 Rebase: the dense rewrite
 
