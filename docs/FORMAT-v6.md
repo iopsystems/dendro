@@ -719,6 +719,12 @@ A writer appends an `Index` record (this draft):
 - before `Closed`;
 - as the last record of a rebase (§10.6).
 
+A copy that no reader opens before it is renamed into place (a conversion's
+copy, §14.3; a snapshot; a rebase's copy, §10.6) writes only the last of
+these. An index part way through such a copy would be dead once the last one
+is written and would be punched, leaving a hole in a file that is otherwise
+written in one pass.
+
 The first bound limits what an open reads after the index; the factor of 4
 limits index records to a quarter of the bytes written once an index is
 large. These are tuning knobs; Gate 2's criteria say which results

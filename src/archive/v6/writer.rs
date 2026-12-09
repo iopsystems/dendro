@@ -313,6 +313,10 @@ pub(crate) struct LogWriter {
     carry_floor: u64,
     /// A carry is being written, so its own commit does not start another.
     carrying: bool,
+    /// Write no index before close (§4.3): the file is a copy that no
+    /// reader opens before it is renamed into place, so an intermediate
+    /// index would only be punched later and leave a hole.
+    index_at_close_only: bool,
     /// A commit after this instant fails: the rebase at close stops at its
     /// deadline (§10.6).
     deadline: Option<Instant>,
@@ -495,6 +499,7 @@ impl LogWriter {
             space: None,
             carry_floor: space::CARRY_FLOOR,
             carrying: false,
+            index_at_close_only: false,
             deadline: None,
             stats_out: None,
         }
@@ -629,6 +634,8 @@ impl LogWriter {
                 carry_floor: space::CARRY_FLOOR,
                 // A copy restates live rows; it never carries them.
                 carrying: true,
+                // Nothing opens the copy before `finish_rebase` renames it.
+                index_at_close_only: true,
                 deadline: None,
                 stats_out: None,
             };
@@ -686,6 +693,7 @@ impl LogWriter {
         sys::rename_replace(&tmp, path, &self.faults).map_err(io(&tmp, "rename"))?;
         self.path = path.to_path_buf();
         self.carrying = false;
+        self.index_at_close_only = false;
         self.dir_unsynced = true;
         sys::sync_dir(path, &self.faults).map_err(io(path, "sync the directory of"))?;
         self.dir_unsynced = false;
@@ -710,6 +718,14 @@ impl LogWriter {
     /// The fault hook this handle's calls pass through.
     pub(crate) fn faults(&self) -> &Faults {
         &self.faults
+    }
+
+    /// Write the index only at close (§4.3), for a copy that no reader
+    /// opens before it is renamed into place: a conversion's copy or a
+    /// snapshot. A rebase's copy is created so.
+    pub(crate) fn index_at_close_only(mut self) -> Self {
+        self.index_at_close_only = true;
+        self
     }
 
     /// Fail any commit after `at` (the rebase at close, §10.6).
@@ -1050,6 +1066,7 @@ impl LogWriter {
             space: None,
             carry_floor: space::CARRY_FLOOR,
             carrying: false,
+            index_at_close_only: false,
             deadline: None,
             stats_out: None,
         }
@@ -1242,6 +1259,9 @@ impl LogWriter {
     /// [`space::INDEX_PUNCHABLE`] on a handle that has had no punch
     /// refused.
     fn index_due(&self) -> bool {
+        if self.index_at_close_only {
+            return false;
+        }
         self.since_index_bytes >= INDEX_EVERY_BYTES.max(4 * self.last_index_len)
             || self.since_index_records >= INDEX_EVERY_RECORDS
             || self

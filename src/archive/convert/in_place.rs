@@ -105,7 +105,7 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
             });
         }
         let ours = file.try_clone().map_err(io(&tmp, "reopen"))?;
-        let w = LogWriter::create_on(file, &tmp, faults.clone(), true)?;
+        let w = LogWriter::create_on(file, &tmp, faults.clone(), true)?.index_at_close_only();
         let what = path.display().to_string();
         let mut first = true;
         super::copy_and_compare(

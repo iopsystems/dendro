@@ -2616,3 +2616,45 @@ fn a_rebase_at_the_largest_generation_is_refused_and_leaves_no_file() {
     }
     assert!(!super::writer::rebase_path(&path).exists());
 }
+
+// §4.3: a copy that no reader opens before it is renamed writes its index
+// only at close. More than `INDEX_EVERY_BYTES` of commits would otherwise
+// write an index part way, which the close index then makes dead and the
+// writer punches, leaving a hole in the copy.
+#[test]
+fn a_copy_writes_its_index_only_at_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none())
+        .unwrap()
+        .index_at_close_only();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    let big = vec![7u8; 1 << 20];
+    for ts in 0..20 {
+        w.commit(&[Op::WalRows {
+            source_id: 1,
+            rows: vec![WalRowOp {
+                stream_id: 1,
+                ts,
+                wall_offset: 7,
+                row: big.clone(),
+            }],
+        }])
+        .unwrap();
+    }
+    w.close().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let kinds: Vec<u8> = records(&bytes).iter().map(|f| f.head.kind).collect();
+    let mut want = vec![Kind::Header as u8, Kind::Index as u8];
+    want.extend([Kind::Commit as u8; 21]);
+    want.extend([Kind::Index as u8, Kind::Closed as u8]);
+    assert_eq!(kinds, want);
+}
