@@ -335,6 +335,16 @@ pub(crate) struct LogWriter {
     deadline: Option<Instant>,
     /// Where `DENDRO_SPACE_STATS=1` sends its lines, if it was set.
     stats_out: Option<StatsOut>,
+    /// The largest length this handle has seen the file have, the length
+    /// it found at open included. An extension goes past it, so the length
+    /// after an extension differs from every length a reader can have read
+    /// during this handle's life, a truncate in between included (§10.1).
+    max_len: u64,
+    /// An `Index` was appended and the file's length has not moved since
+    /// its bytes were written: punch nothing (§10.1, §10.3). A reader's
+    /// open and refresh take an unchanged length to mean that nothing was
+    /// punched (§4.2 step 6, §12.1).
+    punch_held: bool,
 }
 
 /// How often a writer with `DENDRO_SPACE_STATS=1` appends a line.
@@ -517,6 +527,8 @@ impl LogWriter {
             index_ends_log: Some(index_at + index_len),
             deadline: None,
             stats_out: None,
+            max_len: 0,
+            punch_held: false,
         }
     }
 
@@ -655,6 +667,8 @@ impl LogWriter {
                 index_ends_log: None,
                 deadline: None,
                 stats_out: None,
+                max_len: 0,
+                punch_held: false,
             };
             if let Err(e) = w.media.write_at(&w.faults, &head, 0) {
                 // A crash fault refuses the removal, as a kill would.
@@ -711,6 +725,7 @@ impl LogWriter {
         self.path = path.to_path_buf();
         self.carrying = false;
         self.index_at_close_only = false;
+        self.max_len = self.end;
         self.dir_unsynced = true;
         sys::sync_dir(path, &self.faults).map_err(io(path, "sync the directory of"))?;
         self.dir_unsynced = false;
@@ -880,9 +895,9 @@ impl LogWriter {
         let (Media::File(f), Some(sp)) = (&self.media, &self.space) else {
             return false;
         };
-        let Ok(apparent) = f.len_now() else {
-            return false;
-        };
+        let _ = f;
+        // The log's length: the zeros kept ahead of it (§10.1) go at close.
+        let apparent = self.end;
         !self.closed
             && self.catalog.sources.values().all(|s| s.complete)
             && sp.punched_bytes().saturating_mul(4) >= apparent
@@ -901,8 +916,10 @@ impl LogWriter {
         if self.closed {
             return None;
         }
-        let apparent = f.len_now().ok()?;
-        Some((apparent, sp.live_bytes(), sp.can_punch))
+        let _ = f;
+        // The log's length, not `st_size`: the zeros kept ahead of the log
+        // (§10.1) are neither live nor dead.
+        Some((self.end, sp.live_bytes(), sp.can_punch))
     }
 
     /// A new archive in a growable buffer (§11.2): no file, no lock, no
@@ -1026,9 +1043,14 @@ impl LogWriter {
                 w.index_ends_log = Some(w.end);
             }
             let len = w.media.len_now().map_err(io(path, "stat"))?;
+            w.max_len = len;
+            // Until the length moves, a punch could go unseen by a reader
+            // that read this length (§10.1); the truncate moves it.
+            w.punch_held = w.extends_ahead();
             if len > w.end {
                 // Syncs after truncating.
                 w.truncate_tail()?;
+                w.punch_held = false;
             } else {
                 // The previous writer may have been killed between a
                 // commit's write and its sync. A reader takes every record
@@ -1059,6 +1081,12 @@ impl LogWriter {
             // stale rebase file.
             w.rebuild_space()?;
             w.release_stale_preallocation();
+            if w.punch_held && w.space.as_ref().is_some_and(|s| !s.to_punch(true).is_empty()) {
+                // Records a killed writer left dead: move the length before
+                // punching them. A failure leaves them for a later punch.
+                let end = w.end;
+                let _ = w.media.len_now().map(|len0| w.extend_past(end, len0, true));
+            }
             w.punch(true);
             remove_stale_rebase(path, &w.faults);
             Ok(Some(w))
@@ -1095,6 +1123,8 @@ impl LogWriter {
             index_ends_log: None,
             deadline: None,
             stats_out: None,
+            max_len: 0,
+            punch_held: false,
         }
     }
 
@@ -1156,6 +1186,13 @@ impl LogWriter {
     /// writer can still find the record, as after a kill between the write
     /// and its acknowledgement.
     fn append(&mut self, record: &[u8]) -> Result<()> {
+        self.append_moving(record, false)
+    }
+
+    /// [`append`](Self::append); with `move_len`, as for an `Index`, the
+    /// file's length also moves after the record's bytes are written, on a
+    /// handle that keeps the file longer than its log (§10.1).
+    fn append_moving(&mut self, record: &[u8], move_len: bool) -> Result<()> {
         if self.torn_tail {
             self.truncate_tail()?;
         }
@@ -1168,11 +1205,31 @@ impl LogWriter {
             Durability::Commit
         };
         let end = self.end;
-        self.preallocate(end + record.len() as u64);
+        let need = end + record.len() as u64;
+        let extends = self.extends_ahead();
+        let len0 = if extends {
+            match self.media.len_now() {
+                Ok(l) => Some(l),
+                Err(e) => return Err(io(&self.path, "stat")(e)),
+            }
+        } else {
+            self.preallocate(need);
+            None
+        };
         let durable = self.durable;
         let written = self
             .media
             .write_at(&self.faults, record, end)
+            .map(|()| {
+                if let Some(len0) = len0 {
+                    if move_len {
+                        self.punch_held = true;
+                    }
+                    if move_len || need > len0 {
+                        self.extend_past(need, len0, move_len);
+                    }
+                }
+            })
             .and_then(|()| {
                 if durable {
                     self.media.sync(&self.faults, how)
@@ -1296,8 +1353,65 @@ impl LogWriter {
                 .is_some_and(|s| s.can_punch && s.punchable() >= space::INDEX_PUNCHABLE)
     }
 
+    /// Whether this handle keeps the file longer than its log (§10.1): a
+    /// writing handle on a file that syncs its commits. Not an in-memory
+    /// archive, and not a copy that writes its index only at close
+    /// (conversion, snapshot, serialize, a rebase before its rename):
+    /// nothing reads those while they are written, and writing every byte
+    /// twice would slow them.
+    fn extends_ahead(&self) -> bool {
+        matches!(self.media, Media::File(_))
+            && self.durable
+            && !self.index_at_close_only
+            && !self.faults.no_extend()
+            && self.space.as_ref().is_some_and(|s| s.can_prealloc)
+    }
+
+    /// §10.1: after a record ending at `need` was written into a file whose
+    /// length was `len0`, write zeros from the larger of the two to the next
+    /// multiple of [`space::EXTEND_CHUNK`] past `need`, and past every length this
+    /// handle has seen by at least a block. The record's sync then covers
+    /// them, and later commits overwrite zeros inside the file. `forced`
+    /// (an `Index`, or an open about to punch) moves the length even when
+    /// the record ended inside the file. A failure is counted and costs
+    /// only the cheap commits: the next append that crosses the length
+    /// tries again.
+    fn extend_past(&mut self, need: u64, len0: u64, forced: bool) {
+        let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
+            return;
+        };
+        self.max_len = self.max_len.max(len0);
+        if need > len0 {
+            // The record's own write moved the length.
+            self.max_len = self.max_len.max(need);
+            self.punch_held = false;
+        } else if !forced {
+            return;
+        }
+        let target = need
+            .div_ceil(space::EXTEND_CHUNK)
+            .saturating_mul(space::EXTEND_CHUNK)
+            .max(self.max_len.saturating_add(sp.block));
+        let from = need.max(len0);
+        match sys::write_zeros(f, &self.faults, from, target) {
+            Ok(()) => {
+                self.max_len = target;
+                self.punch_held = false;
+            }
+            Err(_) => {
+                sp.counts.preallocations_failed += 1;
+                // Some zeros may have landed and moved the length; a
+                // punch still waits for a move this handle has seen.
+                if let Ok(l) = f.len_now() {
+                    self.max_len = self.max_len.max(l);
+                }
+            }
+        }
+    }
+
     /// §10.1: before an append that would end past the preallocated range,
-    /// allocate up to the next multiple of [`space::CHUNK`] past it.
+    /// allocate up to the next multiple of [`space::CHUNK`] past it. Only
+    /// on a handle that does not extend ahead ([`extends_ahead`](Self::extends_ahead)).
     fn preallocate(&mut self, need: u64) {
         let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
             return;
@@ -1322,6 +1436,9 @@ impl LogWriter {
     /// stops punching for this handle; the rebase is then what returns the
     /// space (§10.6).
     fn punch(&mut self, after_index: bool) {
+        if self.punch_held {
+            return;
+        }
         let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
             return;
         };
@@ -1616,7 +1733,7 @@ impl LogWriter {
             &meta,
             &[],
         );
-        self.append(&record)?;
+        self.append_moving(&record, true)?;
         self.newest_index = at;
         self.last_index_len = record.len() as u64;
         self.since_index_records = 0;
@@ -1641,7 +1758,8 @@ impl LogWriter {
     /// rebase's, or one written since the last append), close writes only
     /// `Closed`. A handle that opened a closed file and added no record
     /// writes no records; the file already ends with them. It truncates the
-    /// bytes of a commit that failed, if any are past the end of the log.
+    /// file to the end of the log, removing the zeros a writer keeps ahead
+    /// of it (§10.1) and the bytes of a commit that failed.
     pub(crate) fn close(mut self) -> Result<()> {
         self.close_in_place()
     }
@@ -1653,11 +1771,6 @@ impl LogWriter {
             return Ok(());
         }
         self.closed = true;
-        if self.torn_tail && self.closed_at_open == Some(self.end) {
-            // A failed commit's bytes are still past the log's end; the
-            // log itself still ends in `Index` and `Closed`.
-            self.truncate_tail()?;
-        }
         if self.closed_at_open != Some(self.end) {
             if self.index_ends_log != Some(self.end) {
                 self.write_index()?;
@@ -1679,6 +1792,19 @@ impl LogWriter {
                     kind: Kind::Closed as u8,
                     keep: false,
                 });
+            }
+        }
+        // §4.4, §10.1: a closed archive is its log. Remove the zeros the
+        // writer kept ahead of the log, and a failed commit's bytes.
+        if let Media::File(f) = &self.media {
+            if f.len_now().map_err(io(&self.path, "stat"))? > self.end {
+                self.media
+                    .truncate(&self.faults, self.end)
+                    .map_err(io(&self.path, "truncate"))?;
+                self.torn_tail = false;
+                if let Some(sp) = &mut self.space {
+                    sp.prealloc_end = sp.prealloc_end.min(self.end);
+                }
             }
         }
         self.release_preallocation();
