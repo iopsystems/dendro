@@ -721,7 +721,7 @@ A writer appends an `Index` record (this draft):
 
 A copy that nothing reads until its writer closes it (a conversion's copy,
 §14.3; a snapshot, §11.2, and its in-memory form; a rebase's copy, §10.6)
-writes no `Index` between the one its creation writes and its last
+writes no `Index` after the records its creation writes until its last
 records: the `Index` before `Closed`, or the `Index` that ends a rebase. An
 `Index` part way through such a copy would be dead once the last one is
 written, and punching the whole blocks inside it would leave a hole in a

@@ -42,10 +42,16 @@ patched trees to `bench/build/{v5,v6}`, and copies versioned 0.8.4 and
 ## Running
 
 - Linux: `gate2-build.toml` builds every binary on SystemsLab and uploads
-  them; `gate2-run.toml` (and its `-i4` and `-i4src` variants) runs one mode
-  of `linux-run.sh` (`i1`, `i1diag`, `i2`, `i3`, `i4src`, `i4`, `s1`) on a fresh ext4 or xfs
-  filesystem on a 24 GiB loop device with `--direct-io=on`.
+  them; `gate2-run.toml` (and its `-i4`, `-i4-split` and `-i4src`
+  variants) runs one mode of `linux-run.sh` (`i1`, `i1diag`, `i1sync`,
+  `i2`, `i3`, `i4src`, `i4`, `s1`) on a fresh ext4 or xfs filesystem on a
+  24 GiB loop device with `--direct-io=on`. `gate2-run-i4-split.toml`
+  takes an input uploaded in two parts, `<INPUT>.aa` and `<INPUT>.ab`,
+  for an input above the server's upload limit.
 - macOS: `gate2bench tick --dir <apfs dir> --arms v5a,v5b,v5c,v6a,v6fsync,v6full`
   for I1, and `mac-run-i4.sh` for I4.
 - `analyze.py <result files>` applies the gate's rule (reference, floor,
-  T, verdict, placebo) to the `RESULT` lines.
+  T, verdict, placebo) to the `RESULT` lines, and reports R5, correctness
+  checks 1 and 2 and S1 on I4.
+- `analyze_live.py <run.log> [--i3]` checks W3, S1 on I2 and S2 on an
+  `i2` run, or S3 on an `i3` run.

@@ -2752,3 +2752,75 @@ fn a_snapshot_and_serialize_of_more_than_16_mib_write_one_closing_index() {
         );
     }
 }
+
+// A rebase's copy writes no `Index` part way (§4.3): its only `Index` is
+// the one that ends the rebase, however much it copies.
+#[test]
+fn a_rebase_of_more_than_16_mib_writes_one_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    for ts in 0..20 {
+        w.commit(&[Op::WalRows {
+            source_id: 1,
+            rows: vec![WalRowOp {
+                stream_id: 1,
+                ts,
+                wall_offset: 7,
+                row: vec![(ts % 251) as u8; 1 << 20],
+            }],
+        }])
+        .unwrap();
+    }
+    w.close().unwrap();
+    let mut db = crate::archive::ArchiveMut::open(&path).unwrap();
+    db.rebase().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    drop(db);
+    let kinds: Vec<u8> = records(&bytes).iter().map(|f| f.head.kind).collect();
+    let indexes = kinds.iter().filter(|&&k| k == Kind::Index as u8).count();
+    assert_eq!(indexes, 1, "{kinds:?}");
+    assert_eq!(kinds.last(), Some(&(Kind::Index as u8)), "{kinds:?}");
+}
+
+// A handle that opened a closed file and whose only commit failed, with
+// the truncate of its bytes failing too, leaves at close a file that ends
+// in `Index` and `Closed` without the failed commit (§4.4). Here the
+// release of the commit's preallocation truncates the bytes as well; the
+// `torn_tail` condition in `close_in_place` is what removes them where the
+// filesystem refuses preallocation, which no fault hook simulates.
+#[test]
+fn a_close_after_a_failed_commit_on_a_closed_file_truncates_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.close().unwrap();
+    let faults = Faults::none();
+    let mut w = LogWriter::open(&path, faults.clone()).unwrap();
+    let before = w.catalog().clone();
+    // The commit's write lands; its sync and the truncate after it fail.
+    faults.set(Some(Fault::FailFrom {
+        at: faults.count() + 2,
+    }));
+    assert!(w.commit(&[add_source(2)]).is_err());
+    faults.set(None);
+    w.close().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let kinds: Vec<u8> = records(&bytes).iter().map(|f| f.head.kind).collect();
+    assert_eq!(
+        kinds[kinds.len() - 2..],
+        [Kind::Index as u8, Kind::Closed as u8],
+        "{kinds:?}"
+    );
+    assert_eq!(log::open_path(&path).unwrap().catalog, before);
+}

@@ -1583,8 +1583,11 @@ T, placebo) is applied by `analyze.py`; W3, S1 on I2, S2 and S3 by
   which adds the first fix below. For S1, I3 and I4, 78fd58e, which adds
   both. The fixes change only how a copy writes its index and what a close
   writes after a session that appended nothing. Neither is on the path of
-  a tick or a seal; the first also applies to the copy a rebase while
-  writing makes, which I3's writer may run and I2's ran without it.
+  a tick or a seal; the first also applies to the copy every rebase makes,
+  and I2's rebase at close ran without it (the 3.06 MB gap in S1 on I2).
+  The branch's later library change, e4f8b44 (the copy flag on `serialize`
+  and on `open_bytes`, both in memory, and the close after a torn tail), is
+  on none of the measured paths.
 
 **Defects found and fixed.**
 
@@ -1621,7 +1624,18 @@ T, placebo) is applied by `analyze.py`; W3, S1 on I2, S2 and S3 by
   the helper writes rows of about 20 bytes, and a conversion copy commits
   in batches of up to 64 MiB, so a v5 file large enough to pass the index
   cadence is impractical to make in a test. The `s1` runs on Linux cover
-  those sites. Both entries are in CHANGELOG.md under `[Unreleased]`.
+  those sites. The flag on the rebase's copy is tested through
+  `ArchiveMut::rebase` by
+  `v6::tests::a_rebase_of_more_than_16_mib_writes_one_index`, which fails
+  with the flag cleared in `create_rebase`.
+  `v6::tests::a_close_after_a_failed_commit_on_a_closed_file_truncates_it`
+  checks that a commit that failed on a closed file, with its truncate
+  failing too, is gone after close. It passes with the `torn_tail`
+  condition in `close_in_place` removed, because the release of the
+  commit's preallocation at close truncates the same bytes; the condition
+  is what removes them on a filesystem that refuses preallocation, which
+  no fault hook simulates, so it is not reached by a test. Both entries
+  are in CHANGELOG.md under `[Unreleased]`.
 - After both fixes (s1 set 2 at 78fd58e, experiments
   01a25853-b8b1-7181-8ede-2a4323aac271 ext4 and
   01a25853-b95f-71c3-dbe4-cd39da6ed432 xfs), on both filesystems `v6c` and
@@ -1683,10 +1697,13 @@ the other sets.
   in two of three sets on each filesystem. The rule is applied as written,
   but the failures are not noise, and the mechanism is below.
 - **W1 timer sum: fails** in every set on both filesystems, by 2.3x to
-  2.9x. The cause is below. It is a defect in what the criterion measures,
-  not in v6; the owner decides whether the criterion changes.
+  2.9x. Listed as a defect in v6, with its cause below: v6 runs about 90%
+  of its timer work in iterations that handle no message, and v5 about
+  40%, and per timer iteration the two cost about the same. The criterion
+  as defined does not measure the cost of the timer work; the owner
+  decides whether it changes.
 
-**The tick median.** v6's per-trial tick median was 8.8 to 11.3 ms in 87
+**The tick median.** v6's per-trial tick median was 8.8 to 11.2 ms in 87
 of the 90 I1 trials of sets 1 to 3; the other three were 6.5 ms (xfs set
 2) and 7.9 and 8.1 ms (ext4 set 2), which this run does not explain. v5's
 moved between about 5 and 11 ms, both between hosts and between trials on
@@ -1709,8 +1726,10 @@ filesystem:
 | overwrite in place | 2,963 to 4,495 | 4,001 to 4,511 |
 | append into a `FALLOC_FL_KEEP_SIZE` preallocation | 9,311 to 9,797 | 6,693 to 8,235 |
 
-Measured: a synced write that extends the file costs about twice one that
-overwrites blocks already written, on every host, and preallocating with
+Measured: a synced write that extends the file costs more than one that
+overwrites blocks already written, on every host: by the median of the
+three repeats, 2.20x to 2.23x on ext4 and 1.76x to 1.84x on xfs; and
+preallocating with
 `FALLOC_FL_KEEP_SIZE` does not lower it. Inferred, not measured: the
 difference is `fdatasync` committing the new size (and, into a
 preallocation, the conversion of unwritten extents) through the journal;
@@ -1723,7 +1742,7 @@ would fit SQLite writing `-wal` over blocks it wrote before. The overwrite
 cost was the same on hosts where v5 was fast and where it was slow. It is
 not v6's sync marker or its preallocation: in `i1diag` (experiment
 01a2580f-4d1f-717a-cf0b-a43e22b11987, ext4, 8 trials) the arms without
-them ran at 9.8 to 10.5 ms, and `v6a` at 8.9 to 10.5 ms.
+them ran at 9.8 to 10.6 ms, and `v6a` at 8.9 to 10.5 ms.
 
 For v6 to commit at the overwrite cost, a commit would have to write into
 blocks already written and already inside the file's size, so the file
@@ -1745,7 +1764,8 @@ Per trial, averaged over 15 trials (45 for v5):
 | xfs | v6 | 11.0 / 1.0 | 6.0 / 0.0 | 17.0 | 27 to 32 |
 
 "Elsewhere" is tick iterations and the iterations of the `sync` barrier
-that follows each seal (`other`), in about equal numbers; a heartbeat ran
+that follows each seal (`other`): for v5 in about equal numbers, for v6
+almost all in tick iterations; a heartbeat ran
 in a seal iteration at most twice a trial. The explanation holds in its
 cause and is incomplete in where the work lands. A deadline that passes
 while the writer is busy is taken at the top of the next iteration, and
@@ -1923,7 +1943,7 @@ from 1 to 4 hours (20 or 21 samples per run). `v6a` allocated was
 within the floor plus B of v5 at every one; the smallest margin was
 14.3 MB (xfs set 5, at 205 min). No refused punch or preallocation.
 
-| fs, set | `v6a` allocated, 1 h to 4 h | v5 reference, 1 h to 4 h | growth 2 h to 4 h, `v6a` / v5 reference |
+| fs, set | `v6a` allocated, smallest to largest sample, 1 h to 4 h | v5 reference, smallest to largest | growth 2 h to 4 h, `v6a` / v5 reference |
 |---|---|---|---|
 | ext4, 4 | 33.6 to 82.7 MB | 33.6 to 55.7 MB | -18.5% / -17.7% pass |
 | ext4, 5 | 29.2 to 85.2 MB | 32.8 to 56.6 MB | +8.7% / -15.0% FAIL |
@@ -1933,15 +1953,19 @@ within the floor plus B of v5 at every one; the smallest margin was
 **S3, growth: pass on ext4 and xfs under the reproduction rule**, which
 fails a criterion only when both sets fail: each filesystem passed in one
 set. The statistic does not measure a trend here. It compares two single
-samples, and `v6a`'s allocated size follows the rebase cycle: 33,554,432
-bytes at the sample written at each rebase, up to 62 to 88 MB at the next
-sample 10 minutes later, then lower until the next rebase. Where 2 h
-and 4 h fall in that cycle decides the result. In xfs set 4 the sample
-nearest 2 h is the one written at the rebase itself (120.2 min), which
-gives +47%; in xfs set 5 the 4-hour sample is late in a cycle with less
-live data (26.3 MB), which gives -55%. The mean of `v6a`'s allocated
-samples in each of the three rebase intervals, in MB, was at most
-2.3 MB (4.5%) higher in the third interval than in the first: ext4 set 4 51.1, 59.2, 53.4;
+samples, and `v6a`'s allocated size moves with the rebase cycle and by up
+to one 16 MiB preallocation chunk: 32 or 48 MiB at the sample written at
+each rebase, 56 to 88 MB at the next sample 10 minutes later, then lower
+until the next rebase. Which samples fall at 2 h and 4 h decides the
+result. In xfs set 4 the sample nearest 2 h is the one written at the
+rebase itself (120.2 min, 32 MiB), which gives +47%; in xfs set 5 the
+4-hour sample is late in a cycle with less live data (26.3 MB), which
+gives -55%. In ext4 set 5 both samples are late in their cycles (60 and
+50 minutes after a rebase); allocated minus L was 1.6 MB at 2 h and
+11.3 MB at 4 h, a difference inside one preallocation chunk, which gives
++8.7% against v5's -15.0%. The mean of `v6a`'s allocated samples in each
+of the three rebase intervals, in MB, was at most 2.3 MB (4.5%) higher
+in the third interval than in the first: ext4 set 4 51.1, 59.2, 53.4;
 ext4 set 5 54.4, 53.4, 55.6; xfs set 4 52.0, 51.1, 51.0; xfs set 5 54.9,
 58.0, 37.0. That per-interval mean is the statistic that shows whether
 retention bounds the file through the rebase cycle; it is reported here,
@@ -1972,23 +1996,26 @@ PLACEBO
 
 **Failed criteria and their causes.**
 
-- W1 timer sum fails by 2.3x to 2.9x in every set. The cause is in the
-  criterion: it sums the iterations that run only timer work, and v5,
-  busy for 44 to 50 s of each 60 s trial, runs about 60% of its timer
-  work in tick iterations and in the `sync` iterations after seals, where
-  the criterion does not count it; v6, busy for 27 to 34 s, runs about 90% of it in timer iterations.
-  Per timer iteration the formats cost about the same (7.8 and 8.4 ms).
-  Whether the criterion is replaced (busy time per trial, or the timer
-  work timed wherever it runs) is for the owner.
+- W1 timer sum fails by 2.3x to 2.9x in every set; listed as a defect in
+  v6. Cause: the criterion sums the iterations that run only timer work.
+  v5, busy for 44 to 50 s of each 60 s trial, runs about 60% of its timer
+  work in tick iterations and in the `sync` iterations after seals, which
+  the criterion does not count; v6, busy for 27 to 34 s, runs about 90% of
+  it in timer iterations. Per timer iteration the formats cost about the
+  same (7.8 and 8.4 ms). The criterion as defined does not measure the
+  cost of the timer work. Whether it is replaced (busy time per trial, or
+  the timer work timed wherever it runs) is for the owner.
 - W1 tick median passes only under the rule, and failed in two of three
-  sets on each filesystem, by 13% to 50%. The measured cause is that v6's
-  per-tick commit is an extending `O_DSYNC` write, which costs about twice
-  an overwrite in place on every host measured. Committing at the
-  overwrite cost needs a file longer than its log, a change to
-  FORMAT-v6 §8.1. Listed as a defect for the owner, with the `i1sync`
-  measurements above.
-- S3 growth passes only under the rule; the cause of its failures is where
-  the 2-hour and 4-hour samples fall in the rebase cycle, not growth.
+  sets on each filesystem, by 13% to 50%; listed as a defect in v6.
+  Measured: an extending `O_DSYNC` write by `dd` costs 2.2x an overwrite in
+  place on ext4 and about 1.8x on xfs. Inferred: v6's commit, a `pwrite`
+  that always extends the file and an `fdatasync`, pays that cost.
+  Committing at the overwrite cost needs a file longer than its log, a
+  change to FORMAT-v6 §8.1, for the owner, with the `i1sync` measurements
+  above.
+- S3 growth passes only under the rule. Its failures come from where the
+  2-hour and 4-hour samples fall in the rebase cycle and in the 16 MiB
+  preallocation, not from growth (see S3).
 
 **Reported for the owner, not a gate.** The rebase at close of a 24-hour
 recording (about 1,000 MB live by linear extrapolation from I2) is at the
@@ -2049,7 +2076,9 @@ after two fixes to the library. Gate 2 ran on 2026-12-09 on ext4 and xfs
 (APFS not gated; see "Gate 2 results"), after two more fixes to the
 library (a hole in every copy, and a close that rewrote an unchanged
 closed file). Every criterion passed except W1's timer sum, which failed
-on both filesystems for a reason in the criterion, not in v6; W1's tick
+on both filesystems because the criterion counts only the timer work
+that runs in iterations of its own, which is where v6 runs most of it and
+v5 does not; W1's tick
 median and S3's growth passed only under the reproduction rule.
 I4OUTCOME Gate 2's verdict waits for the owner on: the W1 timer-sum
 criterion; the per-tick extending-sync cost behind the tick median, whose
