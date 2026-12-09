@@ -55,6 +55,9 @@ fn a_writer_opening_a_torn_file_removes_the_tail_before_appending() {
     let mut ids = Vec::new();
     for (path, short) in [(&ctrl, None), (&torn, Some(TORN))] {
         let faults = Faults::new();
+        // The file ends at its log, so its length shows what lies past it
+        // (FORMAT-v6.md §10.1).
+        faults.end_at_log(true);
         let mut db = ArchiveMut::create_with_faults(path, &faults).unwrap();
         let id = db.insert_source(&meta()).unwrap();
         faults.crash_in(1, short);
@@ -69,7 +72,9 @@ fn a_writer_opening_a_torn_file_removes_the_tail_before_appending() {
         "the crash did not leave a torn tail"
     );
     for (path, &id) in [&ctrl, &torn].into_iter().zip(&ids) {
-        let mut db = ArchiveMut::open(path).unwrap();
+        let faults = Faults::new();
+        faults.end_at_log(true);
+        let mut db = ArchiveMut::open_with_faults(path, &faults).unwrap();
         db.insert_wal_rows(id, &[row(1, 8)]).unwrap();
         drop(db);
         assert_eq!(live(path, id), vec![(1, 8)]);
@@ -89,6 +94,9 @@ fn a_writer_whose_append_failed_removes_the_record_before_the_next() {
     let mut lens = Vec::new();
     for (path, fail) in [(&ctrl, false), (&torn, true)] {
         let faults = Faults::new();
+        // The file ends at its log, so its length shows what lies past it
+        // (FORMAT-v6.md §10.1).
+        faults.end_at_log(true);
         let mut db = ArchiveMut::create_with_faults(path, &faults).unwrap();
         let id = db.insert_source(&meta()).unwrap();
         if fail {

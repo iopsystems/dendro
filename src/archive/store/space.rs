@@ -563,6 +563,7 @@ impl ArchiveMut {
         });
         Ok(SpaceStats {
             apparent_bytes: apparent,
+            log_bytes: w.end(),
             allocated_bytes: allocated,
             live_bytes: st.live_bytes,
             wal_record_bytes: st.wal_record_bytes,
