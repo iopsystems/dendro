@@ -1,8 +1,8 @@
 diff --git a/src/archive/store/mod.rs b/src/archive/store/mod.rs
-index 955af93..b8edde2 100644
+index 6e5ca78..9dd4460 100644
 --- a/src/archive/store/mod.rs
 +++ b/src/archive/store/mod.rs
-@@ -575,6 +575,58 @@ fn segment_meta(s: &super::v6::catalog::Segment) -> SegmentMeta {
+@@ -592,6 +592,58 @@ fn segment_meta(s: &super::v6::catalog::Segment) -> SegmentMeta {
  }
  
  impl Archive {
@@ -62,10 +62,10 @@ index 955af93..b8edde2 100644
          Archive {
              what,
 diff --git a/src/archive/v6/log.rs b/src/archive/v6/log.rs
-index 86d3fae..da03f7f 100644
+index 3becb73..dd038b4 100644
 --- a/src/archive/v6/log.rs
 +++ b/src/archive/v6/log.rs
-@@ -298,7 +298,16 @@ pub(crate) fn read_header<R: ReadAt + ?Sized>(
+@@ -302,7 +302,16 @@ pub(crate) fn read_header<R: ReadAt + ?Sized>(
  /// Open the log in `r` (§4.2) and build its catalog. `what` names the file
  /// in errors.
  pub(crate) fn open<R: ReadAt + ?Sized>(r: &R, what: &str) -> Result<Opened> {
@@ -84,7 +84,7 @@ index 86d3fae..da03f7f 100644
  
  /// What an open did, summed over every attempt: the meta and blob bytes it
 diff --git a/src/archive/v6/sys.rs b/src/archive/v6/sys.rs
-index f2f40f2..13444dd 100644
+index d40bb71..11ab2be 100644
 --- a/src/archive/v6/sys.rs
 +++ b/src/archive/v6/sys.rs
 @@ -65,6 +65,9 @@ fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
@@ -114,12 +114,20 @@ index f2f40f2..13444dd 100644
              fcntl(libc::F_BARRIERFSYNC).or_else(|e| if refused(&e) { full() } else { Err(e) })
          }
 diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
-index 936fc5a..f52a03c 100644
+index a38ddf4..db92ebd 100644
 --- a/src/archive/v6/writer.rs
 +++ b/src/archive/v6/writer.rs
-@@ -1273,6 +1273,9 @@ impl LogWriter {
-     /// §10.1: before an append that would end past the preallocated range,
-     /// allocate up to the next multiple of [`space::CHUNK`] past it.
+@@ -1351,6 +1351,7 @@ impl LogWriter {
+             && self.durable
+             && !self.index_at_close_only
+             && !self.faults.no_extend()
++            && !crate::gate2::NO_EXTEND.load(std::sync::atomic::Ordering::Relaxed)
+             && self.space.as_ref().is_some_and(|s| s.can_prealloc)
+     }
+ 
+@@ -1400,6 +1401,9 @@ impl LogWriter {
+     /// allocate up to the next multiple of [`space::CHUNK`] past it. Only
+     /// on a handle that does not extend ahead ([`extends_ahead`](Self::extends_ahead)).
      fn preallocate(&mut self, need: u64) {
 +        if crate::gate2::NO_PREALLOC.load(std::sync::atomic::Ordering::Relaxed) {
 +            return;
@@ -127,7 +135,7 @@ index 936fc5a..f52a03c 100644
          let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
              return;
          };
-@@ -1300,7 +1303,11 @@ impl LogWriter {
+@@ -1430,7 +1434,11 @@ impl LogWriter {
              return;
          };
          for (lo, hi) in sp.to_punch(after_index) {
@@ -140,7 +148,7 @@ index 936fc5a..f52a03c 100644
                  SpaceCall::Done => sp.punched(lo, hi),
                  SpaceCall::Refused => {
                      sp.can_punch = false;
-@@ -1450,6 +1457,10 @@ impl LogWriter {
+@@ -1580,6 +1588,10 @@ impl LogWriter {
      /// the next [`sync_if_due`](Self::sync_if_due) if no record follows the
      /// commit by then.
      fn mark_synced(&mut self) {
@@ -152,10 +160,10 @@ index 936fc5a..f52a03c 100644
          let record = encode(
              Kind::Commit as u8,
 diff --git a/src/lib.rs b/src/lib.rs
-index 5ece669..7b89666 100644
+index d84f3ab..a6cc8ec 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -345,3 +345,86 @@ pub use error::{Error, ReadOnly, Result};
+@@ -346,3 +346,90 @@ pub use error::{Error, ReadOnly, Result};
  /// passing.
  #[cfg(feature = "write")]
  pub mod writer;
@@ -237,6 +245,10 @@ index 5ece669..7b89666 100644
 +    /// preallocation.
 +    pub static NO_MARKERS: AtomicBool = AtomicBool::new(false);
 +    pub static NO_PREALLOC: AtomicBool = AtomicBool::new(false);
++    /// v6 as before it kept the file longer than its log: no zeros ahead of
++    /// the log, `FALLOC_FL_KEEP_SIZE` preallocation instead (FORMAT-v6
++    /// §10.1).
++    pub static NO_EXTEND: AtomicBool = AtomicBool::new(false);
 +    pub static COMMIT_SYNC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 +    pub fn commit_sync() -> u8 {
 +        COMMIT_SYNC.load(Ordering::Relaxed)

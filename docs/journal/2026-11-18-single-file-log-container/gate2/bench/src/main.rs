@@ -331,6 +331,10 @@ fn main() {
                     let o = if is_v5(arm) {
                         a5::tick_trial(&path, warm, ticks, pace, 0, false, false)
                     } else {
+                        // `v6noext`: v6 as it was before it kept the file longer
+                        // than its log (FORMAT-v6 §10.1).
+                        dendro6::gate2::NO_EXTEND
+                            .store(arm.contains("noext"), std::sync::atomic::Ordering::Relaxed);
                         a6::tick_trial(&path, warm, ticks, pace, commit_sync(arm), arm.contains("nomark"), arm.contains("noprealloc"))
                     };
                     let (alloc, app) = archive_space(&path);
