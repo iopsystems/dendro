@@ -11,6 +11,9 @@
 #   i4src  a 1-hour `rezolus record` with the v5 build, kept as I4's source
 #   i4     I4 from [input] (a tar.zst holding src.dendro): the correctness
 #          checks, S1, R1, R3, R4, R5, Q1, Q2
+#   i1sync W1 diagnosis: O_DSYNC write latency of one tick's size (51,200
+#          bytes) appending and overwriting in place, beside 4 trials of
+#          v5a and v6a ticks on the same host
 #   s1     S1 again from [input]: the I4 copies and copy-forward, the
 #          correctness 1 check, and the space of an in-place conversion
 # <bin dir> holds gate2bench, rezolus-v5, rezolus-v6, gate2query-v5,
@@ -184,6 +187,25 @@ i4src)
   ls -ls $MNT
   (cd $MNT && tar -cf - src.dendro* | zstd -q -T0 -o /tmp/job/i4src.tar.zst)
   ls -l /tmp/job/i4src.tar.zst
+  ;;
+i1sync)
+  setup_fs
+  dsync() { # $1 label, then dd arguments; 600 writes of 51,200 bytes, each synced
+    local l=$1; shift
+    local t0 t1; t0=$(date +%s%N)
+    dd if=/dev/zero bs=51200 count=600 oflag=dsync "$@" 2>/dev/null
+    t1=$(date +%s%N)
+    echo "RESULT crit=dsync case=$l per_write_us=$(( (t1 - t0) / 600 / 1000 ))"
+  }
+  for r in 1 2 3; do
+    rm -f $MNT/a $MNT/k
+    dsync append of=$MNT/a
+    dsync overwrite of=$MNT/a conv=notrunc
+    fallocate -n -l 64M $MNT/k
+    dsync append_keepsize of=$MNT/k conv=notrunc
+  done
+  rm -f $MNT/a $MNT/k
+  "$BIN/gate2bench" tick --dir $MNT --trials 4 --set "$SET" --arms v5a,v6a
   ;;
 s1)
   setup_fs
