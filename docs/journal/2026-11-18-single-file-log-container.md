@@ -1949,7 +1949,51 @@ and the criterion is reported as defined.
 
 #### Verdicts
 
-PENDING_VERDICTS
+Per criterion, on ext4 and xfs (APFS not gated). "Rule" is the
+reproduction rule: a criterion fails only if it fails in both sets.
+
+| criterion | ext4 | xfs | sets |
+|---|---|---|---|
+| Correctness 1 and 2 | held | held | every I4 input and `s1` run |
+| W1 tick median | pass (rule; failed set 1 and set 3) | pass (rule; failed set 2 and set 3) | I1 1, 2 (3 extra) |
+| W1 tick p99 | pass | pass | I1 1, 2, 3 |
+| W1 timer sum | FAIL | FAIL | I1 1, 2, 3 |
+| W2 (seal median, p90, `seal_capped` + `sync`) | pass | pass | I1 1, 2, 3 |
+| W3 | pass | pass | I2 1, 2, 3 |
+I4ROWS
+| R2 | pass | pass | I2 1, 2, 3 |
+| S1, `v6a` (I2) | pass | pass | I2 1, 2, 3 |
+| S2 | pass | pass | I2 1, 2, 3 |
+| S3, bound | pass | pass | I3 4, 5 |
+| S3, growth | pass (rule; failed set 5) | pass (rule; failed set 4) | I3 4, 5 |
+| R5 (reported) | I4R5 | | |
+
+PLACEBO
+
+**Failed criteria and their causes.**
+
+- W1 timer sum fails by 2.3x to 2.9x in every set. The cause is in the
+  criterion: it sums the iterations that run only timer work, and v5,
+  busy for 44 to 50 s of each 60 s trial, runs about 60% of its timer
+  work in tick iterations and in the `sync` iterations after seals, where
+  the criterion does not count it; v6, busy for 27 to 34 s, runs about 90% of it in timer iterations.
+  Per timer iteration the formats cost about the same (7.8 and 8.4 ms).
+  Whether the criterion is replaced (busy time per trial, or the timer
+  work timed wherever it runs) is for the owner.
+- W1 tick median passes only under the rule, and failed in two of three
+  sets on each filesystem, by 13% to 50%. The measured cause is that v6's
+  per-tick commit is an extending `O_DSYNC` write, which costs about twice
+  an overwrite in place on every host measured. Committing at the
+  overwrite cost needs a file longer than its log, a change to
+  FORMAT-v6 §8.1. Listed as a defect for the owner, with the `i1sync`
+  measurements above.
+- S3 growth passes only under the rule; the cause of its failures is where
+  the 2-hour and 4-hour samples fall in the rebase cycle, not growth.
+
+**Reported for the owner, not a gate.** The rebase at close of a 24-hour
+recording (about 1,000 MB live by linear extrapolation from I2) is at the
+edge of what it copies inside its 5 s deadline on these hosts (861 to
+1,106 MB).
 
 ### Implementation scope for the gates
 
@@ -2001,4 +2045,13 @@ On 2026-12-02 the owner adopted the format for rezolus 6.0.0. It is
 specified in [docs/FORMAT-v6.md](../FORMAT-v6.md), and its two acceptance
 gates are written above (2026-12-02). The implementation is on `main`
 (0.9.0-alpha.1). Gate 1 passed on 2026-12-08 (see "Gate 1 results"),
-after two fixes to the library. Next: Gate 2.
+after two fixes to the library. Gate 2 ran on 2026-12-09 on ext4 and xfs
+(APFS not gated; see "Gate 2 results"), after two more fixes to the
+library (a hole in every copy, and a close that rewrote an unchanged
+closed file). Every criterion passed except W1's timer sum, which failed
+on both filesystems for a reason in the criterion, not in v6; W1's tick
+median and S3's growth passed only under the reproduction rule.
+I4OUTCOME Gate 2's verdict waits for the owner on: the W1 timer-sum
+criterion; the per-tick extending-sync cost behind the tick median, whose
+fix is a change to FORMAT-v6 §8.1; and the rebase at close of a 24-hour
+recording.
