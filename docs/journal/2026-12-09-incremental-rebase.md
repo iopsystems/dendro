@@ -63,6 +63,9 @@ at close would write only the segments again (~41 MB/h) and close dense,
 but would hold a second copy of the live bytes on disk for the whole
 recording; it is not implemented.
 
+Owner's choice, 2026-12-09: max(1 GiB, 2 × live), with no live-bytes
+limit, as implemented.
+
 Disk while a rebase runs: the temporary file holds up to the live bytes,
 plus the segments retention evicts during the build (dropped from the copy
 and punched after its index).
@@ -174,3 +177,57 @@ measured. Pacing the steps is an open question for the owner.
 
 The results tarballs (`run.log`, `rec.dendro.space-stats`) are the
 experiments' artifacts.
+
+## Round 2: a cap on the writer's time spent on steps
+
+The owner's decisions of 2026-12-09: keep the trigger (above), and cap the
+share of the writer's wall time that goes to steps at about a quarter,
+because in the runs above the steps ran back to back and the bench fell up
+to 5.5 s behind. Caller rows, restated whole at every final step, are a
+separate follow-up.
+
+### Design
+
+After a step or final step whose pause took t, the writer runs no step for
+3 × t (`RebaseWhileWriting::rest_factor`, default 3). Over any run of steps
+and rests, steps then take at most a quarter of the time. A token bucket
+was the alternative. It allows the same average share, but after a quiet
+spell it lets several steps run back to back, and back-to-back steps are
+what put the bench behind. The rest rule also needs no parameter beyond
+the factor, and its state is one instant.
+
+The final step rests and is rested for like any step. The cap gives way
+in one case, so it never stops a build from finishing: a step that does
+not lower the backlog below the smallest it has been in this build takes
+no rest, and the next step follows at once. With copy rate C and append
+rate W, rested steps alone shrink the backlog only when C > 4W; with this
+rule a build finishes whenever C > W, as before the cap. At I2's rates W
+is far below C/4, so the rule should not fire.
+
+The writer's wait for a message ends when a rest does, so a writer with no
+messages takes its next step without waiting for its 5 s heartbeat.
+
+Tests in `tests/incremental_rebase.rs` and `tests/rebase_while_writing.rs`:
+the share of time in steps is at most 0.3 with the default factor (0.50
+under a factor of 1), a step that does not lower the backlog does not
+rest, and an idle writer finishes a multi-step build in under 4 s (over
+4 s with the wake removed).
+
+### Prediction (written before running)
+
+Same spec and bench as round 1 (`irbench`, 20 ticks a second, 45 minutes),
+one set each on ext4 and xfs.
+
+1. Step and final-step pauses are unchanged: steps of 0.5 to 1.0 s,
+   final steps under 0.7 s. The cap changes when steps run, not what each
+   copies.
+2. A build takes about 4 times the sum of its steps' and final step's
+   pauses: about 20 s for a 9-step build, against 4 to 6 s in round 1.
+3. The bench falls at most about one step's pause behind, plus the time
+   the writer needs to work through the ticks queued meanwhile: under
+   1.5 s, against 3.5 to 5.5 s in round 1. Refuted if over 2 s. The
+   longest `wal` call is about the longest step, under 1.1 s.
+4. Rebases: 10 per run, none skipped, no tick dropped. Close under 1.5 s.
+5. Apparent at close between 1.2 and 1.4 times live (1.26 in round 1).
+   Longer builds append more during each rebase, and where the last
+   rebase falls relative to the end decides the ratio. Refuted if over 2.
