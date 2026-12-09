@@ -378,10 +378,11 @@ pub(crate) fn write_zeros(file: &File, faults: &Faults, from: u64, to: u64) -> i
     Ok(())
 }
 
-/// Grow the file's length to `len` with `ftruncate`, which leaves a hole
-/// and allocates no data block, so it succeeds on a full volume where
-/// [`write_zeros`] fails (FORMAT-v6.md §10.1). The hole reads as zeros. Not
-/// a counted fault point; a crash fault stops it.
+/// Grow the file's length to `len` with `ftruncate`, which on Linux and
+/// macOS leaves a hole and allocates no data block, so it can succeed where
+/// [`write_zeros`] fails for want of space; on a full APFS volume it fails
+/// too until a punch frees space (FORMAT-v6.md §10.1). The hole reads as
+/// zeros. Not a counted fault point; a crash fault stops it.
 pub(crate) fn grow_to(file: &File, faults: &Faults, len: u64) -> io::Result<()> {
     faults.check(FaultPoint::Resize)?;
     file.set_len(len)

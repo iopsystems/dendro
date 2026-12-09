@@ -1003,8 +1003,9 @@ exclusive on the one byte at offset `0x7fff_ffff_ffff_fffe` (Windows; a lock
 beyond the end of the file blocks no reader's reads). Then, and only then,
 it checks that it locked the file now at the path, then truncates the file
 to the end of its log (removing the zeros a killed writer kept after it,
-§10.1, and any torn write) and writes. After truncating it syncs the file, rebuilds its
-liveness state (§10.2) from the catalog, and punches every whole block
+§10.1, and any torn write; on a full volume it may first punch them, §10.1
+"A full volume") and writes. After truncating it syncs the file, rebuilds
+its liveness state (§10.2) from the catalog, and punches every whole block
 between the header's block and the newest index that holds no byte of a
 record the newest index names, by `ref` (the blob's record) or by record
 offset (`LiveRecords`, `CallerRuns`, `Streams.carry` and `rows_from`),
@@ -1209,21 +1210,29 @@ next crossing tries again.
 
 **A full volume.** When the zeros that would move the length after an
 index cannot be written, the writer moves the length to the same target
-with a growing `ftruncate`, which leaves a hole and allocates no data
-block. If that fails too, it punches the whole blocks of zeros after the
-log, which read as zeros before and after the punch, and grows the file
-again. That punch covers only zeros past the end of the log, which a
-reader reads as zeros whether or not they are punched, so it needs no
-move of the length first (§4.2 step 6, §12.1). On a full APFS volume a growing and a shrinking `ftruncate` both
-fail with `ENOSPC` and a punch succeeds (measured on a disk image). The
-length then moves past every length the handle has had, as with zeros,
-and the punch of dead records runs, so retention frees space on a full
-volume. Commits written into the hole allocate their blocks, and their
-syncs cost what an extending append's does, until an append crosses the
-length and zeros are written again. If neither the growth nor the punch
-succeeds, the writer punches no dead record until a later index or
-crossing moves the length. ext4 and xfs on a full volume were not
-measured.
+with a growing `ftruncate`, which on Linux and macOS leaves a hole and
+allocates no data block. On a full APFS volume that fails too, as does a
+shrinking `ftruncate`, while a punch succeeds. So the writer then punches
+the allocated zeros after the log from their end, one block and then twice
+what it punched before, until a grow succeeds. Zeros past the end of the
+log read as zeros whether or not they are punched, so this punch needs no
+move of the length first (§4.2 step 6, §12.1). The zeros before the
+punched ones stay allocated: on a volume that fills again, the next
+records are written into them and the next such punch has blocks to free.
+Once the grow succeeds, the length has moved past every length the handle
+has had, as with zeros, and the punch of dead records runs, so retention
+frees space on a full volume. Commits written into the hole allocate their
+blocks, and their syncs also commit the block allocation that the zeros
+avoid, until an append crosses the length and zeros are written again. If
+neither the growth nor the punch succeeds, the writer punches no dead
+record until a later index or crossing moves the length. The punch of the
+zeros frees space only while they are allocated; once the bytes after the
+log are a hole and the volume is full again, punching waits until space is
+freed elsewhere.
+
+A writer's open truncates a killed writer's file to its log (§8.1). When
+that truncate fails, the writer punches the whole blocks after the log,
+which are not part of it, and truncates again.
 
 **Releasing preallocation.** At close, after the truncate, and at every
 writer open (§8.1), the writer releases blocks allocated past the end of
