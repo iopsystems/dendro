@@ -1612,9 +1612,9 @@ the `RESULT` lines of a job's `run.log`.
   allocated 41,549,824). The copy itself no longer had it. `ArchiveMut`
   then opened the converted file for writing and, on drop, closed it: a
   close always wrote an `Index` and `Closed`, which made the conversion's
-  `Index` dead, and it was punched. 78fd58e makes a close write nothing
-  when the handle opened a file that ended in `Closed` and appended
-  nothing (FORMAT-v6.md §4.4); it still releases the preallocation and
+  `Index` dead, and it was punched. 78fd58e makes a close write no
+  record when the handle opened a file that ended in `Closed` and
+  committed nothing (FORMAT-v6.md §4.4); it still releases the preallocation and
   runs the full sync. Test:
   `v6::tests::a_session_that_appends_nothing_leaves_a_closed_file_as_it_was`;
   with the check removed it fails at the byte comparison. Through the
@@ -1633,12 +1633,14 @@ the `RESULT` lines of a job's `run.log`.
   with the flag cleared in `create_rebase`.
   `v6::tests::a_close_after_a_failed_commit_on_a_closed_file_truncates_it`
   checks that a commit that failed on a closed file, with its truncate
-  failing too, is gone after close. It passes with the `torn_tail`
-  condition in `close_in_place` removed, because the release of the
-  commit's preallocation at close truncates the same bytes; the condition
-  is what removes them on a filesystem that refuses preallocation, which
-  no fault hook simulates, so it is not reached by a test. Both entries
-  are in CHANGELOG.md under `[Unreleased]`.
+  failing too, is gone after close and the file is byte for byte as it
+  was. It stops preallocation first (a test hook), so the release of the
+  commit's preallocation at close does not truncate the bytes before
+  `close_in_place` does; it fails with the truncate in `close_in_place`
+  removed, and with the close writing a new `Index` and `Closed` there.
+  `v6::tests::a_rebased_handle_writes_indexes_at_the_usual_cadence` fails
+  with the flag left set by `finish_rebase`. Both entries are in
+  CHANGELOG.md under `[Unreleased]`.
 - After both fixes (s1 set 2 at 78fd58e, experiments
   01a25853-b8b1-7181-8ede-2a4323aac271 ext4 and
   01a25853-b95f-71c3-dbe4-cd39da6ed432 xfs), on both filesystems `v6c` and
@@ -1848,7 +1850,9 @@ keeps only the current run, and the rerun, cancelled after its correctness
 check 1 (5,507 / 5,507 lines equal), left nothing more. Under the
 reproduction rule a criterion fails only if it fails in both sets, so one
 set in which every comparison passes gives a pass. `python3 -I
-gate2/analyze.py run.log`.
+gate2/analyze.py run.log`; for ext4 set 2, `run-warm.log`, its job log's
+`RESULT` lines up to the start of cold R1 (the cold R1 lines that ran
+before the loss have n=2 and are not used).
 
 | fs, set | experiment | host |
 |---|---|---|

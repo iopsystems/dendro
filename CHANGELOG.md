@@ -142,7 +142,7 @@ cannot reach a failed release any other way.
   file did this whenever the handle was closed with nothing written: after
   the in-place conversion of a 43 MB recording, the file's apparent size
   was 819,152 bytes larger than its allocated size on ext4 and xfs. Such a
-  close now writes nothing (FORMAT-v6.md §4.4). Present in 0.9.0-alpha.1.
+  close now writes no record (FORMAT-v6.md §4.4). Present in 0.9.0-alpha.1.
 - Corrections to the 0.9.0-alpha.1 notes:
   - `ArchivePublisher` ships the commits a reader takes as synced, which
     are not always the commits whose writer sync returned success

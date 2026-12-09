@@ -2660,8 +2660,7 @@ fn a_copy_writes_its_index_only_at_close() {
 
 // §4.4: a writer that opens a closed file and appends nothing leaves it as
 // it was. A second `Index` would make the first dead, and punching it would
-// leave a hole (an in-place conversion followed by `ArchiveMut`'s close did).
-// One that commits closes with a new `Index` and `Closed`.
+// leave a hole. One that commits closes with a new `Index` and `Closed`.
 #[test]
 fn a_session_that_appends_nothing_leaves_a_closed_file_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
@@ -2793,11 +2792,9 @@ fn a_rebase_of_more_than_16_mib_writes_one_index() {
 }
 
 // A handle that opened a closed file and whose only commit failed, with
-// the truncate of its bytes failing too, leaves at close a file that ends
-// in `Index` and `Closed` without the failed commit (§4.4). Here the
-// release of the commit's preallocation truncates the bytes as well; the
-// `torn_tail` condition in `close_in_place` is what removes them where the
-// filesystem refuses preallocation, which no fault hook simulates.
+// the truncate of its bytes failing too, truncates them at close and
+// leaves the file as it was (§4.4). Preallocation is stopped so that the
+// release of the commit's preallocation does not truncate them first.
 #[test]
 fn a_close_after_a_failed_commit_on_a_closed_file_truncates_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -2806,7 +2803,9 @@ fn a_close_after_a_failed_commit_on_a_closed_file_truncates_it() {
     w.commit(&[add_source(1)]).unwrap();
     w.close().unwrap();
     let faults = Faults::none();
+    let before_bytes = std::fs::read(&path).unwrap();
     let mut w = LogWriter::open(&path, faults.clone()).unwrap();
+    w.stop_preallocating();
     let before = w.catalog().clone();
     // The commit's write lands; its sync and the truncate after it fail.
     faults.set(Some(Fault::FailFrom {
@@ -2823,4 +2822,53 @@ fn a_close_after_a_failed_commit_on_a_closed_file_truncates_it() {
         "{kinds:?}"
     );
     assert_eq!(log::open_path(&path).unwrap().catalog, before);
+    assert_eq!(bytes, before_bytes);
+}
+
+// `finish_rebase` ends the copy's index-at-close-only mode (§4.3): the
+// handle that continues on the rebased file writes `Index` records at the
+// usual cadence again.
+#[cfg(unix)]
+#[test]
+fn a_rebased_handle_writes_indexes_at_the_usual_cadence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let w = LogWriter::create(&path, Faults::none()).unwrap();
+    let held = w.file_clone().unwrap();
+    let mut nw = LogWriter::create_rebase(&path, w.header(), Faults::none()).unwrap();
+    nw.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    nw.finish_rebase(&path, false, Some(&held)).unwrap();
+    drop(w);
+    let rebased_end = records(&std::fs::read(&path).unwrap())
+        .last()
+        .unwrap()
+        .end();
+    for ts in 0..20 {
+        nw.commit(&[Op::WalRows {
+            source_id: 1,
+            rows: vec![WalRowOp {
+                stream_id: 1,
+                ts,
+                wall_offset: 7,
+                row: vec![(ts % 251) as u8; 1 << 20],
+            }],
+        }])
+        .unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let after: Vec<u8> = records(&bytes)
+        .iter()
+        .filter(|f| f.offset >= rebased_end)
+        .map(|f| f.head.kind)
+        .collect();
+    assert!(after.contains(&(Kind::Index as u8)), "{after:?}");
+    nw.close().unwrap();
 }

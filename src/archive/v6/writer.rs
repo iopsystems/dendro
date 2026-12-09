@@ -1546,6 +1546,14 @@ impl LogWriter {
         }
     }
 
+    /// Preallocate nothing from now on, as on a filesystem that refuses it.
+    #[cfg(test)]
+    pub(crate) fn stop_preallocating(&mut self) {
+        if let Some(sp) = &mut self.space {
+            sp.can_prealloc = false;
+        }
+    }
+
     /// Append an `Index` whose `LiveRecords` also lists `extra`, as §4.1's
     /// "may be live" allows.
     #[cfg(test)]
@@ -1614,8 +1622,9 @@ impl LogWriter {
     }
 
     /// Close cleanly (§4.4): an `Index`, then `Closed`, then a full sync.
-    /// A handle that opened a closed file and appended nothing writes no
-    /// records; the file already ends with them.
+    /// A handle that opened a closed file and committed nothing writes no
+    /// records; the file already ends with them. It truncates the bytes of a
+    /// commit that failed, if any are past the end of the log.
     pub(crate) fn close(mut self) -> Result<()> {
         self.close_in_place()
     }
@@ -1627,7 +1636,12 @@ impl LogWriter {
             return Ok(());
         }
         self.closed = true;
-        if self.closed_at_open != Some(self.end) || self.torn_tail {
+        if self.torn_tail && self.closed_at_open == Some(self.end) {
+            // A failed commit's bytes are still past the log's end; the
+            // log itself still ends in `Index` and `Closed`.
+            self.truncate_tail()?;
+        }
+        if self.closed_at_open != Some(self.end) {
             self.write_index()?;
             let finished = self.catalog.sources.values().all(|s| s.complete);
             let record = encode(

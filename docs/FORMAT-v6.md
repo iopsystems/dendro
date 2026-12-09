@@ -738,10 +738,11 @@ would move them (entry, criteria R2 and S2).
 handle writes an `Index` and then `Closed` when it closes cleanly. It tells a
 reader that no writer was running at that record. It is not terminal: a
 writer that opens the archive later appends after it. A writer that opens a
-file ending in `Closed` and appends nothing writes nothing when it closes:
-the file already ends with an `Index` and `Closed`, and a second `Index`
-would make the first dead, and punching the whole blocks inside it would
-leave a hole (this draft).
+file ending in `Closed` and commits nothing writes no record when it closes;
+it truncates the bytes of a commit that failed, if any are past the end of
+the log. The file already ends with an `Index` and `Closed`, and a second
+`Index` would make the first dead, and punching the whole blocks inside it
+would leave a hole (this draft).
 
 A reader may treat the file as unchanging only while the last record is
 `Closed` with `finished = 1` (audit requirement 2), and must re-check the
