@@ -2324,8 +2324,66 @@ not gated (a local smoke run showed v6a and v6noext within noise: 0.81 to
 **What it costs.** Every byte of the log is written twice while a writer
 runs: once as zeros, once as the record. Once per 8 MiB of log one commit
 also writes and syncs 8 MiB of zeros and a size change; that commit is in
-the p99 above, which still passes. The allocated size of a running file is
-up to 8 MiB more than the log, and 0 after close.
+the p99 above, which still passes. The apparent and allocated size of a
+running file exceed the log by up to 8 MiB plus 4 KiB, plus a block per
+index or writer reopen since the log last crossed an 8 MiB boundary
+(`extend_past` in `src/archive/v6/writer.rs`: the target is the next
+multiple of 8 MiB plus the handle's offset, at most 4,088 bytes, or one
+block past the largest length the handle has had, which starts at the
+length a killed writer left). After close they exceed it by nothing.
+
+**APFS.** Not gated (owner, 2026-12-08). A smoke run on a laptop, 300
+ticks per arm and two trials each, gave tick medians of 0.81 to 0.88 ms
+with the change and 0.88 to 1.03 ms without, which shows no effect at that
+resolution. Windows is not measured.
+
+**Review of the branch, round 3.** Four changes came out of it.
+
+- A full volume. When the zeros that move the length after an index could
+  not be written, the writer held every later punch, so retention freed
+  nothing. Reproduced on APFS with a 64 MiB disk image filled by another
+  file, an archive taking four rounds of eight 128 KiB segments, each
+  evicted and followed by `reclaim`: `punched_bytes` stayed 0 and
+  `punchable_bytes` reached 4,202,496. On that volume a growing and a
+  shrinking `ftruncate` both failed with `ENOSPC`, and `F_PUNCHHOLE`
+  succeeded. The writer now grows the file to the same target with
+  `ftruncate`, and where that fails, punches the whole blocks of zeros
+  after its log first and grows again. With that, each round freed about
+  1 MB (1,044,480 then 1,052,672 bytes). Growing without the punch of the
+  zeros still freed nothing on APFS. ext4 and xfs on a full volume were
+  not measured; the test models both: a growth that succeeds, and one that
+  fails until a punch.
+- Rebased handles where preallocation is refused stopped writing zeros:
+  `extends_ahead` required `can_prealloc`. That condition is gone.
+- Reader opens under write load. With zeros after the log, an open never
+  finds the log reaching the length it read, so before this round every
+  index and every crossing of the length during an attempt restarted it.
+  Measured on the laptop (APFS) with `opens_under_a_backfill`: a writer
+  appending 256 KiB commits at 207 to 210 MB/s for 10 s, a reader opening
+  in a loop.
+
+  | reader reads | build | opens | restarted | failed (`Evicted`) | open p50 |
+  |---|---|---|---|---|---|
+  | as is | zeros, before the fix | 1,895 (5 s) | 70 | 0 | 1.5 ms |
+  | 30 us added to each | zeros, before the fix | 23, 25 | 10, 10 | 0, 5 | 49, 43 ms |
+  | 30 us added to each | no zeros (`no_extend`) | 42, 46 | 0, 3 | 0, 0 | 89, 66 ms |
+  | 30 us added to each | zeros, with the fix | 40, 42 | 1, 3 | 0, 0 | 85, 76 ms |
+  | as is | zeros, with the fix | 2,295 | 15 | 0 | 2.4 ms |
+
+  The 30 us stands for a slower disk or a larger catalog; it is not a
+  measured device. Step 6 of §4.2 now also takes the log when the record
+  at its end checks whole, blobs included, and is numbered next, which a
+  punch cannot produce. One run per row except where two values are
+  given; the open counts are small, so the failure rates carry a wide
+  uncertainty.
+- Wording: the synced rule in two doc comments, the size docs, the size
+  bound, and the measurement history moved here from FORMAT-v6 §10.1.
+
+None of these changes the append or commit path a W1 tick takes on ext4
+or xfs: the full-volume code runs only when a zero write fails;
+`extends_ahead` has the same value where `fallocate` works, as it does on
+both; and the step 6 change is in a reader's open. So the tick figures
+above were not measured again.
 
 ### Implementation scope for the gates
 

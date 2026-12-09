@@ -1165,7 +1165,9 @@ not come back.
 
 **Each handle adds its own offset.** The lengths a handle extends to are
 the next multiple of 8 MiB plus an offset the handle draws at random once,
-a multiple of 8 from 8 to 4088 bytes (then one block per index). A clean
+a multiple of 8 from 8 to 4088 bytes (then one block per index, and one
+for a writer that opens a killed writer's file, whose length it starts
+from). A clean
 close truncates the file to its log (§4.4), and the next writer starts from
 there, so without the offset it would extend to the same lengths as the
 writer before it, and a reader that read one of those lengths before the
@@ -1239,11 +1241,7 @@ checks that a closed archive's allocated size is its data rounded up to a
 block.
 
 **Platforms.** The zeros are written the same way on Linux, macOS and
-Windows. Whether a commit that extends the file costs more than one that
-overwrites on APFS was not measured beyond a smoke run on a laptop, which
-the owner does not gate on (2026-12-08): 300 ticks per arm, medians 0.81
-to 0.88 ms with the change and 0.88 to 1.03 ms without, two trials each,
-which shows no effect at that resolution. Windows is not measured (§8.4).
+Windows. APFS and Windows are not measured (§8.4).
 
 ### 10.2 Dead records
 
@@ -1317,8 +1315,9 @@ triggers it is `tests/space.rs`,
 
 Punching frees blocks, not file length. A live or crashed archive's
 `st_size` grows with every byte ever appended, plus the zeros after the
-log (§10.1: up to 8 MiB, plus a block per index since the last crossing), and a copy without sparse support copies the holes
-as zeros. A closed archive has no zeros after its log (§4.4). Rebasing (§10.6)
+log (§10.1: up to 8 MiB plus 4 KiB, plus a block per index or writer
+reopen since the log last crossed an 8 MiB boundary), and a copy without
+sparse support copies the holes as zeros. A closed archive has no zeros after its log (§4.4). Rebasing (§10.6)
 gives the dense file wherever that matters.
 
 ### 10.6 Rebase: the dense rewrite
