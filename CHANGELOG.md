@@ -31,6 +31,17 @@ fix the cause on `main` and run `release.yml` by hand with the tag as its
 input; a tag push runs the workflow as it was at the tagged commit, so a fix
 cannot reach a failed release any other way.
 
+A prerelease (`X.Y.Z-alpha.N`, `X.Y.Z-rc.N`) is a pull request that sets
+`version` in `Cargo.toml`, renames `[Unreleased]` to
+`[X.Y.Z-alpha.N] - YYYY-MM-DD` and adds a new empty `[Unreleased]` above it,
+then an annotated tag `vX.Y.Z-alpha.N` on the merged commit, pushed by hand.
+The squashed commit's title must not be `release: vX.Y.Z-alpha.N` or
+`release: prepare vX.Y.Z-alpha.N`, and its message must not contain
+`release/vX.Y.Z-alpha.N`; either makes `tag-release.yml` tag it and push
+`X.Y.(Z+1)-alpha.0` to `main`. `release.yml` runs the same checks as for a
+release, including `cargo publish --dry-run`, and creates a GitHub
+prerelease, but does not publish to crates.io.
+
 ## [Unreleased]
 
 ## [0.9.0-alpha.2] - 2026-12-09
