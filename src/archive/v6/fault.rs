@@ -105,6 +105,9 @@ mod imp {
         /// log's end, as a writer whose extension failed or an older 0.9
         /// build leaves it.
         no_extend: bool,
+        /// The offset a writer adds to the lengths it extends to (§10.1),
+        /// in place of a random one.
+        len_salt: Option<u64>,
         /// Fail this counted call of the next rebase, counted from its start
         /// (1 is its first).
         rebase_fault: Option<u64>,
@@ -142,6 +145,7 @@ mod imp {
                 wall_ns: None,
                 refuse_punches: false,
                 no_extend: false,
+                len_salt: None,
                 rebase_fault: None,
                 rebase_armed: None,
                 dir_sync_errno: None,
@@ -251,6 +255,17 @@ mod imp {
         /// Whether a writer is to keep no zeros ahead of the log.
         pub(crate) fn no_extend(&self) -> bool {
             self.0.lock().expect("fault state").no_extend
+        }
+
+        /// Fix the offset a writer adds to the lengths it extends to.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn set_len_salt(&self, salt: Option<u64>) {
+            self.0.lock().expect("fault state").len_salt = salt;
+        }
+
+        /// The fixed offset, if one was set.
+        pub(crate) fn len_salt(&self) -> Option<u64> {
+            self.0.lock().expect("fault state").len_salt
         }
 
         /// Fail the `n`th counted call of the next rebase (1 is its first).
@@ -379,6 +394,11 @@ mod imp {
         #[inline(always)]
         pub(crate) fn no_extend(&self) -> bool {
             false
+        }
+
+        #[inline(always)]
+        pub(crate) fn len_salt(&self) -> Option<u64> {
+            None
         }
     }
 }
