@@ -78,7 +78,7 @@ cannot reach a failed release any other way.
   commit that extends the file cost about 2.2x and 1.8x one that overwrites
   in Gate 2's measurement; the results with this change are in the journal
   entry for the single-file container. The file's length (`st_size`,
-  `Archive::archive_bytes`) is now up to 8 MiB more than the log while a
+  `Archive::archive_bytes`) is now 8 MiB or a little more past the log while a
   writer runs or after one was killed. Every byte of the log is written
   twice, once as zeros. Close truncates the file to its log, so a closed
   archive is exactly its log, as before. `SpaceStats` has a new field,

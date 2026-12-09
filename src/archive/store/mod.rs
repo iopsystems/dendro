@@ -1526,7 +1526,8 @@ impl Archive {
     /// appended, and punching frees blocks without shortening the file
     /// (FORMAT-v6.md §10.5), so this is every byte a writer has written
     /// since the last rebase, live or not, plus, while a writer runs or
-    /// after it was killed, up to 8 MiB of zeros it keeps after the log
+    /// after it was killed, the zeros it keeps after the log: up to 8 MiB, plus
+    /// a block per index since it last crossed the length
     /// (§10.1).
     pub fn archive_bytes(&self) -> Result<u64> {
         self.refresh()?;
@@ -2204,6 +2205,57 @@ mod tests {
                 .unwrap();
         }
         assert!(reader.read_sources().unwrap()[0].complete);
+    }
+
+    /// FORMAT-v6.md §10.1: a clean close truncates the file to its log, so
+    /// the next writer extends from where the previous one did. Each
+    /// writing handle adds its own offset to the lengths it extends to, so
+    /// a reader that read the first writer's length sees the second
+    /// writer's as a change and opens the file again, rather than keeping a
+    /// view whose next record the close punched.
+    #[cfg(unix)]
+    #[test]
+    fn a_reader_sees_a_second_writer_after_a_close_punched_past_its_view() {
+        use super::super::v6::fault::Faults;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.dendro");
+        let first = Faults::none();
+        first.set_len_salt(Some(8));
+        let mut db = ArchiveMut::create_with(&path, first).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        db.insert_wal_rows(id, &[row(1, 64)]).unwrap();
+        let reader = Archive::open(&path).unwrap();
+        assert_eq!(reader.read_sources().unwrap().len(), 1);
+        let view_end = match &*reader.state.borrow() {
+            State::Reader { view, .. } => view.end,
+            State::Writer(_) => unreachable!(),
+        };
+        db.mark_complete(id).unwrap();
+        drop(db);
+        // The close ends in its index and `Closed`; the punch of what lies
+        // between the view and that index, as the reader reads it: zeros.
+        let bytes = std::fs::read(&path).unwrap();
+        let closed = read_tail(&bytes, bytes.len() as u64).unwrap();
+        let closed_at = bytes.len() as u64 - u64::from_le_bytes(closed[..8].try_into().unwrap());
+        let index_at = u64::from_le_bytes(
+            bytes[closed_at as usize + 16..closed_at as usize + 24]
+                .try_into()
+                .unwrap(),
+        );
+        {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.write_all_at(&vec![0u8; (index_at - view_end) as usize], view_end)
+                .unwrap();
+        }
+        let second = Faults::none();
+        second.set_len_salt(Some(16));
+        let mut db = ArchiveMut::open_with(&path, second).unwrap();
+        db.insert_source(&seed()).unwrap();
+        let sources = reader.read_sources().unwrap();
+        assert_eq!(sources.len(), 2);
+        assert!(sources[0].complete);
+        drop(db);
     }
 
     /// Images of one file, each `base` with a record after it:

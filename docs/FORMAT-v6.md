@@ -568,7 +568,13 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
      with the rest of the record zeroed. Such a record ended at or before L,
      so its `record_len` does not reach past L, and open restarts.
    - A log that reaches L had nothing below L punched, so a writer appending
-     after it does not cause a restart.
+     after it does not cause a restart. A live writer's file is longer than
+     its log (§10.1), so there the log never reaches L, and an index or a
+     crossing of the length during the attempt restarts it, as the record
+     written at E does not reach past L. Those come once per index and once
+     per 8 MiB of log, so an open restarts more than three times (and
+     fails with `Error::Evicted`, below) only if it takes as long as
+     several of them.
 
 **Errors and the length.** An attempt that would fail with
 `Error::Corrupt` or `Error::UnsupportedFeature` reads the file's length
@@ -698,12 +704,15 @@ log's: it stores an offset other than the one it sits at (step 3).
 - For a reader only: the length returns to a value the reader read.
   Within one writer's life a length, once left, does not come back
   (§10.1). Across writers it can: the reader reads L from one writer, that
-  writer closes and truncates to its log (§4.4), or is killed and the next
-  writer's open truncates, and the next writer extends to exactly L,
-  writes an index and punches, all before the reader's step 6. The reader
-  returns the older log, and a later refresh can read zeros where the next
-  record was punched and keep its view (§12.1) until the length moves
-  again.
+  writer's close punches and truncates to its log (§4.4), or it is killed
+  and the next writer's open truncates, and the next writer extends to
+  exactly L before the reader's step 6 (no index or punch of its own is
+  needed: the close punched). The reader returns the older log. The same
+  holds for a refresh (§12.1): it reads zeros where the next record was
+  punched and keeps its view until the length moves again (the writer's
+  next index or crossing, or its close). It needs the two writers to draw
+  the same offset (§10.1), 1 in 511, and to reach the same 8 MiB multiple
+  with the same number of indexes since.
 
 **The bound on the search.** Two costs of one attempt, steps 2 to 6, are
 bounded.
@@ -1132,6 +1141,17 @@ the end of its log, and the next extension still goes past the length the
 file had before it. So within one handle's life a length, once left, does
 not come back.
 
+**Each handle adds its own offset.** The lengths a handle extends to are
+the next multiple of 8 MiB plus an offset the handle draws at random once,
+a multiple of 8 from 8 to 4088 bytes (then one block per index). A clean
+close truncates the file to its log (§4.4), and the next writer starts from
+there, so without the offset it would extend to the same lengths as the
+writer before it, and a reader that read one of those lengths before the
+close would take the new writer's for no change (§4.2, residual cases;
+§12.1). With it, two writers in a row reach the same length only when they
+draw the same offset, 1 in 511, and also reach the same 8 MiB multiple
+with the same number of indexes since.
+
 **Every `Index` moves the length.** After an index's bytes are written, and
 before its sync, the writer writes zeros past the end of the file (at
 least one block) when the index did not itself cross the length. The
@@ -1255,8 +1275,8 @@ triggers it is `tests/space.rs`,
 ### 10.5 Apparent size
 
 Punching frees blocks, not file length. A live or crashed archive's
-`st_size` grows with every byte ever appended, plus up to 8 MiB of zeros
-after the log (§10.1), and a copy without sparse support copies the holes
+`st_size` grows with every byte ever appended, plus the zeros after the
+log (§10.1: up to 8 MiB, plus a block per index since the last crossing), and a copy without sparse support copies the holes
 as zeros. A closed archive has no zeros after its log (§4.4). Rebasing (§10.6)
 gives the dense file wherever that matters.
 
@@ -1449,7 +1469,7 @@ that followed the last durable record, never between an append and its
 punching.
 
 - apparent bytes (`st_size`), `log_bytes` (the end of the log; a live
-  writer's file is up to 8 MiB longer, §10.1), and allocated bytes
+  writer's file is longer by the zeros of §10.1), and allocated bytes
   (`st_blocks` × 512);
 - live bytes (records not dead), and of those, `wal_record_bytes`: records
   live only because they hold a live row, and `oldest_wal_record_ts`: the
