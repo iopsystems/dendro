@@ -2512,12 +2512,14 @@ fn writer_loop(
     let mut replicas: BTreeSet<i64> = BTreeSet::new();
 
     loop {
-        // FORMAT-v6.md §10.6: the rebase while writing, between messages, so
-        // it never splits a commit. Its pause blocks the handles' sends on the
-        // bound-1 channel, which is backpressure: the pause drops no tick, and
-        // a failed rebase is counted in `rebases_skipped`, never as a dropped
-        // tick. The copy stops at its deadline; the index, full sync, rename
-        // and directory sync after it have none. If that directory sync
+        // FORMAT-v6.md §10.6: the rebase while writing, one step per pass,
+        // between messages, so it never splits a commit. Each step's pause
+        // blocks the handles' sends on the bound-1 channel, which is
+        // backpressure: the pause drops no tick, and a failed rebase is
+        // counted in `rebases_skipped`, never as a dropped tick. A step copies
+        // at most `step_bytes` of segments and stops at its deadline; the
+        // index, full sync, rename and directory sync after the final step's
+        // copy have none. If that directory sync
         // fails, later appends re-sync the directory and fail while it fails,
         // and those ticks are dropped, as after any rebase.
         if let Some((trigger, Err(e))) = db.rebase_while_writing_if_due() {

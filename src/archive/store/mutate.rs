@@ -40,8 +40,9 @@ use crate::error::{Error, Result};
 ///
 /// Dropping the handle of a file first rebases it (§10.6) when every
 /// source is complete, punched bytes are at least a quarter of the file's
-/// size, and live bytes are at most 256 MiB. The rebase replaces the file
-/// at the path with a new inode. Its copy checks a 5 s deadline before each
+/// size, and live bytes are at most 256 MiB, or whatever its size when an
+/// incremental rebase started while writing is in progress, which the drop
+/// finishes. The rebase replaces the file at the path with a new inode. Its copy checks a 5 s deadline before each
 /// commit of at most 64 MiB of body (or one larger blob) and is abandoned
 /// past it. The index, syncs, rename and directory sync after the copy do
 /// not check the deadline, so the drop has no hard time bound.
@@ -84,7 +85,9 @@ impl Drop for ArchiveMut {
     /// archive's log is whole without them.
     ///
     /// `drop` has no hard time bound. The rebase at close runs only for an
-    /// archive with at most 256 MiB of live bytes, and checks its 5 s
+    /// archive with at most 256 MiB of live bytes, unless an incremental
+    /// rebase is in progress, whose final step copies only what changed
+    /// since its last step. It checks its 5 s
     /// deadline before each commit of its copy, each at most 64 MiB of body
     /// or one larger blob. The index, full sync, rename and directory sync
     /// after the copy, and the close's own `Index`, `Closed` and full sync,
@@ -222,7 +225,8 @@ impl ArchiveMut {
     }
 
     /// Set the rebase at close's deadline and the most live bytes it
-    /// copies (FORMAT-v6.md §10.6), in place of 5 s and 256 MiB.
+    /// copies when no incremental rebase is in progress (FORMAT-v6.md
+    /// §10.6), in place of 5 s and 256 MiB.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_rebase_at_close_limits(&mut self, budget: std::time::Duration, max_live: u64) {
         self.close_limits = super::space::CloseLimits { budget, max_live };
