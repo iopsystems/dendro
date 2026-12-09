@@ -1871,7 +1871,7 @@ way, the S1 defect fixed above.
   allocated bytes, under the 5% at which the gate asks for a layout
   finding. The other terms of B at each sample are in `analyze_live.py`'s
   output for each run. Rebase while writing did not run: apparent size
-  reached 1.93 to 1.97 GB at 4 h, below its trigger of
+  reached 1.92 to 1.97 GB at 4 h, below its trigger of
   max(1 GiB, 16 × live bytes), about 3 GB.
 
 #### S3 (I3)
