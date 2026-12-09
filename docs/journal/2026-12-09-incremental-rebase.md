@@ -1,5 +1,5 @@
 ---
-status: open
+status: open (implemented and measured; trigger for the owner)
 opened: 2026-12-09
 updated: 2026-12-09
 ---
@@ -99,6 +99,78 @@ Predictions:
    apparent / live at most about 2 (Gate 2's I2 at 4 h: about 12).
 6. No tick dropped, no rebase skipped.
 
-## Results
+## Results (2026-12-09)
 
-Pending.
+SystemsLab iop-aws instance, context 01a25bf9-29bd-70b2-28a1-9637cb4be03b,
+tag `ec2-c7i-xlarge` (4 vCPU, kernel 6.12.111+deb13-cloud-amd64, 4,096-byte
+blocks), dendro 1259ad0 (the implementation before the review fixes in the
+next commit; of those, only the close's limit on the bytes left to copy is
+on this path, and no run had a rebase in progress at close), rustc 1.100.1.
+45 minutes at 20 ticks a second, 54,000 ticks per run.
+
+| fs, set | experiment |
+|---|---|
+| ext4, 1 | 01a25bf9-2b71-718d-e775-8c32c652b61d |
+| ext4, 2 | 01a25bf9-2c2f-71a8-3c6f-44c032453760 |
+| xfs, 1 | 01a25bf9-2ced-7106-0894-f370bd0c5667 |
+| xfs, 2 | 01a25bf9-2d9d-71bb-de97-17814d58f95e |
+
+The workload is deterministic, so every run ended with the same content:
+682,024,896 live bytes before the close. Every run rebased 10 times while
+writing, at 119 to 635 MiB of live bytes, in 51 steps in all. No rebase was
+skipped and no tick was dropped.
+
+Pauses, from the writer's `DENDRO_SPACE_STATS` lines (`rebase_ms` per call):
+
+| fs, set | longest step | median step, first 3 rebases (live < 270 MiB) | median step, last 3 (live 530 to 635 MiB) | longest final step | close | longest `wal` call | most behind schedule |
+|---|---|---|---|---|---|---|---|
+| ext4, 1 | 787 ms | 182 to 448 ms | 460 to 547 ms | 641 ms | 50 ms | 814 ms | 5.0 s |
+| ext4, 2 | 510 ms | 139 to 159 ms | 499 to 504 ms | 645 ms | 55 ms | 698 ms | 3.6 s |
+| xfs, 1 | 1,021 ms | 155 to 348 ms | 406 to 584 ms | 644 ms | 44 ms | 1,029 ms | 5.5 s |
+| xfs, 2 | 517 ms | 171 to 222 ms | 502 to 508 ms | 647 ms | 46 ms | 655 ms | 3.5 s |
+
+Every step copied 64 to 67 MB. Sizes at close (from `stat`):
+
+| fs, set | live | apparent | allocated | apparent / live |
+|---|---|---|---|---|
+| ext4, 1 | 682,024,896 | 859,212,592 | 682,586,112 | 1.26 |
+| ext4, 2 | 682,024,896 | 859,212,592 | 682,586,112 | 1.26 |
+| xfs, 1 | 682,024,896 | 859,212,440 | 682,573,824 | 1.26 |
+| xfs, 2 | 682,024,896 | 859,212,568 | 682,590,208 | 1.26 |
+
+Against the predictions:
+
+1. Live at the end, 682 MB: held.
+2. Step pauses: refuted as stated. The prediction was 0.3 to 0.4 s, under
+   1 s, and flat. Medians were 139 to 448 ms in the first three rebases and
+   499 to 547 ms in the last three. Most later steps sit at 505 to 517 ms,
+   which is 64 MiB at about 130 MB/s, near a gp3 volume's 125 MB/s baseline.
+   The faster early steps fit an EBS burst being spent, but that is
+   inferred and not measured: this design cannot separate live bytes from
+   elapsed time, because both grew together. Each step copies a fixed
+   64 MiB and syncs it, so its time is set by the device's write rate, not
+   by the archive's size (by reading the code). Two steps went over 1 s:
+   1,021 ms and 935 ms, both in xfs set 1's last rebase. Every pause was
+   far under 5 s.
+3. Final steps: held. 95 to 647 ms, under 1.5 s.
+4. Close: held. 44 to 55 ms. The close did not rebase. It was "not due"
+   (punched bytes under 25% of apparent five minutes after the last rebase
+   while writing), not skipped for size. No run had a rebase in progress at
+   close, so the close's final step was not measured here; the tests cover
+   it.
+5. Sizes at close: held. Apparent was 1.26 times live, under the 2 times
+   the trigger allows, against about 12 times for Gate 2's I2 at 4 hours
+   without this change. Allocated was live plus 0.5 MB.
+6. No tick dropped and no rebase skipped: held.
+
+Not predicted: the bench fell 3.5 to 5.5 s behind its 20 Hz schedule. A
+rebase of 9 steps ran with 4 to 6 s from its start to its rename, because
+a step runs before every message and 20 Hz sends one every 50 ms; the
+writer copied for nearly all of each build. Nothing was dropped (the
+bound-1 channel held the sender), and the bench caught up afterwards. At
+I2's real 1 Hz a step would come once a second, so the same build would
+span about 10 s with one 0.5 s pause each second; that is computed, not
+measured. Pacing the steps is an open question for the owner.
+
+The results tarballs (`run.log`, `rec.dendro.space-stats`) are the
+experiments' artifacts.
