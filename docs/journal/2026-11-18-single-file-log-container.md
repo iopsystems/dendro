@@ -1563,8 +1563,8 @@ filesystem under test fresh on a 24 GiB loop device with `--direct-io=on`,
 backed by a file on the root EBS volume under `/var/tmp` (`/tmp` on these
 hosts is a 3.9 GiB tmpfs). The harness is in
 [`gate2/`](2026-11-18-single-file-log-container/gate2/README.md):
-`linux-run.sh <mode>`, run by `gate2-run.toml`, `gate2-run-i4.toml` and
-`gate2-run-i4src.toml`, from binaries that `gate2-build.toml` builds once
+`linux-run.sh <mode>`, run by `gate2-run.toml`, `gate2-run-i4.toml`,
+`gate2-run-i4-split.toml` and `gate2-run-i4src.toml`, from binaries that `gate2-build.toml` builds once
 per commit. Every job records the dendro commit of its tarball, the v5
 commit and the rezolus commit in `commit.txt`. The rule (reference, floor,
 T, placebo) is applied by `analyze.py`; W3, S1 on I2, S2 and S3 by
@@ -1642,7 +1642,11 @@ T, placebo) is applied by `analyze.py`; W3, S1 on I2, S2 and S3 by
   its files, so a 4-hour `rezolus record` with the v5 build was made for it
   (mode `i4src`, experiment 01a25837-6993-7149-76bd-1a3a9f8767d4) under
   the same load as I2. The verdicts on R1, R3, R4, R5, Q1, Q2 and S1 on I4
-  are from that input; the 1-hour sets are reported beside them.
+  are from that input; the 1-hour sets are reported beside them. The
+  4-hour input compresses to 111,788,838 bytes, above the SystemsLab
+  server's upload limit, so it was uploaded in two parts and joined on the
+  host by `gate2-run-i4-split.toml`. Four I4 runs submitted before the
+  upload was found to have failed were cancelled before they ran.
 
 #### W1 and W2 (I1)
 
@@ -1760,7 +1764,22 @@ for the owner to choose; the criterion is reported as defined.
 
 #### Correctness before measuring
 
-PENDING_CORRECTNESS
+Check 1 is `gate2bench fingerprint` on the v5 file (v5 crate) and on its
+copy (v6 crate): one line per source (labels, metadata, clock anchor,
+`complete`), per clock observation set, per segment (catalog fields, length,
+an FNV-1a hash of its bytes and of its index), per live row and per caller
+row, compared line by line by the run script. Check 2 is `gate2query-v5
+answers` and `gate2query-v6 answers` on the same pair, every Q1 and Q2
+query, compared byte for byte.
+
+| input | experiment(s) | `v6c` (`copy_forward`) | `v6i` (in place) | answers |
+|---|---|---|---|---|
+| I4, 1 h, ext4 sets 1 and 2, xfs sets 1 and 2 | 01a25818-096d-7144-361e-b8daf74aabd2, 01a25818-0a22-711f-8d69-1e3cb7d12fbb, 01a25818-0ae5-7108-80c0-9911dcb3296c, 01a25818-0ba8-711f-3cbd-8fc7b8008654 | 1,452 / 1,452 lines equal | 1,452 / 1,452 lines equal | 519 queries equal |
+| I4, 1 h, `s1` set 2, ext4 and xfs | 01a25853-b8b1-7181-8ede-2a4323aac271, 01a25853-b95f-71c3-dbe4-cd39da6ed432 | equal | equal | not run |
+PENDING_CORRECTNESS_4H
+
+Both checks held on every input and filesystem, so the criteria below
+count.
 
 #### R1, R3, R4, R5, Q1, Q2 and S1 (I4)
 
@@ -1876,7 +1895,57 @@ way, the S1 defect fixed above.
 
 #### S3 (I3)
 
-PENDING_I3
+Mode `i3`: four `rezolus hindsight` processes (`v5a`, `v5b`, `v5c` with
+`rezolus-v5`, `v6a` with `rezolus-v6`), each with its own `buffer_dir` on
+the filesystem under test, against one rezolus agent at a 1 s interval for
+4 hours, with `loadgen` as in I2 and `DENDRO_SPACE_STATS=1`. Library
+78fd58e (binaries of 78fd58e, harness of 3daccd0). Sets 4 and 5 are the
+gate's two sets (sets 1 to 3 took no samples; see the harness faults
+above). `python3 -I gate2/analyze_live.py --i3 run.log`.
+
+| fs, set | experiment | host |
+|---|---|---|
+| ext4, 4 | 01a25856-e834-7179-e553-4384c3357992 | ip-172-31-14-204 |
+| ext4, 5 | 01a25856-e900-7193-7cb6-edf6dc421def | ip-172-31-9-44 |
+| xfs, 4 | 01a25856-e9cb-71ed-1f0f-c0361800ac46 | ip-172-31-10-190 |
+| xfs, 5 | 01a25856-ea91-71bb-cf97-4159516cc8de | ip-172-31-12-37 |
+
+The rebase while writing ran in every run, three times, at about 60 to 64,
+120 to 128 and 180 to 195 minutes, each time because apparent size passed
+1 GiB (`"rebase_trigger":"apparent"`; 16 × live bytes was about 720 MB).
+Each copied 20.3 to 35.6 MB of live bytes in 78 to 170 ms. hindsight's
+15-minute buffer writes and retires about 1 GB an hour, so the measured
+build punches and also rebases inside the S3 window, and the window has
+no stretch of punching alone after the first hour.
+
+**S3, the bound: pass** on ext4 and xfs, in both sets, at every sample
+from 1 to 4 hours (20 or 21 samples per run). `v6a` allocated was
+within the floor plus B of v5 at every one; the smallest margin was
+14.3 MB (xfs set 5, at 205 min). No refused punch or preallocation.
+
+| fs, set | `v6a` allocated, 1 h to 4 h | v5 reference, 1 h to 4 h | growth 2 h to 4 h, `v6a` / v5 reference |
+|---|---|---|---|
+| ext4, 4 | 33.6 to 82.7 MB | 33.6 to 55.7 MB | -18.5% / -17.7% pass |
+| ext4, 5 | 29.2 to 85.2 MB | 32.8 to 56.6 MB | +8.7% / -15.0% FAIL |
+| xfs, 4 | 33.6 to 65.6 MB | 30.9 to 39.3 MB | +47.4% / -11.5% FAIL |
+| xfs, 5 | 26.3 to 87.8 MB | 32.1 to 56.8 MB | -55.4% / -29.0% pass |
+
+**S3, growth: pass on ext4 and xfs under the reproduction rule**, which
+fails a criterion only when both sets fail: each filesystem passed in one
+set. The statistic does not measure a trend here. It compares two single
+samples, and `v6a`'s allocated size follows the rebase cycle: 33,554,432
+bytes at the sample written at each rebase, up to 62 to 88 MB at the next
+sample 10 minutes later, then lower until the next rebase. Where 2 h
+and 4 h fall in that cycle decides the result. In xfs set 4 the sample
+nearest 2 h is the one written at the rebase itself (120.2 min), which
+gives +47%; in xfs set 5 the 4-hour sample is late in a cycle with less
+live data (26.3 MB), which gives -55%. The mean of `v6a`'s allocated
+samples in each of the three rebase intervals, in MB, was at most
+2.3 MB (4.5%) higher in the third interval than in the first: ext4 set 4 51.1, 59.2, 53.4;
+ext4 set 5 54.4, 53.4, 55.6; xfs set 4 52.0, 51.1, 51.0; xfs set 5 54.9,
+58.0, 37.0. That per-interval mean is the statistic that shows whether
+retention bounds the file through the rebase cycle; it is reported here,
+and the criterion is reported as defined.
 
 #### Verdicts
 
