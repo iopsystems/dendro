@@ -193,8 +193,11 @@ fn a_rolling_buffer_s_apparent_size_stays_bounded() {
 #[test]
 fn a_rolling_buffer_without_punching_stays_bounded() {
     let dir = tempfile::tempdir().unwrap();
+    // Steps back to back: the bound below does not count what is appended
+    // while a rebase rests between its steps.
     let limits = RebaseWhileWriting {
         min_unpunched: 2 << 20,
+        rest_factor: 0,
         ..RebaseWhileWriting::default()
     };
     let rounds = 200;
@@ -500,4 +503,59 @@ fn a_rebase_fault_past_the_rebases_last_call_fails_nothing_after_it() {
     drop(s);
     w.join().unwrap();
     assert_window(&held(&path, id), ts);
+}
+
+/// §10.6: a writer with no messages still takes the next step of a rebase
+/// when its rest ends, rather than at its next heartbeat or checkpoint
+/// (5 s and 10 s), so a rebase of many steps finishes on an idle writer in
+/// about four times its steps' time.
+///
+/// Mutation: drop `.min(db.rebase_step_wait()...)` from the writer's
+/// `recv_timeout`. Each step after the first then waits up to 5 s, and the
+/// rename comes after the 4 s this allows.
+#[test]
+fn an_idle_writer_takes_the_next_step_when_its_rest_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("idle.dendro");
+    let faults = Faults::new();
+    let step = 2 * ROUND as u64 * ROW as u64;
+    let (mut w, mut s) = rolling(
+        &path,
+        &faults,
+        RebaseWhileWriting {
+            step_bytes: step,
+            ..never()
+        },
+    );
+    let id = s.source_id();
+    // Eight segments of `step / 2` bytes: at least four steps.
+    let mut ts = 0;
+    for _ in 0..8 {
+        for t in ts + 1..=ts + ROUND {
+            s.wal(vec![row(t)]).unwrap();
+        }
+        ts += ROUND;
+        s.seal(vec!["s".to_string()]).unwrap();
+    }
+    let before = Archive::open(&path).unwrap().file_uuid();
+    w.set_rebase_while_writing(RebaseWhileWriting {
+        min_apparent: 0,
+        live_factor: 0,
+        min_unpunched: u64::MAX,
+        step_bytes: step,
+        ..RebaseWhileWriting::default()
+    })
+    .unwrap();
+    // No message from here until the rename.
+    let start = std::time::Instant::now();
+    while Archive::open(&path).unwrap().file_uuid() == before {
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "the rebase did not finish on an idle writer"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(s);
+    w.join().unwrap();
+    assert_eq!(held(&path, id), (1..=ts).collect::<Vec<_>>());
 }

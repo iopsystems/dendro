@@ -51,6 +51,14 @@ pub(crate) const REBASE_WHILE_WRITING_MAX_LIVE: u64 = u64::MAX;
 /// 172 to 221 MB/s, about 0.3 to 0.4 s.
 pub(crate) const REBASE_STEP_BYTES: u64 = 64 << 20;
 
+/// §10.6: after a step of the rebase while writing whose pause took t, the
+/// writer runs no step for this many times t, so steps take at most a
+/// quarter of its wall time. A step rests only when the backlog it left is
+/// the smallest of its rebase so far: a recording that seals segments
+/// faster than rested steps copy them gets back-to-back steps until the
+/// backlog falls, so the cap never stops a rebase from finishing.
+pub(crate) const REBASE_STEP_REST_FACTOR: u32 = 3;
+
 /// §10.6, trigger where punching is unavailable: the bytes that are not
 /// live must exceed this as well as the live bytes. Without it, an archive
 /// with little live data rebases every time it appends that little again.
@@ -96,6 +104,11 @@ pub struct RebaseWhileWriting {
     /// The most segment bytes one step copies. 64 MiB. The final step
     /// runs once fewer than this are left to copy.
     pub step_bytes: u64,
+    /// After a step (or final step) whose pause took t, no step for
+    /// `rest_factor` × t. 3, so steps take at most a quarter of the
+    /// writer's wall time. A step that did not lower its rebase's backlog
+    /// below the smallest so far does not rest. 0 runs steps back to back.
+    pub rest_factor: u32,
     /// The wait after a skipped rebase before the next try. 60 s. It
     /// doubles with each further skip in a row, up to `max_retry_after`,
     /// and a rebase that runs resets it.
@@ -113,6 +126,7 @@ impl Default for RebaseWhileWriting {
             min_unpunched: REBASE_UNPUNCHED_MIN_DEAD,
             budget: REBASE_WHILE_WRITING_BUDGET,
             step_bytes: REBASE_STEP_BYTES,
+            rest_factor: REBASE_STEP_REST_FACTOR,
             retry_after: REBASE_WHILE_WRITING_RETRY,
             max_retry_after: REBASE_WHILE_WRITING_MAX_RETRY,
         }
@@ -166,6 +180,9 @@ pub(super) struct WritingRebase {
     pub(super) retry_at: Option<Instant>,
     /// Rebases skipped in a row since the last that ran.
     pub(super) skips: u32,
+    /// After a step that rests ([`RebaseWhileWriting::rest_factor`]): no
+    /// step before this.
+    pub(super) rest_until: Option<Instant>,
 }
 
 #[cfg_attr(not(feature = "write"), allow(dead_code))]
@@ -252,6 +269,8 @@ pub(super) struct Build {
     steps: u64,
     /// Segment bytes left to copy after the last step.
     backlog: u64,
+    /// The smallest `backlog` after any step so far.
+    least_backlog: u64,
 }
 
 impl std::fmt::Debug for Build {
@@ -387,6 +406,7 @@ impl ArchiveMut {
             started,
             steps: 0,
             backlog: u64::MAX,
+            least_backlog: u64::MAX,
         }));
         Ok(())
     }
@@ -440,6 +460,7 @@ impl ArchiveMut {
             Ok(p) => {
                 b.steps += 1;
                 b.backlog = p.backlog;
+                b.least_backlog = b.least_backlog.min(p.backlog);
                 b.nw.faults().rebase_paused();
                 self.build = Some(b);
                 Ok(p)
@@ -564,6 +585,13 @@ impl ArchiveMut {
     #[cfg_attr(not(feature = "write"), allow(dead_code))]
     pub(crate) fn rebase_while_writing_if_due(&mut self) -> Option<(&'static str, Result<()>)> {
         let limits = self.writing_rebase.limits;
+        if self
+            .writing_rebase
+            .rest_until
+            .is_some_and(|t| Instant::now() < t)
+        {
+            return None;
+        }
         let trigger = match &self.build {
             Some(b) => b.trigger.unwrap_or(Trigger::Apparent),
             None => {
@@ -586,6 +614,7 @@ impl ArchiveMut {
             }
         };
         let before = self.file_uuid();
+        let least_before = self.build.as_ref().map_or(u64::MAX, |b| b.least_backlog);
         let call = Instant::now();
         let run = (|| {
             if self.build.is_none() {
@@ -600,6 +629,20 @@ impl ArchiveMut {
                     .map(|p| Did::Step(p, call.elapsed()))
             }
         })();
+        // The cap on the writer's time spent on steps
+        // (`RebaseWhileWriting::rest_factor`).
+        let took = call.elapsed();
+        let rests = match &run {
+            Ok(Did::Step(p, _)) => p.backlog < least_before,
+            Ok(Did::Ran(_)) => true,
+            Err(_) => false,
+        };
+        let rest = if rests {
+            took.saturating_mul(limits.rest_factor)
+        } else {
+            Duration::ZERO
+        };
+        self.writing_rebase.rest_until = (!rest.is_zero()).then(|| Instant::now() + rest);
         let outcome = match &run {
             Ok(Did::Step(p, took)) => format!(
                 ",\"rebase\":\"step\",\"rebase_trigger\":\"{}\",\"rebase_step_bytes\":{},\
@@ -642,10 +685,27 @@ impl ArchiveMut {
                 )
             }
         };
+        let outcome = if run.is_ok() {
+            format!("{outcome},\"rebase_rest_ms\":{}", rest.as_millis())
+        } else {
+            outcome
+        };
         if let State::Writer(w) = &mut *self.db.state.borrow_mut() {
             w.write_stats_line(&outcome);
         }
         Some((trigger.name(), run.map(|_| ())))
+    }
+
+    /// How long until the next step of the rebase in progress may run, when
+    /// one is in progress and resting after a step
+    /// ([`RebaseWhileWriting::rest_factor`]); `None` otherwise. The
+    /// background [`Writer`](crate::writer::Writer) waits for a message no
+    /// longer than this, so an idle writer still takes the next step.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn rebase_step_wait(&self) -> Option<Duration> {
+        self.build.as_ref()?;
+        let until = self.writing_rebase.rest_until?;
+        Some(until.saturating_duration_since(Instant::now()))
     }
 
     /// One call of the rebase while writing (FORMAT-v6.md §10.6) with
@@ -671,6 +731,7 @@ impl ArchiveMut {
             limits,
             retry_at: None,
             skips: 0,
+            rest_until: None,
         };
     }
 

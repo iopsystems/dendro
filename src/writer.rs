@@ -2519,18 +2519,23 @@ fn writer_loop(
         // counted in `rebases_skipped`, never as a dropped tick. A step copies
         // at most `step_bytes` of segments and stops at its deadline; the
         // index, full sync, rename and directory sync after the final step's
-        // copy have none. If that directory sync
-        // fails, later appends re-sync the directory and fail while it fails,
-        // and those ticks are dropped, as after any rebase.
+        // copy have none. After a step whose pause took t, no step runs for
+        // `rest_factor` x t, so steps take at most about a quarter of the
+        // writer's time. If that directory sync fails, later appends re-sync
+        // the directory and fail while it fails, and those ticks are dropped,
+        // as after any rebase.
         if let Some((trigger, Err(e))) = db.rebase_while_writing_if_due() {
             warn!("the rebase while writing ({trigger}) failed: {e}");
         }
         // `recv_timeout`, not `recv`: a writer with nothing to do still has to
         // wake to beat and to run a due full sync.
+        // An incremental rebase resting between steps wakes the writer when
+        // its rest ends.
         let waited = rx.recv_timeout(
             checkpoint_every
                 .saturating_sub(last_checkpoint.elapsed())
-                .min(heartbeat_every.saturating_sub(last_beat.elapsed())),
+                .min(heartbeat_every.saturating_sub(last_beat.elapsed()))
+                .min(db.rebase_step_wait().unwrap_or(Duration::MAX)),
         );
         if last_beat.elapsed() >= heartbeat_every {
             // Best-effort, like the checkpoint: a missed beat is one a reader

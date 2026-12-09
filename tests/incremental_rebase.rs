@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use dendro::archive::{
     Archive, ArchiveMut, Faults, RebaseWhileWriting, SegmentMeta, SourceMeta, WalRow,
@@ -53,22 +54,26 @@ fn names(dir: &Path) -> Vec<String> {
     v
 }
 
-/// Limits under which the trigger always holds, with `STEP` per step.
+/// Limits under which the trigger always holds, with `STEP` per step and
+/// no rest between steps.
 fn always() -> RebaseWhileWriting {
     RebaseWhileWriting {
         min_apparent: 0,
         live_factor: 0,
         step_bytes: STEP,
+        rest_factor: 0,
         ..RebaseWhileWriting::default()
     }
 }
 
-/// Limits under which no rebase starts; one in progress still steps.
+/// Limits under which no rebase starts; one in progress still steps, with
+/// no rest between steps.
 fn never() -> RebaseWhileWriting {
     RebaseWhileWriting {
         min_apparent: u64::MAX,
         min_unpunched: u64::MAX,
         step_bytes: STEP,
+        rest_factor: 0,
         ..RebaseWhileWriting::default()
     }
 }
@@ -590,4 +595,128 @@ fn answer_or_evicted(got: dendro::Result<Option<Vec<u8>>>, want: &[u8]) -> bool 
         Err(Error::Evicted { .. }) => true,
         Err(e) => panic!("a read across a rebase must be its view's answer or Evicted: {e}"),
     }
+}
+
+/// §10.6, the cap on the writer's time spent on steps: after a step or
+/// final step whose pause took t, no step runs for `rest_factor` × t. At
+/// the default 3, a rebase driven by a caller that asks for a step as
+/// often as it can spends at most about a quarter of the elapsed time in
+/// steps, and still finishes.
+///
+/// Mutation: `rest` always `Duration::ZERO` in
+/// `rebase_while_writing_if_due`. The call right after a step then runs
+/// another, and the share is close to 1.
+#[test]
+fn steps_take_at_most_about_a_quarter_of_the_writer_s_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let m = fixture(&mut db);
+    let limits = RebaseWhileWriting {
+        rest_factor: 3,
+        ..always()
+    };
+    assert_eq!(limits.rest_factor, RebaseWhileWriting::default().rest_factor);
+    let before = db.file_uuid();
+    let start = Instant::now();
+    let mut busy = Duration::ZERO;
+    let mut steps = 0;
+    // Up to the start of the first step after the rename (the trigger
+    // holds again), so the final step's rest is counted too.
+    let total = loop {
+        assert!(start.elapsed() < Duration::from_secs(60), "never finished");
+        let call = Instant::now();
+        let renamed = db.file_uuid() != before;
+        match db.rebase_while_writing_step(limits) {
+            Some(Ok(())) if renamed => break call - start,
+            Some(Ok(())) => {
+                busy += call.elapsed();
+                steps += 1;
+                assert!(
+                    db.rebase_while_writing_step(limits).is_none(),
+                    "step {steps}: the next step ran without a rest"
+                );
+            }
+            Some(Err(e)) => panic!("a step failed: {e}"),
+            None => std::thread::sleep(Duration::from_micros(200)),
+        }
+    };
+    let share = busy.as_secs_f64() / total.as_secs_f64();
+    assert!(steps > 4, "{steps} steps");
+    assert!(
+        share <= 0.3,
+        "{steps} steps took {busy:?} of {total:?}: {share:.2}"
+    );
+    drop(db);
+    check(&path, &m);
+}
+
+/// §10.6: a step that leaves its rebase more to copy than the smallest
+/// backlog so far does not rest, so a recording that seals segments faster
+/// than rested steps copy them still gets its rebase finished.
+///
+/// Mutation: `rests` true for every step in `rebase_while_writing_if_due`.
+/// The call right after the step that did not lower the backlog then
+/// returns `None`.
+#[test]
+fn a_step_that_does_not_lower_the_backlog_does_not_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let m = fixture(&mut db);
+    let limits = RebaseWhileWriting {
+        rest_factor: 100,
+        ..always()
+    };
+    step(&mut db, limits);
+    assert!(
+        db.rebase_while_writing_step(limits).is_none(),
+        "a step that lowered the backlog rests"
+    );
+    // Four steps' worth of new segments, on another stream, while it rests.
+    for seq in 1..=8u64 {
+        let ts = 1_000 + seq as i64;
+        db.insert_wal_rows(
+            m.id,
+            &[WalRow {
+                stream: "t".to_string(),
+                ..row(ts)
+            }],
+        )
+        .unwrap();
+        db.insert_segment(
+            m.id,
+            "t",
+            seq,
+            &SegmentMeta {
+                rows: 1,
+                first_ts: ts,
+                last_ts: ts,
+            },
+            &seg_bytes(seq),
+        )
+        .unwrap();
+    }
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(60), "the rest never ended");
+        match db.rebase_while_writing_step(limits) {
+            Some(Ok(())) => break,
+            Some(Err(e)) => panic!("a step failed: {e}"),
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    // That step left more than the first one did.
+    assert!(
+        matches!(db.rebase_while_writing_step(limits), Some(Ok(()))),
+        "a step that did not lower the backlog rested"
+    );
+    while db.space_stats().unwrap().rebase_copy_bytes.is_some() {
+        step(&mut db, always());
+    }
+    let r = Archive::open(&path).unwrap();
+    assert_eq!(r.read_segment_meta(m.id, "t").unwrap().len(), 8);
+    drop(r);
+    drop(db);
+    check(&path, &m);
 }
