@@ -1,0 +1,81 @@
+# Crash replay: one job per filesystem, each on its own host. Each job
+# builds replayprobe from the tarball {SRC} (the commit under test with this
+# directory copied in, made by submit.sh), xfstests' replay-log at
+# {XFSTESTS}, and dendro 0.8.3's old-format-helper, then runs run.sh.
+name = "dendro-crash-replay-{LABEL}"
+
+[params]
+SRC = "cr-src.tgz"
+LABEL = "main"
+WORKLOADS = "append evict rebase kill convert"
+TICKS = "200"
+SAMPLE = "100"
+XFSTESTS = "71641219a506ac62bfa231592394265ca812670e"
+
+[[jobs]]
+name = "ext4"
+tags = ["ec2-c7i-xlarge"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the source"
+name = "{SRC}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "build and run on ext4"
+run = '''
+set +e
+export HOME=/root FS=ext4
+mkdir -p /tmp/job/src /tmp/job/bin /tmp/job/out
+echo 1 > /tmp/job/out/status
+tar --warning=no-unknown-keyword -xzf src.tgz -C /tmp/job/src || { echo UNTAR FAILED; exit 0; }
+bash /tmp/job/src/docs/journal/2026-12-09-crash-replay/job.sh "{XFSTESTS}" "{WORKLOADS}" "{TICKS}" "{SAMPLE}"
+cd /tmp/job/out && tar -czf /tmp/job/out-{LABEL}-$FS.tgz .
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+label = "upload results"
+path = "/tmp/job/out-{LABEL}-ext4.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "re-raise the run's status"
+run = 'rc=$(cat /tmp/job/out/status); echo "run exited $rc"; exit "$rc"'
+
+[[jobs]]
+name = "xfs"
+tags = ["ec2-c7i-xlarge"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the source"
+name = "{SRC}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "build and run on xfs"
+run = '''
+set +e
+export HOME=/root FS=xfs
+mkdir -p /tmp/job/src /tmp/job/bin /tmp/job/out
+echo 1 > /tmp/job/out/status
+tar --warning=no-unknown-keyword -xzf src.tgz -C /tmp/job/src || { echo UNTAR FAILED; exit 0; }
+bash /tmp/job/src/docs/journal/2026-12-09-crash-replay/job.sh "{XFSTESTS}" "{WORKLOADS}" "{TICKS}" "{SAMPLE}"
+cd /tmp/job/out && tar -czf /tmp/job/out-{LABEL}-$FS.tgz .
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+label = "upload results"
+path = "/tmp/job/out-{LABEL}-xfs.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "re-raise the run's status"
+run = 'rc=$(cat /tmp/job/out/status); echo "run exited $rc"; exit "$rc"'
