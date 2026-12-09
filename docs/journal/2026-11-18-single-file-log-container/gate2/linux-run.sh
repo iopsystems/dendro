@@ -246,9 +246,11 @@ i4)
   "$BIN/gate2bench" fingerprint v5a1=$MNT/v5a1.dendro v6i=$MNT/inplace.dendro
   rm -f $MNT/inplace.dendro*
   # Correctness 2: the same answers.
-  oomfirst "$BIN/gate2query-v5" answers $MNT/v5a1.dendro > "$OUT/answers-v5.txt"
-  oomfirst "$BIN/gate2query-v6" answers $MNT/v6c.dendro > "$OUT/answers-v6.txt"
-  echo "RESULT crit=answers queries=$(wc -l < "$OUT/answers-v5.txt") equal=$(cmp -s "$OUT/answers-v5.txt" "$OUT/answers-v6.txt" && echo true || echo false)"
+  oomfirst "$BIN/gate2query-v5" answers $MNT/v5a1.dendro > "$OUT/answers-v5.txt"; rc5=$?
+  oomfirst "$BIN/gate2query-v6" answers $MNT/v6c.dendro > "$OUT/answers-v6.txt"; rc6=$?
+  # complete=false when either process did not finish (killed, or an error):
+  # the answers compared are then only those both printed before it stopped.
+  echo "RESULT crit=answers queries=$(wc -l < "$OUT/answers-v5.txt") equal=$(cmp -s "$OUT/answers-v5.txt" "$OUT/answers-v6.txt" && echo true || echo false) rc5=$rc5 rc6=$rc6 complete=$([ $rc5 = 0 ] && [ $rc6 = 0 ] && echo true || echo false)"
   "$BIN/gate2query-v6" list $MNT/v6c.dendro > "$OUT/queries.txt"
   # S1 on I4.
   "$BIN/gate2bench" stat $A | sed 's/crit=space/crit=S1/'

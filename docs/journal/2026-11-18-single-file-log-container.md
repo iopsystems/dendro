@@ -1584,10 +1584,11 @@ T, placebo) is applied by `analyze.py`; W3, S1 on I2, S2 and S3 by
   both. The fixes change only how a copy writes its index and what a close
   writes after a session that appended nothing. Neither is on the path of
   a tick or a seal; the first also applies to the copy every rebase makes,
-  and I2's rebase at close ran without it (the 3.06 MB gap in S1 on I2).
-  The branch's later library change, e4f8b44 (the copy flag on `serialize`
-  and on `open_bytes`, both in memory, and the close after a torn tail), is
-  on none of the measured paths.
+  and I2's rebase at close ran without it (S1 on I2). The branch's later
+  library change, e4f8b44, sets the copy flag on `serialize` and on
+  `open_bytes`, both in memory and on no measured path, and adds a
+  condition evaluated at every close that changes what it writes only
+  after a failed write, which no run had.
 
 **Defects found and fixed.**
 
@@ -1665,13 +1666,22 @@ T, placebo) is applied by `analyze.py`; W3, S1 on I2, S2 and S3 by
   memory in the `/cgroups` section, at the same query, on the 7.6 GiB
   hosts: the `answers` check stopped after 350 of the queries in each
   format, and every Q1 process after the 12th section. Q1's total and Q2
-  were therefore not measured on that input (see I4). The kernel's OOM
-  killer sometimes chose the SystemsLab agent instead of the query
-  process, and the server then lost the job and ran it again from the
-  start: ext4 sets 1 and 2 were lost twice each and cancelled
-  (01a25916-4112-7168-6886-104422a54511,
-  01a25916-41b3-7171-4c7d-5fa5371212e3). dcd5935 runs the query binaries
-  with `oom_score_adj` 1000, and ext4 sets 1 and 2 were run again with it.
+  were therefore not measured on that input (see I4). The `answers` line
+  of these runs reports `equal=true` for the 350 answers both processes
+  printed before they stopped; the harness now also records each
+  process's exit status and `complete=`.
+- The server lost the host of several I4 jobs and ran them again from the
+  start: ext4 set 1 (01a25916-4112-7168-6886-104422a54511) after reaching
+  cold R5, and again later; ext4 set 2 (01a25916-41b3-7171-4c7d-5fa5371212e3) twice
+  at the `answers` step. Those two were cancelled. Guessing that the OOM
+  killer had chosen the SystemsLab agent, dcd5935 runs the query binaries
+  with `oom_score_adj` 1000, and both sets were submitted again with it
+  (ext4 set 1 01a25977-6b45-717b-8231-e04716876334, ext4 set 2
+  01a2596e-7216-713e-db87-b5fbb40bf8bd). The second lost its host too,
+  during cold R1, with no query process running, so the cause of the
+  losses is not known. Every `RESULT` line a run prints reaches the job
+  log as it is printed, so a lost run's results up to the loss are kept;
+  ext4 set 2's I4 figures come from that log of its run 0.
 
 #### W1 and W2 (I1)
 
@@ -1753,7 +1763,7 @@ would fit SQLite writing `-wal` over blocks it wrote before. The overwrite
 cost was the same on hosts where v5 was fast and where it was slow. It is
 not v6's sync marker or its preallocation: in `i1diag` (experiment
 01a2580f-4d1f-717a-cf0b-a43e22b11987, ext4, 8 trials) the arms without
-them ran at 9.8 to 10.6 ms, and `v6a` at 8.9 to 10.5 ms.
+them ran at 9.8 to 10.6 ms, and `v6a` at 9.0 to 10.5 ms.
 
 For v6 to commit at the overwrite cost, a commit would have to write into
 blocks already written and already inside the file's size, so the file
@@ -1774,14 +1784,15 @@ Per trial, averaged over 15 trials (45 for v5):
 | xfs | v5 | 5.0 / 7.0 | 2.2 / 3.8 | 7.1 | 44 to 47 |
 | xfs | v6 | 11.0 / 1.0 | 6.0 / 0.0 | 17.0 | 27 to 32 |
 
-"Elsewhere" is tick iterations and the iterations of the `sync` barrier
-that follows each seal (`other`): for v5 in about equal numbers, for v6
-almost all in tick iterations; a heartbeat ran
-in a seal iteration at most twice a trial. The explanation holds in its
+"Elsewhere" is tick, seal and `other` iterations (`other` is the `sync`
+barrier that follows each seal). v5's heartbeats elsewhere ran in tick
+and `other` iterations in about equal numbers, and in a seal iteration at
+most twice a trial; v6's ran in tick and seal iterations (per trial, ext4
+1.5 and 0.3, xfs 0.5 and 0.5) and never in `other`. The explanation holds in its
 cause and is incomplete in where the work lands. A deadline that passes
 while the writer is busy is taken at the top of the next iteration, and
 that iteration is a timer iteration only if no message is waiting. v5 is
-busy for 45 to 50 s of each 60 s trial (its seals take 250 to 320 ms
+busy for 44 to 50 s of each 60 s trial (its seals take 250 to 320 ms
 each, with the ticks queued behind them), so a message is usually
 waiting; v6 is busy for 27 to 34 s, so it usually is not. The criterion
 sums the timer iterations, which hold about 40% of v5's timer work and
@@ -1895,8 +1906,14 @@ v5):
 The arms stop 2 minutes apart, so the last one holds up to 6 minutes more
 recording than the first; in set 1 `v6a` was stopped last and still was
 the smallest. `v6a`'s apparent size is about 3.06 MB above its allocated
-size: these runs are at e2be0d5, whose rebase copy wrote an `Index` part
-way, the S1 defect fixed above.
+size. These runs are at e2be0d5, whose rebase copy wrote an `Index` part
+way, the S1 defect fixed above. Inferred from sizes, not measured record
+by record: the copy commits in batches of up to 64 MiB, so a copy of
+about 167 MB passed the cadence after two or three commits and wrote two
+or three part-way `Index` records of about 1.1 MB, which their whole
+blocks being punched would account for; the close line reports
+3,031,040 punched bytes. The rebase at close was not run again after the
+fix.
 
 **S2: pass** on ext4 and xfs, all five conditions, at every sample from
 30 minutes to 4 hours (22 or 23 samples per run), in all three sets:
@@ -1970,7 +1987,8 @@ each rebase, 56 to 88 MB at the next sample 10 minutes later, then lower
 until the next rebase. Which samples fall at 2 h and 4 h decides the
 result. In xfs set 4 the sample nearest 2 h is the one written at the
 rebase itself (120.2 min, 32 MiB), which gives +47%; in xfs set 5 the
-4-hour sample is late in a cycle with less live data (26.3 MB), which
+4-hour sample is late in a cycle with less live data (L 23.4 MB,
+allocated 26.3 MB), which
 gives -55%. In ext4 set 5 both samples are late in their cycles (60 and
 50 minutes after a rebase); allocated minus L was 1.6 MB at 2 h and
 11.3 MB at 4 h, a difference inside one preallocation chunk, which gives
@@ -2008,11 +2026,11 @@ PLACEBO
 **Failed criteria and their causes.**
 
 - W1 timer sum fails by 2.3x to 2.9x in every set; listed as a defect in
-  v6. Cause: the criterion sums the iterations that run only timer work.
-  v5, busy for 44 to 50 s of each 60 s trial, runs about 60% of its timer
-  work in tick iterations and in the `sync` iterations after seals, which
-  the criterion does not count; v6, busy for 27 to 34 s, runs about 90% of
-  it in timer iterations. Per timer iteration the formats cost about the
+  v6. Cause in v6: its writer is idle for 26 to 33 s of each 60 s trial,
+  so 15.7 to 17.0 timer iterations per trial run on their own (v5: 7.1),
+  and they hold about 90% of its timer work; the criterion sums only those
+  iterations. v5, busy for 44 to 50 s, runs about 60% of its timer work in
+  tick, seal and `other` iterations, which the criterion does not count. Per timer iteration the formats cost about the
   same (7.8 and 8.4 ms). The criterion as defined does not measure the
   cost of the timer work. Whether it is replaced (busy time per trial, or
   the timer work timed wherever it runs) is for the owner.
@@ -2027,6 +2045,16 @@ PLACEBO
 - S3 growth passes only under the rule. Its failures come from where the
   2-hour and 4-hour samples fall in the rebase cycle and in the 16 MiB
   preallocation, not from growth (see S3).
+
+**Found by review, listed for the owner, not fixed.** A handle that runs
+`ArchiveMut::rebase` and then closes with nothing appended writes a second
+`Index` and `Closed`; the rebase's `Index` becomes dead and its whole
+blocks are punched, so the finished file has a hole of about one `Index`
+(reproduced by the reviewer on APFS: 1.36 MB for a 1.36 MB `Index`). The
+rebase at close does not do this: its copy has no `Index` until the close
+writes one. Avoiding it means a close that writes only `Closed` after an
+`Index` that already covers the log, a change to FORMAT-v6 §4.4. No Gate 2
+criterion measures this path.
 
 **Reported for the owner, not a gate.** The rebase at close of a 24-hour
 recording (about 1,000 MB live by linear extrapolation from I2) is at the
@@ -2087,10 +2115,10 @@ after two fixes to the library. Gate 2 ran on 2026-12-09 on ext4 and xfs
 (APFS not gated; see "Gate 2 results"), after two more fixes to the
 library (a hole in every copy, and a close that rewrote an unchanged
 closed file). Every criterion passed except W1's timer sum, which failed
-on both filesystems because the criterion counts only the timer work
-that runs in iterations of its own, which is where v6 runs most of it and
-v5 does not; W1's tick
-median and S3's growth passed only under the reproduction rule.
+on both filesystems and is listed as a defect in v6: v6's writer, idle
+for about half of each trial, runs most of its timer work in iterations
+of its own, the only ones the criterion counts, and v5 does not. W1's
+tick median and S3's growth passed only under the reproduction rule.
 I4OUTCOME Gate 2's verdict waits for the owner on: the W1 timer-sum
 criterion; the per-tick extending-sync cost behind the tick median, whose
 fix is a change to FORMAT-v6 §8.1; and the rebase at close of a 24-hour

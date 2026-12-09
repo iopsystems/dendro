@@ -174,7 +174,8 @@ def main():
     for r in by.get("equiv", []):
         print(f"correctness 1: {r['a']} vs {r['b']} lines={r['lines_a']}/{r['lines_b']} equal={r['equal']}")
     for r in by.get("answers", []):
-        print(f"correctness 2: queries={r['queries']} equal={r['equal']}")
+        done = r.get("complete", "unknown (no exit status recorded)")
+        print(f"correctness 2: queries={r['queries']} equal={r['equal']} complete={done}")
     s1 = {r["arm"]: r for r in by.get("S1", [])}
     if "v6c" in s1:
         v5 = [int(s1[a]["alloc"]) for a in sorted(s1) if a.startswith("v5")]
