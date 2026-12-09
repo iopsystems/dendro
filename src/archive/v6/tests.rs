@@ -3074,7 +3074,8 @@ fn commits_inside_the_extended_range_leave_the_file_length_unchanged() {
     let mut w = one_stream(&path, Faults::none());
     let len = file_len(&path);
     assert!(len > w.end(), "the file is longer than its log");
-    assert_eq!(len % super::space::EXTEND_CHUNK, 0, "{len}");
+    // A multiple of the chunk plus the handle's offset, below a block.
+    assert!(len % super::space::EXTEND_CHUNK < 4096, "{len}");
     for ts in 0..200 {
         let before = w.end();
         w.commit(&[rows(1, 1, &[ts])]).unwrap();
@@ -3107,7 +3108,9 @@ fn an_append_past_the_length_extends_to_the_next_chunk() {
         }],
     }])
     .unwrap();
-    assert_eq!(file_len(&path), w.end().div_ceil(chunk) * chunk);
+    let next = w.end().div_ceil(chunk) * chunk;
+    let len = file_len(&path);
+    assert!(next < len && len < next + 4096, "{len} {next}");
 }
 
 // §10.1, §4.2 step 6: every `Index` moves the file's length after its bytes
@@ -3297,4 +3300,34 @@ fn a_killed_writers_bytes_past_the_log_are_not_part_of_it() {
             "{past:?}"
         );
     }
+}
+
+// §8.1, §10.1: a writer's open that has dead records to punch, on a file
+// that ends at its log (so its truncate does not move the length), moves
+// the length before it punches.
+#[test]
+fn an_open_that_punches_without_truncating_moves_the_length_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let faults = ends_at_log();
+    let mut w = one_stream(&path, faults.clone());
+    w.stop_punching();
+    // Commits whose content is dead once an index follows: a source's
+    // labels, set again and again.
+    for i in 0..64 {
+        w.commit::<Vec<u8>>(&[Op::SetLabels {
+            source_id: 1,
+            labels: BTreeMap::from([("host".into(), format!("{i}{}", "x".repeat(8192)))]),
+        }])
+        .unwrap();
+    }
+    w.write_index().unwrap();
+    let end = w.end();
+    drop(w);
+    assert_eq!(file_len(&path), end, "the file ends at its log");
+    let w = LogWriter::open(&path, Faults::none()).unwrap();
+    assert_eq!(w.end(), end);
+    assert!(file_len(&path) > end, "the open moved the length");
+    let st = w.space_report().unwrap().2.unwrap();
+    assert!(st.punched_bytes > 0, "{st:?}");
 }

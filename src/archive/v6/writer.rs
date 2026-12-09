@@ -345,6 +345,13 @@ pub(crate) struct LogWriter {
     /// open and refresh take an unchanged length to mean that nothing was
     /// punched (§4.2 step 6, §12.1).
     punch_held: bool,
+    /// This handle's offset, a multiple of 8 below one block, added to the
+    /// lengths it extends to (§10.1). A handle starts from the length its
+    /// predecessor's close left, so without it two writers in a row would
+    /// extend to the same lengths, and a reader that read one of the first
+    /// writer's would take the second's for no change. 0 until the first
+    /// extension draws it.
+    len_salt: u64,
 }
 
 /// How often a writer with `DENDRO_SPACE_STATS=1` appends a line.
@@ -529,6 +536,7 @@ impl LogWriter {
             stats_out: None,
             max_len: 0,
             punch_held: false,
+            len_salt: 0,
         }
     }
 
@@ -669,6 +677,7 @@ impl LogWriter {
                 stats_out: None,
                 max_len: 0,
                 punch_held: false,
+                len_salt: 0,
             };
             if let Err(e) = w.media.write_at(&w.faults, &head, 0) {
                 // A crash fault refuses the removal, as a kill would.
@@ -1045,13 +1054,10 @@ impl LogWriter {
             }
             let len = w.media.len_now().map_err(io(path, "stat"))?;
             w.max_len = len;
-            // Until the length moves, a punch could go unseen by a reader
-            // that read this length (§10.1); the truncate moves it.
-            w.punch_held = w.extends_ahead();
-            if len > w.end {
+            let truncated = len > w.end;
+            if truncated {
                 // Syncs after truncating.
                 w.truncate_tail()?;
-                w.punch_held = false;
             } else {
                 // The previous writer may have been killed between a
                 // commit's write and its sync. A reader takes every record
@@ -1082,6 +1088,9 @@ impl LogWriter {
             // stale rebase file.
             w.rebuild_space()?;
             w.release_stale_preallocation();
+            // Until the length moves, a punch could go unseen by a reader
+            // that read this length (§10.1); the truncate moved it.
+            w.punch_held = w.extends_ahead() && !truncated;
             if w.punch_held
                 && w.space
                     .as_ref()
@@ -1130,6 +1139,7 @@ impl LogWriter {
             stats_out: None,
             max_len: 0,
             punch_held: false,
+            len_salt: 0,
         }
     }
 
@@ -1393,9 +1403,18 @@ impl LogWriter {
         } else if !forced {
             return;
         }
+        if self.len_salt == 0 {
+            self.len_salt = self.faults.len_salt().unwrap_or_else(|| {
+                let r = random_bytes::<2>()
+                    .map(u16::from_le_bytes)
+                    .unwrap_or_else(|_| now_ns() as u16);
+                (u64::from(r) % 511 + 1) * 8
+            });
+        }
         let target = need
             .div_ceil(space::EXTEND_CHUNK)
             .saturating_mul(space::EXTEND_CHUNK)
+            .saturating_add(self.len_salt)
             .max(self.max_len.saturating_add(sp.block));
         let from = need.max(len0);
         match sys::write_zeros(f, &self.faults, from, target) {
