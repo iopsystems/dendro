@@ -31,6 +31,9 @@ pub(crate) enum FaultPoint {
     Allocate,
     /// Punching a hole (§10.3). Not counted, for the same reason.
     Punch,
+    /// Growing the file's length without writing, when the zeros of §10.1
+    /// could not be written. Not counted, for the same reason.
+    Resize,
 }
 
 #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
@@ -110,6 +113,13 @@ mod imp {
         /// Fail every preallocation, zero write and release of
         /// preallocated blocks (`FaultPoint::Allocate`).
         fail_allocate: bool,
+        /// Fail every growth of the length without writing
+        /// (`FaultPoint::Resize`).
+        fail_resize: bool,
+        /// Fail every `FaultPoint::Allocate` and `FaultPoint::Resize` call
+        /// until a punch, as on a volume with no free block, where a punch
+        /// is what frees one (APFS).
+        volume_full: bool,
         /// Fail this counted call of the next rebase, counted from its start
         /// (1 is its first).
         rebase_fault: Option<u64>,
@@ -149,6 +159,8 @@ mod imp {
                 no_extend: false,
                 len_salt: None,
                 fail_allocate: false,
+                fail_resize: false,
+                volume_full: false,
                 rebase_fault: None,
                 rebase_armed: None,
                 dir_sync_errno: None,
@@ -278,6 +290,20 @@ mod imp {
             self.0.lock().expect("fault state").fail_allocate = fail;
         }
 
+        /// Fail every `FaultPoint::Resize` call from now on (`false` lets
+        /// them through again).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn set_fail_resize(&self, fail: bool) {
+            self.0.lock().expect("fault state").fail_resize = fail;
+        }
+
+        /// Fail every `FaultPoint::Allocate` and `FaultPoint::Resize` call
+        /// until the next punch (`false` ends it at once).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn set_volume_full(&self, full: bool) {
+            self.0.lock().expect("fault state").volume_full = full;
+        }
+
         /// Fail the `n`th counted call of the next rebase (1 is its first).
         pub(crate) fn fail_in_next_rebase(&self, n: u64) {
             self.0.lock().expect("fault state").rebase_fault = Some(n);
@@ -321,8 +347,15 @@ mod imp {
         /// Ask before a call. `Err` means the call must not happen.
         pub(crate) fn check(&self, point: FaultPoint) -> io::Result<Allow> {
             let mut s = self.0.lock().expect("fault state");
-            if s.crashed || (point == FaultPoint::Allocate && s.fail_allocate) {
+            if s.crashed
+                || (point == FaultPoint::Allocate && s.fail_allocate)
+                || (point == FaultPoint::Resize && s.fail_resize)
+                || (s.volume_full && matches!(point, FaultPoint::Allocate | FaultPoint::Resize))
+            {
                 return Err(injected(point));
+            }
+            if point == FaultPoint::Punch {
+                s.volume_full = false;
             }
             if !point.counted() {
                 return Ok(Allow::All);

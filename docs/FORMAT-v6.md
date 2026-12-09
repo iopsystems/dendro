@@ -1169,8 +1169,9 @@ with the same number of indexes since.
 before its sync, the writer writes zeros past the end of the file (at
 least one block) when the index did not itself cross the length. The
 writer punches nothing (§10.3) after an index until the length has moved
-after it; if that write fails, punching waits for the next index or
-crossing. A reader's open (§4.2 step 6) and refresh (§12.1) take an
+after it; if that write fails, the length still moves where it can (see
+"A full volume" below), and otherwise punching waits for the next index
+or crossing. A reader's open (§4.2 step 6) and refresh (§12.1) take an
 unchanged length to mean that nothing was punched under them; on a file
 that grows only at an extension, this rule is what makes that true. A
 writer's open that has records to punch (§8.1) moves the length first,
@@ -1195,6 +1196,24 @@ starts keeping zeros ahead of its log once it is renamed over the path.
 A zero write that fails (`ENOSPC`, an I/O error) is counted and fails
 nothing: the record is written and synced as an extending append, and the
 next crossing tries again.
+
+**A full volume.** When the zeros that would move the length after an
+index cannot be written, the writer moves the length to the same target
+with a growing `ftruncate`, which leaves a hole and allocates no data
+block. If that fails too, it punches the whole blocks of zeros after the
+log, which read as zeros before and after the punch, and grows the file
+again. That punch covers only zeros past the end of the log, which a
+reader reads as zeros whether or not they are punched, so it needs no
+move of the length first (§4.2 step 6, §12.1). On a full APFS volume a growing and a shrinking `ftruncate` both
+fail with `ENOSPC` and a punch succeeds (measured on a disk image). The
+length then moves past every length the handle has had, as with zeros,
+and the punch of dead records runs, so retention frees space on a full
+volume. Commits written into the hole allocate their blocks, and their
+syncs cost what an extending append's does, until an append crosses the
+length and zeros are written again. If neither the growth nor the punch
+succeeds, the writer punches no dead record until a later index or
+crossing moves the length. ext4 and xfs on a full volume were not
+measured.
 
 **Releasing preallocation.** At close, after the truncate, and at every
 writer open (§8.1), the writer releases blocks allocated past the end of
