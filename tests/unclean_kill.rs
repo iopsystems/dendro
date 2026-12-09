@@ -123,6 +123,34 @@ fn a_write_open_of_a_killed_archive_keeps_every_committed_row() {
     );
 }
 
+/// A killed writer leaves its file longer than its log: zeros it wrote
+/// ahead of the log so that a commit overwrites blocks inside the file
+/// (FORMAT-v6.md §10.1). A reader and an image in memory read the log
+/// through them; a writing session's close cuts the file to its log.
+#[test]
+fn a_killed_archive_is_longer_than_its_log_until_a_writer_closes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("killed.dendro");
+    write_then_kill(&path, 5, 3);
+    let bytes = std::fs::read(&path).unwrap();
+    let zeros = bytes.iter().rev().take_while(|&&b| b == 0).count();
+    assert!(zeros > 0, "zeros follow the log of a killed writer");
+    let want = vec!["1,2,3".to_string(), "4,5".to_string()];
+    assert_eq!(rows_of(&Archive::open(&path).unwrap()), want);
+    assert_eq!(rows_of(&Archive::open_bytes(bytes.clone()).unwrap()), want);
+
+    let db = ArchiveMut::open(&path).expect("a killed archive opens for writing");
+    drop(db);
+    let closed = std::fs::read(&path).unwrap();
+    assert_eq!(
+        closed.last(),
+        Some(&0x44),
+        "the file ends in the last record's end_sync"
+    );
+    assert!(closed.len() < bytes.len() - zeros + 4096);
+    assert_eq!(rows_of(&Archive::open(&path).unwrap()), want);
+}
+
 /// A copy of the archive file, which is what a `cp` of a live recording
 /// gets you, holds everything committed: there is no sidecar to leave
 /// behind.
