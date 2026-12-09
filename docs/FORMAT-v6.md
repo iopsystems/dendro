@@ -204,10 +204,12 @@ before the newest index may be punched (§10.3), so the file from the header
 forward is not a contiguous run of records, and nothing scans it from the
 start. Open finds the newest index from the end of the file (§4.2) and reads
 forward from it; the last record that reading reaches with consecutive
-numbers is the end of the log. Bytes after it are a torn write, ignored by
-every reader and removed by the next writer before its first append: it finds
-the end by §4.2, never by scanning from the start, and truncates the file
-there after taking the lock (§8.1). Nothing is repaired before a read.
+numbers is the end of the log. The file can be longer than its log: a live
+writer keeps zeros after it (§10.1). Bytes after the end of the log are
+those zeros, a torn write, or both. Every reader ignores them, and the next
+writer removes them before its first append: it finds the end by §4.2,
+never by scanning from the start, and truncates the file there after taking
+the lock (§8.1). Nothing is repaired before a read.
 
 **Only the final record's blobs need checking before its meta is used.** The
 writer issues each record's write only after the previous record's sync has
@@ -222,7 +224,8 @@ Every other blob is checked when it is read; a failure there is damage or
 eviction under the reader (§12.3), not the end of the log.
 
 **Reading while written.** A writer appends a record with one `pwrite` at the
-end. A reader may see any prefix of that write. It sees a partial record as
+end of the log, over the zeros it keeps there (§10.1). A reader may see any
+prefix of that write. It sees a partial record as
 invalid (its tail is absent or wrong) and stops before it.
 
 A reader can also see a whole record before the writer's sync of it returns.
@@ -243,14 +246,20 @@ waiting for the next commit. A marker is written only while the commit is
 still the last record: when an index follows the commit, the index serves.
 
 So a reader takes a commit with operations as synced when, read after
-the commit was framed, the file is longer than the commit and the record
-at the commit's offset is still the one framed (its `record_len` and
-`meta_crc` match). A reader that must see only synced commits (§12.1,
-§13) leaves out a last record that is a commit with operations and does
-not meet that test. The
-length is read after the frame because a length read before it can belong
-to a longer commit whose sync failed, which the writer has since truncated
-and replaced with a shorter commit whose sync has not returned. An image
+the commit was framed, the 4 bytes after the commit (the next record's
+`sync`) are in the file and not zero, and the record at the commit's
+offset is still the one framed (its `record_len` and `meta_crc` match). A
+file longer than the commit does not show this: zeros the writer keeps
+after the log (§10.1) follow every commit until a record is written over
+them. A reader that must see only synced commits (§12.1, §13) leaves out a
+last record that is a commit with operations and does not meet that test.
+The bytes after the commit are read after the frame because bytes read
+before it can belong to a longer commit whose sync failed, which the writer
+has since truncated and replaced with a shorter commit whose sync has not
+returned. A writer's bytes after the end of its log are zeros when it
+writes a record there: its open and a failed append's cleanup truncate
+anything else (§8.1, §2.4), and an extension writes zeros. So a non-zero
+`sync` after a commit was written after that commit's sync returned. An image
 in memory (§12.4) holds nothing back: no writer is syncing it, and a
 serialized image is a complete copy. Every v6 reader opens a file with
 markers, since a commit with no operations is valid. An in-memory archive
@@ -296,8 +305,9 @@ A marker written only when the writer goes idle would save the bytes while
 commits arrive back to back, but a publisher would then lag one commit, and
 `ArchiveMut`, which has no thread, would need a new call to write it.
 
-**Zeros.** A punched range reads as zeros (§10.3). `sync` is non-zero, so a
-punched range never reads as a record.
+**Zeros.** A punched range reads as zeros (§10.3), and so do the bytes a
+writer keeps after its log (§10.1). `sync` and `end_sync` are non-zero, so
+zeros never read as a record.
 
 ## 3. Commit records
 
@@ -467,7 +477,12 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
    reads for an 8-aligned `end_sync` whose record checks. The cost of that
    search is the size of the torn or in-progress record: after a crash, until
    the next writer truncates it, or while the writer is writing a large seal
-   batch.
+   batch. A live or killed writer's file ends in zeros (§10.1), so there
+   the tail check fails and the search runs over at most `EXTEND_CHUNK`
+   (8 MiB) of zeros, plus up to one block for each index since the last
+   crossing. It steps over a run of zeros by comparing 4 KiB blocks with
+   zeros: `end_sync`'s last byte is not zero, so no candidate ends inside
+   one. That costs a read of those bytes per open of a live archive.
 3. Take the newest index: the candidate itself if it is an `Index`, else
    the one its `index_offset` names. A record's index lies before it, so a
    candidate that names an offset before the end of the header record or
@@ -525,10 +540,12 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
    it differs, read the 40-byte head at E against the new length. The log
    ends at E when that head's `sync` matches and E plus its `record_len`
    is past L. Otherwise restart at step 2.
-   - Why the restart: a writer punches records below L only after it has
-     written a newer index past L (§10.2), so the file has grown. Records
-     punched before the search read them leave an older log that checks,
-     ends early and sets nothing aside.
+   - Why the restart: a writer punches records only after it has written
+     the index that made them dead (§10.2) and then moved the file's
+     length (§10.1). A punch after L was read therefore follows a move of
+     the length after L was read, and the length differs from L (but see
+     the residual cases). Records punched before the search read them
+     leave an older log that checks, ends early and sets nothing aside.
    - Why a head reaching past L ends the log: the record at E is the log's
      next record and reaches past L, so it was being written when L was
      read, or the writer truncated the file back to E after L was read and
@@ -558,8 +575,8 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
 again first. The error stands if the length is still the one read in
 step 2, or if the attempt before this one restarted on an equal error
 (the same variant and text). Otherwise restart at step 2. A punch under
-the open follows a newer index past that length (§10.2), so the file has
-grown, and what the attempt found may be what the punch left: an older
+the open follows a move of the length after a newer index (§10.1), so the
+length differs, and what the attempt found may be what the punch left: an older
 index this build cannot decode, now the newest that survives, or a record
 of the log half removed. The next attempt reads a length that holds the
 newer index, so it finds that index's log or its error. On a file a
@@ -678,6 +695,15 @@ log's: it stores an offset other than the one it sits at (step 3).
   that tail, writes an index, punches the records before it, and appends
   back to exactly L before the reader's step 6. The reader returns the
   older log.
+- For a reader only: the length returns to a value the reader read.
+  Within one writer's life a length, once left, does not come back
+  (§10.1). Across writers it can: the reader reads L from one writer, that
+  writer closes and truncates to its log (§4.4), or is killed and the next
+  writer's open truncates, and the next writer extends to exactly L,
+  writes an index and punches, all before the reader's step 6. The reader
+  returns the older log, and a later refresh can read zeros where the next
+  record was punched and keep its view (§12.1) until the length moves
+  again.
 
 **The bound on the search.** Two costs of one attempt, steps 2 to 6, are
 bounded.
@@ -753,9 +779,14 @@ dead one would leave a hole (this draft):
   no record when it closes; the file already ends with an `Index` and
   `Closed`.
 
-In both cases the close truncates the bytes of a commit that failed, if any
-are past the end of the log. A commit or sync marker appended after the
-last `Index` means the close writes a new `Index` and then `Closed`.
+A commit or sync marker appended after the last `Index` means the close
+writes a new `Index` and then `Closed`.
+
+In every case, including the two above, the close then truncates the file
+to the end of the log. That removes the zeros the writer kept after it
+(§10.1) and the bytes of a commit that failed, so a closed archive is
+exactly its log, and a handle that opened a closed file and added no
+record leaves it byte for byte as it was.
 
 A reader may treat the file as unchanging only while the last record is
 `Closed` with `finished = 1` (audit requirement 2), and must re-check the
@@ -952,14 +983,18 @@ A writing handle (`ArchiveMut`, a `Writer`) opens the archive read-write and
 takes `flock(LOCK_EX | LOCK_NB)` on that descriptor (unix), or `LockFileEx`
 exclusive on the one byte at offset `0x7fff_ffff_ffff_fffe` (Windows; a lock
 beyond the end of the file blocks no reader's reads). Then, and only then,
-it checks that it locked the file now at the path, then truncates a torn
-tail and writes. After truncating it syncs the file, rebuilds its
+it checks that it locked the file now at the path, then truncates the file
+to the end of its log (removing the zeros a killed writer kept after it,
+§10.1, and any torn write) and writes. After truncating it syncs the file, rebuilds its
 liveness state (§10.2) from the catalog, and punches every whole block
 between the header's block and the newest index that holds no byte of a
 record the newest index names, by `ref` (the blob's record) or by record
 offset (`LiveRecords`, `CallerRuns`, `Streams.carry` and `rows_from`),
 counting each named record from its head to its tail. Those blocks hold
-dead records a crashed writer had not punched yet. This build finds the
+dead records a crashed writer had not punched yet. When the open has such
+blocks to punch and its truncate did not move the file's length, it moves
+the length first (§10.1). Its first append writes the zeros ahead of the
+log again. This build finds the
 records by walking the file from the header: it frames each record, steps
 over holes with `SEEK_DATA` and, after bytes that do not frame, takes the
 next 8-aligned record that frames and is numbered above the last. It
@@ -1054,8 +1089,9 @@ lets it skip a CRC.
 
 ### 8.4 Windows (this draft)
 
-Windows keeps compiling and gets the lock above. It uses no preallocation
-and no hole punching; retention there is the rebase fallback (§10.6). No CI
+Windows keeps compiling and gets the lock above. It writes the zeros ahead
+of the log as other platforms do (§10.1), and uses no preallocation and no
+hole punching; retention there is the rebase fallback (§10.6). No CI
 runs Windows today (`.github/workflows/ci.yml`), and neither gate
 measures it.
 
@@ -1079,30 +1115,87 @@ of the archive.
 
 ## 10. Space
 
-### 10.1 Preallocation (owner, 2026-11-19)
+### 10.1 The zeros ahead of the log (owner, 2026-12-09), and preallocation
 
-Before an append that would cross the allocated end, the writer allocates the
-next 16 MiB without moving the end of file: `fallocate(FALLOC_FL_KEEP_SIZE)`
-on Linux, `fcntl(F_PREALLOCATE, F_ALLOCATEALL, F_PEOFPOSMODE)` on macOS. No
-xfs extent size hint. At close the writer releases the preallocated range
-past the end of file by punching from the end of file, rounded up to a
-block, to the allocated end (the same calls as §10.3), so a closed archive's
-allocated size is its data rounded up to a block. Criterion S1 checks it.
-Where `fallocate` is refused (`EOPNOTSUPP`), the
-writer appends without preallocating and counts it in `space_stats`.
+**A live writer keeps the file longer than its log.** When an append would
+end past the file's length, the writer writes the record and then zeros
+from the record's end to the next multiple of 8 MiB (`EXTEND_CHUNK`) past
+it, before the record's sync. Every later append until the next one that
+crosses the length writes over zeros already inside the file, so its sync
+commits no change of size. The writing handles that do this are a
+`Writer` and an `ArchiveMut` on a file. The bytes after the end of the log
+are zeros, or a torn write in them (§2.4); no reader takes them for a
+record.
 
-This build allocates up to the next multiple of 16 MiB of file offset past
-the append's end, so one append larger than a chunk allocates what it
-needs. It releases the range past the end of file differently, on every
-platform: APFS ignores `F_PUNCHHOLE` past the end of file (measured: the
-call returns 0 and `st_blocks` is unchanged), and ext4 ignores a punch at
-or past the file size, while a shrinking `ftruncate` frees the blocks past
-the new end, preallocated ones included. So the writer grows the file by
-one byte and cuts it back. A kill between the two leaves one zero byte
-after the last record, a torn tail (§2.4). It does the same at every
-writer open (§8.1), which frees what a killed writer preallocated: on
-macOS, `F_PEOFPOSMODE` allocates from the physical end of file, so each
-killed session would otherwise leave another 16 MiB allocated.
+Why: Gate 2's `i1sync` measurement (journal entry, "Gate 2 results" and
+"Commits at the overwrite cost") found that on ext4 and xfs an `O_DSYNC`
+write of one tick's 51,200 bytes cost about 2.2x and 1.8x an overwrite
+when it extended the file, and as much when it went into a
+`FALLOC_FL_KEEP_SIZE` preallocation or into extents `fallocate` had
+allocated inside the file's size, which the filesystem must convert to
+written through its journal. The zeros are therefore written with
+`pwrite`, not allocated. The cost is a second write of every byte of the
+log, and once per 8 MiB of log one commit whose sync also commits a change
+of size and the 8 MiB of zeros.
+
+**The length moves past every length the handle has seen.** An extension
+goes at least one block past the largest length the handle found at open
+or has made since. A failed append's truncate (§2.4) shrinks the file to
+the end of its log, and the next extension still goes past the length the
+file had before it. So within one handle's life a length, once left, does
+not come back.
+
+**Every `Index` moves the length.** After an index's bytes are written, and
+before its sync, the writer writes zeros past the end of the file (at
+least one block) when the index did not itself cross the length. The
+writer punches nothing (§10.3) after an index until the length has moved
+after it; if that write fails, punching waits for the next index or
+crossing. A reader's open (§4.2 step 6) and refresh (§12.1) take an
+unchanged length to mean that nothing was punched under them; on a file
+that grows only at an extension, this rule is what makes that true. A
+writer's open that has records to punch (§8.1) moves the length first,
+unless its truncate of the tail moved it.
+
+**Close truncates the file to its log** (§4.4), so a closed archive is
+exactly its log and its apparent size equals its data.
+
+**Which handles do not.** An archive in memory, and a copy that writes its
+index only at close (§4.3: a conversion's copy, `snapshot_into`,
+`serialize`, a rebase before its rename): nothing reads those while they
+are written, and writing every byte twice would slow them. Those
+preallocate instead: before an append that would cross the allocated end,
+the writer allocates up to the next multiple of 16 MiB of file offset past
+the append's end without moving the end of file:
+`fallocate(FALLOC_FL_KEEP_SIZE)` on Linux, `fcntl(F_PREALLOCATE,
+F_ALLOCATEALL, F_PEOFPOSMODE)` on macOS (owner, 2026-11-19). No xfs extent
+size hint. Where `fallocate` is refused (`EOPNOTSUPP`), the writer appends
+without preallocating and counts it in `space_stats`. A rebase's copy
+starts keeping zeros ahead of its log once it is renamed over the path.
+
+A zero write that fails (`ENOSPC`, an I/O error) is counted and fails
+nothing: the record is written and synced as an extending append, and the
+next crossing tries again.
+
+**Releasing preallocation.** At close, after the truncate, and at every
+writer open (§8.1), the writer releases blocks allocated past the end of
+file: those of a copy's preallocation, including one a killed copy or a
+killed writer left. APFS ignores `F_PUNCHHOLE` past the end of
+file (measured: the call returns 0 and `st_blocks` is unchanged), and ext4
+ignores a punch at or past the file size, while a shrinking `ftruncate`
+frees the blocks past the new end, preallocated ones included. So the
+writer grows the file by one byte and cuts it back. A kill between the two
+leaves one zero byte after the last record, a torn tail (§2.4). On macOS,
+`F_PEOFPOSMODE` allocates from the physical end of file, so each killed
+session would otherwise leave another 16 MiB allocated. Criterion S1
+checks that a closed archive's allocated size is its data rounded up to a
+block.
+
+**Platforms.** The zeros are written the same way on Linux, macOS and
+Windows. Whether a commit that extends the file costs more than one that
+overwrites on APFS was not measured beyond a smoke run on a laptop, which
+the owner does not gate on (2026-12-08): 300 ticks per arm, medians 0.81
+to 0.88 ms with the change and 0.88 to 1.03 ms without, two trials each,
+which shows no effect at that resolution. Windows is not measured (§8.4).
 
 ### 10.2 Dead records
 
@@ -1175,8 +1268,9 @@ triggers it is `tests/space.rs`,
 ### 10.5 Apparent size
 
 Punching frees blocks, not file length. A live or crashed archive's
-`st_size` grows with every byte ever appended, and a
-copy without sparse support copies the holes as zeros. Rebasing (§10.6)
+`st_size` grows with every byte ever appended, plus up to 8 MiB of zeros
+after the log (§10.1), and a copy without sparse support copies the holes
+as zeros. A closed archive has no zeros after its log (§4.4). Rebasing (§10.6)
 gives the dense file wherever that matters.
 
 ### 10.6 Rebase: the dense rewrite
@@ -1210,7 +1304,9 @@ A kill at any step leaves `<path>` valid: the old file until the rename, the
 new one after. The writer holds the new file's lock from step 1, so no other
 writer can open the new file before this one releases it.
 
-When it runs:
+When it runs (in these triggers "apparent size" is the length of the log:
+the zeros a live writer keeps after it, §10.1, are neither live nor dead,
+and close removes them):
 
 - **At close, when every source is complete and dead and punched bytes are
   at least 25% of the apparent size** (this draft). The rebase runs under its
@@ -1365,7 +1461,9 @@ longer exists.
 that followed the last durable record, never between an append and its
 punching.
 
-- apparent bytes (`st_size`) and allocated bytes (`st_blocks` × 512);
+- apparent bytes (`st_size`), `log_bytes` (the end of the log; a live
+  writer's file is up to 8 MiB longer, §10.1), and allocated bytes
+  (`st_blocks` × 512);
 - live bytes (records not dead), and of those, `wal_record_bytes`: records
   live only because they hold a live row, and `oldest_wal_record_ts`: the
   newest row timestamp in the oldest such record (row time, the same clock
@@ -1397,7 +1495,8 @@ The criteria use allocated bytes as "bytes on disk".
 ### 11.1 A plain copy of the file
 
 Copying `<path>` alone gives a valid archive when the writer is not running:
-the log up to the last record the copy holds whole. There is no sidecar to
+the log up to the last record the copy holds whole, followed by the zeros
+the writer kept after it (§10.1) if it was not closed. There is no sidecar to
 miss, so v5's staleness bound (`CHECKPOINT_INTERVAL`) is gone. A copy of a
 live archive by a tool that fixes the length before reading (`cp`, `rsync`)
 can be unopenable or report live rows damaged: the writer may punch, during
@@ -1414,7 +1513,8 @@ name, and renames it without replacing (§9). It runs beside the writer
 without pausing it. If a blob it needs is punched under it (§12.3), it
 refreshes its view and starts again, at most three times, then fails with
 `Error::Evicted`. It copies live rows before segments, for the reason in
-§11.3. `serialize` returns the same bytes in memory.
+§11.3. `serialize` returns the same bytes in memory. Both are exactly their log:
+they keep no zeros after it (§10.1).
 
 `ArchiveMut::create_in_memory` is a writer over a growable buffer: no lock,
 no sync, no punching; its `serialize` is its buffer after a rebase.
@@ -1480,9 +1580,17 @@ a rewrite of its last record: the next refresh drops it. The cost is one
 record before the end of the file, the records after its view were punched
 after a newer index was written, and it rebuilds its view from the newest
 index (§4.2). Those bytes can also be a record still being written, or a
-torn tail; the refresh distinguishes them by the file's last record: it
-rebuilds when that record frames and is an index past the view's end, or
-names one there as its `index_offset`, and otherwise keeps its view. A
+torn tail, or the zeros a live writer keeps after its log (§10.1); the
+refresh distinguishes them by the file's last record: it rebuilds when
+that record frames and is an index past the view's end, or names one
+there as its `index_offset`, and otherwise keeps its view. When the file
+does not end in a record that frames, as a live writer's file does not,
+it rebuilds when the file's length differs from the length read by the
+open that built the view, and otherwise keeps its view: the writer moves
+the length after each index and before any punch (§10.1), so while the
+length is unchanged nothing after the view was punched. A view that reads
+forward through appended records keeps that length, so the first refresh
+after the length moves and the view has caught up opens the file again. A
 `Superseded` record tells it to reopen by path: the refresh that reaches
 it opens the path again, and the synced view is built again on the new
 file. It takes the new file only when that file is a successor of the
@@ -1557,7 +1665,7 @@ disappear.
 `ArchivePublisher` reads a second view, the synced view, kept beside the
 handle's own. It is built and refreshed by the same rules, except that a
 last record that is a commit with operations is left out unless, read
-after the record was framed, the file is longer than the record and the
+after the record was framed, a non-zero `sync` follows the record and the
 record at its offset is still the one framed (§2.4, "Synced records"). An
 image in memory (`open_bytes`) leaves nothing out. Every frame the publisher builds comes
 from that view, so it ships only commits the view takes as synced: a
@@ -1623,7 +1731,7 @@ ended; v6 does not.
 `Archive::open_bytes(Vec<u8>)` of a v6 image runs §4.2 over the buffer, and every blob read
 is a slice of it. No SQLite, no journal-mode rewrite, no copy into another
 allocator. A live or crashed archive's bytes read the same as on disk, holes
-as zeros. The v6 reader is pure Rust, so a wasm32 build that reads only v6
+as zeros, and the zeros after its log (§10.1) are stepped over as on disk. The v6 reader is pure Rust, so a wasm32 build that reads only v6
 needs no C toolchain. A build that accepts v4 or v5 images keeps SQLite there,
 to copy them forward in memory before reading (§14.3).
 
