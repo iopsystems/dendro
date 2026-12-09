@@ -2325,12 +2325,18 @@ not gated (a local smoke run showed v6a and v6noext within noise: 0.81 to
 runs: once as zeros, once as the record. Once per 8 MiB of log one commit
 also writes and syncs 8 MiB of zeros and a size change; that commit is in
 the p99 above, which still passes. The apparent and allocated size of a
-running file exceed the log by up to 8 MiB plus 4 KiB, plus a block per
-index or writer reopen since the log last crossed an 8 MiB boundary
-(`extend_past` in `src/archive/v6/writer.rs`: the target is the next
-multiple of 8 MiB plus the handle's offset, at most 4,088 bytes, or one
-block past the largest length the handle has had, which starts at the
-length a killed writer left). After close they exceed it by nothing.
+running file exceed the log by less than 8 MiB plus 4 KiB, plus one block
+for each index, failed append and writer open since an append last ended
+past the largest length the writing handle had seen (`extend_past` in
+`src/archive/v6/writer.rs`: the target is the next multiple of 8 MiB past
+the append plus the handle's offset, at most 4,088 bytes, or one block past
+the largest length the handle has had, which starts at its open's length,
+after a kill the length the killed writer left). An append that ends past
+that largest length resets the count; crossing an 8 MiB multiple of the log
+does not. The review of 4645e33 measured the case with no append between
+indexes: from a 1 MiB log, 12,944 `write_index` calls, until the log passed
+8 MiB, left the file 53,002,704 bytes past its log; the earlier text gave
+8,511,488. After close they exceed it by nothing.
 
 **APFS.** Not gated (owner, 2026-12-08). A smoke run on a laptop, 300
 ticks per arm and two trials each, gave tick medians of 0.81 to 0.88 ms

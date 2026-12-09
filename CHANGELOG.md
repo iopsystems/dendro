@@ -39,8 +39,10 @@ cannot reach a failed release any other way.
   zeros up to the next 8 MiB past the log when an append crosses the file's
   length, so later commits overwrite blocks inside the file and their sync
   commits no change of size (FORMAT-v6.md §10.1). The file's length
-  (`st_size`, `Archive::archive_bytes`) is now 8 MiB or a little more past the
-  log while a writer runs or after one was killed. Every byte of the log is
+  (`st_size`, `Archive::archive_bytes`) is now up to 8 MiB plus 4 KiB past the
+  log while a writer runs or after one was killed, plus a block for each
+  index, failed append and writer open since an append last ended past the
+  largest length the writer had seen. Every byte of the log is
   written twice, once as zeros. Close truncates the file to its log, so a
   closed archive is exactly its log, as before. `SpaceStats` has a new field,
   `log_bytes`, the length of the log, and the space-stats line a new key of
