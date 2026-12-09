@@ -25,11 +25,19 @@ pub(crate) enum Durability {
 pub(crate) fn write_at(file: &File, faults: &Faults, buf: &[u8], offset: u64) -> io::Result<()> {
     let allow = faults.check(FaultPoint::Write)?;
     // The fault model of a full volume: a write that needs a new block (one
-    // over a hole, or past the end of file) fails as on APFS.
-    if faults.volume_full()
-        && hole_from(file, offset).is_some_and(|h| h < offset + buf.len() as u64)
-    {
-        return Err(injected(FaultPoint::Write));
+    // over a hole, or at or past the end of file) fails as on APFS.
+    // `SEEK_HOLE` at or past the end of file finds no hole (ENXIO): the
+    // length is checked first.
+    if faults.volume_full() {
+        let len = file.metadata()?.len();
+        let hole = if offset >= len {
+            Some(offset)
+        } else {
+            hole_from(file, offset)
+        };
+        if hole.is_some_and(|h| h < offset + buf.len() as u64) {
+            return Err(injected(FaultPoint::Write));
+        }
     }
     match allow {
         Allow::All => write_all_at(file, buf, offset),
@@ -642,6 +650,38 @@ pub(crate) fn remove_v5_sidecars(path: &Path, file: &File) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// The fault model of a full volume (`Faults::set_volume_full`): a
+    /// write that needs a new block fails, one over allocated bytes
+    /// succeeds. A write at or past the end of file needs one.
+    #[test]
+    fn a_full_volume_fails_writes_that_need_a_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dir.path().join("f"))
+            .unwrap();
+        let faults = Faults::none();
+        write_at(&f, &faults, &[1; 8192], 0).unwrap();
+        faults.set_volume_full(true);
+        write_at(&f, &faults, &[2; 100], 4000).expect("over allocated bytes");
+        assert!(
+            write_at(&f, &faults, &[3; 8], 8192).is_err(),
+            "at the end of file"
+        );
+        assert!(
+            write_at(&f, &faults, &[3; 8], 9000).is_err(),
+            "past the end of file"
+        );
+        assert!(
+            write_at(&f, &faults, &[3; 8], 8188).is_err(),
+            "across the end of file"
+        );
+        assert_eq!(f.metadata().unwrap().len(), 8192);
+    }
 
     /// A symlink retargeted after the writer's identity check, from the
     /// writer's file to another file with sidecars beside it: nothing
