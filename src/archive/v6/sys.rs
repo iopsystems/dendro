@@ -370,6 +370,15 @@ pub(crate) fn write_zeros(file: &File, faults: &Faults, from: u64, to: u64) -> i
     Ok(())
 }
 
+/// Grow the file's length to `len` with `ftruncate`, which leaves a hole
+/// and allocates no data block, so it succeeds on a full volume where
+/// [`write_zeros`] fails (FORMAT-v6.md §10.1). The hole reads as zeros. Not
+/// a counted fault point; a crash fault stops it.
+pub(crate) fn grow_to(file: &File, faults: &Faults, len: u64) -> io::Result<()> {
+    faults.check(FaultPoint::Resize)?;
+    file.set_len(len)
+}
+
 /// Allocate `len` bytes at `offset` without changing the file's length
 /// (§10.1): `fallocate(FALLOC_FL_KEEP_SIZE)` on Linux, `F_PREALLOCATE` from
 /// the physical end of file on macOS. Elsewhere it is refused. Not a

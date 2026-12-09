@@ -1390,7 +1390,9 @@ impl LogWriter {
     /// (an `Index`, or an open about to punch) moves the length even when
     /// the record ended inside the file. A failure is counted and costs
     /// only the cheap commits: the next append that crosses the length
-    /// tries again.
+    /// tries again. When the zeros fail while a punch waits for the length
+    /// to move (a full volume), the length still moves: the file grows to
+    /// the same target with `ftruncate`, which allocates no data block.
     fn extend_past(&mut self, need: u64, len0: u64, forced: bool) {
         let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
             return;
@@ -1424,9 +1426,29 @@ impl LogWriter {
             }
             Err(_) => {
                 sp.counts.preallocations_failed += 1;
-                // Some zeros may have landed and moved the length; a
-                // punch still waits for a move this handle has seen.
-                if let Ok(l) = f.len_now() {
+                let grown = self.punch_held
+                    && (sys::grow_to(f, &self.faults, target).is_ok() || {
+                        // APFS needs a free block to change a length at
+                        // all (measured on a full volume: a growing and a
+                        // shrinking `ftruncate` both fail, a punch does
+                        // not). Free the whole blocks of zeros after the
+                        // log, which still read as zeros, and grow again.
+                        let lo = need.div_ceil(sp.block) * sp.block;
+                        let hi = f.len_now().map_or(0, |l| l / sp.block * sp.block);
+                        hi > lo
+                            && sys::punch(f, &self.faults, lo, hi - lo) == SpaceCall::Done
+                            && sys::grow_to(f, &self.faults, target).is_ok()
+                    });
+                if grown {
+                    // The rest of the range is a hole: later commits into it
+                    // allocate, but the length moved, so punching resumes
+                    // and retention can free space on a full volume.
+                    self.max_len = target;
+                    self.punch_held = false;
+                } else if let Ok(l) = f.len_now() {
+                    // Some zeros may have landed and moved the length; a
+                    // punch still waits for a move past every length this
+                    // handle has had.
                     self.max_len = self.max_len.max(l);
                 }
             }
