@@ -2192,8 +2192,9 @@ count of 5 on 2026-12-09, so the floor and the verdicts above stand.
   that always extends the file and an `fdatasync`, pays that cost.
   Committing at the overwrite cost needs a file longer than its log, a
   change to FORMAT-v6 §8.1, with the `i1sync` measurements above. The
-  owner decided on 2026-12-09 to make that change; it is a follow-up to
-  Gate 2.
+  owner decided on 2026-12-09 to make that change. Done on 2026-12-09: with
+  the file longer than its log, the median passes in all four sets
+  measured ("Commits at the overwrite cost").
 - S3 growth passes only under the rule. Its failures come from where the
   2-hour and 4-hour samples fall in the rebase cycle and in the 16 MiB
   preallocation, not from growth (see S3).
@@ -2219,6 +2220,106 @@ measured a 219,336-byte hole on APFS (apparent 21,661,896 bytes, allocated
 the finished file keeps its holes (see W3). Open: whether a finished
 recording with more than 256 MiB live, which is not rebased at close and
 keeps its holes, is acceptable.
+
+### Commits at the overwrite cost (2026-12-09)
+
+The W1 tick median defect above, addressed. FORMAT-v6 §10.1 now has a live
+writer keep the file longer than its log: when an append ends past the
+file's length, the writer `pwrite`s zeros to the next multiple of 8 MiB
+past it, so later commits overwrite blocks already written and inside the
+size. Close truncates to the log. The format changes are in §8.1, §10.1 and
+the sections they touch.
+
+**Prediction, written into the SystemsLab context description before the
+runs.** v6a's tick median falls to about the overwrite cost plus 1.5 ms, 4.5
+to 6.5 ms on both filesystems, while v6noext stays at 9 to 11 ms; v6a passes
+W1's median against v5 in every set; v6a's p99 stays within T of v6noext's.
+In `i1sync`, overwriting unwritten extents costs about as much as extending
+(at least 1.7x an overwrite), and overwriting synced zeros costs the same
+as an overwrite. Refuted if v6a's median is within 10% of v6noext's on the
+same host, or if overwriting unwritten extents costs about as little as an
+overwrite (then writing zeros is not needed).
+
+**Method.** SystemsLab context 01a25bf6-adad-70c6-f82b-32ae830c3700, tag
+`ec2-c7i-xlarge`, kernel 6.12.111, ext4 and xfs on a 24 GiB loop device as
+in Gate 2. Binaries of 2d7eaba (build experiment
+01a25bf6-af3d-7106-4a8d-fc90b7d92148). The `v6a` arm runs the change;
+`v6noext` is the same binary with the extension switched off at run time
+(`gate2::NO_EXTEND`, the earlier behaviour: `FALLOC_FL_KEEP_SIZE`
+preallocation, every commit extends the file). Mode `i1ext` is `i1` with the
+`v6noext` arm added: 15 trials of 3,000 ticks, arms rotated. Mode `i1sync`
+adds two `dd` cases to the earlier three: an `O_DSYNC` write over extents
+`fallocate` allocated inside the file's size (unwritten), and over zeros
+written and synced beforehand. The measured build predates the per-handle
+length offset (60b34a0), which only adds less than 4 KiB to each extension
+length.
+
+`i1ext`, medians over 15 trials, ms (`analyze.py`; T as in Gate 2):
+
+| fs, set | experiment | host | tick median v5 ref / v6a / v6noext (T) | tick p99 v5 / v6a / v6noext | timer sum v5 / v6a / v6noext (T) | seal median v5 / v6a / v6noext |
+|---|---|---|---|---|---|---|
+| ext4, 1 | 01a25bfd-dac1-71c9-8b98-059d8cb22458 | ip-172-31-0-129 | 11.02 / 5.65 / 11.10 (0.33) | 24.96 / 11.69 / 12.76 | 35.8 / 79.5 / 148.2 (2.1) | 236.0 / 8.1 / 14.2 |
+| ext4, 2 | 01a25bfd-db9a-7145-2310-c83feae51b88 | ip-172-31-2-167 | 10.52 / 5.45 / 10.54 (0.32) | 23.26 / 11.09 / 12.34 | 36.0 / 76.1 / 143.6 (1.6) | 244.5 / 8.1 / 13.8 |
+| xfs, 1 | 01a25bfd-dd5e-7105-e874-9fba22790be1 | ip-172-31-11-60 | 9.45 / 5.84 / 9.48 (0.28) | 21.88 / 10.23 / 11.35 | 51.5 / 79.9 / 133.8 (1.7) | 256.2 / 8.0 / 12.5 |
+| xfs, 2 | 01a25bfd-de1d-71da-4dcb-3037ef352578 | ip-172-31-3-40 | 5.65 / 4.04 / 8.83 (0.17) | 19.48 / 8.92 / 10.67 | 61.7 / 51.5 / 124.8 (1.9) | 336.2 / 6.7 / 11.8 |
+
+v6a against v5: tick median 28% to 49% below the reference, pass in all
+four sets; p99 and seal statistics pass in all four, as before. The timer
+sum fails in three sets and passes in xfs set 2; it is about half of
+v6noext's in every set. Placebo failures: 1 of 5 in ext4 set 2 (the timer
+sum), none elsewhere. v6noext reproduces the Gate 2 result: its tick median
+is within 0.7% of v5's on the three hosts where v5 ran at 9.5 to 11 ms, and
+fails by 56% on xfs set 2, where v5 ran at 5.7 ms. Both v6 arms ended every
+trial with the same apparent size (296,264,216 bytes) and allocated size
+(178,606,080 bytes), measured after the trial's writer closed, so the
+close left no zeros past the log.
+
+`i1sync`, three repeats, µs per `O_DSYNC` write of 51,200 bytes:
+
+| case | ext4 (01a25bfd-dc67-71dd-a1ec-04d550b8c08b) | xfs (01a25bfd-df2e-7143-aab7-4b63b48f5873) |
+|---|---|---|
+| append, extending the file | 8,925 / 8,473 / 8,395 | 5,888 / 6,748 / 6,749 |
+| overwrite in place | 4,003 / 4,023 / 3,895 | 4,127 / 1,797 / 3,909 |
+| append into a `FALLOC_FL_KEEP_SIZE` preallocation | 8,973 / 9,051 / 9,042 | 7,880 / 7,609 / 8,172 |
+| overwrite unwritten extents inside the size | 8,911 / 8,889 / 8,947 | 7,926 / 7,825 / 8,238 |
+| overwrite zeros written and synced | 1,219 / 1,219 / 1,255 | 2,057 / 1,956 / 2,245 |
+
+Tick medians from the 4 trials beside them, ms: ext4 v5a 9.7 to 10.2, v6a
+4.9 to 5.2, v6noext 9.9 to 10.1; xfs v5a 6.4 to 6.7, v6a 4.4 to 4.6,
+v6noext 9.3 to 9.7.
+
+**Against the prediction.**
+
+- Holds: v6a's tick median is 38% to 54% below v6noext's on the same host
+  in every `i1ext` set, so the refutation (within 10%) did not happen. It
+  is 5.45 to 5.84 ms in three sets, inside the predicted range, and 4.04 ms
+  in xfs set 2, below it. v6a passes W1's median against v5 in every set,
+  including xfs set 2, where v5 was on its fast level.
+- Holds: v6a's p99 is below v6noext's in every set.
+- Holds: overwriting unwritten extents cost 2.2x an overwrite on ext4 and
+  2.0x on xfs (medians of three), the same as extending. Allocating the
+  space ahead with `fallocate`, with or without `FALLOC_FL_KEEP_SIZE`, is
+  ruled out, and the zeros must be written.
+- Wrong: overwriting synced zeros did not cost the same as an overwrite.
+  It cost 1.2 ms on ext4 against 4.0 ms, and 2.0 to 2.2 ms on xfs against
+  1.8 to 4.1 ms. I don't know why writing over zeros is cheaper on ext4
+  than writing over data; the overwrite case writes over the bytes the
+  append case left. It does not change the design: a commit writes over
+  zeros, which is the cheaper case.
+
+**Verdict on W1.** With the change, the tick median and p99 pass on ext4
+and xfs in both sets. The timer sum still fails in three of four sets; v6a
+halves it against v6noext because its timer-iteration commits are cheaper
+too, and the criterion's problem described under "The timer sum" (it
+counts about 90% of v6's timer work and 40% of v5's) is unchanged. APFS is
+not gated (a local smoke run showed v6a and v6noext within noise: 0.81 to
+0.88 ms against 0.88 to 1.03 ms tick median, not measured on SystemsLab).
+
+**What it costs.** Every byte of the log is written twice while a writer
+runs: once as zeros, once as the record. Once per 8 MiB of log one commit
+also writes and syncs 8 MiB of zeros and a size change; that commit is in
+the p99 above, which still passes. The allocated size of a running file is
+up to 8 MiB more than the log, and 0 after close.
 
 ### Implementation scope for the gates
 
