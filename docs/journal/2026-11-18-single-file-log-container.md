@@ -1661,6 +1661,17 @@ T, placebo) is applied by `analyze.py`; W3, S1 on I2, S2 and S3 by
   server's upload limit, so it was uploaded in two parts and joined on the
   host by `gate2-run-i4-split.toml`. Four I4 runs submitted before the
   upload was found to have failed were cancelled before they ran.
+- On the 4-hour input, `gate2query-v5` and `gate2query-v6` both run out of
+  memory in the `/cgroups` section, at the same query, on the 7.6 GiB
+  hosts: the `answers` check stopped after 350 of the queries in each
+  format, and every Q1 process after the 12th section. Q1's total and Q2
+  were therefore not measured on that input (see I4). The kernel's OOM
+  killer sometimes chose the SystemsLab agent instead of the query
+  process, and the server then lost the job and ran it again from the
+  start: ext4 sets 1 and 2 were lost twice each and cancelled
+  (01a25916-4112-7168-6886-104422a54511,
+  01a25916-41b3-7171-4c7d-5fa5371212e3). dcd5935 runs the query binaries
+  with `oom_score_adj` 1000, and ext4 sets 1 and 2 were run again with it.
 
 #### W1 and W2 (I1)
 
