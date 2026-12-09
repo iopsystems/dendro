@@ -119,9 +119,10 @@ mod imp {
         /// Fail every growth of the length without writing
         /// (`FaultPoint::Resize`).
         fail_resize: bool,
-        /// Fail every `FaultPoint::Allocate` and `FaultPoint::Resize` call
-        /// until a punch, as on a volume with no free block, where a punch
-        /// is what frees one (APFS).
+        /// Fail every `FaultPoint::Allocate`, `FaultPoint::Resize` and
+        /// `FaultPoint::Truncate` call, and every write over a hole or past
+        /// the end of file, until a punch of a range that held data, as
+        /// measured on a full APFS volume.
         volume_full: bool,
         /// Fail this counted call of the next rebase, counted from its start
         /// (1 is its first).
@@ -378,7 +379,11 @@ mod imp {
             if s.crashed
                 || (point == FaultPoint::Allocate && s.fail_allocate)
                 || (point == FaultPoint::Resize && s.fail_resize)
-                || (s.volume_full && matches!(point, FaultPoint::Allocate | FaultPoint::Resize))
+                || (s.volume_full
+                    && matches!(
+                        point,
+                        FaultPoint::Allocate | FaultPoint::Resize | FaultPoint::Truncate
+                    ))
             {
                 return Err(injected(point));
             }
