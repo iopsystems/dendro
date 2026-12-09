@@ -1056,8 +1056,19 @@ impl LogWriter {
             w.max_len = len;
             let truncated = len > w.end;
             if truncated {
-                // Syncs after truncating.
-                w.truncate_tail()?;
+                // Syncs after truncating. On a full APFS volume a shrinking
+                // `ftruncate` fails too (§10.1), and every open after a
+                // killed writer kept zeros truncates. Punch the whole
+                // blocks after the log and try again: no reader's log
+                // reaches past the end this open found, so no reader reads
+                // them. Only here: after a failed append, a reader may
+                // have taken the record past the end (§2.4).
+                if let Err(e) = w.truncate_tail() {
+                    if !w.punch_past_end() {
+                        return Err(e);
+                    }
+                    w.truncate_tail()?;
+                }
             } else {
                 // The previous writer may have been killed between a
                 // commit's write and its sync. A reader takes every record
@@ -1143,26 +1154,23 @@ impl LogWriter {
         }
     }
 
+    /// Punch the whole blocks after the end of the log; whether the punch
+    /// succeeded.
+    fn punch_past_end(&self) -> bool {
+        let Media::File(f) = &self.media else {
+            return false;
+        };
+        let block = sys::block_size(f);
+        let lo = self.end.div_ceil(block) * block;
+        let hi = f.len_now().unwrap_or(0) / block * block;
+        hi > lo && sys::punch(f, &self.faults, lo, hi - lo) == SpaceCall::Done
+    }
+
     /// Remove bytes after the end of the log (§2.4, §8.1) and sync.
     fn truncate_tail(&mut self) -> Result<()> {
-        if let Err(e) = self.media.truncate(&self.faults, self.end) {
-            // On a full APFS volume a shrinking `ftruncate` fails too
-            // (§10.1), and every writer's open after a kill truncates.
-            // Punch the whole blocks after the log, which are not part of
-            // it and read as zeros once punched, and try again.
-            let Media::File(f) = &self.media else {
-                return Err(io(&self.path, "truncate")(e));
-            };
-            let block = sys::block_size(f);
-            let lo = self.end.div_ceil(block) * block;
-            let hi = f.len_now().unwrap_or(0) / block * block;
-            if hi <= lo || sys::punch(f, &self.faults, lo, hi - lo) != SpaceCall::Done {
-                return Err(io(&self.path, "truncate")(e));
-            }
-            self.media
-                .truncate(&self.faults, self.end)
-                .map_err(io(&self.path, "truncate"))?;
-        }
+        self.media
+            .truncate(&self.faults, self.end)
+            .map_err(io(&self.path, "truncate"))?;
         // A shrinking truncate frees the blocks past the new end,
         // preallocated ones included (§10.1), so the next append
         // preallocates again.
