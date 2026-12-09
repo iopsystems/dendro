@@ -2242,7 +2242,9 @@ overwrite (then writing zeros is not needed).
 
 **Method.** SystemsLab context 01a25bf6-adad-70c6-f82b-32ae830c3700, tag
 `ec2-c7i-xlarge`, kernel 6.12.111, ext4 and xfs on a 24 GiB loop device as
-in Gate 2. Binaries of 2d7eaba (build experiment
+in Gate 2. Binaries of 2d7eaba, a commit of the branch before it was
+rebased onto 0.9.0-alpha.2; its source is the context's
+`dendro-src-2d7eaba88c0c.tgz` (build experiment
 01a25bf6-af3d-7106-4a8d-fc90b7d92148). The `v6a` arm runs the change;
 `v6noext` is the same binary with the extension switched off at run time
 (`gate2::NO_EXTEND`, the earlier behaviour: `FALLOC_FL_KEEP_SIZE`
@@ -2251,8 +2253,12 @@ preallocation, every commit extends the file). Mode `i1ext` is `i1` with the
 adds two `dd` cases to the earlier three: an `O_DSYNC` write over extents
 `fallocate` allocated inside the file's size (unwritten), and over zeros
 written and synced beforehand. The measured build predates the per-handle
-length offset (60b34a0), which only adds less than 4 KiB to each extension
-length.
+length offset (the commit "Each writing handle offsets its extension
+lengths"), which only adds less than 4 KiB to each extension length. The
+rebase onto 0.9.0-alpha.2 brought in the close that writes only `Closed`
+after an `Index` (§4.4). It changes the close and what `write_index`
+records, not the append or commit path a tick takes, so the tick figures
+below were not measured again.
 
 `i1ext`, medians over 15 trials, ms (`analyze.py`; T as in Gate 2):
 
