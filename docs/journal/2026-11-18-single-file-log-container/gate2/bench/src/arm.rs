@@ -131,9 +131,10 @@ pub fn tick_trial(
     src.sync().expect("sync");
     dendro::gate2::ON.store(false, Ordering::Relaxed);
     let (iters, seals, punch_ns, punches, timer_syncs) = dendro::gate2::take();
+    let timer_work = dendro::gate2::take_timer_work();
     drop(src);
     w.join().expect("join");
-    TickOut::from_hooks(iters, seals, seal_e2e, punch_ns, punches, timer_syncs)
+    TickOut::from_hooks(iters, seals, seal_e2e, punch_ns, punches, timer_syncs, timer_work)
 }
 
 /// R1 and R2: `Archive::open` + `read::catalog`. Returns the seconds taken

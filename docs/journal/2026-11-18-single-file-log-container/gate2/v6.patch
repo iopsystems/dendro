@@ -114,10 +114,10 @@ index f2f40f2..13444dd 100644
              fcntl(libc::F_BARRIERFSYNC).or_else(|e| if refused(&e) { full() } else { Err(e) })
          }
 diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
-index bb932b0..9e0e4dc 100644
+index 936fc5a..f52a03c 100644
 --- a/src/archive/v6/writer.rs
 +++ b/src/archive/v6/writer.rs
-@@ -1253,6 +1253,9 @@ impl LogWriter {
+@@ -1273,6 +1273,9 @@ impl LogWriter {
      /// §10.1: before an append that would end past the preallocated range,
      /// allocate up to the next multiple of [`space::CHUNK`] past it.
      fn preallocate(&mut self, need: u64) {
@@ -127,7 +127,7 @@ index bb932b0..9e0e4dc 100644
          let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
              return;
          };
-@@ -1280,7 +1283,11 @@ impl LogWriter {
+@@ -1300,7 +1303,11 @@ impl LogWriter {
              return;
          };
          for (lo, hi) in sp.to_punch(after_index) {
@@ -140,7 +140,7 @@ index bb932b0..9e0e4dc 100644
                  SpaceCall::Done => sp.punched(lo, hi),
                  SpaceCall::Refused => {
                      sp.can_punch = false;
-@@ -1430,6 +1437,10 @@ impl LogWriter {
+@@ -1450,6 +1457,10 @@ impl LogWriter {
      /// the next [`sync_if_due`](Self::sync_if_due) if no record follows the
      /// commit by then.
      fn mark_synced(&mut self) {
@@ -152,10 +152,10 @@ index bb932b0..9e0e4dc 100644
          let record = encode(
              Kind::Commit as u8,
 diff --git a/src/lib.rs b/src/lib.rs
-index 5ece669..cee63bf 100644
+index 5ece669..7b89666 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -345,3 +345,74 @@ pub use error::{Error, ReadOnly, Result};
+@@ -345,3 +345,86 @@ pub use error::{Error, ReadOnly, Result};
  /// passing.
  #[cfg(feature = "write")]
  pub mod writer;
@@ -181,6 +181,18 @@ index 5ece669..cee63bf 100644
 +    pub static PUNCHES: AtomicU64 = AtomicU64::new(0);
 +    /// v5: passive checkpoints run; v6: `Durability::Full` syncs run.
 +    pub static TIMER_SYNCS: AtomicU64 = AtomicU64::new(0);
++    /// Timer work by the kind of iteration it ran in: index `kind * 2 + what`,
++    /// what 0 a heartbeat, 1 the timer sync (v5 checkpoint, v6 `sync_if_due`).
++    pub static TIMER_WORK: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
++    pub fn timer_work(kind: u8, what: u8) {
++        if on() {
++            TIMER_WORK[usize::from(kind) * 2 + usize::from(what)].fetch_add(1, Ordering::Relaxed);
++        }
++    }
++    /// Take the timer-work counts and reset them.
++    pub fn take_timer_work() -> [u64; 8] {
++        std::array::from_fn(|i| TIMER_WORK[i].swap(0, Ordering::Relaxed))
++    }
 +
 +    pub fn on() -> bool {
 +        ON.load(Ordering::Relaxed)
@@ -231,7 +243,7 @@ index 5ece669..cee63bf 100644
 +    }
 +}
 diff --git a/src/writer.rs b/src/writer.rs
-index d4c8cea..e199546 100644
+index d4c8cea..c7b30bc 100644
 --- a/src/writer.rs
 +++ b/src/writer.rs
 @@ -2510,6 +2510,7 @@ fn writer_loop(
@@ -266,7 +278,27 @@ index d4c8cea..e199546 100644
          if last_beat.elapsed() >= heartbeat_every {
              // Best-effort, like the checkpoint: a missed beat is one a reader
              // tolerates (it waits several intervals), and failing the writer
-@@ -3743,7 +3756,8 @@ fn seal_batch(
+@@ -2544,6 +2557,9 @@ fn writer_loop(
+                     warn!("failed to bump the heartbeat: {e}");
+                 }
+             }
++            if let Some((_, k)) = g2_iter {
++                crate::gate2::timer_work(k, 0);
++            }
+             last_beat = Instant::now();
+         }
+         if last_checkpoint.elapsed() >= checkpoint_every {
+@@ -2554,6 +2570,9 @@ fn writer_loop(
+             if let Err(e) = db.sync_if_due() {
+                 warn!("failed to sync the archive: {e}");
+             }
++            if let Some((_, k)) = g2_iter {
++                crate::gate2::timer_work(k, 1);
++            }
+             last_checkpoint = Instant::now();
+         }
+         let received = match waited {
+@@ -3743,7 +3762,8 @@ fn seal_batch(
      // sealed span, and every other stream's rows, stay live. A split
      // stream's parts are consecutive in `encoded`, oldest first, so its last
      // part carries the newest `last_ts`.
@@ -276,7 +308,7 @@ index d4c8cea..e199546 100644
          for e in &encoded {
              tx.insert_segment_with_index(
                  source_id,
-@@ -3766,7 +3780,9 @@ fn seal_batch(
+@@ -3766,7 +3786,9 @@ fn seal_batch(
              }
          }
          Ok(())

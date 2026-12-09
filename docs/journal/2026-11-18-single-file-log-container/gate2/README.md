@@ -43,7 +43,7 @@ patched trees to `bench/build/{v5,v6}`, and copies versioned 0.8.4 and
 
 - Linux: `gate2-build.toml` builds every binary on SystemsLab and uploads
   them; `gate2-run.toml` (and its `-i4` and `-i4src` variants) runs one mode
-  of `linux-run.sh` (`i1`, `i2`, `i3`, `i4src`, `i4`) on a fresh ext4 or xfs
+  of `linux-run.sh` (`i1`, `i1diag`, `i2`, `i3`, `i4src`, `i4`, `s1`) on a fresh ext4 or xfs
   filesystem on a 24 GiB loop device with `--direct-io=on`.
 - macOS: `gate2bench tick --dir <apfs dir> --arms v5a,v5b,v5c,v6a,v6fsync,v6full`
   for I1, and `mac-run-i4.sh` for I4.

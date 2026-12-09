@@ -109,6 +109,10 @@ mod common {
         pub punch_ns: u64,
         pub punches: u64,
         pub timer_syncs: u64,
+        /// Heartbeats and timer syncs by the kind of iteration they ran in:
+        /// index `kind * 2 + what` (kind 0 timer, 1 tick, 2 seal, 3 other;
+        /// what 0 heartbeat, 1 sync).
+        pub timer_work: [u64; 8],
     }
 
     impl TickOut {
@@ -119,6 +123,7 @@ mod common {
             punch_ns: u64,
             punches: u64,
             timer_syncs: u64,
+            timer_work: [u64; 8],
         ) -> Self {
             let us = |k: u8| -> Vec<f64> {
                 iters.iter().filter(|i| i.0 == k).map(|i| i.1 as f64 / 1e3).collect()
@@ -133,6 +138,7 @@ mod common {
                 punch_ns,
                 punches,
                 timer_syncs,
+                timer_work,
             }
         }
     }
@@ -337,7 +343,8 @@ fn main() {
                          seal_n={} seal_med_us={:.1} seal_p90_us={:.1} \
                          seal_e2e_med_us={:.1} seal_e2e_p90_us={:.1} \
                          punch_ms={:.3} punches={} timer_syncs={} alloc={alloc} apparent={app} \
-                         tick_sum_ms={:.3} seal_iter_sum_ms={:.3} busy_ms={:.3}",
+                         tick_sum_ms={:.3} seal_iter_sum_ms={:.3} busy_ms={:.3} \
+                         beats_in=timer:{},tick:{},seal:{},other:{} syncs_in=timer:{},tick:{},seal:{},other:{}",
                         o.tick_us.len(),
                         median(&o.tick_us),
                         pct(&o.tick_us, 0.99),
@@ -357,6 +364,8 @@ fn main() {
                         o.tick_us.iter().sum::<f64>() / 1e3,
                         o.seal_iter_us.iter().sum::<f64>() / 1e3,
                         (o.tick_us.iter().sum::<f64>() + o.timer_us.iter().sum::<f64>() + o.seal_iter_us.iter().sum::<f64>()) / 1e3,
+                        o.timer_work[0], o.timer_work[2], o.timer_work[4], o.timer_work[6],
+                        o.timer_work[1], o.timer_work[3], o.timer_work[5], o.timer_work[7],
                     );
                 }
             }

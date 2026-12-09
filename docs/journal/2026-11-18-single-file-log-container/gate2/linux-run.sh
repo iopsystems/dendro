@@ -11,6 +11,8 @@
 #   i4src  a 1-hour `rezolus record` with the v5 build, kept as I4's source
 #   i4     I4 from [input] (a tar.zst holding src.dendro): the correctness
 #          checks, S1, R1, R3, R4, R5, Q1, Q2
+#   s1     S1 again from [input]: the I4 copies and copy-forward, the
+#          correctness 1 check, and the space of an in-place conversion
 # <bin dir> holds gate2bench, rezolus-v5, rezolus-v6, gate2query-v5,
 # gate2query-v6 and loadgen. Every measurement is a RESULT line on stdout.
 set -u
@@ -182,6 +184,23 @@ i4src)
   ls -ls $MNT
   (cd $MNT && tar -cf - src.dendro* | zstd -q -T0 -o /tmp/job/i4src.tar.zst)
   ls -l /tmp/job/i4src.tar.zst
+  ;;
+s1)
+  setup_fs
+  zstd -q -dc "$INPUT" | tar -xf - -C $MNT
+  for k in 1 2 3; do cp $MNT/src.dendro $MNT/v5a$k.dendro; for s in -wal -shm; do [ -e $MNT/src.dendro$s ] && cp $MNT/src.dendro$s $MNT/v5a$k.dendro$s; done; done
+  "$BIN/gate2bench" copyforward --src $MNT/src.dendro --dst $MNT/v6c.dendro
+  sync
+  ls -ls $MNT
+  "$BIN/gate2bench" stat v5a1=$MNT/v5a1.dendro v5a2=$MNT/v5a2.dendro v5a3=$MNT/v5a3.dendro v6c=$MNT/v6c.dendro | sed "s/crit=space/crit=S1/"
+  "$BIN/gate2bench" fingerprint v5a1=$MNT/v5a1.dendro v6c=$MNT/v6c.dendro
+  # The in-place conversion writes its copy the same way; report its space too.
+  cp $MNT/src.dendro $MNT/inplace.dendro
+  for s in -wal -shm; do [ -e $MNT/src.dendro$s ] && cp $MNT/src.dendro$s $MNT/inplace.dendro$s; done
+  "$BIN/gate2bench" inplace --path $MNT/inplace.dendro
+  sync
+  "$BIN/gate2bench" stat v6i=$MNT/inplace.dendro | sed "s/crit=space/crit=S1inplace/"
+  "$BIN/gate2bench" fingerprint v5a1=$MNT/v5a1.dendro v6i=$MNT/inplace.dendro
   ;;
 i4)
   setup_fs
