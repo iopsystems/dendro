@@ -431,7 +431,12 @@ impl std::fmt::Display for Problem {
 #[non_exhaustive]
 pub struct SpaceStats {
     /// The file's length (`st_size`). Punching frees blocks, not length.
+    /// While a writer runs it is longer than the log: the writer keeps
+    /// zeros after the log (FORMAT-v6.md §10.1), and a close removes them.
     pub apparent_bytes: u64,
+    /// Where the log ends: the bytes of every record, live, dead or
+    /// punched, from the start of the file.
+    pub log_bytes: u64,
     /// Bytes allocated to the file (`st_blocks` × 512), preallocation
     /// included; `None` where the platform does not report it, and for an
     /// archive in memory.

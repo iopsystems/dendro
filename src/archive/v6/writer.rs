@@ -851,12 +851,13 @@ impl LogWriter {
         let wall_ms = now_ns() / 1_000_000;
         let line = format!(
             "{{\"wall_ms\":{wall_ms},\"format\":6,\"apparent_bytes\":{apparent},\
-             \"allocated_bytes\":{},\"live_bytes\":{},\"wal_record_bytes\":{},\
+             \"log_bytes\":{},\"allocated_bytes\":{},\"live_bytes\":{},\"wal_record_bytes\":{},\
              \"oldest_wal_record_ts\":{},\"awaiting_index_bytes\":{},\"dead_bytes\":{},\
              \"punched_bytes\":{},\"punchable_bytes\":{},\
              \"last_commit_punchable_increase\":{},\"preallocations_refused\":{},\
              \"punches_refused\":{},\"rebases\":{},\"rebases_skipped\":{},\
              \"newest_ts\":{}{extra}}}\n",
+            self.end,
             allocated.map_or("null".to_string(), |a| a.to_string()),
             st.live_bytes,
             st.wal_record_bytes,
