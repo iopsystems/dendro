@@ -1,0 +1,17 @@
+[package]
+name = "replayprobe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Built against the dendro tree this directory sits in (four levels up).
+# `run.sh` copies this directory into the tree of the commit under test, so
+# the same harness builds against any commit.
+[dependencies]
+dendro = { path = "../../../..", features = ["test-support"] }
+libc = "0.2"
+
+[profile.release]
+debug = 1
+
+[workspace]
