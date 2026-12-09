@@ -1538,6 +1538,229 @@ The implementation may tune, once each and with the reason recorded, the
 index cadence, the punch threshold and the preallocation release at close.
 It may not change a threshold above.
 
+### Gate 2 results (2026-12-09)
+
+Gate 2 was run on ext4 and xfs only (owner, 2026-12-08). Verdicts below are
+for those two filesystems.
+
+**APFS was not gated.** A laptop is not a controlled host for timing, so the
+owner decided on 2026-12-08 that Gate 2 runs on EC2 only and that APFS gets
+more test time only where it showed a problem. The APFS runs made before
+that decision (I1 set 1 and I4 set 1, on the Apple M4 Max the probe used,
+macOS 27.2.1) are not used for any verdict. Two things they found are kept.
+The I4 set found the S1 hole described below; it comes from how a copy
+writes its index, not from APFS, and it was measured again and fixed on
+Linux. Correctness checks 1 and 2 held on APFS. The W1 question for macOS,
+whether a v6 commit should sync with `F_BARRIERFSYNC`, `fsync` or
+`F_FULLFSYNC`, is left open: it needs a controlled macOS host, and no defect
+is filed for APFS tick cost. A second APFS I1 set was stopped before it
+finished; its partial output is not data.
+
+**What ran.** SystemsLab, the iop instance, context
+01a257be-1fa9-708d-3015-98a670aa2347, tag `ec2-c7i-xlarge` (4 vCPU,
+7.6 GiB, Debian 13, kernel 6.12.111+deb13-cloud-amd64). Each job makes the
+filesystem under test fresh on a 24 GiB loop device with `--direct-io=on`,
+backed by a file on the root EBS volume under `/var/tmp` (`/tmp` on these
+hosts is a 3.9 GiB tmpfs). The harness is in
+[`gate2/`](2026-11-18-single-file-log-container/gate2/README.md):
+`linux-run.sh <mode>`, run by `gate2-run.toml`, `gate2-run-i4.toml` and
+`gate2-run-i4src.toml`, from binaries that `gate2-build.toml` builds once
+per commit. Every job records the dendro commit of its tarball, the v5
+commit and the rezolus commit in `commit.txt`. The rule (reference, floor,
+T, placebo) is applied by `analyze.py`; W3, S1 on I2, S2 and S3 by
+`analyze_live.py`. Both read only the `RESULT` lines of a job's `run.log`.
+
+- The v5 arm is dendro 3dc5c1b, whose `src/` is identical to 0.8.4-alpha.0
+  at fd5f378. There is no `DENDRO_FORMAT` switch on `main`, so instead of a
+  measurement branch both versions are linked into one bench binary
+  (`gate2bench`, crates `dendro5` and `dendro6`), and rezolus 34b1e426 is
+  built twice (`rezolus-v5`, `rezolus-v6`) with `[patch.crates-io]`, with
+  LTO off, 16 codegen units and no debuginfo for both (disk and build time
+  on the hosts). `v5.patch` and `v6.patch` add the measurement hooks only.
+- The v6 library measured: for I1 and for I2 and I3, `main` at e2be0d5 (the
+  library source at 925073e, 29e9902 and af28b3b is identical to it; those
+  commits change the harness only). For S1 and I4, 78fd58e, which adds the
+  two fixes below. The fixes change only how a copy writes its index and
+  what a close writes after a session that appended nothing; neither is on
+  the path of a tick or a seal.
+
+**Defects found and fixed.**
+
+- S1, a hole in every copy. The I4 sets on APFS, ext4 and xfs found
+  `v6c`, the `copy_forward` of the 1-hour recording (43,274,240 bytes in
+  v5), with apparent size 42,368,912 and allocated 41,549,824: 819,088
+  bytes over, against the one-block bound (4,096). The copy committed more
+  than 16 MiB, so §4.3's cadence wrote an `Index` part way; the closing
+  `Index` made it dead, and the writer punched it. The same applied to
+  every copy the library makes: the conversion by `Archive::open`,
+  `ArchiveMut::open` and `Writer::open`, `snapshot_into`, and the rebase.
+  58de78f adds `LogWriter::index_at_close_only`, set on those copies, so
+  they write their `Index` only at close (FORMAT-v6.md §4.3). Test:
+  `v6::tests::a_copy_writes_its_index_only_at_close`; with the check in
+  `index_due` removed it fails (an `Index` after the 17th commit).
+- The in-place conversion still left the same hole after 58de78f
+  (s1 set 1, experiments 01a25842-25cc-71a6-c503-3cabaa76336f ext4 and
+  01a25842-2752-7181-0cb4-e706a9bf4050 xfs: `v6i` apparent 42,368,976,
+  allocated 41,549,824). The copy itself no longer had it. `ArchiveMut`
+  then opened the converted file for writing and, on drop, closed it: a
+  close always wrote an `Index` and `Closed`, which made the conversion's
+  `Index` dead, and it was punched. 78fd58e makes a close write nothing
+  when the handle opened a file that ended in `Closed` and appended
+  nothing (FORMAT-v6.md §4.4); it still releases the preallocation and
+  runs the full sync. Test:
+  `v6::tests::a_session_that_appends_nothing_leaves_a_closed_file_as_it_was`;
+  with the check removed it fails at the byte comparison. Both entries are
+  in CHANGELOG.md under `[Unreleased]`.
+- After both fixes (s1 set 2 at 78fd58e, experiments
+  01a25853-b8b1-7181-8ede-2a4323aac271 ext4 and
+  01a25853-b95f-71c3-dbe4-cd39da6ed432 xfs), on both filesystems `v6c` and
+  `v6i` each have apparent 41,544,664 and allocated 41,545,728, and each
+  passes correctness check 1 against `v5a1` (1,452 fingerprint lines,
+  equal).
+
+**Harness faults found during the runs.**
+
+- I3 took no samples. hindsight creates its buffer in
+  `<buffer_dir>/.tmpXXXXXX`, and the harness looked for it with
+  `<buffer_dir>/*/`, which does not match a name that starts with a dot.
+  The six I3 runs submitted first (sets 1 to 3 on ext4 and xfs) were
+  cancelled about 2 hours in; 3daccd0 fixes the glob, and I3 was run again
+  as sets 4 and 5.
+- The first I4 sets used a 1-hour v5 recording as input, so that I4 could
+  run before I2 finished. The gate names I2's 4-hour `v5a`; I2 does not keep
+  its files, so a 4-hour `rezolus record` with the v5 build was made for it
+  (mode `i4src`, experiment 01a25837-6993-7149-76bd-1a3a9f8767d4) under
+  the same load as I2. The verdicts on R1, R3, R4, R5, Q1, Q2 and S1 on I4
+  are from that input; the 1-hour sets are reported beside them.
+
+#### W1 and W2 (I1)
+
+`gate2bench tick --trials 15 --arms v5a,v5b,v5c,v6a`, mode `i1`, 3,000
+timed ticks per trial and arm after 200 warm-up ticks, one tick per 20 ms,
+the starting arm rotated each trial. Sets 1 and 2 are the gate's two sets
+(binaries of 925073e); set 3 is a third set run for the timer-work counts
+below (binaries of 78fd58e, which also count where each heartbeat and timer
+sync ran). Medians over 15 trials; times in ms.
+
+| fs, set | experiment | host | tick median v5 ref / v6 (T) | tick p99 v5 / v6 | timer sum v5 / v6 (T) | seal median v5 / v6 | seal p90 v5 / v6 |
+|---|---|---|---|---|---|---|---|
+| ext4, 1 | 01a257dd-00d3-715a-c6e2-79228334a42f | ip-172-31-1-179 | 7.29 / 10.62 (0.22) FAIL | 21.13 / 12.08 | 53.1 / 145.3 (4.4) FAIL | 320.2 / 13.8 | 468.4 / 24.1 |
+| ext4, 2 | 01a257dd-0277-71e6-d1b8-34066c5c4f34 | ip-172-31-3-13 | 10.08 / 10.10 (0.30) pass | 22.04 / 12.02 | 52.2 / 145.3 (8.6) FAIL | 252.4 / 13.4 | 424.3 / 23.4 |
+| ext4, 3 | 01a25842-26b9-7171-616d-b2f5ade40bdf | ip-172-31-5-230 | 8.54 / 10.72 (0.49) FAIL | 22.41 / 13.36 | 55.7 / 139.5 (8.1) FAIL | 300.8 / 14.0 | 462.5 / 24.4 |
+| xfs, 1 | 01a257dd-03ad-7167-2a87-d98d9a40c92c | ip-172-31-6-141 | 9.50 / 9.42 (0.29) pass | 22.10 / 10.84 | 52.3 / 136.4 (2.7) FAIL | 255.2 / 12.3 | 421.6 / 21.4 |
+| xfs, 2 | 01a257dd-04e7-719d-d54e-741f22c268d6 | ip-172-31-15-198 | 6.76 / 10.12 (0.20) FAIL | 21.04 / 11.96 | 58.6 / 136.3 (3.2) FAIL | 324.0 / 12.8 | 470.7 / 21.3 |
+| xfs, 3 | 01a25842-27f4-71ff-4397-ddc954cafb6b | ip-172-31-11-168 | 8.81 / 9.98 (0.26) FAIL | 21.48 / 11.50 | 46.7 / 136.9 (5.9) FAIL | 285.4 / 12.8 | 457.9 / 21.3 |
+
+T for the p99 and the seal statistics is at most 1.4% of the v5 figure
+and v6 is 40% to 96% below v5 in every set, so those pass in every set.
+v6 punched 80 times per trial, 8.3 to 12.5 ms in total. Every arm ran 6
+timer syncs per trial (v5 checkpoints, v6 full syncs). End-to-end
+`seal_capped` + `sync`, median: v5 276 to 343 ms, v6 27 to 30 ms. Placebo
+failures: 1 of 5 comparisons in xfs set 1, 2 of 5 in xfs set 3, none in
+the other sets.
+
+- **W2: pass** on ext4 and xfs. v6's seal commit is about 95% faster, as
+  predicted.
+- **W1 tick p99: pass** on ext4 and xfs.
+- **W1 tick median: pass on ext4 and xfs under the reproduction rule**,
+  which takes sets 1 and 2: each filesystem failed in one of them and
+  passed in the other. The third set failed on both, so the median failed
+  in two of three sets on each filesystem. The rule is applied as written,
+  but the failures are not noise, and the mechanism is below.
+- **W1 timer sum: fails** in every set on both filesystems, by 2.3x to
+  2.9x. The cause is below. It is a defect in what the criterion measures,
+  not in v6; the owner decides whether the criterion changes.
+
+**The tick median.** v6's tick median sits between 8.8 and 11.3 ms on every
+host. v5's has two levels, set by the host: on ext4 set 1 and xfs set 2 all
+three v5 arms ran at 6.3 to 9.8 ms, below 8 ms in most trials, and on
+the other hosts mostly at 9 to 11 ms, level with v6. The `i1sync` mode measured, on six
+more hosts (experiments 01a2587f-09ff-71da-b725-234b6b979bb2,
+-0abf-7124-f018-4886ac3d5a1f, -0b7c-71f7-e126-e15d1a24e598 on ext4,
+-0c3c-716a-80eb-89b48268af3a, -0cf5-71fb-4fb2-08919e7089e9,
+-0db7-7187-4c01-42ad8324743a on xfs; three repeats each), the time of an
+`O_DSYNC` write of 51,200 bytes, one tick's size, by `dd`, beside 4 trials
+of `v5a` and `v6a` ticks on the same filesystem:
+
+| case | ext4, µs per write | xfs, µs per write |
+|---|---|---|
+| append, extending the file | 7,790 to 9,710 | 5,861 to 8,160 |
+| overwrite in place | 2,963 to 4,495 | 4,001 to 4,511 |
+| append into a `FALLOC_FL_KEEP_SIZE` preallocation | 9,311 to 9,797 | 6,693 to 8,235 |
+
+A synced write that extends the file costs about twice one that
+overwrites blocks already written, because `fdatasync` must also commit
+the new size (and, into a preallocation, the conversion of unwritten
+extents) through the journal. v6 appends every commit and preallocates
+with `FALLOC_FL_KEEP_SIZE` (`sys.rs`), so every tick pays the extending
+cost; its tick median (8.8 to 11.3 ms on these hosts) is that cost plus
+about 1.5 ms. v5's fast level (6.0 to 6.4 ms on the xfs set 2 host of
+`i1sync`) is about the overwrite cost plus 2 ms; on its slow hosts v5
+matches v6. The overwrite cost was the same on the hosts where v5 was fast
+and where it was slow, so what puts v5 on its fast level is a property of
+the host that this run did not identify. That the fast level comes from
+SQLite writing `-wal` over blocks it wrote before is an inference from the
+costs, not a measurement. It is not the sync marker or the preallocation:
+the `i1diag` arms without them ran at the same 10.2 to 10.6 ms as `v6a`
+(experiment 01a2580f-4d1f-717a-cf0b-a43e22b11987).
+
+For v6 to commit at the overwrite cost, a commit would have to write into
+blocks already written and already inside the file's size, so the file
+would be longer than its log. FORMAT-v6 §8.1 now treats bytes past the end
+of the log as a torn tail and truncates them, so this is a format change.
+It is listed as a defect to file, with these measurements, and not made
+here.
+
+**The timer sum.** The previous attempt's explanation was that v5's
+300 ms seals absorb its timer work into tick iterations. The set 3 counts
+test it. In every trial both formats ran 12 heartbeats and 6 timer syncs.
+Per trial, averaged over 15 trials (45 for v5):
+
+| fs | arm | heartbeats in timer iterations / elsewhere | timer syncs in timer iterations / elsewhere | timer iterations | busy s per 60 s trial |
+|---|---|---|---|---|---|
+| ext4 | v5 | 5.1 / 6.9 | 2.1 / 3.9 | 7.1 | 45 to 50 |
+| ext4 | v6 | 10.2 / 1.8 | 5.5 / 0.5 | 15.7 | 32 to 34 |
+| xfs | v5 | 5.0 / 7.0 | 2.2 / 3.8 | 7.1 | 43 to 47 |
+| xfs | v6 | 11.0 / 1.0 | 6.0 / 0.0 | 17.0 | 27 to 32 |
+
+"Elsewhere" is tick iterations and the iterations of the `sync` barrier
+that follows each seal (`other`), in about equal numbers; a heartbeat ran
+in a seal iteration at most once a trial. The explanation holds in its
+cause and is incomplete in where the work lands. A deadline that passes
+while the writer is busy is taken at the top of the next iteration, and
+that iteration is a timer iteration only if no message is waiting. v5 is
+busy for 45 to 50 s of each 60 s trial (its seals take 250 to 320 ms
+each, with the ticks queued behind them), so a message is usually
+waiting; v6 is busy for 27 to 34 s, so it usually is not. The criterion
+sums the timer iterations, which hold about 40% of v5's timer work and
+about 90% of v6's, so it does not measure what it intends: the cost of the
+timer work. Per timer iteration the two cost about the same: the per-trial median
+timer iteration, over all three sets, has a median of 7.8 ms in v5 and
+8.4 ms in v6 (each is a commit and a sync). The busy time per trial,
+which counts all of it, is about 30% lower in v6. A
+replacement (the busy time, or the timer work timed wherever it runs) is
+for the owner to choose; the criterion is reported as defined.
+
+#### Correctness before measuring
+
+PENDING_CORRECTNESS
+
+#### R1, R3, R4, R5, Q1, Q2 and S1 (I4)
+
+PENDING_I4
+
+#### R2, W3, S1 on I2 and S2 (I2)
+
+PENDING_I2
+
+#### S3 (I3)
+
+PENDING_I3
+
+#### Verdicts
+
+PENDING_VERDICTS
+
 ### Implementation scope for the gates
 
 What the implementation must have before each gate runs, and what may wait:
