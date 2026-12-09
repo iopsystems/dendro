@@ -1782,7 +1782,11 @@ live-record count that S2's third condition needs.
 | ext4, 2 | 01a257df-96ae-7188-f477-64e214b0f35c | ip-172-31-10-110 |
 | xfs, 1 | 01a257df-97f5-71d1-1c04-43f808138a19 | ip-172-31-0-206 |
 | xfs, 2 | 01a257df-9949-71da-2499-da323f6841b7 | ip-172-31-6-63 |
-PENDING_I2_SET3_ROWS
+| ext4, 3 | 01a2580f-4e18-71ad-7015-1f109c43a6fe | ip-172-31-11-103 |
+| xfs, 3 | 01a2580f-4f05-717b-d93b-e19d97cb9e15 | ip-172-31-5-125 |
+
+Set 3 is a third run of I2, made for the live-record count; it is not one
+of the gate's two sets, and every I2 criterion passed in it too (below).
 
 No recorder exited early in any run.
 
@@ -1796,12 +1800,14 @@ before each point; median in ms (v5 reference / v6, with T):
 | ext4, 2 | 12.46 / 7.04 (0.76) | 13.13 / 6.44 (2.19) | 18.75 / 7.17 (1.56) | 665 to 701 / 9.9 |
 | xfs, 1 | 9.65 / 6.61 (0.73) | 13.99 / 6.56 (1.46) | 23.38 / 7.68 (0.70) | 522 to 575 / 12.7 |
 | xfs, 2 | 11.16 / 6.68 (0.51) | 13.28 / 6.88 (2.02) | 23.30 / 7.72 (0.70) | 761 to 785 / 12.9 |
+| ext4, 3 | 9.77 / 5.93 (0.94) | 13.95 / 7.28 (1.10) | 18.91 / 7.05 (0.57) | 757 to 762 / 8.5 |
+| xfs, 3 | 10.91 / 6.20 (0.37) | 13.78 / 6.76 (0.41) | 24.34 / 7.31 (1.02) | 193 to 226 / 10.0 |
 
 No v6 open read more after the index than the cadence allows: at most
 5,734,864 bytes and 156 records, against max(16 MiB, 4 × the index) and
 4,096. The index record was 0.82 MB at 1 h, 0.92 MB at 2 h and 1.12 MB at
 4 h. No open restarted its backward search. As predicted, v6's open grew
-with the index (6.5 to 7.7 ms) and v5's with the recording (10 to 23 ms).
+with the index (5.9 to 7.7 ms) and v5's with the recording (9.4 to 24.3 ms).
 
 **W3: pass** on ext4 and xfs. Close time from SIGTERM, in s, the arms
 stopped 2 minutes apart in the order rotated by set:
@@ -1812,12 +1818,14 @@ stopped 2 minutes apart in the order rotated by set:
 | ext4, 2 | 2.555 | 2.545 | 2.772 | 2.653 | ran: 170,547,384 bytes in 981 ms, 173.9 MB/s |
 | xfs, 1 | 2.299 | 2.702 | 2.084 | 2.607 | ran: 168,112,408 bytes in 760 ms, 221.2 MB/s |
 | xfs, 2 | 2.632 | 2.609 | 2.787 | 2.427 | ran: 170,627,456 bytes in 886 ms, 192.6 MB/s |
+| ext4, 3 | 2.128 | 2.349 | 2.104 | 2.777 | ran: 167,043,400 bytes in 970 ms, 172.2 MB/s |
+| xfs, 3 | 2.012 | 2.348 | 2.151 | 2.726 | ran: 170,852,448 bytes in 854 ms, 200.1 MB/s |
 
-v6a was within 0.05 s of the slowest v5 arm or faster, and well under the
-10 s bound. The rebase dominates v6a's close, as predicted, at 174 to
-221 MB/s. Reported, not gated: at those rates the rebase copies 869 to
-1,106 MB of live bytes inside its 5 s deadline. The 4-hour recording had
-165 to 167 MB live at close, so a 24-hour one, by linear extrapolation,
+v6a was at most 0.43 s slower than the slowest v5 arm (set 3), inside the
+5 s allowance and well under the 10 s bound. The rebase dominates v6a's
+close, as predicted, at 172 to 221 MB/s. Reported, not gated: at those
+rates the rebase copies 861 to 1,106 MB of live bytes inside its 5 s
+deadline. The 4-hour recording had 163 to 167 MB live at close, so a 24-hour one, by linear extrapolation,
 would have about 1,000 MB: at the edge of what the rebase at close copies
 in time on these hosts. Whether finished long recordings with holes are
 acceptable is for the owner.
@@ -1831,6 +1839,8 @@ v5):
 | ext4, 2 | 176,283,648 / 173,240,320 / 174,411,776 | 167,497,728 | 170,547,384 |
 | xfs, 1 | 170,897,408 / 171,634,688 / 173,289,472 | 165,052,416 | 168,112,408 |
 | xfs, 2 | 176,709,632 / 174,112,768 / 174,624,768 | 167,563,264 | 170,627,456 |
+| ext4, 3 | 173,506,560 / 174,288,896 / 171,470,848 | 164,020,224 | 167,043,400 |
+| xfs, 3 | 177,795,072 / 178,356,224 / 175,570,944 | 167,809,024 | 170,852,448 |
 
 The arms stop 2 minutes apart, so the last one holds up to 6 minutes more
 recording than the first; in set 1 `v6a` was stopped last and still was
@@ -1839,22 +1849,25 @@ size: these runs are at e2be0d5, whose rebase copy wrote an `Index` part
 way, the S1 defect fixed above.
 
 **S2: pass** on ext4 and xfs, all five conditions, at every sample from
-30 minutes to 4 hours (22 or 23 samples per run):
+30 minutes to 4 hours (22 or 23 samples per run), in all three sets:
 
 - `v6a` allocated within the floor plus B of v5 at every sample; the
-  smallest margin was 41.9 MB (xfs set 2).
-- No refused punch. `punchable_bytes` at most 4,083,712, within 4 MiB plus
+  smallest margin was 39.9 MB (ext4 set 3).
+- No refused punch. `punchable_bytes` at most 4,169,728, within 4 MiB plus
   `last_commit_punchable_increase`.
 - The oldest live WAL record's rows were at most 300 s older than the
   newest tick, within 360 s.
 - Growth over the last 2 hours, bytes per minute (v5 reference / v6a,
   allowance = floor + 5% of the reference): ext4 set 1 693,990 / 684,569
   (54,528); ext4 set 2 563,659 / 436,391 (159,026); xfs set 1 687,772 /
-  639,172 (39,414); xfs set 2 573,538 / 559,727 (140,507).
+  639,172 (39,414); xfs set 2 573,538 / 559,727 (140,507); ext4 set 3
+  675,860 / 561,166 (146,554); xfs set 3 695,074 / 491,156 (162,380).
 - The L bound (allocated at most L + 17 MiB + the punchable limit + two
   blocks per live record) needs the live-record count, which sets 1 and 2
-  did not print; it is checked on set 3. PENDING_S2_LBOUND
-- Reported: the dead bytes not yet punched peaked at 3.9% to 4.6% of
+  did not print. On set 3 it held at every sample on both filesystems,
+  with the smallest margin 12.6 MB (ext4) and 11.1 MB (xfs), at 30
+  minutes.
+- Reported: the dead bytes not yet punched peaked at 3.7% to 4.6% of
   allocated bytes, under the 5% at which the gate asks for a layout
   finding. The other terms of B at each sample are in `analyze_live.py`'s
   output for each run. Rebase while writing did not run: apparent size
