@@ -268,9 +268,11 @@ Sizes at close (from `stat`):
 On ext4 the tenth rebase renamed about 1 s before the close. On xfs the
 tenth had run five steps when the close came; it had 306,916,336 segment
 bytes left, more than the 256 MiB a close copies, so the close abandoned it
-and did not rebase. Live bytes differ between the runs because the
-archive at the end differs: ext4 had just rebased, which made dead records
-go away.
+and did not rebase. Live bytes differ between the runs (666.7 MB
+against 718.4 MB). In round 1 all four runs ended at 682,024,896. I don't
+know the cause. My guess is that `live_bytes` counts the framing of a
+freshly rebased file differently from one that has grown since, but that
+is not checked.
 
 Against the predictions:
 
