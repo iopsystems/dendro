@@ -41,6 +41,7 @@ fn the_close_line_holds_the_space_fields() {
     for key in [
         "wall_ms",
         "apparent_bytes",
+        "log_bytes",
         "allocated_bytes",
         "live_bytes",
         "wal_record_bytes",

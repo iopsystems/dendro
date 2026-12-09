@@ -264,7 +264,9 @@ fn rebase_fixture(path: &Path) -> Expected {
     let (db, e) = open_fixture(path);
     let st = db.space_stats().unwrap();
     assert!(
-        st.punched_bytes * 4 >= st.apparent_bytes,
+        // The log's length: the rebase at close compares with it, not with
+        // the zeros the writer keeps after the log (FORMAT-v6.md §10.1).
+        st.punched_bytes * 4 >= st.log_bytes,
         "the fixture has holes: {st:?}"
     );
     std::mem::forget(db);
@@ -1433,4 +1435,30 @@ fn readers_follow_a_chain_of_rebases_run_with_the_clock_stepped_back() {
     sent.extend(shipped(&publisher.next(&reader).unwrap()));
     assert_eq!(sent, vec![1, 2, 3]);
     assert_eq!(reader.file_uuid(), db.file_uuid());
+}
+
+/// FORMAT-v6.md §10.1: a writing handle keeps the file longer than its log,
+/// so commits inside the zeros it wrote leave `st_size` where it is, and
+/// `space_stats` reports both lengths.
+#[test]
+fn commits_inside_the_zeros_ahead_of_the_log_keep_the_apparent_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    db.insert_wal_rows(id, &[row("s", 1, 64)]).unwrap();
+    let first = db.space_stats().unwrap();
+    assert!(first.apparent_bytes > first.log_bytes, "{first:?}");
+    for ts in 2..100 {
+        db.insert_wal_rows(id, &[row("s", ts, 64)]).unwrap();
+    }
+    let st = db.space_stats().unwrap();
+    assert!(st.log_bytes > first.log_bytes);
+    assert_eq!(st.apparent_bytes, first.apparent_bytes);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), st.apparent_bytes);
+    drop(db);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), {
+        let b = std::fs::read(&path).unwrap();
+        (b.len() - b.iter().rev().take_while(|&&x| x == 0).count()) as u64
+    });
 }

@@ -156,9 +156,9 @@ fn a_rolling_buffer_s_apparent_size_stays_bounded() {
         assert_eq!(st.punches_refused, 0);
         let bound = limits.min_apparent.max(limits.live_factor * max_live) + ROUND_BYTES;
         assert!(
-            st.apparent_bytes <= bound,
-            "round {i}: apparent {} above {bound}: {st:?}",
-            st.apparent_bytes
+            st.log_bytes <= bound,
+            "round {i}: log {} above {bound}: {st:?}",
+            st.log_bytes
         );
     }
     let last = seen.last().unwrap();
@@ -181,10 +181,7 @@ fn a_rolling_buffer_s_apparent_size_stays_bounded() {
     let (_, seen) = run(&mut w, &mut s, rounds);
     let last = seen.last().unwrap();
     assert_eq!(last.rebases, 0);
-    assert!(
-        last.apparent_bytes >= appended,
-        "without the trigger: {last:?}"
-    );
+    assert!(last.log_bytes >= appended, "without the trigger: {last:?}");
 }
 
 /// Where punching is refused, trigger 2 (bytes not live past
@@ -205,14 +202,14 @@ fn a_rolling_buffer_without_punching_stays_bounded() {
     let id = s.source_id();
     let (newest, seen) = run(&mut w, &mut s, rounds);
     let max_live = seen.iter().map(|st| st.live_bytes).max().unwrap();
-    // The 16 MiB preallocation chunk (§10.1) beyond the apparent size.
+    // The zeros kept ahead of the log (8 MiB, §10.1) are within this.
     let chunk = 16 << 20;
     for (i, st) in seen.iter().enumerate() {
         let bound = max_live + limits.min_unpunched.max(max_live) + ROUND_BYTES;
         assert!(
-            st.apparent_bytes <= bound,
-            "round {i}: apparent {} above {bound}: {st:?}",
-            st.apparent_bytes
+            st.log_bytes <= bound,
+            "round {i}: log {} above {bound}: {st:?}",
+            st.log_bytes
         );
         if let Some(a) = st.allocated_bytes {
             assert!(
@@ -333,7 +330,7 @@ fn a_failed_rebase_while_writing_drops_no_tick() {
     w.set_rebase_while_writing(never()).unwrap();
     while {
         let st = w.space_stats().unwrap();
-        st.apparent_bytes <= limits.min_apparent.max(limits.live_factor * st.live_bytes)
+        st.log_bytes <= limits.min_apparent.max(limits.live_factor * st.live_bytes)
     } {
         ts = round(&mut s, ts);
     }
@@ -344,7 +341,7 @@ fn a_failed_rebase_while_writing_drops_no_tick() {
         ts = round(&mut s, ts);
         let st = w.space_stats().unwrap();
         assert!(
-            st.apparent_bytes > limits.min_apparent.max(limits.live_factor * st.live_bytes),
+            st.log_bytes > limits.min_apparent.max(limits.live_factor * st.live_bytes),
             "the trigger holds: {st:?}"
         );
     }
@@ -371,7 +368,7 @@ fn fill_to_trigger(w: &mut Writer, s: &mut SourceWriter, limits: &RebaseWhileWri
     w.set_rebase_while_writing(never()).unwrap();
     while {
         let st = w.space_stats().unwrap();
-        st.apparent_bytes <= limits.min_apparent.max(limits.live_factor * st.live_bytes)
+        st.log_bytes <= limits.min_apparent.max(limits.live_factor * st.live_bytes)
     } {
         ts = round(s, ts);
     }
