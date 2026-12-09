@@ -40,9 +40,10 @@ use crate::error::{Error, Result};
 ///
 /// Dropping the handle of a file first rebases it (§10.6) when every
 /// source is complete, punched bytes are at least a quarter of the file's
-/// size, and live bytes are at most 256 MiB, or whatever its size when an
-/// incremental rebase started while writing is in progress, which the drop
-/// finishes. The rebase replaces the file at the path with a new inode. Its copy checks a 5 s deadline before each
+/// size, and live bytes are at most 256 MiB. An incremental rebase started
+/// while writing is finished whatever the archive's size, when it has at
+/// most 256 MiB of segments left to copy. The rebase replaces the file at
+/// the path with a new inode. Its copy checks a 5 s deadline before each
 /// commit of at most 64 MiB of body (or one larger blob) and is abandoned
 /// past it. The index, syncs, rename and directory sync after the copy do
 /// not check the deadline, so the drop has no hard time bound.
@@ -86,8 +87,8 @@ impl Drop for ArchiveMut {
     ///
     /// `drop` has no hard time bound. The rebase at close runs only for an
     /// archive with at most 256 MiB of live bytes, unless an incremental
-    /// rebase is in progress, whose final step copies only what changed
-    /// since its last step. It checks its 5 s
+    /// rebase is in progress with at most 256 MiB of segments left to copy,
+    /// which the close finishes whatever the live bytes. It checks its 5 s
     /// deadline before each commit of its copy, each at most 64 MiB of body
     /// or one larger blob. The index, full sync, rename and directory sync
     /// after the copy, and the close's own `Index`, `Closed` and full sync,

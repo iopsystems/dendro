@@ -37,7 +37,8 @@ format text is FORMAT-v6 §10.6, "The incremental rebase".
   completeness, floors, clock observations, bounds, live rows, caller
   rows), compares the copy's catalog with the archive's, and renames.
 - A close with a rebase in progress runs its final step, whatever the live
-  bytes. A close with none keeps the 256 MiB limit.
+  bytes, when at most 256 MiB of segments are left to copy; otherwise it
+  abandons it. A close with none keeps the 256 MiB limit on live bytes.
 - The trigger while writing is apparent > max(1 GiB, 2 × live), with no
   live-bytes limit (it was max(1 GiB, 16 × live) and at most 256 MiB live).
 

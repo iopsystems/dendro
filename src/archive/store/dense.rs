@@ -259,6 +259,18 @@ fn source_state(
                     .and_then(|st| st.live.get(&ts))
                     .map(|r| r.row)
             })?;
+            if !rows.is_empty() && n + row.len() > BATCH_BYTES {
+                // At most one batch per op, so each record stays within
+                // §10.6's 64 MiB and the deadline is checked between them.
+                b.push(
+                    Op::WalRows {
+                        source_id: sid,
+                        rows: std::mem::take(&mut rows),
+                    },
+                    n,
+                )?;
+                n = 0;
+            }
             n += row.len();
             rows.push(WalRowOp {
                 stream_id: stid,
@@ -283,6 +295,17 @@ fn source_state(
         let mut n = 0;
         for (ts, r) in refs {
             let blob = db.caller_blob(i64::from(sid), name, ts, r)?;
+            if !rows.is_empty() && n + blob.len() > BATCH_BYTES {
+                b.push(
+                    Op::CallerRows {
+                        source_id: sid,
+                        name: name.clone(),
+                        rows: std::mem::take(&mut rows),
+                    },
+                    n,
+                )?;
+                n = 0;
+            }
             n += blob.len();
             rows.push((ts, blob));
         }
@@ -415,7 +438,7 @@ impl Incremental {
                         continue;
                     }
                     let n = u64::from(g.data.len) + g.index.map_or(0, |r| u64::from(r.len));
-                    if p.copied >= limit {
+                    if p.copied > 0 && p.copied >= limit {
                         p.backlog += n;
                         continue;
                     }
@@ -437,9 +460,11 @@ impl Incremental {
 
     /// The final step: [`step`](Self::step) with no limit, then what can
     /// change in place, then a check that the copy's catalog holds what
-    /// the archive's does. Its work is what changed since the last step:
-    /// segments sealed or dropped, segment indexes replaced, live rows,
-    /// state, clock observations, bounds and caller rows.
+    /// the archive's does. Its work is the segments not yet copied (less
+    /// than one step's, when the rebase while writing runs it), replaced
+    /// segment indexes, and, whole, every live row, caller row and clock
+    /// observation and the state of each source: work that grows with the
+    /// live rows and caller rows, not with the segments.
     pub(super) fn finish(&mut self, db: &Archive, w: &mut LogWriter) -> Result<()> {
         db.read_snapshot(|db| {
             let catalog: Catalog = db.state.borrow().catalog().clone();
@@ -758,6 +783,41 @@ mod tests {
             wall_offset: 0,
             row: vec![1],
         }
+    }
+
+    /// A caller-row name over one batch is written as several
+    /// `CallerRows` ops, each within the batch, so no record is over
+    /// 64 MiB (§10.6) and a deadline is checked between them.
+    ///
+    /// Mutation: removing the split in `source_state` gives one op of
+    /// 80 MiB.
+    #[test]
+    fn caller_rows_over_a_batch_are_split() {
+        let mut db = ArchiveMut::create_in_memory().unwrap();
+        let id = db.insert_source(&meta("a")).unwrap();
+        let big = 8 << 20;
+        for ts in 0..10i64 {
+            db.insert_caller_rows(
+                id,
+                "events",
+                &[CallerRow {
+                    ts,
+                    blob: vec![ts as u8; big],
+                }],
+            )
+            .unwrap();
+        }
+        let ops = ops_from_start(&db.serialize().unwrap());
+        let sizes: Vec<usize> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::CallerRows { rows, .. } => Some(rows.iter().map(|r| r.1.len as usize).sum()),
+                _ => None,
+            })
+            .collect();
+        assert!(sizes.len() >= 2, "{sizes:?}");
+        assert!(sizes.iter().all(|&n| n <= super::BATCH_BYTES), "{sizes:?}");
+        assert_eq!(sizes.iter().sum::<usize>(), 10 * big);
     }
 
     /// A copy commits every source's live rows and caller rows before any

@@ -1234,32 +1234,43 @@ commits, and a final step:
   state, streams, floors, segments, live rows, clock observations, bounds,
   caller-row names and documents, with blobs compared by length and CRC. A
   difference abandons the rebase. Then the `Index`, steps 3 and 4. Its copy
-  is what changed since the last step: segments sealed or dropped since,
-  replaced indexes, the live rows (about the last 300 s, §10.2), state
-  records, clock observations, bounds and caller rows. Caller rows and
-  clock observations are copied whole at the final step, so an archive with
-  many of them has a longer final step; documents are copied by the steps.
+  is the segments not yet copied (under 64 MiB), replaced indexes, and,
+  whole, the live rows (about the last 300 s, §10.2), state records, clock
+  observations, bounds and caller rows. So the final step's work grows with
+  the live rows and caller rows, not with the segments; documents are
+  copied by the steps. `WalRows` and `CallerRows` are split so no record's
+  body is over 64 MiB unless one row is, and the deadline is checked
+  between them. If restating those alone takes longer than the deadline,
+  every final step is abandoned and the rebase never finishes; this build
+  does not copy caller rows in steps.
 - **Segments evicted after they were copied** are dropped from the copy by
   the next step. Their records are dead in the new file and are punched
   after its `Index` (§10.3), so they add length to the new file but no
   allocated blocks: at most the segments retention evicts while the
   rebase runs.
 - **Disk.** While a rebase is in progress `<path>.dendro-rebase` holds up
-  to the archive's live bytes besides the archive, and `space_stats`
-  reports its length as `rebase_copy_bytes` (§10.7).
+  to the archive's live bytes besides the archive, plus the segments
+  retention evicted after they were copied, which stay allocated until the
+  new file's `Index`; `space_stats` reports its length as
+  `rebase_copy_bytes` (§10.7).
 - **Failure.** A step or final step that fails before the rename, or whose
   copy passes its deadline, abandons the rebase: the temporary file is
-  removed and the archive is as it was. A kill between steps or during one
+  removed and the archive is as it was, and the copy made by earlier steps
+  is lost: the next try starts again. A kill between steps or during one
   leaves `<path>` the old file and a stale `<path>.dendro-rebase`, which the
-  next writer's open removes (§8.1).
+  next writer's open removes (§8.1). The temporary name is resolved when
+  the rebase starts; an abandon removes the file there only if it is still
+  this rebase's.
 - **A rebase on request or at close with one in progress** runs its final
   step; without one, it runs all of step 2 in one call.
 
 When it runs:
 
 - **At close, when an incremental rebase is in progress** (this build): its
-  final step, whatever the archive's live bytes, with the close's
-  deadline on its copy.
+  final step, whatever the archive's live bytes, when it has at most
+  `REBASE_AT_CLOSE_MAX_LIVE` (256 MiB) of segments left to copy, with the
+  close's deadline on its copy; with more left, it is abandoned and the
+  close does not rebase.
 - **At close, when every source is complete and dead and punched bytes are
   at least 25% of the apparent size** (this draft). The rebase runs under its
   temporary name with a deadline of `REBASE_AT_CLOSE_BUDGET` (5 s). If it has
@@ -1317,8 +1328,11 @@ rebase opens starts punching again and is refused again. Its decisions:
   the next step of the one in progress, or its final step. A pause is one
   step: at most 64 MiB of segment blobs, about 0.3 to 0.4 s at the 172 to
   221 MB/s Gate 2 measured for the rebase at close on EC2 (ext4 and xfs).
-  The final step's pause is the copy of what changed since the last step
-  plus the index, full sync, rename, directory sync and `Superseded`.
+  The final step's pause is its copy (above) plus the index, full sync,
+  rename, directory sync and `Superseded`. A step runs before every
+  message, with no interval between steps, so while a rebase is in
+  progress and messages arrive faster than a step takes, the writer copies
+  for most of the build and appends wait on it for that time.
 - **A deadline on each step's copy, as at close.** The copy checks
   `REBASE_WHILE_WRITING_BUDGET` (5 s, the same as `REBASE_AT_CLOSE_BUDGET`)
   before each of its commits and stops once past it, abandoning the
@@ -1379,8 +1393,8 @@ bytes exceed `REBASE_AT_CLOSE_MAX_LIVE` (256 MiB). The limit is kept,
 not raised, for that case: Gate 2 measured the rebase at close at 172 to
 221 MB/s on EC2 (ext4 and xfs), so 256 MiB takes 1.2 to 1.6 s of the 5 s
 budget, and a close also syncs and renames after the copy with no
-deadline. A close with an incremental rebase in progress has no limit:
-its final step copies what changed since the last step.
+deadline. A close with an incremental rebase in progress applies the
+limit to the segment bytes the rebase has left to copy.
 
 Without that limit, an archive too large to copy in the
 budget would start the copy, abandon it and leave its holes at every

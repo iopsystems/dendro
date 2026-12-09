@@ -21,8 +21,9 @@ pub(crate) const REBASE_AT_CLOSE_BUDGET: Duration = Duration::from_secs(5);
 /// §10.6: the most live bytes a rebase at close copies when no incremental
 /// rebase is in progress, so a close does not start a copy that cannot
 /// finish in [`REBASE_AT_CLOSE_BUDGET`] and then repeat it at every close.
-/// A close with an incremental rebase in progress has no such limit: it
-/// copies only what changed since the rebase's last step. Gate 2 measured
+/// A close with an incremental rebase in progress applies the limit to the
+/// segment bytes the rebase has left to copy instead, and abandons the
+/// rebase when more are left. Gate 2 measured
 /// the rebase at close on EC2 c7i.xlarge (ext4 and xfs on gp3) at 172 to
 /// 221 MB/s, so 256 MiB takes 1.2 to 1.6 s of the 5 s budget.
 pub(crate) const REBASE_AT_CLOSE_MAX_LIVE: u64 = 256 << 20;
@@ -391,11 +392,20 @@ impl ArchiveMut {
     }
 
     /// Remove the new file of the rebase in progress and drop it. A crash
-    /// fault refuses the removal, as a kill would leave the file.
+    /// fault refuses the removal, as a kill would leave the file. The name
+    /// was resolved when the rebase started; if it no longer names this
+    /// rebase's file (the directory was renamed since), nothing is removed,
+    /// and the next writer's open of the archive removes the file (§8.1).
     fn build_abandon(&mut self) {
         if let Some(b) = self.build.take() {
             let faults = b.nw.faults().clone();
-            let _ = sys::remove(&rebase_path(&b.path), &faults);
+            let tmp = rebase_path(&b.path);
+            let ours =
+                b.nw.file_clone()
+                    .is_some_and(|f| sys::is_file_at(&f, &tmp).unwrap_or(false));
+            if ours {
+                let _ = sys::remove(&tmp, &faults);
+            }
             drop(b);
             faults.rebase_ended();
         }
@@ -443,7 +453,8 @@ impl ArchiveMut {
     }
 
     /// The final step of the rebase in progress (§10.6 steps 2 to 4): copy
-    /// what changed since the last step, then the index (and `Closed` when
+    /// the segments not yet copied and restate what can change in place
+    /// ([`dense::Incremental::finish`]), then the index (and `Closed` when
     /// `closing`), sync, rename, directory sync and `Superseded`. The copy's
     /// commits check `deadline`; the steps after it do not.
     fn build_finish(&mut self, closing: bool, deadline: Option<Instant>) -> Result<RebaseRun> {
@@ -581,7 +592,7 @@ impl ArchiveMut {
                 self.build_start(Some(trigger))?;
             }
             let backlog = self.build.as_ref().map_or(0, |b| b.backlog);
-            if backlog < limits.step_bytes {
+            if backlog == 0 || backlog < limits.step_bytes {
                 self.build_finish(false, Some(Instant::now() + limits.budget))
                     .map(Did::Ran)
             } else {
@@ -676,10 +687,11 @@ impl ArchiveMut {
     /// full sync (§4.4; only `Closed` when the log already ends with an
     /// `Index`, and no `Index` or `Closed` when the handle opened a file
     /// ending in `Closed` and added no record), then the close line of
-    /// `DENDRO_SPACE_STATS`. An incremental rebase in progress is finished,
-    /// whatever the archive's size; otherwise a rebase runs when its
-    /// conditions at close hold and live bytes are at most
-    /// [`CloseLimits::max_live`].
+    /// `DENDRO_SPACE_STATS`. An incremental rebase in progress is finished
+    /// when the segment bytes it has left to copy are at most
+    /// [`CloseLimits::max_live`], whatever the archive's live bytes, and
+    /// abandoned otherwise; with none in progress a rebase runs when its
+    /// conditions at close hold and live bytes are at most that limit.
     pub(super) fn close_with_rebase(&mut self) {
         let building = self.build.is_some();
         let due = building
@@ -689,13 +701,27 @@ impl ArchiveMut {
             let before = self.file_uuid();
             let limits = self.close_limits;
             let live = self.live_bytes();
-            let run = match live {
-                Ok(n) if !building && n > limits.max_live => Err(Error::Message(format!(
+            // A rebase in progress has `backlog` segment bytes left to copy
+            // (unknown, `u64::MAX`, before its first step); the close copies
+            // those as well as the restated state.
+            let backlog = self.build.as_ref().map(|b| b.backlog);
+            let run = match (live, backlog) {
+                (Ok(n), None) if n > limits.max_live => Err(Error::Message(format!(
                     "{n} live bytes, more than the {} the rebase at close copies",
                     limits.max_live
                 ))),
-                Ok(_) => self.rebase_with(true, Some(Instant::now() + limits.budget)),
-                Err(e) => Err(e),
+                (Ok(_), Some(left)) if left > limits.max_live => Err(Error::Message(format!(
+                    "{} segment bytes left to copy, more than the {} the rebase at close \
+                     copies",
+                    if left == u64::MAX {
+                        "unknown".to_string()
+                    } else {
+                        left.to_string()
+                    },
+                    limits.max_live
+                ))),
+                (Ok(_), _) => self.rebase_with(true, Some(Instant::now() + limits.budget)),
+                (Err(e), _) => Err(e),
             };
             match run {
                 Ok(run) => {
