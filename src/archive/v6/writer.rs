@@ -1395,7 +1395,7 @@ impl LogWriter {
     /// writing handle on a file that syncs its commits. Not an in-memory
     /// archive, and not a copy that writes its index only at close
     /// (conversion, snapshot, serialize, a rebase before its rename):
-    /// nothing reads those while they are written, and writing every byte
+    /// nothing reads those while they are written, and writing their bytes
     /// twice would slow them.
     fn extends_ahead(&self) -> bool {
         matches!(self.media, Media::File(_))

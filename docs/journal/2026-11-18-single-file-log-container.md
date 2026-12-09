@@ -2321,19 +2321,26 @@ counts about 90% of v6's timer work and 40% of v5's) is unchanged. APFS is
 not gated (a local smoke run showed v6a and v6noext within noise: 0.81 to
 0.88 ms against 0.88 to 1.03 ms tick median, not measured on SystemsLab).
 
-**What it costs.** Every byte of the log is written twice while a writer
-runs: once as zeros, once as the record. Once per 8 MiB of log one commit
+**What it costs.** While a writer runs, a byte of the log is written up
+to twice: bytes inside the file's length are written first as zeros and
+then as the record, and the part of a record that crosses the length is
+written once. Once per 8 MiB of log one commit
 also writes and syncs 8 MiB of zeros and a size change; that commit is in
 the p99 above, which still passes. The apparent and allocated size of a
-running file exceed the log by less than 8 MiB plus 4 KiB, plus one block
-for each index, failed append and writer open since an append last ended
-past the largest length the writing handle had seen (`extend_past` in
-`src/archive/v6/writer.rs`: the target is the next multiple of 8 MiB past
-the append plus the handle's offset, at most 4,088 bytes, or one block past
-the largest length the handle has had, which starts at its open's length,
-after a kill the length the killed writer left). An append that ends past
-that largest length resets the count; crossing an 8 MiB multiple of the log
-does not. The review of 4645e33 measured the case with no append between
+running file exceed the log by the zeros FORMAT-v6 §10.5 bounds: less than
+8 MiB plus 4 KiB past the end of the furthest record written, a failed
+append's included, plus one block for each index, failed append and
+writer open since an append last ended past the largest length the writing
+handle had seen (`extend_past` in `src/archive/v6/writer.rs`: the target
+is the next multiple of 8 MiB past the append plus the handle's offset, at
+most 4,088 bytes, or one block past the largest length the handle has had,
+which starts at its open's length, after a kill the length the killed
+writer left). An append that ends past that largest length resets the
+count; crossing an 8 MiB multiple of the log does not. A failed append
+raises the largest length before its sync fails, so its record's end is
+where the bound counts from: one failed 12 MiB commit and then a small one
+left a 632-byte log in a file of 16,783,632 bytes
+(`the_length_bound_counts_a_failed_appends_record`). The review of 4645e33 measured the case with no append between
 indexes: from a 1 MiB log, 12,944 `write_index` calls, until the log passed
 8 MiB, left the file 53,002,704 bytes past its log; the earlier text gave
 8,511,488. After close they exceed it by nothing.
@@ -2436,7 +2443,9 @@ size bound, and an untested check.
   a writer open before that can each add a block. The review measured
   12,944 `write_index` calls with no commits, from a 1 MiB log until it
   passed 8 MiB: the file ended 53,002,704 bytes past its log, against
-  8,511,488 under the old text.
+  8,511,488 under the old text. The bound written then still counted from
+  the end of the log, which a failed append's zeros pass; the review of
+  a158a74 below corrects it.
 - `written_after`'s check that the record at the log's end is numbered
   next had no test. A control in
   `an_open_takes_a_log_whose_next_record_was_written_during_it` now copies

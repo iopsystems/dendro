@@ -478,11 +478,11 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
    search is the size of the torn or in-progress record: after a crash, until
    the next writer truncates it, or while the writer is writing a large seal
    batch. A live or killed writer's file ends in zeros (§10.1), so there
-   the tail check fails and the search runs over at most `EXTEND_CHUNK`
-   (8 MiB) of zeros, plus up to one block for each index since the last
-   crossing. It steps over a run of zeros by comparing 4 KiB blocks with
-   zeros: `end_sync`'s last byte is not zero, so no candidate ends inside
-   one. That costs a read of those bytes per open of a live archive.
+   the tail check fails and the search runs over the zeros of §10.1
+   (§10.5 bounds them). It steps over a run of zeros by comparing 4 KiB
+   blocks with zeros: `end_sync`'s last byte is not zero, so no candidate
+   ends inside one. That costs a read of those bytes per open of a live
+   archive.
 3. Take the newest index: the candidate itself if it is an `Index`, else
    the one its `index_offset` names. A record's index lies before it, so a
    candidate that names an offset before the end of the header record or
@@ -583,7 +583,7 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
      crossing of the length during the attempt then restarts it only when
      no whole record is at E yet when the length is read again. The
      journal entry's "Commits at the overwrite cost" section has the
-     restart and failure rates measured under a 200 MB/s writer.
+     restart and failure rates measured under a writer at about 210 MB/s.
 
 **Errors and the length.** An attempt that would fail with
 `Error::Corrupt` or `Error::UnsupportedFeature` reads the file's length
@@ -1153,9 +1153,10 @@ when it extended the file, and as much when it went into a
 `FALLOC_FL_KEEP_SIZE` preallocation or into extents `fallocate` had
 allocated inside the file's size, which the filesystem must convert to
 written through its journal. The zeros are therefore written with
-`pwrite`, not allocated. The cost is a second write of every byte of the
-log, and once per 8 MiB of log one commit whose sync also commits a change
-of size and the 8 MiB of zeros.
+`pwrite`, not allocated. The cost is that a byte of the log is written up
+to twice (bytes inside the file's length are written first as zeros; the
+part of a record past the length, once), and once per 8 MiB of log one
+commit whose sync also commits a change of size and the 8 MiB of zeros.
 
 **The length moves past every length the handle has seen.** An extension
 goes at least one block past the largest length the handle found at open
@@ -1194,7 +1195,7 @@ exactly its log and its apparent size equals its data.
 **Which handles do not.** An archive in memory, and a copy that writes its
 index only at close (§4.3: a conversion's copy, `snapshot_into`,
 `serialize`, a rebase before its rename): nothing reads those while they
-are written, and writing every byte twice would slow them. Those
+are written, and writing their bytes twice would slow them. Those
 preallocate instead: before an append that would cross the allocated end,
 the writer allocates up to the next multiple of 16 MiB of file offset past
 the append's end without moving the end of file:
@@ -1323,15 +1324,28 @@ triggers it is `tests/space.rs`,
 
 Punching frees blocks, not file length. A live or crashed archive's
 `st_size` grows with every byte ever appended, plus the zeros after the
-log, and a copy without sparse support copies the holes as zeros. The
-zeros come to less than 8 MiB plus 4 KiB, plus one block for each index,
-failed append and writer open since an append last ended past the
-largest length the writing handle had seen (§10.1). That length starts at
-the file's length at the handle's open, which after a kill is the length
-the killed writer left, and a failed append's truncate does not lower it.
-Indexes written with no append in between therefore add a block each,
-with no limit. A closed archive has no zeros after its log (§4.4).
-Rebasing (§10.6) gives the dense file wherever that matters.
+log, and a copy without sparse support copies the holes as zeros.
+
+**The bound on the zeros.** This is the one statement of it; other
+sections refer here. While a writer runs, or after one was killed, the
+file's length is less than 8 MiB plus 4 KiB past the furthest end of a
+record written in full since the file was created or last closed, plus one
+block for each index, failed append and writer open since an append last
+ended past the largest length its writing handle had seen (§10.1).
+
+- The furthest record end is the end of the log, unless a failed append's
+  record, or one a killed writer had written but not synced, ends further
+  on. Such an append wrote its zeros before its sync, and the truncate
+  after a failure does not lower the bound, because a length, once left,
+  does not come back within a handle's life (§10.1). After a failed append
+  of 12 MiB, the zeros after the log can come to 16 MiB.
+- The largest length starts at the file's length at the handle's open,
+  which after a kill is the length the killed writer left.
+- Indexes written with no append in between add a block each, with no
+  limit.
+
+A closed archive has no zeros after its log (§4.4). Rebasing (§10.6)
+gives the dense file wherever that matters.
 
 ### 10.6 Rebase: the dense rewrite
 

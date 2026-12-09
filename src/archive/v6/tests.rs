@@ -3110,6 +3110,48 @@ fn an_append_past_the_length_extends_to_the_next_chunk() {
     assert!(next < len && len < next + 4096, "{len} {next}");
 }
 
+// §10.5: the bound on the file's length past its log counts from the end
+// of the furthest record written, a failed append's included. A failed
+// append has already written its zeros when its sync fails, and the next
+// extension goes past that length, though the truncate after the failure
+// cut the file back to the log.
+#[test]
+fn the_length_bound_counts_a_failed_appends_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let faults = Faults::none();
+    let mut w = one_stream(&path, faults.clone());
+    let chunk = super::space::EXTEND_CHUNK;
+    let block = 4096;
+    let end0 = w.end();
+    // A 12 MiB commit whose sync fails: the write is the append's first
+    // counted call, the sync its second.
+    faults.set(Some(Fault::Fail {
+        at: faults.count() + 2,
+    }));
+    w.commit(&[Op::WalRows {
+        source_id: 1,
+        rows: vec![WalRowOp {
+            stream_id: 1,
+            ts: 1,
+            wall_offset: 0,
+            row: vec![7u8; 12 << 20],
+        }],
+    }])
+    .unwrap_err();
+    faults.set(None);
+    assert_eq!(w.end(), end0, "the failed commit is not in the log");
+    let furthest = end0 + (12 << 20);
+    w.commit(&[rows(1, 1, &[2])]).unwrap();
+    let end = w.end();
+    let len = file_len(&path);
+    // Past what a bound counted from the log allows.
+    assert!(len > end + chunk + 2 * block, "{end} {len}");
+    // Inside the bound of §10.5: one failed append since an append last
+    // ended past the largest length the handle had seen.
+    assert!(len < furthest + chunk + block + block, "{furthest} {len}");
+}
+
 // §10.1, §4.2 step 6: every `Index` moves the file's length after its bytes
 // are written, even when it fits inside the zeros, so a reader that read
 // the length before the index sees it change before anything is punched.
@@ -3151,7 +3193,7 @@ fn a_closed_archive_is_exactly_its_log() {
 
 // §4.3, §10.1: a copy that writes its index only at close (a conversion,
 // a snapshot, a rebase before its rename) keeps no zeros ahead of its log:
-// nothing reads it while it is written, and writing every byte twice would
+// nothing reads it while it is written, and writing its bytes twice would
 // slow it.
 #[test]
 fn a_copy_keeps_no_zeros_ahead_of_its_log() {

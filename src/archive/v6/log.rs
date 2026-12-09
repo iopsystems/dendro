@@ -628,9 +628,10 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
         let mut e = search_end - search_end % 8;
         while e >= self.header_end + TAIL_LEN {
             if self.word(e - 4, 4)? != u64::from(END_SYNC) {
-                // Step over zeros at once: a writer keeps up to a chunk of
-                // them after the log (§10.1), and `end_sync`'s last byte is
-                // not zero, so no candidate ends inside a run of them.
+                // Step over zeros at once: a writer keeps zeros after the
+                // log (§10.1; §10.5 bounds them), and `end_sync`'s last
+                // byte is not zero, so no candidate ends inside a run of
+                // them.
                 let (lo, buf) = &self.chunk;
                 let next = lo + last_nonzero_end(&buf[..(e - lo) as usize]);
                 if next < e {
