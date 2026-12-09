@@ -1407,7 +1407,9 @@ impl LogWriter {
     /// only the cheap commits: the next append that crosses the length
     /// tries again. When the zeros fail while a punch waits for the length
     /// to move (a full volume), the length still moves: the file grows to
-    /// the same target with `ftruncate`, which allocates no data block.
+    /// the same target with `ftruncate`, after punching some of the zeros
+    /// after the log when the grow fails (FORMAT-v6.md §10.1, "A full
+    /// volume").
     fn extend_past(&mut self, need: u64, len0: u64, forced: bool) {
         let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
             return;

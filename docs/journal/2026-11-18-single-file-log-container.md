@@ -874,7 +874,7 @@ rows fail, with the counts below.
   scratch test on macOS. d91035b clears the cache before the paused read
   and fails the test if the hook is not reached in 60 s; `run.sh` puts a
   timeout on the Linux `cargo test` runs.
-- Round 2's ext4 `index` sweep (experiment
+- An ext4 `index` sweep (experiment
   01a2569a-84f4-71a4-651e-4fb5374a7c9d, at b14688e) failed one point in
   each kill mode: the check's next writer got `Error::InUse` after the
   child had been killed and reaped. The sweep runs four points at a time
@@ -2343,7 +2343,7 @@ ticks per arm and two trials each, gave tick medians of 0.81 to 0.88 ms
 with the change and 0.88 to 1.03 ms without, which shows no effect at that
 resolution. Windows is not measured.
 
-**Review of the branch, round 3.** Four changes came out of it.
+**Review of the branch (2026-12-09).** Four changes came out of it.
 
 - A full volume. When the zeros that move the length after an index could
   not be written, the writer held every later punch, so retention freed
@@ -2390,6 +2390,63 @@ or xfs: the full-volume code runs only when a zero write fails;
 `extends_ahead` has the same value where `fallocate` works, as it does on
 both; and the step 6 change is in a reader's open. So the tick figures
 above were not measured again.
+
+**Review of 4645e33 (2026-12-09).** Two failures on a full volume, a wrong
+size bound, and an untested check.
+
+- A full volume, filled again. The fallback above punched every whole
+  block of zeros after the log, so once the volume filled again the next
+  records had no allocated bytes to land in. Reproduced on a 64 MiB APFS
+  disk image: create an archive, fill the volume from another file, then
+  in each round write eight 128 KiB segments, evict them and `reclaim`,
+  and fill the volume again before the next round. Two runs each, the
+  same both times:
+
+  | build | round 0 freed | refill | round 1 | round 2 |
+  |---|---|---|---|---|
+  | 4645e33 | 1,044,480 | 8,376,320 | first append `ENOSPC` | |
+  | main (2fee54f) | 1,044,480 | 1,183,744 | freed 1,052,672 | first append `ENOSPC` |
+  | with the fix | 1,044,480 | 1,105,920 | freed 1,052,672 | first append `ENOSPC` |
+
+  Round 2's failure is the same on main: a probe write over allocated
+  bytes at the log's end succeeded, and its `F_BARRIERFSYNC` and `fsync`
+  both returned `ENOSPC`. The fix punches the allocated zeros from their
+  end, a block and then twice what it punched before, until the grow
+  succeeds, and leaves the rest allocated. On a separate image (one run),
+  a grow of a file holding 8 MiB of written zeros failed after 4, 8, 16
+  and 32 KiB of them were punched, and succeeded at 64 KiB; that
+  threshold is why the punch doubles instead of stopping at one block.
+  The test's model of a full volume was wrong too: it ended on any punch,
+  including of a range that was already a hole, and let writes over holes
+  succeed. It now ends only on a punch of a range that held data, and
+  fails writes over a hole or past the end of file and truncates while it
+  lasts. ext4 and xfs on a full volume were not measured.
+- A writer's open after a kill. Every killed writer leaves the file longer
+  than its log, so every open after a kill truncates, and on a full APFS
+  volume the shrinking `ftruncate` failed with `ENOSPC`: on the same disk
+  image, a writer killed after eight segments, the volume filled, and
+  `ArchiveMut::open` failed with "failed to truncate". Main opens the same
+  case (its file ends at the log). The open now punches the whole blocks
+  after the log when the truncate fails, and truncates again; on the image
+  it then opened, and an eviction and `reclaim` freed 520,192 bytes (two
+  runs).
+- The size bound. The text said the zeros reset when the log crossed an
+  8 MiB multiple. In `extend_past` they reset only when an append ends past
+  the largest length the handle has seen, and an index, a failed append or
+  a writer open before that can each add a block. The review measured
+  12,944 `write_index` calls with no commits, from a 1 MiB log until it
+  passed 8 MiB: the file ended 53,002,704 bytes past its log, against
+  8,511,488 under the old text.
+- `written_after`'s check that the record at the log's end is numbered
+  next had no test. A control in
+  `an_open_takes_a_log_whose_next_record_was_written_during_it` now copies
+  a whole commit numbered one past the next over that record during the
+  open and expects a restart.
+
+These changes run only when a zero write, a grow or a truncate fails, or
+in tests: the fault model's checks compile to nothing without
+`test-support`, which the gate2 bench does not enable. So the W1 tick was
+not measured again.
 
 ### Implementation scope for the gates
 
