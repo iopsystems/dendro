@@ -735,7 +735,10 @@ would move them (entry, criteria R2 and S2).
 `Closed` meta is `u8 finished`: 1 when every source is complete. A writing
 handle writes an `Index` and then `Closed` when it closes cleanly. It tells a
 reader that no writer was running at that record. It is not terminal: a
-writer that opens the archive later appends after it.
+writer that opens the archive later appends after it. A writer that opens a
+file ending in `Closed` and appends nothing writes nothing when it closes:
+the file already ends with an `Index` and `Closed`, and a second `Index`
+would make the first dead and leave a hole where it is punched (this draft).
 
 A reader may treat the file as unchanging only while the last record is
 `Closed` with `finished = 1` (audit requirement 2), and must re-check the

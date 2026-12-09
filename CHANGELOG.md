@@ -134,6 +134,13 @@ cannot reach a failed release any other way.
   copy's apparent size was 819,200 bytes larger than its allocated size.
   These copies now write their `Index` only when they close (FORMAT-v6.md
   §4.3). Present in 0.9.0-alpha.1.
+- Opening a closed v6 file for writing and closing it with nothing
+  written appended a new `Index` and `Closed` and punched the old `Index`,
+  which left a hole the size of the index. `ArchiveMut::open` of a v5 file
+  did this every time: after the in-place conversion of a 43 MB recording,
+  the file's apparent size was 819,152 bytes larger than its allocated size
+  on ext4 and xfs. Such a close now writes nothing (FORMAT-v6.md §4.4).
+  Present in 0.9.0-alpha.1.
 - Corrections to the 0.9.0-alpha.1 notes:
   - `ArchivePublisher` ships the commits a reader takes as synced, which
     are not always the commits whose writer sync returned success

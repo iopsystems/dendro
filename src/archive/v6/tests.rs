@@ -2658,3 +2658,52 @@ fn a_copy_writes_its_index_only_at_close() {
     want.extend([Kind::Index as u8, Kind::Closed as u8]);
     assert_eq!(kinds, want);
 }
+
+// §4.4: a writer that opens a closed file and appends nothing leaves it as
+// it was. A second `Index` would make the first dead, and punching it would
+// leave a hole (an in-place conversion followed by `ArchiveMut`'s close did).
+// One that commits closes with a new `Index` and `Closed`.
+#[test]
+fn a_session_that_appends_nothing_leaves_a_closed_file_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    w.close().unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    LogWriter::open(&path, Faults::none())
+        .unwrap()
+        .close()
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    let mut w = LogWriter::open(&path, Faults::none()).unwrap();
+    w.commit(&[Op::WalRows {
+        source_id: 1,
+        rows: vec![WalRowOp {
+            stream_id: 1,
+            ts: 1,
+            wall_offset: 7,
+            row: vec![1, 2, 3],
+        }],
+    }])
+    .unwrap();
+    w.close().unwrap();
+    let kinds: Vec<u8> = records(&std::fs::read(&path).unwrap())
+        .iter()
+        .map(|f| f.head.kind)
+        .collect();
+    assert_eq!(
+        kinds[kinds.len() - 3..],
+        [Kind::Commit as u8, Kind::Index as u8, Kind::Closed as u8]
+    );
+}

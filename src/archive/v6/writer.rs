@@ -317,6 +317,11 @@ pub(crate) struct LogWriter {
     /// reader opens before it is renamed into place, so an intermediate
     /// index would only be punched later and leave a hole.
     index_at_close_only: bool,
+    /// The end of the log when this handle opened a file whose last record
+    /// was `Closed` (§4.4). If nothing has been appended since, the file is
+    /// still closed, and close writes nothing: a new `Index` would make the
+    /// previous one dead, and punching it would leave a hole.
+    closed_at_open: Option<u64>,
     /// A commit after this instant fails: the rebase at close stops at its
     /// deadline (§10.6).
     deadline: Option<Instant>,
@@ -500,6 +505,7 @@ impl LogWriter {
             carry_floor: space::CARRY_FLOOR,
             carrying: false,
             index_at_close_only: false,
+            closed_at_open: None,
             deadline: None,
             stats_out: None,
         }
@@ -636,6 +642,7 @@ impl LogWriter {
                 carrying: true,
                 // Nothing opens the copy before `finish_rebase` renames it.
                 index_at_close_only: true,
+                closed_at_open: None,
                 deadline: None,
                 stats_out: None,
             };
@@ -1000,7 +1007,11 @@ impl LogWriter {
             // Only once the file is known to be a v6 archive: beside
             // anything else, `-wal` could be live.
             sys::remove_v5_sidecars(path, &file);
+            let was_closed = opened.last_kind == Kind::Closed as u8;
             let mut w = Self::from_opened(Media::File(file), path, faults, opened);
+            if was_closed {
+                w.closed_at_open = Some(w.end);
+            }
             let len = w.media.len_now().map_err(io(path, "stat"))?;
             if len > w.end {
                 // Syncs after truncating.
@@ -1067,6 +1078,7 @@ impl LogWriter {
             carry_floor: space::CARRY_FLOOR,
             carrying: false,
             index_at_close_only: false,
+            closed_at_open: None,
             deadline: None,
             stats_out: None,
         }
@@ -1601,6 +1613,8 @@ impl LogWriter {
     }
 
     /// Close cleanly (§4.4): an `Index`, then `Closed`, then a full sync.
+    /// A handle that opened a closed file and appended nothing writes no
+    /// records; the file already ends with them.
     pub(crate) fn close(mut self) -> Result<()> {
         self.close_in_place()
     }
@@ -1612,24 +1626,26 @@ impl LogWriter {
             return Ok(());
         }
         self.closed = true;
-        self.write_index()?;
-        let finished = self.catalog.sources.values().all(|s| s.complete);
-        let record = encode(
-            Kind::Closed as u8,
-            self.next_number,
-            self.newest_index,
-            &encode_closed(finished),
-            &[],
-        );
-        let at = self.end;
-        self.append(&record)?;
-        if let Some(sp) = &mut self.space {
-            sp.on_empty(Added {
-                offset: at,
-                len: record.len() as u64,
-                kind: Kind::Closed as u8,
-                keep: false,
-            });
+        if self.closed_at_open != Some(self.end) {
+            self.write_index()?;
+            let finished = self.catalog.sources.values().all(|s| s.complete);
+            let record = encode(
+                Kind::Closed as u8,
+                self.next_number,
+                self.newest_index,
+                &encode_closed(finished),
+                &[],
+            );
+            let at = self.end;
+            self.append(&record)?;
+            if let Some(sp) = &mut self.space {
+                sp.on_empty(Added {
+                    offset: at,
+                    len: record.len() as u64,
+                    kind: Kind::Closed as u8,
+                    keep: false,
+                });
+            }
         }
         self.release_preallocation();
         if !self.durable {
