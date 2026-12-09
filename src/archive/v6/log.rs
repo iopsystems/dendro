@@ -900,7 +900,8 @@ fn decode_or_fail(what: &str, f: &Framed) -> Result<(Decoded, bool)> {
 /// attempt read, or if the attempt before this one restarted on an equal
 /// error (same variant and text; `prev` holds it). Otherwise the attempt
 /// stores the error in `prev` and restarts. A punch under the open follows
-/// a newer index past that length (§10.2), so the file has grown, and what
+/// a newer index and then a move of the file's length (§10.1), so the
+/// length differs, and what
 /// the attempt found may be what the punch left: an older index this build
 /// cannot decode, now the newest that survives, or a record half read. The
 /// next attempt reads a length that holds the newer index, and finds a
@@ -1069,9 +1070,10 @@ fn attempt_at<R: ReadAt + ?Sized>(
             });
         }
         let opened = build(&mut s, header, &chain)?;
-        // §4.2 step 6. A writer punches records below the length this
-        // attempt read only after it has written a newer index past that
-        // length (§10.2), so the file has grown. Records punched before the
+        // §4.2 step 6. A writer punches records only after it has written
+        // the index that made them dead and then moved the file's length
+        // (§10.1), so a punch after this attempt read the length changes
+        // it. Records punched before the
         // search read them leave a log that ends before that length and
         // checks, with nothing set aside. So a log that ends before the
         // length read, in a file whose length has since changed, restarts,
