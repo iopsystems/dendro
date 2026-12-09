@@ -1818,14 +1818,99 @@ query, compared byte for byte.
 |---|---|---|---|---|
 | I4, 1 h, ext4 sets 1 and 2, xfs sets 1 and 2 | 01a25818-096d-7144-361e-b8daf74aabd2, 01a25818-0a22-711f-8d69-1e3cb7d12fbb, 01a25818-0ae5-7108-80c0-9911dcb3296c, 01a25818-0ba8-711f-3cbd-8fc7b8008654 | 1,452 / 1,452 lines equal | 1,452 / 1,452 lines equal | 519 queries equal |
 | I4, 1 h, `s1` set 2, ext4 and xfs | 01a25853-b8b1-7181-8ede-2a4323aac271, 01a25853-b95f-71c3-dbe4-cd39da6ed432 | equal | equal | not run |
-PENDING_CORRECTNESS_4H
+| I4, 4 h, xfs sets 1 and 2, ext4 set 2 | 01a25916-42ac-7164-b536-e6313b7bb65f, 01a25916-4356-711d-a38e-905a0745b419, 01a2596e-7216-713e-db87-b5fbb40bf8bd | 5,507 / 5,507 lines equal | 5,507 / 5,507 lines equal | 350 of 552 queries equal; the rest not compared (both query processes ran out of memory) |
 
-Both checks held on every input and filesystem, so the criteria below
-count.
+Check 1 held on every input and filesystem. Check 2 held on every query
+of the 1-hour input, and on the 4-hour input for the 350 queries both
+query processes answered before they ran out of memory; the other 202 were
+not compared. The criteria below count on that basis.
 
 #### R1, R3, R4, R5, Q1, Q2 and S1 (I4)
 
-PENDING_I4
+Mode `i4`, `gate2-run-i4-split.toml`: the 4-hour v5 recording (164,470,784
+bytes, 5,505 segments, `i4src` experiment
+01a25837-6993-7149-76bd-1a3a9f8767d4) as `v5a1`, `v5a2` and `v5a3` (byte
+copies) and `v6c` (`rewrite::copy_forward` of it), 15 trials per arm,
+interleaved with the starting arm rotated. Library 78fd58e (binaries of
+78fd58e). The harness is that of 78fd58e for xfs sets 1 and 2 and of
+dcd5935 for ext4 set 2, which differs only in running the query binaries
+as the OOM killer's first choice. ext4 has one set: its host was lost
+during cold R1, so its figures are the warm ones, from the job log (see
+the harness faults); ext4 set 1's host was lost three times and none of
+its output was kept. Under the reproduction rule a criterion fails only
+if it fails in both sets, so one set in which every comparison passes
+gives a pass. `python3 -I gate2/analyze.py run.log`.
+
+| fs, set | experiment | host |
+|---|---|---|
+| ext4, 2 | 01a2596e-7216-713e-db87-b5fbb40bf8bd (run 0; warm only) | ip-172-31-12-195 |
+| xfs, 1 | 01a25916-42ac-7164-b536-e6313b7bb65f | ip-172-31-5-254 |
+| xfs, 2 | 01a25916-4356-711d-a38e-905a0745b419 | ip-172-31-6-73 |
+
+Cold here is `drop_caches` in an EC2 guest, which the gate reports for
+Linux and gates only on APFS; warm decides. Figures are v5 reference /
+v6 (T); every comparison, warm and cold, passed in every set (6 on
+ext4, 24 in each xfs set, counting R4's small band):
+
+| statistic | ext4, 2 | xfs, 1 | xfs, 2 |
+|---|---|---|---|
+| R1 warm, ms | 16.0 / 3.20 (1.32) | 19.0 / 4.03 (1.24) | 16.0 / 3.21 (1.02) |
+| R1 cold, ms | - | 3,577 / 11.0 (107) | 3,390 / 10.3 (208) |
+| R3 warm, MB/s | 1,896 / 3,344 (56.9) | 1,678 / 2,897 (50.3) | 1,920 / 3,261 (57.6) |
+| R3 cold, MB/s | - | 8.70 / 168 (0.26) | 9.10 / 172 (0.27) |
+| R4 warm median, µs | 9.10 / 5.20 (0.27) | 10.2 / 6.30 (0.31) | 9.00 / 5.50 (0.27) |
+| R4 warm p99, µs | 56.6 / 39.8 (3.20) | 67.0 / 51.7 (3.20) | 57.1 / 42.2 (1.71) |
+| R4 cold median, µs | - | 3,047 / 954 (91.4) | 3,115 / 962 (93.5) |
+| R4 cold p99, µs | - | 44,610 / 1,730 (1,340) | 45,340 / 1,772 (1,360) |
+
+R4's bands: no sampled segment of this recording is above 1 MiB, and the
+64 KiB to 1 MiB band held 46 of the 1,000 fetches, under the 100 the gate
+needs, so the overall figures and the band below 64 KiB gate; both
+passed.
+
+- **R1: pass** on ext4 and xfs, warm (and cold, reported). v6's open reads
+  the tail, one `Index` of about 1.12 MB and `Closed`; v5's reads the
+  catalog's B-tree pages.
+- **R3: pass** on ext4 and xfs; v6's warm scan is 70% to 76% faster.
+- **R4: pass** on ext4 and xfs, overall and in the small band.
+- **Q1: pass** on ext4 and xfs, from the 1-hour sets. On the 4-hour input
+  the query process, in both formats, ran out of memory in the `/cgroups`
+  section (the 7.6 GiB host, `cache_bytes` 1,021,041,664), so `/cgroups`,
+  `/rezolus` and the total were not measured; the 12 sections before
+  `/cgroups` were on xfs, and each passed in both sets (v6 -13.3% to
+  +3.2% against v5); ext4's host was lost before Q1. In the four 1-hour
+  sets all 14 sections and the total passed (total -0.9% to -0.3%).
+- **Q2: pass** on ext4 and xfs, from the 1-hour sets (v6 -0.7% to 0.0%
+  against v5). On the 4-hour input it runs after Q1 in the same process
+  and was not reached.
+- **S1 on I4: pass** on ext4 and xfs. `v6c` allocated 156,352,512 bytes
+  in all three sets, against a v5 reference of 164,470,784 (4.9% smaller), and
+  its apparent size, 156,348,440, is 4,072 bytes below its allocated size:
+  no hole.
+- **R5 (reported):**
+
+| fs, set | open (copy forward), warm: s, MB/s | cold | in place, warm: s, MB/s | cold |
+|---|---|---|---|---|
+| ext4, 2 | 0.417, 394.6 | not run | 1.901, 86.5 | not run |
+| xfs, 1 | 0.434, 379.0 | 16.874, 9.7 | 1.397, 117.7 | 17.378, 9.5 |
+| xfs, 2 | 0.390, 421.6 | 17.439, 9.4 | 1.371, 120.0 | 17.979, 9.1 |
+
+  Medians over 15 trials. The converted file is 156,352,512 bytes
+  allocated in every case.
+
+  Converting the 4-hour recording costs a reader 0.39 to 0.43 s warm, at
+  380 to 420 MB/s of source bytes, and about 17 s cold, at about 9 MB/s;
+  converting it in place costs 1.4 to 1.9 s warm. R1's v5 open of the
+  same file is 16 to 19 ms warm and 3.4 to 3.6 s cold. Not run: Q1
+  through the v6 open path with its conversion count, R1, R3 and R4 on
+  `vacuum_into` of `v5a1`, and `RezReader::open_recordings` in R1.
+
+The 1-hour sets (input `i4src-1h-ext4-set1.tar.zst`, binaries of 29e9902,
+before both fixes; experiments 01a25818-096d-7144-361e-b8daf74aabd2,
+-0a22-711f-8d69-1e3cb7d12fbb on ext4, -0ae5-7108-80c0-9911dcb3296c,
+-0ba8-711f-3cbd-8fc7b8008654 on xfs) made 28 comparisons each with no
+failure; they found the S1 hole (`v6c` apparent 42,368,912, allocated
+41,549,824), which both fixes removed.
 
 #### R2, W3, S1 on I2 and S2 (I2)
 
@@ -2007,21 +2092,29 @@ reproduction rule: a criterion fails only if it fails in both sets.
 
 | criterion | ext4 | xfs | sets |
 |---|---|---|---|
-| Correctness 1 and 2 | held | held | every I4 input and `s1` run |
+| Correctness 1 and 2 | held (check 2 on 350 of 552 queries on 4 h) | held (same) | every I4 input and `s1` run |
 | W1 tick median | pass (rule; failed set 1 and set 3) | pass (rule; failed set 2 and set 3) | I1 1, 2 (3 extra) |
 | W1 tick p99 | pass | pass | I1 1, 2, 3 |
 | W1 timer sum | FAIL | FAIL | I1 1, 2, 3 |
 | W2 (seal median, p90, `seal_capped` + `sync`) | pass | pass | I1 1, 2, 3 |
 | W3 | pass | pass | I2 1, 2, 3 |
-I4ROWS
+| R1 | pass | pass | I4 4 h: ext4 2 (warm), xfs 1, 2 |
+| R3 | pass | pass | I4 4 h: ext4 2 (warm), xfs 1, 2 |
+| R4 | pass | pass | I4 4 h: ext4 2 (warm), xfs 1, 2 |
+| Q1 | pass (1-hour sets) | pass (1-hour sets; 12 of 14 sections on 4 h) | I4 1 h: 1, 2 each |
+| Q2 | pass (1-hour sets) | pass (1-hour sets) | I4 1 h: 1, 2 each |
+| S1, `v6c` (I4) | pass | pass | I4 4 h: ext4 2, xfs 1, 2 |
 | R2 | pass | pass | I2 1, 2, 3 |
 | S1, `v6a` (I2) | pass | pass | I2 1, 2, 3 |
 | S2 | pass | pass | I2 1, 2, 3 |
 | S3, bound | pass | pass | I3 4, 5 |
 | S3, growth | pass (rule; failed set 5) | pass (rule; failed set 4) | I3 4, 5 |
-| R5 (reported) | I4R5 | | |
+| R5 (reported) | warm 0.42 s, 395 MB/s | warm 0.39 to 0.43 s, cold 16.9 to 17.4 s | I4 4 h |
 
-PLACEBO
+Placebo comparisons failed on the first sets: ext4 2 (I1 set 1 none,
+I2 set 1 one, I4 one, from set 2, the only ext4 set on the 4-hour input,
+warm), xfs 3 (I1 set 1 one, I2 set 1 two, I4 set 1 none). Neither is more
+than 4, so the floors stand.
 
 **Failed criteria and their causes.**
 
@@ -2119,7 +2212,10 @@ on both filesystems and is listed as a defect in v6: v6's writer, idle
 for about half of each trial, runs most of its timer work in iterations
 of its own, the only ones the criterion counts, and v5 does not. W1's
 tick median and S3's growth passed only under the reproduction rule.
-I4OUTCOME Gate 2's verdict waits for the owner on: the W1 timer-sum
-criterion; the per-tick extending-sync cost behind the tick median, whose
-fix is a change to FORMAT-v6 §8.1; and the rebase at close of a 24-hour
-recording.
+On the 4-hour I4 input, Q1's total and Q2 were not measured: the query
+processes of both formats ran out of memory on these hosts. Gate 2's
+verdict waits for the owner on: the W1 timer-sum criterion; the per-tick
+extending-sync cost behind the tick median, whose fix is a change to
+FORMAT-v6 §8.1; the hole a rebase followed by a close with nothing
+appended leaves, whose fix is a change to §4.4; and the rebase at close
+of a 24-hour recording.
