@@ -1228,8 +1228,9 @@ checkpoints (v5).
 - Pass: on APFS, ext4 and xfs, for tick iterations, v6's median and p99 are
   each within T of v5; and the median over trials of the per-trial sum of
   timer-iteration time is within T of v5. (Owner, 2026-12-09: the
-  timer-sum condition is replaced by: v6's writer busy time per 60 s
-  trial, as `busy_ms` measures it, is at most v5's. See "Verdicts".)
+  timer-sum condition is replaced by: the median over trials of v6's
+  writer busy time per 60 s trial (`busy_ms`) is at most the v5
+  reference's, with no T. See "Verdicts".)
 - Prediction: the median holds with G1's margins (3.1x faster on APFS, a
   few percent on the guests). The p99 now includes iterations that run a
   seal's punches, an index write or an `F_FULLFSYNC`, which G1's ticks did
@@ -1813,8 +1814,9 @@ v6's, so it does not measure what it intends: the cost of the timer work.
 Per timer iteration the two cost about the same: the per-trial median
 timer iteration, over all three sets, has a median of 7.8 ms in v5 and 8.4
 ms in v6 (each is a commit and a sync). The busy time per trial, which
-counts tick, timer and seal iterations (`busy_ms`; `other` iterations are
-counted, not timed), is about 30% lower in v6. A replacement (the busy time,
+counts tick, timer and seal iterations (`busy_ms`; the hook times `other`
+iterations, the `sync` after a seal, but the bench prints only their
+count), is about 30% lower in v6. A replacement (the busy time,
 or the timer work timed wherever it runs) was for the owner to choose; the
 criterion is reported as defined. The owner chose the busy time on
 2026-12-09 (see "Verdicts").
@@ -1999,13 +2001,13 @@ its close time does not depend on the copy rate: the finished file keeps
 its holes. At I2's rate of about 41 MB of live bytes an hour (163 to
 167 MB after 4 hours), a recording passes 256 MiB (268 MB) after about
 6.5 hours. The rebase while writing stops at the same limit (FORMAT-v6
-§10.6), and on I2 its trigger never held below it (S2: apparent size
-about 12 times live bytes at 4 h, against 16 times). By linear
+§10.6), and on I2 its trigger never held (S2: apparent size about 12
+times live bytes at 4 h, against 16 times), so at I2's rate a recording
+is not rebased while writing before it passes the limit. By linear
 extrapolation, not measured, a 24-hour recording would finish at about
 12 GB apparent for about 1 GB live. Corrected 2026-12-09: this paragraph
-first said a 24-hour recording was at the edge of the 5 s deadline. Open:
-whether a finished recording with more than 256 MiB live, which is not
-rebased at close and keeps its holes, is acceptable.
+first said a 24-hour recording was at the edge of the 5 s deadline. The
+open question is under "Verdicts".
 
 **S1 on I2: pass** on ext4 and xfs (`v6a` allocated within the floor of
 v5):
@@ -2055,7 +2057,7 @@ fix.
   finding. The other terms of B at each sample are in `analyze_live.py`'s
   output for each run. Rebase while writing did not run: apparent size
   reached 1.92 to 1.97 GB at 4 h, below its trigger of
-  max(1 GiB, 16 × live bytes), about 3 GB.
+  max(1 GiB, 16 × live bytes), about 2.7 GB.
 
 #### S3 (I3)
 
@@ -2157,9 +2159,10 @@ count of 5 on 2026-12-09, so the floor and the verdicts above stand.
 
 **Failed criteria and their causes.**
 
-- W1 timer sum fails by 2.3x to 2.9x in every set; the cause is in the
-  criterion, not in v6, and the owner replaced it (below). Cause: its writer is idle for 26 to 33 s of each 60 s trial,
-  so 15.7 to 17.0 timer iterations per trial run on their own (v5: 7.1),
+- W1 timer sum fails by 2.3x to 2.9x in every set because of how the
+  criterion is defined; the owner replaced it (below). v6's writer is
+  idle for 26 to 33 s of each 60 s trial, so 15.7 to 17.0 timer
+  iterations per trial run on their own (v5: 7.1),
   and they hold about 90% of its timer work; the criterion sums only those
   iterations. v5, busy for 44 to 50 s, runs about 60% of its timer work in
   tick, seal and `other` iterations, which the criterion does not count.
@@ -2167,11 +2170,16 @@ count of 5 on 2026-12-09, so the floor and the verdicts above stand.
   The criterion as defined does not measure the cost of the timer work.
   The owner replaced it on 2026-12-09 with the writer's busy time per
   60 s trial as `busy_ms` measures it (tick, timer and seal iterations):
-  v6's must be at most v5's. Measured in set 3 only (the set 1 and 2
+  the median over trials of v6's must be at most the v5 reference's, with
+  no T. Measured in set 3 only (the set 1 and 2
   bench did not record it), 15 trials of `v6a` and 45 of `v5a` to `v5c`
   on each filesystem: per-trial busy time was 32 to 34 s for v6 and 45
   to 50 s for v5 on ext4, and 27 to 32 s and 44 to 47 s on xfs; every v6
-  trial was below every v5 trial. The replacement passes on both.
+  trial was below every v5 trial, so the verdict does not depend on the
+  statistic. The replacement passes on both. `busy_ms` leaves out `other`
+  iterations; v6's are the `sync` after each seal, at most about 2 s per
+  trial by its 27 to 30 ms end-to-end seal median (inferred, not
+  measured), against a margin of 11 s or more.
 - W1 tick median passes only under the rule, and failed in two of three
   sets on each filesystem, by 13% to 50%; listed as a defect in v6.
   Measured: an extending `O_DSYNC` write by `dd` costs 2.2x an overwrite in
