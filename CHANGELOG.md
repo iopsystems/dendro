@@ -33,6 +33,25 @@ cannot reach a failed release any other way.
 
 ## [Unreleased]
 
+### Changed
+
+- A writing handle on a v6 file keeps the file longer than its log: it
+  writes zeros up to the next 8 MiB past the log when an append crosses the
+  file's length, so later commits overwrite blocks inside the file and their
+  sync commits no change of size (FORMAT-v6.md §10.1). On ext4 and xfs a
+  commit that extends the file cost about 2.2x and 1.8x one that overwrites
+  in Gate 2's measurement; the results with this change are in the journal
+  entry for the single-file container. The file's length (`st_size`,
+  `Archive::archive_bytes`) is now 8 MiB or a little more past the log while a
+  writer runs or after one was killed. Every byte of the log is written
+  twice, once as zeros. Close truncates the file to its log, so a closed
+  archive is exactly its log, as before. `SpaceStats` has a new field,
+  `log_bytes`, the length of the log, and the space-stats line a new key of
+  the same name; the rebase triggers compare the log's length, not
+  `st_size`. Copies that write their index only at close (conversion,
+  `snapshot_into`, `serialize`, a rebase before its rename) keep
+  preallocating with `FALLOC_FL_KEEP_SIZE` instead.
+
 ## [0.9.0-alpha.2] - 2026-12-09
 
 ### Added
