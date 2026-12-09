@@ -441,7 +441,7 @@ fn copy_and_compare<T>(
 /// into an in-memory v6 image, and the SQLite database dropped.
 pub(crate) fn open_bytes(bytes: Vec<u8>, version: i64) -> Result<Archive> {
     let src = sqlite::Archive::open_bytes(bytes)?;
-    let w = LogWriter::create_in_memory("<bytes>", Faults::none())?;
+    let w = LogWriter::create_in_memory("<bytes>", Faults::none())?.index_at_close_only();
     let (db, ()) = copy_and_compare(
         &src,
         w,
@@ -496,7 +496,7 @@ pub(crate) fn open_path(path: &Path, version: i64, dir: Option<&Path>) -> Result
         Err(e) => return Err(e),
     };
     let (file, name) = temp::create(&dir.map_or_else(std::env::temp_dir, Path::to_path_buf))?;
-    let w = LogWriter::create_on(file, &name, Faults::none(), false)?;
+    let w = LogWriter::create_on(file, &name, Faults::none(), false)?.index_at_close_only();
     let mut first = true;
     let (db, file) = copy_and_compare(
         &src.db,
@@ -563,7 +563,7 @@ pub(crate) fn to_path(src_path: &Path, dest: &Path) -> Result<()> {
     let src = source::open(src_path)?;
     let tmp = temp::sibling(dest, "dendro-copy")?;
     let result = (|| {
-        let w = LogWriter::create(&tmp, Faults::none())?;
+        let w = LogWriter::create(&tmp, Faults::none())?.index_at_close_only();
         let mut first = true;
         copy_and_compare(
             &src.db,

@@ -1538,6 +1538,644 @@ The implementation may tune, once each and with the reason recorded, the
 index cadence, the punch threshold and the preallocation release at close.
 It may not change a threshold above.
 
+### Gate 2 results (2026-12-09)
+
+Gate 2 was run on ext4 and xfs only (owner, 2026-12-08). Verdicts below are
+for those two filesystems.
+
+**APFS was not gated.** A laptop is not a controlled host for timing, so the
+owner decided on 2026-12-08 that Gate 2 runs on EC2 only and that APFS gets
+more test time only where it showed a problem. The APFS runs made before
+that decision (I1 set 1 and I4 set 1, on the Apple M4 Max the probe used,
+macOS 27.2.1) are not used for any verdict. Two things they found are kept.
+The I4 set found the S1 hole described below; it comes from how a copy
+writes its index, not from APFS, and it was measured again and fixed on
+Linux. Correctness checks 1 and 2 held on APFS. The W1 question for macOS,
+whether a v6 commit should sync with `F_BARRIERFSYNC`, `fsync` or
+`F_FULLFSYNC`, is left open: it needs a controlled macOS host, and no defect
+is filed for APFS tick cost. A second APFS I1 set was stopped before it
+finished; its partial output is not data.
+
+**What ran.** SystemsLab, the iop instance, context
+01a257be-1fa9-708d-3015-98a670aa2347, tag `ec2-c7i-xlarge` (4 vCPU, 7.6
+GiB, Debian 13, kernel 6.12.111+deb13-cloud-amd64). Each job makes the
+filesystem under test fresh on a 24 GiB loop device with `--direct-io=on`,
+backed by a file on the root EBS volume under `/var/tmp` (`/tmp` on these
+hosts is a 3.9 GiB tmpfs). The harness is in
+[`gate2/`](2026-11-18-single-file-log-container/gate2/README.md):
+`linux-run.sh <mode>`, run by `gate2-run.toml`, `gate2-run-i4.toml`,
+`gate2-run-i4-split.toml` and `gate2-run-i4src.toml`, from binaries that
+`gate2-build.toml` builds once per commit. Every job records the dendro
+commit of its tarball, the v5 commit and the rezolus commit in
+`commit.txt`. The rule (reference, floor, T, placebo) is applied by
+`analyze.py`; W3, S1 on I2, S2 and S3 by `analyze_live.py`. Both read only
+the `RESULT` lines of a job's `run.log`.
+
+- The v5 arm is dendro 3dc5c1b, whose `src/` is identical to 0.8.4-alpha.0
+  at fd5f378. There is no `DENDRO_FORMAT` switch on `main`, so instead of a
+  measurement branch both versions are linked into one bench binary
+  (`gate2bench`, crates `dendro5` and `dendro6`), and rezolus 34b1e426 is
+  built twice (`rezolus-v5`, `rezolus-v6`) with `[patch.crates-io]`, with
+  LTO off, 16 codegen units and no debuginfo for both (disk and build time
+  on the hosts). `v5.patch` and `v6.patch` add the measurement hooks only.
+- The v6 library measured: for I1 sets 1 and 2 and for I2, `main` at
+  e2be0d5 (the library source at 925073e, 29e9902 and af28b3b is identical
+  to it; those commits change the harness only). For I1 set 3, bdd8f30,
+  which adds the first fix below. For S1, I3 and the 4-hour I4 sets,
+  78fd58e, which adds both; the 1-hour I4 sets, on which Q1 and Q2 are
+  judged, used e2be0d5 (binaries of 29e9902). The fixes change only how a
+  copy writes its index and what a close writes after a session that
+  appended nothing. Neither is on the path of a tick or a seal; the first
+  also applies to the copy every rebase makes, and I2's rebase at close
+  ran without it (S1 on I2). The branch's later library change, e4f8b44,
+  sets the copy flag on `serialize` and on `open_bytes`, both in memory
+  and on no measured path, and adds a condition evaluated at every close
+  that changes what it writes only after a failed write, which no run had.
+
+**Defects found and fixed.**
+
+- S1, a hole in every copy. The I4 sets on APFS, ext4 and xfs found
+  `v6c`, the `copy_forward` of the 1-hour recording (43,274,240 bytes in
+  v5), with apparent size 42,368,912 and allocated 41,549,824: 819,088
+  bytes over, against the one-block bound (4,096). The copy committed more
+  than 16 MiB, so §4.3's cadence wrote an `Index` part way; the closing
+  `Index` made it dead, and the writer punched it. The same applied to
+  every copy the library makes: the conversion by `Archive::open`,
+  `ArchiveMut::open` and `Writer::open`, `snapshot_into`, and the rebase.
+  58de78f adds `LogWriter::index_at_close_only`, set on those copies, so
+  they write their `Index` only at close (FORMAT-v6.md §4.3). Test:
+  `v6::tests::a_copy_writes_its_index_only_at_close`; with the check in
+  `index_due` removed it fails (an `Index` after the 17th commit).
+- The in-place conversion still left the same hole after 58de78f
+  (s1 set 1, experiments 01a25842-25cc-71a6-c503-3cabaa76336f ext4 and
+  01a25842-2752-7181-0cb4-e706a9bf4050 xfs: `v6i` apparent 42,368,976,
+  allocated 41,549,824). The copy itself no longer had it. `ArchiveMut`
+  then opened the converted file for writing and, on drop, closed it: a
+  close always wrote an `Index` and `Closed`, which made the conversion's
+  `Index` dead, and it was punched. 78fd58e makes a close write no
+  record when the handle opened a file that ended in `Closed` and added
+  no record (FORMAT-v6.md §4.4); it still releases the preallocation and
+  runs the full sync. Test:
+  `v6::tests::a_session_that_appends_nothing_leaves_a_closed_file_as_it_was`;
+  with the check removed it fails at the byte comparison. Through the
+  library's entry points:
+  `v6::tests::a_snapshot_and_serialize_of_more_than_16_mib_write_one_closing_index`
+  fails with the flag removed from `snapshot_into` and `serialize`; and
+  `tests/convert.rs` `a_conversion_leaves_no_hole` (ignored by default; it
+  needs `tools/old-format-helper`) fails with the `closed_at_open` check
+  removed. No in-tree test reaches the flag at the conversion call sites:
+  the helper writes rows of about 20 bytes, and a conversion copy commits
+  in batches of up to 64 MiB, so a v5 file large enough to pass the index
+  cadence is impractical to make in a test. The `s1` runs on Linux cover
+  those sites. The flag on the rebase's copy is tested through
+  `ArchiveMut::rebase` by
+  `v6::tests::a_rebase_of_more_than_16_mib_writes_one_index`, which fails
+  with the flag cleared in `create_rebase`.
+  `v6::tests::a_close_after_a_failed_commit_on_a_closed_file_truncates_it`
+  checks that a commit that failed on a closed file, with its truncate
+  failing too, is gone after close and the file is byte for byte as it
+  was. It stops preallocation first (a test hook), because releasing the
+  commit's preallocation at close also truncates past the end of the log
+  and would remove the bytes without the truncate in `close_in_place`; it
+  fails with the truncate in `close_in_place`
+  removed, and with the close writing a new `Index` and `Closed` there.
+  `v6::tests::a_rebased_handle_writes_indexes_at_the_usual_cadence` fails
+  with the flag left set by `finish_rebase`. Both entries are in
+  CHANGELOG.md under `[Unreleased]`.
+- After both fixes (s1 set 2 at 78fd58e, experiments
+  01a25853-b8b1-7181-8ede-2a4323aac271 ext4 and
+  01a25853-b95f-71c3-dbe4-cd39da6ed432 xfs), on both filesystems `v6c` and
+  `v6i` each have apparent 41,544,664 and allocated 41,545,728, and each
+  passes correctness check 1 against `v5a1` (1,452 fingerprint lines,
+  equal).
+
+**Harness faults found during the runs.**
+
+- I3 took no samples. hindsight creates its buffer in
+  `<buffer_dir>/.tmpXXXXXX`, and the harness looked for it with
+  `<buffer_dir>/*/`, which does not match a name that starts with a dot.
+  The six I3 runs submitted first (sets 1 to 3 on ext4 and xfs) were
+  cancelled about 2 hours in; 3daccd0 fixes the glob, and I3 was run again
+  as sets 4 and 5.
+- The first I4 sets used a 1-hour v5 recording as input, so that I4 could
+  run before I2 finished. The gate names I2's 4-hour `v5a`; I2 does not keep
+  its files, so a 4-hour `rezolus record` with the v5 build was made for it
+  (mode `i4src`, experiment 01a25837-6993-7149-76bd-1a3a9f8767d4) under
+  the same load as I2. The verdicts on R1, R3, R4 and S1 on I4 are from
+  that input, and R5 is reported from it. Q1 and Q2 are judged on the
+  1-hour sets, because the query processes ran out of memory on the
+  4-hour input (below); the 1-hour sets are reported beside the rest. The
+  4-hour input compresses to 111,788,838 bytes, above the SystemsLab
+  server's upload limit, so it was uploaded in two parts and joined on the
+  host by `gate2-run-i4-split.toml`. Four I4 runs submitted before the
+  upload was found to have failed were cancelled before they ran.
+- On the 4-hour input, `gate2query-v5` and `gate2query-v6` both run out of
+  memory in the `/cgroups` section, at the same query, on the 7.6 GiB
+  hosts: the `answers` check stopped after 350 of the queries in each
+  format, and every Q1 process after the 12th section. Q1's total and Q2
+  were therefore not measured on that input (see I4). The `answers` line
+  of these runs reports `equal=true` for the 350 answers both processes
+  printed before they stopped; the harness now also records each
+  process's exit status and `complete=`.
+- The server lost the host of several I4 jobs and ran them again from the
+  start: ext4 set 1 (01a25916-4112-7168-6886-104422a54511) after reaching
+  cold R5, and again later; ext4 set 2
+  (01a25916-41b3-7171-4c7d-5fa5371212e3) twice at the `answers` step.
+  Those two were cancelled. Guessing that the OOM killer had chosen the
+  SystemsLab agent, dcd5935 runs the query binaries with `oom_score_adj`
+  1000, and both sets were submitted again with it (ext4 set 1
+  01a25977-6b45-717b-8231-e04716876334, ext4 set 2
+  01a2596e-7216-713e-db87-b5fbb40bf8bd). Both lost their hosts again: ext4
+  set 1 during Q1, with the query processes already set as the OOM
+  killer's first choice, and ext4 set 2 during cold R1, with no query
+  process running. The cause of the losses is not known. Every `RESULT`
+  line a run prints reaches the job log as it is printed, so a lost run's
+  results up to the loss are kept; ext4 set 2's I4 figures come from that
+  log of its run 0.
+
+#### W1 and W2 (I1)
+
+`gate2bench tick --trials 15 --arms v5a,v5b,v5c,v6a`, mode `i1`, 3,000
+timed ticks per trial and arm after 200 warm-up ticks, one tick per 20 ms,
+the starting arm rotated each trial. Sets 1 and 2 are the gate's two sets
+(binaries of 925073e); set 3 is a third set run for the timer-work counts
+below (binaries of bdd8f30, which also count where each heartbeat and timer
+sync ran). Medians over 15 trials; times in ms.
+
+| fs, set | experiment | host | tick median v5 ref / v6 (T) | tick p99 v5 / v6 | timer sum v5 / v6 (T) | seal median v5 / v6 | seal p90 v5 / v6 |
+|---|---|---|---|---|---|---|---|
+| ext4, 1 | 01a257dd-00d3-715a-c6e2-79228334a42f | ip-172-31-1-179 | 7.29 / 10.62 (0.22) FAIL | 21.13 / 12.08 | 53.1 / 145.3 (4.4) FAIL | 320.2 / 13.8 | 468.4 / 24.1 |
+| ext4, 2 | 01a257dd-0277-71e6-d1b8-34066c5c4f34 | ip-172-31-3-13 | 10.08 / 10.10 (0.30) pass | 22.04 / 12.02 | 52.2 / 145.3 (8.6) FAIL | 252.4 / 13.4 | 424.3 / 23.4 |
+| ext4, 3 | 01a25842-26b9-7171-616d-b2f5ade40bdf | ip-172-31-5-230 | 8.54 / 10.72 (0.49) FAIL | 22.41 / 13.36 | 55.7 / 139.5 (8.1) FAIL | 300.8 / 14.0 | 462.5 / 24.4 |
+| xfs, 1 | 01a257dd-03ad-7167-2a87-d98d9a40c92c | ip-172-31-6-141 | 9.50 / 9.42 (0.29) pass | 22.10 / 10.84 | 52.3 / 136.4 (2.7) FAIL | 255.2 / 12.3 | 421.6 / 21.4 |
+| xfs, 2 | 01a257dd-04e7-719d-d54e-741f22c268d6 | ip-172-31-15-198 | 6.76 / 10.12 (0.20) FAIL | 21.04 / 11.96 | 58.6 / 136.3 (3.2) FAIL | 324.0 / 12.8 | 470.7 / 21.3 |
+| xfs, 3 | 01a25842-27f4-71ff-4397-ddc954cafb6b | ip-172-31-11-168 | 8.81 / 9.98 (0.26) FAIL | 21.48 / 11.50 | 46.7 / 136.9 (5.9) FAIL | 285.4 / 12.8 | 457.9 / 21.3 |
+
+T for the p99 and the seal statistics is 3% to 4.6% of the v5 figure,
+and v6 is 40% to 96% below v5 in every set, so those pass in every set.
+v6 punched 80 times per trial, 8.3 to 12.5 ms in total. Every arm ran 6
+timer syncs per trial (v5 checkpoints, v6 full syncs). End-to-end
+`seal_capped` + `sync`, median: v5 276 to 343 ms, v6 27 to 30 ms. Placebo
+failures: 1 of 5 comparisons in xfs set 1, 2 of 5 in xfs set 3, none in
+the other sets.
+
+- **W2: pass** on ext4 and xfs. v6's seal commit is about 95% faster, as
+  predicted.
+- **W1 tick p99: pass** on ext4 and xfs.
+- **W1 tick median: pass on ext4 and xfs under the reproduction rule**,
+  which takes sets 1 and 2: each filesystem failed in one of them and
+  passed in the other. The third set failed on both, so the median failed
+  in two of three sets on each filesystem. The rule is applied as written,
+  but the failures are not noise, and the mechanism is below.
+- **W1 timer sum: fails** in every set on both filesystems, by 2.3x to
+  2.9x. Listed as a defect in v6, with its cause below: v6 runs about 90%
+  of its timer work in iterations that handle no message, and v5 about
+  40%, and per timer iteration the two cost about the same. The criterion
+  as defined does not measure the cost of the timer work; the owner
+  decides whether it changes.
+
+**The tick median.** v6's per-trial tick median was 8.8 to 11.2 ms in 87
+of the 90 I1 trials of sets 1 to 3; the other three were 6.5 ms (xfs set
+2) and 7.9 and 8.1 ms (ext4 set 2), which this run does not explain. v5's
+moved between about 5 and 11 ms, both between hosts and between trials on
+one host: on ext4 set 1 and xfs set 2 the three v5 arms ran at 6.3 to
+9.9 ms, below 8 ms in most trials, and on the other I1 hosts mostly at 9
+to 11 ms, level with v6; on the `i1diag` host `v5a` ran from 5.2 to 9.6 ms
+across 8 trials, and on the first `i1sync` ext4 host from 10.0 to 6.1 ms
+across 4. What sets v5's level was not identified. The `i1sync` mode
+measured, on six more hosts (experiments
+01a2587f-09ff-71da-b725-234b6b979bb2, -0abf-7124-f018-4886ac3d5a1f,
+-0b7c-71f7-e126-e15d1a24e598 on ext4, -0c3c-716a-80eb-89b48268af3a,
+-0cf5-71fb-4fb2-08919e7089e9, -0db7-7187-4c01-42ad8324743a on xfs; three
+repeats each), the time of an `O_DSYNC` write of 51,200 bytes, one tick's
+size, by `dd`, beside 4 trials of `v5a` and `v6a` ticks on the same
+filesystem:
+
+| case | ext4, µs per write | xfs, µs per write |
+|---|---|---|
+| append, extending the file | 7,790 to 9,710 | 5,861 to 8,160 |
+| overwrite in place | 2,963 to 4,495 | 4,001 to 4,511 |
+| append into a `FALLOC_FL_KEEP_SIZE` preallocation | 9,311 to 9,797 | 6,693 to 8,235 |
+
+Measured: a synced write that extends the file costs more than one that
+overwrites blocks already written, on every host: by the median of the
+three repeats, 2.20x to 2.23x on ext4 and 1.76x to 1.84x on xfs; and
+preallocating with
+`FALLOC_FL_KEEP_SIZE` does not lower it. Inferred, not measured: the
+difference is `fdatasync` committing the new size (and, into a
+preallocation, the conversion of unwritten extents) through the journal;
+v6, which appends every commit and preallocates with
+`FALLOC_FL_KEEP_SIZE` (`sys.rs`), pays the extending cost on every tick,
+which puts its usual tick median (8.8 to 11.3 ms on the `i1sync` hosts)
+at that cost plus about 1.5 ms; and v5's fast level (6.0 to 6.4 ms on the
+xfs set 2 `i1sync` host) is about the overwrite cost plus 2 ms, which
+would fit SQLite writing `-wal` over blocks it wrote before. The overwrite
+cost was the same on hosts where v5 was fast and where it was slow. It is
+not v6's sync marker or its preallocation: in `i1diag` (experiment
+01a2580f-4d1f-717a-cf0b-a43e22b11987, ext4, 8 trials) the arms without
+them ran at 9.8 to 10.6 ms, and `v6a` at 9.0 to 10.5 ms.
+
+For v6 to commit at the overwrite cost, a commit would have to write into
+blocks already written and already inside the file's size, so the file
+would be longer than its log. FORMAT-v6 §8.1 now treats bytes past the end
+of the log as a torn tail and truncates them, so this is a format change.
+It is listed as a defect to file, with these measurements, and not made
+here.
+
+**The timer sum.** The previous attempt's explanation was that v5's
+300 ms seals absorb its timer work into tick iterations. The set 3 counts
+test it. In every trial both formats ran 12 heartbeats and 6 timer syncs.
+Per trial, averaged over 15 trials (45 for v5):
+
+| fs | arm | heartbeats in timer iterations / elsewhere | timer syncs in timer iterations / elsewhere | timer iterations | busy s per 60 s trial |
+|---|---|---|---|---|---|
+| ext4 | v5 | 5.1 / 6.9 | 2.1 / 3.9 | 7.1 | 45 to 50 |
+| ext4 | v6 | 10.2 / 1.8 | 5.5 / 0.5 | 15.7 | 32 to 34 |
+| xfs | v5 | 5.0 / 7.0 | 2.2 / 3.8 | 7.1 | 44 to 47 |
+| xfs | v6 | 11.0 / 1.0 | 6.0 / 0.0 | 17.0 | 27 to 32 |
+
+"Elsewhere" is tick, seal and `other` iterations (`other` is the `sync`
+barrier that follows each seal). v5's heartbeats elsewhere ran in tick and
+`other` iterations in about equal numbers, and in a seal iteration at most
+twice a trial; v6's ran in tick and seal iterations (per trial, ext4 1.5
+and 0.3, xfs 0.5 and 0.5) and never in `other`. The explanation holds in
+its cause and is incomplete in where the work lands. A deadline that
+passes while the writer is busy is taken at the top of the next iteration,
+and that iteration is a timer iteration only if no message is waiting. v5
+is busy for 44 to 50 s of each 60 s trial (its seals take 250 to 320 ms
+each, with the ticks queued behind them), so a message is usually waiting;
+v6 is busy for 27 to 34 s, so it usually is not. The criterion sums the
+timer iterations, which hold about 40% of v5's timer work and about 90% of
+v6's, so it does not measure what it intends: the cost of the timer work.
+Per timer iteration the two cost about the same: the per-trial median
+timer iteration, over all three sets, has a median of 7.8 ms in v5 and 8.4
+ms in v6 (each is a commit and a sync). The busy time per trial, which
+counts all of it, is about 30% lower in v6. A replacement (the busy time,
+or the timer work timed wherever it runs) is for the owner to choose; the
+criterion is reported as defined.
+
+#### Correctness before measuring
+
+Check 1 is `gate2bench fingerprint` on the v5 file (v5 crate) and on its
+copy (v6 crate): one line per source (labels, metadata, clock anchor,
+`complete`), per clock observation set, per segment (catalog fields, length,
+an FNV-1a hash of its bytes and of its index), per live row and per caller
+row, compared line by line by the run script. Check 2 is `gate2query-v5
+answers` and `gate2query-v6 answers` on the same pair, every Q1 and Q2
+query, compared byte for byte.
+
+| input | experiment(s) | `v6c` (`copy_forward`) | `v6i` (in place) | answers |
+|---|---|---|---|---|
+| I4, 1 h, ext4 sets 1 and 2, xfs sets 1 and 2 | 01a25818-096d-7144-361e-b8daf74aabd2, 01a25818-0a22-711f-8d69-1e3cb7d12fbb, 01a25818-0ae5-7108-80c0-9911dcb3296c, 01a25818-0ba8-711f-3cbd-8fc7b8008654 | 1,452 / 1,452 lines equal | 1,452 / 1,452 lines equal | 519 queries equal |
+| I4, 1 h, `s1` set 2, ext4 and xfs | 01a25853-b8b1-7181-8ede-2a4323aac271, 01a25853-b95f-71c3-dbe4-cd39da6ed432 | equal | equal | not run |
+| I4, 4 h, xfs sets 1 and 2, ext4 set 2 | 01a25916-42ac-7164-b536-e6313b7bb65f, 01a25916-4356-711d-a38e-905a0745b419, 01a2596e-7216-713e-db87-b5fbb40bf8bd | 5,507 / 5,507 lines equal | 5,507 / 5,507 lines equal | 350 of 519 distinct queries equal; the other 169 not compared (both query processes ran out of memory) |
+
+Check 1 held on every input and filesystem. Check 2 held on every query
+of the 1-hour input, and on the 4-hour input for the 350 of 519 distinct
+queries both query processes answered before they ran out of memory; the
+other 169 were not compared. The criteria below count on that basis.
+
+#### R1, R3, R4, R5, Q1, Q2 and S1 (I4)
+
+Mode `i4`, `gate2-run-i4-split.toml`: the 4-hour v5 recording (164,470,784
+bytes, 5,505 segments, `i4src` experiment
+01a25837-6993-7149-76bd-1a3a9f8767d4) as `v5a1`, `v5a2` and `v5a3` (byte
+copies) and `v6c` (`rewrite::copy_forward` of it), 15 trials per arm,
+interleaved with the starting arm rotated. Library 78fd58e (binaries of
+78fd58e). The harness is that of 78fd58e for xfs sets 1 and 2 and of
+dcd5935 for ext4 set 2, which differs only in running the query binaries
+as the OOM killer's first choice. ext4 has one set: its host was lost
+during cold R1, so its figures are the warm ones, from the job log (see
+the harness faults). ext4 set 1's host was lost three times; the job log
+keeps only the current run, and the rerun, cancelled after its correctness
+check 1 (5,507 / 5,507 lines equal), left nothing more. Under the
+reproduction rule a criterion fails only if it fails in both sets, so one
+set in which every comparison passes gives a pass. `python3 -I
+gate2/analyze.py run.log`; for ext4 set 2, `run-warm.log`, its job log's
+`RESULT` lines up to the start of cold R1 (the cold R1 lines that ran
+before the loss have n=2 and are not used).
+
+| fs, set | experiment | host |
+|---|---|---|
+| ext4, 2 | 01a2596e-7216-713e-db87-b5fbb40bf8bd (run 0; warm only) | ip-172-31-12-195 |
+| xfs, 1 | 01a25916-42ac-7164-b536-e6313b7bb65f | ip-172-31-5-254 |
+| xfs, 2 | 01a25916-4356-711d-a38e-905a0745b419 | ip-172-31-6-73 |
+
+Cold here is `drop_caches` in an EC2 guest, which the gate reports for
+Linux and gates only on APFS; warm decides. Figures are v5 reference /
+v6 (T); every comparison, warm and cold, passed in every set (6 on
+ext4, 24 in each xfs set, counting R4's small band):
+
+| statistic | ext4, 2 | xfs, 1 | xfs, 2 |
+|---|---|---|---|
+| R1 warm, ms | 16.0 / 3.20 (1.32) | 19.0 / 4.03 (1.24) | 16.0 / 3.21 (1.02) |
+| R1 cold, ms | - | 3,577 / 11.0 (107) | 3,390 / 10.3 (208) |
+| R3 warm, MB/s | 1,896 / 3,344 (56.9) | 1,678 / 2,897 (50.3) | 1,920 / 3,261 (57.6) |
+| R3 cold, MB/s | - | 8.70 / 168 (0.26) | 9.10 / 172 (0.27) |
+| R4 warm median, µs | 9.10 / 5.20 (0.27) | 10.2 / 6.30 (0.31) | 9.00 / 5.50 (0.27) |
+| R4 warm p99, µs | 56.6 / 39.8 (3.20) | 67.0 / 51.7 (3.20) | 57.1 / 42.2 (1.71) |
+| R4 cold median, µs | - | 3,047 / 954 (91.4) | 3,115 / 962 (93.5) |
+| R4 cold p99, µs | - | 44,610 / 1,730 (1,340) | 45,340 / 1,772 (1,360) |
+
+R4's bands: no sampled segment of this recording is above 1 MiB, and the
+64 KiB to 1 MiB band held 46 of the 1,000 fetches, under the 100 the gate
+needs, so the overall figures and the band below 64 KiB gate; both
+passed.
+
+- **R1: pass** on ext4 and xfs, warm (and cold, reported). v6's open reads
+  the tail, one `Index` of about 1.12 MB and `Closed`; v5's reads the
+  catalog's B-tree pages.
+- **R3: pass** on ext4 and xfs; v6's warm scan is 70% to 76% faster.
+- **R4: pass** on ext4 and xfs, overall and in the small band.
+- **Q1: pass** on ext4 and xfs, from the 1-hour sets. On the 4-hour input
+  the query process, in both formats, ran out of memory in the `/cgroups`
+  section (the 7.6 GiB host, `cache_bytes` 1,021,041,664), so `/cgroups`,
+  `/rezolus` and the total were not measured; the 12 sections before
+  `/cgroups` were on xfs, and each passed in both sets (v6 -13.3% to +3.2%
+  against v5); ext4 set 2's host was lost before Q1, and set 1's during
+  it. In the four 1-hour sets all 14 sections and the total passed (total
+  -0.9% to -0.3%).
+- **Q2: pass** on ext4 and xfs, from the 1-hour sets (v6 -0.7% to 0.0%
+  against v5). On the 4-hour input it runs after Q1 in the same process
+  and was not reached.
+- **S1 on I4: pass** on ext4 and xfs. `v6c` allocated 156,352,512 bytes
+  in all three sets, against a v5 reference of 164,470,784 (4.9% smaller), and
+  its apparent size, 156,348,440, is 4,072 bytes below its allocated size:
+  no hole.
+- **R5 (reported):**
+
+| fs, set | open (copy forward), warm: s, MB/s | cold | in place, warm: s, MB/s | cold |
+|---|---|---|---|---|
+| ext4, 2 | 0.417, 394.6 | not run | 1.901, 86.5 | not run |
+| xfs, 1 | 0.434, 379.0 | 16.874, 9.7 | 1.397, 117.7 | 17.378, 9.5 |
+| xfs, 2 | 0.390, 421.6 | 17.439, 9.4 | 1.371, 120.0 | 17.979, 9.1 |
+
+  Medians over 15 trials. The converted file is 156,352,512 bytes
+  allocated in every case.
+
+  Converting the 4-hour recording costs a reader 0.39 to 0.43 s warm, at
+  380 to 420 MB/s of source bytes, and about 17 s cold, at about 9 MB/s;
+  converting it in place costs 1.4 to 1.9 s warm. R1's v5 open of the
+  same file is 16 to 19 ms warm and 3.4 to 3.6 s cold. Not run: Q1
+  through the v6 open path with its conversion count, R1, R3 and R4 on
+  `vacuum_into` of `v5a1`, and `RezReader::open_recordings` in R1.
+
+The 1-hour sets (input `i4src-1h-ext4-set1.tar.zst`, binaries of 29e9902,
+before both fixes; experiments 01a25818-096d-7144-361e-b8daf74aabd2,
+-0a22-711f-8d69-1e3cb7d12fbb on ext4, -0ae5-7108-80c0-9911dcb3296c,
+-0ba8-711f-3cbd-8fc7b8008654 on xfs) made 28 comparisons each with no
+failure; they found the S1 hole (`v6c` apparent 42,368,912, allocated
+41,549,824), which both fixes removed.
+
+#### R2, W3, S1 on I2 and S2 (I2)
+
+Mode `i2`: four `rezolus record` processes (`v5a`, `v5b`, `v5c` with
+`rezolus-v5`, `v6a` with `rezolus-v6`) against one rezolus agent with
+per-task CPU attribution, at a 1 s interval for 4 hours, with
+`DENDRO_SPACE_STATS=1`, beside `loadgen` (100 threads/s of 5 ms and 5
+jobs/s of 50 ms). Library e2be0d5 for sets 1 and 2 (binaries of
+264c2396); set 3 at e2be0d5 too (binaries of 29e9902), which adds the
+live-record count that S2's third condition needs.
+
+| fs, set | experiment | host |
+|---|---|---|
+| ext4, 1 | 01a257df-955a-7184-c73d-deb8e79cffd0 | ip-172-31-2-59 |
+| ext4, 2 | 01a257df-96ae-7188-f477-64e214b0f35c | ip-172-31-10-110 |
+| xfs, 1 | 01a257df-97f5-71d1-1c04-43f808138a19 | ip-172-31-0-206 |
+| xfs, 2 | 01a257df-9949-71da-2499-da323f6841b7 | ip-172-31-6-63 |
+| ext4, 3 | 01a2580f-4e18-71ad-7015-1f109c43a6fe | ip-172-31-11-103 |
+| xfs, 3 | 01a2580f-4f05-717b-d93b-e19d97cb9e15 | ip-172-31-5-125 |
+
+Set 3 is a third run of I2, made for the live-record count; it is not one
+of the gate's two sets, and every I2 criterion passed in it too (below).
+
+No recorder exited early in any run.
+
+**R2: pass** on ext4 and xfs, at every point, in every set. `Archive::open`
++ `read::catalog`, 15 opens per arm at random instants in a 120 s window
+before each point; median in ms (v5 reference / v6, with T):
+
+| fs, set | 1 h | 2 h | 4 h | slowest of 15 at 4 h, v5 / v6 |
+|---|---|---|---|---|
+| ext4, 1 | 10.22 / 6.55 (0.37) | 12.73 / 6.68 (0.38) | 19.41 / 7.18 (2.77) | 816 to 848 / 18.4 |
+| ext4, 2 | 12.46 / 7.04 (0.76) | 13.13 / 6.44 (2.19) | 18.75 / 7.17 (1.56) | 665 to 701 / 9.9 |
+| xfs, 1 | 9.65 / 6.61 (0.73) | 13.99 / 6.56 (1.46) | 23.38 / 7.68 (0.70) | 522 to 575 / 12.7 |
+| xfs, 2 | 11.16 / 6.68 (0.51) | 13.28 / 6.88 (2.02) | 23.30 / 7.72 (0.70) | 761 to 785 / 12.9 |
+| ext4, 3 | 9.77 / 5.93 (0.94) | 13.95 / 7.28 (1.10) | 18.91 / 7.05 (0.57) | 757 to 762 / 8.5 |
+| xfs, 3 | 10.91 / 6.20 (0.37) | 13.78 / 6.76 (0.41) | 24.34 / 7.31 (1.02) | 193 to 226 / 10.0 |
+
+No v6 open read more after the index than the cadence allows: at most
+5,734,864 bytes and 156 records, against max(16 MiB, 4 × the index) and
+4,096. The index record was 0.82 MB at 1 h, 0.92 MB at 2 h and 1.12 MB at
+4 h. No open restarted its backward search. As predicted, v6's open grew
+with the index (5.9 to 7.7 ms) and v5's with the recording (9.4 to 24.3 ms).
+
+**W3: pass** on ext4 and xfs. Close time from SIGTERM, in s, the arms
+stopped 2 minutes apart in the order rotated by set:
+
+| fs, set | v5a | v5b | v5c | v6a | v6a's rebase at close |
+|---|---|---|---|---|---|
+| ext4, 1 | 2.310 | 2.731 | 2.228 | 2.773 | ran: 169,439,136 bytes in 870 ms, 194.8 MB/s |
+| ext4, 2 | 2.555 | 2.545 | 2.772 | 2.653 | ran: 170,547,384 bytes in 981 ms, 173.9 MB/s |
+| xfs, 1 | 2.299 | 2.702 | 2.084 | 2.607 | ran: 168,112,408 bytes in 760 ms, 221.2 MB/s |
+| xfs, 2 | 2.632 | 2.609 | 2.787 | 2.427 | ran: 170,627,456 bytes in 886 ms, 192.6 MB/s |
+| ext4, 3 | 2.128 | 2.349 | 2.104 | 2.777 | ran: 167,043,400 bytes in 970 ms, 172.2 MB/s |
+| xfs, 3 | 2.012 | 2.348 | 2.151 | 2.726 | ran: 170,852,448 bytes in 854 ms, 200.1 MB/s |
+
+v6a was at most 0.43 s slower than the slowest v5 arm (set 3), inside the
+5 s allowance and well under the 10 s bound. The rebase dominates v6a's
+close, as predicted, at 172 to 221 MB/s. Reported, not gated: at those
+rates the rebase copies 861 to 1,106 MB of live bytes inside its 5 s
+deadline. The 4-hour recording had 163 to 167 MB live at close, so a
+24-hour one, by linear extrapolation, would have about 1,000 MB: at the
+edge of what the rebase at close copies in time on these hosts. Whether
+finished long recordings with holes are acceptable is for the owner.
+
+**S1 on I2: pass** on ext4 and xfs (`v6a` allocated within the floor of
+v5):
+
+| fs, set | v5a / v5b / v5c allocated | v6a allocated | v6a apparent |
+|---|---|---|---|
+| ext4, 1 | 171,716,608 / 172,453,888 / 173,813,760 | 166,383,616 | 169,439,136 |
+| ext4, 2 | 176,283,648 / 173,240,320 / 174,411,776 | 167,497,728 | 170,547,384 |
+| xfs, 1 | 170,897,408 / 171,634,688 / 173,289,472 | 165,052,416 | 168,112,408 |
+| xfs, 2 | 176,709,632 / 174,112,768 / 174,624,768 | 167,563,264 | 170,627,456 |
+| ext4, 3 | 173,506,560 / 174,288,896 / 171,470,848 | 164,020,224 | 167,043,400 |
+| xfs, 3 | 177,795,072 / 178,356,224 / 175,570,944 | 167,809,024 | 170,852,448 |
+
+The arms stop 2 minutes apart, so the last one holds up to 6 minutes more
+recording than the first; in set 1 `v6a` was stopped last and still was
+the smallest. `v6a`'s apparent size is about 3.06 MB above its allocated
+size. These runs are at e2be0d5, whose rebase copy wrote an `Index` part
+way, the S1 defect fixed above. Inferred from sizes, not measured record
+by record: the copy commits in batches of up to 64 MiB, so a copy of
+about 167 MB passed the cadence after two or three commits and wrote two
+or three part-way `Index` records of about 1.1 MB, which their whole
+blocks being punched would account for; the close line reports
+3,031,040 punched bytes. The rebase at close was not run again after the
+fix.
+
+**S2: pass** on ext4 and xfs, all five conditions, at every sample from
+30 minutes to 4 hours (22 or 23 samples per run), in all three sets:
+
+- `v6a` allocated within the floor plus B of v5 at every sample; the
+  smallest margin was 39.9 MB (ext4 set 3).
+- No refused punch. `punchable_bytes` at most 4,169,728, within 4 MiB plus
+  `last_commit_punchable_increase`.
+- The oldest live WAL record's rows were at most 300 s older than the
+  newest tick, within 360 s.
+- Growth over the last 2 hours, bytes per minute (v5 reference / v6a,
+  allowance = floor + 5% of the reference): ext4 set 1 693,990 / 684,569
+  (54,528); ext4 set 2 563,659 / 436,391 (159,026); xfs set 1 687,772 /
+  639,172 (39,414); xfs set 2 573,538 / 559,727 (140,507); ext4 set 3
+  675,860 / 561,166 (146,554); xfs set 3 695,074 / 491,156 (162,380).
+- The L bound (allocated at most L + 17 MiB + the punchable limit + two
+  blocks per live record) needs the live-record count, which sets 1 and 2
+  did not print. On set 3 it held at every sample on both filesystems,
+  with the smallest margin 12.6 MB (ext4) and 11.1 MB (xfs), at 30
+  minutes.
+- Reported: the dead bytes not yet punched peaked at 3.7% to 4.6% of
+  allocated bytes, under the 5% at which the gate asks for a layout
+  finding. The other terms of B at each sample are in `analyze_live.py`'s
+  output for each run. Rebase while writing did not run: apparent size
+  reached 1.92 to 1.97 GB at 4 h, below its trigger of
+  max(1 GiB, 16 × live bytes), about 3 GB.
+
+#### S3 (I3)
+
+Mode `i3`: four `rezolus hindsight` processes (`v5a`, `v5b`, `v5c` with
+`rezolus-v5`, `v6a` with `rezolus-v6`), each with its own `buffer_dir` on
+the filesystem under test, against one rezolus agent at a 1 s interval for
+4 hours, with `loadgen` as in I2 and `DENDRO_SPACE_STATS=1`. Library
+78fd58e (binaries of 78fd58e, harness of 3daccd0). Sets 4 and 5 are the
+gate's two sets (sets 1 to 3 took no samples; see the harness faults
+above). `python3 -I gate2/analyze_live.py --i3 run.log`.
+
+| fs, set | experiment | host |
+|---|---|---|
+| ext4, 4 | 01a25856-e834-7179-e553-4384c3357992 | ip-172-31-14-204 |
+| ext4, 5 | 01a25856-e900-7193-7cb6-edf6dc421def | ip-172-31-9-44 |
+| xfs, 4 | 01a25856-e9cb-71ed-1f0f-c0361800ac46 | ip-172-31-10-190 |
+| xfs, 5 | 01a25856-ea91-71bb-cf97-4159516cc8de | ip-172-31-12-37 |
+
+The rebase while writing ran in every run, three times, at about 60 to 64,
+120 to 128 and 180 to 195 minutes, each time because apparent size passed
+1 GiB (`"rebase_trigger":"apparent"`; 16 × live bytes was about 720 MB).
+Each copied 20.3 to 35.6 MB of live bytes in 78 to 170 ms. hindsight's
+15-minute buffer writes and retires about 1 GB an hour, so the measured
+build punches and also rebases inside the S3 window, and the window has
+no stretch of punching alone after the first hour.
+
+**S3, the bound: pass** on ext4 and xfs, in both sets, at every sample
+from 1 to 4 hours (20 or 21 samples per run). `v6a` allocated was
+within the floor plus B of v5 at every one; the smallest margin was
+14.3 MB (xfs set 5, at 205 min). No refused punch or preallocation.
+
+| fs, set | `v6a` allocated, smallest to largest sample, 1 h to 4 h | v5 reference, smallest to largest | growth 2 h to 4 h, `v6a` / v5 reference |
+|---|---|---|---|
+| ext4, 4 | 33.6 to 82.7 MB | 33.6 to 55.7 MB | -18.5% / -17.7% pass |
+| ext4, 5 | 29.2 to 85.2 MB | 32.8 to 56.6 MB | +8.7% / -15.0% FAIL |
+| xfs, 4 | 33.6 to 65.6 MB | 30.9 to 39.3 MB | +47.4% / -11.5% FAIL |
+| xfs, 5 | 26.3 to 87.8 MB | 32.1 to 56.8 MB | -55.4% / -29.0% pass |
+
+**S3, growth: pass on ext4 and xfs under the reproduction rule**, which
+fails a criterion only when both sets fail: each filesystem passed in one
+set. The statistic does not measure a trend here. It compares two single
+samples, and `v6a`'s allocated size moves with the rebase cycle and by up
+to one 16 MiB preallocation chunk: 32 or 48 MiB at the sample written at
+each rebase, 56 to 88 MB at the next sample 10 minutes later, then lower
+until the next rebase. Which samples fall at 2 h and 4 h decides the
+result. In xfs set 4 the sample nearest 2 h is the one written at the
+rebase itself (120.2 min, 32 MiB), which gives +47%; in xfs set 5 the
+4-hour sample is late in a cycle with less live data (L 23.4 MB,
+allocated 26.3 MB), which
+gives -55%. In ext4 set 5 both samples are late in their cycles (60 and
+50 minutes after a rebase); allocated minus L was 1.6 MB at 2 h and
+11.3 MB at 4 h, a difference inside one preallocation chunk, which gives
++8.7% against v5's -15.0%. The mean of `v6a`'s allocated samples in each
+of the three rebase intervals, in MB, was at most 2.3 MB (4.5%) higher
+in the third interval than in the first: ext4 set 4 51.1, 59.2, 53.4;
+ext4 set 5 54.4, 53.4, 55.6; xfs set 4 52.0, 51.1, 51.0; xfs set 5 54.9,
+58.0, 37.0. That per-interval mean is the statistic that shows whether
+retention bounds the file through the rebase cycle; it is reported here,
+and the criterion is reported as defined.
+
+#### Verdicts
+
+Per criterion, on ext4 and xfs (APFS not gated). "Rule" is the
+reproduction rule: a criterion fails only if it fails in both sets.
+
+| criterion | ext4 | xfs | sets |
+|---|---|---|---|
+| Correctness 1 and 2 | held (check 2 on 350 of 519 queries on 4 h) | held (same) | every I4 input and `s1` run |
+| W1 tick median | pass (rule; failed set 1 and set 3) | pass (rule; failed set 2 and set 3) | I1 1, 2 (3 extra) |
+| W1 tick p99 | pass | pass | I1 1, 2, 3 |
+| W1 timer sum | FAIL | FAIL | I1 1, 2, 3 |
+| W2 (seal median, p90, `seal_capped` + `sync`) | pass | pass | I1 1, 2, 3 |
+| W3 | pass | pass | I2 1, 2, 3 |
+| R1 | pass | pass | I4 4 h: ext4 2 (warm), xfs 1, 2 |
+| R3 | pass | pass | I4 4 h: ext4 2 (warm), xfs 1, 2 |
+| R4 | pass | pass | I4 4 h: ext4 2 (warm), xfs 1, 2 |
+| Q1 | pass (1-hour sets, library 29e9902) | pass (1-hour sets, library 29e9902; 12 of 14 sections on 4 h at 78fd58e) | I4 1 h: 1, 2 each |
+| Q2 | pass (1-hour sets, library 29e9902) | pass (1-hour sets, library 29e9902) | I4 1 h: 1, 2 each |
+| S1, `v6c` (I4) | pass | pass | I4 4 h: ext4 2, xfs 1, 2 |
+| R2 | pass | pass | I2 1, 2, 3 |
+| S1, `v6a` (I2) | pass | pass | I2 1, 2, 3 |
+| S2 | pass | pass | I2 1, 2, 3 |
+| S3, bound | pass | pass | I3 4, 5 |
+| S3, growth | pass (rule; failed set 5) | pass (rule; failed set 4) | I3 4, 5 |
+| R5 (reported) | warm 0.42 s, 395 MB/s | warm 0.39 to 0.43 s, cold 16.9 to 17.4 s | I4 4 h |
+
+Placebo comparisons failed on the first sets in 5 of 50: ext4 2 of 16
+(I1 set 1 none, I2 set 1 one, I4 one, from set 2, the only ext4 set on
+the 4-hour input, warm), xfs 3 of 34 (I1 set 1 one, I2 set 1 two, I4 set
+1 none). The count covers I1, I2 and the 4-hour I4 first sets; the
+1-hour I4 first sets' 32 Q1 and Q2 placebo comparisons, on which Q1 and
+Q2 are judged, had no failure and are not in it. The limit of 4 applies
+to the run's comparisons on all platforms together (the 87 it was chosen
+for count each platform), so 5 is above it: by the rule the floor is too
+narrow for these hosts, and the Gate 2 verdict waits for the owner on
+that too. Per filesystem neither count is above 4.
+
+**Failed criteria and their causes.**
+
+- W1 timer sum fails by 2.3x to 2.9x in every set; listed as a defect in
+  v6. Cause in v6: its writer is idle for 26 to 33 s of each 60 s trial,
+  so 15.7 to 17.0 timer iterations per trial run on their own (v5: 7.1),
+  and they hold about 90% of its timer work; the criterion sums only those
+  iterations. v5, busy for 44 to 50 s, runs about 60% of its timer work in
+  tick, seal and `other` iterations, which the criterion does not count.
+  Per timer iteration the formats cost about the same (7.8 and 8.4 ms).
+  The criterion as defined does not measure the cost of the timer work.
+  Whether it is replaced (busy time per trial, or the timer work timed
+  wherever it runs) is for the owner.
+- W1 tick median passes only under the rule, and failed in two of three
+  sets on each filesystem, by 13% to 50%; listed as a defect in v6.
+  Measured: an extending `O_DSYNC` write by `dd` costs 2.2x an overwrite in
+  place on ext4 and about 1.8x on xfs. Inferred: v6's commit, a `pwrite`
+  that always extends the file and an `fdatasync`, pays that cost.
+  Committing at the overwrite cost needs a file longer than its log, a
+  change to FORMAT-v6 §8.1, for the owner, with the `i1sync` measurements
+  above.
+- S3 growth passes only under the rule. Its failures come from where the
+  2-hour and 4-hour samples fall in the rebase cycle and in the 16 MiB
+  preallocation, not from growth (see S3).
+
+**Found by review, listed for the owner, not fixed.** A handle that runs
+`ArchiveMut::rebase` and then closes with nothing appended writes a second
+`Index` and `Closed`; the rebase's `Index` becomes dead and its whole
+blocks are punched, so the finished file has a hole of about one `Index`
+(reproduced by the reviewer on APFS: 1.36 MB for a 1.36 MB `Index`). The
+rebase at close does not do this: its copy has no `Index` until the close
+writes one. Avoiding it means a close that writes only `Closed` after an
+`Index` that already covers the log, a change to FORMAT-v6 §4.4. No Gate 2
+criterion measures this path.
+
+**Reported for the owner, not a gate.** The rebase at close of a 24-hour
+recording (about 1,000 MB live by linear extrapolation from I2) is at the
+edge of what it copies inside its 5 s deadline on these hosts (861 to
+1,106 MB).
+
 ### Implementation scope for the gates
 
 What the implementation must have before each gate runs, and what may wait:
@@ -1588,4 +2226,20 @@ On 2026-12-02 the owner adopted the format for rezolus 6.0.0. It is
 specified in [docs/FORMAT-v6.md](../FORMAT-v6.md), and its two acceptance
 gates are written above (2026-12-02). The implementation is on `main`
 (0.9.0-alpha.1). Gate 1 passed on 2026-12-08 (see "Gate 1 results"),
-after two fixes to the library. Next: Gate 2.
+after two fixes to the library. Gate 2 ran on 2026-12-09 on ext4 and xfs
+(APFS not gated; see "Gate 2 results"), after two more fixes to the
+library (a hole in every copy, and a close that rewrote an unchanged
+closed file). Every criterion passed except W1's timer sum, which failed
+on both filesystems and is listed as a defect in v6: v6's writer, idle
+for about half of each trial, runs most of its timer work in iterations
+of its own, the only ones the criterion counts, and v5 does not. W1's
+tick median and S3's growth passed only under the reproduction rule.
+On the 4-hour I4 input, Q1's total and Q2 were not measured: the query
+processes of both formats ran out of memory on these hosts. Gate 2's
+verdict waits for the owner on: the placebo count, 5 against a limit of
+4, which by the rule makes the floor too narrow for these hosts; the W1
+timer-sum criterion; the per-tick
+extending-sync cost behind the tick median, whose fix is a change to
+FORMAT-v6 §8.1; the hole a rebase followed by a close with nothing
+appended leaves, whose fix is a change to §4.4; and the rebase at close
+of a 24-hour recording.

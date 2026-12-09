@@ -2616,3 +2616,260 @@ fn a_rebase_at_the_largest_generation_is_refused_and_leaves_no_file() {
     }
     assert!(!super::writer::rebase_path(&path).exists());
 }
+
+// §4.3: a writer marked `index_at_close_only` writes no `Index` between
+// its create and its close. More than `INDEX_EVERY_BYTES` of commits would
+// otherwise write one part way, which the closing `Index` makes dead.
+#[test]
+fn a_copy_writes_its_index_only_at_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none())
+        .unwrap()
+        .index_at_close_only();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    let big = vec![7u8; 1 << 20];
+    for ts in 0..20 {
+        w.commit(&[Op::WalRows {
+            source_id: 1,
+            rows: vec![WalRowOp {
+                stream_id: 1,
+                ts,
+                wall_offset: 7,
+                row: big.clone(),
+            }],
+        }])
+        .unwrap();
+    }
+    w.close().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let kinds: Vec<u8> = records(&bytes).iter().map(|f| f.head.kind).collect();
+    let mut want = vec![Kind::Header as u8, Kind::Index as u8];
+    want.extend([Kind::Commit as u8; 21]);
+    want.extend([Kind::Index as u8, Kind::Closed as u8]);
+    assert_eq!(kinds, want);
+}
+
+// §4.4: a writer that opens a closed file and appends nothing leaves it as
+// it was. A second `Index` would make the first dead, and punching it would
+// leave a hole. One that commits closes with a new `Index` and `Closed`.
+#[test]
+fn a_session_that_appends_nothing_leaves_a_closed_file_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    w.close().unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    LogWriter::open(&path, Faults::none())
+        .unwrap()
+        .close()
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    let mut w = LogWriter::open(&path, Faults::none()).unwrap();
+    w.commit(&[Op::WalRows {
+        source_id: 1,
+        rows: vec![WalRowOp {
+            stream_id: 1,
+            ts: 1,
+            wall_offset: 7,
+            row: vec![1, 2, 3],
+        }],
+    }])
+    .unwrap();
+    w.close().unwrap();
+    let kinds: Vec<u8> = records(&std::fs::read(&path).unwrap())
+        .iter()
+        .map(|f| f.head.kind)
+        .collect();
+    assert_eq!(
+        kinds[kinds.len() - 3..],
+        [Kind::Commit as u8, Kind::Index as u8, Kind::Closed as u8]
+    );
+}
+
+// The copies the library makes through its own entry points write their
+// index only at close: `snapshot_into` and `serialize` of more than
+// `INDEX_EVERY_BYTES` hold one `Index` from the create and one before
+// `Closed`.
+#[test]
+fn a_snapshot_and_serialize_of_more_than_16_mib_write_one_closing_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    for ts in 0..20 {
+        w.commit(&[Op::WalRows {
+            source_id: 1,
+            rows: vec![WalRowOp {
+                stream_id: 1,
+                ts,
+                wall_offset: 7,
+                row: vec![(ts % 251) as u8; 1 << 20],
+            }],
+        }])
+        .unwrap();
+    }
+    w.close().unwrap();
+    let ar = crate::archive::Archive::open(&path).unwrap();
+    let dest = dir.path().join("snapshot.dendro");
+    ar.snapshot_into(&dest).unwrap();
+    for bytes in [std::fs::read(&dest).unwrap(), ar.serialize().unwrap()] {
+        let kinds: Vec<u8> = records(&bytes).iter().map(|f| f.head.kind).collect();
+        let indexes = kinds.iter().filter(|&&k| k == Kind::Index as u8).count();
+        assert_eq!(indexes, 2, "{kinds:?}");
+        assert_eq!(kinds[1], Kind::Index as u8);
+        assert_eq!(
+            kinds[kinds.len() - 2..],
+            [Kind::Index as u8, Kind::Closed as u8]
+        );
+    }
+}
+
+// A rebase's copy writes no `Index` part way (§4.3): its only `Index` is
+// the one that ends the rebase, however much it copies.
+#[test]
+fn a_rebase_of_more_than_16_mib_writes_one_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    for ts in 0..20 {
+        w.commit(&[Op::WalRows {
+            source_id: 1,
+            rows: vec![WalRowOp {
+                stream_id: 1,
+                ts,
+                wall_offset: 7,
+                row: vec![(ts % 251) as u8; 1 << 20],
+            }],
+        }])
+        .unwrap();
+    }
+    w.close().unwrap();
+    let mut db = crate::archive::ArchiveMut::open(&path).unwrap();
+    db.rebase().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    drop(db);
+    let kinds: Vec<u8> = records(&bytes).iter().map(|f| f.head.kind).collect();
+    let indexes = kinds.iter().filter(|&&k| k == Kind::Index as u8).count();
+    assert_eq!(indexes, 1, "{kinds:?}");
+    assert_eq!(kinds.last(), Some(&(Kind::Index as u8)), "{kinds:?}");
+}
+
+// A handle that opened a closed file and whose only commit failed, with
+// the truncate of its bytes failing too, truncates them at close and
+// leaves the file as it was (§4.4). Preallocation is stopped because the
+// release of the commit's preallocation at close also truncates past the
+// end of the log, and the test would then pass without the truncate.
+#[test]
+fn a_close_after_a_failed_commit_on_a_closed_file_truncates_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.close().unwrap();
+    let faults = Faults::none();
+    let before_bytes = std::fs::read(&path).unwrap();
+    let mut w = LogWriter::open(&path, faults.clone()).unwrap();
+    w.stop_preallocating();
+    let before = w.catalog().clone();
+    // The commit's write lands; its sync and the truncate after it fail.
+    faults.set(Some(Fault::FailFrom {
+        at: faults.count() + 2,
+    }));
+    assert!(w.commit(&[add_source(2)]).is_err());
+    faults.set(None);
+    w.close().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let kinds: Vec<u8> = records(&bytes).iter().map(|f| f.head.kind).collect();
+    assert_eq!(
+        kinds[kinds.len() - 2..],
+        [Kind::Index as u8, Kind::Closed as u8],
+        "{kinds:?}"
+    );
+    assert_eq!(log::open_path(&path).unwrap().catalog, before);
+    assert_eq!(bytes, before_bytes);
+}
+
+// `finish_rebase` ends the copy's index-at-close-only mode (§4.3): the
+// handle that continues on the rebased file writes `Index` records at the
+// usual cadence again.
+#[cfg(unix)]
+#[test]
+fn a_rebased_handle_writes_indexes_at_the_usual_cadence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let w = LogWriter::create(&path, Faults::none()).unwrap();
+    let held = w.file_clone().unwrap();
+    let mut nw = LogWriter::create_rebase(&path, w.header(), Faults::none()).unwrap();
+    nw.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    nw.finish_rebase(&path, false, Some(&held)).unwrap();
+    drop(w);
+    let rebased_end = records(&std::fs::read(&path).unwrap())
+        .last()
+        .unwrap()
+        .end();
+    for ts in 0..20 {
+        nw.commit(&[Op::WalRows {
+            source_id: 1,
+            rows: vec![WalRowOp {
+                stream_id: 1,
+                ts,
+                wall_offset: 7,
+                row: vec![(ts % 251) as u8; 1 << 20],
+            }],
+        }])
+        .unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let after: Vec<u8> = records(&bytes)
+        .iter()
+        .filter(|f| f.offset >= rebased_end)
+        .map(|f| f.head.kind)
+        .collect();
+    assert!(after.contains(&(Kind::Index as u8)), "{after:?}");
+    nw.close().unwrap();
+}

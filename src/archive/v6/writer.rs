@@ -313,6 +313,16 @@ pub(crate) struct LogWriter {
     carry_floor: u64,
     /// A carry is being written, so its own commit does not start another.
     carrying: bool,
+    /// Write no index until close or `finish_rebase` (§4.3): the file is a
+    /// copy that nothing reads until then, so an intermediate index would
+    /// be dead once the last one is written, and punching it would leave a
+    /// hole.
+    index_at_close_only: bool,
+    /// The end of the log when this handle opened a file whose last record
+    /// was `Closed` (§4.4). If nothing has been appended since, the file is
+    /// still closed, and close writes nothing: a new `Index` would make the
+    /// previous one dead, and punching it would leave a hole.
+    closed_at_open: Option<u64>,
     /// A commit after this instant fails: the rebase at close stops at its
     /// deadline (§10.6).
     deadline: Option<Instant>,
@@ -495,6 +505,8 @@ impl LogWriter {
             space: None,
             carry_floor: space::CARRY_FLOOR,
             carrying: false,
+            index_at_close_only: false,
+            closed_at_open: None,
             deadline: None,
             stats_out: None,
         }
@@ -629,6 +641,9 @@ impl LogWriter {
                 carry_floor: space::CARRY_FLOOR,
                 // A copy restates live rows; it never carries them.
                 carrying: true,
+                // Nothing opens the copy before `finish_rebase` renames it.
+                index_at_close_only: true,
+                closed_at_open: None,
                 deadline: None,
                 stats_out: None,
             };
@@ -686,6 +701,7 @@ impl LogWriter {
         sys::rename_replace(&tmp, path, &self.faults).map_err(io(&tmp, "rename"))?;
         self.path = path.to_path_buf();
         self.carrying = false;
+        self.index_at_close_only = false;
         self.dir_unsynced = true;
         sys::sync_dir(path, &self.faults).map_err(io(path, "sync the directory of"))?;
         self.dir_unsynced = false;
@@ -710,6 +726,14 @@ impl LogWriter {
     /// The fault hook this handle's calls pass through.
     pub(crate) fn faults(&self) -> &Faults {
         &self.faults
+    }
+
+    /// Write the index only at close (§4.3), for a copy that nothing reads
+    /// until its writer closes: a conversion's copy, a snapshot, or
+    /// `serialize`. A rebase's copy is created so.
+    pub(crate) fn index_at_close_only(mut self) -> Self {
+        self.index_at_close_only = true;
+        self
     }
 
     /// Fail any commit after `at` (the rebase at close, §10.6).
@@ -984,7 +1008,11 @@ impl LogWriter {
             // Only once the file is known to be a v6 archive: beside
             // anything else, `-wal` could be live.
             sys::remove_v5_sidecars(path, &file);
+            let was_closed = opened.last_kind == Kind::Closed as u8;
             let mut w = Self::from_opened(Media::File(file), path, faults, opened);
+            if was_closed {
+                w.closed_at_open = Some(w.end);
+            }
             let len = w.media.len_now().map_err(io(path, "stat"))?;
             if len > w.end {
                 // Syncs after truncating.
@@ -1050,6 +1078,8 @@ impl LogWriter {
             space: None,
             carry_floor: space::CARRY_FLOOR,
             carrying: false,
+            index_at_close_only: false,
+            closed_at_open: None,
             deadline: None,
             stats_out: None,
         }
@@ -1242,6 +1272,9 @@ impl LogWriter {
     /// [`space::INDEX_PUNCHABLE`] on a handle that has had no punch
     /// refused.
     fn index_due(&self) -> bool {
+        if self.index_at_close_only {
+            return false;
+        }
         self.since_index_bytes >= INDEX_EVERY_BYTES.max(4 * self.last_index_len)
             || self.since_index_records >= INDEX_EVERY_RECORDS
             || self
@@ -1513,6 +1546,14 @@ impl LogWriter {
         }
     }
 
+    /// Preallocate nothing from now on, as on a filesystem that refuses it.
+    #[cfg(test)]
+    pub(crate) fn stop_preallocating(&mut self) {
+        if let Some(sp) = &mut self.space {
+            sp.can_prealloc = false;
+        }
+    }
+
     /// Append an `Index` whose `LiveRecords` also lists `extra`, as §4.1's
     /// "may be live" allows.
     #[cfg(test)]
@@ -1581,6 +1622,9 @@ impl LogWriter {
     }
 
     /// Close cleanly (§4.4): an `Index`, then `Closed`, then a full sync.
+    /// A handle that opened a closed file and added no record writes no
+    /// records; the file already ends with them. It truncates the bytes of a
+    /// commit that failed, if any are past the end of the log.
     pub(crate) fn close(mut self) -> Result<()> {
         self.close_in_place()
     }
@@ -1592,24 +1636,31 @@ impl LogWriter {
             return Ok(());
         }
         self.closed = true;
-        self.write_index()?;
-        let finished = self.catalog.sources.values().all(|s| s.complete);
-        let record = encode(
-            Kind::Closed as u8,
-            self.next_number,
-            self.newest_index,
-            &encode_closed(finished),
-            &[],
-        );
-        let at = self.end;
-        self.append(&record)?;
-        if let Some(sp) = &mut self.space {
-            sp.on_empty(Added {
-                offset: at,
-                len: record.len() as u64,
-                kind: Kind::Closed as u8,
-                keep: false,
-            });
+        if self.torn_tail && self.closed_at_open == Some(self.end) {
+            // A failed commit's bytes are still past the log's end; the
+            // log itself still ends in `Index` and `Closed`.
+            self.truncate_tail()?;
+        }
+        if self.closed_at_open != Some(self.end) {
+            self.write_index()?;
+            let finished = self.catalog.sources.values().all(|s| s.complete);
+            let record = encode(
+                Kind::Closed as u8,
+                self.next_number,
+                self.newest_index,
+                &encode_closed(finished),
+                &[],
+            );
+            let at = self.end;
+            self.append(&record)?;
+            if let Some(sp) = &mut self.space {
+                sp.on_empty(Added {
+                    offset: at,
+                    len: record.len() as u64,
+                    kind: Kind::Closed as u8,
+                    keep: false,
+                });
+            }
         }
         self.release_preallocation();
         if !self.durable {

@@ -312,9 +312,12 @@ can open an archive someone is reading, and a reader can open one being
 written.
 
 A commit is one appended record and one sync. Closing a write handle
-appends a `Closed` record, so a file's bytes change when a writer opens and
-closes it even if nothing else is written. An unclean kill can leave a torn
-last record; the next open reads the log to the last record that checks, so
+appends an `Index` and a `Closed` record, except that a handle that opened
+a file ending in `Closed` and added no record writes no record. Opening
+and closing a finished file for writing then leaves its log as it was (an
+open still truncates bytes past the last record), unless the rebase at
+close (FORMAT-v6.md §10.6) replaces the file. An unclean kill can leave a
+torn last record; the next open reads the log to the last record that checks, so
 every commit whose sync returned is there. Copying the file of a writer that
 is not running gives a valid archive. To copy a live one, use
 `Archive::snapshot_into`. See

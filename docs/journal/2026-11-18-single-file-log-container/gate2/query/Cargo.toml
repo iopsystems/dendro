@@ -1,0 +1,16 @@
+[package]
+name = "gate2query"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Gate 2's Q1 and Q2. Built as a member of a rezolus checkout (34b1e426),
+# with dendro patched to bench/build/v5-rel or bench/build/v6-rel; see
+# ../README.md. `query-build.sh` copies it in.
+[dependencies]
+dashboard.workspace = true
+rez.workspace = true
+metriken-query = { workspace = true, features = ["archive"] }
+metriken-storage = { workspace = true, features = ["rez"] }
+serde_json.workspace = true
+libc.workspace = true

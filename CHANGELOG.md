@@ -126,6 +126,23 @@ cannot reach a failed release any other way.
   it: a rename over the path between the registry's `stat` of it and an
   open, including a writer open's second open of the path, is not covered
   (FORMAT-v6.md §14.3). Present in 0.9.0-alpha.1.
+- `copy_forward`, the conversion of a v4 or v5 file by `Archive::open`,
+  `ArchiveMut::open` and `Writer::open`, `snapshot_into` and the rebase
+  left a hole in the v6 file they wrote once the copy passed 16 MiB or
+  4,096 commits: the copy wrote an `Index` part way, the closing `Index`
+  made it dead, and the writer punched the whole blocks inside it. On a
+  43 MB recording the copy's apparent size was 819,088 bytes larger than
+  its allocated size on APFS, ext4 and xfs. `serialize`, and
+  `Archive::open_bytes` of v4 or v5 bytes, wrote the part-way `Index` into
+  their in-memory copies too. These copies now write their `Index` only
+  when they close (FORMAT-v6.md §4.3). Present in 0.9.0-alpha.1.
+- Opening a closed v6 file for writing and closing it with nothing
+  written appended a new `Index` and `Closed` and punched the whole blocks
+  inside the old `Index`, which left a hole. `ArchiveMut::open` of a v5
+  file did this whenever the handle was closed with nothing written: after
+  the in-place conversion of a 43 MB recording, the file's apparent size
+  was 819,152 bytes larger than its allocated size on ext4 and xfs. Such a
+  close now writes no record (FORMAT-v6.md §4.4). Present in 0.9.0-alpha.1.
 - Corrections to the 0.9.0-alpha.1 notes:
   - `ArchivePublisher` ships the commits a reader takes as synced, which
     are not always the commits whose writer sync returned success

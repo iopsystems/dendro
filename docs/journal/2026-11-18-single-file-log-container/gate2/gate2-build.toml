@@ -1,0 +1,65 @@
+# Gate 2: build gate2bench, rezolus (v5 and v6 dendro) and gate2query (v5 and
+# v6) once, from a tarball of the dendro tree with its commit in
+# DENDRO_COMMIT, and upload them as gate2-bins-{SRC}.
+name = "dendro-gate2-build"
+
+[params]
+SRC = "dendro-src.tgz"
+
+[[jobs]]
+name = "build"
+tags = ["ec2-c7i-xlarge"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the source"
+name = "{SRC}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "build"
+run = '''
+set +e
+export HOME=/root
+mkdir -p /tmp/job/src /tmp/job/bin
+echo 1 > /tmp/job/status
+tar --warning=no-unknown-keyword -xzf src.tgz -C /tmp/job/src || { echo UNTAR FAILED; exit 0; }
+for i in 1 2 3 4 5 6; do command -v clang >/dev/null && command -v zstd >/dev/null && command -v patch >/dev/null && break; apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq git build-essential clang libelf-dev zlib1g-dev pkg-config curl patch xfsprogs zstd >/dev/null 2>&1 || sleep 20; done
+curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal >/dev/null 2>&1
+export PATH="$HOME/.cargo/bin:$PATH"
+rustup component add rustfmt >/dev/null 2>&1
+rustc --version
+G=/tmp/job/src/docs/journal/2026-11-18-single-file-log-container/gate2
+git clone -q https://github.com/iopsystems/dendro /tmp/job/dendro-git || { echo CLONE FAILED; exit 0; }
+git clone -q https://github.com/iopsystems/rezolus /tmp/job/rezolus && git -C /tmp/job/rezolus checkout -q 34b1e426d57bd9036eb5b8300d8c3f8598a560e0 || { echo REZOLUS CLONE FAILED; exit 0; }
+$G/prepare.sh /tmp/job/src /tmp/job/dendro-git || { echo PREPARE FAILED; exit 0; }
+(cd $G/bench && cargo build --release -q 2>&1 | tail -20)
+install -m 0755 $G/bench/target/release/gate2bench /tmp/job/bin/ || { echo BENCH BUILD FAILED; exit 0; }
+rm -rf $G/bench/target
+# LTO off and 16 codegen units, for build time; both arms are built alike.
+# No debuginfo: with it the target directory outgrows the root filesystem.
+export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_DEBUG=0
+df -h / /tmp
+G2_REZOLUS=1 $G/query-build.sh /tmp/job/rezolus /tmp/job/bin > /tmp/job/rz-build.log 2>&1
+grep -E "^error|LLVM ERROR|No space|^dendro v" /tmp/job/rz-build.log | head -20; tail -5 /tmp/job/rz-build.log
+df -h /
+rm -rf /tmp/job/rezolus/target
+cc -O2 -pthread -o /tmp/job/bin/loadgen /tmp/job/src/docs/journal/2026-11-19-segment-encoding/probe/rack/loadgen.c
+{ echo "dendro $(cat /tmp/job/src/DENDRO_COMMIT)"; echo "v5 3dc5c1b"; echo "rezolus 34b1e426d57bd9036eb5b8300d8c3f8598a560e0"; rustc --version; } > /tmp/job/bin/COMMITS
+ls -l /tmp/job/bin; cat /tmp/job/bin/COMMITS /tmp/job/bin/dendro-*.txt
+n=$(ls /tmp/job/bin | grep -cE '^(gate2bench|rezolus-v5|rezolus-v6|gate2query-v5|gate2query-v6|loadgen)$')
+[ "$n" = 6 ] && echo 0 > /tmp/job/status
+tar -czf /tmp/job/gate2-bins-{SRC} -C /tmp/job bin
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+label = "upload the binaries"
+path = "/tmp/job/gate2-bins-{SRC}"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "re-raise the build's status"
+run = 'rc=$(cat /tmp/job/status); echo "build exited $rc"; exit "$rc"'

@@ -1,0 +1,210 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 9808ca6..c66179f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -356,3 +356,86 @@ pub use error::{Error, ReadOnly, Result};
+ /// passing.
+ #[cfg(feature = "write")]
+ pub mod writer;
++
++/// Gate 2 measurement hooks (docs/journal/2026-11-18-single-file-log-container.md,
++/// "Gate 2"). Not part of the library; applied by a patch for the measurement
++/// build only. Nothing is recorded unless [`gate2::ON`] is set.
++#[doc(hidden)]
++pub mod gate2 {
++    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++    use std::sync::Mutex;
++    use std::time::Duration;
++
++    /// Record iteration and seal times only while set.
++    pub static ON: AtomicBool = AtomicBool::new(false);
++    /// Writer-loop iterations: (kind, ns). Kind 0 timer (the wait timed
++    /// out), 1 tick (`Msg::Wal`), 2 seal (`Msg::Seal`), 3 other.
++    pub static ITERS: Mutex<Vec<(u8, u64)>> = Mutex::new(Vec::new());
++    /// Per seal batch, the time of its commit after encoding, in ns.
++    pub static SEALS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++    /// v6: total ns spent in punch calls, and the number of punch calls.
++    pub static PUNCH_NS: AtomicU64 = AtomicU64::new(0);
++    pub static PUNCHES: AtomicU64 = AtomicU64::new(0);
++    /// v5: passive checkpoints run; v6: `Durability::Full` syncs run.
++    pub static TIMER_SYNCS: AtomicU64 = AtomicU64::new(0);
++    /// Timer work by the kind of iteration it ran in: index `kind * 2 + what`,
++    /// what 0 a heartbeat, 1 the timer sync (v5 checkpoint, v6 `sync_if_due`).
++    pub static TIMER_WORK: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
++    pub fn timer_work(kind: u8, what: u8) {
++        if on() {
++            TIMER_WORK[usize::from(kind) * 2 + usize::from(what)].fetch_add(1, Ordering::Relaxed);
++        }
++    }
++    /// Take the timer-work counts and reset them.
++    pub fn take_timer_work() -> [u64; 8] {
++        std::array::from_fn(|i| TIMER_WORK[i].swap(0, Ordering::Relaxed))
++    }
++
++    pub fn on() -> bool {
++        ON.load(Ordering::Relaxed)
++    }
++    pub fn iter(kind: u8, d: Duration) {
++        if on() {
++            ITERS.lock().unwrap().push((kind, d.as_nanos() as u64));
++        }
++    }
++    pub fn seal(d: Duration) {
++        if on() {
++            SEALS.lock().unwrap().push(d.as_nanos() as u64);
++        }
++    }
++    pub fn count(c: &AtomicU64, n: u64) {
++        if on() {
++            c.fetch_add(n, Ordering::Relaxed);
++        }
++    }
++    /// Take everything recorded and reset.
++    pub fn take() -> (Vec<(u8, u64)>, Vec<u64>, u64, u64, u64) {
++        (
++            std::mem::take(&mut *ITERS.lock().unwrap()),
++            std::mem::take(&mut *SEALS.lock().unwrap()),
++            PUNCH_NS.swap(0, Ordering::Relaxed),
++            PUNCHES.swap(0, Ordering::Relaxed),
++            TIMER_SYNCS.swap(0, Ordering::Relaxed),
++        )
++    }
++    /// The last `Archive` open's index record length, records and bytes after
++    /// the index, and restarts (v6 only; recorded whether or not `ON` is set).
++    pub static OPEN: Mutex<(u64, u64, u64, u64)> = Mutex::new((0, 0, 0, 0));
++    pub fn record_open(index_len: u64, since_records: u64, since_bytes: u64, restarts: u64) {
++        *OPEN.lock().unwrap() = (index_len, since_records, since_bytes, restarts);
++    }
++    pub fn last_open() -> (u64, u64, u64, u64) {
++        *OPEN.lock().unwrap()
++    }
++    /// v6 on macOS: what a `Commit` sync calls. 0 `F_BARRIERFSYNC` (as
++    /// shipped), 1 `fsync`, 2 `F_FULLFSYNC`.
++    /// Diagnostics for W1 (v6 only): no sync marker after a commit, and no
++    /// preallocation.
++    pub static NO_MARKERS: AtomicBool = AtomicBool::new(false);
++    pub static NO_PREALLOC: AtomicBool = AtomicBool::new(false);
++    pub static COMMIT_SYNC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++    pub fn commit_sync() -> u8 {
++        COMMIT_SYNC.load(Ordering::Relaxed)
++    }
++}
+diff --git a/src/writer.rs b/src/writer.rs
+index 0c66cdd..3fafba4 100644
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -804,6 +804,15 @@ impl Writer {
+     /// removing it would turn every "must drop first" note in this file into a
+     /// real deadlock.
+     pub fn join(&mut self) -> Result<()> {
++        let g2_had_thread = self.thread.is_some();
++        let g2_out = self.join_inner();
++        if g2_had_thread {
++            gate2_close_line(&self.path);
++        }
++        g2_out
++    }
++
++    fn join_inner(&mut self) -> Result<()> {
+         // Tell the writer to stop before releasing our own sender. A handle
+         // that outlived its archive still holds a clone, so waiting for the
+         // channel to close on its own could wait forever; `Shutdown` ends the
+@@ -2309,16 +2318,29 @@ fn writer_loop(
+     let mut health = WriterHealth::default();
+     // Sources that are replicated copies (`Msg::Replicate`).
+     let mut replicas: BTreeSet<i64> = BTreeSet::new();
++    let mut g2_iter: Option<(Instant, u8)> = None;
+ 
+     loop {
+         // `recv_timeout`, not `recv`: a writer with nothing to do still has to
+         // wake and checkpoint. A source that has gone quiet is exactly when
+         // someone copies it.
++        if let Some((s, k)) = g2_iter.take() {
++            crate::gate2::iter(k, s.elapsed());
++        }
+         let waited = rx.recv_timeout(
+             checkpoint_every
+                 .saturating_sub(last_checkpoint.elapsed())
+                 .min(heartbeat_every.saturating_sub(last_beat.elapsed())),
+         );
++        g2_iter = Some((
++            Instant::now(),
++            match &waited {
++                Err(RecvTimeoutError::Timeout) => 0,
++                Ok(Msg::Wal { .. }) => 1,
++                Ok(Msg::Seal { .. }) => 2,
++                _ => 3,
++            },
++        ));
+         if last_beat.elapsed() >= heartbeat_every {
+             // Best-effort, like the checkpoint: a missed beat is one a reader
+             // tolerates (it waits several intervals), and failing the writer
+@@ -2333,6 +2355,9 @@ fn writer_loop(
+                     warn!("failed to bump the heartbeat: {e}");
+                 }
+             }
++            if let Some((_, k)) = g2_iter {
++                crate::gate2::timer_work(k, 0);
++            }
+             last_beat = Instant::now();
+         }
+         if last_checkpoint.elapsed() >= checkpoint_every {
+@@ -2340,9 +2365,13 @@ fn writer_loop(
+             // holding an older snapshot) is not an error, and failing the
+             // writer over one would trade every subsequent tick for a copy's
+             // freshness.
++            crate::gate2::count(&crate::gate2::TIMER_SYNCS, 1);
+             if let Err(e) = db.checkpoint_passive() {
+                 warn!("failed to checkpoint the WAL: {e}");
+             }
++            if let Some((_, k)) = g2_iter {
++                crate::gate2::timer_work(k, 1);
++            }
+             last_checkpoint = Instant::now();
+         }
+         let received = match waited {
+@@ -3465,7 +3494,8 @@ fn seal_batch(
+     // was no slower than in a commit of its own after the seal, and faster
+     // for 12 streams of 100 rows; Linux is not measured
+     // (docs/journal/2026-11-14-the-live-tail.md).
+-    db.transaction(|tx| {
++    let g2_t = Instant::now();
++    let g2_r = db.transaction(|tx| {
+         for e in &encoded {
+             tx.insert_segment_with_index(
+                 source_id,
+@@ -3488,7 +3518,9 @@ fn seal_batch(
+             }
+         }
+         Ok(())
+-    })?;
++    });
++    crate::gate2::seal(g2_t.elapsed());
++    g2_r?;
+     for e in &encoded {
+         next_seq.insert((source_id, e.stream.clone()), e.seq + 1);
+         // The watermark moves with the segment that set it, and only after
+@@ -3582,3 +3614,23 @@ fn split_seal(
+     }
+     Ok(parts)
+ }
++
++/// Gate 2: with `DENDRO_SPACE_STATS=1`, append the close line (the wall-clock
++/// time at which `join` returns) to `<path>.space-stats`.
++fn gate2_close_line(path: &Path) {
++    if std::env::var_os("DENDRO_SPACE_STATS").is_none_or(|v| v != "1") {
++        return;
++    }
++    let wall_ms = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_millis())
++        .unwrap_or(0);
++    let mut p = path.as_os_str().to_os_string();
++    p.push(".space-stats");
++    let line = format!("{{\"wall_ms\":{wall_ms},\"format\":5,\"close\":true}}\n");
++    let _ = std::fs::OpenOptions::new()
++        .create(true)
++        .append(true)
++        .open(std::path::PathBuf::from(p))
++        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
++}

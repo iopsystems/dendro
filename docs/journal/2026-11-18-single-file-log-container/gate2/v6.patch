@@ -1,0 +1,321 @@
+diff --git a/src/archive/store/mod.rs b/src/archive/store/mod.rs
+index 955af93..b8edde2 100644
+--- a/src/archive/store/mod.rs
++++ b/src/archive/store/mod.rs
+@@ -575,6 +575,58 @@ fn segment_meta(s: &super::v6::catalog::Segment) -> SegmentMeta {
+ }
+ 
+ impl Archive {
++    /// Gate 2 (S2, S3), measurement only: the records the catalog names
++    /// (live rows, carries, resets, caller rows), counted and summed by the
++    /// lengths in their own heads, and the segment and segment-index blobs,
++    /// counted and summed. Independent of `space_stats`.
++    #[doc(hidden)]
++    pub fn gate2_live_records(&self, path: &Path) -> Result<(u64, u64, u64, u64)> {
++        let (recs, blobs, nblobs) = self.with(|c| {
++            let mut recs = BTreeSet::new();
++            let mut blobs = 0u64;
++            let mut nblobs = 0u64;
++            for s in c.sources.values() {
++                for st in s.streams.values() {
++                    for seg in st.segments.values() {
++                        blobs += u64::from(seg.data.len);
++                        nblobs += 1;
++                        if let Some(i) = seg.index {
++                            blobs += u64::from(i.len);
++                        }
++                    }
++                    for r in st.live.values() {
++                        recs.insert(r.record);
++                    }
++                    if let Some((at, _)) = st.carry {
++                        recs.insert(at);
++                    }
++                    if let Some(at) = st.rows_from {
++                        recs.insert(at);
++                    }
++                }
++                for n in s.caller.values() {
++                    for r in &n.runs {
++                        recs.insert(r.record);
++                    }
++                }
++            }
++            (recs, blobs, nblobs)
++        })?;
++        let f = File::open(path).map_err(|e| Error::Message(e.to_string()))?;
++        let mut bytes = 0u64;
++        for at in &recs {
++            let mut h = [0u8; 40];
++            std::os::unix::fs::FileExt::read_exact_at(&f, &mut h, *at)
++                .map_err(|e| Error::Message(e.to_string()))?;
++            let meta_len = u32::from_le_bytes(h[24..28].try_into().unwrap());
++            let body_len = u64::from_le_bytes(h[32..40].try_into().unwrap());
++            let l = super::v6::record::Layout::of(meta_len, body_len)
++                .ok_or_else(|| Error::Message("record layout".into()))?;
++            bytes += l.record_len;
++        }
++        Ok((recs.len() as u64, bytes, nblobs, blobs))
++    }
++
+     fn from_state(what: String, state: State) -> Archive {
+         Archive {
+             what,
+diff --git a/src/archive/v6/log.rs b/src/archive/v6/log.rs
+index 86d3fae..da03f7f 100644
+--- a/src/archive/v6/log.rs
++++ b/src/archive/v6/log.rs
+@@ -298,7 +298,16 @@ pub(crate) fn read_header<R: ReadAt + ?Sized>(
+ /// Open the log in `r` (§4.2) and build its catalog. `what` names the file
+ /// in errors.
+ pub(crate) fn open<R: ReadAt + ?Sized>(r: &R, what: &str) -> Result<Opened> {
+-    open_counting(r, what).0
++    let (res, counts) = open_counting(r, what);
++    if let Ok(o) = &res {
++        crate::gate2::record_open(
++            o.newest_index_len,
++            o.since_index_records,
++            o.since_index_bytes,
++            counts.restarts,
++        );
++    }
++    res
+ }
+ 
+ /// What an open did, summed over every attempt: the meta and blob bytes it
+diff --git a/src/archive/v6/sys.rs b/src/archive/v6/sys.rs
+index f2f40f2..13444dd 100644
+--- a/src/archive/v6/sys.rs
++++ b/src/archive/v6/sys.rs
+@@ -65,6 +65,9 @@ fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+ /// Sync `file` (§7).
+ pub(crate) fn sync(file: &File, faults: &Faults, how: Durability) -> io::Result<()> {
+     faults.check(FaultPoint::Sync)?;
++    if matches!(how, Durability::Full) {
++        crate::gate2::count(&crate::gate2::TIMER_SYNCS, 1);
++    }
+     sync_file(file, how)
+ }
+ 
+@@ -91,6 +94,15 @@ fn sync_file(file: &File, how: Durability) -> io::Result<()> {
+     match how {
+         // A filesystem without barrier support refuses `F_BARRIERFSYNC`;
+         // `F_FULLFSYNC` is stronger and keeps the ordering §2.4 needs.
++        Durability::Commit if crate::gate2::commit_sync() == 1 => {
++            // fsync(2) itself: `File::sync_all` is `F_FULLFSYNC` on Apple targets.
++            if unsafe { libc::fsync(file.as_raw_fd()) } == -1 {
++                Err(io::Error::last_os_error())
++            } else {
++                Ok(())
++            }
++        }
++        Durability::Commit if crate::gate2::commit_sync() == 2 => full(),
+         Durability::Commit => {
+             fcntl(libc::F_BARRIERFSYNC).or_else(|e| if refused(&e) { full() } else { Err(e) })
+         }
+diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
+index 936fc5a..f52a03c 100644
+--- a/src/archive/v6/writer.rs
++++ b/src/archive/v6/writer.rs
+@@ -1273,6 +1273,9 @@ impl LogWriter {
+     /// §10.1: before an append that would end past the preallocated range,
+     /// allocate up to the next multiple of [`space::CHUNK`] past it.
+     fn preallocate(&mut self, need: u64) {
++        if crate::gate2::NO_PREALLOC.load(std::sync::atomic::Ordering::Relaxed) {
++            return;
++        }
+         let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
+             return;
+         };
+@@ -1300,7 +1303,11 @@ impl LogWriter {
+             return;
+         };
+         for (lo, hi) in sp.to_punch(after_index) {
+-            match sys::punch(f, &self.faults, lo, hi - lo) {
++            let g2_t = std::time::Instant::now();
++            let g2_p = sys::punch(f, &self.faults, lo, hi - lo);
++            crate::gate2::count(&crate::gate2::PUNCH_NS, g2_t.elapsed().as_nanos() as u64);
++            crate::gate2::count(&crate::gate2::PUNCHES, 1);
++            match g2_p {
+                 SpaceCall::Done => sp.punched(lo, hi),
+                 SpaceCall::Refused => {
+                     sp.can_punch = false;
+@@ -1450,6 +1457,10 @@ impl LogWriter {
+     /// the next [`sync_if_due`](Self::sync_if_due) if no record follows the
+     /// commit by then.
+     fn mark_synced(&mut self) {
++        if crate::gate2::NO_MARKERS.load(std::sync::atomic::Ordering::Relaxed) {
++            self.marker_due = false;
++            return;
++        }
+         let (meta, body) = encode_commit::<Vec<u8>>(&[]);
+         let record = encode(
+             Kind::Commit as u8,
+diff --git a/src/lib.rs b/src/lib.rs
+index 5ece669..7b89666 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -345,3 +345,86 @@ pub use error::{Error, ReadOnly, Result};
+ /// passing.
+ #[cfg(feature = "write")]
+ pub mod writer;
++
++/// Gate 2 measurement hooks (docs/journal/2026-11-18-single-file-log-container.md,
++/// "Gate 2"). Not part of the library; applied by a patch for the measurement
++/// build only. Nothing is recorded unless [`gate2::ON`] is set.
++#[doc(hidden)]
++pub mod gate2 {
++    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++    use std::sync::Mutex;
++    use std::time::Duration;
++
++    /// Record iteration and seal times only while set.
++    pub static ON: AtomicBool = AtomicBool::new(false);
++    /// Writer-loop iterations: (kind, ns). Kind 0 timer (the wait timed
++    /// out), 1 tick (`Msg::Wal`), 2 seal (`Msg::Seal`), 3 other.
++    pub static ITERS: Mutex<Vec<(u8, u64)>> = Mutex::new(Vec::new());
++    /// Per seal batch, the time of its commit after encoding, in ns.
++    pub static SEALS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++    /// v6: total ns spent in punch calls, and the number of punch calls.
++    pub static PUNCH_NS: AtomicU64 = AtomicU64::new(0);
++    pub static PUNCHES: AtomicU64 = AtomicU64::new(0);
++    /// v5: passive checkpoints run; v6: `Durability::Full` syncs run.
++    pub static TIMER_SYNCS: AtomicU64 = AtomicU64::new(0);
++    /// Timer work by the kind of iteration it ran in: index `kind * 2 + what`,
++    /// what 0 a heartbeat, 1 the timer sync (v5 checkpoint, v6 `sync_if_due`).
++    pub static TIMER_WORK: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
++    pub fn timer_work(kind: u8, what: u8) {
++        if on() {
++            TIMER_WORK[usize::from(kind) * 2 + usize::from(what)].fetch_add(1, Ordering::Relaxed);
++        }
++    }
++    /// Take the timer-work counts and reset them.
++    pub fn take_timer_work() -> [u64; 8] {
++        std::array::from_fn(|i| TIMER_WORK[i].swap(0, Ordering::Relaxed))
++    }
++
++    pub fn on() -> bool {
++        ON.load(Ordering::Relaxed)
++    }
++    pub fn iter(kind: u8, d: Duration) {
++        if on() {
++            ITERS.lock().unwrap().push((kind, d.as_nanos() as u64));
++        }
++    }
++    pub fn seal(d: Duration) {
++        if on() {
++            SEALS.lock().unwrap().push(d.as_nanos() as u64);
++        }
++    }
++    pub fn count(c: &AtomicU64, n: u64) {
++        if on() {
++            c.fetch_add(n, Ordering::Relaxed);
++        }
++    }
++    /// Take everything recorded and reset.
++    pub fn take() -> (Vec<(u8, u64)>, Vec<u64>, u64, u64, u64) {
++        (
++            std::mem::take(&mut *ITERS.lock().unwrap()),
++            std::mem::take(&mut *SEALS.lock().unwrap()),
++            PUNCH_NS.swap(0, Ordering::Relaxed),
++            PUNCHES.swap(0, Ordering::Relaxed),
++            TIMER_SYNCS.swap(0, Ordering::Relaxed),
++        )
++    }
++    /// The last `Archive` open's index record length, records and bytes after
++    /// the index, and restarts (v6 only; recorded whether or not `ON` is set).
++    pub static OPEN: Mutex<(u64, u64, u64, u64)> = Mutex::new((0, 0, 0, 0));
++    pub fn record_open(index_len: u64, since_records: u64, since_bytes: u64, restarts: u64) {
++        *OPEN.lock().unwrap() = (index_len, since_records, since_bytes, restarts);
++    }
++    pub fn last_open() -> (u64, u64, u64, u64) {
++        *OPEN.lock().unwrap()
++    }
++    /// v6 on macOS: what a `Commit` sync calls. 0 `F_BARRIERFSYNC` (as
++    /// shipped), 1 `fsync`, 2 `F_FULLFSYNC`.
++    /// Diagnostics for W1 (v6 only): no sync marker after a commit, and no
++    /// preallocation.
++    pub static NO_MARKERS: AtomicBool = AtomicBool::new(false);
++    pub static NO_PREALLOC: AtomicBool = AtomicBool::new(false);
++    pub static COMMIT_SYNC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++    pub fn commit_sync() -> u8 {
++        COMMIT_SYNC.load(Ordering::Relaxed)
++    }
++}
+diff --git a/src/writer.rs b/src/writer.rs
+index d4c8cea..c7b30bc 100644
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -2510,6 +2510,7 @@ fn writer_loop(
+     let mut health = WriterHealth::default();
+     // Sources that are replicated copies (`Msg::Replicate`).
+     let mut replicas: BTreeSet<i64> = BTreeSet::new();
++    let mut g2_iter: Option<(Instant, u8)> = None;
+ 
+     loop {
+         // FORMAT-v6.md §10.6: the rebase while writing, between messages, so
+@@ -2525,11 +2526,23 @@ fn writer_loop(
+         }
+         // `recv_timeout`, not `recv`: a writer with nothing to do still has to
+         // wake to beat and to run a due full sync.
++        if let Some((s, k)) = g2_iter.take() {
++            crate::gate2::iter(k, s.elapsed());
++        }
+         let waited = rx.recv_timeout(
+             checkpoint_every
+                 .saturating_sub(last_checkpoint.elapsed())
+                 .min(heartbeat_every.saturating_sub(last_beat.elapsed())),
+         );
++        g2_iter = Some((
++            Instant::now(),
++            match &waited {
++                Err(RecvTimeoutError::Timeout) => 0,
++                Ok(Msg::Wal { .. }) => 1,
++                Ok(Msg::Seal { .. }) => 2,
++                _ => 3,
++            },
++        ));
+         if last_beat.elapsed() >= heartbeat_every {
+             // Best-effort, like the checkpoint: a missed beat is one a reader
+             // tolerates (it waits several intervals), and failing the writer
+@@ -2544,6 +2557,9 @@ fn writer_loop(
+                     warn!("failed to bump the heartbeat: {e}");
+                 }
+             }
++            if let Some((_, k)) = g2_iter {
++                crate::gate2::timer_work(k, 0);
++            }
+             last_beat = Instant::now();
+         }
+         if last_checkpoint.elapsed() >= checkpoint_every {
+@@ -2554,6 +2570,9 @@ fn writer_loop(
+             if let Err(e) = db.sync_if_due() {
+                 warn!("failed to sync the archive: {e}");
+             }
++            if let Some((_, k)) = g2_iter {
++                crate::gate2::timer_work(k, 1);
++            }
+             last_checkpoint = Instant::now();
+         }
+         let received = match waited {
+@@ -3743,7 +3762,8 @@ fn seal_batch(
+     // sealed span, and every other stream's rows, stay live. A split
+     // stream's parts are consecutive in `encoded`, oldest first, so its last
+     // part carries the newest `last_ts`.
+-    db.transaction(|tx| {
++    let g2_t = Instant::now();
++    let g2_r = db.transaction(|tx| {
+         for e in &encoded {
+             tx.insert_segment_with_index(
+                 source_id,
+@@ -3766,7 +3786,9 @@ fn seal_batch(
+             }
+         }
+         Ok(())
+-    })?;
++    });
++    crate::gate2::seal(g2_t.elapsed());
++    g2_r?;
+     for e in &encoded {
+         next_seq.insert((source_id, e.stream.clone()), e.seq + 1);
+         // The watermark moves with the segment that set it, and only after

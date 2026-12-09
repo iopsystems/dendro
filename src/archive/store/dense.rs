@@ -251,7 +251,7 @@ fn retrying<T>(db: &Archive, mut f: impl FnMut() -> Result<T>) -> Result<T> {
 
 pub(super) fn serialize(db: &Archive) -> Result<Vec<u8>> {
     retrying(db, || {
-        let mut w = LogWriter::create_in_memory("<memory>", Faults::none())?;
+        let mut w = LogWriter::create_in_memory("<memory>", Faults::none())?.index_at_close_only();
         copy(db, &mut w)?;
         w.close_in_place()?;
         Ok(w.into_memory().expect("an in-memory writer"))
@@ -271,7 +271,7 @@ pub(super) fn snapshot_into(db: &Archive, dest: &Path) -> Result<()> {
     let tmp = PathBuf::from(tmp);
     let result = retrying(db, || {
         let _ = std::fs::remove_file(&tmp);
-        let mut w = LogWriter::create(&tmp, Faults::none())?;
+        let mut w = LogWriter::create(&tmp, Faults::none())?.index_at_close_only();
         copy(db, &mut w)?;
         w.close()
     })
