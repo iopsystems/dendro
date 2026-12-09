@@ -52,9 +52,10 @@ pub(crate) const REBASE_WHILE_WRITING_MAX_LIVE: u64 = u64::MAX;
 pub(crate) const REBASE_STEP_BYTES: u64 = 64 << 20;
 
 /// §10.6: after a step of the rebase while writing whose pause took t, the
-/// writer runs no step for this many times t, so steps take at most a
-/// quarter of its wall time. A step rests only when the backlog it left is
-/// the smallest of its rebase so far: a recording that seals segments
+/// writer runs no step, and starts no rebase, for this many times t, so
+/// steps take at most a quarter of its wall time. The final step always
+/// rests; another step rests only when the backlog it left is the smallest
+/// of its rebase so far: a recording that seals segments
 /// faster than rested steps copy them gets back-to-back steps until the
 /// backlog falls, so the cap never stops a rebase from finishing.
 pub(crate) const REBASE_STEP_REST_FACTOR: u32 = 3;

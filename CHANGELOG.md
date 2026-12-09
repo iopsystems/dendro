@@ -60,8 +60,8 @@ cannot reach a failed release any other way.
   checks the copy against the archive, and renames it. Appends wait on the
   writer for one step at a time rather than for the whole copy. After a
   step whose pause took t, the writer runs no step for 3 × t, so steps take
-  at most about a quarter of its time; a step that does not reduce the
-  bytes left to copy takes no rest, so a rebase still finishes when
+  at most about a quarter of its time; a step that leaves more to copy
+  than the least so far in that rebase takes no rest, so a rebase still finishes when
   segments are sealed faster than rested steps copy them. Each step's copy
   stops at a 5 s deadline. A failure or deadline at any step abandons the
   rebase with its temporary file and every earlier step's copy, and counts

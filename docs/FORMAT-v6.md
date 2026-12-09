@@ -1336,7 +1336,8 @@ rebase opens starts punching again and is refused again. Its decisions:
 - **At most about a quarter of the writer's time.** After a step or final
   step whose pause took t, no step runs for `REBASE_STEP_REST_FACTOR` (3)
   × t, so steps take at most a quarter of the writer's wall time and the
-  writer takes messages for the rest. A rule on the gap after each step is
+  writer takes messages for the rest. The rest after a final step also
+  delays the start of the next rebase. A rule on the gap after each step is
   used rather than a token bucket, which would let steps run back to back
   after a quiet spell. The cap gives way so that a rebase still finishes: a
   step that does not lower the segment bytes left to copy below the
@@ -1392,9 +1393,9 @@ rebase opens starts punching again and is refused again. Its decisions:
   the call's pause; a step adds the segment bytes it copied and those left
   (`"rebase_step_bytes"`, `"rebase_backlog_bytes"`), and a rebase that ran
   adds its live bytes, copied bytes, steps and the time from its start
-  (`"rebase_steps"`, `"rebase_elapsed_ms"`); a step or rebase that ran
-  adds the rest before the next step (`"rebase_rest_ms"`); one that did not
-  gives the reason.
+  (`"rebase_steps"`, `"rebase_elapsed_ms"`); a step, or a rebase whose
+  final step returned no error, adds the rest before the next step
+  (`"rebase_rest_ms"`); one that did not run gives the reason.
 
 Readers and publishers follow a rebase while writing as any other: by the
 `Superseded` record or the path and the header's `generation` (§12.1).

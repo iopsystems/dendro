@@ -32,7 +32,10 @@ struct Batcher<'a> {
 
 impl Batcher<'_> {
     fn push(&mut self, op: Op<Vec<u8>>, bytes: usize) -> Result<()> {
-        if !self.ops.is_empty() && self.bytes + bytes > BATCH_BYTES {
+        // A batch of only zero-byte ops (catalog ops) is not flushed alone:
+        // the copy's index would make that commit dead and its punch would
+        // leave a hole.
+        if self.bytes > 0 && self.bytes + bytes > BATCH_BYTES {
             self.flush()?;
         }
         self.bytes += bytes;
