@@ -3410,3 +3410,222 @@ fn an_open_that_punches_without_truncating_moves_the_length_first() {
     let st = w.space_report().unwrap().2.unwrap();
     assert!(st.punched_bytes > 0, "{st:?}");
 }
+
+// §4.2 step 6: how often a reader's open restarts, and fails with
+// `Evicted`, while a writer appends at a backfill's rate. Not a check: it
+// prints what it measured. `DENDRO_OPEN_BENCH_MBPS` sets the write rate
+// (default 200), `DENDRO_OPEN_BENCH_SECS` the duration (default 5), and
+// `DENDRO_OPEN_BENCH_READ_US` a sleep before each of the open's reads
+// (default 0), to stand for a slower disk or a larger catalog. Run
+// with `cargo test --release --lib -- --ignored opens_under_a_backfill
+// --nocapture`.
+#[test]
+#[ignore = "a measurement; prints its result"]
+fn opens_under_a_backfill() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    let env = |k: &str, d: u64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let mbps = env("DENDRO_OPEN_BENCH_MBPS", 200);
+    let secs = env("DENDRO_OPEN_BENCH_SECS", 5);
+    let read_us = env("DENDRO_OPEN_BENCH_READ_US", 0);
+    struct Slow(std::fs::File, Duration);
+    impl super::io::ReadAt for Slow {
+        fn len_now(&self) -> std::io::Result<u64> {
+            self.0.len_now()
+        }
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+            std::thread::sleep(self.1);
+            self.0.read_exact_at(buf, offset)
+        }
+        fn data_from(&self, offset: u64) -> std::io::Result<u64> {
+            self.0.data_from(offset)
+        }
+        fn block_size(&self) -> u64 {
+            self.0.block_size()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let faults = Faults::none();
+    // `DENDRO_OPEN_BENCH_NO_EXTEND=1`: no zeros ahead of the log, as before
+    // §10.1's rule, for a baseline.
+    faults.set_no_extend(env("DENDRO_OPEN_BENCH_NO_EXTEND", 0) == 1);
+    let mut w = one_stream(&path, faults);
+    let done = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let path = path.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let (mut opens, mut failed, mut restarted) = (0u64, 0u64, 0u64);
+            let mut restarts = BTreeMap::<u64, u64>::new();
+            let mut took = Vec::new();
+            while !done.load(Ordering::Relaxed) {
+                let t = Instant::now();
+                let f = Slow(
+                    std::fs::File::open(&path).unwrap(),
+                    Duration::from_micros(read_us),
+                );
+                let (r, c) = log::open_counting(&f, "bench");
+                took.push(t.elapsed());
+                opens += 1;
+                *restarts.entry(c.restarts).or_default() += 1;
+                if c.restarts > 0 {
+                    restarted += 1;
+                }
+                match r {
+                    Ok(_) => {}
+                    Err(Error::Evicted { .. }) => failed += 1,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            took.sort();
+            (opens, restarted, failed, restarts, took)
+        })
+    };
+    let commit = 256usize << 10;
+    let per_sec = (mbps << 20) / commit as u64;
+    let start = Instant::now();
+    let mut n = 0u64;
+    let mut indexes = 0u64;
+    let mut index_at = w.newest_index();
+    while start.elapsed() < Duration::from_secs(secs) {
+        n += 1;
+        w.commit(&[Op::WalRows {
+            source_id: 1,
+            rows: vec![WalRowOp {
+                stream_id: 1,
+                ts: n as i64,
+                wall_offset: 0,
+                row: vec![n as u8; commit],
+            }],
+        }])
+        .unwrap();
+        if w.newest_index() != index_at {
+            index_at = w.newest_index();
+            indexes += 1;
+        }
+        let due = start + Duration::from_secs_f64(n as f64 / per_sec as f64);
+        if let Some(d) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(d);
+        }
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    done.store(true, Ordering::Relaxed);
+    let (opens, restarted, failed, restarts, took) = reader.join().unwrap();
+    let q = |p: f64| took[((took.len() - 1) as f64 * p) as usize];
+    println!(
+        "wrote {:.0} MB/s for {elapsed:.1} s ({n} commits, {indexes} indexes, log {} MiB); \
+         {opens} opens, {restarted} restarted, {failed} failed with Evicted; \
+         restarts per open {restarts:?}; open time p50 {:?} p99 {:?} max {:?}",
+        (n * commit as u64) as f64 / elapsed / 1e6,
+        w.end() >> 20,
+        q(0.5),
+        q(0.99),
+        q(1.0),
+    );
+}
+
+/// A file whose `len_now` runs `hook` once, on its `nth` call: a writer's
+/// steps at a chosen point of an open.
+struct Hooked {
+    file: std::fs::File,
+    calls: std::cell::Cell<u32>,
+    nth: u32,
+    hook: std::cell::RefCell<Option<Box<dyn FnOnce()>>>,
+}
+
+impl super::io::ReadAt for Hooked {
+    fn len_now(&self) -> std::io::Result<u64> {
+        self.calls.set(self.calls.get() + 1);
+        if self.calls.get() == self.nth {
+            if let Some(h) = self.hook.borrow_mut().take() {
+                h();
+            }
+        }
+        self.file.len_now()
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.file.read_exact_at(buf, offset)
+    }
+    fn data_from(&self, offset: u64) -> std::io::Result<u64> {
+        self.file.data_from(offset)
+    }
+    fn block_size(&self) -> u64 {
+        self.file.block_size()
+    }
+}
+
+// §4.2 step 6: an open that finds the log ending in the zeros a live writer
+// keeps after it, while the writer appends a commit there and then an index
+// that moves the length, takes the log it read without restarting: the
+// commit at the log's end checks whole and is numbered next. The control:
+// the same with one block of the commit's body zeroed, as a punch would
+// leave it, restarts.
+#[cfg(unix)]
+#[test]
+fn an_open_takes_a_log_whose_next_record_was_written_during_it() {
+    for punched in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = archive_path(&dir);
+        let mut w = one_stream(&path, Faults::none());
+        w.commit(&[rows(1, 1, &[1])]).unwrap();
+        let end = w.end();
+        let len = file_len(&path);
+        // The open's last read of the length is step 6's.
+        let probe = Hooked {
+            file: std::fs::File::open(&path).unwrap(),
+            calls: std::cell::Cell::new(0),
+            nth: 0,
+            hook: std::cell::RefCell::new(None),
+        };
+        log::open_counting(&probe, "probe").0.unwrap();
+        let w = std::rc::Rc::new(std::cell::RefCell::new(w));
+        let hook_w = w.clone();
+        let hook_path = path.clone();
+        let f = Hooked {
+            file: std::fs::File::open(&path).unwrap(),
+            calls: std::cell::Cell::new(0),
+            nth: probe.calls.get(),
+            hook: std::cell::RefCell::new(Some(Box::new(move || {
+                let mut w = hook_w.borrow_mut();
+                w.commit(&[Op::WalRows {
+                    source_id: 1,
+                    rows: vec![WalRowOp {
+                        stream_id: 1,
+                        ts: 2,
+                        wall_offset: 0,
+                        row: vec![9u8; 64 << 10],
+                    }],
+                }])
+                .unwrap();
+                w.write_index().unwrap();
+                if punched {
+                    use std::os::unix::fs::FileExt;
+                    let f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&hook_path)
+                        .unwrap();
+                    let at = (end + 8192) / 4096 * 4096;
+                    f.write_all_at(&[0u8; 4096], at).unwrap();
+                }
+            }))),
+        };
+        let (opened, counts) = log::open_counting(&f, "hooked");
+        let opened = opened.unwrap();
+        assert!(f.hook.borrow().is_none(), "the hook ran");
+        assert!(file_len(&path) > len, "the index moved the length");
+        if punched {
+            assert!(counts.restarts > 0, "{counts:?}");
+        } else {
+            assert_eq!(counts.restarts, 0, "{counts:?}");
+            assert_eq!(opened.end, end);
+        }
+        drop(w);
+    }
+}

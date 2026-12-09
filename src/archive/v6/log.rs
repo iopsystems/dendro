@@ -858,6 +858,44 @@ fn being_written<R: ReadAt + ?Sized>(
     Ok(at.checked_add(layout.record_len).is_none_or(|e| e > len))
 }
 
+/// Whether the record at the end of the log in `opened`, whose last record
+/// is `last`, now checks whole inside the length the attempt read: its
+/// frame, its meta and every blob, numbered one more than `last` (§4.2
+/// step 6). The search found no record there that checked. A punch only
+/// zeros bytes, and the writer writes at the log's end only the log's next
+/// record, so a record that checks there now was written after the search
+/// read those bytes, and the log the search read was the file's log then.
+/// A punched record does not check: §10.3 punches only whole blocks, and
+/// each lies in the meta, which its CRC covers, or in the body, whose blobs
+/// theirs do. A search over its budget here gives `false`, so the open
+/// restarts as before.
+fn written_after<R: ReadAt + ?Sized>(
+    s: &mut Search<'_, R>,
+    opened: &Opened,
+    last: &Info,
+) -> std::result::Result<bool, Attempt> {
+    if opened.end != last.end {
+        return Ok(false);
+    }
+    let checked = (|| {
+        let Some(f) = s.framed(last.end)? else {
+            return Ok(false);
+        };
+        if f.head.number != last.number + 1 {
+            return Ok(false);
+        }
+        match decode(&f) {
+            Ok((Decoded::Commit(c), _)) => blobs_check(s, &f, &c),
+            Ok(_) => Ok(true),
+            Err(_) => Ok(false),
+        }
+    })();
+    match checked {
+        Err(Attempt::OverBudget(_)) => Ok(false),
+        other => other,
+    }
+}
+
 /// Read every blob of a commit's body and check its CRC (§2.4: the final
 /// record may be torn inside its body with its tail intact).
 fn blobs_check<R: ReadAt + ?Sized>(
@@ -1081,11 +1119,17 @@ fn attempt_at<R: ReadAt + ?Sized>(
         // the length read: that record was being written when the length was
         // read, or the writer truncated back to the log's end after a failed
         // append and wrote it there. Either way the log read was the file's
-        // log at some instant during the open.
+        // log at some instant during the open. Also unless the record at
+        // its end now checks whole, blobs included, numbered one more than
+        // its last record: that record was written after the search read
+        // the bytes there (see `written_after`).
         if opened.end != len {
             let now = r.len_now().map_err(|e| io_err(what, e))?;
             // The length changed during the attempt: a changed attempt.
-            if now != len && !being_written(r, what, &opened, len, now)? {
+            if now != len
+                && !being_written(r, what, &opened, len, now)?
+                && !written_after(&mut s, &opened, &last)?
+            {
                 return Err(Attempt::Changed { len: now });
             }
         }
