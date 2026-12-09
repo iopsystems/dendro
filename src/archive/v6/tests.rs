@@ -2658,9 +2658,7 @@ fn a_copy_writes_its_index_only_at_close() {
     assert_eq!(kinds, want);
 }
 
-// §4.4: a writer that opens a closed file and appends nothing leaves it as
-// it was. A second `Index` would make the first dead, and punching it would
-// leave a hole. One that commits closes with a new `Index` and `Closed`.
+// §4.4: a close after an `Index` that ends the log writes only `Closed`.
 #[test]
 fn a_create_then_close_writes_one_index() {
     let dir = tempfile::tempdir().unwrap();
@@ -2705,6 +2703,9 @@ fn an_open_of_a_file_ending_in_an_index_closes_with_only_closed() {
     assert_eq!(added, [Kind::Closed as u8]);
 }
 
+// §4.4: a writer that opens a closed file and appends nothing leaves it as
+// it was. A second `Index` would make the first dead, and punching it would
+// leave a hole. One that commits closes with a new `Index` and `Closed`.
 #[test]
 fn a_session_that_appends_nothing_leaves_a_closed_file_as_it_was() {
     let dir = tempfile::tempdir().unwrap();

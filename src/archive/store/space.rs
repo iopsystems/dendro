@@ -467,7 +467,8 @@ impl ArchiveMut {
     /// Close: the rebase at close when its conditions hold (§10.6), then
     /// an `Index`, `Closed` and a full sync (§4.4; only `Closed` when the
     /// log already ends with an `Index`, and no `Index` or `Closed` when the
-    /// handle opened a file ending in `Closed` and added no record), then the close line of `DENDRO_SPACE_STATS`.
+    /// handle opened a file ending in `Closed` and added no record), then
+    /// the close line of `DENDRO_SPACE_STATS`.
     pub(super) fn close_with_rebase(&mut self) {
         let due = matches!(&*self.db.state.borrow(), State::Writer(w) if w.rebase_due_at_close());
         let mut outcome = String::from(",\"close\":true,\"rebase\":\"not due\"");
