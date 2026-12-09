@@ -2198,7 +2198,7 @@ count of 5 on 2026-12-09, so the floor and the verdicts above stand.
   2-hour and 4-hour samples fall in the rebase cycle and in the 16 MiB
   preallocation, not from growth (see S3).
 
-**Found by review, listed for the owner, not fixed.** A handle that runs
+**Found by review, listed for the owner, fixed after Gate 2.** A handle that runs
 `ArchiveMut::rebase` and then closes with nothing appended writes a second
 `Index` and `Closed`; the rebase's `Index` becomes dead and its whole
 blocks are punched, so the finished file has a hole of about one `Index`
@@ -2207,7 +2207,11 @@ rebase at close does not do this: its copy has no `Index` until the close
 writes one. Avoiding it means a close that writes only `Closed` after an
 `Index` that already covers the log, a change to FORMAT-v6 §4.4. No Gate 2
 criterion measures this path. The owner decided on 2026-12-09 to make that
-change; it is a follow-up to Gate 2.
+change, and it was made after Gate 2: a close whose log ends with an
+`Index` writes only `Closed` (FORMAT-v6 §4.4). The test
+`a_close_after_a_rebase_that_added_nothing_writes_only_closed_and_leaves_no_hole`
+measured a 219,336-byte hole on APFS (apparent 21,661,896 bytes, allocated
+21,442,560) with the close's `Index` restored, and none with the fix.
 
 **Reported for the owner, not a gate.** A 24-hour recording (about
 1,000 MB live by linear extrapolation from I2) is over
@@ -2279,9 +2283,9 @@ processes of both formats ran out of memory on these hosts. On
 2026-12-09 the owner accepted the placebo count (5 against a limit of 4)
 and replaced the W1 timer-sum criterion with the writer's busy time per
 trial, which v6 passes, so Gate 2 passed. Two changes follow it, both
-decided by the owner on 2026-12-09: a commit that does not extend the file,
-to bring the tick median to the overwrite cost (FORMAT-v6 §8.1), and a
-close after a rebase with nothing appended that writes only `Closed`
-(§4.4). Open: whether a finished recording with more than 256 MiB live
+decided by the owner on 2026-12-09: a close after a rebase with nothing
+appended that writes only `Closed` (§4.4), now made, and a commit that
+does not extend the file, to bring the tick median to the overwrite cost
+(FORMAT-v6 §8.1). Open: whether a finished recording with more than 256 MiB live
 (about 6.5 hours at I2's rate), which is not rebased at close and keeps
 its holes, is acceptable.

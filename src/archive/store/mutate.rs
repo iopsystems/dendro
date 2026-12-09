@@ -34,8 +34,9 @@ use crate::error::{Error, Result};
 ///
 /// Every write method, and every [`transaction`](Self::transaction), is one
 /// `Commit` record followed by a sync (§7). Dropping the handle writes an
-/// `Index` and a `Closed` record (§4.4), unless the handle opened a file
-/// ending in `Closed` and added no record.
+/// `Index` and a `Closed` record (§4.4); only `Closed` when the log already
+/// ends with an `Index`, and nothing when the handle opened a file ending
+/// in `Closed` and added no record.
 ///
 /// Dropping the handle of a file first rebases it (§10.6) when every
 /// source is complete, punched bytes are at least a quarter of the file's
@@ -71,9 +72,11 @@ impl std::fmt::Debug for ArchiveMut {
 }
 
 impl Drop for ArchiveMut {
-    /// Close cleanly (FORMAT-v6.md §4.4): an `Index`, then `Closed` (neither
-    /// when the handle opened a file ending in `Closed` and added no
-    /// record), then a full sync, after the rebase at close when its
+    /// Close cleanly (FORMAT-v6.md §4.4): an `Index`, then `Closed` (no
+    /// `Index` when the log already ends with one, as after
+    /// [`rebase`](Self::rebase) with nothing added since; neither when the
+    /// handle opened a file ending in `Closed` and added no record), then a
+    /// full sync, after the rebase at close when its
     /// conditions hold (§10.6). A failure here is not reported; the
     /// archive's log is whole without them.
     ///

@@ -716,7 +716,7 @@ A writer appends an `Index` record (this draft):
 - when `punchable_bytes` (§10.7) reaches 4 MiB, unless this writing handle
   has had a punch refused (§10.3), so that punching does not wait for the
   size bound;
-- before `Closed`;
+- before `Closed`, unless the log already ends with an `Index` (§4.4);
 - as the last record of a rebase (§10.6).
 
 A copy that nothing reads until its writer closes it (a conversion's copy,
@@ -737,12 +737,25 @@ would move them (entry, criteria R2 and S2).
 `Closed` meta is `u8 finished`: 1 when every source is complete. A writing
 handle writes an `Index` and then `Closed` when it closes cleanly. It tells a
 reader that no writer was running at that record. It is not terminal: a
-writer that opens the archive later appends after it. A writer that opens a
-file ending in `Closed` and adds no record writes no record when it closes;
-it truncates the bytes of a commit that failed, if any are past the end of
-the log. The file already ends with an `Index` and `Closed`, and a second
-`Index` would make the first dead, and punching the whole blocks inside it
-would leave a hole (this draft).
+writer that opens the archive later appends after it.
+
+A close writes no `Index` the log does not need, because a second `Index`
+would make the one before it dead, and punching the whole blocks inside the
+dead one would leave a hole (this draft):
+
+- When the last record of the log is an `Index`, the close writes only
+  `Closed` after it. That `Index` lists the whole log before it. This is
+  the case after any `Index` the writer wrote (§4.3, a rebase in §10.6,
+  `ArchiveMut::reclaim`) with nothing appended since, after a create with
+  nothing appended, and when a writer opens a file whose last record is an
+  `Index` and appends nothing.
+- A writer that opens a file ending in `Closed` and adds no record writes
+  no record when it closes; the file already ends with an `Index` and
+  `Closed`.
+
+In both cases the close truncates the bytes of a commit that failed, if any
+are past the end of the log. A commit or sync marker appended after the
+last `Index` means the close writes a new `Index` and then `Closed`.
 
 A reader may treat the file as unchanging only while the last record is
 `Closed` with `finished = 1` (audit requirement 2), and must re-check the

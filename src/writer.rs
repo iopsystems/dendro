@@ -3214,8 +3214,8 @@ pub fn should_reclaim(free_pages: u32, pages: u32) -> bool {
 }
 
 /// The reclaim at a clean close: [`reclaim_if_fragmented`]. The close that
-/// follows writes an index and punches too, and rebases when FORMAT-v6.md
-/// §10.6's conditions hold.
+/// follows rebases when §10.6's conditions hold; otherwise it writes only
+/// `Closed` when the reclaim wrote an `Index` (FORMAT-v6.md §4.4).
 fn reclaim_all(db: &mut ArchiveMut) -> Result<()> {
     reclaim_if_fragmented(db)
 }

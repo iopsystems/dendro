@@ -2658,6 +2658,51 @@ fn a_copy_writes_its_index_only_at_close() {
     assert_eq!(kinds, want);
 }
 
+// §4.4: a close after an `Index` that ends the log writes only `Closed`.
+#[test]
+fn a_create_then_close_writes_one_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    LogWriter::create(&path, Faults::none())
+        .unwrap()
+        .close()
+        .unwrap();
+    let kinds: Vec<u8> = records(&std::fs::read(&path).unwrap())
+        .iter()
+        .map(|f| f.head.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [Kind::Header as u8, Kind::Index as u8, Kind::Closed as u8]
+    );
+}
+
+#[test]
+fn an_open_of_a_file_ending_in_an_index_closes_with_only_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.write_index().unwrap();
+    // No close: the file ends in the `Index`, as after a writer killed
+    // after an index.
+    drop(w);
+    let before = std::fs::read(&path).unwrap();
+
+    LogWriter::open(&path, Faults::none())
+        .unwrap()
+        .close()
+        .unwrap();
+    let after = std::fs::read(&path).unwrap();
+    assert!(after.starts_with(&before));
+    let added: Vec<u8> = records(&after)
+        .iter()
+        .skip(records(&before).len())
+        .map(|f| f.head.kind)
+        .collect();
+    assert_eq!(added, [Kind::Closed as u8]);
+}
+
 // §4.4: a writer that opens a closed file and appends nothing leaves it as
 // it was. A second `Index` would make the first dead, and punching it would
 // leave a hole. One that commits closes with a new `Index` and `Closed`.
@@ -2789,6 +2834,116 @@ fn a_rebase_of_more_than_16_mib_writes_one_index() {
     let indexes = kinds.iter().filter(|&&k| k == Kind::Index as u8).count();
     assert_eq!(indexes, 1, "{kinds:?}");
     assert_eq!(kinds.last(), Some(&(Kind::Index as u8)), "{kinds:?}");
+}
+
+/// A closed archive with 20 MiB of rows in one stream and enough other
+/// streams that its `Index` spans several blocks, so punching a dead copy
+/// of it would leave a hole.
+fn closed_archive_with_a_large_index(path: &Path) {
+    let mut w = LogWriter::create(path, Faults::none()).unwrap();
+    let mut ops = vec![add_source(1)];
+    ops.extend((1..=4000).map(|stream_id| Op::DefineStream {
+        source_id: 1,
+        stream_id,
+        name: format!("a-stream-name-long-enough-to-take-space-{stream_id}"),
+    }));
+    w.commit(&ops).unwrap();
+    for ts in 0..20 {
+        w.commit(&[Op::WalRows {
+            source_id: 1,
+            rows: vec![WalRowOp {
+                stream_id: 1,
+                ts,
+                wall_offset: 7,
+                row: vec![(ts % 251) as u8; 1 << 20],
+            }],
+        }])
+        .unwrap();
+    }
+    w.close().unwrap();
+}
+
+// A close after `ArchiveMut::rebase` that added nothing writes only
+// `Closed` (§4.4): the rebase's `Index` already covers the log, and a
+// second one would make it dead and its whole blocks punched, leaving a
+// hole about one `Index` long.
+#[cfg(unix)]
+#[test]
+fn a_close_after_a_rebase_that_added_nothing_writes_only_closed_and_leaves_no_hole() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    closed_archive_with_a_large_index(&path);
+    let mut db = crate::archive::ArchiveMut::open(&path).unwrap();
+    db.rebase().unwrap();
+    drop(db);
+
+    let bytes = std::fs::read(&path).unwrap();
+    let opened = open(&bytes[..], "rebased").unwrap();
+    let m = std::fs::metadata(&path).unwrap();
+    assert!(
+        opened.newest_index_len >= 4 * m.blksize(),
+        "the Index spans whole blocks a punch would free"
+    );
+    let (apparent, allocated) = (m.len(), m.blocks() * 512);
+    assert!(
+        allocated + m.blksize() >= apparent,
+        "apparent {apparent}, allocated {allocated}"
+    );
+
+    let kinds: Vec<u8> = records(&bytes).iter().map(|f| f.head.kind).collect();
+    assert_eq!(
+        kinds[kinds.len() - 2..],
+        [Kind::Index as u8, Kind::Closed as u8],
+        "{kinds:?}"
+    );
+    let indexes = kinds.iter().filter(|&&k| k == Kind::Index as u8).count();
+    assert_eq!(indexes, 1, "{kinds:?}");
+    assert_eq!(opened.end, bytes.len() as u64);
+}
+
+// A close after a rebase and an append writes an `Index` of the appended
+// record, then `Closed`. The rebase's `Index` is then dead and punched, so
+// the records are read from the commit after it, not from the header.
+#[test]
+fn a_close_after_a_rebase_and_an_append_writes_an_index_and_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    closed_archive_with_a_large_index(&path);
+    let mut db = crate::archive::ArchiveMut::open(&path).unwrap();
+    db.rebase().unwrap();
+    let rebased = records(&std::fs::read(&path).unwrap());
+    let rebase_index = rebased.last().unwrap();
+    assert_eq!(rebase_index.head.kind, Kind::Index as u8);
+    db.put_document("note", "n", "v1", r#"{"after":"rebase"}"#)
+        .unwrap();
+    drop(db);
+
+    let bytes = std::fs::read(&path).unwrap();
+    let len = bytes.len() as u64;
+    let opened = open(&bytes[..], "closed").unwrap();
+    assert_eq!(opened.last_kind, Kind::Closed as u8);
+    let mut appended = Vec::new();
+    let mut at = rebase_index.end();
+    while at < opened.newest_index {
+        let f = read_framed(&bytes[..], at, len).unwrap().unwrap();
+        appended.push(f.head.kind);
+        at = f.end();
+    }
+    assert_eq!(at, opened.newest_index);
+    assert_eq!(
+        appended.first(),
+        Some(&(Kind::Commit as u8)),
+        "{appended:?}"
+    );
+    assert!(!appended.contains(&(Kind::Index as u8)), "{appended:?}");
+    let index = read_framed(&bytes[..], at, len).unwrap().unwrap();
+    assert_eq!(index.head.kind, Kind::Index as u8);
+    let closed = read_framed(&bytes[..], index.end(), len).unwrap().unwrap();
+    assert_eq!(closed.head.kind, Kind::Closed as u8);
+    assert_eq!(closed.end(), len);
+    let db = crate::archive::Archive::open(&path).unwrap();
+    assert_eq!(db.documents("note").unwrap().len(), 1);
 }
 
 // A handle that opened a closed file and whose only commit failed, with

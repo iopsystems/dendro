@@ -143,6 +143,15 @@ cannot reach a failed release any other way.
   the in-place conversion of a 43 MB recording, the file's apparent size
   was 819,152 bytes larger than its allocated size on ext4 and xfs. Such a
   close now writes no record (FORMAT-v6.md §4.4). Present in 0.9.0-alpha.1.
+- `ArchiveMut::rebase`, `rewrite::compact`, or `ArchiveMut::reclaim`
+  (which `Writer` runs at a clean finish), followed by a close with
+  nothing written, appended a second `Index` after the one they wrote,
+  which made that `Index` dead, and the writer punched the whole blocks
+  inside it. The file then had a hole about one `Index` long (1.36 MB for
+  a 1.36 MB `Index` after a rebase on APFS), unless the rebase at close
+  ran.
+  A close of a log whose last record is an `Index` now writes only
+  `Closed` (FORMAT-v6.md §4.4). Present in 0.9.0-alpha.1.
 - Corrections to the 0.9.0-alpha.1 notes:
   - `ArchivePublisher` ships the commits a reader takes as synced, which
     are not always the commits whose writer sync returned success
