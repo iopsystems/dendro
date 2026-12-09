@@ -738,7 +738,7 @@ would move them (entry, criteria R2 and S2).
 handle writes an `Index` and then `Closed` when it closes cleanly. It tells a
 reader that no writer was running at that record. It is not terminal: a
 writer that opens the archive later appends after it. A writer that opens a
-file ending in `Closed` and commits nothing writes no record when it closes;
+file ending in `Closed` and adds no record writes no record when it closes;
 it truncates the bytes of a commit that failed, if any are past the end of
 the log. The file already ends with an `Index` and `Closed`, and a second
 `Index` would make the first dead, and punching the whole blocks inside it

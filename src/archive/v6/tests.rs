@@ -2793,8 +2793,9 @@ fn a_rebase_of_more_than_16_mib_writes_one_index() {
 
 // A handle that opened a closed file and whose only commit failed, with
 // the truncate of its bytes failing too, truncates them at close and
-// leaves the file as it was (§4.4). Preallocation is stopped so that the
-// release of the commit's preallocation does not truncate them first.
+// leaves the file as it was (§4.4). Preallocation is stopped because the
+// release of the commit's preallocation at close also truncates past the
+// end of the log, and the test would then pass without the truncate.
 #[test]
 fn a_close_after_a_failed_commit_on_a_closed_file_truncates_it() {
     let dir = tempfile::tempdir().unwrap();

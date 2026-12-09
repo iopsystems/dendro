@@ -1622,7 +1622,7 @@ impl LogWriter {
     }
 
     /// Close cleanly (§4.4): an `Index`, then `Closed`, then a full sync.
-    /// A handle that opened a closed file and committed nothing writes no
+    /// A handle that opened a closed file and added no record writes no
     /// records; the file already ends with them. It truncates the bytes of a
     /// commit that failed, if any are past the end of the log.
     pub(crate) fn close(mut self) -> Result<()> {

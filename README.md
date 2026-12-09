@@ -313,7 +313,7 @@ written.
 
 A commit is one appended record and one sync. Closing a write handle
 appends an `Index` and a `Closed` record, except that a handle that opened
-a file ending in `Closed` and committed nothing writes no record. Opening
+a file ending in `Closed` and added no record writes no record. Opening
 and closing a finished file for writing then leaves its log as it was (an
 open still truncates bytes past the last record), unless the rebase at
 close (FORMAT-v6.md §10.6) replaces the file. An unclean kill can leave a

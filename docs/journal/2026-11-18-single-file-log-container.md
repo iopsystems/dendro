@@ -1613,8 +1613,8 @@ the `RESULT` lines of a job's `run.log`.
   then opened the converted file for writing and, on drop, closed it: a
   close always wrote an `Index` and `Closed`, which made the conversion's
   `Index` dead, and it was punched. 78fd58e makes a close write no
-  record when the handle opened a file that ended in `Closed` and
-  committed nothing (FORMAT-v6.md §4.4); it still releases the preallocation and
+  record when the handle opened a file that ended in `Closed` and added
+  no record (FORMAT-v6.md §4.4); it still releases the preallocation and
   runs the full sync. Test:
   `v6::tests::a_session_that_appends_nothing_leaves_a_closed_file_as_it_was`;
   with the check removed it fails at the byte comparison. Through the
@@ -1634,9 +1634,10 @@ the `RESULT` lines of a job's `run.log`.
   `v6::tests::a_close_after_a_failed_commit_on_a_closed_file_truncates_it`
   checks that a commit that failed on a closed file, with its truncate
   failing too, is gone after close and the file is byte for byte as it
-  was. It stops preallocation first (a test hook), so the release of the
-  commit's preallocation at close does not truncate the bytes before
-  `close_in_place` does; it fails with the truncate in `close_in_place`
+  was. It stops preallocation first (a test hook), because releasing the
+  commit's preallocation at close also truncates past the end of the log
+  and would remove the bytes without the truncate in `close_in_place`; it
+  fails with the truncate in `close_in_place`
   removed, and with the close writing a new `Index` and `Closed` there.
   `v6::tests::a_rebased_handle_writes_indexes_at_the_usual_cadence` fails
   with the flag left set by `finish_rebase`. Both entries are in

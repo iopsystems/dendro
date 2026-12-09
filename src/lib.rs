@@ -160,7 +160,7 @@
 //! writer holds a `flock` on the archive itself; a reader takes no lock and
 //! writes nothing. A commit is one appended record and one sync, and closing
 //! a write handle appends an `Index` and a `Closed` record, unless it opened
-//! a file ending in `Closed` and committed nothing.
+//! a file ending in `Closed` and added no record.
 //!
 //! **dendro does not rewrite an unfinished archive on its own.** An open is
 //! how you read a buffer another process is still appending to, and a reader
