@@ -1,0 +1,80 @@
+# Gate 2 (I4, with an input recording split in two parts, {INPUT}.aa and
+# {INPUT}.ab, for an input above the server's upload limit): one mode of linux-run.sh on a fresh filesystem, from the binaries
+# gate2-build.toml made (copied to the context as {BINS}) and the source
+# tarball {SRC} (for the script).
+name = "dendro-gate2-{MODE}-{FS}-set{SET}"
+
+[params]
+MODE = "i1"
+FS = "ext4"
+SET = "1"
+SRC = "dendro-src.tgz"
+BINS = "gate2-bins.tgz"
+INPUT = "none"
+HOURS = "4"
+HOUR_S = "3600"
+
+[[jobs]]
+name = "run"
+tags = ["ec2-c7i-xlarge"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the source"
+name = "{SRC}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the binaries"
+name = "{BINS}"
+path = "bins.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the I4 input, part 1"
+name = "{INPUT}.aa"
+path = "input.tar.zst.aa"
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the I4 input, part 2"
+name = "{INPUT}.ab"
+path = "input.tar.zst.ab"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "run {MODE} on {FS}, set {SET}"
+run = '''
+set +e
+export HOME=/root
+cat input.tar.zst.aa input.tar.zst.ab > input.tar.zst && rm input.tar.zst.aa input.tar.zst.ab
+mkdir -p /tmp/job/src /tmp/job/out
+echo 1 > /tmp/job/out/status
+tar --warning=no-unknown-keyword -xzf src.tgz -C /tmp/job/src || { echo UNTAR FAILED; exit 0; }
+tar -xzf bins.tgz -C /tmp/job || { echo UNTAR BINS FAILED; exit 0; }
+for i in 1 2 3 4 5 6; do command -v zstd >/dev/null && command -v mkfs.xfs >/dev/null && command -v curl >/dev/null && break; apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq xfsprogs zstd curl libelf1 >/dev/null 2>&1 || sleep 20; done
+echo "dendro $(cat /tmp/job/src/DENDRO_COMMIT)" | tee /tmp/job/out/commit.txt
+cat /tmp/job/bin/COMMITS | tee -a /tmp/job/out/commit.txt
+G=/tmp/job/src/docs/journal/2026-11-18-single-file-log-container/gate2
+export G2_HOURS={HOURS} G2_HOUR_S={HOUR_S}
+bash $G/linux-run.sh {MODE} {FS} {SET} /tmp/job/bin /tmp/job/out "$PWD/input.tar.zst" > /tmp/job/out/run.log 2>&1 &
+RUN=$!
+# Progress to the job log as it goes.
+tail -n +1 -f /tmp/job/out/run.log --pid=$RUN | grep --line-buffered -E '^(RESULT|[0-9]{4}-|MOUNT|AGENT|unknown)'
+wait $RUN
+grep -q "Z done$" /tmp/job/out/run.log && echo 0 > /tmp/job/out/status
+[ -e /tmp/job/i4src.tar.zst ] && mv /tmp/job/i4src.tar.zst /tmp/job/i4src-{FS}-set{SET}.tar.zst
+cd /tmp/job/out && tar -czf /tmp/job/out-{MODE}-{FS}-set{SET}.tgz .
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+label = "upload results"
+path = "/tmp/job/out-{MODE}-{FS}-set{SET}.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "re-raise the run's status"
+run = 'rc=$(cat /tmp/job/out/status); echo "run exited $rc"; exit "$rc"'
