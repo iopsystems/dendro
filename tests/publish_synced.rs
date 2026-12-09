@@ -194,12 +194,16 @@ fn a_reopened_writer_writes_the_missing_marker() {
     let mut sent = shipped(&opening);
     sent.extend(shipped(&publisher.next(&reader).unwrap()));
     assert_eq!(sent, vec![1]);
-    let len = std::fs::metadata(&path).unwrap().len();
+    // The killed writer kept zeros ahead of its log (FORMAT-v6.md §10.1).
+    // The log ends after its last nonzero byte, `end_sync`'s last byte.
+    let bytes = std::fs::read(&path).unwrap();
+    let log_end = bytes.len() - bytes.iter().rev().take_while(|&&b| b == 0).count();
+    assert!(log_end < bytes.len(), "zeros follow the log");
     let _db = ArchiveMut::open(&path).unwrap();
     assert_eq!(
         std::fs::metadata(&path).unwrap().len(),
-        len + 64,
-        "the open appends one 64-byte marker"
+        log_end as u64 + 64,
+        "the open removes the zeros and appends one 64-byte marker"
     );
     sent.extend(shipped(&publisher.next(&reader).unwrap()));
     assert_eq!(sent, vec![1, 2]);

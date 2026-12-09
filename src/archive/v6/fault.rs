@@ -101,6 +101,10 @@ mod imp {
         /// Report every punch as refused, as on a filesystem without hole
         /// punching (§10.3).
         refuse_punches: bool,
+        /// Keep no zeros ahead of the log (§10.1), so the file ends at the
+        /// log's end, as a writer whose extension failed or an older 0.9
+        /// build leaves it.
+        no_extend: bool,
         /// Fail this counted call of the next rebase, counted from its start
         /// (1 is its first).
         rebase_fault: Option<u64>,
@@ -137,6 +141,7 @@ mod imp {
                 on_lock: OnLock(None),
                 wall_ns: None,
                 refuse_punches: false,
+                no_extend: false,
                 rebase_fault: None,
                 rebase_armed: None,
                 dir_sync_errno: None,
@@ -235,6 +240,17 @@ mod imp {
         /// Whether punches are to be reported as refused.
         pub(crate) fn refuses_punches(&self) -> bool {
             self.0.lock().expect("fault state").refuse_punches
+        }
+
+        /// Keep no zeros ahead of the log from now on (`false` goes back to
+        /// extending).
+        pub(crate) fn set_no_extend(&self, off: bool) {
+            self.0.lock().expect("fault state").no_extend = off;
+        }
+
+        /// Whether a writer is to keep no zeros ahead of the log.
+        pub(crate) fn no_extend(&self) -> bool {
+            self.0.lock().expect("fault state").no_extend
         }
 
         /// Fail the `n`th counted call of the next rebase (1 is its first).
@@ -357,6 +373,11 @@ mod imp {
 
         #[inline(always)]
         pub(crate) fn refuses_punches(&self) -> bool {
+            false
+        }
+
+        #[inline(always)]
+        pub(crate) fn no_extend(&self) -> bool {
             false
         }
     }
