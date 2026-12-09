@@ -44,8 +44,8 @@ cannot reach a failed release any other way.
   ends with a length of at most about twice its live bytes (or 1 GiB).
   The rebase is incremental: between messages, each step copies at most
   64 MiB of sealed segments into `<path>.dendro-rebase`, and once less
-  than that is left a final step copies what changed since the last step
-  (new segments, live rows, source state, caller rows), checks the copy
+  than that is left a final step copies the remaining segments and, whole,
+  the live rows, source state and caller rows, checks the copy
   against the archive, and renames it over the path. Each pause is one
   step, not the whole copy. Appends wait on the writer during a step, as
   they do during a commit, and the pause itself drops no tick. If the
@@ -61,7 +61,8 @@ cannot reach a failed release any other way.
   `rebase_ms`, that call's pause. The file (inode) at the path changes at
   each rebase. `Archive::lineage_uuid` stays the same across a rebase, as
   it does across a plain copy of the file. While a rebase is in progress,
-  its temporary file adds up to the live bytes to disk use, reported as
+  its temporary file adds up to the live bytes, plus segments evicted
+  during the rebase, to disk use, reported as
   `SpaceStats::rebase_copy_bytes`.
 - `Writer::space_stats`, the archive's `SpaceStats` from the writer
   thread.
@@ -81,9 +82,11 @@ cannot reach a failed release any other way.
 ### Changed
 
 - A close with an incremental rebase in progress (FORMAT-v6.md §10.6)
-  finishes it, whatever the archive's live bytes: the final step copies
-  what changed since the rebase's last step, then renames, so a long
-  recording that is rebasing when it stops closes dense. A close with no
+  finishes it, whatever the archive's live bytes, when at most 256 MiB of
+  segments are left to copy: the final step copies those and the live
+  rows, source state and caller rows, then renames, so a long recording
+  that is rebasing when it stops closes dense. With more left the close
+  abandons the rebase. A close with no
   rebase in progress still skips the rebase for more than 256 MiB of live
   bytes.
 

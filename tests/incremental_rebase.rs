@@ -235,16 +235,24 @@ fn an_archive_is_rebased_in_bounded_steps_while_it_takes_commits() {
 }
 
 /// §10.6 at close: a close with an incremental rebase in progress finishes
-/// it, whatever the live bytes; without one, a close over the limit does
-/// not rebase.
+/// it when the segment bytes it has left to copy are within the close's
+/// limit, whatever the live bytes; with more left, or with no rebase in
+/// progress and live bytes over the limit, the close does not rebase and
+/// leaves no temporary file.
 ///
-/// Mutation: applying the close's live-bytes limit to a rebase in progress
-/// (`!building &&` removed in `close_with_rebase`) leaves the old file.
+/// Here the limit is 1 MiB, live bytes are over 2 MiB (eight segments of
+/// 256 KiB and two live ticks), and each step copies two segments.
+///
+/// Mutations: applying the live-bytes limit to a rebase in progress (the
+/// `(Ok(n), None)` arm in `close_with_rebase` matching any backlog) leaves
+/// the old file after two steps; not applying the limit to the bytes left
+/// (the `(Ok(_), Some(left))` arm removed) rebases after one step.
 #[test]
 fn a_close_finishes_an_incremental_rebase_over_the_close_limit() {
     let dir = tempfile::tempdir().unwrap();
-    for building in [false, true] {
-        let path = dir.path().join(format!("c-{building}.dendro"));
+    let limit = 1 << 20;
+    for (steps, rebased) in [(0, false), (1, false), (2, true)] {
+        let path = dir.path().join(format!("c-{steps}.dendro"));
         let mut db = ArchiveMut::create(&path).unwrap();
         let m = fixture(&mut db);
         db.evict_before(m.id, 4 * 8 + 1).unwrap();
@@ -253,29 +261,59 @@ fn a_close_finishes_an_incremental_rebase_over_the_close_limit() {
         let mut m = m;
         m.segments.retain(|&s| s > 8);
         let old = db.file_uuid();
-        // The close's limit is below the live bytes.
-        db.set_rebase_at_close_limits(std::time::Duration::from_secs(5), 1);
-        if building {
-            step(&mut db, always());
-            step(&mut db, never());
+        assert!(db.space_stats().unwrap().live_bytes > 2 * limit);
+        db.set_rebase_at_close_limits(std::time::Duration::from_secs(5), limit);
+        for i in 0..steps {
+            step(&mut db, if i == 0 { always() } else { never() });
             assert!(db.space_stats().unwrap().rebase_copy_bytes.is_some());
         }
         let before = std::fs::metadata(&path).unwrap().len();
         drop(db);
         let uuid = Archive::open(&path).unwrap().file_uuid();
-        if building {
-            assert_ne!(uuid, old, "the close finished the rebase");
+        if rebased {
+            assert_ne!(
+                uuid, old,
+                "after {steps} steps the close finished the rebase"
+            );
             let after = std::fs::metadata(&path).unwrap().len();
             assert!(after * 3 < before * 2, "{before} -> {after}");
         } else {
-            assert_eq!(uuid, old, "over the limit, the close does not rebase");
+            assert_eq!(uuid, old, "after {steps} steps the close does not rebase");
         }
         check(&path, &m);
     }
     assert_eq!(
         names(dir.path()),
-        vec!["c-false.dendro".to_string(), "c-true.dendro".to_string()]
+        vec![
+            "c-0.dendro".to_string(),
+            "c-1.dendro".to_string(),
+            "c-2.dendro".to_string()
+        ]
     );
+}
+
+/// `step_bytes` of 0 still copies one segment a step, and the rebase
+/// finishes.
+///
+/// Mutation: dropping `p.copied > 0 &&` in `Incremental::step_in` copies
+/// nothing and the rebase never finishes.
+#[test]
+fn a_step_of_zero_bytes_still_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("z.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let m = fixture(&mut db);
+    let zero = |l: RebaseWhileWriting| RebaseWhileWriting { step_bytes: 0, ..l };
+    step(&mut db, zero(always()));
+    let mut steps = 1;
+    while db.space_stats().unwrap().rebase_copy_bytes.is_some() {
+        step(&mut db, zero(never()));
+        steps += 1;
+        assert!(steps <= SEGS + 2, "the rebase does not finish");
+    }
+    assert_eq!(db.space_stats().unwrap().rebases, 1);
+    drop(db);
+    check(&path, &m);
 }
 
 /// §10.6: what changes in place between steps reaches the new file: a
