@@ -2003,7 +2003,8 @@ its holes. At I2's rate of about 41 MB of live bytes an hour (163 to
 6.5 hours. The rebase while writing stops at the same limit (FORMAT-v6
 §10.6), and on I2 its trigger never held (S2: apparent size about 12
 times live bytes at 4 h, against 16 times), so at I2's rate a recording
-is not rebased while writing before it passes the limit. By linear
+is not rebased while writing before it passes the limit (by linear
+extrapolation). By linear
 extrapolation, not measured, a 24-hour recording would finish at about
 12 GB apparent for about 1 GB live. Corrected 2026-12-09: this paragraph
 first said a 24-hour recording was at the edge of the 5 s deadline. The
@@ -2161,7 +2162,9 @@ count of 5 on 2026-12-09, so the floor and the verdicts above stand.
 
 - W1 timer sum fails by 2.3x to 2.9x in every set because of how the
   criterion is defined; the owner replaced it (below). v6's writer is
-  idle for 26 to 33 s of each 60 s trial, so 15.7 to 17.0 timer
+  outside tick, timer and seal iterations for 26 to 33 s of each 60 s
+  trial (`busy_ms`; the `sync` iterations after seals take about 2 s of
+  that), so 15.7 to 17.0 timer
   iterations per trial run on their own (v5: 7.1),
   and they hold about 90% of its timer work; the criterion sums only those
   iterations. v5, busy for 44 to 50 s, runs about 60% of its timer work in
@@ -2177,9 +2180,11 @@ count of 5 on 2026-12-09, so the floor and the verdicts above stand.
   to 50 s for v5 on ext4, and 27 to 32 s and 44 to 47 s on xfs; every v6
   trial was below every v5 trial, so the verdict does not depend on the
   statistic. The replacement passes on both. `busy_ms` leaves out `other`
-  iterations; v6's are the `sync` after each seal, at most about 2 s per
-  trial by its 27 to 30 ms end-to-end seal median (inferred, not
-  measured), against a margin of 11 s or more.
+  iterations; v6's are the `sync` after each of about 78 seals per trial
+  (W2's count). Each runs inside that seal's end-to-end `seal_capped` +
+  `sync` time, whose median was 27 to 30 ms, so they come to about 2 to
+  2.5 s per trial (inferred from the median, not measured), against a
+  margin of 11 s or more.
 - W1 tick median passes only under the rule, and failed in two of three
   sets on each filesystem, by 13% to 50%; listed as a defect in v6.
   Measured: an extending `O_DSYNC` write by `dd` costs 2.2x an overwrite in
