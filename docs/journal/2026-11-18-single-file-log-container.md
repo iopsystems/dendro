@@ -1768,7 +1768,98 @@ PENDING_I4
 
 #### R2, W3, S1 on I2 and S2 (I2)
 
-PENDING_I2
+Mode `i2`: four `rezolus record` processes (`v5a`, `v5b`, `v5c` with
+`rezolus-v5`, `v6a` with `rezolus-v6`) against one rezolus agent with
+per-task CPU attribution, at a 1 s interval for 4 hours, with
+`DENDRO_SPACE_STATS=1`, beside `loadgen` (100 threads/s of 5 ms and 5
+jobs/s of 50 ms). Library e2be0d5 for sets 1 and 2 (binaries of
+264c2396); set 3 at e2be0d5 too (binaries of 29e9902), which adds the
+live-record count that S2's third condition needs.
+
+| fs, set | experiment | host |
+|---|---|---|
+| ext4, 1 | 01a257df-955a-7184-c73d-deb8e79cffd0 | ip-172-31-2-59 |
+| ext4, 2 | 01a257df-96ae-7188-f477-64e214b0f35c | ip-172-31-10-110 |
+| xfs, 1 | 01a257df-97f5-71d1-1c04-43f808138a19 | ip-172-31-0-206 |
+| xfs, 2 | 01a257df-9949-71da-2499-da323f6841b7 | ip-172-31-6-63 |
+PENDING_I2_SET3_ROWS
+
+No recorder exited early in any run.
+
+**R2: pass** on ext4 and xfs, at every point, in every set. `Archive::open`
++ `read::catalog`, 15 opens per arm at random instants in a 120 s window
+before each point; median in ms (v5 reference / v6, with T):
+
+| fs, set | 1 h | 2 h | 4 h | slowest of 15 at 4 h, v5 / v6 |
+|---|---|---|---|---|
+| ext4, 1 | 10.22 / 6.55 (0.37) | 12.73 / 6.68 (0.38) | 19.41 / 7.18 (2.77) | 816 to 848 / 18.4 |
+| ext4, 2 | 12.46 / 7.04 (0.76) | 13.13 / 6.44 (2.19) | 18.75 / 7.17 (1.56) | 665 to 701 / 9.9 |
+| xfs, 1 | 9.65 / 6.61 (0.73) | 13.99 / 6.56 (1.46) | 23.38 / 7.68 (0.70) | 522 to 575 / 12.7 |
+| xfs, 2 | 11.16 / 6.68 (0.51) | 13.28 / 6.88 (2.02) | 23.30 / 7.72 (0.70) | 761 to 785 / 12.9 |
+
+No v6 open read more after the index than the cadence allows: at most
+5,734,864 bytes and 156 records, against max(16 MiB, 4 × the index) and
+4,096. The index record was 0.82 MB at 1 h, 0.92 MB at 2 h and 1.12 MB at
+4 h. No open restarted its backward search. As predicted, v6's open grew
+with the index (6.5 to 7.7 ms) and v5's with the recording (10 to 23 ms).
+
+**W3: pass** on ext4 and xfs. Close time from SIGTERM, in s, the arms
+stopped 2 minutes apart in the order rotated by set:
+
+| fs, set | v5a | v5b | v5c | v6a | v6a's rebase at close |
+|---|---|---|---|---|---|
+| ext4, 1 | 2.310 | 2.731 | 2.228 | 2.773 | ran: 169,439,136 bytes in 870 ms, 194.8 MB/s |
+| ext4, 2 | 2.555 | 2.545 | 2.772 | 2.653 | ran: 170,547,384 bytes in 981 ms, 173.9 MB/s |
+| xfs, 1 | 2.299 | 2.702 | 2.084 | 2.607 | ran: 168,112,408 bytes in 760 ms, 221.2 MB/s |
+| xfs, 2 | 2.632 | 2.609 | 2.787 | 2.427 | ran: 170,627,456 bytes in 886 ms, 192.6 MB/s |
+
+v6a was within 0.05 s of the slowest v5 arm or faster, and well under the
+10 s bound. The rebase dominates v6a's close, as predicted, at 174 to
+221 MB/s. Reported, not gated: at those rates the rebase copies 869 to
+1,106 MB of live bytes inside its 5 s deadline. The 4-hour recording had
+165 to 167 MB live at close, so a 24-hour one, by linear extrapolation,
+would have about 1,000 MB: at the edge of what the rebase at close copies
+in time on these hosts. Whether finished long recordings with holes are
+acceptable is for the owner.
+
+**S1 on I2: pass** on ext4 and xfs (`v6a` allocated within the floor of
+v5):
+
+| fs, set | v5a / v5b / v5c allocated | v6a allocated | v6a apparent |
+|---|---|---|---|
+| ext4, 1 | 171,716,608 / 172,453,888 / 173,813,760 | 166,383,616 | 169,439,136 |
+| ext4, 2 | 176,283,648 / 173,240,320 / 174,411,776 | 167,497,728 | 170,547,384 |
+| xfs, 1 | 170,897,408 / 171,634,688 / 173,289,472 | 165,052,416 | 168,112,408 |
+| xfs, 2 | 176,709,632 / 174,112,768 / 174,624,768 | 167,563,264 | 170,627,456 |
+
+The arms stop 2 minutes apart, so the last one holds up to 6 minutes more
+recording than the first; in set 1 `v6a` was stopped last and still was
+the smallest. `v6a`'s apparent size is about 3.06 MB above its allocated
+size: these runs are at e2be0d5, whose rebase copy wrote an `Index` part
+way, the S1 defect fixed above.
+
+**S2: pass** on ext4 and xfs, all five conditions, at every sample from
+30 minutes to 4 hours (22 or 23 samples per run):
+
+- `v6a` allocated within the floor plus B of v5 at every sample; the
+  smallest margin was 41.9 MB (xfs set 2).
+- No refused punch. `punchable_bytes` at most 4,083,712, within 4 MiB plus
+  `last_commit_punchable_increase`.
+- The oldest live WAL record's rows were at most 300 s older than the
+  newest tick, within 360 s.
+- Growth over the last 2 hours, bytes per minute (v5 reference / v6a,
+  allowance = floor + 5% of the reference): ext4 set 1 693,990 / 684,569
+  (54,528); ext4 set 2 563,659 / 436,391 (159,026); xfs set 1 687,772 /
+  639,172 (39,414); xfs set 2 573,538 / 559,727 (140,507).
+- The L bound (allocated at most L + 17 MiB + the punchable limit + two
+  blocks per live record) needs the live-record count, which sets 1 and 2
+  did not print; it is checked on set 3. PENDING_S2_LBOUND
+- Reported: the dead bytes not yet punched peaked at 3.9% to 4.6% of
+  allocated bytes, under the 5% at which the gate asks for a layout
+  finding. The other terms of B at each sample are in `analyze_live.py`'s
+  output for each run. Rebase while writing did not run: apparent size
+  reached 1.93 to 1.97 GB at 4 h, below its trigger of
+  max(1 GiB, 16 × live bytes), about 3 GB.
 
 #### S3 (I3)
 
