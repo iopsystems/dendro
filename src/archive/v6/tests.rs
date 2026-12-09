@@ -3575,22 +3575,28 @@ fn opens_under_a_backfill() {
     );
 }
 
-/// A file whose `len_now` runs `hook` once, on its `nth` call: a writer's
-/// steps at a chosen point of an open.
+/// A file whose `len_now` runs `hook` once, on its `nth` call, and `after`
+/// on the call after that: a writer's steps at a chosen point of an open.
 struct Hooked {
     file: std::fs::File,
     calls: std::cell::Cell<u32>,
     nth: u32,
     hook: std::cell::RefCell<Option<Box<dyn FnOnce()>>>,
+    after: std::cell::RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl super::io::ReadAt for Hooked {
     fn len_now(&self) -> std::io::Result<u64> {
         self.calls.set(self.calls.get() + 1);
-        if self.calls.get() == self.nth {
-            if let Some(h) = self.hook.borrow_mut().take() {
-                h();
-            }
+        let run = if self.calls.get() == self.nth {
+            self.hook.borrow_mut().take()
+        } else if self.calls.get() == self.nth + 1 {
+            self.after.borrow_mut().take()
+        } else {
+            None
+        };
+        if let Some(h) = run {
+            h();
         }
         self.file.len_now()
     }
@@ -3608,13 +3614,23 @@ impl super::io::ReadAt for Hooked {
 // §4.2 step 6: an open that finds the log ending in the zeros a live writer
 // keeps after it, while the writer appends a commit there and then an index
 // that moves the length, takes the log it read without restarting: the
-// commit at the log's end checks whole and is numbered next. The control:
-// the same with one block of the commit's body zeroed, as a punch would
-// leave it, restarts.
+// commit at the log's end checks whole and is numbered next. Two controls
+// restart: the same with one block of the commit's body zeroed, as a punch
+// would leave it, and with a whole record numbered one past the next
+// copied over the commit's start (put back before the restarted attempt
+// reads the file).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AtEnd {
+    Next,
+    Punched,
+    NumberedPastNext,
+}
+
 #[cfg(unix)]
 #[test]
 fn an_open_takes_a_log_whose_next_record_was_written_during_it() {
-    for punched in [false, true] {
+    for at_end in [AtEnd::Next, AtEnd::Punched, AtEnd::NumberedPastNext] {
+        let punched = at_end == AtEnd::Punched;
         let dir = tempfile::tempdir().unwrap();
         let path = archive_path(&dir);
         let mut w = one_stream(&path, Faults::none());
@@ -3627,11 +3643,17 @@ fn an_open_takes_a_log_whose_next_record_was_written_during_it() {
             calls: std::cell::Cell::new(0),
             nth: 0,
             hook: std::cell::RefCell::new(None),
+            after: std::cell::RefCell::new(None),
         };
         log::open_counting(&probe, "probe").0.unwrap();
         let w = std::rc::Rc::new(std::cell::RefCell::new(w));
         let hook_w = w.clone();
         let hook_path = path.clone();
+        // The first commit's bytes, which the restarted attempt reads
+        // back in place of the copy over them.
+        let first = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let hook_first = first.clone();
+        let after_path = path.clone();
         let f = Hooked {
             file: std::fs::File::open(&path).unwrap(),
             calls: std::cell::Cell::new(0),
@@ -3648,6 +3670,29 @@ fn an_open_takes_a_log_whose_next_record_was_written_during_it() {
                     }],
                 }])
                 .unwrap();
+                if at_end == AtEnd::NumberedPastNext {
+                    // A smaller commit, numbered one past the first, copied
+                    // over the first's start: whole, at the log's end, and
+                    // not numbered next.
+                    let at = w.end();
+                    *hook_first.borrow_mut() =
+                        std::fs::read(&hook_path).unwrap()[end as usize..at as usize].to_vec();
+                    w.commit::<Vec<u8>>(&[Op::SetLabels {
+                        source_id: 1,
+                        labels: BTreeMap::from([("host".into(), "b".into())]),
+                    }])
+                    .unwrap();
+                    let bytes = std::fs::read(&hook_path).unwrap();
+                    let copy = &bytes[at as usize..w.end() as usize];
+                    assert!(copy.len() < (64 << 10) as usize);
+                    use std::os::unix::fs::FileExt;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&hook_path)
+                        .unwrap()
+                        .write_all_at(copy, end)
+                        .unwrap();
+                }
                 w.write_index().unwrap();
                 if punched {
                     use std::os::unix::fs::FileExt;
@@ -3659,16 +3704,28 @@ fn an_open_takes_a_log_whose_next_record_was_written_during_it() {
                     f.write_all_at(&[0u8; 4096], at).unwrap();
                 }
             }))),
+            after: std::cell::RefCell::new(Some(Box::new(move || {
+                use std::os::unix::fs::FileExt;
+                let first = first.borrow();
+                if !first.is_empty() {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&after_path)
+                        .unwrap()
+                        .write_all_at(&first, end)
+                        .unwrap();
+                }
+            }))),
         };
         let (opened, counts) = log::open_counting(&f, "hooked");
-        let opened = opened.unwrap();
         assert!(f.hook.borrow().is_none(), "the hook ran");
         assert!(file_len(&path) > len, "the index moved the length");
-        if punched {
-            assert!(counts.restarts > 0, "{counts:?}");
-        } else {
+        let opened = opened.unwrap_or_else(|e| panic!("{at_end:?}: {e}"));
+        if at_end == AtEnd::Next {
             assert_eq!(counts.restarts, 0, "{counts:?}");
             assert_eq!(opened.end, end);
+        } else {
+            assert!(counts.restarts > 0, "{at_end:?}: {counts:?}");
         }
         drop(w);
     }
