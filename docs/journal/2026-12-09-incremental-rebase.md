@@ -231,3 +231,78 @@ one set each on ext4 and xfs.
 5. Apparent at close between 1.2 and 1.4 times live (1.26 in round 1).
    Longer builds append more during each rebase, and where the last
    rebase falls relative to the end decides the ratio. Refuted if over 2.
+
+### Results (2026-12-09)
+
+SystemsLab iop-aws instance, context 01a25ccc-9973-7004-dc98-8774a89f188e,
+tag `ec2-c7i-xlarge` (4 vCPU, kernel 6.12.111+deb13-cloud-amd64, 4,096-byte
+blocks), dendro d216680 (the cap; the review fixes after it change only
+docs and a batch that these runs do not form), rustc 1.100.1. 45 minutes at
+20 ticks a second, 54,000 ticks per run. One set per filesystem.
+
+| fs | experiment |
+|---|---|
+| ext4 | 01a25ccc-a948-7154-180e-f11e7709f2a0 |
+| xfs | 01a25ccc-aa06-71b5-c1ae-3894dcb04ec5 |
+
+No tick dropped and no rebase skipped while writing in either run.
+
+| fs | rebases finished | steps | median step | longest step | longest final step | build, start to rename | longest `wal` call | most behind schedule | close |
+|---|---|---|---|---|---|---|---|---|---|
+| ext4 | 10 | 51 | 155 ms | 483 ms | 231 ms | 0.8 to 6.1 s | 403 ms | 353 ms | 17 ms |
+| xfs | 9, and one in progress at close | 47 | 187 ms | 401 ms | 333 ms | 0.8 to 6.3 s | 288 ms | 312 ms | 21 ms |
+
+From the space-stats lines, per rebase: steps took 26% to 36% of the time
+from the first step's start to the final step's end. That span leaves out
+the final step's rest, so the share over whole step-and-rest cycles is at
+most 25%. Every step rested: no step left more to copy than the least so
+far, so the exception to the cap never applied.
+
+Sizes at close (from `stat`):
+
+| fs | live | apparent | allocated | apparent / live |
+|---|---|---|---|---|
+| ext4 | 666,661,464 | 667,085,184 | 666,673,152 | 1.00 |
+| xfs | 718,429,840 | 1,448,895,160 | 720,814,080 | 2.02 |
+
+On ext4 the tenth rebase renamed about 1 s before the close. On xfs the
+tenth had run five steps when the close came; it had 306,916,336 segment
+bytes left, more than the 256 MiB a close copies, so the close abandoned it
+and did not rebase. Live bytes differ between the runs because the
+archive at the end differs: ext4 had just rebased, which made dead records
+go away.
+
+Against the predictions:
+
+1. Step and final-step pauses unchanged: refuted. They were about three
+   times shorter than in round 1 (median 155 and 187 ms against about
+   505 ms; longest final step 333 ms against 647 ms). The step code did
+   not change between the rounds; only the final step's batching did (by
+   reading the diff). The 64 MiB steps ran at about 350 to 430 MB/s here
+   against about 130 MB/s in round 1, so I attribute the difference to the
+   EBS volumes of these hosts, not to the cap. That is inferred, not
+   measured. It means round 1's step times are not a noise floor for these.
+2. A build takes about 4 times its pauses: held as a ratio. Builds spanned
+   3 to 4 times the sum of their pauses, plus the final step's rest. The
+   predicted about 20 s for 9 steps assumed round 1's 0.5 s steps. With
+   0.15 s steps they took 6.1 to 6.3 s.
+3. Bench at most about 1.5 s behind: held. 312 and 353 ms, against 3.5 to
+   5.5 s in round 1. The longest `wal` call (288 and 403 ms) is about the
+   longest step, as predicted. Shorter steps also help this result, so the
+   cap's share of the improvement is not separated from the device's. The
+   build share of 26% to 36% (and 100% in round 1) is the cap's own effect.
+4. Rebases, drops, close: held on ext4 (10 rebases). On xfs 9 finished
+   and the tenth was abandoned at close; none was skipped while writing.
+   Close took 17 and 21 ms.
+5. Apparent at close 1.2 to 1.4 times live: refuted both ways. It was 1.00
+   on ext4 and 2.02 on xfs, so xfs also passes the "over 2" refutation by
+   a little. The ratio is set by where the end falls in the rebase cycle:
+   just after a rename it is 1.0, and just before one it is about 2 plus
+   what was appended during the build. The xfs close was the second case,
+   with a build too far from done for the close to finish it. Round 1's
+   1.26 was one point in that cycle.
+
+Open for the owner: a close during the first half of a build abandons it
+and leaves the file at about twice live. Copying the remaining 307 MB at
+these runs' rates would take under 1 s, but at round 1's 130 MB/s about
+2.4 s, and the 256 MiB limit came from Gate 2's 172 to 221 MB/s.
