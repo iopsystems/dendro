@@ -1,5 +1,5 @@
 ---
-status: open (implemented and measured; trigger for the owner)
+status: open
 opened: 2026-12-09
 updated: 2026-12-09
 ---
