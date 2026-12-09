@@ -1081,7 +1081,11 @@ impl LogWriter {
             // stale rebase file.
             w.rebuild_space()?;
             w.release_stale_preallocation();
-            if w.punch_held && w.space.as_ref().is_some_and(|s| !s.to_punch(true).is_empty()) {
+            if w.punch_held
+                && w.space
+                    .as_ref()
+                    .is_some_and(|s| !s.to_punch(true).is_empty())
+            {
                 // Records a killed writer left dead: move the length before
                 // punching them. A failure leaves them for a later punch.
                 let end = w.end;
