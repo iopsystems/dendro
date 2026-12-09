@@ -211,12 +211,15 @@ fn is_v5(arm: &str) -> bool {
     arm.starts_with("v5")
 }
 
-/// v6 on macOS: `v6fsync` and `v6full` set what a commit's sync calls.
+/// v6 on macOS: an arm name holding `fsync` or `full` sets what a commit's
+/// sync calls (`v6fsync`, `v6full`, `v6fsyncnomark`).
 fn commit_sync(arm: &str) -> u8 {
-    match arm {
-        "v6fsync" => 1,
-        "v6full" => 2,
-        _ => 0,
+    if arm.contains("fsync") {
+        1
+    } else if arm.contains("full") {
+        2
+    } else {
+        0
     }
 }
 
