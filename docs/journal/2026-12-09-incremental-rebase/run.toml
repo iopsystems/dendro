@@ -1,0 +1,72 @@
+# The incremental rebase's measurement: build irbench from the source
+# tarball {SRC} (with its commit in DENDRO_COMMIT), make {FS} fresh on a
+# 24 GiB loop device with --direct-io=on backed by the root EBS volume (as
+# Gate 2 did), and record for {MINUTES} minutes at {RATE} ticks a second.
+name = "dendro-incremental-rebase-{FS}-set{SET}"
+
+[params]
+FS = "ext4"
+SET = "1"
+SRC = "dendro-src.tgz"
+RATE = "20"
+MINUTES = "45"
+
+[[jobs]]
+name = "run"
+tags = ["ec2-c7i-xlarge"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the source"
+name = "{SRC}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "build irbench and record on {FS}, set {SET}"
+run = '''
+set +e
+export HOME=/root
+mkdir -p /tmp/job/src /tmp/job/out
+echo 1 > /tmp/job/out/status
+tar --warning=no-unknown-keyword -xzf src.tgz -C /tmp/job/src || { echo UNTAR FAILED; exit 0; }
+for i in 1 2 3 4 5 6; do command -v cc >/dev/null && command -v mkfs.xfs >/dev/null && command -v curl >/dev/null && break; apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq build-essential curl xfsprogs >/dev/null 2>&1 || sleep 20; done
+curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal >/dev/null 2>&1
+export PATH="$HOME/.cargo/bin:$PATH"
+B=/tmp/job/src/docs/journal/2026-12-09-incremental-rebase/bench
+(cd $B && CARGO_TARGET_DIR=/tmp/job/target cargo build --release -q 2>&1 | tail -20)
+BIN=/tmp/job/target/release/irbench
+test -x $BIN || { echo BUILD FAILED; exit 0; }
+echo "RESULT kind=commit dendro=$(cat /tmp/job/src/DENDRO_COMMIT) rustc=$(rustc --version | tr ' ' _)"
+IMG=/var/tmp/ir-fs.img
+rm -f $IMG
+truncate -s 24G $IMG
+case "$(findmnt -n -o FSTYPE -T $IMG)" in tmpfs|ramfs) echo "IMAGE ON TMPFS"; exit 0;; esac
+LOOP=$(losetup --direct-io=on -f --show $IMG)
+if [ "{FS}" = xfs ]; then mkfs.xfs -q -f "$LOOP"; else mkfs.ext4 -q -F "$LOOP"; fi
+mkdir -p /mnt/t
+mount -o discard "$LOOP" /mnt/t || { echo MOUNT FAILED; exit 0; }
+echo "RESULT kind=host fs={FS} set={SET} kernel=$(uname -r) host=$(hostname) cpus=$(nproc) blksz=$(stat -f -c %S /mnt/t)"
+mkdir -p /mnt/t/rec
+DENDRO_SPACE_STATS=1 $BIN /mnt/t/rec {RATE} {MINUTES} > /tmp/job/out/run.log 2>&1 &
+RUN=$!
+tail -n +1 -f /tmp/job/out/run.log --pid=$RUN | grep --line-buffered -E '^RESULT|panicked'
+wait $RUN
+rc=$?
+echo "irbench exited $rc"
+cp /mnt/t/rec/rec.dendro.space-stats /tmp/job/out/ 2>/dev/null
+ls -ls /mnt/t/rec
+[ $rc = 0 ] && grep -q "kind=pauses" /tmp/job/out/run.log && echo 0 > /tmp/job/out/status
+cd /tmp/job/out && tar -czf /tmp/job/ir-{FS}-set{SET}.tgz .
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+label = "upload results"
+path = "/tmp/job/ir-{FS}-set{SET}.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "re-raise the run's status"
+run = 'rc=$(cat /tmp/job/out/status); echo "run exited $rc"; exit "$rc"'
