@@ -5,6 +5,8 @@ name = "dendro-gate2-build"
 
 [params]
 SRC = "dendro-src.tgz"
+# 1: build gate2bench only (enough for the i1 modes).
+BENCH_ONLY = "0"
 
 [[jobs]]
 name = "build"
@@ -41,6 +43,12 @@ rm -rf $G/bench/target
 # No debuginfo: with it the target directory outgrows the root filesystem.
 export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_DEBUG=0
 df -h / /tmp
+if [ "{BENCH_ONLY}" = 1 ]; then
+  { echo "dendro $(cat /tmp/job/src/DENDRO_COMMIT)"; echo "v5 3dc5c1b"; rustc --version; } > /tmp/job/bin/COMMITS
+  [ -x /tmp/job/bin/gate2bench ] && echo 0 > /tmp/job/status
+  tar -czf /tmp/job/gate2-bins-{SRC} -C /tmp/job bin
+  exit 0
+fi
 G2_REZOLUS=1 $G/query-build.sh /tmp/job/rezolus /tmp/job/bin > /tmp/job/rz-build.log 2>&1
 grep -E "^error|LLVM ERROR|No space|^dendro v" /tmp/job/rz-build.log | head -20; tail -5 /tmp/job/rz-build.log
 df -h /

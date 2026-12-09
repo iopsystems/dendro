@@ -14,6 +14,8 @@
 #   i1sync W1 diagnosis: O_DSYNC write latency of one tick's size (51,200
 #          bytes) appending and overwriting in place, beside 4 trials of
 #          v5a and v6a ticks on the same host
+#   i1ext  W1 with v6 keeping the file longer than its log (v6a) against
+#          v6 as before it did (v6noext), beside the i1 arms; 15 trials
 #   s1     S1 again from [input]: the I4 copies and copy-forward, the
 #          correctness 1 check, and the space of an in-place conversion
 # <bin dir> holds gate2bench, rezolus-v5, rezolus-v6, gate2query-v5,
@@ -97,6 +99,10 @@ case $MODE in
 i1)
   setup_fs
   "$BIN/gate2bench" tick --dir $MNT --trials "${G2_TRIALS:-15}" --set "$SET" --arms v5a,v5b,v5c,v6a
+  ;;
+i1ext)
+  setup_fs
+  "$BIN/gate2bench" tick --dir $MNT --trials "${G2_TRIALS:-15}" --set "$SET" --arms v5a,v5b,v5c,v6a,v6noext
   ;;
 i1diag)
   # W1 diagnosis, not a gate run: v6 without its sync marker, without
@@ -207,9 +213,16 @@ i1sync)
     dsync overwrite of=$MNT/a conv=notrunc
     fallocate -n -l 64M $MNT/k
     dsync append_keepsize of=$MNT/k conv=notrunc
+    # Inside the file's size, into unwritten extents (fallocate without
+    # KEEP_SIZE), and into zeros written and synced before.
+    rm -f $MNT/u $MNT/z
+    fallocate -l 64M $MNT/u
+    dsync overwrite_unwritten of=$MNT/u conv=notrunc
+    dd if=/dev/zero of=$MNT/z bs=1M count=64 conv=fsync 2>/dev/null
+    dsync overwrite_zeros of=$MNT/z conv=notrunc
   done
-  rm -f $MNT/a $MNT/k
-  "$BIN/gate2bench" tick --dir $MNT --trials 4 --set "$SET" --arms v5a,v6a
+  rm -f $MNT/a $MNT/k $MNT/u $MNT/z
+  "$BIN/gate2bench" tick --dir $MNT --trials 4 --set "$SET" --arms v5a,v6a,v6noext
   ;;
 s1)
   setup_fs
