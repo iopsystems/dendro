@@ -373,9 +373,9 @@ fn state_changed_between_steps_reaches_the_rebased_file() {
 /// it on fails, as after a kill (`tests/space.rs` does the same for the
 /// rebase in one call).
 ///
-/// Mutation: writing the copy over `<path>` instead of under the temporary
-/// name (`rebase_path` returning `path`) leaves a damaged archive at the
-/// first crash inside a step.
+/// Mutation: `remove_stale_rebase` returning at once leaves the killed
+/// rebase's `<path>.dendro-rebase` beside the archive after the next
+/// writer's open.
 #[test]
 fn an_incremental_rebase_crashed_at_every_call_leaves_a_valid_archive() {
     let dir = tempfile::tempdir().unwrap();

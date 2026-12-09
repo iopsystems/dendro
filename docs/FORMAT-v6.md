@@ -1178,13 +1178,16 @@ over the archive:
    refuse.
 2. Write the magic, a `Header` with a new `file_uuid`, `rebased_from` set
    to the old one and the old `lineage_uuid`, `generation` set to the old
-   one plus one, then `Commit` records holding
-   the live content in this order: per source, the source, its streams,
-   clock observations and bounds, live rows and caller rows; then every
-   source's segments, each stream's in `seq` order and streams contiguous;
-   documents in id order last. Each record's body is at most 64 MiB, or one blob
-   when a blob is larger. Then an
-   `Index`, and `Closed` if the handle is closing.
+   one plus one, then `Commit` records holding the live content: every
+   source and its streams; every source's segments, each stream's in `seq`
+   order and streams contiguous; documents in id order. Then, restating what
+   can change in place: replaced segment indexes, each source's identity,
+   origin, heartbeat interval, heartbeat and completeness, each stream's
+   liveness floor, clock observations and bounds, live rows and caller rows.
+   Each record's body is at most 64 MiB, or one blob when a blob is larger.
+   Then an `Index`, and `Closed` if the handle is closing. This step may
+   run in several parts, with the archive taking commits between them
+   (the incremental rebase, below).
 3. Copy the old file's mode bits (and owner, where permitted). Sync the file,
    rename it over `<path>`, sync the directory.
 4. Append `Superseded { fileid new_file_uuid }` to the old file and sync it.
@@ -1195,10 +1198,55 @@ over the archive:
 
 A kill at any step leaves `<path>` valid: the old file until the rename, the
 new one after. The writer holds the new file's lock from step 1, so no other
-writer can open the new file before this one releases it.
+writer can open the new file before this one releases it. Nothing reads
+`<path>.dendro-rebase` before the rename, so the order of the records of
+step 2 is not needed for a correct archive.
+
+**The incremental rebase (this build).** Step 2 is built over several
+steps on the writer thread, each in its own pause between the writer's
+commits, and a final step:
+
+- **A step** brings the copy's sources, streams and documents up to the
+  archive's, appends `DropSegments` for segments it copied that the archive
+  has since dropped (or holds with other data at the same `seq`), and copies
+  segments the copy does not hold yet, in `seq` order per stream, until
+  `REBASE_STEP_BYTES` (64 MiB) of segment blobs are copied; one segment
+  larger than that is copied whole. Sealed segments and document revisions
+  do not change once written, so what a step copied stays right. Each
+  commit of the copy is synced as it is written.
+- **The final step** runs once fewer than `REBASE_STEP_BYTES` of segments
+  are left to copy. It does what a step does with no limit, then restates
+  what can change in place (the second half of step 2's list), then
+  compares the copy's catalog with the archive's: the same sources and their
+  state, streams, floors, segments, live rows, clock observations, bounds,
+  caller-row names and documents, with blobs compared by length and CRC. A
+  difference abandons the rebase. Then the `Index`, steps 3 and 4. Its copy
+  is what changed since the last step: segments sealed or dropped since,
+  replaced indexes, the live rows (about the last 300 s, §10.2), state
+  records, clock observations, bounds and caller rows. Caller rows and
+  clock observations are copied whole at the final step, so an archive with
+  many of them has a longer final step; documents are copied by the steps.
+- **Segments evicted after they were copied** are dropped from the copy by
+  the next step. Their records are dead in the new file and are punched
+  after its `Index` (§10.3), so they add length to the new file but no
+  allocated blocks: at most the segments retention evicts while the
+  rebase runs.
+- **Disk.** While a rebase is in progress `<path>.dendro-rebase` holds up
+  to the archive's live bytes besides the archive, and `space_stats`
+  reports its length as `rebase_copy_bytes` (§10.7).
+- **Failure.** A step or final step that fails before the rename, or whose
+  copy passes its deadline, abandons the rebase: the temporary file is
+  removed and the archive is as it was. A kill between steps or during one
+  leaves `<path>` the old file and a stale `<path>.dendro-rebase`, which the
+  next writer's open removes (§8.1).
+- **A rebase on request or at close with one in progress** runs its final
+  step; without one, it runs all of step 2 in one call.
 
 When it runs:
 
+- **At close, when an incremental rebase is in progress** (this build): its
+  final step, whatever the archive's live bytes, with the close's
+  deadline on its copy.
 - **At close, when every source is complete and dead and punched bytes are
   at least 25% of the apparent size** (this draft). The rebase runs under its
   temporary name with a deadline of `REBASE_AT_CLOSE_BUDGET` (5 s). If it has
@@ -1213,17 +1261,19 @@ When it runs:
   threshold keeps a small edit (`recording annotate`, a `mark_complete`)
   from rewriting a large archive. Criterion W3 measures the rebase rate and
   so the largest archive this rebases at close.
-- **While writing, when apparent size exceeds max(1 GiB, 16 × live bytes)
-  and live bytes are at most 256 MiB** (this draft). This keeps a rolling
-  buffer's apparent size bounded. The cost is a pause in which the writer
-  copies at most 256 MiB; the copy stops at its 5 s deadline, and the
-  index, full sync, rename and directory sync after it have no deadline.
+- **While writing, when apparent size exceeds max(1 GiB, 2 × live bytes)**
+  (this draft), whatever the live bytes. This keeps a rolling buffer's
+  apparent size bounded, and a recording that keeps its data at about
+  twice its live bytes. The cost is one pause per step, each copying at
+  most 64 MiB of segments and stopping at its 5 s deadline, and the final
+  step's pause, whose index, full sync, rename and directory sync have no
+  deadline. With the factor at 2, each rebase copies at most the bytes it
+  removes from the file, so the bytes rebases write are at most the bytes
+  appended, whatever the archive's size.
 - **Where punching is unavailable**, when the bytes that are not live
   (apparent size minus live bytes: dead records, records awaiting an index,
-  and framing between them) exceed max(64 MiB, live bytes), and live bytes
-  are at most 256 MiB (this draft); a larger archive grows until a rebase
-  on request, or at close if the conditions above hold and it finishes
-  within its deadline.
+  and framing between them) exceed max(64 MiB, live bytes) (this draft),
+  whatever the live bytes.
 - **On request**: `ArchiveMut::rebase`.
 
 This build runs all four. `rewrite::compact` also requests one after
@@ -1249,16 +1299,21 @@ rebase opens starts punching again and is refused again. Its decisions:
   that fails (below). A tick whose commit fails that way counts in
   `dropped_ticks`, and `MAX_CONSECUTIVE_DROPPED_TICKS` (30) in a row stop
   the writer, as after any rebase whose directory sync failed.
-- **A deadline on the copy, as at close.** The copy checks
+- **One step per pause.** Before each message the writer runs one call:
+  it starts a rebase when a trigger holds and runs its first step, or runs
+  the next step of the one in progress, or its final step. A pause is one
+  step: at most 64 MiB of segment blobs, about 0.3 to 0.4 s at the 172 to
+  221 MB/s Gate 2 measured for the rebase at close on EC2 (ext4 and xfs).
+  The final step's pause is the copy of what changed since the last step
+  plus the index, full sync, rename, directory sync and `Superseded`.
+- **A deadline on each step's copy, as at close.** The copy checks
   `REBASE_WHILE_WRITING_BUDGET` (5 s, the same as `REBASE_AT_CLOSE_BUDGET`)
-  before each of its commits and stops once past it. The index, full sync,
-  rename and directory sync after the copy do not check it, so the pause
-  is the copy's time, at most about 5 s, plus those steps, which have no
-  bound.
-- **A rebase at shutdown delays it.** A rebase that starts just before
+  before each of its commits and stops once past it, abandoning the
+  rebase. The index, full sync, rename and directory sync after the final
+  step's copy do not check it.
+- **A rebase at shutdown delays it.** A step that starts just before
   SIGTERM runs to its end before the writer takes the seals and the close
-  queued behind it, which takes up to 5 s plus the steps after the copy
-  out of the "order of ten seconds" that `SealPolicy` plans for.
+  queued behind it. The close then runs the final step (above).
 - **A skipped rebase waits, longer each time.** One that fails before its
   rename, or runs past its deadline, is counted in `rebases_skipped` with a
   reason starting "while writing (apparent)" or "while writing
@@ -1266,16 +1321,16 @@ rebase opens starts punching again and is refused again. Its decisions:
   `REBASE_WHILE_WRITING_RETRY` (60 s), so a condition that still holds
   does not start a copy after every message. Each further skip in a row
   doubles the wait, up to `REBASE_WHILE_WRITING_MAX_RETRY` (1 h), and a
-  rebase that runs resets it. An archive whose copy never finishes in 5 s
-  (a slow device) then costs a pause of about 5 s, and up to 256 MiB
-  written to `<path>.dendro-rebase` and deleted, once an hour after the
+  rebase that runs resets it. A device so slow that one 64 MiB step does
+  not finish in 5 s then costs a pause of about 5 s, and the steps before
+  it written to `<path>.dendro-rebase` and deleted, once an hour after the
   first hour. One whose directory sync fails after the rename is counted
   in `rebases`, as for any rebase, and the writer keeps writing the new
   file.
 - **No interval after a rebase that ran.** The thresholds give the
   hysteresis: after a rebase the apparent size is about the live bytes, so
-  trigger 1 next holds after at least 1 GiB minus 256 MiB of appends, and
-  trigger 2 after at least 64 MiB of bytes that are not live.
+  trigger 1 next holds after max(1 GiB minus live, live) bytes that are not
+  live, and trigger 2 after at least max(64 MiB, live) of them.
 - **The 64 MiB floor of trigger 2 is this build's.** Without it an archive
   with little live data rebases each time it appends that much again: at
   1 MiB live, every 1 MiB. With it, the file without punching is bounded
@@ -1290,11 +1345,15 @@ rebase opens starts punching again and is refused again. Its decisions:
   same across a rebase, as it does across a plain copy of the file
   (§11.1).
 - **Observed** in `space_stats` (`rebases`, `rebases_skipped`,
-  `last_rebase_skipped`, `punches_refused`), in `Writer::space_stats`, and,
-  with `DENDRO_SPACE_STATS=1`, in a line for each attempt with `"rebase"`
-  (`"ran"` or `"skipped"`), `"rebase_trigger"` (`"apparent"` or
-  `"unpunched"`), and the live bytes, copied bytes and milliseconds of a
-  rebase that ran, or the reason for one that did not.
+  `last_rebase_skipped`, `punches_refused`, `rebase_copy_bytes`), in
+  `Writer::space_stats`, and, with `DENDRO_SPACE_STATS=1`, in a line for
+  each call with `"rebase"` (`"step"`, `"ran"` or `"skipped"`),
+  `"rebase_trigger"` (`"apparent"` or `"unpunched"`) and `"rebase_ms"`,
+  the call's pause; a step adds the segment bytes it copied and those left
+  (`"rebase_step_bytes"`, `"rebase_backlog_bytes"`), and a rebase that ran
+  adds its live bytes, copied bytes, steps and the time from its start
+  (`"rebase_steps"`, `"rebase_elapsed_ms"`); one that did not gives the
+  reason.
 
 Readers and publishers follow a rebase while writing as any other: by the
 `Superseded` record or the path and the header's `generation` (§12.1).
@@ -1302,8 +1361,15 @@ The tests are `tests/rebase_while_writing.rs`. An `ArchiveMut` the caller
 drives itself does not rebase while writing.
 
 This build also skips the rebase at close, counting it in
-`rebases_skipped`, when live bytes exceed `REBASE_AT_CLOSE_MAX_LIVE`
-(256 MiB). Without that limit, an archive too large to copy in the
+`rebases_skipped`, when no incremental rebase is in progress and live
+bytes exceed `REBASE_AT_CLOSE_MAX_LIVE` (256 MiB). The limit is kept,
+not raised, for that case: Gate 2 measured the rebase at close at 172 to
+221 MB/s on EC2 (ext4 and xfs), so 256 MiB takes 1.2 to 1.6 s of the 5 s
+budget, and a close also syncs and renames after the copy with no
+deadline. A close with an incremental rebase in progress has no limit:
+its final step copies what changed since the last step.
+
+Without that limit, an archive too large to copy in the
 budget would start the copy, abandon it and leave its holes at every
 close, since nothing records the abandon and the condition still holds
 at the next close. The limit needs no state. Measured on an Apple M4 Max
@@ -1317,11 +1383,10 @@ of body or one larger blob; the index, full sync, rename and directory
 sync after the copy and the close's own `Index`, `Closed` and full sync
 do not check it, so a close has no hard time bound.
 
-Its copy
-writes, per source, the source, its streams, clock observations and
-bounds, live rows and caller rows; then every source's segments; and
-documents last: the layout `snapshot_into` writes (§11.2). The order of
-step 2 is not needed for a correct archive. It resolves `<path>`'s
+Its copy writes the records in step 2's order, which differs from the
+layout `snapshot_into` writes (§11.2: live rows and caller rows before
+segments). The order of step 2 is not needed for a correct archive. It
+resolves `<path>`'s
 symlinks first, so the temporary file sits beside the archive and the
 rename replaces the archive, not the link. It refuses to rebase, leaving
 the archive as it was, when the resolved path no longer names the file the
@@ -1370,8 +1435,11 @@ punching.
   `Index` whose punching (§10.3) has run; otherwise how much the most
   recent record raised `punchable_bytes`;
 - counts, for this writing handle, of refused preallocations and punches,
-  rebases run, and rebases skipped at close or after `rewrite::compact`,
-  with the reason.
+  rebases run, and rebases skipped at close, after `rewrite::compact` or
+  while writing, with the reason;
+- `rebase_copy_bytes`: while an incremental rebase is in progress (§10.6),
+  the length of `<path>.dendro-rebase` so far, the disk it holds besides
+  the archive; absent otherwise.
 
 On a file a writer opened, punched bytes start at what `SEEK_DATA` reports
 as holes between the header and the end of the log, in ranges that hold no

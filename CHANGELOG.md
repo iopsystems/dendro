@@ -36,40 +36,56 @@ cannot reach a failed release any other way.
 ### Added
 
 - The background `Writer` rebases the archive while writing (FORMAT-v6.md
-  §10.6), between messages, when its live bytes are at most 256 MiB and
-  either its length passes max(1 GiB, 16 × live bytes) or, after the
-  filesystem refused a punch, the bytes that are not live pass
-  max(64 MiB, live bytes). A rolling buffer's file length then stays
-  bounded, and on a filesystem without hole punching so does its disk
-  use. Appends wait on the writer during the rebase, as they do during a
-  commit, and the pause itself drops no tick. If the directory sync after
-  the rename fails, later ticks fail and count as dropped while the
-  directory cannot be synced, as after any rebase. The copy stops at a
-  5 s deadline; the sync and rename after it have none, and a rebase that
-  starts just before SIGTERM delays the shutdown seals by up to 5 s plus
-  those steps. A rebase that fails before its rename, or passes its
-  deadline, is counted in `rebases_skipped` with a reason starting "while
-  writing"; the next try waits 60 s, doubling with each further skip in a
-  row up to 1 h. A copy that never finishes in 5 s therefore stalls
-  appends for about 5 s, and writes and deletes up to 256 MiB, six times
-  in the first hour and about once an hour after that. With
-  `DENDRO_SPACE_STATS=1` each attempt appends a line with `rebase` and
-  `rebase_trigger` (`apparent` or `unpunched`). The file (inode) at the
-  path changes at each rebase. `Archive::lineage_uuid` stays the same
-  across a rebase, as it does across a plain copy of the file. While a
-  rebase runs, its temporary file adds up to the live bytes to disk use.
+  §10.6), whatever its live bytes, when either its length passes
+  max(1 GiB, 2 × live bytes) or, after the filesystem refused a punch,
+  the bytes that are not live pass max(64 MiB, live bytes). A rolling
+  buffer's file length then stays bounded, and on a filesystem without
+  hole punching so does its disk use; a recording that keeps its data
+  ends with a length of at most about twice its live bytes (or 1 GiB).
+  The rebase is incremental: between messages, each step copies at most
+  64 MiB of sealed segments into `<path>.dendro-rebase`, and once less
+  than that is left a final step copies what changed since the last step
+  (new segments, live rows, source state, caller rows), checks the copy
+  against the archive, and renames it over the path. Each pause is one
+  step, not the whole copy. Appends wait on the writer during a step, as
+  they do during a commit, and the pause itself drops no tick. If the
+  directory sync after the rename fails, later ticks fail and count as
+  dropped while the directory cannot be synced, as after any rebase.
+  Each step's copy stops at a 5 s deadline; the sync and rename after the
+  final step's copy have none. A rebase that fails at any step, or passes
+  a step's deadline, is abandoned with its temporary file, and counted in
+  `rebases_skipped` with a reason starting "while writing"; the next try
+  waits 60 s, doubling with each further skip in a row up to 1 h. With
+  `DENDRO_SPACE_STATS=1` each step appends a line with `rebase` (`step`,
+  `ran` or `skipped`), `rebase_trigger` (`apparent` or `unpunched`) and
+  `rebase_ms`, that call's pause. The file (inode) at the path changes at
+  each rebase. `Archive::lineage_uuid` stays the same across a rebase, as
+  it does across a plain copy of the file. While a rebase is in progress,
+  its temporary file adds up to the live bytes to disk use, reported as
+  `SpaceStats::rebase_copy_bytes`.
 - `Writer::space_stats`, the archive's `SpaceStats` from the writer
   thread.
+- `SpaceStats::rebase_copy_bytes`: the length of the incremental
+  rebase's temporary file while one is in progress.
 - Behind `test-support`: `archive::RebaseWhileWriting` and
-  `Writer::set_rebase_while_writing`, which set the thresholds, deadline
-  and retry waits of the rebase while writing, `Faults::refuse_punches`,
-  which reports every punch as refused, and `Faults::fail_in_next_rebase`,
-  which fails a call of the next rebase.
+  `Writer::set_rebase_while_writing`, which set the thresholds, step
+  size, deadline and retry waits of the rebase while writing,
+  `ArchiveMut::rebase_while_writing_step`, which runs one step of it,
+  `Faults::refuse_punches`, which reports every punch as refused, and
+  `Faults::fail_in_next_rebase`, which fails a call of the next rebase,
+  counted across all of an incremental rebase's steps.
 - `Error::DroppedTicks { source_id, count }`, returned by
   `SourceWriter::sync` for ticks of its source dropped after their commit
   failed. `Error::is_retryable` is false for it.
 
 ### Changed
+
+- A close with an incremental rebase in progress (FORMAT-v6.md §10.6)
+  finishes it, whatever the archive's live bytes: the final step copies
+  what changed since the rebase's last step, then renames, so a long
+  recording that is rebasing when it stops closes dense. A close with no
+  rebase in progress still skips the rebase for more than 256 MiB of live
+  bytes.
 
 - A reader whose file had another archive copied into it in place
   (`cp backup.dendro a.dendro` onto an existing path, or `rsync --inplace`)
@@ -159,8 +175,7 @@ cannot reach a failed release any other way.
   - `SpaceStats` also has `wal_record_bytes`, `oldest_wal_record_ts`,
     `last_commit_punchable_increase` and `block_size`.
   - A writer killed during a rebase leaves `<path>.dendro-rebase`, up to
-    the archive's live bytes (at most 256 MiB for a rebase while writing
-    and at close). Only a later writer's open, or a later rebase, removes
+    the archive's live bytes. Only a later writer's open, or a later rebase, removes
     it, so beside a finished archive that no writer opens again it stays.
 
 ## [0.9.0-alpha.1] - 2026-12-07
