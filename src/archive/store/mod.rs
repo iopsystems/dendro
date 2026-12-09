@@ -1525,7 +1525,9 @@ impl Archive {
     /// The file's length in bytes (its apparent size). Records are only
     /// appended, and punching frees blocks without shortening the file
     /// (FORMAT-v6.md §10.5), so this is every byte a writer has written
-    /// since the last rebase, live or not.
+    /// since the last rebase, live or not, plus, while a writer runs or
+    /// after it was killed, up to 8 MiB of zeros it keeps after the log
+    /// (§10.1).
     pub fn archive_bytes(&self) -> Result<u64> {
         self.refresh()?;
         let state = self.state.borrow();
