@@ -1145,9 +1145,24 @@ impl LogWriter {
 
     /// Remove bytes after the end of the log (§2.4, §8.1) and sync.
     fn truncate_tail(&mut self) -> Result<()> {
-        self.media
-            .truncate(&self.faults, self.end)
-            .map_err(io(&self.path, "truncate"))?;
+        if let Err(e) = self.media.truncate(&self.faults, self.end) {
+            // On a full APFS volume a shrinking `ftruncate` fails too
+            // (§10.1), and every writer's open after a kill truncates.
+            // Punch the whole blocks after the log, which are not part of
+            // it and read as zeros once punched, and try again.
+            let Media::File(f) = &self.media else {
+                return Err(io(&self.path, "truncate")(e));
+            };
+            let block = sys::block_size(f);
+            let lo = self.end.div_ceil(block) * block;
+            let hi = f.len_now().unwrap_or(0) / block * block;
+            if hi <= lo || sys::punch(f, &self.faults, lo, hi - lo) != SpaceCall::Done {
+                return Err(io(&self.path, "truncate")(e));
+            }
+            self.media
+                .truncate(&self.faults, self.end)
+                .map_err(io(&self.path, "truncate"))?;
+        }
         // A shrinking truncate frees the blocks past the new end,
         // preallocated ones included (§10.1), so the next append
         // preallocates again.

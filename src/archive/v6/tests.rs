@@ -3381,6 +3381,50 @@ fn an_open_whose_release_fails_still_truncates_a_killed_writers_tail() {
     }
 }
 
+// §8.1, §10.1: on a full volume, where a shrinking truncate fails until a
+// punch frees a block (measured on APFS), a writer still opens a killed
+// writer's file: it punches the whole blocks after the log, then
+// truncates.
+#[test]
+fn an_open_on_a_full_volume_truncates_a_killed_writers_tail() {
+    for past in [Past::Zeros, Past::OldRecord] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = archive_path(&dir);
+        let mut w = one_stream(&path, Faults::none());
+        for ts in 0..5 {
+            w.commit(&[rows(1, 1, &[ts])]).unwrap();
+        }
+        let end = w.end();
+        // Killed: no close.
+        drop(w);
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() as u64 > end + 8192, "{past:?}");
+        if let Past::OldRecord = past {
+            let recs = records(&bytes);
+            let old = &recs[recs.len() - 3];
+            let src = bytes[old.offset as usize..old.end() as usize].to_vec();
+            let at = end as usize;
+            bytes[at..at + src.len()].copy_from_slice(&src);
+            std::fs::write(&path, &bytes).unwrap();
+        }
+
+        let faults = Faults::none();
+        faults.set_volume_full(true);
+        let mut w = LogWriter::open(&path, faults.clone())
+            .unwrap_or_else(|e| panic!("{past:?}: open on a full volume: {e}"));
+        assert_eq!(w.end(), end, "{past:?}");
+        assert_eq!(
+            file_len(&path),
+            end,
+            "{past:?}: the open cut the file to its log"
+        );
+        w.commit(&[rows(1, 1, &[100])]).unwrap();
+        let end2 = w.end();
+        drop(w);
+        assert_eq!(log::open_path(&path).unwrap().end, end2, "{past:?}");
+    }
+}
+
 // §8.1, §10.1: a writer's open that has dead records to punch, on a file
 // that ends at its log (so its truncate does not move the length), moves
 // the length before it punches.
