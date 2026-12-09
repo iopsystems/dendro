@@ -161,7 +161,9 @@ fn catalog_snapshotted(db: &Archive) -> Result<Vec<SourceCatalog>> {
 /// asking dendro for it, and match with a wildcard arm.
 #[non_exhaustive]
 pub struct Overview {
-    /// The archive file's length in bytes, live records and dead ones.
+    /// The archive file's length in bytes: live and dead records, plus,
+    /// while a writer runs or after one was killed, the zeros it keeps after
+    /// the log (FORMAT-v6.md §10.1).
     pub bytes: u64,
     /// How the archive's pages stand: how many, how many free, how big one is.
     pub pages: crate::archive::PageStats,

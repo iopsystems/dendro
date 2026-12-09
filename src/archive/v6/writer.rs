@@ -1061,7 +1061,7 @@ impl LogWriter {
             } else {
                 // The previous writer may have been killed between a
                 // commit's write and its sync. A reader takes every record
-                // that has bytes after it as synced (§12.1), so that record
+                // that has a non-zero `sync` after it as synced (§2.4), so that record
                 // is made durable before anything is appended after it.
                 w.media
                     .sync(&w.faults, Durability::Commit)

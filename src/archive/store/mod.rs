@@ -1018,7 +1018,7 @@ impl Archive {
     /// before writing past it; after each commit's sync it appends a sync
     /// marker, an empty commit and the one record written without a sync of
     /// its own (unless an index follows the commit). So a commit with
-    /// operations is taken as synced once the file holds bytes after it and
+    /// operations is taken as synced once a non-zero `sync` follows it and
     /// the record at its offset is still the one framed ([`held_back`]),
     /// which §2.4 lists two exceptions to. The view leaves out at most the last
     /// record, while its sync is running, after it failed, or when its
@@ -1526,9 +1526,9 @@ impl Archive {
     /// appended, and punching frees blocks without shortening the file
     /// (FORMAT-v6.md §10.5), so this is every byte a writer has written
     /// since the last rebase, live or not, plus, while a writer runs or
-    /// after it was killed, the zeros it keeps after the log: up to 8 MiB, plus
-    /// a block per index since it last crossed the length
-    /// (§10.1).
+    /// after one was killed, the zeros it keeps after the log: up to 8 MiB
+    /// plus 4 KiB, plus a block per index or writer reopen since the log
+    /// last crossed an 8 MiB boundary (§10.1).
     pub fn archive_bytes(&self) -> Result<u64> {
         self.refresh()?;
         let state = self.state.borrow();
@@ -1538,7 +1538,9 @@ impl Archive {
             .map_err(|e| read_failed(&self.what, e))
     }
 
-    /// The file's size in 4096-byte pages. On a writing handle,
+    /// The archive file's length in 4096-byte pages: live and dead records,
+    /// plus, while a writer runs or after one was killed, the zeros it keeps
+    /// after the log (FORMAT-v6.md §10.1). On a writing handle,
     /// [`free`](PageStats::free) counts the pages of records that are dead
     /// or awaiting an index and not yet punched (FORMAT-v6.md §10.2,
     /// §10.7), the partial blocks a punch leaves at a run's ends included.
