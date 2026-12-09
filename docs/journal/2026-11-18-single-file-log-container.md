@@ -2283,9 +2283,9 @@ processes of both formats ran out of memory on these hosts. On
 2026-12-09 the owner accepted the placebo count (5 against a limit of 4)
 and replaced the W1 timer-sum criterion with the writer's busy time per
 trial, which v6 passes, so Gate 2 passed. Two changes follow it, both
-decided by the owner on 2026-12-09: a commit that does not extend the file,
-to bring the tick median to the overwrite cost (FORMAT-v6 §8.1), and a
-close after a rebase with nothing appended that writes only `Closed`
-(§4.4). Open: whether a finished recording with more than 256 MiB live
+decided by the owner on 2026-12-09: a close after a rebase with nothing
+appended that writes only `Closed` (§4.4), now made, and a commit that
+does not extend the file, to bring the tick median to the overwrite cost
+(FORMAT-v6 §8.1). Open: whether a finished recording with more than 256 MiB live
 (about 6.5 hours at I2's rate), which is not rebased at close and keeps
 its holes, is acceptable.

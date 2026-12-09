@@ -2662,6 +2662,50 @@ fn a_copy_writes_its_index_only_at_close() {
 // it was. A second `Index` would make the first dead, and punching it would
 // leave a hole. One that commits closes with a new `Index` and `Closed`.
 #[test]
+fn a_create_then_close_writes_one_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    LogWriter::create(&path, Faults::none())
+        .unwrap()
+        .close()
+        .unwrap();
+    let kinds: Vec<u8> = records(&std::fs::read(&path).unwrap())
+        .iter()
+        .map(|f| f.head.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [Kind::Header as u8, Kind::Index as u8, Kind::Closed as u8]
+    );
+}
+
+#[test]
+fn an_open_of_a_file_ending_in_an_index_closes_with_only_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.write_index().unwrap();
+    // No close: the file ends in the `Index`, as after a writer killed
+    // after an index.
+    drop(w);
+    let before = std::fs::read(&path).unwrap();
+
+    LogWriter::open(&path, Faults::none())
+        .unwrap()
+        .close()
+        .unwrap();
+    let after = std::fs::read(&path).unwrap();
+    assert!(after.starts_with(&before));
+    let added: Vec<u8> = records(&after)
+        .iter()
+        .skip(records(&before).len())
+        .map(|f| f.head.kind)
+        .collect();
+    assert_eq!(added, [Kind::Closed as u8]);
+}
+
+#[test]
 fn a_session_that_appends_nothing_leaves_a_closed_file_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);

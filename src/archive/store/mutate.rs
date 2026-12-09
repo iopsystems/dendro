@@ -34,8 +34,9 @@ use crate::error::{Error, Result};
 ///
 /// Every write method, and every [`transaction`](Self::transaction), is one
 /// `Commit` record followed by a sync (§7). Dropping the handle writes an
-/// `Index` and a `Closed` record (§4.4), unless the handle opened a file
-/// ending in `Closed` and added no record.
+/// `Index` and a `Closed` record (§4.4); only `Closed` when the log already
+/// ends with an `Index`, and nothing when the handle opened a file ending
+/// in `Closed` and added no record.
 ///
 /// Dropping the handle of a file first rebases it (§10.6) when every
 /// source is complete, punched bytes are at least a quarter of the file's
