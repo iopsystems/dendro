@@ -868,7 +868,7 @@ fn being_written<R: ReadAt + ?Sized>(
 /// A punched record does not check: §10.3 punches only whole blocks, and
 /// each lies in the meta, which its CRC covers, or in the body, whose blobs
 /// theirs do. A search over its budget here gives `false`, so the open
-/// restarts as before.
+/// restarts.
 fn written_after<R: ReadAt + ?Sized>(
     s: &mut Search<'_, R>,
     opened: &Opened,
