@@ -131,9 +131,9 @@ cannot reach a failed release any other way.
   left a hole in the v6 file they wrote once the copy passed 16 MiB or
   4,096 commits: the copy wrote an `Index` part way, the closing `Index`
   made it dead, and the writer punched it. On a 43 MB recording the
-  copy's apparent size was 819,200 bytes larger than its allocated size.
-  These copies now write their `Index` only when they close (FORMAT-v6.md
-  §4.3). Present in 0.9.0-alpha.1.
+  copy's apparent size was 819,088 bytes larger than its allocated size
+  on APFS, ext4 and xfs. These copies now write their `Index` only when
+  they close (FORMAT-v6.md §4.3). Present in 0.9.0-alpha.1.
 - Opening a closed v6 file for writing and closing it with nothing
   written appended a new `Index` and `Closed` and punched the old `Index`,
   which left a hole the size of the index. `ArchiveMut::open` of a v5 file
