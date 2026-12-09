@@ -530,12 +530,11 @@ struct Search<'a, R: ?Sized> {
 fn last_nonzero_end(buf: &[u8]) -> u64 {
     const BLOCK: usize = 4096;
     static ZEROS: [u8; BLOCK] = [0; BLOCK];
-    let mut end = buf.len();
-    if end % 8 != 0 {
-        if buf[end - end % 8..].iter().any(|&b| b != 0) {
-            return align8(end as u64);
-        }
-        end -= end % 8;
+    // The backward search passes a buffer from one 8-aligned offset to
+    // another, so its length is a multiple of 8.
+    let mut end = buf.len() & !7;
+    if end < buf.len() && buf[end..].iter().any(|&b| b != 0) {
+        return align8(buf.len() as u64);
     }
     while end > 0 {
         let lo = end.saturating_sub(BLOCK);
