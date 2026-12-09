@@ -896,8 +896,8 @@ impl LogWriter {
             && sp.punched_bytes() > 0
     }
 
-    /// What §10.6's tests while writing read: the apparent size
-    /// (`st_size`), the live bytes, and whether punching still works on
+    /// What §10.6's tests while writing read: the apparent size (the
+    /// log's length, not `st_size`), the live bytes, and whether punching still works on
     /// this handle. `None` in memory, after close, and when the size
     /// cannot be read.
     #[cfg_attr(not(feature = "write"), allow(dead_code))]
