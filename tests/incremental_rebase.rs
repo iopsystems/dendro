@@ -616,7 +616,10 @@ fn steps_take_at_most_about_a_quarter_of_the_writer_s_time() {
         rest_factor: 3,
         ..always()
     };
-    assert_eq!(limits.rest_factor, RebaseWhileWriting::default().rest_factor);
+    assert_eq!(
+        limits.rest_factor,
+        RebaseWhileWriting::default().rest_factor
+    );
     let before = db.file_uuid();
     let start = Instant::now();
     let mut busy = Duration::ZERO;
@@ -699,7 +702,10 @@ fn a_step_that_does_not_lower_the_backlog_does_not_rest() {
     }
     let start = Instant::now();
     loop {
-        assert!(start.elapsed() < Duration::from_secs(60), "the rest never ended");
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the rest never ended"
+        );
         match db.rebase_while_writing_step(limits) {
             Some(Ok(())) => break,
             Some(Err(e)) => panic!("a step failed: {e}"),
