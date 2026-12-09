@@ -155,7 +155,7 @@ i3)
   done
   T0=$(date +%s)
   log "hindsight started at $T0: ${PID[*]}"
-  sampler "$MNT/v6a/*/hindsight.dendro.space-stats" v5a="$MNT/v5a/*/hindsight.dendro" v5b="$MNT/v5b/*/hindsight.dendro" v5c="$MNT/v5c/*/hindsight.dendro" v6a="$MNT/v6a/*/hindsight.dendro" &
+  sampler "$MNT/v6a/.tmp*/hindsight.dendro.space-stats" v5a="$MNT/v5a/.tmp*/hindsight.dendro" v5b="$MNT/v5b/.tmp*/hindsight.dendro" v5c="$MNT/v5c/.tmp*/hindsight.dendro" v6a="$MNT/v6a/.tmp*/hindsight.dendro" &
   SAMPLER=$!
   while [ $(date +%s) -lt $(( T0 + HOURS * HS + 120 )) ]; do
     for arm in v5a v5b v5c v6a; do
@@ -171,8 +171,8 @@ i3)
   for arm in v5a v5b v5c v6a; do [ -n "${PID[$arm]}" ] && kill -KILL ${PID[$arm]}; done
   sleep 2
   kill $SAMPLER $LOADGEN $AGENT 2>/dev/null
-  cp $MNT/v6a/*/hindsight.dendro.space-stats "$OUT/" 2>/dev/null
-  ls -lsR $MNT | head -40
+  cp $MNT/v6a/.tmp*/hindsight.dendro.space-stats "$OUT/" 2>/dev/null
+  ls -lsaR $MNT | head -60
   ;;
 i4src)
   setup_fs
