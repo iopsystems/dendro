@@ -1557,18 +1557,19 @@ is filed for APFS tick cost. A second APFS I1 set was stopped before it
 finished; its partial output is not data.
 
 **What ran.** SystemsLab, the iop instance, context
-01a257be-1fa9-708d-3015-98a670aa2347, tag `ec2-c7i-xlarge` (4 vCPU,
-7.6 GiB, Debian 13, kernel 6.12.111+deb13-cloud-amd64). Each job makes the
+01a257be-1fa9-708d-3015-98a670aa2347, tag `ec2-c7i-xlarge` (4 vCPU, 7.6
+GiB, Debian 13, kernel 6.12.111+deb13-cloud-amd64). Each job makes the
 filesystem under test fresh on a 24 GiB loop device with `--direct-io=on`,
 backed by a file on the root EBS volume under `/var/tmp` (`/tmp` on these
 hosts is a 3.9 GiB tmpfs). The harness is in
 [`gate2/`](2026-11-18-single-file-log-container/gate2/README.md):
 `linux-run.sh <mode>`, run by `gate2-run.toml`, `gate2-run-i4.toml`,
-`gate2-run-i4-split.toml` and `gate2-run-i4src.toml`, from binaries that `gate2-build.toml` builds once
-per commit. Every job records the dendro commit of its tarball, the v5
-commit and the rezolus commit in `commit.txt`. The rule (reference, floor,
-T, placebo) is applied by `analyze.py`; W3, S1 on I2, S2 and S3 by
-`analyze_live.py`. Both read only the `RESULT` lines of a job's `run.log`.
+`gate2-run-i4-split.toml` and `gate2-run-i4src.toml`, from binaries that
+`gate2-build.toml` builds once per commit. Every job records the dendro
+commit of its tarball, the v5 commit and the rezolus commit in
+`commit.txt`. The rule (reference, floor, T, placebo) is applied by
+`analyze.py`; W3, S1 on I2, S2 and S3 by `analyze_live.py`. Both read only
+the `RESULT` lines of a job's `run.log`.
 
 - The v5 arm is dendro 3dc5c1b, whose `src/` is identical to 0.8.4-alpha.0
   at fd5f378. There is no `DENDRO_FORMAT` switch on `main`, so instead of a
@@ -1580,15 +1581,16 @@ T, placebo) is applied by `analyze.py`; W3, S1 on I2, S2 and S3 by
 - The v6 library measured: for I1 sets 1 and 2 and for I2, `main` at
   e2be0d5 (the library source at 925073e, 29e9902 and af28b3b is identical
   to it; those commits change the harness only). For I1 set 3, bdd8f30,
-  which adds the first fix below. For S1, I3 and I4, 78fd58e, which adds
-  both. The fixes change only how a copy writes its index and what a close
-  writes after a session that appended nothing. Neither is on the path of
-  a tick or a seal; the first also applies to the copy every rebase makes,
-  and I2's rebase at close ran without it (S1 on I2). The branch's later
-  library change, e4f8b44, sets the copy flag on `serialize` and on
-  `open_bytes`, both in memory and on no measured path, and adds a
-  condition evaluated at every close that changes what it writes only
-  after a failed write, which no run had.
+  which adds the first fix below. For S1, I3 and the 4-hour I4 sets,
+  78fd58e, which adds both; the 1-hour I4 sets, on which Q1 and Q2 are
+  judged, used e2be0d5 (binaries of 29e9902). The fixes change only how a
+  copy writes its index and what a close writes after a session that
+  appended nothing. Neither is on the path of a tick or a seal; the first
+  also applies to the copy every rebase makes, and I2's rebase at close
+  ran without it (S1 on I2). The branch's later library change, e4f8b44,
+  sets the copy flag on `serialize` and on `open_bytes`, both in memory
+  and on no measured path, and adds a condition evaluated at every close
+  that changes what it writes only after a failed write, which no run had.
 
 **Defects found and fixed.**
 
@@ -1656,8 +1658,10 @@ T, placebo) is applied by `analyze.py`; W3, S1 on I2, S2 and S3 by
   run before I2 finished. The gate names I2's 4-hour `v5a`; I2 does not keep
   its files, so a 4-hour `rezolus record` with the v5 build was made for it
   (mode `i4src`, experiment 01a25837-6993-7149-76bd-1a3a9f8767d4) under
-  the same load as I2. The verdicts on R1, R3, R4, R5, Q1, Q2 and S1 on I4
-  are from that input; the 1-hour sets are reported beside them. The
+  the same load as I2. The verdicts on R1, R3, R4 and S1 on I4 are from
+  that input, and R5 is reported from it. Q1 and Q2 are judged on the
+  1-hour sets, because the query processes ran out of memory on the
+  4-hour input (below); the 1-hour sets are reported beside the rest. The
   4-hour input compresses to 111,788,838 bytes, above the SystemsLab
   server's upload limit, so it was uploaded in two parts and joined on the
   host by `gate2-run-i4-split.toml`. Four I4 runs submitted before the
@@ -1672,16 +1676,19 @@ T, placebo) is applied by `analyze.py`; W3, S1 on I2, S2 and S3 by
   process's exit status and `complete=`.
 - The server lost the host of several I4 jobs and ran them again from the
   start: ext4 set 1 (01a25916-4112-7168-6886-104422a54511) after reaching
-  cold R5, and again later; ext4 set 2 (01a25916-41b3-7171-4c7d-5fa5371212e3) twice
-  at the `answers` step. Those two were cancelled. Guessing that the OOM
-  killer had chosen the SystemsLab agent, dcd5935 runs the query binaries
-  with `oom_score_adj` 1000, and both sets were submitted again with it
-  (ext4 set 1 01a25977-6b45-717b-8231-e04716876334, ext4 set 2
-  01a2596e-7216-713e-db87-b5fbb40bf8bd). The second lost its host too,
-  during cold R1, with no query process running, so the cause of the
-  losses is not known. Every `RESULT` line a run prints reaches the job
-  log as it is printed, so a lost run's results up to the loss are kept;
-  ext4 set 2's I4 figures come from that log of its run 0.
+  cold R5, and again later; ext4 set 2
+  (01a25916-41b3-7171-4c7d-5fa5371212e3) twice at the `answers` step.
+  Those two were cancelled. Guessing that the OOM killer had chosen the
+  SystemsLab agent, dcd5935 runs the query binaries with `oom_score_adj`
+  1000, and both sets were submitted again with it (ext4 set 1
+  01a25977-6b45-717b-8231-e04716876334, ext4 set 2
+  01a2596e-7216-713e-db87-b5fbb40bf8bd). Both lost their hosts again: ext4
+  set 1 during Q1, with the query processes already set as the OOM
+  killer's first choice, and ext4 set 2 during cold R1, with no query
+  process running. The cause of the losses is not known. Every `RESULT`
+  line a run prints reaches the job log as it is printed, so a lost run's
+  results up to the loss are kept; ext4 set 2's I4 figures come from that
+  log of its run 0.
 
 #### W1 and W2 (I1)
 
@@ -1785,24 +1792,24 @@ Per trial, averaged over 15 trials (45 for v5):
 | xfs | v6 | 11.0 / 1.0 | 6.0 / 0.0 | 17.0 | 27 to 32 |
 
 "Elsewhere" is tick, seal and `other` iterations (`other` is the `sync`
-barrier that follows each seal). v5's heartbeats elsewhere ran in tick
-and `other` iterations in about equal numbers, and in a seal iteration at
-most twice a trial; v6's ran in tick and seal iterations (per trial, ext4
-1.5 and 0.3, xfs 0.5 and 0.5) and never in `other`. The explanation holds in its
-cause and is incomplete in where the work lands. A deadline that passes
-while the writer is busy is taken at the top of the next iteration, and
-that iteration is a timer iteration only if no message is waiting. v5 is
-busy for 44 to 50 s of each 60 s trial (its seals take 250 to 320 ms
-each, with the ticks queued behind them), so a message is usually
-waiting; v6 is busy for 27 to 34 s, so it usually is not. The criterion
-sums the timer iterations, which hold about 40% of v5's timer work and
-about 90% of v6's, so it does not measure what it intends: the cost of the
-timer work. Per timer iteration the two cost about the same: the per-trial median
-timer iteration, over all three sets, has a median of 7.8 ms in v5 and
-8.4 ms in v6 (each is a commit and a sync). The busy time per trial,
-which counts all of it, is about 30% lower in v6. A
-replacement (the busy time, or the timer work timed wherever it runs) is
-for the owner to choose; the criterion is reported as defined.
+barrier that follows each seal). v5's heartbeats elsewhere ran in tick and
+`other` iterations in about equal numbers, and in a seal iteration at most
+twice a trial; v6's ran in tick and seal iterations (per trial, ext4 1.5
+and 0.3, xfs 0.5 and 0.5) and never in `other`. The explanation holds in
+its cause and is incomplete in where the work lands. A deadline that
+passes while the writer is busy is taken at the top of the next iteration,
+and that iteration is a timer iteration only if no message is waiting. v5
+is busy for 44 to 50 s of each 60 s trial (its seals take 250 to 320 ms
+each, with the ticks queued behind them), so a message is usually waiting;
+v6 is busy for 27 to 34 s, so it usually is not. The criterion sums the
+timer iterations, which hold about 40% of v5's timer work and about 90% of
+v6's, so it does not measure what it intends: the cost of the timer work.
+Per timer iteration the two cost about the same: the per-trial median
+timer iteration, over all three sets, has a median of 7.8 ms in v5 and 8.4
+ms in v6 (each is a commit and a sync). The busy time per trial, which
+counts all of it, is about 30% lower in v6. A replacement (the busy time,
+or the timer work timed wherever it runs) is for the owner to choose; the
+criterion is reported as defined.
 
 #### Correctness before measuring
 
@@ -1818,12 +1825,12 @@ query, compared byte for byte.
 |---|---|---|---|---|
 | I4, 1 h, ext4 sets 1 and 2, xfs sets 1 and 2 | 01a25818-096d-7144-361e-b8daf74aabd2, 01a25818-0a22-711f-8d69-1e3cb7d12fbb, 01a25818-0ae5-7108-80c0-9911dcb3296c, 01a25818-0ba8-711f-3cbd-8fc7b8008654 | 1,452 / 1,452 lines equal | 1,452 / 1,452 lines equal | 519 queries equal |
 | I4, 1 h, `s1` set 2, ext4 and xfs | 01a25853-b8b1-7181-8ede-2a4323aac271, 01a25853-b95f-71c3-dbe4-cd39da6ed432 | equal | equal | not run |
-| I4, 4 h, xfs sets 1 and 2, ext4 set 2 | 01a25916-42ac-7164-b536-e6313b7bb65f, 01a25916-4356-711d-a38e-905a0745b419, 01a2596e-7216-713e-db87-b5fbb40bf8bd | 5,507 / 5,507 lines equal | 5,507 / 5,507 lines equal | 350 of 552 queries equal; the rest not compared (both query processes ran out of memory) |
+| I4, 4 h, xfs sets 1 and 2, ext4 set 2 | 01a25916-42ac-7164-b536-e6313b7bb65f, 01a25916-4356-711d-a38e-905a0745b419, 01a2596e-7216-713e-db87-b5fbb40bf8bd | 5,507 / 5,507 lines equal | 5,507 / 5,507 lines equal | 350 of 519 distinct queries equal; the other 169 not compared (both query processes ran out of memory) |
 
 Check 1 held on every input and filesystem. Check 2 held on every query
-of the 1-hour input, and on the 4-hour input for the 350 queries both
-query processes answered before they ran out of memory; the other 202 were
-not compared. The criteria below count on that basis.
+of the 1-hour input, and on the 4-hour input for the 350 of 519 distinct
+queries both query processes answered before they ran out of memory; the
+other 169 were not compared. The criteria below count on that basis.
 
 #### R1, R3, R4, R5, Q1, Q2 and S1 (I4)
 
@@ -1836,10 +1843,12 @@ interleaved with the starting arm rotated. Library 78fd58e (binaries of
 dcd5935 for ext4 set 2, which differs only in running the query binaries
 as the OOM killer's first choice. ext4 has one set: its host was lost
 during cold R1, so its figures are the warm ones, from the job log (see
-the harness faults); ext4 set 1's host was lost three times and none of
-its output was kept. Under the reproduction rule a criterion fails only
-if it fails in both sets, so one set in which every comparison passes
-gives a pass. `python3 -I gate2/analyze.py run.log`.
+the harness faults). ext4 set 1's host was lost three times; the job log
+keeps only the current run, and the rerun, cancelled after its correctness
+check 1 (5,507 / 5,507 lines equal), left nothing more. Under the
+reproduction rule a criterion fails only if it fails in both sets, so one
+set in which every comparison passes gives a pass. `python3 -I
+gate2/analyze.py run.log`.
 
 | fs, set | experiment | host |
 |---|---|---|
@@ -1877,9 +1886,10 @@ passed.
   the query process, in both formats, ran out of memory in the `/cgroups`
   section (the 7.6 GiB host, `cache_bytes` 1,021,041,664), so `/cgroups`,
   `/rezolus` and the total were not measured; the 12 sections before
-  `/cgroups` were on xfs, and each passed in both sets (v6 -13.3% to
-  +3.2% against v5); ext4's host was lost before Q1. In the four 1-hour
-  sets all 14 sections and the total passed (total -0.9% to -0.3%).
+  `/cgroups` were on xfs, and each passed in both sets (v6 -13.3% to +3.2%
+  against v5); ext4 set 2's host was lost before Q1, and set 1's during
+  it. In the four 1-hour sets all 14 sections and the total passed (total
+  -0.9% to -0.3%).
 - **Q2: pass** on ext4 and xfs, from the 1-hour sets (v6 -0.7% to 0.0%
   against v5). On the 4-hour input it runs after Q1 in the same process
   and was not reached.
@@ -1971,10 +1981,10 @@ v6a was at most 0.43 s slower than the slowest v5 arm (set 3), inside the
 5 s allowance and well under the 10 s bound. The rebase dominates v6a's
 close, as predicted, at 172 to 221 MB/s. Reported, not gated: at those
 rates the rebase copies 861 to 1,106 MB of live bytes inside its 5 s
-deadline. The 4-hour recording had 163 to 167 MB live at close, so a 24-hour one, by linear extrapolation,
-would have about 1,000 MB: at the edge of what the rebase at close copies
-in time on these hosts. Whether finished long recordings with holes are
-acceptable is for the owner.
+deadline. The 4-hour recording had 163 to 167 MB live at close, so a
+24-hour one, by linear extrapolation, would have about 1,000 MB: at the
+edge of what the rebase at close copies in time on these hosts. Whether
+finished long recordings with holes are acceptable is for the owner.
 
 **S1 on I2: pass** on ext4 and xfs (`v6a` allocated within the floor of
 v5):
@@ -2092,7 +2102,7 @@ reproduction rule: a criterion fails only if it fails in both sets.
 
 | criterion | ext4 | xfs | sets |
 |---|---|---|---|
-| Correctness 1 and 2 | held (check 2 on 350 of 552 queries on 4 h) | held (same) | every I4 input and `s1` run |
+| Correctness 1 and 2 | held (check 2 on 350 of 519 queries on 4 h) | held (same) | every I4 input and `s1` run |
 | W1 tick median | pass (rule; failed set 1 and set 3) | pass (rule; failed set 2 and set 3) | I1 1, 2 (3 extra) |
 | W1 tick p99 | pass | pass | I1 1, 2, 3 |
 | W1 timer sum | FAIL | FAIL | I1 1, 2, 3 |
@@ -2101,8 +2111,8 @@ reproduction rule: a criterion fails only if it fails in both sets.
 | R1 | pass | pass | I4 4 h: ext4 2 (warm), xfs 1, 2 |
 | R3 | pass | pass | I4 4 h: ext4 2 (warm), xfs 1, 2 |
 | R4 | pass | pass | I4 4 h: ext4 2 (warm), xfs 1, 2 |
-| Q1 | pass (1-hour sets) | pass (1-hour sets; 12 of 14 sections on 4 h) | I4 1 h: 1, 2 each |
-| Q2 | pass (1-hour sets) | pass (1-hour sets) | I4 1 h: 1, 2 each |
+| Q1 | pass (1-hour sets, library 29e9902) | pass (1-hour sets, library 29e9902; 12 of 14 sections on 4 h at 78fd58e) | I4 1 h: 1, 2 each |
+| Q2 | pass (1-hour sets, library 29e9902) | pass (1-hour sets, library 29e9902) | I4 1 h: 1, 2 each |
 | S1, `v6c` (I4) | pass | pass | I4 4 h: ext4 2, xfs 1, 2 |
 | R2 | pass | pass | I2 1, 2, 3 |
 | S1, `v6a` (I2) | pass | pass | I2 1, 2, 3 |
@@ -2111,10 +2121,16 @@ reproduction rule: a criterion fails only if it fails in both sets.
 | S3, growth | pass (rule; failed set 5) | pass (rule; failed set 4) | I3 4, 5 |
 | R5 (reported) | warm 0.42 s, 395 MB/s | warm 0.39 to 0.43 s, cold 16.9 to 17.4 s | I4 4 h |
 
-Placebo comparisons failed on the first sets: ext4 2 (I1 set 1 none,
-I2 set 1 one, I4 one, from set 2, the only ext4 set on the 4-hour input,
-warm), xfs 3 (I1 set 1 one, I2 set 1 two, I4 set 1 none). Neither is more
-than 4, so the floors stand.
+Placebo comparisons failed on the first sets in 5 of 50: ext4 2 of 16
+(I1 set 1 none, I2 set 1 one, I4 one, from set 2, the only ext4 set on
+the 4-hour input, warm), xfs 3 of 34 (I1 set 1 one, I2 set 1 two, I4 set
+1 none). The count covers I1, I2 and the 4-hour I4 first sets; the
+1-hour I4 first sets' 32 Q1 and Q2 placebo comparisons, on which Q1 and
+Q2 are judged, had no failure and are not in it. The limit of 4 applies
+to the run's comparisons on all platforms together (the 87 it was chosen
+for count each platform), so 5 is above it: by the rule the floor is too
+narrow for these hosts, and the Gate 2 verdict waits for the owner on
+that too. Per filesystem neither count is above 4.
 
 **Failed criteria and their causes.**
 
@@ -2123,10 +2139,11 @@ than 4, so the floors stand.
   so 15.7 to 17.0 timer iterations per trial run on their own (v5: 7.1),
   and they hold about 90% of its timer work; the criterion sums only those
   iterations. v5, busy for 44 to 50 s, runs about 60% of its timer work in
-  tick, seal and `other` iterations, which the criterion does not count. Per timer iteration the formats cost about the
-  same (7.8 and 8.4 ms). The criterion as defined does not measure the
-  cost of the timer work. Whether it is replaced (busy time per trial, or
-  the timer work timed wherever it runs) is for the owner.
+  tick, seal and `other` iterations, which the criterion does not count.
+  Per timer iteration the formats cost about the same (7.8 and 8.4 ms).
+  The criterion as defined does not measure the cost of the timer work.
+  Whether it is replaced (busy time per trial, or the timer work timed
+  wherever it runs) is for the owner.
 - W1 tick median passes only under the rule, and failed in two of three
   sets on each filesystem, by 13% to 50%; listed as a defect in v6.
   Measured: an extending `O_DSYNC` write by `dd` costs 2.2x an overwrite in
@@ -2214,7 +2231,9 @@ of its own, the only ones the criterion counts, and v5 does not. W1's
 tick median and S3's growth passed only under the reproduction rule.
 On the 4-hour I4 input, Q1's total and Q2 were not measured: the query
 processes of both formats ran out of memory on these hosts. Gate 2's
-verdict waits for the owner on: the W1 timer-sum criterion; the per-tick
+verdict waits for the owner on: the placebo count, 5 against a limit of
+4, which by the rule makes the floor too narrow for these hosts; the W1
+timer-sum criterion; the per-tick
 extending-sync cost behind the tick median, whose fix is a change to
 FORMAT-v6 §8.1; the hole a rebase followed by a close with nothing
 appended leaves, whose fix is a change to §4.4; and the rebase at close
