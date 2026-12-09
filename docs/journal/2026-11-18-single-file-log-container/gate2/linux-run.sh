@@ -26,6 +26,10 @@ HS=${G2_HOUR_S:-3600}
 MNT=/mnt/t
 mkdir -p "$OUT"
 log() { echo "$(date -u +%FT%TZ) $*"; }
+# Run a command as the OOM killer's first choice. The query binaries can
+# exhaust memory on a 4-hour recording (the /cgroups section); without this
+# the kernel may kill the SystemsLab agent instead, and the job is lost.
+oomfirst() { ( echo 1000 > /proc/self/oom_score_adj; exec "$@" ); }
 now_ms() { date +%s%3N; }
 
 setup_fs() {
@@ -242,8 +246,8 @@ i4)
   "$BIN/gate2bench" fingerprint v5a1=$MNT/v5a1.dendro v6i=$MNT/inplace.dendro
   rm -f $MNT/inplace.dendro*
   # Correctness 2: the same answers.
-  "$BIN/gate2query-v5" answers $MNT/v5a1.dendro > "$OUT/answers-v5.txt"
-  "$BIN/gate2query-v6" answers $MNT/v6c.dendro > "$OUT/answers-v6.txt"
+  oomfirst "$BIN/gate2query-v5" answers $MNT/v5a1.dendro > "$OUT/answers-v5.txt"
+  oomfirst "$BIN/gate2query-v6" answers $MNT/v6c.dendro > "$OUT/answers-v6.txt"
   echo "RESULT crit=answers queries=$(wc -l < "$OUT/answers-v5.txt") equal=$(cmp -s "$OUT/answers-v5.txt" "$OUT/answers-v6.txt" && echo true || echo false)"
   "$BIN/gate2query-v6" list $MNT/v6c.dendro > "$OUT/queries.txt"
   # S1 on I4.
@@ -261,7 +265,7 @@ i4)
       arm=${ARMS[$(( (t + k) % 4 ))]}
       case $arm in v5*) q="$BIN/gate2query-v5";; *) q="$BIN/gate2query-v6";; esac
       warm=$MNT/$arm.dendro; cat $warm > /dev/null
-      "$q" run $MNT/$arm.dendro $arm "$SET" $t $k
+      oomfirst "$q" run $MNT/$arm.dendro $arm "$SET" $t $k
     done
   done
   ;;
