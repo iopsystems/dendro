@@ -1724,6 +1724,12 @@ impl LogWriter {
         }
     }
 
+    /// The offset of the newest `Index`.
+    #[cfg(test)]
+    pub(crate) fn newest_index(&self) -> u64 {
+        self.newest_index
+    }
+
     /// Preallocate nothing and keep no zeros ahead of the log from now on,
     /// so the file grows only by appends. A refused preallocation alone
     /// does not stop the zeros (§10.1).

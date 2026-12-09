@@ -539,7 +539,9 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
    step 2. Read the length again. If it is still L, the log ends at E. If
    it differs, read the 40-byte head at E against the new length. The log
    ends at E when that head's `sync` matches and E plus its `record_len`
-   is past L. Otherwise restart at step 2.
+   is past L, or when the record at E checks whole inside L (its frame,
+   its meta and every blob of its body) and is numbered one more than the
+   log's last record. Otherwise restart at step 2.
    - Why the restart: a writer punches records only after it has written
      the index that made them dead (§10.2) and then moved the file's
      length (§10.1). A punch after L was read therefore follows a move of
@@ -567,14 +569,21 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
      start of a punched run, so the head of a punched record can survive
      with the rest of the record zeroed. Such a record ended at or before L,
      so its `record_len` does not reach past L, and open restarts.
+   - Why a whole record at E numbered next ends the log: the search found
+     no record that checked at E. A punch only zeros bytes, so a record
+     that checks at E now was written there after the search read E, and
+     the writer writes at E only when its log ends at E. A punched record
+     does not check: a punch zeros only whole blocks, and each lies in the
+     meta, which its CRC covers, or in the body, whose blobs theirs cover.
+     The check costs one record's bytes, charged to the attempt's bound;
+     over the bound, open restarts.
    - A log that reaches L had nothing below L punched, so a writer appending
      after it does not cause a restart. A live writer's file is longer than
-     its log (§10.1), so there the log never reaches L, and an index or a
-     crossing of the length during the attempt restarts it, as the record
-     written at E does not reach past L. Those come once per index and once
-     per 8 MiB of log, so an open restarts more than three times (and
-     fails with `Error::Evicted`, below) only if it takes as long as
-     several of them.
+     its log (§10.1), so there the log never reaches L. An index or a
+     crossing of the length during the attempt then restarts it only when
+     no whole record is at E yet when the length is read again. The
+     journal entry's "Commits at the overwrite cost" section has the
+     restart and failure rates measured under a 200 MB/s writer.
 
 **Errors and the length.** An attempt that would fail with
 `Error::Corrupt` or `Error::UnsupportedFeature` reads the file's length
