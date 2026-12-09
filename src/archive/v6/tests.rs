@@ -2707,10 +2707,7 @@ fn an_open_of_a_file_ending_in_an_index_closes_with_only_closed() {
     let after = std::fs::read(&path).unwrap();
     assert!(after.starts_with(&before));
     // The close truncated the file to its log (§4.4).
-    assert_eq!(
-        records(&after).last().unwrap().end(),
-        after.len() as u64
-    );
+    assert_eq!(records(&after).last().unwrap().end(), after.len() as u64);
     let added: Vec<u8> = records(&after)
         .iter()
         .skip(records(&before).len())
@@ -3299,6 +3296,54 @@ fn a_killed_writers_bytes_past_the_log_are_not_part_of_it() {
                 .contains_key(&100),
             "{past:?}"
         );
+    }
+}
+
+// §8.1: the open's truncate alone removes what a killed writer left after
+// its log. With the release of preallocated blocks failing (it also cuts
+// the file to the log), the file is its log once the open returns, and
+// only zeros follow the new writer's log after a commit.
+#[test]
+fn an_open_whose_release_fails_still_truncates_a_killed_writers_tail() {
+    for past in [Past::Zeros, Past::OldRecord] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = archive_path(&dir);
+        let mut w = one_stream(&path, Faults::none());
+        for ts in 0..5 {
+            w.commit(&[rows(1, 1, &[ts])]).unwrap();
+        }
+        let end = w.end();
+        // Killed: no close.
+        drop(w);
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() as u64 > end, "{past:?}");
+        if let Past::OldRecord = past {
+            let recs = records(&bytes);
+            let old = &recs[recs.len() - 3];
+            let src = bytes[old.offset as usize..old.end() as usize].to_vec();
+            let at = end as usize + 4096;
+            bytes[at..at + src.len()].copy_from_slice(&src);
+            std::fs::write(&path, &bytes).unwrap();
+        }
+
+        let faults = Faults::none();
+        faults.set_fail_allocate(true);
+        let mut w = LogWriter::open(&path, faults.clone()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            end,
+            "{past:?}: the open cut the file to its log"
+        );
+        faults.set_fail_allocate(false);
+        w.commit(&[rows(1, 1, &[100])]).unwrap();
+        let end2 = w.end();
+        drop(w);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            bytes[end2 as usize..].iter().all(|&b| b == 0),
+            "{past:?}: only zeros follow the new writer's log"
+        );
+        assert_eq!(log::open_path(&path).unwrap().end, end2, "{past:?}");
     }
 }
 

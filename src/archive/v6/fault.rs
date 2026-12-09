@@ -102,12 +102,14 @@ mod imp {
         /// punching (§10.3).
         refuse_punches: bool,
         /// Keep no zeros ahead of the log (§10.1), so the file ends at the
-        /// log's end, as a writer whose extension failed or an older 0.9
-        /// build leaves it.
+        /// log's end, as a writer whose extension failed leaves it.
         no_extend: bool,
         /// The offset a writer adds to the lengths it extends to (§10.1),
         /// in place of a random one.
         len_salt: Option<u64>,
+        /// Fail every preallocation, zero write and release of
+        /// preallocated blocks (`FaultPoint::Allocate`).
+        fail_allocate: bool,
         /// Fail this counted call of the next rebase, counted from its start
         /// (1 is its first).
         rebase_fault: Option<u64>,
@@ -146,6 +148,7 @@ mod imp {
                 refuse_punches: false,
                 no_extend: false,
                 len_salt: None,
+                fail_allocate: false,
                 rebase_fault: None,
                 rebase_armed: None,
                 dir_sync_errno: None,
@@ -268,6 +271,13 @@ mod imp {
             self.0.lock().expect("fault state").len_salt
         }
 
+        /// Fail every `FaultPoint::Allocate` call from now on (`false` lets
+        /// them through again).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn set_fail_allocate(&self, fail: bool) {
+            self.0.lock().expect("fault state").fail_allocate = fail;
+        }
+
         /// Fail the `n`th counted call of the next rebase (1 is its first).
         pub(crate) fn fail_in_next_rebase(&self, n: u64) {
             self.0.lock().expect("fault state").rebase_fault = Some(n);
@@ -311,7 +321,7 @@ mod imp {
         /// Ask before a call. `Err` means the call must not happen.
         pub(crate) fn check(&self, point: FaultPoint) -> io::Result<Allow> {
             let mut s = self.0.lock().expect("fault state");
-            if s.crashed {
+            if s.crashed || (point == FaultPoint::Allocate && s.fail_allocate) {
                 return Err(injected(point));
             }
             if !point.counted() {

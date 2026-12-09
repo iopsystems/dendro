@@ -113,8 +113,7 @@ impl Faults {
 
     /// Keep no zeros ahead of the log from now on (FORMAT-v6.md §10.1), so
     /// the file ends where its log does, as on a file whose writer could
-    /// not extend it or that an older 0.9 build wrote; `false` goes back to
-    /// extending. Not undone by [`clear`](Self::clear).
+    /// not extend it; `false` goes back to extending. Not undone by [`clear`](Self::clear).
     pub fn end_at_log(&self, on: bool) {
         self.0.set_no_extend(on);
     }
