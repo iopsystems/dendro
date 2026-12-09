@@ -3,7 +3,10 @@
 
 use std::time::{Duration, Instant};
 
+use std::path::PathBuf;
+
 use super::super::types::SpaceStats;
+use super::super::v6::codec::FileId;
 use super::super::v6::sys;
 use super::super::v6::writer::{rebase_path, LogWriter};
 use super::{dense, ArchiveMut, State};
@@ -15,14 +18,13 @@ use crate::error::{Error, Result};
 /// copy do not check it.
 pub(crate) const REBASE_AT_CLOSE_BUDGET: Duration = Duration::from_secs(5);
 
-/// §10.6: the most live bytes the rebase at close copies. A larger archive
-/// is not rebased at close, so a close does not start a copy that cannot
+/// §10.6: the most live bytes a rebase at close copies when no incremental
+/// rebase is in progress, so a close does not start a copy that cannot
 /// finish in [`REBASE_AT_CLOSE_BUDGET`] and then repeat it at every close.
-/// Measured on an Apple M4 Max (APFS, release build, page cache
-/// warm), `rebase` of 1 GiB of live segments took 376 to 425 ms over four
-/// runs, so 256 MiB takes about 0.1 s there; at the 125 MB/s of an AWS gp3
-/// volume's baseline its writes would take about 2.1 s (computed, not
-/// measured).
+/// A close with an incremental rebase in progress has no such limit: it
+/// copies only what changed since the rebase's last step. Gate 2 measured
+/// the rebase at close on EC2 c7i.xlarge (ext4 and xfs on gp3) at 172 to
+/// 221 MB/s, so 256 MiB takes 1.2 to 1.6 s of the 5 s budget.
 pub(crate) const REBASE_AT_CLOSE_MAX_LIVE: u64 = 256 << 20;
 
 /// §10.6, trigger while writing: the apparent size past which a rebase
@@ -32,19 +34,29 @@ pub(crate) const REBASE_WHILE_WRITING_MIN_APPARENT: u64 = 1 << 30;
 
 /// §10.6, trigger while writing: the apparent size, as a multiple of the
 /// live bytes, past which a rebase runs (with
-/// [`REBASE_WHILE_WRITING_MIN_APPARENT`]).
-pub(crate) const REBASE_WHILE_WRITING_LIVE_FACTOR: u64 = 16;
+/// [`REBASE_WHILE_WRITING_MIN_APPARENT`]). At 2, each rebase copies at most
+/// as many bytes as it removes from the file, so the bytes rebases write
+/// are at most the bytes appended, whatever the archive's size.
+pub(crate) const REBASE_WHILE_WRITING_LIVE_FACTOR: u64 = 2;
 
-/// §10.6, both triggers while writing: the most live bytes a rebase while
-/// writing copies. The same limit as the rebase at close.
-pub(crate) const REBASE_WHILE_WRITING_MAX_LIVE: u64 = REBASE_AT_CLOSE_MAX_LIVE;
+/// §10.6, both triggers while writing: the most live bytes an archive may
+/// have for a rebase while writing to start. None: the rebase copies in
+/// steps of [`REBASE_STEP_BYTES`], so its pauses do not grow with the
+/// archive.
+pub(crate) const REBASE_WHILE_WRITING_MAX_LIVE: u64 = u64::MAX;
+
+/// §10.6: the most segment bytes one step of an incremental rebase copies
+/// (one segment larger than this is copied whole). At Gate 2's measured
+/// 172 to 221 MB/s, about 0.3 to 0.4 s.
+pub(crate) const REBASE_STEP_BYTES: u64 = 64 << 20;
 
 /// §10.6, trigger where punching is unavailable: the bytes that are not
 /// live must exceed this as well as the live bytes. Without it, an archive
 /// with little live data rebases every time it appends that little again.
 pub(crate) const REBASE_UNPUNCHED_MIN_DEAD: u64 = 64 << 20;
 
-/// §10.6: the deadline of a rebase while writing, checked as at close.
+/// §10.6: the deadline of each step of a rebase while writing, and of its
+/// final step, checked as at close.
 pub(crate) const REBASE_WHILE_WRITING_BUDGET: Duration = REBASE_AT_CLOSE_BUDGET;
 
 /// §10.6: after a rebase while writing is skipped (it failed before its
@@ -69,16 +81,20 @@ pub struct RebaseWhileWriting {
     /// Trigger 1 holds when the apparent size exceeds the larger of this
     /// and `live_factor` times the live bytes. 1 GiB.
     pub min_apparent: u64,
-    /// See `min_apparent`. 16.
+    /// See `min_apparent`. 2.
     pub live_factor: u64,
-    /// Neither trigger holds when live bytes exceed this. 256 MiB.
+    /// Neither trigger holds when live bytes exceed this. No limit
+    /// (`u64::MAX`).
     pub max_live: u64,
     /// Trigger 2, on a handle that has had a punch refused, holds when the
     /// bytes that are not live (apparent minus live) exceed the larger of
     /// this and the live bytes. 64 MiB.
     pub min_unpunched: u64,
-    /// The deadline of the copy. 5 s.
+    /// The deadline of each step's copy. 5 s.
     pub budget: Duration,
+    /// The most segment bytes one step copies. 64 MiB. The final step
+    /// runs once fewer than this are left to copy.
+    pub step_bytes: u64,
     /// The wait after a skipped rebase before the next try. 60 s. It
     /// doubles with each further skip in a row, up to `max_retry_after`,
     /// and a rebase that runs resets it.
@@ -95,6 +111,7 @@ impl Default for RebaseWhileWriting {
             max_live: REBASE_WHILE_WRITING_MAX_LIVE,
             min_unpunched: REBASE_UNPUNCHED_MIN_DEAD,
             budget: REBASE_WHILE_WRITING_BUDGET,
+            step_bytes: REBASE_STEP_BYTES,
             retry_after: REBASE_WHILE_WRITING_RETRY,
             max_retry_after: REBASE_WHILE_WRITING_MAX_RETRY,
         }
@@ -197,14 +214,61 @@ impl Default for CloseLimits {
     }
 }
 
-/// What a rebase did, for the close line of `DENDRO_SPACE_STATS`.
+/// What a rebase did, for the lines of `DENDRO_SPACE_STATS`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RebaseRun {
     /// The live bytes of the file it replaced.
     live_bytes: u64,
     /// The length of the file it wrote.
     copied_bytes: u64,
+    /// The time of the call that finished it: the final step's pause.
     took: Duration,
+    /// The steps before the final one.
+    steps: u64,
+    /// From the rebase's start to its end, steps and the time between
+    /// them included.
+    elapsed: Duration,
+}
+
+/// An incremental rebase in progress (FORMAT-v6.md §10.6): the new file
+/// and what has been copied into it, held by the handle between steps.
+pub(super) struct Build {
+    /// The writer of `<path>.dendro-rebase`, holding its lock.
+    nw: LogWriter,
+    /// The archive's path with its symlinks resolved: the rename's target.
+    path: PathBuf,
+    /// A descriptor of the archive's file, to check before the rename that
+    /// the path still names it.
+    held: std::fs::File,
+    /// The `file_uuid` of the file being rebased. A step finding another
+    /// is abandoned.
+    from: FileId,
+    copy: dense::Incremental,
+    /// What started it while writing; `None` on request or at close.
+    trigger: Option<Trigger>,
+    started: Instant,
+    /// Steps run.
+    steps: u64,
+    /// Segment bytes left to copy after the last step.
+    backlog: u64,
+}
+
+impl std::fmt::Debug for Build {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Build")
+            .field("path", &self.path)
+            .field("steps", &self.steps)
+            .field("backlog", &self.backlog)
+            .finish()
+    }
+}
+
+/// What one call of the rebase while writing did.
+enum Did {
+    /// A step: segment bytes copied and left, and the pause.
+    Step(dense::Progress, Duration),
+    /// The final step: the rebase was renamed over the archive.
+    Ran(RebaseRun),
 }
 
 impl ArchiveMut {
@@ -264,12 +328,24 @@ impl ArchiveMut {
     }
 
     /// The rebase, writing `Closed` after the index when `closing`, and
-    /// abandoned at the first commit after `deadline`.
+    /// abandoned at the first commit after `deadline`. An incremental
+    /// rebase in progress is finished; otherwise one is started and
+    /// finished in this call.
     pub(super) fn rebase_with(
         &mut self,
         closing: bool,
         deadline: Option<Instant>,
     ) -> Result<RebaseRun> {
+        if self.build.is_none() {
+            self.build_start(None)?;
+        }
+        self.build_finish(closing, deadline)
+    }
+
+    /// §10.6 steps 1 and the start of 2: create `<path>.dendro-rebase`,
+    /// write its header, and hold it as the handle's [`Build`].
+    fn build_start(&mut self, trigger: Option<Trigger>) -> Result<()> {
+        debug_assert!(self.build.is_none());
         let (path, header, faults) = {
             let state = self.db.state.borrow();
             let State::Writer(w) = &*state else {
@@ -286,7 +362,6 @@ impl ArchiveMut {
                 w.faults().clone(),
             )
         };
-        let live_bytes = self.live_bytes()?;
         let held = {
             let state = self.db.state.borrow();
             let State::Writer(w) = &*state else {
@@ -298,25 +373,108 @@ impl ArchiveMut {
         let path = rebase_target(&path, &held)?;
         // Read only on a file: `Instant::now` panics on wasm32-unknown-unknown.
         let started = Instant::now();
-        let mut nw =
-            LogWriter::create_rebase(&path, &header, faults.clone()).inspect_err(|_| {
-                faults.rebase_ended();
-            })?;
-        nw.set_deadline(deadline);
-        let written = dense::copy(&self.db, &mut nw).and_then(|()| {
-            nw.set_deadline(None);
-            nw.finish_rebase(&path, closing, Some(&held))
-        });
-        let renamed = nw.path() == path;
-        if !renamed {
-            // Not yet renamed: the archive is as it was. A crash fault
-            // refuses the removal, as a kill would leave the file.
-            let _ = sys::remove(&rebase_path(&path), &faults);
+        let nw = LogWriter::create_rebase(&path, &header, faults.clone()).inspect_err(|_| {
             faults.rebase_ended();
+        })?;
+        self.build = Some(Box::new(Build {
+            nw,
+            path,
+            held,
+            from: header.file_uuid,
+            copy: dense::Incremental::default(),
+            trigger,
+            started,
+            steps: 0,
+            backlog: u64::MAX,
+        }));
+        Ok(())
+    }
+
+    /// Remove the new file of the rebase in progress and drop it. A crash
+    /// fault refuses the removal, as a kill would leave the file.
+    fn build_abandon(&mut self) {
+        if let Some(b) = self.build.take() {
+            let faults = b.nw.faults().clone();
+            let _ = sys::remove(&rebase_path(&b.path), &faults);
+            drop(b);
+            faults.rebase_ended();
+        }
+    }
+
+    /// The rebase in progress, if the archive is still the file it
+    /// started from; otherwise it is abandoned and this is an error.
+    fn build_current(&mut self) -> Result<Box<Build>> {
+        let b = self
+            .build
+            .take()
+            .ok_or_else(|| Error::Message("no rebase is in progress".into()))?;
+        if b.from != self.file_uuid() {
+            self.build = Some(b);
+            self.build_abandon();
+            return Err(Error::Message(
+                "the archive's file changed under the rebase in progress".into(),
+            ));
+        }
+        b.nw.faults().rebase_resumed();
+        Ok(b)
+    }
+
+    /// One step of the rebase in progress: at most `limit` segment bytes,
+    /// each commit checked against `deadline`. A failure abandons it.
+    fn build_step(&mut self, limit: u64, deadline: Instant) -> Result<dense::Progress> {
+        let mut b = self.build_current()?;
+        b.nw.set_deadline(Some(deadline));
+        let r = b.copy.step(&self.db, &mut b.nw, limit);
+        b.nw.set_deadline(None);
+        match r {
+            Ok(p) => {
+                b.steps += 1;
+                b.backlog = p.backlog;
+                b.nw.faults().rebase_paused();
+                self.build = Some(b);
+                Ok(p)
+            }
+            Err(e) => {
+                self.build = Some(b);
+                self.build_abandon();
+                Err(e)
+            }
+        }
+    }
+
+    /// The final step of the rebase in progress (§10.6 steps 2 to 4): copy
+    /// what changed since the last step, then the index (and `Closed` when
+    /// `closing`), sync, rename, directory sync and `Superseded`. The copy's
+    /// commits check `deadline`; the steps after it do not.
+    fn build_finish(&mut self, closing: bool, deadline: Option<Instant>) -> Result<RebaseRun> {
+        let live_bytes = self.live_bytes()?;
+        let mut b = self.build_current()?;
+        let call = Instant::now();
+        let faults = b.nw.faults().clone();
+        b.nw.set_deadline(deadline);
+        let path = b.path.clone();
+        let written = {
+            let Build { nw, copy, held, .. } = &mut *b;
+            copy.finish(&self.db, nw).and_then(|()| {
+                nw.set_deadline(None);
+                nw.finish_rebase(&path, closing, Some(held))
+            })
+        };
+        let renamed = b.nw.path() == path;
+        if !renamed {
+            // Not yet renamed: the archive is as it was.
+            self.build = Some(b);
+            self.build_abandon();
             return Err(written.err().unwrap_or_else(|| {
                 Error::Message(format!("{}: the rebase did not rename", path.display()))
             }));
         }
+        let Build {
+            mut nw,
+            started,
+            steps,
+            ..
+        } = *b;
         let copied_bytes = nw.end();
         let new_uuid = nw.header().file_uuid;
         nw.mark_synced_commits();
@@ -340,7 +498,9 @@ impl ArchiveMut {
                 Ok(RebaseRun {
                     live_bytes,
                     copied_bytes,
-                    took: started.elapsed(),
+                    took: call.elapsed(),
+                    steps,
+                    elapsed: started.elapsed(),
                 })
             }
             // The directory sync after the rename failed: the rename may
@@ -372,15 +532,19 @@ impl ArchiveMut {
         }
     }
 
-    /// §10.6's rebase while writing: when one of its triggers holds, rebase
-    /// with [`RebaseWhileWriting::budget`] as the deadline of the copy.
-    /// For a writer that owns the handle between its own commits (the
-    /// background [`Writer`](crate::writer::Writer)), called between
-    /// messages. Returns the trigger and what the rebase did, or `None` when
-    /// no trigger holds or a skipped rebase's wait has not passed.
+    /// §10.6's rebase while writing, one step per call. With no rebase in
+    /// progress, when one of its triggers holds, start one and run its
+    /// first step. With one in progress, run its next step, or its final
+    /// step once fewer than [`RebaseWhileWriting::step_bytes`] segment
+    /// bytes are left to copy. Each step's copy has
+    /// [`RebaseWhileWriting::budget`] as its deadline. For a writer that
+    /// owns the handle between its own commits (the background
+    /// [`Writer`](crate::writer::Writer)), called between messages. Returns
+    /// the trigger and the step's result, or `None` when nothing ran.
     ///
-    /// A failure before the rename is counted in `rebases_skipped` and
-    /// `last_rebase_skipped` and starts the wait before the next try:
+    /// A failure before the rename abandons the rebase, removes its file,
+    /// is counted in `rebases_skipped` and `last_rebase_skipped`, and
+    /// starts the wait before the next try:
     /// [`RebaseWhileWriting::retry_after`], doubled for each further skip
     /// in a row, up to [`RebaseWhileWriting::max_retry_after`]. A failure
     /// after the rename (the directory sync) is counted in `rebases` only,
@@ -388,34 +552,64 @@ impl ArchiveMut {
     /// committed content is unchanged either way.
     #[cfg_attr(not(feature = "write"), allow(dead_code))]
     pub(crate) fn rebase_while_writing_if_due(&mut self) -> Option<(&'static str, Result<()>)> {
-        if self
-            .writing_rebase
-            .retry_at
-            .is_some_and(|t| Instant::now() < t)
-        {
-            return None;
-        }
         let limits = self.writing_rebase.limits;
-        let trigger = {
-            let state = self.db.state.borrow();
-            let State::Writer(w) = &*state else {
-                return None;
-            };
-            let (apparent, live, can_punch) = w.rebase_inputs()?;
-            limits.trigger(apparent, live, can_punch)?
+        let trigger = match &self.build {
+            Some(b) => b.trigger.unwrap_or(Trigger::Apparent),
+            None => {
+                if self
+                    .writing_rebase
+                    .retry_at
+                    .is_some_and(|t| Instant::now() < t)
+                {
+                    return None;
+                }
+                let trigger = {
+                    let state = self.db.state.borrow();
+                    let State::Writer(w) = &*state else {
+                        return None;
+                    };
+                    let (apparent, live, can_punch) = w.rebase_inputs()?;
+                    limits.trigger(apparent, live, can_punch)?
+                };
+                trigger
+            }
         };
         let before = self.file_uuid();
-        let run = self.rebase_with(false, Some(Instant::now() + limits.budget));
+        let call = Instant::now();
+        let run = (|| {
+            if self.build.is_none() {
+                self.build_start(Some(trigger))?;
+            }
+            let backlog = self.build.as_ref().map_or(0, |b| b.backlog);
+            if backlog < limits.step_bytes {
+                self.build_finish(false, Some(Instant::now() + limits.budget))
+                    .map(Did::Ran)
+            } else {
+                self.build_step(limits.step_bytes, Instant::now() + limits.budget)
+                    .map(|p| Did::Step(p, call.elapsed()))
+            }
+        })();
         let outcome = match &run {
-            Ok(run) => {
+            Ok(Did::Step(p, took)) => format!(
+                ",\"rebase\":\"step\",\"rebase_trigger\":\"{}\",\"rebase_step_bytes\":{},\
+                 \"rebase_backlog_bytes\":{},\"rebase_ms\":{}",
+                trigger.name(),
+                p.copied,
+                p.backlog,
+                took.as_millis()
+            ),
+            Ok(Did::Ran(run)) => {
                 self.writing_rebase.ran();
                 format!(
                     ",\"rebase\":\"ran\",\"rebase_trigger\":\"{}\",\"rebase_live_bytes\":{},\
-                     \"rebase_copied_bytes\":{},\"rebase_ms\":{}",
+                     \"rebase_copied_bytes\":{},\"rebase_ms\":{},\"rebase_steps\":{},\
+                     \"rebase_elapsed_ms\":{}",
                     trigger.name(),
                     run.live_bytes,
                     run.copied_bytes,
-                    run.took.as_millis()
+                    run.took.as_millis(),
+                    run.steps,
+                    run.elapsed.as_millis()
                 )
             }
             Err(e) if self.file_uuid() != before => {
@@ -443,6 +637,20 @@ impl ArchiveMut {
         Some((trigger.name(), run.map(|_| ())))
     }
 
+    /// One call of the rebase while writing (FORMAT-v6.md §10.6) with
+    /// `limits`, as the background [`Writer`](crate::writer::Writer) makes
+    /// between messages: start a rebase when a trigger holds, or run the
+    /// next step or the final step of the one in progress. `None` when
+    /// nothing ran; otherwise the step's result. For tests that drive the
+    /// steps of an incremental rebase one at a time.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn rebase_while_writing_step(&mut self, limits: RebaseWhileWriting) -> Option<Result<()>> {
+        if self.writing_rebase.limits != limits {
+            self.set_rebase_while_writing(limits);
+        }
+        self.rebase_while_writing_if_due().map(|(_, r)| r)
+    }
+
     /// Set the thresholds of the rebase while writing (FORMAT-v6.md
     /// §10.6), in place of [`RebaseWhileWriting::default`].
     #[cfg_attr(not(feature = "write"), allow(dead_code))]
@@ -464,19 +672,24 @@ impl ArchiveMut {
         }
     }
 
-    /// Close: the rebase at close when its conditions hold (§10.6), then
-    /// an `Index`, `Closed` and a full sync (§4.4; no `Index` or `Closed`
-    /// when the handle opened a file ending in `Closed` and added no
-    /// record), then the close line of `DENDRO_SPACE_STATS`.
+    /// Close: the rebase at close (§10.6), then an `Index`, `Closed` and a
+    /// full sync (§4.4; no `Index` or `Closed` when the handle opened a
+    /// file ending in `Closed` and added no record), then the close line of
+    /// `DENDRO_SPACE_STATS`. An incremental rebase in progress is finished,
+    /// whatever the archive's size; otherwise a rebase runs when its
+    /// conditions at close hold and live bytes are at most
+    /// [`CloseLimits::max_live`].
     pub(super) fn close_with_rebase(&mut self) {
-        let due = matches!(&*self.db.state.borrow(), State::Writer(w) if w.rebase_due_at_close());
+        let building = self.build.is_some();
+        let due = building
+            || matches!(&*self.db.state.borrow(), State::Writer(w) if w.rebase_due_at_close());
         let mut outcome = String::from(",\"close\":true,\"rebase\":\"not due\"");
         if due {
             let before = self.file_uuid();
             let limits = self.close_limits;
             let live = self.live_bytes();
             let run = match live {
-                Ok(n) if n > limits.max_live => Err(Error::Message(format!(
+                Ok(n) if !building && n > limits.max_live => Err(Error::Message(format!(
                     "{n} live bytes, more than the {} the rebase at close copies",
                     limits.max_live
                 ))),
@@ -487,10 +700,13 @@ impl ArchiveMut {
                 Ok(run) => {
                     outcome = format!(
                         ",\"close\":true,\"rebase\":\"ran\",\"rebase_live_bytes\":{},\
-                         \"rebase_copied_bytes\":{},\"rebase_ms\":{}",
+                         \"rebase_copied_bytes\":{},\"rebase_ms\":{},\"rebase_steps\":{},\
+                         \"rebase_elapsed_ms\":{}",
                         run.live_bytes,
                         run.copied_bytes,
-                        run.took.as_millis()
+                        run.took.as_millis(),
+                        run.steps,
+                        run.elapsed.as_millis()
                     );
                 }
                 Err(e) if self.file_uuid() != before => {
@@ -511,6 +727,8 @@ impl ArchiveMut {
                 }
             }
         }
+        // A rebase that did not finish leaves nothing behind.
+        self.build_abandon();
         if let State::Writer(w) = &mut *self.db.state.borrow_mut() {
             let _ = w.close_in_place();
             w.write_stats_line(&outcome);
@@ -578,6 +796,7 @@ impl ArchiveMut {
             rebases: st.counts.rebases,
             rebases_skipped: st.counts.rebases_skipped,
             last_rebase_skipped: st.counts.last_rebase_skipped,
+            rebase_copy_bytes: self.build.as_ref().map(|b| b.nw.end()),
         })
     }
 }

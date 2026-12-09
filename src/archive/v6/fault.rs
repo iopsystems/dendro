@@ -106,6 +106,9 @@ mod imp {
         rebase_fault: Option<u64>,
         /// The fault armed by the rebase running now, if it has not fired.
         rebase_armed: Option<Fault>,
+        /// The calls left before the armed rebase fault, while an
+        /// incremental rebase is paused between its steps (§10.6).
+        rebase_paused: Option<u64>,
         /// The OS error every directory sync gets in place of its own
         /// result, as on a filesystem that refuses to sync a directory.
         dir_sync_errno: Option<i32>,
@@ -139,6 +142,7 @@ mod imp {
                 refuse_punches: false,
                 rebase_fault: None,
                 rebase_armed: None,
+                rebase_paused: None,
                 dir_sync_errno: None,
             })))
         }
@@ -161,6 +165,7 @@ mod imp {
                 s.rebase_fault = None;
             }
             s.rebase_armed = None;
+            s.rebase_paused = None;
             s.fault = fault;
         }
 
@@ -263,9 +268,41 @@ mod imp {
         /// the rebase takes it.
         pub(crate) fn rebase_ended(&self) {
             let mut s = self.0.lock().expect("fault state");
+            s.rebase_paused = None;
             let armed = s.rebase_armed.take();
             if armed.is_some() && !s.fired && s.fault == armed {
                 s.fault = None;
+            }
+        }
+
+        /// Called when an incremental rebase stops between two of its steps
+        /// (§10.6): the fault [`rebase_started`](Self::rebase_started) armed
+        /// is set aside, so the writer's own calls between the steps do not
+        /// take it, and [`rebase_resumed`](Self::rebase_resumed) arms it
+        /// again with the calls it had left.
+        pub(crate) fn rebase_paused(&self) {
+            let mut s = self.0.lock().expect("fault state");
+            let Some(Fault::Fail { at }) = s.rebase_armed else {
+                return;
+            };
+            if s.fired || s.fault != s.rebase_armed {
+                return;
+            }
+            let calls = s.calls.len() as u64;
+            s.rebase_paused = Some(at.saturating_sub(calls));
+            s.fault = None;
+        }
+
+        /// Called when an incremental rebase starts its next step: arms
+        /// again the fault [`rebase_paused`](Self::rebase_paused) set aside.
+        pub(crate) fn rebase_resumed(&self) {
+            let mut s = self.0.lock().expect("fault state");
+            if let Some(left) = s.rebase_paused.take() {
+                let fault = Fault::Fail {
+                    at: s.calls.len() as u64 + left,
+                };
+                s.fault = Some(fault);
+                s.rebase_armed = Some(fault);
             }
         }
 
@@ -341,6 +378,12 @@ mod imp {
 
         #[inline(always)]
         pub(crate) fn rebase_ended(&self) {}
+
+        #[inline(always)]
+        pub(crate) fn rebase_paused(&self) {}
+
+        #[inline(always)]
+        pub(crate) fn rebase_resumed(&self) {}
 
         #[inline(always)]
         pub(crate) fn synced_dir(&self, _path: &std::path::Path) {}

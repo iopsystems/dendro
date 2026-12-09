@@ -52,6 +52,9 @@ pub struct ArchiveMut {
     /// run (FORMAT-v6.md §10.6).
     #[cfg_attr(not(feature = "write"), allow(dead_code))]
     pub(super) writing_rebase: super::space::WritingRebase,
+    /// An incremental rebase in progress (FORMAT-v6.md §10.6): its new
+    /// file and what it has copied, between steps.
+    pub(super) build: Option<Box<super::space::Build>>,
     /// Committed records. See [`ArchiveMut::commits`].
     #[cfg(any(test, feature = "test-support"))]
     commits: std::cell::Cell<u64>,
@@ -101,6 +104,7 @@ impl ArchiveMut {
             db: Archive::from_state(what, State::Writer(Box::new(w))),
             close_limits: Default::default(),
             writing_rebase: Default::default(),
+            build: None,
             #[cfg(any(test, feature = "test-support"))]
             commits: std::cell::Cell::new(0),
         }

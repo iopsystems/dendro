@@ -293,6 +293,9 @@ fn readers_and_a_publisher_follow_rebases_while_writing() {
         uuids.len()
     );
     assert_eq!(sent, (1..=ts).collect::<Vec<_>>(), "each row shipped once");
+    // `space_stats` is a message, and a rebase step (the final one
+    // included) may run before the writer takes it: refresh both.
+    reader.refresh().unwrap();
     plain.refresh().unwrap();
     assert_eq!(plain.file_uuid(), reader.file_uuid());
     let mut seen: Vec<i64> = plain
