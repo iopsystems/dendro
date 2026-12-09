@@ -1379,7 +1379,7 @@ impl LogWriter {
             && self.durable
             && !self.index_at_close_only
             && !self.faults.no_extend()
-            && self.space.as_ref().is_some_and(|s| s.can_prealloc)
+            && self.space.is_some()
     }
 
     /// §10.1: after a record ending at `need` was written into a file whose
@@ -1724,12 +1724,15 @@ impl LogWriter {
         }
     }
 
-    /// Preallocate nothing from now on, as on a filesystem that refuses it.
+    /// Preallocate nothing and keep no zeros ahead of the log from now on,
+    /// so the file grows only by appends. A refused preallocation alone
+    /// does not stop the zeros (§10.1).
     #[cfg(test)]
     pub(crate) fn stop_preallocating(&mut self) {
         if let Some(sp) = &mut self.space {
             sp.can_prealloc = false;
         }
+        self.faults.set_no_extend(true);
     }
 
     /// Append an `Index` whose `LiveRecords` also lists `extra`, as §4.1's

@@ -387,6 +387,9 @@ pub(crate) fn preallocate(file: &File, faults: &Faults, offset: u64, len: u64) -
     if faults.check(FaultPoint::Allocate).is_err() {
         return SpaceCall::Failed;
     }
+    if faults.refuses_preallocation() {
+        return SpaceCall::Refused;
+    }
     preallocate_impl(file, offset, len)
 }
 

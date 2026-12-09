@@ -104,6 +104,9 @@ mod imp {
         /// Report every punch as refused, as on a filesystem without hole
         /// punching (§10.3).
         refuse_punches: bool,
+        /// Report every preallocation as refused, as on a filesystem
+        /// without `fallocate` or off Linux and macOS (§10.1).
+        refuse_preallocation: bool,
         /// Keep no zeros ahead of the log (§10.1), so the file ends at the
         /// log's end, as a writer whose extension failed leaves it.
         no_extend: bool,
@@ -156,6 +159,7 @@ mod imp {
                 on_lock: OnLock(None),
                 wall_ns: None,
                 refuse_punches: false,
+                refuse_preallocation: false,
                 no_extend: false,
                 len_salt: None,
                 fail_allocate: false,
@@ -259,6 +263,18 @@ mod imp {
         /// Whether punches are to be reported as refused.
         pub(crate) fn refuses_punches(&self) -> bool {
             self.0.lock().expect("fault state").refuse_punches
+        }
+
+        /// Report every preallocation from now on as refused (`false` goes
+        /// back to the filesystem's answer).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn set_refuse_preallocation(&self, refuse: bool) {
+            self.0.lock().expect("fault state").refuse_preallocation = refuse;
+        }
+
+        /// Whether preallocations are to be reported as refused.
+        pub(crate) fn refuses_preallocation(&self) -> bool {
+            self.0.lock().expect("fault state").refuse_preallocation
         }
 
         /// Keep no zeros ahead of the log from now on (`false` goes back to
@@ -431,6 +447,11 @@ mod imp {
 
         #[inline(always)]
         pub(crate) fn refuses_punches(&self) -> bool {
+            false
+        }
+
+        #[inline(always)]
+        pub(crate) fn refuses_preallocation(&self) -> bool {
             false
         }
 

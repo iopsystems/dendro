@@ -3213,6 +3213,40 @@ fn a_rebased_handle_extends_ahead_of_its_log() {
     );
 }
 
+// §8.4, §10.1: where preallocation is refused (a filesystem without
+// `fallocate`, or off Linux and macOS), the rebase's copy appends without
+// it, and once renamed over the path the handle keeps zeros ahead of its
+// log like any other.
+#[test]
+fn a_rebased_handle_extends_ahead_where_preallocation_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let faults = Faults::none();
+    faults.set_refuse_preallocation(true);
+    let w = one_stream(&path, faults.clone());
+    assert!(file_len(&path) > w.end(), "the first writer extends ahead");
+    let held = w.file_clone().unwrap();
+    let mut nw = LogWriter::create_rebase(&path, w.header(), faults.clone()).unwrap();
+    nw.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    let st = nw.space_report().unwrap().2.unwrap();
+    assert!(st.counts.preallocations_refused > 0, "{st:?}");
+    nw.finish_rebase(&path, false, Some(&held)).unwrap();
+    drop(w);
+    nw.commit(&[rows(1, 1, &[1])]).unwrap();
+    let len = file_len(&path);
+    assert!(len > nw.end(), "{len} {}", nw.end());
+    nw.commit(&[rows(1, 1, &[2])]).unwrap();
+    assert_eq!(file_len(&path), len);
+}
+
 /// What a killed writer can leave after its log, in the zeros it kept
 /// ahead of it (§2.4, §10.1).
 #[derive(Debug, Clone, Copy)]
