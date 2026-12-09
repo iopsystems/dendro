@@ -482,6 +482,10 @@ pub struct SpaceStats {
     pub rebases_skipped: u64,
     /// Why the last skipped rebase did not finish.
     pub last_rebase_skipped: Option<String>,
+    /// While an incremental rebase is in progress (FORMAT-v6.md §10.6),
+    /// the length of `<path>.dendro-rebase` so far: the disk the rebase
+    /// holds besides the archive. `None` when none is in progress.
+    pub rebase_copy_bytes: Option<u64>,
 }
 
 /// The archive file's size in pages. See [`Archive::page_stats`].

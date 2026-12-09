@@ -1,11 +1,14 @@
 //! Dense copies of a view: `snapshot_into` and `serialize` (FORMAT-v6.md
 //! §11.2). The copy holds the view's content in commits of at most 64 MiB
 //! of blobs each, live rows and caller rows before segments, then an
-//! `Index` and `Closed`.
+//! `Index` and `Closed`. Also the incremental copy a rebase builds over
+//! several steps (§10.6), [`Incremental`].
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::super::v6::catalog::Catalog;
+use super::super::v6::catalog::{Catalog, Document, Segment, Source, Stream};
+use super::super::v6::codec::Ref;
 use super::super::v6::fault::Faults;
 use super::super::v6::ops::{AddSource, Op, PutDocument, SegmentOp, WalRowOp};
 use super::super::v6::writer::LogWriter;
@@ -57,54 +60,161 @@ pub(super) fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
             bytes: 0,
         };
         for (&sid, s) in &catalog.sources {
-            b.push(
-                Op::AddSource(AddSource {
-                    source_id: sid,
-                    uuid: s.uuid.clone(),
-                    origin: s.origin.clone(),
-                    labels: s.labels.clone(),
-                    metadata: s.metadata.clone(),
-                    clock_anchor_wall_ns: s.clock_anchor_wall_ns,
-                    complete: s.complete,
-                    heartbeat: s.heartbeat,
-                    heartbeat_interval_ns: s.heartbeat_interval_ns,
-                }),
-                0,
-            )?;
+            b.push(add_source(sid, s), 0)?;
             for (&stid, st) in &s.streams {
-                b.push(
-                    Op::DefineStream {
-                        source_id: sid,
-                        stream_id: stid,
-                        name: st.name.clone(),
-                    },
-                    0,
-                )?;
+                b.push(define_stream(sid, stid, st), 0)?;
             }
-            for (&ts, &offset_ns) in &s.clock_offsets {
-                b.push(
-                    Op::ClockOffset {
-                        source_id: sid,
-                        ts,
-                        offset_ns,
-                    },
-                    0,
-                )?;
-            }
-            for ((bsid, kind, name), &ts) in &catalog.bounds {
-                if *bsid == sid {
-                    b.push(
-                        Op::Bound {
-                            source_id: sid,
-                            kind: *kind,
-                            name: name.clone(),
-                            ts,
-                        },
-                        0,
-                    )?;
+            source_state(db, &catalog, sid, s, &mut b, None)?;
+        }
+        // Segments after every source's live rows and caller rows (§11.2):
+        // a seal followed by an index can punch tick records under a live
+        // archive within seconds, segments only retention and compaction
+        // punch. A segment's `last_ts` is below every live row of its
+        // stream, so committing it after them retires none.
+        for (&sid, s) in &catalog.sources {
+            for (&stid, st) in &s.streams {
+                for (&seq, g) in &st.segments {
+                    let (op, n) = segment_op(db, sid, stid, seq, g)?;
+                    b.push(op, n)?;
                 }
             }
-            for (&stid, st) in &s.streams {
+        }
+        for (i, d) in catalog.documents.iter().enumerate() {
+            let (op, n) = document_op(db, i, d)?;
+            b.push(op, n)?;
+        }
+        b.flush()
+    })
+}
+
+fn add_source(sid: u32, s: &Source) -> Op<Vec<u8>> {
+    Op::AddSource(AddSource {
+        source_id: sid,
+        uuid: s.uuid.clone(),
+        origin: s.origin.clone(),
+        labels: s.labels.clone(),
+        metadata: s.metadata.clone(),
+        clock_anchor_wall_ns: s.clock_anchor_wall_ns,
+        complete: s.complete,
+        heartbeat: s.heartbeat,
+        heartbeat_interval_ns: s.heartbeat_interval_ns,
+    })
+}
+
+fn define_stream(sid: u32, stid: u32, st: &Stream) -> Op<Vec<u8>> {
+    Op::DefineStream {
+        source_id: sid,
+        stream_id: stid,
+        name: st.name.clone(),
+    }
+}
+
+/// The `Segment` op restating segment `seq` of stream `stid` of source
+/// `sid`, with its blobs read from `db`, and its blob bytes.
+fn segment_op(
+    db: &Archive,
+    sid: u32,
+    stid: u32,
+    seq: u64,
+    g: &Segment,
+) -> Result<(Op<Vec<u8>>, usize)> {
+    let seg = |c: &Catalog| {
+        c.sources
+            .get(&sid)
+            .and_then(|s| s.streams.get(&stid))
+            .and_then(|st| st.segments.get(&seq))
+            .cloned()
+    };
+    let data = db.blob_at(g.data, |c| seg(c).map(|g| g.data))?;
+    let index = match g.index {
+        Some(r) => Some(db.blob_at(r, |c| seg(c).and_then(|g| g.index))?),
+        None => None,
+    };
+    let n = data.len() + index.as_ref().map_or(0, Vec::len);
+    Ok((
+        Op::Segment(SegmentOp {
+            source_id: sid,
+            stream_id: stid,
+            seq,
+            rows: g.rows,
+            first_ts: g.first_ts,
+            last_ts: g.last_ts,
+            dropped_leading: g.dropped_leading,
+            data,
+            index,
+        }),
+        n,
+    ))
+}
+
+/// The `PutDocument` op restating document revision `i` (0-based).
+fn document_op(db: &Archive, i: usize, d: &Document) -> Result<(Op<Vec<u8>>, usize)> {
+    let content = match &d.content {
+        Some((schema, body)) => Some((
+            schema.clone(),
+            db.blob_at(*body, |c| {
+                c.documents
+                    .get(i)
+                    .and_then(|d| d.content.as_ref().map(|x| x.1))
+            })?,
+        )),
+        None => None,
+    };
+    let n = content.as_ref().map_or(0, |c| c.1.len());
+    Ok((
+        Op::PutDocument(PutDocument {
+            uuid: d.uuid.clone(),
+            kind: d.kind.clone(),
+            name: d.name.clone(),
+            content,
+            created_wall_ns: d.created_wall_ns,
+            supersedes: d.supersedes.clone(),
+        }),
+        n,
+    ))
+}
+
+/// A source's clock observations, bounds, liveness floors, live rows and
+/// caller rows. `floors` is the floor each stream of the copy has now,
+/// for a copy whose segments are already written (the incremental
+/// rebase): a floor below the archive's is raised with `RetireRows`, one
+/// above it set with `ResetStream`. `None` is the dense copy, which writes
+/// segments after this and so only needs `RetireRows` for a floor above
+/// the newest segment.
+fn source_state(
+    db: &Archive,
+    catalog: &Catalog,
+    sid: u32,
+    s: &Source,
+    b: &mut Batcher<'_>,
+    floors: Option<&BTreeMap<u32, Option<i64>>>,
+) -> Result<()> {
+    for (&ts, &offset_ns) in &s.clock_offsets {
+        b.push(
+            Op::ClockOffset {
+                source_id: sid,
+                ts,
+                offset_ns,
+            },
+            0,
+        )?;
+    }
+    for ((bsid, kind, name), &ts) in &catalog.bounds {
+        if *bsid == sid {
+            b.push(
+                Op::Bound {
+                    source_id: sid,
+                    kind: *kind,
+                    name: name.clone(),
+                    ts,
+                },
+                0,
+            )?;
+        }
+    }
+    for (&stid, st) in &s.streams {
+        match floors {
+            None => {
                 let newest = st.segments.values().map(|g| g.last_ts).max();
                 if let Some(f) = st.wal_floor {
                     if newest.is_none_or(|n| f > n) {
@@ -118,120 +228,451 @@ pub(super) fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
                         )?;
                     }
                 }
-                let mut rows = Vec::with_capacity(st.live.len());
-                let mut n = 0;
-                for (&ts, r) in &st.live {
-                    let row = db.blob_at(r.row, |c| {
-                        c.sources
-                            .get(&sid)
-                            .and_then(|s| s.streams.get(&stid))
-                            .and_then(|st| st.live.get(&ts))
-                            .map(|r| r.row)
-                    })?;
-                    n += row.len();
-                    rows.push(WalRowOp {
-                        stream_id: stid,
-                        ts,
-                        wall_offset: r.wall_offset,
-                        row,
-                    });
-                }
-                if !rows.is_empty() {
-                    b.push(
-                        Op::WalRows {
-                            source_id: sid,
-                            rows,
-                        },
-                        n,
-                    )?;
-                }
             }
-            for name in s.caller.keys() {
-                let refs = db.caller_rows_of(i64::from(sid), name, i64::MIN, i64::MAX)?;
-                let mut rows = Vec::with_capacity(refs.len());
-                let mut n = 0;
-                for (ts, r) in refs {
-                    let blob = db.caller_blob(i64::from(sid), name, ts, r)?;
-                    n += blob.len();
-                    rows.push((ts, blob));
-                }
-                if !rows.is_empty() {
-                    b.push(
-                        Op::CallerRows {
-                            source_id: sid,
-                            name: name.clone(),
-                            rows,
-                        },
-                        n,
-                    )?;
-                }
-            }
-        }
-        // Segments after every source's live rows and caller rows (§11.2):
-        // a seal followed by an index can punch tick records under a live
-        // archive within seconds, segments only retention and compaction
-        // punch. A segment's `last_ts` is below every live row of its
-        // stream, so committing it after them retires none.
-        for (&sid, s) in &catalog.sources {
-            for (&stid, st) in &s.streams {
-                for (&seq, g) in &st.segments {
-                    let seg = |c: &Catalog| {
-                        c.sources
-                            .get(&sid)
-                            .and_then(|s| s.streams.get(&stid))
-                            .and_then(|st| st.segments.get(&seq))
-                            .cloned()
-                    };
-                    let data = db.blob_at(g.data, |c| seg(c).map(|g| g.data))?;
-                    let index = match g.index {
-                        Some(r) => Some(db.blob_at(r, |c| seg(c).and_then(|g| g.index))?),
-                        None => None,
-                    };
-                    let n = data.len() + index.as_ref().map_or(0, Vec::len);
-                    b.push(
-                        Op::Segment(SegmentOp {
+            Some(floors) => {
+                let have = floors.get(&stid).copied().flatten();
+                if have != st.wal_floor {
+                    // `None` orders below every floor.
+                    let op = match st.wal_floor {
+                        Some(f) if have < Some(f) => Op::RetireRows {
                             source_id: sid,
                             stream_id: stid,
-                            seq,
-                            rows: g.rows,
-                            first_ts: g.first_ts,
-                            last_ts: g.last_ts,
-                            dropped_leading: g.dropped_leading,
-                            data,
-                            index,
-                        }),
-                        n,
-                    )?;
+                            through_ts: f,
+                        },
+                        floor => Op::ResetStream {
+                            source_id: sid,
+                            stream_id: stid,
+                            floor,
+                        },
+                    };
+                    b.push(op, 0)?;
                 }
             }
         }
-        for (i, d) in catalog.documents.iter().enumerate() {
-            let content = match &d.content {
-                Some((schema, body)) => Some((
-                    schema.clone(),
-                    db.blob_at(*body, |c| {
-                        c.documents
-                            .get(i)
-                            .and_then(|d| d.content.as_ref().map(|x| x.1))
-                    })?,
-                )),
-                None => None,
-            };
-            let n = content.as_ref().map_or(0, |c| c.1.len());
+        let mut rows = Vec::with_capacity(st.live.len());
+        let mut n = 0;
+        for (&ts, r) in &st.live {
+            let row = db.blob_at(r.row, |c| {
+                c.sources
+                    .get(&sid)
+                    .and_then(|s| s.streams.get(&stid))
+                    .and_then(|st| st.live.get(&ts))
+                    .map(|r| r.row)
+            })?;
+            n += row.len();
+            rows.push(WalRowOp {
+                stream_id: stid,
+                ts,
+                wall_offset: r.wall_offset,
+                row,
+            });
+        }
+        if !rows.is_empty() {
             b.push(
-                Op::PutDocument(PutDocument {
-                    uuid: d.uuid.clone(),
-                    kind: d.kind.clone(),
-                    name: d.name.clone(),
-                    content,
-                    created_wall_ns: d.created_wall_ns,
-                    supersedes: d.supersedes.clone(),
-                }),
+                Op::WalRows {
+                    source_id: sid,
+                    rows,
+                },
                 n,
             )?;
         }
-        b.flush()
-    })
+    }
+    for name in s.caller.keys() {
+        let refs = db.caller_rows_of(i64::from(sid), name, i64::MIN, i64::MAX)?;
+        let mut rows = Vec::with_capacity(refs.len());
+        let mut n = 0;
+        for (ts, r) in refs {
+            let blob = db.caller_blob(i64::from(sid), name, ts, r)?;
+            n += blob.len();
+            rows.push((ts, blob));
+        }
+        if !rows.is_empty() {
+            b.push(
+                Op::CallerRows {
+                    source_id: sid,
+                    name: name.clone(),
+                    rows,
+                },
+                n,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The incremental rebase's copy (FORMAT-v6.md §10.6): the archive's
+/// content written into a new file over several steps, between which the
+/// archive takes other commits.
+///
+/// Every [`step`](Self::step) brings the copy's sources, streams, segments
+/// and documents up to the archive's, writing at most a given number of
+/// segment bytes; segments the archive has dropped since they were copied
+/// are dropped from the copy. Sealed segments and documents do not change
+/// once written, so what a step copied stays right. [`finish`](Self::finish)
+/// does the same with no limit, then restates what can change in place:
+/// segment indexes, each source's identity, origin, heartbeat and
+/// completeness, liveness floors, clock observations, bounds, live rows and
+/// caller rows. Then it checks the copy's catalog against the archive's.
+#[derive(Debug, Default)]
+pub(super) struct Incremental {
+    /// The segments copied, by `(source, stream, seq)`, with the archive's
+    /// references to their data and index when they were copied.
+    copied: BTreeMap<(u32, u32, u64), (Ref, Option<Ref>)>,
+    /// The archive's documents copied: the first this many.
+    docs: usize,
+}
+
+/// What one step of an [`Incremental`] copy did.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Progress {
+    /// Segment blob bytes this step copied.
+    pub(super) copied: u64,
+    /// Segment blob bytes the archive holds that the copy does not yet.
+    pub(super) backlog: u64,
+}
+
+impl Incremental {
+    /// One step: bring sources, streams and documents up to date, drop the
+    /// segments the archive has dropped, and copy segments in `seq` order
+    /// per stream until `limit` bytes of segment blobs are copied. A step
+    /// copies at least one segment when there is one to copy, so a segment
+    /// larger than `limit` is still copied.
+    pub(super) fn step(&mut self, db: &Archive, w: &mut LogWriter, limit: u64) -> Result<Progress> {
+        db.read_snapshot(|db| {
+            let catalog: Catalog = db.state.borrow().catalog().clone();
+            self.step_in(db, &catalog, w, limit)
+        })
+    }
+
+    fn step_in(
+        &mut self,
+        db: &Archive,
+        catalog: &Catalog,
+        w: &mut LogWriter,
+        limit: u64,
+    ) -> Result<Progress> {
+        let mut structure = Vec::new();
+        {
+            let have = w.catalog();
+            if have.file_uuid == catalog.file_uuid {
+                return Err(Error::Message("a rebase copies into a new file".into()));
+            }
+            for (&sid, s) in &catalog.sources {
+                match have.sources.get(&sid) {
+                    None => {
+                        structure.push(add_source(sid, s));
+                        for (&stid, st) in &s.streams {
+                            structure.push(define_stream(sid, stid, st));
+                        }
+                    }
+                    Some(h) => {
+                        for (&stid, st) in &s.streams {
+                            if !h.streams.contains_key(&stid) {
+                                structure.push(define_stream(sid, stid, st));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Segments the archive no longer holds, or holds with other data
+        // (dropped and sealed again at the same `seq`).
+        let mut drops: BTreeMap<u32, Vec<(u32, u64)>> = BTreeMap::new();
+        self.copied.retain(|&(sid, stid, seq), (data, _)| {
+            let same = catalog
+                .sources
+                .get(&sid)
+                .and_then(|s| s.streams.get(&stid))
+                .and_then(|st| st.segments.get(&seq))
+                .is_some_and(|g| g.data == *data);
+            if !same {
+                drops.entry(sid).or_default().push((stid, seq));
+            }
+            same
+        });
+        let mut b = Batcher {
+            w,
+            ops: Vec::new(),
+            bytes: 0,
+        };
+        for op in structure {
+            b.push(op, 0)?;
+        }
+        for (source_id, segments) in drops {
+            b.push(
+                Op::DropSegments {
+                    source_id,
+                    segments,
+                },
+                0,
+            )?;
+        }
+        let mut p = Progress::default();
+        for (&sid, s) in &catalog.sources {
+            for (&stid, st) in &s.streams {
+                for (&seq, g) in &st.segments {
+                    if self.copied.contains_key(&(sid, stid, seq)) {
+                        continue;
+                    }
+                    let n = u64::from(g.data.len) + g.index.map_or(0, |r| u64::from(r.len));
+                    if p.copied >= limit {
+                        p.backlog += n;
+                        continue;
+                    }
+                    let (op, _) = segment_op(db, sid, stid, seq, g)?;
+                    b.push(op, n as usize)?;
+                    self.copied.insert((sid, stid, seq), (g.data, g.index));
+                    p.copied += n;
+                }
+            }
+        }
+        for (i, d) in catalog.documents.iter().enumerate().skip(self.docs) {
+            let (op, n) = document_op(db, i, d)?;
+            b.push(op, n)?;
+        }
+        self.docs = catalog.documents.len();
+        b.flush()?;
+        Ok(p)
+    }
+
+    /// The final step: [`step`](Self::step) with no limit, then what can
+    /// change in place, then a check that the copy's catalog holds what
+    /// the archive's does. Its work is what changed since the last step:
+    /// segments sealed or dropped, segment indexes replaced, live rows,
+    /// state, clock observations, bounds and caller rows.
+    pub(super) fn finish(&mut self, db: &Archive, w: &mut LogWriter) -> Result<()> {
+        db.read_snapshot(|db| {
+            let catalog: Catalog = db.state.borrow().catalog().clone();
+            self.step_in(db, &catalog, w, u64::MAX)?;
+            let mut ops = Vec::new();
+            let mut floors: BTreeMap<u32, BTreeMap<u32, Option<i64>>> = BTreeMap::new();
+            {
+                let have = w.catalog();
+                for (&sid, s) in &catalog.sources {
+                    let h = have
+                        .sources
+                        .get(&sid)
+                        .ok_or_else(|| Error::Message(format!("source {sid} was not copied")))?;
+                    restate_source(sid, s, h, &mut ops)?;
+                    floors.insert(
+                        sid,
+                        h.streams
+                            .iter()
+                            .map(|(&stid, st)| (stid, st.wal_floor))
+                            .collect(),
+                    );
+                }
+            }
+            let mut b = Batcher {
+                w,
+                ops: Vec::new(),
+                bytes: 0,
+            };
+            for op in ops {
+                b.push(op, 0)?;
+            }
+            for (&(sid, stid, seq), (_, index)) in &mut self.copied {
+                let g = catalog
+                    .sources
+                    .get(&sid)
+                    .and_then(|s| s.streams.get(&stid))
+                    .and_then(|st| st.segments.get(&seq))
+                    .ok_or_else(|| Error::Message(format!("segment {seq} was not dropped")))?;
+                if g.index != *index {
+                    let blob = match g.index {
+                        Some(r) => Some(db.blob_at(r, |c| {
+                            c.sources
+                                .get(&sid)
+                                .and_then(|s| s.streams.get(&stid))
+                                .and_then(|st| st.segments.get(&seq))
+                                .and_then(|g| g.index)
+                        })?),
+                        None => None,
+                    };
+                    let n = blob.as_ref().map_or(0, Vec::len);
+                    b.push(
+                        Op::SegmentIndex {
+                            source_id: sid,
+                            stream_id: stid,
+                            seq,
+                            index: blob,
+                        },
+                        n,
+                    )?;
+                    *index = g.index;
+                }
+            }
+            for (&sid, s) in &catalog.sources {
+                source_state(db, &catalog, sid, s, &mut b, floors.get(&sid))?;
+            }
+            b.flush()?;
+            same_content(&catalog, w.catalog())
+        })
+    }
+}
+
+/// The ops that make the copy's source `h` state what the archive's `s`
+/// does: identity, origin, heartbeat interval, heartbeat and completeness.
+/// What no op can restate (an origin, interval or heartbeat removed, the
+/// clock anchor) is an error, and the rebase is not renamed.
+fn restate_source(sid: u32, s: &Source, h: &Source, ops: &mut Vec<Op<Vec<u8>>>) -> Result<()> {
+    let cannot = |what: &str| {
+        Err(Error::Message(format!(
+            "source {sid}'s {what} changed in a way the copy cannot restate"
+        )))
+    };
+    if s.clock_anchor_wall_ns != h.clock_anchor_wall_ns {
+        return cannot("clock anchor");
+    }
+    if s.labels != h.labels || s.metadata != h.metadata {
+        ops.push(Op::SetIdentity {
+            source_id: sid,
+            labels: s.labels.clone(),
+            metadata: s.metadata.clone(),
+        });
+    }
+    if s.origin != h.origin {
+        match &s.origin {
+            Some(o) => ops.push(Op::SetOrigin {
+                source_id: sid,
+                origin: o.clone(),
+            }),
+            None => return cannot("origin"),
+        }
+    }
+    if s.heartbeat_interval_ns != h.heartbeat_interval_ns {
+        match s.heartbeat_interval_ns {
+            Some(i) => ops.push(Op::SetHeartbeatInterval {
+                source_id: sid,
+                interval_ns: i,
+            }),
+            None => return cannot("heartbeat interval"),
+        }
+    }
+    if s.heartbeat != h.heartbeat {
+        match s.heartbeat {
+            Some(beat) => ops.push(Op::Beat {
+                beats: vec![(sid, beat)],
+            }),
+            None => return cannot("heartbeat"),
+        }
+    }
+    if s.complete != h.complete {
+        ops.push(Op::SetComplete {
+            source_id: sid,
+            complete: s.complete,
+        });
+    }
+    Ok(())
+}
+
+/// Whether `copy`, the catalog an incremental rebase built, holds the
+/// content of `archive`'s: the same sources and their state, streams,
+/// liveness floors, segments, live rows, clock observations, bounds,
+/// caller-row names and documents, compared by blob length and CRC rather
+/// than by offset. An error names the first difference.
+fn same_content(archive: &Catalog, copy: &Catalog) -> Result<()> {
+    let differ = |what: String| {
+        Err(Error::Message(format!(
+            "the rebase's copy differs from the archive: {what}"
+        )))
+    };
+    let blob = |r: &Ref| (r.len, r.crc);
+    if archive.next_source_id != copy.next_source_id {
+        return differ("the next source id".into());
+    }
+    if archive.sources.len() != copy.sources.len() {
+        return differ("the number of sources".into());
+    }
+    for ((&sid, a), (&cid, c)) in archive.sources.iter().zip(&copy.sources) {
+        if sid != cid {
+            return differ(format!("source {sid}"));
+        }
+        if (
+            &a.uuid,
+            &a.origin,
+            &a.labels,
+            &a.metadata,
+            a.clock_anchor_wall_ns,
+            a.complete,
+            a.heartbeat,
+            a.heartbeat_interval_ns,
+            &a.clock_offsets,
+        ) != (
+            &c.uuid,
+            &c.origin,
+            &c.labels,
+            &c.metadata,
+            c.clock_anchor_wall_ns,
+            c.complete,
+            c.heartbeat,
+            c.heartbeat_interval_ns,
+            &c.clock_offsets,
+        ) {
+            return differ(format!("source {sid}'s state"));
+        }
+        if !a.caller.keys().eq(c.caller.keys()) {
+            return differ(format!("source {sid}'s caller-row names"));
+        }
+        if a.streams.len() != c.streams.len() {
+            return differ(format!("source {sid}'s streams"));
+        }
+        for ((&stid, x), (&ctid, y)) in a.streams.iter().zip(&c.streams) {
+            if stid != ctid || x.name != y.name || x.wal_floor != y.wal_floor {
+                return differ(format!("stream {stid} of source {sid}"));
+            }
+            let segs = |st: &Stream| -> Vec<_> {
+                st.segments
+                    .iter()
+                    .map(|(&seq, g)| {
+                        (
+                            seq,
+                            g.rows,
+                            g.first_ts,
+                            g.last_ts,
+                            g.dropped_leading,
+                            blob(&g.data),
+                            g.index.as_ref().map(blob),
+                        )
+                    })
+                    .collect()
+            };
+            if segs(x) != segs(y) {
+                return differ(format!("the segments of stream {stid} of source {sid}"));
+            }
+            let live = |st: &Stream| -> Vec<_> {
+                st.live
+                    .iter()
+                    .map(|(&ts, r)| (ts, r.wall_offset, blob(&r.row)))
+                    .collect()
+            };
+            if live(x) != live(y) {
+                return differ(format!("the live rows of stream {stid} of source {sid}"));
+            }
+        }
+    }
+    if archive.bounds != copy.bounds {
+        return differ("the bounds".into());
+    }
+    let docs = |c: &Catalog| -> Vec<_> {
+        c.documents
+            .iter()
+            .map(|d| {
+                (
+                    d.uuid.clone(),
+                    d.kind.clone(),
+                    d.name.clone(),
+                    d.content.as_ref().map(|(s, r)| (s.clone(), blob(r))),
+                    d.created_wall_ns,
+                    d.supersedes.clone(),
+                )
+            })
+            .collect()
+    };
+    if docs(archive) != docs(copy) {
+        return differ("the documents".into());
+    }
+    Ok(())
 }
 
 /// Retry `f` while a blob it needs is evicted under it.
