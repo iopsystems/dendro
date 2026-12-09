@@ -159,6 +159,33 @@ def main():
     q = by.get("Q2", [])
     for s in sorted({r["set"] for r in q}):
         res += report(f"Q2 set={s}", [r for r in q if r["set"] == s], "ms")
+    # R5, reported: medians over trials, per cache state.
+    r5 = by.get("R5", [])
+    for cold in sorted({r["cold"] for r in r5}):
+        rs = [r for r in r5 if r["cold"] == cold]
+        med = lambda k: statistics.median(float(r[k]) for r in rs)
+        print(
+            f"R5 cold={cold} n={len(rs)} open_convert_s={med('open_convert_s'):.3f} "
+            f"inplace_s={med('inplace_s'):.3f} open_mbps={med('open_mbps'):.1f} "
+            f"inplace_mbps={med('inplace_mbps'):.1f} src_bytes={rs[0]['src_bytes']} "
+            f"converted_alloc={rs[0]['converted_alloc']}"
+        )
+    # Correctness 1 and 2, and S1 on I4.
+    for r in by.get("equiv", []):
+        print(f"correctness 1: {r['a']} vs {r['b']} lines={r['lines_a']}/{r['lines_b']} equal={r['equal']}")
+    for r in by.get("answers", []):
+        print(f"correctness 2: queries={r['queries']} equal={r['equal']}")
+    s1 = {r["arm"]: r for r in by.get("S1", [])}
+    if "v6c" in s1:
+        v5 = [int(s1[a]["alloc"]) for a in sorted(s1) if a.startswith("v5")]
+        ref = statistics.median(v5)
+        c = s1["v6c"]
+        alloc, app = int(c["alloc"]), int(c["apparent"])
+        print(
+            f"S1 (I4) v6c alloc={alloc} apparent={app} v5={v5} ref={ref:.0f} "
+            f"alloc {'PASS' if alloc <= ref else 'FAIL'}; apparent-allocated={app - alloc} "
+            f"{'PASS' if app - alloc <= 4096 else 'FAIL'} (one block, 4096)"
+        )
     fails = [r for r in res if not r[3]]
     pfails = len({(r[0], r[1]) for r in res if not r[4]})
     print(f"\ncomparisons={len(res)} fails={len(fails)} placebo_fails={pfails}")
