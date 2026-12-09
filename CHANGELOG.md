@@ -67,9 +67,6 @@ cannot reach a failed release any other way.
   and retry waits of the rebase while writing, `Faults::refuse_punches`,
   which reports every punch as refused, and `Faults::fail_in_next_rebase`,
   which fails a call of the next rebase.
-- `Error::DroppedTicks { source_id, count }`, returned by
-  `SourceWriter::sync` for ticks of its source dropped after their commit
-  failed. `Error::is_retryable` is false for it.
 
 ### Changed
 
@@ -83,7 +80,8 @@ cannot reach a failed release any other way.
   way moved it back in history. The refusal of a restored copy with a
   generation at most the reader's applied only to a copy renamed over the
   path. A copy of the reader's own file, with its `file_uuid` and
-  generation, is still read as that file.
+  generation, is still read as that file. `Error::is_retryable` is true
+  for this `Evicted`, but refreshing the same handle returns it again.
 - `SourceWriter::sync` returns the new `Error::DroppedTicks { source_id,
   count }` when a tick of its source sent before the call was dropped
   since the previous `sync` on that handle, or since the handle was created
@@ -95,7 +93,7 @@ cannot reach a failed release any other way.
   caller-row floor reads still stop the writer. `SourceWriter::finalize`
   does not report it. The replication `Subscriber`'s `sync` and `finish`
   report it, as an `Error::Message` naming the source, only for a resumed
-  subscriber, as before.
+  subscriber, as before. `Error::is_retryable` is false for it.
 
 ### Fixed
 
@@ -103,7 +101,9 @@ cannot reach a failed release any other way.
   on every open instead of reusing the cached copy: SQLite running as root
   calls `fchown` on the `-wal` it opens, which changes its ctime, and the
   cache key held the `-wal`'s ctime. The key no longer holds a
-  sidecar's ctime. Present in 0.9.0-alpha.1.
+  sidecar's ctime, so a `-wal` rewritten in place with the same size,
+  first 32 bytes and mtime is no longer detected (FORMAT-v6.md §14.3).
+  Present in 0.9.0-alpha.1.
 - A synced view (the one `ArchivePublisher` reads) whose open framed a
   commit that the writer then truncated after its sync failed returned
   the non-retryable `Error::Message("failed to read ...: failed to fill
