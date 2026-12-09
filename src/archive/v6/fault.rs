@@ -320,6 +320,18 @@ mod imp {
             self.0.lock().expect("fault state").volume_full = full;
         }
 
+        /// Whether the volume is modelled as full (`volume_full`).
+        pub(crate) fn volume_full(&self) -> bool {
+            self.0.lock().expect("fault state").volume_full
+        }
+
+        /// Called after a punch freed a block, which ends a full volume.
+        /// A punch of a range that was already a hole frees nothing and
+        /// does not call this.
+        pub(crate) fn freed_block(&self) {
+            self.0.lock().expect("fault state").volume_full = false;
+        }
+
         /// Fail the `n`th counted call of the next rebase (1 is its first).
         pub(crate) fn fail_in_next_rebase(&self, n: u64) {
             self.0.lock().expect("fault state").rebase_fault = Some(n);
@@ -369,9 +381,6 @@ mod imp {
                 || (s.volume_full && matches!(point, FaultPoint::Allocate | FaultPoint::Resize))
             {
                 return Err(injected(point));
-            }
-            if point == FaultPoint::Punch {
-                s.volume_full = false;
             }
             if !point.counted() {
                 return Ok(Allow::All);
@@ -425,6 +434,14 @@ mod imp {
 
         #[inline(always)]
         pub(crate) fn locked(&self) {}
+
+        #[inline(always)]
+        pub(crate) fn volume_full(&self) -> bool {
+            false
+        }
+
+        #[inline(always)]
+        pub(crate) fn freed_block(&self) {}
 
         #[inline(always)]
         pub(crate) fn rebase_started(&self) {}

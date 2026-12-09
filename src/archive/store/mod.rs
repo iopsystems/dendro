@@ -2275,10 +2275,15 @@ mod tests {
     /// FORMAT-v6.md §10.1, §10.3: on a full volume the writer cannot write
     /// the zeros that move the length after an index, but each index still
     /// moves it, so the punch after it runs and retention frees space. Two
-    /// models of a full volume: every zero write fails and a growth of the
-    /// length succeeds (it allocates no data block); or both fail until a
-    /// punch frees a block, as measured on APFS, where the writer first
-    /// punches the zeros after its log.
+    /// models of a full volume:
+    /// - every zero write fails and a growth of the length succeeds (it
+    ///   allocates no data block);
+    /// - as measured on APFS: until a punch frees a block, every zero write,
+    ///   growth of the length, and write over a hole or past the end fails,
+    ///   so the writer first punches a block of the zeros after its log.
+    ///   The volume is filled again after each round's punches, so every
+    ///   round after the first writes its records and index, and punches,
+    ///   after an earlier round already punched zeros after the log.
     #[cfg(unix)]
     #[test]
     fn retention_frees_space_when_the_zeros_cannot_be_written() {
@@ -2297,6 +2302,7 @@ mod tests {
             let mut ts = 0i64;
             for round in 0..4 {
                 if apfs {
+                    // Full, or full again after the last round's punches.
                     faults.set_volume_full(true);
                 }
                 for _ in 0..8 {

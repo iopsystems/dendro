@@ -23,7 +23,15 @@ pub(crate) enum Durability {
 
 /// Write all of `buf` at `offset`.
 pub(crate) fn write_at(file: &File, faults: &Faults, buf: &[u8], offset: u64) -> io::Result<()> {
-    match faults.check(FaultPoint::Write)? {
+    let allow = faults.check(FaultPoint::Write)?;
+    // The fault model of a full volume: a write that needs a new block (one
+    // over a hole, or past the end of file) fails as on APFS.
+    if faults.volume_full()
+        && hole_from(file, offset).is_some_and(|h| h < offset + buf.len() as u64)
+    {
+        return Err(injected(FaultPoint::Write));
+    }
+    match allow {
         Allow::All => write_all_at(file, buf, offset),
         Allow::Short(n) => {
             write_all_at(file, &buf[..n.min(buf.len())], offset)?;
@@ -437,7 +445,14 @@ pub(crate) fn punch(file: &File, faults: &Faults, offset: u64, len: u64) -> Spac
     if faults.refuses_punches() {
         return SpaceCall::Refused;
     }
-    punch_impl(file, offset, len)
+    // The fault model of a full volume ends only when the punch frees a
+    // block: when the range held data.
+    let frees = faults.volume_full() && data_from(file, offset).is_ok_and(|d| d < offset + len);
+    let r = punch_impl(file, offset, len);
+    if frees && r == SpaceCall::Done {
+        faults.freed_block();
+    }
+    r
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -525,6 +540,25 @@ pub(crate) fn data_from(file: &File, offset: u64) -> io::Result<u64> {
     {
         let _ = file;
         Ok(offset)
+    }
+}
+
+/// The first offset at or after `offset` in a hole, by `lseek(SEEK_HOLE)`,
+/// where the end of file counts as one; `None` where the platform or
+/// filesystem cannot say.
+pub(crate) fn hole_from(file: &File, offset: u64) -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use std::os::fd::AsRawFd;
+        let off = libc::off_t::try_from(offset).ok()?;
+        // SAFETY: as in `data_from`.
+        let rc = unsafe { libc::lseek(file.as_raw_fd(), off, libc::SEEK_HOLE) };
+        u64::try_from(rc).ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = (file, offset);
+        None
     }
 }
 

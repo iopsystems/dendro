@@ -1428,21 +1428,41 @@ impl LogWriter {
                 sp.counts.preallocations_failed += 1;
                 let grown = self.punch_held
                     && (sys::grow_to(f, &self.faults, target).is_ok() || {
-                        // APFS needs a free block to change a length at
-                        // all (measured on a full volume: a growing and a
+                        // APFS needs free space to change a length at all
+                        // (measured on a full volume: a growing and a
                         // shrinking `ftruncate` both fail, a punch does
-                        // not). Free the whole blocks of zeros after the
-                        // log, which still read as zeros, and grow again.
+                        // not, and a grow succeeded once 64 KiB were
+                        // free). Punch the allocated zeros after the log
+                        // from their end, a block and then twice what was
+                        // punched before, until a grow succeeds. The
+                        // punched bytes read as zeros. The zeros before
+                        // them stay allocated, so on a volume that is full
+                        // again the next records land in them and the next
+                        // fallback has blocks to free.
                         let lo = need.div_ceil(sp.block) * sp.block;
-                        let hi = f.len_now().map_or(0, |l| l / sp.block * sp.block);
-                        hi > lo
-                            && sys::punch(f, &self.faults, lo, hi - lo) == SpaceCall::Done
-                            && sys::grow_to(f, &self.faults, target).is_ok()
+                        let len = f.len_now().unwrap_or(0);
+                        let mut hi =
+                            sys::hole_from(f, lo).unwrap_or(len).min(len) / sp.block * sp.block;
+                        let mut n = sp.block;
+                        loop {
+                            let at = hi.saturating_sub(n).max(lo);
+                            if at >= hi
+                                || sys::punch(f, &self.faults, at, hi - at) != SpaceCall::Done
+                            {
+                                break false;
+                            }
+                            if sys::grow_to(f, &self.faults, target).is_ok() {
+                                break true;
+                            }
+                            n = n.saturating_mul(2);
+                            hi = at;
+                        }
                     });
                 if grown {
-                    // The rest of the range is a hole: later commits into it
-                    // allocate, but the length moved, so punching resumes
-                    // and retention can free space on a full volume.
+                    // The bytes the grow added are a hole: later commits
+                    // into it allocate, but the length moved, so punching
+                    // resumes and retention can free space on a full
+                    // volume.
                     self.max_len = target;
                     self.punch_held = false;
                 } else if let Ok(l) = f.len_now() {
