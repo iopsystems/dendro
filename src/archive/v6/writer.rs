@@ -1120,6 +1120,30 @@ impl LogWriter {
         &self.catalog
     }
 
+    /// The catalog as it would be after a commit of `ops`, which is not
+    /// written: for a caller that builds one commit from what earlier ops
+    /// in it change (the incremental rebase's final step, §10.6).
+    pub(crate) fn catalog_with<B: AsRef<[u8]>>(&self, ops: &[Op<B>]) -> Result<Catalog> {
+        let mut staged = self.catalog.clone();
+        if ops.is_empty() {
+            return Ok(staged);
+        }
+        let (meta, body) = encode_commit(ops);
+        let decoded = decode_commit(&meta, body.len() as u64).map_err(|e| {
+            Error::Message(format!(
+                "a commit this build encoded does not decode: {e:?}"
+            ))
+        })?;
+        let layout = Layout::of(
+            u32::try_from(meta.len())
+                .map_err(|_| Error::Message("commit meta too large".into()))?,
+            body.len() as u64,
+        )
+        .ok_or_else(|| Error::Message("commit too large".into()))?;
+        staged.apply_commit(self.end, self.end + layout.body_start, &decoded.ops)?;
+        Ok(staged)
+    }
+
     pub(crate) fn header(&self) -> &HeaderMeta {
         &self.header
     }

@@ -363,20 +363,28 @@ impl Incremental {
     pub(super) fn step(&mut self, db: &Archive, w: &mut LogWriter, limit: u64) -> Result<Progress> {
         db.read_snapshot(|db| {
             let catalog: Catalog = db.state.borrow().catalog().clone();
-            self.step_in(db, &catalog, w, limit)
+            let mut b = Batcher {
+                w,
+                ops: Vec::new(),
+                bytes: 0,
+            };
+            let p = self.step_in(db, &catalog, &mut b, limit)?;
+            b.flush()?;
+            Ok(p)
         })
     }
 
+    /// The ops of a step, pushed to `b` and not flushed.
     fn step_in(
         &mut self,
         db: &Archive,
         catalog: &Catalog,
-        w: &mut LogWriter,
+        b: &mut Batcher<'_>,
         limit: u64,
     ) -> Result<Progress> {
         let mut structure = Vec::new();
         {
-            let have = w.catalog();
+            let have = b.w.catalog();
             if have.file_uuid == catalog.file_uuid {
                 return Err(Error::Message("a rebase copies into a new file".into()));
             }
@@ -413,11 +421,6 @@ impl Incremental {
             }
             same
         });
-        let mut b = Batcher {
-            w,
-            ops: Vec::new(),
-            bytes: 0,
-        };
         for op in structure {
             b.push(op, 0)?;
         }
@@ -454,7 +457,6 @@ impl Incremental {
             b.push(op, n)?;
         }
         self.docs = catalog.documents.len();
-        b.flush()?;
         Ok(p)
     }
 
@@ -468,11 +470,21 @@ impl Incremental {
     pub(super) fn finish(&mut self, db: &Archive, w: &mut LogWriter) -> Result<()> {
         db.read_snapshot(|db| {
             let catalog: Catalog = db.state.borrow().catalog().clone();
-            self.step_in(db, &catalog, w, u64::MAX)?;
+            // One batch for the whole final step: a commit of only catalog
+            // ops (new streams, dropped segments) would be dead once the
+            // copy's index restates the catalog, and its punch would leave
+            // a hole in the new file.
+            let mut b = Batcher {
+                w,
+                ops: Vec::new(),
+                bytes: 0,
+            };
+            self.step_in(db, &catalog, &mut b, u64::MAX)?;
             let mut ops = Vec::new();
             let mut floors: BTreeMap<u32, BTreeMap<u32, Option<i64>>> = BTreeMap::new();
             {
-                let have = w.catalog();
+                // The copy as it is once the ops so far are committed.
+                let have = b.w.catalog_with(&b.ops)?;
                 for (&sid, s) in &catalog.sources {
                     let h = have
                         .sources
@@ -488,11 +500,6 @@ impl Incremental {
                     );
                 }
             }
-            let mut b = Batcher {
-                w,
-                ops: Vec::new(),
-                bytes: 0,
-            };
             for op in ops {
                 b.push(op, 0)?;
             }
@@ -531,7 +538,7 @@ impl Incremental {
                 source_state(db, &catalog, sid, s, &mut b, floors.get(&sid))?;
             }
             b.flush()?;
-            same_content(&catalog, w.catalog())
+            same_content(&catalog, b.w.catalog())
         })
     }
 }
