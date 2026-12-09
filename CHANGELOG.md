@@ -33,6 +33,48 @@ cannot reach a failed release any other way.
 
 ## [Unreleased]
 
+### Added
+
+- `SpaceStats::rebase_copy_bytes`: the length of the rebase's temporary
+  file while an incremental rebase is in progress (FORMAT-v6.md §10.7).
+- Behind `test-support`: `RebaseWhileWriting::step_bytes` and
+  `RebaseWhileWriting::rest_factor`, which set the step size and the rest
+  after each step, and `ArchiveMut::rebase_while_writing_step`, which runs
+  one call of the rebase while writing.
+  - A `RebaseWhileWriting` built with a struct literal and no
+    `..RebaseWhileWriting::default()` no longer compiles; add the two
+    fields or the default.
+
+### Changed
+
+- The background `Writer` rebases while writing whatever the archive's
+  live bytes, when its length passes max(1 GiB, 2 × live bytes). In
+  0.9.0-alpha.2 it rebased only at most 256 MiB of live bytes and at
+  max(1 GiB, 16 × live bytes), so a recording that keeps its data now ends
+  at about twice its live bytes instead of growing without a bound past
+  256 MiB live. The trigger where punching is refused is unchanged. The
+  rebase is incremental (FORMAT-v6.md §10.6): between messages, each step
+  copies at most 64 MiB of sealed segments into `<path>.dendro-rebase`,
+  and once less is left a final step copies the rest and what changed
+  (live rows, source state, caller rows, clock observations, bounds),
+  checks the copy against the archive, and renames it. Appends wait on the
+  writer for one step at a time rather than for the whole copy. After a
+  step whose pause took t, the writer runs no step for 3 × t, so steps take
+  at most about a quarter of its time; a step that does not reduce the
+  bytes left to copy takes no rest, so a rebase still finishes when
+  segments are sealed faster than rested steps copy them. Each step's copy
+  stops at a 5 s deadline. A failure or deadline at any step abandons the
+  rebase with its temporary file and every earlier step's copy, and counts
+  in `rebases_skipped` as before. Caller rows are copied whole at each
+  final step, so an archive whose caller rows take more than 5 s to copy
+  is never rebased while writing. With `DENDRO_SPACE_STATS=1` each call
+  writes a line: `rebase` is `step`, `ran` or `skipped`, with `rebase_ms`
+  (the pause) and `rebase_rest_ms`.
+- A close with an incremental rebase in progress finishes it, whatever the
+  live bytes, when at most 256 MiB of segments are left to copy, and
+  abandons it otherwise. A close with none still skips the rebase above
+  256 MiB of live bytes.
+
 ## [0.9.0-alpha.2] - 2026-12-09
 
 ### Added

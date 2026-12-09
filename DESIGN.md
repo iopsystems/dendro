@@ -410,12 +410,13 @@ their whole blocks once an index follows them (FORMAT-v6.md §10.2, §10.3):
 disk blocks come back, and the file's length keeps growing until a rebase
 rewrites it densely (§10.6), which happens at close for a finished archive
 with enough holes and at most 256 MiB of live bytes (any size when a rebase
-while writing is in progress), on `ArchiveMut::rebase`, after
+while writing is in progress with at most 256 MiB left to copy), on `ArchiveMut::rebase`, after
 `rewrite::compact`, and in the background `Writer` while writing, when the
 length passes max(1 GiB, 2 × live bytes), or, where punching is refused,
 when the bytes that are not live pass max(64 MiB, live bytes). The rebase
 while writing copies in steps of at most 64 MiB between messages, so its
-pauses do not grow with the archive.
+pauses do not grow with the archive, and rests three times each step's
+pause after it, so steps take at most about a quarter of the writer's time.
 There is no free list or `auto_vacuum`. The rest of this section is version
 5.
 

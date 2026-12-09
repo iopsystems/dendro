@@ -1253,10 +1253,11 @@ commits, and a final step:
   retention evicted after they were copied, which stay allocated until the
   new file's `Index`; `space_stats` reports its length as
   `rebase_copy_bytes` (§10.7).
-- **Failure.** A step or final step that fails before the rename, or whose
-  copy passes its deadline, abandons the rebase: the temporary file is
-  removed and the archive is as it was, and the copy made by earlier steps
-  is lost: the next try starts again. A kill between steps or during one
+- **Failure.** A step or final step that fails before the rename (an I/O
+  error such as EIO, or a check that fails), or whose copy passes its
+  deadline, abandons the rebase: the temporary file is removed and the
+  archive is as it was. The copy made by every earlier step of that rebase
+  is lost, and the next try starts again from nothing. A kill between steps or during one
   leaves `<path>` the old file and a stale `<path>.dendro-rebase`, which the
   next writer's open removes (§8.1). The temporary name is resolved when
   the rebase starts; an abandon removes the file there only if it is still
@@ -1329,10 +1330,22 @@ rebase opens starts punching again and is refused again. Its decisions:
   step: at most 64 MiB of segment blobs, about 0.3 to 0.4 s at the 172 to
   221 MB/s Gate 2 measured for the rebase at close on EC2 (ext4 and xfs).
   The final step's pause is its copy (above) plus the index, full sync,
-  rename, directory sync and `Superseded`. A step runs before every
-  message, with no interval between steps, so while a rebase is in
-  progress and messages arrive faster than a step takes, the writer copies
-  for most of the build and appends wait on it for that time.
+  rename, directory sync and `Superseded`. Measured on EC2 with an
+  I2-shaped recording at 20 ticks a second (ext4 and xfs), later steps took
+  about 0.5 s and the longest 1.0 s; final steps took up to 0.65 s.
+- **At most about a quarter of the writer's time.** After a step or final
+  step whose pause took t, no step runs for `REBASE_STEP_REST_FACTOR` (3)
+  × t, so steps take at most a quarter of the writer's wall time and the
+  writer takes messages for the rest. A rule on the gap after each step is
+  used rather than a token bucket, which would let steps run back to back
+  after a quiet spell. The cap gives way so that a rebase still finishes: a
+  step that does not lower the segment bytes left to copy below the
+  smallest they have been in this rebase takes no rest. With copy rate C
+  and append rate W, rested steps alone finish only when C > 4W; with that
+  exception a rebase finishes whenever C > W. The writer's wait for a
+  message ends when a rest does, so an idle writer takes its next step
+  without waiting for a heartbeat. A rebase on request or at close does not
+  rest.
 - **A deadline on each step's copy, as at close.** The copy checks
   `REBASE_WHILE_WRITING_BUDGET` (5 s, the same as `REBASE_AT_CLOSE_BUDGET`)
   before each of its commits and stops once past it, abandoning the
@@ -1379,8 +1392,9 @@ rebase opens starts punching again and is refused again. Its decisions:
   the call's pause; a step adds the segment bytes it copied and those left
   (`"rebase_step_bytes"`, `"rebase_backlog_bytes"`), and a rebase that ran
   adds its live bytes, copied bytes, steps and the time from its start
-  (`"rebase_steps"`, `"rebase_elapsed_ms"`); one that did not gives the
-  reason.
+  (`"rebase_steps"`, `"rebase_elapsed_ms"`); a step or rebase that ran
+  adds the rest before the next step (`"rebase_rest_ms"`); one that did not
+  gives the reason.
 
 Readers and publishers follow a rebase while writing as any other: by the
 `Superseded` record or the path and the header's `generation` (§12.1).
