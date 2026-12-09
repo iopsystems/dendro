@@ -3044,3 +3044,257 @@ fn a_rebased_handle_writes_indexes_at_the_usual_cadence() {
     assert!(after.contains(&(Kind::Index as u8)), "{after:?}");
     nw.close().unwrap();
 }
+
+/// A writer on `path` with one source and one stream.
+fn one_stream(path: &Path, faults: Faults) -> LogWriter {
+    let mut w = LogWriter::create(path, faults).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    w
+}
+
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).unwrap().len()
+}
+
+// §10.1: a live writer keeps the file longer than its log, so a commit
+// inside the zeros it wrote overwrites them and the file's length does not
+// change: the commit's sync commits no change of size.
+#[test]
+fn commits_inside_the_extended_range_leave_the_file_length_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = one_stream(&path, Faults::none());
+    let len = file_len(&path);
+    assert!(len > w.end(), "the file is longer than its log");
+    assert_eq!(len % super::space::EXTEND_CHUNK, 0, "{len}");
+    for ts in 0..200 {
+        let before = w.end();
+        w.commit(&[rows(1, 1, &[ts])]).unwrap();
+        assert!(w.end() > before);
+        assert_eq!(file_len(&path), len, "commit {ts} changed the length");
+    }
+    // The zeros after the log read as no record.
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes[w.end() as usize..].iter().all(|&b| b == 0));
+    assert_eq!(records(&bytes).last().unwrap().end(), w.end());
+    assert_eq!(log::open_path(&path).unwrap().end, w.end());
+}
+
+// §10.1: an append that crosses the length extends again, to the next
+// multiple of the chunk past it.
+#[test]
+fn an_append_past_the_length_extends_to_the_next_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = one_stream(&path, Faults::none());
+    let chunk = super::space::EXTEND_CHUNK;
+    let big = vec![7u8; (chunk + 4096) as usize];
+    w.commit(&[Op::WalRows {
+        source_id: 1,
+        rows: vec![WalRowOp {
+            stream_id: 1,
+            ts: 1,
+            wall_offset: 0,
+            row: big,
+        }],
+    }])
+    .unwrap();
+    assert_eq!(file_len(&path), w.end().div_ceil(chunk) * chunk);
+}
+
+// §10.1, §4.2 step 6: every `Index` moves the file's length after its bytes
+// are written, even when it fits inside the zeros, so a reader that read
+// the length before the index sees it change before anything is punched.
+#[test]
+fn an_index_moves_the_file_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = one_stream(&path, Faults::none());
+    let before = file_len(&path);
+    w.write_index().unwrap();
+    assert!(w.end() < before, "the index fits inside the zeros");
+    let after = file_len(&path);
+    assert!(after > before, "{before} {after}");
+    // A commit after it leaves the length alone again.
+    w.commit(&[rows(1, 1, &[1])]).unwrap();
+    assert_eq!(file_len(&path), after);
+}
+
+// §4.4, §10.1: a closed archive is its log: close removes the zeros.
+#[test]
+fn a_closed_archive_is_exactly_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = one_stream(&path, Faults::none());
+    w.commit(&[rows(1, 1, &[1, 2])]).unwrap();
+    assert!(file_len(&path) > w.end());
+    w.close().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let last = records(&bytes).pop().unwrap();
+    assert_eq!(last.head.kind, Kind::Closed as u8);
+    assert_eq!(last.end(), bytes.len() as u64);
+    // A session that appends nothing to it leaves it as it was.
+    LogWriter::open(&path, Faults::none())
+        .unwrap()
+        .close()
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+// §4.3, §10.1: a copy that writes its index only at close (a conversion,
+// a snapshot, a rebase before its rename) keeps no zeros ahead of its log:
+// nothing reads it while it is written, and writing every byte twice would
+// slow it.
+#[test]
+fn a_copy_keeps_no_zeros_ahead_of_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none())
+        .unwrap()
+        .index_at_close_only();
+    for ts in 0..20 {
+        let ops = if ts == 0 {
+            vec![
+                add_source(1),
+                Op::DefineStream {
+                    source_id: 1,
+                    stream_id: 1,
+                    name: "cpu".into(),
+                },
+            ]
+        } else {
+            vec![rows(1, 1, &[ts])]
+        };
+        w.commit(&ops).unwrap();
+        assert_eq!(file_len(&path), w.end(), "commit {ts}");
+    }
+}
+
+// §10.6: once a rebase renames its copy over the path, the handle is the
+// live writer and keeps the file longer than its log like any other.
+#[test]
+fn a_rebased_handle_extends_ahead_of_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let w = one_stream(&path, Faults::none());
+    let held = w.file_clone().unwrap();
+    let mut nw = LogWriter::create_rebase(&path, w.header(), Faults::none()).unwrap();
+    nw.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    nw.finish_rebase(&path, false, Some(&held)).unwrap();
+    drop(w);
+    nw.commit(&[rows(1, 1, &[1])]).unwrap();
+    let len = file_len(&path);
+    assert!(len > nw.end(), "{len} {}", nw.end());
+    nw.commit(&[rows(1, 1, &[2])]).unwrap();
+    assert_eq!(file_len(&path), len);
+    nw.close().unwrap();
+    assert_eq!(
+        records(&std::fs::read(&path).unwrap())
+            .last()
+            .unwrap()
+            .end(),
+        file_len(&path)
+    );
+}
+
+/// What a killed writer can leave after its log, in the zeros it kept
+/// ahead of it (§2.4, §10.1).
+#[derive(Debug, Clone, Copy)]
+enum Past {
+    /// Only zeros.
+    Zeros,
+    /// The first part of the next record, the rest still zeros.
+    PartOfNext,
+    /// A whole record of the log from before, as bytes left by a write
+    /// that a power loss half undid.
+    OldRecord,
+}
+
+// §2.4, §4.2, §8.1: a killed writer's file is longer than its log. A
+// reader finds the log through the zeros and whatever else lies after
+// it, an image in memory too (§12.4); the next writer truncates what lies
+// after the log, appends, and keeps only zeros after its own log.
+#[test]
+fn a_killed_writers_bytes_past_the_log_are_not_part_of_it() {
+    for past in [Past::Zeros, Past::PartOfNext, Past::OldRecord] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = archive_path(&dir);
+        let mut w = one_stream(&path, Faults::none());
+        for ts in 0..5 {
+            w.commit(&[rows(1, 1, &[ts])]).unwrap();
+        }
+        let end = w.end();
+        let catalog = w.catalog().clone();
+        // Killed: no close.
+        drop(w);
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() as u64 > end, "{past:?}");
+        let recs = records(&bytes);
+        let last = recs.last().unwrap().clone();
+        match past {
+            Past::Zeros => {}
+            Past::PartOfNext => {
+                // The next record, as the writer would have framed it, cut
+                // after its head and a few bytes.
+                let (meta, body) = super::ops::encode_commit(&[rows(1, 1, &[99])]);
+                let next = encode(
+                    Kind::Commit as u8,
+                    last.head.number + 1,
+                    last.head.index_offset,
+                    &meta,
+                    &body,
+                );
+                let cut = HEAD_LEN as usize + 8;
+                bytes[end as usize..end as usize + cut].copy_from_slice(&next[..cut]);
+            }
+            Past::OldRecord => {
+                // A copy of an earlier record of this log, 4 KiB past the end.
+                let old = &recs[recs.len() - 3];
+                let src = bytes[old.offset as usize..old.end() as usize].to_vec();
+                let at = end as usize + 4096;
+                bytes[at..at + src.len()].copy_from_slice(&src);
+            }
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let opened = log::open_path(&path).unwrap();
+        assert_eq!(opened.end, end, "{past:?}");
+        assert_eq!(opened.catalog, catalog, "{past:?}");
+        let image = log::open(&bytes, "image").unwrap();
+        assert_eq!(image.end, end, "{past:?}");
+
+        let mut w = LogWriter::open(&path, Faults::none()).unwrap();
+        assert_eq!(w.end(), end, "{past:?}");
+        w.commit(&[rows(1, 1, &[100])]).unwrap();
+        let end2 = w.end();
+        drop(w);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            bytes[end2 as usize..].iter().all(|&b| b == 0),
+            "{past:?}: only zeros follow the new writer's log"
+        );
+        let opened = log::open_path(&path).unwrap();
+        assert_eq!(opened.end, end2, "{past:?}");
+        assert!(
+            opened.catalog.sources[&1].streams[&1]
+                .live
+                .contains_key(&100),
+            "{past:?}"
+        );
+    }
+}

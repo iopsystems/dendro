@@ -2159,6 +2159,51 @@ mod tests {
         }
     }
 
+    /// FORMAT-v6.md §10.1, §12.1: a writer keeps zeros after its log, so a
+    /// reader whose view ends where the next record was punched reads
+    /// zeros there, and the file does not end in a record that names the
+    /// newest index. The writer moved the length after that index, before
+    /// the punch, so the refresh opens the file again and sees the state
+    /// the index holds.
+    #[cfg(unix)]
+    #[test]
+    fn a_refresh_whose_next_record_was_punched_behind_a_zero_tail_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.dendro");
+        let mut db = ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        db.insert_wal_rows(id, &[row(1, 64)]).unwrap();
+        let reader = Archive::open(&path).unwrap();
+        assert!(!reader.read_sources().unwrap()[0].complete);
+        let view_end = match &*reader.state.borrow() {
+            State::Reader { view, .. } => view.end,
+            State::Writer(_) => unreachable!(),
+        };
+        // A state-only commit (dead once an index follows it) and its
+        // marker, then an index.
+        db.mark_complete(id).unwrap();
+        let index_at = {
+            let mut state = db.db.state.borrow_mut();
+            let State::Writer(w) = &mut *state else {
+                unreachable!()
+            };
+            let at = w.end();
+            w.write_index().unwrap();
+            at
+        };
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert!(len > index_at, "zeros follow the log");
+        // The punch of the records between the view and the index, as the
+        // reader reads it: zeros.
+        {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.write_all_at(&vec![0u8; (index_at - view_end) as usize], view_end)
+                .unwrap();
+        }
+        assert!(reader.read_sources().unwrap()[0].complete);
+    }
+
     /// Images of one file, each `base` with a record after it:
     /// - `base`: row 1 committed, synced and followed by its marker;
     /// - `x`: then a commit of row 2 (80 bytes) whose write landed and
