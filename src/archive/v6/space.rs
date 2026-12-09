@@ -24,8 +24,13 @@ use super::io::ReadAt;
 use super::ops::Op;
 use super::record::{read_framed, Framed, Kind, SYNC};
 
-/// §10.1: the preallocation chunk.
+/// §10.1: the preallocation chunk of a copy (conversion, snapshot, the
+/// rebase before its rename).
 pub(crate) const CHUNK: u64 = 16 << 20;
+/// §10.1: a live writer keeps the file's length at the next multiple of
+/// this past the log, written with zeros. A reader's backward search steps
+/// over at most this much of zeros at the end of the file (§4.2 step 2).
+pub(crate) const EXTEND_CHUNK: u64 = 8 << 20;
 /// §10.3: after a commit that kills records, a run is punched once its whole
 /// blocks not yet punched total this much.
 pub(crate) const PUNCH_RUN: u64 = 1 << 20;

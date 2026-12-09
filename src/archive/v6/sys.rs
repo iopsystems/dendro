@@ -352,6 +352,24 @@ pub(crate) fn block_size(file: &File) -> u64 {
     4096
 }
 
+/// Write zeros over `[from, to)`, which moves the file's length to `to`
+/// when `to` is past it (FORMAT-v6.md §10.1: the writer keeps the file
+/// longer than its log, so a commit overwrites blocks already written and
+/// its sync commits no change of size). Not a counted fault point: it is
+/// the preallocation's successor, and a failure costs only the cheap
+/// commits; a crash fault stops it.
+pub(crate) fn write_zeros(file: &File, faults: &Faults, from: u64, to: u64) -> io::Result<()> {
+    faults.check(FaultPoint::Allocate)?;
+    static ZEROS: [u8; 1 << 20] = [0; 1 << 20];
+    let mut at = from;
+    while at < to {
+        let n = usize::try_from((to - at).min(ZEROS.len() as u64)).expect("at most 1 MiB");
+        write_all_at(file, &ZEROS[..n], at)?;
+        at += n as u64;
+    }
+    Ok(())
+}
+
 /// Allocate `len` bytes at `offset` without changing the file's length
 /// (§10.1): `fallocate(FALLOC_FL_KEEP_SIZE)` on Linux, `F_PREALLOCATE` from
 /// the physical end of file on macOS. Elsewhere it is refused. Not a

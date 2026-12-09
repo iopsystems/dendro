@@ -252,6 +252,11 @@ struct View {
     last_kind: u8,
     /// The last record's tail as read: its length and `meta_crc`.
     last_tail: [u8; 12],
+    /// The file's length as the open that built this view read it. A
+    /// writer moves the length after each `Index` before it punches
+    /// (FORMAT-v6.md §10.1), so while the length is still this, no record
+    /// after the view has been punched (§12.1).
+    opened_len: u64,
 }
 
 impl View {
@@ -267,6 +272,7 @@ impl View {
             last_number: o.last_number,
             last_kind: o.last_kind,
             last_tail: o.last_tail,
+            opened_len: o.len,
         }
     }
 }
@@ -384,18 +390,20 @@ fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
         inner: io,
         end: opened.end - record_len,
     };
-    Ok(View::of(log::open(&cut, what)?))
+    let mut view = View::of(log::open(&cut, what)?);
+    view.opened_len = opened.len;
+    Ok(view)
 }
 
 /// Whether a synced view leaves out the commit framed as `f`, with meta
 /// `c`, as the last record it would take (FORMAT-v6.md §2.4, §12.1). A
 /// writer appends a record only after the previous commit's sync returned,
 /// and truncates a record whose append failed before it writes past it.
-/// So a reader takes a commit with operations as synced when the file
-/// holds bytes after it, read after the commit was framed, and the record
-/// at its offset is still the one framed. The length is read here, after
-/// the frame: a length read before it can belong to a longer record the
-/// writer has since truncated and replaced. A commit whose sync failed is
+/// So a reader takes a commit with operations as synced when a non-zero
+/// `sync` word follows it, read after the commit was framed, and the
+/// record at its offset is still the one framed. The bytes after it are
+/// read here, after the frame: bytes read before it can belong to a longer
+/// record the writer has since truncated and replaced. A commit whose sync failed is
 /// taken as synced when its truncate failed too and a later writer open
 /// wrote its marker, or when a power loss undid a truncate
 /// (FORMAT-v6.md §2.4).
@@ -406,35 +414,44 @@ fn held_back(io: &Io, f: &Framed, c: &CommitMeta) -> std::io::Result<bool> {
     if c.ops.is_empty() || matches!(io, Io::Bytes(_)) {
         return Ok(false);
     }
-    if io.len_now()? <= f.end() {
+    // The next record's `sync`, which is not zero. The file is longer than
+    // its log while a writer runs (§10.1), so a longer file alone does not
+    // show that anything was written after the commit: zeros follow it
+    // until the next record.
+    let mut sync = [0u8; 4];
+    match io.read_exact_at(&mut sync, f.end()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(true),
+        Err(e) => return Err(e),
+    }
+    if sync == [0; 4] {
         return Ok(true);
     }
     Ok(!read_tail(io, f.end()).is_ok_and(|t| t == f.tail()))
 }
 
-/// Whether the record ending at `len`, the end of the file, is an index at
-/// or past `at`, or names one there as its `index_offset`. `false` when the
-/// file does not end in a record that frames (a write in progress, a torn
-/// tail).
-fn newer_index_past(io: &Io, at: u64, len: u64) -> std::io::Result<bool> {
+/// The newest index the record ending at `len`, the end of the file,
+/// names: itself when it is an index, else its `index_offset`. `None` when
+/// the file does not end in a record that frames (a write in progress, a
+/// torn tail, or the zeros a writer keeps after the log, §10.1).
+fn newest_index_at_end(io: &Io, len: u64) -> std::io::Result<Option<u64>> {
     if len < TAIL_LEN {
-        return Ok(false);
+        return Ok(None);
     }
     let mut tail = [0u8; TAIL_LEN as usize];
     io.read_exact_at(&mut tail, len - TAIL_LEN)?;
     let record_len = u64::from_le_bytes(tail[..8].try_into().expect("8 bytes"));
     let Some(start) = len.checked_sub(record_len) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(f) = read_framed(io, start, len)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    let newest = if f.head.kind == Kind::Index as u8 {
+    Ok(Some(if f.head.kind == Kind::Index as u8 {
         start
     } else {
         f.head.index_offset
-    };
-    Ok(newest >= at)
+    }))
 }
 
 /// The record length and `meta_crc` of the record that ends at `end`.
@@ -920,14 +937,20 @@ impl Archive {
             }
         }
         if frames.is_empty() {
-            // The next record is still being written, or a torn tail the
-            // next writer removes (§2.4), or it was punched (§10.3): the
-            // writer punches a record only once an index after it is
-            // durable, so that index lies past the view. The file's last
-            // record names the newest index; when it lies past the view,
-            // the caller opens the file again from it (§12.1).
-            return match newer_index_past(io, view.end, len) {
-                Ok(newer) => Ok(!newer),
+            // The next record is still being written, or not yet (zeros
+            // the writer keeps ahead of the log, §10.1), or a torn tail
+            // the next writer removes (§2.4), or it was punched (§10.3):
+            // the writer punches a record only once an index after it is
+            // durable, so that index lies past the view. When the file
+            // ends in a record, that record names the newest index; when
+            // it lies past the view, the caller opens the file again from
+            // it (§12.1). When the file does not end in a record, the
+            // writer moved the length after that index and before the
+            // punch, so the view is current only if the length is still
+            // the one its open read.
+            return match newest_index_at_end(io, len) {
+                Ok(Some(newest)) => Ok(newest < view.end),
+                Ok(None) => Ok(len == view.opened_len),
                 Err(e) if eof(&e) => Ok(false),
                 Err(e) => Err(read_failed(what, e)),
             };
@@ -2149,6 +2172,9 @@ mod tests {
         use super::super::v6::fault::{Fault, Faults};
         let path = dir.join("w.dendro");
         let faults = Faults::none();
+        // The images differ in length only when the file ends at its log:
+        // no zeros kept ahead of it (FORMAT-v6.md §10.1).
+        faults.set_no_extend(true);
         let mut db = ArchiveMut::create_with(&path, faults.clone()).unwrap();
         let id = db.insert_source(&seed()).unwrap();
         db.insert_wal_rows(id, &[row(1, 64)]).unwrap();
@@ -2484,6 +2510,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let w = dir.path().join("w.dendro");
         let faults = Faults::none();
+        faults.set_no_extend(true);
         let mut db = ArchiveMut::create_with(&w, faults.clone()).unwrap();
         let id = db.insert_source(&seed()).unwrap();
         let rows = |b: u8| {

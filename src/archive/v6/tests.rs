@@ -17,6 +17,15 @@ use crate::error::Error;
 
 type Ops = Vec<Op<Vec<u8>>>;
 
+/// A fault hook under which the writer keeps no zeros ahead of the log
+/// (§10.1), for tests that build a file by appending bytes at its end or
+/// cut it at a record: the file then ends where the log does.
+fn ends_at_log() -> Faults {
+    let f = Faults::none();
+    f.set_no_extend(true);
+    f
+}
+
 fn archive_path(dir: &tempfile::TempDir) -> PathBuf {
     dir.path().join("a.dendro")
 }
@@ -66,7 +75,7 @@ fn records(bytes: &[u8]) -> Vec<Framed> {
 /// A writer with one source, one stream and three commits of rows, and the
 /// catalog after each commit.
 fn three_ticks(path: &Path) -> (Vec<Catalog>, Vec<u8>) {
-    let mut w = LogWriter::create(path, Faults::none()).unwrap();
+    let mut w = LogWriter::create(path, ends_at_log()).unwrap();
     w.commit(&[
         add_source(1),
         Op::DefineStream {
@@ -1161,7 +1170,7 @@ fn replace_once(bytes: &mut [u8], from: &[u8], to: &[u8]) {
 fn a_commit_whose_meta_does_not_decode_is_corrupt_and_the_writer_truncates_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
-    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    let mut w = LogWriter::create(&path, ends_at_log()).unwrap();
     w.commit(&[add_source(1)]).unwrap();
     drop(w);
     let mut bytes = std::fs::read(&path).unwrap();
@@ -1418,7 +1427,7 @@ fn a_carry_below_the_previous_carry_is_refused() {
 fn a_writer_refuses_a_file_holding_a_record_kind_it_skips() {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
-    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    let mut w = LogWriter::create(&path, ends_at_log()).unwrap();
     w.commit(&[add_source(1)]).unwrap();
     drop(w);
     let mut bytes = std::fs::read(&path).unwrap();
@@ -1583,7 +1592,7 @@ fn a_torn_record_holding_another_archives_index_ends_the_log_before_it() {
 fn a_reader_racing_a_punch_of_every_record_below_its_length_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
-    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    let mut w = LogWriter::create(&path, ends_at_log()).unwrap();
     w.commit(&[add_source(1)]).unwrap();
     let punched = w.end();
     w.write_index().unwrap();
@@ -1624,7 +1633,7 @@ fn a_reader_racing_a_punch_of_every_record_below_its_length_restarts() {
 fn a_torn_record_holding_a_copy_of_this_file_cut_after_its_index_ends_the_log_before_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
-    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    let mut w = LogWriter::create(&path, ends_at_log()).unwrap();
     w.commit(&[add_source(1)]).unwrap();
     w.write_index().unwrap();
     let copy_index_end = w.end();
@@ -2261,7 +2270,7 @@ fn a_truncate_under_the_search_restarts_the_open() {
 fn a_truncate_and_reappend_to_the_same_length_under_the_search_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
-    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    let mut w = LogWriter::create(&path, ends_at_log()).unwrap();
     w.commit(&[add_source(1)]).unwrap();
     let e = w.end() as usize;
     w.commit(&[add_source(2)]).unwrap();

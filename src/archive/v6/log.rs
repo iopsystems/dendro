@@ -171,6 +171,10 @@ pub(crate) struct Opened {
     /// The records after the newest index: how many, and their bytes.
     pub(crate) since_index_records: u64,
     pub(crate) since_index_bytes: u64,
+    /// The file's length as the attempt that found this log read it (§4.2
+    /// step 2). A writer keeps the file longer than its log (§10.1), so it
+    /// can be past `end`.
+    pub(crate) len: u64,
 }
 
 fn corrupt(what: &str, detail: impl Into<String>) -> Error {
@@ -519,6 +523,36 @@ struct Search<'a, R: ?Sized> {
     chunk: (u64, Vec<u8>),
 }
 
+/// The 8-aligned offset in `buf` (whose start is 8-aligned in the file)
+/// just past its last 8-byte word that is not zero; 0 when every byte is
+/// zero. Blocks of 4 KiB are compared with zeros first (a `memcmp`), so a
+/// run of zeros is cheap in any build.
+fn last_nonzero_end(buf: &[u8]) -> u64 {
+    const BLOCK: usize = 4096;
+    static ZEROS: [u8; BLOCK] = [0; BLOCK];
+    let mut end = buf.len();
+    if end % 8 != 0 {
+        if buf[end - end % 8..].iter().any(|&b| b != 0) {
+            return align8(end as u64);
+        }
+        end -= end % 8;
+    }
+    while end > 0 {
+        let lo = end.saturating_sub(BLOCK);
+        if buf[lo..end] != ZEROS[..end - lo] {
+            break;
+        }
+        end = lo;
+    }
+    while end >= 8 {
+        if buf[end - 8..end] != ZEROS[..8] {
+            return end as u64;
+        }
+        end -= 8;
+    }
+    0
+}
+
 impl<R: ReadAt + ?Sized> Search<'_, R> {
     fn charge(&mut self, n: u64) -> std::result::Result<(), Attempt> {
         self.used = self.used.saturating_add(n);
@@ -594,7 +628,17 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
         // occupies the 4 bytes before an aligned offset.
         let mut e = search_end - search_end % 8;
         while e >= self.header_end + TAIL_LEN {
-            if self.word(e - 4, 4)? == u64::from(END_SYNC) {
+            if self.word(e - 4, 4)? != u64::from(END_SYNC) {
+                // Step over zeros at once: a writer keeps up to a chunk of
+                // them after the log (§10.1), and `end_sync`'s last byte is
+                // not zero, so no candidate ends inside a run of them.
+                let (lo, buf) = &self.chunk;
+                let next = lo + last_nonzero_end(&buf[..(e - lo) as usize]);
+                if next < e {
+                    e = next;
+                    continue;
+                }
+            } else {
                 let record_len = self.word(e - TAIL_LEN, 8)?;
                 if let Some(start) = e.checked_sub(record_len) {
                     if record_len > 0 && start >= self.header_end {
@@ -1146,6 +1190,7 @@ fn build<R: ReadAt + ?Sized>(
         last_tail: last.tail(),
         since_index_records: since.len() as u64,
         since_index_bytes: since.iter().map(|f| f.layout.record_len).sum(),
+        len: s.len,
     })
 }
 
