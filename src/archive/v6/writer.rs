@@ -323,6 +323,13 @@ pub(crate) struct LogWriter {
     /// still closed, and close writes nothing: a new `Index` would make the
     /// previous one dead, and punching it would leave a hole.
     closed_at_open: Option<u64>,
+    /// The end of the log when its last record is an `Index` of the whole
+    /// log: one this handle wrote with [`write_index`](Self::write_index),
+    /// the empty index of a create, or the last record of the file it
+    /// opened. If nothing has been appended since, close writes only
+    /// `Closed` (§4.4): a second `Index` would make that one dead, and
+    /// punching it would leave a hole.
+    index_ends_log: Option<u64>,
     /// A commit after this instant fails: the rebase at close stops at its
     /// deadline (§10.6).
     deadline: Option<Instant>,
@@ -507,6 +514,7 @@ impl LogWriter {
             carrying: false,
             index_at_close_only: false,
             closed_at_open: None,
+            index_ends_log: Some(index_at + index_len),
             deadline: None,
             stats_out: None,
         }
@@ -644,6 +652,7 @@ impl LogWriter {
                 // Nothing opens the copy before `finish_rebase` renames it.
                 index_at_close_only: true,
                 closed_at_open: None,
+                index_ends_log: None,
                 deadline: None,
                 stats_out: None,
             };
@@ -1008,10 +1017,13 @@ impl LogWriter {
             // Only once the file is known to be a v6 archive: beside
             // anything else, `-wal` could be live.
             sys::remove_v5_sidecars(path, &file);
-            let was_closed = opened.last_kind == Kind::Closed as u8;
+            let opened_kind = opened.last_kind;
+            let was_closed = opened_kind == Kind::Closed as u8;
             let mut w = Self::from_opened(Media::File(file), path, faults, opened);
             if was_closed {
                 w.closed_at_open = Some(w.end);
+            } else if opened_kind == Kind::Index as u8 {
+                w.index_ends_log = Some(w.end);
             }
             let len = w.media.len_now().map_err(io(path, "stat"))?;
             if len > w.end {
@@ -1080,6 +1092,7 @@ impl LogWriter {
             carrying: false,
             index_at_close_only: false,
             closed_at_open: None,
+            index_ends_log: None,
             deadline: None,
             stats_out: None,
         }
@@ -1534,7 +1547,9 @@ impl LogWriter {
         self.write_index_meta(
             super::index::encode_index_listing(&self.catalog, live.clone(), self.end),
             live,
-        )
+        )?;
+        self.index_ends_log = Some(self.end);
+        Ok(())
     }
 
     /// Punch nothing from now on, for tests that read every record from
@@ -1622,9 +1637,11 @@ impl LogWriter {
     }
 
     /// Close cleanly (§4.4): an `Index`, then `Closed`, then a full sync.
-    /// A handle that opened a closed file and added no record writes no
-    /// records; the file already ends with them. It truncates the bytes of a
-    /// commit that failed, if any are past the end of the log.
+    /// When the log already ends with an `Index` of the whole log (a
+    /// rebase's, or one written since the last append), close writes only
+    /// `Closed`. A handle that opened a closed file and added no record
+    /// writes no records; the file already ends with them. It truncates the
+    /// bytes of a commit that failed, if any are past the end of the log.
     pub(crate) fn close(mut self) -> Result<()> {
         self.close_in_place()
     }
@@ -1642,7 +1659,9 @@ impl LogWriter {
             self.truncate_tail()?;
         }
         if self.closed_at_open != Some(self.end) {
-            self.write_index()?;
+            if self.index_ends_log != Some(self.end) {
+                self.write_index()?;
+            }
             let finished = self.catalog.sources.values().all(|s| s.complete);
             let record = encode(
                 Kind::Closed as u8,

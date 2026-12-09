@@ -71,9 +71,11 @@ impl std::fmt::Debug for ArchiveMut {
 }
 
 impl Drop for ArchiveMut {
-    /// Close cleanly (FORMAT-v6.md §4.4): an `Index`, then `Closed` (neither
-    /// when the handle opened a file ending in `Closed` and added no
-    /// record), then a full sync, after the rebase at close when its
+    /// Close cleanly (FORMAT-v6.md §4.4): an `Index`, then `Closed` (no
+    /// `Index` when the log already ends with one, as after
+    /// [`rebase`](Self::rebase) with nothing added since; neither when the
+    /// handle opened a file ending in `Closed` and added no record), then a
+    /// full sync, after the rebase at close when its
     /// conditions hold (§10.6). A failure here is not reported; the
     /// archive's log is whole without them.
     ///
