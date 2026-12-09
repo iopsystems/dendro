@@ -1227,7 +1227,10 @@ checkpoints (v5).
 
 - Pass: on APFS, ext4 and xfs, for tick iterations, v6's median and p99 are
   each within T of v5; and the median over trials of the per-trial sum of
-  timer-iteration time is within T of v5.
+  timer-iteration time is within T of v5. (Owner, 2026-12-09: the
+  timer-sum condition is replaced by: the median over trials of v6's
+  writer busy time per 60 s trial (`busy_ms`) is at most the v5
+  reference's, with no T. See "Verdicts".)
 - Prediction: the median holds with G1's margins (3.1x faster on APFS, a
   few percent on the guests). The p99 now includes iterations that run a
   seal's punches, an index write or an `F_FULLFSYNC`, which G1's ticks did
@@ -1728,11 +1731,12 @@ the other sets.
   in two of three sets on each filesystem. The rule is applied as written,
   but the failures are not noise, and the mechanism is below.
 - **W1 timer sum: fails** in every set on both filesystems, by 2.3x to
-  2.9x. Listed as a defect in v6, with its cause below: v6 runs about 90%
+  2.9x, for the cause below, which is in the criterion: v6 runs about 90%
   of its timer work in iterations that handle no message, and v5 about
   40%, and per timer iteration the two cost about the same. The criterion
-  as defined does not measure the cost of the timer work; the owner
-  decides whether it changes.
+  as defined does not measure the cost of the timer work; on 2026-12-09
+  the owner replaced it with the writer's busy time per trial (see
+  "Verdicts").
 
 **The tick median.** v6's per-trial tick median was 8.8 to 11.2 ms in 87
 of the 90 I1 trials of sets 1 to 3; the other three were 6.5 ms (xfs set
@@ -1780,7 +1784,7 @@ blocks already written and already inside the file's size, so the file
 would be longer than its log. FORMAT-v6 §8.1 now treats bytes past the end
 of the log as a torn tail and truncates them, so this is a format change.
 It is listed as a defect to file, with these measurements, and not made
-here.
+here. The owner decided on 2026-12-09 to make it as a follow-up to Gate 2.
 
 **The timer sum.** The previous attempt's explanation was that v5's
 300 ms seals absorb its timer work into tick iterations. The set 3 counts
@@ -1810,9 +1814,12 @@ v6's, so it does not measure what it intends: the cost of the timer work.
 Per timer iteration the two cost about the same: the per-trial median
 timer iteration, over all three sets, has a median of 7.8 ms in v5 and 8.4
 ms in v6 (each is a commit and a sync). The busy time per trial, which
-counts all of it, is about 30% lower in v6. A replacement (the busy time,
-or the timer work timed wherever it runs) is for the owner to choose; the
-criterion is reported as defined.
+counts tick, timer and seal iterations (`busy_ms`; the hook times `other`
+iterations, the `sync` after a seal, but the bench prints only their
+count), is about 30% lower in v6. A replacement (the busy time,
+or the timer work timed wherever it runs) was for the owner to choose; the
+criterion is reported as defined. The owner chose the busy time on
+2026-12-09 (see "Verdicts").
 
 #### Correctness before measuring
 
@@ -1987,9 +1994,21 @@ v6a was at most 0.43 s slower than the slowest v5 arm (set 3), inside the
 close, as predicted, at 172 to 221 MB/s. Reported, not gated: at those
 rates the rebase copies 861 to 1,106 MB of live bytes inside its 5 s
 deadline. The 4-hour recording had 163 to 167 MB live at close, so a
-24-hour one, by linear extrapolation, would have about 1,000 MB: at the
-edge of what the rebase at close copies in time on these hosts. Whether
-finished long recordings with holes are acceptable is for the owner.
+24-hour one, by linear extrapolation, would have about 1,000 MB. That is
+above `REBASE_AT_CLOSE_MAX_LIVE` (256 MiB, `src/archive/store/space.rs`),
+so this build does not start the rebase at close of such a recording, and
+its close time does not depend on the copy rate: the finished file keeps
+its holes. At I2's rate of about 41 MB of live bytes an hour (163 to
+167 MB after 4 hours), a recording passes 256 MiB (268 MB) after about
+6.5 hours. The rebase while writing stops at the same limit (FORMAT-v6
+§10.6), and on I2 its trigger never held (S2: apparent size about 12
+times live bytes at 4 h, against 16 times), so at I2's rate a recording
+is not rebased while writing before it passes the limit (by linear
+extrapolation). By linear
+extrapolation, not measured, a 24-hour recording would finish at about
+12 GB apparent for about 1 GB live. Corrected 2026-12-09: this paragraph
+first said a 24-hour recording was at the edge of the 5 s deadline. The
+open question is under "Verdicts".
 
 **S1 on I2: pass** on ext4 and xfs (`v6a` allocated within the floor of
 v5):
@@ -2039,7 +2058,7 @@ fix.
   finding. The other terms of B at each sample are in `analyze_live.py`'s
   output for each run. Rebase while writing did not run: apparent size
   reached 1.92 to 1.97 GB at 4 h, below its trigger of
-  max(1 GiB, 16 × live bytes), about 3 GB.
+  max(1 GiB, 16 × live bytes), about 2.7 GB.
 
 #### S3 (I3)
 
@@ -2110,7 +2129,8 @@ reproduction rule: a criterion fails only if it fails in both sets.
 | Correctness 1 and 2 | held (check 2 on 350 of 519 queries on 4 h) | held (same) | every I4 input and `s1` run |
 | W1 tick median | pass (rule; failed set 1 and set 3) | pass (rule; failed set 2 and set 3) | I1 1, 2 (3 extra) |
 | W1 tick p99 | pass | pass | I1 1, 2, 3 |
-| W1 timer sum | FAIL | FAIL | I1 1, 2, 3 |
+| W1 timer sum | FAIL (replaced, below) | FAIL (replaced, below) | I1 1, 2, 3 |
+| W1 busy time per trial (owner, 2026-12-09) | pass | pass | I1 3 |
 | W2 (seal median, p90, `seal_capped` + `sync`) | pass | pass | I1 1, 2, 3 |
 | W3 | pass | pass | I2 1, 2, 3 |
 | R1 | pass | pass | I4 4 h: ext4 2 (warm), xfs 1, 2 |
@@ -2134,29 +2154,46 @@ the 4-hour input, warm), xfs 3 of 34 (I1 set 1 one, I2 set 1 two, I4 set
 Q2 are judged, had no failure and are not in it. The limit of 4 applies
 to the run's comparisons on all platforms together (the 87 it was chosen
 for count each platform), so 5 is above it: by the rule the floor is too
-narrow for these hosts, and the Gate 2 verdict waits for the owner on
-that too. Per filesystem neither count is above 4.
+narrow for these hosts, which put the Gate 2 verdict to the owner. Per
+filesystem neither count is above 4. The owner accepted the
+count of 5 on 2026-12-09, so the floor and the verdicts above stand.
 
 **Failed criteria and their causes.**
 
-- W1 timer sum fails by 2.3x to 2.9x in every set; listed as a defect in
-  v6. Cause in v6: its writer is idle for 26 to 33 s of each 60 s trial,
-  so 15.7 to 17.0 timer iterations per trial run on their own (v5: 7.1),
+- W1 timer sum fails by 2.3x to 2.9x in every set because of how the
+  criterion is defined; the owner replaced it (below). v6's writer is
+  outside tick, timer and seal iterations for 26 to 33 s of each 60 s
+  trial (`busy_ms`; the `sync` iterations after seals take about 2 s of
+  that), so 15.7 to 17.0 timer
+  iterations per trial run on their own (v5: 7.1),
   and they hold about 90% of its timer work; the criterion sums only those
   iterations. v5, busy for 44 to 50 s, runs about 60% of its timer work in
   tick, seal and `other` iterations, which the criterion does not count.
   Per timer iteration the formats cost about the same (7.8 and 8.4 ms).
   The criterion as defined does not measure the cost of the timer work.
-  Whether it is replaced (busy time per trial, or the timer work timed
-  wherever it runs) is for the owner.
+  The owner replaced it on 2026-12-09 with the writer's busy time per
+  60 s trial as `busy_ms` measures it (tick, timer and seal iterations):
+  the median over trials of v6's must be at most the v5 reference's, with
+  no T. Measured in set 3 only (the set 1 and 2
+  bench did not record it), 15 trials of `v6a` and 45 of `v5a` to `v5c`
+  on each filesystem: per-trial busy time was 32 to 34 s for v6 and 45
+  to 50 s for v5 on ext4, and 27 to 32 s and 44 to 47 s on xfs; every v6
+  trial was below every v5 trial, so the verdict does not depend on the
+  statistic. The replacement passes on both. `busy_ms` leaves out `other`
+  iterations; v6's are the `sync` after each of about 78 seals per trial
+  (W2's count). Each runs inside that seal's end-to-end `seal_capped` +
+  `sync` time, whose median was 27 to 30 ms, so they come to about 2 to
+  2.5 s per trial (inferred from the median, not measured), against a
+  margin of 11 s or more.
 - W1 tick median passes only under the rule, and failed in two of three
   sets on each filesystem, by 13% to 50%; listed as a defect in v6.
   Measured: an extending `O_DSYNC` write by `dd` costs 2.2x an overwrite in
   place on ext4 and about 1.8x on xfs. Inferred: v6's commit, a `pwrite`
   that always extends the file and an `fdatasync`, pays that cost.
   Committing at the overwrite cost needs a file longer than its log, a
-  change to FORMAT-v6 §8.1, for the owner, with the `i1sync` measurements
-  above.
+  change to FORMAT-v6 §8.1, with the `i1sync` measurements above. The
+  owner decided on 2026-12-09 to make that change; it is a follow-up to
+  Gate 2.
 - S3 growth passes only under the rule. Its failures come from where the
   2-hour and 4-hour samples fall in the rebase cycle and in the 16 MiB
   preallocation, not from growth (see S3).
@@ -2169,12 +2206,15 @@ blocks are punched, so the finished file has a hole of about one `Index`
 rebase at close does not do this: its copy has no `Index` until the close
 writes one. Avoiding it means a close that writes only `Closed` after an
 `Index` that already covers the log, a change to FORMAT-v6 §4.4. No Gate 2
-criterion measures this path.
+criterion measures this path. The owner decided on 2026-12-09 to make that
+change; it is a follow-up to Gate 2.
 
-**Reported for the owner, not a gate.** The rebase at close of a 24-hour
-recording (about 1,000 MB live by linear extrapolation from I2) is at the
-edge of what it copies inside its 5 s deadline on these hosts (861 to
-1,106 MB).
+**Reported for the owner, not a gate.** A 24-hour recording (about
+1,000 MB live by linear extrapolation from I2) is over
+`REBASE_AT_CLOSE_MAX_LIVE` (256 MiB), so its close does not rebase it and
+the finished file keeps its holes (see W3). Open: whether a finished
+recording with more than 256 MiB live, which is not rebased at close and
+keeps its holes, is acceptable.
 
 ### Implementation scope for the gates
 
@@ -2230,16 +2270,18 @@ after two fixes to the library. Gate 2 ran on 2026-12-09 on ext4 and xfs
 (APFS not gated; see "Gate 2 results"), after two more fixes to the
 library (a hole in every copy, and a close that rewrote an unchanged
 closed file). Every criterion passed except W1's timer sum, which failed
-on both filesystems and is listed as a defect in v6: v6's writer, idle
-for about half of each trial, runs most of its timer work in iterations
-of its own, the only ones the criterion counts, and v5 does not. W1's
+on both filesystems because the criterion counts only timer work run in
+iterations of its own: v6's writer, idle for about half of each trial,
+runs most of its timer work there, and v5 does not. W1's
 tick median and S3's growth passed only under the reproduction rule.
 On the 4-hour I4 input, Q1's total and Q2 were not measured: the query
-processes of both formats ran out of memory on these hosts. Gate 2's
-verdict waits for the owner on: the placebo count, 5 against a limit of
-4, which by the rule makes the floor too narrow for these hosts; the W1
-timer-sum criterion; the per-tick
-extending-sync cost behind the tick median, whose fix is a change to
-FORMAT-v6 §8.1; the hole a rebase followed by a close with nothing
-appended leaves, whose fix is a change to §4.4; and the rebase at close
-of a 24-hour recording.
+processes of both formats ran out of memory on these hosts. On
+2026-12-09 the owner accepted the placebo count (5 against a limit of 4)
+and replaced the W1 timer-sum criterion with the writer's busy time per
+trial, which v6 passes, so Gate 2 passed. Two changes follow it, both
+decided by the owner on 2026-12-09: a commit that does not extend the file,
+to bring the tick median to the overwrite cost (FORMAT-v6 §8.1), and a
+close after a rebase with nothing appended that writes only `Closed`
+(§4.4). Open: whether a finished recording with more than 256 MiB live
+(about 6.5 hours at I2's rate), which is not rebased at close and keeps
+its holes, is acceptable.
