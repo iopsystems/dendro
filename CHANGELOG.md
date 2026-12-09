@@ -33,6 +33,8 @@ cannot reach a failed release any other way.
 
 ## [Unreleased]
 
+## [0.9.0-alpha.2] - 2026-12-09
+
 ### Added
 
 - The background `Writer` rebases the archive while writing (FORMAT-v6.md
