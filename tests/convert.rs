@@ -845,3 +845,33 @@ fn an_in_place_conversion_interrupted_at_any_call_loses_nothing() {
         }
     }
 }
+
+/// The `ArchiveMut` session after an in-place conversion appends nothing,
+/// so it writes nothing at close (FORMAT-v6.md §4.4) and leaves the
+/// conversion's `Index` in place: the converted file has no hole (its
+/// allocated size is at least its apparent size less one block). The same
+/// holds for `copy_forward`. A copy of this file stays under the index
+/// cadence of §4.3, so the test does not reach a part-way `Index`.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs DENDRO_OLD_FORMAT_HELPER (tools/old-format-helper)"]
+fn a_conversion_leaves_no_hole() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let src = v5(dir.path(), "big.dendro", 13_000, true);
+    let no_hole = |path: &Path| {
+        let m = std::fs::metadata(path).unwrap();
+        let (apparent, allocated) = (m.len(), m.blocks() * 512);
+        assert!(
+            allocated + m.blksize() >= apparent,
+            "{}: apparent {apparent}, allocated {allocated}",
+            path.display()
+        );
+    };
+    let copied = dir.path().join("copied.dendro");
+    dendro::rewrite::copy_forward(&src, &copied).unwrap();
+    no_hole(&copied);
+    drop(ArchiveMut::open(&src).unwrap());
+    assert_eq!(sniff(&src).unwrap(), Sniff::Stamped { version: 6 });
+    no_hole(&src);
+}

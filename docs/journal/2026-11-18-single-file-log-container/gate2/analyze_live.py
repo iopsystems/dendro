@@ -115,7 +115,11 @@ def main():
             ok4 = age <= 360
         gated = tmin >= first_gate - 1
         if gated:
-            for name, ok in [("alloc<=ref+floor+B", ok1), ("punch", ok2), ("L-bound", ok3), ("age", ok4)]:
+            # S3 gates only the first; the others are S2's, reported for I3.
+            checks = [("alloc<=ref+floor+B", ok1)]
+            if not i3:
+                checks += [("punch", ok2), ("L-bound", ok3), ("age", ok4)]
+            for name, ok in checks:
                 if ok is False:
                     fails.append((s, round(tmin), name))
         print(

@@ -2617,10 +2617,9 @@ fn a_rebase_at_the_largest_generation_is_refused_and_leaves_no_file() {
     assert!(!super::writer::rebase_path(&path).exists());
 }
 
-// §4.3: a copy that no reader opens before it is renamed writes its index
-// only at close. More than `INDEX_EVERY_BYTES` of commits would otherwise
-// write an index part way, which the close index then makes dead and the
-// writer punches, leaving a hole in the copy.
+// §4.3: a writer marked `index_at_close_only` writes no `Index` between
+// its create and its close. More than `INDEX_EVERY_BYTES` of commits would
+// otherwise write one part way, which the closing `Index` makes dead.
 #[test]
 fn a_copy_writes_its_index_only_at_close() {
     let dir = tempfile::tempdir().unwrap();
@@ -2706,4 +2705,50 @@ fn a_session_that_appends_nothing_leaves_a_closed_file_as_it_was() {
         kinds[kinds.len() - 3..],
         [Kind::Commit as u8, Kind::Index as u8, Kind::Closed as u8]
     );
+}
+
+// The copies the library makes through its own entry points write their
+// index only at close: `snapshot_into` and `serialize` of more than
+// `INDEX_EVERY_BYTES` hold one `Index` from the create and one before
+// `Closed`.
+#[test]
+fn a_snapshot_and_serialize_of_more_than_16_mib_write_one_closing_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    for ts in 0..20 {
+        w.commit(&[Op::WalRows {
+            source_id: 1,
+            rows: vec![WalRowOp {
+                stream_id: 1,
+                ts,
+                wall_offset: 7,
+                row: vec![(ts % 251) as u8; 1 << 20],
+            }],
+        }])
+        .unwrap();
+    }
+    w.close().unwrap();
+    let ar = crate::archive::Archive::open(&path).unwrap();
+    let dest = dir.path().join("snapshot.dendro");
+    ar.snapshot_into(&dest).unwrap();
+    for bytes in [std::fs::read(&dest).unwrap(), ar.serialize().unwrap()] {
+        let kinds: Vec<u8> = records(&bytes).iter().map(|f| f.head.kind).collect();
+        let indexes = kinds.iter().filter(|&&k| k == Kind::Index as u8).count();
+        assert_eq!(indexes, 2, "{kinds:?}");
+        assert_eq!(kinds[1], Kind::Index as u8);
+        assert_eq!(
+            kinds[kinds.len() - 2..],
+            [Kind::Index as u8, Kind::Closed as u8]
+        );
+    }
 }

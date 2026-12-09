@@ -719,11 +719,13 @@ A writer appends an `Index` record (this draft):
 - before `Closed`;
 - as the last record of a rebase (§10.6).
 
-A copy that no reader opens before it is renamed into place (a conversion's
-copy, §14.3; a snapshot; a rebase's copy, §10.6) writes only the last of
-these. An index part way through such a copy would be dead once the last one
-is written and would be punched, leaving a hole in a file that is otherwise
-written in one pass.
+A copy that nothing reads until its writer closes it (a conversion's copy,
+§14.3; a snapshot, §11.2, and its in-memory form; a rebase's copy, §10.6)
+writes no `Index` between the one its creation writes and its last
+records: the `Index` before `Closed`, or the `Index` that ends a rebase. An
+`Index` part way through such a copy would be dead once the last one is
+written, and punching the whole blocks inside it would leave a hole in a
+file that is otherwise written in one pass.
 
 The first bound limits what an open reads after the index; the factor of 4
 limits index records to a quarter of the bytes written once an index is
@@ -738,7 +740,8 @@ reader that no writer was running at that record. It is not terminal: a
 writer that opens the archive later appends after it. A writer that opens a
 file ending in `Closed` and appends nothing writes nothing when it closes:
 the file already ends with an `Index` and `Closed`, and a second `Index`
-would make the first dead and leave a hole where it is punched (this draft).
+would make the first dead, and punching the whole blocks inside it would
+leave a hole (this draft).
 
 A reader may treat the file as unchanging only while the last record is
 `Closed` with `finished = 1` (audit requirement 2), and must re-check the

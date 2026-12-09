@@ -441,7 +441,7 @@ fn copy_and_compare<T>(
 /// into an in-memory v6 image, and the SQLite database dropped.
 pub(crate) fn open_bytes(bytes: Vec<u8>, version: i64) -> Result<Archive> {
     let src = sqlite::Archive::open_bytes(bytes)?;
-    let w = LogWriter::create_in_memory("<bytes>", Faults::none())?;
+    let w = LogWriter::create_in_memory("<bytes>", Faults::none())?.index_at_close_only();
     let (db, ()) = copy_and_compare(
         &src,
         w,

@@ -313,9 +313,10 @@ pub(crate) struct LogWriter {
     carry_floor: u64,
     /// A carry is being written, so its own commit does not start another.
     carrying: bool,
-    /// Write no index before close (§4.3): the file is a copy that no
-    /// reader opens before it is renamed into place, so an intermediate
-    /// index would only be punched later and leave a hole.
+    /// Write no index until close or `finish_rebase` (§4.3): the file is a
+    /// copy that nothing reads until then, so an intermediate index would
+    /// be dead once the last one is written, and punching it would leave a
+    /// hole.
     index_at_close_only: bool,
     /// The end of the log when this handle opened a file whose last record
     /// was `Closed` (§4.4). If nothing has been appended since, the file is
@@ -727,9 +728,9 @@ impl LogWriter {
         &self.faults
     }
 
-    /// Write the index only at close (§4.3), for a copy that no reader
-    /// opens before it is renamed into place: a conversion's copy or a
-    /// snapshot. A rebase's copy is created so.
+    /// Write the index only at close (§4.3), for a copy that nothing reads
+    /// until its writer closes: a conversion's copy, a snapshot, or
+    /// `serialize`. A rebase's copy is created so.
     pub(crate) fn index_at_close_only(mut self) -> Self {
         self.index_at_close_only = true;
         self
@@ -1626,7 +1627,7 @@ impl LogWriter {
             return Ok(());
         }
         self.closed = true;
-        if self.closed_at_open != Some(self.end) {
+        if self.closed_at_open != Some(self.end) || self.torn_tail {
             self.write_index()?;
             let finished = self.catalog.sources.values().all(|s| s.complete);
             let record = encode(

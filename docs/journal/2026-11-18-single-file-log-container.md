@@ -1577,12 +1577,14 @@ T, placebo) is applied by `analyze.py`; W3, S1 on I2, S2 and S3 by
   built twice (`rezolus-v5`, `rezolus-v6`) with `[patch.crates-io]`, with
   LTO off, 16 codegen units and no debuginfo for both (disk and build time
   on the hosts). `v5.patch` and `v6.patch` add the measurement hooks only.
-- The v6 library measured: for I1 and for I2 and I3, `main` at e2be0d5 (the
-  library source at 925073e, 29e9902 and af28b3b is identical to it; those
-  commits change the harness only). For S1 and I4, 78fd58e, which adds the
-  two fixes below. The fixes change only how a copy writes its index and
-  what a close writes after a session that appended nothing; neither is on
-  the path of a tick or a seal.
+- The v6 library measured: for I1 sets 1 and 2 and for I2, `main` at
+  e2be0d5 (the library source at 925073e, 29e9902 and af28b3b is identical
+  to it; those commits change the harness only). For I1 set 3, bdd8f30,
+  which adds the first fix below. For S1, I3 and I4, 78fd58e, which adds
+  both. The fixes change only how a copy writes its index and what a close
+  writes after a session that appended nothing. Neither is on the path of
+  a tick or a seal; the first also applies to the copy a rebase while
+  writing makes, which I3's writer may run and I2's ran without it.
 
 **Defects found and fixed.**
 
@@ -1609,8 +1611,17 @@ T, placebo) is applied by `analyze.py`; W3, S1 on I2, S2 and S3 by
   nothing (FORMAT-v6.md §4.4); it still releases the preallocation and
   runs the full sync. Test:
   `v6::tests::a_session_that_appends_nothing_leaves_a_closed_file_as_it_was`;
-  with the check removed it fails at the byte comparison. Both entries are
-  in CHANGELOG.md under `[Unreleased]`.
+  with the check removed it fails at the byte comparison. Through the
+  library's entry points:
+  `v6::tests::a_snapshot_and_serialize_of_more_than_16_mib_write_one_closing_index`
+  fails with the flag removed from `snapshot_into` and `serialize`; and
+  `tests/convert.rs` `a_conversion_leaves_no_hole` (ignored by default; it
+  needs `tools/old-format-helper`) fails with the `closed_at_open` check
+  removed. No in-tree test reaches the flag at the conversion call sites:
+  the helper writes rows of about 20 bytes, and a conversion copy commits
+  in batches of up to 64 MiB, so a v5 file large enough to pass the index
+  cadence is impractical to make in a test. The `s1` runs on Linux cover
+  those sites. Both entries are in CHANGELOG.md under `[Unreleased]`.
 - After both fixes (s1 set 2 at 78fd58e, experiments
   01a25853-b8b1-7181-8ede-2a4323aac271 ext4 and
   01a25853-b95f-71c3-dbe4-cd39da6ed432 xfs), on both filesystems `v6c` and
@@ -1639,7 +1650,7 @@ T, placebo) is applied by `analyze.py`; W3, S1 on I2, S2 and S3 by
 timed ticks per trial and arm after 200 warm-up ticks, one tick per 20 ms,
 the starting arm rotated each trial. Sets 1 and 2 are the gate's two sets
 (binaries of 925073e); set 3 is a third set run for the timer-work counts
-below (binaries of 78fd58e, which also count where each heartbeat and timer
+below (binaries of bdd8f30, which also count where each heartbeat and timer
 sync ran). Medians over 15 trials; times in ms.
 
 | fs, set | experiment | host | tick median v5 ref / v6 (T) | tick p99 v5 / v6 | timer sum v5 / v6 (T) | seal median v5 / v6 | seal p90 v5 / v6 |
@@ -1651,7 +1662,7 @@ sync ran). Medians over 15 trials; times in ms.
 | xfs, 2 | 01a257dd-04e7-719d-d54e-741f22c268d6 | ip-172-31-15-198 | 6.76 / 10.12 (0.20) FAIL | 21.04 / 11.96 | 58.6 / 136.3 (3.2) FAIL | 324.0 / 12.8 | 470.7 / 21.3 |
 | xfs, 3 | 01a25842-27f4-71ff-4397-ddc954cafb6b | ip-172-31-11-168 | 8.81 / 9.98 (0.26) FAIL | 21.48 / 11.50 | 46.7 / 136.9 (5.9) FAIL | 285.4 / 12.8 | 457.9 / 21.3 |
 
-T for the p99 and the seal statistics is at most 1.4% of the v5 figure
+T for the p99 and the seal statistics is 3% to 4.6% of the v5 figure,
 and v6 is 40% to 96% below v5 in every set, so those pass in every set.
 v6 punched 80 times per trial, 8.3 to 12.5 ms in total. Every arm ran 6
 timer syncs per trial (v5 checkpoints, v6 full syncs). End-to-end
@@ -1671,16 +1682,22 @@ the other sets.
   2.9x. The cause is below. It is a defect in what the criterion measures,
   not in v6; the owner decides whether the criterion changes.
 
-**The tick median.** v6's tick median sits between 8.8 and 11.3 ms on every
-host. v5's has two levels, set by the host: on ext4 set 1 and xfs set 2 all
-three v5 arms ran at 6.3 to 9.8 ms, below 8 ms in most trials, and on
-the other hosts mostly at 9 to 11 ms, level with v6. The `i1sync` mode measured, on six
-more hosts (experiments 01a2587f-09ff-71da-b725-234b6b979bb2,
--0abf-7124-f018-4886ac3d5a1f, -0b7c-71f7-e126-e15d1a24e598 on ext4,
--0c3c-716a-80eb-89b48268af3a, -0cf5-71fb-4fb2-08919e7089e9,
--0db7-7187-4c01-42ad8324743a on xfs; three repeats each), the time of an
-`O_DSYNC` write of 51,200 bytes, one tick's size, by `dd`, beside 4 trials
-of `v5a` and `v6a` ticks on the same filesystem:
+**The tick median.** v6's per-trial tick median was 8.8 to 11.3 ms in 87
+of the 90 I1 trials of sets 1 to 3; the other three were 6.5 ms (xfs set
+2) and 7.9 and 8.1 ms (ext4 set 2), which this run does not explain. v5's
+moved between about 5 and 11 ms, both between hosts and between trials on
+one host: on ext4 set 1 and xfs set 2 the three v5 arms ran at 6.3 to
+9.9 ms, below 8 ms in most trials, and on the other I1 hosts mostly at 9
+to 11 ms, level with v6; on the `i1diag` host `v5a` ran from 5.2 to 9.6 ms
+across 8 trials, and on the first `i1sync` ext4 host from 10.0 to 6.1 ms
+across 4. What sets v5's level was not identified. The `i1sync` mode
+measured, on six more hosts (experiments
+01a2587f-09ff-71da-b725-234b6b979bb2, -0abf-7124-f018-4886ac3d5a1f,
+-0b7c-71f7-e126-e15d1a24e598 on ext4, -0c3c-716a-80eb-89b48268af3a,
+-0cf5-71fb-4fb2-08919e7089e9, -0db7-7187-4c01-42ad8324743a on xfs; three
+repeats each), the time of an `O_DSYNC` write of 51,200 bytes, one tick's
+size, by `dd`, beside 4 trials of `v5a` and `v6a` ticks on the same
+filesystem:
 
 | case | ext4, µs per write | xfs, µs per write |
 |---|---|---|
@@ -1688,21 +1705,21 @@ of `v5a` and `v6a` ticks on the same filesystem:
 | overwrite in place | 2,963 to 4,495 | 4,001 to 4,511 |
 | append into a `FALLOC_FL_KEEP_SIZE` preallocation | 9,311 to 9,797 | 6,693 to 8,235 |
 
-A synced write that extends the file costs about twice one that
-overwrites blocks already written, because `fdatasync` must also commit
-the new size (and, into a preallocation, the conversion of unwritten
-extents) through the journal. v6 appends every commit and preallocates
-with `FALLOC_FL_KEEP_SIZE` (`sys.rs`), so every tick pays the extending
-cost; its tick median (8.8 to 11.3 ms on these hosts) is that cost plus
-about 1.5 ms. v5's fast level (6.0 to 6.4 ms on the xfs set 2 host of
-`i1sync`) is about the overwrite cost plus 2 ms; on its slow hosts v5
-matches v6. The overwrite cost was the same on the hosts where v5 was fast
-and where it was slow, so what puts v5 on its fast level is a property of
-the host that this run did not identify. That the fast level comes from
-SQLite writing `-wal` over blocks it wrote before is an inference from the
-costs, not a measurement. It is not the sync marker or the preallocation:
-the `i1diag` arms without them ran at the same 10.2 to 10.6 ms as `v6a`
-(experiment 01a2580f-4d1f-717a-cf0b-a43e22b11987).
+Measured: a synced write that extends the file costs about twice one that
+overwrites blocks already written, on every host, and preallocating with
+`FALLOC_FL_KEEP_SIZE` does not lower it. Inferred, not measured: the
+difference is `fdatasync` committing the new size (and, into a
+preallocation, the conversion of unwritten extents) through the journal;
+v6, which appends every commit and preallocates with
+`FALLOC_FL_KEEP_SIZE` (`sys.rs`), pays the extending cost on every tick,
+which puts its usual tick median (8.8 to 11.3 ms on the `i1sync` hosts)
+at that cost plus about 1.5 ms; and v5's fast level (6.0 to 6.4 ms on the
+xfs set 2 `i1sync` host) is about the overwrite cost plus 2 ms, which
+would fit SQLite writing `-wal` over blocks it wrote before. The overwrite
+cost was the same on hosts where v5 was fast and where it was slow. It is
+not v6's sync marker or its preallocation: in `i1diag` (experiment
+01a2580f-4d1f-717a-cf0b-a43e22b11987, ext4, 8 trials) the arms without
+them ran at 9.8 to 10.5 ms, and `v6a` at 8.9 to 10.5 ms.
 
 For v6 to commit at the overwrite cost, a commit would have to write into
 blocks already written and already inside the file's size, so the file
@@ -1720,12 +1737,12 @@ Per trial, averaged over 15 trials (45 for v5):
 |---|---|---|---|---|---|
 | ext4 | v5 | 5.1 / 6.9 | 2.1 / 3.9 | 7.1 | 45 to 50 |
 | ext4 | v6 | 10.2 / 1.8 | 5.5 / 0.5 | 15.7 | 32 to 34 |
-| xfs | v5 | 5.0 / 7.0 | 2.2 / 3.8 | 7.1 | 43 to 47 |
+| xfs | v5 | 5.0 / 7.0 | 2.2 / 3.8 | 7.1 | 44 to 47 |
 | xfs | v6 | 11.0 / 1.0 | 6.0 / 0.0 | 17.0 | 27 to 32 |
 
 "Elsewhere" is tick iterations and the iterations of the `sync` barrier
 that follows each seal (`other`), in about equal numbers; a heartbeat ran
-in a seal iteration at most once a trial. The explanation holds in its
+in a seal iteration at most twice a trial. The explanation holds in its
 cause and is incomplete in where the work lands. A deadline that passes
 while the writer is busy is taken at the top of the next iteration, and
 that iteration is a timer iteration only if no message is waiting. v5 is
