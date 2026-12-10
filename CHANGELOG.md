@@ -128,8 +128,10 @@ prerelease, but does not publish to crates.io.
   sync. A writer now writes those bytes again before the next sync: its
   open rewrites the log's last record and the sync markers before it
   before each sync until one succeeds, and a handle whose sync failed
-  rewrites the markers it kept since its last successful sync.
-  0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
+  rewrites the markers it kept since its last successful sync. Because the
+  open now writes, on a full copy-on-write volume it can fail with
+  `ENOSPC` where it used to succeed. 0.9.0-alpha.1 and 0.9.0-alpha.2 have
+  it.
 
 ## [0.9.0-alpha.2] - 2026-12-09
 

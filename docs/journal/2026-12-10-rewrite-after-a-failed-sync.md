@@ -97,8 +97,9 @@ How it is applied:
   fails on it.
 - Within one handle, the writer keeps in memory a copy of the bytes it
   wrote into the log since its last successful sync: sync markers, and a
-  rebase copy's magic and header, which are written before its first
-  sync. A failed sync sets a flag; while it is set, every sync first
+  new file's first records written before its first sync (a rebase
+  copy's magic and header, a durable conversion copy's header and first
+  index). A failed sync sets a flag; while it is set, every sync first
   writes that copy again at its offsets. A successful sync clears both.
   Records other than markers need no copy: a record whose sync failed is
   removed from the log by the cleanup, and a record whose sync succeeded
@@ -120,12 +121,13 @@ Two limitations follow:
   in the open), so it is left.
 - A rewrite is an overwrite inside the file's length, now made at every
   writer open. Where an overwrite allocates (a copy-on-write filesystem,
-  or APFS while a snapshot shares the blocks), a full volume fails it with
-  `ENOSPC`, and the open with it. The full-volume fallback of §10.1, which
-  overwrites the zeros after the log, already assumes an overwrite needs
-  no new block, so this adds no new assumption; I have not tested either
-  on such a filesystem. Every writer open of a closed file now also
-  updates its mtime.
+  or APFS while a snapshot shares the blocks), a full volume fails it
+  with `ENOSPC`, and the open with it. The full-volume fallback of
+  §10.1, which overwrites the zeros after the log, already assumes an
+  overwrite needs no new block, so this adds no new assumption; I have
+  not tested either on such a filesystem. Every writer open already
+  changed the file's mtime (`release_stale_preallocation`'s two
+  `ftruncate` calls), so this adds nothing there.
 
 ## Interaction with other planned changes
 
@@ -145,9 +147,13 @@ recordings keep using.
 
 ## Results
 
-Commits: 263121a (this entry's decision), a774c16 (the fix), 97ae638 (a
-test for the open's walk over markers), 1741d68 (the open's rewrite
-repeated before every sync until one succeeds, after the review).
+Commits: 62575ca (this entry's decision), 2f8fbb8 (the fix), 61485a9 (a
+test for the open's walk over markers), 6df78b8 (the open's rewrite
+repeated before every sync until one succeeds, after the review). The
+sweeps below ran on these changes as first committed on 72e292a, before
+the branch was rebased onto main; the rebase brought in only a change to
+the v5 conversion, which the simulation does not run, so the seeds give
+the same schedules at 6df78b8.
 
 **Directed tests** (`src/archive/v6/sim/directed.rs`, run with `cargo test
 --release --features test-support --lib sim::directed`):
@@ -160,7 +166,7 @@ repeated before every sync until one succeeds, after the review).
 | `a_marker_ending_at_a_block_boundary_survives_a_failed_sync_after_it` | (b), marker at block offset 4032 | fails (`verify`, offset 4032 to 4096) | passes |
 | `a_marker_survives_a_successful_sync_after_it` | control of (b) | passes | passes |
 | `a_marker_before_a_record_whose_sync_failed_survives_the_next_writers_open` | (a), the marker before `C` crossing a block boundary | not run on main | passes |
-| `a_record_whose_sync_failed_survives_a_failed_sync_in_the_next_writers_open` | (a), and the open's first sync fails too | not run on main | passes; fails at 97ae638 (found by the review) |
+| `a_record_whose_sync_failed_survives_a_failed_sync_in_the_next_writers_open` | (a), and the open's first sync fails too | not run on main | passes; fails at 61485a9 (found by the review) |
 
 In both case (b) tests on main, `Archive::open` succeeded and the live
 rows were the acknowledged ones; `verify` found the marker's bytes. A
@@ -179,7 +185,7 @@ did not reach.
 **Sweeps.** In-order images, `strict` on, one run per seed, on a 16-core
 Mac shared with other jobs (load average 30 to 150 during the runs): the
 punch profile seeds 0..5000 and the random profile seeds 0..10000, in
-each of the three modes, on main at 72e292a and on the branch at 1741d68.
+each of the three modes, on main at 72e292a and on the branch at 6df78b8.
 Main's punch counts equal the simulation entry's long-run table at
 5632347 (180, 130 and 130 failures; finding 7 at 5, 6 and 6), and so do
 its random counts (56, 48, 48; finding 7 at 1 each).
@@ -265,17 +271,17 @@ main at 72e292a passes 9793 only because its schedule differs. A fix
 would make an empty commit retry a pending truncate, or fail; it is left
 for a separate change.
 
-**A panic, not caused by this change.** At 97ae638, punch in-order
+**A panic, not caused by this change.** At 61485a9, punch in-order
 adversarial seed 1182 failed invariant 6: a reader task panicked at
 `unreachable!("chain[0] is an index record")` in `build`
 (`src/archive/v6/log.rs`). The trace: the writer appended an `Index` at
-12972936, its sync failed, the writer truncated it away and then wrote the
-eviction commit's sync marker at the same offset, with the same record
-number the failed `Index` had. A reader that had framed the `Index` during
-its walk framed the marker in `build`, saw the number match, and took the
-record for the index. Main at 72e292a passes seed 1182 and so does
-1741d68, because their schedules differ; the race is in main's code (a
-failed append's number is reused at the same offset by a record of another
-kind) and this change does not touch it. It did not appear in the
-sweeps above. It is recorded here for a separate fix: `build` should
-check the kind as well as the number.
+12972936, its sync failed, the writer truncated it away and then wrote
+the eviction commit's sync marker at the same offset, with the same
+record number the failed `Index` had. A reader that had framed the
+`Index` during its walk framed the marker in `build`, saw the number
+match, and took the record for the index. Main at 72e292a passes seed
+1182 and so does 6df78b8, because their schedules differ; the race is in
+main's code (a failed append's number is reused at the same offset by a
+record of another kind) and this change does not touch it. It did not
+appear in the sweeps above. It is recorded here for a separate fix:
+`build` should check the kind as well as the number.
