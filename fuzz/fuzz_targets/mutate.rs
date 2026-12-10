@@ -12,7 +12,10 @@ fuzz_target!(|data: &[u8]| {
     let file = dendro_fuzz::mutated(seed, rest);
     let in_memory = dendro_fuzz::exercise_bytes(&file);
     let by_path = dendro_fuzz::exercise_path(&file);
-    assert_eq!(in_memory, by_path, "open_bytes and open read different archives");
+    assert_eq!(
+        in_memory, by_path,
+        "open_bytes and open read different archives"
+    );
     if file == seed.bytes {
         dendro_fuzz::check_seed(seed, &in_memory.expect("a valid file failed to open"));
     }

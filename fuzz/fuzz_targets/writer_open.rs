@@ -33,7 +33,9 @@ fuzz_target!(|data: &[u8]| {
     };
     let after = Archive::open(&path)
         .map(|db| dendro_fuzz::read_all(&db))
-        .unwrap_or_else(|e| panic!("a file a reader opened no longer opens after a writer's open: {e:?}"));
+        .unwrap_or_else(|e| {
+            panic!("a file a reader opened no longer opens after a writer's open: {e:?}")
+        });
     for (key, value) in &before {
         if value.is_some() {
             assert_eq!(

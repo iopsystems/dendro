@@ -5,9 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
-use dendro::archive::{
-    Archive, ArchiveMut, CallerRow, Depth, SegmentMeta, SourceMeta, WalRow,
-};
+use dendro::archive::{Archive, ArchiveMut, CallerRow, Depth, SegmentMeta, SourceMeta, WalRow};
 use dendro::Error;
 
 /// Panics unless `e` is an error a reader may return for a damaged or
@@ -57,19 +55,31 @@ pub fn read_all(db: &Archive) -> Dump {
     for s in &sources {
         let id = s.id;
         put(&mut d, format!("{id}/metadata"), db.source_metadata(id));
-        put(&mut d, format!("{id}/clock_offsets"), db.read_clock_offsets(id));
+        put(
+            &mut d,
+            format!("{id}/clock_offsets"),
+            db.read_clock_offsets(id),
+        );
         put(&mut d, format!("{id}/segment_sizes"), db.segment_sizes(id));
         let streams = put(&mut d, format!("{id}/streams"), db.all_streams(id)).unwrap_or_default();
         for st in &streams {
             let k = format!("{id}/s/{st}");
             put(&mut d, format!("{k}/segments"), db.read_segments(id, st));
-            put(&mut d, format!("{k}/indexes"), db.read_segment_indexes(id, st));
+            put(
+                &mut d,
+                format!("{k}/indexes"),
+                db.read_segment_indexes(id, st),
+            );
             put(&mut d, format!("{k}/wal"), db.read_wal(id, st));
             put(&mut d, format!("{k}/bound"), db.stream_bound(id, st));
             put(&mut d, format!("{k}/total_rows"), db.total_rows(id, st));
         }
-        let callers =
-            put(&mut d, format!("{id}/caller_streams"), db.caller_row_streams(id)).unwrap_or_default();
+        let callers = put(
+            &mut d,
+            format!("{id}/caller_streams"),
+            db.caller_row_streams(id),
+        )
+        .unwrap_or_default();
         for st in &callers {
             put(
                 &mut d,
@@ -111,7 +121,8 @@ pub fn exercise_bytes(bytes: &[u8]) -> Option<Dump> {
 /// One temporary directory per process, for the targets that open a path.
 pub fn scratch() -> &'static std::path::Path {
     static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
-    DIR.get_or_init(|| tempfile::tempdir().expect("tempdir")).path()
+    DIR.get_or_init(|| tempfile::tempdir().expect("tempdir"))
+        .path()
 }
 
 /// Write `bytes` to a fresh path in [`scratch`] and open it with
@@ -227,7 +238,10 @@ fn encode_seed(s: &Seed) -> Vec<u8> {
     put_bytes(&mut out, &s.bytes);
     for map in [
         &s.expected,
-        &s.model.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect(),
+        &s.model
+            .iter()
+            .map(|(k, v)| (k.clone(), Some(v.clone())))
+            .collect(),
     ] {
         out.extend_from_slice(&(map.len() as u64).to_le_bytes());
         for (k, v) in map {
@@ -255,9 +269,17 @@ fn decode_seed(mut b: &[u8]) -> Option<Seed> {
         }
         maps.push(map);
     }
-    let model = maps.pop()?.into_iter().map(|(k, v)| (k, v.unwrap_or_default())).collect();
+    let model = maps
+        .pop()?
+        .into_iter()
+        .map(|(k, v)| (k, v.unwrap_or_default()))
+        .collect();
     let expected = maps.pop()?;
-    Some(Seed { bytes, expected, model })
+    Some(Seed {
+        bytes,
+        expected,
+        model,
+    })
 }
 
 fn build_seed(n: u8) -> Seed {
@@ -336,7 +358,8 @@ fn build_seed(n: u8) -> Seed {
                     })
                     .collect();
                 ts += rows.len() as i64;
-                db.insert_caller_rows(id, "events", &rows).expect("caller rows");
+                db.insert_caller_rows(id, "events", &rows)
+                    .expect("caller rows");
                 model
                     .caller
                     .entry((id, "events".to_string()))
@@ -345,8 +368,13 @@ fn build_seed(n: u8) -> Seed {
             }
             6 => {
                 let name = format!("d{}", rng.below(3));
-                db.put_document("notes", &name, "v1", &format!("{{\"n\":{}}}", rng.below(1000)))
-                    .expect("document");
+                db.put_document(
+                    "notes",
+                    &name,
+                    "v1",
+                    &format!("{{\"n\":{}}}", rng.below(1000)),
+                )
+                .expect("document");
             }
             7 => {
                 let cutoff = ts - rng.below(200) as i64;
@@ -393,9 +421,16 @@ fn build_seed(n: u8) -> Seed {
 /// Check that a reader of an unmutated seed returns what its writer
 /// wrote.
 pub fn check_seed(s: &Seed, got: &Dump) {
-    assert_eq!(&s.expected, got, "a valid file did not read back as written");
+    assert_eq!(
+        &s.expected, got,
+        "a valid file did not read back as written"
+    );
     for (key, rows) in &s.model {
-        assert_eq!(got.get(key).cloned().flatten().as_ref(), Some(rows), "rows of {key}");
+        assert_eq!(
+            got.get(key).cloned().flatten().as_ref(),
+            Some(rows),
+            "rows of {key}"
+        );
     }
 }
 
@@ -406,8 +441,8 @@ const MAX_GROWTH: usize = 1 << 20;
 /// zeroed 4 KiB-aligned blocks (what a hole punch leaves), zeroed ranges,
 /// and a range copied over another place or inserted at it.
 pub fn mutate(file: &mut Vec<u8>, ops: &[u8]) {
-    let mut it = ops.chunks_exact(7);
-    for op in &mut it {
+    let (ops, _) = ops.as_chunks::<7>();
+    for op in ops {
         let a = u32::from_le_bytes([op[1], op[2], op[3], 0]) as usize;
         let b = u16::from_le_bytes([op[4], op[5]]) as usize;
         let c = op[6] as usize;
