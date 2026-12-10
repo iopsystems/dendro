@@ -16,6 +16,8 @@ pub(crate) mod io;
 pub(crate) mod log;
 pub(crate) mod ops;
 pub(crate) mod record;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod sim;
 pub(crate) mod space;
 pub(crate) mod sys;
 pub(crate) mod writer;

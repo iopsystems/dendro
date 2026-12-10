@@ -21,6 +21,12 @@ path = ".."
 default-features = false
 features = ["write"]
 
+# `sim` turns on dendro's `test-support`, which brings the simulation the
+# `sim` target drives. Only that target needs it, so the other five fuzz
+# the build that ships. `scripts/fuzz.sh` passes `--features sim` for it.
+[features]
+sim = ["dendro/test-support"]
+
 # Its own workspace, so the crate root's builds and its lockfile do not see
 # this crate.
 [workspace]
@@ -60,6 +66,14 @@ bench = false
 [[bin]]
 name = "writer_open"
 path = "fuzz_targets/writer_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sim"
+path = "fuzz_targets/sim.rs"
+required-features = ["sim"]
 test = false
 doc = false
 bench = false

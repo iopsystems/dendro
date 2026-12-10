@@ -28,9 +28,12 @@ allocation limit, 256 MiB, is below the largest blob length a record may
 give (`MAX_BLOB`, 10^9 bytes); at 2 GiB a read that allocated a blob's
 length before checking it against the file went unreported.
 
-The crate is built without `read-v5`, so a v4 or v5 image is refused with
+The crate is built with `write` and without `read-v5`, the build that
+ships. Without `read-v5` a v4 or v5 image is refused with
 `ReadV5Disabled`: with it, those images go to SQLite's deserializer, which
-is SQLite's parser rather than dendro's.
+is SQLite's parser rather than dendro's. Only the `sim` target needs
+`test-support`, which brings the simulation; the fuzz crate's `sim` feature
+turns it on, and the `sim` binary requires that feature.
 
 ## Targets
 
@@ -41,6 +44,7 @@ is SQLite's parser rather than dendro's.
 | `verify` | arbitrary bytes | `verify` at `Depth::Quick` and `Depth::Full` after `open_bytes` |
 | `mutate` | seed number, flags, mutations | a valid file a small writer session built, mutated, then the three above; `open_bytes` and `open` must read the same; an unmutated file must read back what its writer's view held, and, for a session with no eviction, prune or segment, exactly the live and caller rows it inserted |
 | `writer_open` | seed number, flags, mutations | `ArchiveMut::open` of a mutated file in a temporary directory: a refusal leaves the file's bytes unchanged; an open, once dropped, leaves every item `Archive::open` read before it as it was |
+| `sim` | choices | the deterministic simulation of the v6 log's file I/O (`src/archive/v6/sim/`), one writer and readers with crashes and faults, every choice read from the input instead of a seed; see below |
 
 ## The mutation targets' input
 
@@ -96,3 +100,20 @@ reproduces. Two variables help:
 `cargo +nightly fuzz tmin TARGET ARTIFACT` minimises the input. A finding is
 fixed with a regression test in the crate's own suite, which must fail
 before the fix.
+
+## The simulation target
+
+`sim` drives `dendro::sim::run_fuzz`, which says what each input byte
+chooses. The journal entry
+`docs/journal/2026-12-09-deterministic-io-simulation.md` describes what it
+simulates and checks. The target keeps crash images in call order and does
+not fail an input on `Corrupt`, so the open findings 1, 3, 4 and 6 in that
+entry do not stop it; the other invariants still fail an input. The open
+findings that do stop it are finding 5, in adversarial mode (an input
+whose first byte is a multiple of 3), and finding 7, in every mode, both
+of which lose acknowledged commits. Run it single-threaded (the default):
+each input starts its own task threads and joins them.
+
+    cargo +nightly fuzz run --features sim sim -- -max_total_time=600
+
+`scripts/fuzz.sh` does not run it by default; name it to include it.

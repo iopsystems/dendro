@@ -590,8 +590,8 @@ impl ArchiveMut {
 /// rename lands on the archive and not on the link. Refused unless it is
 /// `held`, the file the writer holds locked, with no other hard link
 /// ([`sys::check_rebase_target`], run again just before the rename).
-fn rebase_target(path: &std::path::Path, held: &std::fs::File) -> Result<std::path::PathBuf> {
-    let real = std::fs::canonicalize(path).map_err(|e| {
+fn rebase_target(path: &std::path::Path, held: &sys::Handle) -> Result<std::path::PathBuf> {
+    let real = sys::canonicalize(path).map_err(|e| {
         Error::Message(format!(
             "{}: failed to resolve the path: {e}",
             path.display()

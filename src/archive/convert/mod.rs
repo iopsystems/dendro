@@ -469,7 +469,11 @@ pub(crate) fn open_path(path: &Path, version: i64, dir: Option<&Path>) -> Result
     let observed = cache::observe(path).map(|k| k.in_dir(dir));
     if let Some(key) = &observed {
         if let Some(file) = cache::lookup(key) {
-            return Ok(Some(Archive::reader_of_file(what, file, Some(version))?));
+            return Ok(Some(Archive::reader_of_file(
+                what,
+                super::v6::sys::os(file),
+                Some(version),
+            )?));
         }
     }
     let _inflight = observed.as_ref().map(cache::begin);
@@ -477,7 +481,11 @@ pub(crate) fn open_path(path: &Path, version: i64, dir: Option<&Path>) -> Result
         // Another thread's conversion of the same source finished while
         // this one waited.
         if let Some(file) = cache::lookup(key) {
-            return Ok(Some(Archive::reader_of_file(what, file, Some(version))?));
+            return Ok(Some(Archive::reader_of_file(
+                what,
+                super::v6::sys::os(file),
+                Some(version),
+            )?));
         }
     }
     let reading = counted.reading();
@@ -496,7 +504,8 @@ pub(crate) fn open_path(path: &Path, version: i64, dir: Option<&Path>) -> Result
         Err(e) => return Err(e),
     };
     let (file, name) = temp::create(&dir.map_or_else(std::env::temp_dir, Path::to_path_buf))?;
-    let w = LogWriter::create_on(file, &name, Faults::none(), false)?.index_at_close_only();
+    let w = LogWriter::create_on(super::v6::sys::os(file), &name, Faults::none(), false)?
+        .index_at_close_only();
     let mut first = true;
     let (db, file) = copy_and_compare(
         &src.db,
@@ -509,8 +518,7 @@ pub(crate) fn open_path(path: &Path, version: i64, dir: Option<&Path>) -> Result
         },
         |w| {
             let file = w.into_file().expect("a writer on a file");
-            let ours = file
-                .try_clone()
+            let ours = super::v6::sys::try_clone(&file)
                 .map_err(|e| Error::Message(format!("failed to reopen the copy of {what}: {e}")))?;
             Ok((
                 Archive::reader_of_file(what.clone(), ours, Some(version))?,
@@ -527,7 +535,7 @@ pub(crate) fn open_path(path: &Path, version: i64, dir: Option<&Path>) -> Result
         // Cached only when nothing changed while the copy was made
         // (FORMAT-v6.md §14.3).
         if cache::observe(path).map(|k| k.in_dir(dir)).as_ref() == Some(&key) {
-            cache::insert(key, file);
+            cache::insert(key, super::v6::sys::into_os(file));
         }
     }
     drop(counted);

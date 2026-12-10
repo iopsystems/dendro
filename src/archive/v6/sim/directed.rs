@@ -1,0 +1,364 @@
+//! Directed cases on the simulated filesystem: one writer step put at one
+//! point of another handle's calls with [`SimFs::before_call`] (or a
+//! failed sync with [`SimFs::before_failed_sync`]), for the mutations of
+//! the journal entry (`docs/journal/2026-12-09-deterministic-io-simulation.md`,
+//! "Mutation checks") that random scheduling does not reach, and for its
+//! finding 7.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use super::fs::{CrashMode, FullVolume, SimCall, SimFs, Who};
+use crate::archive::v6::fault::{Fault, Faults};
+use crate::archive::{Archive, ArchiveMut, SourceMeta, WalRow};
+
+fn source() -> SourceMeta {
+    SourceMeta {
+        labels: BTreeMap::new(),
+        metadata: BTreeMap::new(),
+        clock_anchor_wall_ns: 0,
+    }
+}
+
+fn row(ts: i64) -> WalRow {
+    WalRow {
+        stream: "w".into(),
+        ts,
+        wall_offset: 0,
+        row: vec![ts as u8 | 1; 100],
+    }
+}
+
+/// The timestamps of the live rows `db` reads through its current view.
+fn live(db: &Archive, id: i64) -> Vec<i64> {
+    db.live_wal(id, "w").unwrap().iter().map(|r| r.ts).collect()
+}
+
+/// FORMAT-v6.md §2.4, §8.1: a writer's open syncs a last record that a
+/// killed writer left unsynced, before it appends after it.
+///
+/// A closed file ends at its log, so a writer's first commit after opening
+/// it crosses the length. That writer is killed after the commit's bytes
+/// (row 2) landed in the page cache and before the zeros after them or its
+/// sync: the file ends at the commit, unsynced. The next writer's open
+/// finds the length equal to the log's end and syncs. Its first commit
+/// (row 3) writes after row 2; before that commit's sync, a reader's synced
+/// read takes row 2 as synced, because a record follows it (§2.4). The
+/// power then fails, keeping nothing that was not synced. Row 2 must
+/// survive: a synced read saw it. Without the open's sync it is lost
+/// (mutation `no-open-sync`).
+#[test]
+fn a_record_a_killed_writer_left_unsynced_survives_a_power_loss_after_a_synced_read() {
+    let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    let mut w = ArchiveMut::create(&path).unwrap();
+    let id = w.insert_source(&source()).unwrap();
+    w.insert_wal_rows(id, &[row(1)]).unwrap();
+    drop(w);
+    assert!(fs.pending_writes("a.dendro").is_empty());
+
+    // The first writer: killed in its first commit, after the commit's
+    // whole write.
+    let faults = Faults::none();
+    let mut w = ArchiveMut::open_with(&path, faults.clone()).unwrap();
+    let before = fs.len_of("a.dendro").unwrap();
+    faults.set(Some(Fault::Crash {
+        at: faults.count() + 1,
+        short: Some(usize::MAX),
+    }));
+    assert!(w.insert_wal_rows(id, &[row(2)]).is_err());
+    drop(w);
+    // The open's release of preallocation (a grow by one byte and a shrink)
+    // may have left a rewrite of the last block pending before the commit.
+    let pending = fs.pending_writes("a.dendro");
+    let &(off, len) = pending.last().expect("the commit's write");
+    assert_eq!(
+        off, before,
+        "the commit was written at the end: {pending:?}"
+    );
+    assert_eq!(
+        fs.len_of("a.dendro").unwrap(),
+        off + len,
+        "no zeros after the commit"
+    );
+
+    // The next writer; a synced read and a power loss before its first
+    // commit's sync.
+    let mut w = ArchiveMut::open(&path).unwrap();
+    let seen = Arc::new(Mutex::new(None));
+    {
+        let fs2 = fs.clone();
+        let path = path.clone();
+        let seen = seen.clone();
+        fs.before_call(
+            |who, call| who == Who::Writer && call == SimCall::Sync,
+            move || {
+                let db = Archive::open(&path).unwrap();
+                let rows = db.read_synced(|r| Ok(live(r, id))).unwrap();
+                *seen.lock().unwrap() = Some(rows);
+                fs2.crash(&mut |_| 0);
+            },
+        );
+    }
+    assert!(w.insert_wal_rows(id, &[row(3)]).is_err());
+    drop(w);
+    assert_eq!(fs.hooks_pending(), 0, "the hook ran");
+    let seen = seen.lock().unwrap().clone().unwrap();
+    assert_eq!(seen, vec![1, 2], "the synced read took row 2 as synced");
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(
+        live(&db, id),
+        vec![1, 2],
+        "the power loss kept what was read as synced"
+    );
+}
+
+/// A segment's bytes: no all-zero sector, so a punch or a hole shows.
+fn seg_bytes(seq: u64, n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i as u8) ^ (seq as u8) | 1).collect()
+}
+
+fn seg_meta(seq: u64) -> crate::archive::SegmentMeta {
+    crate::archive::SegmentMeta {
+        rows: 1,
+        first_ts: seq as i64,
+        last_ts: seq as i64,
+    }
+}
+
+/// The writer of [`an_open_restarts_when_a_failed_record_was_overwritten_by_two`]
+/// up to the record that fails: a source, a segment, and the row commit
+/// `X`.
+fn written_after_prefix(fs: &Arc<SimFs>, faults: Faults) -> (ArchiveMut, i64) {
+    let path = fs.path("a.dendro");
+    let mut w = ArchiveMut::create_with(&path, faults).unwrap();
+    let id = w.insert_source(&source()).unwrap();
+    w.insert_segment(id, "s", 1, &seg_meta(1), &seg_bytes(1, 4000))
+        .unwrap();
+    w.insert_wal_rows(id, &[row(1)]).unwrap();
+    (w, id)
+}
+
+/// The end of the log after an acknowledged commit: the end of the commit's
+/// sync marker, the one write since the commit's sync.
+fn log_end(fs: &SimFs) -> u64 {
+    let pending = fs.pending_writes("a.dendro");
+    assert_eq!(pending.len(), 1, "only the marker is unsynced: {pending:?}");
+    assert_eq!(pending[0].1, 64);
+    pending[0].0 + 64
+}
+
+/// The length of the record a segment of `n` bytes at `seq` commits after
+/// [`written_after_prefix`], without its marker.
+fn segment_record_len(seq: u64, n: usize) -> u64 {
+    let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+    let (mut w, id) = written_after_prefix(&fs, Faults::none());
+    let e = log_end(&fs);
+    w.insert_segment(id, "s", seq, &seg_meta(seq), &seg_bytes(seq, n))
+        .unwrap();
+    log_end(&fs) - 64 - e
+}
+
+/// FORMAT-v6.md §4.2 step 6 (`written_after` in `log.rs`): a record at the
+/// end of the log an open found counts as written after the search only
+/// when it is numbered next.
+///
+/// The writer's commit `F` (a segment) is written at the end of the log
+/// and its sync fails; before the writer truncates, a reader's
+/// `log::open` reads `F` as the last record and stops before step 6's read
+/// of the length. The writer truncates the file to the log's end, then
+/// commits `G` (a segment 64 bytes shorter than `F`) and its 64-byte
+/// marker, which together end where `F` ended, and a row commit `H` that
+/// starts there. The length changed, and the record at `F`'s end checks
+/// whole but is numbered two past `F`. The open restarts and returns the
+/// log as the writer left it. If `written_after` took a record of any
+/// number (mutation `written-after-any-number`), the open would return the
+/// log ending at `F`, whose bytes `G` and its marker overwrote.
+///
+/// `Archive::open` does not show the mutation in this case: its first
+/// refresh (`refresh_view` in `store/mod.rs`) reads the last record's
+/// 12-byte tail, finds `F`'s gone, and opens again. So the test calls
+/// `log::open`.
+#[test]
+fn an_open_restarts_when_a_failed_record_was_overwritten_by_two() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    // `F` is as long as `G` and its marker.
+    let g_len = 3000;
+    let target = segment_record_len(11, g_len) + 64;
+    let f_len = g_len + (target - segment_record_len(10, g_len)) as usize;
+    assert_eq!(
+        segment_record_len(10, f_len),
+        target,
+        "F's record is as long as G's and a marker"
+    );
+
+    let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    let faults = Faults::none();
+    let (mut w, id) = written_after_prefix(&fs, faults.clone());
+    let e = log_end(&fs);
+    let len0 = fs.len_of("a.dendro").unwrap();
+    assert!(len0 > e + (1 << 20), "zeros ahead of the log");
+    let f_end = e + segment_record_len(10, f_len);
+
+    // The reader stops at step 6's read of the length, after it read `F`.
+    let (at_step6, wait_at_step6) = channel::<()>();
+    let (go, wait_go) = channel::<()>();
+    let mut read_f = false;
+    fs.before_call(
+        move |who, call| {
+            match (who, call) {
+                (Who::Reader, SimCall::Read { off, len }) if off <= e && e < off + len => {
+                    read_f = true
+                }
+                (Who::Reader, SimCall::Len) if read_f => return true,
+                _ => {}
+            }
+            false
+        },
+        move || {
+            at_step6.send(()).unwrap();
+            wait_go.recv_timeout(Duration::from_secs(5)).unwrap();
+        },
+    );
+    // The reader runs once `F` is written and its sync failed, before the
+    // truncate's read of the length. (The fault hook fails the sync before
+    // the simulated call.)
+    let reader = Arc::new(Mutex::new(None));
+    {
+        let path = path.clone();
+        let reader = reader.clone();
+        let mut wrote_f = false;
+        fs.before_call(
+            move |who, call| {
+                match (who, call) {
+                    (Who::Writer, SimCall::Write { off, .. }) if off == e => wrote_f = true,
+                    (Who::Writer, SimCall::Len) if wrote_f => return true,
+                    _ => {}
+                }
+                false
+            },
+            move || {
+                *reader.lock().unwrap() = Some(std::thread::spawn(move || {
+                    let h = crate::archive::v6::sys::open(
+                        &path,
+                        crate::archive::v6::sys::OpenHow::Read,
+                    )
+                    .unwrap();
+                    crate::archive::v6::log::open(&h, "reader").map(|o| o.end)
+                }));
+                wait_at_step6
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the reader reached step 6 after reading F");
+            },
+        );
+    }
+    // `F`: its write, then its sync, which fails.
+    faults.set(Some(Fault::Fail {
+        at: faults.count() + 2,
+    }));
+    assert!(w
+        .insert_segment(id, "s", 10, &seg_meta(10), &seg_bytes(10, f_len))
+        .is_err());
+    faults.set(None);
+    assert_eq!(fs.len_of("a.dendro").unwrap(), e, "F was truncated");
+    // `G` and its marker end where `F` did; `H` starts there.
+    w.insert_segment(id, "s", 11, &seg_meta(11), &seg_bytes(11, g_len))
+        .unwrap();
+    assert_eq!(log_end(&fs), f_end, "G and its marker end where F ended");
+    w.insert_wal_rows(id, &[row(2)]).unwrap();
+    assert_ne!(fs.len_of("a.dendro").unwrap(), len0, "the length changed");
+    go.send(()).unwrap();
+    let handle = reader.lock().unwrap().take().expect("the reader started");
+    let end = handle.join().unwrap().unwrap();
+    assert_eq!(fs.hooks_pending(), 0, "both hooks ran");
+    assert_ne!(
+        end, f_end,
+        "the open returned the log ending at the failed F"
+    );
+    assert_eq!(end, log_end(&fs), "the open returned the writer's log");
+}
+
+/// The scenario of finding 7 (the journal entry's Findings): writer `A`'s
+/// commit `C` (a segment spanning several blocks) is written; when `fail`,
+/// its sync fails as a writeback error does, which marks `C`'s pages clean
+/// without writing them. `A` is then killed. Writer `B`'s open finds `C` as
+/// the last record and syncs (§2.4): its own sync, on a new description,
+/// succeeds and writes nothing of `C` but the block its truncate rewrites.
+/// `B` commits row 2, acknowledged, after `C`. The power then fails,
+/// keeping nothing that was not synced. The file must hold `C` and row 2,
+/// and `verify` must pass.
+fn a_failed_sync_then_a_new_writer(fail: bool) {
+    use crate::archive::Depth;
+
+    let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    let faults = Faults::none();
+    let mut a = ArchiveMut::create_with(&path, faults.clone()).unwrap();
+    let id = a.insert_source(&source()).unwrap();
+    a.insert_wal_rows(id, &[row(1)]).unwrap();
+    // `A` is killed at its first counted call after `C`'s sync: its
+    // truncate after the failure, or `C`'s marker after a success.
+    let on_sync = {
+        let faults = faults.clone();
+        move || {
+            faults.set(Some(Fault::Crash {
+                at: faults.count() + 1,
+                short: None,
+            }))
+        }
+    };
+    if fail {
+        fs.before_failed_sync(Who::Writer, on_sync);
+    } else {
+        fs.before_call(
+            |who, call| who == Who::Writer && call == SimCall::Sync,
+            on_sync,
+        );
+    }
+    let c = seg_bytes(1, 40_000);
+    let r = a.insert_segment(id, "s", 1, &seg_meta(1), &c);
+    assert_eq!(r.is_err(), fail, "C's commit: {r:?}");
+    drop(a);
+    assert_eq!(fs.hooks_pending(), 0, "the hook ran");
+
+    let mut b = ArchiveMut::open(&path).unwrap();
+    b.insert_wal_rows(id, &[row(2)]).unwrap();
+    drop(b);
+    fs.crash(&mut |_| 0);
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(live(&db, id), vec![1, 2], "row 2 was acknowledged");
+    match db.read_segment_bytes(id, "s", 1) {
+        Ok(Some(got)) => assert!(got == c, "C's bytes changed"),
+        r => panic!(
+            "C, which row 2's commit follows, does not survive: {:?}",
+            r.map(|b| b.map(|b| b.len()))
+        ),
+    }
+    let rep = db.verify(Depth::Full).unwrap();
+    assert!(rep.is_sound(), "verify: {:?}", rep.problems);
+}
+
+/// The control of
+/// [`a_record_whose_sync_failed_survives_the_next_writers_open_and_commit`]:
+/// `C`'s sync succeeds.
+#[test]
+fn a_synced_record_survives_the_next_writers_open_and_commit() {
+    a_failed_sync_then_a_new_writer(false);
+}
+
+/// Finding 7: a record whose sync failed in a writer that was then killed,
+/// and an acknowledged commit after it. The next writer's open syncs the
+/// record (§2.4), but its pages are clean, so the sync writes nothing and
+/// succeeds: the error was reported to the killed writer's description.
+/// The power loss loses the record's bytes, which the acknowledged commit
+/// follows, and `C` reads as damaged. A possible fix: the open writes the
+/// unsynced last record's bytes again before its sync, so its pages are
+/// dirty.
+#[test]
+#[ignore = "fails on main: an open's sync after another writer's failed sync writes nothing"]
+fn a_record_whose_sync_failed_survives_the_next_writers_open_and_commit() {
+    a_failed_sync_then_a_new_writer(true);
+}

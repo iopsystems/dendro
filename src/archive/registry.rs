@@ -38,6 +38,8 @@
 use std::path::Path;
 use std::time::Duration;
 
+use super::v6::sys::Handle;
+
 #[cfg(unix)]
 use crate::error::Error;
 use crate::error::Result;
@@ -49,7 +51,6 @@ const WAIT: Duration = Duration::from_secs(5);
 #[cfg(unix)]
 mod table {
     use std::collections::HashMap;
-    use std::fs::File;
     use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
     pub(super) type Key = (u64, u64);
@@ -69,10 +70,10 @@ mod table {
         pub(super) transient: usize,
         /// The read-only and the read-write descriptor kept while there
         /// are readers or waiting readers.
-        pub(super) kept: [Option<Arc<File>>; 2],
+        pub(super) kept: [Option<Arc<super::Handle>>; 2],
         /// Descriptors two openers opened at once for one mode, kept with
         /// `kept`.
-        pub(super) extra: Vec<Arc<File>>,
+        pub(super) extra: Vec<Arc<super::Handle>>,
     }
 
     impl Entry {
@@ -144,7 +145,7 @@ pub(crate) struct Counted {
     #[cfg(unix)]
     key: Option<table::Key>,
     /// For [`super::convert::hooks::Point::TransientDescriptor`].
-    #[cfg(all(unix, feature = "test-support"))]
+    #[cfg(all(unix, feature = "test-support", feature = "read-v5"))]
     path: std::path::PathBuf,
 }
 
@@ -203,7 +204,7 @@ impl Drop for Reading<'_> {
 #[cfg(unix)]
 struct Lent {
     key: table::Key,
-    file: Option<std::sync::Arc<std::fs::File>>,
+    file: Option<std::sync::Arc<Handle>>,
 }
 
 #[cfg(unix)]
@@ -279,8 +280,8 @@ impl Counted {
     pub(crate) fn with_file<R>(
         &self,
         write: bool,
-        open: impl FnOnce() -> std::io::Result<std::fs::File>,
-        f: impl FnOnce(&std::fs::File) -> R,
+        open: impl FnOnce() -> std::io::Result<Handle>,
+        f: impl FnOnce(&Handle) -> R,
     ) -> std::io::Result<R> {
         #[cfg(unix)]
         if let Some(key) = self.key {
@@ -338,7 +339,7 @@ impl Counted {
             }
             let _transient = Transient(key);
             let file = open()?;
-            #[cfg(feature = "test-support")]
+            #[cfg(all(feature = "test-support", feature = "read-v5"))]
             super::convert::hooks::reach(
                 super::convert::hooks::Point::TransientDescriptor,
                 &self.path,
@@ -354,13 +355,13 @@ impl Counted {
 /// Up to the first `n` bytes of `file`, by positioned reads where the
 /// platform has them, so that a descriptor [`Counted::with_file`] keeps is
 /// read from the start each time.
-pub(crate) fn read_head(file: &std::fs::File, n: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_head(file: &Handle, n: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; n];
     let mut got = 0;
     while got < n {
-        #[cfg(unix)]
-        let k = std::os::unix::fs::FileExt::read_at(file, &mut buf[got..], got as u64);
-        #[cfg(not(unix))]
+        #[cfg(any(unix, test, feature = "test-support"))]
+        let k = super::v6::sys::read_at(file, &mut buf[got..], got as u64);
+        #[cfg(not(any(unix, test, feature = "test-support")))]
         let k = std::io::Read::read(&mut &*file, &mut buf[got..]);
         match k {
             Ok(0) => break,
@@ -390,7 +391,7 @@ pub(crate) fn enter_within(path: &Path, wait: Duration) -> Result<Counted> {
         let Some(key) = key_of(path) else {
             return Ok(Counted {
                 key: None,
-                #[cfg(feature = "test-support")]
+                #[cfg(all(feature = "test-support", feature = "read-v5"))]
                 path: path.to_path_buf(),
             });
         };
@@ -408,7 +409,7 @@ pub(crate) fn enter_within(path: &Path, wait: Duration) -> Result<Counted> {
         map.entry(key).or_default().count += 1;
         Ok(Counted {
             key: Some(key),
-            #[cfg(feature = "test-support")]
+            #[cfg(all(feature = "test-support", feature = "read-v5"))]
             path: path.to_path_buf(),
         })
     }
@@ -552,7 +553,11 @@ mod tests {
                 // A kept descriptor for the read-only mode exists now.
                 enter(&a)
                     .unwrap()
-                    .with_file(false, || std::fs::File::open(&a), |_| ())
+                    .with_file(
+                        false,
+                        || std::fs::File::open(&a).map(crate::archive::v6::sys::os),
+                        |_| (),
+                    )
                     .unwrap();
             }
             let started = Arc::new(Barrier::new(2));
@@ -563,7 +568,7 @@ mod tests {
                     .unwrap()
                     .with_file(
                         false,
-                        || std::fs::File::open(&p),
+                        || std::fs::File::open(&p).map(crate::archive::v6::sys::os),
                         |_| {
                             s1.wait();
                             r1.wait();
@@ -576,8 +581,12 @@ mod tests {
             let p = b.clone();
             let other = std::thread::spawn(move || {
                 let c = enter(&p).unwrap();
-                c.with_file(false, || std::fs::File::open(&p), |_| ())
-                    .unwrap();
+                c.with_file(
+                    false,
+                    || std::fs::File::open(&p).map(crate::archive::v6::sys::os),
+                    |_| (),
+                )
+                .unwrap();
                 tx.send(()).unwrap();
             });
             let done = rx.recv_timeout(Duration::from_secs(2));
@@ -615,9 +624,9 @@ mod tests {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 c.with_file(
                     false,
-                    || std::fs::File::open(&path),
+                    || std::fs::File::open(&path).map(crate::archive::v6::sys::os),
                     |f| {
-                        fd.set(f.as_raw_fd());
+                        fd.set(crate::archive::v6::sys::os_ref(f).as_raw_fd());
                         panic!("a read failed");
                     },
                 )
