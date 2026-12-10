@@ -24,14 +24,16 @@ shasum -a 256 ~/.cache/tla/tla2tools.jar
 Java 11 or later runs it (checked with OpenJDK 26). From this directory:
 
 ```
-./run.sh main.cfg            # one config
-./run.sh all                 # every config, with the result each should give
+./run.sh d16_asis.cfg        # one config; an optional second argument sets -workers
+./run.sh all                 # every config in expected.txt, one at a time
 ```
 
-`run.sh` runs `java -XX:+UseParallelGC -cp ~/.cache/tla/tla2tools.jar
-tlc2.TLC -workers auto -config <cfg> V6.tla` (or `Rebase.tla`), writes TLC's
-output to `out/<cfg>.log`, and prints a one-line summary per state of any
-counterexample (`tools/trace.py`). Run times and state counts are in the
+`run.sh` runs `java -XX:+UseParallelGC -Xmx24g -cp
+~/.cache/tla/tla2tools.jar tlc2.TLC -workers auto -config <cfg> V6.tla` (or
+`Rebase.tla` for `rebase*`), writes TLC's output to `out/<cfg>.log`, and
+writes a one-line summary per state of any counterexample to
+`out/<cfg>.trace` (`tools/trace.py`). `tools/gen.py` writes the V6 configs;
+edit it, not the `.cfg` files. Run times and state counts are in the
 table below and in the journal entry.
 
 ## Configs
@@ -138,7 +140,7 @@ commit; d16: a non-zero cell follows it) and the capped open.
 | `PunchSafe` | 4 | the writer never punches a record holding an item its catalog holds |
 | `QuietOpen` | 5 | an open or refresh during which the file did not change returns a view, not `Evicted`, `Corrupt` or a read error |
 | `ClosedIsLog` | 5 | d16: a closed file is exactly its log |
-| `HeldReleases`, `OpsEnd` | 5 | temporal properties under `FairSpec`; see the journal entry for what was run |
+| `OpsEnd`, `CloseEnds` | 5 | under `FairSpec` (`*_live` configs): every reader operation ends, and a close that starts ends closed or failed |
 
 ### What is abstracted away
 

@@ -8,6 +8,7 @@ d16_faults                    pass
 main_crash                    pass
 d16_crash                     pass
 d16_fullvolume                pass
+d16_fullvolume_faults         NoCorrupt
 d16_reopen                    pass
 d16_close                     pass
 mut_nostep6_main              ViewsSound
@@ -19,3 +20,5 @@ mut_nonumbercheck_crash       pass
 rebase                        pass
 rebase_mut_nodrop             NeverAbandoned
 rebase_mut_keyonly            NeverAbandoned
+main_live                     pass
+d16_live                      pass

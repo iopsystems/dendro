@@ -24,7 +24,7 @@ workers="${2:-auto}"
 spec=V6.tla
 case "$name" in rebase*) spec=Rebase.tla ;; esac
 mkdir -p out
-java -XX:+UseParallelGC -Xmx24g -cp "$JAR" tlc2.TLC -workers "$workers" \
+java -XX:+UseParallelGC -Xmx24g -cp "$JAR" tlc2.TLC -noGenerateSpecTE -workers "$workers" \
     -config "$name.cfg" -metadir "out/$name.states" "$spec" > "out/$name.log" 2>&1 || true
 rm -rf "out/$name.states"
 grep -E "^Error: (Invariant|Temporal|Action)|states generated,|^Finished in" "out/$name.log" || true
