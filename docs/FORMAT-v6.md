@@ -2190,7 +2190,22 @@ which §15 case (m) tests:
 
 - **It carries** every source with its `uuid` (a `NULL` uuid gets a
   fresh one, as a copy does today), `origin`, labels, metadata, `complete`,
-  anchor and heartbeat fields; every segment in `seq` order with its caller
+  anchor and heartbeat fields. A file created before the `UNIQUE` index
+  `sources_by_uuid` can hold two sources with one uuid (FORMAT.md §3.1;
+  dendro 0.7 and earlier could write them), which v6 refuses (§3.2
+  `AddSource`, §5.2). The first source in id order keeps the uuid. Each
+  later one gets a fresh uuid, and its `origin` is the repeated uuid, or
+  the `origin` it already had, as `rewrite::copy_sources_into_as_copies`
+  keeps a copy under a fresh uuid. So every source keeps the identity it
+  had in the file (`SourceRow::identity`: its `origin` when set, else its
+  `uuid`). The fresh uuid is minted at each conversion. A conversion that
+  leaves the v4 or v5 file in place (`Archive::open`,
+  `Archive::open_converting_in`, `Archive::open_bytes`) mints it again
+  each time it converts, as for a `NULL` uuid; within one process
+  `Archive::open` reuses its copy while the file is unchanged, and on
+  wasm32 without `wasm-js` the sequence repeats per run (§12.4). The
+  in-place conversion writes the uuid to the file, so later opens read the
+  same one. It carries every segment in `seq` order with its caller
   index (v4's `caller_index` column or v5's `segment_indexes`); live WAL rows
   only, by v5's predicate, so covered rows from before 0.8.0 are left behind;
   clock observations; caller rows in `(ts, rowid)` order; bounds; documents
@@ -2201,9 +2216,11 @@ which §15 case (m) tests:
   a new `lineage_uuid`, ending in an `Index` and `Closed`, whose `finished`
   is 1 when every source is complete.
 - **It compares before the copy is used.** In the same read transaction it
-  re-reads the copy and compares, per stream, every segment's `(seq, rows,
-  first_ts, last_ts)` and bytes, the live rows, the caller rows and the
-  documents with the source. A difference fails the open and leaves no file.
+  re-reads the copy and compares each source's `uuid` and `origin` with
+  the ones the rules above derive from the file's and, per stream, every
+  segment's `(seq, rows, first_ts, last_ts)` and bytes, the live rows, the
+  caller rows and the documents with the source. A difference fails the
+  open and leaves no file.
 
 **`Archive::open` of a v4 or v5 file.**
 
