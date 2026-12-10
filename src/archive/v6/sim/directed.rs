@@ -185,9 +185,13 @@ fn an_open_restarts_when_a_failed_record_was_overwritten_by_two() {
 
     // `F` is as long as `G` and its marker.
     let g_len = 3000;
-    let f_len = (g_len..g_len + 256)
-        .find(|&n| segment_record_len(10, n) == segment_record_len(11, g_len) + 64)
-        .expect("a segment as long as G and a marker");
+    let target = segment_record_len(11, g_len) + 64;
+    let f_len = g_len + (target - segment_record_len(10, g_len)) as usize;
+    assert_eq!(
+        segment_record_len(10, f_len),
+        target,
+        "F's record is as long as G's and a marker"
+    );
 
     let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
     let path = fs.path("a.dendro");
