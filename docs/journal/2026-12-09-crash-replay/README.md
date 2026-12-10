@@ -76,8 +76,8 @@ failing point is a finding, not a harness failure.
 
 ## The check at a point
 
-With the marks before the point (`A<ts>` acknowledged ticks, `E<cutoff>`
-evictions that returned, `F`/`J` a finalize and join that returned, `C` a
+With the marks before the point (`A<ts>` acknowledged ticks, `e<cutoff>`
+evictions called, `E<cutoff>` evictions that returned, `F`/`J` a finalize and join that returned, `C` a
 conversion that returned, `N` the archive created):
 
 1. No file at the path passes only before `N` (and never for `convert`).
@@ -86,7 +86,7 @@ conversion that returned, `N` the archive created):
 4. `Archive::open`, `verify(Full)`, every row read again.
 
 The rows, at steps 2 and 4: every acknowledged tick at or above the highest
-returned eviction cutoff is present in all four streams; each stream reads
+called eviction cutoff is present in all four streams; each stream reads
 in strictly increasing order with no holes; the streams hold the same
 ticks; every row's bytes are the ones written; the newest tick is at most
 one past the last acknowledged one (six for `kill`, whose first process
@@ -99,10 +99,10 @@ v5 input's, and after `C` the file was already v6 before step 3.
 
 | Name | What it does |
 |---|---|
-| `control` | `append` with each tick's mark written before its `sync`. A positive control: some points must fail |
+| `control` | `append` with each tick's mark written before it is durable: after `wal`, the mark, then 4 KiB appended and fsynced to another file in the directory, then `sync`. The side file's write and flush put entries between the mark and the tick's write, so some points must fail |
 | `append` | create, `CR_TICKS` ticks with a `sync` after each, finalize, join |
 | `evict` | as `append`, sealing every 40 ticks; every 100 ticks `evict_before(ts - 50)` and a `sync` (Index records and punches) |
-| `rebase` | as `evict` with cutoff `ts - 30`, after `set_rebase_while_writing` lowers the thresholds (1 MiB, factor 2, retry 200 ms); a last eviction to `ticks - 10` before finalize and join, so the close rebases too. The side channel's `INODE` lines show each rename onto the path |
+| `rebase` | as `evict` with cutoff `ts - 30`, after `set_rebase_while_writing` lowers the thresholds (1 MiB, factor 2, retry 200 ms), so the rebase while writing runs; then the default thresholds back, 100 more ticks sealed every 20, and an eviction of all but the last 10, so the punched bytes pass a quarter of the file and the close rebases. The side channel's `FILE` lines (inode and birth time) show each rename onto the path |
 | `kill` | process 1: create, `CR_TICKS` ticks with a sync each, five more queued without one, 20 ms, `SIGKILL`; the mark `K`; process 2: `Writer::open` (mark `O`), `resume_source`, `CR_TICKS` ticks after the last one it holds, finalize, join |
 | `convert` | `ArchiveMut::open` of the v5 file in place, and drop (mark `C`) |
 

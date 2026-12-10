@@ -11,8 +11,8 @@
 //!   replay <workload> <log> <replay dev> <cow dev> <mnt> <fs> <out dir> [<ref>]
 //!                              replay to each chosen point and check it
 //!
-//! Workloads: append, evict, rebase, kill-a, kill-b (the two processes of
-//! `kill`), convert. Each writes its marks with `dmsetup message <dev> 0 mark
+//! Workloads: control, append, evict, rebase, kill-a, kill-b (the two
+//! processes of `kill`), convert. Each writes its marks with `dmsetup message <dev> 0 mark
 //! <name>`, where <dev> is `$REPLAY_DM`, after the call the mark names has
 //! returned, and prints `M <name>` on stdout (the side channel, which the
 //! caller writes to a file that is not on the recorded device). A mark is
@@ -20,8 +20,9 @@
 //! the marks before the point's entry are the calls that had returned.
 //!
 //! Marks: `N` (the archive and its source exist), `A<ts>` (`sync` returned
-//! `Ok` after tick <ts> was queued), `E<cutoff>` (`evict_before(<cutoff>)`
-//! and a `sync` returned), `F` (`finalize` returned), `J` (`join` returned),
+//! `Ok` after tick <ts> was queued; the `control` workload writes it early),
+//! `e<cutoff>` (`evict_before(<cutoff>)` is about to be called),
+//! `E<cutoff>` (it and a `sync` returned), `F` (`finalize` returned), `J` (`join` returned),
 //! `K` (the `kill` workload's first process is dead, written by run.sh),
 //! `O` (`Writer::open` returned in the second), `C` (the conversion's
 //! `ArchiveMut::open` and drop returned).
@@ -168,36 +169,82 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
     }
 }
 
-fn inode(path: &Path) -> u64 {
+/// The file at `path` by inode and birth time: a change is a rebase (a new
+/// file renamed onto the path). The inode alone is not enough, since a
+/// filesystem can give a new file the inode a deleted one had.
+fn file_id(path: &Path) -> String {
     use std::os::unix::fs::MetadataExt as _;
-    std::fs::metadata(path).map(|m| m.ino()).unwrap_or(0)
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let born = m
+                .created()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or("none".to_string(), |d| d.as_nanos().to_string());
+            format!("ino={} born={born}", m.ino())
+        }
+        Err(e) => format!("error={e}"),
+    }
 }
 
 // ---------------------------------------------------------------- workloads
 
 /// Queue tick `ts`, `sync`, and mark `A<ts>` if the sync returned `Ok`.
-/// The `control` workload sets `early`: it marks `A<ts>` before the sync,
-/// claiming a tick as acknowledged before it is durable, so the check must
-/// fail at some point between the mark and the sync's flush.
 fn commit(w: &mut SourceWriter, ts: i64) {
-    commit_with(w, ts, false)
-}
-
-fn commit_with(w: &mut SourceWriter, ts: i64, early: bool) {
     if let Err(e) = w.wal(tick(ts)) {
         say(&format!("X {ts} wal {e}"));
-        return;
-    }
-    if early {
-        mark(&format!("A{ts}"));
-        if let Err(e) = w.sync() {
-            say(&format!("X {ts} sync {e}"));
-        }
         return;
     }
     match w.sync() {
         Ok(()) => mark(&format!("A{ts}")),
         Err(e) => say(&format!("X {ts} sync {e}")),
+    }
+}
+
+/// The positive control's tick: mark `A<ts>` before the sync, then write
+/// and fsync 4 KiB to another file in the same directory, then sync. The
+/// mark claims the tick before it is durable, and the side file's write and
+/// flush put entries between the mark and the tick's own write, so the
+/// check must fail at those points.
+fn commit_early(w: &mut SourceWriter, ts: i64, dir: &Path) {
+    if let Err(e) = w.wal(tick(ts)) {
+        say(&format!("X {ts} wal {e}"));
+        return;
+    }
+    mark(&format!("A{ts}"));
+    let side = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("control-side"))?;
+        f.write_all(&[ts as u8; 4096])?;
+        f.sync_all()
+    })();
+    if let Err(e) = side {
+        say(&format!("X {ts} side file {e}"));
+    }
+    if let Err(e) = w.sync() {
+        say(&format!("X {ts} sync {e}"));
+    }
+}
+
+/// `evict_before(cutoff)` and a `sync`, marked `e<cutoff>` before the call
+/// (rows below the cutoff may be gone from here on) and `E<cutoff>` after
+/// it returns.
+fn evict(w: &mut SourceWriter, cutoff: i64) {
+    mark(&format!("e{cutoff}"));
+    match w.evict_before(cutoff).and_then(|e| w.sync().map(|()| e)) {
+        Ok(e) => {
+            say(&format!("EVICTED cutoff={cutoff} segments={}", e.segments));
+            mark(&format!("E{cutoff}"));
+        }
+        Err(e) => say(&format!("X evict {e}")),
+    }
+}
+
+fn seal(w: &mut SourceWriter) {
+    if let Err(e) = w.seal(all_streams()) {
+        say(&format!("X seal {e}"));
     }
 }
 
@@ -231,11 +278,12 @@ fn workload(name: &str, path: &Path) {
             finish(archive, w, ticks);
         }
         // The positive control: `append` with each tick's mark written
-        // before its sync.
+        // before it is durable (`commit_early`).
         "control" => {
             let (archive, mut w) = create(path);
+            let dir = path.parent().expect("a directory");
             for ts in 1..=ticks {
-                commit_with(&mut w, ts, true);
+                commit_early(&mut w, ts, dir);
             }
             finish(archive, w, ticks);
         }
@@ -246,28 +294,21 @@ fn workload(name: &str, path: &Path) {
             for ts in 1..=ticks {
                 commit(&mut w, ts);
                 if ts % 40 == 0 {
-                    if let Err(e) = w.seal(all_streams()) {
-                        say(&format!("X seal {e}"));
-                    }
+                    seal(&mut w);
                 }
                 if ts % 100 == 0 {
-                    let cutoff = ts - 50;
-                    match w.evict_before(cutoff).and_then(|e| w.sync().map(|()| e)) {
-                        Ok(e) => {
-                            say(&format!("EVICTED cutoff={cutoff} segments={}", e.segments));
-                            mark(&format!("E{cutoff}"));
-                        }
-                        Err(e) => say(&format!("X evict {e}")),
-                    }
+                    evict(&mut w, ts - 50);
                 }
             }
             finish(archive, w, ticks);
         }
-        // 3. `evict` with the rebase while writing's thresholds lowered so
-        // it runs on a small file, then a heavy eviction before the close,
-        // so the join rebases too. The inode of the path is printed after
-        // each eviction and after the join: a change is a rebase (a rename
-        // onto the path).
+        // 3. Phase 1: `evict` (cutoff `ts - 30`) with the rebase while
+        // writing's thresholds lowered so it runs on a small file. Phase 2:
+        // the default thresholds back (so no rebase while writing runs),
+        // 100 more ticks sealed every 20, and an eviction of all but the
+        // last 10, so the punched bytes pass a quarter of the file and the
+        // close rebases (FORMAT-v6 §10.6). `FILE` lines on the side channel
+        // name the file at the path; a change is a rename onto it.
         "rebase" => {
             let (mut archive, mut w) = create(path);
             let limits = RebaseWhileWriting {
@@ -282,34 +323,34 @@ fn workload(name: &str, path: &Path) {
             archive
                 .set_rebase_while_writing(limits)
                 .expect("set_rebase_while_writing");
-            say(&format!("INODE start {}", inode(path)));
+            say(&format!("FILE start {}", file_id(path)));
             for ts in 1..=ticks {
                 commit(&mut w, ts);
                 if ts % 40 == 0 {
-                    if let Err(e) = w.seal(all_streams()) {
-                        say(&format!("X seal {e}"));
-                    }
+                    seal(&mut w);
                 }
                 if ts % 100 == 0 {
-                    let cutoff = ts - 30;
-                    match w.evict_before(cutoff).and_then(|e| w.sync().map(|()| e)) {
-                        Ok(_) => mark(&format!("E{cutoff}")),
-                        Err(e) => say(&format!("X evict {e}")),
-                    }
+                    evict(&mut w, ts - 30);
                     // Give the writer's retry timer a chance to fire.
                     std::thread::sleep(Duration::from_millis(500));
                     let _ = w.sync();
-                    say(&format!("INODE ts={ts} {}", inode(path)));
+                    say(&format!("FILE ts={ts} {}", file_id(path)));
                 }
             }
-            let cutoff = ticks - 10;
-            match w.evict_before(cutoff).and_then(|e| w.sync().map(|()| e)) {
-                Ok(_) => mark(&format!("E{cutoff}")),
-                Err(e) => say(&format!("X evict {e}")),
+            archive
+                .set_rebase_while_writing(RebaseWhileWriting::default())
+                .expect("set_rebase_while_writing");
+            let last = ticks + 100;
+            for ts in ticks + 1..=last {
+                commit(&mut w, ts);
+                if ts % 20 == 0 {
+                    seal(&mut w);
+                }
             }
-            say(&format!("INODE before-close {}", inode(path)));
-            finish(archive, w, ticks);
-            say(&format!("INODE after-close {}", inode(path)));
+            evict(&mut w, last - 10);
+            say(&format!("FILE before-close {}", file_id(path)));
+            finish(archive, w, last);
+            say(&format!("FILE after-close {}", file_id(path)));
         }
         // 4a. Ticks with a sync after each, then KILL_UNSYNCED ticks queued
         // without one, a pause for the writer to write them, and SIGKILL.
@@ -517,6 +558,9 @@ struct Marks {
     acked: BTreeSet<i64>,
     /// The highest cutoff of an eviction that had returned.
     floor: i64,
+    /// The highest cutoff of an eviction that had been called. Rows below
+    /// it may be gone, so acknowledged ticks below it are not required.
+    pending_floor: i64,
     finalized: bool,
     converted: bool,
 }
@@ -527,6 +571,7 @@ fn read_marks(file: &Path) -> Marks {
         created: false,
         acked: BTreeSet::new(),
         floor: 0,
+        pending_floor: 0,
         finalized: false,
         converted: false,
     };
@@ -542,6 +587,8 @@ fn read_marks(file: &Path) -> Marks {
             m.acked.insert(ts);
         } else if let Some(c) = line.strip_prefix('E').and_then(|v| v.parse::<i64>().ok()) {
             m.floor = m.floor.max(c);
+        } else if let Some(c) = line.strip_prefix('e').and_then(|v| v.parse::<i64>().ok()) {
+            m.pending_floor = m.pending_floor.max(c);
         }
     }
     m
@@ -577,7 +624,7 @@ fn judge(
         }
         let set: BTreeSet<i64> = ts.iter().copied().collect();
         for a in &m.acked {
-            if *a >= m.floor && !set.contains(a) {
+            if *a >= m.pending_floor && !set.contains(a) {
                 missing += 1;
             }
         }
@@ -712,13 +759,14 @@ fn check(workload: &str, path: &Path, marks: &Path, reference: Option<&Path>) {
         notes.push(format!("beside the archive: {left:?}"));
     }
     say(&format!(
-        "CHECK ok={} state=present format_before={before} format_after={after} acked={} acked_max={} floor={} \
+        "CHECK ok={} state=present format_before={before} format_after={after} acked={} acked_max={} floor={} pending_floor={} \
          present_max_ro={ro_max} present_max_after={rw_max} ro_verify=[{ro_verify}] recover=[{recover}] \
          problems={problems:?} notes={notes:?}",
         problems.is_empty(),
         m.acked.len(),
         m.acked.last().copied().unwrap_or(0),
         m.floor,
+        m.pending_floor,
     ));
 }
 
