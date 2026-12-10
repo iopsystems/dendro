@@ -44,8 +44,7 @@ VARIABLES
     pathGen,        \* the generation of the file the path names
     files,          \* generation -> the catalog of that file (what a reader of it reads)
     rv,             \* the reader: [gen, cat]
-    abandoned,      \* the final step's comparison failed
-    wrong           \* a reader took a file that was not a successor, or a catalog that was not one
+    abandoned       \* the final step's comparison failed
 
 Seqs == 1..MaxSeals
 NoSeg == [data |-> 0, idx |-> 0]
@@ -54,7 +53,7 @@ EmptyCat == [segs |-> [s \in Seqs |-> NoSeg], st |-> 0]
 Held(c, s) == c.segs[s].data # 0
 
 vars == <<seals, other, arch, copying, copied, copy, rebases, pathGen, files, rv,
-          abandoned, wrong>>
+          abandoned>>
 
 Init ==
     /\ seals = 0 /\ other = 0
@@ -67,7 +66,6 @@ Init ==
     /\ files = [g \in 0..MaxRebases |-> EmptyCat]
     /\ rv = [gen |-> 0, cat |-> EmptyCat]
     /\ abandoned = FALSE
-    /\ wrong = FALSE
 
 (* A commit changes the archive, and the file the path names. *)
 Commit(c2) ==
@@ -83,7 +81,7 @@ Seal ==
     /\ NextSeq <= MaxSeals
     /\ seals' = seals + 1
     /\ Commit([arch EXCEPT !.segs[NextSeq] = [data |-> seals + 1, idx |-> 0]])
-    /\ UNCHANGED <<other, copying, copied, copy, rebases, pathGen, rv, abandoned, wrong>>
+    /\ UNCHANGED <<other, copying, copied, copy, rebases, pathGen, rv, abandoned>>
 
 (* Retention: drop the oldest segment. *)
 DropOldest ==
@@ -91,7 +89,7 @@ DropOldest ==
          /\ Held(arch, s)
          /\ \A t \in Seqs : Held(arch, t) => s <= t
          /\ Commit([arch EXCEPT !.segs[s] = NoSeg])
-    /\ UNCHANGED <<seals, other, copying, copied, copy, rebases, pathGen, rv, abandoned, wrong>>
+    /\ UNCHANGED <<seals, other, copying, copied, copy, rebases, pathGen, rv, abandoned>>
 
 (* Drop the newest, so the next seal reuses its seq. *)
 DropNewest ==
@@ -99,7 +97,7 @@ DropNewest ==
          /\ Held(arch, s)
          /\ \A t \in Seqs : Held(arch, t) => t <= s
          /\ Commit([arch EXCEPT !.segs[s] = NoSeg])
-    /\ UNCHANGED <<seals, other, copying, copied, copy, rebases, pathGen, rv, abandoned, wrong>>
+    /\ UNCHANGED <<seals, other, copying, copied, copy, rebases, pathGen, rv, abandoned>>
 
 ReplaceIndex ==
     /\ other < MaxOther
@@ -107,13 +105,13 @@ ReplaceIndex ==
     /\ \E s \in Seqs :
          /\ Held(arch, s)
          /\ Commit([arch EXCEPT !.segs[s].idx = other + 1])
-    /\ UNCHANGED <<seals, copying, copied, copy, rebases, pathGen, rv, abandoned, wrong>>
+    /\ UNCHANGED <<seals, copying, copied, copy, rebases, pathGen, rv, abandoned>>
 
 ChangeState ==
     /\ other < MaxOther
     /\ other' = other + 1
     /\ Commit([arch EXCEPT !.st = other + 1])
-    /\ UNCHANGED <<seals, copying, copied, copy, rebases, pathGen, rv, abandoned, wrong>>
+    /\ UNCHANGED <<seals, copying, copied, copy, rebases, pathGen, rv, abandoned>>
 
 -----------------------------------------------------------------------------
 (* The rebase. *)
@@ -124,7 +122,7 @@ Start ==
     /\ copying' = TRUE
     /\ copied' = [s \in Seqs |-> NoSeg]
     /\ copy' = EmptyCat
-    /\ UNCHANGED <<seals, other, arch, pathGen, files, rv, abandoned, wrong>>
+    /\ UNCHANGED <<seals, other, arch, pathGen, files, rv, abandoned>>
 
 (* step_in: the seqs whose copy is no longer right, and so are dropped. *)
 Stale == {s \in Seqs : /\ copied[s].data # 0
@@ -152,7 +150,7 @@ Step ==
     /\ copying
     /\ LET r == StepWith(StepSegs) IN
        /\ copied' = r[1] /\ copy' = r[2]
-    /\ UNCHANGED <<seals, other, arch, copying, rebases, pathGen, files, rv, abandoned, wrong>>
+    /\ UNCHANGED <<seals, other, arch, copying, rebases, pathGen, files, rv, abandoned>>
 
 (* finish: a step with no limit, restate indexes and state, compare,       *)
 (* rename.  The archive takes no commit inside it.                         *)
@@ -177,7 +175,7 @@ Final ==
                /\ UNCHANGED <<pathGen, files>>
     /\ copied' = [s \in Seqs |-> NoSeg]
     /\ copy' = EmptyCat
-    /\ UNCHANGED <<seals, other, arch, rebases, rv, wrong>>
+    /\ UNCHANGED <<seals, other, arch, rebases, rv>>
 
 (* The deadline passes, a step fails, or the writer is killed: the         *)
 (* temporary file is removed and the archive is as it was.                 *)
@@ -186,7 +184,7 @@ Abandon ==
     /\ copying' = FALSE
     /\ copied' = [s \in Seqs |-> NoSeg]
     /\ copy' = EmptyCat
-    /\ UNCHANGED <<seals, other, arch, rebases, pathGen, files, rv, abandoned, wrong>>
+    /\ UNCHANGED <<seals, other, arch, rebases, pathGen, files, rv, abandoned>>
 
 -----------------------------------------------------------------------------
 (* A reader: refresh reads its file's catalog, or moves to the file the    *)
@@ -196,7 +194,7 @@ Refresh ==
        THEN rv' = [gen |-> pathGen, cat |-> files[pathGen]]
        ELSE rv' = [rv EXCEPT !.cat = files[rv.gen]]
     /\ UNCHANGED <<seals, other, arch, copying, copied, copy, rebases, pathGen, files,
-                   abandoned, wrong>>
+                   abandoned>>
 
 Next == Seal \/ DropOldest \/ DropNewest \/ ReplaceIndex \/ ChangeState
         \/ Start \/ Step \/ Final \/ Abandon \/ Refresh
@@ -213,10 +211,10 @@ CopiedIsCopy == copying => \A s \in Seqs : copied[s].data # 0 => copy.segs[s].da
 (* The file the path names holds the archive's catalog. *)
 PathIsArchive == files[pathGen] = arch
 
-(* A reader on the newest file reads the archive. *)
-ReaderCurrent == rv.gen = pathGen => (rv.cat = arch \/ rv.cat = files[rv.gen] \/ TRUE)
-
-(* Liveness: with the writer quiet, a rebase in progress finishes. *)
+(* Liveness: under weak fairness of the copy step and the final step, a  *)
+(* rebase in progress ends (finished or abandoned).  The writer's other   *)
+(* actions are bounded, so they stop.  rebase_live checks it under        *)
+(* FairSpec; rebase_live_nofair shows it fails without fairness.          *)
 FairSpec == Spec /\ WF_vars(Step) /\ WF_vars(Final)
 Finishes == copying ~> ~copying
 
