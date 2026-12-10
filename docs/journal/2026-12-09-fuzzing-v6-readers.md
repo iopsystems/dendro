@@ -68,7 +68,7 @@ and the meta CRC checks.
 Three, all fixed, each with a test in `tests/fuzz_regressions.rs` (or a
 unit test beside the code) that failed before the fix.
 
-1. **`Layout::of` overflowed** (`src/archive/v6/record.rs:86`, 240a1ea).
+1. **`Layout::of` overflowed** (`src/archive/v6/record.rs:86` before the fix).
    A head whose `body_len` brings the record's end within 8 of `u64::MAX`
    overflowed `align8`'s `div_ceil(8) * 8`. With overflow checks (a debug
    build) the open's log search panicked; in a release build the value
@@ -76,7 +76,7 @@ unit test beside the code) that failed before the fix.
    `open_bytes`, `Archive::open` and `ArchiveMut::open`. Found by `verify`
    in its first minutes; the minimised input is 216 bytes.
 2. **An empty read past the end of a file succeeded**
-   (`src/archive/v6/io.rs`, `ReadAt for File`, f50aee8). std's
+   (`src/archive/v6/io.rs`, `ReadAt for File`). std's
    `read_exact_at` returns `Ok` for an empty buffer at any offset; the
    slice's read fails it, as the trait's contract says. So a zero-length
    blob that a damaged index placed past the end of the file read as an
@@ -84,7 +84,7 @@ unit test beside the code) that failed before the fix.
    `open_bytes`. Found by `mutate`'s comparison of the two opens.
 3. **A blob read allocated its length before checking it**
    (`read_ref`, `src/archive/store/mod.rs`, and the writer's carry in
-   `src/archive/v6/writer.rs`, fe1c090). A `Ref` decoded from an index is
+   `src/archive/v6/writer.rs`). A `Ref` decoded from an index is
    bounded by `MAX_BLOB` (10^9 bytes) and not by the file's length, and
    `read_ref` allocated it before reading. A 3,863-byte file made each
    `documents` call allocate 889,192,457 bytes, through `open_bytes` and
@@ -92,12 +92,14 @@ unit test beside the code) that failed before the fix.
    source's length before allocating for a read over 1 MiB. Not found at
    the 2 GiB `-malloc_limit_mb` the runs started with, because `MAX_BLOB`
    is under it; found within 5 minutes at 256 MiB, which the script and
-   README now use.
+   README now use. The test covers `read_ref`; the carry's check rests on
+   reading the code, because the carry runs only when live records total
+   more than 64 MiB and no fixture reaches that.
 
 ## Allocation and loop bounds, by reading the code
 
 Every length or count read from the file that sizes an allocation or a
-loop, at 0066b75:
+loop, with the three fixes applied:
 
 - Record meta: `meta_len <= MAX_META` (1 GiB), and `read_frame` checks the
   whole record lies inside the file before `Frame::verify` allocates the
@@ -124,7 +126,10 @@ loop, at 0066b75:
 ## Runs
 
 On an Apple M4 Max (16 cores), APFS, rustc 1.102.0-nightly (8eb778d04
-2026-11-12), cargo-fuzz 0.13.2. Every run used `-rss_limit_mb=2048` and
+2026-11-12), cargo-fuzz 0.13.2. Every run used the library as it was
+before the writer kept zeros after the log (FORMAT-v6.md §10.1); the
+fixes were then rebased onto that change, and a 45 s smoke run of
+`mutate`, `writer_open` and `open_path` on the result found nothing. Every run used `-rss_limit_mb=2048` and
 `-timeout=10`, and libFuzzer's `-fork=3` with `-ignore_crashes`,
 `-ignore_ooms` and `-ignore_timeouts`, so one finding did not end it. The
 exception is `mutate` and `writer_open` in run 1, which ran as three
@@ -135,11 +140,11 @@ the seed numbers with `-max_len=256`.
 
 | run | library | malloc limit | length | result |
 | --- | --- | --- | --- | --- |
-| 1 | c3b254d | 2 GiB | about 12 min | finding 1 (`verify`, within 2 min), finding 2 (`mutate`, twice) |
-| 2 | 240a1ea | 2 GiB | 2 min, stopped for fix 2 | nothing new |
-| 3 | f50aee8 | 2 GiB | 20 min, stopped for fix 3 | nothing |
-| side | f50aee8 | 256 MiB | 5 min, `mutate` only | finding 3 |
-| 4 | fe1c090 | 256 MiB | 2,110 s per target | nothing |
+| 1 | no fixes | 2 GiB | about 12 min | finding 1 (`verify`, within 2 min), finding 2 (`mutate`, twice) |
+| 2 | fix 1 | 2 GiB | 2 min, stopped for fix 2 | nothing new |
+| 3 | fixes 1 and 2 | 2 GiB | 20 min, stopped for fix 3 | nothing |
+| side | fixes 1 and 2 | 256 MiB | 5 min, `mutate` only | finding 3 |
+| 4 | all three fixes | 256 MiB | 2,110 s per target | nothing |
 
 Run 4, the run of the final library code, per target:
 
@@ -164,7 +169,7 @@ overflowed on the same `body_len` as finding 1 (a harness panic that would
 have been reported as a library finding), and `writer_open` gained the
 positive control `mutate` had, that an unmutated file opens for writing
 and reads back what was written. Run 5 ran `mutate` and `writer_open` for
-600 s each on the changed harness (cc82726): 232,811 and 74,819 inputs,
+600 s each on the changed harness: 232,811 and 74,819 inputs,
 nothing found.
 Before it, `writer_open` was checked against a library whose
 `ArchiveMut::open` refused every file, and reported "a valid file was
@@ -188,12 +193,14 @@ The minimised corpora of `mutate` and `writer_open` are committed in
 
 ## Open
 
-- Whether a `Ref` decoded from an index should be checked against the
-  file's length at open. Today a range past the end fails at the read, as
+- Whether a `Ref` decoded from an index should be checked at open against
+  the end of the log, not the file's length: a file a writer has open, or
+  one a killed writer left, is longer than its log by the zeros written
+  after it (FORMAT-v6.md §10.1). Today a range past the end fails at the read, as
   `Corrupt`, after finding 3's check; at open it would make the whole
   index invalid and send open to an older one (§4.2), which is a format
   decision rather than a local fix.
 - An empty read of a file now costs an `fstat`, so reading a stream of N
   zero-length live rows makes N `fstat` calls. Not measured.
-- The CI job takes whatever nightly is current, so a broken nightly or a
-  cargo-fuzz incompatibility fails it with no finding.
+- The CI job pins nightly-2026-11-12 and cargo-fuzz 0.13.2, the versions
+  the runs used; moving them is a manual change.

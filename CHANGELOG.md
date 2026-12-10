@@ -79,7 +79,9 @@ prerelease, but does not publish to crates.io.
   live row, caller row, segment index or document body) past the end of
   the file read as an empty value through `Archive::open` and as
   `Error::Corrupt` through `Archive::open_bytes`. Both now return
-  `Error::Corrupt`. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
+  `Error::Corrupt`. A reader's zero-length blob that a writer's truncate
+  after a failed append left past the end of the file now fails as a
+  longer blob does, where it read as empty. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
 - A read of a damaged version 6 file whose catalog gives a blob a length
   far past the end of the file allocated that length, up to 1 GB, before
   finding the range outside the file: a 4 KB file made a `documents` call
