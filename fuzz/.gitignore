@@ -1,5 +1,7 @@
-target/
-corpus/
-artifacts/
-coverage/
-Cargo.lock
+target
+corpus
+artifacts
+coverage
+logs
+seedcache
+runs

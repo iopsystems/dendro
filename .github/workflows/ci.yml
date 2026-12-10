@@ -92,6 +92,29 @@ jobs:
       # The dependency list is the point of this build.
       - run: test "$(cargo tree --no-default-features -e normal --prefix none | sort -u | wc -l)" -eq 1
 
+  # The v6 fuzz targets in fuzz/, 60 s each, from their committed seeds:
+  # a smoke run that catches a target that no longer builds and a regression
+  # the seeds reach quickly. The long runs are local (fuzz/README.md).
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-13
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - run: ./scripts/fuzz.sh 60
+        env:
+          FUZZ_TOOLCHAIN: +nightly-2026-11-13
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+
   # The documentation is a deliverable: it is what a reader sees on docs.rs,
   # and a broken intra-doc link ships silently without this. `-D warnings`
   # because rustdoc reports unresolved links as warnings by default.

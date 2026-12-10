@@ -77,6 +77,28 @@ prerelease, but does not publish to crates.io.
   `serialize`, a rebase before its rename) keep preallocating with
   `FALLOC_FL_KEEP_SIZE` instead.
 
+### Fixed
+
+- Opening a damaged version 6 file whose record head gives a body length
+  within 8 bytes of `u64::MAX` panicked with an arithmetic overflow in a
+  build with overflow checks, such as a debug build, in
+  `Archive::open`, `Archive::open_bytes` and `ArchiveMut::open`. Such a
+  record is now invalid, as any record that runs past the end of the file
+  is. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
+- A damaged version 6 file whose catalog places a zero-length blob (a live
+  row, caller row, segment index or document body) past the end of the file
+  read as an empty value through `Archive::open` and as `Error::Corrupt`
+  through `Archive::open_bytes`. Both now return `Error::Corrupt`.
+  0.9.0-alpha.1 and 0.9.0-alpha.2 have it. A zero-length blob in a record
+  that a reader read before a writer's failed append truncated it away now
+  fails as a longer blob does, where it read as empty.
+- A read of a damaged version 6 file whose catalog gives a blob a length
+  far past the end of the file allocated that length, up to 1 GB, before
+  finding the range outside the file: a 4 KB file made a `documents` call
+  allocate 889 MB. A read longer than 1 MiB now checks the range against
+  the file's length first, and a writer carrying live rows forward does
+  the same. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
+
 ## [0.9.0-alpha.2] - 2026-12-09
 
 ### Added
