@@ -2429,10 +2429,11 @@ mod tests {
         }));
         assert!(db.insert_wal_rows(id, &[row(2, 80)]).is_err());
         let x = std::fs::read(&path).unwrap();
-        // The next append truncates (a truncate and a sync), writes, and
-        // its sync and truncate fail.
+        // The next append truncates (a truncate, a rewrite of row 1's sync
+        // marker, which the failed sync left unwritten, and a sync),
+        // writes, and its sync and truncate fail.
         faults.set(Some(Fault::FailFrom {
-            at: faults.count() + 4,
+            at: faults.count() + 5,
         }));
         assert!(db.insert_wal_rows(id, &[row(3, 64)]).is_err());
         let y = std::fs::read(&path).unwrap();
@@ -2768,8 +2769,10 @@ mod tests {
         }));
         assert!(db.insert_caller_rows(id, "c", &rows(1)).is_err());
         let x = std::fs::read(&w).unwrap();
+        // A truncate, a rewrite of the sync marker the failed sync left
+        // unwritten, a sync, the write, and its sync fails.
         faults.set(Some(Fault::FailFrom {
-            at: faults.count() + 4,
+            at: faults.count() + 5,
         }));
         assert!(db.insert_caller_rows(id, "c", &rows(2)).is_err());
         let z = std::fs::read(&w).unwrap();

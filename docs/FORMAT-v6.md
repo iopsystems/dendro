@@ -238,15 +238,18 @@ failed and remove the record. v5's readers saw a commit only after SQLite's
 commit, which at `synchronous=FULL` follows the WAL sync.
 
 **Synced records.** A writer writes nothing after a commit until that
-commit's sync has returned, and it truncates a record whose append failed
-before it writes past it. A writer opening a file syncs it before its first
-append, so a record a killed writer left unsynced is made durable before
-anything follows it. The one record written without a sync of its own is
-the sync marker: a `Commit` record with no operations, 64 bytes, that the
-writer appends after a commit's sync returns. It changes no state; it puts
-bytes after the commit, so a reader can take the commit as synced without
-waiting for the next commit. A marker is written only while the commit is
-still the last record: when an index follows the commit, the index serves.
+commit's sync has returned, and it truncates a record whose append
+failed before it writes past it. A writer opening a file syncs it before
+its first append, so a record a killed writer left unsynced is made
+durable before anything follows it. Before that sync it writes the last
+record and the sync markers immediately before it again (§7, "A failed
+sync"). The one record written without a sync of its own is the sync
+marker: a `Commit` record with no operations, 64 bytes, that the writer
+appends after a commit's sync returns. It changes no state; it puts
+bytes after the commit, so a reader can take the commit as synced
+without waiting for the next commit. A marker is written only while the
+commit is still the last record: when an index follows the commit, the
+index serves.
 
 So a reader takes a commit with operations as synced when, read after
 the commit was framed, the 4 bytes after the commit (the next record's
@@ -1002,6 +1005,38 @@ own directory sync. Such a rename survives a power loss only as far as
 the filesystem's own metadata ordering makes it. Any other error from the
 directory sync fails the call.
 
+**A failed sync.** On Linux a sync that fails with `EIO` leaves the pages
+writeback could not write clean, and reports the error once per open file
+description that had not seen it. A later sync, on the same description or
+on another opened after the error was reported, returns success without
+writing those bytes unless something has dirtied their 4 KiB block again.
+So a sync after a failed one does not make earlier bytes durable by itself.
+The writer handles two cases:
+
+- Within one handle, after one of its syncs fails, each later sync first
+  writes again the bytes the handle kept in the log since its last
+  successful sync: sync markers, and a new file's first records before its
+  first sync. Every other record is synced by its own append, or removed
+  when that sync fails. The handle keeps a copy of those bytes in memory;
+  it does not read them back, because the kernel may have evicted the
+  clean pages. A successful sync clears the copy.
+- A writer's open cannot see an error reported to a killed predecessor's
+  description, so before each of its syncs, until one succeeds, it writes
+  again the log's last record and the sync markers immediately before it,
+  read back from the file in 1 MiB pieces. A killed writer can have kept
+  no other bytes in the log without a successful sync: it syncs every
+  record but a marker, and writes a marker only after its commit's sync
+  returned. The open framed these bytes from the page cache; if the kernel
+  evicted those clean pages before the read back, the rewrite writes what
+  the disk holds, and the open does not detect it.
+
+Each rewrite overwrites bytes inside the file's length. On a filesystem
+where an overwrite allocates (a copy-on-write filesystem, or APFS while
+a snapshot shares the blocks), it can fail with `ENOSPC` on a full
+volume, and so does the open or the sync it precedes. §10.1's
+full-volume fallback, which overwrites the zeros after the log, rests on
+the same assumption that an overwrite needs no new block.
+
 ## 8. Locking and opening
 
 ### 8.1 The writer
@@ -1009,45 +1044,46 @@ directory sync fails the call.
 A writing handle (`ArchiveMut`, a `Writer`) opens the archive read-write and
 takes `flock(LOCK_EX | LOCK_NB)` on that descriptor (unix), or `LockFileEx`
 exclusive on the one byte at offset `0x7fff_ffff_ffff_fffe` (Windows; a lock
-beyond the end of the file blocks no reader's reads). Then, and only then,
-it checks that it locked the file now at the path, then truncates the file
-to the end of its log (removing the zeros a killed writer kept after it,
-§10.1, and any torn write; on a full volume it may first punch them, or
-keep the length and overwrite them with zeros, §10.1 "A full volume") and
-writes. After truncating it syncs the file, rebuilds
-its liveness state (§10.2) from the catalog, and punches every whole block
-between the header's block and the newest index that holds no byte of a
-record the newest index names, by `ref` (the blob's record) or by record
-offset (`LiveRecords`, `CallerRuns`, `Streams.carry` and `rows_from`),
-counting each named record from its head to its tail. Those blocks hold
-dead records a crashed writer had not punched yet. When the open has such
-blocks to punch and its truncate did not move the file's length, it moves
-the length first (§10.1). Its first append writes the zeros ahead of the
-log again. This build finds the
-records by walking the file from the header: it frames each record, steps
-over holes with `SEEK_DATA` and, after bytes that do not frame, takes the
-next 8-aligned record that frames and is numbered above the last. It
-punches nothing in bytes the walk could not place in a record when they
-hold a byte the catalog names or an offset the newest index lists in
-`LiveRecords`, or when they end after the newest index starts. The walk reads the head,
-meta and tail of every record not punched, which is the cost of a
-writer's open. It releases the blocks
-allocated past the end of file (§10.1). If `<path>.dendro-rebase`, with
-`<path>`'s symlinks resolved, exists and its lock can be taken, it removes
-it (§10.6 step 1). If a `<path>-wal`, `<path>-shm`, `<path>-journal` or
-`<path>-lock` is beside the archive (left by an in-place conversion
-killed after its rename, or by an older build's opener that held the
-replaced file, §14.3), it removes them
-once `flock(LOCK_EX | LOCK_NB)` on `<path>-lock` succeeds, or at once when
+beyond the end of the file blocks no reader's reads). Then, and only
+then, it checks that it locked the file now at the path, then truncates
+the file to the end of its log (removing the zeros a killed writer kept
+after it, §10.1, and any torn write; on a full volume it may first punch
+them, or keep the length and overwrite them with zeros, §10.1 "A full
+volume") and writes. After truncating it writes the last record of the
+log and the sync markers immediately before it again (§7, "A failed
+sync"), syncs the file, rebuilds its liveness state (§10.2) from the
+catalog, and punches every whole block between the header's block and
+the newest index that holds no byte of a record the newest index names,
+by `ref` (the blob's record) or by record offset (`LiveRecords`,
+`CallerRuns`, `Streams.carry` and `rows_from`), counting each named
+record from its head to its tail. Those blocks hold dead records a
+crashed writer had not punched yet. When the open has such blocks to
+punch and its truncate did not move the file's length, it moves the
+length first (§10.1). Its first append writes the zeros ahead of the log
+again. This build finds the records by walking the file from the header:
+it frames each record, steps over holes with `SEEK_DATA` and, after
+bytes that do not frame, takes the next 8-aligned record that frames and
+is numbered above the last. It punches nothing in bytes the walk could
+not place in a record when they hold a byte the catalog names or an
+offset the newest index lists in `LiveRecords`, or when they end after
+the newest index starts. The walk reads the head, meta and tail of every
+record not punched, which is the cost of a writer's open. It releases
+the blocks allocated past the end of file (§10.1). If
+`<path>.dendro-rebase`, with `<path>`'s symlinks resolved, exists and
+its lock can be taken, it removes it (§10.6 step 1). If a `<path>-wal`,
+`<path>-shm`, `<path>-journal` or `<path>-lock` is beside the archive
+(left by an in-place conversion killed after its rename, or by an older
+build's opener that held the replaced file, §14.3), it removes them once
+`flock(LOCK_EX | LOCK_NB)` on `<path>-lock` succeeds, or at once when
 there is no `-lock`. A held `-lock` leaves all four, as does a `-lock`
 that is a symlink or not a regular file, or that cannot be opened for a
-reason other than not existing. They belong to a
-replaced v4 or v5 file (§14.3). `<path>` here is the symlink-resolved path,
-where SQLite creates them, and nothing is removed unless that path still
-names the file the writer locked (on unix; elsewhere the identity check
-reports a match). This happens only after the file has been read
-as a v6 archive: beside any other file, a `-wal` may be live. A reader's
-open removes nothing.
+reason other than not existing. They belong to a replaced v4 or v5 file
+(§14.3). `<path>` here is the symlink-resolved path, where SQLite
+creates them, and nothing is removed unless that path still names the
+file the writer locked (on unix; elsewhere the identity check reports a
+match). This happens only after the file has been read as a v6 archive:
+beside any other file, a `-wal` may be live. A reader's open removes
+nothing.
 
 - **A refused open writes nothing** (audit requirement 1): the lock is taken
   before any write, a refused lock closes the descriptor and returns
