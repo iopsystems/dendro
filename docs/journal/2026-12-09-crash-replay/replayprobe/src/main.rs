@@ -201,16 +201,14 @@ fn commit(w: &mut SourceWriter, ts: i64) {
     }
 }
 
-/// The positive control's tick: mark `A<ts>` before the sync, then write
-/// and fsync 4 KiB to another file in the same directory, then sync. The
-/// mark claims the tick before it is durable, and the side file's write and
-/// flush put entries between the mark and the tick's own write, so the
-/// check must fail at those points.
+/// The positive control's tick: mark `A<ts>`, write and fsync 4 KiB to
+/// another file in the same directory, then queue the tick and `sync`. The
+/// mark claims the tick before it is even handed to the writer, and the
+/// side file's write and flush put entries between the mark and the tick's
+/// own write, so the check must fail at those points. (Marking after `wal`
+/// is not enough: the writer thread commits a tick as soon as it receives
+/// it, and its write and flush can reach the log before `dmsetup` does.)
 fn commit_early(w: &mut SourceWriter, ts: i64, dir: &Path) {
-    if let Err(e) = w.wal(tick(ts)) {
-        say(&format!("X {ts} wal {e}"));
-        return;
-    }
     mark(&format!("A{ts}"));
     let side = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
@@ -222,6 +220,10 @@ fn commit_early(w: &mut SourceWriter, ts: i64, dir: &Path) {
     })();
     if let Err(e) = side {
         say(&format!("X {ts} side file {e}"));
+    }
+    if let Err(e) = w.wal(tick(ts)) {
+        say(&format!("X {ts} wal {e}"));
+        return;
     }
     if let Err(e) = w.sync() {
         say(&format!("X {ts} sync {e}"));

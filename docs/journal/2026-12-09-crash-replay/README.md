@@ -99,7 +99,7 @@ v5 input's, and after `C` the file was already v6 before step 3.
 
 | Name | What it does |
 |---|---|
-| `control` | `append` with each tick's mark written before it is durable: after `wal`, the mark, then 4 KiB appended and fsynced to another file in the directory, then `sync`. The side file's write and flush put entries between the mark and the tick's write, so some points must fail |
+| `control` | `append` with each tick's mark written before it is durable: the mark, then 4 KiB appended and fsynced to another file in the directory, then `wal` and `sync`. The side file's write and flush put entries between the mark and the tick's write, so some points must fail. A mark written after `wal` races the writer thread, which commits the tick as soon as it receives it |
 | `append` | create, `CR_TICKS` ticks with a `sync` after each, finalize, join |
 | `evict` | as `append`, sealing every 40 ticks; every 100 ticks `evict_before(ts - 50)` and a `sync` (Index records and punches) |
 | `rebase` | as `evict` with cutoff `ts - 30`, after `set_rebase_while_writing` lowers the thresholds (1 MiB, factor 2, retry 200 ms), so the rebase while writing runs; then the default thresholds back, 100 more ticks sealed every 20, and an eviction of all but the last 10, so the punched bytes pass a quarter of the file and the close rebases. The side channel's `FILE` lines (inode and birth time) show each rename onto the path |
