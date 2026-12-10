@@ -300,6 +300,33 @@ pub(crate) fn pid() -> u64 {
     }
 }
 
+/// Whether `SIM_TRACE` is set: print every simulated call and event.
+pub(crate) fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SIM_TRACE").is_some())
+}
+
+/// Print one trace line from inside the scheduler's lock.
+fn trace_locked(f: impl FnOnce() -> String) {
+    if tracing() {
+        eprintln!("[t{}] {}", task().map_or(-1, |t| t as i64), f());
+    }
+}
+
+/// Print one trace line, with the task and process, when tracing.
+pub(crate) fn trace(f: impl FnOnce() -> String) {
+    if tracing() {
+        let quiet = QUIET.with(Cell::get) > 0;
+        eprintln!(
+            "[t{} p{}{}] {}",
+            task().map_or(-1, |t| t as i64),
+            pid(),
+            if quiet { " q" } else { "" },
+            f()
+        );
+    }
+}
+
 /// Record that a fault or a death reached the calling task.
 pub(crate) fn mark_hit() {
     HIT.with(|h| h.set(true));
@@ -495,6 +522,7 @@ impl Sched {
             let p = st.rates.crash;
             if st.chooser.chance(p) {
                 st.crashes += 1;
+                trace_locked(|| format!("POWER LOSS at {call:?}"));
                 st.trace = mix(st.trace, 0xc0a5);
                 let mut hook = st.crash_hook.take();
                 let pids: Vec<u64> = st.tasks.iter().map(|t| t.pid).collect();
@@ -518,6 +546,7 @@ impl Sched {
             let p = st.rates.kill;
             if st.chooser.chance(p) {
                 st.trace = mix(st.trace, 0x4b11);
+                trace_locked(|| format!("KILL at {call:?}"));
                 if call == Call::Write && st.chooser.chance(0.5) {
                     let frac = st.chooser.choose(256) as u8;
                     KILL_AFTER.with(|k| k.set(true));
@@ -569,6 +598,7 @@ impl Sched {
             };
             if st.chooser.chance(p) {
                 st.trace = mix(st.trace, 0xe10);
+                trace_locked(|| format!("EIO at {call:?}"));
                 return Fault::Eio;
             }
             if call == Call::Write {

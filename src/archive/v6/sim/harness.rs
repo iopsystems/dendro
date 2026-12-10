@@ -80,6 +80,9 @@ pub struct Config {
     pub reader_script: Option<Vec<ROp>>,
     /// Allow full-volume episodes.
     pub full_volume: bool,
+    /// Keep each file's unsynced calls in call order at a crash (see
+    /// `SimFs::set_in_order`).
+    pub in_order: bool,
 }
 
 impl Config {
@@ -108,6 +111,7 @@ impl Config {
             writer_script: None,
             reader_script: None,
             full_volume: true,
+            in_order: false,
         }
     }
 }
@@ -394,6 +398,7 @@ pub fn run_bytes(cfg: &Config, bytes: &[u8]) -> Result<Report, Failure> {
 pub fn run(cfg: &Config, chooser: Box<dyn Chooser>, rng_seed: u64) -> Result<Report, Failure> {
     let fs = SimFs::new(cfg.mode, cfg.full);
     fs.set_torn(cfg.torn);
+    fs.set_in_order(cfg.in_order);
     let sched = Sched::new(fs.clone(), chooser, rng_seed, cfg.rates.clone(), cfg.budget);
     let env = Arc::new(Env {
         cfg: cfg.clone(),
@@ -702,6 +707,7 @@ fn commit<T>(
 }
 
 fn writer_op(env: &Env, st: &mut WriterState, op: WOp) {
+    sched::trace(|| format!("WRITER OP {op:?}"));
     match op {
         WOp::AddSource => {
             let label = format!("src{}", st.next_source);

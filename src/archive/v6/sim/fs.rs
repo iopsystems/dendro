@@ -360,6 +360,9 @@ struct State {
     mode: CrashMode,
     /// Whether a crash may tear a write at sectors.
     torn: bool,
+    /// Whether a crash keeps each inode's pending calls as a prefix in
+    /// call order, the last one possibly torn, whatever the mode.
+    in_order: bool,
     stats: FsStats,
     /// Per inode, the lengths a reader read since the last punch of it,
     /// and whether a punch followed each.
@@ -417,6 +420,7 @@ impl SimFs {
                 full_mode,
                 mode,
                 torn: true,
+                in_order: false,
                 stats: FsStats::default(),
                 seen_lens: BTreeMap::new(),
                 settled_writers: BTreeSet::new(),
@@ -438,6 +442,11 @@ impl SimFs {
     /// Whether a crash may tear a write at sectors.
     pub fn set_torn(&self, torn: bool) {
         self.lock().torn = torn;
+    }
+
+    /// Keep each inode's pending calls in call order at a crash.
+    pub fn set_in_order(&self, on: bool) {
+        self.lock().in_order = on;
     }
 
     /// Whether `pid` was killed.
@@ -506,6 +515,7 @@ impl SimFs {
         st.stats.crashes += 1;
         let mode = st.mode;
         let torn = st.torn;
+        let in_order = st.in_order;
         // The directory first.
         let mut names = st.durable_names.clone();
         let ops = std::mem::take(&mut st.dir_pending);
@@ -529,7 +539,11 @@ impl SimFs {
                 continue;
             }
             let node = st.inodes.get_mut(&ino).expect("listed");
-            let img = crash_image(&node.dur, &node.pending, mode, torn, pick);
+            let img = if in_order {
+                crash_prefix(&node.dur, &node.pending, torn, pick)
+            } else {
+                crash_image(&node.dur, &node.pending, mode, torn, pick)
+            };
             node.cur = img.clone();
             node.dur = img;
             node.pending.clear();
@@ -603,6 +617,7 @@ impl SimFs {
         if !replace && st.names.contains_key(to) {
             return Err(errno(EEXIST));
         }
+        sched::trace(|| format!("rename {from} -> {to} (ino{ino})"));
         st.names.remove(from);
         st.names.insert(to.to_string(), ino);
         st.dir_pending
@@ -623,6 +638,7 @@ impl SimFs {
     fn sync_dir_impl(&self) {
         let mut st = self.lock();
         st.stats.dir_syncs += 1;
+        sched::trace(|| "sync dir".to_string());
         st.durable_names = st.names.clone();
         st.dir_pending.clear();
     }
@@ -761,6 +777,31 @@ fn crash_image(
                 if i < meta_cut {
                     apply(&mut img, other);
                 }
+            }
+        }
+    }
+    img
+}
+
+/// A crash that keeps a prefix of `pending` in call order, the call after
+/// it torn at sectors when `tear`.
+fn crash_prefix(
+    dur: &Image,
+    pending: &[Pend],
+    tear: bool,
+    pick: &mut dyn FnMut(usize) -> usize,
+) -> Image {
+    let mut img = dur.clone();
+    let k = pick(pending.len() + 1);
+    for p in &pending[..k] {
+        apply(&mut img, p);
+    }
+    if tear {
+        if let Some(Pend::Write { off, data, .. }) = pending.get(k) {
+            if pick(2) == 1 {
+                let n = data.len().div_ceil(SECTOR) as usize + 1;
+                let m: Vec<bool> = (0..n).map(|_| pick(2) == 1).collect();
+                img.write(*off, data, Some(&m));
             }
         }
     }
@@ -940,6 +981,14 @@ impl SimFile {
         }
         let node = st.inodes.get_mut(&ino).expect("open inode");
         let old_len = node.cur.len;
+        sched::trace(|| {
+            format!(
+                "write ino{ino} [{off}, {}) {} len {old_len}{}",
+                off + data.len(),
+                if matches!(data, WData::Zeros(_)) { "zeros" } else { "data" },
+                if err.is_some() { " SHORT" } else { "" }
+            )
+        });
         node.cur.write(off, &data, None);
         let grew = node.cur.len > old_len;
         node.pending.push(Pend::Write {
@@ -969,6 +1018,7 @@ impl SimFile {
         let ino = self.ino(&st);
         let mode = st.mode;
         st.stats.syncs += 1;
+        sched::trace(|| format!("sync ino{ino}"));
         let node = st.inodes.get_mut(&ino).expect("open inode");
         for p in std::mem::take(&mut node.pending) {
             apply(&mut node.dur, &p);
@@ -996,6 +1046,7 @@ impl SimFile {
         let ofd = self.0.ofd;
         let node = st.inodes.get_mut(&ino).expect("open inode");
         let old = node.cur.len;
+        sched::trace(|| format!("set_len ino{ino} {old} -> {len}"));
         let before = node.cur.allocated();
         node.cur.set_len(len);
         let after = node.cur.allocated();
@@ -1030,6 +1081,7 @@ impl SimFile {
         let before = node.cur.allocated();
         node.cur.punch(off, len);
         let after = node.cur.allocated();
+        sched::trace(|| format!("punch ino{ino} [{off}, {})", off + len));
         node.pending.push(Pend::Punch(off, len));
         st.stats.punches += 1;
         if let Some(free) = st.capacity.as_mut() {
