@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 # Built against the dendro tree this directory sits in (four levels up).
-# `run.sh` copies this directory into the tree of the commit under test, so
+# `submit.sh` copies this directory into the tree of the commit under test, so
 # the same harness builds against any commit.
 [dependencies]
 dendro = { path = "../../../..", features = ["test-support"] }

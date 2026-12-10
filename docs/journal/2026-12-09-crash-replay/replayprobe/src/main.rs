@@ -15,9 +15,11 @@
 //! processes of `kill`), convert. Each writes its marks with `dmsetup message <dev> 0 mark
 //! <name>`, where <dev> is `$REPLAY_DM`, after the call the mark names has
 //! returned, and prints `M <name>` on stdout (the side channel, which the
-//! caller writes to a file that is not on the recorded device). A mark is
-//! logged after every write that completed before it, so at a replay point
-//! the marks before the point's entry are the calls that had returned.
+//! caller writes to a file that is not on the recorded device).
+//! dm-log-writes logs entries in completion order. A plain write is logged
+//! only when the next flush completes, a FUA write when it completes, and a
+//! mark when it is sent. So the marks before an entry include every call
+//! that returned after a flush.
 //!
 //! Marks: `N` (the archive and its source exist), `A<ts>` (`sync` returned
 //! `Ok` after tick <ts> was queued; the `control` workload writes it early),

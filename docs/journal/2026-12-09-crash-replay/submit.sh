@@ -6,7 +6,9 @@
 # at HEAD) copied in, uploads it to the context $CR_CONTEXT (or a new
 # context described by context.md), and submits crash-replay.toml, one job
 # per filesystem. Prints the experiment id. Environment: CR_WORKLOADS,
-# CR_TICKS, CR_SAMPLE override the spec's defaults.
+# CR_TICKS, CR_SAMPLE override the spec's defaults. CR_PATCH names a patch
+# (relative to this directory, e.g. control-nosync.patch) applied to the
+# copied tree with `git apply`; it is for a control build of dendro.
 set -eu
 SL=https://iop-aws.systemslab.iop.systems
 COMMIT=$(git rev-parse --verify "$1^{commit}")
@@ -23,6 +25,10 @@ mkdir -p "$T/src/$REL"
 git -C "$TOP" archive "$HARNESS" "$REL" | tar -x -C "$T/src"
 echo "$COMMIT" > "$T/src/DENDRO_COMMIT"
 echo "$HARNESS" > "$T/src/HARNESS_COMMIT"
+if [ -n "${CR_PATCH:-}" ]; then
+  git -C "$T/src" apply "$T/src/$REL/$CR_PATCH"
+  echo "$CR_PATCH" > "$T/src/DENDRO_PATCH"
+fi
 NAME="cr-src-$(git rev-parse --short=12 "$COMMIT")-$(git rev-parse --short=8 "$HARNESS")-$(date -u +%Y%m%d%H%M%S).tgz"
 tar -czf "$T/$NAME" -C "$T/src" .
 CTX=${CR_CONTEXT:-}

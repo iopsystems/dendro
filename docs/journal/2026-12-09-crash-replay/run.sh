@@ -80,7 +80,7 @@ for WL in $WORKLOADS; do
     REPLAY_DM=crlog "$P" workload "$WL" $REC/a.dendro >> "$SIDE" 2>&1
   fi
   echo "workload exited $?" >> "$SIDE"
-  grep -E '^(X |INODE|RESUMED|FORMAT|EVICTED|KILLING|kill-a|workload)' "$SIDE"
+  grep -E '^(X |FILE |RESUMED|FORMAT|EVICTED|KILLING|kill-a|workload)' "$SIDE"
   grep -q '^DONE' "$SIDE" || echo "WORKLOAD $WL DID NOT FINISH"
   ls -l $REC
   umount $REC

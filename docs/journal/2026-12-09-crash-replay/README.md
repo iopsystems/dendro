@@ -28,8 +28,14 @@ failed, and `RESULT crit=host`, `crit=mount` and `crit=log` lines for the
 kernel, the mkfs version, the mount options and the log's entry counts. The
 artifact `out-<label>-<fs>.tgz` holds `run.log`, every point's line in
 `points-<w>-<fs>.txt`, and each workload's side channel in
-`side-<w>-<fs>.txt`. The job fails only when the harness did not finish; a
-failing point is a finding, not a harness failure.
+`side-<w>-<fs>.txt`. The job fails only when the harness did not finish.
+A failing point does not fail the job.
+
+`CR_PATCH=control-nosync.patch` applies that patch to the packed tree with
+`git apply`. The patch makes the v6 writer's `Media::sync`
+(`src/archive/v6/writer.rs`) return without syncing, so dendro skips every
+`fdatasync` it would issue through its writer. It is the dendro-side
+control: run it with `CR_WORKLOADS=append` and some points must fail.
 
 ## Files
 
@@ -60,12 +66,16 @@ failing point is a finding, not a harness failure.
 3. For `convert` only: dendro 0.8.3 writes the v5 input (4 streams, 320
    ticks, sealed every 50) and its reference fingerprint is read from a copy
    off the recorded device.
-4. `sync -f`, the mark `start`, then the workload, whose marks are written
+4. `sync -f`, the mark `start`, then the workload, whose marks are sent
    after the call they name returns (`src/main.rs`, top comment). Its
    stdout, the side channel, goes to a file off the recorded device.
+   dm-log-writes logs entries in completion order. A plain write is logged
+   only when the next flush completes, a FUA write when it completes, and a
+   mark when it is sent. So the marks before an entry include every call
+   that returned after a flush.
 5. `umount`, the mark `unmounted`, `dmsetup remove crlog`.
-6. `replayprobe replay`: replays the log onto the replay device in order,
-   stopping at each point (every flush or FUA entry after `start`, every
+6. `replayprobe replay`: replays the log onto the replay device in log
+   order, stopping at each point (every flush or FUA entry after `start`, every
    other entry with `CR_SAMPLE=all`, else that many sampled with a fixed
    seed, and the last entry). At each, a non-persistent dm snapshot of the
    replay device is mounted with default options, so ext4's journal and
@@ -108,10 +118,9 @@ v5 input's, and after `C` the file was already v6 before step 3.
 
 ## Limits
 
-- A replay point is a prefix of the block log. It models a crash in which
-  every write before the point reached the device and none after it. It
-  does not model a device that reorders or drops writes between flushes;
-  the points between flushes are prefixes too.
+- A replay point is a prefix of the block log, cut between whole bios. The
+  crash states it reaches, and the ones it does not, are listed under
+  Limits in the journal entry.
 - One kernel (Debian 13's 6.12 cloud kernel on the AMI the tag runs), one
   host class, default mkfs and mount options.
 - The loop devices are buffered (no `--direct-io`); the log records the
