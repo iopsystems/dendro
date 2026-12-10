@@ -4253,13 +4253,15 @@ impl super::io::ReadAt for Swaps<'_> {
 
 // §4.2: the record at one offset is replaced twice while an open reads: an
 // `Index` whose sync failed by a sync marker with its number, and that
-// marker, after its own append failed, by a commit with the same number
-// and another length; or a marker by a commit and that commit by a longer
-// one, each running past the length the attempt before it read. A record that checks but differs from the one the
-// walk framed is a replacement, not damage, so two restarts in a row on
-// that offset, with the file's length changed between them, do not make
-// the open report a damaged record. Every pair of swap points opens to
-// one of the three logs, or to the log before `at`.
+// marker, after its own append failed, by a commit with the same number and
+// another length; or a marker by a commit and that commit by a longer one,
+// each running past the length the attempt before it read; or a commit by a
+// shorter commit and that by a marker. A record that checks but differs
+// from the one the walk framed is a replacement, not damage, so two
+// restarts in a row on that offset, with the file's length changed between
+// them, do not make the open report a damaged record. Every pair of swap
+// points opens to the log and catalog of one of the sequence's images, or
+// of the log before `at`.
 //
 // Mutations checked by hand: restarting with the record's offset as
 // damaged when the re-read frame checks but differs, or when it no longer
@@ -4312,15 +4314,6 @@ fn an_open_restarts_when_one_offset_is_replaced_twice() {
         let opened = open(&image[..], "replaced").unwrap();
         assert_eq!(opened.end, image.len() as u64);
     }
-    // The log can also end before `at`: the file between a failed
-    // append's truncate and the record written in its place.
-    let ends = [
-        at as usize,
-        with_index.len(),
-        with_marker.len(),
-        with_commit.len(),
-        with_longer.len(),
-    ];
     // An `Index` replaced by a shorter marker, then by a longer commit; a
     // marker replaced by a commit, then by a longer commit, so that each
     // replacement runs past the length the attempt before it read; and a
@@ -4342,10 +4335,23 @@ fn an_open_restarts_when_one_offset_is_replaced_twice() {
                 if counts.restarts > 1 {
                     restarted += 1;
                 }
-                assert!(
-                    ends.contains(&(opened.end as usize)),
-                    "sequence {n}, swaps at {first}, {second}: end {}",
-                    opened.end
+                // The log of one of the sequence's images, or the log before
+                // `at`: the file between a failed append's truncate and the
+                // record written in its place.
+                let image = images
+                    .iter()
+                    .find(|i| i.len() as u64 == opened.end)
+                    .map(|i| &i[..])
+                    .unwrap_or(&with_index[..at as usize]);
+                assert_eq!(
+                    image.len() as u64,
+                    opened.end,
+                    "sequence {n}, swaps at {first}, {second}"
+                );
+                assert_eq!(
+                    opened.catalog,
+                    open(image, "image").unwrap().catalog,
+                    "sequence {n}, swaps at {first}, {second}"
                 );
             }
         }

@@ -236,13 +236,13 @@ fn read_err(what: &str, e: std::io::Error) -> Attempt {
 enum Attempt {
     /// Start again from the end (§4.2 steps 4 and 5): a candidate was set
     /// aside and none landed, a record of the log after its end was set
-    /// aside, a record the forward read or `LiveRecords` names does not
-    /// check, or a record the forward read named was replaced, by another
-    /// that checks or by bytes that no longer do, before `build` read it
-    /// again. The file may have changed under the open, or a record may be
-    /// damaged in a file that does not change. Carries the file's length
-    /// and the candidate's offset, which open compares between attempts,
-    /// and the offset of the record that does not check when there is one.
+    /// aside, a record `LiveRecords` names does not check, or a record the
+    /// forward read named differs when `build` reads it again. The file may
+    /// have changed under the open, or a record may be damaged in a file
+    /// that does not change. Carries the file's length and the candidate's
+    /// offset, which open compares between attempts, and the offset of the
+    /// record `LiveRecords` names or of the record at the end of the log,
+    /// when the restart is on one that does not check.
     Restart {
         len: u64,
         last: u64,
@@ -432,9 +432,8 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
 }
 
 /// The `Corrupt` of an open that restarted on the record at `at` not
-/// checking: a record the forward read reached, the record after the end of
-/// the log that a later record of the log follows, or one `LiveRecords`
-/// lists.
+/// checking: the record after the end of the log that a later record of
+/// the log follows, or one `LiveRecords` lists.
 fn damaged_record(what: &str, at: u64) -> Error {
     corrupt(
         what,
