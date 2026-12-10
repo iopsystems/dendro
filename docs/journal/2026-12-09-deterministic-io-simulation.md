@@ -404,8 +404,7 @@ No run reported a read returning rows or bytes no commit made, a hang, or
 a panic. Finding 7's counts are lower than under a byte-range model of
 dropped writes, because a later write into a dropped block now writes it
 again. Two classes are not traced: the synced read of 8254, and the
-punch profile's
-plain-read `Corrupt`.
+punch profile's plain-read `Corrupt`.
 
 ## The length-return case
 
