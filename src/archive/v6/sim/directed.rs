@@ -291,12 +291,12 @@ fn an_open_restarts_when_a_failed_record_was_overwritten_by_two() {
 /// keeping nothing that was not synced. The file must hold `C` and row 2,
 /// and `verify` must pass.
 fn a_failed_sync_then_a_new_writer(fail: bool) {
-    a_failed_sync_then_a_new_writer_after(fail, row(1));
+    a_failed_sync_then_a_new_writer_after(fail, row(1), false);
 }
 
 /// [`a_failed_sync_then_a_new_writer`] with `row1` as the row commit before
-/// `C`.
-fn a_failed_sync_then_a_new_writer_after(fail: bool, row1: WalRow) {
+/// `C`; with `open_sync_fails`, `B`'s open's first sync fails too.
+fn a_failed_sync_then_a_new_writer_after(fail: bool, row1: WalRow, open_sync_fails: bool) {
     use crate::archive::Depth;
 
     let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Linux);
@@ -330,7 +330,11 @@ fn a_failed_sync_then_a_new_writer_after(fail: bool, row1: WalRow) {
     drop(a);
     assert_eq!(fs.hooks_pending(), 0, "the hook ran");
 
+    if open_sync_fails {
+        fs.before_failed_sync(Who::Writer, || {});
+    }
     let mut b = ArchiveMut::open(&path).unwrap();
+    assert_eq!(fs.hooks_pending(), 0, "the hook ran");
     b.insert_wal_rows(id, &[row(2)]).unwrap();
     drop(b);
     fs.crash(&mut |_| 0);
@@ -480,5 +484,15 @@ fn a_marker_survives_a_successful_sync_after_it() {
 #[test]
 fn a_marker_before_a_record_whose_sync_failed_survives_the_next_writers_open() {
     let n = k_len_for_marker_at(&[], 4096 - 16, 1);
-    a_failed_sync_then_a_new_writer_after(true, row_of(1, n));
+    a_failed_sync_then_a_new_writer_after(true, row_of(1, n), false);
+}
+
+/// [`a_failed_sync_then_a_new_writer`] where `B`'s open's first sync, in
+/// the truncate of the zeros `A` kept after the log, fails too. Its pages
+/// are clean again; the open falls back to overwriting the zeros (§10.1, "A
+/// full volume") and syncs once more, and that sync must rewrite `C`
+/// again.
+#[test]
+fn a_record_whose_sync_failed_survives_a_failed_sync_in_the_next_writers_open() {
+    a_failed_sync_then_a_new_writer_after(true, row(1), true);
 }

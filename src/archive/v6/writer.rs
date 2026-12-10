@@ -331,6 +331,14 @@ pub(crate) struct LogWriter {
     /// pages are dirty and the sync writes them or fails
     /// ([`sync_log`](Self::sync_log)).
     rewrite_due: bool,
+    /// Set by a writer's open: where the bytes a killed writer may have
+    /// kept in the log without a successful sync start (its last record
+    /// and the sync markers before it). They end at `end`. The open cannot
+    /// see whether a sync of them failed, since that error was reported to
+    /// the killed writer's description, so it sets `rewrite_due`, and
+    /// [`sync_log`](Self::sync_log) reads these bytes back and writes them
+    /// again before each sync until one succeeds.
+    reread_from: Option<u64>,
     /// `close` ran: a later `close` writes nothing.
     closed: bool,
     /// Sync the file. Off for a conversion's private copy in a temporary
@@ -549,6 +557,7 @@ impl LogWriter {
             unsynced: false,
             since_sync: Vec::new(),
             rewrite_due: false,
+            reread_from: None,
             torn_tail: false,
             dir_unsynced: false,
             closed: false,
@@ -686,6 +695,7 @@ impl LogWriter {
                 unsynced: true,
                 since_sync: Vec::new(),
                 rewrite_due: false,
+                reread_from: None,
                 torn_tail: false,
                 dir_unsynced: false,
                 closed: false,
@@ -1081,9 +1091,11 @@ impl LogWriter {
             // failed before it was killed: its last record, and sync
             // markers before it. That failure left their pages clean and
             // was reported to its description, not this one, so this
-            // open's sync would return success without writing them. Write
-            // them again first, so that their pages are dirty.
-            w.rewrite_open_tail()?;
+            // open's sync would return success without writing them. Each
+            // sync below writes them again first, so that their pages are
+            // dirty.
+            w.reread_from = Some(log::unsynced_tail(&w.media, w.end).map_err(io(path, "read"))?);
+            w.rewrite_due = true;
             let mut truncated = len > w.end;
             if truncated {
                 // Syncs after truncating. On a full APFS volume a shrinking
@@ -1183,6 +1195,7 @@ impl LogWriter {
             unsynced: true,
             since_sync: Vec::new(),
             rewrite_due: false,
+            reread_from: None,
             torn_tail: false,
             dir_unsynced: false,
             closed: false,
@@ -1240,19 +1253,26 @@ impl LogWriter {
         Ok(())
     }
 
-    /// Sync the file. After a failed sync, first write the bytes kept in
-    /// the log since the last successful sync again ([`since_sync`]
-    /// (Self::since_sync)): the failure left their pages clean, so the
-    /// sync would succeed without writing them. A failed rewrite fails the
-    /// sync and leaves the rewrite due.
+    /// Sync the file. After a failed sync, or at open, first write the
+    /// bytes kept in the log since the last successful sync again
+    /// ([`reread_from`](Self::reread_from), read back in 1 MiB pieces, and
+    /// [`since_sync`](Self::since_sync)): a failed sync left their pages
+    /// clean, so the sync would succeed without writing them. A failed
+    /// rewrite fails the sync and leaves the rewrite due.
     fn sync_log(&mut self, how: Durability) -> std::io::Result<()> {
-        if self.rewrite_due && !self.since_sync.is_empty() {
-            let at = self.end - self.since_sync.len() as u64;
-            self.media.write_at(&self.faults, &self.since_sync, at)?;
+        if self.rewrite_due {
+            let held = self.end - self.since_sync.len() as u64;
+            if let Some(from) = self.reread_from {
+                self.rewrite_from_file(from, held)?;
+            }
+            if !self.since_sync.is_empty() {
+                self.media.write_at(&self.faults, &self.since_sync, held)?;
+            }
         }
         match self.media.sync(&self.faults, how) {
             Ok(()) => {
                 self.rewrite_due = false;
+                self.reread_from = None;
                 self.since_sync.clear();
                 Ok(())
             }
@@ -1263,27 +1283,23 @@ impl LogWriter {
         }
     }
 
-    /// At open, write the bytes a killed writer may have kept in the log
-    /// without a successful sync again, as they read now: the last record
-    /// and the sync markers immediately before it (§2.4, §8.1). A writer
-    /// syncs every other record before it writes past it, and writes a
-    /// marker only after its commit's sync returned, so nothing before
-    /// them can be unsynced. The open framed these bytes, so they are the
-    /// log it found.
-    fn rewrite_open_tail(&mut self) -> Result<()> {
+    /// Write the bytes in `from..to` again as they read now. Used for the
+    /// bytes a killed writer may have kept in the log without a successful
+    /// sync (§2.4, §8.1): a writer syncs every record but a sync marker
+    /// before it writes past it, and writes a marker only after its
+    /// commit's sync returned, so only the last record and the markers
+    /// before it can be unsynced. The open framed these bytes from the page
+    /// cache. If the kernel evicted those pages after a failed writeback,
+    /// this reads and writes back what the disk holds.
+    fn rewrite_from_file(&mut self, from: u64, to: u64) -> std::io::Result<()> {
         const PIECE: u64 = 1 << 20;
-        let from = log::unsynced_tail(&self.media, self.end).map_err(io(&self.path, "read"))?;
         let mut buf = Vec::new();
         let mut at = from;
-        while at < self.end {
-            let n = (self.end - at).min(PIECE);
+        while at < to {
+            let n = (to - at).min(PIECE);
             buf.resize(n as usize, 0);
-            self.media
-                .read_exact_at(&mut buf, at)
-                .map_err(io(&self.path, "read"))?;
-            self.media
-                .write_at(&self.faults, &buf, at)
-                .map_err(io(&self.path, "write"))?;
+            self.media.read_exact_at(&mut buf, at)?;
+            self.media.write_at(&self.faults, &buf, at)?;
             at += n;
         }
         Ok(())
