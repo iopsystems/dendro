@@ -1,6 +1,7 @@
 //! `ArchiveMut::open` on a mutated file. It must refuse the file, leaving
 //! it unchanged, or open it and, once dropped, leave every row that
-//! `Archive::open` read before it as it was.
+//! `Archive::open` read before it as it was. An unmutated file must open
+//! and read back what its writer wrote.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 
@@ -18,6 +19,7 @@ fuzz_target!(|data: &[u8]| {
     let before = dendro_fuzz::ok(Archive::open(&path)).map(|db| dendro_fuzz::read_all(&db));
     match ArchiveMut::open(&path) {
         Ok(db) => drop(db),
+        Err(e) if file == seed.bytes => panic!("a valid file was refused: {e:?}"),
         Err(e) => {
             dendro_fuzz::check_error(&e);
             assert_eq!(
@@ -29,6 +31,7 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     let Some(before) = before else {
+        assert!(file != seed.bytes, "a valid file failed to open");
         return;
     };
     let after = Archive::open(&path)
@@ -44,5 +47,8 @@ fuzz_target!(|data: &[u8]| {
                 "a writer's open changed {key}, which a reader read before"
             );
         }
+    }
+    if file == seed.bytes {
+        dendro_fuzz::check_seed(seed, &after);
     }
 });

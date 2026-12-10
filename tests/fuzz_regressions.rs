@@ -13,6 +13,8 @@ use dendro::Error;
 
 /// The system allocator, recording the largest single allocation, so a
 /// test can check that a length read from a damaged file did not size one.
+/// The record is shared by every test in this binary, which run in
+/// parallel: a test added here must not allocate 64 MiB or more.
 struct Largest;
 
 static LARGEST: AtomicUsize = AtomicUsize::new(0);

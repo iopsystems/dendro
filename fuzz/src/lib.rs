@@ -537,13 +537,17 @@ pub fn reframe(file: &mut [u8]) {
     while at + 40 <= file.len() && file[at..at + 4] == SYNC {
         let meta_len = u32::from_le_bytes(file[at + 24..at + 28].try_into().unwrap()) as u64;
         let body_len = u64::from_le_bytes(file[at + 32..at + 40].try_into().unwrap());
-        let align8 = |n: u64| n.div_ceil(8) * 8;
         let meta_crc_at = 40 + meta_len;
-        let body_start = align8(meta_crc_at + 4);
-        let Some(tail_at) = body_start.checked_add(body_len).map(align8) else {
+        let body_start = (meta_crc_at + 4).next_multiple_of(8);
+        // Checked: a mutated `body_len` can put the end past `u64::MAX`.
+        let Some(record_len) = body_start
+            .checked_add(body_len)
+            .and_then(|e| e.checked_next_multiple_of(8))
+            .and_then(|t| t.checked_add(16))
+        else {
             return;
         };
-        let record_len = tail_at + 16;
+        let tail_at = record_len - 16;
         if (at as u64).saturating_add(record_len) > file.len() as u64 {
             return;
         }

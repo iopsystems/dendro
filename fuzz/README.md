@@ -73,6 +73,21 @@ Each run writes different bytes, because file and source uuids are random.
 `seeds/mutate/` holds, for each seed number, the input with no mutation,
 with and without the CRC rewrite.
 
+## Reproducing a finding
+
+The seeds are built when a process first needs them, and their file and
+source uuids are random, so an artifact from one run replays against seed
+files with other uuids. Offsets and lengths are the same, so it usually
+reproduces. Two variables help:
+
+- `DENDRO_FUZZ_SEED_CACHE=DIR` stores each seed, and what its writer read
+  back, in `DIR` and reuses it, so libFuzzer's `-fork` mode does not build
+  the seeds again in every child process, and a replay sees the seeds the
+  run saw. Delete the directory after a change to the library: a stale
+  cache's expected reads fail `check_seed`.
+- `DENDRO_FUZZ_WRITE_FILE=PATH` writes the file a mutation input made to
+  `PATH`, for a test in the crate's own suite.
+
 ## A finding
 
 `cargo +nightly fuzz tmin TARGET ARTIFACT` minimises the input. A finding is

@@ -5,7 +5,8 @@ use std::fs::File;
 use std::io;
 
 /// The longest read [`ReadAt::read_vec_at`] allocates for without checking
-/// the source's length first. A shorter one costs no `fstat`.
+/// the source's length first. A shorter one, other than an empty read of a
+/// file (which `read_exact_at` checks), costs no `fstat`.
 pub(crate) const CHECKED_READ: u64 = 1 << 20;
 
 /// A source of bytes read by offset.
