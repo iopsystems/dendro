@@ -59,6 +59,7 @@ pub(crate) enum Fault {
     /// Fail the `at`th counted call; a write lands only its first `short`
     /// bytes. Later calls succeed, as after a write that ran out of space
     /// part way.
+    #[cfg_attr(not(test), allow(dead_code))]
     Short { at: u64, short: usize },
     /// Fail the `at`th counted call and every counted call after it, as on
     /// media that has become read-only. Nothing is torn.
