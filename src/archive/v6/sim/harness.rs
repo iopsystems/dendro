@@ -290,6 +290,11 @@ struct Oracle {
     synced_seen: Vec<Vec<usize>>,
     /// Whether the archive has been created (an open before can fail).
     created: bool,
+    /// Whether the create is known durable: it returned `Ok`, or a commit
+    /// was acknowledged after it. A create whose directory sync failed
+    /// leaves the file, and a power loss before anything is acknowledged
+    /// may remove it again.
+    create_sure: bool,
     writer_done: bool,
     violations: Vec<String>,
     report: Report,
@@ -309,6 +314,7 @@ impl Oracle {
             cur: 0,
             synced_seen: Vec::new(),
             created: false,
+            create_sure: false,
             writer_done: false,
             violations: Vec::new(),
             report: Report::default(),
@@ -366,11 +372,7 @@ impl Oracle {
         match self.recovered(m) {
             Some(id) => Some(id),
             None => {
-                let known = self
-                    .by_digest
-                    .get(&m.digest())
-                    .cloned()
-                    .unwrap_or_default();
+                let known = self.by_digest.get(&m.digest()).cloned().unwrap_or_default();
                 let why = if known.is_empty() {
                     "a state the writer never attempted".to_string()
                 } else {
@@ -654,7 +656,10 @@ fn create(env: &Env, st: &mut WriterState) {
         }
         match ArchiveMut::create(&env.path) {
             Ok(w) => {
-                env.oracle().created = true;
+                let mut o = env.oracle();
+                o.created = true;
+                o.create_sure = true;
+                drop(o);
                 st.w = Some(w);
                 settle(env, st);
                 return;
@@ -745,6 +750,7 @@ fn commit<T>(
             {
                 let mut o = env.oracle();
                 o.cur = id;
+                o.create_sure = true;
                 o.report.commits_acked += 1;
             }
             check_writer_view(env, st, what);
@@ -922,9 +928,10 @@ fn close_and_check(env: &Env, st: &mut WriterState, what: &str) {
     let name = "a.dendro";
     sched::quiet(|| {
         let len = env.fs.len_of(name);
-        let opened = crate::archive::v6::sys::open(&env.path, crate::archive::v6::sys::OpenHow::Read)
-            .map_err(|e| e.to_string())
-            .and_then(|h| super::super::log::open(&h, "sim").map_err(|e| e.to_string()));
+        let opened =
+            crate::archive::v6::sys::open(&env.path, crate::archive::v6::sys::OpenHow::Read)
+                .map_err(|e| e.to_string())
+                .and_then(|h| super::super::log::open(&h, "sim").map_err(|e| e.to_string()));
         match (len, opened) {
             (Some(len), Ok(o)) if o.end != len => env.oracle().violation(format!(
                 "invariant 4: after {what} the file is {len} bytes and its log ends at {}",
@@ -963,6 +970,13 @@ fn recover(env: &Env, st: &mut WriterState, me: usize) {
     // The dead handle's calls fail at once.
     drop(st.w.take());
     env.sched.respawn(me);
+    {
+        // A create never made durable, lost to a power loss: create again.
+        let mut o = env.oracle();
+        if o.created && !o.create_sure && !crate::archive::v6::sys::exists(&env.path) {
+            o.created = false;
+        }
+    }
     if !env.oracle().created {
         if crate::archive::v6::sys::exists(&env.path) {
             env.oracle().created = true;
@@ -1018,8 +1032,19 @@ fn recover(env: &Env, st: &mut WriterState, me: usize) {
                 return;
             }
             Err(e) => {
-                if std::env::var("SIM_DEBUG").is_ok() {
-                    eprintln!("open failed: {e:?} pid={} dead={}", sched::pid(), env.pid_dead());
+                let gone = {
+                    let mut o = env.oracle();
+                    let gone = !o.create_sure && !crate::archive::v6::sys::exists(&env.path);
+                    if gone {
+                        o.created = false;
+                    }
+                    gone
+                };
+                if gone {
+                    // A power loss during the open removed a create that
+                    // was never made durable.
+                    create(env, st);
+                    return;
                 }
                 last = Some(e.to_string())
             }
@@ -1098,9 +1123,9 @@ fn reader_task(env: &Env, me: usize) {
                 };
                 sched::take_hit();
                 let r = if synced {
-                    d.read_synced(|d| observe(d))
+                    d.read_synced(observe)
                 } else {
-                    d.read_snapshot(|d| observe(d))
+                    d.read_snapshot(observe)
                 };
                 let hit = sched::take_hit();
                 // A length return since this handle opened: the case the
@@ -1125,7 +1150,11 @@ fn reader_task(env: &Env, me: usize) {
                         &e,
                         hit,
                         Some(d),
-                        if synced { "a synced read" } else { "a plain read" },
+                        if synced {
+                            "a synced read"
+                        } else {
+                            "a plain read"
+                        },
                     ),
                 };
                 if after_return {
@@ -1187,7 +1216,11 @@ fn classify_error(env: &Env, e: &Error, hit: bool, _db: Option<&Archive>, what: 
             }
             3
         }
-        _ if hit || !o.created || env.pid_dead() => {
+        _ if hit
+            || !o.created
+            || env.pid_dead()
+            || (!o.create_sure && e.to_string().contains("No such file")) =>
+        {
             o.report.reads.io += 1;
             if o.report.notes.len() < 40 {
                 let n = format!("{what}: {e} (hit={hit} created={})", o.created);

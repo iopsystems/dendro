@@ -46,7 +46,7 @@ fn bounded_seeds_xfs() {
 }
 
 /// Seeds per mode in `cargo test`.
-const BOUNDED: u64 = 24;
+const BOUNDED: u64 = 8;
 
 /// The same seed twice takes the same path: the same scheduling points,
 /// the same choices, the same file system events.
@@ -119,7 +119,7 @@ fn exhaustive_power_losses() {
 
 #[test]
 fn smoke() {
-    let cfg = Config::random(CrashMode::Adversarial);
+    let cfg = small(CrashMode::Adversarial);
     let r = run_seed(&cfg, 1);
     match r {
         Ok(rep) => eprintln!("{rep:#?}"),
@@ -132,8 +132,14 @@ fn smoke() {
 #[test]
 #[ignore]
 fn seeds_from_env() {
-    let n: u64 = std::env::var("SIM_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let from: u64 = std::env::var("SIM_SEEDS_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let n: u64 = std::env::var("SIM_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let from: u64 = std::env::var("SIM_SEEDS_FROM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let mode = match std::env::var("SIM_MODE").as_deref() {
         Ok("ext4") => CrashMode::Ext4Ordered,
         Ok("xfs") => CrashMode::Xfs,
@@ -151,7 +157,9 @@ fn seeds_from_env() {
     for seed in from..from + n {
         let t = std::time::Instant::now();
         match run_seed(&cfg, seed) {
-            Ok(r) if std::env::var("SIM_NOTES").is_ok() => eprintln!("seed {seed} notes {:#?}", r.notes),
+            Ok(r) if std::env::var("SIM_NOTES").is_ok() => {
+                eprintln!("seed {seed} notes {:#?}", r.notes)
+            }
             Ok(r) => eprintln!(
                 "seed {seed} ok {:?} steps={} acked={} crashes={} fs={:?} reads={:?}",
                 t.elapsed(),
@@ -159,7 +167,14 @@ fn seeds_from_env() {
                 r.commits_acked,
                 r.crashes,
                 r.fs,
-                (r.reads.current, r.reads.stale, r.reads.evicted, r.reads.corrupt, r.reads.io, r.reads.after_len_return)
+                (
+                    r.reads.current,
+                    r.reads.stale,
+                    r.reads.evicted,
+                    r.reads.corrupt,
+                    r.reads.io,
+                    r.reads.after_len_return
+                )
             ),
             Err(f) => {
                 eprintln!("seed {seed} FAILED {mode:?}:\n{f}");

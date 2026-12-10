@@ -226,6 +226,7 @@ impl ArchiveMut {
 
     /// The simulated file this handle writes, when it writes one.
     #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
     pub(crate) fn sim_file(&self) -> Option<crate::archive::v6::sim::fs::SimFile> {
         let state = self.db.state.borrow();
         let State::Writer(w) = &*state else {

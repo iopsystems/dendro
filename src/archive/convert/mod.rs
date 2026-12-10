@@ -469,7 +469,11 @@ pub(crate) fn open_path(path: &Path, version: i64, dir: Option<&Path>) -> Result
     let observed = cache::observe(path).map(|k| k.in_dir(dir));
     if let Some(key) = &observed {
         if let Some(file) = cache::lookup(key) {
-            return Ok(Some(Archive::reader_of_file(what, super::v6::sys::os(file), Some(version))?));
+            return Ok(Some(Archive::reader_of_file(
+                what,
+                super::v6::sys::os(file),
+                Some(version),
+            )?));
         }
     }
     let _inflight = observed.as_ref().map(cache::begin);
@@ -477,7 +481,11 @@ pub(crate) fn open_path(path: &Path, version: i64, dir: Option<&Path>) -> Result
         // Another thread's conversion of the same source finished while
         // this one waited.
         if let Some(file) = cache::lookup(key) {
-            return Ok(Some(Archive::reader_of_file(what, super::v6::sys::os(file), Some(version))?));
+            return Ok(Some(Archive::reader_of_file(
+                what,
+                super::v6::sys::os(file),
+                Some(version),
+            )?));
         }
     }
     let reading = counted.reading();
@@ -496,7 +504,8 @@ pub(crate) fn open_path(path: &Path, version: i64, dir: Option<&Path>) -> Result
         Err(e) => return Err(e),
     };
     let (file, name) = temp::create(&dir.map_or_else(std::env::temp_dir, Path::to_path_buf))?;
-    let w = LogWriter::create_on(super::v6::sys::os(file), &name, Faults::none(), false)?.index_at_close_only();
+    let w = LogWriter::create_on(super::v6::sys::os(file), &name, Faults::none(), false)?
+        .index_at_close_only();
     let mut first = true;
     let (db, file) = copy_and_compare(
         &src.db,

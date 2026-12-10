@@ -994,7 +994,11 @@ impl LogWriter {
         })
     }
 
-    fn open_by(path: &Path, faults: Faults, open: impl Fn() -> Result<Handle>) -> Result<LogWriter> {
+    fn open_by(
+        path: &Path,
+        faults: Faults,
+        open: impl Fn() -> Result<Handle>,
+    ) -> Result<LogWriter> {
         let what = path.display().to_string();
         for _ in 0..REOPENS {
             let file = open()?;

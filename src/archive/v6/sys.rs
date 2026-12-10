@@ -79,6 +79,7 @@ pub(crate) fn into_os(h: Handle) -> File {
 macro_rules! os_file {
     ($h:expr, |$s:ident| $sim:expr) => {{
         #[cfg(any(test, feature = "test-support"))]
+        #[allow(clippy::unused_unit)]
         let f: &File = match $h {
             Handle::Os(f) => f,
             Handle::Sim($s) => return $sim,
@@ -93,6 +94,7 @@ macro_rules! os_file {
 macro_rules! sim_path {
     ($path:expr, $sim:expr) => {
         #[cfg(any(test, feature = "test-support"))]
+        #[allow(clippy::unused_unit)]
         if super::sim::fs::is_sim($path) {
             return $sim;
         }

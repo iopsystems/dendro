@@ -176,7 +176,7 @@ impl Image {
             self.blocks.split_off(&keep);
             // Bytes past the new end inside its last block read as zeros
             // after a later grow.
-            if len % BS != 0 {
+            if !len.is_multiple_of(BS) {
                 let b = len / BS;
                 if let Some(Blk::Data(d)) = self.blocks.get(&b) {
                     let mut v = d.to_vec();
@@ -203,7 +203,10 @@ impl Image {
             self.blocks.remove(&k);
         }
         // Partial blocks at the edges read as zeros, as Linux does.
-        for (s, e) in [(off, (lo * BS).min(off + len)), ((hi * BS).max(off), off + len)] {
+        for (s, e) in [
+            (off, (lo * BS).min(off + len)),
+            ((hi * BS).max(off), off + len),
+        ] {
             if s < e && s < self.len {
                 let e = e.min(self.len);
                 self.write(s, &WData::Zeros(e - s), None);
@@ -862,7 +865,11 @@ impl SimFile {
         let len = st.inodes[&ino].cur.len;
         sched::trace(|| format!("len ino{ino} = {len}"));
         if st.ofds[&self.0.ofd].reader && sched::pid() != 0 {
-            st.seen_lens.entry(ino).or_default().entry(len).or_insert(false);
+            st.seen_lens
+                .entry(ino)
+                .or_default()
+                .entry(len)
+                .or_insert(false);
         }
         Ok(len)
     }
@@ -874,8 +881,18 @@ impl SimFile {
             return Err(errno(EIO));
         }
         let img = &st.inodes[&self.ino(&st)].cur;
-        sched::trace(|| format!("read ino{} [{off}, {}) len {}", self.ino(&st), off + buf.len() as u64, img.len));
-        if off.checked_add(buf.len() as u64).is_none_or(|e| e > img.len) {
+        sched::trace(|| {
+            format!(
+                "read ino{} [{off}, {}) len {}",
+                self.ino(&st),
+                off + buf.len() as u64,
+                img.len
+            )
+        });
+        if off
+            .checked_add(buf.len() as u64)
+            .is_none_or(|e| e > img.len)
+        {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         img.read(buf, off);
@@ -968,7 +985,11 @@ impl SimFile {
             format!(
                 "write ino{ino} [{off}, {}) {} len {old_len}{}",
                 off + data.len(),
-                if matches!(data, WData::Zeros(_)) { "zeros" } else { "data" },
+                if matches!(data, WData::Zeros(_)) {
+                    "zeros"
+                } else {
+                    "data"
+                },
                 if err.is_some() { " SHORT" } else { "" }
             )
         });

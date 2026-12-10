@@ -553,7 +553,11 @@ mod tests {
                 // A kept descriptor for the read-only mode exists now.
                 enter(&a)
                     .unwrap()
-                    .with_file(false, || std::fs::File::open(&a).map(crate::archive::v6::sys::os), |_| ())
+                    .with_file(
+                        false,
+                        || std::fs::File::open(&a).map(crate::archive::v6::sys::os),
+                        |_| (),
+                    )
                     .unwrap();
             }
             let started = Arc::new(Barrier::new(2));
@@ -577,8 +581,12 @@ mod tests {
             let p = b.clone();
             let other = std::thread::spawn(move || {
                 let c = enter(&p).unwrap();
-                c.with_file(false, || std::fs::File::open(&p).map(crate::archive::v6::sys::os), |_| ())
-                    .unwrap();
+                c.with_file(
+                    false,
+                    || std::fs::File::open(&p).map(crate::archive::v6::sys::os),
+                    |_| (),
+                )
+                .unwrap();
                 tx.send(()).unwrap();
             });
             let done = rx.recv_timeout(Duration::from_secs(2));
