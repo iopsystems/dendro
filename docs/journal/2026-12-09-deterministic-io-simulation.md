@@ -68,13 +68,13 @@ is reported once, to the call that failed; a sync on another description,
 opened later, does not see it (Linux reports writeback errors through
 `mapping->wb_err`, an errseq, once per description that sampled it before
 the error). Reads still see the dropped bytes (the page cache keeps
-them). Pending metadata stays pending. ext4 and xfs write a dirty 4 KiB block back whole,
-so the inode keeps the blocks that hold dropped bytes (`Inode::dropped` in
-`src/archive/v6/sim/fs.rs`), and a later call that dirties such a block
-writes it again whole from the page cache, up to the length: a write into
-the block, a shrinking `set_len` that cuts into it (ext4's
-`ext4_block_truncate_page` and xfs's `xfs_truncate_page` zero the rest of
-the block and dirty it), or a punch that cuts into it. A dropped byte in a
+them). Pending metadata stays pending. ext4 and xfs write a dirty 4 KiB
+block back whole, so the inode keeps the blocks that hold dropped bytes
+(`Inode::dropped` in `src/archive/v6/sim/fs.rs`), and a later call that
+dirties such a block writes it again whole from the page cache, up to the
+length: a write into the block, a shrinking `set_len` that cuts into it
+(ext4's `ext4_block_truncate_page` and xfs's `xfs_truncate_page` zero the
+rest of the block and dirty it), or a punch that cuts into it. A dropped byte in a
 block nothing dirties again stays off the disk. Unit tests:
 `sim::fs::tests::a_write_into_a_block_a_failed_sync_dropped_writes_it_again`
 and `sim::fs::tests::an_ext4_truncate_that_commits_lands_the_block_it_cuts_into`.
@@ -325,8 +325,9 @@ are not cited.
    sync writes nothing and succeeds; the error went to A's description,
    so B's never sees it. B's commits after C are acknowledged, and C's
    bytes are lost at the next power loss. Punch in-order seed 1381 in all
-   three modes: a 2.2 MB segment at 652312, the writer killed at its
-   truncate, the next writer's open truncating to the segment's end.
+   three modes: a 2,273,312-byte segment record at 652312, the writer
+   killed at its truncate, the next writer's open truncating to the
+   segment's end.
    Reproduction:
    `sim::directed::a_record_whose_sync_failed_survives_the_next_writers_open_and_commit`
    (`#[ignore]`, fails: "a blob at offset 984 does not match its CRC");
@@ -346,22 +347,24 @@ are not cited.
    part of the marker in an earlier block. Random in-order seed 7546 in
    all three modes: the marker at [10010608, 10010672) crosses the block
    boundary at 10010624, and its first 16 bytes stay unwritten. Punch
-   in-order seeds 755, 613 (adversarial) and 693 (ext4, xfs) cross a
-   block boundary too; in 346 the marker ends at a block boundary, so the
-   truncate rewrites nothing; in 1243 the file ended at the marker, so the
-   truncate did not shrink it. A possible fix: after a failed sync, the
-   writer writes the bytes it keeps in the log since its last successful
-   sync again before its truncate's sync.
+   in-order seeds 755 and 613 in all three modes, and 693 in ext4 and
+   xfs, cross a block boundary too; in 346 the marker ends at a block
+   boundary, so the truncate rewrites nothing; in 1243 the file ended at
+   the marker, so the truncate did not shrink it. A possible fix: after a
+   failed sync, the writer writes the bytes it keeps in the log since its
+   last successful sync again before its truncate's sync.
 
-   Every seed above was traced (each failed sync, what it dropped, and the
-   calls on that file until its next successful sync). Counts: 1 of
-   10,000 random in-order seeds per mode; 5 of 5000 punch in-order seeds
-   in adversarial mode and 6 in ext4 and xfs (ten times the write-failure
-   rate). The second round's model dropped writes by byte range and
-   rewrote only the block a truncate cut into, so a later write into the
-   marker's block did not write the marker again; most of its count (2
-   random, 54 punch seeds) was that case, which a real filesystem does
-   not reach.
+   Every seed above was traced in adversarial mode (each failed sync,
+   what it dropped, and the calls on that file until its next successful
+   sync), and 693 and 1381 in ext4 too. Counts: 1 of 10,000 random
+   in-order seeds per mode; 5 of 5000 punch in-order seeds in adversarial
+   mode and 6 in ext4 and xfs (ten times the write-failure rate). The
+   second round's model dropped writes by byte range and rewrote only the
+   block a truncate cut into, so a later write into the marker's block did
+   not write the marker again. Its count was 2 random and 54 punch seeds;
+   the review traced two of them (random 4291 and 488) to that case, which
+   a real filesystem does not reach. I did not trace the rest, and they
+   cannot be rerun at this commit.
 
 Findings 3, 4 and 6 return `Corrupt` to a reader while a writer works,
 which invariant 1 allows; the oracle never saw a wrong row or byte.
