@@ -37,6 +37,7 @@ fn seeds_from_env() {
     };
     let mut cfg = Config::random(mode);
     cfg.in_order = std::env::var_os("SIM_IN_ORDER").is_some();
+    cfg.strict_stale = std::env::var_os("SIM_STRICT_STALE").is_some();
     let mut failed = Vec::new();
     for seed in from..from + n {
         let t = std::time::Instant::now();

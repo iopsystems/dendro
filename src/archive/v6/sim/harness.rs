@@ -83,6 +83,15 @@ pub struct Config {
     /// Keep each file's unsynced calls in call order at a crash (see
     /// `SimFs::set_in_order`).
     pub in_order: bool,
+    /// Also fail a run on a `Corrupt` from any read or open: the
+    /// simulation damages no byte, and a write torn by a crash is the end
+    /// of the log, not damage (§2.4).
+    pub strict: bool,
+    /// Also fail a run on a plain read that misses a commit acknowledged
+    /// before it began, with no return of the file's length to one a
+    /// reader read before a punch since the handle opened. Such reads are
+    /// counted in `ReadStats::stale` either way.
+    pub strict_stale: bool,
 }
 
 impl Config {
@@ -112,6 +121,8 @@ impl Config {
             reader_script: None,
             full_volume: true,
             in_order: false,
+            strict: true,
+            strict_stale: false,
         }
     }
 }
@@ -688,6 +699,7 @@ fn commit<T>(
     let r = f(w);
     match r {
         Ok(v) => {
+            sched::trace(|| format!("ACKED state {id} ({what})"));
             {
                 let mut o = env.oracle();
                 o.cur = id;
@@ -970,6 +982,7 @@ fn recover(env: &Env, st: &mut WriterState, me: usize) {
 
 fn reader_task(env: &Env, me: usize) {
     let mut db: Option<Archive> = None;
+    let mut opened_returns = 0;
     // Nothing to read before the create.
     while !env.oracle().created && !env.oracle().writer_done {
         sched::boundary();
@@ -999,11 +1012,15 @@ fn reader_task(env: &Env, me: usize) {
                 _ => ROp::Read,
             },
         };
+        sched::trace(|| format!("READER OP {op:?}"));
         match op {
             ROp::Open => {
                 sched::take_hit();
                 match Archive::open(&env.path) {
-                    Ok(d) => db = Some(d),
+                    Ok(d) => {
+                        db = Some(d);
+                        opened_returns = env.sched.len_returns();
+                    }
                     Err(e) => {
                         let hit = sched::take_hit();
                         classify_error(env, &e, hit, None, "an open");
@@ -1030,10 +1047,23 @@ fn reader_task(env: &Env, me: usize) {
                     d.read_snapshot(|d| observe(d))
                 };
                 let hit = sched::take_hit();
-                let after_return = env.sched.len_returns() > returns
-                    || env.fs.stats().len_returned_after_punch > 0 && returns > 0;
+                // A length return since this handle opened: the case the
+                // review of the zeros-after-the-log change left open.
+                let _ = returns;
+                let after_return = env.sched.len_returns() > opened_returns;
                 let slot = match r {
-                    Ok(m) => check_read(env, &m, floor, synced),
+                    Ok(m) => {
+                        let slot = check_read(env, &m, floor, synced);
+                        if slot == 1 && !synced && env.cfg.strict_stale && !after_return {
+                            sched::trace(|| "STALE READ".to_string());
+                            env.oracle().violation(format!(
+                                "strict: a plain read that began after state {floor} was \
+                                 acknowledged returned an older state: {}",
+                                summary(&m)
+                            ));
+                        }
+                        slot
+                    }
                     Err(e) => classify_error(env, &e, hit, Some(d), "a read"),
                 };
                 if after_return {
@@ -1089,6 +1119,9 @@ fn classify_error(env: &Env, e: &Error, hit: bool, _db: Option<&Archive>, what: 
         }
         Error::Corrupt { .. } => {
             o.report.reads.corrupt += 1;
+            if env.cfg.strict {
+                o.violation(format!("strict: {what} returned Corrupt: {e}"));
+            }
             if o.report.reads.corrupt_details.len() < 10 {
                 o.report.reads.corrupt_details.push(e.to_string());
             }

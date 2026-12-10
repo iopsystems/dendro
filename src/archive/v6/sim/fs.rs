@@ -879,6 +879,7 @@ impl SimFile {
         }
         let ino = self.ino(&st);
         let len = st.inodes[&ino].cur.len;
+        sched::trace(|| format!("len ino{ino} = {len}"));
         if st.ofds[&self.0.ofd].reader && sched::pid() != 0 {
             st.seen_lens.entry(ino).or_default().entry(len).or_insert(false);
         }
@@ -892,6 +893,7 @@ impl SimFile {
             return Err(errno(EIO));
         }
         let img = &st.inodes[&self.ino(&st)].cur;
+        sched::trace(|| format!("read ino{} [{off}, {}) len {}", self.ino(&st), off + buf.len() as u64, img.len));
         if off.checked_add(buf.len() as u64).is_none_or(|e| e > img.len) {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
