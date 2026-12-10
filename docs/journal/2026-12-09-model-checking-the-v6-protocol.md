@@ -94,7 +94,7 @@ boolean per reader, so its state counts would differ a little.
 | `d16_asis` | `NoCorrupt`, finding 1, 17 states | 11,871 | 1 s |
 | `main_readers` | MAINREADERS | | |
 | `d16_readers` | D16READERS | | |
-| `main_faults` | MAINFAULTS | | |
+| `main_faults` | `NoCorrupt`, finding 6, 30 states | 16,641,874 | 2 h 17 min |
 | `d16_faults` | `NoCorrupt`, finding 6, 34 states | 16,848,967 | 1 h 13 min |
 | `main_crash` | MAINCRASH | | |
 | `d16_crash` | D16CRASH | | |
@@ -335,11 +335,13 @@ number and index offset are read from.
 No candidate fix is modelled. `main_crash` and `d16_crash` run with markers
 off to check the rest of the crash behaviour.
 
-### 6. The repeated-damaged-record rule counts a replaced record and then a punched one (d16; main not yet known)
+### 6. The repeated-damaged-record rule counts a replaced record and then a punched one (both)
 
-Trace: `spec/tla/traces/d16-damaged-twice-after-failed-append.txt` (34
-states; `d16_faults` with `FixLenRepeat`, 16,848,967 distinct states,
-1 h 13 min with 3 workers).
+Traces: `spec/tla/traces/d16-damaged-twice-after-failed-append.txt` (34
+states; `d16_faults`, 16,848,967 states, 1 h 13 min with 3 workers) and
+`spec/tla/traces/main-damaged-twice-after-failed-append.txt` (30 states;
+`main_faults`, 16,641,874 states, 2 h 17 min with 3 workers). The steps
+below follow the d16 trace.
 
 1. The writer writes a 1-cell commit C at offset X. A reader's first
    attempt reads the length and its chunk while C is there; C is its
@@ -363,13 +365,12 @@ rule never meets a punched record twice, because the next attempt reads a
 length that holds the newer index, and that a record replaced after a
 failed append is always the end of the log, so the rule never counts it.
 Here the two attempts meet the same offset for those two different
-reasons, and on d16 the second attempt's length holds the zeros the newer
-Index is later written into, not the Index. Verdict: reachable on d16
-after one failed sync, with one reader open spanning the failure, the
-replacement append, a new Index and its punch. I do not yet know whether
-main reaches it; on main the second attempt's length would have to be read
-before the new Index, which then lies past it, and the punch would still
-put a damaged record at X for that attempt.
+reasons. The second attempt's length does not hold the newer Index: on
+d16 it holds the zeros the Index is later written into, and on main the
+second attempt reads its length before the Index is written past it.
+Verdict: reachable on both branches after one failed sync, with one
+reader open spanning the failure, the replacement append, a new Index and
+its punch.
 
 ## Mutation runs
 

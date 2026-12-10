@@ -3,7 +3,7 @@ main_asis                     NoCorrupt
 d16_asis                      NoCorrupt
 main_readers                  pass
 d16_readers                   pass
-main_faults                   pass
+main_faults                   NoCorrupt
 d16_faults                    NoCorrupt
 main_crash                    pass
 d16_crash                     pass
