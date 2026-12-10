@@ -50,21 +50,23 @@ pub enum CrashMode {
     /// keeps a prefix of an inode's metadata operations, and a prefix of the
     /// directory's. A data write that allocated a block, or extended the
     /// file, lands before the journal commit that follows it, so it survives
-    /// whenever a later metadata operation does. Other writes survive or not
-    /// each on its own, and may be torn at 512-byte sectors. A sync of any
-    /// file commits the journal, so it makes every earlier directory
-    /// operation durable too.
+    /// whenever a later metadata operation does. Other writes land per
+    /// sector (see `crash_image`). A sync of a file with pending metadata
+    /// commits the journal, so it makes every earlier directory operation
+    /// durable too; a sync of a file whose pending calls are overwrites of
+    /// allocated blocks does not.
     Ext4Ordered,
-    /// xfs. Metadata is a prefix, as for ext4, and a sync of any file forces
-    /// the log, making earlier directory operations durable. A length
-    /// extended by a write is kept only if that write landed (the on-disk
-    /// size moves at I/O completion), and a block allocated by a write that
-    /// did not land reads as zeros (an unwritten extent), never as old
-    /// bytes. No ordering of other data writes.
+    /// xfs. Metadata is a prefix, as for ext4, and a sync of a file with
+    /// pending metadata forces the log, making earlier directory operations
+    /// durable. A length extended by a write is kept only if all of that
+    /// write landed (the on-disk size moves at I/O completion), and a block
+    /// allocated by a write that did not land reads as zeros (an unwritten
+    /// extent), never as old bytes. Data lands per sector, with no ordering
+    /// between writes beyond that.
     Xfs,
-    /// What POSIX allows: each pending operation, metadata included,
-    /// survives or not on its own, writes torn at sectors, and a directory
-    /// operation is durable only after a sync of the directory.
+    /// What POSIX allows: each pending metadata operation survives or not on
+    /// its own, data lands per sector, and a directory operation is durable
+    /// only after a sync of the directory.
     Adversarial,
 }
 
@@ -492,6 +494,23 @@ impl SimFs {
         Some(st.inodes[ino].cur.len)
     }
 
+    /// The pending writes of `name`, as `(offset, length)` in call order.
+    #[cfg(test)]
+    pub(crate) fn pending_writes(&self, name: &str) -> Vec<(u64, u64)> {
+        let st = self.lock();
+        let Some(ino) = st.names.get(name) else {
+            return Vec::new();
+        };
+        st.inodes[ino]
+            .pending
+            .iter()
+            .filter_map(|p| match p {
+                Pend::Write { off, data, .. } => Some((*off, data.len())),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Mark a writer's description settled: shrinks after this count as
     /// within the handle's life.
     pub(crate) fn settle_writer(&self, f: &SimFile) {
@@ -656,6 +675,14 @@ fn apply_dir(names: &mut BTreeMap<String, u64>, op: &DirOp) {
 
 /// The image a crash leaves of an inode synced as `dur` with `pending`
 /// since.
+///
+/// Data survives per 512-byte sector: the device writes a sector whole,
+/// from the page cache's content at some moment, so each sector keeps a
+/// prefix, in call order, of the pending writes that touch it. A write can
+/// therefore land in some of its sectors and not others (a tear), but a
+/// later write never lands in a sector where an earlier one was lost.
+/// [`sector_masks`] chooses the prefixes; the mode decides which writes
+/// must land (ext4's ordered writes) and what happens to the length.
 fn crash_image(
     dur: &Image,
     pending: &[Pend],
@@ -683,94 +710,176 @@ fn crash_image(
             }
         }
     };
-    let torn = |len: u64, pick: &mut dyn FnMut(usize) -> usize| -> Option<Vec<bool>> {
-        // Whole, or torn: each sector on its own.
-        if !tear || pick(2) == 0 {
-            return None;
+    // ext4 `data=ordered`: a write that allocated or extended lands before
+    // the journal commit that follows it.
+    let forced = |i: usize| match (mode, &pending[i]) {
+        (CrashMode::Ext4Ordered, Pend::Write { grew, alloc, .. }) => {
+            (*grew || *alloc) && i < meta_cut
         }
-        let n = len.div_ceil(SECTOR) as usize + 1;
-        Some((0..n).map(|_| pick(2) == 1).collect())
+        _ => false,
     };
+    let masks = sector_masks(pending, &forced, tear, pick);
     for (i, p) in pending.iter().enumerate() {
-        match (mode, p) {
-            (
-                CrashMode::Adversarial,
-                Pend::Write {
-                    off, data, grew, ..
-                },
-            ) => match pick(if tear { 3 } else { 2 }) {
-                0 => {}
-                1 => img.write(*off, data, None),
-                _ => {
-                    let m = torn(data.len(), pick);
-                    img.write(*off, data, m.as_deref());
-                    if *grew && pick(2) == 1 {
+        let Pend::Write {
+            off,
+            data,
+            grew,
+            alloc,
+        } = p
+        else {
+            if mode == CrashMode::Adversarial {
+                if pick(2) == 1 {
+                    apply(&mut img, p);
+                }
+            } else if i < meta_cut {
+                apply(&mut img, p);
+            }
+            continue;
+        };
+        let mask = masks.get(&i).map(Vec::as_slice).unwrap_or(&[]);
+        let all = mask.iter().all(|&k| k);
+        let any = mask.iter().any(|&k| k);
+        match mode {
+            CrashMode::Adversarial => {
+                if all {
+                    img.write(*off, data, None);
+                } else {
+                    img.write(*off, data, Some(mask));
+                    // The length is metadata of its own.
+                    if *grew && any && pick(2) == 1 {
                         img.len = img.len.max(off + data.len());
                     }
                 }
-            },
-            (CrashMode::Adversarial, other) => {
-                if pick(2) == 1 {
-                    apply(&mut img, other);
-                }
             }
-            (
-                CrashMode::Ext4Ordered,
-                Pend::Write {
-                    off,
-                    data,
-                    grew,
-                    alloc,
-                },
-            ) => {
-                if (*grew || *alloc) && i < meta_cut {
-                    // Ordered: flushed before the journal commit.
+            CrashMode::Ext4Ordered => {
+                if forced(i) {
                     img.write(*off, data, None);
                 } else if *grew {
                     // Its size change did not commit: the data past the old
-                    // length is not reachable. Bytes inside it may land.
+                    // length is not reachable. Sectors inside it may land.
                     let old = img.len;
-                    if *off < old && pick(2) == 1 {
+                    if *off < old {
                         let n = (old - off).min(data.len());
-                        img.write(*off, &data.prefix(n), None);
-                        img.len = old;
+                        img.write(*off, &data.prefix(n), Some(mask));
                     }
                 } else {
-                    match pick(if tear { 3 } else { 2 }) {
-                        0 => {}
-                        1 => img.write(*off, data, None),
-                        _ => {
-                            let m = torn(data.len(), pick);
-                            img.write(*off, data, m.as_deref());
-                        }
-                    }
+                    img.write(*off, data, Some(mask));
                 }
             }
-            (
-                CrashMode::Xfs,
-                Pend::Write {
-                    off,
-                    data,
-                    grew,
-                    alloc,
-                },
-            ) => {
-                let landed = pick(2) == 1;
-                if landed {
+            CrashMode::Xfs => {
+                if all {
+                    // The on-disk size moves at I/O completion.
                     img.write(*off, data, None);
-                } else if *alloc && !*grew && i < meta_cut {
-                    // An unwritten extent: allocated, reads as zeros.
-                    img.write(*off, &WData::Zeros(data.len()), None);
-                }
-            }
-            (_, other) => {
-                if i < meta_cut {
-                    apply(&mut img, other);
+                } else {
+                    let old = img.len;
+                    if *off < old {
+                        let n = (old - off).min(data.len());
+                        img.write(*off, &data.prefix(n), Some(mask));
+                    }
+                    if *alloc && !*grew && i < meta_cut {
+                        // An unwritten extent: allocated, reads as zeros.
+                        let unlanded: Vec<bool> = mask.iter().map(|&k| !k).collect();
+                        img.write(*off, &WData::Zeros(data.len()), Some(&unlanded));
+                    }
                 }
             }
         }
     }
     img
+}
+
+/// Per pending write (by its index in `pending`), which of its sectors
+/// land, indexed from the sector of its first byte. Each sector keeps a
+/// prefix of the writes that touch it; a write `forced` lands in all of
+/// its sectors, and so does every earlier write in any sector it shares.
+///
+/// The prefix is drawn per write first, as lost, whole or (when `tear`)
+/// each sector on its own, then cut in each sector at the first write that
+/// did not land there. Without `tear` a write cut in any sector is lost in
+/// all of them, until no write is partly landed.
+fn sector_masks(
+    pending: &[Pend],
+    forced: &dyn Fn(usize) -> bool,
+    tear: bool,
+    pick: &mut dyn FnMut(usize) -> usize,
+) -> BTreeMap<usize, Vec<bool>> {
+    // The writes, and per sector the writes that touch it in call order.
+    let mut writes: Vec<(usize, u64, u64)> = Vec::new();
+    let mut by_sector: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (i, p) in pending.iter().enumerate() {
+        if let Pend::Write { off, data, .. } = p {
+            if data.len() == 0 {
+                continue;
+            }
+            let lo = off / SECTOR;
+            let hi = (off + data.len() - 1) / SECTOR;
+            writes.push((i, lo, hi));
+            for sec in lo..=hi {
+                by_sector.entry(sec).or_default().push(i);
+            }
+        }
+    }
+    let span = |i: usize| writes.iter().find(|w| w.0 == i).map(|w| (w.1, w.2));
+    // The writes that must land: the forced ones and, closed under sharing
+    // a sector, every earlier write.
+    let mut must: BTreeSet<usize> = writes.iter().map(|w| w.0).filter(|&i| forced(i)).collect();
+    loop {
+        let mut more: Vec<usize> = Vec::new();
+        for list in by_sector.values() {
+            if let Some(last) = list.iter().rposition(|i| must.contains(i)) {
+                more.extend(list[..last].iter().copied().filter(|i| !must.contains(i)));
+            }
+        }
+        if more.is_empty() {
+            break;
+        }
+        must.extend(more);
+    }
+    // The draw per write.
+    let mut masks: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
+    for &(i, lo, hi) in &writes {
+        let n = (hi - lo + 1) as usize;
+        let m = if must.contains(&i) {
+            vec![true; n]
+        } else {
+            match pick(if tear { 3 } else { 2 }) {
+                0 => vec![false; n],
+                1 => vec![true; n],
+                _ => (0..n).map(|_| pick(2) == 1).collect(),
+            }
+        };
+        masks.insert(i, m);
+    }
+    // Cut each sector at its first write that did not land.
+    loop {
+        for (&sec, list) in &by_sector {
+            let mut lost = false;
+            for &i in list {
+                let (lo, _) = span(i).expect("a write");
+                let k = (sec - lo) as usize;
+                let m = masks.get_mut(&i).expect("a mask");
+                if lost {
+                    m[k] = false;
+                } else if !m[k] {
+                    lost = true;
+                }
+            }
+        }
+        if tear {
+            break;
+        }
+        let mut changed = false;
+        for m in masks.values_mut() {
+            if m.iter().any(|&k| k) && !m.iter().all(|&k| k) {
+                m.iter_mut().for_each(|k| *k = false);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    masks
 }
 
 /// A crash that keeps a prefix of `pending` in call order, the call after
@@ -1021,21 +1130,41 @@ impl SimFile {
 
     pub(crate) fn sync(&self) -> io::Result<()> {
         let (mut st, fault) = self.enter(Call::Sync)?;
+        let ino = self.ino(&st);
         if fault.fails() {
             st.stats.eio += 1;
+            // Writeback marks the pages it failed to write clean and does
+            // not retry them: a later sync does not make those writes
+            // durable unless they are written again. The page cache keeps
+            // their bytes, so reads still see them. Metadata stays pending.
+            let node = st.inodes.get_mut(&ino).expect("open inode");
+            let before = node.pending.len();
+            node.pending.retain(|p| !matches!(p, Pend::Write { .. }));
+            let dropped = before - node.pending.len();
+            sched::trace(|| format!("sync ino{ino} failed, {dropped} writes dropped"));
             return Err(errno(EIO));
         }
-        let ino = self.ino(&st);
         let mode = st.mode;
         st.stats.syncs += 1;
         sched::trace(|| format!("sync ino{ino}"));
         let node = st.inodes.get_mut(&ino).expect("open inode");
-        for p in std::mem::take(&mut node.pending) {
+        let pending = std::mem::take(&mut node.pending);
+        // An `fdatasync` commits the journal only when the inode has
+        // metadata to make durable: a size change, an allocation, a punch
+        // or a preallocation. ext4 waits on the inode's `i_datasync_tid`;
+        // xfs forces the log only when the inode has dirty fsync fields.
+        // A commit that overwrites blocks inside the file changes no
+        // metadata, and its sync commits nothing else.
+        let journal = pending.iter().any(|p| match p {
+            Pend::Write { grew, alloc, .. } => *grew || *alloc,
+            _ => true,
+        });
+        for p in pending {
             apply(&mut node.dur, &p);
         }
-        // A journaled filesystem's sync commits the journal: the directory
-        // operations before it are durable too.
-        if mode != CrashMode::Adversarial {
+        // A journal commit makes the directory operations before it
+        // durable too.
+        if mode != CrashMode::Adversarial && journal {
             st.durable_names = st.names.clone();
             st.dir_pending.clear();
         }
