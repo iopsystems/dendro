@@ -71,7 +71,10 @@ format change with
 
 Each run writes different bytes, because file and source uuids are random.
 `seeds/mutate/` holds, for each seed number, the input with no mutation,
-with and without the CRC rewrite.
+with and without the CRC rewrite (`s0`..`s63`, `r0`..`r63`), and the
+`mutate` and `writer_open` corpora of the first long runs, minimised with
+`-merge=1` (about 1,800 inputs, 32 KB). The byte targets' corpora are not
+committed: about 5 MB each, they grow back from `seeds/files/`.
 
 ## Reproducing a finding
 
