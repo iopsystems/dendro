@@ -155,7 +155,7 @@ pre-zeros variant, whose transitions are the same in both.
 | `prezeros_crash_markers` | `WriterReopens`, finding 5, 10 states | 2,555 | 1 s |
 | `zeros_crash_markers` | `WriterReopens`, finding 5, 11 states | 7,781 | 3 s |
 | `zeros_fullvolume` | pass, depth 66 | 27,652,280 | 31 min 29 s |
-| `zeros_fullvolume_faults` | ZEROS_FULLVOLUME_FAULTS |
+| `zeros_fullvolume_faults` | `NoCorrupt`, finding 4 (c), 26 states; none of 25 states or fewer | 66,246,675 | 1 h 14 min |
 | `zeros_reopen`† | none found; stopped, depth 35 | 35,043,585 | 4 h 16 min |
 | `zeros_close`† | none found; stopped, depth 27 | 24,984,625 | 2 h 48 min |
 | `f4_prezeros_faults` | `NoCorrupt`, finding 4 (a), 19 states | 1,488,945 | 3 min 17 s |
@@ -190,7 +190,13 @@ The † runs used the 8cbc678 `punch_held` rule and a `truncate_tail` that
 left `max_len` alone. The two changes act in opposite directions (the new
 rule holds punches in more states; a larger `max_len` changes which lengths
 the file takes), so I do not claim the † results carry over to 4fb9615.
-They are partial coverage of the 8cbc678 model. BATCH3_NOTE
+They are partial coverage of the 8cbc678 model.
+On the 4fb9615 model, these four configs were run again for about 10
+minutes each with 3 workers and stopped, because the machine was shared
+with other work (load average above 90). None found a violation:
+`zeros_reopen` reached depth 23 (2,402,425 states), `zeros_crash` depth 23
+(2,026,579), `zeros_close` depth 21 (3,003,839) and `zeros_readers` depth
+22 (4,035,963). That is far less than the † runs reached.
 
 `run.sh` before this round classified a log only by "Invariant X is
 violated", so a liveness violation or a false assumption counted as a pass.
@@ -342,7 +348,15 @@ b. Zeros design, a failed sync and then a full volume; closed at 4fb9615.
    `punch_held`. At 4fb9615 `extend_past` releases `punch_held` only when
    the record ends past `max_len` (`writer.rs:1468`), and `max_len` already
    holds the length the failed commit's extension reached, so the punch
-   waits. FOURB_RESULT
+   waits until the length passes every length the handle has had, which
+   includes any length a reader read from it. After that the length can
+   return to a reader's value only through a later truncate, which is (c),
+   (d) or (e). TLC confirms this within its bounds: on the 4fb9615 model,
+   `zeros_fullvolume_faults`, which stopped at (b) with 22 states on the
+   8cbc678 model, finds no counterexample of 25 states or fewer, and its
+   first counterexample is (c)'s 26-state trace, which has no full-volume
+   step (66,246,675 states, 1 h 14 min with 3 workers). A longer path
+   through a full volume is not excluded by this run.
 
 c. Zeros design, one failed sync; holds at 4fb9615. Traces
    `spec/tla/traces/zeros-length-returns-view-drops-commit.txt` (26 states,

@@ -44,9 +44,9 @@ one-line summary per state of any counterexample to `out/<cfg>.trace`
 (`tools/trace.py`). `run.sh` prints the result: the violated invariant or
 temporal property, `pass` when TLC finished with no error, or `error` for
 any other TLC error (a false assumption, a parse error) or a run that did
-not finish. `tools/gen.py` writes the V6 configs;
-edit it, not the `.cfg` files. Run times and state counts are in the
-table below and in the journal entry.
+not finish. `tools/gen.py` writes the V6 configs; edit it, not their
+`.cfg` files. The `rebase*` configs are written by hand. Run times and
+state counts are in the journal entry.
 
 ## Configs
 
@@ -62,12 +62,12 @@ journal entry has state counts and run times.
 | `prezeros_faults`, `zeros_faults` | failed syncs and truncates; synced view; markers | `NoCorrupt` (finding 6) |
 | `prezeros_crash`, `zeros_crash` | one kill or power loss and one reopen; synced view; zeros: two salts | none found (not exhausted) |
 | `prezeros_crash_markers`, `zeros_crash_markers` | the crash configs with sync markers | `WriterReopens` (finding 5) |
-| `zeros_fullvolume` | full volume: the zero write and the grow fail | see `expected.txt` |
-| `zeros_fullvolume_faults` | full volume, failed syncs and truncates | see `expected.txt` |
+| `zeros_fullvolume` | full volume: the zero write and the grow fail | pass |
+| `zeros_fullvolume_faults` | full volume, failed syncs and truncates | `NoCorrupt` (finding 4 (c)) |
 | `zeros_reopen` | one kill and one reopen, two salts | none found (not exhausted) |
 | `zeros_close` | one kill and one reopen, markers, two operations per reader | none found (not exhausted) |
 | `f4_<base>` | the config `<base>` (named after the prefix) without `FixLenRepeat` | finding 4 |
-| `f4_zeros_faults_views` | `f4_zeros_faults` checking only `TypeOK` and `ViewsSound` | see `expected.txt` |
+| `f4_zeros_faults_views` | `f4_zeros_faults` checking only `TypeOK` and `ViewsSound` | `ViewsSound` (finding 4 (c)) |
 | `prezeros_live`, `zeros_live` | `OpsEnd` and `CloseEnds` under `FairSpec`, N = 8, MaxId = 4 | pass |
 | `prezeros_live_nofair` | `prezeros_live` under `Spec`, without fairness | `OpsEnd`: shows `run.sh` reports a liveness violation |
 | `mut_nostep6_*` | step 6 never restarts | `ViewsSound` |

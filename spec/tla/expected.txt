@@ -17,7 +17,7 @@ zeros_crash                   pass
 prezeros_crash_markers        WriterReopens
 zeros_crash_markers           WriterReopens
 zeros_fullvolume              pass
-zeros_fullvolume_faults       ZFVF
+zeros_fullvolume_faults       NoCorrupt
 zeros_reopen                  pass
 zeros_close                   pass
 mut_nostep6_prezeros          ViewsSound
