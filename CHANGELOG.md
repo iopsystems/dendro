@@ -117,18 +117,19 @@ prerelease, but does not publish to crates.io.
 - On Linux, after a version 6 writer's sync failed with an I/O error, the
   bytes that sync dropped could stay off the disk while the writer went on
   acknowledging commits after them. At the next power loss, depending on
-  which blocks were dropped, `verify` reported bytes that are not a record,
-  a blob read as `Error::Corrupt`, the file did not open, or commits
-  acknowledged after the dropped bytes were lost. A failed sync leaves the
-  pages it could not write clean, so the next sync succeeded without
-  writing them. Two ways reached it: a writer killed
-  after a commit's sync failed, whose commit the next `ArchiveMut::open` or
+  which blocks were dropped, `verify` reported bytes that are not a
+  record, a blob read as `Error::Corrupt`, the file did not open, or
+  commits acknowledged after the dropped bytes were lost. A failed sync
+  leaves the pages it could not write clean, so the next sync succeeded
+  without writing them. Two ways reached it: a writer killed after a
+  commit's sync failed, whose commit the next `ArchiveMut::open` or
   `Writer` open synced without writing; and, within one writer, a sync
   marker written after one commit and dropped by the next commit's failed
   sync. A writer now writes those bytes again before the next sync: its
   open rewrites the log's last record and the sync markers before it
   before each sync until one succeeds, and a handle whose sync failed
-  rewrites the markers it kept since its last successful sync. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
+  rewrites the markers it kept since its last successful sync.
+  0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
 
 ## [0.9.0-alpha.2] - 2026-12-09
 
