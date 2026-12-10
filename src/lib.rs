@@ -359,7 +359,7 @@ pub mod writer;
 pub mod sim {
     pub use crate::archive::v6::sim::fs::{CrashMode, FsStats, FullVolume};
     pub use crate::archive::v6::sim::harness::{
-        exhaustive, replay, run_bytes, run_seed, Config, Failure, ROp, ReadStats, Report, WOp,
+        exhaustive, replay, run_bytes, run_seed, Config, Failure, Mix, ROp, ReadStats, Report, WOp,
     };
     pub use crate::archive::v6::sim::sched::Rates;
 }

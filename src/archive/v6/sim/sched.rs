@@ -146,9 +146,10 @@ impl Chooser for Bytes {
         if p <= 0.0 {
             return false;
         }
-        match self.byte() {
-            Some(b) => (f64::from(b) + 0.5) / 256.0 <= p,
-            None => false,
+        // Two bytes, so that a rate below 1/256 is not rounded up.
+        match (self.byte(), self.byte()) {
+            (Some(a), Some(b)) => (f64::from(u16::from_le_bytes([a, b])) + 0.5) / 65536.0 <= p,
+            _ => false,
         }
     }
 }
@@ -336,6 +337,16 @@ pub(crate) fn mark_hit() {
 /// call, and clear it.
 pub(crate) fn take_hit() -> bool {
     HIT.with(|h| h.replace(false))
+}
+
+/// A number below `n` (at least 1) from the run's random source; 0 outside
+/// a run.
+pub(crate) fn random_below(n: usize) -> usize {
+    let Some((s, _)) = ctx() else {
+        return 0;
+    };
+    let mut st = s.lock();
+    (st.rng.next() % n.max(1) as u64) as usize
 }
 
 /// Fill `b` from the run's random source; `false` outside a run.

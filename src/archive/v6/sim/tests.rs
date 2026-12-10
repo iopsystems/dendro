@@ -2,15 +2,100 @@
 //! exhaustive small case, and determinism.
 
 use super::fs::CrashMode;
-use super::harness::{run_seed, Config};
+use super::harness::{exhaustive, replay, run_seed, Config, ROp, WOp};
+use super::sched::Rates;
 
-fn seeds(mode: CrashMode, from: u64, n: u64) {
-    let cfg = Config::random(mode);
-    for seed in from..from + n {
-        if let Err(f) = run_seed(&cfg, seed) {
-            panic!("seed {seed} ({mode:?}) failed:\n{f}");
+/// The bounded run's workload: smaller than the long run's, so a debug
+/// build gets through it in seconds. Crash images keep each file's
+/// unsynced writes in call order; the image that does not is the open
+/// finding `a_lost_marker_before_a_whole_commit_leaves_the_acknowledged_commit`.
+fn small(mode: CrashMode) -> Config {
+    let mut cfg = Config::random(mode);
+    cfg.writer_ops = 20;
+    cfg.reader_ops = 30;
+    cfg.max_segment = 256 << 10;
+    cfg.in_order = true;
+    cfg
+}
+
+fn seeds(cfg: &Config, seeds: std::ops::Range<u64>) {
+    for seed in seeds {
+        if let Err(f) = run_seed(cfg, seed) {
+            panic!(
+                "seed {seed} ({:?}) failed; rerun it with SIM_MODE, SIM_SEEDS_FROM={seed}, \
+                 SIM_SEEDS=1 and SIM_IN_ORDER=1 (see run-seeds.sh):\n{f}",
+                cfg.mode
+            );
         }
     }
+}
+
+#[test]
+fn bounded_seeds_adversarial() {
+    seeds(&small(CrashMode::Adversarial), 0..BOUNDED);
+}
+
+#[test]
+fn bounded_seeds_ext4_ordered() {
+    seeds(&small(CrashMode::Ext4Ordered), 0..BOUNDED);
+}
+
+#[test]
+fn bounded_seeds_xfs() {
+    seeds(&small(CrashMode::Xfs), 0..BOUNDED);
+}
+
+/// Seeds per mode in `cargo test`.
+const BOUNDED: u64 = 24;
+
+/// The same seed twice takes the same path: the same scheduling points,
+/// the same choices, the same file system events.
+#[test]
+fn a_seed_reproduces_its_run() {
+    let cfg = small(CrashMode::Adversarial);
+    for seed in [3, 7] {
+        let a = run_seed(&cfg, seed).map_err(|f| f.to_string()).unwrap();
+        let b = run_seed(&cfg, seed).map_err(|f| f.to_string()).unwrap();
+        assert_eq!((a.trace, a.steps, a.crashes), (b.trace, b.steps, b.crashes));
+        assert_eq!(format!("{:?}", a.fs), format!("{:?}", b.fs));
+    }
+}
+
+/// The exhaustive case: a writer that adds a source and appends two ticks,
+/// one reader that opens, reads synced, reads plain and closes, every
+/// interleaving with at most `preemptions` switches, and every power loss
+/// at one mutating call with every whole-write crash image.
+fn exhaustive_config(preemptions: u32) -> Config {
+    let mut cfg = Config::random(CrashMode::Adversarial);
+    cfg.readers = 1;
+    cfg.writer_script = Some(vec![WOp::AddSource, WOp::Tick, WOp::Tick]);
+    cfg.reader_script = Some(vec![ROp::Open, ROp::ReadSynced, ROp::Read, ROp::Close]);
+    cfg.rates = Rates {
+        switch: 0.5,
+        crash: 0.5,
+        max_crashes: 1,
+        max_preemptions: Some(preemptions),
+        ..Rates::none()
+    };
+    cfg.torn = false;
+    cfg.full_volume = false;
+    cfg.in_order = true;
+    cfg.max_segment = 1024;
+    cfg
+}
+
+#[test]
+fn exhaustive_small_case() {
+    let cfg = exhaustive_config(1);
+    match exhaustive(&cfg, 20_000) {
+        Ok((runs, finished)) => {
+            eprintln!("exhaustive: {runs} runs, finished: {finished}");
+            assert!(finished, "the tree has more than {runs} runs");
+        }
+        Err((choices, f)) => panic!("choices {choices:?} (pass them to `replay`):\n{f}"),
+    }
+    // A failure replays from its choices: the first path does.
+    assert!(replay(&cfg, &[]).is_ok());
 }
 
 #[test]
@@ -35,7 +120,11 @@ fn seeds_from_env() {
         Ok("xfs") => CrashMode::Xfs,
         _ => CrashMode::Adversarial,
     };
-    let mut cfg = Config::random(mode);
+    let mut cfg = if std::env::var_os("SIM_PUNCH").is_some() {
+        Config::punch(mode)
+    } else {
+        Config::random(mode)
+    };
     cfg.in_order = std::env::var_os("SIM_IN_ORDER").is_some();
     cfg.strict_stale = std::env::var_os("SIM_STRICT_STALE").is_some();
     let mut failed = Vec::new();

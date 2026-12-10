@@ -59,9 +59,22 @@ pub enum ROp {
     Close,
 }
 
+/// The writer's operation mix in a chosen workload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mix {
+    /// Ticks, segments, evictions, rebases, syncs, reopens and full-volume
+    /// episodes.
+    Default,
+    /// Mostly segments and evictions, with failing writes ten times as
+    /// often: indexes, punches, and extensions that fail after an index
+    /// (§10.1, §10.3), while readers open and refresh.
+    Punch,
+}
+
 /// What a run does.
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub mix: Mix,
     pub readers: usize,
     pub writer_ops: usize,
     pub reader_ops: usize,
@@ -95,9 +108,21 @@ pub struct Config {
 }
 
 impl Config {
+    /// The punch profile ([`Mix::Punch`]).
+    pub fn punch(mode: CrashMode) -> Config {
+        let mut c = Config::random(mode);
+        c.mix = Mix::Punch;
+        c.rates.eio *= 10.0;
+        c.rates.short *= 10.0;
+        c.rates.switch = 0.5;
+        c.reader_ops = 120;
+        c
+    }
+
     /// The randomized default: two readers, faults, kills and power losses.
     pub fn random(mode: CrashMode) -> Config {
         Config {
+            mix: Mix::Default,
             readers: 2,
             writer_ops: 40,
             reader_ops: 60,
@@ -259,8 +284,10 @@ struct Oracle {
     /// The writer's state: its newest acknowledged commit, or the state
     /// its open found.
     cur: usize,
-    /// States read through a synced view since the last recovery.
-    synced_seen: Vec<usize>,
+    /// States read through a synced view since the last recovery: per
+    /// read, every state equal to what it returned (two commits can leave
+    /// equal models, as a failed eviction and a later one that succeeds).
+    synced_seen: Vec<Vec<usize>>,
     /// Whether the archive has been created (an open before can fail).
     created: bool,
     writer_done: bool,
@@ -318,7 +345,11 @@ impl Oracle {
             .copied()
             .filter(|&id| self.nodes[id].model == *m)
             .filter(|&id| self.is_ancestor(self.cur, id))
-            .filter(|&id| self.synced_seen.iter().all(|&s| self.is_ancestor(s, id)))
+            .filter(|&id| {
+                self.synced_seen
+                    .iter()
+                    .all(|read| read.iter().any(|&s| self.is_ancestor(s, id)))
+            })
             .max()
     }
 
@@ -587,6 +618,17 @@ fn pick_op(env: &Env, st: &WriterState) -> WOp {
         return WOp::AddSource;
     }
     let c = env.sched.choose(100);
+    if env.cfg.mix == Mix::Punch {
+        return match c {
+            0..=2 if st.ids.len() < 2 => WOp::AddSource,
+            0..=19 => WOp::Tick,
+            20..=54 => WOp::Segment,
+            55..=84 => WOp::Evict,
+            85..=89 => WOp::Reopen,
+            _ if env.cfg.full_volume => WOp::ToggleFull,
+            _ => WOp::Segment,
+        };
+    }
     match c {
         0..=4 if st.ids.len() < 3 => WOp::AddSource,
         0..=39 => WOp::Tick,
@@ -747,7 +789,7 @@ fn writer_op(env: &Env, st: &mut WriterState, op: WOp) {
             };
             let ts = st.next_ts;
             st.next_ts += 1;
-            let n = 16 + env.sched.choose(2000);
+            let n = 16 + shape(env, 2000);
             let row = rand_bytes(n);
             let rows = vec![WalRow {
                 stream: ROWS.into(),
@@ -774,7 +816,7 @@ fn writer_op(env: &Env, st: &mut WriterState, op: WOp) {
             let seq = st.next_seq;
             st.next_seq += 1;
             let max = env.cfg.max_segment.max(1024);
-            let n = 512 + env.sched.choose(max);
+            let n = 512 + shape(env, max);
             let bytes = rand_bytes(n);
             let meta = SegmentMeta {
                 rows: 10,
@@ -804,7 +846,7 @@ fn writer_op(env: &Env, st: &mut WriterState, op: WOp) {
                 return;
             };
             // Up to some segment's end, so that segments die.
-            let cutoff = (st.next_seq.saturating_sub(env.sched.choose(4) as u64)) as i64 * 1000;
+            let cutoff = (st.next_seq.saturating_sub(shape(env, 4) as u64)) as i64 * 1000;
             commit(
                 env,
                 st,
@@ -838,7 +880,7 @@ fn writer_op(env: &Env, st: &mut WriterState, op: WOp) {
         WOp::ToggleFull => {
             st.full = !st.full;
             if st.full {
-                let free = env.sched.choose(64) as u64;
+                let free = shape(env, 64) as u64;
                 env.fs.set_free_blocks(Some(free));
             } else {
                 env.fs.set_free_blocks(None);
@@ -847,11 +889,23 @@ fn writer_op(env: &Env, st: &mut WriterState, op: WOp) {
     }
 }
 
+/// A number below `n` that shapes the workload (a size, a cutoff, a
+/// source). From the chooser in a chosen workload, so a fuzzer steers it;
+/// from the run's random source in a fixed one, so the exhaustive search
+/// branches only on scheduling, faults and crash images.
+fn shape(env: &Env, n: usize) -> usize {
+    if env.cfg.writer_script.is_some() {
+        sched::random_below(n)
+    } else {
+        env.sched.choose(n)
+    }
+}
+
 fn pick_source(env: &Env, st: &WriterState) -> Option<(String, i64)> {
     if st.ids.is_empty() {
         return None;
     }
-    let i = env.sched.choose(st.ids.len());
+    let i = shape(env, st.ids.len());
     st.ids.iter().nth(i).map(|(k, &v)| (k.clone(), v))
 }
 
@@ -1064,7 +1118,13 @@ fn reader_task(env: &Env, me: usize) {
                         }
                         slot
                     }
-                    Err(e) => classify_error(env, &e, hit, Some(d), "a read"),
+                    Err(e) => classify_error(
+                        env,
+                        &e,
+                        hit,
+                        Some(d),
+                        if synced { "a synced read" } else { "a plain read" },
+                    ),
                 };
                 if after_return {
                     env.oracle().report.reads.after_len_return[slot] += 1;
@@ -1097,9 +1157,7 @@ fn check_read(env: &Env, m: &Model, floor: usize, synced: bool) -> usize {
     }
     let current = ids.iter().any(|&id| o.is_ancestor(floor, id));
     if synced {
-        // The deepest candidate: the claim the read makes.
-        let id = *ids.iter().max().expect("not empty");
-        o.synced_seen.push(id);
+        o.synced_seen.push(ids.clone());
     }
     if current {
         o.report.reads.current += 1;
