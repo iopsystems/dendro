@@ -111,6 +111,7 @@ docs/journal/2026-12-09-crash-replay/submit.sh <commit> [label]
 - That change's branch head, which moved during the work: a158a74 in the
   first full run, 1913b60 in the second (the second run's label says
   a158a74; `commit.txt` in its artifacts records 1913b60).
+- The change as merged into origin/main: 4fb9615, run after review.
 
 ## Experiments
 
@@ -125,6 +126,8 @@ SystemsLab context `01a25d3b-9665-7077-28bb-66dbd9906ef6`.
 | 01a25d5a-6980-717a-38a8-23b9fd8b1e36 | 1913b60 | c83676e | second full run, every workload |
 | 01a25d6d-b1dc-71d2-1c4b-225e1e5137da | ef65025 | 4fb4ef5 | the final control alone |
 | 01a25d6d-bf75-71d0-af9f-b9f44eac734a | 1913b60 | 4fb4ef5 | the final control alone |
+| 01a25e86-6e9b-71e8-3e76-cd607a0dea76 | 4fb9615 | bb3a440 | the merged zeros-after-the-log change, every workload |
+| 01a25e86-7163-71e8-7f2d-5693eae83ae3 | 4fb9615 with `control-nosync.patch` | bb3a440 | the second control, `append` only |
 
 The harness changed between runs (below, "Harness defects"). The results
 below come from the second full runs and the final control runs.
@@ -137,20 +140,33 @@ Points checked and points that failed, one run each (every entry after
 `start` that is not a mark, plus the last entry). "fsck" is the count of points where `e2fsck -fn` or
 `xfs_repair -n` exited non-zero.
 
-| Workload | ext4, ef65025 | xfs, ef65025 | ext4, 1913b60 | xfs, 1913b60 |
-|---|---|---|---|---|
-| `append` | 1,873, 0 failed | 1,243, 0 failed | 677, 0 failed | 644, 0 failed |
-| `evict` | 2,287, 0 failed | 1,298, 0 failed | 766, 0 failed | 691, 0 failed |
-| `rebase` | 2,736, 0 failed | 1,761, 0 failed | 1,086, 0 failed | 947, 0 failed |
-| `kill` | 4,626, 0 failed | 2,470, 0 failed | 1,310, 0 failed | 1,262, 0 failed |
-| `convert` | 103, 0 failed | 53, 0 failed | 103, 0 failed | 53, 0 failed |
-| `control` (positive) | 4,299, 3,919 failed | 2,145, 1,799 failed | 3,103, 2,414 failed | 1,546, 901 failed |
-| fsck not clean, all workloads | 0 | 0 | 0 | 0 |
+| Workload | ext4, ef65025 | xfs, ef65025 | ext4, 1913b60 | xfs, 1913b60 | ext4, 4fb9615 | xfs, 4fb9615 |
+|---|---|---|---|---|---|---|
+| `append` | 1,873, 0 failed | 1,243, 0 failed | 677, 0 failed | 644, 0 failed | 678, 0 failed | 644, 0 failed |
+| `evict` | 2,287, 0 failed | 1,298, 0 failed | 766, 0 failed | 691, 0 failed | 763, 0 failed | 691, 0 failed |
+| `rebase` | 2,736, 0 failed | 1,761, 0 failed | 1,086, 0 failed | 947, 0 failed | 1,083, 0 failed | 947, 0 failed |
+| `kill` | 4,626, 0 failed | 2,470, 0 failed | 1,310, 0 failed | 1,262, 0 failed | 1,314, 0 failed | 1,262, 0 failed |
+| `convert` | 103, 0 failed | 53, 0 failed | 103, 0 failed | 53, 0 failed | 102, 0 failed | 53, 0 failed |
+| `control` (positive) | 4,299, 3,919 failed | 2,145, 1,799 failed | 3,103, 2,414 failed | 1,546, 901 failed | 3,079, 2,399 failed | 1,546, 901 failed |
+| fsck not clean, all workloads | 0 | 0 | 0 | 0 | 0 | 0 |
 
 Of those points, the flush or FUA entries (`flush_points=` in each
 `RESULT` line): `append` 630 / 623 / 328 / 321; `evict` 664 / 655 / 355 /
 347; `rebase` 904 / 894 / 489 / 481; `kill` 1,248 / 1,237 / 639 / 630;
-`convert` 36 / 31 / 38 / 31 (same column order).
+`convert` 36 / 31 / 38 / 31 (same column order). On 4fb9615 (ext4 /
+xfs): `append` 328 / 321; `evict` 351 / 347; `rebase` 486 / 481; `kill`
+639 / 630; `convert` 37 / 31; `control` 926 / 923.
+
+4fb9615 is the zeros-after-the-log change as merged (#118). Since 1913b60
+it changed `src/archive/v6/writer.rs` (the truncate's `max_len` from
+`len_now()`, `punch_held` released only when `need > max_len`, a
+short-write fault path) and `sys.rs::zero_allocated`, which now zeros per
+block. On it, the `rebase` side channel shows the rename at ticks 100, 200
+and 300 and at close on both filesystems, `kill`'s reopen returned
+`last=Some(305)`, and `convert` sniffed v5 before and v6 after. Its whole
+`append` log holds 20 FUA entries on ext4 and 18 on xfs, as on 1913b60.
+Of its control's failing points, 2,389 and 897 report 4 acknowledged rows
+missing and 10 and 4 report 0 streams (ext4, xfs).
 
 From the first full run on a158a74 (01a25d44-8da1...), whose harness had
 the eviction defect described below: `append` 679 and 644 points, `kill`
