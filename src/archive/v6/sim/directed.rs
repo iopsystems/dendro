@@ -106,3 +106,167 @@ fn a_record_a_killed_writer_left_unsynced_survives_a_power_loss_after_a_synced_r
         "the power loss kept what was read as synced"
     );
 }
+
+/// A segment's bytes: no all-zero sector, so a punch or a hole shows.
+fn seg_bytes(seq: u64, n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i as u8) ^ (seq as u8) | 1).collect()
+}
+
+fn seg_meta(seq: u64) -> crate::archive::SegmentMeta {
+    crate::archive::SegmentMeta {
+        rows: 1,
+        first_ts: seq as i64,
+        last_ts: seq as i64,
+    }
+}
+
+/// The writer of [`an_open_restarts_when_a_failed_record_was_overwritten_by_two`]
+/// up to the record that fails: a source, a segment, and the row commit
+/// `X`.
+fn written_after_prefix(fs: &Arc<SimFs>, faults: Faults) -> (ArchiveMut, i64) {
+    let path = fs.path("a.dendro");
+    let mut w = ArchiveMut::create_with(&path, faults).unwrap();
+    let id = w.insert_source(&source()).unwrap();
+    w.insert_segment(id, "s", 1, &seg_meta(1), &seg_bytes(1, 4000))
+        .unwrap();
+    w.insert_wal_rows(id, &[row(1)]).unwrap();
+    (w, id)
+}
+
+/// The end of the log after an acknowledged commit: the end of the commit's
+/// sync marker, the one write since the commit's sync.
+fn log_end(fs: &SimFs) -> u64 {
+    let pending = fs.pending_writes("a.dendro");
+    assert_eq!(pending.len(), 1, "only the marker is unsynced: {pending:?}");
+    assert_eq!(pending[0].1, 64);
+    pending[0].0 + 64
+}
+
+/// The length of the record a segment of `n` bytes at `seq` commits after
+/// [`written_after_prefix`], without its marker.
+fn segment_record_len(seq: u64, n: usize) -> u64 {
+    let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+    let (mut w, id) = written_after_prefix(&fs, Faults::none());
+    let e = log_end(&fs);
+    w.insert_segment(id, "s", seq, &seg_meta(seq), &seg_bytes(seq, n))
+        .unwrap();
+    log_end(&fs) - 64 - e
+}
+
+/// FORMAT-v6.md §4.2 step 6 (`written_after` in `log.rs`): a record at the
+/// end of the log an open found counts as written after the search only
+/// when it is numbered next.
+///
+/// The writer's commit `F` (a segment) is written at the end of the log
+/// and its sync fails; before the writer truncates, a reader's
+/// `log::open` reads `F` as the last record and stops before step 6's read
+/// of the length. The writer truncates the file to the log's end, then
+/// commits `G` (a segment 64 bytes shorter than `F`) and its 64-byte
+/// marker, which together end where `F` ended, and a row commit `H` that
+/// starts there. The length changed, and the record at `F`'s end checks
+/// whole but is numbered two past `F`. The open restarts and returns the
+/// log as the writer left it. If `written_after` took a record of any
+/// number (mutation `written-after-any-number`), the open would return the
+/// log ending at `F`, whose bytes `G` and its marker overwrote.
+///
+/// `Archive::open` does not show the mutation in this case: its first
+/// refresh (`refresh_view` in `store/mod.rs`) reads the last record's
+/// 12-byte tail, finds `F`'s gone, and opens again. So the test calls
+/// `log::open`.
+#[test]
+fn an_open_restarts_when_a_failed_record_was_overwritten_by_two() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    // `F` is as long as `G` and its marker.
+    let g_len = 3000;
+    let f_len = (g_len..g_len + 256)
+        .find(|&n| segment_record_len(10, n) == segment_record_len(11, g_len) + 64)
+        .expect("a segment as long as G and a marker");
+
+    let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    let faults = Faults::none();
+    let (mut w, id) = written_after_prefix(&fs, faults.clone());
+    let e = log_end(&fs);
+    let len0 = fs.len_of("a.dendro").unwrap();
+    assert!(len0 > e + (1 << 20), "zeros ahead of the log");
+    let f_end = e + segment_record_len(10, f_len);
+
+    // The reader stops at step 6's read of the length, after it read `F`.
+    let (at_step6, wait_at_step6) = channel::<()>();
+    let (go, wait_go) = channel::<()>();
+    let mut read_f = false;
+    fs.before_call(
+        move |who, call| {
+            match (who, call) {
+                (Who::Reader, SimCall::Read { off, len }) if off <= e && e < off + len => {
+                    read_f = true
+                }
+                (Who::Reader, SimCall::Len) if read_f => return true,
+                _ => {}
+            }
+            false
+        },
+        move || {
+            at_step6.send(()).unwrap();
+            wait_go.recv_timeout(Duration::from_secs(5)).unwrap();
+        },
+    );
+    // The reader runs once `F` is written and its sync failed, before the
+    // truncate's read of the length. (The fault hook fails the sync before
+    // the simulated call.)
+    let reader = Arc::new(Mutex::new(None));
+    {
+        let path = path.clone();
+        let reader = reader.clone();
+        let mut wrote_f = false;
+        fs.before_call(
+            move |who, call| {
+                match (who, call) {
+                    (Who::Writer, SimCall::Write { off, .. }) if off == e => wrote_f = true,
+                    (Who::Writer, SimCall::Len) if wrote_f => return true,
+                    _ => {}
+                }
+                false
+            },
+            move || {
+                *reader.lock().unwrap() = Some(std::thread::spawn(move || {
+                    let h = crate::archive::v6::sys::open(
+                        &path,
+                        crate::archive::v6::sys::OpenHow::Read,
+                    )
+                    .unwrap();
+                    crate::archive::v6::log::open(&h, "reader").map(|o| o.end)
+                }));
+                wait_at_step6
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the reader reached step 6 after reading F");
+            },
+        );
+    }
+    // `F`: its write, then its sync, which fails.
+    faults.set(Some(Fault::Fail {
+        at: faults.count() + 2,
+    }));
+    assert!(w
+        .insert_segment(id, "s", 10, &seg_meta(10), &seg_bytes(10, f_len))
+        .is_err());
+    faults.set(None);
+    assert_eq!(fs.len_of("a.dendro").unwrap(), e, "F was truncated");
+    // `G` and its marker end where `F` did; `H` starts there.
+    w.insert_segment(id, "s", 11, &seg_meta(11), &seg_bytes(11, g_len))
+        .unwrap();
+    assert_eq!(log_end(&fs), f_end, "G and its marker end where F ended");
+    w.insert_wal_rows(id, &[row(2)]).unwrap();
+    assert_ne!(fs.len_of("a.dendro").unwrap(), len0, "the length changed");
+    go.send(()).unwrap();
+    let handle = reader.lock().unwrap().take().expect("the reader started");
+    let end = handle.join().unwrap().unwrap();
+    assert_eq!(fs.hooks_pending(), 0, "both hooks ran");
+    assert_ne!(
+        end, f_end,
+        "the open returned the log ending at the failed F"
+    );
+    assert_eq!(end, log_end(&fs), "the open returned the writer's log");
+}
