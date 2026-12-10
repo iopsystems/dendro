@@ -16,8 +16,8 @@ writer; it cannot interleave a reader with the writer, choose what a power
 loss keeps, or tear a write.
 
 Code citations are `file:line` at this entry's branch at 5632347. Its
-library code is main's at 13da9d3 (the branch merged main in 7080311), and
-it changes no production behaviour.
+library code is main's at 13da9d3 (the branch merged main in 2e3d625 and
+7080311), and it changes no production behaviour.
 
 ## What is simulated
 
@@ -33,9 +33,9 @@ wrong. A path under `/dendro-sim/<id>/` names a simulated file. The writer,
 the store, the registry and the convert cache take a `Handle`, so the
 production build is the same code with `Handle = File`. The Gate 2 bench
 (`docs/journal/2026-11-18-single-file-log-container/gate2`), which depends
-on dendro with default features, built in release against this branch
-when it was based on 4fb9615; its `v6.patch`
-needed three hunks applied by hand, one of which fails on 4fb9615 too.
+on dendro with default features, built in release against this branch when
+it was based on 4fb9615; its `v6.patch` needed three hunks applied by
+hand, one of which fails on 4fb9615 too.
 The fuzz crate's five targets other than `sim` build dendro without
 `test-support` too (`fuzz/Cargo.toml`).
 
@@ -189,11 +189,11 @@ reproduction).
   on devices whose power-fail write atomicity is 512 bytes, not on 4Kn
   devices or devices that report an atomic write unit (NVMe AWUPF) of
   4 KiB or more.
-- Writeback rewrites a dropped 4 KiB block only. xfs before 6.6 with large
-  folios, and xfs on any kernel with 64 KiB pages, dirties and writes a
-  whole folio, so a later write into a neighbouring block of the same
-  folio writes the dropped bytes again; finding 7's case within one writer
-  may not occur there. I have not checked this on a kernel.
+- Writeback rewrites a dropped 4 KiB block only. xfs before 6.6, with
+  large folios or with 64 KiB pages, dirties and writes a whole folio, so
+  a later write into a neighbouring block of the same folio writes the
+  dropped bytes again; finding 7's case within one writer may not occur
+  there. I have not checked this on a kernel.
 - `Ext4Ordered` forces earlier writes that share a sector with a forced
   write, not those that share only its 4 KiB block. Real ext4 writes the
   whole dirty buffer before the commit, so the ext4 counts keep some
@@ -218,18 +218,18 @@ commit 5632347, whose library and simulation code are this entry's final
 ones, and failed with the class given; the mutation's seeds with the
 mutation applied.
 
-A seed holds only for a commit whose `src/` matches 5632347's. Every
-simulated call is a scheduling point that draws from the seed's choice
-stream, so a change to the library that adds or removes a file call shifts
-every later choice. Merging main at 2e3d625 did this: #119's
-`ReadAt::read_vec_at` (`src/archive/v6/io.rs:24`) reads the length before
-a read over 1 MiB, one more call per segment read. At 4879b24 with that
-length read removed, twelve (configuration, seed) pairs recorded at
-ce5c42d fail again with their classes, and with it all twelve pass: random
-in-order 4291 in all three modes, 488 and 1334 in adversarial and ext4, 39
-in adversarial and xfs; punch in-order adversarial 63; out-of-order
-adversarial 541 and ext4 426. Seeds recorded before 2e3d625 do not
-reproduce and are not cited.
+A seed cited here holds only for a commit whose library and simulation
+code match 5632347's. Every simulated call is a scheduling point that
+draws from the seed's choice stream, so a change to the library that adds
+or removes a file call shifts every later choice. The merge of main in
+2e3d625 did this: #119's `ReadAt::read_vec_at` (`src/archive/v6/io.rs:24`)
+reads the length before a read over 1 MiB, one more call per segment read.
+At 4879b24 with that length read removed, twelve (configuration, seed)
+pairs recorded at ce5c42d fail again with their classes, and with it all
+twelve pass: random in-order 4291 in all three modes, 488 and 1334 in
+adversarial and ext4, 39 in adversarial and xfs; punch in-order
+adversarial 63; out-of-order adversarial 541 and ext4 426. Seeds recorded
+before 2e3d625 do not reproduce at 5632347 and are not cited.
 
 1. **A sync marker lost before a whole commit is reported as damage.**
    Commit A is synced and acknowledged; its sync marker (64 bytes) is
@@ -270,7 +270,7 @@ reproduce and are not cited.
    the view's end; when a punch removed a record there and some records were
    already framed, it returns the partial view, which misses commits
    acknowledged before the read began, until the next refresh. Traced on
-   a seed recorded before a7a1b32; not re-traced at this commit. Not a
+   a seed recorded before a7a1b32; not re-traced at 5632347. Not a
    wrong answer under invariant 1 (the view is an older state), so it is
    reported, not failed, by default. With `SIM_STRICT_STALE=1 SIM_LAX=1`,
    random in-order adversarial seeds 0..1008 fail 53 times on a stale
@@ -367,11 +367,12 @@ reproduce and are not cited.
    what it dropped, and the calls on that file until its next successful
    sync), and 693 and 1381 in ext4 too. Counts: 1 of 10,000 random
    in-order seeds per mode; 5 of 5000 punch in-order seeds in adversarial
-   mode and 6 in ext4 and xfs (ten times the write-failure rate). A
-   model that dropped writes by byte range and rewrote only the block a
-   truncate cut into also failed seeds where a later write into the
-   marker's block would have written the marker again; a real filesystem
-   does not reach that case.
+   mode and 6 in ext4 and xfs (ten times the write-failure rate).
+   Before 5632347 the simulated filesystem dropped writes by byte range
+   and rewrote only the block a truncate cut into. At ce5c42d that model
+   failed 2 random and 54 punch seeds on finding 7. Two of them (random
+   4291 and 488) were traced to a later write into the marker's block that
+   a real filesystem would have written back; the rest were not traced.
 
 Findings 3, 4 and 6 return `Corrupt` to a reader while a writer works,
 which invariant 1 allows; the oracle never saw a wrong row or byte.
@@ -401,10 +402,10 @@ Failures by the first violation, one run each (rerun a seed with
 | out of order, xfs | 18 of 3000 | as ext4 without 1688 (finding 3) |
 
 No run reported a read returning rows or bytes no commit made, a hang, or
-a panic. Finding 7's counts are lower than under a byte-range model of
-dropped writes, because a later write into a dropped block now writes it
-again. Two classes are not traced: the synced read of 8254, and the
-punch profile's plain-read `Corrupt`.
+a panic. Finding 7's counts fell from 2 random and 54 punch seeds at
+ce5c42d, because since 5632347 a later write into a dropped block writes
+it again (see finding 7). Two classes are not traced: the synced read of
+8254, and the punch profile's plain-read `Corrupt`.
 
 ## The length-return case
 
@@ -428,17 +429,16 @@ errors. No reader was given a state outside the tree after a return.
 
 ## Mutation checks
 
-`mutate.py <name>` applies one change. A sweep of seeds 0..600
-in every mode and both profiles with `strict` off caught only
-`no-rebase-dir-sync`. The sweeps miss the others because the
-oracle cannot see what they break at the rates the sweeps reach: the
+`mutate.py <name>` applies one change. A sweep at 0fdca48, on an earlier
+crash model, of seeds 0..600 in every mode and both profiles with `strict`
+off caught only `no-rebase-dir-sync`. The sweeps miss the others because
+the oracle cannot see what they break at the rates the sweeps reach: the
 effect is a `Corrupt` that `strict` off accepts, a reader taking a log
 that is older or that a later refresh replaces, which invariant 1 accepts
 as a state of the tree, or a window (a kill in one commit, a power loss
-before the next sync) that seeds rarely open. Each is caught by a
-directed test that main passes and the mutation fails, run with
-`cargo test --release --features test-support --lib <test>` after
-`mutate.py <name>`:
+before the next sync) that seeds rarely open. Each is caught by a directed
+test that main passes and the mutation fails, run with `cargo test
+--release --features test-support --lib <test>` after `mutate.py <name>`:
 
 | Mutation | What it changes | Caught by |
 | --- | --- | --- |
