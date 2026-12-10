@@ -223,10 +223,6 @@ impl Rates {
     }
 }
 
-/// The harness's reaction to a power loss, run by the task at whose point
-/// it happens, with the chooser to pick the crash image.
-pub(crate) type CrashHook = Box<dyn FnMut(&mut dyn FnMut(usize) -> usize) + Send>;
-
 struct Task {
     done: bool,
     pid: u64,
@@ -246,7 +242,6 @@ struct S {
     crashes: u32,
     next_pid: u64,
     abort: Option<String>,
-    crash_hook: Option<CrashHook>,
     len_returns: u64,
     last_progress: Instant,
     /// The source of `random_bytes` and the wall clock in a run, apart
@@ -266,6 +261,9 @@ thread_local! {
     static CTX: RefCell<Option<(Arc<Sched>, usize)>> = const { RefCell::new(None) };
     static QUIET: Cell<u32> = const { Cell::new(0) };
     static KILL_AFTER: Cell<bool> = const { Cell::new(false) };
+    /// The task cannot go on until another runs: switch, without counting
+    /// a preemption.
+    static WAITING: Cell<bool> = const { Cell::new(false) };
     static HIT: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -435,7 +433,6 @@ impl Sched {
                 crashes: 0,
                 next_pid: 1,
                 abort: None,
-                crash_hook: None,
                 len_returns: 0,
                 last_progress: Instant::now(),
                 rng: Seeded::new(rng_seed),
@@ -450,21 +447,10 @@ impl Sched {
         self.m.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn set_crash_hook(&self, hook: CrashHook) {
-        self.lock().crash_hook = Some(hook);
-    }
-
     /// A choice for the workload, outside any scheduling point.
     pub(crate) fn choose(&self, n: usize) -> usize {
         let mut st = self.lock();
         let c = st.chooser.choose(n);
-        st.trace = mix(st.trace, c as u64);
-        c
-    }
-
-    pub(crate) fn chance(&self, p: f64) -> bool {
-        let mut st = self.lock();
-        let c = st.chooser.chance(p);
         st.trace = mix(st.trace, c as u64);
         c
     }
@@ -501,10 +487,6 @@ impl Sched {
         st.tasks[t].pid = pid;
     }
 
-    pub(crate) fn pid_of(&self, t: usize) -> u64 {
-        self.lock().tasks[t].pid
-    }
-
     pub(crate) fn crashes(&self) -> u32 {
         self.lock().crashes
     }
@@ -535,17 +517,12 @@ impl Sched {
                 st.crashes += 1;
                 trace_locked(|| format!("POWER LOSS at {call:?}"));
                 st.trace = mix(st.trace, 0xc0a5);
-                let mut hook = st.crash_hook.take();
                 let pids: Vec<u64> = st.tasks.iter().map(|t| t.pid).collect();
                 {
                     let chooser = &mut st.chooser;
                     let mut pick = |n: usize| chooser.choose(n);
                     self.fs.crash(&mut pick);
-                    if let Some(h) = hook.as_mut() {
-                        h(&mut pick);
-                    }
                 }
-                st.crash_hook = hook;
                 for pid in pids {
                     self.fs.kill(pid);
                 }
@@ -578,7 +555,11 @@ impl Sched {
             .max_preemptions
             .is_some_and(|m| st.preemptions >= m);
         let p = st.rates.switch;
-        let next = if runnable.len() > 1 && !bounded && st.chooser.chance(p) {
+        let waiting = WAITING.with(|w| w.replace(false));
+        let next = if runnable.len() > 1 && waiting {
+            let others: Vec<usize> = runnable.iter().copied().filter(|&t| t != me).collect();
+            others[st.chooser.choose(others.len())]
+        } else if runnable.len() > 1 && !bounded && st.chooser.chance(p) {
             let others: Vec<usize> = runnable.iter().copied().filter(|&t| t != me).collect();
             let i = st.chooser.choose(others.len());
             st.preemptions += 1;
@@ -729,4 +710,12 @@ pub(crate) fn task() -> Option<usize> {
 /// A scheduling point between workload operations.
 pub(crate) fn boundary() {
     let _ = point(Call::Boundary);
+}
+
+/// A scheduling point at which the task waits for another: another task
+/// runs next if one can.
+pub(crate) fn wait() {
+    WAITING.with(|w| w.set(true));
+    let _ = point(Call::Boundary);
+    WAITING.with(|w| w.set(false));
 }

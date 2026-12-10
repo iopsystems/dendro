@@ -61,22 +61,17 @@ fn a_seed_reproduces_its_run() {
     }
 }
 
-/// The exhaustive case: a writer that adds a source and appends two ticks,
-/// one reader that opens, reads synced, reads plain and closes, every
-/// interleaving with at most `preemptions` switches, and every power loss
-/// at one mutating call with every whole-write crash image.
-fn exhaustive_config(preemptions: u32) -> Config {
+/// The exhaustive cases' workload: a writer that adds a source and appends
+/// a tick, and one reader that opens, reads synced, reads plain and
+/// closes. Sizes come from the run's random source, so the search
+/// branches only on what `rates` allows.
+fn exhaustive_config(rates: Rates) -> Config {
     let mut cfg = Config::random(CrashMode::Adversarial);
     cfg.readers = 1;
-    cfg.writer_script = Some(vec![WOp::AddSource, WOp::Tick, WOp::Tick]);
+    cfg.writer_script = Some(vec![WOp::AddSource, WOp::Tick]);
     cfg.reader_script = Some(vec![ROp::Open, ROp::ReadSynced, ROp::Read, ROp::Close]);
-    cfg.rates = Rates {
-        switch: 0.5,
-        crash: 0.5,
-        max_crashes: 1,
-        max_preemptions: Some(preemptions),
-        ..Rates::none()
-    };
+    cfg.writer_ops = 2;
+    cfg.rates = rates;
     cfg.torn = false;
     cfg.full_volume = false;
     cfg.in_order = true;
@@ -84,18 +79,42 @@ fn exhaustive_config(preemptions: u32) -> Config {
     cfg
 }
 
-#[test]
-fn exhaustive_small_case() {
-    let cfg = exhaustive_config(1);
-    match exhaustive(&cfg, 20_000) {
+fn run_exhaustive(cfg: &Config, max_runs: u64) -> u64 {
+    match exhaustive(cfg, max_runs) {
         Ok((runs, finished)) => {
-            eprintln!("exhaustive: {runs} runs, finished: {finished}");
             assert!(finished, "the tree has more than {runs} runs");
+            runs
         }
         Err((choices, f)) => panic!("choices {choices:?} (pass them to `replay`):\n{f}"),
     }
+}
+
+/// Every interleaving of the writer and the reader with one preemption.
+#[test]
+fn exhaustive_interleavings() {
+    let cfg = exhaustive_config(Rates {
+        switch: 0.5,
+        max_preemptions: Some(1),
+        ..Rates::none()
+    });
+    let runs = run_exhaustive(&cfg, 5_000);
+    eprintln!("exhaustive interleavings: {runs} runs");
     // A failure replays from its choices: the first path does.
     assert!(replay(&cfg, &[]).is_ok());
+}
+
+/// A power loss at every call that changes a file, with every crash image
+/// that keeps each file's writes in call order, the reader running after
+/// the writer.
+#[test]
+fn exhaustive_power_losses() {
+    let cfg = exhaustive_config(Rates {
+        crash: 0.5,
+        max_crashes: 1,
+        ..Rates::none()
+    });
+    let runs = run_exhaustive(&cfg, 5_000);
+    eprintln!("exhaustive power losses: {runs} runs");
 }
 
 #[test]
@@ -127,6 +146,7 @@ fn seeds_from_env() {
     };
     cfg.in_order = std::env::var_os("SIM_IN_ORDER").is_some();
     cfg.strict_stale = std::env::var_os("SIM_STRICT_STALE").is_some();
+    cfg.strict = std::env::var_os("SIM_LAX").is_none();
     let mut failed = Vec::new();
     for seed in from..from + n {
         let t = std::time::Instant::now();

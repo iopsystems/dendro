@@ -1039,7 +1039,7 @@ fn reader_task(env: &Env, me: usize) {
     let mut opened_returns = 0;
     // Nothing to read before the create.
     while !env.oracle().created && !env.oracle().writer_done {
-        sched::boundary();
+        sched::wait();
         if env.sched.aborted().is_some() {
             return;
         }
@@ -1049,7 +1049,9 @@ fn reader_task(env: &Env, me: usize) {
         if env.sched.aborted().is_some() {
             return;
         }
-        if env.oracle().writer_done {
+        // A chosen workload stops with the writer; a fixed one runs to its
+        // end, reading the file the writer left.
+        if env.oracle().writer_done && env.cfg.reader_script.is_none() {
             return;
         }
         if env.pid_dead() {

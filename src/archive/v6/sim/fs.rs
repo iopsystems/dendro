@@ -463,10 +463,6 @@ impl SimFs {
         self.lock().capacity = free;
     }
 
-    pub fn free_blocks(&self) -> Option<u64> {
-        self.lock().capacity
-    }
-
     /// Kill every description `pid` opened: each later call on it fails,
     /// and its locks are released. The files are as the process left them.
     pub fn kill(&self, pid: u64) {
@@ -485,21 +481,6 @@ impl SimFs {
         let st = self.lock();
         let ino = st.names.get(name)?;
         Some(st.inodes[ino].cur.len)
-    }
-
-    /// The current bytes of `name`, without a scheduling point.
-    pub fn read_all(&self, name: &str) -> Option<Vec<u8>> {
-        let st = self.lock();
-        let ino = st.names.get(name)?;
-        let img = &st.inodes[ino].cur;
-        let mut v = vec![0u8; img.len as usize];
-        img.read(&mut v, 0);
-        Some(v)
-    }
-
-    /// The names in the directory now.
-    pub fn names(&self) -> Vec<String> {
-        self.lock().names.keys().cloned().collect()
     }
 
     /// Mark a writer's description settled: shrinks after this count as
