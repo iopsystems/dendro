@@ -552,6 +552,10 @@ pub struct Archive {
     /// The schema version of the v4 or v5 file this handle reads a v6 copy
     /// of (FORMAT-v6.md §14.3).
     converted_from: Option<i64>,
+    /// What [`path_refused`](Self::path_refused) returns: set by each
+    /// refresh that is not pinned, and `true` from the open of a converted
+    /// path.
+    refused: Cell<bool>,
 }
 
 impl std::fmt::Debug for Archive {
@@ -602,6 +606,7 @@ impl Archive {
             pinned: Cell::new(0),
             synced: RefCell::new(None),
             converted_from: None,
+            refused: Cell::new(false),
         }
     }
 
@@ -683,6 +688,7 @@ impl Archive {
         #[cfg(feature = "read-v5")]
         if let Format::Older(v) = format_of(sniff(path)?)? {
             if let Some(db) = super::convert::open_path(path, v, None)? {
+                db.refused.set(true);
                 return Ok(db);
             }
         }
@@ -701,6 +707,7 @@ impl Archive {
     pub fn open_converting_in(path: &Path, temp_dir: &Path) -> Result<Self> {
         if let Format::Older(v) = format_of(sniff(path)?)? {
             if let Some(db) = super::convert::open_path(path, v, Some(temp_dir))? {
+                db.refused.set(true);
                 return Ok(db);
             }
         }
@@ -775,7 +782,13 @@ impl Archive {
     /// history, which may lack commits it already returned. Otherwise the
     /// reader stays on its file and `refresh` returns `Ok`; it then sees no
     /// later commit, and the caller opens the path again to read the file
-    /// there.
+    /// there. [`path_refused`](Self::path_refused) then returns `true`,
+    /// which tells this case apart from a file with no new commit.
+    ///
+    /// On Windows a reader moves only when its file ends in `Superseded`:
+    /// it does not compare the file it holds with the file the path names,
+    /// so a file renamed over the path while its own file goes on unchanged
+    /// is not seen (FORMAT-v6.md §12.1).
     ///
     /// A copy written into this handle's file in place (`cp backup.dendro
     /// a.dendro` onto an existing path) leaves the path naming the same
@@ -801,8 +814,58 @@ impl Archive {
         };
         if superseded || self.path_moved() {
             self.follow_rebase()?;
+        } else if self.path.is_some() {
+            self.refused.set(false);
         }
         Ok(())
+    }
+
+    /// Whether the last [`refresh`](Self::refresh) found that the path this
+    /// handle was opened from leads to no file it follows: the path names a
+    /// file that `refresh` refused, or no file. A caller that follows a
+    /// live archive by path stops following when this is `true`; to read
+    /// what the path names now, it opens the path again. This is not an
+    /// error: the handle keeps its file, and every read returns that file's
+    /// contents as before.
+    ///
+    /// Every read outside [`read_snapshot`](Self::read_snapshot) refreshes
+    /// first, so a read updates this too. Each refresh sets it anew, so it
+    /// returns to `false` once the path again names this handle's file or a
+    /// file the handle follows. A refresh that fails leaves it as it was.
+    /// By case:
+    ///
+    /// - A v6 file opened with [`open`](Self::open) or
+    ///   [`open_converting_in`](Self::open_converting_in): `false` from the
+    ///   open, and after a refresh that finds the path naming the handle's
+    ///   own file, or that moves the handle to a rebase's file. `true` when the
+    ///   path names a file the handle did not move to: a plain copy of the
+    ///   archive, another archive, a file that is not an archive, or a v4
+    ///   or v5 file. Also `true` when the path names no file (it was
+    ///   removed, or renamed away), or a file the reader cannot open.
+    ///   `true` too when the handle's own file ends in `Superseded` and the
+    ///   path names it, or names a copy of a superseded file. `false` while
+    ///   the path names a rebase's file that a later rebase superseded after
+    ///   renaming its own file over the path, which the next refresh
+    ///   follows.
+    /// - A handle from `open` or `open_converting_in` of a v4 or v5 file,
+    ///   which reads a snapshot copy ([`converted_from`](Self::converted_from)
+    ///   is `Some`): `true` from the open, whatever the path names. Such a
+    ///   handle never follows the path: it sees no later commit of the v4
+    ///   or v5 file, and does not move when a writer converts the file in
+    ///   place and rebases it. Open the path again to read what it holds.
+    /// - A handle from [`open_bytes`](Self::open_bytes), converted or not,
+    ///   and a writing handle: always `false`. They have no path.
+    /// - Inside [`read_snapshot`](Self::read_snapshot) the view is fixed and
+    ///   no refresh runs, so this returns what the refresh at the start of
+    ///   the outermost `read_snapshot` found.
+    ///
+    /// On Windows a refresh does not compare the file the handle holds with
+    /// the file the path names (see [`refresh`](Self::refresh)), so this is
+    /// `true` only for a converted handle and once the handle's file ends
+    /// in `Superseded` and the path names a file the handle did not move
+    /// to.
+    pub fn path_refused(&self) -> bool {
+        self.refused.get()
     }
 
     /// Whether a reader's path names a file other than the one it holds:
@@ -875,6 +938,7 @@ impl Archive {
         // so neither is a successor. The reader stays on its file.
         let held = self.state.borrow().header().clone();
         let Ok(counted) = super::registry::enter_within(path, std::time::Duration::ZERO) else {
+            self.refused.set(true);
             return Ok(());
         };
         let what = &self.what;
@@ -887,12 +951,24 @@ impl Archive {
             },
         );
         let Ok(Some(file)) = dup else {
+            self.refused.set(true);
             return Ok(());
         };
         drop(counted);
         let io = Io::File(file);
         let opened = log::open(&io, &self.what)?;
         if opened.last_kind == Kind::Superseded as u8 {
+            // A later rebase superseded the successor after it was renamed
+            // over the path, so the path names the later rebase's file now
+            // and the next refresh follows it: not refused. A path that
+            // still names the superseded successor (a copy of it renamed
+            // in) is refused. Where `is_file_at` cannot compare files
+            // (not unix) this is taken as the first case.
+            let Io::File(f) = &io else {
+                unreachable!("opened as a file")
+            };
+            self.refused
+                .set(cfg!(unix) && super::v6::sys::is_file_at(f, path).is_ok_and(|same| same));
             return Ok(());
         }
         *self.state.borrow_mut() = State::Reader {
@@ -900,6 +976,7 @@ impl Archive {
             view: View::of(opened),
         };
         *self.synced.borrow_mut() = None;
+        self.refused.set(false);
         Ok(())
     }
 
@@ -1056,6 +1133,9 @@ impl Archive {
                 break;
             }
             if !superseded && !self.path_moved() {
+                if self.path.is_some() {
+                    self.refused.set(false);
+                }
                 break;
             }
             self.follow_rebase()?;
@@ -2932,6 +3012,8 @@ mod tests {
         std::fs::rename(&copy, &path).unwrap();
         reader.refresh().unwrap();
         assert_eq!(reader.file_uuid(), held.file_uuid);
+        // The path goes on naming the superseded copy, so it is refused.
+        assert!(reader.path_refused());
     }
 
     /// FORMAT-v6.md §2.4: a sync marker follows a commit only while the

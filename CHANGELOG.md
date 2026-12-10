@@ -46,6 +46,13 @@ prerelease, but does not publish to crates.io.
 
 ### Added
 
+- `Archive::path_refused`: after a refresh, whether the path the handle was
+  opened from names a file `refresh` did not move to (a plain copy, another
+  archive, a v4 or v5 file) or no file. `refresh` returns `Ok` in that case
+  and the handle keeps reading its own file, so a caller following a live
+  archive could not tell it from a file with no new commit. A handle on a
+  v4 or v5 file's copy, which never follows its path, returns `true` from
+  the open; a handle from `open_bytes` returns `false`.
 - Behind `test-support`: `sim`, a simulated filesystem under the v6
   reader's and writer's file calls and a deterministic harness that runs
   one writer and several readers on it, interleaved at every file call,
