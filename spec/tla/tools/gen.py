@@ -41,13 +41,28 @@ MUTANTS = {
     "mut_nonumbercheck_crash": ("d16_crash", dict(MutNoNumberCheck=T)),
 }
 
-def write(name, over):
+# Liveness, at smaller bounds: TLC checks temporal properties on the whole
+# state graph, which costs far more than invariants.
+LIVE = {
+    "main_live": dict(Variant='"main"', N=8, MaxId=4, MaxOps=2, SyncFail=T, Markers=T,
+                      Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
+    "d16_live": dict(N=8, MaxId=4, MaxOps=2, SyncFail=T, ExtendFail=T, Markers=T,
+                     Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
+}
+
+def write(name, over, live=False):
     c = dict(BASE, **over)
     lines = ["CONSTANTS"] + [f"    {k} = {v}" for k, v in c.items()]
-    lines += ["SPECIFICATION Spec", f"INVARIANTS {INV}", "CHECK_DEADLOCK FALSE", ""]
+    if live:
+        lines += ["SPECIFICATION FairSpec", f"INVARIANTS {INV}",
+                  "PROPERTIES OpsEnd CloseEnds", "CHECK_DEADLOCK FALSE", ""]
+    else:
+        lines += ["SPECIFICATION Spec", f"INVARIANTS {INV}", "CHECK_DEADLOCK FALSE", ""]
     open(f"{name}.cfg", "w").write("\n".join(lines))
 
 for n, o in CONFIGS.items():
     write(n, o)
 for n, (base, o) in MUTANTS.items():
     write(n, dict(CONFIGS[base], **o))
+for n, o in LIVE.items():
+    write(n, o, live=True)

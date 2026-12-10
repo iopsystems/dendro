@@ -1117,8 +1117,11 @@ QuietOpen == \A r \in Readers :
                     => rres[r] \notin {"evicted", "ioerr", "corrupt"}
 ClosedIsLog == (Variant = "d16" /\ wpc = "closed") => len = wend
 
-(* 5, liveness: punch_held is released, and every reader operation ends. *)
-HeldReleases == (wheld /\ wpc = "idle") ~> (~wheld \/ wpc # "idle")
+(* 5, liveness, under FairSpec: every reader operation ends (the writer   *)
+(* stops after MaxId records, so this includes an open on a file the       *)
+(* writer has stopped changing), and a close that starts ends, closed or   *)
+(* failed; ClosedIsLog then says the length is the log's end.              *)
 OpsEnd == \A r \in Readers : (rpc[r] # "idle") ~> (rpc[r] = "idle")
+CloseEnds == (wpc = "ctrunc") ~> (wpc \in {"closed", "down"})
 
 =============================================================================
