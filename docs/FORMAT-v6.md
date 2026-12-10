@@ -1019,11 +1019,20 @@ The writer handles two cases:
   it does not read them back, because the kernel may have evicted the
   clean pages. A successful sync clears the copy.
 - A writer's open cannot see an error reported to a killed predecessor's
-  description, so before its sync it always writes again the log's last
-  record and the sync markers immediately before it, as it read them (in
-  1 MiB pieces). A killed writer can have kept no other bytes in the log
-  without a successful sync: it syncs every record but a marker, and
-  writes a marker only after its commit's sync returned.
+  description, so before each of its syncs, until one succeeds, it writes
+  again the log's last record and the sync markers immediately before it,
+  read back from the file in 1 MiB pieces. A killed writer can have kept
+  no other bytes in the log without a successful sync: it syncs every
+  record but a marker, and writes a marker only after its commit's sync
+  returned. The open framed these bytes from the page cache; if the kernel
+  evicted those clean pages before the read back, the rewrite writes what
+  the disk holds, and the open does not detect it.
+- Each rewrite overwrites bytes inside the file's length. On a
+  filesystem where an overwrite allocates (a copy-on-write filesystem, or
+  APFS while a snapshot shares the blocks), it can fail with `ENOSPC` on a
+  full volume, and so does the open or the sync it precedes. §10.1's
+  full-volume fallback, which overwrites the zeros after the log, rests on
+  the same assumption that an overwrite needs no new block.
 
 ## 8. Locking and opening
 
@@ -1037,9 +1046,9 @@ it checks that it locked the file now at the path, then truncates the file
 to the end of its log (removing the zeros a killed writer kept after it,
 §10.1, and any torn write; on a full volume it may first punch them, or
 keep the length and overwrite them with zeros, §10.1 "A full volume") and
-writes. Before truncating it writes the last record of the log and the
-sync markers immediately before it again (§7, "A failed sync"). After
-truncating it syncs the file, rebuilds
+writes. After truncating it writes the last record of the log and the
+sync markers immediately before it again (§7, "A failed sync"), syncs the
+file, rebuilds
 its liveness state (§10.2) from the catalog, and punches every whole block
 between the header's block and the newest index that holds no byte of a
 record the newest index names, by `ref` (the blob's record) or by record

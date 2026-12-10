@@ -76,18 +76,25 @@ would make a transient error permanent for the handle.
 
 How it is applied:
 
-- The open rewrites the killed writer's possibly unsynced tail before its
-  sync: the last record, and the sync markers immediately before it.
-  Those are the only bytes a dead writer can have kept in the log without
-  a successful sync, because the writer syncs every record except a
-  marker, and writes a marker only after the preceding commit's sync
-  returned. The open reads these bytes back from the file, since the dead
-  writer's memory is gone; they are the bytes the open itself framed, so
-  this rewrites what the open already takes as the log. The open cannot
-  tell whether a sync failed, so it rewrites on every open. For a closed
-  file the tail is `Closed` alone (an `Index` precedes it), well under a
-  block; after a writer was killed mid-commit it is that commit, which can
-  be a segment of several MiB, read and written in 1 MiB pieces.
+- The open rewrites the killed writer's possibly unsynced tail before
+  each of its syncs until one succeeds: the last record, and the sync
+  markers immediately before it (`log::unsynced_tail`). Those are the only
+  bytes a dead writer can have kept in the log without a successful sync,
+  because the writer syncs every record except a marker, and writes a
+  marker only after the preceding commit's sync returned. The open reads
+  these bytes back from the file, since the dead writer's memory is gone;
+  they are the bytes the open itself framed. The open cannot tell whether
+  a sync failed, so it rewrites on every open. For a closed file the tail
+  is `Closed` alone (an `Index` precedes it), well under a block; after a
+  writer was killed mid-commit it is that commit, which can be a segment of
+  several MiB, read and written in 1 MiB pieces. The rewrite is repeated
+  before every sync until one succeeds, not done once: when the open's
+  first sync fails (in the truncate of the zeros after the log), the open
+  falls back to overwriting those zeros and syncs again, and that failure
+  left the tail's pages clean once more. A first version rewrote once;
+  the review found this path, and
+  `a_record_whose_sync_failed_survives_a_failed_sync_in_the_next_writers_open`
+  fails on it.
 - Within one handle, the writer keeps in memory a copy of the bytes it
   wrote into the log since its last successful sync: sync markers, and a
   rebase copy's magic and header, which are written before its first
@@ -102,6 +109,23 @@ writeback the pages are clean, and the kernel may evict clean pages; a
 read after eviction returns what the disk holds, and writing that back
 would make the loss durable. At open there is no such copy, and the open
 already depends on the page cache's bytes to frame the tail.
+
+Two limitations follow:
+
+- The open's read-back is not checked against what the open framed. If
+  the kernel evicted the tail's clean pages between the open's framing
+  and the read-back, the rewrite writes what the disk holds and the open
+  goes on. Checking the bytes would mean decoding the tail's blobs again;
+  the window is the open's own few calls (longer only after a failed sync
+  in the open), so it is left.
+- A rewrite is an overwrite inside the file's length, now made at every
+  writer open. Where an overwrite allocates (a copy-on-write filesystem,
+  or APFS while a snapshot shares the blocks), a full volume fails it with
+  `ENOSPC`, and the open with it. The full-volume fallback of §10.1, which
+  overwrites the zeros after the log, already assumes an overwrite needs
+  no new block, so this adds no new assumption; I have not tested either
+  on such a filesystem. Every writer open of a closed file now also
+  updates its mtime.
 
 ## Interaction with other planned changes
 
