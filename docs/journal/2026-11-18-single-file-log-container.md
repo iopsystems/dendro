@@ -2328,15 +2328,16 @@ written once. Once per 8 MiB of log one commit
 also writes and syncs 8 MiB of zeros and a size change; that commit is in
 the p99 above, which still passes. The apparent and allocated size of a
 running file exceed the log by the zeros FORMAT-v6 §10.5 bounds: less than
-8 MiB plus 4 KiB past the end of the furthest record written, a failed
+8 MiB plus 4 KiB past the furthest byte of a record written, a failed
 append's included, plus one block for each index, failed append and
-writer open since an append last ended past the largest length the writing
-handle had seen (`extend_past` in `src/archive/v6/writer.rs`: the target
+writer open since the last append that ended past the largest length the
+writing handle had seen and whose sync succeeded (`extend_past` in `src/archive/v6/writer.rs`: the target
 is the next multiple of 8 MiB past the append plus the handle's offset, at
 most 4,088 bytes, or one block past the largest length the handle has had,
 which starts at its open's length, after a kill the length the killed
-writer left). An append that ends past that largest length resets the
-count; crossing an 8 MiB multiple of the log does not. A failed append
+writer left). An append that ends past that largest length and whose
+sync succeeds resets the count; crossing an 8 MiB multiple of the log
+does not. A failed append
 raises the largest length before its sync fails, so its record's end is
 where the bound counts from: one failed 12 MiB commit and then a small one
 left a 632-byte log in a file of 16,783,632 bytes
@@ -2467,15 +2468,17 @@ the fault model, and one more way the open fails on a full volume.
   one block past that largest length. One failed 12 MiB commit and then a
   small one left a 632-byte log in a file of 16,783,632 bytes
   (`the_length_bound_counts_a_failed_appends_record`; the reviewer's
-  scratch test saw 16,781,976 with another offset), against the 8,396,800
-  the text allowed. Lowering the largest length to the length after the
+  scratch test saw 16,781,976 with another offset), against a length of
+  8,397,432 the text allowed (the 632-byte log plus 8,396,800). Lowering the largest length to the length after the
   truncate would keep the bound, but a reader may have read the failed
   append's length, and a later extension could then reach it again, which
   breaks the rule that a length, once left, does not come back (§10.1)
   and with it the readers' unchanged-length check (§4.2 step 6, §12.1). So
   the bound is documented as it is: FORMAT-v6 §10.5 counts it from the end
   of the furthest record written, a failed append's included, and every
-  other place that stated it now refers there.
+  other place that stated it now refers there. (Correction, review of
+  1913b60: that wording still let the failed append reset its own count,
+  and `archive_bytes` still restated the bound. See below.)
 - The fault model let a write at or past the end of file succeed on a full
   volume: `SEEK_HOLE` there returns `ENXIO`, which `hole_from` turned into
   no hole. It now compares the offset with the length first. The
@@ -2508,6 +2511,59 @@ None of these touches a W1 tick on ext4 or xfs: the bound is text; the
 model's checks are behind `faults.volume_full()`, which is `false` inline
 without `test-support`; the open's fallback runs only after a truncate
 fails. So the tick was not measured again.
+
+**Review of 1913b60 (2026-12-09).** The bound's wording again, a zero
+skip that was coarser than the text said, and two ways a length could
+come back.
+
+- §10.5 counted blocks "since an append last ended past the largest
+  length", and the failed append that set that largest length is such an
+  append, so the count after it read as zero. With the handle's offset
+  fixed at 4,088 bytes and a failed record ending at 16,777,328, 112 bytes
+  past 16 MiB, a small commit left a file of 25,174,008 bytes, above the
+  25,170,032 that reading allowed (the reviewer's record ended at
+  16,777,232, and the same length exceeded 25,169,936). The count
+  now runs from the last append that ended past the largest length and
+  whose sync succeeded, so the failed append adds its block;
+  `the_length_bound_counts_a_failed_appends_record` fixes the offset and
+  checks both the excess over the old reading and the new bound.
+- `zero_allocated` compared and wrote per piece of up to 1 MiB, so a piece
+  with one non-zero byte was written whole, the block before a hole
+  included. It now compares and writes per file block. New test
+  `zero_allocated_writes_only_the_blocks_that_are_not_zeros`: red with the
+  comparison disabled and red with whole pieces written.
+- The case this leaves, on the 64 MiB APFS image after two fills: a killed
+  writer's file with its whole blocks after the log punched and the first
+  120 bytes of a next record after the log, in the block before the hole.
+  The open writes that block and its sync fails with `ENOSPC` (two runs);
+  the same file with zeros there opens. main ef65025 fails the same open
+  at its truncate (two runs). §10.1 says so. The model test's
+  `(PartOfNext, None)` case opens, because the model's syncs do not fail;
+  there, on macOS's own volume, the first block after the one written
+  reads as data after the open's sync, the extension's fallback punches it
+  and the length moves. Its comment now says that.
+- A failed write could move the length without the handle recording it: a
+  short write of a record that crossed the length, or a sync marker's.
+  The truncate then cut back, and the next extension, one block past the
+  recorded largest length, could reach the length the failed write had
+  left. `truncate_tail` now reads the length into the largest length
+  before it truncates; it runs only after a failure, at open and on a torn
+  tail, never on a commit that succeeds. New fault `Fault::Short` (a short
+  write that fails only its own call) and test
+  `a_failed_short_writes_length_does_not_come_back`, red without the
+  change. §10.5 counts from the furthest byte of a record written, which
+  covers a short write's bytes, and no longer names a record a killed
+  writer wrote in full: the next open takes such a record into its log.
+- Text: §2.4 says the open truncates or, on a full volume, overwrites with
+  zeros; `archive_bytes` refers to §10.5 instead of restating the bound;
+  the comment on the open's zero overwrite says which bytes readers do
+  read (the backward search, the 4 bytes at the end) and why a non-zero
+  `sync` there is safe; the a158a74 paragraph compares lengths with
+  lengths.
+
+The W1 tick is not affected: the new length read is in `truncate_tail`,
+which no successful commit calls, and the zero overwrite runs only at an
+open whose truncate failed.
 
 ### Implementation scope for the gates
 

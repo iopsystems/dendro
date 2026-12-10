@@ -206,10 +206,11 @@ start. Open finds the newest index from the end of the file (§4.2) and reads
 forward from it; the last record that reading reaches with consecutive
 numbers is the end of the log. The file can be longer than its log: a live
 writer keeps zeros after it (§10.1). Bytes after the end of the log are
-those zeros, a torn write, or both. Every reader ignores them, and the next
-writer removes them before its first append: it finds the end by §4.2,
-never by scanning from the start, and truncates the file there after taking
-the lock (§8.1). Nothing is repaired before a read.
+those zeros, a torn write, or both. Every reader ignores them. Before its first
+append, the next writer finds the end by §4.2, never by scanning from the
+start, and after taking the lock truncates the file there, or on a full
+volume overwrites the bytes after it with zeros (§8.1, §10.1).
+Nothing is repaired before a read.
 
 **Only the final record's blobs need checking before its meta is used.** The
 writer issues each record's write only after the previous record's sync has
@@ -257,8 +258,9 @@ The bytes after the commit are read after the frame because bytes read
 before it can belong to a longer commit whose sync failed, which the writer
 has since truncated and replaced with a shorter commit whose sync has not
 returned. A writer's bytes after the end of its log are zeros when it
-writes a record there: its open and a failed append's cleanup truncate
-anything else (§8.1, §2.4), and an extension writes zeros. So a non-zero
+writes a record there: its open truncates anything else, or on a full
+volume overwrites it with zeros (§8.1, §10.1), a failed append's cleanup
+truncates it, and an extension writes zeros. So a non-zero
 `sync` after a commit was written after that commit's sync returned. An image
 in memory (§12.4) holds nothing back: no writer is syncing it, and a
 serialized image is a complete copy. Every v6 reader opens a file with
@@ -1162,8 +1164,9 @@ commit whose sync also commits a change of size and the 8 MiB of zeros.
 **The length moves past every length the handle has seen.** An extension
 goes at least one block past the largest length the handle found at open
 or has made since. A failed append's truncate (§2.4) shrinks the file to
-the end of its log, and the next extension still goes past the length the
-file had before it. So within one handle's life a length, once left, does
+the end of its log; before it, the writer reads the file's length, which
+a failed write of a record or of its zeros may have moved, and the next
+extension goes past that length too. So within one handle's life a length, once left, does
 not come back.
 
 **Each handle adds its own offset.** The lengths a handle extends to are
@@ -1239,15 +1242,20 @@ the same volume). When the truncate fails, the writer punches the whole
 blocks after the log, which are not part of it, and truncates again. When
 that fails too, because no whole block follows the log or its blocks were
 holes already and the punch freed nothing, the writer keeps the length and
-makes the bytes after the log read as zeros: it overwrites the allocated
-ones that are not zeros already, which needs no new block, and syncs. The
+makes the bytes after the log read as zeros: it overwrites with zeros each
+allocated block after the log that holds a byte that is not zero, which
+needs no new block, and syncs. The
 file is then as a running writer leaves it, zeros after the log (§4.2
 step 2), and no reader's log reaches past the end the open found, so none
 of the overwritten bytes is in a reader's log (§2.4). The length did not
 move, so the open punches no dead record until a later index or crossing
-moves it. Bytes already zero are not written: on the same image, after a
-write into the block before a hole, the open's sync failed with
-`ENOSPC`.
+moves it. A block that reads as zeros is not written: on the same image,
+after a write into the block before a hole, the open's sync failed with
+`ENOSPC`. So on a full APFS volume the open still fails when the block
+before a hole holds bytes after the log that are not zeros, such as the
+start of a record the killed writer was writing (measured, two runs: the
+sync fails with `ENOSPC`). A writer that only truncates at open, as
+before this rule, fails that open too, at its truncate.
 
 **Releasing preallocation.** At close, after the truncate, and at every
 writer open (§8.1), the writer releases blocks allocated past the end of
@@ -1342,18 +1350,20 @@ log, and a copy without sparse support copies the holes as zeros.
 
 **The bound on the zeros.** This is the one statement of it; other
 sections refer here. While a writer runs, or after one was killed, the
-file's length is less than 8 MiB plus 4 KiB past the furthest end of a
-record written in full since the file was created or last closed, plus one
-block for each index, failed append and writer open since an append last
-ended past the largest length its writing handle had seen (§10.1).
+file's length is less than 8 MiB plus 4 KiB past the furthest byte of a
+record written since the file was created or last closed, plus one block
+for each index, failed append and writer open since the last append that
+ended past the largest length its writing handle had seen and whose sync
+succeeded (§10.1).
 
-- The furthest record end is the end of the log, unless a failed append's
-  record, or one a killed writer had written but not synced, ends further
-  on. Such an append wrote its zeros before its sync, and the truncate
-  after a failure does not lower the bound, because a length, once left,
-  does not come back within a handle's life (§10.1). After a failed append
-  of 12 MiB and a small commit, the zeros after the log came to a little
-  over 16 MiB.
+- The furthest byte is the end of the log, unless a failed append's
+  record, whole or in part, reaches further, or a killed writer's torn
+  record does. A whole record a killed writer left is in the log the next
+  open finds. A failed append wrote its zeros before its sync, and the
+  truncate after it does not lower the bound, because a length, once
+  left, does not come back within a handle's life (§10.1). After a failed
+  append of 12 MiB and a small commit, the zeros after the log came to a
+  little over 16 MiB.
 - The largest length starts at the file's length at the handle's open,
   which after a kill is the length the killed writer left.
 - Indexes written with no append in between add a block each, with no

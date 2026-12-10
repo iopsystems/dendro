@@ -52,9 +52,10 @@ prerelease, but does not publish to crates.io.
   commits no change of size (FORMAT-v6.md §10.1). The file's length
   (`st_size`, `Archive::archive_bytes`) is now longer than the log while a
   writer runs or after one was killed: by less than 8 MiB plus 4 KiB past
-  the end of the furthest record written, a failed append's included, plus
-  a block for each index, failed append and writer open since an append
-  last ended past the largest length the writer had seen (§10.5). After a
+  the furthest byte of a record written, a failed append's included, plus
+  a block for each index, failed append and writer open since the last
+  append that ended past the largest length the writer had seen and whose
+  sync succeeded (§10.5). After a
   failed append of 12 MiB the zeros came to a little over 16 MiB. A byte of
   the log is written up to twice: bytes inside the file's length are written
   first as zeros. Close truncates the file to its log, so a

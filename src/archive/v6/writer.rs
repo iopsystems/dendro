@@ -1064,8 +1064,12 @@ impl LogWriter {
                 // blocks were holes already and the punch freed nothing),
                 // overwrite the allocated bytes after the log with zeros,
                 // which needs no new block, and keep the length. No
-                // reader's log reaches past the end this open found, so no
-                // reader reads those bytes. Only here: after a failed
+                // reader's log reaches past the end this open found, so
+                // these bytes are in no reader's log. A reader that read a
+                // non-zero `sync` at the end took the commit before it as
+                // synced; it is, because the killed writer wrote these
+                // bytes after that commit's sync returned, and this open
+                // syncs before its first append. Only here: after a failed
                 // append, a reader may have taken the record past the end
                 // (§2.4).
                 if let Err(e) = w.truncate_tail() {

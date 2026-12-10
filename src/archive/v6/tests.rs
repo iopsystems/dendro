@@ -3529,8 +3529,8 @@ fn an_open_on_a_full_volume_truncates_a_killed_writers_tail() {
 // open can neither truncate nor free by a punch: a length past the log but
 // in no whole block after it, or whole blocks after the log that are holes
 // already (as a writer's full-volume fallback leaves them), so the punch
-// frees nothing. The open overwrites the allocated bytes after the log
-// with zeros (no block is needed) and keeps the length. Readers then find
+// frees nothing. The open overwrites with zeros the allocated blocks after
+// the log that are not zeros (no block is needed) and keeps the length. Readers then find
 // the log's end, and so does the next open. The length did not move, so
 // the open punches none of the dead records the killed writer left.
 #[cfg(unix)]
@@ -3618,10 +3618,14 @@ fn an_open_on_a_full_volume_keeps_a_tail_it_cannot_cut_as_zeros() {
         let w = LogWriter::open(&path, faults.clone())
             .unwrap_or_else(|e| panic!("{past:?} {extra:?}: open on a full volume: {e}"));
         assert_eq!(w.end(), end, "{past:?} {extra:?}");
-        // Kept. On APFS the open's sync can allocate the first block after
-        // the log again (seen on macOS), and the extension's full-volume
-        // fallback then punches it and grows the file (§10.1): the length
-        // moves past, which also lets the open punch.
+        // Kept, except in the (PartOfNext, None) case when the test runs on
+        // APFS (macOS's own volume, not full): after the open writes the
+        // block before the hole and syncs, the first block after it reads
+        // as data again. The extension's full-volume fallback then punches
+        // it, which the model takes as space freed, and grows the file
+        // (§10.1): the length moves past, which also lets the open punch.
+        // On a full APFS disk image this case's open fails instead, at that
+        // sync, with `ENOSPC` (§10.1); the model's syncs do not fail.
         let kept = file_len(&path);
         assert!(kept >= len, "{past:?} {extra:?}: {kept} {len}");
         if extra.is_some() {
