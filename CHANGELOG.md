@@ -105,8 +105,8 @@ prerelease, but does not publish to crates.io.
   with uuid … is already in the archive; a uuid names one source"). The
   conversion now keeps the first source with that uuid under it and gives
   each later one a fresh uuid, with the repeated uuid as its `origin` (or
-  the `origin` it already had), so `SourceRow::identity` reads them as one
-  source as before. Every row of each converts. Present in 0.9.0-alpha.1
+  the `origin` it already had), so each source keeps the identity
+  `SourceRow::identity` gave it in the file. Every row of each converts. Present in 0.9.0-alpha.1
   and 0.9.0-alpha.2.
 
 ## [0.9.0-alpha.2] - 2026-12-09

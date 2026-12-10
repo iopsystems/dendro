@@ -2212,7 +2212,8 @@ which §15 case (m) tests:
   re-reads the copy and compares each source's `uuid` and `origin` with
   the ones the rules above derive from the file's and, per stream, every
   segment's `(seq, rows, first_ts, last_ts)` and bytes, the live rows, the
-  caller rows and the documents with the source. A difference fails the open and leaves no file.
+  caller rows and the documents with the source. A difference fails the
+  open and leaves no file.
 
 **`Archive::open` of a v4 or v5 file.**
 
