@@ -4254,15 +4254,16 @@ impl super::io::ReadAt for Swaps<'_> {
 // §4.2: the record at one offset is replaced twice while an open reads: an
 // `Index` whose sync failed by a sync marker with its number, and that
 // marker, after its own append failed, by a commit with the same number
-// and another length. A record that checks but differs from the one the
+// and another length; or a marker by a commit and that commit by a longer
+// one, each running past the length the attempt before it read. A record that checks but differs from the one the
 // walk framed is a replacement, not damage, so two restarts in a row on
 // that offset, with the file's length changed between them, do not make
 // the open report a damaged record. Every pair of swap points opens to
 // one of the three logs, or to the log before `at`.
 //
-// Mutation checked by hand: restarting on a replaced record with the
-// record's offset as damaged (the restart for a record that does not
-// check) fails at some pair of swap points with "does not check".
+// Mutations checked by hand: restarting with the record's offset as
+// damaged when the re-read frame checks but differs, or when it no longer
+// checks, each fails a sequence with "does not check".
 // Comparing only the number and kind of the re-read frame, not its end
 // and `index_offset`, passes: the replacing commit `build` then reads is
 // a record of the file at that moment, so no assertion here tells the two
@@ -4304,7 +4305,13 @@ fn an_open_restarts_when_one_offset_is_replaced_twice() {
     };
     let with_marker = replace(&[]);
     let with_commit = replace(&[rows(1, 1, &[3, 4, 5])]);
-    assert_ne!(with_marker.len(), with_commit.len());
+    let with_longer = replace(&[rows(1, 1, &(3..=20).collect::<Vec<_>>())]);
+    assert!(with_marker.len() < with_commit.len());
+    assert!(with_commit.len() < with_longer.len());
+    for image in [&with_marker, &with_commit, &with_longer] {
+        let opened = open(&image[..], "replaced").unwrap();
+        assert_eq!(opened.end, image.len() as u64);
+    }
     // The log can also end before `at`: the file between a failed
     // append's truncate and the record written in its place.
     let ends = [
@@ -4312,30 +4319,39 @@ fn an_open_restarts_when_one_offset_is_replaced_twice() {
         with_index.len(),
         with_marker.len(),
         with_commit.len(),
+        with_longer.len(),
     ];
-    for image in [&with_marker, &with_commit] {
-        open(&image[..], "replaced").unwrap();
-    }
-
-    let mut restarted = 0;
-    for first in 1..=10 {
-        for second in 1..=10 {
-            let racing = Swaps::new(
-                vec![&with_index, &with_marker, &with_commit],
-                at,
-                vec![first, second],
-            );
-            let (opened, counts) = log::open_counting(&racing, "racing");
-            let opened = opened.unwrap_or_else(|e| panic!("swaps at {first}, {second}: {e}"));
-            if counts.restarts > 1 {
-                restarted += 1;
+    // An `Index` replaced by a shorter marker, then by a longer commit; a
+    // marker replaced by a commit, then by a longer commit, so that each
+    // replacement runs past the length the attempt before it read; and a
+    // commit replaced by a shorter commit, then by a marker, so that each
+    // re-read is a record that checks and differs.
+    let sequences: [[&[u8]; 3]; 3] = [
+        [&with_index, &with_marker, &with_commit],
+        [&with_marker, &with_commit, &with_longer],
+        [&with_longer, &with_commit, &with_marker],
+    ];
+    for (n, images) in sequences.iter().enumerate() {
+        let mut restarted = 0;
+        for first in 1..=10 {
+            for second in 1..=10 {
+                let racing = Swaps::new(images.to_vec(), at, vec![first, second]);
+                let (opened, counts) = log::open_counting(&racing, "racing");
+                let opened = opened
+                    .unwrap_or_else(|e| panic!("sequence {n}, swaps at {first}, {second}: {e}"));
+                if counts.restarts > 1 {
+                    restarted += 1;
+                }
+                assert!(
+                    ends.contains(&(opened.end as usize)),
+                    "sequence {n}, swaps at {first}, {second}: end {}",
+                    opened.end
+                );
             }
-            assert!(
-                ends.contains(&(opened.end as usize)),
-                "swaps at {first}, {second}: end {}",
-                opened.end
-            );
         }
+        assert!(
+            restarted > 0,
+            "sequence {n}: no pair of swaps restarted twice"
+        );
     }
-    assert!(restarted > 0, "no pair of swaps restarted twice");
 }

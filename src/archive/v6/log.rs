@@ -236,8 +236,10 @@ fn read_err(what: &str, e: std::io::Error) -> Attempt {
 enum Attempt {
     /// Start again from the end (§4.2 steps 4 and 5): a candidate was set
     /// aside and none landed, a record of the log after its end was set
-    /// aside, or a record the forward read or `LiveRecords` names does not
-    /// check. The file may have changed under the open, or a record may be
+    /// aside, a record the forward read or `LiveRecords` names does not
+    /// check, or a record the forward read named was replaced, by another
+    /// that checks or by bytes that no longer do, before `build` read it
+    /// again. The file may have changed under the open, or a record may be
     /// damaged in a file that does not change. Carries the file's length
     /// and the candidate's offset, which open compares between attempts,
     /// and the offset of the record that does not check when there is one.
@@ -1184,16 +1186,15 @@ fn build<R: ReadAt + ?Sized>(
     for (i, info) in chain.iter().enumerate() {
         let f = match s.framed(info.offset)? {
             Some(f) if Info::of(&f) == *info => f,
-            // Another record that checks is at the offset: the writer
-            // replaced the one the walk read. A writer whose append failed
+            // The walk framed this record in this attempt, reading the same
+            // length, so a frame that differs or no longer checks means a
+            // writer changed the bytes since. A writer whose append failed
             // truncates it away and writes its next record at the same
             // offset with the same number, which can be another kind (a
-            // sync marker where an `Index` was) or another length. The
-            // record is not damaged, so the restart names no offset.
-            Some(_) => return Err(restart(None)),
-            // No record that checks: the bytes changed since the walk read
-            // them, or the record is damaged.
-            None => return Err(restart(Some(info.offset))),
+            // sync marker where an `Index` was) or longer than the length
+            // this attempt read. The record is not damaged, so the restart
+            // names no offset.
+            _ => return Err(restart(None)),
         };
         match decode(&f) {
             Ok(d) => decoded.push(d),
