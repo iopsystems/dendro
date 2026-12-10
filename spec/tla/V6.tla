@@ -39,8 +39,11 @@ CONSTANTS
     MutNoPunchHeld,   \* mutation: punch without waiting for the length to move
     MutNoStep6,       \* mutation: §4.2 step 6 never restarts
     MutNoNumberCheck, \* mutation: written_after takes a record of any number
-    SecondIndexRestarts \* not in either branch: a second Index in the chain restarts
-                        \* the attempt instead of failing it (finding 1's candidate fix)
+    FixSecondIndex,   \* in neither branch: a second Index in the chain restarts the
+                      \* attempt instead of failing it (finding 1's candidate fix)
+    FixNoIndexError   \* in neither branch: "no record leads back to an index" stands
+                      \* only on an unchanged length, like the search bound's error
+                      \* (finding 2's candidate fix)
 
 ASSUME Variant \in {"main", "d16"}
 ASSUME Pub \subseteq Readers
@@ -214,7 +217,7 @@ Build(c, cur, lim, nodes) ==
                  IF lrFr[x].st = "short" THEN [t |-> "short"]
                  ELSE [t |-> "restart", last |-> nodes[n].off, dam |-> rec[x].off]
             ELSE IF second # {}
-            THEN IF SecondIndexRestarts
+            THEN IF FixSecondIndex
                  THEN [t |-> "restart", last |-> nodes[n].off, dam |-> -1]
                  ELSE [t |-> "corrupt", key |-> <<"second", fr[Min(second)].off>>]
             ELSE [t |-> "opened", end |-> fr[m].end, lastId |-> fr[m].id,
@@ -511,15 +514,25 @@ SyncFailed ==
 Marker ==
     /\ wpc = "idle" /\ Markers /\ wmark /\ ~wtorn
     /\ nextId <= MaxId /\ Room(1)
-    /\ LET id == nextId IN
-       /\ rec' = [rec EXCEPT ![id] = NewRec("M", 1, FALSE, {}, {})]
-       /\ cells' = [cells EXCEPT ![wend] = <<id, 0>>]
-       /\ len' = Max(len, wend + 1)
-       /\ wknown' = wknown \cup {<<wend, id>>}
-    /\ nextId' = nextId + 1
+    /\ rec' = [rec EXCEPT ![nextId] = NewRec("M", 1, FALSE, {}, {})]
+    /\ wcur' = nextId /\ nextId' = nextId + 1
+    /\ wpc' = "marker"
+    /\ UNCHANGED <<fileVars, syncedIds, wop, wpos, wat, wlen0, wend, wnum, widx, wdidx,
+                   wdidxId, wcat, wknown, wtorn, wheld, wmax, wsalt, wlastSalt, wmark,
+                   wclosedAt, widxEnds, gVars, rseen, rchg>>
+    /\ UnchangedReaders
+
+(* The marker's write.  (Its record was allocated in the step before, so  *)
+(* `Observe` reads the record table this step leaves unchanged.)          *)
+MarkerWrite ==
+    /\ wpc = "marker"
+    /\ cells' = [cells EXCEPT ![wend] = <<wcur, 0>>]
+    /\ len' = Max(len, wend + 1)
+    /\ wknown' = wknown \cup {<<wend, wcur>>}
     /\ wend' = wend + 1 /\ wnum' = wnum + 1 /\ wmark' = FALSE
-    /\ UNCHANGED <<dcells, dlen, syncedIds, wpc, wop, wcur, wpos, wat, wlen0, widx, wdidx,
-                   wdidxId, wcat, wtorn, wheld, wmax, wsalt, wlastSalt, wclosedAt,
+    /\ wpc' = "idle"
+    /\ UNCHANGED <<dcells, dlen, rec, nextId, syncedIds, wop, wcur, wpos, wat, wlen0, widx,
+                   wdidx, wdidxId, wcat, wtorn, wheld, wmax, wsalt, wlastSalt, wclosedAt,
                    widxEnds, gVars>>
     /\ UnchangedReaders
     /\ Observe
@@ -915,8 +928,9 @@ OErrLen(r) ==
     /\ rpc[r] = "o_errlen"
     /\ LET now == LenFor(r)
            key == rsave[r]
+           equal == A[r].lastErr = key /\ ~(FixNoIndexError /\ key[1] = "noindex")
        IN /\ A' = A
-          /\ IF now = A[r].L \/ A[r].lastErr = key
+          /\ IF now = A[r].L \/ equal
              THEN Done(r, [NoOpened EXCEPT !.t = "corrupt"])
              ELSE Outer2(r, now)
     /\ RUnch
@@ -1052,7 +1066,7 @@ WriterStep ==
     \/ \E l \in {1, 3} : CommitAdd(l)
     \/ \E x \in wcat : CommitKill(x)
     \/ WriteIndex \/ Close \/ CloseRecord
-    \/ Trunc \/ Write \/ Ext \/ SyncDone \/ SyncFailed \/ Marker
+    \/ Trunc \/ Write \/ Ext \/ SyncDone \/ SyncFailed \/ Marker \/ MarkerWrite
     \/ \E k \in wknown, kh \in BOOLEAN, kt \in BOOLEAN : Punch(k, kh, kt)
     \/ CloseTrunc \/ CloseSync \/ Kill \/ Power \/ Reopen \/ OpenExt
 
@@ -1061,7 +1075,7 @@ Next == WriterStep \/ \E r \in Readers : ReaderStep(r)
 Spec == Init /\ [][Next]_vars
 
 \* Liveness: the writer's in-flight steps and every reader step are fair.
-WriterInFlight == Trunc \/ Write \/ Ext \/ SyncDone \/ SyncFailed \/ CloseRecord
+WriterInFlight == MarkerWrite \/ Trunc \/ Write \/ Ext \/ SyncDone \/ SyncFailed \/ CloseRecord
                   \/ CloseTrunc \/ CloseSync \/ OpenExt
 FairSpec == Spec /\ WF_vars(WriterInFlight) /\ \A r \in Readers : WF_vars(ReaderStep(r) /\ rpc[r] # "idle")
 

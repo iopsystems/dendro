@@ -1,0 +1,47 @@
+"""Write the TLC configs for V6.tla. Run from spec/tla: python3 -I tools/gen.py"""
+BASE = dict(Variant='"d16"', N=10, MaxId=6, Chunk=4, Salts="{1}", DistinctSalts="FALSE",
+            Readers="{r1}", Pub="{}", MaxOps=1, MaxCrash=0, MaxOpens=0,
+            PowerLoss="FALSE", SyncFail="FALSE", TruncFail="FALSE", ExtendFail="FALSE",
+            Markers="FALSE", MutNoPunchHeld="FALSE", MutNoStep6="FALSE",
+            MutNoNumberCheck="FALSE", FixSecondIndex="FALSE", FixNoIndexError="FALSE")
+INV = "TypeOK NoCorrupt ViewsSound WriterReopens Durable PunchSafe QuietOpen ClosedIsLog"
+T, F = "TRUE", "FALSE"
+CONFIGS = {
+    # The branches as they are: each stops at its first counterexample.
+    "main_asis": dict(Variant='"main"'),
+    "d16_asis": dict(),
+    # With the candidate fixes for findings 1 and 2, to look past them.
+    "main_readers": dict(Variant='"main"', Readers="{r1, r2}", Pub="{r2}", Markers=T,
+                         FixNoIndexError=T),
+    "d16_readers": dict(Readers="{r1, r2}", Pub="{r2}", Markers=T,
+                        FixSecondIndex=T, FixNoIndexError=T),
+    "main_faults": dict(Variant='"main"', SyncFail=T, TruncFail=T, Markers=T, Pub="{r1}",
+                        FixNoIndexError=T),
+    "d16_faults": dict(SyncFail=T, TruncFail=T, ExtendFail=T, Markers=T, Pub="{r1}",
+                       FixSecondIndex=T, FixNoIndexError=T),
+    "main_crash": dict(Variant='"main"', MaxCrash=1, MaxOpens=1, PowerLoss=T, Markers=T,
+                       Pub="{r1}", FixNoIndexError=T),
+    "d16_crash": dict(MaxCrash=1, MaxOpens=1, PowerLoss=T, Markers=T, Pub="{r1}",
+                      Salts="{1, 2}", DistinctSalts=T, FixSecondIndex=T, FixNoIndexError=T),
+    "d16_close": dict(MaxCrash=1, MaxOpens=1, Salts="{1, 2}", Markers=T, MaxOps=2,
+                      FixSecondIndex=T, FixNoIndexError=T),
+}
+MUTANTS = {
+    "mut_nostep6_main": ("main_asis", dict(MutNoStep6=T, FixNoIndexError=T)),
+    "mut_nostep6_d16": ("d16_asis", dict(MutNoStep6=T, FixSecondIndex=T, FixNoIndexError=T)),
+    "mut_nopunchheld_faults": ("d16_faults", dict(MutNoPunchHeld=T)),
+    "mut_nopunchheld_close": ("d16_close", dict(MutNoPunchHeld=T)),
+    "mut_nonumbercheck_faults": ("d16_faults", dict(MutNoNumberCheck=T)),
+    "mut_nonumbercheck_crash": ("d16_crash", dict(MutNoNumberCheck=T)),
+}
+
+def write(name, over):
+    c = dict(BASE, **over)
+    lines = ["CONSTANTS"] + [f"    {k} = {v}" for k, v in c.items()]
+    lines += ["SPECIFICATION Spec", f"INVARIANTS {INV}", "CHECK_DEADLOCK FALSE", ""]
+    open(f"{name}.cfg", "w").write("\n".join(lines))
+
+for n, o in CONFIGS.items():
+    write(n, o)
+for n, (base, o) in MUTANTS.items():
+    write(n, dict(CONFIGS[base], **o))
