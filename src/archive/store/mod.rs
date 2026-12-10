@@ -1259,54 +1259,48 @@ impl Archive {
 
     /// Whether this archive's file is one a rebase wrote after `held`'s
     /// (FORMAT-v6.md §12.1), by the header rule [`refresh`](Self::refresh)
-    /// applies to the file a path names. A consumer that reopens an archive
-    /// by path and holds the previous handle as `held` accepts the new
-    /// handle when this is true.
-    ///
-    /// `held` reports the file it read last: every read outside
-    /// [`read_snapshot`](Self::read_snapshot) refreshes it first, and a
-    /// refresh that follows a rebase moves it onto the file at the path.
-    /// When `self.file_uuid() == held.file_uuid()` this is false. Both
-    /// handles then read the same file, or the path names a plain copy of
-    /// `held`'s file, which may lack commits `held` returned; the header
-    /// does not tell these apart. Keep `held` in that case: in the first it
-    /// reads the same file, and in the second [`refresh`](Self::refresh)
-    /// keeps it on its own file. A consumer that keeps the new handle
-    /// instead accepts such a copy. A false with unequal `file_uuid`s is a
-    /// refusal.
-    ///
-    /// Refresh `held` before calling this. If that refresh returns
-    /// [`Error::Evicted`] because another archive was copied into its file
-    /// in place, `held` cannot read again, and this method compares against
-    /// the header `held` read before the copy; whether to read the copy is
-    /// the consumer's choice, as [`refresh`](Self::refresh) documents. A
-    /// read can also return `Evicted` when the writer removed or punched a
-    /// record under the view; that one clears on the next refresh.
-    ///
-    /// The file has the same [`lineage_uuid`](Self::lineage_uuid), another
+    /// applies to the file a path names: the same
+    /// [`lineage_uuid`](Self::lineage_uuid), another
     /// [`file_uuid`](Self::file_uuid), a [`rebased_from`](Self::rebased_from),
-    /// and a larger [`generation`](Self::generation). Each rebase writes
-    /// the replaced file's generation plus one, so a chain of rebases the
-    /// holder missed is followed whatever the wall clock did. A file is not
-    /// a successor of itself, and a plain copy of `held` renamed over the
-    /// path is not one, since it has the same generation.
+    /// and a larger [`generation`](Self::generation). Each rebase writes the
+    /// replaced file's generation plus one, so a chain of rebases the holder
+    /// missed is followed whatever the wall clock did. A file is not a
+    /// successor of itself, and a plain copy of `held`'s file is not one,
+    /// since it has the same generation. A restored copy older than `held`
+    /// is refused while its generation is at most `held`'s; each rebase of
+    /// it raises its generation by one, and once that is larger than
+    /// `held`'s the copy is accepted, though its history may lack commits
+    /// `held` already returned.
     ///
-    /// A restored copy older than `held` is refused while its generation
-    /// is at most `held`'s. Each rebase of the restored copy
-    /// raises its generation by one, and once it is larger than `held`'s
-    /// the copy is accepted, though its history may lack commits `held`
-    /// already returned.
+    /// A consumer that holds `held` and reopens its path as `self` decides
+    /// as follows.
     ///
-    /// An archive opened from a v4 or v5 file or image reads a converted
-    /// copy whose `lineage_uuid` was minted for that copy, so no other file
-    /// shares it and this is false whichever side the converted archive is
-    /// on. That includes a file the same v4 or v5 file was converted to in
-    /// place, and that file's rebases. Two opens of the same v5 path may
-    /// share a converted copy ([`open`](Self::open)); this is false between
-    /// them either way.
-    /// A consumer holding a converted archive
-    /// ([`converted_from`](Self::converted_from) is `Some`) cannot decide by
-    /// this method and decides by the path alone.
+    /// 1. Refresh `held` first. Every read outside
+    ///    [`read_snapshot`](Self::read_snapshot) also refreshes it, and a
+    ///    refresh that follows a rebase moves `held` onto the file at the
+    ///    path, so `held` reports the file it read last.
+    /// 2. If that refresh returns [`Error::Evicted`], refresh again. A
+    ///    writer that changed or punched the file through every attempt of
+    ///    the open causes it once. After another archive was copied into
+    ///    `held`'s file in place, every refresh returns it: `held` cannot
+    ///    read again, this method compares against the header `held` read
+    ///    before the copy, and steps 3 and 4 do not apply. Whether to read
+    ///    the copy is the consumer's choice, as [`refresh`](Self::refresh)
+    ///    documents.
+    /// 3. If `self.file_uuid() == held.file_uuid()`, keep `held`. Both read
+    ///    the same file, or the path names a plain copy of `held`'s file,
+    ///    which may lack commits `held` returned; the header does not tell
+    ///    these apart, and `refresh` keeps `held` on its own file in the
+    ///    second case.
+    /// 4. Otherwise accept `self` when this returns true and refuse it when
+    ///    it returns false.
+    ///
+    /// When `held` or `self` is a converted archive
+    /// ([`converted_from`](Self::converted_from) is `Some`), this method
+    /// cannot decide: each conversion of a v4 or v5 file or image mints its
+    /// own `lineage_uuid`, including a conversion in place and that file's
+    /// later rebases, so this is false. Accept the archive the path opens.
+    /// A handle from [`open_bytes`](Self::open_bytes) has no path to reopen.
     pub fn is_successor_of(&self, held: &Archive) -> bool {
         is_successor(held.state.borrow().header(), self.state.borrow().header())
     }
