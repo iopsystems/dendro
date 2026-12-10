@@ -1,35 +1,41 @@
 # config                      result run.sh all expects ("pass" or the violated property)
-# Not run to the end (stopped with states queued, no violation found):
-# prezeros_readers, zeros_readers, prezeros_crash, zeros_crash, zeros_reopen, zeros_close,
-# mut_nonumbercheck_crash. Not run on the final spec: zeros_fullvolume,
-# mut_nonumbercheck_faults (its base stops at finding 6, so it is expected
-# to stop there too). Their "pass" is the expectation, not a result.
-prezeros_asis                     NoCorrupt
-zeros_asis                      NoCorrupt
-prezeros_readers                  pass
-zeros_readers                   pass
-prezeros_faults                   NoCorrupt
-zeros_faults                    NoCorrupt
-prezeros_crash                    pass
-zeros_crash                     pass
-prezeros_crash_markers            WriterReopens
-zeros_crash_markers             WriterReopens
-zeros_fullvolume                pass
-zeros_fullvolume_faults         NoCorrupt
-zeros_reopen                    pass
-zeros_close                     pass
-mut_nostep6_prezeros              ViewsSound
-mut_nostep6_zeros               ViewsSound
+# Long configs, not run to the end (stopped with states queued, no
+# violation found); their "pass" is the expectation, not a result:
+# prezeros_readers, zeros_readers, prezeros_crash, zeros_crash, zeros_reopen,
+# zeros_close, mut_nonumbercheck_crash. The zeros ones were run on the model
+# of the 8cbc678 punch_held rule, not on the 4fb9615 one.
+# mut_nonumbercheck_faults has not been run: its base stops at finding 6,
+# so it is expected to stop there too.
+prezeros_asis                 NoCorrupt
+zeros_asis                    NoCorrupt
+prezeros_readers              pass
+zeros_readers                 pass
+prezeros_faults               NoCorrupt
+zeros_faults                  ZF
+prezeros_crash                pass
+zeros_crash                   pass
+prezeros_crash_markers        WriterReopens
+zeros_crash_markers           WriterReopens
+zeros_fullvolume              ZFV
+zeros_fullvolume_faults       ZFVF
+zeros_reopen                  pass
+zeros_close                   pass
+mut_nostep6_prezeros          ViewsSound
+mut_nostep6_zeros             ViewsSound
 mut_nopunchheld_fullvolume    NoCorrupt
 mut_nopunchheld_reopen        NoCorrupt
 mut_nonumbercheck_faults      NoCorrupt
 mut_nonumbercheck_crash       pass
 rebase                        pass
+rebase_live                   pass
+rebase_live_nofair            Finishes
 rebase_mut_nodrop             NeverAbandoned
 rebase_mut_keyonly            NeverAbandoned
-f4_prezeros_faults                NoCorrupt
-f4_zeros_faults                 ViewsSound
-f4_zeros_reopen                 NoCorrupt
-f4_zeros_fullvolume                  NoCorrupt
-prezeros_live                     pass
-zeros_live                      pass
+f4_prezeros_faults            NoCorrupt
+f4_zeros_faults               NoCorrupt
+f4_zeros_faults_views         VIEWS
+f4_zeros_reopen               NoCorrupt
+f4_zeros_fullvolume           NoCorrupt
+prezeros_live                 pass
+zeros_live                    pass
+prezeros_live_nofair          OpsEnd

@@ -68,20 +68,24 @@ LIVE = {
                      Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
 }
 
-def write(name, over, live=None):
+def write(name, over, live=None, inv=INV):
     c = dict(BASE, **over)
     lines = ["CONSTANTS"] + [f"    {k} = {v}" for k, v in c.items()]
     if live:
-        lines += [f"SPECIFICATION {live}", f"INVARIANTS {INV}",
+        lines += [f"SPECIFICATION {live}", f"INVARIANTS {inv}",
                   "PROPERTIES OpsEnd CloseEnds", "CHECK_DEADLOCK FALSE", ""]
     else:
-        lines += ["SPECIFICATION Spec", f"INVARIANTS {INV}", "CHECK_DEADLOCK FALSE", ""]
+        lines += ["SPECIFICATION Spec", f"INVARIANTS {inv}", "CHECK_DEADLOCK FALSE", ""]
     open(f"{name}.cfg", "w").write("\n".join(lines))
 
 for n, o in CONFIGS.items():
     write(n, o)
 for n, base in F4.items():
     write(n, dict(CONFIGS[base], FixLenRepeat=F))
+# Finding 4 (c) also returns a view that ends before a synced commit; with
+# NoCorrupt checked, TLC stops at the Corrupt form of the same path first.
+write("f4_zeros_faults_views", dict(CONFIGS["zeros_faults"], FixLenRepeat=F),
+      inv="TypeOK ViewsSound")
 for n, (base, o) in MUTANTS.items():
     write(n, dict(CONFIGS[base], **o))
 for n, o in LIVE.items():
