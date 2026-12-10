@@ -190,6 +190,33 @@ Each finding fails on 4fb9615's code; none is fixed here.
 Findings 3, 4 and 6 return `Corrupt` to a reader while a writer works,
 which invariant 1 allows; the oracle never saw a wrong row or byte.
 
+## The long run
+
+Against this branch's code (the library as at 4fb9615), `strict` on, 28
+minutes on one machine, 14 runs in parallel: the random profile with
+in-order images, seeds 0..10000 per mode; the punch profile with in-order
+images, 0..5000 per mode; the random profile with out-of-order images,
+0..3000 per mode. Failures by the first violation's message, one run each
+(rerun a seed with `run-seeds.sh <mode> <seed> 1` and the same variables):
+
+| Run | Failed | Classes (example seeds) |
+| --- | --- | --- |
+| random, adversarial | 39 of 10000 | finding 4, 21 (synced read); finding 3, 8 (1334, 8456); finding 5, 7 (770, 1409, 9347) |
+| random, ext4 | 30 of 10000 | finding 4, 19 (39, 433, 840); finding 3, 8; one synced read "no record after the header leads back to an index" (3980, not traced); one open `Corrupt` on a record that does not check |
+| random, xfs | 30 of 10000 | the same classes as ext4 |
+| punch, adversarial | 174 of 5000 | finding 4, 81; open `Corrupt` on a record that does not check (finding 6), 32; finding 5, 44; plain read `Corrupt`, 9 (not traced) |
+| punch, ext4 | 130 of 5000 | finding 4, 83; finding 6, 30 (93, 159, 378); plain read `Corrupt`, 9 (3834, 3949, 4191, not traced); finding 3, 7 |
+| punch, xfs | 130 of 5000 | the same classes as ext4 |
+| out of order, adversarial | 62 of 3000 | finding 1, 48 (the file a dead writer left does not open); invariant 5, `verify` "the bytes from offset N ... are not a record and not punched", 1 (2515, not traced); the in-order classes |
+| out of order, ext4 | 65 of 3000 | finding 1, 50; invariant 5, 1 (2414, not traced) |
+| out of order, xfs | 73 of 3000 | finding 1, 52 (43, 51, 90) |
+
+No run reported a read returning rows or bytes no commit made, a hang, or
+a panic. The two untraced classes (the synced read that finds no record
+leading to an index, and `verify` rejecting bytes before the end of the
+log after an out-of-order crash) are open; the second is probably finding
+1's torn-marker case seen by `verify`, which I have not checked.
+
 ## The length-return case
 
 The case the review of the zeros-after-the-log change left open: a file's
