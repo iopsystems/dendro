@@ -11,12 +11,12 @@ zeros_asis                    NoCorrupt
 prezeros_readers              pass
 zeros_readers                 pass
 prezeros_faults               NoCorrupt
-zeros_faults                  ZF
+zeros_faults                  NoCorrupt
 prezeros_crash                pass
 zeros_crash                   pass
 prezeros_crash_markers        WriterReopens
 zeros_crash_markers           WriterReopens
-zeros_fullvolume              ZFV
+zeros_fullvolume              pass
 zeros_fullvolume_faults       ZFVF
 zeros_reopen                  pass
 zeros_close                   pass
@@ -33,7 +33,7 @@ rebase_mut_nodrop             NeverAbandoned
 rebase_mut_keyonly            NeverAbandoned
 f4_prezeros_faults            NoCorrupt
 f4_zeros_faults               NoCorrupt
-f4_zeros_faults_views         VIEWS
+f4_zeros_faults_views         ViewsSound
 f4_zeros_reopen               NoCorrupt
 f4_zeros_fullvolume           NoCorrupt
 prezeros_live                 pass

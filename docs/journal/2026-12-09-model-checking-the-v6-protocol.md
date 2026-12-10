@@ -48,7 +48,8 @@ whether it holds on main at 4fb9615.
    marker leaves a file the writer refuses. Holds at 4fb9615 and in
    pre-zeros.
 6. The repeated-damaged-record rule counts a record replaced after a
-   failed append and then the same offset punched. FINDING6_SUMMARY
+   failed append and then the same offset punched. Holds at 4fb9615 and in
+   pre-zeros.
 
 Removing step 6's restart or `punch_held` gives counterexamples; removing
 `written_after`'s number check does not, within the model. The
@@ -148,18 +149,18 @@ pre-zeros variant, whose transitions are the same in both.
 | `prezeros_readers` | none found; stopped, depth 25 | 68,510,780 | 4 h 38 min |
 | `zeros_readers`† | none found; stopped, depth 28 | 64,132,805 | 4 h 16 min |
 | `prezeros_faults` | `NoCorrupt`, finding 6, 30 states | 16,641,874 | 2 h 17 min |
-| `zeros_faults` | ZEROS_FAULTS |
+| `zeros_faults` | `NoCorrupt`, finding 6, 34 states | 17,186,856 | 30 min 5 s |
 | `prezeros_crash` | none found; stopped, depth 28 | 14,299,063 | 4 h 16 min |
 | `zeros_crash`† | none found; stopped, depth 30 | 19,100,019 | 4 h 16 min |
 | `prezeros_crash_markers` | `WriterReopens`, finding 5, 10 states | 2,555 | 1 s |
 | `zeros_crash_markers` | `WriterReopens`, finding 5, 11 states | 7,781 | 3 s |
-| `zeros_fullvolume` | ZEROS_FULLVOLUME |
+| `zeros_fullvolume` | pass, depth 66 | 27,652,280 | 31 min 29 s |
 | `zeros_fullvolume_faults` | ZEROS_FULLVOLUME_FAULTS |
 | `zeros_reopen`† | none found; stopped, depth 35 | 35,043,585 | 4 h 16 min |
 | `zeros_close`† | none found; stopped, depth 27 | 24,984,625 | 2 h 48 min |
 | `f4_prezeros_faults` | `NoCorrupt`, finding 4 (a), 19 states | 1,488,945 | 3 min 17 s |
 | `f4_zeros_faults` | `NoCorrupt`, finding 4 (c), 26 states | 4,288,505 | 10 min 24 s |
-| `f4_zeros_faults` with only `ViewsSound` | F4_VIEWS |
+| `f4_zeros_faults_views` | `ViewsSound`, finding 4 (c), 26 states | 4,577,146 | 6 min 48 s |
 | `f4_zeros_reopen` | `NoCorrupt`, finding 4 (d), 24 states | 2,956,012 | 10 min 16 s |
 | `f4_zeros_fullvolume` | `NoCorrupt`, finding 4 (e), 29 states | 6,415,341 | 11 min 0 s |
 | `prezeros_live` | pass | 58,230 | 45 s |
@@ -362,8 +363,8 @@ c. Zeros design, one failed sync; holds at 4fb9615. Traces
    sync returned before the open began. `ViewsSound` fails. When the writer
    punches I as well, the same open reports `Corrupt` instead; that is the
    trace `f4_zeros_faults` stops at on the 4fb9615 model, because TLC
-   checks `NoCorrupt` and reaches it at the same depth. The run with only
-   `ViewsSound` checked reproduces the view at 4fb9615 (results table).
+   checks `NoCorrupt` and reaches it at the same depth. `f4_zeros_faults_views`, which
+   checks only `ViewsSound`, reproduces the view at 4fb9615.
    The `max_len` rule does not apply: the failed commit does not cross the
    length (the Index's extension already moved it), and the punch after
    the Index's sync was never held. In the `ViewsSound` trace the catalog
@@ -455,7 +456,8 @@ markers off to check the rest of the crash behaviour.
 ### 6. The repeated-damaged-record rule counts a replaced record and then a punched one (both designs)
 
 Traces: `spec/tla/traces/zeros-damaged-twice-after-failed-append.txt`
-(FINDING6_ZTRACE) and
+(34
+states; `zeros_faults`, 17,186,856 states, 30 min 5 s with 3 workers) and
 `spec/tla/traces/prezeros-damaged-twice-after-failed-append.txt` (30
 states; `prezeros_faults`, 16,641,874 states, 2 h 17 min with 3 workers).
 The steps below follow the zeros trace.
@@ -485,7 +487,11 @@ Here the two attempts meet the same offset for those two different
 reasons. The second attempt's length does not hold the newer Index: in the
 zeros design it holds the zeros the Index is later written into, and in
 pre-zeros the second attempt reads its length before the Index is written
-past it. FINDING6_VERDICT
+past it. Verdict: reachable at 4fb9615 and in pre-zeros after one failed
+sync, with one reader open spanning the failure, the replacement append, a
+new Index and its punch. The `max_len` rule does not affect it: no
+`punch_held` is set until the new Index, and that Index's extension
+succeeds before the punch.
 
 ## Mutation runs
 
