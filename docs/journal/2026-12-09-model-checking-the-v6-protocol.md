@@ -17,8 +17,7 @@ Two designs are checked, chosen by the spec's `Variant` constant:
   `punch_held`, `written_after`, the truncate at close and open, and the
   full-volume fallback;
 - "pre-zeros": the design before it, at ef65025. It is superseded code;
-  its results are kept because finding 1's pre-zeros path and finding 4 (a)
-  apply to it alone.
+  its results are kept because finding 4 (a) applies to it alone.
 
 The rebase and its incremental form are checked in a second module.
 
@@ -135,12 +134,12 @@ worker count and from run to run: `zeros_asis` with 2 workers gave 12,858
 and 12,740 distinct states in two runs on the same spec. Only the counts
 of runs that pass are reproducible.
 
-The zeros rows were run on the spec at 967bebf, which models 4fb9615,
-except where marked †: those ran on the spec of the previous round, which
-modelled the zeros design at 8cbc678 (before the `max_len` rule), and were
-stopped before the state space was exhausted. The pre-zeros rows ran on the
-previous round's spec; the change for 4fb9615 does not alter the
-pre-zeros variant, whose transitions are the same in both.
+The zeros rows were run on this spec, which models 4fb9615, except where
+marked †: those ran on an earlier version of the model of the zeros design
+at 8cbc678 (a commit of #118), before the `max_len` rule, and were stopped
+before the state space was exhausted. Some pre-zeros rows ran on that
+earlier version; the change for 4fb9615 does not alter the pre-zeros
+variant, whose transitions are the same in both.
 
 | config | result | states | time |
 |---|---|---|---|
@@ -171,8 +170,8 @@ pre-zeros variant, whose transitions are the same in both.
 | `rebase_live_nofair` | `Finishes` (as intended) | 86,505 | 3 s |
 
 The smoke configs used while building the model (one reader, no faults,
-the `asis` bounds, with the fixes for findings 1 and 2 on) passed in the
-previous round: pre-zeros 2,300,575 states in 1 min 52 s, zeros (8cbc678)
+the `asis` bounds, with the fixes for findings 1 and 2 on) passed on the
+8cbc678 model: pre-zeros 2,300,575 states in 1 min 52 s, zeros (8cbc678)
 2,235,697 states in 1 min 48 s.
 
 "Stopped" means the run was stopped with states still queued (2.9 to 25
@@ -198,11 +197,9 @@ with other work (load average above 90). None found a violation:
 (2,026,579), `zeros_close` depth 21 (3,003,839) and `zeros_readers` depth
 22 (4,035,963). That is far less than the † runs reached.
 
-`run.sh` before this round classified a log only by "Invariant X is
-violated", so a liveness violation or a false assumption counted as a pass.
-`prezeros_live_nofair` and `rebase_live_nofair` show the fixed runner
-reports a temporal property violation, and a config with a false
-`ASSUME` now reports `error`.
+`prezeros_live_nofair` and `rebase_live_nofair`, which drop fairness, show
+that `run.sh` reports a temporal property violation as a failure, and a
+config with a false `ASSUME` is reported as `error`.
 
 ## Findings against the design
 
@@ -253,9 +250,11 @@ shorter Index gives a changed length and a restart. Verdict: reachable in
 the pre-zeros code after a failed sync, which needs an I/O error.
 
 At 4fb9615 the same sequence (failed sync, truncate to E, an Index of the
-same length at E) also ends in "second index", but only while the Index's
-own write has moved the length back to L and `extend_past` has not yet
-moved it past; that is the zeros path's window above. I have read this
+same length at E) also ends in "second index", and the reader's `Corrupt` stands only when
+both length reads equal E plus the record's length: the first in the
+commit's window before its `extend_past` (or after a failed extension, or
+with the commit ending exactly at the zeros' end), the second in the
+Index's window. It is narrower than the zeros path. I have read this
 from the code, not run it in the model: the configs with failed syncs run
 with `FixSecondIndex` on.
 
@@ -356,8 +355,9 @@ b. Zeros design, a failed sync and then a full volume; closed at 4fb9615.
    return to a reader's value only through a later truncate, which is (c),
    (d) or (e). TLC confirms this within its bounds: on the 4fb9615 model,
    `zeros_fullvolume_faults`, which stopped at (b) with 22 states on the
-   8cbc678 model, finds no counterexample of 25 states or fewer, and its
-   first counterexample is (c)'s 26-state trace, which has no full-volume
+   8cbc678 model, reported no counterexample shorter than 26 states (TLC
+   breadth first, 3 workers, which does not guarantee the shortest), and
+   that counterexample is (c)'s 26-state trace, which has no full-volume
    step (66,246,675 states, 1 h 14 min with 3 workers). A longer path
    through a full volume is not excluded by this run.
 
@@ -460,8 +460,7 @@ block boundary; within a block, a sector boundary can still separate them.
 Verdict: reachable on both designs after a power loss, when the marker
 ends at a writeback or sector boundary, or crosses a sector boundary so
 that the sector holding its first bytes is lost and the one holding its
-last bytes and C''s head survives. The project's simulation of this case
-found the same condition: the marker has to cross a 512-byte sector. The
+last bytes and C''s head survives. The
 crash-replay entry (`2026-12-09-crash-replay.md`) measured that the marker
 and the next commit go out in one write, so its harness, which never
 tears a write inside one bio, cannot reach this state.
@@ -472,8 +471,7 @@ markers off to check the rest of the crash behaviour.
 ### 6. The repeated-damaged-record rule counts a replaced record and then a punched one (both designs)
 
 Traces: `spec/tla/traces/zeros-damaged-twice-after-failed-append.txt`
-(34
-states; `zeros_faults`, 17,186,856 states, 30 min 5 s with 3 workers) and
+(34 states; `zeros_faults`, 17,186,856 states, 30 min 5 s with 3 workers) and
 `spec/tla/traces/prezeros-damaged-twice-after-failed-append.txt` (30
 states; `prezeros_faults`, 16,641,874 states, 2 h 17 min with 3 workers).
 The steps below follow the zeros trace.
@@ -571,11 +569,12 @@ says the model cannot reach the case, not that the check is unneeded.
   search budget (`OverBudget`) and the network-filesystem reopen.
 - The writer open's full-volume path at 4fb9615 (`zero_allocated` when the
   truncate and the punch-then-truncate both fail, `writer.rs:1084` to
-  `:1097`) is not modelled: the model's open truncate either succeeds or
-  fails with the writer down.
+  `:1097`) is not modelled: the model's open truncate always succeeds.
 - The backward search reads its chunk in one step; on a file larger than 4
   MiB the real search reads several chunks at different times.
-- A failed write is modelled only as a failed sync; a short write is not.
+- A failed write (a short write, or a sync marker's failed write in
+  `mark_synced`, which truncates the tail) is modelled only as a failed
+  sync.
 - Rebase in `V6.tla`. `Rebase.tla` models it at the level of catalogs: no
   bytes, no reader opening the temporary file, and the rename is one step.
 - Liveness is checked only at smaller bounds (`prezeros_live`,

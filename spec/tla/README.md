@@ -41,7 +41,7 @@ for each counterexample, and `-metadir` keeps TLC's state files under
 `out/`, which `run.sh` removes after the run. `TLA2TOOLS` sets the jar's
 path and `TLC_HEAP` the heap. TLC's output goes to `out/<cfg>.log`, and a
 one-line summary per state of any counterexample to `out/<cfg>.trace`
-(`tools/trace.py`). `run.sh` prints the result: the violated invariant or
+(`tools/trace.py`, for the V6 configs only). `run.sh` prints the result: the violated invariant or
 temporal property, `pass` when TLC finished with no error, or `error` for
 any other TLC error (a false assumption, a parse error) or a run that did
 not finish. `tools/gen.py` writes the V6 configs; edit it, not their
@@ -83,7 +83,7 @@ The configs that look past a finding turn on its switch: `FixSecondIndex`
 `FixLenRepeat` (finding 4, an oracle rather than a fix). None of them is
 in either design.
 
-The configs marked "not exhausted" ran for 3 to 5 hours with 2 or 3
+The configs marked "not exhausted" ran for about 3 to 5 hours (`zeros_close` 2 h 48 min) with 2 or 3
 workers each and were stopped with millions of states still queued; the
 journal entry gives the depth each reached. The zeros ones ran on the
 model of the 8cbc678 `punch_held` rule, before the spec modelled 4fb9615.
@@ -210,7 +210,12 @@ commit; zeros: a non-zero cell follows it) and the capped open.
 - The chunk of the backward search is read in one step; on a file larger
   than 4 MiB the real search reads chunks at different times.
 - `build`, `append_forward` and a refresh's checks each read in one step.
-- A failed write is not modelled apart from a failed sync.
+- A failed write (a short write, or a sync marker's failed write in
+  `mark_synced`, which truncates the tail) is modelled only as a failed
+  sync.
+- The writer open's full-volume path (`zero_allocated` when the truncate
+  and the punch-then-truncate both fail) is not modelled: the open's
+  truncate always succeeds.
 - `Punch` may run at any point where the writer is idle. The code punches
   only after a commit's sync returns (`writer.rs:1393` at 4fb9615), after
   an Index (`writer.rs:1894`) and at a writer's open (`writer.rs:1142`).

@@ -36,7 +36,7 @@ CONFIGS = {
     "zeros_crash_markers": dict(MaxCrash=1, MaxOpens=1, PowerLoss=T, Markers=T, Pub="{r1}",
                               Salts="{1, 2}", DistinctSalts=T, FixSecondIndex=T,
                               FixNoIndexError=T, FixCapped=T),
-    # Finding 4: failed syncs on a full volume (about 40 minutes to the trace).
+    # Finding 4: failed syncs on a full volume (about 1 h 15 min to the trace with 3 workers).
     "zeros_fullvolume_faults": dict(SyncFail=T, TruncFail=T, ExtendFail=T, Markers=T,
                                   Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T,
                                   FixCapped=T),
