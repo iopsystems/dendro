@@ -241,7 +241,8 @@ commit, which at `synchronous=FULL` follows the WAL sync.
 commit's sync has returned, and it truncates a record whose append failed
 before it writes past it. A writer opening a file syncs it before its first
 append, so a record a killed writer left unsynced is made durable before
-anything follows it. The one record written without a sync of its own is
+anything follows it. Before that sync it writes the last record and the
+sync markers immediately before it again (§7, "A failed sync"). The one record written without a sync of its own is
 the sync marker: a `Commit` record with no operations, 64 bytes, that the
 writer appends after a commit's sync returns. It changes no state; it puts
 bytes after the commit, so a reader can take the commit as synced without
@@ -1002,6 +1003,28 @@ own directory sync. Such a rename survives a power loss only as far as
 the filesystem's own metadata ordering makes it. Any other error from the
 directory sync fails the call.
 
+**A failed sync.** On Linux a sync that fails with `EIO` leaves the pages
+writeback could not write clean, and reports the error once per open file
+description that had not seen it. A later sync, on the same description or
+on another opened after the error was reported, returns success without
+writing those bytes unless something has dirtied their 4 KiB block again.
+So a sync after a failed one does not make earlier bytes durable by itself.
+The writer handles two cases:
+
+- Within one handle, after one of its syncs fails, each later sync first
+  writes again the bytes the handle kept in the log since its last
+  successful sync: sync markers, and a new file's first records before its
+  first sync. Every other record is synced by its own append, or removed
+  when that sync fails. The handle keeps a copy of those bytes in memory;
+  it does not read them back, because the kernel may have evicted the
+  clean pages. A successful sync clears the copy.
+- A writer's open cannot see an error reported to a killed predecessor's
+  description, so before its sync it always writes again the log's last
+  record and the sync markers immediately before it, as it read them (in
+  1 MiB pieces). A killed writer can have kept no other bytes in the log
+  without a successful sync: it syncs every record but a marker, and
+  writes a marker only after its commit's sync returned.
+
 ## 8. Locking and opening
 
 ### 8.1 The writer
@@ -1014,7 +1037,9 @@ it checks that it locked the file now at the path, then truncates the file
 to the end of its log (removing the zeros a killed writer kept after it,
 §10.1, and any torn write; on a full volume it may first punch them, or
 keep the length and overwrite them with zeros, §10.1 "A full volume") and
-writes. After truncating it syncs the file, rebuilds
+writes. Before truncating it writes the last record of the log and the
+sync markers immediately before it again (§7, "A failed sync"). After
+truncating it syncs the file, rebuilds
 its liveness state (§10.2) from the catalog, and punches every whole block
 between the header's block and the newest index that holds no byte of a
 record the newest index names, by `ref` (the blob's record) or by record

@@ -351,9 +351,9 @@ fn a_failed_append_is_not_in_the_log_and_the_next_one_is() {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
     LogWriter::create(&path, Faults::none()).unwrap();
-    // Open: one counted call, its sync. The first commit's write, then its
-    // sync.
-    for fault in [Fault::Fail { at: 2 }, Fault::Fail { at: 3 }] {
+    // Open: two counted calls, its rewrite of the last record and its
+    // sync. The first commit's write, then its sync.
+    for fault in [Fault::Fail { at: 3 }, Fault::Fail { at: 4 }] {
         let mut w = LogWriter::open(&path, Faults::new(fault)).unwrap();
         let before = w.catalog().clone();
         let next = before.next_source_id;
@@ -811,7 +811,9 @@ fn a_commit_whose_sync_failed_is_not_in_the_file_after_the_handle_drops() {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
     LogWriter::create(&path, Faults::none()).unwrap();
-    let mut w = LogWriter::open(&path, Faults::new(Fault::Fail { at: 2 })).unwrap();
+    // The open's rewrite of the last record and its sync, then the
+    // commit's write and its sync.
+    let mut w = LogWriter::open(&path, Faults::new(Fault::Fail { at: 4 })).unwrap();
     let err = w.commit(&[add_source(1)]).unwrap_err();
     assert!(err.to_string().contains("injected"), "{err}");
     drop(w);

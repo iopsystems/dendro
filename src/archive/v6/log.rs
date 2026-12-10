@@ -57,6 +57,44 @@ pub(crate) enum DecodeError {
     Unsupported(String),
 }
 
+/// The record that ends at `end`, when it frames and its meta checks.
+/// `None` for a record that does not check.
+fn record_ending_at<R: ReadAt + ?Sized>(r: &R, end: u64) -> std::io::Result<Option<Framed>> {
+    if end < HEADER_OFFSET + TAIL_LEN {
+        return Ok(None);
+    }
+    let mut len = [0u8; 8];
+    r.read_exact_at(&mut len, end - TAIL_LEN)?;
+    let Some(start) = end.checked_sub(u64::from_le_bytes(len)) else {
+        return Ok(None);
+    };
+    if start < HEADER_OFFSET {
+        return Ok(None);
+    }
+    let Some(f) = read_framed(r, start, end)? else {
+        return Ok(None);
+    };
+    Ok((f.end() == end).then_some(f))
+}
+
+/// Where the bytes a killed writer may have kept without a successful sync
+/// begin, in a log ending at `end`: the start of its last record and of the
+/// sync markers (commits with no operations) immediately before it (§2.4).
+/// `end` when the last record does not check.
+pub(crate) fn unsynced_tail<R: ReadAt + ?Sized>(r: &R, end: u64) -> std::io::Result<u64> {
+    let Some(last) = record_ending_at(r, end)? else {
+        return Ok(end);
+    };
+    let mut from = last.offset;
+    while let Some((f, c)) = commit_ending_at(r, from)? {
+        if !c.ops.is_empty() {
+            break;
+        }
+        from = f.offset;
+    }
+    Ok(from)
+}
+
 /// The record that ends at `end`, when it is a `Commit` that frames and
 /// decodes: its frame and meta. `None` for another kind or a record that
 /// does not check.
@@ -64,17 +102,9 @@ pub(crate) fn commit_ending_at<R: ReadAt + ?Sized>(
     r: &R,
     end: u64,
 ) -> std::io::Result<Option<(Framed, CommitMeta)>> {
-    let mut len = [0u8; 8];
-    r.read_exact_at(&mut len, end - TAIL_LEN)?;
-    let Some(start) = end.checked_sub(u64::from_le_bytes(len)) else {
+    let Some(f) = record_ending_at(r, end)? else {
         return Ok(None);
     };
-    let Some(f) = read_framed(r, start, end)? else {
-        return Ok(None);
-    };
-    if f.end() != end {
-        return Ok(None);
-    }
     Ok(match decode(&f) {
         Ok((Decoded::Commit(c), _)) => Some((f, c)),
         _ => None,

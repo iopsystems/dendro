@@ -374,6 +374,13 @@ before 2e3d625 do not reproduce at 5632347 and are not cited.
    4291 and 488) were traced to a later write into the marker's block that
    a real filesystem would have written back; the rest were not traced.
 
+   Fixed after this entry, in [Writing the bytes a failed sync dropped
+   again before the next sync](2026-12-10-rewrite-after-a-failed-sync.md):
+   the directed test above is no longer ignored, and
+   `sim::directed::a_marker_across_a_block_boundary_survives_a_failed_sync_after_it`
+   and `a_marker_ending_at_a_block_boundary_survives_a_failed_sync_after_it`
+   reproduce the case within one writer.
+
 Findings 3, 4 and 6 return `Corrupt` to a reader while a writer works,
 which invariant 1 allows; the oracle never saw a wrong row or byte.
 Findings 1, 5 and 7 lose acknowledged commits.

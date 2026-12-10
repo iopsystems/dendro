@@ -358,7 +358,106 @@ fn a_synced_record_survives_the_next_writers_open_and_commit() {
 /// unsynced last record's bytes again before its sync, so its pages are
 /// dirty.
 #[test]
-#[ignore = "fails on main: an open's sync after another writer's failed sync writes nothing"]
 fn a_record_whose_sync_failed_survives_the_next_writers_open_and_commit() {
     a_failed_sync_then_a_new_writer(true);
+}
+
+/// A row commit of `n` bytes of row data, with no all-zero run.
+fn row_of(ts: i64, n: usize) -> WalRow {
+    WalRow {
+        stream: "w".into(),
+        ts,
+        wall_offset: 0,
+        row: (0..n).map(|i| (i as u8) ^ (ts as u8) | 1).collect(),
+    }
+}
+
+/// Where the sync marker after commit `K` starts, in a log of a source,
+/// row 1 and `K` (row 2, of `n` bytes).
+fn marker_after_k(n: usize) -> u64 {
+    let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    let mut w = ArchiveMut::create(&path).unwrap();
+    let id = w.insert_source(&source()).unwrap();
+    w.insert_wal_rows(id, &[row(1)]).unwrap();
+    w.insert_wal_rows(id, &[row_of(2, n)]).unwrap();
+    log_end(&fs) - 64
+}
+
+/// A row size for `K` that puts its marker at `at` within a 4 KiB block.
+fn k_len_for_marker_at(at: u64) -> usize {
+    let mut n = 2000usize;
+    for _ in 0..8 {
+        let m = marker_after_k(n) % 4096;
+        if m == at {
+            return n;
+        }
+        n += ((at + 4096 - m) % 4096) as usize;
+    }
+    panic!("no row size puts K's marker at {at} in its block");
+}
+
+/// Finding 7 within one writer: commit `K` is synced and its 64-byte sync
+/// marker `M` written without a sync (§2.4), `at` bytes into a 4 KiB
+/// block. The next commit's sync fails as a writeback error does, which
+/// marks `M`'s pages clean without writing them. The writer's cleanup
+/// truncates to the end of its log, which keeps `M`, and syncs; that sync
+/// succeeds on the same description. The writer then commits row 4,
+/// acknowledged, and closes. The power then fails, keeping nothing that
+/// was not synced. A truncate rewrites only the block it cuts into, and
+/// the next commit only the blocks it writes: when `M` crosses a block
+/// boundary its first part is in neither, and when it ends at a boundary
+/// all of it is. Without a rewrite of `M` before the cleanup's sync, `M`
+/// is lost and row 4 behind it. With `fail` false (the control) the sync
+/// succeeds and row 3 is kept too.
+fn a_failed_sync_after_a_marker(at: u64, fail: bool) {
+    use crate::archive::Depth;
+
+    let n = k_len_for_marker_at(at);
+    let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    let mut w = ArchiveMut::create(&path).unwrap();
+    let id = w.insert_source(&source()).unwrap();
+    w.insert_wal_rows(id, &[row(1)]).unwrap();
+    w.insert_wal_rows(id, &[row_of(2, n)]).unwrap();
+    assert_eq!(log_end(&fs) % 4096, (at + 64) % 4096, "M is where asked");
+    if fail {
+        fs.before_failed_sync(Who::Writer, || {});
+    }
+    let r = w.insert_wal_rows(id, &[row(3)]);
+    assert_eq!(r.is_err(), fail, "row 3's commit: {r:?}");
+    assert_eq!(fs.hooks_pending(), 0, "the hook ran");
+    w.insert_wal_rows(id, &[row(4)]).unwrap();
+    drop(w);
+    fs.crash(&mut |_| 0);
+    let db = Archive::open(&path).unwrap();
+    let want = if fail {
+        vec![1, 2, 4]
+    } else {
+        vec![1, 2, 3, 4]
+    };
+    assert_eq!(live(&db, id), want, "row 4 was acknowledged");
+    let rep = db.verify(Depth::Full).unwrap();
+    assert!(rep.is_sound(), "verify: {:?}", rep.problems);
+}
+
+/// [`a_failed_sync_after_a_marker`] with `M` crossing a block boundary
+/// (random seed 7546's shape).
+#[test]
+fn a_marker_across_a_block_boundary_survives_a_failed_sync_after_it() {
+    a_failed_sync_after_a_marker(4096 - 16, true);
+}
+
+/// [`a_failed_sync_after_a_marker`] with `M` ending at a block boundary
+/// (punch seed 346's shape).
+#[test]
+fn a_marker_ending_at_a_block_boundary_survives_a_failed_sync_after_it() {
+    a_failed_sync_after_a_marker(4096 - 64, true);
+}
+
+/// The control of the two cases above: the sync after `M` succeeds.
+#[test]
+fn a_marker_survives_a_successful_sync_after_it() {
+    a_failed_sync_after_a_marker(4096 - 16, false);
+    a_failed_sync_after_a_marker(4096 - 64, false);
 }
