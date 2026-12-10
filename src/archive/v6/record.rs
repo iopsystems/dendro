@@ -83,7 +83,9 @@ impl Layout {
     pub(crate) fn of(meta_len: u32, body_len: u64) -> Option<Layout> {
         let meta_crc_at = HEAD_LEN + u64::from(meta_len);
         let body_start = align8(meta_crc_at + 4);
-        let tail_at = align8(body_start.checked_add(body_len)?);
+        let tail_at = body_start
+            .checked_add(body_len)?
+            .checked_next_multiple_of(8)?;
         let record_len = tail_at.checked_add(TAIL_LEN)?;
         Some(Layout {
             meta_crc_at,
@@ -399,6 +401,16 @@ pub(crate) fn encode_superseded(new_file_uuid: &FileId) -> Vec<u8> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    // A `body_len` whose end rounds up past `u64::MAX` is a layout that does
+    // not fit, as a head read from damaged bytes can claim.
+    #[test]
+    fn a_layout_whose_end_rounds_past_u64_max_is_none() {
+        let body_start = Layout::of(0, 0).unwrap().body_start;
+        assert_eq!(Layout::of(0, u64::MAX - body_start), None);
+        assert_eq!(Layout::of(u32::MAX, u64::MAX - 7), None);
+        assert!(Layout::of(0, u64::MAX - body_start - 7 - TAIL_LEN).is_some());
+    }
 
     fn framed(bytes: &[u8]) -> Option<Framed> {
         read_framed(bytes, 0, bytes.len() as u64).unwrap()

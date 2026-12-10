@@ -1663,9 +1663,9 @@ impl LogWriter {
                     }
                     let mut rows = Vec::with_capacity(st.live.len());
                     for (&ts, r) in &st.live {
-                        let mut row = vec![0u8; r.row.len as usize];
-                        self.media
-                            .read_exact_at(&mut row, r.row.offset)
+                        let row = self
+                            .media
+                            .read_vec_at(r.row.offset, r.row.len as usize)
                             .map_err(io(&self.path, "read"))?;
                         if crc32c::crc32c(&row) != r.row.crc {
                             return Err(Error::Corrupt {

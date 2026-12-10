@@ -1,0 +1,65 @@
+[package]
+name = "dendro-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tempfile = "3"
+crc32c = "0.6.8"
+
+# Without `read-v5`: an open of a v4 or v5 image goes to SQLite's
+# deserializer, which is SQLite's parser, not dendro's, and is refused here
+# with `Error::ReadV5Disabled`. `write` brings `ArchiveMut`, which the
+# mutation and writer-open targets build seeds with.
+[dependencies.dendro]
+path = ".."
+default-features = false
+features = ["write"]
+
+# Its own workspace, so the crate root's builds and its lockfile do not see
+# this crate.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "open_bytes"
+path = "fuzz_targets/open_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_path"
+path = "fuzz_targets/open_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify"
+path = "fuzz_targets/verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mutate"
+path = "fuzz_targets/mutate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "writer_open"
+path = "fuzz_targets/writer_open.rs"
+test = false
+doc = false
+bench = false

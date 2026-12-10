@@ -15,7 +15,7 @@ categories = ["database-implementations", "encoding"]
 # Repository housekeeping that serves nobody who downloads the crate.
 # `WIRE.md` is NOT here: it specifies the replication wire format the way
 # `FORMAT.md` specifies the file, and both are part of what the crate is.
-exclude = [".github/", ".gitignore", "scripts/"]
+exclude = [".github/", ".gitignore", "fuzz/", "scripts/"]
 
 # docs.rs builds with default features, which hides the whole writer half and
 # every `test-support` item. `all-features` documents the real surface, and
