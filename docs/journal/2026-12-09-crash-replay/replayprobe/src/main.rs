@@ -50,7 +50,10 @@ fn say(line: &str) {
 }
 
 fn env_i64(name: &str, default: i64) -> i64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 fn now_ns() -> i64 {
@@ -276,7 +279,9 @@ fn workload(name: &str, path: &Path) {
                 retry_after: Duration::from_millis(200),
                 max_retry_after: Duration::from_secs(1),
             };
-            archive.set_rebase_while_writing(limits).expect("set_rebase_while_writing");
+            archive
+                .set_rebase_while_writing(limits)
+                .expect("set_rebase_while_writing");
             say(&format!("INODE start {}", inode(path)));
             for ts in 1..=ticks {
                 commit(&mut w, ts);
@@ -388,7 +393,10 @@ struct Rows2 {
 
 fn variant(e: &dendro::Error) -> String {
     let d = format!("{e:?}");
-    d.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_string()
+    d.split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("")
+        .to_string()
 }
 
 /// Every row of the source labelled `crash`: segments, then live rows.
@@ -415,7 +423,8 @@ fn collect(db: &Archive) -> Rows2 {
                         match decode(&seg.bytes) {
                             Ok(rows) => {
                                 if rows.len() as u64 != seg.meta.rows {
-                                    out.errors.push(format!("{} seg {} row count", st.name, seg.seq));
+                                    out.errors
+                                        .push(format!("{} seg {} row count", st.name, seg.seq));
                                 }
                                 for (ts, b) in rows {
                                     if b != row_bytes(k, ts) {
@@ -428,7 +437,9 @@ fn collect(db: &Archive) -> Rows2 {
                         }
                     }
                 }
-                Err(e) => out.errors.push(format!("segments {}: {}: {e}", st.name, variant(&e))),
+                Err(e) => out
+                    .errors
+                    .push(format!("segments {}: {}: {e}", st.name, variant(&e))),
             }
             match db.live_wal(src.id, &st.name) {
                 Ok(rows) => {
@@ -439,7 +450,9 @@ fn collect(db: &Archive) -> Rows2 {
                         got.push(r.ts);
                     }
                 }
-                Err(e) => out.errors.push(format!("live {}: {}: {e}", st.name, variant(&e))),
+                Err(e) => out
+                    .errors
+                    .push(format!("live {}: {}: {e}", st.name, variant(&e))),
             }
             out.rows.insert(st.name.clone(), got);
         }
@@ -453,7 +466,10 @@ fn fingerprint(db: &Archive) -> Result<String, String> {
     let sources = read::catalog(db).map_err(|e| format!("catalog: {e}"))?;
     let mut h = 0xcbf29ce484222325u64;
     let (mut segs, mut live, mut rows) = (0u64, 0u64, 0u64);
-    let mut keyed: Vec<_> = sources.iter().map(|s| (format!("{:?}", s.labels), s)).collect();
+    let mut keyed: Vec<_> = sources
+        .iter()
+        .map(|s| (format!("{:?}", s.labels), s))
+        .collect();
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
     for (labels, src) in keyed {
         fnv(&mut h, labels.as_bytes());
@@ -461,20 +477,29 @@ fn fingerprint(db: &Archive) -> Result<String, String> {
         names.sort();
         for name in names {
             fnv(&mut h, name.as_bytes());
-            for seg in db.read_segments(src.id, name).map_err(|e| format!("segments {name}: {e}"))? {
+            for seg in db
+                .read_segments(src.id, name)
+                .map_err(|e| format!("segments {name}: {e}"))?
+            {
                 segs += 1;
                 rows += seg.meta.rows;
                 fnv(&mut h, &seg.meta.rows.to_le_bytes());
                 fnv(&mut h, &seg.bytes);
             }
-            for r in db.live_wal(src.id, name).map_err(|e| format!("live {name}: {e}"))? {
+            for r in db
+                .live_wal(src.id, name)
+                .map_err(|e| format!("live {name}: {e}"))?
+            {
                 live += 1;
                 fnv(&mut h, &r.ts.to_le_bytes());
                 fnv(&mut h, &r.row);
             }
         }
     }
-    Ok(format!("sources={} segments={segs} segment_rows={rows} live_rows={live} hash={h:016x}", sources.len()))
+    Ok(format!(
+        "sources={} segments={segs} segment_rows={rows} live_rows={live} hash={h:016x}",
+        sources.len()
+    ))
 }
 
 fn verify(db: &Archive, depth: Depth) -> String {
@@ -498,7 +523,13 @@ struct Marks {
 
 fn read_marks(file: &Path) -> Marks {
     let text = std::fs::read_to_string(file).unwrap_or_default();
-    let mut m = Marks { created: false, acked: BTreeSet::new(), floor: 0, finalized: false, converted: false };
+    let mut m = Marks {
+        created: false,
+        acked: BTreeSet::new(),
+        floor: 0,
+        finalized: false,
+        converted: false,
+    };
     for line in text.lines() {
         let line = line.trim();
         if line == "N" {
@@ -518,7 +549,13 @@ fn read_marks(file: &Path) -> Marks {
 
 /// The rows read at one stage, judged against the marks. Returns the
 /// problems found.
-fn judge(stage: &str, r: &Rows2, m: &Marks, ahead_limit: i64, problems: &mut Vec<String>) -> (usize, i64) {
+fn judge(
+    stage: &str,
+    r: &Rows2,
+    m: &Marks,
+    ahead_limit: i64,
+    problems: &mut Vec<String>,
+) -> (usize, i64) {
     let mut missing = 0usize;
     let mut present_max = 0i64;
     if !r.errors.is_empty() {
@@ -528,7 +565,10 @@ fn judge(stage: &str, r: &Rows2, m: &Marks, ahead_limit: i64, problems: &mut Vec
         problems.push(format!("{stage}: {} rows with wrong bytes", r.bad_content));
     }
     if m.created && r.rows.len() != STREAMS && !m.acked.is_empty() {
-        problems.push(format!("{stage}: {} streams, expected {STREAMS}", r.rows.len()));
+        problems.push(format!(
+            "{stage}: {} streams, expected {STREAMS}",
+            r.rows.len()
+        ));
     }
     let mut first_set: Option<BTreeSet<i64>> = None;
     for (name, ts) in &r.rows {
@@ -563,7 +603,10 @@ fn judge(stage: &str, r: &Rows2, m: &Marks, ahead_limit: i64, problems: &mut Vec
         ));
     }
     if m.finalized && r.complete != Some(true) {
-        problems.push(format!("{stage}: finalize returned but complete={:?}", r.complete));
+        problems.push(format!(
+            "{stage}: finalize returned but complete={:?}",
+            r.complete
+        ));
     }
     (missing, present_max)
 }
@@ -582,8 +625,17 @@ fn check(workload: &str, path: &Path, marks: &Path, reference: Option<&Path>) {
         return;
     }
     let before = version_of(path);
-    let ahead_limit = if workload.starts_with("kill") { 1 + KILL_UNSYNCED } else { 1 };
-    let reference = reference.map(|p| std::fs::read_to_string(p).unwrap_or_default().trim().to_string());
+    let ahead_limit = if workload.starts_with("kill") {
+        1 + KILL_UNSYNCED
+    } else {
+        1
+    };
+    let reference = reference.map(|p| {
+        std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    });
     // 1. A read-only open, before anything recovers the file.
     let mut ro_max = 0;
     let ro_verify = match Archive::open(path) {
@@ -632,7 +684,9 @@ fn check(workload: &str, path: &Path, marks: &Path, reference: Option<&Path>) {
             if workload == "convert" {
                 match fingerprint(&db) {
                     Ok(fp) if Some(&fp) == reference.as_ref() => {}
-                    Ok(fp) => problems.push(format!("fingerprint after recovery {fp} != reference")),
+                    Ok(fp) => {
+                        problems.push(format!("fingerprint after recovery {fp} != reference"))
+                    }
                     Err(e) => problems.push(format!("fingerprint after recovery: {e}")),
                 }
                 if m.converted && before != "v6" {
@@ -642,7 +696,9 @@ fn check(workload: &str, path: &Path, marks: &Path, reference: Option<&Path>) {
                 let r = collect(&db);
                 rw_max = judge("after-recovery", &r, &m, ahead_limit, &mut problems).1;
                 if rw_max < ro_max {
-                    problems.push(format!("recovery lost rows: ro max {ro_max}, after {rw_max}"));
+                    problems.push(format!(
+                        "recovery lost rows: ro max {ro_max}, after {rw_max}"
+                    ));
                 }
             }
         }
@@ -715,8 +771,11 @@ fn read_log(path: &Path) -> Vec<Entry> {
         let nr = u64::from_le_bytes(sector[8..16].try_into().unwrap());
         let flags = u64::from_le_bytes(sector[16..24].try_into().unwrap());
         let len = u64::from_le_bytes(sector[24..32].try_into().unwrap()) as usize;
-        let mark = (flags & LOG_MARK != 0)
-            .then(|| String::from_utf8_lossy(&sector[32..32 + len.min(ss as usize - 32)]).trim_end_matches('\0').to_string());
+        let mark = (flags & LOG_MARK != 0).then(|| {
+            String::from_utf8_lossy(&sector[32..32 + len.min(ss as usize - 32)])
+                .trim_end_matches('\0')
+                .to_string()
+        });
         pos += ss;
         if flags & LOG_DISCARD == 0 {
             pos += nr * ss;
@@ -744,7 +803,10 @@ fn entries(log: &Path) {
 struct Lcg(u64);
 impl Lcg {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0 >> 33
     }
 }
@@ -780,7 +842,16 @@ fn sh(cmd: &str) -> (bool, String) {
 /// read-only on it, and the snapshot is removed. Nothing is written to the
 /// replay device except by replay-log.
 #[allow(clippy::too_many_arguments)]
-fn replay(workload: &str, log: &Path, dev: &str, cow: &str, mnt: &Path, fs: &str, out: &Path, reference: Option<&str>) {
+fn replay(
+    workload: &str,
+    log: &Path,
+    dev: &str,
+    cow: &str,
+    mnt: &Path,
+    fs: &str,
+    out: &Path,
+    reference: Option<&str>,
+) {
     let tool = std::env::var("REPLAY_LOG").unwrap_or_else(|_| "replay-log".to_string());
     let sample = match std::env::var("CR_SAMPLE").as_deref() {
         Ok("all") => usize::MAX,
@@ -838,7 +909,8 @@ fn replay(workload: &str, log: &Path, dev: &str, cow: &str, mnt: &Path, fs: &str
     let mut next = 0usize;
     let (mut n_ok, mut n_fail, mut n_fsck_fail) = (0usize, 0usize, 0usize);
     let t0 = Instant::now();
-    let mut results = std::fs::File::create(out.join(format!("points-{workload}-{fs}.txt"))).expect("results file");
+    let mut results = std::fs::File::create(out.join(format!("points-{workload}-{fs}.txt")))
+        .expect("results file");
     for &p in &points {
         let (ok, o) = run(Command::new(&tool).args([
             "--log",
@@ -858,7 +930,9 @@ fn replay(workload: &str, log: &Path, dev: &str, cow: &str, mnt: &Path, fs: &str
         let marks: Vec<&str> = e[..p].iter().filter_map(|x| x.mark.as_deref()).collect();
         std::fs::write(&marks_file, marks.join("\n")).expect("write marks");
         let last_mark = marks.last().copied().unwrap_or("");
-        let (ok, o) = sh(&format!("dmsetup create {snap} --table '0 {sectors} snapshot {dev} {cow} N 8'"));
+        let (ok, o) = sh(&format!(
+            "dmsetup create {snap} --table '0 {sectors} snapshot {dev} {cow} N 8'"
+        ));
         if !ok {
             say(&format!("SNAPSHOT-ERROR entry={p} {o}"));
             std::process::exit(5);
@@ -866,7 +940,12 @@ fn replay(workload: &str, log: &Path, dev: &str, cow: &str, mnt: &Path, fs: &str
         let (mounted, mo) = sh(&format!("mount {snapdev} {}", mnt.display()));
         let line = if mounted {
             let mut c = Command::new(&me);
-            c.args(["check", workload, &mnt.join("a.dendro").to_string_lossy(), &marks_file.to_string_lossy()]);
+            c.args([
+                "check",
+                workload,
+                &mnt.join("a.dendro").to_string_lossy(),
+                &marks_file.to_string_lossy(),
+            ]);
             if let Some(r) = reference {
                 c.arg(r);
             }
@@ -883,7 +962,10 @@ fn replay(workload: &str, log: &Path, dev: &str, cow: &str, mnt: &Path, fs: &str
             }
             line
         } else {
-            format!("CHECK ok=false mount_failed=[{}]", mo.trim().replace('\n', " | "))
+            format!(
+                "CHECK ok=false mount_failed=[{}]",
+                mo.trim().replace('\n', " | ")
+            )
         };
         let fsck = if fs == "xfs" {
             format!("xfs_repair -n {snapdev}")
@@ -940,7 +1022,10 @@ fn main() {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match a.as_slice() {
         ["workload", name, path] => workload(name, Path::new(path)),
-        ["fingerprint", path] => match Archive::open(Path::new(path)).map_err(|e| e.to_string()).and_then(|db| fingerprint(&db)) {
+        ["fingerprint", path] => match Archive::open(Path::new(path))
+            .map_err(|e| e.to_string())
+            .and_then(|db| fingerprint(&db))
+        {
             Ok(fp) => say(&fp),
             Err(e) => {
                 eprintln!("fingerprint: {e}");
@@ -948,14 +1033,33 @@ fn main() {
             }
         },
         ["check", w, path, marks] => check(w, Path::new(path), Path::new(marks), None),
-        ["check", w, path, marks, reference] => check(w, Path::new(path), Path::new(marks), Some(Path::new(reference))),
+        ["check", w, path, marks, reference] => check(
+            w,
+            Path::new(path),
+            Path::new(marks),
+            Some(Path::new(reference)),
+        ),
         ["entries", log] => entries(Path::new(log)),
-        ["replay", w, log, dev, cow, mnt, fs, out] => {
-            replay(w, Path::new(log), dev, cow, Path::new(mnt), fs, &PathBuf::from(out), None)
-        }
-        ["replay", w, log, dev, cow, mnt, fs, out, reference] => {
-            replay(w, Path::new(log), dev, cow, Path::new(mnt), fs, &PathBuf::from(out), Some(reference))
-        }
+        ["replay", w, log, dev, cow, mnt, fs, out] => replay(
+            w,
+            Path::new(log),
+            dev,
+            cow,
+            Path::new(mnt),
+            fs,
+            &PathBuf::from(out),
+            None,
+        ),
+        ["replay", w, log, dev, cow, mnt, fs, out, reference] => replay(
+            w,
+            Path::new(log),
+            dev,
+            cow,
+            Path::new(mnt),
+            fs,
+            &PathBuf::from(out),
+            Some(reference),
+        ),
         _ => {
             eprintln!("usage: see the comment at the top of src/main.rs");
             std::process::exit(2);
