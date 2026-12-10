@@ -4090,3 +4090,116 @@ fn an_open_takes_a_log_whose_next_record_was_written_during_it() {
         drop(w);
     }
 }
+
+/// The file `before` until the `swap_at`-th read that overlaps `at`, and
+/// `after` from that read on: a writer that replaced the record at `at`
+/// while an open was reading.
+struct Swap<'a> {
+    before: &'a [u8],
+    after: &'a [u8],
+    at: u64,
+    reads_left: std::cell::Cell<u32>,
+}
+
+impl Swap<'_> {
+    fn now(&self) -> &[u8] {
+        if self.reads_left.get() == 0 {
+            self.after
+        } else {
+            self.before
+        }
+    }
+}
+
+impl super::io::ReadAt for Swap<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        Ok(self.now().len() as u64)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        let n = self.reads_left.get();
+        if n > 0 && offset <= self.at && self.at < offset + buf.len() as u64 {
+            self.reads_left.set(n - 1);
+        }
+        self.now().read_exact_at(buf, offset)
+    }
+}
+
+// §4.2: a writer appends an `Index`, its sync fails, it truncates the
+// index away and writes a sync marker (a `Commit` with no operations) at
+// the same offset with the same number. An open whose walk framed the
+// index and whose build frames the marker restarts and reads the marker's
+// log; an open that read the record only before the swap, or only after
+// it, reads that file's log. Each `swap_at` puts the replacement before a different read of the
+// record's offset, so one of them falls between the walk and the build.
+//
+// Mutations checked by hand. `build` comparing only the record number of
+// the frame it re-reads with the walk's, and taking a `chain[0]` that does
+// not decode as an `Index` as unreachable (the code before this test),
+// panics at "chain[0] is an index record". Either change alone passes:
+// comparing number and kind with the `unreachable!` kept, or comparing
+// only the number with the restart in place of the `unreachable!`.
+#[test]
+fn an_open_restarts_when_a_marker_replaces_the_index_it_walked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, ends_at_log()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1, 2]),
+    ])
+    .unwrap();
+    let at = w.end();
+    let held = w.catalog().clone();
+    w.write_index().unwrap();
+    let mut with_index = std::fs::read(&path).unwrap();
+    with_index.truncate(w.end() as usize);
+    drop(w);
+
+    let index = records(&with_index).pop().unwrap();
+    assert_eq!(index.offset, at);
+    assert_eq!(index.head.kind, Kind::Index as u8);
+    let (meta, body) = super::ops::encode_commit::<Vec<u8>>(&[]);
+    let mut with_marker = with_index[..at as usize].to_vec();
+    with_marker.extend(encode(
+        Kind::Commit as u8,
+        index.head.number,
+        index.head.index_offset,
+        &meta,
+        &body,
+    ));
+    assert_eq!(open(&with_marker[..], "marker").unwrap().catalog, held);
+
+    let mut restarted = 0;
+    for swap_at in 1..=8 {
+        let racing = Swap {
+            before: &with_index,
+            after: &with_marker,
+            at,
+            reads_left: std::cell::Cell::new(swap_at),
+        };
+        let (opened, counts) = log::open_counting(&racing, "racing");
+        let opened = opened.unwrap();
+        if counts.restarts > 0 {
+            restarted += 1;
+            assert_eq!(
+                opened.end,
+                with_marker.len() as u64,
+                "swap at read {swap_at}"
+            );
+        }
+        assert_eq!(opened.catalog, held, "swap at read {swap_at}");
+        // A swap after the build reads the index's log, the file's log
+        // when the open read it.
+        assert!(
+            [with_index.len(), with_marker.len()].contains(&(opened.end as usize)),
+            "swap at read {swap_at}: end {}",
+            opened.end
+        );
+    }
+    assert!(restarted > 0, "no swap fell between the walk and the build");
+}

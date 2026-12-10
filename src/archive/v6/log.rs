@@ -470,7 +470,7 @@ const BUDGET_CONST: u64 = 1 << 20;
 
 /// What one attempt learned about a record that checks: enough to walk the
 /// log without keeping its meta.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Info {
     offset: u64,
     end: u64,
@@ -480,6 +480,16 @@ struct Info {
 }
 
 impl Info {
+    fn of(f: &Framed) -> Info {
+        Info {
+            offset: f.offset,
+            end: f.end(),
+            number: f.head.number,
+            kind: f.head.kind,
+            index_offset: f.head.index_offset,
+        }
+    }
+
     /// The index a record names: itself for an index record (§4.2 step 3).
     fn anchor(&self) -> u64 {
         if self.kind == Kind::Index as u8 {
@@ -605,13 +615,7 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
             return Ok(*known);
         }
         let info = match self.framed(at)? {
-            Some(f) => Some(Info {
-                offset: f.offset,
-                end: f.end(),
-                number: f.head.number,
-                kind: f.head.kind,
-                index_offset: f.head.index_offset,
-            }),
+            Some(f) => Some(Info::of(&f)),
             None => None,
         };
         self.frames.insert(at, info);
@@ -1185,8 +1189,11 @@ fn build<R: ReadAt + ?Sized>(
     let mut decoded = Vec::with_capacity(chain.len());
     for (i, info) in chain.iter().enumerate() {
         let f = match s.framed(info.offset)? {
-            Some(f) if f.head.number == info.number => f,
-            // The bytes changed since the walk read them.
+            Some(f) if Info::of(&f) == *info => f,
+            // The bytes changed since the walk read them. A writer whose
+            // append failed truncates it away and writes its next record at
+            // the same offset with the same number, which can be another
+            // kind: a sync marker where an `Index` was.
             _ => return Err(restart(info.offset)),
         };
         match decode(&f) {
@@ -1210,8 +1217,10 @@ fn build<R: ReadAt + ?Sized>(
         }
     }
     let mut decoded = decoded.into_iter();
-    let (Decoded::Index(index), index_skipped) = decoded.next().expect("holds the index") else {
-        unreachable!("chain[0] is an index record");
+    // `chain[0]` is the walk's index, and the frame read above matched its
+    // kind, so this holds an `Index`. Restart rather than panic if not.
+    let Some((Decoded::Index(index), index_skipped)) = decoded.next() else {
+        return Err(restart(chain[0].offset));
     };
     let index_rec = &records[0];
     let mut catalog = index.catalog.clone();
