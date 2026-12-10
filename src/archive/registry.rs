@@ -145,7 +145,7 @@ pub(crate) struct Counted {
     #[cfg(unix)]
     key: Option<table::Key>,
     /// For [`super::convert::hooks::Point::TransientDescriptor`].
-    #[cfg(all(unix, feature = "test-support"))]
+    #[cfg(all(unix, feature = "test-support", feature = "read-v5"))]
     path: std::path::PathBuf,
 }
 
@@ -339,7 +339,7 @@ impl Counted {
             }
             let _transient = Transient(key);
             let file = open()?;
-            #[cfg(feature = "test-support")]
+            #[cfg(all(feature = "test-support", feature = "read-v5"))]
             super::convert::hooks::reach(
                 super::convert::hooks::Point::TransientDescriptor,
                 &self.path,
@@ -391,7 +391,7 @@ pub(crate) fn enter_within(path: &Path, wait: Duration) -> Result<Counted> {
         let Some(key) = key_of(path) else {
             return Ok(Counted {
                 key: None,
-                #[cfg(feature = "test-support")]
+                #[cfg(all(feature = "test-support", feature = "read-v5"))]
                 path: path.to_path_buf(),
             });
         };
@@ -409,7 +409,7 @@ pub(crate) fn enter_within(path: &Path, wait: Duration) -> Result<Counted> {
         map.entry(key).or_default().count += 1;
         Ok(Counted {
             key: Some(key),
-            #[cfg(feature = "test-support")]
+            #[cfg(all(feature = "test-support", feature = "read-v5"))]
             path: path.to_path_buf(),
         })
     }
