@@ -67,12 +67,17 @@ fn a_record_a_killed_writer_left_unsynced_survives_a_power_loss_after_a_synced_r
     }));
     assert!(w.insert_wal_rows(id, &[row(2)]).is_err());
     drop(w);
+    // The open's release of preallocation (a grow by one byte and a shrink)
+    // may have left a rewrite of the last block pending before the commit.
     let pending = fs.pending_writes("a.dendro");
-    assert_eq!(pending.len(), 1, "{pending:?}");
-    assert_eq!(pending[0].0, before, "the commit was written at the end");
+    let &(off, len) = pending.last().expect("the commit's write");
+    assert_eq!(
+        off, before,
+        "the commit was written at the end: {pending:?}"
+    );
     assert_eq!(
         fs.len_of("a.dendro").unwrap(),
-        pending[0].0 + pending[0].1,
+        off + len,
         "no zeros after the commit"
     );
 

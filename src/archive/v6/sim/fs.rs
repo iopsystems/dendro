@@ -1255,7 +1255,8 @@ impl SimFile {
             st.stats.eio += 1;
             // Writeback marks the pages it failed to write clean and does
             // not retry them: a later sync does not make those writes
-            // durable unless they are written again. The page cache keeps
+            // durable unless they are written again (or a shrinking
+            // `set_len` dirties their block again). The page cache keeps
             // their bytes, so reads still see them. Metadata stays pending.
             let node = st.inodes.get_mut(&ino).expect("open inode");
             let before = node.pending.len();
@@ -1310,6 +1311,24 @@ impl SimFile {
         node.cur.set_len(len);
         let after = node.cur.allocated();
         node.pending.push(Pend::SetLen(len));
+        // A shrink to inside an allocated block zeroes the rest of that
+        // block in the page cache and marks the block dirty (ext4's
+        // `ext4_block_truncate_page`, xfs's `xfs_truncate_page`): the next
+        // writeback writes the whole block again, its bytes before the new
+        // end included, even ones a failed sync dropped.
+        if len < old && !len.is_multiple_of(BS) {
+            let b = len / BS;
+            if node.cur.blocks.contains_key(&b) {
+                let mut buf = vec![0u8; (len - b * BS) as usize];
+                node.cur.read(&mut buf, b * BS);
+                node.pending.push(Pend::Write {
+                    off: b * BS,
+                    data: WData::Bytes(buf.into()),
+                    grew: false,
+                    alloc: false,
+                });
+            }
+        }
         if let Some(free) = st.capacity.as_mut() {
             *free += before.saturating_sub(after);
         }
