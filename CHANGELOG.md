@@ -106,11 +106,14 @@ prerelease, but does not publish to crates.io.
   conversion now keeps the first source with that uuid under it and gives
   each later one a fresh uuid, with the repeated uuid as its `origin` (or
   the `origin` it already had), so each source keeps the identity
-  `SourceRow::identity` gave it in the file. Every row of each converts. A
-  conversion that writes no file (`Archive::open`, `Archive::open_bytes`)
-  mints the fresh uuid again each time it runs, as it does for a source
-  with no uuid; the in-place conversion fixes it once. 0.9.0-alpha.1 and
-  0.9.0-alpha.2 have it.
+  `SourceRow::identity` gave it in the file. Every row of every source
+  converts. A conversion that leaves the v5 file in place
+  (`Archive::open`, `Archive::open_converting_in`, `Archive::open_bytes`)
+  mints that uuid again each time it converts, as it does for a source
+  with no uuid; within one process `Archive::open` reuses its copy while
+  the file is unchanged. The in-place conversion writes the uuid to the
+  file, so later opens read the same one. 0.9.0-alpha.1 and 0.9.0-alpha.2
+  have it.
 
 ## [0.9.0-alpha.2] - 2026-12-09
 

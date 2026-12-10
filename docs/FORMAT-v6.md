@@ -2198,10 +2198,14 @@ which §15 case (m) tests:
   the `origin` it already had, as `rewrite::copy_sources_into_as_copies`
   keeps a copy under a fresh uuid. So every source keeps the identity it
   had in the file (`SourceRow::identity`: its `origin` when set, else its
-  `uuid`). The fresh uuid is minted at each conversion, so a conversion
-  that writes no file (`Archive::open`, `Archive::open_bytes`) gives it a
-  different uuid each time it runs, as for a `NULL` uuid; the in-place
-  conversion fixes it once. It carries every segment in `seq` order with its caller
+  `uuid`). The fresh uuid is minted at each conversion. A conversion that
+  leaves the v4 or v5 file in place (`Archive::open`,
+  `Archive::open_converting_in`, `Archive::open_bytes`) mints it again
+  each time it converts, as for a `NULL` uuid; within one process
+  `Archive::open` reuses its copy while the file is unchanged, and on
+  wasm32 without `wasm-js` the sequence repeats per run (§12.4). The
+  in-place conversion writes the uuid to the file, so later opens read the
+  same one. It carries every segment in `seq` order with its caller
   index (v4's `caller_index` column or v5's `segment_indexes`); live WAL rows
   only, by v5's predicate, so covered rows from before 0.8.0 are left behind;
   clock observations; caller rows in `(ts, rowid)` order; bounds; documents
