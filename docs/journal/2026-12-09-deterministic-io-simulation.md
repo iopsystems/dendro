@@ -169,11 +169,12 @@ open (on another thread) between a writer's failed sync and its truncate.
 Each finding fails on 4fb9615's code; none is fixed here. Seeds are for
 `run-seeds.sh` (or the test binary's `seeds_from_env`) with the variables
 named; "random" is the default profile and "punch" is `SIM_PUNCH=1`;
-"in-order" is `SIM_IN_ORDER=1`. Every seed cited in this section and in
-the long-run table was rerun at commit SEEDCHECK_COMMIT and failed with the
-class given. Seeds recorded before a7a1b32 (which changed the choice
-stream) and before this entry's second round (which changed the crash
-model) do not reproduce and are not cited.
+"in-order" is `SIM_IN_ORDER=1`. Every seed cited in this section, in the
+long-run table and in the mutation table was rerun at commit 8e1e3cc
+(whose library and simulation are as at 39f38f5) and failed with the
+class given. Seeds recorded before a7a1b32, which changed the choice
+stream, and before this entry's second round, which changed the crash
+model, do not reproduce and are not cited.
 
 1. **A sync marker lost before a whole commit is reported as damage.**
    Commit A is synced and acknowledged; its sync marker (64 bytes) is
@@ -340,7 +341,8 @@ passing runs: lengths decreased within a writer handle's life 2213 times
 (in every passing run) and at a writer's open in 258 runs; the length
 returned to a value a reader read before a punch 89 times, in 70 runs.
 Reads by a handle opened before a return and made after it: 428 current,
-1 stale (seed 124, not traced), 18 `Evicted`, 0 `Corrupt`, 9 I/O errors.
+1 stale (seed 124, not traced), 18 `Evicted`, 0 `Corrupt`, 9 I/O
+errors.
 No reader was given a state outside the tree after a return. In the random
 profile the counter stayed 0.
 
@@ -360,7 +362,7 @@ directed test that main passes and the mutation fails, run with
 
 | Mutation | What it changes | Caught by |
 | --- | --- | --- |
-| `no-rebase-dir-sync` | no directory sync after a rebase's rename (§10.6) | the sweep: random profile, adversarial seed 14, "the writer could not open the archive in 30 tries" (first round's model) |
+| `no-rebase-dir-sync` | no directory sync after a rebase's rename (§10.6) | the sweep (random profile, in-order, `SIM_LAX=1`, adversarial): seed 14, "the writer could not open the archive in 30 tries"; seed 15, the file a dead writer left holds state 3, not the acknowledged state 4. Main passes both; of seeds 0..602, main fails one (488, finding 7) and the mutation 38 |
 | `no-open-sync` | the writer's open does not sync a last record a killed writer left unsynced (§2.4) | `sim::directed::a_record_a_killed_writer_left_unsynced_survives_a_power_loss_after_a_synced_read`: a writer killed in its first commit after opening a closed file, before any zeros; the next writer's open; a synced read before its first commit's sync takes the record as synced; a power loss loses it |
 | `written-after-any-number` | `written_after` takes a record of any number | `sim::directed::an_open_restarts_when_a_failed_record_was_overwritten_by_two` (a writer's failed commit truncated and overwritten by a commit and its marker; `log::open` returns the log ending at the failed record), and `v6::tests::an_open_takes_a_log_whose_next_record_was_written_during_it` (a constructed image) |
 | `no-step6-restart` | §4.2 step 6 never restarts | `v6::tests::a_reader_racing_a_punch_of_every_record_below_its_length_restarts`, `a_reader_racing_a_punch_that_keeps_the_first_head_restarts`, `a_log_ending_early_during_every_attempt_on_a_changing_file_is_evicted`, `an_open_takes_a_log_whose_next_record_was_written_during_it` |
