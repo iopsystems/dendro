@@ -173,9 +173,23 @@ fn inode(path: &Path) -> u64 {
 // ---------------------------------------------------------------- workloads
 
 /// Queue tick `ts`, `sync`, and mark `A<ts>` if the sync returned `Ok`.
+/// The `control` workload sets `early`: it marks `A<ts>` before the sync,
+/// claiming a tick as acknowledged before it is durable, so the check must
+/// fail at some point between the mark and the sync's flush.
 fn commit(w: &mut SourceWriter, ts: i64) {
+    commit_with(w, ts, false)
+}
+
+fn commit_with(w: &mut SourceWriter, ts: i64, early: bool) {
     if let Err(e) = w.wal(tick(ts)) {
         say(&format!("X {ts} wal {e}"));
+        return;
+    }
+    if early {
+        mark(&format!("A{ts}"));
+        if let Err(e) = w.sync() {
+            say(&format!("X {ts} sync {e}"));
+        }
         return;
     }
     match w.sync() {
@@ -210,6 +224,15 @@ fn workload(name: &str, path: &Path) {
             let (archive, mut w) = create(path);
             for ts in 1..=ticks {
                 commit(&mut w, ts);
+            }
+            finish(archive, w, ticks);
+        }
+        // The positive control: `append` with each tick's mark written
+        // before its sync.
+        "control" => {
+            let (archive, mut w) = create(path);
+            for ts in 1..=ticks {
+                commit_with(&mut w, ts, true);
             }
             finish(archive, w, ticks);
         }
@@ -745,7 +768,8 @@ fn sh(cmd: &str) -> (bool, String) {
 ///
 /// Points: every flush or FUA entry after the mark `start`, the last entry,
 /// and `CR_SAMPLE` (default 100) entries drawn from the other entries after
-/// `start` with seed `CR_SEED` (default 1). When the flush and FUA entries
+/// `start` with seed `CR_SEED` (default 1); with `CR_SAMPLE=all`, every
+/// entry after `start`. When the flush and FUA entries
 /// number more than `CR_MAX_POINTS` (default 5000), that many of them are
 /// drawn instead, and the line `PLAN` says so.
 ///
@@ -758,7 +782,10 @@ fn sh(cmd: &str) -> (bool, String) {
 #[allow(clippy::too_many_arguments)]
 fn replay(workload: &str, log: &Path, dev: &str, cow: &str, mnt: &Path, fs: &str, out: &Path, reference: Option<&str>) {
     let tool = std::env::var("REPLAY_LOG").unwrap_or_else(|_| "replay-log".to_string());
-    let sample = env_i64("CR_SAMPLE", 100) as usize;
+    let sample = match std::env::var("CR_SAMPLE").as_deref() {
+        Ok("all") => usize::MAX,
+        _ => env_i64("CR_SAMPLE", 100) as usize,
+    };
     let max_points = env_i64("CR_MAX_POINTS", 5000) as usize;
     let mut rng = Lcg(env_i64("CR_SEED", 1) as u64);
     let e = read_log(log);
@@ -783,7 +810,9 @@ fn replay(workload: &str, log: &Path, dev: &str, cow: &str, mnt: &Path, fs: &str
         .filter(|&i| e[i].flags & (LOG_FLUSH | LOG_FUA | LOG_MARK) == 0)
         .collect();
     let mut extra = BTreeSet::new();
-    if !others.is_empty() {
+    if sample >= others.len() {
+        extra.extend(others.iter().copied());
+    } else if !others.is_empty() {
         while extra.len() < sample.min(others.len()) {
             extra.insert(others[rng.next() as usize % others.len()]);
         }

@@ -7,9 +7,9 @@ name = "dendro-crash-replay-{LABEL}"
 [params]
 SRC = "cr-src.tgz"
 LABEL = "main"
-WORKLOADS = "append evict rebase kill convert"
-TICKS = "200"
-SAMPLE = "100"
+WORKLOADS = "control append evict rebase kill convert"
+TICKS = "300"
+SAMPLE = "all"
 XFSTESTS = "71641219a506ac62bfa231592394265ca812670e"
 
 [[jobs]]

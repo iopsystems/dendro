@@ -3,7 +3,7 @@
 #   run.sh <fs> <bin dir> <out dir> [workloads]
 # <fs> is ext4 or xfs. <bin dir> holds replayprobe, replay-log and, for the
 # convert workload, old-format-helper. Workloads default to
-# "append evict rebase kill convert".
+# "control append evict rebase kill convert".
 #
 # Per workload: a fresh 1 GiB loop device under a dm-log-writes target whose
 # log is a second loop device; mkfs (default options) and mount (default
@@ -14,7 +14,7 @@
 # SystemsLab hosts is a tmpfs.
 set -u
 FS=$1 BIN=$2 OUT=$3
-WORKLOADS=${4:-"append evict rebase kill convert"}
+WORKLOADS=${4:-"control append evict rebase kill convert"}
 W=/var/tmp/crash-replay
 REC=/mnt/cr-rec CHK=/mnt/cr-chk
 mkdir -p "$OUT" "$W" $REC $CHK
@@ -60,7 +60,7 @@ for WL in $WORKLOADS; do
     # The v5 input, written by dendro 0.8.3 before the `start` mark, and its
     # reference fingerprint, read from a copy off the recorded device.
     "$BIN/old-format-helper" 083 create $REC/a.dendro --streams 4 >> "$SIDE" 2>&1 \
-      && "$BIN/old-format-helper" 083 write $REC/a.dendro --ticks 300 --seal-every 50 > /dev/null 2>> "$SIDE" \
+      && "$BIN/old-format-helper" 083 write $REC/a.dendro --ticks 320 --seal-every 50 > /dev/null 2>> "$SIDE" \
       || { echo "V5 INPUT FAILED"; cat "$SIDE"; teardown; continue; }
     mkdir -p "$W/ref" && cp -a $REC/a.dendro* "$W/ref/"
     ls -l $REC | tee -a "$SIDE"
