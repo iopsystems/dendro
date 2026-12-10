@@ -49,13 +49,15 @@ docs/journal/2026-12-09-crash-replay/submit.sh <commit> [label]
 
 - Recording: the device-mapper target `log-writes` sits between the
   filesystem and a 1 GiB loop device and logs every write, flush, FUA and
-  discard in order to a second loop device. The workload inserts a mark in
+  discard to a second loop device. The workload inserts a mark in
   the log (`dmsetup message ... mark`) after each call returns: `A<ts>`
   after a tick's `sync`, `e<cutoff>` before an `evict_before` and
   `E<cutoff>` after it and its sync, `F`/`J` after finalize and join, `C`
-  after a conversion. A mark is logged after every write that had completed
-  when it was sent, so the marks before an entry are the calls that had
-  returned by then. The workload's stdout, a copy of the marks, goes to a
+  after a conversion. dm-log-writes logs entries in completion order. A
+  plain write is logged only when the next flush completes, a FUA write
+  when it completes, and a mark when it is sent (`drivers/md/dm-log-writes.c`
+  in v6.12). So the marks before an entry include every call that returned
+  after a flush. The workload's stdout, a copy of the marks, goes to a
   file off the recorded device.
 - Replay: xfstests' `replay-log` (built from `src/log-writes/` at
   71641219a506) replays the log in order onto a third loop device. At each
@@ -66,8 +68,11 @@ docs/journal/2026-12-09-crash-replay/submit.sh <commit> [label]
   every row read again. After unmounting, `e2fsck -fn` or `xfs_repair -n`
   runs on the snapshot.
 - Points: every entry after the mark `start` (written after mkfs, mount and
-  any setup), except marks. That is every flush and FUA entry and every
-  write between them; nothing was sampled.
+  any setup) that is not a mark, plus the log's last entry, the mark
+  `unmounted` (`replayprobe/src/main.rs`, `points.insert(e.len() - 1)`).
+  That is every flush and FUA entry and every write between them; nothing
+  was sampled. For example, `append` on ext4 at ef65025 is 630 flush or FUA
+  points, 1,242 other writes and the last entry: 1,873.
 - Workloads (README, "Workloads"): `append` (300 ticks of four 1,925-byte
   rows, a `sync` after each, finalize, join); `evict` (sealing every 40,
   evicting all but the newest 50 every 100 ticks); `rebase` (the rebase
@@ -121,7 +126,7 @@ below come from the second full runs and the final control runs.
 ### Measured
 
 Points checked and points that failed, one run each (every entry after
-`start` except marks). "fsck" is the count of points where `e2fsck -fn` or
+`start` that is not a mark, plus the last entry). "fsck" is the count of points where `e2fsck -fn` or
 `xfs_repair -n` exited non-zero.
 
 | Workload | ext4, ef65025 | xfs, ef65025 | ext4, 1913b60 | xfs, 1913b60 |
@@ -196,7 +201,9 @@ Other measurements, all from the second full runs:
   on 1913b60, because the tick's write and flush were often logged before
   the mark (experiment 01a25d5a-6980...).
 - The FORMAT-v6 assumptions this covers on Linux, for these kernels and
-  options: what `fdatasync` and `fsync` persist (`append`, `kill`); the
+  options, within the crash states the harness reaches (Limits): what
+  `fdatasync` and `fsync` persist when every write up to a cut reaches the
+  device whole (`append`, `kill`); the
   overwrite of written zeros (1913b60); punch and `Index` ordering
   (`evict`); rename onto the path and the directory sync, while writing and
   at close (`rebase`); the open's recovery of a killed writer's tail
@@ -205,8 +212,9 @@ Other measurements, all from the second full runs:
 
 ## Findings
 
-None in dendro. No point on either commit or filesystem failed a check
-other than the positive control's.
+None in dendro within the crash states this harness reaches (Limits). No
+point on any commit or filesystem failed a check other than the positive
+controls'.
 
 ### Harness defects, found and fixed during the work
 
@@ -220,7 +228,8 @@ other than the positive control's.
    the pending cutoff. Fixed in c83676e: the workload marks `e<cutoff>`
    before the call, and the cutoff applies from that mark.
 2. The control as first written (mark after `wal`, before `sync`) failed
-   everywhere on ef65025 but almost nowhere on the zeros branch, because the
+   at 1,503 of 4,282 points on ext4 and 901 of 2,145 on xfs on ef65025 in
+   the c83676e run, but almost nowhere on the zeros branch, because the
    writer commits a tick on receipt (Inferred, above). Moved to mark before
    `wal` with a side-file fsync in between, in 4fb4ef5; it then failed at
    901 to 3,919 points per run on both commits.
@@ -231,15 +240,40 @@ other than the positive control's.
 
 ## Limits
 
-- A point is a prefix of the block log: every write before it reached the
-  device and none after. A device that reorders or drops writes between
-  flushes is not modelled.
+- What the harness reaches. A point is a prefix of the log, cut between
+  whole entries. At a point every logged entry up to the cut has reached
+  the device and none after it. Because of the logging order (Method),
+  plain writes within one flush persist as a prefix in completion order,
+  and FUA writes persist when they complete. Filesystem recovery runs on
+  mount.
+- What it does not reach:
+  - a write torn inside one bio, at sector or 4 KiB granularity:
+    dm-log-writes logs each bio whole;
+  - a subset of one flush's writes that is not a prefix in completion
+    order;
+  - a device that drops a flush or acknowledges a write it has not
+    persisted;
+  - a kill in the middle of a write.
+- On 1913b60 a tick's commit and the previous tick's sync marker
+  (FORMAT-v6, "Synced records") go out in one write. Measured: one write
+  entry per tick (entries 742 and 743 on ext4, 604 and 605 on xfs, between
+  `A150` and `A151` in `append`). Inferred from the format: the marker has
+  no sync of its own and the next commit follows it in the file, so the
+  one write carries both. So a power loss that keeps a tick's commit and
+  loses the sync marker before it cannot occur in this harness. The
+  project's simulation and TLA+ model both found that power loss; this
+  harness does not test it.
+- A record torn across bios was not observed. Whether any point cut a
+  record between two of its bios was not measured, because the log's entry
+  sizes were not recorded.
+- The positive control exercises one detection path. It plants the error
+  in the marks, not in dendro, and every failing point reports either
+  acknowledged rows missing (4 of them, one tick in four streams) or no
+  streams yet, at the first tick. The second control (CONTROL2) breaks
+  dendro itself.
 - One kernel, one host class, default mkfs and mount options, buffered
   loop devices. One run per workload, commit and filesystem; the results
   are counts of points in one recording, not rates across recordings.
-- Whether any point cut a record between two of its bios, leaving a torn
-  record for the open to truncate, was not measured; the log's entry sizes
-  were not recorded.
 - `kill`'s first process died 20 ms after queuing its last ticks, and all
   five were written by then; a kill during a record's write is covered only
   by the prefix points, not by the kill itself.
