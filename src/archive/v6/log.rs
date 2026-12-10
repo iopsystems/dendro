@@ -236,11 +236,13 @@ fn read_err(what: &str, e: std::io::Error) -> Attempt {
 enum Attempt {
     /// Start again from the end (§4.2 steps 4 and 5): a candidate was set
     /// aside and none landed, a record of the log after its end was set
-    /// aside, or a record the forward read or `LiveRecords` names does not
-    /// check. The file may have changed under the open, or a record may be
-    /// damaged in a file that does not change. Carries the file's length
-    /// and the candidate's offset, which open compares between attempts,
-    /// and the offset of the record that does not check when there is one.
+    /// aside, a record `LiveRecords` names does not check, or a record the
+    /// forward read named differs when `build` reads it again. The file may
+    /// have changed under the open, or a record may be damaged in a file
+    /// that does not change. Carries the file's length and the candidate's
+    /// offset, which open compares between attempts, and the offset of the
+    /// record `LiveRecords` names or of the record at the end of the log,
+    /// when the restart is on one that does not check.
     Restart {
         len: u64,
         last: u64,
@@ -430,9 +432,8 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
 }
 
 /// The `Corrupt` of an open that restarted on the record at `at` not
-/// checking: a record the forward read reached, the record after the end of
-/// the log that a later record of the log follows, or one `LiveRecords`
-/// lists.
+/// checking: the record after the end of the log that a later record of
+/// the log follows, or one `LiveRecords` lists.
 fn damaged_record(what: &str, at: u64) -> Error {
     corrupt(
         what,
@@ -470,7 +471,7 @@ const BUDGET_CONST: u64 = 1 << 20;
 
 /// What one attempt learned about a record that checks: enough to walk the
 /// log without keeping its meta.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Info {
     offset: u64,
     end: u64,
@@ -480,6 +481,16 @@ struct Info {
 }
 
 impl Info {
+    fn of(f: &Framed) -> Info {
+        Info {
+            offset: f.offset,
+            end: f.end(),
+            number: f.head.number,
+            kind: f.head.kind,
+            index_offset: f.head.index_offset,
+        }
+    }
+
     /// The index a record names: itself for an index record (§4.2 step 3).
     fn anchor(&self) -> u64 {
         if self.kind == Kind::Index as u8 {
@@ -604,16 +615,7 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
         if let Some(known) = self.frames.get(&at) {
             return Ok(*known);
         }
-        let info = match self.framed(at)? {
-            Some(f) => Some(Info {
-                offset: f.offset,
-                end: f.end(),
-                number: f.head.number,
-                kind: f.head.kind,
-                index_offset: f.head.index_offset,
-            }),
-            None => None,
-        };
+        let info = self.framed(at)?.map(|f| Info::of(&f));
         self.frames.insert(at, info);
         Ok(info)
     }
@@ -1176,18 +1178,22 @@ fn build<R: ReadAt + ?Sized>(
 ) -> std::result::Result<Opened, Attempt> {
     let what = s.what;
     let len = s.len;
-    let restart = |damaged: u64| Attempt::Restart {
-        len,
-        last: chain.last().expect("holds the index").offset,
-        damaged: Some(damaged),
-    };
+    let last = chain.last().expect("holds the index").offset;
+    let restart = |damaged: Option<u64>| Attempt::Restart { len, last, damaged };
     let mut records = Vec::with_capacity(chain.len());
     let mut decoded = Vec::with_capacity(chain.len());
     for (i, info) in chain.iter().enumerate() {
         let f = match s.framed(info.offset)? {
-            Some(f) if f.head.number == info.number => f,
-            // The bytes changed since the walk read them.
-            _ => return Err(restart(info.offset)),
+            Some(f) if Info::of(&f) == *info => f,
+            // The walk framed this record in this attempt, reading the same
+            // length, so a frame that differs or no longer checks means a
+            // writer changed the bytes since. A writer whose append failed
+            // truncates it away and writes its next record at the same
+            // offset with the same number, which can be another kind (a
+            // sync marker where an `Index` was) or longer than the length
+            // this attempt read. The record is not damaged, so the restart
+            // names no offset.
+            _ => return Err(restart(None)),
         };
         match decode(&f) {
             Ok(d) => decoded.push(d),
@@ -1210,8 +1216,10 @@ fn build<R: ReadAt + ?Sized>(
         }
     }
     let mut decoded = decoded.into_iter();
-    let (Decoded::Index(index), index_skipped) = decoded.next().expect("holds the index") else {
-        unreachable!("chain[0] is an index record");
+    // `chain[0]` is the walk's index, and the frame read above matched its
+    // kind, so this holds an `Index`. Restart rather than panic if not.
+    let Some((Decoded::Index(index), index_skipped)) = decoded.next() else {
+        return Err(restart(None));
     };
     let index_rec = &records[0];
     let mut catalog = index.catalog.clone();
@@ -1219,7 +1227,7 @@ fn build<R: ReadAt + ?Sized>(
     if let Some(at) = rebuild_live(s, &index, &mut catalog, index_rec.offset)? {
         // A record the index lists no longer checks: punched after a newer
         // index was written (§10.3), or damaged. §4.2 step 4 starts again.
-        return Err(restart(at));
+        return Err(restart(Some(at)));
     }
     check_live(&index, &catalog).map_err(|m| corrupt(what, m.0))?;
 
