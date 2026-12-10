@@ -1,0 +1,196 @@
+# TLA+ model of the v6 writer and reader protocol
+
+`V6.tla` models the single-file log of `docs/FORMAT-v6.md`: one writer
+process and reader processes sharing one file, with crashes. TLC checks it
+over every interleaving of a small model. `Rebase.tla` models the rebase
+(§10.6) and its incremental form.
+
+The model's findings and the run results are in
+`docs/journal/2026-12-09-model-checking-the-v6-protocol.md`.
+
+## Running it
+
+TLC is in `tla2tools.jar` from the tlaplus GitHub releases, version 1.8.0
+("The Clarke"), SHA-256
+`28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b`. Keep it
+outside the repository:
+
+```
+mkdir -p ~/.cache/tla
+gh release download v1.8.0 -R tlaplus/tlaplus -p tla2tools.jar -D ~/.cache/tla
+shasum -a 256 ~/.cache/tla/tla2tools.jar
+```
+
+Java 11 or later runs it (checked with OpenJDK 26). From this directory:
+
+```
+./run.sh d16_asis.cfg        # one config; an optional second argument sets -workers
+./run.sh all                 # every config in expected.txt, one at a time
+```
+
+`run.sh` runs `java -XX:+UseParallelGC -Xmx24g -cp
+~/.cache/tla/tla2tools.jar tlc2.TLC -workers auto -config <cfg> V6.tla` (or
+`Rebase.tla` for `rebase*`), writes TLC's output to `out/<cfg>.log`, and
+writes a one-line summary per state of any counterexample to
+`out/<cfg>.trace` (`tools/trace.py`). `tools/gen.py` writes the V6 configs;
+edit it, not the `.cfg` files. Run times and state counts are in the
+table below and in the journal entry.
+
+## Configs
+
+`tools/gen.py` writes every V6 config from a base (N = 10 cells, MaxId = 6
+records, Chunk = 4, one reader, MaxOps = 1, no faults, no crashes) and the
+overrides below. `expected.txt` lists the result each config gives; the
+journal entry has state counts and run times.
+
+| config | what it adds to the base | expected |
+|---|---|---|
+| `main_asis`, `d16_asis` | the branch as it is | `NoCorrupt` (findings 1 and 2) |
+| `main_readers`, `d16_readers` | two readers, one keeping the synced view; sync markers | none found (not exhausted) |
+| `main_faults`, `d16_faults` | failed syncs and truncates; synced view; markers | `NoCorrupt` (finding 6) |
+| `main_crash`, `d16_crash` | one kill or power loss and one reopen; synced view; d16 two salts | none found (not exhausted) |
+| `main_crash_markers`, `d16_crash_markers` | the crash configs with sync markers | `WriterReopens` (finding 5) |
+| `d16_fullvolume` | full volume: the zero write and the grow fail | not run with `FixLenRepeat` |
+| `d16_fullvolume_faults` | full volume, failed syncs and truncates | `NoCorrupt` (finding 4) |
+| `d16_reopen` | one kill and one reopen, two salts | none found (not exhausted) |
+| `d16_close` | one kill and one reopen, markers, two operations per reader | none found (not exhausted) |
+| `f4_*` | the config named after the prefix, without `FixLenRepeat` | finding 4 |
+| `main_live`, `d16_live` | `OpsEnd` and `CloseEnds` under `FairSpec`, N = 8, MaxId = 4 | pass |
+| `mut_nostep6_*` | step 6 never restarts | `ViewsSound` |
+| `mut_nopunchheld_*` | the writer punches regardless of `punch_held` | `NoCorrupt` |
+| `mut_nonumbercheck_*` | `written_after` takes a record of any number | none found (see the journal) |
+| `rebase` | `Rebase.tla`: 4 seals, 2 other changes, 1 segment per step, 2 rebases | pass |
+| `rebase_mut_nodrop`, `rebase_mut_keyonly` | a step keeps stale copies; a step compares by seq only | `NeverAbandoned` |
+
+The configs that look past a finding turn on its switch: `FixSecondIndex`
+(finding 1), `FixNoIndexError` (finding 2), `FixCapped` (finding 3) and
+`FixLenRepeat` (finding 4, an oracle rather than a fix). None of them is
+in either branch.
+
+The configs marked "not exhausted" ran for 3 to 5 hours with 2 or 3
+workers each and were stopped with millions of states still queued; the
+journal entry gives the depth each reached. Running every config to the
+end, one at a time, would take more than a day.
+
+## What `V6.tla` models
+
+### The file
+
+`cells` is the file at the level of cells: a cell stands for a run of bytes
+the size of a small record or a filesystem block. A cell holds zeros or
+`<<id, part>>`, part `part` of record `id`. A record is 1 cell (head, meta
+and tail together: an Index, `Closed`, a sync marker, a small commit) or 3
+cells (head and meta, body, tail: a commit with a blob). Record ids are
+unique per write, so two records written at one offset with one number
+differ, as their CRCs would. `rec[id]` is what the record's bytes say:
+number, kind, `index_offset`, length, and for a commit the item it adds or
+the item it kills; for an Index the live items (its `LiveRecords`).
+
+A frame checks when the head cell and the tail cell hold the same record;
+the body is checked separately, as a blob is (§2.4). Cells past `len` read
+as end of file.
+
+`dcells` and `dlen` are what survives a power loss. A sync copies `cells`
+and `len` to them.
+
+### The writer
+
+One writer handle at a time, with these steps, each its own TLC action so
+readers interleave between them:
+
+- start an append (a commit that adds an item, 1 or 3 cells; a commit that
+  kills an item; an Index; `Closed`), after truncating a torn tail if the
+  last append failed (`truncate_tail`);
+- write the record one cell at a time (a reader sees any prefix, §2.4);
+- d16 only: `extend_past`, the zeros to the next multiple of `Chunk` plus
+  the handle's offset, or one cell past the largest length seen; for an
+  Index, `punch_held` is set when its bytes are written and cleared when
+  the length moves (§10.1);
+- sync: it returns, or (SyncFail) it fails and the writer truncates the
+  record and syncs, either of which may fail (TruncFail);
+- a sync marker, allocated and then written with no sync (§2.4);
+- punch one dead record (§10.2: before the newest durable Index, not in its
+  `LiveRecords`), keeping or not its first and last cell (the partial
+  blocks at a run's ends, §10.3); d16: not while `punch_held`;
+- close: Index unless the log ends with one, `Closed`, truncate to the
+  log when the file is longer, full sync (§4.4);
+- kill: the process stops, the file keeps every write;
+- power loss (PowerLoss): each cell written since the last sync keeps its
+  new or its old value, independently, and the length is the new or the
+  synced one; every process stops, readers included;
+- reopen (§8.1): §4.2 on the frozen file, truncate to the end of the log
+  if the file is longer, sync, rebuild the record table; d16: `punch_held`
+  unless the truncate moved the length, and if there is something to
+  punch, move the length first.
+
+The filesystem semantics assumed: writes become visible to readers at
+once and in cell order within one record; a sync makes every earlier write
+and length change durable; nothing is ordered between syncs (Linux page
+cache writeback, `fdatasync`); a punch and a truncate are visible at once
+and durable at the next sync. ExtendFail models a full volume: the zero
+write fails, and the growing `ftruncate` (or the punch of zeros then the
+grow) may move the length or not.
+
+### The readers
+
+Each reader runs operations: an open, then up to MaxOps refreshes or reads.
+The open follows `log.rs` (`open_counting`, `attempt`, `attempt_at`,
+`build`), each read its own step:
+
+1. read the length L (a capped open, the synced view's open over the file
+   cut at a held-back commit, reads its cap);
+2. read the chunk: every cell below L, in one step (`Search::word`'s 4 MiB
+   chunk; the model's files are smaller than a chunk);
+3. the backward search, step 3's index, the forward read (§4.2 steps 2 to
+   5) and the end-of-log rule are computed from the chunk and a cache of
+   frames (`Search::frames`); each frame not yet in the cache is read from
+   the file as it is now, one step per frame;
+4. `build`: frame every record of the chain again, check the last commit's
+   blob, frame the records the index lists in `LiveRecords` (one step);
+5. step 6: read the length again; if it moved, read the head at E
+   (`being_written`) and, d16, the whole record at E (`written_after`);
+6. the restart rules: "Errors and the length", the equal-error rule, the
+   repeated-damaged-record rule, three restarts then `Evicted` or `Corrupt`,
+   and short reads.
+
+A refresh follows `refresh_view` and `append_forward` (main and d16 differ
+in what a file that ends without a framing record means). A read picks an
+item of the view and reads its blob; on a mismatch it opens the file again
+(§12.3) and returns `Evicted` when that view no longer holds the item,
+`Corrupt` when it does and the bytes still do not match. Readers in `Pub`
+keep the synced view: `held_back` (main: the file is longer than the
+commit; d16: a non-zero cell follows it) and the capped open.
+
+### Invariants
+
+| name | the task's invariant | statement |
+|---|---|---|
+| `NoCorrupt` | 1, 4 | no reader operation returns `Corrupt` (the model has no damage, so any `Corrupt` is wrong); a read returns the record's bytes or `Evicted` by construction |
+| `ViewsSound` | 2 | every view an open takes, and every fresh open of a read, ends at the end and last record of a log the file had at some instant of the operation (the log an open of the frozen file finds); a synced view's last commit was covered by a sync that returned |
+| `WriterReopens` | 3 | a writer's open never refuses the file |
+| `Durable` | 3 | after a reopen, every item added by an acknowledged commit and not killed by one is in the catalog, and no item an acknowledged commit killed is (items touched by a failed commit are exempt, §2.4) |
+| `PunchSafe` | 4 | the writer never punches a record holding an item its catalog holds |
+| `QuietOpen` | 5 | an open or refresh during which the file did not change returns a view, not `Evicted`, `Corrupt` or a read error |
+| `ClosedIsLog` | 5 | d16: a closed file is exactly its log |
+| `OpsEnd`, `CloseEnds` | 5 | under `FairSpec` (`*_live` configs): every reader operation ends, and a close that starts ends closed or failed |
+
+### What is abstracted away
+
+- Bytes, CRCs and alignment: a record is 1 or 3 cells, a CRC is the
+  record's id. Record-shaped bytes inside a blob (a dendro file stored as
+  a blob, §4.2's residual cases) are not modelled, nor another file's
+  index copied into a blob, nor undecodable metas or unknown kinds.
+- One stream of items, no segments, sources, caller rows or documents. An
+  item is a commit that holds a live row; a kill is a commit that makes it
+  dead. `CarryRows` and the index cadence are not modelled: the writer
+  writes an Index whenever it likes.
+- Preallocation (`fallocate KEEP_SIZE`) and its release, including the
+  one-byte grow and cut at open.
+- The search budget (`OverBudget`) and the network-filesystem reopen.
+- Rebase and `Superseded` in `V6.tla`; `Rebase.tla` models them apart.
+- The chunk of the backward search is read in one step; on a file larger
+  than 4 MiB the real search reads chunks at different times.
+- `build`, `append_forward` and a refresh's checks each read in one step.
+- A failed write is not modelled apart from a failed sync.
+- Bounds: the file holds at most N cells, at most MaxId records are
+  written, and so on (the configs).

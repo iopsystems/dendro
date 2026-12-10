@@ -1,0 +1,35 @@
+# config                      result run.sh all expects ("pass" or the violated property)
+# Not run to the end (stopped with states queued, no violation found):
+# main_readers, d16_readers, main_crash, d16_crash, d16_reopen, d16_close,
+# mut_nonumbercheck_crash. Not run on the final spec: d16_fullvolume,
+# mut_nonumbercheck_faults (its base stops at finding 6, so it is expected
+# to stop there too). Their "pass" is the expectation, not a result.
+main_asis                     NoCorrupt
+d16_asis                      NoCorrupt
+main_readers                  pass
+d16_readers                   pass
+main_faults                   NoCorrupt
+d16_faults                    NoCorrupt
+main_crash                    pass
+d16_crash                     pass
+main_crash_markers            WriterReopens
+d16_crash_markers             WriterReopens
+d16_fullvolume                pass
+d16_fullvolume_faults         NoCorrupt
+d16_reopen                    pass
+d16_close                     pass
+mut_nostep6_main              ViewsSound
+mut_nostep6_d16               ViewsSound
+mut_nopunchheld_fullvolume    NoCorrupt
+mut_nopunchheld_reopen        NoCorrupt
+mut_nonumbercheck_faults      NoCorrupt
+mut_nonumbercheck_crash       pass
+rebase                        pass
+rebase_mut_nodrop             NeverAbandoned
+rebase_mut_keyonly            NeverAbandoned
+f4_main_faults                NoCorrupt
+f4_d16_faults                 ViewsSound
+f4_d16_reopen                 NoCorrupt
+f4_d16_close                  NoCorrupt
+main_live                     pass
+d16_live                      pass
