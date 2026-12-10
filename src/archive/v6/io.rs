@@ -4,6 +4,10 @@
 use std::fs::File;
 use std::io;
 
+/// The longest read [`ReadAt::read_vec_at`] allocates for without checking
+/// the source's length first. A shorter one costs no `fstat`.
+pub(crate) const CHECKED_READ: u64 = 1 << 20;
+
 /// A source of bytes read by offset.
 pub(crate) trait ReadAt {
     /// The source's length now. A live file grows between calls.
@@ -11,6 +15,25 @@ pub(crate) trait ReadAt {
     /// Fill `buf` from `offset`, or fail with `UnexpectedEof` when the
     /// source is shorter.
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
+
+    /// `len` bytes from `offset`, read as [`read_exact_at`](Self::read_exact_at)
+    /// reads them. A read longer than [`CHECKED_READ`] first checks that it
+    /// ends inside the source, so that a length read from a damaged file
+    /// cannot size an allocation larger than the source.
+    fn read_vec_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        if len as u64 > CHECKED_READ {
+            let source = self.len_now()?;
+            if offset
+                .checked_add(len as u64)
+                .is_none_or(|end| end > source)
+            {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        let mut buf = vec![0u8; len];
+        self.read_exact_at(&mut buf, offset)?;
+        Ok(buf)
+    }
     /// The first offset at or after `offset` that may hold data: past a
     /// punched hole where the source can say (`SEEK_DATA` on a file),
     /// `offset` itself otherwise.

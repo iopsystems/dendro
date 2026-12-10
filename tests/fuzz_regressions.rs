@@ -5,8 +5,38 @@
 // The archive, which the wire-only build (`--no-default-features`) leaves out.
 #![cfg(feature = "archive")]
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use dendro::archive::{Archive, Depth};
 use dendro::Error;
+
+/// The system allocator, recording the largest single allocation, so a
+/// test can check that a length read from a damaged file did not size one.
+struct Largest;
+
+static LARGEST: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Largest {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        LARGEST.fetch_max(layout.size(), Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        LARGEST.fetch_max(layout.size(), Ordering::Relaxed);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        LARGEST.fetch_max(new_size, Ordering::Relaxed);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Largest = Largest;
 
 /// The errors a reader may return for a damaged file.
 fn documented(e: &Error) -> bool {
@@ -110,5 +140,22 @@ fn an_empty_blob_past_the_end_reads_the_same_from_a_file_and_from_bytes() {
     assert!(
         matches!(from_file, Err(Error::Corrupt { .. })),
         "{from_file:?}"
+    );
+}
+
+/// A file of 3,863 bytes whose index gives a document a body of 889 MB.
+/// Each read of the document allocated the body's length before finding
+/// that the range runs past the end of the file.
+#[test]
+fn a_blob_longer_than_the_file_allocates_no_more_than_the_file() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fuzz/document-body-ref-of-889-mb.dendro");
+    let bytes = std::fs::read(&path).unwrap();
+    check(&bytes);
+    let largest = LARGEST.load(Ordering::Relaxed);
+    assert!(
+        largest < 64 << 20,
+        "an allocation of {largest} bytes for a file of {} bytes",
+        bytes.len()
     );
 }

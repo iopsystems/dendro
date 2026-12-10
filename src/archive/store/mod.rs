@@ -2062,12 +2062,11 @@ fn read_ref<R: ReadAt + ?Sized>(
     r: &R,
     at: Ref,
 ) -> std::io::Result<std::result::Result<Vec<u8>, Mismatch>> {
-    let mut buf = vec![0u8; at.len as usize];
-    match r.read_exact_at(&mut buf, at.offset) {
-        Ok(()) => {}
+    let buf = match r.read_vec_at(at.offset, at.len as usize) {
+        Ok(buf) => buf,
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(Err(Mismatch)),
         Err(e) => return Err(e),
-    }
+    };
     if crc32c::crc32c(&buf) == at.crc {
         Ok(Ok(buf))
     } else {
