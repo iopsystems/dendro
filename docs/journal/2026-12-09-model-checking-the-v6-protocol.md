@@ -20,6 +20,30 @@ The spec, the configs and the run instructions are in `spec/tla/`
 (`spec/tla/README.md` says what each module models and what it leaves out).
 No code is changed by this entry.
 
+## Summary
+
+Six findings against the design, each a TLC counterexample with a
+concrete scenario below; none was reproduced in Rust:
+
+1. A reader frames an Index written before the length moves and reports
+   `Corrupt` (d16; on main after a failed sync).
+2. The equal-error rule keeps "no record after the header leads back to an
+   index" across a changed length (both).
+3. The synced view's capped open reads a length that never moves and
+   reports `Corrupt` (both).
+4. The length returns to a value a reader read, through a failed-append
+   truncate, the writer's open or its close; one path returns a view that
+   ends before a synced commit (both; rare in bytes).
+5. A power loss that keeps the commit after a sync marker and loses the
+   marker leaves a file the writer refuses (both).
+6. The repeated-damaged-record rule counts a record replaced after a
+   failed append and then the same offset punched (both).
+
+Removing step 6's restart or `punch_held` gives counterexamples; removing
+`written_after`'s number check does not, within the model. The
+incremental rebase passes, and both of its mutations fail. Seven runs
+were stopped before their state spaces were exhausted.
+
 ## What was checked
 
 `V6.tla` states these properties. Section numbers are FORMAT-v6's.
@@ -73,6 +97,8 @@ opens and then refreshes or reads once.
 | `main_crash`, `d16_crash` | 1, synced view | none, no sync markers | 1 kill or power loss, 1 reopen |
 | `main_crash_markers`, `d16_crash_markers` | 1, synced view | none, sync markers on | 1 kill or power loss, 1 reopen |
 | `d16_reopen` | 1 | none | 1 kill, 1 reopen, two salts |
+| `d16_close` | 1, two operations | none, sync markers on | 1 kill, 1 reopen, two salts |
+| `main_live`, `d16_live` | 1, synced view, two operations; N = 8, MaxId = 4 | failed sync; d16 also full volume | 0 |
 | `rebase` | 1 refresh | none | 0 |
 
 The rebase model holds at most 4 sealed segments and 2 other changes to the
@@ -92,18 +118,18 @@ boolean per reader, so its state counts would differ a little.
 |---|---|---|---|
 | `main_asis` | `NoCorrupt`, finding 2, 25 states | 670,010 | 1 min 54 s |
 | `d16_asis` | `NoCorrupt`, finding 1, 17 states | 11,871 | 1 s |
-| `main_readers` | MAINREADERS | | |
-| `d16_readers` | D16READERS | | |
+| `main_readers` | none found; stopped, depth 25 | 68,510,780 | 4 h 38 min |
+| `d16_readers` | none found; stopped, depth 28 | 64,132,805 | 4 h 16 min |
 | `main_faults` | `NoCorrupt`, finding 6, 30 states | 16,641,874 | 2 h 17 min |
 | `d16_faults` | `NoCorrupt`, finding 6, 34 states | 16,848,967 | 1 h 13 min |
-| `main_crash` | MAINCRASH | | |
-| `d16_crash` | D16CRASH | | |
+| `main_crash` | none found; stopped, depth 28 | 14,299,063 | 4 h 16 min |
+| `d16_crash` | none found; stopped, depth 30 | 19,100,019 | 4 h 16 min |
 | `main_crash_markers` | `WriterReopens`, finding 5, 10 states | 2,555 | 1 s |
 | `d16_crash_markers` | `WriterReopens`, finding 5, 11 states | 7,720 | 3 s |
 | `d16_fullvolume` | not run with `FixLenRepeat` | | |
 | `d16_fullvolume_faults`* | `NoCorrupt`, finding 4 (b), 22 states | 15,569,701 | 37 min 54 s |
-| `d16_reopen` | D16REOPEN | | |
-| `d16_close` | D16CLOSE | | |
+| `d16_reopen` | none found; stopped, depth 35 | 35,043,585 | 4 h 16 min |
+| `d16_close` | none found; stopped, depth 27 | 24,984,625 | 2 h 48 min |
 | `f4_main_faults` | `NoCorrupt`, finding 4 (a), 19 states | 1,488,945 | 3 min 17 s |
 | `f4_d16_faults`* | `ViewsSound`, finding 4 (c), 26 states | 3,751,320 | 8 min 53 s |
 | `f4_d16_reopen`* | `NoCorrupt`, finding 4 (d), 24 states | 2,777,908 | 29 min 7 s |
@@ -116,10 +142,21 @@ The smoke configs used while building the model (one reader, no faults,
 the `asis` bounds, with the fixes for findings 1 and 2 on) passed: main
 2,300,575 states in 1 min 52 s, d16 2,235,697 states in 1 min 48 s.
 
+"Stopped" means I stopped the run at 21:42 with states still queued (2.9
+to 25 million), so the state space was not exhausted: no violation exists
+among the states reached, which is every behaviour up to the given depth
+(TLC searches breadth first) and some beyond it. The two reader configs
+and `d16_close` keep `FixSecondIndex`, `FixNoIndexError`, `FixCapped` and
+`FixLenRepeat` on; `main_readers` started before `FixLenRepeat` existed,
+which does not matter there because main without faults or crashes never
+shrinks the file.
+
 ## Findings against the design
 
-Each finding is a `NoCorrupt` counterexample: an open or a read reports
-`Corrupt` on a file that no fault damaged. None was reproduced in Rust; each
+Findings 1 to 3 and 6, and four of the five paths of finding 4, are
+`NoCorrupt` counterexamples: an open reports `Corrupt` on a file that no
+fault damaged. Finding 4 (c) is a `ViewsSound` counterexample and finding
+5 a `WriterReopens` one. None was reproduced in Rust; each
 reachability verdict comes from reading the code. The candidate fixes named
 below are what the model's `Fix*` switches do, to look past the finding;
 they are not proposals checked against the rest of the code.
@@ -220,7 +257,7 @@ restarted. TLC found five paths.
 
 a. main, after one failed sync. Trace
    `spec/tla/traces/main-length-returns-after-failed-append.txt` (19 states,
-   `main_faults`, 1,211,730 distinct states, 4 min 51 s). A reader reads
+   `f4_main_faults`, 1,488,945 states, 3 min 17 s). A reader reads
    the length after the first two of a 3-cell commit's cells are written.
    The commit's sync fails and `append` truncates it
    (`src/archive/v6/writer.rs:1190`). A 1-cell commit and a 1-cell Index
@@ -232,7 +269,7 @@ a. main, after one failed sync. Trace
 b. d16, a failed sync and then a full volume. Trace
    `spec/tla/traces/d16-length-returns-after-failed-append.txt` (22 states;
    found by the first `d16_faults` run, which had ExtendFail on and is now
-   `d16_fullvolume_faults`: 15,569,701 distinct states, 37 min 54 s with 4
+   `d16_fullvolume_faults`: 15,569,701 states, 37 min 54 s with 4
    workers). As (a), with the d16 writer: after the failed append is
    truncated (`append_moving`'s error path, `writer.rs:1285` at 8cbc678),
    the zero writes fail, so the following records move the length by
@@ -241,7 +278,7 @@ b. d16, a failed sync and then a full volume. Trace
 
 c. d16, one failed sync, with the open returning a wrong view. Trace
    `spec/tla/traces/d16-length-returns-view-drops-commit.txt` (26 states,
-   `d16_faults`, 3,751,320 distinct states, 8 min 53 s). The log is header,
+   `f4_d16_faults`, 3,751,320 states, 8 min 53 s). The log is header,
    Index I, commit C, then zeros to length B; a reader reads B and its
    chunk. The writer appends a commit killing C's item and an Index I',
    which end exactly at B; the Index's extension grows the file past B.
@@ -260,7 +297,7 @@ c. d16, one failed sync, with the open returning a wrong view. Trace
 
 d. d16, a kill and the next writer's open. Trace
    `spec/tla/traces/d16-length-returns-after-reopen-truncate.txt` (24
-   states, `d16_reopen`, 2,777,908 distinct states, 29 min 7 s). As (c)
+   states, `f4_d16_reopen`, 2,777,908 states, 29 min 7 s). As (c)
    up to the Index I' ending at B and its extension; the writer punches I
    and C, and is killed. The next writer's open truncates the zeros
    (`adopt_locked`, `writer.rs:1057` and `:1066` at 8cbc678), which brings
@@ -269,10 +306,9 @@ d. d16, a kill and the next writer's open. Trace
 
 e. d16, the truncate at close. Trace
    `spec/tla/traces/d16-length-returns-after-close-truncate.txt` (29
-   states, `d16_fullvolume`, 6,391,991 distinct states, 33 min 37 s). An
-   extension stops short at length B (a full volume: the zero write
-   failed part way). A reader reads B. The
-   writer appends a commit and an Index; the Index's extension succeeds
+   states, `f4_d16_close`, 6,391,991 states, 33 min 37 s). An extension
+   stops short at length B (a full volume: the zero write failed part
+   way). A reader reads B. The writer appends a commit and an Index; the Index's extension succeeds
    and the writer punches the records before it. It then closes: `Closed`
    ends exactly at B and `close_in_place` truncates the zeros
    (`writer.rs:1900` at 8cbc678), so the length is B again and the
@@ -300,7 +336,7 @@ counterexample configs, without the oracle.
 
 Traces: `spec/tla/traces/main-marker-lost-reopen-refused.txt` (10 states),
 `spec/tla/traces/d16-marker-lost-reopen-refused.txt` (11 states); configs
-`main_crash_markers` and `d16_crash_markers`, each found in about 10 s.
+`main_crash_markers` and `d16_crash_markers`, found in 1 s and 3 s.
 The invariant violated is `WriterReopens`.
 
 1. The writer appends commit C (number n) and its sync returns.
@@ -384,7 +420,7 @@ Each mutation removes one mechanism and must give a counterexample.
 | no `punch_held` | the d16 smoke bounds, no faults | no counterexample, the same 2,235,697 distinct states as the base. In `append_moving` the zeros after an Index are written before its sync and the punch runs after the sync, so the length has always moved before the punch; `punch_held` binds only when the extension fails or at a writer open. |
 | no `punch_held` | `mut_nopunchheld_reopen`* | `NoCorrupt` violated, 23 states, 2,079,311 states, 24 min 21 s (`traces/mut-nopunchheld-reopen.txt`): the writer writes an Index into the zeros and is killed before `extend_past`; the next writer's open finds the Index as the end of the log with nothing to truncate, and punches the records before it at once; a reader whose length was read before the kill gets "no record after the header leads back to an index" with the length unchanged. The code sets `punch_held` at this open (`writer.rs:1104` at 8cbc678). |
 | no number check in `written_after` | the d16 smoke bounds | no counterexample, 2,235,697 distinct states. |
-| no number check in `written_after` | `mut_nonumbercheck_faults`, `mut_nonumbercheck_crash` | MUTNUMBER |
+| no number check in `written_after` | `mut_nonumbercheck_crash` | none found; stopped at depth 28 with 11,917,240 states after 2 h 48 min. Its base, `d16_crash`, found none either. `mut_nonumbercheck_faults` was not run, because its base stops at finding 6. |
 | rebase: a step does not drop copies the archive no longer holds | `rebase_mut_nodrop` | `NeverAbandoned` violated, 6 states, 1,027 states, under 1 s: a segment is copied, retention drops it, `finish` compares and fails. |
 | rebase: a step keeps a copy while its seq is held, whatever its data | `rebase_mut_keyonly` | `NeverAbandoned` violated, 7 states, 2,425 states, 1 s: a segment is copied, retention drops it, a new seal takes the same seq, and the copy keeps the old data. |
 
@@ -424,14 +460,14 @@ says the model cannot reach the case, not that the check is unneeded.
 - The d16 branch moved after 8cbc678 (to 5168281). The later commits change
   the writer's open on a full volume (`zero_allocated` when the truncate
   fails) and `truncate_tail`'s record of the length; the append path, the
-  open's read path and `build` are unchanged, so findings 1 to 3 stand, but
-  the new full-volume open path is not modelled.
+  failed-append truncate, the open's read path, `build`, the marker and
+  the truncates at open and close are unchanged, so findings 1 to 6 stand
+  as described, but the new full-volume open path is not modelled.
 - Liveness is checked only at smaller bounds (`main_live`, `d16_live`:
   N = 8, MaxId = 4, MaxOps = 2, failed syncs, and on d16 a full volume),
   and only as `OpsEnd` and `CloseEnds`. Both pass (the results table has
-  the counts). As a
-  check that `OpsEnd` can fail, `main_live` under `Spec` without fairness
-  violates it within 5 s. "Punching resumes after an Index once the length
+  the counts). As a check that `OpsEnd` can fail, `main_live` under `Spec`
+  without fairness violates it within 5 s. "Punching resumes after an Index once the length
   moves" is not stated as a temporal property: in the model and in
   the code, `extend_past` clears `punch_held` in the same call that sees
   the length moved, so it holds by construction; the two `punch_held`
