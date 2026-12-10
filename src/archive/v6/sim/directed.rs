@@ -291,6 +291,12 @@ fn an_open_restarts_when_a_failed_record_was_overwritten_by_two() {
 /// keeping nothing that was not synced. The file must hold `C` and row 2,
 /// and `verify` must pass.
 fn a_failed_sync_then_a_new_writer(fail: bool) {
+    a_failed_sync_then_a_new_writer_after(fail, row(1));
+}
+
+/// [`a_failed_sync_then_a_new_writer`] with `row1` as the row commit before
+/// `C`.
+fn a_failed_sync_then_a_new_writer_after(fail: bool, row1: WalRow) {
     use crate::archive::Depth;
 
     let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Linux);
@@ -298,7 +304,7 @@ fn a_failed_sync_then_a_new_writer(fail: bool) {
     let faults = Faults::none();
     let mut a = ArchiveMut::create_with(&path, faults.clone()).unwrap();
     let id = a.insert_source(&source()).unwrap();
-    a.insert_wal_rows(id, &[row(1)]).unwrap();
+    a.insert_wal_rows(id, &[row1]).unwrap();
     // `A` is killed at its first counted call after `C`'s sync: its
     // truncate after the failure, or `C`'s marker after a success.
     let on_sync = {
@@ -372,23 +378,27 @@ fn row_of(ts: i64, n: usize) -> WalRow {
     }
 }
 
-/// Where the sync marker after commit `K` starts, in a log of a source,
-/// row 1 and `K` (row 2, of `n` bytes).
-fn marker_after_k(n: usize) -> u64 {
+/// Where the sync marker after the last row commit starts, in a log of a
+/// source and one row commit per row of `rows`.
+fn marker_after(rows: &[WalRow]) -> u64 {
     let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
     let path = fs.path("a.dendro");
     let mut w = ArchiveMut::create(&path).unwrap();
     let id = w.insert_source(&source()).unwrap();
-    w.insert_wal_rows(id, &[row(1)]).unwrap();
-    w.insert_wal_rows(id, &[row_of(2, n)]).unwrap();
+    for r in rows {
+        w.insert_wal_rows(id, std::slice::from_ref(r)).unwrap();
+    }
     log_end(&fs) - 64
 }
 
-/// A row size for `K` that puts its marker at `at` within a 4 KiB block.
-fn k_len_for_marker_at(at: u64) -> usize {
+/// A row size for `K`, the row commit after `before`'s, that puts its
+/// marker at `at` within a 4 KiB block.
+fn k_len_for_marker_at(before: &[WalRow], at: u64, ts: i64) -> usize {
     let mut n = 2000usize;
     for _ in 0..8 {
-        let m = marker_after_k(n) % 4096;
+        let mut rows = before.to_vec();
+        rows.push(row_of(ts, n));
+        let m = marker_after(&rows) % 4096;
         if m == at {
             return n;
         }
@@ -413,7 +423,7 @@ fn k_len_for_marker_at(at: u64) -> usize {
 fn a_failed_sync_after_a_marker(at: u64, fail: bool) {
     use crate::archive::Depth;
 
-    let n = k_len_for_marker_at(at);
+    let n = k_len_for_marker_at(&[row(1)], at, 2);
     let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Linux);
     let path = fs.path("a.dendro");
     let mut w = ArchiveMut::create(&path).unwrap();
@@ -460,4 +470,15 @@ fn a_marker_ending_at_a_block_boundary_survives_a_failed_sync_after_it() {
 fn a_marker_survives_a_successful_sync_after_it() {
     a_failed_sync_after_a_marker(4096 - 16, false);
     a_failed_sync_after_a_marker(4096 - 64, false);
+}
+
+/// [`a_failed_sync_then_a_new_writer`] with the sync marker after row 1
+/// crossing a block boundary. `C`'s failed sync drops the marker's write
+/// too. The open's rewrite of `C` dirties the block the marker ends in, not
+/// the one it starts in, so the open must rewrite the markers before the
+/// last record as well.
+#[test]
+fn a_marker_before_a_record_whose_sync_failed_survives_the_next_writers_open() {
+    let n = k_len_for_marker_at(&[], 4096 - 16, 1);
+    a_failed_sync_then_a_new_writer_after(true, row_of(1, n));
 }
