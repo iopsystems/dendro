@@ -7,7 +7,8 @@
 //! Mutations seen red: `follow_rebase` setting `false` where it refuses
 //! the path's file fails every `true` assertion after a rename or removal;
 //! `refresh` leaving the value as it was when the path names its file
-//! fails the `false` once the path is restored; `follow_rebase` setting
+//! fails the `false` once the path is restored, and the same in a
+//! publisher's call fails the publisher test; `follow_rebase` setting
 //! `true` after it moves fails `a_reader_follows_a_rebase`; the open of a
 //! converted path not setting `true` fails the converted handle's first
 //! assertion, and `refresh` clearing it on a handle with no path fails its
@@ -18,6 +19,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use dendro::archive::{Archive, ArchiveMut, SourceMeta, WalRow};
+use dendro::replicate::ArchivePublisher;
 
 fn meta() -> SourceMeta {
     SourceMeta {
@@ -87,6 +89,28 @@ fn a_plain_copy_renamed_over_the_path_is_refused() {
     assert!(reader.path_refused(), "a read keeps it");
     std::fs::rename(&kept, &path).unwrap();
     reader.refresh().unwrap();
+    assert!(!reader.path_refused(), "the path names the held file again");
+}
+
+/// A publisher's calls refresh through the synced view, and set the value
+/// as `refresh` does.
+#[test]
+fn a_publisher_call_sets_it_as_a_refresh_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    let copy = dir.path().join("copy.dendro");
+    let kept = dir.path().join("kept.dendro");
+    let (db, _) = archive(&path);
+    std::fs::copy(&path, &copy).unwrap();
+    drop(db);
+    let reader = Archive::open(&path).unwrap();
+    let (mut publisher, _) = ArchivePublisher::tailing(&reader).unwrap();
+    std::fs::hard_link(&path, &kept).unwrap();
+    std::fs::rename(&copy, &path).unwrap();
+    publisher.next(&reader).unwrap();
+    assert!(reader.path_refused());
+    std::fs::rename(&kept, &path).unwrap();
+    publisher.next(&reader).unwrap();
     assert!(!reader.path_refused(), "the path names the held file again");
 }
 
