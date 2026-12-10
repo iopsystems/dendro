@@ -150,10 +150,11 @@ recordings keep using.
 Commits: 62575ca (this entry's decision), 2f8fbb8 (the fix), 61485a9 (a
 test for the open's walk over markers), 6df78b8 (the open's rewrite
 repeated before every sync until one succeeds, after the review). The
-sweeps below ran on these changes as first committed on 72e292a, before
-the branch was rebased onto main; the rebase brought in only a change to
-the v5 conversion, which the simulation does not run, so the seeds give
-the same schedules at 6df78b8.
+sweeps, directed tests and seed runs below ran on these changes as first
+committed on 72e292a, before the branch was rebased onto main; the
+rebase brought in only a change to the v5 conversion, which the
+simulation does not run, so the seeds give the same schedules at
+6df78b8.
 
 **Directed tests** (`src/archive/v6/sim/directed.rs`, run with `cargo test
 --release --features test-support --lib sim::directed`):
