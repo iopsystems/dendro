@@ -186,15 +186,11 @@ apply. `prezeros_readers` started before `FixLenRepeat` existed, which
 does not matter there because pre-zeros without faults or crashes never
 shrinks the file.
 
-The † runs used the zeros design's old `punch_held` rule. The new rule
-keeps `punch_held` set in more states, so it removes punches and the
-behaviours that follow them; it adds none. A state reachable under the new
-rule therefore has its counterpart under the old one, and a violation found
-under the new rule within those depths would have been found by the † run
-as well, with one exception: `truncate_tail` now raises `max_len`, which
-makes later extension targets larger. That changes which lengths the file
-takes, so the argument does not cover the † runs fully. They are partial
-coverage of the 8cbc678 rule, not of 4fb9615.
+The † runs used the 8cbc678 `punch_held` rule and a `truncate_tail` that
+left `max_len` alone. The two changes act in opposite directions (the new
+rule holds punches in more states; a larger `max_len` changes which lengths
+the file takes), so I do not claim the † results carry over to 4fb9615.
+They are partial coverage of the 8cbc678 model. BATCH3_NOTE
 
 `run.sh` before this round classified a log only by "Invariant X is
 violated", so a liveness violation or a false assumption counted as a pass.
