@@ -13,7 +13,7 @@
 // file paths below are compiled for their types alone.
 #![cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(dead_code))]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use super::sqlite;
@@ -103,15 +103,26 @@ fn copy(src: &sqlite::Archive, w: &mut LogWriter, mut on_segment: impl FnMut()) 
         bytes: 0,
     };
     let mut streams_of: Vec<Vec<String>> = Vec::new();
+    let mut seen = HashSet::new();
     for (i, s) in sources.iter().enumerate() {
         let id = u32::try_from(i + 1)
             .map_err(|_| Error::Message("more sources than a v6 archive holds".into()))?;
         ids.push((s.id, id));
-        let uuid = match &s.uuid {
-            Some(u) => u.clone(),
+        let (uuid, origin) = match &s.uuid {
+            // A file written before the `UNIQUE` index `sources_by_uuid`
+            // can repeat a uuid (FORMAT.md §3.1). The first source with it
+            // keeps it; a later one gets a fresh uuid, with the repeated
+            // one as its origin unless it has an origin of its own, as
+            // `rewrite::copy_sources_into_as_copies` keeps a copy
+            // (FORMAT-v6.md §14.3).
+            Some(u) if !seen.insert(u.as_str()) => (
+                mint_uuid()?,
+                Some(s.origin.clone().unwrap_or_else(|| u.clone())),
+            ),
+            Some(u) => (u.clone(), s.origin.clone()),
             // A copy mints a uuid for a source from before the column
             // (FORMAT-v6.md §14.3).
-            None => mint_uuid()?,
+            None => (mint_uuid()?, s.origin.clone()),
         };
         let heartbeat = s
             .heartbeat
@@ -125,7 +136,7 @@ fn copy(src: &sqlite::Archive, w: &mut LogWriter, mut on_segment: impl FnMut()) 
             Op::AddSource(AddSource {
                 source_id: id,
                 uuid,
-                origin: s.origin.clone(),
+                origin,
                 labels: s.meta.labels.clone(),
                 metadata: s.meta.metadata.clone(),
                 clock_anchor_wall_ns: s.meta.clock_anchor_wall_ns,
@@ -301,7 +312,8 @@ fn revision_uuid(r: &Revision) -> &str {
 }
 
 /// Compare the copy with the source, inside the copy's read transaction
-/// (FORMAT-v6.md §14.3): every source's identity and state, per stream
+/// (FORMAT-v6.md §14.3): every source's identity (its uuid and origin as
+/// `copy` derives them from the source's) and state, per stream
 /// every segment's `(seq, rows, first_ts, last_ts)`, bytes and index, the
 /// live rows, the caller rows, clock observations, bounds and documents.
 fn compare(src: &sqlite::Archive, copy: &Archive, ids: &Ids, what: &str) -> Result<()> {
@@ -313,8 +325,10 @@ fn compare(src: &sqlite::Archive, copy: &Archive, ids: &Ids, what: &str) -> Resu
             format!("{} sources, the copy has {}", theirs.len(), ours.len()),
         ));
     }
+    let mut seen = HashSet::new();
     for ((s, o), (v5, v6)) in theirs.iter().zip(&ours).zip(ids) {
-        if s.id != *v5 || o.id != i64::from(*v6) || !same_source(s, o) {
+        let repeated = s.uuid.as_deref().is_some_and(|u| !seen.insert(u));
+        if s.id != *v5 || o.id != i64::from(*v6) || !same_source(s, o, repeated) {
             return Err(differs(what, format!("source {}", s.id)));
         }
         if src.read_clock_offsets(*v5)? != copy.read_clock_offsets(o.id)? {
@@ -370,13 +384,24 @@ fn compare(src: &sqlite::Archive, copy: &Archive, ids: &Ids, what: &str) -> Resu
     Ok(())
 }
 
-fn same_source(s: &SourceRow, o: &SourceRow) -> bool {
-    s.meta == o.meta
+/// Whether `o` is the copy of `s`. `repeated` when an earlier source of the
+/// file has `s`'s uuid, so `o` has a fresh uuid and `s`'s uuid as its
+/// origin unless `s` has one.
+fn same_source(s: &SourceRow, o: &SourceRow, repeated: bool) -> bool {
+    let identity = match (&s.uuid, repeated) {
+        (Some(u), true) => {
+            o.uuid.is_some()
+                && o.uuid != s.uuid
+                && o.origin.as_ref() == Some(s.origin.as_ref().unwrap_or(u))
+        }
+        (Some(_), false) => o.uuid == s.uuid && o.origin == s.origin,
+        (None, _) => o.uuid.is_some() && o.origin == s.origin,
+    };
+    identity
+        && s.meta == o.meta
         && s.complete == o.complete
         && s.heartbeat == o.heartbeat
         && s.heartbeat_interval_ns == o.heartbeat_interval_ns
-        && s.origin == o.origin
-        && (s.uuid.is_none() || s.uuid == o.uuid)
 }
 
 /// The revisions in order, with each file's ids replaced by uuids.

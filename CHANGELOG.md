@@ -98,6 +98,16 @@ prerelease, but does not publish to crates.io.
   allocate 889 MB. A read longer than 1 MiB now checks the range against
   the file's length first, and a writer carrying live rows forward does
   the same. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
+- `Archive::open`, `ArchiveMut::open`, `Writer::open`,
+  `Archive::open_bytes` and `rewrite::copy_forward` of a v5 archive whose
+  `sources` table holds two sources with one uuid, which dendro 0.7 or
+  earlier could write, failed with `Error::DuplicateSource` ("a source
+  with uuid … is already in the archive; a uuid names one source"). The
+  conversion now keeps the first source with that uuid under it and gives
+  each later one a fresh uuid, with the repeated uuid as its `origin` (or
+  the `origin` it already had), so `SourceRow::identity` reads them as one
+  source as before. Every row of each converts. Present in 0.9.0-alpha.1
+  and 0.9.0-alpha.2.
 
 ## [0.9.0-alpha.2] - 2026-12-09
 

@@ -449,10 +449,25 @@ fn a_hot_journal_is_refused_by_a_read_and_rolled_back_by_a_writing_open() {
 /// `compare` refuses a copy that differs from the source in any one of the
 /// things it checks. Each case copies a fresh v5 file into memory, changes
 /// one row of the source with SQL, and compares the changed source with the
-/// unchanged copy.
+/// unchanged copy. The `UNIQUE` index `sources_by_uuid` is dropped first,
+/// so a case can repeat a uuid as a file from before the index can.
 #[test]
 fn compare_refuses_a_copy_that_differs_from_the_source() {
     let cases: &[(&str, &str)] = &[
+        (
+            "UPDATE sources SET uuid = '0e0e0e0e-1111-4222-8333-444444444444' WHERE id = 2",
+            "source 2",
+        ),
+        (
+            "UPDATE sources SET origin = '0e0e0e0e-1111-4222-8333-444444444444' WHERE id = 1",
+            "source 1",
+        ),
+        // The copy kept source 2 under its own uuid, where a source that
+        // repeats an earlier one's has a fresh uuid and that one as origin.
+        (
+            "UPDATE sources SET uuid = (SELECT uuid FROM sources WHERE id = 1) WHERE id = 2",
+            "source 2",
+        ),
         (
             "UPDATE sources SET heartbeat = 8 WHERE heartbeat = 7",
             "source 2",
@@ -512,6 +527,7 @@ fn compare_refuses_a_copy_that_differs_from_the_source() {
         };
         if !sql.is_empty() {
             let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("DROP INDEX sources_by_uuid").unwrap();
             assert_eq!(conn.execute(sql, []).unwrap(), 1, "{sql}");
         }
         let src = sqlite::Archive::open_for_copy(&path, None).unwrap();

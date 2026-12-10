@@ -1036,3 +1036,13 @@ fn copy_forward_of_a_repeated_source_uuid_keeps_later_ones_under_fresh_uuids() {
     dendro::rewrite::copy_forward(&path, &dest).unwrap();
     check_repeated_uuid(&Archive::open(&dest).unwrap(), &uuid, &want);
 }
+
+/// [`archive_open_of_a_repeated_source_uuid_keeps_later_ones_under_fresh_uuids`]
+/// for `Archive::open_bytes`.
+#[test]
+fn open_bytes_of_a_repeated_source_uuid_keeps_later_ones_under_fresh_uuids() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, uuid, want) = repeated_uuid(dir.path());
+    let db = Archive::open_bytes(std::fs::read(&path).unwrap()).unwrap();
+    check_repeated_uuid(&db, &uuid, &want);
+}
