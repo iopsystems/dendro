@@ -14,6 +14,8 @@
 // the `sys` layer's dispatch; the harness that drives them is not.
 #![cfg_attr(not(feature = "write"), allow(dead_code))]
 
+#[cfg(all(test, feature = "write"))]
+mod directed;
 pub(crate) mod fs;
 #[cfg(feature = "write")]
 pub(crate) mod harness;

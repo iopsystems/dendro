@@ -382,6 +382,51 @@ pub struct SimFs {
     id: u64,
     root: PathBuf,
     st: Mutex<State>,
+    /// Directed tests' hooks on calls (see [`SimFs::before_call`]).
+    #[cfg(test)]
+    hooks: Mutex<Vec<Hook>>,
+}
+
+/// A call on a file, as a directed test's hook sees it.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SimCall {
+    /// A read of `len` bytes at `off`.
+    Read {
+        off: u64,
+        len: u64,
+    },
+    /// A read of the file's length.
+    Len,
+    /// A write of `len` bytes at `off` (one piece of a split write).
+    Write {
+        off: u64,
+        len: u64,
+    },
+    Sync,
+}
+
+/// Who makes a call: a description opened for reading, or one opened to
+/// write.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Who {
+    Reader,
+    Writer,
+}
+
+/// The trigger and the action of [`SimFs::before_call`].
+#[cfg(test)]
+struct Hook {
+    trigger: Box<dyn FnMut(Who, SimCall) -> bool + Send>,
+    action: Box<dyn FnOnce() + Send>,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
 }
 
 static NEXT_FS: AtomicU64 = AtomicU64::new(1);
@@ -432,6 +477,8 @@ impl SimFs {
                 seen_lens: BTreeMap::new(),
                 settled_writers: BTreeSet::new(),
             }),
+            #[cfg(test)]
+            hooks: Mutex::new(Vec::new()),
         });
         let mut reg = registry();
         // Drop the entries of filesystems no run holds any more.
@@ -492,6 +539,33 @@ impl SimFs {
         let st = self.lock();
         let ino = st.names.get(name)?;
         Some(st.inodes[ino].cur.len)
+    }
+
+    /// Run `action` once, before the first call for which `trigger`
+    /// returns true, outside every lock, so the action can drive another
+    /// handle on this filesystem, or block until another thread does. The
+    /// call then runs on the files as the action left them. For directed
+    /// tests that put one task's step at one point of another's.
+    #[cfg(test)]
+    pub(crate) fn before_call(
+        &self,
+        trigger: impl FnMut(Who, SimCall) -> bool + Send + 'static,
+        action: impl FnOnce() + Send + 'static,
+    ) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Hook {
+                trigger: Box::new(trigger),
+                action: Box::new(action),
+            });
+    }
+
+    /// How many hooks set by [`before_call`](Self::before_call) have not
+    /// run.
+    #[cfg(test)]
+    pub(crate) fn hooks_pending(&self) -> usize {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// The pending writes of `name`, as `(offset, length)` in call order.
@@ -970,7 +1044,36 @@ impl SimFile {
         st.ofds[&self.0.ofd].ino
     }
 
+    /// Run the first directed test's hook whose trigger fires on this call.
+    #[cfg(test)]
+    fn hook(&self, call: SimCall) {
+        let fs = self.fs();
+        let Some(who) =
+            fs.lock().ofds.get(&self.0.ofd).map(
+                |o| {
+                    if o.reader {
+                        Who::Reader
+                    } else {
+                        Who::Writer
+                    }
+                },
+            )
+        else {
+            return;
+        };
+        let action = {
+            let mut hooks = fs.hooks.lock().unwrap_or_else(|e| e.into_inner());
+            let i = hooks.iter_mut().position(|h| (h.trigger)(who, call));
+            i.map(|i| hooks.remove(i).action)
+        };
+        if let Some(action) = action {
+            action();
+        }
+    }
+
     pub(crate) fn len(&self) -> io::Result<u64> {
+        #[cfg(test)]
+        self.hook(SimCall::Len);
         let (mut st, fault) = self.enter(Call::Stat)?;
         if fault.fails() {
             st.stats.eio += 1;
@@ -990,6 +1093,11 @@ impl SimFile {
     }
 
     pub(crate) fn read_exact_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
+        #[cfg(test)]
+        self.hook(SimCall::Read {
+            off,
+            len: buf.len() as u64,
+        });
         let (mut st, fault) = self.enter(Call::Read)?;
         if fault.fails() {
             st.stats.eio += 1;
@@ -1016,6 +1124,11 @@ impl SimFile {
 
     /// A read that may return fewer bytes at the end of file.
     pub(crate) fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<usize> {
+        #[cfg(test)]
+        self.hook(SimCall::Read {
+            off,
+            len: buf.len() as u64,
+        });
         let (mut st, fault) = self.enter(Call::Read)?;
         if fault.fails() {
             st.stats.eio += 1;
@@ -1059,6 +1172,11 @@ impl SimFile {
     }
 
     fn write_piece(&self, data: WData, off: u64) -> io::Result<()> {
+        #[cfg(test)]
+        self.hook(SimCall::Write {
+            off,
+            len: data.len(),
+        });
         let (mut st, fault) = self.enter(Call::Write)?;
         let ino = self.ino(&st);
         let len = data.len();
@@ -1129,6 +1247,8 @@ impl SimFile {
     }
 
     pub(crate) fn sync(&self) -> io::Result<()> {
+        #[cfg(test)]
+        self.hook(SimCall::Sync);
         let (mut st, fault) = self.enter(Call::Sync)?;
         let ino = self.ino(&st);
         if fault.fails() {
