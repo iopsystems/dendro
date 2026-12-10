@@ -10,9 +10,10 @@
 (* write, so two records written at one offset with one number differ, as  *)
 (* their CRCs would.  `rec[id]` holds what the record's bytes say.         *)
 (*                                                                         *)
-(* Variant "main" is origin/main; "d16" adds the zeros after the log,      *)
-(* punch_held, written_after, the truncate at close and open, and the      *)
-(* full-volume fallback (the branch at 8cbc678).  The Mut* constants      *)
+(* Variant "zeros" is origin/main at 4fb9615: the zeros kept after the    *)
+(* log, punch_held, written_after, the truncate at close and open, and the *)
+(* full-volume fallback.  "pre-zeros" is the design before it (ef65025),   *)
+(* now superseded code.  The Mut* constants                                *)
 (* remove one rule each, to show the model is not vacuous.                 *)
 (*                                                                         *)
 (* README.md in this directory says what is abstracted away.              *)
@@ -20,12 +21,12 @@
 EXTENDS Naturals, Integers, Sequences, FiniteSets, TLC
 
 CONSTANTS
-    Variant,          \* "main" or "d16"
+    Variant,          \* "pre-zeros" or "zeros"
     N,                \* cells the file may span
     MaxId,            \* record ids, header and first index included
-    Chunk,            \* d16: EXTEND_CHUNK, in cells
-    Salts,            \* d16: offsets a writing handle may draw
-    DistinctSalts,    \* d16: a new handle draws an offset other than the last one
+    Chunk,            \* zeros: EXTEND_CHUNK, in cells
+    Salts,            \* zeros: offsets a writing handle may draw
+    DistinctSalts,    \* zeros: a new handle draws an offset other than the last one
     Readers,          \* reader processes
     Pub,              \* readers that keep the synced view (publishers), a subset
     MaxOps,           \* reader operations after the first open
@@ -34,7 +35,7 @@ CONSTANTS
     PowerLoss,        \* a crash may lose unsynced cells and length changes
     SyncFail,         \* a sync may fail (EIO)
     TruncFail,        \* a truncate may fail
-    ExtendFail,       \* d16: a write of zeros may fail (a full volume)
+    ExtendFail,       \* zeros: a write of zeros may fail (a full volume)
     Markers,          \* the writer appends sync markers (a Writer, not ArchiveMut)
     MutNoPunchHeld,   \* mutation: punch without waiting for the length to move
     MutNoStep6,       \* mutation: §4.2 step 6 never restarts
@@ -49,7 +50,7 @@ CONSTANTS
     FixLenRepeat      \* an oracle, not a fix: a reader can tell a length that went
                       \* down and came back from an unchanged one (finding 4)
 
-ASSUME Variant \in {"main", "d16"}
+ASSUME Variant \in {"pre-zeros", "zeros"}
 ASSUME Pub \subseteq Readers
 
 Zero == <<0, 0>>
@@ -253,7 +254,7 @@ CurLog == StaticOpenLog(cells, len)
 
 Cut(c, e) == [i \in Cells |-> IF i >= e THEN Zero ELSE c[i]]
 IdsIn(c) == {c[i][1] : i \in Cells} \ {0}
-Extends == Variant = "d16"
+Extends == Variant = "zeros"
 
 Dead(o, id) == o >= HdrEnd /\ o < wdidx /\ id \notin rec[wdidxId].live
 HasDead == \E k \in wknown : Dead(k[1], k[2])
@@ -379,7 +380,7 @@ WriteIndex ==
     /\ UnchangedReaders
 
 (* §4.4: close writes an Index unless the log ends with one, then Closed,   *)
-(* then (d16, and main for a failed commit's bytes) truncates to the log.   *)
+(* then (zeros, and pre-zeros for a failed commit's bytes) truncates to the log.   *)
 Close ==
     /\ wpc = "idle"
     /\ IF wclosedAt = wend
@@ -446,7 +447,7 @@ Write ==
     /\ UnchangedReaders
     /\ Observe
 
-(* d16 extend_past, after the record's write and before its sync. *)
+(* zeros extend_past, after the record's write and before its sync. *)
 Ext ==
     /\ wpc = "ext"
     /\ LET need == wat + rec[wcur].len
@@ -554,7 +555,7 @@ MarkerWrite ==
     /\ Observe
 
 (* §10.3: punch a dead record.  The partial blocks at a run's two ends     *)
-(* stay allocated, so its first and last cell may survive.  d16: not while *)
+(* stay allocated, so its first and last cell may survive.  zeros: not while *)
 (* punch_held.                                                              *)
 Punch(k, kh, kt) ==
     /\ wpc = "idle"
@@ -576,7 +577,7 @@ Punch(k, kh, kt) ==
     /\ UnchangedReaders
     /\ Observe
 
-(* Close: truncate the file to the log (d16: the zeros; both: a failed     *)
+(* Close: truncate the file to the log (zeros: the zeros; both: a failed     *)
 (* commit's bytes), then a full sync.                                       *)
 CloseTrunc ==
     /\ wpc = "ctrunc"
@@ -639,8 +640,8 @@ Power ==
                    rx, rres, rsave, rbad, rops>>
 
 (* §8.1: a writer opens the file: §4.2 on a file nothing changes, truncate *)
-(* to the end of the log (main: a torn tail; d16: also the zeros), sync,   *)
-(* rebuild the record table.  d16: punch_held until the length moves; if   *)
+(* to the end of the log (pre-zeros: a torn tail; zeros: also the zeros), sync,   *)
+(* rebuild the record table.  zeros: punch_held until the length moves; if   *)
 (* there is something to punch it moves the length first.                  *)
 Reopen ==
     /\ wpc \in {"down", "closed"}
@@ -678,7 +679,7 @@ Reopen ==
     /\ UnchangedReaders
     /\ Observe
 
-(* d16 §8.1: an open with records to punch whose truncate did not move the *)
+(* zeros §8.1: an open with records to punch whose truncate did not move the *)
 (* length moves it before punching (extend_past(end, len0, forced)).       *)
 OpenExt ==
     /\ wpc = "oext"
@@ -735,10 +736,10 @@ OLen(r) ==
 (* What an open's result does, by purpose. *)
 
 (* §2.4, §12.1: a synced view leaves out a last commit with operations     *)
-(* unless bytes follow it (d16: a non-zero sync word; main: a longer file) *)
+(* unless bytes follow it (zeros: a non-zero sync word; pre-zeros: a longer file) *)
 (* and the record at its offset is still the one framed.                   *)
 HeldBack(e, id) ==
-    IF Variant = "d16"
+    IF Variant = "zeros"
     THEN e >= len \/ e >= N \/ cells[e] = Zero \/ cells[e - 1] # <<id, rec[id].len - 1>>
     ELSE len <= e \/ cells[e - 1] # <<id, rec[id].len - 1>>
 
@@ -910,7 +911,7 @@ OS6Len(r) ==
             /\ UNCHANGED <<O, rop, rsub, rcap, view, rx, rres, rsave, rseen, rchg, rbad, rops>>
     /\ RUnch
 
-(* Step 6: the head at E reaching past L (being_written), or, on d16, a    *)
+(* Step 6: the head at E reaching past L (being_written), or, on zeros, a    *)
 (* whole record at E numbered next (written_after).                        *)
 OS6Head(r) ==
     /\ rpc[r] = "o_s6head"
@@ -921,12 +922,12 @@ OS6Head(r) ==
                  /\ IsHead(cells[E])
                  /\ E + rec[cells[E][1]].len > a.L
            f == FrameRead(cells, len, a.L, E)
-           wa == /\ Variant = "d16"
+           wa == /\ Variant = "zeros"
                  /\ op.end = op.clEnd
                  /\ f.st = "ok"
                  /\ (MutNoNumberCheck \/ f.num = op.clNum + 1)
                  /\ (f.kind # "C" \/ BlobOK(cells, len, f))
-           waShort == Variant = "d16" /\ op.end = op.clEnd /\ ~bw /\ f.st = "short"
+           waShort == Variant = "zeros" /\ op.end = op.clEnd /\ ~bw /\ f.st = "short"
        IN /\ A' = A
           /\ IF bw \/ wa THEN Done(r, op)
              ELSE IF waShort
@@ -1029,7 +1030,7 @@ FFwd(r) ==
            dropSync == r \in Pub /\ n1 > 0 /\ fr1[n1].kind = "C" /\ HeldBack(fr1[n1].end, fr1[n1].id)
            fr == IF dropSync THEN SubSeq(fr1, 1, n1 - 1) ELSE fr1
            ie == IndexAtEnd(l)
-           keepEmpty == IF Variant = "d16"
+           keepEmpty == IF Variant = "zeros"
                         THEN CASE ie.t = "eof" -> FALSE
                                [] ie.t = "some" -> ie.idx < v.end
                                [] OTHER -> l = v.olen
@@ -1125,11 +1126,11 @@ Durable == ~durBad
 PunchSafe == ~punchBad
 
 (* 5, as safety: an open of a file nothing changed during it returns a    *)
-(* log; a closed file is exactly its log (d16).                            *)
+(* log; a closed file is exactly its log (zeros).                            *)
 QuietOpen == \A r \in Readers :
                 (rop[r] \in {"open", "refresh"} /\ rpc[r] = "idle" /\ ~rchg[r].any)
                     => rres[r] \notin {"evicted", "ioerr", "corrupt"}
-ClosedIsLog == (Variant = "d16" /\ wpc = "closed") => len = wend
+ClosedIsLog == (Variant = "zeros" /\ wpc = "closed") => len = wend
 
 (* 5, liveness, under FairSpec: every reader operation ends (the writer   *)
 (* stops after MaxId records, so this includes an open on a file the       *)

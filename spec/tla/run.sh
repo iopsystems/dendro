@@ -1,17 +1,34 @@
 #!/bin/sh
-# Run TLC on one config (./run.sh d16_faults.cfg [workers]) and summarise
-# any counterexample. TLA2TOOLS overrides the jar's path.
+# Run TLC on one config (./run.sh zeros_faults.cfg [workers]) and summarise
+# any counterexample. TLA2TOOLS overrides the jar's path, TLC_HEAP the
+# Java heap (default 24g). TLC runs with -noGenerateSpecTE (no trace spec
+# files) and -metadir out/<config>.states, which is removed after the run.
 # ./run.sh all [workers] runs every config in expected.txt, one at a time,
 # and compares each result with the one expected.txt gives.
 set -e
 cd "$(dirname "$0")"
+# ./run.sh classify <log> prints what a TLC log shows: the violated
+# invariant or temporal property, "pass" when TLC finished with no error,
+# or "error" for any other error (a false assumption, a parse error, a
+# deadlock) or a run that did not finish.
+classify() {
+    first=$(grep -m 1 '^Error:' "$1" || true)
+    if [ -z "$first" ]; then
+        grep -q '^Finished in' "$1" && echo pass || echo error
+        return
+    fi
+    got=$(echo "$first" |
+        sed -n -E 's/^Error: (Invariant|Temporal property) ([A-Za-z0-9_]+) (is|was) violated.*/\2/p')
+    echo "${got:-error}"
+}
+if [ "$1" = classify ]; then
+    classify "$2"
+    exit 0
+fi
 if [ "$1" = all ]; then
     grep -v '^#' expected.txt | while read -r name want; do
-        "$0" "$name.cfg" "${2:-auto}" > /dev/null
-        got=$(sed -n 's/^Error: [A-Za-z]* \([A-Za-z]*\) is violated.*/\1/p' "out/$name.log" | head -1)
-        if [ -z "$got" ]; then
-            grep -q "^Finished in" "out/$name.log" && got=pass || got=error
-        fi
+        ./run.sh "$name.cfg" "${2:-auto}" > /dev/null
+        got=$(classify "out/$name.log")
         [ "$got" = "$want" ] && v=ok || v=UNEXPECTED
         echo "$v $name: $got (expected $want)"
     done
@@ -24,10 +41,11 @@ workers="${2:-auto}"
 spec=V6.tla
 case "$name" in rebase*) spec=Rebase.tla ;; esac
 mkdir -p out
-java -XX:+UseParallelGC -Xmx24g -cp "$JAR" tlc2.TLC -noGenerateSpecTE -workers "$workers" \
+java -XX:+UseParallelGC -Xmx"${TLC_HEAP:-24g}" -cp "$JAR" tlc2.TLC -noGenerateSpecTE -workers "$workers" \
     -config "$name.cfg" -metadir "out/$name.states" "$spec" > "out/$name.log" 2>&1 || true
 rm -rf "out/$name.states"
-grep -E "^Error: (Invariant|Temporal|Action)|states generated,|^Finished in" "out/$name.log" || true
+grep -E "^Error:|states generated,|^Finished in" "out/$name.log" || true
+echo "result: $(classify "out/$name.log")"
 if grep -q "^Error:" "out/$name.log"; then
     python3 -I tools/trace.py "out/$name.log" > "out/$name.trace"
     echo "trace: out/$name.trace"

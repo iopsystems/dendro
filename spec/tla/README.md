@@ -24,7 +24,7 @@ shasum -a 256 ~/.cache/tla/tla2tools.jar
 Java 11 or later runs it (checked with OpenJDK 26). From this directory:
 
 ```
-./run.sh d16_asis.cfg        # one config; an optional second argument sets -workers
+./run.sh zeros_asis.cfg        # one config; an optional second argument sets -workers
 ./run.sh all                 # every config in expected.txt, one at a time
 ```
 
@@ -45,17 +45,17 @@ journal entry has state counts and run times.
 
 | config | what it adds to the base | expected |
 |---|---|---|
-| `main_asis`, `d16_asis` | the branch as it is | `NoCorrupt` (findings 1 and 2) |
-| `main_readers`, `d16_readers` | two readers, one keeping the synced view; sync markers | none found (not exhausted) |
-| `main_faults`, `d16_faults` | failed syncs and truncates; synced view; markers | `NoCorrupt` (finding 6) |
-| `main_crash`, `d16_crash` | one kill or power loss and one reopen; synced view; d16 two salts | none found (not exhausted) |
-| `main_crash_markers`, `d16_crash_markers` | the crash configs with sync markers | `WriterReopens` (finding 5) |
-| `d16_fullvolume` | full volume: the zero write and the grow fail | not run with `FixLenRepeat` |
-| `d16_fullvolume_faults` | full volume, failed syncs and truncates | `NoCorrupt` (finding 4) |
-| `d16_reopen` | one kill and one reopen, two salts | none found (not exhausted) |
-| `d16_close` | one kill and one reopen, markers, two operations per reader | none found (not exhausted) |
+| `prezeros_asis`, `zeros_asis` | the branch as it is | `NoCorrupt` (findings 1 and 2) |
+| `prezeros_readers`, `zeros_readers` | two readers, one keeping the synced view; sync markers | none found (not exhausted) |
+| `prezeros_faults`, `zeros_faults` | failed syncs and truncates; synced view; markers | `NoCorrupt` (finding 6) |
+| `prezeros_crash`, `zeros_crash` | one kill or power loss and one reopen; synced view; d16 two salts | none found (not exhausted) |
+| `prezeros_crash_markers`, `zeros_crash_markers` | the crash configs with sync markers | `WriterReopens` (finding 5) |
+| `zeros_fullvolume` | full volume: the zero write and the grow fail | not run with `FixLenRepeat` |
+| `zeros_fullvolume_faults` | full volume, failed syncs and truncates | `NoCorrupt` (finding 4) |
+| `zeros_reopen` | one kill and one reopen, two salts | none found (not exhausted) |
+| `zeros_close` | one kill and one reopen, markers, two operations per reader | none found (not exhausted) |
 | `f4_*` | the config named after the prefix, without `FixLenRepeat` | finding 4 |
-| `main_live`, `d16_live` | `OpsEnd` and `CloseEnds` under `FairSpec`, N = 8, MaxId = 4 | pass |
+| `prezeros_live`, `zeros_live` | `OpsEnd` and `CloseEnds` under `FairSpec`, N = 8, MaxId = 4 | pass |
 | `mut_nostep6_*` | step 6 never restarts | `ViewsSound` |
 | `mut_nopunchheld_*` | the writer punches regardless of `punch_held` | `NoCorrupt` |
 | `mut_nonumbercheck_*` | `written_after` takes a record of any number | none found (see the journal) |

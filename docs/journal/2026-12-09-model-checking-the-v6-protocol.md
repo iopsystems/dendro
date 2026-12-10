@@ -88,17 +88,17 @@ opens and then refreshes or reads once.
 
 | config | readers | faults | crashes |
 |---|---|---|---|
-| `main_asis`, `d16_asis` | 1 | none | 0 |
-| `main_readers`, `d16_readers` | 2, one keeping the synced view | none, sync markers on | 0 |
-| `main_faults` | 1, synced view | failed sync, failed truncate | 0 |
-| `d16_faults` | 1, synced view | failed sync, failed truncate | 0 |
-| `d16_fullvolume_faults` | 1, synced view | failed sync, failed truncate, full volume | 0 |
-| `d16_fullvolume` | 1 | full volume | 0 |
-| `main_crash`, `d16_crash` | 1, synced view | none, no sync markers | 1 kill or power loss, 1 reopen |
-| `main_crash_markers`, `d16_crash_markers` | 1, synced view | none, sync markers on | 1 kill or power loss, 1 reopen |
-| `d16_reopen` | 1 | none | 1 kill, 1 reopen, two salts |
-| `d16_close` | 1, two operations | none, sync markers on | 1 kill, 1 reopen, two salts |
-| `main_live`, `d16_live` | 1, synced view, two operations; N = 8, MaxId = 4 | failed sync; d16 also full volume | 0 |
+| `prezeros_asis`, `zeros_asis` | 1 | none | 0 |
+| `prezeros_readers`, `zeros_readers` | 2, one keeping the synced view | none, sync markers on | 0 |
+| `prezeros_faults` | 1, synced view | failed sync, failed truncate | 0 |
+| `zeros_faults` | 1, synced view | failed sync, failed truncate | 0 |
+| `zeros_fullvolume_faults` | 1, synced view | failed sync, failed truncate, full volume | 0 |
+| `zeros_fullvolume` | 1 | full volume | 0 |
+| `prezeros_crash`, `zeros_crash` | 1, synced view | none, no sync markers | 1 kill or power loss, 1 reopen |
+| `prezeros_crash_markers`, `zeros_crash_markers` | 1, synced view | none, sync markers on | 1 kill or power loss, 1 reopen |
+| `zeros_reopen` | 1 | none | 1 kill, 1 reopen, two salts |
+| `zeros_close` | 1, two operations | none, sync markers on | 1 kill, 1 reopen, two salts |
+| `prezeros_live`, `zeros_live` | 1, synced view, two operations; N = 8, MaxId = 4 | failed sync; d16 also full volume | 0 |
 | `rebase` | 1 refresh | none | 0 |
 
 The rebase model holds at most 4 sealed segments and 2 other changes to the
@@ -116,26 +116,26 @@ boolean per reader, so its state counts would differ a little.
 
 | config | result | states | time |
 |---|---|---|---|
-| `main_asis` | `NoCorrupt`, finding 2, 25 states | 670,010 | 1 min 54 s |
-| `d16_asis` | `NoCorrupt`, finding 1, 17 states | 11,871 | 1 s |
-| `main_readers` | none found; stopped, depth 25 | 68,510,780 | 4 h 38 min |
-| `d16_readers` | none found; stopped, depth 28 | 64,132,805 | 4 h 16 min |
-| `main_faults` | `NoCorrupt`, finding 6, 30 states | 16,641,874 | 2 h 17 min |
-| `d16_faults` | `NoCorrupt`, finding 6, 34 states | 16,848,967 | 1 h 13 min |
-| `main_crash` | none found; stopped, depth 28 | 14,299,063 | 4 h 16 min |
-| `d16_crash` | none found; stopped, depth 30 | 19,100,019 | 4 h 16 min |
-| `main_crash_markers` | `WriterReopens`, finding 5, 10 states | 2,555 | 1 s |
-| `d16_crash_markers` | `WriterReopens`, finding 5, 11 states | 7,720 | 3 s |
-| `d16_fullvolume` | not run with `FixLenRepeat` | | |
-| `d16_fullvolume_faults`* | `NoCorrupt`, finding 4 (b), 22 states | 15,569,701 | 37 min 54 s |
-| `d16_reopen` | none found; stopped, depth 35 | 35,043,585 | 4 h 16 min |
-| `d16_close` | none found; stopped, depth 27 | 24,984,625 | 2 h 48 min |
-| `f4_main_faults` | `NoCorrupt`, finding 4 (a), 19 states | 1,488,945 | 3 min 17 s |
-| `f4_d16_faults`* | `ViewsSound`, finding 4 (c), 26 states | 3,751,320 | 8 min 53 s |
-| `f4_d16_reopen`* | `NoCorrupt`, finding 4 (d), 24 states | 2,777,908 | 29 min 7 s |
-| `f4_d16_close`* | `NoCorrupt`, finding 4 (e), 29 states | 6,391,991 | 33 min 37 s |
-| `main_live` | pass | 58,230 | 1 min 0 s |
-| `d16_live` | pass | 122,509 | 1 min 59 s |
+| `prezeros_asis` | `NoCorrupt`, finding 2, 25 states | 670,010 | 1 min 54 s |
+| `zeros_asis` | `NoCorrupt`, finding 1, 17 states | 11,871 | 1 s |
+| `prezeros_readers` | none found; stopped, depth 25 | 68,510,780 | 4 h 38 min |
+| `zeros_readers` | none found; stopped, depth 28 | 64,132,805 | 4 h 16 min |
+| `prezeros_faults` | `NoCorrupt`, finding 6, 30 states | 16,641,874 | 2 h 17 min |
+| `zeros_faults` | `NoCorrupt`, finding 6, 34 states | 16,848,967 | 1 h 13 min |
+| `prezeros_crash` | none found; stopped, depth 28 | 14,299,063 | 4 h 16 min |
+| `zeros_crash` | none found; stopped, depth 30 | 19,100,019 | 4 h 16 min |
+| `prezeros_crash_markers` | `WriterReopens`, finding 5, 10 states | 2,555 | 1 s |
+| `zeros_crash_markers` | `WriterReopens`, finding 5, 11 states | 7,720 | 3 s |
+| `zeros_fullvolume` | not run with `FixLenRepeat` | | |
+| `zeros_fullvolume_faults`* | `NoCorrupt`, finding 4 (b), 22 states | 15,569,701 | 37 min 54 s |
+| `zeros_reopen` | none found; stopped, depth 35 | 35,043,585 | 4 h 16 min |
+| `zeros_close` | none found; stopped, depth 27 | 24,984,625 | 2 h 48 min |
+| `f4_prezeros_faults` | `NoCorrupt`, finding 4 (a), 19 states | 1,488,945 | 3 min 17 s |
+| `f4_zeros_faults`* | `ViewsSound`, finding 4 (c), 26 states | 3,751,320 | 8 min 53 s |
+| `f4_zeros_reopen`* | `NoCorrupt`, finding 4 (d), 24 states | 2,777,908 | 29 min 7 s |
+| `f4_zeros_fullvolume`* | `NoCorrupt`, finding 4 (e), 29 states | 6,391,991 | 33 min 37 s |
+| `prezeros_live` | pass | 58,230 | 1 min 0 s |
+| `zeros_live` | pass | 122,509 | 1 min 59 s |
 | `rebase` | pass | 3,469,247 | 2 min 39 s |
 
 The smoke configs used while building the model (one reader, no faults,
@@ -146,8 +146,8 @@ the `asis` bounds, with the fixes for findings 1 and 2 on) passed: main
 to 25 million), so the state space was not exhausted: no violation exists
 among the states reached, which is every behaviour up to the given depth
 (TLC searches breadth first) and some beyond it. The two reader configs
-and `d16_close` keep `FixSecondIndex`, `FixNoIndexError`, `FixCapped` and
-`FixLenRepeat` on; `main_readers` started before `FixLenRepeat` existed,
+and `zeros_close` keep `FixSecondIndex`, `FixNoIndexError`, `FixCapped` and
+`FixLenRepeat` on; `prezeros_readers` started before `FixLenRepeat` existed,
 which does not matter there because main without faults or crashes never
 shrinks the file.
 
@@ -163,7 +163,7 @@ they are not proposals checked against the rest of the code.
 
 ### 1. A reader reads an Index written into the zeros before the length moves (d16), or written over a failed commit (main)
 
-Trace: `spec/tla/traces/d16-second-index-corrupt.txt` (17 states).
+Trace: `spec/tla/traces/zeros-second-index-corrupt.txt` (17 states).
 
 d16. The log ends with a commit, then zeros up to the length L (§10.1). A
 reader reads L and the chunk below it (zeros after the commit). The writer
@@ -182,7 +182,7 @@ where the zero write and the growing `ftruncate` both fail, the length
 never moves and every open in that state fails until the next append moves
 it. Verdict: reachable on d16 in the code as written.
 
-main, trace `spec/tla/traces/main-second-index-after-failed-append.txt`
+main, trace `spec/tla/traces/prezeros-second-index-after-failed-append.txt`
 (19 states). A commit is written at offset E and its sync fails; `append`
 truncates it (`src/archive/v6/writer.rs:1190`) and does not advance
 `next_number` (`writer.rs:1204`). A reader that read the length while the
@@ -200,8 +200,8 @@ a race, restarting like a changed length.
 
 ### 2. The equal-error rule keeps a `Corrupt` the length change should have cleared (both)
 
-Traces: `spec/tla/traces/main-noindex-equal-error.txt` (25 states),
-`spec/tla/traces/d16-noindex-equal-error.txt` (31 states).
+Traces: `spec/tla/traces/prezeros-noindex-equal-error.txt` (25 states),
+`spec/tla/traces/zeros-noindex-equal-error.txt` (31 states).
 
 A reader reads L. The writer appends a commit and an Index past L, syncs
 them, and punches the older Index the reader's candidate leads to. The
@@ -225,8 +225,8 @@ unchanged length, as `OverBudget` already does.
 
 ### 3. The synced view's capped open cannot see the length move (both)
 
-Traces: `spec/tla/traces/main-capped-open-corrupt.txt` (20 states),
-`spec/tla/traces/d16-capped-open-corrupt.txt` (23 states).
+Traces: `spec/tla/traces/prezeros-capped-open-corrupt.txt` (20 states),
+`spec/tla/traces/zeros-capped-open-corrupt.txt` (23 states).
 
 A reader that keeps the synced view (`open_view` with `synced`,
 `src/archive/store/mod.rs:362`) finds the last commit held back
@@ -256,8 +256,8 @@ records in between, the reader keeps an error or a log it should have
 restarted. TLC found five paths.
 
 a. main, after one failed sync. Trace
-   `spec/tla/traces/main-length-returns-after-failed-append.txt` (19 states,
-   `f4_main_faults`, 1,488,945 states, 3 min 17 s). A reader reads
+   `spec/tla/traces/prezeros-length-returns-after-failed-append.txt` (19 states,
+   `f4_prezeros_faults`, 1,488,945 states, 3 min 17 s). A reader reads
    the length after the first two of a 3-cell commit's cells are written.
    The commit's sync fails and `append` truncates it
    (`src/archive/v6/writer.rs:1190`). A 1-cell commit and a 1-cell Index
@@ -267,9 +267,9 @@ a. main, after one failed sync. Trace
    unchanged length.
 
 b. d16, a failed sync and then a full volume. Trace
-   `spec/tla/traces/d16-length-returns-after-failed-append.txt` (22 states;
-   found by the first `d16_faults` run, which had ExtendFail on and is now
-   `d16_fullvolume_faults`: 15,569,701 states, 37 min 54 s with 4
+   `spec/tla/traces/zeros-length-returns-after-failed-append.txt` (22 states;
+   found by the first `zeros_faults` run, which had ExtendFail on and is now
+   `zeros_fullvolume_faults`: 15,569,701 states, 37 min 54 s with 4
    workers). As (a), with the d16 writer: after the failed append is
    truncated (`append_moving`'s error path, `writer.rs:1285` at 8cbc678),
    the zero writes fail, so the following records move the length by
@@ -277,8 +277,8 @@ b. d16, a failed sync and then a full volume. Trace
    plus a block, which keeps a handle's lengths from repeating.
 
 c. d16, one failed sync, with the open returning a wrong view. Trace
-   `spec/tla/traces/d16-length-returns-view-drops-commit.txt` (26 states,
-   `f4_d16_faults`, 3,751,320 states, 8 min 53 s). The log is header,
+   `spec/tla/traces/zeros-length-returns-view-drops-commit.txt` (26 states,
+   `f4_zeros_faults`, 3,751,320 states, 8 min 53 s). The log is header,
    Index I, commit C, then zeros to length B; a reader reads B and its
    chunk. The writer appends a commit killing C's item and an Index I',
    which end exactly at B; the Index's extension grows the file past B.
@@ -296,8 +296,8 @@ c. d16, one failed sync, with the open returning a wrong view. Trace
    live item.
 
 d. d16, a kill and the next writer's open. Trace
-   `spec/tla/traces/d16-length-returns-after-reopen-truncate.txt` (24
-   states, `f4_d16_reopen`, 2,777,908 states, 29 min 7 s). As (c)
+   `spec/tla/traces/zeros-length-returns-after-reopen-truncate.txt` (24
+   states, `f4_zeros_reopen`, 2,777,908 states, 29 min 7 s). As (c)
    up to the Index I' ending at B and its extension; the writer punches I
    and C, and is killed. The next writer's open truncates the zeros
    (`adopt_locked`, `writer.rs:1057` and `:1066` at 8cbc678), which brings
@@ -305,8 +305,8 @@ d. d16, a kill and the next writer's open. Trace
    unchanged length.
 
 e. d16, the truncate at close. Trace
-   `spec/tla/traces/d16-length-returns-after-close-truncate.txt` (29
-   states, `f4_d16_close`, 6,391,991 states, 33 min 37 s). An extension
+   `spec/tla/traces/zeros-length-returns-after-close-truncate.txt` (29
+   states, `f4_zeros_fullvolume`, 6,391,991 states, 33 min 37 s). An extension
    stops short at length B (a full volume: the zero write failed part
    way). A reader reads B. The writer appends a commit and an Index; the Index's extension succeeds
    and the writer punches the records before it. It then closes: `Closed`
@@ -334,9 +334,9 @@ counterexample configs, without the oracle.
 
 ### 5. A power loss keeps the commit after a sync marker and loses the marker (both)
 
-Traces: `spec/tla/traces/main-marker-lost-reopen-refused.txt` (10 states),
-`spec/tla/traces/d16-marker-lost-reopen-refused.txt` (11 states); configs
-`main_crash_markers` and `d16_crash_markers`, found in 1 s and 3 s.
+Traces: `spec/tla/traces/prezeros-marker-lost-reopen-refused.txt` (10 states),
+`spec/tla/traces/zeros-marker-lost-reopen-refused.txt` (11 states); configs
+`prezeros_crash_markers` and `zeros_crash_markers`, found in 1 s and 3 s.
 The invariant violated is `WriterReopens`.
 
 1. The writer appends commit C (number n) and its sync returns.
@@ -368,15 +368,15 @@ happens when the marker and the next record's head share a block and only
 the next record's tail survives; that depends on what a failed candidate's
 number and index offset are read from.
 
-No candidate fix is modelled. `main_crash` and `d16_crash` run with markers
+No candidate fix is modelled. `prezeros_crash` and `zeros_crash` run with markers
 off to check the rest of the crash behaviour.
 
 ### 6. The repeated-damaged-record rule counts a replaced record and then a punched one (both)
 
-Traces: `spec/tla/traces/d16-damaged-twice-after-failed-append.txt` (34
-states; `d16_faults`, 16,848,967 states, 1 h 13 min with 3 workers) and
-`spec/tla/traces/main-damaged-twice-after-failed-append.txt` (30 states;
-`main_faults`, 16,641,874 states, 2 h 17 min with 3 workers). The steps
+Traces: `spec/tla/traces/zeros-damaged-twice-after-failed-append.txt` (34
+states; `zeros_faults`, 16,848,967 states, 1 h 13 min with 3 workers) and
+`spec/tla/traces/prezeros-damaged-twice-after-failed-append.txt` (30 states;
+`prezeros_faults`, 16,641,874 states, 2 h 17 min with 3 workers). The steps
 below follow the d16 trace.
 
 1. The writer writes a 1-cell commit C at offset X. A reader's first
@@ -414,13 +414,13 @@ Each mutation removes one mechanism and must give a counterexample.
 
 | mutation | config | result |
 |---|---|---|
-| no step-6 restart, main | `mut_nostep6_main` | `ViewsSound` violated, 18 states, 59,727 states, 5 s (`traces/mut-nostep6-main.txt`): the open takes a view that ends before a commit written past L whose sync returned. |
-| no step-6 restart, d16 | `mut_nostep6_d16` | `ViewsSound` violated, 21 states, 69,310 states, 7 s (`traces/mut-nostep6-d16.txt`). |
+| no step-6 restart, main | `mut_nostep6_prezeros` | `ViewsSound` violated, 18 states, 59,727 states, 5 s (`traces/mut-nostep6-prezeros.txt`): the open takes a view that ends before a commit written past L whose sync returned. |
+| no step-6 restart, d16 | `mut_nostep6_zeros` | `ViewsSound` violated, 21 states, 69,310 states, 7 s (`traces/mut-nostep6-zeros.txt`). |
 | no `punch_held` | `mut_nopunchheld_fullvolume` | `NoCorrupt` violated, 22 states, 704,067 states, 1 min 27 s (`traces/mut-nopunchheld-fullvolume.txt`): the zero write after an Index fails, the length stays, the writer punches the records before the Index, and a reader whose length predates the punch gets "no record after the header leads back to an index" with the length unchanged. |
 | no `punch_held` | the d16 smoke bounds, no faults | no counterexample, the same 2,235,697 distinct states as the base. In `append_moving` the zeros after an Index are written before its sync and the punch runs after the sync, so the length has always moved before the punch; `punch_held` binds only when the extension fails or at a writer open. |
 | no `punch_held` | `mut_nopunchheld_reopen`* | `NoCorrupt` violated, 23 states, 2,079,311 states, 24 min 21 s (`traces/mut-nopunchheld-reopen.txt`): the writer writes an Index into the zeros and is killed before `extend_past`; the next writer's open finds the Index as the end of the log with nothing to truncate, and punches the records before it at once; a reader whose length was read before the kill gets "no record after the header leads back to an index" with the length unchanged. The code sets `punch_held` at this open (`writer.rs:1104` at 8cbc678). |
 | no number check in `written_after` | the d16 smoke bounds | no counterexample, 2,235,697 distinct states. |
-| no number check in `written_after` | `mut_nonumbercheck_crash` | none found; stopped at depth 28 with 11,917,240 states after 2 h 48 min. Its base, `d16_crash`, found none either. `mut_nonumbercheck_faults` was not run, because its base stops at finding 6. |
+| no number check in `written_after` | `mut_nonumbercheck_crash` | none found; stopped at depth 28 with 11,917,240 states after 2 h 48 min. Its base, `zeros_crash`, found none either. `mut_nonumbercheck_faults` was not run, because its base stops at finding 6. |
 | rebase: a step does not drop copies the archive no longer holds | `rebase_mut_nodrop` | `NeverAbandoned` violated, 6 states, 1,027 states, under 1 s: a segment is copied, retention drops it, `finish` compares and fails. |
 | rebase: a step keeps a copy while its seq is held, whatever its data | `rebase_mut_keyonly` | `NeverAbandoned` violated, 7 states, 2,425 states, 1 s: a segment is copied, retention drops it, a new seal takes the same seq, and the copy keeps the old data. |
 
@@ -463,10 +463,10 @@ says the model cannot reach the case, not that the check is unneeded.
   failed-append truncate, the open's read path, `build`, the marker and
   the truncates at open and close are unchanged, so findings 1 to 6 stand
   as described, but the new full-volume open path is not modelled.
-- Liveness is checked only at smaller bounds (`main_live`, `d16_live`:
+- Liveness is checked only at smaller bounds (`prezeros_live`, `zeros_live`:
   N = 8, MaxId = 4, MaxOps = 2, failed syncs, and on d16 a full volume),
   and only as `OpsEnd` and `CloseEnds`. Both pass (the results table has
-  the counts). As a check that `OpsEnd` can fail, `main_live` under `Spec`
+  the counts). As a check that `OpsEnd` can fail, `prezeros_live` under `Spec`
   without fairness violates it within 5 s. "Punching resumes after an Index once the length
   moves" is not stated as a temporal property: in the model and in
   the code, `extend_past` clears `punch_held` in the same call that sees
