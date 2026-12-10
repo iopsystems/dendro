@@ -56,6 +56,10 @@ pub(crate) enum Fault {
     /// first `short` bytes (none when `None`), and every call after it
     /// fails.
     Crash { at: u64, short: Option<usize> },
+    /// Fail the `at`th counted call; a write lands only its first `short`
+    /// bytes. Later calls succeed, as after a write that ran out of space
+    /// part way.
+    Short { at: u64, short: usize },
     /// Fail the `at`th counted call and every counted call after it, as on
     /// media that has become read-only. Nothing is torn.
     FailFrom { at: u64 },
@@ -400,6 +404,13 @@ mod imp {
                 Some(Fault::Fail { at }) if at == n => {
                     s.fired = true;
                     Err(injected(point))
+                }
+                Some(Fault::Short { at, short }) if at == n => {
+                    s.fired = true;
+                    match point {
+                        FaultPoint::Write => Ok(Allow::Short(short)),
+                        _ => Err(injected(point)),
+                    }
                 }
                 Some(Fault::Crash { at, short }) if at == n => {
                     s.fired = true;

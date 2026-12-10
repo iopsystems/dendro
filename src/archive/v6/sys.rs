@@ -386,13 +386,16 @@ pub(crate) fn write_zeros(file: &File, faults: &Faults, from: u64, to: u64) -> i
 }
 
 /// Overwrite the allocated bytes from `from` to `to` with zeros, stepping
-/// over holes, which read as zeros already, and over bytes that are zeros.
-/// Writes over allocated bytes need no new block, so on a full volume they
-/// succeed where a write of new zeros or a change of length fails
-/// (FORMAT-v6.md §10.1). Bytes already zero are not written, because on a
-/// full APFS volume a sync after a write into a block before a hole failed
-/// with `ENOSPC`. Where the platform cannot find holes, every byte is read.
+/// over holes, which read as zeros already, and over blocks that read as
+/// zeros. Writes over allocated bytes need no new block, so on a full
+/// volume they succeed where a write of new zeros or a change of length
+/// fails (FORMAT-v6.md §10.1). Each file block in the range is compared on
+/// its own and written only when it holds a byte that is not zero, because
+/// on a full APFS volume a sync after a write into a block before a hole
+/// failed with `ENOSPC`. Where the platform cannot find holes, every byte
+/// is read.
 pub(crate) fn zero_allocated(file: &File, faults: &Faults, from: u64, to: u64) -> io::Result<()> {
+    let block = block_size(file);
     let mut at = from;
     while at < to {
         let d = data_from(file, at)?;
@@ -400,13 +403,23 @@ pub(crate) fn zero_allocated(file: &File, faults: &Faults, from: u64, to: u64) -
             break;
         }
         let h = hole_from(file, d).filter(|&h| h > d).unwrap_or(to).min(to);
-        let mut w = d;
         let mut buf =
             vec![0u8; usize::try_from((h - d).min(ZEROS.len() as u64)).expect("at most 1 MiB")];
+        let mut w = d;
         while w < h {
             let n = usize::try_from((h - w).min(ZEROS.len() as u64)).expect("at most 1 MiB");
-            if !read_is_zero(file, &mut buf[..n], w) {
-                write_at(file, faults, &ZEROS[..n], w)?;
+            let piece = &mut buf[..n];
+            let read = read_exact(file, piece, w);
+            // The block boundaries inside the piece; a block whose bytes
+            // did not read (`read` false) is written.
+            let mut b = w;
+            while b < w + n as u64 {
+                let e = ((b / block + 1) * block).min(w + n as u64);
+                let (i, j) = ((b - w) as usize, (e - w) as usize);
+                if !read || piece[i..j].iter().any(|&x| x != 0) {
+                    write_at(file, faults, &ZEROS[..j - i], b)?;
+                }
+                b = e;
             }
             w += n as u64;
         }
@@ -417,13 +430,11 @@ pub(crate) fn zero_allocated(file: &File, faults: &Faults, from: u64, to: u64) -
 
 static ZEROS: [u8; 1 << 20] = [0; 1 << 20];
 
-/// Whether the `buf.len()` bytes at `offset` read as zeros; `false` when
-/// the read fails.
-fn read_is_zero(file: &File, buf: &mut [u8], offset: u64) -> bool {
+/// Read `buf.len()` bytes at `offset`; whether they all read.
+fn read_exact(file: &File, buf: &mut [u8], offset: u64) -> bool {
     #[cfg(unix)]
     {
         std::os::unix::fs::FileExt::read_exact_at(file, buf, offset).is_ok()
-            && buf.iter().all(|&b| b == 0)
     }
     #[cfg(windows)]
     {
@@ -435,7 +446,7 @@ fn read_is_zero(file: &File, buf: &mut [u8], offset: u64) -> bool {
                 Ok(n) => at += n,
             }
         }
-        buf.iter().all(|&b| b == 0)
+        true
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -739,6 +750,55 @@ mod tests {
             "across the end of file"
         );
         assert_eq!(f.metadata().unwrap().len(), 8192);
+    }
+
+    /// `zero_allocated` writes only the blocks that hold a byte that is not
+    /// zero (FORMAT-v6.md §10.1): none over allocated zeros, one per such
+    /// block otherwise, each of one block, and the range then reads as
+    /// zeros.
+    #[test]
+    fn zero_allocated_writes_only_the_blocks_that_are_not_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dir.path().join("f"))
+            .unwrap();
+        let block = block_size(&f);
+        let len = 16 * block;
+        let faults = Faults::none();
+        write_at(&f, &faults, &vec![0u8; len as usize], 0).unwrap();
+        f.sync_all().unwrap();
+        let writes = |faults: &Faults| {
+            faults
+                .calls()
+                .iter()
+                .filter(|&&p| p == FaultPoint::Write)
+                .count()
+        };
+        // From part way into the first block, as after a log's end.
+        let from = 100;
+        let n0 = writes(&faults);
+        zero_allocated(&f, &faults, from, len).unwrap();
+        assert_eq!(writes(&faults), n0, "allocated zeros are not written");
+        // One non-zero byte: that block alone.
+        write_at(&f, &faults, &[9], 5 * block + 17).unwrap();
+        let n0 = writes(&faults);
+        zero_allocated(&f, &faults, from, len).unwrap();
+        assert_eq!(writes(&faults), n0 + 1, "one block");
+        // Two blocks apart, inside one piece read: two writes, so each
+        // covers one block.
+        write_at(&f, &faults, &[9], 3 * block).unwrap();
+        write_at(&f, &faults, &[9], 10 * block - 1).unwrap();
+        let n0 = writes(&faults);
+        zero_allocated(&f, &faults, from, len).unwrap();
+        assert_eq!(writes(&faults), n0 + 2, "two blocks");
+        let mut bytes = vec![0u8; len as usize];
+        std::os::unix::fs::FileExt::read_exact_at(&f, &mut bytes, 0).unwrap();
+        assert!(bytes.iter().all(|&b| b == 0));
+        assert_eq!(f.metadata().unwrap().len(), len);
     }
 
     /// A symlink retargeted after the writer's identity check, from the

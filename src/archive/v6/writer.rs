@@ -1182,7 +1182,15 @@ impl LogWriter {
     }
 
     /// Remove bytes after the end of the log (§2.4, §8.1) and sync.
+    ///
+    /// First records the length it leaves in `max_len`: a failed write
+    /// (short, or a sync marker's) may have moved the length past every
+    /// length the handle had seen without an extension recording it, and
+    /// the next extension must go past it (§10.1).
     fn truncate_tail(&mut self) -> Result<()> {
+        if let Ok(l) = self.media.len_now() {
+            self.max_len = self.max_len.max(l);
+        }
         self.media
             .truncate(&self.faults, self.end)
             .map_err(io(&self.path, "truncate"))?;

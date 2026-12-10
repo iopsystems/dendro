@@ -3117,17 +3117,80 @@ fn an_append_past_the_length_extends_to_the_next_chunk() {
 // cut the file back to the log.
 #[test]
 fn the_length_bound_counts_a_failed_appends_record() {
+    let chunk = super::space::EXTEND_CHUNK;
+    let block = 4096;
+    let salt = 4088;
+    // The record's length, from the same commit in another file.
+    let big = || {
+        [Op::WalRows {
+            source_id: 1,
+            rows: vec![WalRowOp {
+                stream_id: 1,
+                ts: 1,
+                wall_offset: 0,
+                row: vec![7u8; (16 << 20) - 512],
+            }],
+        }]
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let record_len = {
+        let path = dir.path().join("probe.dendro");
+        let mut w = one_stream(&path, Faults::none());
+        let e = w.end();
+        w.commit(&big()).unwrap();
+        w.end() - e
+    };
+    let path = archive_path(&dir);
+    let faults = Faults::none();
+    faults.set_len_salt(Some(salt));
+    let mut w = one_stream(&path, faults.clone());
+    let end0 = w.end();
+    // The record ends just past a multiple of 8 MiB, so its zeros reach
+    // almost 8 MiB past it, plus the salt.
+    let furthest = end0 + record_len;
+    assert!(
+        furthest > 2 * chunk && furthest < 2 * chunk + 4088 - 8,
+        "{furthest}"
+    );
+    // A commit whose sync fails: the write is the append's first counted
+    // call, the sync its second.
+    faults.set(Some(Fault::Fail {
+        at: faults.count() + 2,
+    }));
+    w.commit(&big()).unwrap_err();
+    faults.set(None);
+    assert_eq!(w.end(), end0, "the failed commit is not in the log");
+    w.commit(&[rows(1, 1, &[2])]).unwrap();
+    let end = w.end();
+    let len = file_len(&path);
+    // Past what a bound counted from the log allows.
+    assert!(len > end + chunk + 2 * block, "{end} {len}");
+    // Past what §10.5 allowed when the failed append, which ended past the
+    // largest length, was read as the last such append: no block.
+    assert!(len >= furthest + chunk + block, "{furthest} {len}");
+    // Inside the bound of §10.5: one failed append since the last append
+    // that ended past the largest length and whose sync succeeded.
+    assert!(len < furthest + chunk + block + block, "{furthest} {len}");
+}
+
+// §10.1: a failed write that moved the file's length is recorded, so the
+// next extension goes past that length rather than back to it. A short
+// write crosses the length to exactly one block past it, which is where
+// the next extension would go if the short write's length went unrecorded.
+#[test]
+fn a_failed_short_writes_length_does_not_come_back() {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
     let faults = Faults::none();
+    faults.set_len_salt(Some(4088));
     let mut w = one_stream(&path, faults.clone());
-    let chunk = super::space::EXTEND_CHUNK;
     let block = 4096;
-    let end0 = w.end();
-    // A 12 MiB commit whose sync fails: the write is the append's first
-    // counted call, the sync its second.
-    faults.set(Some(Fault::Fail {
-        at: faults.count() + 2,
+    let end = w.end();
+    let len = file_len(&path);
+    let crossed = len + block;
+    faults.set(Some(Fault::Short {
+        at: faults.count() + 1,
+        short: usize::try_from(crossed - end).unwrap(),
     }));
     w.commit(&[Op::WalRows {
         source_id: 1,
@@ -3135,21 +3198,16 @@ fn the_length_bound_counts_a_failed_appends_record() {
             stream_id: 1,
             ts: 1,
             wall_offset: 0,
-            row: vec![7u8; 12 << 20],
+            row: vec![7u8; 9 << 20],
         }],
     }])
     .unwrap_err();
     faults.set(None);
-    assert_eq!(w.end(), end0, "the failed commit is not in the log");
-    let furthest = end0 + (12 << 20);
+    assert_eq!(w.end(), end);
+    assert_eq!(file_len(&path), end, "the failed append was truncated");
     w.commit(&[rows(1, 1, &[2])]).unwrap();
-    let end = w.end();
-    let len = file_len(&path);
-    // Past what a bound counted from the log allows.
-    assert!(len > end + chunk + 2 * block, "{end} {len}");
-    // Inside the bound of §10.5: one failed append since an append last
-    // ended past the largest length the handle had seen.
-    assert!(len < furthest + chunk + block + block, "{furthest} {len}");
+    let after = file_len(&path);
+    assert!(after > crossed, "{crossed} {after}");
 }
 
 // §10.1, §4.2 step 6: every `Index` moves the file's length after its bytes
