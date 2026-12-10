@@ -47,9 +47,9 @@ prerelease, but does not publish to crates.io.
 ### Added
 
 - `Archive::is_successor_of(&held)` says whether an archive's file is one a
-  rebase wrote after the file `held` reads, by the rule `refresh` applies
-  (FORMAT-v6.md §12.1): the same lineage, another file, a `rebased_from`
-  and a larger generation. A consumer that reopens an archive by path can
+  rebase wrote after the file `held` reads, by the header rule `refresh`
+  applies (FORMAT-v6.md §12.1): the same lineage, another file, a
+  `rebased_from` and a larger generation. A consumer that reopens an archive by path can
   use it to refuse a plain copy renamed over the path, which comparing
   `lineage_uuid` and `file_uuid` alone accepts once `held`'s file has been
   rebased since the copy was taken. A copy that has itself been rebased

@@ -1262,11 +1262,22 @@ impl Archive {
     /// by path and holds the previous handle as `held` accepts the new
     /// handle when this is true.
     ///
-    /// `held` reports the file it read last: every read refreshes it first,
-    /// and a refresh that follows a rebase moves it onto the file at the
-    /// path. When `self.file_uuid() == held.file_uuid()` both read the same
-    /// file and this is false; a consumer keeps either handle. Check that
-    /// before treating false as a refusal.
+    /// `held` reports the file it read last: every read outside
+    /// [`read_snapshot`](Self::read_snapshot) refreshes it first, and a
+    /// refresh that follows a rebase moves it onto the file at the path.
+    /// When `self.file_uuid() == held.file_uuid()` this is false. Both
+    /// handles then read the same file, or the path names a plain copy of
+    /// `held`'s file, which may lack commits `held` returned. The header
+    /// does not tell these apart, and [`refresh`](Self::refresh) leaves
+    /// `held` on its own file in the second case. A consumer that keeps the
+    /// new handle when the `file_uuid`s are equal accepts such a copy.
+    /// Check equality before treating false as a refusal.
+    ///
+    /// If `held` returns [`Error::Evicted`], another archive was copied into
+    /// its file in place and `held` cannot read again. This method then
+    /// compares against a header `held` no longer reads. Whether to read
+    /// the copy is the consumer's choice, as [`refresh`](Self::refresh)
+    /// documents.
     ///
     /// The file has the same [`lineage_uuid`](Self::lineage_uuid), another
     /// [`file_uuid`](Self::file_uuid), a [`rebased_from`](Self::rebased_from),
@@ -1276,8 +1287,8 @@ impl Archive {
     /// a successor of itself, and a plain copy of `held` renamed over the
     /// path is not one, since it has the same generation.
     ///
-    /// One limit remains: a restored copy older than `held` is refused while its
-    /// generation is at most `held`'s. Each rebase of the restored copy
+    /// A restored copy older than `held` is refused while its generation
+    /// is at most `held`'s. Each rebase of the restored copy
     /// raises its generation by one, and once it is larger than `held`'s
     /// the copy is accepted, though its history may lack commits `held`
     /// already returned.
@@ -1286,9 +1297,9 @@ impl Archive {
     /// copy whose `lineage_uuid` was minted for that copy, so no other file
     /// shares it and this is false whichever side the converted archive is
     /// on. That includes a file the same v4 or v5 file was converted to in
-    /// place, and that file's rebases. Two opens of the same unchanged v5
-    /// path in one process share a converted copy, so they are one file and
-    /// this is false between them as well.
+    /// place, and that file's rebases. Two opens of the same v5 path may
+    /// share a converted copy ([`open`](Self::open)); this is false between
+    /// them either way.
     pub fn is_successor_of(&self, held: &Archive) -> bool {
         is_successor(held.state.borrow().header(), self.state.borrow().header())
     }
