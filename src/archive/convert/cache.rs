@@ -102,7 +102,7 @@ pub(super) fn observe(path: &Path) -> Option<Key> {
         let file_head = counted
             .with_file(
                 false,
-                || std::fs::File::open(&resolved),
+                || std::fs::File::open(&resolved).map(crate::archive::v6::sys::os),
                 |f| crate::archive::registry::read_head(f, 100),
             )
             .ok()?
@@ -130,7 +130,7 @@ pub(super) fn observe(path: &Path) -> Option<Key> {
 /// Up to the first `n` bytes of the file at `path`.
 #[cfg(unix)]
 fn head(path: &Path, n: usize) -> Option<Vec<u8>> {
-    crate::archive::registry::read_head(&std::fs::File::open(path).ok()?, n).ok()
+    crate::archive::registry::read_head(&crate::archive::v6::sys::os(std::fs::File::open(path).ok()?), n).ok()
 }
 
 #[cfg(unix)]

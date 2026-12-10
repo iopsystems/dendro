@@ -99,13 +99,13 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
             opts.mode(0o600);
         }
         let file = opts.open(&tmp).map_err(io(&tmp, "create"))?;
-        if !sys::try_lock(&file).map_err(io(&tmp, "lock"))? {
+        if !sys::try_lock_os(&file).map_err(io(&tmp, "lock"))? {
             return Err(Error::InUse {
                 what: tmp.display().to_string(),
             });
         }
-        let ours = file.try_clone().map_err(io(&tmp, "reopen"))?;
-        let w = LogWriter::create_on(file, &tmp, faults.clone(), true)?.index_at_close_only();
+        let ours = sys::os(file.try_clone().map_err(io(&tmp, "reopen"))?);
+        let w = LogWriter::create_on(sys::os(file), &tmp, faults.clone(), true)?.index_at_close_only();
         let what = path.display().to_string();
         let mut first = true;
         super::copy_and_compare(
@@ -122,7 +122,7 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
                 Ok((Archive::reader_of_file(what.clone(), file, None)?, ()))
             },
         )?;
-        give_ownership(&ours, &meta, &tmp)?;
+        give_ownership(sys::os_ref(&ours), &meta, &tmp)?;
         sys::sync(&ours, &faults, sys::Durability::Full).map_err(io(&tmp, "sync"))?;
         hooks::reach(Point::AfterStep5, path);
         still_one_link(path, &resolved, dev, ino)?;
@@ -199,8 +199,14 @@ fn check_writable(
     let meta = counted
         .with_file(
             true,
-            || OpenOptions::new().read(true).write(true).open(resolved),
-            |f| f.metadata(),
+            || {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(resolved)
+                    .map(sys::os)
+            },
+            |f| sys::os_ref(f).metadata(),
         )
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
@@ -307,7 +313,7 @@ fn remove_stale_copies(resolved: &Path) {
             },
             Err(_) => continue,
         };
-        if sys::try_lock(&f).unwrap_or(false) {
+        if sys::try_lock_os(&f).unwrap_or(false) {
             let _ = std::fs::remove_file(&p);
         }
     }

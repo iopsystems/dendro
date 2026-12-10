@@ -1,0 +1,1161 @@
+//! A simulated filesystem for the v6 log's file calls.
+//!
+//! One directory of files, each an inode with a length and a map of 4096-byte
+//! blocks, each block holding data, allocated zeros, or nothing (a hole).
+//! Every inode keeps two images: the current one, which every read sees (the
+//! page cache), and the synced one, which a crash keeps for certain. The
+//! calls since the last sync of an inode are kept in order as pending
+//! operations. A sync of the inode applies them to the synced image.
+//!
+//! A crash ([`SimFs::crash`]) builds each inode's image from its synced
+//! image plus the pending operations a [`CrashMode`] lets survive, chosen by
+//! the scheduler's chooser, and the directory from its synced names plus the
+//! surviving pending renames, creates and removals. Every open file
+//! description is then dead.
+//!
+//! A path names a simulated file when it starts with `/dendro-sim/<id>/`
+//! ([`lookup`]); the `sys` layer sends the calls on such paths and on the
+//! handles they open here.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+use super::sched::{self, Call};
+
+/// The block size: what a punch covers whole and what `block_size` reports.
+pub(crate) const BS: u64 = 4096;
+/// The unit a torn write tears at.
+pub(crate) const SECTOR: u64 = 512;
+
+const ROOT: &str = "/dendro-sim";
+
+const EIO: i32 = 5;
+const ENOSPC: i32 = 28;
+const ENOENT: i32 = 2;
+const EEXIST: i32 = 17;
+const EBADF: i32 = 9;
+
+pub(crate) fn errno(code: i32) -> io::Error {
+    io::Error::from_raw_os_error(code)
+}
+
+/// What a crash keeps of the calls since the last sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashMode {
+    /// ext4 with `data=ordered`. Metadata (a length change, a punch, a
+    /// rename, a create, a removal) is journaled in call order, so a crash
+    /// keeps a prefix of an inode's metadata operations, and a prefix of the
+    /// directory's. A data write that allocated a block, or extended the
+    /// file, lands before the journal commit that follows it, so it survives
+    /// whenever a later metadata operation does. Other writes survive or not
+    /// each on its own, and may be torn at 512-byte sectors. A sync of any
+    /// file commits the journal, so it makes every earlier directory
+    /// operation durable too.
+    Ext4Ordered,
+    /// xfs. Metadata is a prefix, as for ext4, and a sync of any file forces
+    /// the log, making earlier directory operations durable. A length
+    /// extended by a write is kept only if that write landed (the on-disk
+    /// size moves at I/O completion), and a block allocated by a write that
+    /// did not land reads as zeros (an unwritten extent), never as old
+    /// bytes. No ordering of other data writes.
+    Xfs,
+    /// What POSIX allows: each pending operation, metadata included,
+    /// survives or not on its own, writes torn at sectors, and a directory
+    /// operation is durable only after a sync of the directory.
+    Adversarial,
+}
+
+/// The volume's behaviour when full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullVolume {
+    /// A write that needs a new block fails with `ENOSPC`; a length change
+    /// needs no block and succeeds (ext4, xfs).
+    Linux,
+    /// As measured on a full APFS volume: a write into a hole or past the
+    /// end fails, a growing and a shrinking truncate both fail, and a punch
+    /// of allocated blocks succeeds and frees them.
+    Apfs,
+}
+
+#[derive(Clone, Debug)]
+enum Blk {
+    Zero,
+    Data(Arc<[u8]>),
+}
+
+#[derive(Clone, Debug, Default)]
+struct Image {
+    len: u64,
+    blocks: BTreeMap<u64, Blk>,
+    /// Blocks allocated past the length by a preallocation, up to this
+    /// block index (exclusive).
+    prealloc_to: u64,
+}
+
+impl Image {
+    fn allocated(&self) -> u64 {
+        let past = self.len.div_ceil(BS);
+        self.blocks.len() as u64 + self.prealloc_to.saturating_sub(past)
+    }
+
+    fn read(&self, buf: &mut [u8], off: u64) {
+        let mut at = 0usize;
+        while at < buf.len() {
+            let pos = off + at as u64;
+            let b = pos / BS;
+            let i = (pos % BS) as usize;
+            let n = (BS as usize - i).min(buf.len() - at);
+            match self.blocks.get(&b) {
+                Some(Blk::Data(d)) => buf[at..at + n].copy_from_slice(&d[i..i + n]),
+                _ => buf[at..at + n].fill(0),
+            }
+            at += n;
+        }
+    }
+
+    /// Write `data` (or zeros) at `off`, sector by sector where `mask`
+    /// says (`None`: all), extending the length past the end.
+    fn write(&mut self, off: u64, data: &WData, mask: Option<&[bool]>) {
+        let len = data.len();
+        if len == 0 {
+            return;
+        }
+        let mut at = 0u64;
+        while at < len {
+            let pos = off + at;
+            let b = pos / BS;
+            let i = pos % BS;
+            let n = (BS - i).min(len - at);
+            // The sectors this piece touches, by index from `off`'s sector.
+            let keep = |p: u64| -> bool {
+                match mask {
+                    None => true,
+                    Some(m) => {
+                        let s = ((p / SECTOR) - (off / SECTOR)) as usize;
+                        m.get(s).copied().unwrap_or(true)
+                    }
+                }
+            };
+            let mut blk: Vec<u8> = match self.blocks.get(&b) {
+                Some(Blk::Data(d)) => d.to_vec(),
+                _ => vec![0; BS as usize],
+            };
+            let mut touched = false;
+            let mut p = pos;
+            while p < pos + n {
+                let e = ((p / SECTOR + 1) * SECTOR).min(pos + n);
+                if keep(p) {
+                    touched = true;
+                    for q in p..e {
+                        blk[(q % BS) as usize] = data.byte(q - off);
+                    }
+                }
+                p = e;
+            }
+            if touched {
+                let entry = if blk.iter().all(|&x| x == 0) {
+                    Blk::Zero
+                } else {
+                    Blk::Data(blk.into())
+                };
+                self.blocks.insert(b, entry);
+            }
+            at += n;
+        }
+        if mask.is_none() {
+            self.len = self.len.max(off + len);
+        }
+    }
+
+    fn set_len(&mut self, len: u64) {
+        if len < self.len {
+            let keep = len.div_ceil(BS);
+            self.blocks.split_off(&keep);
+            // Bytes past the new end inside its last block read as zeros
+            // after a later grow.
+            if len % BS != 0 {
+                let b = len / BS;
+                if let Some(Blk::Data(d)) = self.blocks.get(&b) {
+                    let mut v = d.to_vec();
+                    v[(len % BS) as usize..].fill(0);
+                    let e = if v.iter().all(|&x| x == 0) {
+                        Blk::Zero
+                    } else {
+                        Blk::Data(v.into())
+                    };
+                    self.blocks.insert(b, e);
+                }
+            }
+            // A shrinking truncate frees every block past the end.
+            self.prealloc_to = 0;
+        }
+        self.len = len;
+    }
+
+    fn punch(&mut self, off: u64, len: u64) {
+        let lo = off.div_ceil(BS);
+        let hi = (off + len) / BS;
+        let doomed: Vec<u64> = self.blocks.range(lo..hi).map(|(&k, _)| k).collect();
+        for k in doomed {
+            self.blocks.remove(&k);
+        }
+        // Partial blocks at the edges read as zeros, as Linux does.
+        for (s, e) in [(off, (lo * BS).min(off + len)), ((hi * BS).max(off), off + len)] {
+            if s < e && s < self.len {
+                let e = e.min(self.len);
+                self.write(s, &WData::Zeros(e - s), None);
+            }
+        }
+        if self.prealloc_to > lo && self.prealloc_to <= hi {
+            self.prealloc_to = lo;
+        }
+    }
+
+    fn data_from(&self, off: u64) -> u64 {
+        if off >= self.len {
+            return self.len.max(off);
+        }
+        match self.blocks.range(off / BS..).next() {
+            Some((&b, _)) if b * BS < self.len => (b * BS).max(off),
+            _ => self.len,
+        }
+    }
+
+    fn hole_from(&self, off: u64) -> u64 {
+        if off >= self.len {
+            return self.len.max(off);
+        }
+        let mut b = off / BS;
+        while b * BS < self.len && self.blocks.contains_key(&b) {
+            b += 1;
+        }
+        (b * BS).max(off).min(self.len)
+    }
+
+    /// Whether a write of `[off, off + len)` needs a block not yet
+    /// allocated.
+    fn needs_block(&self, off: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let past = self.len.div_ceil(BS);
+        (off / BS..=(off + len - 1) / BS)
+            .any(|b| !self.blocks.contains_key(&b) && !(b >= past && b < self.prealloc_to))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum WData {
+    Bytes(Arc<[u8]>),
+    Zeros(u64),
+}
+
+impl WData {
+    fn len(&self) -> u64 {
+        match self {
+            WData::Bytes(b) => b.len() as u64,
+            WData::Zeros(n) => *n,
+        }
+    }
+    fn byte(&self, i: u64) -> u8 {
+        match self {
+            WData::Bytes(b) => b[i as usize],
+            WData::Zeros(_) => 0,
+        }
+    }
+    fn prefix(&self, n: u64) -> WData {
+        match self {
+            WData::Bytes(b) => WData::Bytes(b[..n as usize].into()),
+            WData::Zeros(_) => WData::Zeros(n),
+        }
+    }
+}
+
+/// A call made since the inode's last sync.
+#[derive(Clone, Debug)]
+enum Pend {
+    /// `grew`: the write moved the length; `alloc`: it needed a new block.
+    Write {
+        off: u64,
+        data: WData,
+        grew: bool,
+        alloc: bool,
+    },
+    SetLen(u64),
+    Punch(u64, u64),
+    Prealloc(u64),
+}
+
+impl Pend {
+    fn is_meta(&self) -> bool {
+        match self {
+            Pend::Write { grew, .. } => *grew,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Inode {
+    cur: Image,
+    dur: Image,
+    pending: Vec<Pend>,
+}
+
+#[derive(Clone, Debug)]
+enum DirOp {
+    Link(String, u64),
+    Unlink(String),
+    Rename(String, String),
+}
+
+#[derive(Debug)]
+struct Ofd {
+    ino: u64,
+    pid: u64,
+    locked: bool,
+    dead: bool,
+    /// The lengths read through this description, for the length history.
+    reader: bool,
+}
+
+/// Counters a run reports.
+#[derive(Debug, Default, Clone)]
+pub struct FsStats {
+    /// Shrinking length changes on a file while a writer description that
+    /// had finished its open was open on it.
+    pub len_decreases_in_life: u64,
+    /// Shrinking length changes by a writer's open.
+    pub len_decreases_at_open: u64,
+    /// Times a file's length came back to a value a reader had read, with
+    /// a punch of that file between the read and the return.
+    pub len_returned_after_punch: u64,
+    pub crashes: u64,
+    pub eio: u64,
+    pub enospc: u64,
+    pub short_writes: u64,
+}
+
+#[derive(Debug)]
+struct State {
+    inodes: BTreeMap<u64, Inode>,
+    next_ino: u64,
+    names: BTreeMap<String, u64>,
+    durable_names: BTreeMap<String, u64>,
+    dir_pending: Vec<DirOp>,
+    ofds: BTreeMap<u64, Ofd>,
+    next_ofd: u64,
+    dead_pids: BTreeSet<u64>,
+    /// Free blocks; `None` is unbounded.
+    capacity: Option<u64>,
+    full_mode: FullVolume,
+    mode: CrashMode,
+    stats: FsStats,
+    /// Per inode, the lengths a reader read since the last punch of it,
+    /// and whether a punch followed each.
+    seen_lens: BTreeMap<u64, BTreeMap<u64, bool>>,
+    /// Writer descriptions whose open has finished, by ofd.
+    settled_writers: BTreeSet<u64>,
+}
+
+/// One simulated directory.
+#[derive(Debug)]
+pub struct SimFs {
+    id: u64,
+    root: PathBuf,
+    st: Mutex<State>,
+}
+
+static NEXT_FS: AtomicU64 = AtomicU64::new(1);
+
+fn registry() -> MutexGuard<'static, BTreeMap<u64, Weak<SimFs>>> {
+    static R: Mutex<BTreeMap<u64, Weak<SimFs>>> = Mutex::new(BTreeMap::new());
+    R.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The simulated directory and file name a path names, if it names one.
+pub(crate) fn lookup(path: &Path) -> Option<(Arc<SimFs>, String)> {
+    let s = path.to_str()?;
+    let rest = s.strip_prefix(ROOT)?.strip_prefix('/')?;
+    let (id, name) = rest.split_once('/')?;
+    let id: u64 = id.parse().ok()?;
+    let fs = registry().get(&id)?.upgrade()?;
+    Some((fs, name.to_string()))
+}
+
+/// Whether `path` names a simulated file.
+pub(crate) fn is_sim(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| s.starts_with(ROOT))
+}
+
+impl SimFs {
+    pub fn new(mode: CrashMode, full_mode: FullVolume) -> Arc<SimFs> {
+        let id = NEXT_FS.fetch_add(1, Ordering::Relaxed);
+        let fs = Arc::new(SimFs {
+            id,
+            root: PathBuf::from(format!("{ROOT}/{id}")),
+            st: Mutex::new(State {
+                inodes: BTreeMap::new(),
+                next_ino: 1,
+                names: BTreeMap::new(),
+                durable_names: BTreeMap::new(),
+                dir_pending: Vec::new(),
+                ofds: BTreeMap::new(),
+                next_ofd: 1,
+                dead_pids: BTreeSet::new(),
+                capacity: None,
+                full_mode,
+                mode,
+                stats: FsStats::default(),
+                seen_lens: BTreeMap::new(),
+                settled_writers: BTreeSet::new(),
+            }),
+        });
+        registry().insert(id, Arc::downgrade(&fs));
+        fs
+    }
+
+    /// The path of `name` in this directory.
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn stats(&self) -> FsStats {
+        self.lock().stats.clone()
+    }
+
+    /// Bound the free blocks: `Some(0)` is a full volume.
+    pub fn set_free_blocks(&self, free: Option<u64>) {
+        self.lock().capacity = free;
+    }
+
+    pub fn free_blocks(&self) -> Option<u64> {
+        self.lock().capacity
+    }
+
+    /// Kill every description `pid` opened: each later call on it fails,
+    /// and its locks are released. The files are as the process left them.
+    pub fn kill(&self, pid: u64) {
+        let mut st = self.lock();
+        st.dead_pids.insert(pid);
+        for o in st.ofds.values_mut() {
+            if o.pid == pid {
+                o.dead = true;
+                o.locked = false;
+            }
+        }
+    }
+
+    /// The current length of `name`, without a scheduling point.
+    pub fn len_of(&self, name: &str) -> Option<u64> {
+        let st = self.lock();
+        let ino = st.names.get(name)?;
+        Some(st.inodes[ino].cur.len)
+    }
+
+    /// The current bytes of `name`, without a scheduling point.
+    pub fn read_all(&self, name: &str) -> Option<Vec<u8>> {
+        let st = self.lock();
+        let ino = st.names.get(name)?;
+        let img = &st.inodes[ino].cur;
+        let mut v = vec![0u8; img.len as usize];
+        img.read(&mut v, 0);
+        Some(v)
+    }
+
+    /// The names in the directory now.
+    pub fn names(&self) -> Vec<String> {
+        self.lock().names.keys().cloned().collect()
+    }
+
+    /// Mark a writer's description settled: shrinks after this count as
+    /// within the handle's life.
+    pub(crate) fn settle_writer(&self, f: &SimFile) {
+        self.lock().settled_writers.insert(f.0.ofd);
+    }
+
+    /// A power loss: every inode and the directory become what `mode` lets
+    /// survive, chosen by `pick`, and every description is dead.
+    pub fn crash(&self, pick: &mut dyn FnMut(usize) -> usize) {
+        let mut st = self.lock();
+        st.stats.crashes += 1;
+        let mode = st.mode;
+        // The directory first.
+        let mut names = st.durable_names.clone();
+        let ops = std::mem::take(&mut st.dir_pending);
+        let keep: Vec<bool> = match mode {
+            CrashMode::Adversarial => ops.iter().map(|_| pick(2) == 1).collect(),
+            _ => {
+                let k = pick(ops.len() + 1);
+                (0..ops.len()).map(|i| i < k).collect()
+            }
+        };
+        for (op, k) in ops.iter().zip(keep) {
+            if k {
+                apply_dir(&mut names, op);
+            }
+        }
+        let live: BTreeSet<u64> = names.values().copied().collect();
+        let inos: Vec<u64> = st.inodes.keys().copied().collect();
+        for ino in inos {
+            if !live.contains(&ino) {
+                st.inodes.remove(&ino);
+                continue;
+            }
+            let node = st.inodes.get_mut(&ino).expect("listed");
+            let img = crash_image(&node.dur, &node.pending, mode, pick);
+            node.cur = img.clone();
+            node.dur = img;
+            node.pending.clear();
+        }
+        st.names = names.clone();
+        st.durable_names = names;
+        for o in st.ofds.values_mut() {
+            o.dead = true;
+            o.locked = false;
+        }
+        st.seen_lens.clear();
+    }
+
+    fn open_impl(&self, name: &str, how: OpenHow) -> io::Result<SimFile> {
+        let pid = sched::pid();
+        let mut st = self.lock();
+        if st.dead_pids.contains(&pid) {
+            return Err(errno(EIO));
+        }
+        let ino = match (st.names.get(name).copied(), how) {
+            (Some(_), OpenHow::CreateNew) => return Err(errno(EEXIST)),
+            (Some(i), _) => i,
+            (None, OpenHow::CreateNew) => {
+                let i = st.next_ino;
+                st.next_ino += 1;
+                st.inodes.insert(
+                    i,
+                    Inode {
+                        cur: Image::default(),
+                        dur: Image::default(),
+                        pending: Vec::new(),
+                    },
+                );
+                st.names.insert(name.to_string(), i);
+                st.dir_pending.push(DirOp::Link(name.to_string(), i));
+                i
+            }
+            (None, OpenHow::CreateAppend) => return Err(errno(ENOENT)),
+            (None, _) => return Err(errno(ENOENT)),
+        };
+        let ofd = st.next_ofd;
+        st.next_ofd += 1;
+        st.ofds.insert(
+            ofd,
+            Ofd {
+                ino,
+                pid,
+                locked: false,
+                dead: false,
+                reader: how == OpenHow::Read,
+            },
+        );
+        drop(st);
+        Ok(SimFile(Arc::new(OfdRef {
+            fs: self.arc(),
+            ofd,
+        })))
+    }
+
+    fn arc(&self) -> Arc<SimFs> {
+        registry()
+            .get(&self.id)
+            .and_then(Weak::upgrade)
+            .expect("a live simulated filesystem")
+    }
+
+    fn rename_impl(&self, from: &str, to: &str, replace: bool) -> io::Result<()> {
+        let mut st = self.lock();
+        let Some(&ino) = st.names.get(from) else {
+            return Err(errno(ENOENT));
+        };
+        if !replace && st.names.contains_key(to) {
+            return Err(errno(EEXIST));
+        }
+        st.names.remove(from);
+        st.names.insert(to.to_string(), ino);
+        st.dir_pending
+            .push(DirOp::Rename(from.to_string(), to.to_string()));
+        Ok(())
+    }
+
+    fn remove_impl(&self, name: &str) -> io::Result<()> {
+        let mut st = self.lock();
+        if st.names.remove(name).is_none() {
+            return Err(errno(ENOENT));
+        }
+        st.dir_pending.push(DirOp::Unlink(name.to_string()));
+        Ok(())
+    }
+
+    fn sync_dir_impl(&self) {
+        let mut st = self.lock();
+        st.durable_names = st.names.clone();
+        st.dir_pending.clear();
+    }
+
+    fn ino_of(&self, name: &str) -> Option<u64> {
+        self.lock().names.get(name).copied()
+    }
+}
+
+fn apply_dir(names: &mut BTreeMap<String, u64>, op: &DirOp) {
+    match op {
+        DirOp::Link(n, i) => {
+            names.insert(n.clone(), *i);
+        }
+        DirOp::Unlink(n) => {
+            names.remove(n);
+        }
+        DirOp::Rename(f, t) => {
+            if let Some(i) = names.remove(f) {
+                names.insert(t.clone(), i);
+            }
+        }
+    }
+}
+
+/// The image a crash leaves of an inode synced as `dur` with `pending`
+/// since.
+fn crash_image(
+    dur: &Image,
+    pending: &[Pend],
+    mode: CrashMode,
+    pick: &mut dyn FnMut(usize) -> usize,
+) -> Image {
+    let mut img = dur.clone();
+    if pending.is_empty() {
+        return img;
+    }
+    let metas: Vec<usize> = (0..pending.len())
+        .filter(|&i| pending[i].is_meta())
+        .collect();
+    // For the journaled modes: the metadata prefix that survives, as the
+    // index in `pending` before which metadata survives.
+    let meta_cut = match mode {
+        CrashMode::Adversarial => usize::MAX,
+        _ => {
+            let k = pick(metas.len() + 1);
+            if k == 0 {
+                0
+            } else {
+                metas[k - 1] + 1
+            }
+        }
+    };
+    let torn = |len: u64, pick: &mut dyn FnMut(usize) -> usize| -> Option<Vec<bool>> {
+        // Whole, or torn: each sector on its own.
+        if pick(2) == 0 {
+            return None;
+        }
+        let n = len.div_ceil(SECTOR) as usize + 1;
+        Some((0..n).map(|_| pick(2) == 1).collect())
+    };
+    for (i, p) in pending.iter().enumerate() {
+        match (mode, p) {
+            (
+                CrashMode::Adversarial,
+                Pend::Write {
+                    off, data, grew, ..
+                },
+            ) => match pick(3) {
+                0 => {}
+                1 => img.write(*off, data, None),
+                _ => {
+                    let m = torn(data.len(), pick);
+                    img.write(*off, data, m.as_deref());
+                    if *grew && pick(2) == 1 {
+                        img.len = img.len.max(off + data.len());
+                    }
+                }
+            },
+            (CrashMode::Adversarial, other) => {
+                if pick(2) == 1 {
+                    apply(&mut img, other);
+                }
+            }
+            (
+                CrashMode::Ext4Ordered,
+                Pend::Write {
+                    off,
+                    data,
+                    grew,
+                    alloc,
+                },
+            ) => {
+                if (*grew || *alloc) && i < meta_cut {
+                    // Ordered: flushed before the journal commit.
+                    img.write(*off, data, None);
+                } else if *grew {
+                    // Its size change did not commit: the data past the old
+                    // length is not reachable. Bytes inside it may land.
+                    let old = img.len;
+                    if *off < old && pick(2) == 1 {
+                        let n = (old - off).min(data.len());
+                        img.write(*off, &data.prefix(n), None);
+                        img.len = old;
+                    }
+                } else {
+                    match pick(3) {
+                        0 => {}
+                        1 => img.write(*off, data, None),
+                        _ => {
+                            let m = torn(data.len(), pick);
+                            img.write(*off, data, m.as_deref());
+                        }
+                    }
+                }
+            }
+            (
+                CrashMode::Xfs,
+                Pend::Write {
+                    off,
+                    data,
+                    grew,
+                    alloc,
+                },
+            ) => {
+                let landed = pick(2) == 1;
+                if landed {
+                    img.write(*off, data, None);
+                } else if *alloc && !*grew && i < meta_cut {
+                    // An unwritten extent: allocated, reads as zeros.
+                    img.write(*off, &WData::Zeros(data.len()), None);
+                }
+            }
+            (_, other) => {
+                if i < meta_cut {
+                    apply(&mut img, other);
+                }
+            }
+        }
+    }
+    img
+}
+
+fn apply(img: &mut Image, p: &Pend) {
+    match p {
+        Pend::Write { off, data, .. } => img.write(*off, data, None),
+        Pend::SetLen(n) => img.set_len(*n),
+        Pend::Punch(o, n) => img.punch(*o, *n),
+        Pend::Prealloc(to) => img.prealloc_to = img.prealloc_to.max(*to),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenHow {
+    Read,
+    ReadWrite,
+    CreateNew,
+    CreateAppend,
+}
+
+#[derive(Debug)]
+pub(crate) struct OfdRef {
+    fs: Arc<SimFs>,
+    ofd: u64,
+}
+
+impl Drop for OfdRef {
+    fn drop(&mut self) {
+        let mut st = self.fs.lock();
+        st.ofds.remove(&self.ofd);
+        st.settled_writers.remove(&self.ofd);
+    }
+}
+
+/// An open file description on a simulated file. Clones share it, as a
+/// `dup` does.
+#[derive(Debug, Clone)]
+pub(crate) struct SimFile(Arc<OfdRef>);
+
+/// What a space call did, as `sys::SpaceCall`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Space {
+    Done,
+    Failed,
+}
+
+impl SimFile {
+    fn fs(&self) -> &SimFs {
+        &self.0.fs
+    }
+
+    pub(crate) fn sim_fs(&self) -> Arc<SimFs> {
+        self.0.fs.clone()
+    }
+
+    /// The scheduling point and fault draw of one call, then the state.
+    fn enter(&self, call: Call) -> io::Result<(MutexGuard<'_, State>, sched::Fault)> {
+        let fault = sched::point(call);
+        let st = self.fs().lock();
+        let o = st.ofds.get(&self.0.ofd).ok_or_else(|| errno(EBADF))?;
+        if o.dead || st.dead_pids.contains(&sched::pid()) || fault == sched::Fault::Dead {
+            return Err(errno(EIO));
+        }
+        Ok((st, fault))
+    }
+
+    fn ino(&self, st: &State) -> u64 {
+        st.ofds[&self.0.ofd].ino
+    }
+
+    pub(crate) fn len(&self) -> io::Result<u64> {
+        let (mut st, fault) = self.enter(Call::Stat)?;
+        if fault.fails() {
+            st.stats.eio += 1;
+            return Err(errno(EIO));
+        }
+        let ino = self.ino(&st);
+        let len = st.inodes[&ino].cur.len;
+        if st.ofds[&self.0.ofd].reader {
+            st.seen_lens.entry(ino).or_default().entry(len).or_insert(false);
+        }
+        Ok(len)
+    }
+
+    pub(crate) fn read_exact_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
+        let (mut st, fault) = self.enter(Call::Read)?;
+        if fault.fails() {
+            st.stats.eio += 1;
+            return Err(errno(EIO));
+        }
+        let img = &st.inodes[&self.ino(&st)].cur;
+        if off.checked_add(buf.len() as u64).is_none_or(|e| e > img.len) {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        img.read(buf, off);
+        Ok(())
+    }
+
+    /// A read that may return fewer bytes at the end of file.
+    pub(crate) fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<usize> {
+        let (mut st, fault) = self.enter(Call::Read)?;
+        if fault.fails() {
+            st.stats.eio += 1;
+            return Err(errno(EIO));
+        }
+        let img = &st.inodes[&self.ino(&st)].cur;
+        if off >= img.len {
+            return Ok(0);
+        }
+        let n = (img.len - off).min(buf.len() as u64) as usize;
+        img.read(&mut buf[..n], off);
+        Ok(n)
+    }
+
+    pub(crate) fn write_all_at(&self, buf: &[u8], off: u64) -> io::Result<()> {
+        self.write_data(WData::Bytes(buf.into()), off)
+    }
+
+    pub(crate) fn write_zeros_at(&self, n: u64, off: u64) -> io::Result<()> {
+        self.write_data(WData::Zeros(n), off)
+    }
+
+    fn write_data(&self, data: WData, off: u64) -> io::Result<()> {
+        // A large write is seen by readers in pieces: split it at a sector
+        // boundary the chooser picks, each piece its own call.
+        let len = data.len();
+        let sectors = len / SECTOR;
+        let cut = if sectors >= 2 {
+            sched::split(sectors as usize).map(|s| s as u64 * SECTOR)
+        } else {
+            None
+        };
+        match cut {
+            Some(c) if c > 0 && c < len => {
+                let (a, b) = split_data(&data, c);
+                self.write_piece(a, off)?;
+                self.write_piece(b, off + c)
+            }
+            _ => self.write_piece(data, off),
+        }
+    }
+
+    fn write_piece(&self, data: WData, off: u64) -> io::Result<()> {
+        let (mut st, fault) = self.enter(Call::Write)?;
+        let ino = self.ino(&st);
+        let len = data.len();
+        let full = st.capacity;
+        let full_mode = st.full_mode;
+        let node = st.inodes.get_mut(&ino).expect("open inode");
+        let need = node.cur.needs_block(off, len);
+        let (data, err) = match fault {
+            sched::Fault::Eio | sched::Fault::Dead => {
+                st.stats.eio += 1;
+                return Err(errno(EIO));
+            }
+            sched::Fault::Short(frac) => {
+                let n = (len * u64::from(frac) / 256) / SECTOR * SECTOR;
+                st.stats.short_writes += 1;
+                (data.prefix(n), Some(errno(ENOSPC)))
+            }
+            sched::Fault::None => (data, None),
+        };
+        let node = st.inodes.get_mut(&ino).expect("open inode");
+        let blocks_needed = if need {
+            let before = node.cur.allocated();
+            let mut probe = node.cur.clone();
+            probe.write(off, &data, None);
+            probe.allocated().saturating_sub(before)
+        } else {
+            0
+        };
+        if let Some(free) = full {
+            if blocks_needed > free {
+                let _ = full_mode;
+                st.stats.enospc += 1;
+                return Err(errno(ENOSPC));
+            }
+        }
+        let node = st.inodes.get_mut(&ino).expect("open inode");
+        let old_len = node.cur.len;
+        node.cur.write(off, &data, None);
+        let grew = node.cur.len > old_len;
+        node.pending.push(Pend::Write {
+            off,
+            data,
+            grew,
+            alloc: need,
+        });
+        if let Some(free) = st.capacity.as_mut() {
+            *free -= blocks_needed;
+        }
+        if grew {
+            note_len(&mut st, ino);
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        let (mut st, fault) = self.enter(Call::Sync)?;
+        if fault.fails() {
+            st.stats.eio += 1;
+            return Err(errno(EIO));
+        }
+        let ino = self.ino(&st);
+        let mode = st.mode;
+        let node = st.inodes.get_mut(&ino).expect("open inode");
+        for p in std::mem::take(&mut node.pending) {
+            apply(&mut node.dur, &p);
+        }
+        // A journaled filesystem's sync commits the journal: the directory
+        // operations before it are durable too.
+        if mode != CrashMode::Adversarial {
+            st.durable_names = st.names.clone();
+            st.dir_pending.clear();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_len(&self, len: u64) -> io::Result<()> {
+        let (mut st, fault) = self.enter(Call::SetLen)?;
+        if fault.fails() {
+            st.stats.eio += 1;
+            return Err(errno(EIO));
+        }
+        let ino = self.ino(&st);
+        if st.full_mode == FullVolume::Apfs && st.capacity == Some(0) {
+            st.stats.enospc += 1;
+            return Err(errno(ENOSPC));
+        }
+        let ofd = self.0.ofd;
+        let node = st.inodes.get_mut(&ino).expect("open inode");
+        let old = node.cur.len;
+        let before = node.cur.allocated();
+        node.cur.set_len(len);
+        let after = node.cur.allocated();
+        node.pending.push(Pend::SetLen(len));
+        if let Some(free) = st.capacity.as_mut() {
+            *free += before.saturating_sub(after);
+        }
+        if len < old {
+            if st.settled_writers.contains(&ofd) {
+                st.stats.len_decreases_in_life += 1;
+            } else {
+                st.stats.len_decreases_at_open += 1;
+            }
+        }
+        if len != old {
+            note_len(&mut st, ino);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn punch(&self, off: u64, len: u64) -> Space {
+        let Ok((mut st, fault)) = self.enter(Call::Punch) else {
+            return Space::Failed;
+        };
+        if fault.fails() {
+            st.stats.eio += 1;
+            return Space::Failed;
+        }
+        let ino = self.ino(&st);
+        let node = st.inodes.get_mut(&ino).expect("open inode");
+        let before = node.cur.allocated();
+        node.cur.punch(off, len);
+        let after = node.cur.allocated();
+        node.pending.push(Pend::Punch(off, len));
+        if let Some(free) = st.capacity.as_mut() {
+            *free += before.saturating_sub(after);
+        }
+        if let Some(seen) = st.seen_lens.get_mut(&ino) {
+            for v in seen.values_mut() {
+                *v = true;
+            }
+        }
+        Space::Done
+    }
+
+    pub(crate) fn preallocate(&self, off: u64, len: u64) -> Space {
+        let Ok((mut st, fault)) = self.enter(Call::Allocate) else {
+            return Space::Failed;
+        };
+        if fault.fails() {
+            return Space::Failed;
+        }
+        let ino = self.ino(&st);
+        let to = (off + len).div_ceil(BS);
+        let node = st.inodes.get_mut(&ino).expect("open inode");
+        let past = node.cur.len.div_ceil(BS).max(node.cur.prealloc_to);
+        let want = to.saturating_sub(past);
+        if let Some(free) = st.capacity {
+            if want > free {
+                return Space::Failed;
+            }
+        }
+        let node = st.inodes.get_mut(&ino).expect("open inode");
+        node.cur.prealloc_to = node.cur.prealloc_to.max(to);
+        node.pending.push(Pend::Prealloc(to));
+        if let Some(free) = st.capacity.as_mut() {
+            *free -= want;
+        }
+        Space::Done
+    }
+
+    pub(crate) fn data_from(&self, off: u64) -> io::Result<u64> {
+        let (st, _) = self.enter(Call::Seek)?;
+        Ok(st.inodes[&self.ino(&st)].cur.data_from(off))
+    }
+
+    pub(crate) fn hole_from(&self, off: u64) -> Option<u64> {
+        let (st, _) = self.enter(Call::Seek).ok()?;
+        Some(st.inodes[&self.ino(&st)].cur.hole_from(off))
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> io::Result<u64> {
+        let (st, _) = self.enter(Call::Stat)?;
+        Ok(st.inodes[&self.ino(&st)].cur.allocated() * BS)
+    }
+
+    pub(crate) fn try_lock(&self) -> io::Result<bool> {
+        let (mut st, _) = self.enter(Call::Lock)?;
+        let ino = self.ino(&st);
+        let me = self.0.ofd;
+        if st
+            .ofds
+            .iter()
+            .any(|(&k, o)| k != me && o.ino == ino && o.locked && !o.dead)
+        {
+            return Ok(false);
+        }
+        st.ofds.get_mut(&me).expect("open").locked = true;
+        Ok(true)
+    }
+
+    /// Whether this description's inode is the one `name` names now.
+    pub(crate) fn is_named(&self, name: &str) -> io::Result<bool> {
+        let (st, _) = self.enter(Call::Stat)?;
+        Ok(st.names.get(name) == Some(&self.ino(&st)))
+    }
+
+    pub(crate) fn nlink(&self) -> io::Result<u64> {
+        let (st, _) = self.enter(Call::Stat)?;
+        let ino = self.ino(&st);
+        Ok(st.names.values().filter(|&&i| i == ino).count() as u64)
+    }
+}
+
+fn split_data(d: &WData, at: u64) -> (WData, WData) {
+    match d {
+        WData::Bytes(b) => (
+            WData::Bytes(b[..at as usize].into()),
+            WData::Bytes(b[at as usize..].into()),
+        ),
+        WData::Zeros(n) => (WData::Zeros(at), WData::Zeros(n - at)),
+    }
+}
+
+/// Record that inode `ino`'s length changed: count a return to a length a
+/// reader read before a punch.
+fn note_len(st: &mut State, ino: u64) {
+    let len = st.inodes[&ino].cur.len;
+    if let Some(seen) = st.seen_lens.get_mut(&ino) {
+        if seen.get(&len) == Some(&true) {
+            st.stats.len_returned_after_punch += 1;
+            sched::note_len_return();
+            seen.insert(len, false);
+        }
+    }
+}
+
+/// Path calls on a simulated directory. Each is one scheduling point.
+pub(crate) fn open(path: &Path, how: OpenHow) -> io::Result<SimFile> {
+    let (fs, name) = lookup(path).ok_or_else(|| errno(ENOENT))?;
+    sched::point(Call::Open).check()?;
+    fs.open_impl(&name, how)
+}
+
+pub(crate) fn exists(path: &Path) -> bool {
+    lookup(path).is_some_and(|(fs, name)| fs.ino_of(&name).is_some())
+}
+
+pub(crate) fn rename(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
+    let (fs, a) = lookup(from).ok_or_else(|| errno(ENOENT))?;
+    let (_, b) = lookup(to).ok_or_else(|| errno(ENOENT))?;
+    sched::point(Call::Rename).check()?;
+    fs.dead_check()?;
+    fs.rename_impl(&a, &b, replace)
+}
+
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
+    let (fs, name) = lookup(path).ok_or_else(|| errno(ENOENT))?;
+    sched::point(Call::Remove).check()?;
+    fs.dead_check()?;
+    fs.remove_impl(&name)
+}
+
+pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
+    let Some((fs, _)) = lookup(path) else {
+        return Err(errno(ENOENT));
+    };
+    sched::point(Call::SyncDir).check()?;
+    fs.dead_check()?;
+    fs.sync_dir_impl();
+    Ok(())
+}
+
+impl SimFs {
+    fn dead_check(&self) -> io::Result<()> {
+        if self.lock().dead_pids.contains(&sched::pid()) {
+            return Err(errno(EIO));
+        }
+        Ok(())
+    }
+}

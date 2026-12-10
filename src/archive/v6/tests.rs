@@ -3712,12 +3712,12 @@ fn an_open_on_a_full_volume_keeps_a_tail_it_cannot_cut_as_zeros() {
             let (lo, hi) = (end.div_ceil(4096) * 4096, len / 4096 * 4096);
             assert!(hi > lo, "{end} {len}");
             assert_eq!(
-                super::sys::punch(&f, &Faults::none(), lo, hi - lo),
+                super::sys::punch(&super::sys::os(f.try_clone().unwrap()), &Faults::none(), lo, hi - lo),
                 super::sys::SpaceCall::Done
             );
             f.sync_all().unwrap();
             assert!(
-                super::sys::data_from(&f, lo).unwrap() >= hi,
+                super::sys::data_from_os(&f, lo).unwrap() >= hi,
                 "{past:?}: the whole blocks after the log are holes"
             );
         }

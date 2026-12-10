@@ -2,7 +2,7 @@
 //! (§8.1), appending a commit and its sync (§3, §7), and index records at
 //! the cadence of §4.3 and at close (§4.4).
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use super::record::{
     FORMAT_VERSION, HEADER_OFFSET, MAGIC, MAX_META,
 };
 use super::space::{self, Added, Space};
-use super::sys::{self, Durability, SpaceCall};
+use super::sys::{self, Durability, Handle, OpenHow, SpaceCall};
 use crate::error::{Error, Result};
 
 /// The longest a writer goes without a full sync (§7) while it is appending.
@@ -36,8 +36,8 @@ const INDEX_EVERY_RECORDS: u64 = 4096;
 /// locked is no longer the one there (§8.1).
 const REOPENS: usize = 3;
 
-fn open_rw(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new().read(true).write(true).open(path)
+fn open_rw(path: &Path) -> std::io::Result<Handle> {
+    sys::open(path, OpenHow::ReadWrite)
 }
 
 fn io(what: &Path, doing: &str) -> impl FnOnce(std::io::Error) -> Error {
@@ -64,16 +64,16 @@ pub(crate) fn rebase_path(path: &Path) -> PathBuf {
 /// than a sync of the link's own directory.
 #[cfg(unix)]
 fn rebased_dir_path(path: &Path) -> Result<PathBuf> {
-    std::fs::canonicalize(path).map_err(io(path, "resolve the path of"))
+    sys::canonicalize(path).map_err(io(path, "resolve the path of"))
 }
 
 /// §8.1 and §10.6 step 1: remove a `<path>.dendro-rebase` that a killed
 /// rebase left, when no running rebase holds its lock. Best effort.
 pub(crate) fn remove_stale_rebase(path: &Path, faults: &Faults) {
     // A rebase names its file after the path with symlinks resolved.
-    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let real = sys::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let tmp = rebase_path(&real);
-    let Ok(f) = OpenOptions::new().read(true).write(true).open(&tmp) else {
+    let Ok(f) = sys::open(&tmp, OpenHow::ReadWrite) else {
         return;
     };
     if sys::try_lock(&f).unwrap_or(false) {
@@ -205,7 +205,7 @@ fn monotonic_now() -> Option<Instant> {
 /// in-memory archive (§11.2), which has no lock and no sync.
 #[derive(Debug)]
 pub(crate) enum Media {
-    File(File),
+    File(Handle),
     Memory(Vec<u8>),
 }
 
@@ -391,7 +391,7 @@ impl LogWriter {
     /// and `path` holds a valid empty archive; create then tries once more
     /// to remove the temporary name.
     pub(crate) fn create(path: &Path, faults: Faults) -> Result<LogWriter> {
-        if path.symlink_metadata().is_ok() {
+        if sys::exists(path) {
             return Err(Error::AlreadyExists(path.to_path_buf()));
         }
         let suffix: [u8; 8] = random_bytes()?;
@@ -401,12 +401,7 @@ impl LogWriter {
             tmp.push(format!("{b:02x}"));
         }
         let tmp = PathBuf::from(tmp);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(io(&tmp, "create"))?;
+        let file = sys::open(&tmp, OpenHow::CreateNew).map_err(io(&tmp, "create"))?;
         match Self::create_in(file, &tmp, path, faults.clone()) {
             Ok(w) => Ok(w),
             Err((e, renamed)) => {
@@ -423,7 +418,7 @@ impl LogWriter {
     /// The steps of create after the temporary file exists. The `bool` in
     /// the error says whether the rename happened.
     fn create_in(
-        file: File,
+        file: Handle,
         tmp: &Path,
         path: &Path,
         faults: Faults,
@@ -555,7 +550,7 @@ impl LogWriter {
     #[cfg(feature = "read-v5")]
     #[cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(dead_code))]
     pub(crate) fn create_on(
-        file: File,
+        file: Handle,
         name: &Path,
         faults: Faults,
         durable: bool,
@@ -580,7 +575,7 @@ impl LogWriter {
     /// The file of a writer on one, after [`close`](Self::close_in_place).
     #[cfg(feature = "read-v5")]
     #[cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(dead_code))]
-    pub(crate) fn into_file(self) -> Option<File> {
+    pub(crate) fn into_file(self) -> Option<Handle> {
         match self.media {
             Media::File(f) => Some(f),
             Media::Memory(_) => None,
@@ -610,19 +605,10 @@ impl LogWriter {
         })?;
         let tmp = rebase_path(path);
         for _ in 0..2 {
-            let file = match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-            {
+            let file = match sys::open(&tmp, OpenHow::CreateNew) {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let held = OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(&tmp)
-                        .map_err(io(&tmp, "open"))?;
+                    let held = sys::open(&tmp, OpenHow::ReadWrite).map_err(io(&tmp, "open"))?;
                     if !sys::try_lock(&held).map_err(io(&tmp, "lock"))? {
                         return Err(Error::InUse {
                             what: tmp.display().to_string(),
@@ -712,7 +698,7 @@ impl LogWriter {
         &mut self,
         path: &Path,
         closing: bool,
-        replaces: Option<&File>,
+        replaces: Option<&Handle>,
     ) -> Result<()> {
         let tmp = self.path.clone();
         if closing {
@@ -725,15 +711,8 @@ impl LogWriter {
             self.last_full_sync = monotonic_now();
             self.unsynced = false;
         }
-        if let (Media::File(f), Ok(meta)) = (&self.media, std::fs::metadata(path)) {
-            let _ = f.set_permissions(meta.permissions());
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                // Permitted only to root or to an owner already in the
-                // group; a refusal keeps this process's owner.
-                let _ = std::os::unix::fs::fchown(f, Some(meta.uid()), Some(meta.gid()));
-            }
+        if let Media::File(f) = &self.media {
+            sys::copy_owner(f, path);
         }
         if let Some(old) = replaces {
             sys::check_rebase_target(old, path)?;
@@ -789,9 +768,9 @@ impl LogWriter {
 
     /// A second descriptor for the file this handle writes, for checks by
     /// identity; `None` in memory.
-    pub(crate) fn file_clone(&self) -> Option<File> {
+    pub(crate) fn file_clone(&self) -> Option<Handle> {
         match &self.media {
-            Media::File(f) => f.try_clone().ok(),
+            Media::File(f) => sys::try_clone(f).ok(),
             Media::Memory(_) => None,
         }
     }
@@ -994,7 +973,7 @@ impl LogWriter {
                 .with_file(
                     true,
                     || open_rw(path),
-                    |lent| -> Result<File> {
+                    |lent| -> Result<Handle> {
                         log::read_header(lent, &what)?;
                         let own = open_rw(path).map_err(io(path, "open"))?;
                         log::read_header(&own, &what)?;
@@ -1005,7 +984,7 @@ impl LogWriter {
         })
     }
 
-    fn open_by(path: &Path, faults: Faults, open: impl Fn() -> Result<File>) -> Result<LogWriter> {
+    fn open_by(path: &Path, faults: Faults, open: impl Fn() -> Result<Handle>) -> Result<LogWriter> {
         let what = path.display().to_string();
         for _ in 0..REOPENS {
             let file = open()?;
@@ -1028,7 +1007,7 @@ impl LogWriter {
     /// superseded. An in-place conversion (FORMAT-v6.md §14.3 step 8)
     /// continues here with the lock it took on its copy.
     pub(crate) fn adopt_locked(
-        file: File,
+        file: Handle,
         path: &Path,
         faults: Faults,
     ) -> Result<Option<LogWriter>> {

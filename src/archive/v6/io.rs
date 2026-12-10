@@ -54,11 +54,11 @@ impl ReadAt for File {
     }
 
     fn data_from(&self, offset: u64) -> io::Result<u64> {
-        super::sys::data_from(self, offset)
+        super::sys::data_from_os(self, offset)
     }
 
     fn block_size(&self) -> u64 {
-        super::sys::block_size(self)
+        super::sys::block_size_os(self)
     }
 
     #[cfg(unix)]
@@ -92,6 +92,26 @@ impl ReadAt for File {
         let mut f = self;
         f.seek(SeekFrom::Start(offset))?;
         f.read_exact(buf)
+    }
+}
+
+/// A file through the `sys` layer, which may be a simulated one.
+#[cfg(any(test, feature = "test-support"))]
+impl ReadAt for super::sys::Handle {
+    fn len_now(&self) -> io::Result<u64> {
+        super::sys::len(self)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        match self {
+            super::sys::Handle::Os(f) => f.read_exact_at(buf, offset),
+            super::sys::Handle::Sim(s) => s.read_exact_at(buf, offset),
+        }
+    }
+    fn data_from(&self, offset: u64) -> io::Result<u64> {
+        super::sys::data_from(self, offset)
+    }
+    fn block_size(&self) -> u64 {
+        super::sys::block_size(self)
     }
 }
 

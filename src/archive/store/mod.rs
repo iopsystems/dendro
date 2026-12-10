@@ -13,6 +13,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::fs::File;
 use std::path::Path;
 
@@ -23,6 +24,7 @@ use super::v6::io::{Capped, ReadAt};
 use super::v6::log::{self, Opened};
 use super::v6::ops::{decode_commit, CommitMeta, Op};
 use super::v6::record::{read_framed, Framed, HeaderMeta, Kind, MAGIC, TAIL_LEN};
+use super::v6::sys::{self, Handle, OpenHow};
 use super::v6::writer::LogWriter;
 use super::{SegmentMeta, WalRow};
 use crate::error::{Error, Result};
@@ -73,7 +75,7 @@ pub fn sniff(path: &Path) -> Result<Sniff> {
     let head = counted
         .with_file(
             false,
-            || File::open(path),
+            || sys::open(path, OpenHow::Read),
             |f| super::registry::read_head(f, 100),
         )
         .map_err(|e| Error::Message(format!("failed to open {}: {e}", path.display())))?
@@ -116,12 +118,12 @@ pub(super) fn format_of(sniffed: Sniff) -> Result<Format> {
 /// (§12.4).
 #[derive(Debug)]
 enum Io {
-    File(File),
+    File(Handle),
     Bytes(Vec<u8>),
     /// A file whose reads, once armed, run a closure at one of them
     /// ([`Hook`]): a writer changing the file inside a read.
     #[cfg(test)]
-    Scripted(File, Script),
+    Scripted(Handle, Script),
 }
 
 /// When an [`Io::Scripted`] runs its closure once armed.
@@ -618,7 +620,7 @@ impl Archive {
     #[cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(dead_code))]
     pub(crate) fn reader_of_file(
         what: String,
-        file: File,
+        file: Handle,
         converted_from: Option<i64>,
     ) -> Result<Archive> {
         Self::reader(what, Io::File(file), converted_from)
@@ -722,10 +724,10 @@ impl Archive {
             counted
                 .with_file(
                     false,
-                    || File::open(path),
-                    |f| -> Result<File> {
+                    || sys::open(path, OpenHow::Read),
+                    |f| -> Result<Handle> {
                         log::read_header(f, &what)?;
-                        f.try_clone().map_err(|e| read_failed(&what, e))
+                        sys::try_clone(f).map_err(|e| read_failed(&what, e))
                     },
                 )
                 .map_err(|e| Error::Message(format!("failed to open {what}: {e}")))??
@@ -878,9 +880,9 @@ impl Archive {
         let what = &self.what;
         let dup = counted.with_file(
             false,
-            || File::open(path),
+            || sys::open(path, OpenHow::Read),
             |f| match log::read_header(f, what) {
-                Ok((_, h, _)) if is_successor(&held, &h) => f.try_clone().ok(),
+                Ok((_, h, _)) if is_successor(&held, &h) => sys::try_clone(f).ok(),
                 _ => None,
             },
         );
@@ -2466,7 +2468,7 @@ mod tests {
     /// [`rewrite_after_next_len`], changes the file after it has measured.
     fn scripted(path: &Path) -> Archive {
         let what = path.display().to_string();
-        let io = Io::Scripted(File::open(path).unwrap(), Script::default());
+        let io = Io::Scripted(sys::os(File::open(path).unwrap()), Script::default());
         let opened = log::open(&io, &what).unwrap();
         let view = View::of(opened);
         Archive::from_state(what, State::Reader { io, view })
@@ -2551,7 +2553,7 @@ mod tests {
             when: When::Read { n, at: u32::MAX },
             run: Box::new(|| {}),
         });
-        let io = Io::Scripted(File::open(path).unwrap(), script);
+        let io = Io::Scripted(sys::os(File::open(path).unwrap()), script);
         log::open(&io, "count").unwrap();
         let Io::Scripted(_, script) = &io else {
             unreachable!()
@@ -2919,7 +2921,7 @@ mod tests {
             else {
                 panic!("a file reader");
             };
-            let mut f = f.try_clone().unwrap();
+            let mut f = sys::os_ref(f).try_clone().unwrap();
             std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0)).unwrap();
             f.read_to_end(&mut bytes).unwrap();
         }
