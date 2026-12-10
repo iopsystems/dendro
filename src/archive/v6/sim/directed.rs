@@ -279,3 +279,85 @@ fn an_open_restarts_when_a_failed_record_was_overwritten_by_two() {
     );
     assert_eq!(end, log_end(&fs), "the open returned the writer's log");
 }
+
+/// The scenario of finding 7 (the journal entry's Findings): writer `A`'s
+/// commit `C` (a segment spanning several blocks) is written; when `fail`,
+/// its sync fails as a writeback error does, which marks `C`'s pages clean
+/// without writing them. `A` is then killed. Writer `B`'s open finds `C` as
+/// the last record and syncs (§2.4): its own sync, on a new description,
+/// succeeds and writes nothing of `C` but the block its truncate rewrites.
+/// `B` commits row 2, acknowledged, after `C`. The power then fails,
+/// keeping nothing that was not synced. The file must hold `C` and row 2,
+/// and `verify` must pass.
+fn a_failed_sync_then_a_new_writer(fail: bool) {
+    use crate::archive::Depth;
+
+    let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    let faults = Faults::none();
+    let mut a = ArchiveMut::create_with(&path, faults.clone()).unwrap();
+    let id = a.insert_source(&source()).unwrap();
+    a.insert_wal_rows(id, &[row(1)]).unwrap();
+    // `A` is killed at its first counted call after `C`'s sync: its
+    // truncate after the failure, or `C`'s marker after a success.
+    let on_sync = {
+        let faults = faults.clone();
+        move || {
+            faults.set(Some(Fault::Crash {
+                at: faults.count() + 1,
+                short: None,
+            }))
+        }
+    };
+    if fail {
+        fs.before_failed_sync(Who::Writer, on_sync);
+    } else {
+        fs.before_call(
+            |who, call| who == Who::Writer && call == SimCall::Sync,
+            on_sync,
+        );
+    }
+    let c = seg_bytes(1, 40_000);
+    let r = a.insert_segment(id, "s", 1, &seg_meta(1), &c);
+    assert_eq!(r.is_err(), fail, "C's commit: {r:?}");
+    drop(a);
+    assert_eq!(fs.hooks_pending(), 0, "the hook ran");
+
+    let mut b = ArchiveMut::open(&path).unwrap();
+    b.insert_wal_rows(id, &[row(2)]).unwrap();
+    drop(b);
+    fs.crash(&mut |_| 0);
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(live(&db, id), vec![1, 2], "row 2 was acknowledged");
+    match db.read_segment_bytes(id, "s", 1) {
+        Ok(Some(got)) => assert!(got == c, "C's bytes changed"),
+        r => panic!(
+            "C, which row 2's commit follows, does not survive: {:?}",
+            r.map(|b| b.map(|b| b.len()))
+        ),
+    }
+    let rep = db.verify(Depth::Full).unwrap();
+    assert!(rep.is_sound(), "verify: {:?}", rep.problems);
+}
+
+/// The control of
+/// [`a_record_whose_sync_failed_survives_the_next_writers_open_and_commit`]:
+/// `C`'s sync succeeds.
+#[test]
+fn a_synced_record_survives_the_next_writers_open_and_commit() {
+    a_failed_sync_then_a_new_writer(false);
+}
+
+/// Finding 7: a record whose sync failed in a writer that was then killed,
+/// and an acknowledged commit after it. The next writer's open syncs the
+/// record (§2.4), but its pages are clean, so the sync writes nothing and
+/// succeeds: the error was reported to the killed writer's description.
+/// The power loss loses the record's bytes, which the acknowledged commit
+/// follows, and `C` reads as damaged. A possible fix: the open writes the
+/// unsynced last record's bytes again before its sync, so its pages are
+/// dirty.
+#[test]
+#[ignore = "fails on main: an open's sync after another writer's failed sync writes nothing"]
+fn a_record_whose_sync_failed_survives_the_next_writers_open_and_commit() {
+    a_failed_sync_then_a_new_writer(true);
+}

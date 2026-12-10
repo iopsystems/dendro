@@ -282,12 +282,17 @@ impl WData {
 /// A call made since the inode's last sync.
 #[derive(Clone, Debug)]
 enum Pend {
-    /// `grew`: the write moved the length; `alloc`: it needed a new block.
+    /// `grew`: the write moved the length; `alloc`: it needed a new block;
+    /// `ordered`: ext4 `data=ordered` adds it to the running transaction's
+    /// ordered data although it neither allocates nor extends (a shrinking
+    /// truncate's rewrite of the block it cuts into, which
+    /// `ext4_block_zero_page_range` adds with `ext4_jbd2_inode_add_write`).
     Write {
         off: u64,
         data: WData,
         grew: bool,
         alloc: bool,
+        ordered: bool,
     },
     SetLen(u64),
     Punch(u64, u64),
@@ -308,6 +313,38 @@ struct Inode {
     cur: Image,
     dur: Image,
     pending: Vec<Pend>,
+    /// Blocks holding bytes of a write a failed sync dropped. Their pages
+    /// are clean and their bytes are not on disk; the next call that
+    /// dirties such a block again makes writeback write the whole block
+    /// (see [`Inode::redirty`]).
+    dropped: BTreeSet<u64>,
+}
+
+impl Inode {
+    /// Before a call that dirties the blocks `lo..=hi` of the page cache:
+    /// ext4 and xfs write a dirty 4 KiB block back whole, so a block in
+    /// `dropped` is written again from the page cache's content, up to the
+    /// length, bytes a failed sync dropped included.
+    fn redirty(&mut self, lo: u64, hi: u64) {
+        for b in lo..=hi {
+            if !self.dropped.remove(&b) {
+                continue;
+            }
+            let s = b * BS;
+            if s >= self.cur.len {
+                continue;
+            }
+            let mut buf = vec![0u8; ((s + BS).min(self.cur.len) - s) as usize];
+            self.cur.read(&mut buf, s);
+            self.pending.push(Pend::Write {
+                off: s,
+                data: WData::Bytes(buf.into()),
+                grew: false,
+                alloc: false,
+                ordered: false,
+            });
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -420,6 +457,9 @@ pub(crate) enum Who {
 struct Hook {
     trigger: Box<dyn FnMut(Who, SimCall) -> bool + Send>,
     action: Box<dyn FnOnce() + Send>,
+    /// Fail the call with `EIO` as a simulated fault after the action
+    /// (only a sync honours it; see [`SimFs::before_failed_sync`]).
+    fail: bool,
 }
 
 #[cfg(test)]
@@ -558,6 +598,22 @@ impl SimFs {
             .push(Hook {
                 trigger: Box::new(trigger),
                 action: Box::new(action),
+                fail: false,
+            });
+    }
+
+    /// As [`before_call`](Self::before_call), on the first sync by `who`,
+    /// which then fails as a writeback error does: the inode's pending
+    /// writes are dropped (see [`SimFile::sync`]).
+    #[cfg(test)]
+    pub(crate) fn before_failed_sync(&self, who: Who, action: impl FnOnce() + Send + 'static) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Hook {
+                trigger: Box::new(move |w, c| w == who && c == SimCall::Sync),
+                action: Box::new(action),
+                fail: true,
             });
     }
 
@@ -630,6 +686,7 @@ impl SimFs {
             node.cur = img.clone();
             node.dur = img;
             node.pending.clear();
+            node.dropped.clear();
         }
         st.names = names.clone();
         st.durable_names = names;
@@ -658,6 +715,7 @@ impl SimFs {
                         cur: Image::default(),
                         dur: Image::default(),
                         pending: Vec::new(),
+                        dropped: BTreeSet::new(),
                     },
                 );
                 st.names.insert(name.to_string(), i);
@@ -784,12 +842,19 @@ fn crash_image(
             }
         }
     };
-    // ext4 `data=ordered`: a write that allocated or extended lands before
-    // the journal commit that follows it.
+    // ext4 `data=ordered`: a write that allocated or extended, or that the
+    // truncate after it ordered, lands before the journal commit that
+    // follows it.
     let forced = |i: usize| match (mode, &pending[i]) {
-        (CrashMode::Ext4Ordered, Pend::Write { grew, alloc, .. }) => {
-            (*grew || *alloc) && i < meta_cut
-        }
+        (
+            CrashMode::Ext4Ordered,
+            Pend::Write {
+                grew,
+                alloc,
+                ordered,
+                ..
+            },
+        ) => (*grew || *alloc || *ordered) && i < meta_cut,
         _ => false,
     };
     let masks = sector_masks(pending, &forced, tear, pick);
@@ -799,6 +864,7 @@ fn crash_image(
             data,
             grew,
             alloc,
+            ..
         } = p
         else {
             if mode == CrashMode::Adversarial {
@@ -1045,8 +1111,9 @@ impl SimFile {
     }
 
     /// Run the first directed test's hook whose trigger fires on this call.
+    /// Returns whether the hook fails the call.
     #[cfg(test)]
-    fn hook(&self, call: SimCall) {
+    fn hook(&self, call: SimCall) -> bool {
         let fs = self.fs();
         let Some(who) =
             fs.lock().ofds.get(&self.0.ofd).map(
@@ -1059,21 +1126,25 @@ impl SimFile {
                 },
             )
         else {
-            return;
+            return false;
         };
-        let action = {
+        let hook = {
             let mut hooks = fs.hooks.lock().unwrap_or_else(|e| e.into_inner());
             let i = hooks.iter_mut().position(|h| (h.trigger)(who, call));
-            i.map(|i| hooks.remove(i).action)
+            i.map(|i| hooks.remove(i))
         };
-        if let Some(action) = action {
-            action();
+        match hook {
+            Some(h) => {
+                (h.action)();
+                h.fail
+            }
+            None => false,
         }
     }
 
     pub(crate) fn len(&self) -> io::Result<u64> {
         #[cfg(test)]
-        self.hook(SimCall::Len);
+        let _ = self.hook(SimCall::Len);
         let (mut st, fault) = self.enter(Call::Stat)?;
         if fault.fails() {
             st.stats.eio += 1;
@@ -1094,7 +1165,7 @@ impl SimFile {
 
     pub(crate) fn read_exact_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
         #[cfg(test)]
-        self.hook(SimCall::Read {
+        let _ = self.hook(SimCall::Read {
             off,
             len: buf.len() as u64,
         });
@@ -1125,7 +1196,7 @@ impl SimFile {
     /// A read that may return fewer bytes at the end of file.
     pub(crate) fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<usize> {
         #[cfg(test)]
-        self.hook(SimCall::Read {
+        let _ = self.hook(SimCall::Read {
             off,
             len: buf.len() as u64,
         });
@@ -1173,7 +1244,7 @@ impl SimFile {
 
     fn write_piece(&self, data: WData, off: u64) -> io::Result<()> {
         #[cfg(test)]
-        self.hook(SimCall::Write {
+        let _ = self.hook(SimCall::Write {
             off,
             len: data.len(),
         });
@@ -1226,6 +1297,9 @@ impl SimFile {
                 if err.is_some() { " SHORT" } else { "" }
             )
         });
+        if data.len() > 0 {
+            node.redirty(off / BS, (off + data.len() - 1) / BS);
+        }
         node.cur.write(off, &data, None);
         let grew = node.cur.len > old_len;
         node.pending.push(Pend::Write {
@@ -1233,6 +1307,7 @@ impl SimFile {
             data,
             grew,
             alloc: need,
+            ordered: false,
         });
         if let Some(free) = st.capacity.as_mut() {
             *free -= blocks_needed;
@@ -1248,20 +1323,35 @@ impl SimFile {
 
     pub(crate) fn sync(&self) -> io::Result<()> {
         #[cfg(test)]
-        self.hook(SimCall::Sync);
+        let failed = self.hook(SimCall::Sync);
+        #[cfg(not(test))]
+        let failed = false;
         let (mut st, fault) = self.enter(Call::Sync)?;
         let ino = self.ino(&st);
-        if fault.fails() {
+        if fault.fails() || failed {
             st.stats.eio += 1;
             // Writeback marks the pages it failed to write clean and does
             // not retry them: a later sync does not make those writes
-            // durable unless they are written again (or a shrinking
-            // `set_len` dirties their block again). The page cache keeps
-            // their bytes, so reads still see them. Metadata stays pending.
+            // durable unless a later call dirties their blocks again
+            // (`Inode::redirty`). The page cache keeps their bytes, so
+            // reads still see them. Metadata stays pending. The error is
+            // reported once, to this call: a later sync, on this
+            // description or another, succeeds without writing them.
             let node = st.inodes.get_mut(&ino).expect("open inode");
-            let before = node.pending.len();
-            node.pending.retain(|p| !matches!(p, Pend::Write { .. }));
-            let dropped = before - node.pending.len();
+            let mut dropped = 0;
+            let mut kept = Vec::with_capacity(node.pending.len());
+            for p in std::mem::take(&mut node.pending) {
+                match p {
+                    Pend::Write { off, ref data, .. } => {
+                        dropped += 1;
+                        if data.len() > 0 {
+                            node.dropped.extend(off / BS..=(off + data.len() - 1) / BS);
+                        }
+                    }
+                    p => kept.push(p),
+                }
+            }
+            node.pending = kept;
             sched::trace(|| format!("sync ino{ino} failed, {dropped} writes dropped"));
             return Err(errno(EIO));
         }
@@ -1308,16 +1398,17 @@ impl SimFile {
         let old = node.cur.len;
         sched::trace(|| format!("set_len ino{ino} {old} -> {len}"));
         let before = node.cur.allocated();
-        node.cur.set_len(len);
-        let after = node.cur.allocated();
-        node.pending.push(Pend::SetLen(len));
         // A shrink to inside an allocated block zeroes the rest of that
         // block in the page cache and marks the block dirty (ext4's
         // `ext4_block_truncate_page`, xfs's `xfs_truncate_page`): the next
         // writeback writes the whole block again, its bytes before the new
-        // end included, even ones a failed sync dropped.
+        // end included, even ones a failed sync dropped. The rewrite goes
+        // before the length change, so that in ext4 it lands whenever the
+        // truncate commits (`Pend::Write::ordered`); its bytes are the same
+        // before and after the change.
         if len < old && !len.is_multiple_of(BS) {
             let b = len / BS;
+            node.dropped.remove(&b);
             if node.cur.blocks.contains_key(&b) {
                 let mut buf = vec![0u8; (len - b * BS) as usize];
                 node.cur.read(&mut buf, b * BS);
@@ -1326,9 +1417,18 @@ impl SimFile {
                     data: WData::Bytes(buf.into()),
                     grew: false,
                     alloc: false,
+                    ordered: true,
                 });
             }
         }
+        if len < old {
+            // The blocks past the new end are freed.
+            let keep = len.div_ceil(BS);
+            node.dropped.retain(|&b| b < keep);
+        }
+        node.cur.set_len(len);
+        let after = node.cur.allocated();
+        node.pending.push(Pend::SetLen(len));
         if let Some(free) = st.capacity.as_mut() {
             *free += before.saturating_sub(after);
         }
@@ -1361,6 +1461,18 @@ impl SimFile {
         let after = node.cur.allocated();
         sched::trace(|| format!("punch ino{ino} [{off}, {})", off + len));
         node.pending.push(Pend::Punch(off, len));
+        if len > 0 {
+            // Whole blocks are freed; a block the punch cuts into is zeroed
+            // in part and dirtied, so writeback writes it whole again.
+            let (lo, hi) = (off.div_ceil(BS), (off + len) / BS);
+            node.dropped.retain(|&b| b < lo || b >= hi);
+            if !off.is_multiple_of(BS) {
+                node.redirty(off / BS, off / BS);
+            }
+            if !(off + len).is_multiple_of(BS) {
+                node.redirty((off + len) / BS, (off + len) / BS);
+            }
+        }
         st.stats.punches += 1;
         if let Some(free) = st.capacity.as_mut() {
             *free += before.saturating_sub(after);
@@ -1507,5 +1619,67 @@ impl SimFs {
             return Err(errno(EIO));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failed sync drops its writes. A later write into one of their
+    /// blocks makes writeback write that block whole, the dropped bytes
+    /// included; a write into another block, or no write, leaves them
+    /// lost, and a later sync succeeds without writing them.
+    #[test]
+    fn a_write_into_a_block_a_failed_sync_dropped_writes_it_again() {
+        for (later, kept) in [(Some(BS + 100), true), (Some(3 * BS), false), (None, false)] {
+            let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Linux);
+            let f = open(&fs.path("f"), OpenHow::CreateNew).unwrap();
+            f.write_zeros_at(4 * BS, 0).unwrap();
+            f.sync().unwrap();
+            f.write_all_at(&[7; 64], BS).unwrap();
+            fs.before_failed_sync(Who::Writer, || {});
+            assert!(f.sync().is_err());
+            if let Some(at) = later {
+                f.write_all_at(&[9; 8], at).unwrap();
+            }
+            f.sync().unwrap();
+            fs.crash(&mut |_| 0);
+            let g = open(&fs.path("f"), OpenHow::Read).unwrap();
+            let mut b = [0u8; 64];
+            g.read_exact_at(&mut b, BS).unwrap();
+            assert_eq!(b == [7; 64], kept, "a later write at {later:?}");
+        }
+    }
+
+    /// ext4 `data=ordered`: a shrinking truncate into a block adds the
+    /// block's rewrite to the transaction's ordered data, so when the
+    /// truncate commits, the block's bytes before the new end have landed,
+    /// even an overwrite that was never synced and that a crash otherwise
+    /// loses.
+    #[test]
+    fn an_ext4_truncate_that_commits_lands_the_block_it_cuts_into() {
+        let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Linux);
+        let f = open(&fs.path("f"), OpenHow::CreateNew).unwrap();
+        f.write_zeros_at(4 * BS, 0).unwrap();
+        f.sync().unwrap();
+        f.write_all_at(&[7; 64], BS).unwrap();
+        f.set_len(BS + 100).unwrap();
+        // The directory's prefix (nothing pending), then every metadata
+        // operation, then every unforced write lost.
+        let mut n = 0;
+        fs.crash(&mut |k| {
+            n += 1;
+            if n == 2 {
+                k - 1
+            } else {
+                0
+            }
+        });
+        let g = open(&fs.path("f"), OpenHow::Read).unwrap();
+        assert_eq!(g.len().unwrap(), BS + 100, "the truncate committed");
+        let mut b = [0u8; 64];
+        g.read_exact_at(&mut b, BS).unwrap();
+        assert_eq!(b, [7; 64], "the block's rewrite landed with it");
     }
 }
