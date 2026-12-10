@@ -108,9 +108,11 @@ chooses. The journal entry
 `docs/journal/2026-12-09-deterministic-io-simulation.md` describes what it
 simulates and checks. The target keeps crash images in call order and does
 not fail an input on `Corrupt`, so the open findings 1, 3, 4 and 6 in that
-entry do not stop it; the other invariants still fail an input. Run it
-single-threaded (the default): each input starts its own task threads and
-joins them.
+entry do not stop it; the other invariants still fail an input. The open
+findings that do stop it are finding 5, in adversarial mode (an input
+whose first byte is a multiple of 3), and finding 7, in every mode, both
+of which lose acknowledged commits. Run it single-threaded (the default):
+each input starts its own task threads and joins them.
 
     cargo +nightly fuzz run --features sim sim -- -max_total_time=600
 

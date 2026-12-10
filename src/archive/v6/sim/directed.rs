@@ -1,8 +1,9 @@
 //! Directed cases on the simulated filesystem: one writer step put at one
-//! point of another handle's calls with [`SimFs::before_call`], for the
-//! mutations of the journal entry
-//! (`docs/journal/2026-12-09-deterministic-io-simulation.md`, "Mutation
-//! checks") that random scheduling does not reach.
+//! point of another handle's calls with [`SimFs::before_call`] (or a
+//! failed sync with [`SimFs::before_failed_sync`]), for the mutations of
+//! the journal entry (`docs/journal/2026-12-09-deterministic-io-simulation.md`,
+//! "Mutation checks") that random scheduling does not reach, and for its
+//! finding 7.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
