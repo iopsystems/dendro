@@ -87,6 +87,14 @@ docs/journal/2026-12-09-crash-replay/submit.sh <commit> [label]
   to another file in the directory, then `wal` and `sync`. The mark claims
   the tick before it is durable, and the side file's write puts entries
   between the mark and the tick's write, so the check must fail there.
+- Second control, which breaks dendro rather than the marks:
+  `control-nosync.patch` makes the v6 writer's `Media::sync`
+  (`src/archive/v6/writer.rs`) return `Ok` without syncing, so no commit,
+  seal or close in the writer issues an `fdatasync`. `submit.sh` applies it
+  to the packed tree when `CR_PATCH=control-nosync.patch` is set. Run with
+  `append` only. Prediction, written in the harness README (bb3a440)
+  before the run: some points fail, because `sync` returns for ticks whose
+  writes have not reached the device.
 - Host: SystemsLab at https://iop-aws.systemslab.iop.systems, tag
   `ec2-c7i-xlarge` (c7i.xlarge, 4 vCPU), Debian GNU/Linux 13 (trixie),
   kernel `6.12.111+deb13-cloud-amd64`, device-mapper driver 4.48.0,
@@ -148,9 +156,32 @@ From the first full run on a158a74 (01a25d44-8da1...), whose harness had
 the eviction defect described below: `append` 679 and 644 points, `kill`
 1,317 and 1,262, `convert` 101 and 53 (ext4, xfs), none failed.
 
-Each failing control point reports acknowledged rows missing (or no
-streams yet, at the first tick) at a point after the tick's mark and before
-its write. No other check failed at any point.
+Each failing point of the first control reports acknowledged rows missing
+(or no streams yet, at the first tick) at a point after the tick's mark and
+before its write. Outside the two controls, no check failed at any point.
+
+The second control (`control-nosync.patch` on 4fb9615, `append`,
+experiment 01a25e86-7163-71e8-7f2d-5693eae83ae3, harness bb3a440):
+
+| | ext4 | xfs |
+|---|---|---|
+| log entries, of them marks | 615, 307 | 475, 307 |
+| points | 49 | 29 |
+| failed | 15 | 3 |
+| fsck not clean | 0 | 0 |
+
+- With no flush from the workload, dm-log-writes logged every mark from
+  `A1` to `J` before the tick data (Method: a plain write is logged at the
+  next flush, a mark when sent). On ext4 the points before the marks
+  (entries 262 to 277, the create, whose syncs do not go through
+  `Media::sync`) passed; the points after `J` up to the flush+FUA at entry
+  595 failed; the points from entry 596, once the unmount's writeback was
+  logged, passed. xfs has the same pattern: 142 to 147 passed, 451 to 453
+  failed, 454 onwards passed.
+- Every failing point, on both filesystems, reports "0 streams, expected 4"
+  and "finalize returned but complete=None" (or `Some(false)`), before and
+  after `ArchiveMut::open`. That is the rows check and the `complete` check,
+  where the first control fails only the rows check.
 
 Other measurements, all from the second full runs:
 
@@ -269,8 +300,9 @@ controls'.
 - The positive control exercises one detection path. It plants the error
   in the marks, not in dendro, and every failing point reports either
   acknowledged rows missing (4 of them, one tick in four streams) or no
-  streams yet, at the first tick. The second control (CONTROL2) breaks
-  dendro itself.
+  streams yet, at the first tick. The second control breaks dendro
+  itself, and its failing points report a different problem (Results), but
+  it is one workload and one way to break dendro.
 - One kernel, one host class, default mkfs and mount options, buffered
   loop devices. One run per workload, commit and filesystem; the results
   are counts of points in one recording, not rates across recordings.
