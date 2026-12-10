@@ -1219,13 +1219,14 @@ impl Archive {
     /// The `Header` record's `lineage_uuid` (FORMAT-v6.md §2.3): minted at
     /// create, kept by a plain copy of the file and by a rebase, and new for
     /// a copy made by [`snapshot_into`](Self::snapshot_into) or
-    /// [`serialize`](Self::serialize). A consumer that reopens an archive by
-    /// path accepts a file whose lineage equals the one it opened.
+    /// [`serialize`](Self::serialize). To decide whether to accept a file
+    /// reopened by path, see [`is_successor_of`](Self::is_successor_of).
     pub fn lineage_uuid(&self) -> [u8; 16] {
         self.state.borrow().header().lineage_uuid
     }
 
-    /// The `Header` record's `file_uuid`: new for every physical file.
+    /// The `Header` record's `file_uuid`: new for each file dendro creates;
+    /// a plain copy keeps it.
     pub fn file_uuid(&self) -> [u8; 16] {
         self.state.borrow().header().file_uuid
     }
@@ -1267,17 +1268,20 @@ impl Archive {
     /// refresh that follows a rebase moves it onto the file at the path.
     /// When `self.file_uuid() == held.file_uuid()` this is false. Both
     /// handles then read the same file, or the path names a plain copy of
-    /// `held`'s file, which may lack commits `held` returned. The header
-    /// does not tell these apart, and [`refresh`](Self::refresh) leaves
-    /// `held` on its own file in the second case. A consumer that keeps the
-    /// new handle when the `file_uuid`s are equal accepts such a copy.
-    /// Check equality before treating false as a refusal.
+    /// `held`'s file, which may lack commits `held` returned; the header
+    /// does not tell these apart. Keep `held` in that case: in the first it
+    /// reads the same file, and in the second [`refresh`](Self::refresh)
+    /// keeps it on its own file. A consumer that keeps the new handle
+    /// instead accepts such a copy. A false with unequal `file_uuid`s is a
+    /// refusal.
     ///
-    /// If `held` returns [`Error::Evicted`], another archive was copied into
-    /// its file in place and `held` cannot read again. This method then
-    /// compares against a header `held` no longer reads. Whether to read
-    /// the copy is the consumer's choice, as [`refresh`](Self::refresh)
-    /// documents.
+    /// Refresh `held` before calling this. If that refresh returns
+    /// [`Error::Evicted`] because another archive was copied into its file
+    /// in place, `held` cannot read again, and this method compares against
+    /// the header `held` read before the copy; whether to read the copy is
+    /// the consumer's choice, as [`refresh`](Self::refresh) documents. A
+    /// read can also return `Evicted` when the writer removed or punched a
+    /// record under the view; that one clears on the next refresh.
     ///
     /// The file has the same [`lineage_uuid`](Self::lineage_uuid), another
     /// [`file_uuid`](Self::file_uuid), a [`rebased_from`](Self::rebased_from),
@@ -1300,6 +1304,9 @@ impl Archive {
     /// place, and that file's rebases. Two opens of the same v5 path may
     /// share a converted copy ([`open`](Self::open)); this is false between
     /// them either way.
+    /// A consumer holding a converted archive
+    /// ([`converted_from`](Self::converted_from) is `Some`) cannot decide by
+    /// this method and decides by the path alone.
     pub fn is_successor_of(&self, held: &Archive) -> bool {
         is_successor(held.state.borrow().header(), self.state.borrow().header())
     }
