@@ -55,9 +55,9 @@ prerelease, but does not publish to crates.io.
   the end of the furthest record written, a failed append's included, plus
   a block for each index, failed append and writer open since an append
   last ended past the largest length the writer had seen (§10.5). After a
-  failed append of 12 MiB the zeros can come to 16 MiB. A byte of the log is
-  written up to twice: bytes inside the file's length are written first as
-  zeros. Close truncates the file to its log, so a
+  failed append of 12 MiB the zeros came to a little over 16 MiB. A byte of
+  the log is written up to twice: bytes inside the file's length are written
+  first as zeros. Close truncates the file to its log, so a
   closed archive is exactly its log, as before. `SpaceStats` has a new field,
   `log_bytes`, the length of the log, and the space-stats line a new key of
   the same name; the rebase triggers compare the log's length, not `st_size`.

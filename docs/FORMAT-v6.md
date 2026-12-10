@@ -1352,7 +1352,8 @@ ended past the largest length its writing handle had seen (§10.1).
   on. Such an append wrote its zeros before its sync, and the truncate
   after a failure does not lower the bound, because a length, once left,
   does not come back within a handle's life (§10.1). After a failed append
-  of 12 MiB, the zeros after the log can come to 16 MiB.
+  of 12 MiB and a small commit, the zeros after the log came to a little
+  over 16 MiB.
 - The largest length starts at the file's length at the handle's open,
   which after a kill is the length the killed writer left.
 - Indexes written with no append in between add a block each, with no

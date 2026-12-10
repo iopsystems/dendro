@@ -1530,7 +1530,7 @@ impl Archive {
     /// FORMAT-v6.md §10.5 bounds. With no failed append, they come to less
     /// than 8 MiB plus 4 KiB plus a block for each index and writer open
     /// since an append last crossed the file's largest length; after a
-    /// failed append of 12 MiB they can come to 16 MiB.
+    /// failed append of 12 MiB they came to a little over 16 MiB.
     pub fn archive_bytes(&self) -> Result<u64> {
         self.refresh()?;
         let state = self.state.borrow();
