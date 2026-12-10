@@ -1,0 +1,95 @@
+"""Write the TLC configs for V6.tla. Run from spec/tla: python3 -I tools/gen.py"""
+BASE = dict(Variant='"zeros"', N=10, MaxId=6, Chunk=4, Salts="{1}", DistinctSalts="FALSE",
+            Readers="{r1}", Pub="{}", MaxOps=1, MaxCrash=0, MaxOpens=0,
+            PowerLoss="FALSE", SyncFail="FALSE", TruncFail="FALSE", ExtendFail="FALSE",
+            Markers="FALSE", MutNoPunchHeld="FALSE", MutNoStep6="FALSE",
+            MutNoNumberCheck="FALSE", FixSecondIndex="FALSE", FixNoIndexError="FALSE",
+            FixCapped="FALSE", FixLenRepeat="FALSE")
+INV = "TypeOK NoCorrupt ViewsSound WriterReopens Durable PunchSafe QuietOpen ClosedIsLog"
+T, F = "TRUE", "FALSE"
+CONFIGS = {
+    # The branches as they are: each stops at its first counterexample.
+    "prezeros_asis": dict(Variant='"pre-zeros"'),
+    "zeros_asis": dict(),
+    # With the candidate fixes for findings 1 and 2, to look past them.
+    "prezeros_readers": dict(Variant='"pre-zeros"', Readers="{r1, r2}", Pub="{r2}", Markers=T,
+                         FixSecondIndex=T, FixNoIndexError=T, FixCapped=T, FixLenRepeat=T),
+    "zeros_readers": dict(Readers="{r1, r2}", Pub="{r2}", Markers=T,
+                        FixSecondIndex=T, FixNoIndexError=T, FixCapped=T, FixLenRepeat=T),
+    "prezeros_faults": dict(Variant='"pre-zeros"', SyncFail=T, TruncFail=T, Markers=T, Pub="{r1}",
+                        FixSecondIndex=T, FixNoIndexError=T, FixCapped=T, FixLenRepeat=T),
+    # ExtendFail is off: zeros_fullvolume_faults has it on.
+    "zeros_faults": dict(SyncFail=T, TruncFail=T, Markers=T, Pub="{r1}",
+                       FixSecondIndex=T, FixNoIndexError=T, FixCapped=T, FixLenRepeat=T),
+    # Markers off: with them on, finding 5 (a power loss keeps the commit
+    # after a sync marker and loses the marker) is the first counterexample,
+    # in the *_crash_markers configs.
+    "prezeros_crash": dict(Variant='"pre-zeros"', MaxCrash=1, MaxOpens=1, PowerLoss=T,
+                       Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T,
+                       FixCapped=T, FixLenRepeat=T),
+    "zeros_crash": dict(MaxCrash=1, MaxOpens=1, PowerLoss=T, Pub="{r1}",
+                      Salts="{1, 2}", DistinctSalts=T, FixSecondIndex=T, FixNoIndexError=T,
+                      FixCapped=T, FixLenRepeat=T),
+    "prezeros_crash_markers": dict(Variant='"pre-zeros"', MaxCrash=1, MaxOpens=1, PowerLoss=T,
+                               Markers=T, Pub="{r1}", FixSecondIndex=T,
+                               FixNoIndexError=T, FixCapped=T),
+    "zeros_crash_markers": dict(MaxCrash=1, MaxOpens=1, PowerLoss=T, Markers=T, Pub="{r1}",
+                              Salts="{1, 2}", DistinctSalts=T, FixSecondIndex=T,
+                              FixNoIndexError=T, FixCapped=T),
+    # Finding 4: failed syncs on a full volume (about 1 h 15 min to the trace with 3 workers).
+    "zeros_fullvolume_faults": dict(SyncFail=T, TruncFail=T, ExtendFail=T, Markers=T,
+                                  Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T,
+                                  FixCapped=T),
+    "zeros_fullvolume": dict(ExtendFail=T, FixSecondIndex=T, FixNoIndexError=T, FixLenRepeat=T),
+    "zeros_reopen": dict(MaxCrash=1, MaxOpens=1, Salts="{1, 2}", DistinctSalts=T,
+                       FixSecondIndex=T, FixNoIndexError=T, FixLenRepeat=T),
+    "zeros_close": dict(MaxCrash=1, MaxOpens=1, Salts="{1, 2}", Markers=T, MaxOps=2,
+                      FixSecondIndex=T, FixNoIndexError=T, FixLenRepeat=T),
+}
+# Finding 4's paths (the length returns to a value a reader read): the
+# configs above without FixLenRepeat.
+F4 = {"f4_prezeros_faults": "prezeros_faults", "f4_zeros_faults": "zeros_faults",
+      "f4_zeros_reopen": "zeros_reopen", "f4_zeros_fullvolume": "zeros_fullvolume"}
+MUTANTS = {
+    "mut_nostep6_prezeros": ("prezeros_asis", dict(MutNoStep6=T, FixNoIndexError=T)),
+    "mut_nostep6_zeros": ("zeros_asis", dict(MutNoStep6=T, FixSecondIndex=T, FixNoIndexError=T)),
+    "mut_nopunchheld_fullvolume": ("zeros_fullvolume", dict(MutNoPunchHeld=T)),
+    "mut_nopunchheld_reopen": ("zeros_reopen", dict(MutNoPunchHeld=T)),
+    "mut_nonumbercheck_faults": ("zeros_faults", dict(MutNoNumberCheck=T)),
+    "mut_nonumbercheck_crash": ("zeros_crash", dict(MutNoNumberCheck=T)),
+}
+
+# Liveness, at smaller bounds: TLC checks temporal properties on the whole
+# state graph, which costs far more than invariants.
+LIVE = {
+    "prezeros_live": dict(Variant='"pre-zeros"', N=8, MaxId=4, MaxOps=2, SyncFail=T, Markers=T,
+                      Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
+    "zeros_live": dict(N=8, MaxId=4, MaxOps=2, SyncFail=T, ExtendFail=T, Markers=T,
+                     Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
+}
+
+def write(name, over, live=None, inv=INV):
+    c = dict(BASE, **over)
+    lines = ["CONSTANTS"] + [f"    {k} = {v}" for k, v in c.items()]
+    if live:
+        lines += [f"SPECIFICATION {live}", f"INVARIANTS {inv}",
+                  "PROPERTIES OpsEnd CloseEnds", "CHECK_DEADLOCK FALSE", ""]
+    else:
+        lines += ["SPECIFICATION Spec", f"INVARIANTS {inv}", "CHECK_DEADLOCK FALSE", ""]
+    open(f"{name}.cfg", "w").write("\n".join(lines))
+
+for n, o in CONFIGS.items():
+    write(n, o)
+for n, base in F4.items():
+    write(n, dict(CONFIGS[base], FixLenRepeat=F))
+# Finding 4 (c) also returns a view that ends before a synced commit; with
+# NoCorrupt checked, TLC stops at the Corrupt form of the same path first.
+write("f4_zeros_faults_views", dict(CONFIGS["zeros_faults"], FixLenRepeat=F),
+      inv="TypeOK ViewsSound")
+for n, (base, o) in MUTANTS.items():
+    write(n, dict(CONFIGS[base], **o))
+for n, o in LIVE.items():
+    write(n, o, live="FairSpec")
+# A check that run.sh reports a liveness violation: without fairness the
+# writer may stop for good, and OpsEnd fails.
+write("prezeros_live_nofair", LIVE["prezeros_live"], live="Spec")
