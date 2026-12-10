@@ -614,10 +614,7 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
         if let Some(known) = self.frames.get(&at) {
             return Ok(*known);
         }
-        let info = match self.framed(at)? {
-            Some(f) => Some(Info::of(&f)),
-            None => None,
-        };
+        let info = self.framed(at)?.map(|f| Info::of(&f));
         self.frames.insert(at, info);
         Ok(info)
     }
