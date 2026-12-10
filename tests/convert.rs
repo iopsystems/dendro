@@ -875,3 +875,164 @@ fn a_conversion_leaves_no_hole() {
     assert_eq!(sniff(&src).unwrap(), Sniff::Stamped { version: 6 });
     no_hole(&src);
 }
+
+/// The `origin` the third source of [`repeated_uuid`] carries in the v5 file.
+const OWN_ORIGIN: &str = "0e0e0e0e-1111-4222-8333-444444444444";
+
+/// The fixture with two more `sources` rows under source 1's uuid, as an
+/// archive written by dendro 0.7 or earlier can hold: source 2 with no
+/// `origin`, source 3 with an `origin` of its own. The `UNIQUE` index
+/// `sources_by_uuid` is dropped, as a file created before it has none.
+/// Each added source gets source 1's streams, segments, clock observations
+/// and bounds, and live rows 100 × id later than source 1's. Returns the
+/// file, the repeated uuid, and the rows every source holds.
+fn repeated_uuid(dir: &Path) -> (PathBuf, String, BTreeSet<String>) {
+    let path = dir.join("repeated.dendro");
+    std::fs::write(&path, FIXTURE).unwrap();
+    let mut want = BTreeSet::new();
+    let uuid = {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch("DROP INDEX sources_by_uuid").unwrap();
+        for (id, origin) in [(2, None), (3, Some(OWN_ORIGIN))] {
+            c.execute(
+                "INSERT INTO sources(id, labels, metadata, complete, clock_anchor_wall_ns,
+                     uuid, heartbeat, heartbeat_interval_ns, origin)
+                 SELECT ?1, json_object('source', 'src' || ?1), metadata, complete,
+                     clock_anchor_wall_ns, uuid, heartbeat, heartbeat_interval_ns, ?2
+                 FROM sources WHERE id = 1",
+                rusqlite::params![id, origin],
+            )
+            .unwrap();
+            for sql in [
+                "INSERT INTO segments SELECT ?1, stream, seq, rows, first_ts, last_ts, bytes
+                 FROM segments WHERE source_id = 1",
+                "INSERT INTO segment_indexes SELECT ?1, stream, seq, bytes
+                 FROM segment_indexes WHERE source_id = 1",
+                "INSERT INTO wal SELECT ?1, stream, ts + 100 * ?1, wall_offset, row
+                 FROM wal WHERE source_id = 1",
+                "INSERT INTO clock_offsets SELECT ?1, ts, offset_ns
+                 FROM clock_offsets WHERE source_id = 1",
+                "INSERT INTO bounds SELECT ?1, kind, name, ts FROM bounds WHERE source_id = 1",
+            ] {
+                c.execute(sql, [id]).unwrap();
+            }
+        }
+        let uuid: String = c
+            .query_row("SELECT uuid FROM sources WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        let n: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sources WHERE uuid = ?1",
+                [&uuid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 3);
+        // Live rows, which `rows` prints alongside the segments' rows.
+        let mut q = c
+            .prepare("SELECT source_id, stream, ts, row FROM wal ORDER BY 1, 2, 3")
+            .unwrap();
+        let live = q
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        assert_eq!(live.iter().filter(|r| r.0 == 2).count(), 2, "{live:?}");
+        for (id, stream, ts, row) in live {
+            want.insert(format!("ROW {id} {stream} {ts} {}", hex(&row)));
+        }
+        uuid
+    };
+    // The segments' rows, read from a conversion of the unchanged fixture,
+    // repeated for each source.
+    let plain = dir.join("plain.dendro");
+    std::fs::write(&plain, FIXTURE).unwrap();
+    let live_ts: BTreeSet<String> = want
+        .iter()
+        .filter(|l| l.starts_with("ROW 1 "))
+        .cloned()
+        .collect();
+    for line in rows(&Archive::open(&plain).unwrap()) {
+        if live_ts.contains(&line) {
+            continue;
+        }
+        let rest = line.strip_prefix("ROW 1 ").unwrap();
+        for id in 1..=3 {
+            want.insert(format!("ROW {id} {rest}"));
+        }
+    }
+    (path, uuid, want)
+}
+
+/// A copy of [`repeated_uuid`]'s file: source 1 keeps the uuid; sources 2
+/// and 3 each have a fresh one, source 2 with the repeated uuid as its
+/// `origin` and source 3 with the origin it had; every row of each reads
+/// back under its own id; and `verify` finds nothing.
+fn check_repeated_uuid(db: &Archive, uuid: &str, want: &BTreeSet<String>) {
+    let sources = db.read_sources().unwrap();
+    let got: Vec<_> = sources
+        .iter()
+        .map(|s| (s.id, s.meta.labels["source"].clone(), s.origin.clone()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (1, "src0".to_string(), None),
+            (2, "src2".to_string(), Some(uuid.to_string())),
+            (3, "src3".to_string(), Some(OWN_ORIGIN.to_string())),
+        ]
+    );
+    assert_eq!(sources[0].uuid.as_deref(), Some(uuid));
+    let fresh: BTreeSet<&str> = sources[1..]
+        .iter()
+        .map(|s| s.uuid.as_deref().unwrap())
+        .collect();
+    assert_eq!(fresh.len(), 2);
+    assert!(!fresh.contains(uuid));
+    assert_eq!(&rows(db), want);
+    let report = db.verify(dendro::archive::Depth::Full).unwrap();
+    assert_eq!(report.problems, vec![], "{report:?}");
+    assert_eq!(report.sources, 3);
+}
+
+/// `Archive::open` of a v5 file whose `sources` repeat a uuid, which dendro
+/// 0.7 and earlier could write, converts it with the later rows under
+/// fresh uuids, where 0.9.0-alpha.1 and alpha.2 refused it with "a source
+/// with uuid … is already in the archive".
+#[test]
+fn archive_open_of_a_repeated_source_uuid_keeps_later_ones_under_fresh_uuids() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, uuid, want) = repeated_uuid(dir.path());
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(db.converted_from(), Some(5));
+    check_repeated_uuid(&db, &uuid, &want);
+}
+
+/// [`archive_open_of_a_repeated_source_uuid_keeps_later_ones_under_fresh_uuids`]
+/// for the in-place conversion.
+#[test]
+fn archive_mut_open_of_a_repeated_source_uuid_keeps_later_ones_under_fresh_uuids() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, uuid, want) = repeated_uuid(dir.path());
+    drop(ArchiveMut::open(&path).unwrap());
+    assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 6 });
+    check_repeated_uuid(&Archive::open(&path).unwrap(), &uuid, &want);
+}
+
+/// [`archive_open_of_a_repeated_source_uuid_keeps_later_ones_under_fresh_uuids`]
+/// for `rewrite::copy_forward`.
+#[test]
+fn copy_forward_of_a_repeated_source_uuid_keeps_later_ones_under_fresh_uuids() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, uuid, want) = repeated_uuid(dir.path());
+    let dest = dir.path().join("copied.dendro");
+    dendro::rewrite::copy_forward(&path, &dest).unwrap();
+    check_repeated_uuid(&Archive::open(&dest).unwrap(), &uuid, &want);
+}
