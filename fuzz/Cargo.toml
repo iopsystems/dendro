@@ -15,13 +15,17 @@ crc32c = "0.6.8"
 # Without `read-v5`: an open of a v4 or v5 image goes to SQLite's
 # deserializer, which is SQLite's parser, not dendro's, and is refused here
 # with `Error::ReadV5Disabled`. `write` brings `ArchiveMut`, which the
-# mutation and writer-open targets build seeds with. `test-support` brings
-# the simulation the `sim` target drives; with it, file calls go through
-# `sys::Handle`, whose real-file arm is a plain `File`.
+# mutation and writer-open targets build seeds with.
 [dependencies.dendro]
 path = ".."
 default-features = false
-features = ["write", "test-support"]
+features = ["write"]
+
+# `sim` turns on dendro's `test-support`, which brings the simulation the
+# `sim` target drives. Only that target needs it, so the other five fuzz
+# the build that ships. `scripts/fuzz.sh` passes `--features sim` for it.
+[features]
+sim = ["dendro/test-support"]
 
 # Its own workspace, so the crate root's builds and its lockfile do not see
 # this crate.
@@ -69,6 +73,7 @@ bench = false
 [[bin]]
 name = "sim"
 path = "fuzz_targets/sim.rs"
+required-features = ["sim"]
 test = false
 doc = false
 bench = false

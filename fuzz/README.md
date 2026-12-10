@@ -28,11 +28,12 @@ allocation limit, 256 MiB, is below the largest blob length a record may
 give (`MAX_BLOB`, 10^9 bytes); at 2 GiB a read that allocated a blob's
 length before checking it against the file went unreported.
 
-The crate is built with `write` and `test-support` and without `read-v5`.
-`test-support` brings the simulation; with it every file call goes through
-`sys::Handle`, whose real-file arm is a plain `File`. Without `read-v5` a v4 or v5 image is refused with
+The crate is built with `write` and without `read-v5`, the build that
+ships. Without `read-v5` a v4 or v5 image is refused with
 `ReadV5Disabled`: with it, those images go to SQLite's deserializer, which
-is SQLite's parser rather than dendro's.
+is SQLite's parser rather than dendro's. Only the `sim` target needs
+`test-support`, which brings the simulation; the fuzz crate's `sim` feature
+turns it on, and the `sim` binary requires that feature.
 
 ## Targets
 
@@ -111,6 +112,6 @@ entry do not stop it; the other invariants still fail an input. Run it
 single-threaded (the default): each input starts its own task threads and
 joins them.
 
-    cargo +nightly fuzz run sim -- -max_total_time=600
+    cargo +nightly fuzz run --features sim sim -- -max_total_time=600
 
 `scripts/fuzz.sh` does not run it by default; name it to include it.

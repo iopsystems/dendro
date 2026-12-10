@@ -4,7 +4,8 @@
 #
 #     scripts/fuzz.sh [SECONDS] [TARGET...]
 #
-# SECONDS defaults to 60; the targets default to all five. Each target
+# SECONDS defaults to 60; the targets default to all five byte and mutation
+# targets (`sim` runs only when named; it is built with `--features sim`). Each target
 # starts from its committed seeds (fuzz/seeds/) and writes what it finds
 # to fuzz/corpus/TARGET, which git ignores. A crash, an allocation over
 # 256 MiB, RSS over 2 GiB or one input running over 10 s stops the run and
@@ -25,6 +26,7 @@ fi
 toolchain=${FUZZ_TOOLCHAIN:-+nightly}
 
 for t in "${targets[@]}"; do
+    extra=()
     case $t in
         mutate | writer_open)
             seeds=(seeds/mutate)
@@ -33,6 +35,7 @@ for t in "${targets[@]}"; do
         sim)
             seeds=()
             max_len=4096
+            extra=(--features sim)
             ;;
         *)
             seeds=(seeds/files ../tests/fixtures)
@@ -42,7 +45,7 @@ for t in "${targets[@]}"; do
     mkdir -p "corpus/$t" "artifacts/$t"
     echo "== $t, ${secs}s"
     # shellcheck disable=SC2086
-    cargo $toolchain fuzz run "$t" "corpus/$t" ${seeds[@]+"${seeds[@]}"} -- \
+    cargo $toolchain fuzz run ${extra[@]+"${extra[@]}"} "$t" "corpus/$t" ${seeds[@]+"${seeds[@]}"} -- \
         -max_total_time="$secs" -max_len="$max_len" \
         -rss_limit_mb=2048 -malloc_limit_mb=256 -timeout=10 \
         -artifact_prefix="artifacts/$t/" -print_final_stats=1
