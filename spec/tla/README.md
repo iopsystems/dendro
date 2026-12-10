@@ -40,4 +40,123 @@ CONFIG_TABLE
 
 ## What `V6.tla` models
 
-MODEL_TEXT
+### The file
+
+`cells` is the file at the level of cells: a cell stands for a run of bytes
+the size of a small record or a filesystem block. A cell holds zeros or
+`<<id, part>>`, part `part` of record `id`. A record is 1 cell (head, meta
+and tail together: an Index, `Closed`, a sync marker, a small commit) or 3
+cells (head and meta, body, tail: a commit with a blob). Record ids are
+unique per write, so two records written at one offset with one number
+differ, as their CRCs would. `rec[id]` is what the record's bytes say:
+number, kind, `index_offset`, length, and for a commit the item it adds or
+the item it kills; for an Index the live items (its `LiveRecords`).
+
+A frame checks when the head cell and the tail cell hold the same record;
+the body is checked separately, as a blob is (§2.4). Cells past `len` read
+as end of file.
+
+`dcells` and `dlen` are what survives a power loss. A sync copies `cells`
+and `len` to them.
+
+### The writer
+
+One writer handle at a time, with these steps, each its own TLC action so
+readers interleave between them:
+
+- start an append (a commit that adds an item, 1 or 3 cells; a commit that
+  kills an item; an Index; `Closed`), after truncating a torn tail if the
+  last append failed (`truncate_tail`);
+- write the record one cell at a time (a reader sees any prefix, §2.4);
+- d16 only: `extend_past`, the zeros to the next multiple of `Chunk` plus
+  the handle's offset, or one cell past the largest length seen; for an
+  Index, `punch_held` is set when its bytes are written and cleared when
+  the length moves (§10.1);
+- sync: it returns, or (SyncFail) it fails and the writer truncates the
+  record and syncs, either of which may fail (TruncFail);
+- a sync marker, allocated and then written with no sync (§2.4);
+- punch one dead record (§10.2: before the newest durable Index, not in its
+  `LiveRecords`), keeping or not its first and last cell (the partial
+  blocks at a run's ends, §10.3); d16: not while `punch_held`;
+- close: Index unless the log ends with one, `Closed`, truncate to the
+  log when the file is longer, full sync (§4.4);
+- kill: the process stops, the file keeps every write;
+- power loss (PowerLoss): each cell written since the last sync keeps its
+  new or its old value, independently, and the length is the new or the
+  synced one; every process stops, readers included;
+- reopen (§8.1): §4.2 on the frozen file, truncate to the end of the log
+  if the file is longer, sync, rebuild the record table; d16: `punch_held`
+  unless the truncate moved the length, and if there is something to
+  punch, move the length first.
+
+The filesystem semantics assumed: writes become visible to readers at
+once and in cell order within one record; a sync makes every earlier write
+and length change durable; nothing is ordered between syncs (Linux page
+cache writeback, `fdatasync`); a punch and a truncate are visible at once
+and durable at the next sync. ExtendFail models a full volume: the zero
+write fails, and the growing `ftruncate` (or the punch of zeros then the
+grow) may move the length or not.
+
+### The readers
+
+Each reader runs operations: an open, then up to MaxOps refreshes or reads.
+The open follows `log.rs` (`open_counting`, `attempt`, `attempt_at`,
+`build`), each read its own step:
+
+1. read the length L (a capped open, the synced view's open over the file
+   cut at a held-back commit, reads its cap);
+2. read the chunk: every cell below L, in one step (`Search::word`'s 4 MiB
+   chunk; the model's files are smaller than a chunk);
+3. the backward search, step 3's index, the forward read (§4.2 steps 2 to
+   5) and the end-of-log rule are computed from the chunk and a cache of
+   frames (`Search::frames`); each frame not yet in the cache is read from
+   the file as it is now, one step per frame;
+4. `build`: frame every record of the chain again, check the last commit's
+   blob, frame the records the index lists in `LiveRecords` (one step);
+5. step 6: read the length again; if it moved, read the head at E
+   (`being_written`) and, d16, the whole record at E (`written_after`);
+6. the restart rules: "Errors and the length", the equal-error rule, the
+   repeated-damaged-record rule, three restarts then `Evicted` or `Corrupt`,
+   and short reads.
+
+A refresh follows `refresh_view` and `append_forward` (main and d16 differ
+in what a file that ends without a framing record means). A read picks an
+item of the view and reads its blob; on a mismatch it opens the file again
+(§12.3) and returns `Evicted` when that view no longer holds the item,
+`Corrupt` when it does and the bytes still do not match. Readers in `Pub`
+keep the synced view: `held_back` (main: the file is longer than the
+commit; d16: a non-zero cell follows it) and the capped open.
+
+### Invariants
+
+| name | the task's invariant | statement |
+|---|---|---|
+| `NoCorrupt` | 1, 4 | no reader operation returns `Corrupt` (the model has no damage, so any `Corrupt` is wrong); a read returns the record's bytes or `Evicted` by construction |
+| `ViewsSound` | 2 | every view an open takes, and every fresh open of a read, ends at the end and last record of a log the file had at some instant of the operation (the log an open of the frozen file finds); a synced view's last commit was covered by a sync that returned |
+| `WriterReopens` | 3 | a writer's open never refuses the file |
+| `Durable` | 3 | after a reopen, every item added by an acknowledged commit and not killed by one is in the catalog, and no item an acknowledged commit killed is (items touched by a failed commit are exempt, §2.4) |
+| `PunchSafe` | 4 | the writer never punches a record holding an item its catalog holds |
+| `QuietOpen` | 5 | an open or refresh during which the file did not change returns a view, not `Evicted`, `Corrupt` or a read error |
+| `ClosedIsLog` | 5 | d16: a closed file is exactly its log |
+| `HeldReleases`, `OpsEnd` | 5 | temporal properties under `FairSpec`; see the journal entry for what was run |
+
+### What is abstracted away
+
+- Bytes, CRCs and alignment: a record is 1 or 3 cells, a CRC is the
+  record's id. Record-shaped bytes inside a blob (a dendro file stored as
+  a blob, §4.2's residual cases) are not modelled, nor another file's
+  index copied into a blob, nor undecodable metas or unknown kinds.
+- One stream of items, no segments, sources, caller rows or documents. An
+  item is a commit that holds a live row; a kill is a commit that makes it
+  dead. `CarryRows` and the index cadence are not modelled: the writer
+  writes an Index whenever it likes.
+- Preallocation (`fallocate KEEP_SIZE`) and its release, including the
+  one-byte grow and cut at open.
+- The search budget (`OverBudget`) and the network-filesystem reopen.
+- Rebase and `Superseded` in `V6.tla`; `Rebase.tla` models them apart.
+- The chunk of the backward search is read in one step; on a file larger
+  than 4 MiB the real search reads chunks at different times.
+- `build`, `append_forward` and a refresh's checks each read in one step.
+- A failed write is not modelled apart from a failed sync.
+- Bounds: the file holds at most N cells, at most MaxId records are
+  written, and so on (the configs).

@@ -41,6 +41,8 @@ CONSTANTS
     MutNoNumberCheck, \* mutation: written_after takes a record of any number
     FixSecondIndex,   \* in neither branch: a second Index in the chain restarts the
                       \* attempt instead of failing it (finding 1's candidate fix)
+    FixCapped,        \* in neither branch: a capped open's error is Evicted, not
+                      \* Corrupt (finding 3's candidate fix)
     FixNoIndexError   \* in neither branch: "no record leads back to an index" stands
                       \* only on an unchanged length, like the search bound's error
                       \* (finding 2's candidate fix)
@@ -73,7 +75,7 @@ VARIABLES
     wend, wnum, widx, wdidx, wdidxId, wcat, wknown,
     wtorn, wheld, wmax, wsalt, wlastSalt, wmark, wclosedAt, widxEnds,
     \* Ghosts for the invariants.
-    acked, unsure, refused, durBad, punchBad, crashes, opens,
+    expect, unsure, refused, durBad, punchBad, crashes, opens,
     \* Readers.
     rpc, rop, rsub, rcap, view, A, O, rx, rres, rsave,
     rseen, rchg, rbad, rops
@@ -82,7 +84,7 @@ fileVars == <<cells, len, dcells, dlen>>
 wVars == <<wpc, wop, wcur, wpos, wat, wlen0, wend, wnum, widx, wdidx, wdidxId,
            wcat, wknown, wtorn, wheld, wmax, wsalt, wlastSalt, wmark, wclosedAt,
            widxEnds>>
-gVars == <<acked, unsure, refused, durBad, punchBad, crashes, opens>>
+gVars == <<expect, unsure, refused, durBad, punchBad, crashes, opens>>
 rVars == <<rpc, rop, rsub, rcap, view, A, O, rx, rres, rsave, rseen, rchg, rbad, rops>>
 vars == <<fileVars, rec, nextId, syncedIds, wVars, gVars, rVars>>
 
@@ -260,10 +262,11 @@ ExtTarget(need, l0) == Max(RoundUp(need) + wsalt, Max(wmax, l0) + 1)
 Room(l) == IF Extends THEN ExtTarget(wend + l, Max(len, wend + l)) <= N
                       ELSE wend + l <= N
 
-AddedAcked == {x \in acked : rec[x].item}
-KilledAcked == UNION {rec[x].kills : x \in acked}
-DurOK(cat) == /\ ((AddedAcked \ KilledAcked) \ unsure) \subseteq cat
-              /\ (cat \cap KilledAcked) \subseteq unsure
+(* `expect`: the catalog the writer's open found, with every acknowledged *)
+(* commit since applied.  `unsure`: items a commit touched whose bytes were *)
+(* written but whose sync did not return (it may survive or not, §2.4).    *)
+DurOK(cat) == /\ (expect \ unsure) \subseteq cat
+              /\ (cat \ expect) \subseteq unsure
 
 ReaderBusy(r) == rpc[r] \notin {"idle", "done"}
 
@@ -304,7 +307,7 @@ Init ==
     /\ wtorn = FALSE /\ wheld = FALSE /\ wmax = 2
     /\ wsalt \in Salts /\ wlastSalt = 0 /\ wmark = FALSE
     /\ wclosedAt = -1 /\ widxEnds = 2
-    /\ acked = {} /\ unsure = {} /\ refused = FALSE /\ durBad = FALSE
+    /\ expect = {} /\ unsure = {} /\ refused = FALSE /\ durBad = FALSE
     /\ punchBad = FALSE /\ crashes = 0 /\ opens = 0
     /\ rpc = [r \in Readers |-> "idle"]
     /\ rop = [r \in Readers |-> "-"]
@@ -425,9 +428,12 @@ Write ==
     /\ wheld' = IF wpos + 1 = rec[wcur].len /\ wop \in {"index", "cindex"} /\ Extends
                    /\ ~MutNoPunchHeld
                 THEN TRUE ELSE wheld
+    /\ unsure' = IF wpos + 1 = rec[wcur].len /\ wop = "commit"
+                 THEN unsure \cup {wcur} \cup rec[wcur].kills ELSE unsure
     /\ UNCHANGED <<dcells, dlen, rec, nextId, syncedIds, wop, wcur, wat, wlen0, wend, wnum,
                    widx, wdidx, wdidxId, wcat, wknown, wtorn, wmax, wsalt, wlastSalt,
-                   wmark, wclosedAt, widxEnds, gVars>>
+                   wmark, wclosedAt, widxEnds, expect, refused, durBad, punchBad, crashes,
+                   opens>>
     /\ UnchangedReaders
     /\ Observe
 
@@ -468,7 +474,8 @@ SyncDone ==
        /\ wknown' = wknown \cup {<<wat, wcur>>}
        /\ CASE wop = "commit" ->
                  /\ wcat' = ApplyOne(wcat, InfoOf(wcur, wat))
-                 /\ acked' = acked \cup {wcur}
+                 /\ expect' = ApplyOne(expect, InfoOf(wcur, wat))
+                 /\ unsure' = unsure \ ({wcur} \cup rec[wcur].kills)
                  /\ wmark' = TRUE
                  /\ wpc' = "idle"
                  /\ UNCHANGED <<widx, wdidx, wdidxId, widxEnds>>
@@ -476,12 +483,12 @@ SyncDone ==
                  /\ widx' = wat /\ wdidx' = wat /\ wdidxId' = wcur
                  /\ widxEnds' = e /\ wmark' = FALSE
                  /\ wpc' = IF wop = "cindex" THEN "cclosed" ELSE "idle"
-                 /\ UNCHANGED <<wcat, acked>>
+                 /\ UNCHANGED <<wcat, expect, unsure>>
             [] wop = "closed" ->
                  /\ wmark' = FALSE /\ wpc' = "ctrunc"
-                 /\ UNCHANGED <<wcat, acked, widx, wdidx, wdidxId, widxEnds>>
+                 /\ UNCHANGED <<wcat, expect, unsure, widx, wdidx, wdidxId, widxEnds>>
     /\ UNCHANGED <<cells, len, rec, nextId, wop, wcur, wpos, wat, wlen0, wtorn, wheld,
-                   wmax, wsalt, wlastSalt, wclosedAt, unsure, refused, durBad, punchBad,
+                   wmax, wsalt, wlastSalt, wclosedAt, refused, durBad, punchBad,
                    crashes, opens, rseen, rchg>>
     /\ UnchangedReaders
 
@@ -504,7 +511,7 @@ SyncFailed ==
     /\ wpc' = FailPc
     /\ UNCHANGED <<rec, nextId, wop, wcur, wpos, wat, wlen0, wend, wnum, widx, wdidx,
                    wdidxId, wcat, wknown, wheld, wmax, wsalt, wlastSalt, wmark, wclosedAt,
-                   widxEnds, acked, refused, durBad, punchBad, crashes, opens>>
+                   widxEnds, expect, refused, durBad, punchBad, crashes, opens>>
     /\ UnchangedReaders
     /\ Observe
 
@@ -555,7 +562,7 @@ Punch(k, kh, kt) ==
     /\ punchBad' = (punchBad \/ (rec[k[2]].item /\ k[2] \in wcat))
     /\ UNCHANGED <<len, dcells, dlen, rec, nextId, syncedIds, wpc, wop, wcur, wpos, wat,
                    wlen0, wend, wnum, widx, wdidx, wdidxId, wcat, wtorn, wheld, wmax, wsalt,
-                   wlastSalt, wmark, wclosedAt, widxEnds, acked, unsure, refused, durBad,
+                   wlastSalt, wmark, wclosedAt, widxEnds, expect, unsure, refused, durBad,
                    crashes, opens>>
     /\ UnchangedReaders
     /\ Observe
@@ -591,7 +598,7 @@ Kill ==
     /\ wpc' = "down"
     /\ UNCHANGED <<fileVars, rec, nextId, syncedIds, wop, wcur, wpos, wat, wlen0, wend,
                    wnum, widx, wdidx, wdidxId, wcat, wknown, wtorn, wheld, wmax, wsalt,
-                   wlastSalt, wmark, wclosedAt, widxEnds, acked, unsure, refused, durBad,
+                   wlastSalt, wmark, wclosedAt, widxEnds, expect, unsure, refused, durBad,
                    punchBad, opens, rseen, rchg>>
     /\ UnchangedReaders
 
@@ -619,7 +626,7 @@ Power ==
     /\ rchg' = [r \in Readers |-> FALSE]
     /\ UNCHANGED <<rec, nextId, syncedIds, wop, wcur, wpos, wat, wlen0, wend, wnum, widx,
                    wdidx, wdidxId, wcat, wknown, wtorn, wheld, wmax, wsalt, wlastSalt, wmark,
-                   wclosedAt, widxEnds, acked, unsure, refused, durBad, punchBad, opens,
+                   wclosedAt, widxEnds, expect, unsure, refused, durBad, punchBad, opens,
                    rx, rres, rsave, rbad, rops>>
 
 (* §8.1: a writer opens the file: §4.2 on a file nothing changes, truncate *)
@@ -635,7 +642,7 @@ Reopen ==
        THEN /\ wpc' = "refused" /\ refused' = TRUE
             /\ UNCHANGED <<fileVars, syncedIds, wend, wnum, widx, wdidx, wdidxId, wcat,
                            wknown, wtorn, wheld, wmax, wsalt, wlastSalt, wmark, wclosedAt,
-                           widxEnds, durBad>>
+                           widxEnds, durBad, expect, unsure>>
        ELSE LET E == s.end
                 tr == len > E
                 c2 == IF tr THEN Cut(cells, E) ELSE cells
@@ -655,9 +662,10 @@ Reopen ==
                /\ wclosedAt' = IF s.lastKind = "X" THEN E ELSE -1
                /\ widxEnds' = IF s.lastKind = "I" THEN E ELSE -1
                /\ durBad' = (durBad \/ ~DurOK(s.cat))
+               /\ expect' = s.cat /\ unsure' = {}
                /\ wpc' = "oext"
                /\ UNCHANGED refused
-    /\ UNCHANGED <<rec, nextId, wop, wcur, wpos, wat, wlen0, acked, unsure, punchBad, crashes>>
+    /\ UNCHANGED <<rec, nextId, wop, wcur, wpos, wat, wlen0, punchBad, crashes>>
     /\ UnchangedReaders
     /\ Observe
 
@@ -696,7 +704,7 @@ BeginOpen(r, sub, cap) ==
 
 (* What the length read returns: a capped open (§12.1, the synced view's   *)
 (* open over the file cut at a held-back commit) always reads its cap.     *)
-LenFor(r) == IF rcap[r] >= 0 THEN rcap[r] ELSE len
+LenFor(r) == IF rcap[r] >= 0 /\ rcap[r] < len THEN rcap[r] ELSE len
 
 RUnch == UNCHANGED <<fileVars, rec, nextId, syncedIds, wVars, gVars>>
 
@@ -763,7 +771,7 @@ Done(r, res) ==
                      /\ UNCHANGED <<rsub, rcap, rsave, O, rop, rx, rseen, rchg, rops>>
       [] rsub[r] = "cut" ->
            IF res.t # "opened"
-           THEN /\ rres' = Upd(rres, r, res.t)
+           THEN /\ rres' = Upd(rres, r, IF FixCapped /\ res.t = "corrupt" THEN "evicted" ELSE res.t)
                 /\ rpc' = Upd(rpc, r, "idle")
                 /\ rcap' = Upd(rcap, r, -1)
                 /\ UNCHANGED <<view, rbad, rsub, rsave, O, rop, rx, rseen, rchg, rops>>
