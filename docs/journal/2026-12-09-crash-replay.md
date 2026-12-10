@@ -53,11 +53,12 @@ docs/journal/2026-12-09-crash-replay/submit.sh <commit> [label]
   the log (`dmsetup message ... mark`) after each call returns: `A<ts>`
   after a tick's `sync`, `e<cutoff>` before an `evict_before` and
   `E<cutoff>` after it and its sync, `F`/`J` after finalize and join, `C`
-  after a conversion. dm-log-writes logs entries in completion order. A
-  plain write is logged only when the next flush completes, a FUA write
-  when it completes, and a mark when it is sent (`drivers/md/dm-log-writes.c`
-  in v6.12). So the marks before an entry include every call that returned
-  after a flush. The workload's stdout, a copy of the marks, goes to a
+  after a conversion. dm-log-writes logs plain writes in completion order, each when the first
+  flush sent after it completes; a FUA write when it completes; a mark when
+  it is sent (`drivers/md/dm-log-writes.c` in v6.12). So every write that a
+  flush covered before a call returned is logged before that call's mark. A
+  plain write that no flush has covered yet is logged after any mark sent
+  before the next flush. The workload's stdout, a copy of the marks, goes to a
   file off the recorded device.
 - Replay: xfstests' `replay-log` (built from `src/log-writes/` at
   71641219a506) replays the log in order onto a third loop device. At each
@@ -130,15 +131,16 @@ SystemsLab context `01a25d3b-9665-7077-28bb-66dbd9906ef6`.
 | 01a25e86-7163-71e8-7f2d-5693eae83ae3 | 4fb9615 with `control-nosync.patch` | bb3a440 | the second control, `append` only |
 
 The harness changed between runs (below, "Harness defects"). The results
-below come from the second full runs and the final control runs.
+below come from the second full runs, the final control runs, and the two
+runs on 4fb9615.
 
 ## Results
 
 ### Measured
 
 Points checked and points that failed, one run each (every entry after
-`start` that is not a mark, plus the last entry). "fsck" is the count of points where `e2fsck -fn` or
-`xfs_repair -n` exited non-zero.
+`start` that is not a mark, plus the last entry). "fsck" is the count of
+points where `e2fsck -fn` or `xfs_repair -n` exited non-zero.
 
 | Workload | ext4, ef65025 | xfs, ef65025 | ext4, 1913b60 | xfs, 1913b60 | ext4, 4fb9615 | xfs, 4fb9615 |
 |---|---|---|---|---|---|---|
@@ -186,20 +188,23 @@ experiment 01a25e86-7163-71e8-7f2d-5693eae83ae3, harness bb3a440):
 | failed | 15 | 3 |
 | fsck not clean | 0 | 0 |
 
-- With no flush from the workload, dm-log-writes logged every mark from
+- With no flush after the create, dm-log-writes logged every mark from
   `A1` to `J` before the tick data (Method: a plain write is logged at the
   next flush, a mark when sent). On ext4 the points before the marks
   (entries 262 to 277, the create, whose syncs do not go through
   `Media::sync`) passed; the points after `J` up to the flush+FUA at entry
-  595 failed; the points from entry 596, once the unmount's writeback was
-  logged, passed. xfs has the same pattern: 142 to 147 passed, 451 to 453
+  595 failed; the points from the unmount's FUA at entry 596 onwards
+  passed. xfs has the same pattern: 142 to 147 passed, 451 to 453
   failed, 454 onwards passed.
 - Every failing point, on both filesystems, reports "0 streams, expected 4"
   and "finalize returned but complete=None" (or `Some(false)`), before and
-  after `ArchiveMut::open`. That is the rows check and the `complete` check,
-  where the first control fails only the rows check.
+  after `ArchiveMut::open`. That is the stream-count check and the `complete`
+  check. With no stream readable, the acknowledged-rows count has nothing
+  to count, so it reports nothing. The first control fails the
+  acknowledged-rows check, or the stream-count check at `A1`.
 
-Other measurements, all from the second full runs:
+Other measurements from the second full runs (the 4fb9615 equivalents are
+above):
 
 - Every acknowledged tick was present at every point after its mark, in
   order, in all four streams, with the bytes written, before and after
@@ -301,10 +306,12 @@ controls'.
   - a device that drops a flush or acknowledges a write it has not
     persisted;
   - a kill in the middle of a write.
-- On 1913b60 a tick's commit and the previous tick's sync marker
-  (FORMAT-v6, "Synced records") go out in one write. Measured: one write
-  entry per tick (entries 742 and 743 on ext4, 604 and 605 on xfs, between
-  `A150` and `A151` in `append`). Inferred from the format: the marker has
+- On 1913b60 and on 4fb9615 a tick's commit and the previous tick's sync
+  marker (FORMAT-v6, "Synced records") go out in one write. Measured: each
+  of the 300 ticks in `append` is one write entry and one flush (for tick
+  151, between `A150` and `A151`: entries 742 and 743 on ext4 and 604 and
+  605 on xfs at 1913b60; 743 and 744 on ext4 and 604 and 605 on xfs at
+  4fb9615). Inferred from the format: the marker has
   no sync of its own and the next commit follows it in the file, so the
   one write carries both. So a power loss that keeps a tick's commit and
   loses the sync marker before it cannot occur in this harness. The
@@ -317,8 +324,10 @@ controls'.
   in the marks, not in dendro, and every failing point reports either
   acknowledged rows missing (4 of them, one tick in four streams) or no
   streams yet, at the first tick. The second control breaks dendro
-  itself, and its failing points report a different problem (Results), but
-  it is one workload and one way to break dendro.
+  itself, but its recording has no point between `A1` and `J`. Every
+  failing point is one where no acknowledged tick is readable (0 streams).
+  It does not show the harness catching one lost tick among durable ones
+  in data dendro wrote.
 - One kernel, one host class, default mkfs and mount options, buffered
   loop devices. One run per workload, commit and filesystem; the results
   are counts of points in one recording, not rates across recordings.

@@ -69,10 +69,11 @@ control: run it with `CR_WORKLOADS=append` and some points must fail.
 4. `sync -f`, the mark `start`, then the workload, whose marks are sent
    after the call they name returns (`src/main.rs`, top comment). Its
    stdout, the side channel, goes to a file off the recorded device.
-   dm-log-writes logs entries in completion order. A plain write is logged
-   only when the next flush completes, a FUA write when it completes, and a
-   mark when it is sent. So the marks before an entry include every call
-   that returned after a flush.
+   dm-log-writes logs plain writes in completion order, each when the first
+   flush sent after it completes; a FUA write when it completes; a mark when
+   it is sent. So every write that a flush covered before a call returned is
+   logged before that call's mark. A plain write that no flush has covered
+   yet is logged after any mark sent before the next flush.
 5. `umount`, the mark `unmounted`, `dmsetup remove crlog`.
 6. `replayprobe replay`: replays the log onto the replay device in log
    order, stopping at each point (every flush or FUA entry after `start`, every

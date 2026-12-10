@@ -16,10 +16,11 @@
 //! <name>`, where <dev> is `$REPLAY_DM`, after the call the mark names has
 //! returned, and prints `M <name>` on stdout (the side channel, which the
 //! caller writes to a file that is not on the recorded device).
-//! dm-log-writes logs entries in completion order. A plain write is logged
-//! only when the next flush completes, a FUA write when it completes, and a
-//! mark when it is sent. So the marks before an entry include every call
-//! that returned after a flush.
+//! dm-log-writes logs plain writes in completion order, each when the first
+//! flush sent after it completes; a FUA write when it completes; a mark
+//! when it is sent. So every write that a flush covered before a call
+//! returned is logged before that call's mark. A plain write that no flush
+//! has covered yet is logged after any mark sent before the next flush.
 //!
 //! Marks: `N` (the archive and its source exist), `A<ts>` (`sync` returned
 //! `Ok` after tick <ts> was queued; the `control` workload writes it early),

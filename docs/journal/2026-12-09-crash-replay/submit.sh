@@ -12,7 +12,8 @@
 set -eu
 SL=https://iop-aws.systemslab.iop.systems
 COMMIT=$(git rev-parse --verify "$1^{commit}")
-LABEL=${2:-$(git rev-parse --short=12 "$COMMIT")}
+SUFFIX=${CR_PATCH:+-${CR_PATCH%.patch}}
+LABEL=${2:-$(git rev-parse --short=12 "$COMMIT")$SUFFIX}
 TOP=$(git rev-parse --show-toplevel)
 REL=docs/journal/2026-12-09-crash-replay
 HARNESS=$(git rev-parse HEAD)
@@ -29,7 +30,7 @@ if [ -n "${CR_PATCH:-}" ]; then
   git -C "$T/src" apply "$T/src/$REL/$CR_PATCH"
   echo "$CR_PATCH" > "$T/src/DENDRO_PATCH"
 fi
-NAME="cr-src-$(git rev-parse --short=12 "$COMMIT")-$(git rev-parse --short=8 "$HARNESS")-$(date -u +%Y%m%d%H%M%S).tgz"
+NAME="cr-src-$(git rev-parse --short=12 "$COMMIT")$SUFFIX-$(git rev-parse --short=8 "$HARNESS")-$(date -u +%Y%m%d%H%M%S).tgz"
 tar -czf "$T/$NAME" -C "$T/src" .
 CTX=${CR_CONTEXT:-}
 if [ -z "$CTX" ]; then
