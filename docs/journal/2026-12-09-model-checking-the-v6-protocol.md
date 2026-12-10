@@ -177,51 +177,79 @@ Candidate fix modelled (`FixCapped`): a capped open's `Corrupt` is reported
 as `Evicted`, since the bytes it needs were removed by a punch the full
 length would have shown.
 
-### 4. The length returns to the value a reader read (main after a failed sync; d16 after a failed sync on a full volume)
+### 4. The length returns to a value a reader read (both)
 
-Trace: `spec/tla/traces/d16-length-returns-after-failed-append.txt` (22
-states; found by the first `d16_faults` run, which had ExtendFail on and
-is now `d16_fullvolume_faults`: 15,569,701 distinct states, 37 min 54 s
-with 4 workers).
+Step 6 and "Errors and the length" treat an unchanged length as an
+unchanged file. The length is not monotonic: a failed append truncates the
+file to the end of the log (both branches), and on d16 the writer's open
+and close also truncate the zeros after the log. When the length comes
+back to the exact value a reader read at its step 1, and the writer punched
+records in between, the reader keeps an error or a log it should have
+restarted. TLC found four paths.
 
-1. The log ends at E. The writer writes a commit C with a blob at E; the
-   write moves the length to E + |C|. A reader reads that length as L and
-   then its chunk.
-2. `extend_past` grows the file; the sync fails, and `append_moving`'s
-   error path (`src/archive/v6/writer.rs:1285` at 8cbc678) truncates the
-   file to E.
-3. The writer writes a commit C' at E. Its write moves the length to
-   E + |C'|; the zero write and the grow fail (full volume), so the length
-   stays there. Its sync returns.
-4. The writer writes an Index at E + |C'|. Its own write moves the length,
-   so `extend_past` clears `punch_held` (the `need > len0` arm); the zeros
-   fail again. When |C'| + |Index| = |C| the length is L again. The sync
-   returns and the writer punches the previous Index.
-5. The reader's attempt fails "no record after the header leads back to an
-   index", reads the length, finds L, and reports `Corrupt`.
+a. main, after one failed sync. Trace
+   `spec/tla/traces/main-length-returns-after-failed-append.txt` (19 states,
+   `main_faults`, 1,211,730 distinct states, 4 min 51 s). A reader reads
+   the length after the first two of a 3-cell commit's cells are written.
+   The commit's sync fails and `append` truncates it
+   (`src/archive/v6/writer.rs:1190`). A 1-cell commit and a 1-cell Index
+   bring the length back to the value the reader read; the Index is
+   synced, the old Index is punched, and the reader's attempt reports
+   `Corrupt` ("no record after the header leads back to an index") on an
+   unchanged length.
 
-`extend_past` keeps a handle's lengths from repeating by growing past
-`max_len` plus a block, but only when its zero write or grow succeeds; the
-record writes themselves move the length by exactly the record sizes.
-Verdict: reachable on d16 only when a failed sync is followed by a volume
-on which record writes succeed and zero writes fail, and the next
-records end exactly at the length the reader read; I judge it rare.
+b. d16, a failed sync and then a full volume. Trace
+   `spec/tla/traces/d16-length-returns-after-failed-append.txt` (22 states;
+   found by the first `d16_faults` run, which had ExtendFail on and is now
+   `d16_fullvolume_faults`: 15,569,701 distinct states, 37 min 54 s with 4
+   workers). As (a), with the d16 writer: after the failed append is
+   truncated (`append_moving`'s error path, `writer.rs:1285` at 8cbc678),
+   the zero writes fail, so the following records move the length by
+   exactly their sizes. `extend_past` would otherwise grow past `max_len`
+   plus a block, which keeps a handle's lengths from repeating.
 
-main needs no full volume, since main never extends past the log. Trace
-`spec/tla/traces/main-length-returns-after-failed-append.txt` (19 states,
-`main_faults`, 1,211,730 distinct states, 4 min 51 s): a reader reads the
-length after the first two of a 3-cell commit's cells are written; the
-commit's sync fails and `append` truncates it (`writer.rs:1190`); a 1-cell
-commit and a 1-cell Index bring the length back to the value the reader
-read; the Index is synced, the old Index is punched, and the
-reader's attempt reports `Corrupt` on an unchanged length. In bytes this
-needs the records written after the failure to end exactly at the length
-the reader read, which can be any prefix of the failed write a reader saw.
-Verdict: reachable on main after one failed sync, needing a reader open
-under way across the failure and an exact length match; I judge it rare.
+c. d16, one failed sync, with the open returning a wrong view. Trace
+   `spec/tla/traces/d16-length-returns-view-drops-commit.txt` (26 states,
+   `d16_faults`, 3,751,320 distinct states, 8 min 53 s). The log is header,
+   Index I, commit C, then zeros to length B; a reader reads B and its
+   chunk. The writer appends a commit killing C's item and an Index I',
+   which end exactly at B; the Index's extension grows the file past B.
+   The next commit's sync fails and the truncate cuts the file back to the
+   end of the log, B. The writer punches C (dead, before the durable I').
+   The reader's candidate from its chunk is C; it frames I, then finds C
+   punched, so its forward read ends after I, and no candidate is set
+   aside past it that would restart. Step 6 reads B again and the open
+   returns a log that ends at I, although C's sync returned before the
+   open began. `ViewsSound` fails. In this trace the catalog the view holds
+   is the same as the file's, because the commit after C killed C's only
+   item; the view's end, though, is an offset inside punched bytes, a log
+   the file never had during the open. I have not checked what a refresh
+   from that view does, or a variant where the dropped commits leave a
+   live item.
 
-No candidate fix is modelled. `d16_faults` is run with ExtendFail off to
-check the rest.
+d. d16, a kill and the next writer's open. Trace
+   `spec/tla/traces/d16-length-returns-after-reopen-truncate.txt` (24
+   states, `d16_reopen`, 2,777,908 distinct states, 29 min 7 s). As (c)
+   up to the Index I' ending at B and its extension; the writer punches I
+   and C, and is killed. The next writer's open truncates the zeros
+   (`adopt_locked`, `writer.rs:1057` and `:1066` at 8cbc678), which brings
+   the length back to B, and the reader's attempt reports `Corrupt` on an
+   unchanged length. `close_in_place` truncates the same way
+   (`writer.rs:1900`).
+
+Verdict: all four need the log or a truncate to end at exactly the length
+a reader read earlier, with a punch in between, during one open. In the
+model, with a 4-cell extension step, that is common. In bytes, (a) needs
+the records after a failure to end at a prefix length of the failed write
+that a reader saw; (c) and (d) need the log's end to land exactly on an
+earlier zero boundary (a multiple of the 8 MiB extension step plus the
+handle's salt), which with 8-byte record alignment is one offset in about
+a million per extension. I judge all four reachable and rare. (c) is the
+one that returns a view instead of an error.
+
+No candidate fix is modelled. With it, `main_faults`, `d16_faults` and
+`d16_reopen` stop at these counterexamples, so the rest of their state
+spaces is not checked.
 
 ### 5. A power loss keeps the commit after a sync marker and loses the marker (both)
 

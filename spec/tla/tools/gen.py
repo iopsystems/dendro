@@ -20,8 +20,9 @@ CONFIGS = {
     # read), which on main needs only a failed sync.
     "main_faults": dict(Variant='"main"', SyncFail=T, TruncFail=T, Markers=T, Pub="{r1}",
                         FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
-    # ExtendFail is off: with it on, finding 4 (the length returns to a value
-    # a reader read) is the first counterexample.
+    # ExtendFail is off, so that finding 4's path through a full volume
+    # (d16_fullvolume_faults) is not the first counterexample; this config
+    # stops at finding 4's path through a failed sync alone.
     "d16_faults": dict(SyncFail=T, TruncFail=T, Markers=T, Pub="{r1}",
                        FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
     # Markers off: with them on, finding 5 (a power loss keeps the commit
@@ -44,6 +45,7 @@ CONFIGS = {
                                   Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T,
                                   FixCapped=T),
     "d16_fullvolume": dict(ExtendFail=T, FixSecondIndex=T, FixNoIndexError=T),
+    # Stops at finding 4's path through the writer open's truncate.
     "d16_reopen": dict(MaxCrash=1, MaxOpens=1, Salts="{1, 2}", DistinctSalts=T,
                        FixSecondIndex=T, FixNoIndexError=T),
     "d16_close": dict(MaxCrash=1, MaxOpens=1, Salts="{1, 2}", Markers=T, MaxOps=2,

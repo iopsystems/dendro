@@ -4,14 +4,14 @@ d16_asis                      NoCorrupt
 main_readers                  pass
 d16_readers                   pass
 main_faults                   NoCorrupt
-d16_faults                    pass
+d16_faults                    ViewsSound
 main_crash                    pass
 d16_crash                     pass
 main_crash_markers            WriterReopens
 d16_crash_markers             WriterReopens
 d16_fullvolume                pass
 d16_fullvolume_faults         NoCorrupt
-d16_reopen                    pass
+d16_reopen                    NoCorrupt
 d16_close                     pass
 mut_nostep6_main              ViewsSound
 mut_nostep6_d16               ViewsSound
