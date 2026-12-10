@@ -874,7 +874,7 @@ rows fail, with the counts below.
   scratch test on macOS. d91035b clears the cache before the paused read
   and fails the test if the hook is not reached in 60 s; `run.sh` puts a
   timeout on the Linux `cargo test` runs.
-- Round 2's ext4 `index` sweep (experiment
+- An ext4 `index` sweep (experiment
   01a2569a-84f4-71a4-651e-4fb5374a7c9d, at b14688e) failed one point in
   each kill mode: the check's next writer got `Error::InUse` after the
   child had been killed and reaped. The sweep runs four points at a time
@@ -2192,8 +2192,9 @@ count of 5 on 2026-12-09, so the floor and the verdicts above stand.
   that always extends the file and an `fdatasync`, pays that cost.
   Committing at the overwrite cost needs a file longer than its log, a
   change to FORMAT-v6 §8.1, with the `i1sync` measurements above. The
-  owner decided on 2026-12-09 to make that change; it is a follow-up to
-  Gate 2.
+  owner decided on 2026-12-09 to make that change. Done on 2026-12-09: with
+  the file longer than its log, the median passes in all four sets
+  measured ("Commits at the overwrite cost").
 - S3 growth passes only under the rule. Its failures come from where the
   2-hour and 4-hour samples fall in the rebase cycle and in the 16 MiB
   preallocation, not from growth (see S3).
@@ -2219,6 +2220,402 @@ measured a 219,336-byte hole on APFS (apparent 21,661,896 bytes, allocated
 the finished file keeps its holes (see W3). Open: whether a finished
 recording with more than 256 MiB live, which is not rebased at close and
 keeps its holes, is acceptable.
+
+### Commits at the overwrite cost (2026-12-09)
+
+The W1 tick median defect above, addressed. FORMAT-v6 §10.1 now has a live
+writer keep the file longer than its log: when an append ends past the
+file's length, the writer `pwrite`s zeros to the next multiple of 8 MiB
+past it, so later commits overwrite blocks already written and inside the
+size. Close truncates to the log. The format changes are in §8.1, §10.1 and
+the sections they touch.
+
+**Prediction, written into the SystemsLab context description before the
+runs.** v6a's tick median falls to about the overwrite cost plus 1.5 ms, 4.5
+to 6.5 ms on both filesystems, while v6noext stays at 9 to 11 ms; v6a passes
+W1's median against v5 in every set; v6a's p99 stays within T of v6noext's.
+In `i1sync`, overwriting unwritten extents costs about as much as extending
+(at least 1.7x an overwrite), and overwriting synced zeros costs the same
+as an overwrite. Refuted if v6a's median is within 10% of v6noext's on the
+same host, or if overwriting unwritten extents costs about as little as an
+overwrite (then writing zeros is not needed).
+
+**Method.** SystemsLab context 01a25bf6-adad-70c6-f82b-32ae830c3700, tag
+`ec2-c7i-xlarge`, kernel 6.12.111, ext4 and xfs on a 24 GiB loop device as
+in Gate 2. Binaries of 2d7eaba, a commit of the branch before it was
+rebased onto 0.9.0-alpha.2; its source is the context's
+`dendro-src-2d7eaba88c0c.tgz` (build experiment
+01a25bf6-af3d-7106-4a8d-fc90b7d92148). The `v6a` arm runs the change;
+`v6noext` is the same binary with the extension switched off at run time
+(`gate2::NO_EXTEND`, the earlier behaviour: `FALLOC_FL_KEEP_SIZE`
+preallocation, every commit extends the file). Mode `i1ext` is `i1` with the
+`v6noext` arm added: 15 trials of 3,000 ticks, arms rotated. Mode `i1sync`
+adds two `dd` cases to the earlier three: an `O_DSYNC` write over extents
+`fallocate` allocated inside the file's size (unwritten), and over zeros
+written and synced beforehand. The measured build predates the per-handle
+length offset (the commit "Each writing handle offsets its extension
+lengths"), which only adds less than 4 KiB to each extension length. The
+rebase onto 0.9.0-alpha.2 brought in the close that writes only `Closed`
+after an `Index` (§4.4). It changes the close and what `write_index`
+records, not the append or commit path a tick takes, so the tick figures
+below were not measured again.
+
+`i1ext`, medians over 15 trials, ms (`analyze.py`; T as in Gate 2):
+
+| fs, set | experiment | host | tick median v5 ref / v6a / v6noext (T) | tick p99 v5 / v6a / v6noext | timer sum v5 / v6a / v6noext (T) | seal median v5 / v6a / v6noext |
+|---|---|---|---|---|---|---|
+| ext4, 1 | 01a25bfd-dac1-71c9-8b98-059d8cb22458 | ip-172-31-0-129 | 11.02 / 5.65 / 11.10 (0.33) | 24.96 / 11.69 / 12.76 | 35.8 / 79.5 / 148.2 (2.1) | 236.0 / 8.1 / 14.2 |
+| ext4, 2 | 01a25bfd-db9a-7145-2310-c83feae51b88 | ip-172-31-2-167 | 10.52 / 5.45 / 10.54 (0.32) | 23.26 / 11.09 / 12.34 | 36.0 / 76.1 / 143.6 (1.6) | 244.5 / 8.1 / 13.8 |
+| xfs, 1 | 01a25bfd-dd5e-7105-e874-9fba22790be1 | ip-172-31-11-60 | 9.45 / 5.84 / 9.48 (0.28) | 21.88 / 10.23 / 11.35 | 51.5 / 79.9 / 133.8 (1.7) | 256.2 / 8.0 / 12.5 |
+| xfs, 2 | 01a25bfd-de1d-71da-4dcb-3037ef352578 | ip-172-31-3-40 | 5.65 / 4.04 / 8.83 (0.17) | 19.48 / 8.92 / 10.67 | 61.7 / 51.5 / 124.8 (1.9) | 336.2 / 6.7 / 11.8 |
+
+v6a against v5: tick median 28% to 49% below the reference, pass in all
+four sets; p99 and seal statistics pass in all four, as before. The timer
+sum fails in three sets and passes in xfs set 2; it is about half of
+v6noext's in every set. Placebo failures: 1 of 5 in ext4 set 2 (the timer
+sum), none elsewhere. v6noext reproduces the Gate 2 result: its tick median
+is within 0.7% of v5's on the three hosts where v5 ran at 9.5 to 11 ms, and
+fails by 56% on xfs set 2, where v5 ran at 5.7 ms. Both v6 arms ended every
+trial with the same apparent size (296,264,216 bytes) and allocated size
+(178,606,080 bytes), measured after the trial's writer closed, so the
+close left no zeros past the log.
+
+`i1sync`, three repeats, µs per `O_DSYNC` write of 51,200 bytes:
+
+| case | ext4 (01a25bfd-dc67-71dd-a1ec-04d550b8c08b) | xfs (01a25bfd-df2e-7143-aab7-4b63b48f5873) |
+|---|---|---|
+| append, extending the file | 8,925 / 8,473 / 8,395 | 5,888 / 6,748 / 6,749 |
+| overwrite in place | 4,003 / 4,023 / 3,895 | 4,127 / 1,797 / 3,909 |
+| append into a `FALLOC_FL_KEEP_SIZE` preallocation | 8,973 / 9,051 / 9,042 | 7,880 / 7,609 / 8,172 |
+| overwrite unwritten extents inside the size | 8,911 / 8,889 / 8,947 | 7,926 / 7,825 / 8,238 |
+| overwrite zeros written and synced | 1,219 / 1,219 / 1,255 | 2,057 / 1,956 / 2,245 |
+
+Tick medians from the 4 trials beside them, ms: ext4 v5a 9.7 to 10.2, v6a
+4.9 to 5.2, v6noext 9.9 to 10.1; xfs v5a 6.4 to 6.7, v6a 4.4 to 4.6,
+v6noext 9.3 to 9.7.
+
+**Against the prediction.**
+
+- Holds: v6a's tick median is 38% to 54% below v6noext's on the same host
+  in every `i1ext` set, so the refutation (within 10%) did not happen. It
+  is 5.45 to 5.84 ms in three sets, inside the predicted range, and 4.04 ms
+  in xfs set 2, below it. v6a passes W1's median against v5 in every set,
+  including xfs set 2, where v5 was on its fast level.
+- Holds: v6a's p99 is below v6noext's in every set.
+- Holds: overwriting unwritten extents cost 2.2x an overwrite on ext4 and
+  2.0x on xfs (medians of three), the same as extending. Allocating the
+  space ahead with `fallocate`, with or without `FALLOC_FL_KEEP_SIZE`, is
+  ruled out, and the zeros must be written.
+- Wrong: overwriting synced zeros did not cost the same as an overwrite.
+  It cost 1.2 ms on ext4 against 4.0 ms, and 2.0 to 2.2 ms on xfs against
+  1.8 to 4.1 ms. I don't know why writing over zeros is cheaper on ext4
+  than writing over data; the overwrite case writes over the bytes the
+  append case left. It does not change the design: a commit writes over
+  zeros, which is the cheaper case.
+
+**Verdict on W1.** With the change, the tick median and p99 pass on ext4
+and xfs in both sets. The timer sum still fails in three of four sets; v6a
+halves it against v6noext because its timer-iteration commits are cheaper
+too, and the criterion's problem described under "The timer sum" (it
+counts about 90% of v6's timer work and 40% of v5's) is unchanged. APFS is
+not gated (a local smoke run showed v6a and v6noext within noise: 0.81 to
+0.88 ms against 0.88 to 1.03 ms tick median, not measured on SystemsLab).
+
+**What it costs.** While a writer runs, a byte of the log is written up
+to twice: bytes inside the file's length are written first as zeros and
+then as the record, and the part of a record that crosses the length is
+written once. Once per 8 MiB of log one commit
+also writes and syncs 8 MiB of zeros and a size change; that commit is in
+the p99 above, which still passes. The apparent and allocated size of a
+running file exceed the log by the zeros FORMAT-v6 §10.5 bounds: less than
+8 MiB plus 4 KiB past the furthest byte of a record written, a failed
+append's included, plus one block for each index, failed append and
+writer open since the last append that ended past the largest length the
+writing handle had seen and whose sync succeeded (`extend_past` in `src/archive/v6/writer.rs`: the target
+is the next multiple of 8 MiB past the append plus the handle's offset, at
+most 4,088 bytes, or one block past the largest length the handle has had,
+which starts at its open's length, after a kill the length the killed
+writer left). An append that ends past that largest length and whose
+sync succeeds resets the count; crossing an 8 MiB multiple of the log
+does not. A failed append
+raises the largest length before its sync fails, so its record's end is
+where the bound counts from: one failed 12 MiB commit and then a small one
+left a 632-byte log in a file of 16,783,632 bytes
+(`the_length_bound_counts_a_failed_appends_record`). The review of 4645e33 measured the case with no append between
+indexes: from a 1 MiB log, 12,944 `write_index` calls, until the log passed
+8 MiB, left the file 53,002,704 bytes past its log; the earlier text gave
+8,511,488. After close they exceed it by nothing.
+
+**APFS.** Not gated (owner, 2026-12-08). A smoke run on a laptop, 300
+ticks per arm and two trials each, gave tick medians of 0.81 to 0.88 ms
+with the change and 0.88 to 1.03 ms without, which shows no effect at that
+resolution. Windows is not measured.
+
+**Review of the branch (2026-12-09).** Four changes came out of it.
+
+- A full volume. When the zeros that move the length after an index could
+  not be written, the writer held every later punch, so retention freed
+  nothing. Reproduced on APFS with a 64 MiB disk image filled by another
+  file, an archive taking four rounds of eight 128 KiB segments, each
+  evicted and followed by `reclaim`: `punched_bytes` stayed 0 and
+  `punchable_bytes` reached 4,202,496. On that volume a growing and a
+  shrinking `ftruncate` both failed with `ENOSPC`, and `F_PUNCHHOLE`
+  succeeded. The writer now grows the file to the same target with
+  `ftruncate`, and where that fails, punches the whole blocks of zeros
+  after its log first and grows again. With that, each round freed about
+  1 MB (1,044,480 then 1,052,672 bytes). Growing without the punch of the
+  zeros still freed nothing on APFS. ext4 and xfs on a full volume were
+  not measured; the test models both: a growth that succeeds, and one that
+  fails until a punch.
+- Rebased handles where preallocation is refused stopped writing zeros:
+  `extends_ahead` required `can_prealloc`. That condition is gone.
+- Reader opens under write load. With zeros after the log, an open never
+  finds the log reaching the length it read, so before this round every
+  index and every crossing of the length during an attempt restarted it.
+  Measured on the laptop (APFS) with `opens_under_a_backfill`: a writer
+  appending 256 KiB commits at 207 to 210 MB/s for 10 s, a reader opening
+  in a loop.
+
+  | reader reads | build | opens | restarted | failed (`Evicted`) | open p50 |
+  |---|---|---|---|---|---|
+  | as is | zeros, before the fix | 1,895 (5 s) | 70 | 0 | 1.5 ms |
+  | 30 us added to each | zeros, before the fix | 23, 25 | 10, 10 | 0, 5 | 49, 43 ms |
+  | 30 us added to each | no zeros (`no_extend`) | 42, 46 | 0, 3 | 0, 0 | 89, 66 ms |
+  | 30 us added to each | zeros, with the fix | 40, 42 | 1, 3 | 0, 0 | 85, 76 ms |
+  | as is | zeros, with the fix | 2,295 | 15 | 0 | 2.4 ms |
+
+  The 30 us stands for a slower disk or a larger catalog; it is not a
+  measured device. Step 6 of §4.2 now also takes the log when the record
+  at its end checks whole, blobs included, and is numbered next, which a
+  punch cannot produce. One run per row except where two values are
+  given; the open counts are small, so the failure rates carry a wide
+  uncertainty.
+- Wording: the synced rule in two doc comments, the size docs, the size
+  bound, and the measurement history moved here from FORMAT-v6 §10.1.
+
+None of these changes the append or commit path a W1 tick takes on ext4
+or xfs: the full-volume code runs only when a zero write fails;
+`extends_ahead` has the same value where `fallocate` works, as it does on
+both; and the step 6 change is in a reader's open. So the tick figures
+above were not measured again.
+
+**Review of 4645e33 (2026-12-09).** Two failures on a full volume, a wrong
+size bound, and an untested check.
+
+- A full volume, filled again. The fallback above punched every whole
+  block of zeros after the log, so once the volume filled again the next
+  records had no allocated bytes to land in. Reproduced on a 64 MiB APFS
+  disk image: create an archive, fill the volume from another file, then
+  in each round write eight 128 KiB segments, evict them and `reclaim`,
+  and fill the volume again before the next round. Two runs each, the
+  same both times:
+
+  | build | round 0 freed | refill | round 1 | round 2 |
+  |---|---|---|---|---|
+  | 4645e33 | 1,044,480 | 8,376,320 | first append `ENOSPC` | |
+  | main (2fee54f) | 1,044,480 | 1,183,744 | freed 1,052,672 | first append `ENOSPC` |
+  | with the fix | 1,044,480 | 1,105,920 | freed 1,052,672 | first append `ENOSPC` |
+
+  Round 2's failure is the same on main: a probe write over allocated
+  bytes at the log's end succeeded, and its `F_BARRIERFSYNC` and `fsync`
+  both returned `ENOSPC`. The fix punches the allocated zeros from their
+  end, a block and then twice what it punched before, until the grow
+  succeeds, and leaves the rest allocated. On a separate image (one run),
+  a grow of a file holding 8 MiB of written zeros failed after 4, 8, 16
+  and 32 KiB of them were punched, and succeeded at 64 KiB; that
+  threshold is why the punch doubles instead of stopping at one block.
+  The test's model of a full volume was wrong too: it ended on any punch,
+  including of a range that was already a hole, and let writes over holes
+  succeed. It now ends only on a punch of a range that held data, and
+  fails writes over a hole or past the end of file and truncates while it
+  lasts. ext4 and xfs on a full volume were not measured.
+- A writer's open after a kill. Every killed writer leaves the file longer
+  than its log, so every open after a kill truncates, and on a full APFS
+  volume the shrinking `ftruncate` failed with `ENOSPC`: on the same disk
+  image, a writer killed after eight segments, the volume filled, and
+  `ArchiveMut::open` failed with "failed to truncate". Main opens the same
+  case (its file ends at the log). The open now punches the whole blocks
+  after the log when the truncate fails, and truncates again; on the image
+  it then opened, and an eviction and `reclaim` freed 520,192 bytes (two
+  runs).
+- The size bound. The text said the zeros reset when the log crossed an
+  8 MiB multiple. In `extend_past` they reset only when an append ends past
+  the largest length the handle has seen, and an index, a failed append or
+  a writer open before that can each add a block. The review measured
+  12,944 `write_index` calls with no commits, from a 1 MiB log until it
+  passed 8 MiB: the file ended 53,002,704 bytes past its log, against
+  8,511,488 under the old text. The bound written then still counted from
+  the end of the log, which a failed append's zeros pass; the review of
+  a158a74 below corrects it.
+- `written_after`'s check that the record at the log's end is numbered
+  next had no test. A control in
+  `an_open_takes_a_log_whose_next_record_was_written_during_it` now copies
+  a whole commit numbered one past the next over that record during the
+  open and expects a restart.
+
+These changes run only when a zero write, a grow or a truncate fails, or
+in tests: the fault model's checks compile to nothing without
+`test-support`, which the gate2 bench does not enable. So the W1 tick was
+not measured again.
+
+**Review of a158a74 (2026-12-09).** A wrong size bound again, a gap in
+the fault model, and one more way the open fails on a full volume.
+
+- The size bound after a failed append. `extend_past` runs after the
+  record's write and before its sync, so a failed append has already
+  written its zeros and raised the handle's largest length; the truncate
+  after the failure cuts the file to the log, and the next extension goes
+  one block past that largest length. One failed 12 MiB commit and then a
+  small one left a 632-byte log in a file of 16,783,632 bytes
+  (`the_length_bound_counts_a_failed_appends_record`; the reviewer's
+  scratch test saw 16,781,976 with another offset), against a length of
+  8,397,432 the text allowed (the 632-byte log plus 8,396,800). Lowering the largest length to the length after the
+  truncate would keep the bound, but a reader may have read the failed
+  append's length, and a later extension could then reach it again, which
+  breaks the rule that a length, once left, does not come back (§10.1)
+  and with it the readers' unchanged-length check (§4.2 step 6, §12.1). So
+  the bound is documented as it is: FORMAT-v6 §10.5 counts it from the end
+  of the furthest record written, a failed append's included, and every
+  other place that stated it now refers there. (Correction, review of
+  1913b60: that wording still let the failed append reset its own count,
+  and `archive_bytes` still restated the bound. See below.)
+- The fault model let a write at or past the end of file succeed on a full
+  volume: `SEEK_HOLE` there returns `ENXIO`, which `hole_from` turned into
+  no hole. It now compares the offset with the length first. The
+  full-volume tests' earlier mutations are still red at the same
+  assertions.
+- The open on a full volume. On the same 64 MiB APFS image, a shrinking
+  `ftruncate` that stays inside one block failed with `ENOSPC` whenever one
+  across blocks did (Python and Rust probes, 14 runs, every shrink
+  failed). In the scratch crate that runs dendro, after one fill the
+  open's shrink inside a block succeeded in every run, and so did a probe
+  shrink across blocks (two runs); a second fill after a `sync()` took
+  128 KiB more, and then every shrink failed. A killed writer's file cut to 8 bytes past its
+  log, the volume filled: the open at a158a74 failed with "failed to
+  truncate" (two runs), because no whole block followed the log to punch.
+  The same with the killed writer's 8 MiB of zeros punched to holes before
+  the fill, as a writer's full-volume fallback leaves them: the punch
+  freed nothing and the open failed the same way. The open now keeps the
+  length and overwrites the allocated bytes after the log that are not
+  zeros, and both cases open (two runs each); the appends after them fail
+  with `ENOSPC`, as §10.1 says they do once nothing allocated is left
+  after the log. A first version overwrote every allocated byte, and in
+  the holes case the open's sync then failed with `ENOSPC` (two runs), so
+  bytes already zero are skipped. The model cannot show that last part:
+  its syncs do not fail.
+- Wording: "a second write of every byte of the log" is "up to twice"
+  (the part of a record past the length is written once), and the open
+  bench's writer ran at about 210 MB/s, not 200.
+
+None of these touches a W1 tick on ext4 or xfs: the bound is text; the
+model's checks are behind `faults.volume_full()`, which is `false` inline
+without `test-support`; the open's fallback runs only after a truncate
+fails. So the tick was not measured again.
+
+**Review of 1913b60 (2026-12-09).** The bound's wording again, a zero
+skip that was coarser than the text said, and two ways a length could
+come back.
+
+- §10.5 counted blocks "since an append last ended past the largest
+  length", and the failed append that set that largest length is such an
+  append, so the count after it read as zero. With the handle's offset
+  fixed at 4,088 bytes and a failed record ending at 16,777,328, 112 bytes
+  past 16 MiB, a small commit left a file of 25,174,008 bytes, above the
+  25,170,032 that reading allowed (the reviewer's record ended at
+  16,777,232, and the same length exceeded 25,169,936). The count
+  now runs from the last append that ended past the largest length and
+  whose sync succeeded, so the failed append adds its block;
+  `the_length_bound_counts_a_failed_appends_record` fixes the offset and
+  checks both the excess over the old reading and the new bound.
+- `zero_allocated` compared and wrote per piece of up to 1 MiB, so a piece
+  with one non-zero byte was written whole, the block before a hole
+  included. It now compares and writes per file block. New test
+  `zero_allocated_writes_only_the_blocks_that_are_not_zeros`: red with the
+  comparison disabled and red with whole pieces written.
+- The case this leaves, on the 64 MiB APFS image after two fills: a killed
+  writer's file with its whole blocks after the log punched and the first
+  120 bytes of a next record after the log, in the block before the hole.
+  The open writes that block and its sync fails with `ENOSPC` (two runs);
+  the same file with zeros there opens. main ef65025 fails the same open
+  at its truncate (two runs). §10.1 says so. The model test's
+  `(PartOfNext, None)` case opens, because the model's syncs do not fail;
+  there, on macOS's own volume, the first block after the one written
+  reads as data after the open's sync, the extension's fallback punches it
+  and the length moves. Its comment now says that.
+- A failed write could move the length without the handle recording it: a
+  short write of a record that crossed the length, or a sync marker's.
+  The truncate then cut back, and the next extension, one block past the
+  recorded largest length, could reach the length the failed write had
+  left. `truncate_tail` now reads the length into the largest length
+  before it truncates; it runs only after a failure, at open and on a torn
+  tail, never on a commit that succeeds. New fault `Fault::Short` (a short
+  write that fails only its own call) and test
+  `a_failed_short_writes_length_does_not_come_back`, red without the
+  change. (Corrected in the review of c5aa9e2: this keeps an extension
+  from returning to a length the handle left, but a record's own write
+  could still end at one when the zeros failed, and `extend_past` then
+  released a held punch at that length. See below.) §10.5 counts from the furthest byte of a record written, which
+  covers a short write's bytes, and no longer names a record a killed
+  writer wrote in full: the next open takes such a record into its log.
+- Text: §2.4 says the open truncates or, on a full volume, overwrites with
+  zeros; `archive_bytes` refers to §10.5 instead of restating the bound;
+  the comment on the open's zero overwrite says which bytes readers do
+  read (the backward search, the 4 bytes at the end) and why a non-zero
+  `sync` there is safe; the a158a74 paragraph compares lengths with
+  lengths.
+
+The W1 tick is not affected: the new length read is in `truncate_tail`,
+which no successful commit calls, and the zero overwrite runs only at an
+open whose truncate failed.
+
+**Review of c5aa9e2 (2026-12-10).** One confirmed finding and four
+smaller items.
+
+- A length could come back within a handle's life, and a punch then ran
+  at it. `extend_past` cleared `punch_held` whenever a record crossed the
+  current length, including when the record ended at or below the largest
+  length the handle had had. With the zeros failing, the file stayed at
+  the record's end. The reviewer's case, with the offset fixed and
+  allocation failing: a short write took the file from 40,888 to 81,272
+  bytes and the truncate cut it back; a commit and an index then ended at
+  81,272 again, and `punched_bytes` went from 16,384 to 53,248 at that
+  length. `extend_past` now clears `punch_held` only when the record ends
+  past the largest length. An index then keeps its punch held, and on
+  failed zeros the full-volume fallback grows the file past every length
+  before the punch runs. New test
+  `a_record_that_ends_at_a_length_left_earlier_does_not_release_a_punch`
+  (same shape, measured reach): red without the change ("punched 126976
+  -> 143360 at length 158360, a length left at 158360"). §10.1 and the
+  §4.2 residual case now say that a record can end at a length left
+  earlier when the zeros fail, and that the writer punches nothing until
+  the length passes every length it has had. The §4.2 case also names
+  what remains: after a punch, a failed append's truncate and a record
+  ending at exactly a length a reader read, with failed zeros (or until
+  its zeros land).
+- `truncate_tail` skipped recording the length when the stat failed and
+  truncated anyway. It now returns the stat error before the truncate, so
+  `torn_tail` stays set and the next append retries. At open, an error
+  there falls through to the punch-and-retry and then the zero overwrite,
+  which uses the length the open read.
+- `FaultPoint::Resize` was documented as not counted but was counted. It
+  is now excluded in `counted()`. `grow_to` runs only after failed zeros,
+  which no crash sweep injects, so no sweep's call count changes (the
+  full suite passes unchanged).
+- `Media::Memory` ignored `Allow::Short`. It now lands the first bytes and
+  fails, as `sys::write_at` does, so a fault set on an in-memory writer
+  means the same as on a file. New test
+  `an_in_memory_short_write_fails_its_commit`: red when the short write
+  is ignored (the commit succeeds).
+- Text: §2.4 gives the open's order (truncate; punch the whole blocks
+  after the log and truncate again; overwrite the non-zero blocks with
+  zeros), which is the order in `LogWriter::open`. The failed-append
+  example in §10.5, the CHANGELOG and `archive_bytes` is now the test's
+  case: a 16,776,824-byte record and a small commit left 25,173,376 bytes
+  of zeros after a 632-byte log.
+
+The W1 tick is not affected. A crossing commit's `extend_past` gains one
+comparison. The stat in `truncate_tail` and the fault-model changes run
+on failure, at open or in tests only.
 
 ### Implementation scope for the gates
 

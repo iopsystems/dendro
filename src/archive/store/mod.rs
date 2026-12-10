@@ -252,6 +252,11 @@ struct View {
     last_kind: u8,
     /// The last record's tail as read: its length and `meta_crc`.
     last_tail: [u8; 12],
+    /// The file's length as the open that built this view read it. A
+    /// writer moves the length after each `Index` before it punches
+    /// (FORMAT-v6.md §10.1), so while the length is still this, no record
+    /// after the view has been punched (§12.1).
+    opened_len: u64,
 }
 
 impl View {
@@ -267,6 +272,7 @@ impl View {
             last_number: o.last_number,
             last_kind: o.last_kind,
             last_tail: o.last_tail,
+            opened_len: o.len,
         }
     }
 }
@@ -384,18 +390,20 @@ fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
         inner: io,
         end: opened.end - record_len,
     };
-    Ok(View::of(log::open(&cut, what)?))
+    let mut view = View::of(log::open(&cut, what)?);
+    view.opened_len = opened.len;
+    Ok(view)
 }
 
 /// Whether a synced view leaves out the commit framed as `f`, with meta
 /// `c`, as the last record it would take (FORMAT-v6.md §2.4, §12.1). A
 /// writer appends a record only after the previous commit's sync returned,
 /// and truncates a record whose append failed before it writes past it.
-/// So a reader takes a commit with operations as synced when the file
-/// holds bytes after it, read after the commit was framed, and the record
-/// at its offset is still the one framed. The length is read here, after
-/// the frame: a length read before it can belong to a longer record the
-/// writer has since truncated and replaced. A commit whose sync failed is
+/// So a reader takes a commit with operations as synced when a non-zero
+/// `sync` word follows it, read after the commit was framed, and the
+/// record at its offset is still the one framed. The bytes after it are
+/// read here, after the frame: bytes read before it can belong to a longer
+/// record the writer has since truncated and replaced. A commit whose sync failed is
 /// taken as synced when its truncate failed too and a later writer open
 /// wrote its marker, or when a power loss undid a truncate
 /// (FORMAT-v6.md §2.4).
@@ -406,35 +414,44 @@ fn held_back(io: &Io, f: &Framed, c: &CommitMeta) -> std::io::Result<bool> {
     if c.ops.is_empty() || matches!(io, Io::Bytes(_)) {
         return Ok(false);
     }
-    if io.len_now()? <= f.end() {
+    // The next record's `sync`, which is not zero. The file is longer than
+    // its log while a writer runs (§10.1), so a longer file alone does not
+    // show that anything was written after the commit: zeros follow it
+    // until the next record.
+    let mut sync = [0u8; 4];
+    match io.read_exact_at(&mut sync, f.end()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(true),
+        Err(e) => return Err(e),
+    }
+    if sync == [0; 4] {
         return Ok(true);
     }
     Ok(!read_tail(io, f.end()).is_ok_and(|t| t == f.tail()))
 }
 
-/// Whether the record ending at `len`, the end of the file, is an index at
-/// or past `at`, or names one there as its `index_offset`. `false` when the
-/// file does not end in a record that frames (a write in progress, a torn
-/// tail).
-fn newer_index_past(io: &Io, at: u64, len: u64) -> std::io::Result<bool> {
+/// The newest index the record ending at `len`, the end of the file,
+/// names: itself when it is an index, else its `index_offset`. `None` when
+/// the file does not end in a record that frames (a write in progress, a
+/// torn tail, or the zeros a writer keeps after the log, §10.1).
+fn newest_index_at_end(io: &Io, len: u64) -> std::io::Result<Option<u64>> {
     if len < TAIL_LEN {
-        return Ok(false);
+        return Ok(None);
     }
     let mut tail = [0u8; TAIL_LEN as usize];
     io.read_exact_at(&mut tail, len - TAIL_LEN)?;
     let record_len = u64::from_le_bytes(tail[..8].try_into().expect("8 bytes"));
     let Some(start) = len.checked_sub(record_len) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(f) = read_framed(io, start, len)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    let newest = if f.head.kind == Kind::Index as u8 {
+    Ok(Some(if f.head.kind == Kind::Index as u8 {
         start
     } else {
         f.head.index_offset
-    };
-    Ok(newest >= at)
+    }))
 }
 
 /// The record length and `meta_crc` of the record that ends at `end`.
@@ -920,14 +937,20 @@ impl Archive {
             }
         }
         if frames.is_empty() {
-            // The next record is still being written, or a torn tail the
-            // next writer removes (§2.4), or it was punched (§10.3): the
-            // writer punches a record only once an index after it is
-            // durable, so that index lies past the view. The file's last
-            // record names the newest index; when it lies past the view,
-            // the caller opens the file again from it (§12.1).
-            return match newer_index_past(io, view.end, len) {
-                Ok(newer) => Ok(!newer),
+            // The next record is still being written, or not yet (zeros
+            // the writer keeps ahead of the log, §10.1), or a torn tail
+            // the next writer removes (§2.4), or it was punched (§10.3):
+            // the writer punches a record only once an index after it is
+            // durable, so that index lies past the view. When the file
+            // ends in a record, that record names the newest index; when
+            // it lies past the view, the caller opens the file again from
+            // it (§12.1). When the file does not end in a record, the
+            // writer moved the length after that index and before the
+            // punch, so the view is current only if the length is still
+            // the one its open read.
+            return match newest_index_at_end(io, len) {
+                Ok(Some(newest)) => Ok(newest < view.end),
+                Ok(None) => Ok(len == view.opened_len),
                 Err(e) if eof(&e) => Ok(false),
                 Err(e) => Err(read_failed(what, e)),
             };
@@ -995,7 +1018,7 @@ impl Archive {
     /// before writing past it; after each commit's sync it appends a sync
     /// marker, an empty commit and the one record written without a sync of
     /// its own (unless an index follows the commit). So a commit with
-    /// operations is taken as synced once the file holds bytes after it and
+    /// operations is taken as synced once a non-zero `sync` follows it and
     /// the record at its offset is still the one framed ([`held_back`]),
     /// which §2.4 lists two exceptions to. The view leaves out at most the last
     /// record, while its sync is running, after it failed, or when its
@@ -1502,7 +1525,11 @@ impl Archive {
     /// The file's length in bytes (its apparent size). Records are only
     /// appended, and punching frees blocks without shortening the file
     /// (FORMAT-v6.md §10.5), so this is every byte a writer has written
-    /// since the last rebase, live or not.
+    /// since the last rebase, live or not, plus, while a writer runs or
+    /// after one was killed, the zeros it keeps after the log, which
+    /// FORMAT-v6.md §10.5 bounds; after a failed append of a
+    /// 16,776,824-byte record and a small commit they came to a little
+    /// over 24 MiB.
     pub fn archive_bytes(&self) -> Result<u64> {
         self.refresh()?;
         let state = self.state.borrow();
@@ -1512,7 +1539,9 @@ impl Archive {
             .map_err(|e| read_failed(&self.what, e))
     }
 
-    /// The file's size in 4096-byte pages. On a writing handle,
+    /// The archive file's length in 4096-byte pages: live and dead records,
+    /// plus, while a writer runs or after one was killed, the zeros it keeps
+    /// after the log (FORMAT-v6.md §10.1). On a writing handle,
     /// [`free`](PageStats::free) counts the pages of records that are dead
     /// or awaiting an index and not yet punched (FORMAT-v6.md §10.2,
     /// §10.7), the partial blocks a punch leaves at a run's ends included.
@@ -2136,6 +2165,243 @@ mod tests {
         }
     }
 
+    /// FORMAT-v6.md §10.1, §12.1: a writer keeps zeros after its log, so a
+    /// reader whose view ends where the next record was punched reads
+    /// zeros there, and the file does not end in a record that names the
+    /// newest index. The writer moved the length after that index, before
+    /// the punch, so the refresh opens the file again and sees the state
+    /// the index holds.
+    #[cfg(unix)]
+    #[test]
+    fn a_refresh_whose_next_record_was_punched_behind_a_zero_tail_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.dendro");
+        let mut db = ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        db.insert_wal_rows(id, &[row(1, 64)]).unwrap();
+        let reader = Archive::open(&path).unwrap();
+        assert!(!reader.read_sources().unwrap()[0].complete);
+        let view_end = match &*reader.state.borrow() {
+            State::Reader { view, .. } => view.end,
+            State::Writer(_) => unreachable!(),
+        };
+        // A state-only commit (dead once an index follows it) and its
+        // marker, then an index.
+        db.mark_complete(id).unwrap();
+        let index_at = {
+            let mut state = db.db.state.borrow_mut();
+            let State::Writer(w) = &mut *state else {
+                unreachable!()
+            };
+            let at = w.end();
+            w.write_index().unwrap();
+            at
+        };
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert!(len > index_at, "zeros follow the log");
+        // The punch of the records between the view and the index, as the
+        // reader reads it: zeros.
+        {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.write_all_at(&vec![0u8; (index_at - view_end) as usize], view_end)
+                .unwrap();
+        }
+        assert!(reader.read_sources().unwrap()[0].complete);
+    }
+
+    /// FORMAT-v6.md §10.1: a clean close truncates the file to its log, so
+    /// the next writer extends from where the previous one did. Each
+    /// writing handle adds its own offset to the lengths it extends to, so
+    /// a reader that read the first writer's length sees the second
+    /// writer's as a change and opens the file again, rather than keeping a
+    /// view whose next record the close punched.
+    #[cfg(unix)]
+    #[test]
+    fn a_reader_sees_a_second_writer_after_a_close_punched_past_its_view() {
+        use super::super::v6::fault::Faults;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.dendro");
+        let first = Faults::none();
+        first.set_len_salt(Some(8));
+        let mut db = ArchiveMut::create_with(&path, first).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        db.insert_wal_rows(id, &[row(1, 64)]).unwrap();
+        let reader = Archive::open(&path).unwrap();
+        assert_eq!(reader.read_sources().unwrap().len(), 1);
+        let view_end = match &*reader.state.borrow() {
+            State::Reader { view, .. } => view.end,
+            State::Writer(_) => unreachable!(),
+        };
+        db.mark_complete(id).unwrap();
+        drop(db);
+        // The close ends in its index and `Closed`; the punch of what lies
+        // between the view and that index, as the reader reads it: zeros.
+        let bytes = std::fs::read(&path).unwrap();
+        let closed = read_tail(&bytes, bytes.len() as u64).unwrap();
+        let closed_at = bytes.len() as u64 - u64::from_le_bytes(closed[..8].try_into().unwrap());
+        let index_at = u64::from_le_bytes(
+            bytes[closed_at as usize + 16..closed_at as usize + 24]
+                .try_into()
+                .unwrap(),
+        );
+        {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.write_all_at(&vec![0u8; (index_at - view_end) as usize], view_end)
+                .unwrap();
+        }
+        let second = Faults::none();
+        second.set_len_salt(Some(16));
+        let mut db = ArchiveMut::open_with(&path, second).unwrap();
+        db.insert_source(&seed()).unwrap();
+        let sources = reader.read_sources().unwrap();
+        assert_eq!(sources.len(), 2);
+        assert!(sources[0].complete);
+        drop(db);
+    }
+
+    fn file_len(path: &Path) -> u64 {
+        std::fs::metadata(path).unwrap().len()
+    }
+
+    fn one_tick_segment(ts: i64) -> SegmentMeta {
+        SegmentMeta {
+            rows: 1,
+            first_ts: ts,
+            last_ts: ts,
+        }
+    }
+
+    /// FORMAT-v6.md §10.1, §10.3: on a full volume the writer cannot write
+    /// the zeros that move the length after an index, but each index still
+    /// moves it, so the punch after it runs and retention frees space. Two
+    /// models of a full volume:
+    /// - every zero write fails and a growth of the length succeeds (it
+    ///   allocates no data block);
+    /// - as measured on APFS: until a punch frees a block, every zero write,
+    ///   growth of the length, and write over a hole or past the end fails,
+    ///   so the writer first punches a block of the zeros after its log.
+    ///   The volume is filled again after each round's punches, so every
+    ///   round after the first writes its records and index, and punches,
+    ///   after an earlier round already punched zeros after the log.
+    #[cfg(unix)]
+    #[test]
+    fn retention_frees_space_when_the_zeros_cannot_be_written() {
+        use super::super::v6::fault::Faults;
+        for apfs in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("full.dendro");
+            let faults = Faults::none();
+            let mut db = ArchiveMut::create_with(&path, faults.clone()).unwrap();
+            let id = db.insert_source(&seed()).unwrap();
+            assert!(file_len(&path) > 8 << 20, "zeros follow the log");
+            if !apfs {
+                faults.set_fail_allocate(true);
+            }
+            let seg = vec![5u8; 128 << 10];
+            let mut ts = 0i64;
+            for round in 0..4 {
+                if apfs {
+                    // Full, or full again after the last round's punches.
+                    faults.set_volume_full(true);
+                }
+                for _ in 0..8 {
+                    ts += 1;
+                    db.insert_wal_rows(id, &[row(ts, 8)]).unwrap();
+                    db.insert_segment(id, "s", ts as u64, &one_tick_segment(ts), &seg)
+                        .unwrap();
+                }
+                db.evict_before(id, ts + 1).unwrap();
+                let len = file_len(&path);
+                let freed = db.reclaim().unwrap();
+                assert!(
+                    freed >= 512 << 10,
+                    "apfs {apfs} round {round}: freed {freed}"
+                );
+                assert!(
+                    file_len(&path) > len,
+                    "apfs {apfs} round {round}: the index moved the length"
+                );
+            }
+            drop(db);
+            let r = Archive::open(&path).unwrap();
+            assert!(r.read_segment_meta(id, "s").unwrap().is_empty());
+            assert!(r.verify(crate::archive::Depth::Full).unwrap().is_sound());
+        }
+    }
+
+    /// FORMAT-v6.md §10.1, §12.1, §12.3: the writer punches nothing after an
+    /// index until the length has moved after it. With neither zeros nor a
+    /// growth of the length possible, an index after an eviction punches
+    /// nothing, and a reader holding a view from before reads every segment
+    /// of it. Once the length can move, the next index moves it and
+    /// punches, the view's evicted segments read as `Evicted`, and the
+    /// reader's next refresh takes the eviction.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_punches_nothing_until_the_length_moved_after_its_index() {
+        use super::super::v6::fault::Faults;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.dendro");
+        let faults = Faults::none();
+        let mut db = ArchiveMut::create_with(&path, faults.clone()).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        let seg = |seq: u64| vec![seq as u8; 256 << 10];
+        for seq in 1..=4u64 {
+            let ts = seq as i64;
+            db.insert_wal_rows(id, &[row(ts, 8)]).unwrap();
+            db.insert_segment(id, "s", seq, &one_tick_segment(ts), &seg(seq))
+                .unwrap();
+        }
+        let reader = Archive::open(&path).unwrap();
+        reader
+            .read_snapshot(|r| {
+                assert_eq!(r.read_segment_meta(id, "s")?.len(), 4);
+                // The length cannot move: no zeros, no growth.
+                faults.set_fail_allocate(true);
+                faults.set_fail_resize(true);
+                db.evict_before(id, 4).unwrap();
+                let len = file_len(&path);
+                assert_eq!(db.reclaim().unwrap(), 0, "nothing is punched");
+                assert_eq!(file_len(&path), len, "the length did not move");
+                let st = db.space_stats().unwrap();
+                assert_eq!(st.punched_bytes, 0, "{st:?}");
+                assert!(st.punchable_bytes >= 3 * (256 << 10) - 3 * 4096, "{st:?}");
+                for seq in 1..=4 {
+                    assert_eq!(r.read_segment_bytes(id, "s", seq)?.unwrap(), seg(seq));
+                }
+                // The length can move again: the next index moves it, then
+                // punches.
+                faults.set_fail_allocate(false);
+                faults.set_fail_resize(false);
+                assert!(db.reclaim().unwrap() > 0, "the next index punches");
+                assert!(file_len(&path) > len, "the length moved");
+                let mut evicted = 0;
+                for seq in 1..=3 {
+                    match r.read_segment_bytes(id, "s", seq) {
+                        Ok(b) => assert_eq!(b.unwrap(), seg(seq)),
+                        Err(Error::Evicted { .. }) => evicted += 1,
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                assert!(evicted > 0, "the punched segments read as Evicted");
+                Ok(())
+            })
+            .unwrap();
+        let segs: Vec<u64> = reader
+            .read_segment_meta(id, "s")
+            .unwrap()
+            .iter()
+            .map(|(s, _)| *s)
+            .collect();
+        assert_eq!(segs, vec![4]);
+        assert_eq!(
+            reader.read_segment_bytes(id, "s", 4).unwrap().unwrap(),
+            seg(4)
+        );
+    }
+
     /// Images of one file, each `base` with a record after it:
     /// - `base`: row 1 committed, synced and followed by its marker;
     /// - `x`: then a commit of row 2 (80 bytes) whose write landed and
@@ -2149,6 +2415,9 @@ mod tests {
         use super::super::v6::fault::{Fault, Faults};
         let path = dir.join("w.dendro");
         let faults = Faults::none();
+        // The images differ in length only when the file ends at its log:
+        // no zeros kept ahead of it (FORMAT-v6.md §10.1).
+        faults.set_no_extend(true);
         let mut db = ArchiveMut::create_with(&path, faults.clone()).unwrap();
         let id = db.insert_source(&seed()).unwrap();
         db.insert_wal_rows(id, &[row(1, 64)]).unwrap();
@@ -2484,6 +2753,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let w = dir.path().join("w.dendro");
         let faults = Faults::none();
+        faults.set_no_extend(true);
         let mut db = ArchiveMut::create_with(&w, faults.clone()).unwrap();
         let id = db.insert_source(&seed()).unwrap();
         let rows = |b: u8| {

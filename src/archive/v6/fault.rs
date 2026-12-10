@@ -31,6 +31,9 @@ pub(crate) enum FaultPoint {
     Allocate,
     /// Punching a hole (§10.3). Not counted, for the same reason.
     Punch,
+    /// Growing the file's length without writing, when the zeros of §10.1
+    /// could not be written. Not counted, for the same reason.
+    Resize,
 }
 
 #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
@@ -38,7 +41,7 @@ impl FaultPoint {
     fn counted(self) -> bool {
         !matches!(
             self,
-            FaultPoint::Remove | FaultPoint::Allocate | FaultPoint::Punch
+            FaultPoint::Remove | FaultPoint::Allocate | FaultPoint::Punch | FaultPoint::Resize
         )
     }
 }
@@ -53,6 +56,11 @@ pub(crate) enum Fault {
     /// first `short` bytes (none when `None`), and every call after it
     /// fails.
     Crash { at: u64, short: Option<usize> },
+    /// Fail the `at`th counted call; a write lands only its first `short`
+    /// bytes. Later calls succeed, as after a write that ran out of space
+    /// part way.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Short { at: u64, short: usize },
     /// Fail the `at`th counted call and every counted call after it, as on
     /// media that has become read-only. Nothing is torn.
     FailFrom { at: u64 },
@@ -101,6 +109,26 @@ mod imp {
         /// Report every punch as refused, as on a filesystem without hole
         /// punching (§10.3).
         refuse_punches: bool,
+        /// Report every preallocation as refused, as on a filesystem
+        /// without `fallocate` or off Linux and macOS (§10.1).
+        refuse_preallocation: bool,
+        /// Keep no zeros ahead of the log (§10.1), so the file ends at the
+        /// log's end, as a writer whose extension failed leaves it.
+        no_extend: bool,
+        /// The offset a writer adds to the lengths it extends to (§10.1),
+        /// in place of a random one.
+        len_salt: Option<u64>,
+        /// Fail every preallocation, zero write and release of
+        /// preallocated blocks (`FaultPoint::Allocate`).
+        fail_allocate: bool,
+        /// Fail every growth of the length without writing
+        /// (`FaultPoint::Resize`).
+        fail_resize: bool,
+        /// Fail every `FaultPoint::Allocate`, `FaultPoint::Resize` and
+        /// `FaultPoint::Truncate` call, and every write over a hole or past
+        /// the end of file, until a punch of a range that held data, as
+        /// measured on a full APFS volume.
+        volume_full: bool,
         /// Fail this counted call of the next rebase, counted from its start
         /// (1 is its first).
         rebase_fault: Option<u64>,
@@ -137,6 +165,12 @@ mod imp {
                 on_lock: OnLock(None),
                 wall_ns: None,
                 refuse_punches: false,
+                refuse_preallocation: false,
+                no_extend: false,
+                len_salt: None,
+                fail_allocate: false,
+                fail_resize: false,
+                volume_full: false,
                 rebase_fault: None,
                 rebase_armed: None,
                 dir_sync_errno: None,
@@ -237,6 +271,73 @@ mod imp {
             self.0.lock().expect("fault state").refuse_punches
         }
 
+        /// Report every preallocation from now on as refused (`false` goes
+        /// back to the filesystem's answer).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn set_refuse_preallocation(&self, refuse: bool) {
+            self.0.lock().expect("fault state").refuse_preallocation = refuse;
+        }
+
+        /// Whether preallocations are to be reported as refused.
+        pub(crate) fn refuses_preallocation(&self) -> bool {
+            self.0.lock().expect("fault state").refuse_preallocation
+        }
+
+        /// Keep no zeros ahead of the log from now on (`false` goes back to
+        /// extending).
+        pub(crate) fn set_no_extend(&self, off: bool) {
+            self.0.lock().expect("fault state").no_extend = off;
+        }
+
+        /// Whether a writer is to keep no zeros ahead of the log.
+        pub(crate) fn no_extend(&self) -> bool {
+            self.0.lock().expect("fault state").no_extend
+        }
+
+        /// Fix the offset a writer adds to the lengths it extends to.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn set_len_salt(&self, salt: Option<u64>) {
+            self.0.lock().expect("fault state").len_salt = salt;
+        }
+
+        /// The fixed offset, if one was set.
+        pub(crate) fn len_salt(&self) -> Option<u64> {
+            self.0.lock().expect("fault state").len_salt
+        }
+
+        /// Fail every `FaultPoint::Allocate` call from now on (`false` lets
+        /// them through again).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn set_fail_allocate(&self, fail: bool) {
+            self.0.lock().expect("fault state").fail_allocate = fail;
+        }
+
+        /// Fail every `FaultPoint::Resize` call from now on (`false` lets
+        /// them through again).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn set_fail_resize(&self, fail: bool) {
+            self.0.lock().expect("fault state").fail_resize = fail;
+        }
+
+        /// Fail every `FaultPoint::Allocate` and `FaultPoint::Resize` call
+        /// until the next punch (`false` ends it at once).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn set_volume_full(&self, full: bool) {
+            self.0.lock().expect("fault state").volume_full = full;
+        }
+
+        /// Whether the volume is modelled as full (`volume_full`).
+        pub(crate) fn volume_full(&self) -> bool {
+            self.0.lock().expect("fault state").volume_full
+        }
+
+        /// Called after a punch freed a block, which ends a full volume.
+        /// A punch of a range that was already a hole frees nothing and
+        /// does not call this.
+        pub(crate) fn freed_block(&self) {
+            self.0.lock().expect("fault state").volume_full = false;
+        }
+
         /// Fail the `n`th counted call of the next rebase (1 is its first).
         pub(crate) fn fail_in_next_rebase(&self, n: u64) {
             self.0.lock().expect("fault state").rebase_fault = Some(n);
@@ -280,7 +381,15 @@ mod imp {
         /// Ask before a call. `Err` means the call must not happen.
         pub(crate) fn check(&self, point: FaultPoint) -> io::Result<Allow> {
             let mut s = self.0.lock().expect("fault state");
-            if s.crashed {
+            if s.crashed
+                || (point == FaultPoint::Allocate && s.fail_allocate)
+                || (point == FaultPoint::Resize && s.fail_resize)
+                || (s.volume_full
+                    && matches!(
+                        point,
+                        FaultPoint::Allocate | FaultPoint::Resize | FaultPoint::Truncate
+                    ))
+            {
                 return Err(injected(point));
             }
             if !point.counted() {
@@ -296,6 +405,13 @@ mod imp {
                 Some(Fault::Fail { at }) if at == n => {
                     s.fired = true;
                     Err(injected(point))
+                }
+                Some(Fault::Short { at, short }) if at == n => {
+                    s.fired = true;
+                    match point {
+                        FaultPoint::Write => Ok(Allow::Short(short)),
+                        _ => Err(injected(point)),
+                    }
                 }
                 Some(Fault::Crash { at, short }) if at == n => {
                     s.fired = true;
@@ -337,6 +453,14 @@ mod imp {
         pub(crate) fn locked(&self) {}
 
         #[inline(always)]
+        pub(crate) fn volume_full(&self) -> bool {
+            false
+        }
+
+        #[inline(always)]
+        pub(crate) fn freed_block(&self) {}
+
+        #[inline(always)]
         pub(crate) fn rebase_started(&self) {}
 
         #[inline(always)]
@@ -358,6 +482,21 @@ mod imp {
         #[inline(always)]
         pub(crate) fn refuses_punches(&self) -> bool {
             false
+        }
+
+        #[inline(always)]
+        pub(crate) fn refuses_preallocation(&self) -> bool {
+            false
+        }
+
+        #[inline(always)]
+        pub(crate) fn no_extend(&self) -> bool {
+            false
+        }
+
+        #[inline(always)]
+        pub(crate) fn len_salt(&self) -> Option<u64> {
+            None
         }
     }
 }

@@ -111,6 +111,13 @@ impl Faults {
         self.0.set_refuse_punches(refuse);
     }
 
+    /// Keep no zeros ahead of the log from now on (FORMAT-v6.md §10.1), so
+    /// the file ends where its log does, as on a file whose writer could
+    /// not extend it; `false` goes back to extending. Not undone by [`clear`](Self::clear).
+    pub fn end_at_log(&self, on: bool) {
+        self.0.set_no_extend(on);
+    }
+
     /// Disarm the hook. A crash that has fired stays in force, and
     /// [`fired`](Self::fired) keeps its answer. A fault set by
     /// [`fail_in_next_rebase`](Self::fail_in_next_rebase) that no rebase

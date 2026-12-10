@@ -67,7 +67,9 @@ pub(crate) const REBASE_WHILE_WRITING_MAX_RETRY: Duration = Duration::from_secs(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RebaseWhileWriting {
     /// Trigger 1 holds when the apparent size exceeds the larger of this
-    /// and `live_factor` times the live bytes. 1 GiB.
+    /// and `live_factor` times the live bytes. 1 GiB. The apparent size
+    /// here is the length of the log, `SpaceStats::log_bytes`: the zeros a
+    /// writer keeps after the log (FORMAT-v6.md §10.1) do not count.
     pub min_apparent: u64,
     /// See `min_apparent`. 16.
     pub live_factor: u64,
@@ -564,6 +566,7 @@ impl ArchiveMut {
         });
         Ok(SpaceStats {
             apparent_bytes: apparent,
+            log_bytes: w.end(),
             allocated_bytes: allocated,
             live_bytes: st.live_bytes,
             wal_record_bytes: st.wal_record_bytes,

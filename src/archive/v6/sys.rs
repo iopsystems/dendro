@@ -23,7 +23,23 @@ pub(crate) enum Durability {
 
 /// Write all of `buf` at `offset`.
 pub(crate) fn write_at(file: &File, faults: &Faults, buf: &[u8], offset: u64) -> io::Result<()> {
-    match faults.check(FaultPoint::Write)? {
+    let allow = faults.check(FaultPoint::Write)?;
+    // The fault model of a full volume: a write that needs a new block (one
+    // over a hole, or at or past the end of file) fails as on APFS.
+    // `SEEK_HOLE` at or past the end of file finds no hole (ENXIO): the
+    // length is checked first.
+    if faults.volume_full() {
+        let len = file.metadata()?.len();
+        let hole = if offset >= len {
+            Some(offset)
+        } else {
+            hole_from(file, offset)
+        };
+        if hole.is_some_and(|h| h < offset + buf.len() as u64) {
+            return Err(injected(FaultPoint::Write));
+        }
+    }
+    match allow {
         Allow::All => write_all_at(file, buf, offset),
         Allow::Short(n) => {
             write_all_at(file, &buf[..n.min(buf.len())], offset)?;
@@ -352,6 +368,103 @@ pub(crate) fn block_size(file: &File) -> u64 {
     4096
 }
 
+/// Write zeros over `[from, to)`, which moves the file's length to `to`
+/// when `to` is past it (FORMAT-v6.md §10.1: the writer keeps the file
+/// longer than its log, so a commit overwrites blocks already written and
+/// its sync commits no change of size). Not a counted fault point: it is
+/// the preallocation's successor, and a failure costs only the cheap
+/// commits; a crash fault stops it.
+pub(crate) fn write_zeros(file: &File, faults: &Faults, from: u64, to: u64) -> io::Result<()> {
+    faults.check(FaultPoint::Allocate)?;
+    let mut at = from;
+    while at < to {
+        let n = usize::try_from((to - at).min(ZEROS.len() as u64)).expect("at most 1 MiB");
+        write_all_at(file, &ZEROS[..n], at)?;
+        at += n as u64;
+    }
+    Ok(())
+}
+
+/// Overwrite the allocated bytes from `from` to `to` with zeros, stepping
+/// over holes, which read as zeros already, and over blocks that read as
+/// zeros. Writes over allocated bytes need no new block, so on a full
+/// volume they succeed where a write of new zeros or a change of length
+/// fails (FORMAT-v6.md §10.1). Each file block in the range is compared on
+/// its own and written only when it holds a byte that is not zero, because
+/// on a full APFS volume a sync after a write into a block before a hole
+/// failed with `ENOSPC`. Where the platform cannot find holes, every byte
+/// is read.
+pub(crate) fn zero_allocated(file: &File, faults: &Faults, from: u64, to: u64) -> io::Result<()> {
+    let block = block_size(file);
+    let mut at = from;
+    while at < to {
+        let d = data_from(file, at)?;
+        if d >= to {
+            break;
+        }
+        let h = hole_from(file, d).filter(|&h| h > d).unwrap_or(to).min(to);
+        let mut buf =
+            vec![0u8; usize::try_from((h - d).min(ZEROS.len() as u64)).expect("at most 1 MiB")];
+        let mut w = d;
+        while w < h {
+            let n = usize::try_from((h - w).min(ZEROS.len() as u64)).expect("at most 1 MiB");
+            let piece = &mut buf[..n];
+            let read = read_exact(file, piece, w);
+            // The block boundaries inside the piece; a block whose bytes
+            // did not read (`read` false) is written.
+            let mut b = w;
+            while b < w + n as u64 {
+                let e = ((b / block + 1) * block).min(w + n as u64);
+                let (i, j) = ((b - w) as usize, (e - w) as usize);
+                if !read || piece[i..j].iter().any(|&x| x != 0) {
+                    write_at(file, faults, &ZEROS[..j - i], b)?;
+                }
+                b = e;
+            }
+            w += n as u64;
+        }
+        at = h;
+    }
+    Ok(())
+}
+
+static ZEROS: [u8; 1 << 20] = [0; 1 << 20];
+
+/// Read `buf.len()` bytes at `offset`; whether they all read.
+fn read_exact(file: &File, buf: &mut [u8], offset: u64) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(file, buf, offset).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        let mut at = 0;
+        while at < buf.len() {
+            match std::os::windows::fs::FileExt::seek_read(file, &mut buf[at..], offset + at as u64)
+            {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => at += n,
+            }
+        }
+        true
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, buf, offset);
+        false
+    }
+}
+
+/// Grow the file's length to `len` with `ftruncate`, which on Linux and
+/// macOS leaves a hole and allocates no data block, so it can succeed where
+/// [`write_zeros`] fails for want of space; on a full APFS volume it fails
+/// too until a punch frees space (FORMAT-v6.md §10.1). The hole reads as
+/// zeros. Not a counted fault point; a crash fault stops it.
+pub(crate) fn grow_to(file: &File, faults: &Faults, len: u64) -> io::Result<()> {
+    faults.check(FaultPoint::Resize)?;
+    file.set_len(len)
+}
+
 /// Allocate `len` bytes at `offset` without changing the file's length
 /// (§10.1): `fallocate(FALLOC_FL_KEEP_SIZE)` on Linux, `F_PREALLOCATE` from
 /// the physical end of file on macOS. Elsewhere it is refused. Not a
@@ -359,6 +472,9 @@ pub(crate) fn block_size(file: &File) -> u64 {
 pub(crate) fn preallocate(file: &File, faults: &Faults, offset: u64, len: u64) -> SpaceCall {
     if faults.check(FaultPoint::Allocate).is_err() {
         return SpaceCall::Failed;
+    }
+    if faults.refuses_preallocation() {
+        return SpaceCall::Refused;
     }
     preallocate_impl(file, offset, len)
 }
@@ -407,7 +523,14 @@ pub(crate) fn punch(file: &File, faults: &Faults, offset: u64, len: u64) -> Spac
     if faults.refuses_punches() {
         return SpaceCall::Refused;
     }
-    punch_impl(file, offset, len)
+    // The fault model of a full volume ends only when the punch frees a
+    // block: when the range held data.
+    let frees = faults.volume_full() && data_from(file, offset).is_ok_and(|d| d < offset + len);
+    let r = punch_impl(file, offset, len);
+    if frees && r == SpaceCall::Done {
+        faults.freed_block();
+    }
+    r
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -498,6 +621,25 @@ pub(crate) fn data_from(file: &File, offset: u64) -> io::Result<u64> {
     }
 }
 
+/// The first offset at or after `offset` in a hole, by `lseek(SEEK_HOLE)`,
+/// where the end of file counts as one; `None` where the platform or
+/// filesystem cannot say.
+pub(crate) fn hole_from(file: &File, offset: u64) -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use std::os::fd::AsRawFd;
+        let off = libc::off_t::try_from(offset).ok()?;
+        // SAFETY: as in `data_from`.
+        let rc = unsafe { libc::lseek(file.as_raw_fd(), off, libc::SEEK_HOLE) };
+        u64::try_from(rc).ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = (file, offset);
+        None
+    }
+}
+
 /// The bytes allocated to `file` (`st_blocks` × 512), or `None` where the
 /// platform does not say.
 pub(crate) fn allocated_bytes(file: &File) -> io::Result<Option<u64>> {
@@ -577,6 +719,87 @@ pub(crate) fn remove_v5_sidecars(path: &Path, file: &File) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// The fault model of a full volume (`Faults::set_volume_full`): a
+    /// write that needs a new block fails, one over allocated bytes
+    /// succeeds. A write at or past the end of file needs one.
+    #[test]
+    fn a_full_volume_fails_writes_that_need_a_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dir.path().join("f"))
+            .unwrap();
+        let faults = Faults::none();
+        write_at(&f, &faults, &[1; 8192], 0).unwrap();
+        faults.set_volume_full(true);
+        write_at(&f, &faults, &[2; 100], 4000).expect("over allocated bytes");
+        assert!(
+            write_at(&f, &faults, &[3; 8], 8192).is_err(),
+            "at the end of file"
+        );
+        assert!(
+            write_at(&f, &faults, &[3; 8], 9000).is_err(),
+            "past the end of file"
+        );
+        assert!(
+            write_at(&f, &faults, &[3; 8], 8188).is_err(),
+            "across the end of file"
+        );
+        assert_eq!(f.metadata().unwrap().len(), 8192);
+    }
+
+    /// `zero_allocated` writes only the blocks that hold a byte that is not
+    /// zero (FORMAT-v6.md §10.1): none over allocated zeros, one per such
+    /// block otherwise, each of one block, and the range then reads as
+    /// zeros.
+    #[test]
+    fn zero_allocated_writes_only_the_blocks_that_are_not_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dir.path().join("f"))
+            .unwrap();
+        let block = block_size(&f);
+        let len = 16 * block;
+        let faults = Faults::none();
+        write_at(&f, &faults, &vec![0u8; len as usize], 0).unwrap();
+        f.sync_all().unwrap();
+        let writes = |faults: &Faults| {
+            faults
+                .calls()
+                .iter()
+                .filter(|&&p| p == FaultPoint::Write)
+                .count()
+        };
+        // From part way into the first block, as after a log's end.
+        let from = 100;
+        let n0 = writes(&faults);
+        zero_allocated(&f, &faults, from, len).unwrap();
+        assert_eq!(writes(&faults), n0, "allocated zeros are not written");
+        // One non-zero byte: that block alone.
+        write_at(&f, &faults, &[9], 5 * block + 17).unwrap();
+        let n0 = writes(&faults);
+        zero_allocated(&f, &faults, from, len).unwrap();
+        assert_eq!(writes(&faults), n0 + 1, "one block");
+        // Two blocks apart, inside one piece read: two writes, so each
+        // covers one block.
+        write_at(&f, &faults, &[9], 3 * block).unwrap();
+        write_at(&f, &faults, &[9], 10 * block - 1).unwrap();
+        let n0 = writes(&faults);
+        zero_allocated(&f, &faults, from, len).unwrap();
+        assert_eq!(writes(&faults), n0 + 2, "two blocks");
+        let mut bytes = vec![0u8; len as usize];
+        std::os::unix::fs::FileExt::read_exact_at(&f, &mut bytes, 0).unwrap();
+        assert!(bytes.iter().all(|&b| b == 0));
+        assert_eq!(f.metadata().unwrap().len(), len);
+    }
 
     /// A symlink retargeted after the writer's identity check, from the
     /// writer's file to another file with sidecars beside it: nothing

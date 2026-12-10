@@ -171,6 +171,10 @@ pub(crate) struct Opened {
     /// The records after the newest index: how many, and their bytes.
     pub(crate) since_index_records: u64,
     pub(crate) since_index_bytes: u64,
+    /// The file's length as the attempt that found this log read it (§4.2
+    /// step 2). A writer keeps the file longer than its log (§10.1), so it
+    /// can be past `end`.
+    pub(crate) len: u64,
 }
 
 fn corrupt(what: &str, detail: impl Into<String>) -> Error {
@@ -519,6 +523,35 @@ struct Search<'a, R: ?Sized> {
     chunk: (u64, Vec<u8>),
 }
 
+/// The 8-aligned offset in `buf` (whose start is 8-aligned in the file)
+/// just past its last 8-byte word that is not zero; 0 when every byte is
+/// zero. Blocks of 4 KiB are compared with zeros first (a `memcmp`), so a
+/// run of zeros is cheap in any build.
+fn last_nonzero_end(buf: &[u8]) -> u64 {
+    const BLOCK: usize = 4096;
+    static ZEROS: [u8; BLOCK] = [0; BLOCK];
+    // The backward search passes a buffer from one 8-aligned offset to
+    // another, so its length is a multiple of 8.
+    let mut end = buf.len() & !7;
+    if end < buf.len() && buf[end..].iter().any(|&b| b != 0) {
+        return align8(buf.len() as u64);
+    }
+    while end > 0 {
+        let lo = end.saturating_sub(BLOCK);
+        if buf[lo..end] != ZEROS[..end - lo] {
+            break;
+        }
+        end = lo;
+    }
+    while end >= 8 {
+        if buf[end - 8..end] != ZEROS[..8] {
+            return end as u64;
+        }
+        end -= 8;
+    }
+    0
+}
+
 impl<R: ReadAt + ?Sized> Search<'_, R> {
     fn charge(&mut self, n: u64) -> std::result::Result<(), Attempt> {
         self.used = self.used.saturating_add(n);
@@ -594,7 +627,18 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
         // occupies the 4 bytes before an aligned offset.
         let mut e = search_end - search_end % 8;
         while e >= self.header_end + TAIL_LEN {
-            if self.word(e - 4, 4)? == u64::from(END_SYNC) {
+            if self.word(e - 4, 4)? != u64::from(END_SYNC) {
+                // Step over zeros at once: a writer keeps zeros after the
+                // log (§10.1; §10.5 bounds them), and `end_sync`'s last
+                // byte is not zero, so no candidate ends inside a run of
+                // them.
+                let (lo, buf) = &self.chunk;
+                let next = lo + last_nonzero_end(&buf[..(e - lo) as usize]);
+                if next < e {
+                    e = next;
+                    continue;
+                }
+            } else {
                 let record_len = self.word(e - TAIL_LEN, 8)?;
                 if let Some(start) = e.checked_sub(record_len) {
                     if record_len > 0 && start >= self.header_end {
@@ -815,6 +859,44 @@ fn being_written<R: ReadAt + ?Sized>(
     Ok(at.checked_add(layout.record_len).is_none_or(|e| e > len))
 }
 
+/// Whether the record at the end of the log in `opened`, whose last record
+/// is `last`, now checks whole inside the length the attempt read: its
+/// frame, its meta and every blob, numbered one more than `last` (§4.2
+/// step 6). The search found no record there that checked. A punch only
+/// zeros bytes, and the writer writes at the log's end only the log's next
+/// record, so a record that checks there now was written after the search
+/// read those bytes, and the log the search read was the file's log then.
+/// A punched record does not check: §10.3 punches only whole blocks, and
+/// each lies in the meta, which its CRC covers, or in the body, whose blobs
+/// theirs do. A search over its budget here gives `false`, so the open
+/// restarts.
+fn written_after<R: ReadAt + ?Sized>(
+    s: &mut Search<'_, R>,
+    opened: &Opened,
+    last: &Info,
+) -> std::result::Result<bool, Attempt> {
+    if opened.end != last.end {
+        return Ok(false);
+    }
+    let checked = (|| {
+        let Some(f) = s.framed(last.end)? else {
+            return Ok(false);
+        };
+        if f.head.number != last.number + 1 {
+            return Ok(false);
+        }
+        match decode(&f) {
+            Ok((Decoded::Commit(c), _)) => blobs_check(s, &f, &c),
+            Ok(_) => Ok(true),
+            Err(_) => Ok(false),
+        }
+    })();
+    match checked {
+        Err(Attempt::OverBudget(_)) => Ok(false),
+        other => other,
+    }
+}
+
 /// Read every blob of a commit's body and check its CRC (§2.4: the final
 /// record may be torn inside its body with its tail intact).
 fn blobs_check<R: ReadAt + ?Sized>(
@@ -857,7 +939,8 @@ fn decode_or_fail(what: &str, f: &Framed) -> Result<(Decoded, bool)> {
 /// attempt read, or if the attempt before this one restarted on an equal
 /// error (same variant and text; `prev` holds it). Otherwise the attempt
 /// stores the error in `prev` and restarts. A punch under the open follows
-/// a newer index past that length (§10.2), so the file has grown, and what
+/// a newer index and then a move of the file's length (§10.1), so the
+/// length differs, and what
 /// the attempt found may be what the punch left: an older index this build
 /// cannot decode, now the newest that survives, or a record half read. The
 /// next attempt reads a length that holds the newer index, and finds a
@@ -1026,9 +1109,10 @@ fn attempt_at<R: ReadAt + ?Sized>(
             });
         }
         let opened = build(&mut s, header, &chain)?;
-        // §4.2 step 6. A writer punches records below the length this
-        // attempt read only after it has written a newer index past that
-        // length (§10.2), so the file has grown. Records punched before the
+        // §4.2 step 6. A writer punches records only after it has written
+        // the index that made them dead and then moved the file's length
+        // (§10.1), so a punch after this attempt read the length changes
+        // it. Records punched before the
         // search read them leave a log that ends before that length and
         // checks, with nothing set aside. So a log that ends before the
         // length read, in a file whose length has since changed, restarts,
@@ -1036,11 +1120,17 @@ fn attempt_at<R: ReadAt + ?Sized>(
         // the length read: that record was being written when the length was
         // read, or the writer truncated back to the log's end after a failed
         // append and wrote it there. Either way the log read was the file's
-        // log at some instant during the open.
+        // log at some instant during the open. Also unless the record at
+        // its end now checks whole, blobs included, numbered one more than
+        // its last record: that record was written after the search read
+        // the bytes there (see `written_after`).
         if opened.end != len {
             let now = r.len_now().map_err(|e| io_err(what, e))?;
             // The length changed during the attempt: a changed attempt.
-            if now != len && !being_written(r, what, &opened, len, now)? {
+            if now != len
+                && !being_written(r, what, &opened, len, now)?
+                && !written_after(&mut s, &opened, &last)?
+            {
                 return Err(Attempt::Changed { len: now });
             }
         }
@@ -1146,6 +1236,7 @@ fn build<R: ReadAt + ?Sized>(
         last_tail: last.tail(),
         since_index_records: since.len() as u64,
         since_index_bytes: since.iter().map(|f| f.layout.record_len).sum(),
+        len: s.len,
     })
 }
 

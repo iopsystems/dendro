@@ -44,6 +44,29 @@ prerelease, but does not publish to crates.io.
 
 ## [Unreleased]
 
+### Changed
+
+- A writing handle on a v6 file keeps the file longer than its log: it writes
+  zeros up to the next 8 MiB past the log when an append crosses the file's
+  length, so later commits overwrite blocks inside the file and their sync
+  commits no change of size (FORMAT-v6.md §10.1). The file's length
+  (`st_size`, `Archive::archive_bytes`) is now longer than the log while a
+  writer runs or after one was killed: by less than 8 MiB plus 4 KiB past
+  the furthest byte of a record written, a failed append's included, plus
+  a block for each index, failed append and writer open since the last
+  append that ended past the largest length the writer had seen and whose
+  sync succeeded (§10.5). After a failed append of a 16,776,824-byte
+  record and a small commit, the zeros came to 25,173,376 bytes, a little
+  over 24 MiB. A byte of
+  the log is written up to twice: bytes inside the file's length are written
+  first as zeros. Close truncates the file to its log, so a
+  closed archive is exactly its log, as before. `SpaceStats` has a new field,
+  `log_bytes`, the length of the log, and the space-stats line a new key of
+  the same name; the rebase triggers compare the log's length, not `st_size`.
+  Copies that write their index only at close (conversion, `snapshot_into`,
+  `serialize`, a rebase before its rename) keep preallocating with
+  `FALLOC_FL_KEEP_SIZE` instead.
+
 ## [0.9.0-alpha.2] - 2026-12-09
 
 ### Added
