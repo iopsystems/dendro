@@ -13,6 +13,9 @@
 //! converted path not setting `true` fails the converted handle's first
 //! assertion, and `refresh` clearing it on a handle with no path fails its
 //! second; `path_refused` checking the path itself fails the pinned test.
+//! No test reaches `follow_rebase`'s call of `names_superseded`, which
+//! needs a rename between the reader's open of the path and its check;
+//! the unit test in src/archive/store/mod.rs covers the function.
 #![cfg(all(feature = "write", unix))]
 
 use std::collections::BTreeMap;

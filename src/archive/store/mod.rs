@@ -851,10 +851,12 @@ impl Archive {
     ///   process cannot search: the refresh then does not compare the
     ///   files.
     ///   `true` too when the handle's own file ends in `Superseded` and the
-    ///   path names it, or names a copy of a superseded file. `false` while
-    ///   the path names a rebase's file that a later rebase superseded after
-    ///   renaming its own file over the path, which the next refresh
-    ///   follows.
+    ///   path names it, or names a copy of a superseded file. `false`
+    ///   after a refresh that opened a rebase's file from the path, found
+    ///   that it ends in `Superseded`, and found that the path no longer
+    ///   names it (a later rebase renamed its own file over the path in
+    ///   between); the next refresh follows the file the path names, or
+    ///   sets this anew.
     /// - A handle from `open` or `open_converting_in` of a v4 or v5 file,
     ///   which reads a snapshot copy ([`converted_from`](Self::converted_from)
     ///   is `Some`): `true` from the open, whatever the path names. Such a
