@@ -41,7 +41,7 @@ impl FaultPoint {
     fn counted(self) -> bool {
         !matches!(
             self,
-            FaultPoint::Remove | FaultPoint::Allocate | FaultPoint::Punch
+            FaultPoint::Remove | FaultPoint::Allocate | FaultPoint::Punch | FaultPoint::Resize
         )
     }
 }

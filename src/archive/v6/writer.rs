@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::catalog::Catalog;
 use super::codec::FileId;
-use super::fault::{FaultPoint, Faults};
+use super::fault::{injected, Allow, FaultPoint, Faults};
 use super::index::encode_index;
 use super::io::ReadAt;
 use super::log::{self, Opened};
@@ -214,13 +214,21 @@ impl Media {
         match self {
             Media::File(f) => sys::write_at(f, faults, buf, offset),
             Media::Memory(v) => {
-                faults.check(FaultPoint::Write)?;
+                // A short write lands its first bytes and fails, as in
+                // `sys::write_at`.
+                let (buf, short) = match faults.check(FaultPoint::Write)? {
+                    Allow::All => (buf, false),
+                    Allow::Short(n) => (&buf[..n.min(buf.len())], true),
+                };
                 let start = usize::try_from(offset).map_err(std::io::Error::other)?;
                 let end = start + buf.len();
                 if v.len() < end {
                     v.resize(end, 0);
                 }
                 v[start..end].copy_from_slice(buf);
+                if short {
+                    return Err(injected(FaultPoint::Write));
+                }
                 Ok(())
             }
         }
@@ -1187,14 +1195,16 @@ impl LogWriter {
 
     /// Remove bytes after the end of the log (§2.4, §8.1) and sync.
     ///
-    /// First records the length it leaves in `max_len`: a failed write
+    /// First records the file's current length in `max_len`: a failed write
     /// (short, or a sync marker's) may have moved the length past every
     /// length the handle had seen without an extension recording it, and
     /// the next extension must go past it (§10.1).
     fn truncate_tail(&mut self) -> Result<()> {
-        if let Ok(l) = self.media.len_now() {
-            self.max_len = self.max_len.max(l);
-        }
+        // A failed stat skips the truncate: `torn_tail` stays set and the
+        // next append tries again, rather than shrink the file with a
+        // largest length that may be stale.
+        let l = self.media.len_now().map_err(io(&self.path, "stat"))?;
+        self.max_len = self.max_len.max(l);
         self.media
             .truncate(&self.faults, self.end)
             .map_err(io(&self.path, "truncate"))?;
@@ -1451,9 +1461,14 @@ impl LogWriter {
         };
         self.max_len = self.max_len.max(len0);
         if need > len0 {
-            // The record's own write moved the length.
+            // The record's own write moved the length. It may have moved it
+            // back to a length this handle left earlier (a failed short
+            // write that `truncate_tail` cut back), so a held punch is
+            // released only past every length the handle has had (§10.1).
+            if need > self.max_len {
+                self.punch_held = false;
+            }
             self.max_len = self.max_len.max(need);
-            self.punch_held = false;
         } else if !forced {
             return;
         }

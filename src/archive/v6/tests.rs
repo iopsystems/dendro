@@ -3110,8 +3110,8 @@ fn an_append_past_the_length_extends_to_the_next_chunk() {
     assert!(next < len && len < next + 4096, "{len} {next}");
 }
 
-// §10.5: the bound on the file's length past its log counts from the end
-// of the furthest record written, a failed append's included. A failed
+// §10.5: the bound on the file's length past its log counts from the
+// furthest byte of a record written, a failed append's included. A failed
 // append has already written its zeros when its sync fails, and the next
 // extension goes past that length, though the truncate after the failure
 // cut the file back to the log.
@@ -3208,6 +3208,116 @@ fn a_failed_short_writes_length_does_not_come_back() {
     w.commit(&[rows(1, 1, &[2])]).unwrap();
     let after = file_len(&path);
     assert!(after > crossed, "{crossed} {after}");
+}
+
+// §10.1: when the zeros fail, a record's own write can end at a length the
+// handle left earlier (here, one a failed short write reached before the
+// truncate cut it back). The writer punches nothing until the length
+// passes every length it has had.
+#[test]
+fn a_record_that_ends_at_a_length_left_earlier_does_not_release_a_punch() {
+    let dir = tempfile::tempdir().unwrap();
+    // A file that ends at its log (the zeros fail) with dead records for
+    // an index to punch: a source's labels, set again and again.
+    let setup = |path: &Path| {
+        let faults = Faults::none();
+        faults.set_len_salt(Some(4088));
+        faults.set_fail_allocate(true);
+        let mut w = one_stream(path, faults.clone());
+        for i in 0..16 {
+            w.commit::<Vec<u8>>(&[Op::SetLabels {
+                source_id: 1,
+                labels: BTreeMap::from([("host".into(), format!("{i}{}", "x".repeat(8192)))]),
+            }])
+            .unwrap();
+        }
+        w.write_index().unwrap();
+        (w, faults)
+    };
+    let more = || -> [Op<Vec<u8>>; 1] {
+        [Op::SetLabels {
+            source_id: 1,
+            labels: BTreeMap::from([("host".into(), format!("y{}", "y".repeat(8192)))]),
+        }]
+    };
+    // How far a commit and an index reach, from the same steps in another
+    // file.
+    let reach = {
+        let (mut w, _) = setup(&dir.path().join("probe.dendro"));
+        let e = w.end();
+        w.commit(&more()).unwrap();
+        w.write_index().unwrap();
+        w.end() - e
+    };
+    let path = archive_path(&dir);
+    let (mut w, faults) = setup(&path);
+    let end = w.end();
+    assert_eq!(file_len(&path), end, "the file ends at its log");
+    // A write that lands exactly as far as the commit and index will.
+    let left = end + reach;
+    faults.set(Some(Fault::Short {
+        at: faults.count() + 1,
+        short: usize::try_from(reach).unwrap(),
+    }));
+    w.commit(&[Op::WalRows {
+        source_id: 1,
+        rows: vec![WalRowOp {
+            stream_id: 1,
+            ts: 1,
+            wall_offset: 0,
+            row: vec![7u8; 1 << 20],
+        }],
+    }])
+    .unwrap_err();
+    faults.set(None);
+    assert_eq!(file_len(&path), end, "the failed append was truncated");
+    let before = w.space_report().unwrap().2.unwrap().punched_bytes;
+    w.commit(&more()).unwrap();
+    w.write_index().unwrap();
+    assert_eq!(w.end(), left, "the index ends where the short write did");
+    let after = w.space_report().unwrap().2.unwrap().punched_bytes;
+    let len = file_len(&path);
+    assert!(
+        after == before || len > left,
+        "punched {before} -> {after} at length {len}, a length left at {left}"
+    );
+    // The index's held punch grew the file past that length instead
+    // (§10.1, "A full volume"), and then punched.
+    assert!(
+        len > left && after > before,
+        "{before} {after} {len} {left}"
+    );
+}
+
+// §11.2: an in-memory archive models a short write as a file does: the
+// write lands its first bytes and fails, the cleanup cuts them, and the
+// log ends where it did.
+#[test]
+fn an_in_memory_short_write_fails_its_commit() {
+    let faults = Faults::none();
+    let mut w = LogWriter::create_in_memory("<m>", faults.clone()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    let end = w.end();
+    faults.set(Some(Fault::Short {
+        at: faults.count() + 1,
+        short: 100,
+    }));
+    w.commit(&[rows(1, 1, &[1, 2, 3])]).unwrap_err();
+    faults.set(None);
+    assert_eq!(w.end(), end);
+    w.commit(&[rows(1, 1, &[4])]).unwrap();
+    let end2 = w.end();
+    let bytes = w.into_memory().unwrap();
+    assert_eq!(bytes.len() as u64, end2);
+    assert_eq!(log::open(&bytes, "<m>").unwrap().end, end2);
 }
 
 // §10.1, §4.2 step 6: every `Index` moves the file's length after its bytes
