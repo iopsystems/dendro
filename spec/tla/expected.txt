@@ -3,10 +3,12 @@ main_asis                     NoCorrupt
 d16_asis                      NoCorrupt
 main_readers                  pass
 d16_readers                   pass
-main_faults                   pass
+main_faults                   NoCorrupt
 d16_faults                    pass
 main_crash                    pass
 d16_crash                     pass
+main_crash_markers            WriterReopens
+d16_crash_markers             WriterReopens
 d16_fullvolume                pass
 d16_fullvolume_faults         NoCorrupt
 d16_reopen                    pass
@@ -14,7 +16,7 @@ d16_close                     pass
 mut_nostep6_main              ViewsSound
 mut_nostep6_d16               ViewsSound
 mut_nopunchheld_fullvolume    NoCorrupt
-mut_nopunchheld_reopen        pass
+mut_nopunchheld_reopen        NoCorrupt
 mut_nonumbercheck_faults      pass
 mut_nonumbercheck_crash       pass
 rebase                        pass

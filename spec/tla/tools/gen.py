@@ -16,18 +16,29 @@ CONFIGS = {
                          FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
     "d16_readers": dict(Readers="{r1, r2}", Pub="{r2}", Markers=T,
                         FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
+    # main_faults stops at finding 4 (the length returns to a value a reader
+    # read), which on main needs only a failed sync.
     "main_faults": dict(Variant='"main"', SyncFail=T, TruncFail=T, Markers=T, Pub="{r1}",
                         FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
     # ExtendFail is off: with it on, finding 4 (the length returns to a value
     # a reader read) is the first counterexample.
     "d16_faults": dict(SyncFail=T, TruncFail=T, Markers=T, Pub="{r1}",
                        FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
-    "main_crash": dict(Variant='"main"', MaxCrash=1, MaxOpens=1, PowerLoss=T, Markers=T,
+    # Markers off: with them on, finding 5 (a power loss keeps the commit
+    # after a sync marker and loses the marker) is the first counterexample,
+    # in the *_crash_markers configs.
+    "main_crash": dict(Variant='"main"', MaxCrash=1, MaxOpens=1, PowerLoss=T,
                        Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T,
                        FixCapped=T),
-    "d16_crash": dict(MaxCrash=1, MaxOpens=1, PowerLoss=T, Markers=T, Pub="{r1}",
+    "d16_crash": dict(MaxCrash=1, MaxOpens=1, PowerLoss=T, Pub="{r1}",
                       Salts="{1, 2}", DistinctSalts=T, FixSecondIndex=T, FixNoIndexError=T,
                       FixCapped=T),
+    "main_crash_markers": dict(Variant='"main"', MaxCrash=1, MaxOpens=1, PowerLoss=T,
+                               Markers=T, Pub="{r1}", FixSecondIndex=T,
+                               FixNoIndexError=T, FixCapped=T),
+    "d16_crash_markers": dict(MaxCrash=1, MaxOpens=1, PowerLoss=T, Markers=T, Pub="{r1}",
+                              Salts="{1, 2}", DistinctSalts=T, FixSecondIndex=T,
+                              FixNoIndexError=T, FixCapped=T),
     # Finding 4: failed syncs on a full volume (about 40 minutes to the trace).
     "d16_fullvolume_faults": dict(SyncFail=T, TruncFail=T, ExtendFail=T, Markers=T,
                                   Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T,
