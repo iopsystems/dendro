@@ -2,6 +2,11 @@
 //! `Archive::is_successor_of` (FORMAT-v6.md §12.1): a consumer that reopens
 //! an archive at its path accepts a file a rebase wrote after the one it
 //! holds, and refuses a plain copy, another lineage and the file itself.
+//!
+//! The `rebased_from` and `file_uuid` checks are covered by the unit test
+//! `a_successor_is_a_later_rebase_of_the_same_lineage`, because no file
+//! dendro writes has the same lineage, generation >= 1 and no
+//! `rebased_from`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -151,4 +156,21 @@ fn a_chain_of_two_rebases_is_a_successor_of_the_original() {
     assert!(now.is_successor_of(&mid));
     // `rebased_from` names the file before the last rebase, not the original.
     assert_eq!(now.rebased_from(), Some(mid.file_uuid()));
+}
+
+#[test]
+fn a_held_handle_that_has_refreshed_reads_the_reopened_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    let mut db = create(&path);
+    let held = Archive::open(&path).unwrap();
+    let before = held.file_uuid();
+    db.rebase().unwrap();
+    // A read refreshes `held` onto the file at the path.
+    held.read_sources().unwrap();
+    let now = Archive::open(&path).unwrap();
+    assert_ne!(held.file_uuid(), before);
+    assert_eq!(held.file_uuid(), now.file_uuid());
+    // Same file: false, and a consumer keeps either handle.
+    assert!(!now.is_successor_of(&held));
 }
