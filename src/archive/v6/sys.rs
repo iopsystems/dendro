@@ -376,7 +376,6 @@ pub(crate) fn block_size(file: &File) -> u64 {
 /// commits; a crash fault stops it.
 pub(crate) fn write_zeros(file: &File, faults: &Faults, from: u64, to: u64) -> io::Result<()> {
     faults.check(FaultPoint::Allocate)?;
-    static ZEROS: [u8; 1 << 20] = [0; 1 << 20];
     let mut at = from;
     while at < to {
         let n = usize::try_from((to - at).min(ZEROS.len() as u64)).expect("at most 1 MiB");
@@ -384,6 +383,65 @@ pub(crate) fn write_zeros(file: &File, faults: &Faults, from: u64, to: u64) -> i
         at += n as u64;
     }
     Ok(())
+}
+
+/// Overwrite the allocated bytes from `from` to `to` with zeros, stepping
+/// over holes, which read as zeros already, and over bytes that are zeros.
+/// Writes over allocated bytes need no new block, so on a full volume they
+/// succeed where a write of new zeros or a change of length fails
+/// (FORMAT-v6.md §10.1). Bytes already zero are not written, because on a
+/// full APFS volume a sync after a write into a block before a hole failed
+/// with `ENOSPC`. Where the platform cannot find holes, every byte is read.
+pub(crate) fn zero_allocated(file: &File, faults: &Faults, from: u64, to: u64) -> io::Result<()> {
+    let mut at = from;
+    while at < to {
+        let d = data_from(file, at)?;
+        if d >= to {
+            break;
+        }
+        let h = hole_from(file, d).filter(|&h| h > d).unwrap_or(to).min(to);
+        let mut w = d;
+        let mut buf =
+            vec![0u8; usize::try_from((h - d).min(ZEROS.len() as u64)).expect("at most 1 MiB")];
+        while w < h {
+            let n = usize::try_from((h - w).min(ZEROS.len() as u64)).expect("at most 1 MiB");
+            if !read_is_zero(file, &mut buf[..n], w) {
+                write_at(file, faults, &ZEROS[..n], w)?;
+            }
+            w += n as u64;
+        }
+        at = h;
+    }
+    Ok(())
+}
+
+static ZEROS: [u8; 1 << 20] = [0; 1 << 20];
+
+/// Whether the `buf.len()` bytes at `offset` read as zeros; `false` when
+/// the read fails.
+fn read_is_zero(file: &File, buf: &mut [u8], offset: u64) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(file, buf, offset).is_ok()
+            && buf.iter().all(|&b| b == 0)
+    }
+    #[cfg(windows)]
+    {
+        let mut at = 0;
+        while at < buf.len() {
+            match std::os::windows::fs::FileExt::seek_read(file, &mut buf[at..], offset + at as u64)
+            {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => at += n,
+            }
+        }
+        buf.iter().all(|&b| b == 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, buf, offset);
+        false
+    }
 }
 
 /// Grow the file's length to `len` with `ftruncate`, which on Linux and

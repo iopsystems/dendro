@@ -1054,20 +1054,35 @@ impl LogWriter {
             }
             let len = w.media.len_now().map_err(io(path, "stat"))?;
             w.max_len = len;
-            let truncated = len > w.end;
+            let mut truncated = len > w.end;
             if truncated {
                 // Syncs after truncating. On a full APFS volume a shrinking
-                // `ftruncate` fails too (§10.1), and every open after a
-                // killed writer kept zeros truncates. Punch the whole
-                // blocks after the log and try again: no reader's log
-                // reaches past the end this open found, so no reader reads
-                // them. Only here: after a failed append, a reader may
-                // have taken the record past the end (§2.4).
+                // `ftruncate` fails too (§10.1), even within one block, and
+                // every open after a killed writer kept zeros truncates.
+                // Punch the whole blocks after the log and try again. If
+                // that fails too (no whole block after the log, or its
+                // blocks were holes already and the punch freed nothing),
+                // overwrite the allocated bytes after the log with zeros,
+                // which needs no new block, and keep the length. No
+                // reader's log reaches past the end this open found, so no
+                // reader reads those bytes. Only here: after a failed
+                // append, a reader may have taken the record past the end
+                // (§2.4).
                 if let Err(e) = w.truncate_tail() {
-                    if !w.punch_past_end() {
-                        return Err(e);
+                    if !(w.punch_past_end() && w.truncate_tail().is_ok()) {
+                        let Media::File(f) = &w.media else {
+                            return Err(e);
+                        };
+                        if sys::zero_allocated(f, &w.faults, w.end, len).is_err() {
+                            return Err(e);
+                        }
+                        w.media
+                            .sync(&w.faults, Durability::Commit)
+                            .map_err(io(path, "sync"))?;
+                        w.torn_tail = false;
+                        // The length did not move: punching waits for it.
+                        truncated = false;
                     }
-                    w.truncate_tail()?;
                 }
             } else {
                 // The previous writer may have been killed between a

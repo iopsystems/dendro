@@ -1003,8 +1003,9 @@ exclusive on the one byte at offset `0x7fff_ffff_ffff_fffe` (Windows; a lock
 beyond the end of the file blocks no reader's reads). Then, and only then,
 it checks that it locked the file now at the path, then truncates the file
 to the end of its log (removing the zeros a killed writer kept after it,
-§10.1, and any torn write; on a full volume it may first punch them, §10.1
-"A full volume") and writes. After truncating it syncs the file, rebuilds
+§10.1, and any torn write; on a full volume it may first punch them, or
+keep the length and overwrite them with zeros, §10.1 "A full volume") and
+writes. After truncating it syncs the file, rebuilds
 its liveness state (§10.2) from the catalog, and punches every whole block
 between the header's block and the newest index that holds no byte of a
 record the newest index names, by `ref` (the blob's record) or by record
@@ -1231,9 +1232,22 @@ zeros frees space only while they are allocated; once the bytes after the
 log are a hole and the volume is full again, punching waits until space is
 freed elsewhere.
 
-A writer's open truncates a killed writer's file to its log (§8.1). When
-that truncate fails, the writer punches the whole blocks after the log,
-which are not part of it, and truncates again.
+A writer's open truncates a killed writer's file to its log (§8.1). On a
+full APFS volume that shrink fails with `ENOSPC` even when it stays inside
+one block (measured on a 64 MiB disk image; a shrink across blocks fails on
+the same volume). When the truncate fails, the writer punches the whole
+blocks after the log, which are not part of it, and truncates again. When
+that fails too, because no whole block follows the log or its blocks were
+holes already and the punch freed nothing, the writer keeps the length and
+makes the bytes after the log read as zeros: it overwrites the allocated
+ones that are not zeros already, which needs no new block, and syncs. The
+file is then as a running writer leaves it, zeros after the log (§4.2
+step 2), and no reader's log reaches past the end the open found, so none
+of the overwritten bytes is in a reader's log (§2.4). The length did not
+move, so the open punches no dead record until a later index or crossing
+moves it. Bytes already zero are not written: on the same image, after a
+write into the block before a hole, the open's sync failed with
+`ENOSPC`.
 
 **Releasing preallocation.** At close, after the truncate, and at every
 writer open (§8.1), the writer releases blocks allocated past the end of

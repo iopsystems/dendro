@@ -3467,6 +3467,145 @@ fn an_open_on_a_full_volume_truncates_a_killed_writers_tail() {
     }
 }
 
+// §8.1, §10.1: on a full volume, a killed writer's file whose tail the
+// open can neither truncate nor free by a punch: a length past the log but
+// in no whole block after it, or whole blocks after the log that are holes
+// already (as a writer's full-volume fallback leaves them), so the punch
+// frees nothing. The open overwrites the allocated bytes after the log
+// with zeros (no block is needed) and keeps the length. Readers then find
+// the log's end, and so does the next open. The length did not move, so
+// the open punches none of the dead records the killed writer left.
+#[cfg(unix)]
+#[test]
+fn an_open_on_a_full_volume_keeps_a_tail_it_cannot_cut_as_zeros() {
+    use std::os::unix::fs::FileExt;
+    // `Some(n)`: the length is n bytes past the log. `None`: the killed
+    // writer's length, its whole blocks after the log punched.
+    for (past, extra) in [
+        (Past::Zeros, Some(8u64)),
+        (Past::PartOfNext, Some(8)),
+        (Past::PartOfNext, Some(120)),
+        (Past::Zeros, None),
+        (Past::PartOfNext, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = archive_path(&dir);
+        let mut w = one_stream(&path, Faults::none());
+        // Records that are dead once an index follows, left unpunched.
+        w.stop_punching();
+        for i in 0..16 {
+            w.commit::<Vec<u8>>(&[Op::SetLabels {
+                source_id: 1,
+                labels: BTreeMap::from([("host".into(), format!("{i}{}", "x".repeat(8192)))]),
+            }])
+            .unwrap();
+        }
+        w.write_index().unwrap();
+        for ts in 0..5 {
+            w.commit(&[rows(1, 1, &[ts])]).unwrap();
+        }
+        // The next record's first bytes, as a killed writer left them.
+        let next = {
+            let before = std::fs::read(&path).unwrap();
+            let end = w.end();
+            w.commit(&[rows(1, 1, &[99])]).unwrap();
+            let after = std::fs::read(&path).unwrap();
+            assert_eq!(before[..end as usize], after[..end as usize]);
+            (end, after[end as usize..w.end() as usize].to_vec())
+        };
+        let (end, rec) = next;
+        drop(w);
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let len = match extra {
+            Some(n) => {
+                // Cut to a length in no whole block past the log.
+                let len = end + n;
+                assert!(
+                    len / 4096 * 4096 <= end.div_ceil(4096) * 4096,
+                    "{end} {len}"
+                );
+                f.set_len(len).unwrap();
+                len
+            }
+            None => file_len(&path),
+        };
+        let tail = match past {
+            Past::PartOfNext => rec[..rec.len() - 8].to_vec(),
+            _ => vec![0; 8],
+        };
+        let n = tail.len().min((len - end) as usize);
+        f.write_all_at(&tail[..n], end).unwrap();
+        // The rest of the next record, which the killed writer had not
+        // written.
+        let rest = (rec.len() - n).min((len - end) as usize - n);
+        f.write_all_at(&vec![0; rest], end + n as u64).unwrap();
+        f.sync_all().unwrap();
+        if extra.is_none() {
+            let (lo, hi) = (end.div_ceil(4096) * 4096, len / 4096 * 4096);
+            assert!(hi > lo, "{end} {len}");
+            assert_eq!(
+                super::sys::punch(&f, &Faults::none(), lo, hi - lo),
+                super::sys::SpaceCall::Done
+            );
+            f.sync_all().unwrap();
+            assert!(
+                super::sys::data_from(&f, lo).unwrap() >= hi,
+                "{past:?}: the whole blocks after the log are holes"
+            );
+        }
+        drop(f);
+
+        let faults = Faults::none();
+        faults.set_volume_full(true);
+        let w = LogWriter::open(&path, faults.clone())
+            .unwrap_or_else(|e| panic!("{past:?} {extra:?}: open on a full volume: {e}"));
+        assert_eq!(w.end(), end, "{past:?} {extra:?}");
+        // Kept. On APFS the open's sync can allocate the first block after
+        // the log again (seen on macOS), and the extension's full-volume
+        // fallback then punches it and grows the file (§10.1): the length
+        // moves past, which also lets the open punch.
+        let kept = file_len(&path);
+        assert!(kept >= len, "{past:?} {extra:?}: {kept} {len}");
+        if extra.is_some() {
+            assert_eq!(kept, len, "{past:?} {extra:?}: the length is kept");
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            bytes[end as usize..].iter().all(|&b| b == 0),
+            "{past:?} {extra:?}: zeros after the log"
+        );
+        assert_eq!(
+            log::open_path(&path).unwrap().end,
+            end,
+            "{past:?} {extra:?}"
+        );
+        let st = w.space_report().unwrap().2.unwrap();
+        let punched = st.punched_bytes > 0;
+        if kept == len {
+            assert!(!punched, "{past:?} {extra:?}: {st:?}");
+        }
+        drop(w);
+        // Space again: the next open cuts the file to its log, and punches
+        // what the first did not.
+        let mut w = LogWriter::open(&path, Faults::none()).unwrap();
+        assert_eq!(w.end(), end, "{past:?} {extra:?}");
+        assert_eq!(file_len(&path), end, "{past:?} {extra:?}");
+        let st = w.space_report().unwrap().2.unwrap();
+        assert!(
+            punched || st.punched_bytes > 0,
+            "{past:?} {extra:?}: {st:?}"
+        );
+        w.commit(&[rows(1, 1, &[100])]).unwrap();
+        let end2 = w.end();
+        drop(w);
+        assert_eq!(
+            log::open_path(&path).unwrap().end,
+            end2,
+            "{past:?} {extra:?}"
+        );
+    }
+}
+
 // §8.1, §10.1: a writer's open that has dead records to punch, on a file
 // that ends at its log (so its truncate does not move the length), moves
 // the length before it punches.
