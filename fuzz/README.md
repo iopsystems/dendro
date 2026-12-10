@@ -14,7 +14,7 @@ target. A long local run of one target, from the repository root:
 
     cd fuzz
     cargo +nightly fuzz run mutate corpus/mutate seeds/mutate -- \
-        -max_len=256 -rss_limit_mb=2048 -malloc_limit_mb=2048 -timeout=10 \
+        -max_len=256 -rss_limit_mb=2048 -malloc_limit_mb=256 -timeout=10 \
         -max_total_time=1800
 
 Each target returns normally when the library returns `Ok` or one of the
@@ -23,7 +23,10 @@ errors a reader may give for a damaged or foreign file: `Corrupt`,
 `ReadV5Disabled`, or a `Message` that starts "failed to read". Any other
 error panics, as does a panic in the library. `-malloc_limit_mb` and
 `-rss_limit_mb` report an allocation sized from a length in the file that
-nothing bounded, and `-timeout` a loop that a count in the file drove.
+nothing bounded, and `-timeout` a loop that a count in the file drove. The
+allocation limit, 256 MiB, is below the largest blob length a record may
+give (`MAX_BLOB`, 10^9 bytes); at 2 GiB a read that allocated a blob's
+length before checking it against the file went unreported.
 
 The crate is built without `read-v5`, so a v4 or v5 image is refused with
 `ReadV5Disabled`: with it, those images go to SQLite's deserializer, which
