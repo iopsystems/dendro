@@ -135,7 +135,7 @@ worker count and from run to run: `zeros_asis` with 2 workers gave 12,858
 and 12,740 distinct states in two runs on the same spec. Only the counts
 of runs that pass are reproducible.
 
-The zeros rows were run on the spec at 8131b33, which models 4fb9615,
+The zeros rows were run on the spec at 967bebf, which models 4fb9615,
 except where marked †: those ran on the spec of the previous round, which
 modelled the zeros design at 8cbc678 (before the `max_len` rule), and were
 stopped before the state space was exhausted. The pre-zeros rows ran on the
@@ -213,7 +213,10 @@ finding 5 is a `WriterReopens` one. None was reproduced in Rust; each
 reachability verdict comes from reading the code. The candidate fixes named
 below are what the model's `Fix*` switches do, to look past the finding;
 they are not proposals checked against the rest of the code. Line numbers
-are at 4fb9615 unless they say ef65025.
+are at 4fb9615 unless they say ef65025. The two commits after it on main,
+7ea1fae and 13da9d3, change none of the code cited here; they move
+`Capped::len_now` in `io.rs` from line 108 to line 146, and leave the
+cited lines of `log.rs`, `writer.rs` and `store/mod.rs` where they are.
 
 ### 1. A reader reads an Index written into the zeros before the length moves (zeros), or written over a failed commit (pre-zeros)
 
@@ -458,7 +461,10 @@ Verdict: reachable on both designs after a power loss, when the marker
 ends at a writeback or sector boundary, or crosses a sector boundary so
 that the sector holding its first bytes is lost and the one holding its
 last bytes and C''s head survives. The project's simulation of this case
-found the same condition: the marker has to cross a 512-byte sector.
+found the same condition: the marker has to cross a 512-byte sector. The
+crash-replay entry (`2026-12-09-crash-replay.md`) measured that the marker
+and the next commit go out in one write, so its harness, which never
+tears a write inside one bio, cannot reach this state.
 
 No candidate fix is modelled. `prezeros_crash` and `zeros_crash` run with
 markers off to check the rest of the crash behaviour.
