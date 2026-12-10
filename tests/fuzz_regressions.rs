@@ -88,3 +88,23 @@ fn a_body_length_near_u64_max_is_an_invalid_record() {
     0x44, 0x00, 0xd2, 0x50, 0x52, 0x44, 0x4e, 0x44,
     ]);
 }
+
+/// A file whose index gives a document a zero-length body at an offset far
+/// past the end of the file. `Archive::open` returned the document with an
+/// empty body, because a read of no bytes from a file succeeds at any
+/// offset, while `Archive::open_bytes` reported `Corrupt`. Both now report
+/// `Corrupt`.
+#[test]
+fn an_empty_blob_past_the_end_reads_the_same_from_a_file_and_from_bytes() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fuzz/empty-document-body-past-the-end.dendro");
+    let bytes = std::fs::read(&path).unwrap();
+    check(&bytes);
+    let from_bytes = Archive::open_bytes(bytes).unwrap().documents("notes");
+    let from_file = Archive::open(&path).unwrap().documents("notes");
+    assert!(
+        matches!(from_bytes, Err(Error::Corrupt { .. })),
+        "{from_bytes:?}"
+    );
+    assert!(matches!(from_file, Err(Error::Corrupt { .. })), "{from_file:?}");
+}

@@ -3,3 +3,5 @@ corpus
 artifacts
 coverage
 logs
+seedcache
+runs

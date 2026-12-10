@@ -130,17 +130,17 @@ pub fn exercise_path(bytes: &[u8]) -> Option<Dump> {
 pub struct Seed {
     pub bytes: Vec<u8>,
     pub expected: Dump,
-    /// For a session with no eviction, prune or segment: the live rows and
-    /// caller rows it inserted, per `(source_id, stream)`, which a reader
-    /// must return exactly.
-    pub model: Option<Model>,
+    /// For a session with no eviction, prune or segment: the `Debug` of the
+    /// live rows and caller rows it inserted, keyed as in [`Dump`], which a
+    /// reader must return exactly.
+    pub model: BTreeMap<String, String>,
 }
 
 /// The rows a session inserted.
 #[derive(Default)]
-pub struct Model {
-    pub wal: BTreeMap<(i64, String), Vec<WalRow>>,
-    pub caller: BTreeMap<(i64, String), Vec<CallerRow>>,
+struct Model {
+    wal: BTreeMap<(i64, String), Vec<WalRow>>,
+    caller: BTreeMap<(i64, String), Vec<CallerRow>>,
 }
 
 /// A small deterministic generator, so that a seed number always builds the
@@ -176,7 +176,10 @@ fn meta(n: u64) -> SourceMeta {
 /// segments with and without indexes, caller rows, documents, evictions,
 /// prunes and rebases, chosen by `n`. The low bit of `n` chooses whether
 /// the session closes (its file ends in `Index`, `Closed`) or stops without
-/// closing. Cached: each seed is built once per process.
+/// closing. Cached: each seed is built once per process, and, with
+/// `DENDRO_FUZZ_SEED_CACHE` set to a directory, once per directory, so that
+/// the short-lived processes of libFuzzer's `-fork` mode do not each build
+/// them again.
 pub fn seed(n: u8) -> &'static Seed {
     static CACHE: OnceLock<Mutex<BTreeMap<u8, &'static Seed>>> = OnceLock::new();
     let n = n % SEEDS;
@@ -184,9 +187,77 @@ pub fn seed(n: u8) -> &'static Seed {
     if let Some(s) = cache.lock().unwrap().get(&n) {
         return s;
     }
-    let s: &'static Seed = Box::leak(Box::new(build_seed(n)));
+    let s: &'static Seed = Box::leak(Box::new(cached_seed(n)));
     cache.lock().unwrap().insert(n, s);
     s
+}
+
+fn cached_seed(n: u8) -> Seed {
+    let Some(dir) = std::env::var_os("DENDRO_FUZZ_SEED_CACHE") else {
+        return build_seed(n);
+    };
+    let path = std::path::Path::new(&dir).join(format!("seed-{n:02}"));
+    if let Ok(b) = std::fs::read(&path) {
+        if let Some(s) = decode_seed(&b) {
+            return s;
+        }
+    }
+    let s = build_seed(n);
+    // Written aside and renamed, so a concurrent reader sees all or none.
+    let tmp = path.with_extension(format!("{}", std::process::id()));
+    std::fs::write(&tmp, encode_seed(&s)).expect("write seed cache");
+    std::fs::rename(&tmp, &path).expect("rename seed cache");
+    s
+}
+
+fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+fn get_bytes<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let n = u64::from_le_bytes(b.get(..8)?.try_into().ok()?) as usize;
+    let v = b.get(8..8 + n)?;
+    *b = &b[8 + n..];
+    Some(v)
+}
+
+fn encode_seed(s: &Seed) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_bytes(&mut out, &s.bytes);
+    for map in [
+        &s.expected,
+        &s.model.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect(),
+    ] {
+        out.extend_from_slice(&(map.len() as u64).to_le_bytes());
+        for (k, v) in map {
+            put_bytes(&mut out, k.as_bytes());
+            out.push(u8::from(v.is_some()));
+            put_bytes(&mut out, v.as_deref().unwrap_or("").as_bytes());
+        }
+    }
+    out
+}
+
+fn decode_seed(mut b: &[u8]) -> Option<Seed> {
+    let bytes = get_bytes(&mut b)?.to_vec();
+    let mut maps = Vec::new();
+    for _ in 0..2 {
+        let n = u64::from_le_bytes(b.get(..8)?.try_into().ok()?);
+        b = &b[8..];
+        let mut map = Dump::new();
+        for _ in 0..n {
+            let k = String::from_utf8(get_bytes(&mut b)?.to_vec()).ok()?;
+            let has = *b.first()? == 1;
+            b = &b[1..];
+            let v = String::from_utf8(get_bytes(&mut b)?.to_vec()).ok()?;
+            map.insert(k, has.then_some(v));
+        }
+        maps.push(map);
+    }
+    let model = maps.pop()?.into_iter().map(|(k, v)| (k, v.unwrap_or_default())).collect();
+    let expected = maps.pop()?;
+    Some(Seed { bytes, expected, model })
 }
 
 fn build_seed(n: u8) -> Seed {
@@ -303,10 +374,19 @@ fn build_seed(n: u8) -> Seed {
         drop(db);
         b
     };
+    let mut keyed = BTreeMap::new();
+    if modelled {
+        for ((id, stream), rows) in &model.wal {
+            keyed.insert(format!("{id}/s/{stream}/wal"), format!("{rows:?}"));
+        }
+        for ((id, stream), rows) in &model.caller {
+            keyed.insert(format!("{id}/c/{stream}"), format!("{rows:?}"));
+        }
+    }
     Seed {
         bytes,
         expected,
-        model: modelled.then_some(model),
+        model: keyed,
     }
 }
 
@@ -314,23 +394,8 @@ fn build_seed(n: u8) -> Seed {
 /// wrote.
 pub fn check_seed(s: &Seed, got: &Dump) {
     assert_eq!(&s.expected, got, "a valid file did not read back as written");
-    if let Some(m) = &s.model {
-        for ((id, stream), rows) in &m.wal {
-            let key = format!("{id}/s/{stream}/wal");
-            assert_eq!(
-                got.get(&key).cloned().flatten(),
-                Some(format!("{rows:?}")),
-                "live rows of {key}"
-            );
-        }
-        for ((id, stream), rows) in &m.caller {
-            let key = format!("{id}/c/{stream}");
-            assert_eq!(
-                got.get(&key).cloned().flatten(),
-                Some(format!("{rows:?}")),
-                "caller rows of {key}"
-            );
-        }
+    for (key, rows) in &s.model {
+        assert_eq!(got.get(key).cloned().flatten().as_ref(), Some(rows), "rows of {key}");
     }
 }
 
@@ -416,6 +481,10 @@ pub fn mutated(seed: &Seed, rest: &[u8]) -> Vec<u8> {
     mutate(&mut file, ops);
     if flags & 1 == 1 {
         reframe(&mut file);
+    }
+    // To reproduce a finding outside the fuzzer: the file the input made.
+    if let Some(p) = std::env::var_os("DENDRO_FUZZ_WRITE_FILE") {
+        std::fs::write(p, &file).expect("write mutated file");
     }
     file
 }

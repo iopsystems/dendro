@@ -75,6 +75,11 @@ prerelease, but does not publish to crates.io.
   `Archive::open`, `Archive::open_bytes` and `ArchiveMut::open`. Such a
   record is now invalid, as any record that runs past the end of the file
   is. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
+- A damaged version 6 file whose catalog places a zero-length blob (a
+  live row, caller row, segment index or document body) past the end of
+  the file read as an empty value through `Archive::open` and as
+  `Error::Corrupt` through `Archive::open_bytes`. Both now return
+  `Error::Corrupt`. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
 
 ## [0.9.0-alpha.2] - 2026-12-09
 

@@ -61,38 +61,52 @@ impl ReadAt for File {
         super::sys::block_size(self)
     }
 
-    #[cfg(unix)]
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
-        std::os::unix::fs::FileExt::read_exact_at(self, buf, offset)
-    }
-
-    #[cfg(windows)]
-    fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
-        use std::os::windows::fs::FileExt;
-        while !buf.is_empty() {
-            match self.seek_read(buf, offset) {
-                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                Ok(n) => {
-                    buf = &mut buf[n..];
-                    offset += n as u64;
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
+        // std returns `Ok` for an empty read at any offset. The trait's
+        // contract, which the slice's read keeps, fails one that starts
+        // past the end.
+        if buf.is_empty() {
+            return if offset <= self.len_now()? {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            };
         }
-        Ok(())
+        file_read_exact_at(self, buf, offset)
     }
+}
 
-    // wasm32 and other targets without positioned reads. `&File` implements
-    // `Read` and `Seek`, so this needs no `&mut`; nothing on these targets
-    // shares the descriptor between threads.
-    #[cfg(not(any(unix, windows)))]
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut f = self;
-        f.seek(SeekFrom::Start(offset))?;
-        f.read_exact(buf)
+#[cfg(unix)]
+fn file_read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn file_read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
+    Ok(())
+}
+
+// wasm32 and other targets without positioned reads. `&File` implements
+// `Read` and `Seek`, so this needs no `&mut`; nothing on these targets
+// shares the descriptor between threads.
+#[cfg(not(any(unix, windows)))]
+fn file_read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = file;
+    f.seek(SeekFrom::Start(offset))?;
+    f.read_exact(buf)
 }
 
 /// A source read only up to `end`: `len_now` is at most `end`, and a read
@@ -135,5 +149,20 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         bytes[..].read_exact_at(&mut buf, 1).unwrap();
         assert_eq!(buf, [2, 3]);
+    }
+
+    // An empty read past the end fails on a file as it does on a slice, so
+    // a zero-length blob the catalog places past the end of the log reads
+    // the same through `Archive::open` and `Archive::open_bytes`.
+    #[test]
+    fn an_empty_read_past_the_end_is_unexpected_eof_on_a_file_and_a_slice() {
+        let bytes = vec![1u8, 2, 3];
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        for r in [&bytes as &dyn ReadAt, &file] {
+            r.read_exact_at(&mut [], 3).unwrap();
+            let err = r.read_exact_at(&mut [], 4).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        }
     }
 }
