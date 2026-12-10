@@ -433,9 +433,44 @@ pub fn run_seed(cfg: &Config, seed: u64) -> Result<Report, Failure> {
     run(cfg, Box::new(Seeded::new(seed)), seed)
 }
 
-/// Run one simulation with choices from `bytes`, as a fuzzer supplies.
-pub fn run_bytes(cfg: &Config, bytes: &[u8]) -> Result<Report, Failure> {
-    run(cfg, Box::new(Bytes::new(bytes.to_vec())), 0)
+/// The fuzz target's run: the first byte of `data` picks the crash mode
+/// (its value mod 3) and the punch-heavy workload (bit 3); every later byte
+/// is a choice of the scheduler, the workload, the faults and the crash
+/// images. Crash images keep each file's writes in call order and a
+/// `Corrupt` does not fail the run, so that the open findings in the
+/// journal entry (`docs/journal/2026-12-09-deterministic-io-simulation.md`,
+/// findings 1, 3, 4 and 6) do not stop the fuzzer.
+pub fn run_fuzz(data: &[u8]) -> Result<Report, Failure> {
+    let Some((&head, rest)) = data.split_first() else {
+        return Ok(Report::default());
+    };
+    let mode = match head % 3 {
+        0 => CrashMode::Adversarial,
+        1 => CrashMode::Ext4Ordered,
+        _ => CrashMode::Xfs,
+    };
+    let mut cfg = Config::random(mode);
+    if head & 0x08 != 0 {
+        cfg.mix = Mix::Punch;
+    }
+    cfg.in_order = true;
+    cfg.strict = false;
+    cfg.writer_ops = 24;
+    cfg.reader_ops = 30;
+    cfg.max_segment = 1 << 20;
+    // Rates a two-byte draw can reach; past the input every draw is false.
+    cfg.rates = Rates {
+        switch: 0.3,
+        crash: 0.01,
+        kill: 0.01,
+        eio: 0.01,
+        read_eio: 0.001,
+        short: 0.01,
+        split: 0.1,
+        max_crashes: 2,
+        max_preemptions: None,
+    };
+    run(&cfg, Box::new(Bytes::new(rest.to_vec())), 0)
 }
 
 /// Run one simulation.

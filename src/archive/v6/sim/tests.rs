@@ -2,7 +2,7 @@
 //! exhaustive small case, and determinism.
 
 use super::fs::CrashMode;
-use super::harness::{exhaustive, replay, run_seed, Config, ROp, WOp};
+use super::harness::{exhaustive, replay, run_fuzz, run_seed, Config, ROp, WOp};
 use super::sched::Rates;
 
 /// The bounded run's workload: smaller than the long run's, so a debug
@@ -115,6 +115,33 @@ fn exhaustive_power_losses() {
     });
     let runs = run_exhaustive(&cfg, 5_000);
     eprintln!("exhaustive power losses: {runs} runs");
+}
+
+/// The fuzz target's run on a few inputs: one per crash mode, with and
+/// without the punch-heavy workload.
+#[test]
+fn fuzz_inputs_run() {
+    for head in [0u8, 1, 2, 8] {
+        let mut data = vec![head];
+        let mut x = 0x2545_f491_4f6c_dd1d_u64 ^ u64::from(head);
+        for _ in 0..4096 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            data.push(x as u8);
+        }
+        if let Err(f) = run_fuzz(&data) {
+            panic!("fuzz input with head {head} failed:\n{f}");
+        }
+    }
+}
+
+#[test]
+fn only_paths_under_the_root_directory_are_simulated() {
+    use std::path::Path;
+    assert!(super::fs::is_sim(Path::new("/dendro-sim/1/a.dendro")));
+    assert!(!super::fs::is_sim(Path::new("/dendro-simple/a.dendro")));
+    assert!(!super::fs::is_sim(Path::new("/dendro-sim")));
 }
 
 #[test]

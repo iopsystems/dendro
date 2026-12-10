@@ -4,7 +4,10 @@
 (`src/archive/v6/sim/`), with every choice read from the fuzz input
 instead of a seed. The journal entry
 `docs/journal/2026-12-09-deterministic-io-simulation.md` describes what
-it simulates and checks.
+it simulates and checks. The target (`dendro::sim::run_fuzz`) keeps
+crash images in call order and does not fail an input on `Corrupt`, so
+the open findings 1, 3, 4 and 6 in that entry do not stop it; the other
+invariants still fail an input.
 
 ```sh
 cargo install cargo-fuzz

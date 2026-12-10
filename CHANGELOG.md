@@ -44,6 +44,16 @@ prerelease, but does not publish to crates.io.
 
 ## [Unreleased]
 
+### Added
+
+- Behind `test-support`: `sim`, a simulated filesystem under the v6
+  reader's and writer's file calls and a deterministic harness that runs
+  one writer and several readers on it, interleaved at every file call,
+  with process kills, power losses, I/O errors, short writes and full
+  volumes chosen by a seed or by fuzz input, and checks each read and
+  crash image against a model. A build without `test-support` makes the
+  same file calls as before.
+
 ### Changed
 
 - A writing handle on a v6 file keeps the file longer than its log: it writes

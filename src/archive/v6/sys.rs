@@ -8,11 +8,14 @@ use std::path::Path;
 
 use super::fault::{injected, Allow, FaultPoint, Faults};
 
-/// An open file the log layer reads and writes. Without `test-support` it
-/// is `std::fs::File` and every call below is the platform call. With it,
-/// a file may also be one on the simulated filesystem of
-/// `super::sim::fs`, and each call that reaches the file or a path
-/// dispatches to it: the fault hook above still runs first.
+/// An open file the log layer reads and writes. In a build with neither
+/// `test-support` nor `cfg(test)` (a release build, or any build a
+/// dependent makes) it is `std::fs::File` and every call below is the
+/// platform call. With either, a file may also be one on the simulated
+/// filesystem of `super::sim::fs`, and each call that reaches the file or
+/// a path dispatches to it: the fault hook above still runs first. So the
+/// crate's own unit tests (`cargo test`, with or without `test-support`)
+/// run through the enum.
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) type Handle = File;
 
@@ -52,6 +55,7 @@ pub(crate) fn os_ref(h: &Handle) -> &File {
 /// The platform file of a handle that is one.
 #[cfg(not(any(test, feature = "test-support")))]
 #[cfg_attr(not(feature = "read-v5"), allow(dead_code))]
+#[cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(dead_code))]
 pub(crate) fn os_ref(h: &Handle) -> &File {
     h
 }
@@ -69,6 +73,7 @@ pub(crate) fn into_os(h: Handle) -> File {
 /// [`os_ref`], by value.
 #[cfg(not(any(test, feature = "test-support")))]
 #[cfg_attr(not(feature = "read-v5"), allow(dead_code))]
+#[cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(dead_code))]
 pub(crate) fn into_os(h: Handle) -> File {
     h
 }
@@ -173,6 +178,7 @@ pub(crate) fn try_clone(file: &Handle) -> io::Result<Handle> {
 }
 
 /// Read up to `buf.len()` bytes at `offset`; how many were read.
+#[cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(dead_code))]
 pub(crate) fn read_at(file: &Handle, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     let f = os_file!(file, |s| s.read_at(buf, offset));
     #[cfg(unix)]

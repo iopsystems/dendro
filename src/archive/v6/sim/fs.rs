@@ -401,7 +401,9 @@ pub(crate) fn lookup(path: &Path) -> Option<(Arc<SimFs>, String)> {
 
 /// Whether `path` names a simulated file.
 pub(crate) fn is_sim(path: &Path) -> bool {
-    path.to_str().is_some_and(|s| s.starts_with(ROOT))
+    path.to_str()
+        .and_then(|s| s.strip_prefix(ROOT))
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 impl SimFs {
@@ -429,7 +431,11 @@ impl SimFs {
                 settled_writers: BTreeSet::new(),
             }),
         });
-        registry().insert(id, Arc::downgrade(&fs));
+        let mut reg = registry();
+        // Drop the entries of filesystems no run holds any more.
+        reg.retain(|_, w| w.strong_count() > 0);
+        reg.insert(id, Arc::downgrade(&fs));
+        drop(reg);
         fs
     }
 
