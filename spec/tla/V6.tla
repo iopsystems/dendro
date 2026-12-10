@@ -406,13 +406,19 @@ CloseRecord ==
 (* handle.                                                                  *)
 FailPc == IF wop \in {"cindex", "closed"} THEN "down" ELSE "idle"
 
-(* writer.rs truncate_tail before an append: truncate, then sync. *)
+(* writer.rs truncate_tail: stat, record the length in max_len, truncate, *)
+(* sync.  A failed stat skips the rest and leaves max_len.                 *)
+TailMax == IF Extends THEN Max(wmax, len) ELSE wmax
+
+(* truncate_tail before an append. *)
 Trunc ==
     /\ wpc = "trunc"
     /\ \/ /\ TruncFail
           /\ wpc' = FailPc
+          /\ wmax' \in {wmax, TailMax}
           /\ UNCHANGED <<fileVars, syncedIds, wtorn, wlen0>>
        \/ /\ cells' = Cut(cells, wend) /\ len' = wend
+          /\ wmax' = TailMax
           /\ \/ /\ dcells' = cells' /\ dlen' = wend
                 /\ syncedIds' = syncedIds \cup IdsIn(cells')
                 /\ wtorn' = FALSE /\ wpc' = "write" /\ wlen0' = wend
@@ -420,7 +426,7 @@ Trunc ==
                 /\ UNCHANGED <<dcells, dlen, syncedIds, wtorn, wlen0>>
                 /\ wpc' = FailPc
     /\ UNCHANGED <<rec, nextId, wop, wcur, wpos, wat, wend, wnum, widx, wdidx, wdidxId,
-                   wcat, wknown, wheld, wmax, wsalt, wlastSalt, wmark, wclosedAt,
+                   wcat, wknown, wheld, wsalt, wlastSalt, wmark, wclosedAt,
                    widxEnds, gVars>>
     /\ UnchangedReaders
     /\ Observe
@@ -447,7 +453,9 @@ Write ==
     /\ UnchangedReaders
     /\ Observe
 
-(* zeros extend_past, after the record's write and before its sync. *)
+(* zeros extend_past, after the record's write and before its sync.     *)
+(* A record that crossed the length releases punch_held only when it ends *)
+(* past every length the handle has had (max_len, writer.rs:1468).       *)
 Ext ==
     /\ wpc = "ext"
     /\ LET need == wat + rec[wcur].len
@@ -456,7 +464,7 @@ Ext ==
            m1 == Max(wmax, wlen0)
            m2 == IF crossed THEN Max(m1, need) ELSE m1
            target == Max(RoundUp(need) + wsalt, m2 + 1)
-           held0 == IF crossed THEN FALSE ELSE wheld
+           held0 == IF crossed /\ need > m1 THEN FALSE ELSE wheld
        IN IF ~crossed /\ ~forced
           THEN /\ UNCHANGED <<len, wmax, wheld>>
                /\ cells' = cells
@@ -511,8 +519,10 @@ SyncFailed ==
     /\ unsure' = unsure \cup (IF wop = "commit" THEN {wcur} \cup rec[wcur].kills ELSE {})
     /\ \/ /\ TruncFail
           /\ wtorn' = TRUE
+          /\ wmax' \in {wmax, TailMax}
           /\ UNCHANGED <<cells, len, dcells, dlen, syncedIds>>
        \/ /\ cells' = Cut(cells, wat) /\ len' = wat
+          /\ wmax' = TailMax
           /\ \/ /\ dcells' = cells' /\ dlen' = wat
                 /\ syncedIds' = syncedIds \cup IdsIn(cells')
                 /\ wtorn' = FALSE
@@ -520,7 +530,7 @@ SyncFailed ==
                 /\ wtorn' = TRUE
     /\ wpc' = FailPc
     /\ UNCHANGED <<rec, nextId, wop, wcur, wpos, wat, wlen0, wend, wnum, widx, wdidx,
-                   wdidxId, wcat, wknown, wheld, wmax, wsalt, wlastSalt, wmark, wclosedAt,
+                   wdidxId, wcat, wknown, wheld, wsalt, wlastSalt, wmark, wclosedAt,
                    widxEnds, expect, refused, durBad, punchBad, crashes, opens>>
     /\ UnchangedReaders
     /\ Observe
