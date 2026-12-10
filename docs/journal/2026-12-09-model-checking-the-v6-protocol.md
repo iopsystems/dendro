@@ -81,9 +81,40 @@ archive's state, copies 1 segment per step, and runs 2 rebases.
 ## Results
 
 Run on a 16-core, 128 GB macOS machine with TLC 2026.12.06 from
-`tla2tools.jar` 1.8.0, `-workers` as given, several runs at once.
+`tla2tools.jar` 1.8.0, with 2 to 4 workers per run and several runs at
+once, so the times are for that load, not for one run alone. "States" is
+distinct states. A counterexample's length is the number of states in its
+trace. Runs marked * used the spec before `FixLenRepeat` was added; with
+the switch off the spec behaves the same, but it now keeps one more
+boolean per reader, so its state counts would differ a little.
 
-RESULTS_TABLE
+| config | result | states | time |
+|---|---|---|---|
+| `main_asis` | `NoCorrupt`, finding 2, 25 states | 670,010 | 1 min 54 s |
+| `d16_asis` | `NoCorrupt`, finding 1, 17 states | 11,871 | 1 s |
+| `main_readers` | MAINREADERS | | |
+| `d16_readers` | D16READERS | | |
+| `main_faults` | MAINFAULTS | | |
+| `d16_faults` | `NoCorrupt`, finding 6, 34 states | 16,848,967 | 1 h 13 min |
+| `main_crash` | MAINCRASH | | |
+| `d16_crash` | D16CRASH | | |
+| `main_crash_markers` | `WriterReopens`, finding 5, 10 states | 2,555 | 1 s |
+| `d16_crash_markers` | `WriterReopens`, finding 5, 11 states | 7,720 | 3 s |
+| `d16_fullvolume` | not run with `FixLenRepeat` | | |
+| `d16_fullvolume_faults`* | `NoCorrupt`, finding 4 (b), 22 states | 15,569,701 | 37 min 54 s |
+| `d16_reopen` | D16REOPEN | | |
+| `d16_close` | D16CLOSE | | |
+| `f4_main_faults` | `NoCorrupt`, finding 4 (a), 19 states | 1,488,945 | 3 min 17 s |
+| `f4_d16_faults`* | `ViewsSound`, finding 4 (c), 26 states | 3,751,320 | 8 min 53 s |
+| `f4_d16_reopen`* | `NoCorrupt`, finding 4 (d), 24 states | 2,777,908 | 29 min 7 s |
+| `f4_d16_close`* | `NoCorrupt`, finding 4 (e), 29 states | 6,391,991 | 33 min 37 s |
+| `main_live` | pass | 58,230 | 1 min 0 s |
+| `d16_live` | pass | 122,509 | 1 min 59 s |
+| `rebase` | pass | 3,469,247 | 2 min 39 s |
+
+The smoke configs used while building the model (one reader, no faults,
+the `asis` bounds, with the fixes for findings 1 and 2 on) passed: main
+2,300,575 states in 1 min 52 s, d16 2,235,697 states in 1 min 48 s.
 
 ## Findings against the design
 
@@ -346,15 +377,15 @@ Each mutation removes one mechanism and must give a counterexample.
 
 | mutation | config | result |
 |---|---|---|
-| no step-6 restart, main | `mut_nostep6_main` | `ViewsSound` violated, 18 states (`traces/mut-nostep6-main.txt`): the open takes a view that ends before a commit written past L whose sync returned. |
-| no step-6 restart, d16 | `mut_nostep6_d16` | `ViewsSound` violated, 21 states, found in 9 s (`traces/mut-nostep6-d16.txt`). |
-| no `punch_held` | `mut_nopunchheld_fullvolume` | `NoCorrupt` violated, 22 states, 629,242 distinct states, 2 min 41 s (`traces/mut-nopunchheld-fullvolume.txt`): the zero write after an Index fails, the length stays, the writer punches the records before the Index, and a reader whose length predates the punch gets "no record after the header leads back to an index" with the length unchanged. |
+| no step-6 restart, main | `mut_nostep6_main` | `ViewsSound` violated, 18 states, 59,727 states, 5 s (`traces/mut-nostep6-main.txt`): the open takes a view that ends before a commit written past L whose sync returned. |
+| no step-6 restart, d16 | `mut_nostep6_d16` | `ViewsSound` violated, 21 states, 69,310 states, 7 s (`traces/mut-nostep6-d16.txt`). |
+| no `punch_held` | `mut_nopunchheld_fullvolume` | `NoCorrupt` violated, 22 states, 704,067 states, 1 min 27 s (`traces/mut-nopunchheld-fullvolume.txt`): the zero write after an Index fails, the length stays, the writer punches the records before the Index, and a reader whose length predates the punch gets "no record after the header leads back to an index" with the length unchanged. |
 | no `punch_held` | the d16 smoke bounds, no faults | no counterexample, the same 2,235,697 distinct states as the base. In `append_moving` the zeros after an Index are written before its sync and the punch runs after the sync, so the length has always moved before the punch; `punch_held` binds only when the extension fails or at a writer open. |
-| no `punch_held` | `mut_nopunchheld_reopen` | `NoCorrupt` violated, 23 states, 2,079,311 distinct states, 24 min 21 s (`traces/mut-nopunchheld-reopen.txt`): the writer writes an Index into the zeros and is killed before `extend_past`; the next writer's open finds the Index as the end of the log with nothing to truncate, and punches the records before it at once; a reader whose length was read before the kill gets "no record after the header leads back to an index" with the length unchanged. The code sets `punch_held` at this open (`writer.rs:1104` at 8cbc678). |
+| no `punch_held` | `mut_nopunchheld_reopen`* | `NoCorrupt` violated, 23 states, 2,079,311 states, 24 min 21 s (`traces/mut-nopunchheld-reopen.txt`): the writer writes an Index into the zeros and is killed before `extend_past`; the next writer's open finds the Index as the end of the log with nothing to truncate, and punches the records before it at once; a reader whose length was read before the kill gets "no record after the header leads back to an index" with the length unchanged. The code sets `punch_held` at this open (`writer.rs:1104` at 8cbc678). |
 | no number check in `written_after` | the d16 smoke bounds | no counterexample, 2,235,697 distinct states. |
 | no number check in `written_after` | `mut_nonumbercheck_faults`, `mut_nonumbercheck_crash` | MUTNUMBER |
-| rebase: a step does not drop copies the archive no longer holds | `rebase_mut_nodrop` | `NeverAbandoned` violated, 6 states, under 1 s: a segment is copied, retention drops it, `finish` compares and fails. |
-| rebase: a step keeps a copy while its seq is held, whatever its data | `rebase_mut_keyonly` | `NeverAbandoned` violated, 7 states, under 1 s: a segment is copied, retention drops it, a new seal takes the same seq, and the copy keeps the old data. |
+| rebase: a step does not drop copies the archive no longer holds | `rebase_mut_nodrop` | `NeverAbandoned` violated, 6 states, 1,027 states, under 1 s: a segment is copied, retention drops it, `finish` compares and fails. |
+| rebase: a step keeps a copy while its seq is held, whatever its data | `rebase_mut_keyonly` | `NeverAbandoned` violated, 7 states, 2,425 states, 1 s: a segment is copied, retention drops it, a new seal takes the same seq, and the copy keeps the old data. |
 
 The number check in `written_after` exists for a whole record at E with a
 number other than the next one: record-shaped bytes inside a blob, or a
@@ -396,8 +427,8 @@ says the model cannot reach the case, not that the check is unneeded.
   the new full-volume open path is not modelled.
 - Liveness is checked only at smaller bounds (`main_live`, `d16_live`:
   N = 8, MaxId = 4, MaxOps = 2, failed syncs, and on d16 a full volume),
-  and only as `OpsEnd` and `CloseEnds`. Both pass: main 54,582 distinct
-  states in 3 min 50 s, d16 114,987 in 7 min 34 s, one worker each. As a
+  and only as `OpsEnd` and `CloseEnds`. Both pass (the results table has
+  the counts). As a
   check that `OpsEnd` can fail, `main_live` under `Spec` without fairness
   violates it within 5 s. "Punching resumes after an Index once the length
   moves" is not stated as a temporal property: in the model and in
