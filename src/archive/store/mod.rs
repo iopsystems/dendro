@@ -1230,6 +1230,57 @@ impl Archive {
         self.state.borrow().header().file_uuid
     }
 
+    /// The `Header` record's `generation`: 0 at create and at conversion,
+    /// and the replaced file's generation plus one for a file a rebase
+    /// writes (FORMAT-v6.md §10.6). A plain copy keeps the generation of
+    /// the file it copied.
+    ///
+    /// An archive opened from a v4 or v5 file (the converted copy) has
+    /// generation 0, as the converted file is new. So does one opened with
+    /// [`open_bytes`](Self::open_bytes) from a v4 or v5 image. An image of
+    /// a v6 file reports that file's own generation.
+    pub fn generation(&self) -> u64 {
+        self.state.borrow().header().generation
+    }
+
+    /// The `Header` record's `rebased_from`: the `file_uuid` of the file a
+    /// rebase replaced, or `None` for a file no rebase wrote. A consumer
+    /// can log it with [`generation`](Self::generation) to say why
+    /// [`is_successor_of`](Self::is_successor_of) refused a file.
+    ///
+    /// It is `None` for an archive opened from a v4 or v5 file or image
+    /// (the converted copy), which no rebase wrote. An image of a v6 file
+    /// reports that file's own value.
+    pub fn rebased_from(&self) -> Option<[u8; 16]> {
+        self.state.borrow().header().rebased_from
+    }
+
+    /// Whether this archive's file is one a rebase wrote after `held`'s
+    /// (FORMAT-v6.md §12.1), by the rule [`refresh`](Self::refresh) applies
+    /// to the file a path names. A consumer that reopens an archive by
+    /// path and holds the previous handle as `held` accepts the new handle
+    /// only when this is true.
+    ///
+    /// The file has the same [`lineage_uuid`](Self::lineage_uuid), another
+    /// [`file_uuid`](Self::file_uuid), a [`rebased_from`](Self::rebased_from),
+    /// and a larger [`generation`](Self::generation). Each rebase writes
+    /// the replaced file's generation plus one, so a chain of rebases the
+    /// holder missed is followed whatever the wall clock did. A file is not
+    /// a successor of itself, and a plain copy of `held` renamed over the
+    /// path is not one, since it has the same generation.
+    ///
+    /// The limit: a restored copy older than `held` is refused while its
+    /// generation is at most `held`'s. Each rebase of the restored copy
+    /// raises its generation by one, and once it is larger than `held`'s
+    /// the copy is accepted, though its history may lack commits `held`
+    /// already returned.
+    ///
+    /// For an archive opened from a v4 or v5 file or image, either side
+    /// has generation 0 and no `rebased_from`, so this is false.
+    pub fn is_successor_of(&self, held: &Archive) -> bool {
+        is_successor(held.state.borrow().header(), self.state.borrow().header())
+    }
+
     /// The archive's format version: 6.
     pub fn schema_version(&self) -> Result<i64> {
         Ok(i64::from(self.state.borrow().header().format_version))

@@ -44,6 +44,16 @@ prerelease, but does not publish to crates.io.
 
 ## [Unreleased]
 
+### Added
+
+- `Archive::is_successor_of(&held)` says whether an archive's file is one a
+  rebase wrote after the file `held` reads, by the rule `refresh` applies
+  (FORMAT-v6.md §12.1): the same lineage, another file, a `rebased_from`
+  and a larger generation. A consumer that reopens an archive by path can
+  use it to refuse a renamed plain copy, which comparing `file_uuid` alone
+  accepts once the copy has been rebased. `Archive::generation()` and
+  `Archive::rebased_from()` return the header fields it compares.
+
 ### Changed
 
 - A writing handle on a v6 file keeps the file longer than its log: it writes
