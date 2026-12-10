@@ -1,7 +1,8 @@
 ------------------------------ MODULE Rebase ------------------------------
 (***************************************************************************)
 (* The rebase of FORMAT-v6.md §10.6, with the incremental steps of         *)
-(* the rebase branch (src/archive/store/dense.rs, `Incremental`).             *)
+(* the incremental-rebase branch at 80edba2 (src/archive/store/dense.rs,  *)
+(* `Incremental`).                                                         *)
 (*                                                                         *)
 (* The archive is a catalog of segments of one stream: seq -> data, where  *)
 (* data is the Ref (offset, length, CRC) of the blob that holds it, a      *)

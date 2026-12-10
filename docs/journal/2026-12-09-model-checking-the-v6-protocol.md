@@ -64,7 +64,7 @@ may read, unless that reader gets `Evicted`") is checked through
 `Evicted`, and a reader whose open is broken by a punch must restart; any
 other outcome is a `Corrupt` the model reports.
 
-`Rebase.tla` checks the incremental rebase of the rebase branch at 80edba2
+`Rebase.tla` checks the incremental rebase as of 80edba2, an unmerged branch
 (`Incremental` in `src/archive/store/dense.rs`: `step` at line 366, `finish`
 at line 473, `same_content` at line 609), with seals, retention drops, a
 newest segment dropped and sealed again at the same seq, index replacements
