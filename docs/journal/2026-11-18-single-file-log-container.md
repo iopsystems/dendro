@@ -2551,7 +2551,10 @@ come back.
   tail, never on a commit that succeeds. New fault `Fault::Short` (a short
   write that fails only its own call) and test
   `a_failed_short_writes_length_does_not_come_back`, red without the
-  change. §10.5 counts from the furthest byte of a record written, which
+  change. (Corrected in the review of c5aa9e2: this keeps an extension
+  from returning to a length the handle left, but a record's own write
+  could still end at one when the zeros failed, and `extend_past` then
+  released a held punch at that length. See below.) §10.5 counts from the furthest byte of a record written, which
   covers a short write's bytes, and no longer names a record a killed
   writer wrote in full: the next open takes such a record into its log.
 - Text: §2.4 says the open truncates or, on a full volume, overwrites with
@@ -2564,6 +2567,55 @@ come back.
 The W1 tick is not affected: the new length read is in `truncate_tail`,
 which no successful commit calls, and the zero overwrite runs only at an
 open whose truncate failed.
+
+**Review of c5aa9e2 (2026-12-10).** One confirmed finding and four
+smaller items.
+
+- A length could come back within a handle's life, and a punch then ran
+  at it. `extend_past` cleared `punch_held` whenever a record crossed the
+  current length, including when the record ended at or below the largest
+  length the handle had had. With the zeros failing, the file stayed at
+  the record's end. The reviewer's case, with the offset fixed and
+  allocation failing: a short write took the file from 40,888 to 81,272
+  bytes and the truncate cut it back; a commit and an index then ended at
+  81,272 again, and `punched_bytes` went from 16,384 to 53,248 at that
+  length. `extend_past` now clears `punch_held` only when the record ends
+  past the largest length. An index then keeps its punch held, and on
+  failed zeros the full-volume fallback grows the file past every length
+  before the punch runs. New test
+  `a_record_that_ends_at_a_length_left_earlier_does_not_release_a_punch`
+  (same shape, measured reach): red without the change ("punched 126976
+  -> 143360 at length 158360, a length left at 158360"). §10.1 and the
+  §4.2 residual case now say that a record can end at a length left
+  earlier when the zeros fail, and that the writer punches nothing until
+  the length passes every length it has had. The §4.2 case also names
+  what remains: after a punch, a failed append's truncate and a record
+  ending at exactly a length a reader read, with failed zeros (or until
+  its zeros land).
+- `truncate_tail` skipped recording the length when the stat failed and
+  truncated anyway. It now returns the stat error before the truncate, so
+  `torn_tail` stays set and the next append retries. At open, an error
+  there falls through to the punch-and-retry and then the zero overwrite,
+  which uses the length the open read.
+- `FaultPoint::Resize` was documented as not counted but was counted. It
+  is now excluded in `counted()`. `grow_to` runs only after failed zeros,
+  which no crash sweep injects, so no sweep's call count changes (the
+  full suite passes unchanged).
+- `Media::Memory` ignored `Allow::Short`. It now lands the first bytes and
+  fails, as `sys::write_at` does, so a fault set on an in-memory writer
+  means the same as on a file. New test
+  `an_in_memory_short_write_fails_its_commit`: red when the short write
+  is ignored (the commit succeeds).
+- Text: §2.4 gives the open's order (truncate; punch the whole blocks
+  after the log and truncate again; overwrite the non-zero blocks with
+  zeros), which is the order in `LogWriter::open`. The failed-append
+  example in §10.5, the CHANGELOG and `archive_bytes` is now the test's
+  case: a 16,776,824-byte record and a small commit left 25,173,376 bytes
+  of zeros after a 632-byte log.
+
+The W1 tick is not affected. A crossing commit's `extend_past` gains one
+comparison. The stat in `truncate_tail` and the fault-model changes run
+on failure, at open or in tests only.
 
 ### Implementation scope for the gates
 
