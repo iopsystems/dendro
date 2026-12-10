@@ -1594,9 +1594,17 @@ that fails before the rename is counted as skipped rather than failing
 the compaction; one whose directory sync fails after the rename is
 counted in `rebases` only.
 
-A consumer that re-opens an archive by path and refuses a replaced file
-(metriken-storage's `Reopen`) must accept a file whose `lineage_uuid` equals
-the one it opened, a change outside dendro (§14.4). A chain of
+A consumer that follows a live archive by path keeps one `Archive` handle
+and lets `refresh` move it across rebases (§12.1), rather than re-opening
+the path and comparing headers itself, a change outside dendro (§14.4). A
+check that accepts any file with the `lineage_uuid` it opened also accepts
+a plain copy (§11.1). After a refresh, `Archive::path_refused` reports
+that the path names a file the handle did not move to, or no file; the
+consumer then stops following, or opens the path again. A handle on a v4
+or v5 file's copy (§14.3) reports `true` from its open, and opening the
+path again gives another such handle until the path names a v6 file. A
+file the reader cannot open for a passing reason, such as too many open
+files, also reports `true` until a refresh opens it. A chain of
 `rebased_from` cannot be walked: after two rebases the intermediate file no
 longer exists.
 
@@ -1790,15 +1798,20 @@ with those the path names now (one `fstat` and one `stat`), and when they
 differ it opens the path again by the same rules as for `Superseded`.
 A reader that stays on its file because the path names a file that is
 not a successor sees no later commit, and its refresh returns no error;
-the caller opens the path again to read the file there. Until it does,
-each refresh of that reader, and each publisher call on it, costs more
-than the `fstat` and `stat`: when the path is missing, an `open` that
-fails; when the path names a file that is not an archive, of another
-lineage, or not a successor, an `open` of that file, a read of its
-header, and a `close`; when the path names a successor that ends in
-`Superseded`, an open of that file from its newest index.
-On platforms without inode numbers (Windows) the comparison is skipped,
-and such a reader moves only on `Superseded`.
+the caller opens the path again to read the file there.
+`Archive::path_refused` returns `true` after such a refresh, and after a
+refresh that finds the path missing (on unix), so the caller can tell
+this case from a file with no new commit. It returns `true` from the
+open for a handle on a v4 or v5 file's copy (§14.3), which never follows
+its path. Until the caller opens the path again, each refresh of that
+reader, and each publisher call on it, costs more than the `fstat` and
+`stat`: when the path is missing, an `open` that fails; when the path
+names a file that is not an archive, of another lineage, or not a
+successor, an `open` of that file, a read of its header, and a `close`;
+when the path names a successor that ends in `Superseded`, an open of
+that file from its newest index. On platforms without inode numbers
+(Windows) the comparison is skipped, and such a reader moves only on
+`Superseded`.
 
 A reader reads the same file the writer writes, so it can see a commit as
 soon as the commit's write lands, before the writer's sync returns. If the
@@ -2568,11 +2581,16 @@ The costs of converting on open:
 
 ### 14.4 Changes outside dendro
 
-- metriken-storage's `Reopen` refuses a file replaced after open; it must
-  accept a file whose `lineage_uuid` equals the one it opened (§10.6).
-  An in-place conversion (§14.3) gives the file a new `lineage_uuid`, so a
-  `Reopen` that opened the v5 file refuses the v6 copy: the file changed
-  format under it.
+- A consumer that refuses a file replaced after open must not accept a
+  file by its `lineage_uuid` alone, which a plain copy shares (§11.1).
+  It keeps one handle and lets `Archive::refresh` follow rebases, and
+  stops following when `Archive::path_refused` returns `true` (§10.6,
+  §12.1). An in-place conversion (§14.3) gives the file a new
+  `lineage_uuid`, and a handle on the v5 file's copy never moves:
+  `path_refused` is `true` for it from the open. Opening the path again
+  gives another converted handle until the conversion has replaced the
+  file with a v6 one; then the consumer opens the path again to read the
+  v6 file.
 - metriken-storage reads lazily by path after open; it must treat
   `Error::Evicted` as retryable on any live archive (§12.3): tick records
   are punched after ordinary seals, segments after retention.
