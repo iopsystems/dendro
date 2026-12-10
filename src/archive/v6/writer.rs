@@ -96,6 +96,12 @@ fn check_meta(meta: &[u8]) -> Result<()> {
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     let mut b = [0u8; N];
+    // A thread in a simulated run draws from the run's seed, so that the
+    // run repeats (`super::sim`).
+    #[cfg(any(test, feature = "test-support"))]
+    if super::sim::sched::random_fill(&mut b) {
+        return Ok(b);
+    }
     getrandom::fill(&mut b)
         .map_err(|e| Error::Message(format!("the OS random source failed: {e}")))?;
     Ok(b)
@@ -147,6 +153,10 @@ pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N]> {
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub(crate) fn now_ns() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(ns) = super::sim::sched::wall_ns() {
+        return ns;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))

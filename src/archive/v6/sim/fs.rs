@@ -337,6 +337,11 @@ pub struct FsStats {
     pub eio: u64,
     pub enospc: u64,
     pub short_writes: u64,
+    pub punches: u64,
+    pub renames: u64,
+    pub syncs: u64,
+    pub dir_syncs: u64,
+    pub shrinks: u64,
 }
 
 #[derive(Debug)]
@@ -353,6 +358,8 @@ struct State {
     capacity: Option<u64>,
     full_mode: FullVolume,
     mode: CrashMode,
+    /// Whether a crash may tear a write at sectors.
+    torn: bool,
     stats: FsStats,
     /// Per inode, the lengths a reader read since the last punch of it,
     /// and whether a punch followed each.
@@ -409,6 +416,7 @@ impl SimFs {
                 capacity: None,
                 full_mode,
                 mode,
+                torn: true,
                 stats: FsStats::default(),
                 seen_lens: BTreeMap::new(),
                 settled_writers: BTreeSet::new(),
@@ -425,6 +433,16 @@ impl SimFs {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a crash may tear a write at sectors.
+    pub fn set_torn(&self, torn: bool) {
+        self.lock().torn = torn;
+    }
+
+    /// Whether `pid` was killed.
+    pub fn is_dead(&self, pid: u64) -> bool {
+        pid != 0 && self.lock().dead_pids.contains(&pid)
     }
 
     pub fn stats(&self) -> FsStats {
@@ -487,6 +505,7 @@ impl SimFs {
         let mut st = self.lock();
         st.stats.crashes += 1;
         let mode = st.mode;
+        let torn = st.torn;
         // The directory first.
         let mut names = st.durable_names.clone();
         let ops = std::mem::take(&mut st.dir_pending);
@@ -510,7 +529,7 @@ impl SimFs {
                 continue;
             }
             let node = st.inodes.get_mut(&ino).expect("listed");
-            let img = crash_image(&node.dur, &node.pending, mode, pick);
+            let img = crash_image(&node.dur, &node.pending, mode, torn, pick);
             node.cur = img.clone();
             node.dur = img;
             node.pending.clear();
@@ -548,7 +567,6 @@ impl SimFs {
                 st.dir_pending.push(DirOp::Link(name.to_string(), i));
                 i
             }
-            (None, OpenHow::CreateAppend) => return Err(errno(ENOENT)),
             (None, _) => return Err(errno(ENOENT)),
         };
         let ofd = st.next_ofd;
@@ -589,6 +607,7 @@ impl SimFs {
         st.names.insert(to.to_string(), ino);
         st.dir_pending
             .push(DirOp::Rename(from.to_string(), to.to_string()));
+        st.stats.renames += 1;
         Ok(())
     }
 
@@ -603,6 +622,7 @@ impl SimFs {
 
     fn sync_dir_impl(&self) {
         let mut st = self.lock();
+        st.stats.dir_syncs += 1;
         st.durable_names = st.names.clone();
         st.dir_pending.clear();
     }
@@ -634,6 +654,7 @@ fn crash_image(
     dur: &Image,
     pending: &[Pend],
     mode: CrashMode,
+    tear: bool,
     pick: &mut dyn FnMut(usize) -> usize,
 ) -> Image {
     let mut img = dur.clone();
@@ -658,7 +679,7 @@ fn crash_image(
     };
     let torn = |len: u64, pick: &mut dyn FnMut(usize) -> usize| -> Option<Vec<bool>> {
         // Whole, or torn: each sector on its own.
-        if pick(2) == 0 {
+        if !tear || pick(2) == 0 {
             return None;
         }
         let n = len.div_ceil(SECTOR) as usize + 1;
@@ -671,7 +692,7 @@ fn crash_image(
                 Pend::Write {
                     off, data, grew, ..
                 },
-            ) => match pick(3) {
+            ) => match pick(if tear { 3 } else { 2 }) {
                 0 => {}
                 1 => img.write(*off, data, None),
                 _ => {
@@ -709,7 +730,7 @@ fn crash_image(
                         img.len = old;
                     }
                 } else {
-                    match pick(3) {
+                    match pick(if tear { 3 } else { 2 }) {
                         0 => {}
                         1 => img.write(*off, data, None),
                         _ => {
@@ -760,7 +781,6 @@ pub(crate) enum OpenHow {
     Read,
     ReadWrite,
     CreateNew,
-    CreateAppend,
 }
 
 #[derive(Debug)]
@@ -794,16 +814,13 @@ impl SimFile {
         &self.0.fs
     }
 
-    pub(crate) fn sim_fs(&self) -> Arc<SimFs> {
-        self.0.fs.clone()
-    }
-
     /// The scheduling point and fault draw of one call, then the state.
     fn enter(&self, call: Call) -> io::Result<(MutexGuard<'_, State>, sched::Fault)> {
         let fault = sched::point(call);
         let st = self.fs().lock();
         let o = st.ofds.get(&self.0.ofd).ok_or_else(|| errno(EBADF))?;
         if o.dead || st.dead_pids.contains(&sched::pid()) || fault == sched::Fault::Dead {
+            sched::mark_hit();
             return Err(errno(EIO));
         }
         Ok((st, fault))
@@ -821,7 +838,7 @@ impl SimFile {
         }
         let ino = self.ino(&st);
         let len = st.inodes[&ino].cur.len;
-        if st.ofds[&self.0.ofd].reader {
+        if st.ofds[&self.0.ofd].reader && sched::pid() != 0 {
             st.seen_lens.entry(ino).or_default().entry(len).or_insert(false);
         }
         Ok(len)
@@ -951,6 +968,7 @@ impl SimFile {
         }
         let ino = self.ino(&st);
         let mode = st.mode;
+        st.stats.syncs += 1;
         let node = st.inodes.get_mut(&ino).expect("open inode");
         for p in std::mem::take(&mut node.pending) {
             apply(&mut node.dur, &p);
@@ -986,6 +1004,7 @@ impl SimFile {
             *free += before.saturating_sub(after);
         }
         if len < old {
+            st.stats.shrinks += 1;
             if st.settled_writers.contains(&ofd) {
                 st.stats.len_decreases_in_life += 1;
             } else {
@@ -1012,6 +1031,7 @@ impl SimFile {
         node.cur.punch(off, len);
         let after = node.cur.allocated();
         node.pending.push(Pend::Punch(off, len));
+        st.stats.punches += 1;
         if let Some(free) = st.capacity.as_mut() {
             *free += before.saturating_sub(after);
         }

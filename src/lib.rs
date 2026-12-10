@@ -348,3 +348,18 @@ pub use error::{Error, ReadOnly, Result};
 /// passing.
 #[cfg(feature = "write")]
 pub mod writer;
+
+/// The deterministic simulation of the v6 log's file I/O: one writer and
+/// several readers on a simulated filesystem, interleaved at every file
+/// call, with kills, power losses and I/O faults chosen by a seed or by
+/// bytes (`docs/journal/2026-12-09-deterministic-io-simulation.md`). For
+/// this crate's tests and its fuzz target; not part of the API.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod sim {
+    pub use crate::archive::v6::sim::fs::{CrashMode, FsStats, FullVolume};
+    pub use crate::archive::v6::sim::harness::{
+        exhaustive, replay, run_bytes, run_seed, Config, Failure, ROp, ReadStats, Report, WOp,
+    };
+    pub use crate::archive::v6::sim::sched::Rates;
+}

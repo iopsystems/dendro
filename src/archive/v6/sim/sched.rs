@@ -32,6 +32,18 @@ pub(crate) enum Call {
     Boundary,
 }
 
+impl Call {
+    /// Whether the call changes a file or the directory. A power loss or
+    /// a kill is drawn only at these: one at a read is the same as one at
+    /// the next call that changes something.
+    fn mutates(self) -> bool {
+        !matches!(
+            self,
+            Call::Stat | Call::Read | Call::Seek | Call::Lock | Call::Boundary
+        )
+    }
+}
+
 /// What a call does after its scheduling point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
@@ -179,8 +191,10 @@ pub struct Rates {
     pub crash: f64,
     /// Kill the writer's process (only at the writer's points).
     pub kill: f64,
-    /// Fail a call with `EIO`.
+    /// Fail a call that changes something with `EIO`.
     pub eio: f64,
+    /// Fail a call that reads (a read, a stat, a seek) with `EIO`.
+    pub read_eio: f64,
     /// Make a write short.
     pub short: f64,
     /// Split a write into two calls a reader can see between.
@@ -199,6 +213,7 @@ impl Rates {
             crash: 0.0,
             kill: 0.0,
             eio: 0.0,
+            read_eio: 0.0,
             short: 0.0,
             split: 0.0,
             max_crashes: 0,
@@ -233,6 +248,10 @@ struct S {
     crash_hook: Option<CrashHook>,
     len_returns: u64,
     last_progress: Instant,
+    /// The source of `random_bytes` and the wall clock in a run, apart
+    /// from the chooser so that a fuzzer's bytes drive only choices.
+    rng: Seeded,
+    wall_ns: i64,
 }
 
 /// The scheduler of one run.
@@ -246,6 +265,7 @@ thread_local! {
     static CTX: RefCell<Option<(Arc<Sched>, usize)>> = const { RefCell::new(None) };
     static QUIET: Cell<u32> = const { Cell::new(0) };
     static KILL_AFTER: Cell<bool> = const { Cell::new(false) };
+    static HIT: Cell<bool> = const { Cell::new(false) };
 }
 
 fn ctx() -> Option<(Arc<Sched>, usize)> {
@@ -278,6 +298,39 @@ pub(crate) fn pid() -> u64 {
         Some((s, t)) => s.lock().tasks[t].pid,
         None => 0,
     }
+}
+
+/// Record that a fault or a death reached the calling task.
+pub(crate) fn mark_hit() {
+    HIT.with(|h| h.set(true));
+}
+
+/// Whether a fault or a death reached the calling task since the last
+/// call, and clear it.
+pub(crate) fn take_hit() -> bool {
+    HIT.with(|h| h.replace(false))
+}
+
+/// Fill `b` from the run's random source; `false` outside a run.
+pub(crate) fn random_fill(b: &mut [u8]) -> bool {
+    let Some((s, _)) = ctx() else {
+        return false;
+    };
+    let mut st = s.lock();
+    for chunk in b.chunks_mut(8) {
+        let v = st.rng.next().to_le_bytes();
+        chunk.copy_from_slice(&v[..chunk.len()]);
+    }
+    true
+}
+
+/// The run's wall clock, which moves 1 ms per reading; `None` outside a
+/// run.
+pub(crate) fn wall_ns() -> Option<i64> {
+    let (s, _) = ctx()?;
+    let mut st = s.lock();
+    st.wall_ns += 1_000_000;
+    Some(st.wall_ns)
 }
 
 /// Count a return of a file's length to one a reader read before a punch.
@@ -313,13 +366,24 @@ pub(crate) fn point(call: Call) -> Fault {
         return Fault::None;
     };
     if std::thread::panicking() {
+        mark_hit();
         return Fault::Dead;
     }
-    s.point(me, call)
+    let f = s.point(me, call);
+    if f != Fault::None {
+        mark_hit();
+    }
+    f
 }
 
 impl Sched {
-    pub(crate) fn new(fs: Arc<SimFs>, chooser: Box<dyn Chooser>, rates: Rates, budget: u64) -> Arc<Sched> {
+    pub(crate) fn new(
+        fs: Arc<SimFs>,
+        chooser: Box<dyn Chooser>,
+        rng_seed: u64,
+        rates: Rates,
+        budget: u64,
+    ) -> Arc<Sched> {
         Arc::new(Sched {
             m: Mutex::new(S {
                 running: 0,
@@ -336,6 +400,8 @@ impl Sched {
                 crash_hook: None,
                 len_returns: 0,
                 last_progress: Instant::now(),
+                rng: Seeded::new(rng_seed),
+                wall_ns: 1_700_000_000_000_000_000,
             }),
             cv: Condvar::new(),
             fs,
@@ -425,7 +491,7 @@ impl Sched {
             return Fault::Dead;
         }
         // A power loss.
-        if call != Call::Boundary && st.crashes < st.rates.max_crashes {
+        if call.mutates() && st.crashes < st.rates.max_crashes {
             let p = st.rates.crash;
             if st.chooser.chance(p) {
                 st.crashes += 1;
@@ -448,7 +514,7 @@ impl Sched {
         }
         // A kill of the writer's process.
         let mut fault = Fault::None;
-        if call != Call::Boundary && st.tasks[me].killable {
+        if call.mutates() && st.tasks[me].killable {
             let p = st.rates.kill;
             if st.chooser.chance(p) {
                 st.trace = mix(st.trace, 0x4b11);
@@ -496,7 +562,11 @@ impl Sched {
         }
         // A fault in this call.
         if call != Call::Boundary {
-            let p = st.rates.eio;
+            let p = if call.mutates() {
+                st.rates.eio
+            } else {
+                st.rates.read_eio
+            };
             if st.chooser.chance(p) {
                 st.trace = mix(st.trace, 0xe10);
                 return Fault::Eio;

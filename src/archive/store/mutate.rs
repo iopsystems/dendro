@@ -224,6 +224,19 @@ impl ArchiveMut {
         self.close_limits = super::space::CloseLimits { budget, max_live };
     }
 
+    /// The simulated file this handle writes, when it writes one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn sim_file(&self) -> Option<crate::archive::v6::sim::fs::SimFile> {
+        let state = self.db.state.borrow();
+        let State::Writer(w) = &*state else {
+            return None;
+        };
+        match w.file_clone()? {
+            crate::archive::v6::sys::Handle::Sim(s) => Some(s),
+            crate::archive::v6::sys::Handle::Os(_) => None,
+        }
+    }
+
     /// How many `Commit` records this handle has written.
     #[cfg(any(test, feature = "test-support"))]
     pub fn commits(&self) -> u64 {
