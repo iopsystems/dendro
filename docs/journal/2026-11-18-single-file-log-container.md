@@ -2457,6 +2457,58 @@ in tests: the fault model's checks compile to nothing without
 `test-support`, which the gate2 bench does not enable. So the W1 tick was
 not measured again.
 
+**Review of a158a74 (2026-12-09).** A wrong size bound again, a gap in
+the fault model, and one more way the open fails on a full volume.
+
+- The size bound after a failed append. `extend_past` runs after the
+  record's write and before its sync, so a failed append has already
+  written its zeros and raised the handle's largest length; the truncate
+  after the failure cuts the file to the log, and the next extension goes
+  one block past that largest length. One failed 12 MiB commit and then a
+  small one left a 632-byte log in a file of 16,783,632 bytes
+  (`the_length_bound_counts_a_failed_appends_record`; the reviewer's
+  scratch test saw 16,781,976 with another offset), against the 8,396,800
+  the text allowed. Lowering the largest length to the length after the
+  truncate would keep the bound, but a reader may have read the failed
+  append's length, and a later extension could then reach it again, which
+  breaks the rule that a length, once left, does not come back (§10.1)
+  and with it the readers' unchanged-length check (§4.2 step 6, §12.1). So
+  the bound is documented as it is: FORMAT-v6 §10.5 counts it from the end
+  of the furthest record written, a failed append's included, and every
+  other place that stated it now refers there.
+- The fault model let a write at or past the end of file succeed on a full
+  volume: `SEEK_HOLE` there returns `ENXIO`, which `hole_from` turned into
+  no hole. It now compares the offset with the length first. The
+  full-volume tests' earlier mutations are still red at the same
+  assertions.
+- The open on a full volume. On the same 64 MiB APFS image, a shrinking
+  `ftruncate` that stays inside one block failed with `ENOSPC` whenever one
+  across blocks did (Python and Rust probes, 14 runs, every shrink
+  failed). In the scratch crate that runs dendro, after one fill the
+  open's shrink inside a block succeeded in every run, and so did a probe
+  shrink across blocks (two runs); a second fill after a `sync()` took
+  128 KiB more, and then every shrink failed. A killed writer's file cut to 8 bytes past its
+  log, the volume filled: the open at a158a74 failed with "failed to
+  truncate" (two runs), because no whole block followed the log to punch.
+  The same with the killed writer's 8 MiB of zeros punched to holes before
+  the fill, as a writer's full-volume fallback leaves them: the punch
+  freed nothing and the open failed the same way. The open now keeps the
+  length and overwrites the allocated bytes after the log that are not
+  zeros, and both cases open (two runs each); the appends after them fail
+  with `ENOSPC`, as §10.1 says they do once nothing allocated is left
+  after the log. A first version overwrote every allocated byte, and in
+  the holes case the open's sync then failed with `ENOSPC` (two runs), so
+  bytes already zero are skipped. The model cannot show that last part:
+  its syncs do not fail.
+- Wording: "a second write of every byte of the log" is "up to twice"
+  (the part of a record past the length is written once), and the open
+  bench's writer ran at about 210 MB/s, not 200.
+
+None of these touches a W1 tick on ext4 or xfs: the bound is text; the
+model's checks are behind `faults.volume_full()`, which is `false` inline
+without `test-support`; the open's fallback runs only after a truncate
+fails. So the tick was not measured again.
+
 ### Implementation scope for the gates
 
 What the implementation must have before each gate runs, and what may wait:
