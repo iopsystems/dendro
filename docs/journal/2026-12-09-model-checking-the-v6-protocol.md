@@ -304,6 +304,42 @@ number and index offset are read from.
 No candidate fix is modelled. `main_crash` and `d16_crash` run with markers
 off to check the rest of the crash behaviour.
 
+### 6. The repeated-damaged-record rule counts a replaced record and then a punched one (d16; main not yet known)
+
+Trace: `spec/tla/traces/d16-damaged-twice-after-failed-append.txt` (34
+states; `d16_faults` with `FixLenRepeat`, 16,848,967 distinct states,
+1 h 13 min with 3 workers).
+
+1. The writer writes a 1-cell commit C at offset X. A reader's first
+   attempt reads the length and its chunk while C is there; C is its
+   candidate.
+2. C's sync fails; the writer truncates it and writes a 3-cell commit C2
+   at X with C's number, then a commit after it, and syncs both.
+3. The first attempt's `build` frames X again: the record there is now C2,
+   whose tail lies past the attempt's length, so it does not check. The
+   attempt restarts with X as the damaged record, on a length that
+   changed.
+4. The second attempt reads the length (which includes zeros), and its
+   chunk. The writer writes an Index into those zeros, syncs it, and
+   punches C2 (dead before the durable Index).
+5. The second attempt's forward read meets X punched: damaged again, at
+   the same offset, on a different length. `open_counting` reports
+   `Corrupt` at once (`src/archive/v6/log.rs:364` at 8cbc678,
+   `log.rs:360` on main).
+
+FORMAT §4.2 ("Restarts") and the comment at `log.rs:350` argue that the
+rule never meets a punched record twice, because the next attempt reads a
+length that holds the newer index, and that a record replaced after a
+failed append is always the end of the log, so the rule never counts it.
+Here the two attempts meet the same offset for those two different
+reasons, and on d16 the second attempt's length holds the zeros the newer
+Index is later written into, not the Index. Verdict: reachable on d16
+after one failed sync, with one reader open spanning the failure, the
+replacement append, a new Index and its punch. I do not yet know whether
+main reaches it; on main the second attempt's length would have to be read
+before the new Index, which then lies past it, and the punch would still
+put a damaged record at X for that attempt.
+
 ## Mutation runs
 
 Each mutation removes one mechanism and must give a counterexample.

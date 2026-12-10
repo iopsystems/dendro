@@ -4,7 +4,7 @@ d16_asis                      NoCorrupt
 main_readers                  pass
 d16_readers                   pass
 main_faults                   pass
-d16_faults                    pass
+d16_faults                    NoCorrupt
 main_crash                    pass
 d16_crash                     pass
 main_crash_markers            WriterReopens
