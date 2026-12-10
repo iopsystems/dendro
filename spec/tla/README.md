@@ -38,7 +38,37 @@ table below and in the journal entry.
 
 ## Configs
 
-CONFIG_TABLE
+`tools/gen.py` writes every V6 config from a base (N = 10 cells, MaxId = 6
+records, Chunk = 4, one reader, MaxOps = 1, no faults, no crashes) and the
+overrides below. `expected.txt` lists the result each config gives; the
+journal entry has state counts and run times.
+
+| config | what it adds to the base | expected |
+|---|---|---|
+| `main_asis`, `d16_asis` | the branch as it is | `NoCorrupt` (findings 1 and 2) |
+| `main_readers`, `d16_readers` | two readers, one keeping the synced view; sync markers | pass |
+| `main_faults`, `d16_faults` | failed syncs and truncates; synced view; markers | pass |
+| `main_crash`, `d16_crash` | one kill or power loss and one reopen; synced view; d16 two salts | pass |
+| `main_crash_markers`, `d16_crash_markers` | the crash configs with sync markers | `WriterReopens` (finding 5) |
+| `d16_fullvolume` | full volume: the zero write and the grow fail | pass |
+| `d16_fullvolume_faults` | full volume, failed syncs and truncates | `NoCorrupt` (finding 4) |
+| `d16_reopen` | one kill and one reopen, two salts | pass |
+| `d16_close` | one kill and one reopen, markers, two operations per reader | pass |
+| `f4_*` | the config named after the prefix, without `FixLenRepeat` | finding 4 |
+| `main_live`, `d16_live` | `OpsEnd` and `CloseEnds` under `FairSpec`, N = 8, MaxId = 4 | pass |
+| `mut_nostep6_*` | step 6 never restarts | `ViewsSound` |
+| `mut_nopunchheld_*` | the writer punches regardless of `punch_held` | `NoCorrupt` |
+| `mut_nonumbercheck_*` | `written_after` takes a record of any number | pass (see the journal) |
+| `rebase` | `Rebase.tla`: 4 seals, 2 other changes, 1 segment per step, 2 rebases | pass |
+| `rebase_mut_nodrop`, `rebase_mut_keyonly` | a step keeps stale copies; a step compares by seq only | `NeverAbandoned` |
+
+The configs that look past a finding turn on its switch: `FixSecondIndex`
+(finding 1), `FixNoIndexError` (finding 2), `FixCapped` (finding 3) and
+`FixLenRepeat` (finding 4, an oracle rather than a fix). None of them is
+in either branch.
+
+Running every config one at a time takes several hours on 16 cores; the
+largest take 30 minutes to a few hours each with a few workers.
 
 ## What `V6.tla` models
 
