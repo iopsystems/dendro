@@ -101,14 +101,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-12
+          toolchain: nightly-2026-11-13
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
       - run: cargo install cargo-fuzz --version 0.13.2 --locked
       - run: ./scripts/fuzz.sh 60
         env:
-          FUZZ_TOOLCHAIN: +nightly-2026-11-12
+          FUZZ_TOOLCHAIN: +nightly-2026-11-13
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

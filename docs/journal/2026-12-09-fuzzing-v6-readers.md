@@ -127,16 +127,16 @@ loop, with the three fixes applied:
 
 On an Apple M4 Max (16 cores), APFS, rustc 1.102.0-nightly (8eb778d04
 2026-11-12), cargo-fuzz 0.13.2. Every run used the library as it was
-before the writer kept zeros after the log (FORMAT-v6.md §10.1); the
-fixes were then rebased onto that change, and a 45 s smoke run of
-`mutate`, `writer_open` and `open_path` on the result found nothing. Every run used `-rss_limit_mb=2048` and
-`-timeout=10`, and libFuzzer's `-fork=3` with `-ignore_crashes`,
-`-ignore_ooms` and `-ignore_timeouts`, so one finding did not end it. The
-exception is `mutate` and `writer_open` in run 1, which ran as three
-`-jobs` workers, before the seed cache made fork mode fast enough. `open_bytes`,
-`open_path` and `verify` started from the 64 seed files and
-`tests/fixtures/` with `-max_len=16384`; `mutate` and `writer_open` from
-the seed numbers with `-max_len=256`.
+before the writer kept zeros after the log (FORMAT-v6.md §10.1); the fixes
+were then rebased onto that change, and a 45 s smoke run of `mutate`,
+`writer_open` and `open_path` on the result found nothing. Every run used
+`-rss_limit_mb=2048` and `-timeout=10`, and libFuzzer's `-fork=3` with
+`-ignore_crashes`, `-ignore_ooms` and `-ignore_timeouts`, so one finding
+did not end it. The exception is `mutate` and `writer_open` in run 1,
+which ran as three `-jobs` workers, before the seed cache made fork mode
+fast enough. `open_bytes`, `open_path` and `verify` started from the 64
+seed files and `tests/fixtures/` with `-max_len=16384`; `mutate` and
+`writer_open` from the seed numbers with `-max_len=256`.
 
 | run | library | malloc limit | length | result |
 | --- | --- | --- | --- | --- |
@@ -202,5 +202,6 @@ The minimised corpora of `mutate` and `writer_open` are committed in
   decision rather than a local fix.
 - An empty read of a file now costs an `fstat`, so reading a stream of N
   zero-length live rows makes N `fstat` calls. Not measured.
-- The CI job pins nightly-2026-11-12 and cargo-fuzz 0.13.2, the versions
-  the runs used; moving them is a manual change.
+- The CI job pins nightly-2026-11-13 (rustc 8eb778d04 2026-11-12) and
+  cargo-fuzz 0.13.2, the versions the runs used; moving them is a manual
+  change.
