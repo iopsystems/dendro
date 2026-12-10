@@ -4203,3 +4203,139 @@ fn an_open_restarts_when_a_marker_replaces_the_index_it_walked() {
     }
     assert!(restarted > 0, "no swap fell between the walk and the build");
 }
+
+/// The file `images[0]` until the `swaps[0]`-th read that overlaps `at`,
+/// then `images[1]` until `swaps[1]` more such reads, and so on: a writer
+/// that replaced the record at `at` more than once while an open was
+/// reading.
+struct Swaps<'a> {
+    images: Vec<&'a [u8]>,
+    at: u64,
+    swaps: Vec<u32>,
+    current: std::cell::Cell<usize>,
+    reads_left: std::cell::Cell<u32>,
+}
+
+impl<'a> Swaps<'a> {
+    fn new(images: Vec<&'a [u8]>, at: u64, swaps: Vec<u32>) -> Self {
+        assert_eq!(images.len(), swaps.len() + 1);
+        let first = swaps[0];
+        Swaps {
+            images,
+            at,
+            swaps,
+            current: std::cell::Cell::new(0),
+            reads_left: std::cell::Cell::new(first),
+        }
+    }
+}
+
+impl super::io::ReadAt for Swaps<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        Ok(self.images[self.current.get()].len() as u64)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        let i = self.current.get();
+        if i < self.swaps.len() && offset <= self.at && self.at < offset + buf.len() as u64 {
+            let n = self.reads_left.get() - 1;
+            if n == 0 {
+                self.current.set(i + 1);
+                if let Some(&next) = self.swaps.get(i + 1) {
+                    self.reads_left.set(next);
+                }
+            } else {
+                self.reads_left.set(n);
+            }
+        }
+        self.images[self.current.get()].read_exact_at(buf, offset)
+    }
+}
+
+// §4.2: the record at one offset is replaced twice while an open reads: an
+// `Index` whose sync failed by a sync marker with its number, and that
+// marker, after its own append failed, by a commit with the same number
+// and another length. A record that checks but differs from the one the
+// walk framed is a replacement, not damage, so two restarts in a row on
+// that offset, with the file's length changed between them, do not make
+// the open report a damaged record. Every pair of swap points opens to
+// one of the three logs, or to the log before `at`.
+//
+// Mutation checked by hand: restarting on a replaced record with the
+// record's offset as damaged (the restart for a record that does not
+// check) fails at some pair of swap points with "does not check".
+// Comparing only the number and kind of the re-read frame, not its end
+// and `index_offset`, passes: the replacing commit `build` then reads is
+// a record of the file at that moment, so no assertion here tells the two
+// apart.
+#[test]
+fn an_open_restarts_when_one_offset_is_replaced_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, ends_at_log()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1, 2]),
+    ])
+    .unwrap();
+    let at = w.end();
+    w.write_index().unwrap();
+    let mut with_index = std::fs::read(&path).unwrap();
+    with_index.truncate(w.end() as usize);
+    drop(w);
+
+    let index = records(&with_index).pop().unwrap();
+    assert_eq!(index.offset, at);
+    let replace = |ops: &[Op<Vec<u8>>]| {
+        let (meta, body) = super::ops::encode_commit(ops);
+        let mut image = with_index[..at as usize].to_vec();
+        image.extend(encode(
+            Kind::Commit as u8,
+            index.head.number,
+            index.head.index_offset,
+            &meta,
+            &body,
+        ));
+        image
+    };
+    let with_marker = replace(&[]);
+    let with_commit = replace(&[rows(1, 1, &[3, 4, 5])]);
+    assert_ne!(with_marker.len(), with_commit.len());
+    // The log can also end before `at`: the file between a failed
+    // append's truncate and the record written in its place.
+    let ends = [
+        at as usize,
+        with_index.len(),
+        with_marker.len(),
+        with_commit.len(),
+    ];
+    for image in [&with_marker, &with_commit] {
+        open(&image[..], "replaced").unwrap();
+    }
+
+    let mut restarted = 0;
+    for first in 1..=10 {
+        for second in 1..=10 {
+            let racing = Swaps::new(
+                vec![&with_index, &with_marker, &with_commit],
+                at,
+                vec![first, second],
+            );
+            let (opened, counts) = log::open_counting(&racing, "racing");
+            let opened = opened.unwrap_or_else(|e| panic!("swaps at {first}, {second}: {e}"));
+            if counts.restarts > 1 {
+                restarted += 1;
+            }
+            assert!(
+                ends.contains(&(opened.end as usize)),
+                "swaps at {first}, {second}: end {}",
+                opened.end
+            );
+        }
+    }
+    assert!(restarted > 0, "no pair of swaps restarted twice");
+}

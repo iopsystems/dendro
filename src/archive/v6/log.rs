@@ -1177,21 +1177,23 @@ fn build<R: ReadAt + ?Sized>(
 ) -> std::result::Result<Opened, Attempt> {
     let what = s.what;
     let len = s.len;
-    let restart = |damaged: u64| Attempt::Restart {
-        len,
-        last: chain.last().expect("holds the index").offset,
-        damaged: Some(damaged),
-    };
+    let last = chain.last().expect("holds the index").offset;
+    let restart = |damaged: Option<u64>| Attempt::Restart { len, last, damaged };
     let mut records = Vec::with_capacity(chain.len());
     let mut decoded = Vec::with_capacity(chain.len());
     for (i, info) in chain.iter().enumerate() {
         let f = match s.framed(info.offset)? {
             Some(f) if Info::of(&f) == *info => f,
-            // The bytes changed since the walk read them. A writer whose
-            // append failed truncates it away and writes its next record at
-            // the same offset with the same number, which can be another
-            // kind: a sync marker where an `Index` was.
-            _ => return Err(restart(info.offset)),
+            // Another record that checks is at the offset: the writer
+            // replaced the one the walk read. A writer whose append failed
+            // truncates it away and writes its next record at the same
+            // offset with the same number, which can be another kind (a
+            // sync marker where an `Index` was) or another length. The
+            // record is not damaged, so the restart names no offset.
+            Some(_) => return Err(restart(None)),
+            // No record that checks: the bytes changed since the walk read
+            // them, or the record is damaged.
+            None => return Err(restart(Some(info.offset))),
         };
         match decode(&f) {
             Ok(d) => decoded.push(d),
@@ -1217,7 +1219,7 @@ fn build<R: ReadAt + ?Sized>(
     // `chain[0]` is the walk's index, and the frame read above matched its
     // kind, so this holds an `Index`. Restart rather than panic if not.
     let Some((Decoded::Index(index), index_skipped)) = decoded.next() else {
-        return Err(restart(chain[0].offset));
+        return Err(restart(None));
     };
     let index_rec = &records[0];
     let mut catalog = index.catalog.clone();
@@ -1225,7 +1227,7 @@ fn build<R: ReadAt + ?Sized>(
     if let Some(at) = rebuild_live(s, &index, &mut catalog, index_rec.offset)? {
         // A record the index lists no longer checks: punched after a newer
         // index was written (§10.3), or damaged. §4.2 step 4 starts again.
-        return Err(restart(at));
+        return Err(restart(Some(at)));
     }
     check_live(&index, &catalog).map_err(|m| corrupt(what, m.0))?;
 
