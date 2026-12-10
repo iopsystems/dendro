@@ -43,9 +43,11 @@ CONSTANTS
                       \* attempt instead of failing it (finding 1's candidate fix)
     FixCapped,        \* in neither branch: a capped open's error is Evicted, not
                       \* Corrupt (finding 3's candidate fix)
-    FixNoIndexError   \* in neither branch: "no record leads back to an index" stands
+    FixNoIndexError,  \* in neither branch: "no record leads back to an index" stands
                       \* only on an unchanged length, like the search bound's error
                       \* (finding 2's candidate fix)
+    FixLenRepeat      \* an oracle, not a fix: a reader can tell a length that went
+                      \* down and came back from an unchanged one (finding 4)
 
 ASSUME Variant \in {"main", "d16"}
 ASSUME Pub \subseteq Readers
@@ -272,12 +274,19 @@ ReaderBusy(r) == rpc[r] \notin {"idle", "done"}
 
 (* Ghosts that every change to the file updates: the logs the file had      *)
 (* during each reader's operation, and whether the file changed.           *)
+(* rchg[r].any: the file changed during the reader's operation.           *)
+(* rchg[r].shrunk: the length went down since the attempt's length read;   *)
+(* FixLenRepeat lets the reader see it (an oracle for finding 4).          *)
+NoChg == [any |-> FALSE, shrunk |-> FALSE]
+
 Observe ==
     LET cl == IF \E r \in Readers : ReaderBusy(r)
               THEN TLCEval(StaticOpenLog(cells', len')) ELSE {}
     IN
     /\ rseen' = [r \in Readers |-> IF ReaderBusy(r) THEN rseen[r] \cup cl ELSE rseen[r]]
-    /\ rchg' = [r \in Readers |-> rchg[r] \/ (ReaderBusy(r) /\ (cells' # cells \/ len' # len))]
+    /\ rchg' = [r \in Readers |->
+                [any |-> rchg[r].any \/ (ReaderBusy(r) /\ (cells' # cells \/ len' # len)),
+                 shrunk |-> rchg[r].shrunk \/ (ReaderBusy(r) /\ len' < len)]]
 
 SyncOK == /\ dcells' = cells /\ dlen' = len
           /\ syncedIds' = syncedIds \cup IdsIn(cells)
@@ -320,7 +329,7 @@ Init ==
     /\ rres = [r \in Readers |-> "-"]
     /\ rsave = [r \in Readers |-> 0]
     /\ rseen = [r \in Readers |-> {}]
-    /\ rchg = [r \in Readers |-> FALSE]
+    /\ rchg = [r \in Readers |-> NoChg]
     /\ rbad = [r \in Readers |-> "-"]
     /\ rops = [r \in Readers |-> MaxOps]
 
@@ -623,7 +632,7 @@ Power ==
     /\ rsub' = [r \in Readers |-> "-"]
     /\ rcap' = [r \in Readers |-> -1]
     /\ rseen' = [r \in Readers |-> {}]
-    /\ rchg' = [r \in Readers |-> FALSE]
+    /\ rchg' = [r \in Readers |-> NoChg]
     /\ UNCHANGED <<rec, nextId, syncedIds, wop, wcur, wpos, wat, wlen0, wend, wnum, widx,
                    wdidx, wdidxId, wcat, wknown, wtorn, wheld, wmax, wsalt, wlastSalt, wmark,
                    wclosedAt, widxEnds, expect, unsure, refused, durBad, punchBad, opens,
@@ -706,6 +715,10 @@ BeginOpen(r, sub, cap) ==
 (* open over the file cut at a held-back commit) always reads its cap.     *)
 LenFor(r) == IF rcap[r] >= 0 /\ rcap[r] < len THEN rcap[r] ELSE len
 
+(* The length read again equals the attempt's (and, with FixLenRepeat, did *)
+(* not go down and come back in between).                                  *)
+SameLen(r, now) == now = A[r].L /\ ~(FixLenRepeat /\ rchg[r].shrunk)
+
 RUnch == UNCHANGED <<fileVars, rec, nextId, syncedIds, wVars, gVars>>
 
 (* Step 2's length. *)
@@ -714,8 +727,9 @@ OLen(r) ==
     /\ A' = Upd(A, r, [NoA EXCEPT !.L = LenFor(r), !.lastErr = O[r].prevErr])
     /\ O' = Upd(O, r, [O[r] EXCEPT !.prevErr = <<"-", 0>>])
     /\ rpc' = Upd(rpc, r, "o_chunk")
+    /\ rchg' = Upd(rchg, r, [rchg[r] EXCEPT !.shrunk = FALSE])
     /\ RUnch
-    /\ UNCHANGED <<rop, rsub, rcap, view, rx, rres, rsave, rseen, rchg, rbad, rops>>
+    /\ UNCHANGED <<rop, rsub, rcap, view, rx, rres, rsave, rseen, rbad, rops>>
 
 -----------------------------------------------------------------------------
 (* What an open's result does, by purpose. *)
@@ -822,7 +836,7 @@ Outer(r, l, last, dam, changed, short) ==
 (* A read inside the attempt's length met the end of the file. *)
 ShortOuter(r) ==
     LET now == LenFor(r) IN
-    Outer(r, now, IF now = A[r].L THEN SHORTL ELSE CHANGED, -1, now # A[r].L, now = A[r].L)
+    Outer(r, now, IF SameLen(r, now) THEN SHORTL ELSE CHANGED, -1, ~SameLen(r, now), SameLen(r, now))
 
 OChunk(r) ==
     /\ rpc[r] = "o_chunk"
@@ -889,7 +903,7 @@ OBuild(r) ==
 (* Step 6: read the length again. *)
 OS6Len(r) ==
     /\ rpc[r] = "o_s6len"
-    /\ IF len = A[r].L
+    /\ IF SameLen(r, len)
        THEN /\ A' = A /\ Done(r, A[r].op)
        ELSE /\ A' = Upd(A, r, [A[r] EXCEPT !.now = len])
             /\ rpc' = Upd(rpc, r, "o_s6head")
@@ -938,7 +952,7 @@ OErrLen(r) ==
            key == rsave[r]
            equal == A[r].lastErr = key /\ ~(FixNoIndexError /\ key[1] = "noindex")
        IN /\ A' = A
-          /\ IF now = A[r].L \/ equal
+          /\ IF SameLen(r, now) \/ equal
              THEN Done(r, [NoOpened EXCEPT !.t = "corrupt"])
              ELSE Outer2(r, now)
     /\ RUnch
@@ -963,7 +977,7 @@ StartOp(r) ==
                /\ UNCHANGED <<rsub, rcap, O>>
     /\ rops' = Upd(rops, r, IF rop[r] = "-" THEN rops[r] ELSE rops[r] - 1)
     /\ rseen' = Upd(rseen, r, CurLog)
-    /\ rchg' = Upd(rchg, r, FALSE)
+    /\ rchg' = Upd(rchg, r, NoChg)
     /\ rres' = Upd(rres, r, "-")
     /\ RUnch
     /\ UNCHANGED <<view, A, rsave, rbad>>
@@ -1113,7 +1127,7 @@ PunchSafe == ~punchBad
 (* 5, as safety: an open of a file nothing changed during it returns a    *)
 (* log; a closed file is exactly its log (d16).                            *)
 QuietOpen == \A r \in Readers :
-                (rop[r] \in {"open", "refresh"} /\ rpc[r] = "idle" /\ ~rchg[r])
+                (rop[r] \in {"open", "refresh"} /\ rpc[r] = "idle" /\ ~rchg[r].any)
                     => rres[r] \notin {"evicted", "ioerr", "corrupt"}
 ClosedIsLog == (Variant = "d16" /\ wpc = "closed") => len = wend
 

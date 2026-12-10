@@ -4,7 +4,7 @@ BASE = dict(Variant='"d16"', N=10, MaxId=6, Chunk=4, Salts="{1}", DistinctSalts=
             PowerLoss="FALSE", SyncFail="FALSE", TruncFail="FALSE", ExtendFail="FALSE",
             Markers="FALSE", MutNoPunchHeld="FALSE", MutNoStep6="FALSE",
             MutNoNumberCheck="FALSE", FixSecondIndex="FALSE", FixNoIndexError="FALSE",
-            FixCapped="FALSE")
+            FixCapped="FALSE", FixLenRepeat="FALSE")
 INV = "TypeOK NoCorrupt ViewsSound WriterReopens Durable PunchSafe QuietOpen ClosedIsLog"
 T, F = "TRUE", "FALSE"
 CONFIGS = {
@@ -13,27 +13,23 @@ CONFIGS = {
     "d16_asis": dict(),
     # With the candidate fixes for findings 1 and 2, to look past them.
     "main_readers": dict(Variant='"main"', Readers="{r1, r2}", Pub="{r2}", Markers=T,
-                         FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
+                         FixSecondIndex=T, FixNoIndexError=T, FixCapped=T, FixLenRepeat=T),
     "d16_readers": dict(Readers="{r1, r2}", Pub="{r2}", Markers=T,
-                        FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
-    # main_faults stops at finding 4 (the length returns to a value a reader
-    # read), which on main needs only a failed sync.
+                        FixSecondIndex=T, FixNoIndexError=T, FixCapped=T, FixLenRepeat=T),
     "main_faults": dict(Variant='"main"', SyncFail=T, TruncFail=T, Markers=T, Pub="{r1}",
-                        FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
-    # ExtendFail is off, so that finding 4's path through a full volume
-    # (d16_fullvolume_faults) is not the first counterexample; this config
-    # stops at finding 4's path through a failed sync alone.
+                        FixSecondIndex=T, FixNoIndexError=T, FixCapped=T, FixLenRepeat=T),
+    # ExtendFail is off: d16_fullvolume_faults has it on.
     "d16_faults": dict(SyncFail=T, TruncFail=T, Markers=T, Pub="{r1}",
-                       FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
+                       FixSecondIndex=T, FixNoIndexError=T, FixCapped=T, FixLenRepeat=T),
     # Markers off: with them on, finding 5 (a power loss keeps the commit
     # after a sync marker and loses the marker) is the first counterexample,
     # in the *_crash_markers configs.
     "main_crash": dict(Variant='"main"', MaxCrash=1, MaxOpens=1, PowerLoss=T,
                        Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T,
-                       FixCapped=T),
+                       FixCapped=T, FixLenRepeat=T),
     "d16_crash": dict(MaxCrash=1, MaxOpens=1, PowerLoss=T, Pub="{r1}",
                       Salts="{1, 2}", DistinctSalts=T, FixSecondIndex=T, FixNoIndexError=T,
-                      FixCapped=T),
+                      FixCapped=T, FixLenRepeat=T),
     "main_crash_markers": dict(Variant='"main"', MaxCrash=1, MaxOpens=1, PowerLoss=T,
                                Markers=T, Pub="{r1}", FixSecondIndex=T,
                                FixNoIndexError=T, FixCapped=T),
@@ -44,13 +40,16 @@ CONFIGS = {
     "d16_fullvolume_faults": dict(SyncFail=T, TruncFail=T, ExtendFail=T, Markers=T,
                                   Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T,
                                   FixCapped=T),
-    "d16_fullvolume": dict(ExtendFail=T, FixSecondIndex=T, FixNoIndexError=T),
-    # Stops at finding 4's path through the writer open's truncate.
+    "d16_fullvolume": dict(ExtendFail=T, FixSecondIndex=T, FixNoIndexError=T, FixLenRepeat=T),
     "d16_reopen": dict(MaxCrash=1, MaxOpens=1, Salts="{1, 2}", DistinctSalts=T,
-                       FixSecondIndex=T, FixNoIndexError=T),
+                       FixSecondIndex=T, FixNoIndexError=T, FixLenRepeat=T),
     "d16_close": dict(MaxCrash=1, MaxOpens=1, Salts="{1, 2}", Markers=T, MaxOps=2,
-                      FixSecondIndex=T, FixNoIndexError=T),
+                      FixSecondIndex=T, FixNoIndexError=T, FixLenRepeat=T),
 }
+# Finding 4's paths (the length returns to a value a reader read): the
+# configs above without FixLenRepeat.
+F4 = {"f4_main_faults": "main_faults", "f4_d16_faults": "d16_faults",
+      "f4_d16_reopen": "d16_reopen", "f4_d16_close": "d16_fullvolume"}
 MUTANTS = {
     "mut_nostep6_main": ("main_asis", dict(MutNoStep6=T, FixNoIndexError=T)),
     "mut_nostep6_d16": ("d16_asis", dict(MutNoStep6=T, FixSecondIndex=T, FixNoIndexError=T)),
@@ -81,6 +80,8 @@ def write(name, over, live=False):
 
 for n, o in CONFIGS.items():
     write(n, o)
+for n, base in F4.items():
+    write(n, dict(CONFIGS[base], FixLenRepeat=F))
 for n, (base, o) in MUTANTS.items():
     write(n, dict(CONFIGS[base], **o))
 for n, o in LIVE.items():
