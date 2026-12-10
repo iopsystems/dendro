@@ -831,7 +831,8 @@ impl Archive {
     /// Every read outside [`read_snapshot`](Self::read_snapshot) refreshes
     /// first, so a read updates this too. Each refresh sets it anew, so it
     /// returns to `false` once the path again names this handle's file or a
-    /// file the handle follows. A refresh that fails leaves it as it was.
+    /// file the handle follows. A `refresh` that returns an error leaves it
+    /// as it was.
     /// By case:
     ///
     /// - A v6 file opened with [`open`](Self::open) or
@@ -842,6 +843,9 @@ impl Archive {
     ///   archive, another archive, a file that is not an archive, or a v4
     ///   or v5 file. Also `true` when the path names no file (it was
     ///   removed, or renamed away), or a file the reader cannot open.
+    ///   `false` when the `stat` of the path fails other than with
+    ///   `NotFound`, for example on a directory the process cannot search:
+    ///   the refresh then does not compare the files.
     ///   `true` too when the handle's own file ends in `Superseded` and the
     ///   path names it, or names a copy of a superseded file. `false` while
     ///   the path names a rebase's file that a later rebase superseded after
@@ -863,7 +867,7 @@ impl Archive {
     /// the file the path names (see [`refresh`](Self::refresh)), so this is
     /// `true` only for a converted handle and once the handle's file ends
     /// in `Superseded` and the path names a file the handle did not move
-    /// to.
+    /// to, other than a rebase's file that itself ends in `Superseded`.
     pub fn path_refused(&self) -> bool {
         self.refused.get()
     }

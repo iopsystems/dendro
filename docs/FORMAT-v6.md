@@ -1762,9 +1762,9 @@ the caller opens the path again to read the file there.
 `Archive::path_refused` returns `true` after such a refresh, and after a
 refresh that finds the path missing, so the caller can tell this case from
 a file with no new commit. It returns `true` from the open for a handle
-on a v4 or v5 file's copy (§14.3), which never follows its path. Until the
-caller opens the path again, each refresh of that reader, and each publisher call on it, costs more
-than the `fstat` and `stat`: when the path is missing, an `open` that
+on a v4 or v5 file's copy (§14.3), which never follows its path. Until
+the caller opens the path again, each refresh of that reader, and each
+publisher call on it, costs more than the `fstat` and `stat`: when the path is missing, an `open` that
 fails; when the path names a file that is not an archive, of another
 lineage, or not a successor, an `open` of that file, a read of its
 header, and a `close`; when the path names a successor that ends in
