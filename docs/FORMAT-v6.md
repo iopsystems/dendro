@@ -373,16 +373,19 @@ span, so there it is media damage.
 
 **A forged record after a lost head.** A record X written directly after a
 `Commit` C with operations, with no marker between them, has its own bytes
-at C's end plus 64. A writer does this only when C's marker failed (it is
-truncated, and the next record is written where it was). If a power loss
+at C's end plus 64. A writer does this when an `Index` or a carry commit
+(§10.4) follows C before its marker, and when C's marker failed (it is
+truncated, and the next record is written where it was). An `Index` holds
+its file's uuid there, which a caller does not choose; a commit holds
+caller-supplied fields. If a power loss
 then loses X's head and keeps the bytes after it, and those bytes hold a
 record that checks, numbered two past C and naming C's index, the rule
 reads that record as the next record of the log and applies it. Those
 bytes are inside X's meta or body, and a caller's string or blob can hold
 them. Without the rule the open fails with `Error::Corrupt` on such a file
 (§4.2, "The end of the log"). This needs a caller that writes record-shaped
-bytes at that position, a failed marker and a power loss that loses X's
-head; it is not detected.
+bytes at that position of a commit that follows C with no marker between,
+and a power loss that loses X's head; it is not detected.
 
 **Zeros.** A punched range reads as zeros (§10.3), and so do the bytes a
 writer keeps after its log (§10.1). `sync` and `end_sync` are non-zero, so

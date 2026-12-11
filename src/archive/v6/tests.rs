@@ -4496,7 +4496,7 @@ fn is_corrupt(image: &[u8]) -> bool {
 // last stay `Corrupt`: a record of the log after one that does not check
 // (§4.2, "The end of the log"). The last ends the log before the gap.
 #[test]
-fn a_gap_that_is_not_a_lost_marker_is_still_corrupt() {
+fn a_gap_that_is_not_a_lost_marker_is_not_read_past() {
     let dir = tempfile::tempdir().unwrap();
     let (bytes, a) = commit_a(&archive_path(&dir));
     let (n, i) = (a.head.number, a.head.index_offset);
