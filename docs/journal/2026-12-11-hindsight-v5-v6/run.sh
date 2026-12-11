@@ -133,4 +133,94 @@ while [ $(date +%s) -lt $(( T0 + RUN_S )) ]; do
   d=$(( 60 - ( ($(date +%s) - T0) % 60 ) ))
   sleep $d
 done
-@@END@@
+size_sample
+proc_sample
+# The space-stats files live in the buffer directories, which hindsight
+# removes when it exits.
+for arm in "${ARMS[@]}"; do
+  f=$(buf $arm)
+  [ -n "$f" ] && cp "$f.space-stats" "$OUT/space-stats-$arm" 2>/dev/null
+done
+
+# Dumps: SIGTERM makes hindsight write its buffer beside its output path and
+# exit. One process at a time, in the start order.
+for k in $(seq 0 $(( n - 1 ))); do
+  arm=${ARMS[$(( (k + SET) % n ))]}
+  p=${PID[$arm]}
+  if [ -z "$p" ]; then echo "RESULT crit=dump arm=$arm ok=false reason=not_running"; continue; fi
+  t=$(now_ms)
+  kill -TERM $p
+  w=0
+  while kill -0 $p 2>/dev/null && [ $w -lt 1200 ]; do sleep 1; w=$(( w + 1 )); done
+  kill -0 $p 2>/dev/null && kill -KILL $p
+  wait $p; rc=$?
+  PID[$arm]=""
+  f=$(ls $MNT/dump-$arm/*.dendro 2>/dev/null | head -1)
+  echo "RESULT crit=dump arm=$arm ok=$([ $rc = 0 ] && [ -n "$f" ] && echo true || echo false) exit=$rc ms=$(( $(now_ms) - t )) file=${f:-none}"
+  tail -3 "$OUT/hs-$arm.log"
+done
+kill $LOADGEN $AGENT 2>/dev/null
+wait $LOADGEN $AGENT 2>/dev/null
+sync
+DUMPS=()
+for arm in "${ARMS[@]}"; do
+  f=$(ls $MNT/dump-$arm/*.dendro 2>/dev/null | head -1)
+  [ -n "$f" ] && DUMPS+=("$arm=$f")
+done
+"$BIN/gate2bench" stat "${DUMPS[@]}" | sed 's/crit=space/crit=dumpspace/'
+"$BIN/gate2query-v6" list "$(ls $MNT/dump-v6fix-15m/*.dendro | head -1)" > "$OUT/queries.txt" 2>&1
+log "query phase"
+
+# Query phase: nothing else runs. Each measurement is its own process, as the
+# OOM killer's first choice, under /usr/bin/time -v for its peak RSS.
+QDEADLINE=$(( $(date +%s) + ${H_QUERY_S:-2700} ))
+dropc() { sync; echo 3 > /proc/sys/vm/drop_caches; }
+RC=0
+timed() { # <tag> <cmd...>: prints the command's RESULT lines and one crit=time line
+  local tag=$1; shift
+  local t; t=$(now_ms)
+  /usr/bin/time -v -o /tmp/job/time.txt timeout 900 sh -c 'echo 1000 > /proc/self/oom_score_adj; exec "$@"' sh "$@" > /tmp/job/q.out 2> /tmp/job/q.err
+  RC=$?
+  local ms=$(( $(now_ms) - t ))
+  grep '^RESULT ' /tmp/job/q.out
+  grep -v '^RESULT ' /tmp/job/q.out /tmp/job/q.err | tail -3
+  local rss; rss=$(awk -F': ' '/Maximum resident set size/ {print $2}' /tmp/job/time.txt)
+  echo "RESULT crit=time $tag set=$SET rc=$RC wall_ms=$ms maxrss_kb=${rss:-0}"
+}
+declare -A SKIP
+q1() { # <cold|warm> <arm> <file> <trial> <pos>
+  local mode=$1 arm=$2 f=$3 trial=$4 pos=$5 q
+  case $arm in v5*) q="$BIN/gate2query-v5";; *) q="$BIN/gate2query-v6";; esac
+  for attempt in 1 2 3 4 5 6; do
+    if [ $mode = cold ]; then dropc; else cat "$f" > /dev/null; fi
+    G2Q_SKIP=${SKIP[$arm]:-} timed "q=Q1 mode=$mode arm=$arm trial=$trial pos=$pos attempt=$attempt" "$q" run "$f" "$arm" "$SET" "$trial" "$pos" q1
+    [ $RC = 0 ] && return
+    # The section started last and not finished is the one that failed.
+    local last; last=$(grep '^RESULT crit=Q1start' /tmp/job/q.out | tail -1 | sed 's/.*section=//')
+    if [ -z "$last" ] || grep -q "^RESULT crit=Q1 .*section=$last " /tmp/job/q.out; then
+      echo "RESULT crit=qfail q=Q1 mode=$mode arm=$arm trial=$trial rc=$RC section=unknown"; return
+    fi
+    echo "RESULT crit=oom q=Q1 mode=$mode arm=$arm trial=$trial rc=$RC section=$last"
+    SKIP[$arm]="${SKIP[$arm]:+${SKIP[$arm]},}$last"
+  done
+}
+one() { # <cold|warm> <arm> <file> <trial> <pos>
+  local mode=$1 arm=$2 f=$3 trial=$4 pos=$5 q c
+  case $arm in v5*) q="$BIN/gate2query-v5";; *) q="$BIN/gate2query-v6";; esac
+  q1 "$@"
+  if [ $mode = cold ]; then dropc; else cat "$f" > /dev/null; fi
+  timed "q=Q2 mode=$mode arm=$arm trial=$trial pos=$pos" "$q" run "$f" "$arm" "$SET" "$trial" "$pos" q2
+  if [ $mode = cold ]; then c=linux; else c=none; cat "$f" > /dev/null; fi
+  timed "q=R1 mode=$mode arm=$arm trial=$trial pos=$pos" "$BIN/gate2bench" open --trials 1 --cold $c --set "$SET" "$arm=$f"
+}
+nd=${#DUMPS[@]}
+for trial in 0 1 2 3; do
+  mode=warm; [ $trial = 0 ] && mode=cold
+  for k in $(seq 0 $(( nd - 1 ))); do
+    d=${DUMPS[$(( (k + trial + SET) % nd ))]}
+    if [ $(date +%s) -ge $QDEADLINE ]; then echo "RESULT crit=qskip arm=${d%%=*} trial=$trial reason=deadline"; continue; fi
+    one $mode "${d%%=*}" "${d#*=}" $trial $k
+  done
+done
+ls -lsaR $MNT | head -80
+log "done"
