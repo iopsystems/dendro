@@ -265,10 +265,14 @@ fn failed_caller_commit_on_disk(path: &std::path::Path) -> (ArchiveMut, i64) {
     let mut db = ArchiveMut::create_with_faults(path, &faults).unwrap();
     let id = db.insert_source(&meta()).unwrap();
     db.insert_caller_rows(id, "c", &[caller(1, 0x11)]).unwrap();
+    // Keep the failed record intact: the cleanup's punch is not a
+    // counted call, so fail_from_in alone does not prevent it.
+    faults.refuse_punches(true);
     faults.fail_from_in(2);
     db.insert_caller_rows(id, "c", &[caller(2, 0x22), caller(3, 0x23)])
         .unwrap_err();
     faults.clear();
+    faults.refuse_punches(false);
     (db, id)
 }
 
