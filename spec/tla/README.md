@@ -61,7 +61,8 @@ journal entry has state counts and run times.
 | `prezeros_readers`, `zeros_readers` | two readers, one keeping the synced view; sync markers | none found (not exhausted) |
 | `prezeros_faults`, `zeros_faults` | failed syncs and truncates; synced view; markers | `NoCorrupt` (finding 6) |
 | `prezeros_crash`, `zeros_crash` | one kill or power loss and one reopen; synced view; zeros: two salts | none found (not exhausted) |
-| `prezeros_crash_markers`, `zeros_crash_markers` | the crash configs with sync markers | `WriterReopens` (finding 5) |
+| `prezeros_crash_markers`, `zeros_crash_markers` | the crash configs with sync markers and `FixLostMarker` | none found (not exhausted) |
+| `*_crash_markers_nofix` | the `*_crash_markers` config without `FixLostMarker` | `WriterReopens` (finding 5) |
 | `zeros_fullvolume` | full volume: the zero write and the grow fail | pass |
 | `zeros_fullvolume_faults` | full volume, failed syncs and truncates | `NoCorrupt` (finding 4 (c)) |
 | `zeros_reopen` | one kill and one reopen, two salts | none found (not exhausted) |
@@ -81,7 +82,14 @@ journal entry has state counts and run times.
 The configs that look past a finding turn on its switch: `FixSecondIndex`
 (finding 1), `FixNoIndexError` (finding 2), `FixCapped` (finding 3) and
 `FixLenRepeat` (finding 4, an oracle rather than a fix). None of them is
-in either design.
+in either design. `FixLostMarker` (finding 5) is in the code: the forward
+reads of an open and of a refresh step over a lost sync marker
+(FORMAT-v6.md §2.4, "A lost sync marker"). It is on only in the
+`*_crash_markers` configs; the other configs' results were found without
+it. A cell does not carry the byte length the code uses to tell a marker's
+span from a commit's, so the model reads it from the record table
+(`MarkerSized`): the record the writer wrote in that cell, numbered one past
+the commit before it, is a marker.
 
 The configs marked "not exhausted" ran for about 3 to 5 hours (`zeros_close` 2 h 48 min) with 2 or 3
 workers each and were stopped with millions of states still queued; the
