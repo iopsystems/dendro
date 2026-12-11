@@ -1468,6 +1468,10 @@ The writer tracks each record's live content. A record is dead when:
   is punched), and
 - it is not the newest `Index`, the `Header`, or the last record.
 
+The 64 bytes of a lost sync marker (§2.4) are dead from the writer's open;
+they lie inside a run that can be punched only once the commits beside them
+are dead.
+
 A tick record holds every stream's rows at that tick, so it dies when the
 slowest of those streams seals past it. `SealPolicy::default`'s `max_age` of
 300 s bounds how old a stream's oldest unsealed row gets, for a caller that
@@ -1754,7 +1758,8 @@ punching.
 - `awaiting_index_bytes`: records dead except that no index after them is
   durable yet, or that the newest durable index still lists in
   `LiveRecords` (§10.2);
-- dead bytes not yet punched, and punched bytes;
+- dead bytes not yet punched, including the 64 bytes of each lost sync
+  marker (§2.4) from the writer's open, and punched bytes;
 - `punchable_bytes`: the bytes of whole filesystem blocks inside maximal
   runs of records that are dead or counted in `awaiting_index_bytes`, not
   yet punched. It is what §10.3 punches once the next `Index` is durable,

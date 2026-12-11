@@ -4484,6 +4484,80 @@ fn a_writer_counts_lost_markers_as_dead_space_at_open() {
     }
 }
 
+// §10.2, §10.3, §10.7: a lost marker joins the punchable runs on both
+// sides while their commits await an index. The index then makes those
+// commits dead and punches the whole blocks, including the marker's block.
+#[cfg(unix)]
+#[test]
+fn a_writer_punches_a_lost_marker_with_the_dead_commits_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (mut bytes, first) = commit_a(&path);
+    // Large row commits put whole blocks on both sides of the hole.
+    let left_ts: Vec<i64> = (2..=2048).collect();
+    let right_ts: Vec<i64> = (2049..=4096).collect();
+    let left_at = bytes.len() as u64;
+    bytes.extend(rows_commit(
+        first.head.number + 1,
+        first.head.index_offset,
+        &left_ts,
+    ));
+    let left = records_at(&bytes, left_at);
+    let mut head_lost = marker_after(&left);
+    head_lost[..32].fill(0);
+    let right = rows_commit(left.head.number + 2, left.head.index_offset, &right_ts);
+    for gap in [vec![0u8; 64], head_lost] {
+        let mut image = bytes.clone();
+        image.extend(&gap);
+        image.extend(&right);
+        std::fs::write(&path, &image).unwrap();
+        let mut w = crate::archive::ArchiveMut::open(&path).unwrap();
+        let opened = w.space_stats().unwrap();
+        assert_eq!(opened.dead_bytes, log::MARKER_LEN);
+        assert_eq!(opened.punchable_bytes, 0);
+        let block = opened.block_size;
+        let hole_block = left.end() / block * block;
+        assert!(hole_block >= left_at.div_ceil(block) * block);
+        assert!(hole_block + block <= image.len() as u64 / block * block);
+        assert!(left.end() + log::MARKER_LEN <= hole_block + block);
+        assert!(image[hole_block as usize..(hole_block + block) as usize]
+            .iter()
+            .any(|&b| b != 0));
+
+        w.commit_ops::<Vec<u8>>(&[Op::RetireRows {
+            source_id: 1,
+            stream_id: 1,
+            through_ts: 4096,
+        }])
+        .unwrap();
+        let awaiting = w.space_stats().unwrap();
+        assert_eq!(awaiting.dead_bytes, log::MARKER_LEN);
+        assert_eq!(awaiting.punched_bytes, opened.punched_bytes);
+        assert_eq!(
+            awaiting.awaiting_index_bytes,
+            awaiting.log_bytes - first.offset - log::MARKER_LEN
+        );
+        assert_eq!(
+            awaiting.punchable_bytes,
+            awaiting.log_bytes / block * block - first.offset.div_ceil(block) * block,
+            "the lost marker joins both awaiting runs"
+        );
+
+        // reclaim writes the newer index and runs its punches (§10.3).
+        assert!(w.reclaim().unwrap() >= awaiting.punchable_bytes);
+        let indexed = w.space_stats().unwrap();
+        assert!(indexed.punched_bytes > awaiting.punched_bytes);
+        assert_eq!(indexed.awaiting_index_bytes, 0);
+        assert_eq!(indexed.punchable_bytes, 0);
+        let f = std::fs::File::open(&path).unwrap();
+        assert!(super::sys::data_from_os(&f, hole_block).unwrap() >= hole_block + block);
+        let punched = std::fs::read(&path).unwrap();
+        assert!(punched[hole_block as usize..(hole_block + block) as usize]
+            .iter()
+            .all(|&b| b == 0));
+    }
+}
+
 /// The record at `at` in `bytes`.
 fn records_at(bytes: &[u8], at: u64) -> Framed {
     read_framed(bytes, at, bytes.len() as u64).unwrap().unwrap()

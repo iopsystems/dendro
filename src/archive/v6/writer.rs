@@ -1192,9 +1192,7 @@ impl LogWriter {
             newest_index: o.newest_index,
             last_index_len: o.newest_index_len,
             since_index_records: o.since_index_records,
-            // Lost markers still occupy bytes since the index, just as intact
-            // markers do when appended, so include them in the index cadence.
-            since_index_bytes: o.since_index_bytes + o.lost_markers.len() as u64 * log::MARKER_LEN,
+            since_index_bytes: o.since_index_bytes,
             last_full_sync: monotonic_now(),
             sync_markers: false,
             marker_due: false,
