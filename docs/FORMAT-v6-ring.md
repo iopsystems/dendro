@@ -207,7 +207,7 @@ A record never spans two slots. The space for records in a slot is
     operation, and every reader, copy and verify needs to join the parts.
 - C. A run of consecutive slots for one record.
   - Against: slots stop being one size, reuse needs a run of free
-    positions, and the reader's next-slot prediction (Choice 15) no longer
+    positions, and the reader's next-slot prediction (Choice 16) no longer
     has two candidates.
 - D. In the `Writer`, re-encode the stream's rows as two segments of half
   the rows each, repeating until each fits; a seal batch that does not fit
@@ -309,6 +309,18 @@ gone: retention dropped it when it reused the slot. Open drops such items
 from the catalog it builds (§6.1). No `DropSegments` record is written for
 retention.
 
+Offsets do not order records in a ring. Wherever FORMAT-v6 compares two
+records by offset (a row's record against its stream's `rows_from`,
+`LiveRecords` in ascending order, `CallerRuns` in file order), a ring
+compares `(seq, offset)`, which is log order.
+
+The `Index` a slot change writes is the catalog after the reuse: the
+writer leaves out the reused slot's items, records in `Bounds` each stream's
+and caller-row name's newest row among them, as FORMAT-v6 §5.2 requires of
+any commit that removes one, and drops clock observations below the oldest
+retained row, keeping the newest one at or below it (as hindsight's
+eviction does today with `DropClockOffsets`). Documents are Choice 8.
+
 ### 3.2 The `Slots` section
 
 A ring `Index` has one more section, `Slots` (code `0x8a`, high bit set so
@@ -324,7 +336,7 @@ rows and segments written into the slot (a segment counts its `first_ts`
 and `last_ts`); both are `i64::MIN` for a slot that holds none. `end` is the
 slot's `prev_end` for a slot that is not the newest, and 0 for the newest.
 The section also holds the ring's current limits, which a writer open may
-change (Choice 8): `i64 window, u64 max_bytes`.
+change (Choice 9): `i64 window, u64 max_bytes`.
 
 ### 3.3 Cadence
 
@@ -350,8 +362,8 @@ the catalog.
   - Against: the `Index` grows with the retained segments, about 57 bytes
     each measured plus 8 for the `seq`: about 0.95 MB at a 24-hour window
     (Choice 3 then picks 256 MiB slots, 0.4%). Damage to the newest slot's
-    `Index` costs a fall back to the previous slot's `Index` and its log,
-    then the records of the newest slot after its `Index` (§6.1).
+    `Index` makes the open fail with `Corrupt` (§6.1), as damage to a linear
+    file's newest index does.
 - B. Each slot starts with the catalog without references (sources,
   streams, clock observations, bounds, documents) and ends with an `Index`
   of its own segments, written when the writer leaves it.
@@ -390,7 +402,7 @@ failure or an unclean end, §5.3, §5.4), it takes:
    takes it.
 
 So the next slot is always one of two positions: the oldest retained slot,
-or the position after the last. Readers use that (Choice 15).
+or the position after the last. Readers use that (Choice 16).
 
 The window is measured from the newest row timestamp the ring holds, not
 from the clock, as hindsight's `evict_before` cutoff is today (rezolus
@@ -399,11 +411,11 @@ only when every row and segment in it is older than the window, so the ring
 never holds less than the window unless the cap forces a reuse.
 
 The file grows to its high-water mark, at most `max_bytes` rounded down to
-whole slots, and does not shrink by itself (Choice 11).
+whole slots, and does not shrink by itself (Choice 12).
 
 ### 4.2 Slot change
 
-1. Growth only: write zeros over the new slot's bytes (Choice 12).
+1. Growth only: write zeros over the new slot's bytes (Choice 13).
 2. Write the slot header with `seq` one more than the highest, `prev_seq`,
    `prev_end` and `prev_abandoned` describing the slot being left. Sync.
    From this sync on, records of the slot's earlier generation fail their
@@ -451,9 +463,41 @@ rows in the newest two or three slots, never the oldest, at the default
 window and slot size; B and C cost bytes on every slot change to cover a
 case that only a cap set below the window's needs produces.
 
+**Choice 8 (open): documents in a ring.**
+
+A linear file keeps every document revision forever (FORMAT-v6 §10.2), and
+an `Index` names each revision's body by reference. In a ring the body is
+in the slot the `PutDocument` was written to, and that slot is reused.
+
+- A. Carry: before reusing a slot, the writer writes into the new slot,
+  after its `Index`, a commit restating the body of each current revision
+  held in the reused slot (a new operation naming the revision by `uuid`).
+  Superseded revisions are dropped with the slot.
+  - Against: a new operation, a rule that a revision's id survives the
+    restatement, and a caller's documents cost their bytes once per cycle
+    of the ring.
+- B. Inline: each slot's `Index` holds the current revisions' bodies, not
+  references.
+  - Against: a large document costs its size in every slot.
+- C. Retain documents by the window, like rows: a revision whose slot is
+  reused is gone.
+  - Against: changes what a document is; a reader that relied on
+    "documents are append-only, kept forever" (FORMAT-v6 §5.2) loses them.
+- D. Refuse: `put_document`, `put_document_if_current` and
+  `delete_document` on a ring return `UnsupportedFeature`.
+  - For: nothing to design until a caller needs it.
+  - Against: a caller that writes documents cannot use a ring.
+
+Recommendation: D for the first version, and A when a caller needs
+documents in a ring. Evidence: neither hindsight nor the crates it writes
+through call `put_document` (rezolus `src/hindsight/`, metriken-recorder
+0.17.0 and metriken-storage 0.15.1); rezolus's annotations act on
+recordings, which stay linear. Caller rows need no choice: they are
+time-keyed and are dropped with their slot, as rows are.
+
 ### 4.4 The retention API
 
-**Choice 8 (open): the retention API.**
+**Choice 9 (open): the retention API.**
 
 ```rust
 pub struct RingPolicy {
@@ -485,7 +529,7 @@ Sub-choices, each with its recommendation:
   `Index` (§3.2), replaceable at a writer open. Recommend B: hindsight's
   configuration can change between runs of the same file, and a lower
   `max_bytes` than the file's length takes effect as the oldest slots come
-  up for reuse (the file does not shrink, Choice 11).
+  up for reuse (the file does not shrink, Choice 12).
 - Validation. `max_bytes` at least 4 slots plus the ring base; `window`
   above zero. Refused at create with `Error::InvalidRingPolicy`.
 - `evict_before` and its variants on a ring. A: they work as on a linear
@@ -498,7 +542,7 @@ Sub-choices, each with its recommendation:
 Recommendation: the struct and calls above, with the sub-choices as
 recommended.
 
-**Choice 9 (open): how a caller learns the retained span and the bytes in
+**Choice 10 (open): how a caller learns the retained span and the bytes in
 use.**
 
 - A. `SpaceStats` (FORMAT-v6 §10.7) gains `ring: Option<RingStats>` for a
@@ -521,7 +565,7 @@ use.**
 Recommendation: A. Evidence: the readers that report on hindsight's buffer
 are readers.
 
-**Choice 10 (open): one slot's data spans more than the window.**
+**Choice 11 (open): one slot's data spans more than the window.**
 
 At a slow rate a slot can take longer to fill than the window: at a 10 s
 interval, if bytes scale with ticks, a 16 MiB slot fills in about 1,210 s,
@@ -543,11 +587,11 @@ keep.
 
 ### 4.5 Shrinking
 
-**Choice 11 (open): whether a ring gives back space when the rate drops.**
+**Choice 12 (open): whether a ring gives back space when the rate drops.**
 
 - A. Never: the file stays at its high-water mark until it is deleted.
   - For: no free-slot state in the format, and the next slot stays one of
-    two positions (Choice 15). Hindsight creates a new buffer in a private
+    two positions (Choice 16). Hindsight creates a new buffer in a private
     temporary directory at each start and removes it at a clean exit
     (rezolus `src/hindsight/mod.rs`, the staging directory; `docs/usage.md`),
     so a high-water mark lasts one process.
@@ -574,7 +618,7 @@ or that breaks the two-candidate rule.
 
 ### 4.6 Growth
 
-**Choice 12 (open): how a new slot's bytes are allocated.**
+**Choice 13 (open): how a new slot's bytes are allocated.**
 
 - A. Write zeros over the whole slot before its header (this draft), in
   pieces ahead of time: while the next slot change will be a growth (§4.1),
@@ -646,9 +690,9 @@ A writer opening a ring reads it as a reader does (§6.1), then:
   The open writes C's bytes again at the same offset, from the copy it
   read and checked (meta and every blob CRC), and syncs. Then it changes
   slot with `prev_end` at the end of C (or of the last commit with
-  operations, if a marker follows it) and `prev_abandoned` 1 (Choice 13).
+  operations, if a marker follows it) and `prev_abandoned` 1 (Choice 14).
 
-**Choice 13 (open): writer open after an unclean end.**
+**Choice 14 (open): writer open after an unclean end.**
 
 - A. Change slot, as above.
   - For: no record is ever written after bytes the handle did not write
@@ -683,7 +727,7 @@ A clean close writes the owed marker, an `Index` and `Closed` in the
 current slot (or changes slot first if they do not fit), syncs with the
 full sync of FORMAT-v6 §7, and truncates nothing. It never rebases.
 
-**Choice 14 (open): rebase of a ring.**
+**Choice 15 (open): rebase of a ring.**
 
 - A. `ArchiveMut::rebase` and `rewrite::compact`'s rebase request are
   refused on a ring (`UnsupportedFeature`); `snapshot_into` gives a dense
@@ -721,11 +765,16 @@ Recommendation: A. Evidence: proposal item 8; `snapshot_into` (FORMAT-v6
 5. Read the newest slot's header again. If its `seq` changed, restart. After
    three restarts, fail with `Evicted`.
 
-If the newest slot's header checks but its `Index` does not (a power loss
-between §4.2's two syncs, or damage), take the slot named by its
-`prev_seq`, read its `Index` and its log to the `prev_end` in the newest
-slot's header, and continue from there with the newest slot treated as
-empty.
+If the newest slot's header checks but its `Index` does not, either a power
+loss fell between §4.2's two syncs, or the `Index` is damaged. The writer
+writes nothing after the `Index` before the `Index`'s sync returns, so the
+open searches the rest of the slot for an 8-aligned record that checks
+under the slot's `seq`. If it finds one, the `Index` is damaged and the open
+fails with `Corrupt`, as a linear open reports an undecodable newest index
+(FORMAT-v6 §4.2 step 3). If it finds none, it takes the slot named by
+`prev_seq`, reads its `Index` and its log to the `prev_end` in the newest
+slot's header, and continues with the newest slot treated as empty. The
+search costs a read of one slot, in this case only.
 
 An open reads N slot headers (one small read each), one `Index`, the newest
 slot's records, and the live records' metas. No backward search, no length
@@ -756,12 +805,12 @@ Each refresh of an idle ring costs three small reads.
 
 `ArchivePublisher`'s synced view uses §2.5's test.
 
-**Choice 15 (open): how refresh finds the writer's next slot.**
+**Choice 16 (open): how refresh finds the writer's next slot.**
 
 - A. Probe the two candidate positions (step 3 above).
   - For: three small reads per idle refresh, whatever the ring's size.
   - Against: depends on §4.1 keeping the next slot one of two positions;
-    Choice 11 B or Choice 4 C would break it.
+    Choice 12 B or Choice 4 C would break it.
 - B. Read every slot header at each refresh that finds no new record.
   - For: no rule about the writer's choice.
   - Against: N reads per idle refresh, 9 at hindsight's defaults and about
@@ -791,7 +840,7 @@ returned new-generation bytes, the header read after it returns the new
 as FORMAT-v6 §8.3 says of punches; such a reader may need the re-check
 there.
 
-**Choice 16 (open): how a blob read tells a reused slot.**
+**Choice 17 (open): how a blob read tells a reused slot.**
 
 - A. Read the slot header after the blob (above).
   - For: exact; blobs keep unseeded CRCs, so a copy keeps copying them
@@ -864,7 +913,7 @@ stream one chain of segments. Two differences in how they read:
 
 ### 7.4 `open_bytes` and wasm32
 
-**Choice 17 (open): whether `open_bytes` reads a ring image.**
+**Choice 18 (open): whether `open_bytes` reads a ring image.**
 
 - A. Yes: §6.1 runs over the byte slice, as FORMAT-v6 §4.2 does today.
   - For: the reader is written against `ReadAt`, which `open_bytes`
@@ -883,7 +932,7 @@ reader.
 
 ### 7.5 The replication stream
 
-**Choice 18 (open): whether a ring serves `ArchivePublisher`.**
+**Choice 19 (open): whether a ring serves `ArchivePublisher`.**
 
 - A. Yes, through the read API and the synced view of §2.5, as any archive
   does (FORMAT-v6 §13).
@@ -958,7 +1007,7 @@ returned success to its caller.
 
 ## 10. Linear mode
 
-**Choice 19 (open): whether linear mode keeps the rebase while writing,
+**Choice 20 (open): whether linear mode keeps the rebase while writing,
 and whether the incremental rebase is merged.**
 
 Background. Main rebases while writing when the apparent size passes
@@ -1106,7 +1155,7 @@ Predictions, written before any run:
    ticks a second). The longest tick delay at a reuse slot change: two
    `fdatasync`s and about 44 KB of writes, under 20 ms. Refuted by any
    reuse slot change over 50 ms.
-4. Growth slot changes (the first 9): with the 1 MiB pieces of Choice 12,
+4. Growth slot changes (the first 9): with the 1 MiB pieces of Choice 13,
    no tick delayed more than at a reuse change plus one 1 MiB write. Without
    the pieces (an arm with them off): about 16 MiB of zeros, 75 to 135 ms at
    125 to 220 MB/s. Refuted by a growth change over 250 ms without the

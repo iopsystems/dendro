@@ -154,17 +154,25 @@ about 121 s, and a file of 9 slots (151 MB) for hindsight's defaults.
    the oldest retained row is up to the window plus about two fill times
    plus 300 s old (1,450 s at the defaults, against hindsight's 900 s). The
    ring never keeps less than the window unless the cap forces it.
+6. **Reuse drops more than segments and rows.** A linear `Index` names
+   document bodies, caller-row runs, `ResetStream` and carry records by
+   offset, and compares records by offset. In a ring offsets do not order
+   records, so the draft compares `(seq, offset)`; the slot change's
+   `Index` records bounds for what reuse removes and drops old clock
+   observations; and document bodies, which a linear file keeps forever,
+   would vanish with their slot. The draft recommends refusing documents in
+   a ring until a caller needs them (Choice 8); hindsight writes none.
 
 ## Decisions in the draft
 
-The draft has 19 choices for the owner, each with a recommendation. One
+The draft has 20 choices for the owner, each with a recommendation. One
 decision is this entry's own: the ring is a separate file rather than a
 section of FORMAT-v6.md, because it replaces how open finds the log, how
 records are checked, the failure path and all of §10, and inlined it would
 put a branch for the ring into each of those sections. FORMAT-v6.md gets
 four short amendments on adoption (FORMAT-v6-ring §13).
 
-The recommendation on linear mode (Choice 19): keep main's rebase while
+The recommendation on linear mode (Choice 20): keep main's rebase while
 writing for now, do not merge the incremental rebase, and decide on
 removing main's trigger once hindsight runs on a ring. The incremental
 rebase was built for recordings over 256 MiB live, whose cost without it
