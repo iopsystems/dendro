@@ -1417,6 +1417,24 @@ impl LogWriter {
         Ok(())
     }
 
+    /// Finish the cleanup a failed commit left owed, and write nothing
+    /// else: the `torn_tail` truncate (which syncs), and a sync while
+    /// `rewrite_due` is set. Returns that cleanup's error. With nothing
+    /// owed it does nothing. This is what an empty commit does: it must not
+    /// report success while a failed commit's bytes could still become
+    /// durable, and it must not write a `Commit` record, which with no
+    /// operations is a sync marker (§12.1).
+    pub(crate) fn settle(&mut self) -> Result<()> {
+        if self.torn_tail {
+            return self.truncate_tail();
+        }
+        if self.rewrite_due {
+            self.sync_log(Durability::Commit)
+                .map_err(io(&self.path, "sync"))?;
+        }
+        Ok(())
+    }
+
     /// Write one commit (§3): check every operation against the catalog,
     /// append the record, sync, and only then apply it. A refused
     /// operation writes nothing. May then append an index (§4.3).

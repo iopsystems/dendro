@@ -86,6 +86,14 @@ prerelease, but does not publish to crates.io.
 
 ### Fixed
 
+- On a version 6 file, a commit with no operations (an empty `transaction`
+  closure, or `discard_live_rows` that accepts no stream) returned `Ok` while
+  a failed commit's bytes were still in the file because the writer's
+  truncate of them had failed too. A later sync made the failed commit
+  durable, so after a crash the file held a commit whose call had returned
+  `Err`. An empty commit now finishes that cleanup first and returns its
+  error; with nothing owed it writes nothing and returns `Ok`. Affects
+  0.9.0-alpha.1 and 0.9.0-alpha.2.
 - A reader of a version 6 file (`Archive::open`, or a refresh of an open
   `Archive`) could panic with "chain[0] is an index record" while a writer
   wrote the file and the sync of the writer's `Index` record failed. The

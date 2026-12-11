@@ -496,3 +496,49 @@ fn a_marker_before_a_record_whose_sync_failed_survives_the_next_writers_open() {
 fn a_record_whose_sync_failed_survives_a_failed_sync_in_the_next_writers_open() {
     a_failed_sync_then_a_new_writer_after(true, row(1), true);
 }
+
+/// An empty commit after a failed commit whose truncate also failed must
+/// not report success while the cleanup is owed: a later sync would make
+/// the failed commit's bytes durable. It returns the cleanup's error, and
+/// `Ok` once the cleanup has run; the failed commit is then not in the file
+/// after a power loss.
+#[test]
+fn an_empty_commit_reports_a_failed_commits_unfinished_truncate() {
+    let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    let faults = Faults::none();
+    let mut w = ArchiveMut::create_with(&path, faults.clone()).unwrap();
+    let id = w.insert_source(&source()).unwrap();
+    w.insert_wal_rows(id, &[row(1)]).unwrap();
+    // The failed commit's sync fails, and every counted call after it
+    // (its truncate included) fails until the faults are cleared.
+    fs.before_failed_sync(Who::Writer, {
+        let faults = faults.clone();
+        move || {
+            faults.set(Some(Fault::FailFrom {
+                at: faults.count() + 1,
+            }))
+        }
+    });
+    assert!(w.insert_wal_rows(id, &[row(2)]).is_err());
+    assert_eq!(fs.hooks_pending(), 0, "the hook ran");
+
+    // The cleanup cannot run: the empty commit says so, every time.
+    for _ in 0..2 {
+        assert!(w.transaction(|_| Ok(())).is_err());
+        assert!(w.discard_live_rows(id, &|_| false).is_err());
+    }
+    // It can: the empty commit succeeds and writes no record.
+    faults.set(None);
+    let commits = w.commits();
+    w.transaction(|_| Ok(())).unwrap();
+    assert_eq!(w.commits(), commits);
+    drop(w);
+    fs.crash(&mut |n| n - 1);
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(
+        live(&db, id),
+        vec![1],
+        "the failed commit is not in the file"
+    );
+}
