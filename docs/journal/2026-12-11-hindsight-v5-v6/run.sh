@@ -89,7 +89,10 @@ size_sample() {
   done
   "$BIN/gate2bench" stat "${args[@]}" | sed "s/^RESULT /RESULT at_s=$s wall_ms=$t /"
   local t1; t1=$(now_ms)
-  "$BIN/gate2bench" live "${args[@]}" | sed "s/^RESULT /RESULT at_s=$s wall_ms=$t /"
+  # One process per archive: a failed open loses that arm's sample only.
+  for a in "${args[@]}"; do
+    timeout 300 "$BIN/gate2bench" live "$a" | sed "s/^RESULT /RESULT at_s=$s wall_ms=$t /"
+  done
   echo "RESULT crit=live_cost at_s=$s ms=$(( $(now_ms) - t1 ))"
   for arm in "${ARMS[@]}"; do
     case $arm in v6*) ;; *) continue;; esac
