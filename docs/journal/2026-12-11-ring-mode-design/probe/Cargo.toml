@@ -1,0 +1,16 @@
+[package]
+name = "ring-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Not a workspace member: run from this directory with
+# `cargo run --release --bin <name> -- <args>`.
+[workspace]
+
+[dependencies]
+dendro = { path = "../../../.." }
+arrow = "60.0.0"
+parquet = { version = "60.0.0", features = ["arrow"] }
+bytes = "1"
+zstd = "0.13"

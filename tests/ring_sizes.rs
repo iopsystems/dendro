@@ -2,22 +2,26 @@
 //! of each kind of record a rezolus-shaped rolling buffer writes, the size of
 //! its `Index`, and the part of that `Index` a ring slot would restate.
 //!
-//! The inputs are rezolus-shaped, not rezolus's own bytes:
+//! The inputs are hindsight's measured sizes, not its bytes:
 //!
-//! - one source, whose metadata is 22,229 bytes (the largest JSON map among
-//!   the single-host archives in rezolus's `site/viewer/data`) or 77,980
-//!   bytes (the largest there, a multi-node capture);
-//! - 49 streams, the count of the 9.6-hour rezolus archive in
-//!   docs/journal/2026-10-19-segment-index-table.md;
-//! - one tick a second of 49 rows of 2,550 bytes, about 125 KB a tick, which
-//!   is Gate 2's I2 append rate (about 490 MB an hour, 41 MB of it live)
-//!   less its segments;
-//! - each stream sealed every 300 ticks, staggered, into a 70,000-byte
-//!   segment (41 MB an hour over 49 streams × 12 seals an hour), with one
-//!   clock observation per seal, as `SealPolicy::default`'s 300 s `max_age`
-//!   does at a 1 s interval before `max_rows` (900) is reached;
+//! - one source with 708,161 bytes of metadata, and 112 streams: the counts
+//!   of the 4-hour rezolus recording Gate 2 made for its I4 input, read with
+//!   the probe in docs/journal/2026-12-11-ring-mode-design/probe;
+//! - one tick a second of 112 rows of 920 bytes, about 107 KB a tick
+//!   commit: Gate 2's I3 run of `rezolus hindsight` held 101,537 to 110,245
+//!   bytes per live tick record (mean per run, `wal_record_bytes` over the
+//!   live record count);
+//! - each stream sealed every 300 ticks, staggered, into a 34,750-byte
+//!   segment, with one clock observation per seal: 46.7 MB an hour, I3's
+//!   rate (about 1,532 segments an hour of 30,461 bytes on average; this
+//!   test seals 1,344 an hour, so each is larger);
 //! - `evict_before(newest - 900 s)` after every tick, hindsight's default
 //!   15-minute lookback.
+//!
+//! `ArchiveMut` writes no `Index` after a retention pass, so the log growth
+//! printed here is less than a `Writer`'s: the `Writer` writes one after
+//! each pass that leaves a whole block punchable (`reclaim_if_fragmented`,
+//! src/writer.rs).
 //!
 //! Run, printing the tables:
 //!
@@ -33,9 +37,10 @@ use std::path::Path;
 
 use dendro::archive::{Archive, ArchiveMut, SegmentMeta, SourceMeta, WalRow};
 
-const STREAMS: usize = 49;
-const ROW_BYTES: usize = 2_550;
-const SEGMENT_BYTES: usize = 70_000;
+const STREAMS: usize = 112;
+const ROW_BYTES: usize = 920;
+const SEGMENT_BYTES: usize = 34_750;
+const METADATA_BYTES: usize = 708_161;
 const SEAL_EVERY: i64 = 300;
 const WINDOW: i64 = 900;
 const SEC: i64 = 1_000_000_000;
@@ -43,7 +48,7 @@ const SEC: i64 = 1_000_000_000;
 /// Stream names of rezolus's length: an acquisition group and a metric,
 /// 20 to 34 bytes.
 fn stream_name(i: usize) -> String {
-    format!("group_{i:02}_{}", "metric_name_xyz".repeat(1 + i % 2))
+    format!("group_{i:03}_{}", "metric_name_xyz".repeat(1 + i % 2))
 }
 
 fn source_meta(metadata_bytes: usize) -> SourceMeta {
@@ -200,7 +205,7 @@ fn print_index(label: &str, r: &Rec) {
     println!("  restated sections {restated} bytes; as a record of its own {record} bytes");
 }
 
-/// The catalog alone: one source and 49 streams with one live row each,
+/// The catalog alone: one source and `STREAMS` streams with one live row each,
 /// closed so that the last records are `Index` and `Closed`.
 fn catalog_only(dir: &Path, metadata_bytes: usize) {
     let path = dir.join(format!("catalog-{metadata_bytes}.dendro"));
@@ -227,8 +232,7 @@ fn catalog_only(dir: &Path, metadata_bytes: usize) {
 #[test]
 fn ring_sizes() {
     let dir = tempfile::tempdir().unwrap();
-    catalog_only(dir.path(), 22_229);
-    catalog_only(dir.path(), 77_980);
+    catalog_only(dir.path(), METADATA_BYTES);
 
     let ticks: i64 = std::env::var("RING_SIZES_TICKS")
         .ok()
@@ -236,7 +240,7 @@ fn ring_sizes() {
         .unwrap_or(1_500);
     let path = dir.path().join("buffer.dendro");
     let mut db = ArchiveMut::create(&path).unwrap();
-    let id = db.insert_source(&source_meta(22_229)).unwrap();
+    let id = db.insert_source(&source_meta(METADATA_BYTES)).unwrap();
     let names: Vec<String> = (0..STREAMS).map(stream_name).collect();
     let mut last_sealed = vec![0i64; STREAMS];
     let mut seq = vec![0u64; STREAMS];
