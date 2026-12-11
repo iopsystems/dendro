@@ -982,20 +982,22 @@ fn close_and_check(env: &Env, st: &mut WriterState, what: &str) {
 }
 
 /// Invariant 5: `verify` of the file at the path, without faults, finds
-/// no problem other than `LostSyncMarker`. A crash image can lose a sync
-/// marker and keep the record after it (FORMAT-v6.md §2.4, "A lost sync
-/// marker"), and `verify` reports that by design.
+/// no problem other than `LostSyncMarker` at an offset where a sync marker
+/// was written. A crash image can lose a sync marker and keep the record
+/// after it (FORMAT-v6.md §2.4, "A lost sync marker"), and `verify` reports
+/// that by design. A `LostSyncMarker` where no marker's write was issued
+/// is a span the rule should not have read past.
 fn verify_image(env: &Env, what: &str) {
     let r = sched::quiet(|| {
         let db = Archive::open(&env.path)?;
         db.verify(Depth::Full)
     });
+    let markers = env.fs.markers_written("a.dendro");
     match r {
         Ok(rep)
-            if rep
-                .problems
-                .iter()
-                .all(|p| matches!(p, Problem::LostSyncMarker { .. })) => {}
+            if rep.problems.iter().all(
+                |p| matches!(p, Problem::LostSyncMarker { offset } if markers.contains(offset)),
+            ) => {}
         Ok(rep) => env.oracle().violation(format!(
             "invariant 5: verify after {what} found {:?}",
             rep.problems
