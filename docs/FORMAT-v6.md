@@ -274,10 +274,11 @@ markers, since a commit with no operations is valid. An in-memory archive
 
 The test is what a reader can check, and it can take a commit whose sync
 did not return success:
-- A commit's sync fails (`EIO`) and the truncate that would remove it
-  fails too. The writer reports the commit as failed and retries the
-  truncate before its next append, its next periodic sync check, and any
-  write call that has no operation to commit. If it is killed first, or its close
+- A commit's sync fails (`EIO`) and the truncate that would remove it,
+  and the fallback of §10.1, fail too. The writer reports the commit as
+  failed and retries the truncate before its next append, its next periodic
+  sync check, and any write call that has no operation to commit. If it is
+  killed first, or its close
   fails because the retried truncate fails again, the next writer to open
   the file syncs it, finds the commit is the last
   record, and writes its marker. The commit is then durable and ships to
@@ -1090,10 +1091,12 @@ does not order writes. v6 states what it delivers:
   later record without an earlier one, because `F_BARRIERFSYNC` orders the
   drive's writes. §2.4's final-record rule depends on that ordering.
   After a failed commit (§2.4), the periodic check first truncates its
-  bytes, or on a full volume punches and retries the truncate, then
-  falls back to zeroing the bytes after the log (§10.1). If cleanup cannot
-  be completed and synced, the check returns the error without a
-  `F_FULLFSYNC`.
+  bytes, or when the truncate or its sync fails, punches and retries it,
+  then zeros the bytes after the log up to the current length (§10.1).
+  If cleanup cannot be completed and synced, the check returns the error
+  without a `F_FULLFSYNC`. While the cleanup keeps failing, no later commit succeeds,
+  because each append retries it first, and the commits written before the
+  failed one stay exposed to a power loss.
 
 The reason not to use `F_FULLFSYNC` per commit: in the container entry's
 probe (`journal/2026-11-18-single-file-log-container.md`, section
@@ -1411,25 +1414,34 @@ freed elsewhere.
 A writer's open truncates a killed writer's file to its log (§8.1). A
 failed append's cleanup also truncates to the log. Both use the following
 fallback. On a full APFS volume that shrink fails with `ENOSPC` even when
-it stays inside one block (measured on a 64 MiB disk image; a shrink across blocks fails on
-the same volume). When the truncate fails, the writer punches the whole
-blocks after the log, which are not part of it, and truncates again. When
-that fails too, because no whole block follows the log or its blocks were
-holes already and the punch freed nothing, the writer keeps the length and
-makes the bytes after the log read as zeros: it overwrites with zeros each
-allocated block after the log that holds a byte that is not zero, which
-needs no new block, and syncs. The
-file is then as a running writer leaves it, zeros after the log (§4.2
-step 2), and no reader's log reaches past the end the open found, so none
-of the overwritten bytes is in a reader's log (§2.4). The length did not
-move, so the open punches no dead record until a later index or crossing
-moves it. A block that reads as zeros is not written: on the same image,
+it stays inside one block (measured on a 64 MiB disk image; a shrink across
+blocks fails on the same volume). When the truncate or its sync fails,
+the writer punches the whole blocks after the log, which are not part of
+it, and truncates again. When the punch does not return `Done` or the
+retry fails, the writer keeps the current length and makes the bytes
+after the log read as zeros: it overwrites bytes in allocated extents
+after the log with zeros, skipping blocks that read as zeros, and syncs.
+Zeroing stops at the smaller of the current length and the length before
+cleanup.
+The bound keeps zeroing inside the file when the truncate succeeded but
+its sync failed. After the open's fallback no reader's log reaches past
+the end the open found. After a failed append's fallback a reader may hold
+the failed record. A refresh drops it when its tail no longer matches
+(§12.1). When the punch left the tail and removed body blocks, the record's
+blobs fail their CRCs, an open drops it as the final record (§2.4), and a
+read of it returns `Evicted`. The length did not move, so the open punches
+no dead record until a later index or crossing moves it.
+
+A block that reads as zeros is not written: on the same image,
 after a write into the block before a hole, the open's sync failed with
 `ENOSPC`. So on a full APFS volume the open still fails when the block
 before a hole holds bytes after the log that are not zeros, such as the
 start of a record the killed writer was writing (measured, two runs: the
 sync fails with `ENOSPC`). Truncating alone fails that open too, at the
-truncate.
+truncate. The punch after a failed truncate leaves that same layout: a
+block before a hole. On real APFS the zero path therefore succeeds mainly
+when no whole block follows the log. The directed simulator test reaches
+the zero path by refusing punches.
 
 **Releasing preallocation.** At close, after the truncate, and at every
 writer open (§8.1), the writer releases blocks allocated past the end of
