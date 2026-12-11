@@ -109,6 +109,12 @@ prerelease, but does not publish to crates.io.
 
 ### Fixed
 
+- After a failed version 6 commit on a full APFS volume, tail cleanup now
+  punches past the log and retries the truncate, then zeros allocated
+  bytes after the log and syncs if the retry fails. This lets the idle
+  `F_FULLFSYNC` continue when truncate returns `ENOSPC`, so earlier commits
+  do not stay exposed to power loss until space is freed. The missing
+  cleanup fallback affects 0.9.0-alpha.1 and 0.9.0-alpha.2.
 - On a version 6 file, when a commit failed and the writer's truncate of
   its bytes failed too, the threaded `Writer`'s periodic sync could sync
   those bytes, so after a power loss the file could hold a commit whose

@@ -265,7 +265,7 @@ has since truncated and replaced with a shorter commit whose sync has not
 returned. A writer's bytes after the end of its log are zeros when it
 writes a record there: its open truncates anything else, or on a full
 volume overwrites it with zeros (§8.1, §10.1), a failed append's cleanup
-truncates it, and an extension writes zeros. So a non-zero
+truncates or zeros it, and an extension writes zeros. So a non-zero
 `sync` after a commit was written after that commit's sync returned. An image
 in memory (§12.4) holds nothing back: no writer is syncing it, and a
 serialized image is a complete copy. Every v6 reader opens a file with
@@ -1089,12 +1089,11 @@ does not order writes. v6 states what it delivers:
   `F_FULLFSYNC` (at most `DURABLE_INTERVAL` of commits), and never holds a
   later record without an earlier one, because `F_BARRIERFSYNC` orders the
   drive's writes. §2.4's final-record rule depends on that ordering.
-  While a failed commit's truncate keeps failing (§2.4), the periodic
-  check runs no `F_FULLFSYNC`, since that sync would make the failed
-  commit durable. No later commit succeeds in that time, because each
-  append retries the truncate first. The commits written before the
-  failed one stay exposed to a power loss until the truncate succeeds and
-  a full sync runs.
+  After a failed commit (§2.4), the periodic check first truncates its
+  bytes, or on a full volume punches and retries the truncate, then
+  falls back to zeroing the bytes after the log (§10.1). If cleanup cannot
+  be completed and synced, the check returns the error without a
+  `F_FULLFSYNC`.
 
 The reason not to use `F_FULLFSYNC` per commit: in the container entry's
 probe (`journal/2026-11-18-single-file-log-container.md`, section
@@ -1409,9 +1408,10 @@ zeros frees space only while they are allocated; once the bytes after the
 log are a hole and the volume is full again, punching waits until space is
 freed elsewhere.
 
-A writer's open truncates a killed writer's file to its log (§8.1). On a
-full APFS volume that shrink fails with `ENOSPC` even when it stays inside
-one block (measured on a 64 MiB disk image; a shrink across blocks fails on
+A writer's open truncates a killed writer's file to its log (§8.1). A
+failed append's cleanup also truncates to the log. Both use the following
+fallback. On a full APFS volume that shrink fails with `ENOSPC` even when
+it stays inside one block (measured on a 64 MiB disk image; a shrink across blocks fails on
 the same volume). When the truncate fails, the writer punches the whole
 blocks after the log, which are not part of it, and truncates again. When
 that fails too, because no whole block follows the log or its blocks were
