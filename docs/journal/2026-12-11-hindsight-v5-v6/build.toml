@@ -1,4 +1,5 @@
-# Build rezolus-v5, rezolus-v6main, rezolus-v6fix, gate2bench and loadgen
+# Build rezolus-v5, rezolus-v6main, rezolus-v6fix, gate2bench, gate2query-v5,
+# gate2query-v6 and loadgen
 # (build.sh) from the source tarball {SRC}, and upload them as h-bins-{SRC}.
 name = "dendro-hindsight-v5-v6-build"
 
@@ -39,8 +40,9 @@ $H/build.sh /tmp/job/dendro-git /tmp/job/rezolus /tmp/job/bin 2>&1 | grep -vE '^
 cc -O2 -pthread -o /tmp/job/bin/loadgen /tmp/job/src/docs/journal/2026-11-19-segment-encoding/probe/rack/loadgen.c
 { echo "src $(cat /tmp/job/src/DENDRO_COMMIT)"; echo "rezolus 34b1e426d57bd9036eb5b8300d8c3f8598a560e0"; rustc --version; } >> /tmp/job/bin/COMMITS
 ls -l /tmp/job/bin; cat /tmp/job/bin/COMMITS /tmp/job/bin/dendro-*.txt
-n=$(ls /tmp/job/bin | grep -cE '^(gate2bench|rezolus-v5|rezolus-v6main|rezolus-v6fix|loadgen)$')
-[ "$n" = 5 ] && echo 0 > /tmp/job/status
+for v in v6main v6fix; do echo "deps differing v5 vs $v:"; diff /tmp/job/bin/deps-v5.txt /tmp/job/bin/deps-$v.txt; done
+n=$(ls /tmp/job/bin | grep -cE '^(gate2bench|gate2query-v5|gate2query-v6|rezolus-v5|rezolus-v6main|rezolus-v6fix|loadgen)$')
+[ "$n" = 7 ] && echo 0 > /tmp/job/status
 tar -czf /tmp/job/h-bins-{SRC} -C /tmp/job bin
 exit 0
 '''

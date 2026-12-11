@@ -3,7 +3,10 @@
 #   build.sh <dendro git clone> <rezolus checkout at 34b1e426> <out dir>
 # Writes to <out dir>: rezolus-v5 (dendro 3dc5c1b + gate2/v5.patch, as Gate 2's
 # I3), rezolus-v6main (b5f87cd + v6-head.patch), rezolus-v6fix (67cd656 +
-# v6-head.patch), gate2bench (v5 and v6fix) and loadgen.
+# v6-head.patch), gate2bench (v5 and v6fix), gate2query-v5 and
+# gate2query-v6 (query/, against the v5 and v6fix trees), and loadgen.
+# deps-<arm>.txt lists every crate each rezolus links, to show what besides
+# dendro differs between the builds.
 # v6-head.patch is gate2/v6.patch carried to the current tree, without the
 # three diagnostic switches nothing here sets, plus a per-kind count of the
 # records each process appends, written on the space-stats line.
@@ -37,12 +40,23 @@ cp -R "$w/v5" "$w/bench/build/v5"
 cp -R "$w/v6fix" "$w/bench/build/v6"
 (cd "$w/bench" && cargo build --release -q)
 install -m 0755 "${CARGO_TARGET_DIR:-$w/bench/target}/release/gate2bench" "$out/"
+rm -rf "$rz/crates/gate2query"
+cp -R "$here/query" "$rz/crates/gate2query"
+sed -i.bak 's#^members = \[#members = ["crates/gate2query", #' "$rz/Cargo.toml"
+grep -q 'crates/gate2query' "$rz/Cargo.toml"
 for v in v5 v6main v6fix; do
   cp "$rz/Cargo.toml" "$rz/Cargo.toml.hbak"
   printf '\n[patch.crates-io]\ndendro = { path = "%s" }\n' "$w/$v" >> "$rz/Cargo.toml"
+  # rezolus on its own, so gate2query's features cannot reach it.
   (cd "$rz" && cargo update -q -p dendro && cargo build -q --release -p rezolus)
   install -m 0755 "${CARGO_TARGET_DIR:-$rz/target}/release/rezolus" "$out/rezolus-$v"
+  case $v in v5) q=gate2query-v5;; v6fix) q=gate2query-v6;; *) q=;; esac
+  if [ -n "$q" ]; then
+    (cd "$rz" && cargo build -q --release -p gate2query)
+    install -m 0755 "${CARGO_TARGET_DIR:-$rz/target}/release/gate2query" "$out/$q"
+  fi
   (cd "$rz" && cargo tree -q -i dendro --depth 0 | head -1) | tee "$out/dendro-$v.txt"
+  (cd "$rz" && cargo tree -q -p rezolus -e normal --prefix none | sed 's/ (\*)$//; s/ (proc-macro)$//' | sort -u) > "$out/deps-$v.txt"
   mv "$rz/Cargo.toml.hbak" "$rz/Cargo.toml"
   git -C "$rz" checkout -q Cargo.lock 2>/dev/null || true
 done
