@@ -280,6 +280,14 @@ before 2e3d625 do not reproduce at 5632347 and are not cited.
    open"); 15, 13 and 14 seeds (adversarial, ext4, xfs) fail with the other
    findings' messages (findings 3 and 4 and invariant 1's missing file),
    against 17, 19 and 20 at 80a145d. These counts are at 8e17c95.
+   Status, 2026-12-11: after rebasing onto 367fd72, the same sweep gives
+   15, 13 and 14 failing seeds before the writer writes a commit's owed
+   marker ahead of any other record (FORMAT-v6.md §2.4, "Synced
+   records"), and 12, 8 and 9 with it, all with findings 3's and 4's
+   messages or invariant 1's missing file. Invariant 5 now accepts a
+   `LostSyncMarker` only at an offset where the simulated filesystem saw
+   a marker's write; with the accepted offset moved by 8, ext4 and xfs
+   2269 fail invariant 5 at 7785920.
 2. **A plain refresh can stop at a punched record after its view.**
    `append_forward` (`src/archive/store/mod.rs:911`) frames records after
    the view's end; when a punch removed a record there and some records were
