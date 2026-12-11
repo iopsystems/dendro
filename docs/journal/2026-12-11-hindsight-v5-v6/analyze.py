@@ -5,7 +5,11 @@ Per host and arm, over the steady window (15m arms: from 1800 s; 4h arms:
 from 15000 s): allocated and apparent bytes (mean, max, mean per v6 rebase
 interval), live bytes (v5: segment + live-row bytes; v6: L), bytes appended
 per hour (v6 space-stats; all arms /proc write_bytes), Index (kind 3) bytes
-appended per hour, and dendro-writer on-CPU ms per 60 s. Text only.
+appended per hour, dendro-writer on-CPU ms per 60 s, process CPU-s per hour
+(utime + stime), VmRSS mean and the last VmHWM. Then, per dump, Q1, Q2 and
+R1: cold (one trial) and warm (median of three) wall time and peak RSS. Q1's
+time is the sum of its sections' times, leaving out every section that ran
+out of memory on any dump on that host. Text only.
 """
 import json
 import re
@@ -23,6 +27,7 @@ def kv(line):
 def parse(path):
     host = {}
     space, live, stats, proc = {}, {}, {}, {}
+    q = {"time": [], "sec": [], "oom": [], "r1": []}
     for line in open(path, errors="replace"):
         if not line.startswith("RESULT "):
             continue
@@ -40,8 +45,19 @@ def parse(path):
             stats.setdefault(d["arm"], []).append((int(d["at_s"]), j))
         elif c == "proc":
             proc.setdefault(d["arm"], []).append(
-                (int(d["wall_ms"]), int(d["writer_run_ns"]), int(d["proc_run_ns"]), int(d.get("write_bytes", 0)))
+                (int(d["wall_ms"]), int(d["writer_run_ns"]), int(d["proc_run_ns"]), int(d.get("write_bytes", 0)),
+                 int(d.get("utime", 0) or 0) + int(d.get("stime", 0) or 0), int(d.get("rss_kb", 0) or 0),
+                 int(d.get("hwm_kb", 0) or 0))
             )
+        elif c == "time":
+            q["time"].append(d)
+        elif c == "Q1" and d.get("section") != "TOTAL":
+            q["sec"].append(d)
+        elif c == "oom":
+            q["oom"].append(d)
+        elif c == "R1":
+            q["r1"].append(d)
+    host["q"] = q
     return host, space, live, stats, proc
 
 
@@ -100,8 +116,41 @@ def summarise(path):
             r["writer_ms60_mean"] = st.mean(w)
             r["proc_ms60_mean"] = (pr[-1][2] - pr[0][2]) / 1e6 * 60000 / (pr[-1][0] - pr[0][0])
             r["wbytes_per_h"] = per_hour([(x[0] / 1000, x[3]) for x in pr])
+            tck = int(host.get("clk_tck", 100))
+            r["cpu_s_per_h"] = per_hour([(x[0] / 1000, x[4] / tck) for x in pr])
+            r["rss_mean_kb"] = st.mean(x[5] for x in pr)
+            r["hwm_kb"] = pr[-1][6]
         out[arm] = r
     return host, out
+
+
+def queries(host):
+    """{arm: {(q, mode): (wall_ms, maxrss_kb, ok)}}, warm as the median."""
+    q = host["q"]
+    bad = {d["section"] for d in q["oom"]}
+    rows = {}
+    for d in q["time"]:
+        arm, trial = d["arm"], d["trial"]
+        key = (d["q"], d["mode"])
+        ok = d["rc"] == "0"
+        if d["q"] == "Q1":
+            ms = sum(float(x["ms"]) for x in q["sec"]
+                     if x["arm"] == arm and x["trial"] == trial and x["section"] not in bad)
+            if not ok:
+                continue  # its retry, with the section skipped, is the one counted
+        elif d["q"] == "R1":
+            ms = next((float(x["ms"]) for x in q["r1"] if x["arm"] == arm and x["trial"] == "0"
+                       and x["cold"] == ("linux" if d["mode"] == "cold" else "none")), None)
+            ms = float(d["wall_ms"]) if ms is None else ms
+        else:
+            ms = float(d["wall_ms"])
+        rows.setdefault(arm, {}).setdefault(key, []).append((ms, int(d["maxrss_kb"]), ok, float(d["wall_ms"])))
+    out = {}
+    for arm, ks in rows.items():
+        for key, v in ks.items():
+            out.setdefault(arm, {})[key] = (
+                st.median(x[0] for x in v), max(x[1] for x in v), all(x[2] for x in v), st.median(x[3] for x in v), len(v))
+    return out, bad
 
 
 def f(x, d=1, scale=MB):
@@ -126,6 +175,18 @@ def main():
             if r.get("per_rebase"):
                 print("    per rebase interval (rebases: alloc_mean MB, apparent_mean MB, samples): "
                       + "; ".join(f"{k}: {a / MB:.1f}, {p / MB:.1f}, {n}" for k, (a, p, n) in r["per_rebase"].items()))
+        print("arm          CPU-s/h  RSS_mean_MB  HWM_MB")
+        for arm, r in out.items():
+            print(f"{arm:12} {f(r.get('cpu_s_per_h'), 1, 1):>8} {f(r.get('rss_mean_kb'), 1, 1024):>12} {f(r.get('hwm_kb'), 1, 1024):>7}")
+        qs, bad = queries(host)
+        print(f"queries (ms, peak RSS MB; warm = median of n; Q1 sections excluded: {','.join(sorted(bad)) or 'none'})")
+        for arm in sorted(qs):
+            cells = []
+            for qq in ("Q1", "Q2", "R1"):
+                for m in ("cold", "warm"):
+                    v = qs[arm].get((qq, m))
+                    cells.append(f"{qq}{m[0]} " + ("-" if not v else f"{v[0]:.0f}/{v[1] / 1024:.0f}{'' if v[2] else '!'}(n{v[4]})"))
+            print(f"  {arm:12} " + "  ".join(cells))
         for lb in ("15m", "4h"):
             a, b = out.get(f"v5a-{lb}"), out.get(f"v5b-{lb}")
             if a and b:
