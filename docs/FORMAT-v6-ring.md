@@ -224,8 +224,8 @@ The `Header` record (FORMAT-v6 §2.3) is unchanged except:
 - the `u16` after `format_version`, reserved and zero in a linear file, is
   `mode`: 0 linear, 1 ring. It is at file bytes 50 and 51, so `sniff` reads
   it from the first 64 bytes.
-- a ring header has two fields after `created_by`: `u64 slot_bytes`, and
-  `u64 ring_base` (4096 in this version).
+- a ring header has three fields after `created_by`: `u64 slot_bytes`,
+  `u64 ring_base` (4096 in this version), and `u8 durable` (Choice 21).
 
 The header is written once, at create, and never rewritten. It must end
 before `ring_base`; the bytes between it and `ring_base` are zeros.
@@ -777,11 +777,14 @@ pub struct RingPolicy {
     /// Keep at least this span of rows, in the unit of the rows'
     /// timestamps, measured back from the newest row.
     pub window: i64,
-    /// The file never grows past this many bytes; when it would, the
-    /// oldest slot is reused whatever its age.
+    /// The file does not grow past this many bytes, except by the one
+    /// slot of §4.1 step 3; when it would, the oldest slot is reused
+    /// whatever its age.
     pub max_bytes: u64,
     /// `None`: Choice 3's default.
     pub slot_bytes: Option<u64>,
+    /// Sync each commit (Choice 21). Stored in the header.
+    pub durable: bool,
 }
 
 Writer::create_ring(path, encoder, RingPolicy) -> Result<Writer>
@@ -828,7 +831,9 @@ use.**
   oldest_ts, newest_ts (the retained span, from the Slots section),
   window, max_bytes,
   window_shortfall: bool (the cap forced a reuse of a slot newer than the window),
-  forced_seals, abandoned_slots, slot_changes   (writer only)
+  over_cap_slots (§4.1 step 3), effective_max_bytes (§4.6),
+  forced_seals, rows_dropped_at_cap, abandoned_slots, zeros_failed,
+  slot_changes   (writer only)
   ```
 - B. Only `space_stats` on the writer.
   - Against: hindsight's `/status`, the MCP tools and `recording metadata`
