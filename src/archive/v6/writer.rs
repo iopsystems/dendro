@@ -1423,7 +1423,7 @@ impl LogWriter {
     /// owed it does nothing. This is what an empty commit does: it must not
     /// report success while a failed commit's bytes could still become
     /// durable, and it must not write a `Commit` record, which with no
-    /// operations is a sync marker (§12.1).
+    /// operations is a sync marker (§2.4).
     pub(crate) fn settle(&mut self) -> Result<()> {
         if self.torn_tail {
             return self.truncate_tail();
@@ -1869,10 +1869,16 @@ impl LogWriter {
     /// [`DURABLE_INTERVAL`] has passed (§7). The writer has no thread of its
     /// own; whatever drives it calls this at least that often.
     ///
-    /// First, a sync marker whose write failed after a commit is written
-    /// again (§2.4), so an idle writer's last commit becomes shippable at
-    /// the next check rather than at its next commit.
+    /// First, the bytes of a commit that failed and whose truncate failed
+    /// too are truncated (§2.4), so the sync does not make them durable;
+    /// that truncate's error is returned. Then a sync marker whose write
+    /// failed after a commit is written again (§2.4), so an idle writer's
+    /// last commit becomes shippable at the next check rather than at its
+    /// next commit.
     pub(crate) fn sync_if_due(&mut self) -> Result<()> {
+        if self.torn_tail {
+            self.truncate_tail()?;
+        }
         if self.sync_markers && self.marker_due {
             self.mark_synced();
         }
@@ -1888,6 +1894,13 @@ impl LogWriter {
         }
         self.stats_if_due();
         Ok(())
+    }
+
+    /// Make the next [`sync_if_due`](Self::sync_if_due) run its full sync.
+    #[cfg(test)]
+    pub(crate) fn make_full_sync_due(&mut self) {
+        self.last_full_sync = None;
+        self.unsynced = true;
     }
 
     /// Append an `Index` record of the catalog as of the last record (§4.1).

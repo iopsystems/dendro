@@ -497,21 +497,16 @@ fn a_record_whose_sync_failed_survives_a_failed_sync_in_the_next_writers_open() 
     a_failed_sync_then_a_new_writer_after(true, row(1), true);
 }
 
-/// An empty commit after a failed commit whose truncate also failed must
-/// not report success while the cleanup is owed: a later sync would make
-/// the failed commit's bytes durable. It returns the cleanup's error, and
-/// `Ok` once the cleanup has run; the failed commit is then not in the file
-/// after a power loss.
-#[test]
-fn an_empty_commit_reports_a_failed_commits_unfinished_truncate() {
+/// A writer whose commit of `row(2)` failed, and whose truncate of that
+/// commit's bytes failed too: every counted call from the failed sync on
+/// fails until `faults` is cleared.
+fn a_failed_commit_and_truncate() -> (Arc<SimFs>, std::path::PathBuf, Faults, ArchiveMut, i64) {
     let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Linux);
     let path = fs.path("a.dendro");
     let faults = Faults::none();
     let mut w = ArchiveMut::create_with(&path, faults.clone()).unwrap();
     let id = w.insert_source(&source()).unwrap();
     w.insert_wal_rows(id, &[row(1)]).unwrap();
-    // The failed commit's sync fails, and every counted call after it
-    // (its truncate included) fails until the faults are cleared.
     fs.before_failed_sync(Who::Writer, {
         let faults = faults.clone();
         move || {
@@ -522,19 +517,48 @@ fn an_empty_commit_reports_a_failed_commits_unfinished_truncate() {
     });
     assert!(w.insert_wal_rows(id, &[row(2)]).is_err());
     assert_eq!(fs.hooks_pending(), 0, "the hook ran");
+    (fs, path, faults, w, id)
+}
 
-    // The cleanup cannot run: the empty commit says so, every time.
+/// An empty commit after a failed commit whose truncate also failed must
+/// not report success while the truncate is owed. It returns the
+/// truncate's error, and `Ok` once the truncate has run; the failed commit
+/// is then not in the file after a power loss. The crash comes before the
+/// handle is dropped, because a close truncates the failed bytes itself.
+#[test]
+fn an_empty_commit_reports_a_failed_commits_unfinished_truncate() {
+    let (fs, path, faults, mut w, id) = a_failed_commit_and_truncate();
     for _ in 0..2 {
         assert!(w.transaction(|_| Ok(())).is_err());
         assert!(w.discard_live_rows(id, &|_| false).is_err());
     }
-    // It can: the empty commit succeeds and writes no record.
     faults.set(None);
     let commits = w.commits();
     w.transaction(|_| Ok(())).unwrap();
     assert_eq!(w.commits(), commits);
-    drop(w);
     fs.crash(&mut |n| n - 1);
+    drop(w);
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(
+        live(&db, id),
+        vec![1],
+        "the failed commit is not in the file"
+    );
+}
+
+/// The idle full sync (`sync_if_due`) truncates a failed commit's bytes
+/// before it syncs, so it does not make that commit durable. The crash
+/// keeps only what was synced.
+#[test]
+fn the_idle_sync_truncates_a_failed_commit_first() {
+    let (fs, path, faults, mut w, id) = a_failed_commit_and_truncate();
+    w.make_full_sync_due();
+    assert!(w.sync_if_due().is_err(), "the truncate cannot run yet");
+    faults.set(None);
+    w.make_full_sync_due();
+    w.sync_if_due().unwrap();
+    fs.crash(&mut |_| 0);
+    drop(w);
     let db = Archive::open(&path).unwrap();
     assert_eq!(
         live(&db, id),

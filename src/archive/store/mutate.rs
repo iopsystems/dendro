@@ -238,6 +238,15 @@ impl ArchiveMut {
         }
     }
 
+    /// Make the next [`sync_if_due`](Self::sync_if_due) run its full sync.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn make_full_sync_due(&mut self) {
+        if let State::Writer(w) = &mut *self.db.state.borrow_mut() {
+            w.make_full_sync_due();
+        }
+    }
+
     /// How many `Commit` records this handle has written.
     #[cfg(any(test, feature = "test-support"))]
     pub fn commits(&self) -> u64 {
@@ -248,7 +257,7 @@ impl ArchiveMut {
     /// the catalog first, so a refused operation writes nothing.
     ///
     /// An empty `ops` writes no record (an empty `Commit` is a sync marker,
-    /// FORMAT-v6.md §12.1). It returns the error of a failed commit's
+    /// FORMAT-v6.md §2.4). It returns the error of a failed commit's
     /// unfinished cleanup (the truncate of its bytes, or the sync that
     /// follows a failed sync), and otherwise writes nothing and returns
     /// `Ok`.
@@ -283,8 +292,9 @@ impl ArchiveMut {
     /// against the catalog as it is issued, and written as one `Commit`
     /// record when `f` returns `Ok`. Nothing is written when `f` returns
     /// `Err` or an operation is refused. When `f` issues no operation, no
-    /// record is written; the call returns the error of a failed commit's
-    /// unfinished cleanup, and otherwise `Ok`.
+    /// record is written. If an earlier commit failed and its bytes could
+    /// not be removed from the file, the call tries again and returns that
+    /// error, discarding `f`'s result.
     pub fn transaction<T>(&mut self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let tx = Transaction::new(&self.db);
         let out = f(&tx)?;
@@ -463,8 +473,8 @@ impl ArchiveMut {
     /// `discard` accepts, keeping their segments, caller rows and the
     /// source's clock offsets. Returns the number of rows retired. One
     /// commit, or none when `discard` accepts no stream. With no commit to
-    /// write it still finishes a failed commit's owed cleanup and returns
-    /// that error (see [`commit_ops`](Self::commit_ops)).
+    /// write, it still retries the truncate of an earlier failed commit's
+    /// bytes and returns that error.
     ///
     /// Each stream's newest row is recorded as its bound first (FORMAT.md
     /// §3.7), so a writer on this file drops a later row at or below it.
