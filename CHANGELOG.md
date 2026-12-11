@@ -113,14 +113,13 @@ prerelease, but does not publish to crates.io.
   later commit failed with `ENOSPC` until space was freed elsewhere, because
   the truncate of the failed commit's bytes fails there. The writer now
   punches the blocks after the log and truncates again, or overwrites the
-  failed bytes with zeros, as its open does. Affects 0.9.0-alpha.1 and
+  failed bytes with zeros. Affects 0.9.0-alpha.1 and
   0.9.0-alpha.2.
 - On a version 6 file, when a commit failed and the writer's truncate of
   its bytes failed too, the threaded `Writer`'s periodic sync could sync
   those bytes, so after a power loss the file could hold a commit whose
   call had returned `Err`. The sync now retries the truncate first. On a
-  full APFS volume, the idle sync also succeeds through the punch, retry
-  and zero fallback described above. Any
+  full APFS volume the sync's retry uses the fallback described above. Any
   call that would write a commit but has no operation to write (a
   `transaction` whose closure issues no operation, `insert_wal_rows` with
   no rows, a retention or prune with nothing to remove) also retries it

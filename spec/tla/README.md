@@ -228,7 +228,7 @@ commit; zeros: a non-zero cell follows it) and the capped open.
   truncate always succeeds. The failed append's tail-cleanup fallback is
   not modelled either.
 - `Punch` may run at any point where the writer is idle. The code punches
-  only after a commit's sync returns (`writer.rs:1393` at 4fb9615), after
+  dead records only after a commit's sync returns (`writer.rs:1393` at 4fb9615), after
   an Index (`writer.rs:1894`) and at a writer's open (`writer.rs:1142`).
   The model therefore allows punches the code does not make; a
   counterexample that needs a punch has to be checked against those three

@@ -1202,8 +1202,10 @@ impl LogWriter {
     }
 
     /// Remove bytes after the end of the log (§2.4, §8.1) and sync.
-    /// Returns whether the file was truncated; on a full volume the
-    /// fallback may keep the length and zero the bytes instead (§10.1).
+    /// Returns true when the truncate, or the truncate after a punch,
+    /// succeeded and synced. Returns false when the cleanup ended by zeroing
+    /// (§10.1), which includes a truncate that succeeded but whose sync
+    /// failed.
     ///
     /// First records the file's current length in `max_len`: a failed write
     /// (short, or a sync marker's) may have moved the length past every
