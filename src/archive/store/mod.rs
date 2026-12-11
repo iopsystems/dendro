@@ -463,11 +463,11 @@ fn after_lost_marker(
     if !log::is_lost_marker(prev, &next) {
         return Ok(None);
     }
-    // Read `at` again, now that `next` checked. A writer whose marker
-    // failed writes its next record X at `at`; if X landed after the read
-    // above, `next` is bytes inside X, and X is found now. (A marker
-    // written after that read is found too; stepping over it would change
-    // nothing.) Stopping leaves the view where it is, and the next refresh
+    // Read `at` again, now that `next` checked. A writer from 0.9.0-alpha.2
+    // or earlier whose marker failed writes its next record X at `at`; if
+    // X landed after the read above, `next` is bytes inside X, and X is
+    // found now. A current writer writes the marker there, which this read
+    // finds too; stepping over it would change nothing. Stopping leaves the view where it is, and the next refresh
     // reads on from it. No test races this: `Io` reads a real file.
     if read_framed(io, at, len)?.is_some() {
         return Ok(None);

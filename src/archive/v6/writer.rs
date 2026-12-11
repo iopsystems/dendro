@@ -313,9 +313,10 @@ pub(crate) struct LogWriter {
     dir_unsynced: bool,
     /// The last record is a commit with operations and no sync marker
     /// follows it: its marker failed, the file was opened so, or the commit
-    /// was just appended. With `sync_markers`, the next append writes one
-    /// before its record ([`append_moving`](Self::append_moving)), and so
-    /// do the next idle sync check ([`sync_if_due`](Self::sync_if_due)) and
+    /// was just appended. With `sync_markers`, the next record's caller
+    /// writes one before it
+    /// ([`write_owed_marker`](Self::write_owed_marker)), and so do the
+    /// next idle sync check ([`sync_if_due`](Self::sync_if_due)) and
     /// the switch that turns markers on
     /// ([`mark_synced_commits`](Self::mark_synced_commits)).
     marker_due: bool,
@@ -1857,8 +1858,8 @@ impl LogWriter {
     /// next record, and a next record kept without it is read past it
     /// (FORMAT-v6.md §2.4, "A lost sync marker"). A failure is not the
     /// commit's: the marker's bytes are truncated, and the marker is
-    /// written again before the next record
-    /// ([`append_moving`](Self::append_moving)), or by the next
+    /// written again before the next record, by that record's caller
+    /// ([`write_owed_marker`](Self::write_owed_marker)), or by the next
     /// [`sync_if_due`](Self::sync_if_due) if no record follows the commit by
     /// then.
     fn mark_synced(&mut self) {

@@ -102,8 +102,10 @@ prerelease, but does not publish to crates.io.
   Files written from this version on cannot hold that case; files written
   by those builds still can. Two effects are visible: an `Index` written
   after a commit is preceded by a 64-byte marker, and after a marker's
-  write fails, the next commit, the close and `rebase` write the marker
-  first and return its error, writing nothing else, if it fails again.
+  write fails, the next commit, `reclaim` and the close write the marker
+  first and return its error, writing nothing else, if it fails again;
+  `rebase` then leaves the old file without `Superseded`, as for any
+  failed `Superseded`.
 
 ### Fixed
 

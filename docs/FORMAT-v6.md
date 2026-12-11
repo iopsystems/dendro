@@ -312,9 +312,9 @@ marker if it is not there yet, then the record. This covers a marker
 whose write failed: its bytes are truncated, and the next record's call
 writes it again first. If that write fails, the call fails and writes
 nothing else. An `Index` after a commit gets the marker too, although a
-lost head before an `Index` cannot forge a record ("A forged record
-after a lost head" below), so that one rule holds for every kind of
-record. Writers with markers off write a record directly after a commit:
+forged record after a lost `Index` head is not practical ("A forged
+record after a lost head" below), so that one rule holds for every kind
+of record. Writers with markers off write a record directly after a commit:
 - An in-memory archive (§11.2) has no power loss, and a serialized image
   is a complete copy, so no record's head is lost apart from the rest.
 - A copy written under a temporary name and renamed to its path (a
@@ -404,8 +404,10 @@ at C's end plus 64. If a power loss loses X's head and keeps the bytes
 after it, and those bytes hold a record that checks, numbered two past C
 and naming C's index, the rule reads that record as the next record of
 the log and applies it. In a commit those bytes are inside X's meta or
-body, and a caller's string or blob can hold them; an `Index` holds its
-file's uuid there, which a caller does not choose. Without the rule the
+body, and a caller's string or blob can hold them; an `Index` holds
+there the last bytes of its file's uuid and its counters
+(`next_source_id`, the document count, its own offset), not a caller's
+string or blob, so a forged record there is not practical. Without the rule the
 open fails with `Error::Corrupt` on such a file (§4.2, "The end of the
 log").
 
