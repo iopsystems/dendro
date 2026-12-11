@@ -265,6 +265,15 @@ before 2e3d625 do not reproduce at 5632347 and are not cited.
    marker. Out-of-order seeds (no `SIM_IN_ORDER`): adversarial 563 (the
    marker at sector offset 480) and 2840 (offset 448); ext4 and xfs 563
    and 2269 (offset 448). Counts in the long run: 2 of 3000 in each mode.
+   Status, 2026-12-10: fixed by FORMAT-v6.md §2.4's lost-marker rule. At
+   80a145d, the fix's base, seeds 563 and 2840 no longer reproduce (the
+   library's calls changed since 5632347); of out-of-order seeds 0..3000,
+   this finding's message is given by adversarial 823, ext4 2269 and xfs
+   823 and 2269 (the record at offset 496, sector offset 496, for 823; at
+   7785920, sector offset 448, for 2269; not traced further). With the fix all four pass, and so do 563 and 2840. With
+   the open's rule removed and the refresh's kept, ext4 and xfs 2269 fail
+   again with this finding; 823 passes, because the refresh's extra reads
+   change its schedule.
 2. **A plain refresh can stop at a punched record after its view.**
    `append_forward` (`src/archive/store/mod.rs:911`) frames records after
    the view's end; when a punch removed a record there and some records were
