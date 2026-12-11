@@ -26,6 +26,10 @@ const SEARCH_CHUNK: u64 = 4 << 20;
 /// changed under it (§4.2 step 4).
 pub(crate) const RESTARTS: usize = 3;
 
+/// The length of a sync marker, a `Commit` with no operations (§2.4). A
+/// `Commit` with an operation is at least 72 bytes.
+pub(crate) const MARKER_LEN: u64 = 64;
+
 /// A record's meta, decoded by kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Decoded {
@@ -93,6 +97,19 @@ pub(crate) fn unsynced_tail<R: ReadAt + ?Sized>(r: &R, end: u64) -> std::io::Res
         from = f.offset;
     }
     Ok(from)
+}
+
+/// Whether the bytes between `prev` and `next`, two records that check
+/// and between which nothing checks, are a lost sync marker (§2.4, "A lost
+/// sync marker"): `prev` is a `Commit` with an operation, `next` starts
+/// [`MARKER_LEN`] bytes after it ends, is numbered two more and names the
+/// same index. [`open`] steps over such a gap by the same rule.
+pub(crate) fn is_lost_marker(prev: &Framed, next: &Framed) -> bool {
+    prev.head.kind == Kind::Commit as u8
+        && prev.end().checked_add(MARKER_LEN) == Some(next.offset)
+        && prev.head.number.checked_add(2) == Some(next.head.number)
+        && prev.head.index_offset == next.head.index_offset
+        && matches!(decode(prev), Ok((Decoded::Commit(c), _)) if !c.ops.is_empty())
 }
 
 /// The record that ends at `end`, when it is a `Commit` that frames and
@@ -201,6 +218,9 @@ pub(crate) struct Opened {
     /// The records after the newest index: how many, and their bytes.
     pub(crate) since_index_records: u64,
     pub(crate) since_index_bytes: u64,
+    /// The offsets of the sync markers the forward read stepped over as
+    /// lost (§2.4, "A lost sync marker"), each before a record it kept.
+    pub(crate) lost_markers: Vec<u64>,
     /// The file's length as the attempt that found this log read it (§4.2
     /// step 2). A writer keeps the file longer than its log (§10.1), so it
     /// can be past `end`.
@@ -689,6 +709,44 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
         Ok(None)
     }
 
+    /// The record the forward read steps onto after `prev`: the record at
+    /// its end, numbered one more, or the record after a lost sync marker.
+    fn step(&mut self, prev: Info) -> std::result::Result<Option<Info>, Attempt> {
+        if let Some(i) = self.next(prev.end, prev.number)? {
+            return Ok(Some(i));
+        }
+        self.after_lost_marker(prev)
+    }
+
+    /// The record after a lost sync marker that follows `prev` (§2.4, "A
+    /// lost sync marker"): `prev` is a `Commit` with an operation, nothing
+    /// checks at its end, and the record `MARKER_LEN` bytes after its end
+    /// checks, is numbered two more than `prev` and names `prev`'s index.
+    /// The rule is exact because the only record of `MARKER_LEN` bytes
+    /// that can follow a `Commit` with an operation is a marker, which
+    /// changes no state. `None` when any condition fails.
+    fn after_lost_marker(&mut self, prev: Info) -> std::result::Result<Option<Info>, Attempt> {
+        if prev.kind != Kind::Commit as u8 || self.frame(prev.end)?.is_some() {
+            return Ok(None);
+        }
+        let (Some(at), Some(number)) =
+            (prev.end.checked_add(MARKER_LEN), prev.number.checked_add(2))
+        else {
+            return Ok(None);
+        };
+        let Some(next) = self
+            .frame(at)?
+            .filter(|i| i.number == number && i.index_offset == prev.index_offset)
+        else {
+            return Ok(None);
+        };
+        let has_ops = match self.framed(prev.offset)? {
+            Some(f) => matches!(decode(&f), Ok((Decoded::Commit(c), _)) if !c.ops.is_empty()),
+            None => false,
+        };
+        Ok(has_ops.then_some(next))
+    }
+
     /// The record at `at` if it checks and is numbered one more than
     /// `prev` (§2.2, §4.2 step 4).
     fn next(&mut self, at: u64, prev: u64) -> std::result::Result<Option<Info>, Attempt> {
@@ -737,7 +795,8 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
     /// The forward read from `start`: the run holding it and its position
     /// there. The records after it on the run are the ones that check with
     /// consecutive numbers, each starting where the one before ends, up to
-    /// the first that does not. Records already on a run are not stepped
+    /// the first that does not, except that the read steps over a lost sync
+    /// marker ([`Search::step`]). Records already on a run are not stepped
     /// onto again.
     fn forward(&mut self, start: Info) -> std::result::Result<(usize, usize), Attempt> {
         if let Some(&(run, seq)) = self.on_run.get(&start.offset) {
@@ -746,7 +805,7 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
         let mut fresh = vec![start];
         let joined = loop {
             let prev = *fresh.last().expect("holds start");
-            match self.next(prev.end, prev.number)? {
+            match self.step(prev)? {
                 None => break None,
                 Some(i) => match self.on_run.get(&i.offset) {
                     Some(&at) => break Some(at),
@@ -769,11 +828,14 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
             }
             // The read reached a record inside an earlier run. Two records
             // that check cannot end at one offset (the tail there gives the
-            // record's length), so the record before it on that run is the
-            // last fresh one, which is not on a run; this arm is not reached.
-            // Copying the rest of the run keeps the walk right if it were.
+            // record's length), so when both reads stepped onto it from the
+            // record ending at its offset, the record before it on that run
+            // is the last fresh one, which is not on a run. One read can
+            // reach it across a lost sync marker and the other from a record
+            // ending at its offset, in bytes holding records nested inside
+            // other records' blobs. Copying the rest of the run keeps the
+            // walk right.
             Some((run, seq)) => {
-                debug_assert!(false, "a forward read joined a run past its first record");
                 let r = &self.runs[run];
                 let rest: Vec<Info> = r
                     .nodes
@@ -803,9 +865,12 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
     /// Step 4: read forward from `index` towards the record at `target`.
     fn walk(&mut self, index: Info, target: u64) -> std::result::Result<Walk, Attempt> {
         let (run, _) = self.forward(index)?;
-        // The run's records are contiguous and `target` is not before
-        // `index`, so the first record ending past `target` is the one the
-        // read meets it in.
+        // The run's records are in file order, each starting at or after
+        // the end of the one before (a lost sync marker leaves a gap), and
+        // `target` is not before `index`, so the first record ending past
+        // `target` is the one the read meets it in, or lies after it when
+        // `target` is in a gap: a candidate there is bytes inside a blob,
+        // as for a read that passes it.
         let nodes = &self.runs[run].nodes;
         let k = nodes.partition_point(|n| n.end <= target);
         Ok(match nodes.get(k) {
@@ -824,7 +889,8 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
 }
 
 /// A forward read of §4.2 step 4: records that check, numbered
-/// consecutively, each starting where the one before ends. `base` is the
+/// consecutively, each starting where the one before ends, or after a lost
+/// sync marker ([`Search::after_lost_marker`]). `base` is the
 /// sequence number of `nodes[0]`; it falls as records are put in front.
 struct Run {
     nodes: VecDeque<Info>,
@@ -1262,6 +1328,13 @@ fn build<R: ReadAt + ?Sized>(
     }
     let last = records.last().expect("holds the index");
     let since = &records[1..];
+    // A record that starts past the end of the one before follows a lost
+    // sync marker (the forward read steps over nothing else).
+    let lost_markers = records
+        .windows(2)
+        .filter(|w| w[1].offset != w[0].end())
+        .map(|w| w[0].end())
+        .collect();
     Ok(Opened {
         header: header.clone(),
         header_extra: false,
@@ -1274,6 +1347,7 @@ fn build<R: ReadAt + ?Sized>(
         last_tail: last.tail(),
         since_index_records: since.len() as u64,
         since_index_bytes: since.iter().map(|f| f.layout.record_len).sum(),
+        lost_markers,
         len: s.len,
     })
 }

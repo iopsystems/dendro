@@ -432,6 +432,37 @@ fn held_back(io: &Io, f: &Framed, c: &CommitMeta) -> std::io::Result<bool> {
     Ok(!read_tail(io, f.end()).is_ok_and(|t| t == f.tail()))
 }
 
+/// The record after a lost sync marker at `at` (FORMAT-v6.md §2.4, "A
+/// lost sync marker"), where nothing checks: `prev` is the record before
+/// `at`, or, when `None`, the view's last record, read again and matched
+/// by its tail. `None` when the bytes at `at` are not a lost marker.
+fn after_lost_marker(
+    io: &Io,
+    view: &View,
+    prev: Option<&Framed>,
+    at: u64,
+    len: u64,
+) -> std::io::Result<Option<Framed>> {
+    let read;
+    let prev = match prev {
+        Some(f) => f,
+        None => match log::commit_ending_at(io, at)? {
+            Some((f, _)) if f.tail() == view.last_tail => {
+                read = f;
+                &read
+            }
+            _ => return Ok(None),
+        },
+    };
+    let Some(next_at) = at.checked_add(log::MARKER_LEN) else {
+        return Ok(None);
+    };
+    let Some(next) = read_framed(io, next_at, len)? else {
+        return Ok(None);
+    };
+    Ok(log::is_lost_marker(prev, &next).then_some(next))
+}
+
 /// The newest index the record ending at `len`, the end of the file,
 /// names: itself when it is an index, else its `index_offset`. `None` when
 /// the file does not end in a record that frames (a write in progress, a
@@ -998,21 +1029,28 @@ impl Archive {
         synced: bool,
     ) -> Result<bool> {
         let mut at = view.end;
-        let mut frames = Vec::new();
+        let mut frames: Vec<Framed> = Vec::new();
+        let mut number = view.last_number;
         // `len` was read before the frames. A read past the end of the file
         // means the writer has since truncated a record whose append failed
         // (§2.4): open the file again, as for any record that changed.
         let eof = |e: &std::io::Error| e.kind() == std::io::ErrorKind::UnexpectedEof;
         loop {
             let f = match read_framed(io, at, len) {
-                Ok(Some(f)) => f,
-                Ok(None) => break,
+                Ok(Some(f)) if f.head.number == number + 1 => f,
+                Ok(Some(_)) => return Ok(false),
+                // Nothing checks here: the end of the log, or a lost sync
+                // marker, which §4.2 steps over.
+                Ok(None) => match after_lost_marker(io, view, frames.last(), at, len) {
+                    Ok(Some(f)) => f,
+                    Ok(None) => break,
+                    Err(e) if eof(&e) => return Ok(false),
+                    Err(e) => return Err(read_failed(what, e)),
+                },
                 Err(e) if eof(&e) => return Ok(false),
                 Err(e) => return Err(read_failed(what, e)),
             };
-            if f.head.number != view.last_number + 1 + frames.len() as u64 {
-                return Ok(false);
-            }
+            number = f.head.number;
             at = f.end();
             let last = f.head.kind;
             frames.push(f);
