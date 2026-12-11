@@ -1709,7 +1709,9 @@ Derived for a ring (not measured as a ring, which does not exist): §1.1.
 ## 13. Amendments to FORMAT-v6.md on adoption
 
 - §2.3 `Header` meta: the `u16` after `format_version` is `mode`
-  (this file, §2.1).
+  (this file, §2.1), and a ring header's three fields after `created_by`.
+- §10 and §15: the linear `Writer`'s `Index` after each retention pass
+  (§10 of this file), if the owner takes that change.
 - §2.3 record kinds: kind 6, `Slot`, in ring files only.
 - §4.1: section `0x8a`, `Slots`, in ring files only.
 - §14.6: a header field that every 6.0 reader refuses at open step 1 may
