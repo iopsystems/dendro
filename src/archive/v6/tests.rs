@@ -4491,9 +4491,10 @@ fn is_corrupt(image: &[u8]) -> bool {
     matches!(open(image, "image"), Err(Error::Corrupt { .. }))
 }
 
-// §2.4, "A lost sync marker": the rule is exact. Each image below differs
-// from a lost marker in one condition, and each stays `Corrupt`: a record
-// of the log after one that does not check (§4.2, "The end of the log").
+// §2.4, "A lost sync marker": each image below differs from a lost marker
+// in one condition, and the open does not read past the gap. All but the
+// last stay `Corrupt`: a record of the log after one that does not check
+// (§4.2, "The end of the log"). The last ends the log before the gap.
 #[test]
 fn a_gap_that_is_not_a_lost_marker_is_still_corrupt() {
     let dir = tempfile::tempdir().unwrap();
@@ -4550,18 +4551,25 @@ fn a_gap_that_is_not_a_lost_marker_is_still_corrupt() {
         stream_id: 1,
         name: "cpu".into(),
     }]);
+    // Numbered two past the index and naming the index's own
+    // `index_offset`, as a record after a marker after a commit would: it
+    // differs from a lost marker only in following an `Index`. It names an
+    // older index than the log's, so it is not a later record of this log,
+    // and the log ends at the index.
     let after = encode(
         Kind::Commit as u8,
         index.head.number + 2,
-        index.offset,
+        index.head.index_offset,
         &meta,
         &body,
     );
-    assert!(is_corrupt(&image(&indexed, 64, &after)));
+    let opened = open(&image(&indexed, 64, &after)[..], "after an index").unwrap();
+    assert_eq!(opened.end, index.end());
+    assert!(opened.lost_markers.is_empty());
 }
 
 // §2.4, "A lost sync marker", and §12.1: a reader whose view ends at commit
-// A takes commit B after the lost marker on its next refresh.
+// A takes the commits after lost markers on its next refresh.
 #[test]
 fn a_reader_refresh_steps_over_a_lost_marker() {
     let dir = tempfile::tempdir().unwrap();
@@ -4577,9 +4585,52 @@ fn a_reader_refresh_steps_over_a_lost_marker() {
             .collect()
     };
     assert_eq!(ts(&db), vec![1]);
+    // B after a lost marker after A, the view's last record, and C after a
+    // lost marker after B, a record this refresh read.
     let mut image = bytes.clone();
     image.extend([0u8; 64]);
     image.extend(rows_commit(a.head.number + 2, a.head.index_offset, &[2]));
+    image.extend([0u8; 64]);
+    image.extend(rows_commit(a.head.number + 4, a.head.index_offset, &[3]));
     std::fs::write(&path, &image).unwrap();
-    assert_eq!(ts(&db), vec![1, 2]);
+    assert_eq!(ts(&db), vec![1, 2, 3]);
+}
+
+// §2.4, "A lost sync marker", and §4.2: a writer appends commit A's marker
+// M and commit B over the zeros it keeps after its log while an open runs.
+// The open can find nothing at M's offset and then find B. M is in the
+// file, so the open reads the gap again after B checks and does not step
+// over it: it returns the log ending at A or the one ending at B, with no
+// lost marker. Each `swap_at` puts the append before a different read of
+// B's offset, so one falls between the read of M's offset and B's.
+#[test]
+fn a_marker_appended_during_an_open_is_not_taken_for_a_lost_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bytes, a) = commit_a(&archive_path(&dir));
+    let b = rows_commit(a.head.number + 2, a.head.index_offset, &[2]);
+    let mut after = bytes.clone();
+    after.extend(marker_after(&a));
+    after.extend(&b);
+    after.extend([0u8; 4096]);
+    let mut before = bytes.clone();
+    before.resize(after.len(), 0);
+    let mut stepped = 0;
+    for swap_at in 1..=12 {
+        let racing = Swap {
+            before: &before,
+            after: &after,
+            at: a.end() + log::MARKER_LEN,
+            reads_left: std::cell::Cell::new(swap_at),
+        };
+        let opened = open(&racing, "racing").unwrap();
+        assert!(
+            opened.lost_markers.is_empty(),
+            "swap at read {swap_at}: {:?}",
+            opened.lost_markers
+        );
+        let want: &[i64] = if opened.end == a.end() { &[1] } else { &[1, 2] };
+        assert_eq!(live_ts(&opened.catalog), want, "swap at read {swap_at}");
+        stepped += usize::from(opened.end != a.end());
+    }
+    assert!(stepped > 0, "no swap point let the open reach B");
 }

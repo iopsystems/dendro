@@ -64,7 +64,8 @@ prerelease, but does not publish to crates.io.
 - `Problem::LostSyncMarker { offset }`, which `verify` reports for a version
   6 sync marker that does not check between a commit and the next record,
   which does. The marker carries no data, so nothing was lost; a power loss
-  can leave it, most often on a device with 512-byte atomic writes. Like any problem it
+  can leave it when the marker ends at or crosses a boundary of the
+  device's power-fail write unit. Like any problem it
   makes `Report::is_sound` return `false`. `Problem` is `#[non_exhaustive]`,
   so a match with a wildcard arm still compiles.
 
@@ -108,9 +109,9 @@ prerelease, but does not publish to crates.io.
   index's LiveRecords names, does not check"), and the acknowledged commit
   before the marker was lost with the file. A device can keep the later
   commit and lose the marker when the two lie in different units of its
-  power-fail write atomicity: on a device with 512-byte atomic writes when
-  the marker ends at or crosses a sector boundary, and on any device when
-  it ends at a boundary of that unit. Open, a reader's refresh and a writer's open now read past the
+  power-fail write atomicity, that is when the marker ends at or crosses a
+  boundary of that unit: 8 of every 64 marker positions with 512-byte
+  units, 8 of every 512 with 4 KiB units. Open, a reader's refresh and a writer's open now read past the
   marker and keep both commits. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
 - A reader of a version 6 file (`Archive::open`, or a refresh of an open
   `Archive`) could panic with "chain[0] is an index record" while a writer

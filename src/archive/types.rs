@@ -392,11 +392,11 @@ pub enum Problem {
     /// A v6 sync marker that does not check, between a commit and the next
     /// record, which does (FORMAT-v6.md §2.4). The marker carries no data,
     /// so no data was lost, and reads and writes go on. A power loss leaves
-    /// this on a device whose writes are atomic only in 512-byte sectors:
-    /// the next commit's sectors reached the disk and the marker's did not.
-    /// On a device whose atomic write unit is 4 KiB or more it indicates
-    /// media damage, unless `offset + 64` is a multiple of that unit: only
-    /// then do the marker and the next record lie in different units.
+    /// this when the marker ends at or crosses a boundary of the device's
+    /// power-fail write unit (512 bytes or 4 KiB, say): the next record's
+    /// unit reached the disk and the marker's did not. Where the marker
+    /// lies inside the unit the next record starts in, it indicates media
+    /// damage.
     LostSyncMarker {
         /// The marker's offset in the file.
         offset: u64,

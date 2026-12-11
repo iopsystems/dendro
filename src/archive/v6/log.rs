@@ -722,9 +722,9 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
     /// lost sync marker"): `prev` is a `Commit` with an operation, nothing
     /// checks at its end, and the record `MARKER_LEN` bytes after its end
     /// checks, is numbered two more than `prev` and names `prev`'s index.
-    /// The rule is exact because the only record of `MARKER_LEN` bytes
-    /// that can follow a `Commit` with an operation is a marker, which
-    /// changes no state. `None` when any condition fails.
+    /// The only record of `MARKER_LEN` bytes a writer writes after a
+    /// `Commit` with an operation is a marker, which changes no state.
+    /// `None` when any condition fails.
     fn after_lost_marker(&mut self, prev: Info) -> std::result::Result<Option<Info>, Attempt> {
         if prev.kind != Kind::Commit as u8 || self.frame(prev.end)?.is_some() {
             return Ok(None);
@@ -744,7 +744,19 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
             Some(f) => matches!(decode(&f), Ok((Decoded::Commit(c), _)) if !c.ops.is_empty()),
             None => false,
         };
-        Ok(has_ops.then_some(next))
+        if !has_ops {
+            return Ok(None);
+        }
+        // The frame at `prev.end` may be cached from before a writer
+        // appended the marker and `next`. A writer writes the marker
+        // before the record after it, so a read now, after `next` checked,
+        // finds the marker if it was written. Then the read is not past a
+        // lost marker: the walk stops here and the attempt restarts, as
+        // for any record of the log after one that did not check.
+        if self.framed(prev.end)?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(next))
     }
 
     /// The record at `at` if it checks and is numbered one more than

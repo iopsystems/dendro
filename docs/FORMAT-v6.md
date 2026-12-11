@@ -319,11 +319,13 @@ commits arrive back to back, but a publisher would then lag one commit, and
 write atomicity, a prefix of the writes to that unit. After a commit C's
 sync, its marker M, and the write of the next record R, a power loss
 before R's sync returns can keep R whole and lose M wherever the two
-writes touch different units. M is lost whole when it ends at a unit
-boundary. On a device whose unit is a 512-byte sector, M can also cross a
-sector boundary: its first sector can be lost while its second, which
-holds R's head, survives. The bytes where M was then do not check, and R,
-numbered two past C, follows them.
+writes touch different units: when M ends at a unit boundary, M can be
+lost whole, and when M crosses one, its first unit can be lost while its
+second, which holds R's head, survives. When M lies inside the unit that R
+starts in, R cannot survive without M. The bytes where M was then do not
+check, and R, numbered two past C, follows them. With 512-byte units this
+happens for 8 of the 64 8-aligned positions of M in a sector; with 4 KiB
+units, for 8 of 512.
 
 The forward read from an index (§4.2 steps 4 and 5) treats a span that does
 not check as a lost marker, and reads on past it, only when all of these
@@ -339,11 +341,14 @@ hold:
   is the final record. A final record that fails that check ends the log
   at the commit.
 
-The rule is exact. A marker is 64 bytes, and a `Commit` with any operation
-is at least 72. The only other record of 64 bytes is `Closed`, which
-follows only an `Index` (§4.4). So nothing that changes state fits in the
-span, and a marker changes no state: the catalog read past it is the
-catalog the writer had. Any other span that does not check ends the log,
+A record the writer wrote in the span changed no state. A marker is 64
+bytes, and a `Commit` with any operation is at least 72. The only other
+record of 64 bytes is `Closed`, which follows only an `Index` (§4.4). So
+the only record of this log that fits in the span after a `Commit` with
+operations is a marker, and the catalog read past it is the catalog the
+writer had. The rule does not show that the record after the span is a
+record of this log; see "A forged record after a lost head" below. Any
+other span that does not check ends the log,
 or is a record of the log after one that no longer checks (§4.2, "The end
 of the log"), as before: a 64-byte span after an `Index` or after a
 `Commit` with no operations, a span of any other length, and a record after
@@ -363,11 +368,22 @@ before it, and its rewrite before its first sync (§7, "A failed sync")
 starts at R, since the bytes before R do not check as a marker. Later opens
 apply the rule again until an `Index` written after the span becomes the
 newest. A reader's refresh (§12.1) applies it when it reads forward from
-its view. `verify` reports the span (§12.5). On a device whose atomic
-write unit is 4 KiB or more, a marker and the record after it that share a
-unit reach the disk together, so there the span is media damage unless the
-marker ends at a multiple of the unit, where the two writes touch different
-units and a power loss can keep one without the other.
+its view. `verify` reports the span (§12.5). Where M lies inside the unit
+of power-fail atomicity that R starts in, a power loss cannot leave the
+span, so there it is media damage.
+
+**A forged record after a lost head.** A record X written directly after a
+`Commit` C with operations, with no marker between them, has its own bytes
+at C's end plus 64. A writer does this only when C's marker failed (it is
+truncated, and the next record is written where it was). If a power loss
+then loses X's head and keeps the bytes after it, and those bytes hold a
+record that checks, numbered two past C and naming C's index, the rule
+reads that record as the next record of the log and applies it. Those
+bytes are inside X's meta or body, and a caller's string or blob can hold
+them. Without the rule the open fails with `Error::Corrupt` on such a file
+(§4.2, "The end of the log"). This needs a caller that writes record-shaped
+bytes at that position, a failed marker and a power loss that loses X's
+head; it is not detected.
 
 **Zeros.** A punched range reads as zeros (§10.3), and so do the bytes a
 writer keeps after its log (§10.1). `sync` and `end_sync` are non-zero, so
@@ -763,7 +779,9 @@ restarts, and on an unchanging file fails with `Error::Corrupt`; the writer
 refuses the file and truncates nothing. A record of another file meets the
 condition only if its number is above n + 1 and its `index_offset` happens
 to be I or to fall in that range. A copied `Index` is never taken for this
-log's: it stores an offset other than the one it sits at (step 3).
+log's: it stores an offset other than the one it sits at (step 3). §2.4's
+lost-marker rule has a related residual case, "A forged record after a
+lost head", in which such a copy is applied instead of refused.
 
 **Two further residual cases.**
 

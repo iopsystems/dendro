@@ -460,7 +460,15 @@ fn after_lost_marker(
     let Some(next) = read_framed(io, next_at, len)? else {
         return Ok(None);
     };
-    Ok(log::is_lost_marker(prev, &next).then_some(next))
+    if !log::is_lost_marker(prev, &next) {
+        return Ok(None);
+    }
+    // A writer writes a marker before the record after it, so a marker
+    // written after the read of `at` above is found by a read now.
+    if read_framed(io, at, len)?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(next))
 }
 
 /// The newest index the record ending at `len`, the end of the file,
@@ -1037,7 +1045,7 @@ impl Archive {
         let eof = |e: &std::io::Error| e.kind() == std::io::ErrorKind::UnexpectedEof;
         loop {
             let f = match read_framed(io, at, len) {
-                Ok(Some(f)) if f.head.number == number + 1 => f,
+                Ok(Some(f)) if number.checked_add(1) == Some(f.head.number) => f,
                 Ok(Some(_)) => return Ok(false),
                 // Nothing checks here: the end of the log, or a lost sync
                 // marker, which §4.2 steps over.
