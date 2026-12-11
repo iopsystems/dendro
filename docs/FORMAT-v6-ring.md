@@ -96,10 +96,12 @@ A ring writes 433.7 MB an hour at these inputs: ticks 385.9, segments
 difference is `Index` records: the `Writer` writes an `Index` after each
 retention pass that leaves a whole block punchable (`reclaim_if_fragmented`,
 `src/writer.rs`), which hindsight runs every second. A replay of
-hindsight's shape through the `Writer` wrote an `Index` in 493 of 900
-retention passes. A ring writes an `Index` only at each slot start, so
-linear's append rate does not carry over: a 15-minute single-class ring is
-134 MB, not the 270 MB that 1 GB an hour would give.
+hindsight's shape through the `Writer` appended more than 600 kB (an
+`Index`) in 493 of 900 retention passes, and a count of records in another
+run of it found 407 `Index` records in 900 ticks. A ring writes an `Index`
+only at each slot start, so linear's append rate does not carry over: a
+15-minute single-class ring is 134 MB, not the 285 to 319 MB that 1,017 to
+1,122 MB an hour would give by the same method.
 
 How the sizes are computed (derived, not measured as a ring, which does not
 exist): a slot holds `slot_bytes` less 4,096 for its header and less its
@@ -142,7 +144,7 @@ variants.
 |---|---|---|---|---|---|---|---|
 | 15 min | 134 (8 × 16 MiB) | 101 (4 tick + 2 segment × 16 MiB) | 67 (4 × 16 MiB) | 67 | 24 to 89, measured | about 24 less | 178 |
 | 1 h | 487 (29 × 16 MiB) | 134 (4 + 4 × 16 MiB) | 185 (11 × 16 MiB) | 101 | 80 to 124 | about 24 less | 248 |
-| 24 h | 10,872 (81 × 128 MiB) | 1,409 (4 × 16 + 20 × 64 MiB) | 3,959 (118 × 32 MiB) | 1,376 | 1,157 to 1,201 | about 24 less | 2,402 |
+| 24 h | 10,872 (81 × 128 MiB) | 1,409 (4 × 16 + 20 × 64 MiB) | 3,758 (56 × 64 MiB) | 1,376 | 1,162 to 1,206 | about 24 less | 2,412 |
 
 Linear's apparent size (d):
 
@@ -162,7 +164,10 @@ every window computed.
 Sketch of (b), so its cost can be judged:
 
 - Two open slots. The slot header gains `u8 class` (0 ticks, 1 segments);
-  `seq` stays one counter over both classes. A commit with only `WalRows`
+  `seq` stays one counter over both classes. Each class has its own
+  `slot_bytes` in the file header (the 24-hour figures use 16 MiB tick
+  slots and 64 MiB segment slots; with one size for both, 16 MiB, (b) at
+  24 h would be 94 slots, about 1,577 MB). A commit with only `WalRows`
   (and `CallerRows`) goes to the tick slot; every other commit to the
   segment slot. Each slot change writes a full `Index`, as in (a). Commit
   `number`s stay one sequence across both slots.
@@ -183,9 +188,10 @@ Sketch of (b), so its cost can be judged:
   reused by the window, as in (a). The `Slots` section gains the class.
   The cap case (Choice 7) applies to tick slots only.
 - The tick slot's `Index` restatement is the cost that grows with the
-  window: at 24 h a 3.85 MB `Index` every 120 s is 118 MB an hour written,
-  27% more than the ticks. 64 MiB tick slots cut it to about 23 MB an hour
-  for 2 more tick slots (+101 MB).
+  window: at 24 h a 3.85 MB `Index` every 120 s is about 115 MB an hour
+  written, 30% of the ticks' bytes. 64 MiB tick slots cut it to about
+  23 MB an hour; the tick class is then 2 slots of 64 MiB instead of 4 of
+  16 MiB (+67 MB).
 - What the TLA+ model needs: a class per position and two write heads;
   commits routed by kind; open and refresh merging by number; reuse of a
   tick position conditioned on a durable seal covering it. Properties as
@@ -324,7 +330,9 @@ of itself on the `Index`; at 24 hours the same 16 MiB slot would spend 23%.
   the rate at create.
 
 What the size trades, at hindsight's defaults (1 s interval, 112 streams,
-about 120.5 KB a second written, a 757 KB `Index`; §1.1, §12):
+about 120.5 KB a second written, a 757 KB `Index`: the measured 745,328
+bytes plus 8 bytes of `seq` per reference and the `Slots` section, as in
+§1.1; §12):
 
 | slot | fill time | slots for a 15-minute window | file | Index per slot | open reads |
 |---|---|---|---|---|---|
@@ -351,7 +359,7 @@ Recommendation: B. It gives 16 MiB for any cap below 2 GiB, 128 MiB for a
 12 GB cap (a 24-hour single-class ring at this rate needs about 10.9 GB;
 the `Index` is then about 2.9% of a slot), and 256 MiB for a cap of 16 GiB
 or more. Hindsight has no byte cap today, so its switch to a ring adds
-one; a cap of 1 GiB, 7 times the 15-minute plateau, gives 16 MiB slots.
+one; a cap of 1 GiB, 8 times the 15-minute plateau, gives 16 MiB slots.
 Evidence: the table above (16 MiB is the size at which the 15-minute file
 is smallest), and the `Index` growth in §12.
 
@@ -473,8 +481,10 @@ checking under the slot with consecutive numbers, applying FORMAT-v6
   slot's end. Its final record's blobs are checked before the record is
   used, as FORMAT-v6 §2.4 requires for the final record of a linear log.
 - An `Index` after the slot's first is part of the log: a forward read
-  accepts it and continues past it, taking from it nothing it has not
-  already built. A slot holds one when a clean close wrote an `Index` and
+  accepts it and continues past it, taking from it only the ring's limits
+  in its `Slots` section (`window`, `max_bytes`), which a writer open may
+  have changed (Choice 9); everything else in it the read has already
+  built. A slot holds one when a clean close wrote an `Index` and
   `Closed` and a later writer continued in the same slot (§5.4 step 3).
   This differs from a linear forward read, which rejects an `Index` after
   the newest as `Corrupt` ("a second index", `build` in
@@ -642,17 +652,29 @@ failure or an unclean end, §5.3, §5.4), it takes:
      leaving the current slot after a failure or an unclean end (§5.3,
      §5.4), so nothing more may be written there. The writer takes the
      growth position, though the file then passes `max_bytes` by one
-     slot, writes the seals after that slot's `Index`, and syncs them; the
-     next change reuses the oldest slot, whose rows are then sealed. The
-     file keeps the extra slot (Choice 12). `RingStats` reports
-     `over_cap_slots`.
-   - Nowhere, when that growth fails (`ENOSPC` or `EFBIG`, §4.6). The writer
+     slot, writes that position's zeros at the change (Choice 13 A's
+     pause, since no piece was written ahead for a change that was not
+     predicted to be a growth), writes the seals after that slot's
+     `Index`, and syncs them; the next change reuses the oldest slot, whose
+     rows are then sealed. The file keeps the extra slot (Choice 12).
+     `RingStats` reports `over_cap_slots`. This happens at most once per
+     file: the file never holds more than the cap plus one slot, so once
+     it holds the extra slot, the next case 3 that cannot seal into the
+     current slot takes the next branch. A kill between the extra slot's
+     `Index` and its seals, followed by a writer open, therefore does not
+     grow the file again.
+   - Nowhere, when that growth fails (`ENOSPC` or `EFBIG`, §4.6), or the
+     file already holds the cap plus one slot. The writer
      reuses the oldest slot and its live rows are lost as retention loses
      rows: the new `Index` records each stream's newest lost row in
      `Bounds` (§3.1), and `RingStats` counts `rows_dropped_at_cap`. This is
      the one case in which a ring drops a row it acknowledged before the
-     window has passed it, and it needs the cap, a live row in the oldest
-     slot and a full filesystem at once.
+     window has passed it. It needs the cap, a live row in the oldest
+     slot, and either a full filesystem or a second such event after the
+     extra slot. A stream whose seal keeps failing (Choice 4 D's
+     `RecordTooLarge` fall back) keeps its rows live and reaches it at
+     every change once the cap binds; its rows are then dropped and
+     counted at each reuse, as any retention drops rows.
 
    Carrying the live rows into the new slot instead (a `CarryRows` commit)
    does not help: the carry must be durable before the oldest slot's
@@ -715,8 +737,12 @@ about 32 MB (§1.1).
   it (as `evict_before` force-seals in metriken-storage today), into the
   current slot ahead of the change, or into one slot past the cap when
   that is not possible (§4.1 step 3), then reuses it. An `ArchiveMut`
-  has no encoder: its commit fails with a new `Error::RingFull` naming the
-  stream, and the caller seals or discards.
+  has no encoder: a commit that would need that reuse fails with a new
+  `Error::RingFull` naming the streams, and the caller seals or discards.
+  A commit that seals or discards every live row in the oldest slot is
+  then written into the current slot if it fits, and otherwise into §4.1
+  step 3's one slot past the cap, under the same limits, so the caller's
+  remedy cannot meet `RingFull` itself.
   - For: no extra bytes in steady state: with a window longer than
     `max_age` plus one slot's fill time, the oldest slot holds no live row
     (at hindsight's defaults the oldest of 8 slots holds data 800 to 930 s
@@ -808,7 +834,10 @@ Sub-choices, each with its recommendation:
   `Index` (§3.2), replaceable at a writer open. Recommend B: hindsight's
   configuration can change between runs of the same file, and a lower
   `max_bytes` than the file's length takes effect as the oldest slots come
-  up for reuse (the file does not shrink, Choice 12).
+  up for reuse (the file does not shrink, Choice 12). A writer open that
+  replaces the limits writes an `Index` at once, in the same slot, and
+  syncs it, so the new limits hold before any later commit and a forward
+  read takes them from it (§2.4).
 - Validation. `max_bytes` at least 4 slots plus the ring base; `window`
   above zero. Refused at create with `Error::InvalidRingPolicy`.
 - `evict_before` and its variants on a ring. A: they work as on a linear
@@ -897,7 +926,7 @@ keep.
 Recommendation: A. Evidence: the cap bounds the high-water mark; the
 hindsight file lives for one process; B and C each add a state or a
 mechanism that the simulation found faults in on the linear path (punching)
-or that breaks the two-candidate rule.
+or that breaks the three-candidate rule.
 
 ### 4.6 Growth
 
@@ -943,14 +972,23 @@ Failures during growth (this draft, for any of A to D):
   8 MiB of the zeros tries the piece again. The commit's sync covers the
   record whatever happened to the zeros. A failed sync is §5.3's case.
 - A growth slot change needs the whole position written as zeros (step 1
-  of §4.2). If it is not, the change takes §4.1 step 1 or 3 instead, as
-  though the cap were reached.
+  of §4.2). If the pieces written ahead do not cover it, the change writes
+  the rest at the change, a pause of up to one slot of writes. Below the
+  cap a growth is never replaced by a reuse, since that would keep less
+  than the window without the cap forcing it (§4.1).
 - When a zeros write fails with `ENOSPC` or `EFBIG`, the ring caps itself
   at its current size: the writer takes as its cap the whole slots the
   file holds, reports it as `effective_max_bytes` in `RingStats`, and
   stops writing zeros. The bytes of the partial position stay in the file;
   readers read whole positions only (§6.1 step 2). A later writer open
   starts again from the configured cap.
+- The self-cap has the same floor as `RingPolicy` (Choice 9): 4 slots.
+  A file that holds fewer whole slots when growth fails cannot keep a
+  base slot, the slot being written and the live rows apart, and a reuse
+  could take the slot being left, which a change in progress names as its
+  base. The writer then stops with the `ENOSPC` error instead of reusing,
+  and the file stays readable as it is. A change never reuses the slot it
+  is leaving.
 
 ## 5. The writer
 
@@ -994,10 +1032,13 @@ sooner than the data needs; at the cap each shortens the retained span by
 the part of the left slot that was not filled. The bound (this draft): if
 the writer leaves more than max(2, a quarter of the retained slots) slots
 after failures within one window of row time, it stops with the last
-error, as the dropped-tick limit stops it. So failures cost at most about
-a quarter of the window, plus one slot, before the writer stops, and the
-file never passes the cap by more than §4.1 step 3's one slot. `RingStats`
-counts `abandoned_slots`.
+error, as the dropped-tick limit stops it. The count includes slots that
+earlier writers left: a writer open counts the retained headers with
+`prev_abandoned` 1 whose slot was written within the last window, so a
+crash loop does not reset it. So failures cost at most about a quarter of
+the window, plus one slot, before the writer stops, and the file never
+passes the cap by more than §4.1 step 3's one slot. `RingStats` counts
+`abandoned_slots`.
 
 This replaces, for a ring, FORMAT-v6 §2.4's truncate of a failed append and
 §7's in-memory rewrite of unsynced bytes after a failed sync.
@@ -1031,11 +1072,17 @@ A writer opening a ring reads it as a reader does (§6.1), then:
    read and checked (meta and every blob CRC), at the same offsets, and
    syncs. A commit in the tail is the simulation's finding 7 (a): its sync
    may have failed in the previous writer, leaving clean pages that are not
-   on disk.
-3. If the base slot's last record is `Closed`, it continues after it in
-   the same slot. Otherwise the previous writer ended uncleanly, and it
-   changes slot with `prev_end` at the end of the log and `prev_abandoned`
-   1 (Choice 14). If that change is §4.1's case 3, the seals go into one
+   on disk. When no record follows the base slot's `Index`, the `Index` is
+   the tail: the previous writer's `Index` sync may have failed before it
+   was killed, and its pages may be clean and not on disk. The open writes
+   the `Index` again from the bytes it checked and syncs it before the
+   slot serves as a base, which keeps §4.2's rule that `prev_seq` names a
+   slot whose `Index` synced.
+3. Only when step 1 did not run: if the base slot's last record is
+   `Closed`, it continues after it in the same slot. Otherwise the
+   previous writer ended uncleanly, and it changes slot with `prev_end` at
+   the end of the log and `prev_abandoned` 1 (Choice 14). After step 1 the
+   writer continues in the slot it completed. If that change is §4.1's case 3, the seals go into one
    slot past the cap (§4.1 step 3): nothing more is written in the left
    slot.
 
@@ -1082,13 +1129,20 @@ filesystem gives in program order without any sync, not on durability.
 - A. Every ring syncs each commit (§5.2 to §5.4 as written).
 - B. A ring is created durable or not (`RingPolicy::durable`, stored in
   the header). A ring that is not durable writes in the same order and
-  never syncs a commit or a slot change. Its close runs the full sync.
+  never syncs a commit or a slot change. It keeps FORMAT-v6 §7's periodic
+  full sync (every 10 s, `CHECKPOINT_INTERVAL` in `src/writer.rs`) and the
+  full sync at close; a failure of either stops the writer with that
+  error, because without per-commit syncs it is the only way a writeback
+  error reaches the writer.
   - What B removes for such a ring: the sync after each commit and its
     failure path (§5.3 handles failed writes only); the rewrite of the
     last commit at open (§5.4 step 2) and the simulation's finding 7,
     which are about failed syncs; and Choice 14, since a writer open of a
-    ring that did not end with `Closed` is refused (a new
-    `Error::RingNotClosed`; readers still open it). The `fdatasync` per
+    non-durable ring is refused whatever its last record (a new
+    `Error::RingNotDurable`; readers still open it). The synced view of
+    §2.5 has no meaning without per-commit syncs, so a non-durable ring
+    refuses it, and `ArchivePublisher` (Choice 19) serves durable rings
+    only. The `fdatasync` per
     commit leaves the tick path; it is part of Gate 2's W1 v6 tick medians
     of 9.4 to 10.7 ms on ext4 and xfs, and I have not measured how large a
     part.
@@ -1102,6 +1156,12 @@ filesystem gives in program order without any sync, not on durability.
     not reach the disk and reports `Corrupt`. Since nothing reopens it for
     writing and hindsight discards it, that is acceptable for hindsight
     and not for a caller that keeps its ring across restarts.
+  - Against: a writeback error marks the failed pages clean, and once the
+    kernel evicts them a live reader reads the disk's older bytes: for
+    example a reused slot's old header under records of the new
+    generation. The seeded checks turn that into `Corrupt` or `Evicted`,
+    never another generation's bytes, but readers can see it for up to
+    10 s, until the periodic full sync fails and stops the writer.
 - C. Rings are never durable.
   - Against: a ring could then not be a durable store for any caller.
 
@@ -1157,8 +1217,11 @@ Recommendation: A. Evidence: proposal item 8; `snapshot_into` (FORMAT-v6
    change in progress, and the base slot is the slot its `prev_seq`
    names, whose log ends at its `prev_end`. That slot's `Index` must
    check; otherwise `Corrupt`.
-4. Read the base slot's `Index` and its log (§2.4), and the metas of the
-   records `LiveRecords` names, as FORMAT-v6 §4.2 step 5 does. Those
+4. Read the base slot's `Index`, apply step 5's checks to its `Slots`
+   section, and drop every item whose slot step 2 found holding another
+   `seq` or a header that does not check (§3.1), including the slot of a
+   change in progress. Then read the log (§2.4), and the metas of the
+   records `LiveRecords` still names, as FORMAT-v6 §4.2 step 5 does. Those
    records can be in any retained slot, whose headers step 2 read before
    the writer may have reused one. When a live record's meta does not
    check, read its slot's header again: if the header's `seq` or `nonce`
@@ -1176,6 +1239,14 @@ Recommendation: A. Evidence: proposal item 8; `snapshot_into` (FORMAT-v6
    writer, which holds the lock, reports `Corrupt`.
 6. Read the base slot's header again, and the in-progress slot's if any.
    If either changed, restart. After three restarts, fail with `Evicted`.
+
+A restart is for a writer that moved during the open. When two
+consecutive attempts read the same headers at every position (`seq`,
+`nonce`, or a header that does not check) and fail at the same step on
+the same record, nothing moved, and the open reports `Corrupt` instead of
+restarting: a damaged retained header or a damaged live record in an
+unchanging file is damage, not eviction. This is FORMAT-v6 §4.2's rule
+for a length that did not change, applied to the headers.
 
 An open reads N slot headers (one small read each), one `Index`, the newest
 slot's records, and the live records' metas. No backward search, no length
@@ -1201,9 +1272,12 @@ holds the retained slots' positions and `seq`s from the `Slots` section.
    the growth position. These reads come after step 2's.
 4. If a probed header that checks has a `seq` above the view's and names
    the view's slot as `prev_seq`, the writer has left the view's slot and
-   its log ends at that header's `prev_end`: drop the records step 2 found
-   past it. They are commits the writer did not count as durable (a
-   failed sync, §5.3) or markers, and no later state holds them.
+   its log ends at that header's `prev_end`. If the view, including what
+   step 2 found and what earlier refreshes presented, holds any record
+   past `prev_end`, open again (§6.1), which reads the view's slot to
+   `prev_end` when the new slot's `Index` does not check yet. Those
+   records are commits the writer did not count as durable (a failed
+   sync, §5.3) or markers.
 5. Present the records that remain. Then, if a probed header with a
    higher `seq` has an `Index` that checks, open again (§6.1). A header
    with a higher `seq` whose `Index` does not check yet is a change in
@@ -1215,8 +1289,18 @@ A plain view can still present a commit whose sync has not returned, and
 that sync can fail after the refresh. That is a linear file's behavior too
 (FORMAT-v6 §12.1); the synced view of §2.5 is for a caller that must not
 see one. What step 4 adds is that once the writer has written the header
-that excludes a commit, no refresh presents it, because the probes are
-read after the forward read.
+that excludes a commit, no refresh after it presents it or keeps it,
+because the probes are read after the forward read. A failed sync does
+not promise that the bytes are absent from the disk, in a linear file
+either: if that header is later lost (its retry's write torn) and a
+writer open rewrites the slot's last commit (§5.4 step 2), the excluded
+commit is in the log again. The caller was told it failed; it was never
+told it is absent.
+
+What FORMAT-v6 §12.1's forward read does that a ring's does not: a ring
+has no length rule and no punch, so the rebuild on a changed length and
+the punch checks do not apply; an `Index` met in the forward read is read
+past (§2.4), not a reason to rebuild.
 
 The writer moves to one of these positions from the view's base, and each
 later move starts from a slot newer than the view, which itself is reused
@@ -1361,7 +1445,7 @@ reader.
 **Choice 19 (open): whether a ring serves `ArchivePublisher`.**
 
 - A. Yes, through the read API and the synced view of §2.5, as any archive
-  does (FORMAT-v6 §13).
+  does (FORMAT-v6 §13), for a durable ring (Choice 21).
 - B. No.
 
 Recommendation: A. Evidence: the publisher reads through the `Archive` API
