@@ -1507,7 +1507,13 @@ block: `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on Linux,
 allocated. The header's block is never punched.
 
 Retention is the same mechanism: an eviction commit drops segments and caller
-rows, their records die, and they are punched. The container entry's probe
+rows, their records die, and they are punched. After each successful
+retention pass, the background `Writer` requests an `Index` only when
+`punchable_bytes` (§10.7) totals at least 1 MiB of whole blocks across all
+runs. Smaller amounts wait for a later pass or §4.3's cadence. An explicit
+`ArchiveMut::reclaim` and the `Writer`'s reclaim at clean close still request
+an `Index` whenever any whole block is punchable. A handle that has had a
+punch refused requests none of these indexes. The container entry's probe
 (`journal/2026-11-18-single-file-log-container.md`, sections "Verdict on
 the criteria" and "Follow-up: the writer controls its own preallocation")
 measured this bound: 1.0625x of a 256 MiB working set at 20x appended, on
@@ -1637,6 +1643,8 @@ complete: a closing handle writes for no source after it.
 The two triggers while writing run in the background `Writer`. The
 writer thread checks them before it takes each message from its channel,
 so a rebase never falls inside a commit, a seal or a retention pass.
+The post-retention reclaim in §10.3 waits for at least 1 MiB of punchable
+whole blocks before requesting an `Index`; it does not request a rebase.
 "Live bytes" is §10.7's `live_bytes`; "punching is unavailable" means
 this handle has had a punch refused (§10.3), and the handle that a
 rebase opens starts punching again and is refused again. Its decisions:

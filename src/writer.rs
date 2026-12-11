@@ -1568,6 +1568,10 @@ impl SourceWriter {
 
     /// Ask the writer to apply retention at `cutoff_ts`.
     ///
+    /// After a successful pass, request an `Index` when at least 1 MiB of
+    /// whole blocks is punchable. Smaller amounts wait for a later pass or
+    /// the regular index cadence (FORMAT-v6.md §4.3, §10.3).
+    ///
     /// It goes through the writer thread rather than a second connection for
     /// the same reason everything else does: the writer OWNS this file, and
     /// [`ArchiveMut::open`](crate::archive::ArchiveMut::open) on a file it holds is refused
@@ -2911,9 +2915,8 @@ fn writer_loop(
                 caller_floors.retain(|(source, _), _| *source != source_id);
                 // Same rule for the reclaim that follows: the caller was just
                 // told retention succeeded, and it did. The reclaim writes an
-                // index so the records retention killed are punched now; a
-                // failure would be the next pass's problem, not the
-                // recording's.
+                // index once at least 1 MiB of whole blocks is punchable;
+                // a failure is retried by a later pass.
                 if let Err(e) = reclaim_if_fragmented(db) {
                     warn!("reclaiming space after retention failed ({e}); skipped");
                 }
@@ -3194,14 +3197,16 @@ fn add_source(
     })
 }
 
-/// The reclaim after a retention pass: [`ArchiveMut::reclaim`], which
-/// writes an index when the records retention killed hold whole blocks not
-/// yet punched, so they are punched now rather than at the next index of
-/// §4.3's cadence (FORMAT-v6.md §10.3).
+/// The reclaim after a retention pass: request an index only once at least
+/// 1 MiB of whole blocks is punchable (FORMAT-v6.md §10.3). Smaller amounts
+/// wait for a later pass or the next index of §4.3's cadence.
 #[cfg_attr(not(any(test, feature = "test-support")), doc(hidden))]
 #[doc(hidden)]
 pub fn reclaim_if_fragmented(db: &mut ArchiveMut) -> Result<()> {
-    db.reclaim().map(|_| ())
+    if db.space_stats()?.punchable_bytes >= crate::archive::v6::space::PUNCH_RUN {
+        db.reclaim()?;
+    }
+    Ok(())
 }
 
 /// Version 5's reclaim threshold, as a function: whether `free_pages` is
@@ -3213,11 +3218,12 @@ pub fn should_reclaim(free_pages: u32, pages: u32) -> bool {
     free_pages.saturating_mul(RECLAIM_FREELIST_DIVISOR) > pages
 }
 
-/// The reclaim at a clean close: [`reclaim_if_fragmented`]. The close that
+/// The reclaim at a clean close: [`ArchiveMut::reclaim`], with no minimum
+/// beyond one whole block. The close that
 /// follows rebases when §10.6's conditions hold; otherwise it writes only
 /// `Closed` when the reclaim wrote an `Index` (FORMAT-v6.md §4.4).
 fn reclaim_all(db: &mut ArchiveMut) -> Result<()> {
-    reclaim_if_fragmented(db)
+    db.reclaim().map(|_| ())
 }
 
 /// Seal `source_id`'s deferred streams, each in its own transaction and

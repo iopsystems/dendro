@@ -750,3 +750,71 @@ fn a_segment_that_cannot_exist_is_refused() {
     let db = Archive::open(&path).unwrap();
     assert!(db.read_segments(1, "s").unwrap().is_empty());
 }
+
+/// The automatic reclaim waits for 1 MiB of punchable whole blocks. Two
+/// retention passes retire separate segments; the second reaches exactly
+/// 1 MiB and writes one Index. Counting the appended records also checks that the first pass
+/// did not just write an Index without returning blocks.
+#[test]
+fn retention_waits_for_a_mib_before_writing_an_index() {
+    use std::io::{Read, Seek, SeekFrom};
+
+    fn indexes(path: &std::path::Path, start: u64, end: u64) -> usize {
+        let mut f = std::fs::File::open(path).unwrap();
+        let mut at = start;
+        let mut count = 0;
+        while at < end {
+            f.seek(SeekFrom::Start(at)).unwrap();
+            let mut head = [0; 40];
+            f.read_exact(&mut head).unwrap();
+            assert_eq!(&head[..4], b"DNDR");
+            count += usize::from(head[4] == 3);
+            let meta = u32::from_le_bytes(head[24..28].try_into().unwrap()) as u64;
+            let body = u64::from_le_bytes(head[32..40].try_into().unwrap());
+            at += ((40 + meta + 4).div_ceil(8) * 8 + body).div_ceil(8) * 8 + 16;
+        }
+        assert_eq!(at, end);
+        count
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retention.dendro");
+    let mut writer = Writer::create(&path, Box::new(Tags)).unwrap();
+    let mut source = writer.add_source(source("a")).unwrap();
+    let block = writer.space_stats().unwrap().block_size as usize;
+    for (ts, len) in [(1, (1 << 19) + 4 * block), (2, (1 << 19) - 3 * block)] {
+        source
+            .adopt_segment(
+                "s",
+                &SegmentMeta {
+                    rows: 1,
+                    first_ts: ts,
+                    last_ts: ts,
+                },
+                &vec![7; len],
+                None,
+            )
+            .unwrap();
+    }
+    source.sync().unwrap();
+    let before = writer.space_stats().unwrap();
+    assert_eq!(source.evict_before(2).unwrap().segments, 1);
+    let small = writer.space_stats().unwrap();
+    assert_eq!(indexes(&path, before.log_bytes, small.log_bytes), 0);
+    assert!(
+        small.punchable_bytes > 0 && small.punchable_bytes < 1 << 20,
+        "{small:?}"
+    );
+    assert_eq!(small.punched_bytes, before.punched_bytes);
+
+    assert_eq!(source.evict_before(3).unwrap().segments, 1);
+    let large = writer.space_stats().unwrap();
+    assert_eq!(indexes(&path, small.log_bytes, large.log_bytes), 1);
+    assert_eq!(
+        large.punched_bytes - small.punched_bytes,
+        1 << 20,
+        "{large:?}"
+    );
+    drop(source);
+    writer.join().unwrap();
+}
