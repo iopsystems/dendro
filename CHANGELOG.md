@@ -61,6 +61,13 @@ prerelease, but does not publish to crates.io.
   crash image against a model. A build without `test-support` makes the
   same file calls as before.
 
+- `Problem::LostSyncMarker { offset }`, which `verify` reports for a version
+  6 sync marker that does not check between a commit and the next record,
+  which does. The marker carries no data, so nothing was lost; a power loss
+  can leave it, most often on a device with 512-byte atomic writes. Like any problem it
+  makes `Report::is_sound` return `false`. `Problem` is `#[non_exhaustive]`,
+  so a match with a wildcard arm still compiles.
+
 ### Changed
 
 - A writing handle on a v6 file keeps the file longer than its log: it writes
@@ -86,6 +93,16 @@ prerelease, but does not publish to crates.io.
 
 ### Fixed
 
+- After a power loss, a version 6 file whose sync marker was lost while the
+  commit written after it was kept could not be opened: every reader and
+  writer got `Corrupt` ("the record at offset N, which the log or the newest
+  index's LiveRecords names, does not check"), and the acknowledged commit
+  before the marker was lost with the file. A device can keep the later
+  commit and lose the marker when the two lie in different units of its
+  power-fail write atomicity: on a device with 512-byte atomic writes when
+  the marker ends at or crosses a sector boundary, and on any device when
+  it ends at a boundary of that unit. Open, a reader's refresh and a writer's open now read past the
+  marker and keep both commits. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
 - A reader of a version 6 file (`Archive::open`, or a refresh of an open
   `Archive`) could panic with "chain[0] is an index record" while a writer
   wrote the file and the sync of the writer's `Index` record failed. The

@@ -1801,7 +1801,8 @@ impl LogWriter {
     /// publisher ship the commit without waiting for the next one. Its
     /// record is 64 bytes. It carries nothing, so it needs no sync of its
     /// own: lost in a crash, it only delays the commit before it until the
-    /// next record. A failure is not the commit's: the marker is truncated
+    /// next record, and a next record kept without it is read past it
+    /// (FORMAT-v6.md §2.4, "A lost sync marker"). A failure is not the commit's: the marker is truncated
     /// away by the next append, as a failed append is, and written again by
     /// the next [`sync_if_due`](Self::sync_if_due) if no record follows the
     /// commit by then.
