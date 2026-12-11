@@ -389,6 +389,17 @@ pub enum Problem {
         /// The sources carrying it.
         source_ids: Vec<i64>,
     },
+    /// A v6 sync marker that does not check, between a commit and the next
+    /// record, which does (FORMAT-v6.md §2.4). The marker carries no data,
+    /// so nothing was lost, and reads and writes go on. A power loss leaves
+    /// this on a device whose writes are atomic only in 512-byte sectors:
+    /// the next commit's sectors reached the disk and the marker's did not.
+    /// On a device whose atomic write unit is 4 KiB or more it indicates
+    /// media damage.
+    LostSyncMarker {
+        /// The marker's offset in the file.
+        offset: u64,
+    },
 }
 
 impl std::fmt::Display for Problem {
@@ -417,6 +428,11 @@ impl std::fmt::Display for Problem {
             Problem::DuplicateUuid { uuid, source_ids } => write!(
                 f,
                 "sources {source_ids:?} all carry uuid {uuid}, so they claim to be one source"
+            ),
+            Problem::LostSyncMarker { offset } => write!(
+                f,
+                "the sync marker at offset {offset} does not check; it carries no data, and \
+                 the records around it do"
             ),
         }
     }

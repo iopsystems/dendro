@@ -7,8 +7,8 @@ use super::sched::Rates;
 
 /// The bounded run's workload: smaller than the long run's, so a debug
 /// build gets through it in seconds. Crash images keep each file's
-/// unsynced writes in call order; the image that does not is the open
-/// finding `a_lost_marker_before_a_whole_commit_leaves_the_acknowledged_commit`.
+/// unsynced writes in call order; an image that does not is the case
+/// `a_lost_marker_before_a_whole_commit_leaves_the_acknowledged_commit`.
 fn small(mode: CrashMode) -> Config {
     let mut cfg = Config::random(mode);
     cfg.writer_ops = 20;
@@ -279,14 +279,14 @@ fn a_kept_marker_opens_after_a_power_loss() {
 /// second, so a device that writes each sector whole from the page cache
 /// can leave this: POSIX orders neither write before the sync (FORMAT-v6.md
 /// §2.4 makes the marker the one record written without a sync of its
-/// own). Commit A was acknowledged, so the file must open and hold it. On
-/// main the open fails with `Corrupt` ("the record at offset 992, which
-/// the log or the newest index's LiveRecords names, does not check", from
-/// `damaged_record` in `log.rs`'s `open_counting`): a valid record
-/// numbered past one that does not check is taken as damage, for every
-/// reader and writer.
+/// own). Commit A was acknowledged, so the file must open and hold it.
+/// §2.4's lost-marker rule steps over the marker and keeps B, which was
+/// written and not acknowledged. Without the rule the open fails with
+/// `Corrupt` ("the record at offset 992, which the log or the newest
+/// index's LiveRecords names, does not check"): a valid record numbered
+/// past one that does not check is taken as damage, for every reader and
+/// writer.
 #[test]
-#[ignore = "fails on main: a torn sync marker before a whole commit is reported as damage"]
 fn a_lost_marker_before_a_whole_commit_leaves_the_acknowledged_commit() {
-    assert_eq!(marker_then_crash(&[2, 0, 1, 1]).expect("the file opens"), 1);
+    assert_eq!(marker_then_crash(&[2, 0, 1, 1]).expect("the file opens"), 2);
 }

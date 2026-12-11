@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use super::fs::{CrashMode, FsStats, FullVolume, SimFs};
 use super::sched::{self, Bytes, Chooser, Rates, Replay, Sched, Seeded};
-use crate::archive::{Archive, ArchiveMut, Depth, SegmentMeta, SourceMeta, WalRow};
+use crate::archive::{Archive, ArchiveMut, Depth, Problem, SegmentMeta, SourceMeta, WalRow};
 use crate::error::Error;
 
 /// A writer operation, for a fixed workload.
@@ -981,14 +981,21 @@ fn close_and_check(env: &Env, st: &mut WriterState, what: &str) {
     verify_image(env, what);
 }
 
-/// Invariant 5: `verify` of the file at the path, without faults.
+/// Invariant 5: `verify` of the file at the path, without faults, finds
+/// no problem other than `LostSyncMarker`. A crash image can lose a sync
+/// marker and keep the record after it (FORMAT-v6.md §2.4, "A lost sync
+/// marker"), and `verify` reports that by design.
 fn verify_image(env: &Env, what: &str) {
     let r = sched::quiet(|| {
         let db = Archive::open(&env.path)?;
         db.verify(Depth::Full)
     });
     match r {
-        Ok(rep) if rep.is_sound() => {}
+        Ok(rep)
+            if rep
+                .problems
+                .iter()
+                .all(|p| matches!(p, Problem::LostSyncMarker { .. })) => {}
         Ok(rep) => env.oracle().violation(format!(
             "invariant 5: verify after {what} found {:?}",
             rep.problems
