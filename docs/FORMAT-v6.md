@@ -1513,6 +1513,15 @@ the criteria" and "Follow-up: the writer controls its own preallocation")
 measured this bound: 1.0625x of a 256 MiB working set at 20x appended, on
 APFS, ext4 and xfs with 16 MiB chunks.
 
+After each successful retention pass, the background `Writer` requests an
+`Index` only when `punchable_bytes` (§10.7) totals at least 1 MiB of whole
+blocks across all runs. Smaller amounts wait for a later pass or §4.3's
+cadence. An explicit `ArchiveMut::reclaim` and the `Writer`'s reclaim at
+clean close request an `Index` whenever any whole block is punchable. A
+handle that has had a punch refused requests none of these indexes. The
+probe above predates the 1 MiB minimum, which leaves less than 1 MiB of
+whole blocks unpunched after a retention pass.
+
 Where punching is refused, the writer counts it and relies on the rebase
 (§10.6).
 
@@ -1637,6 +1646,9 @@ complete: a closing handle writes for no source after it.
 The two triggers while writing run in the background `Writer`. The
 writer thread checks them before it takes each message from its channel,
 so a rebase never falls inside a commit, a seal or a retention pass.
+Because the post-retention reclaim (§10.3) waits for 1 MiB of punchable
+whole blocks, a rolling buffer appends fewer `Index` records and its
+apparent size reaches trigger 1 later.
 "Live bytes" is §10.7's `live_bytes`; "punching is unavailable" means
 this handle has had a punch refused (§10.3), and the handle that a
 rebase opens starts punching again and is refused again. Its decisions:
