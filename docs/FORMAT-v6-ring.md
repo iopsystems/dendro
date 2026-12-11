@@ -1591,110 +1591,106 @@ that does not check.
 
 ### 11.4 SystemsLab, on ext4 and xfs
 
-A bench driving the `Writer` with the inputs of §12 (49 streams, 2,550-byte
-rows, 70,000-byte segments every 300 rows, staggered) at 20 ticks a second
-of wall time, with row timestamps one second apart, for 45 minutes: 54,000
-ticks, 15 hours of row time, 60 windows of 15 minutes. Retention is by row
-timestamp, so the compressed wall time does not switch it off; the 10 s
-full sync fires on wall time, as in production. `SealPolicy::max_age` is
-measured on the wall clock (`Instant`, `src/seal.rs`), so the bench sets it
-to 15 s, which is 300 ticks at 20 a second; left at 300 s, `max_rows`
-(900) would seal first, segments would hold 900 rows, and live rows would
-reach back about 900 s of row time, close to the oldest slot. Window 900 s, cap 1 GiB,
-16 MiB slots. Same hosts and filesystems as Gate 2 (`ec2-c7i-xlarge`, a
-fresh ext4 or xfs on a loop device). Two sets per filesystem.
+A bench driving the `Writer` with the inputs of §12 (112 streams of
+920-byte rows, a 34,750-byte segment per stream every 300 rows, staggered,
+708,161 bytes of source metadata) at 20 ticks a second of wall time, with
+row timestamps one second apart, for 45 minutes: 54,000 ticks, 15 hours of
+row time, 60 windows of 15 minutes. Retention is by row timestamp, so the
+compressed wall time does not switch it off; the 10 s full sync fires on
+wall time, as in production. `SealPolicy::max_age` is measured on the wall
+clock (`Instant`, `src/seal.rs`), so the bench sets it to 15 s, which is
+300 ticks at 20 a second; left at 300 s, `max_rows` (900) would seal first,
+segments would hold 900 rows, and live rows would reach back about 900 s of
+row time, close to the oldest slot. Window 900 s, cap 1 GiB, 16 MiB slots.
+If the owner takes Choice 21 B, two arms: durable and not. Same hosts and
+filesystems as Gate 2 (`ec2-c7i-xlarge`, a fresh ext4 or xfs on a loop
+device). Two sets per filesystem.
 
 Predictions, written before any run:
 
-1. File length: grows to 9 slots plus the ring base (150,999,040 bytes) in
-   the first 15 to 17 minutes of row time, and never passes 10 slots
-   (167,776,256 bytes). Allocated equals apparent within one block.
-   Refuted by any sample above 10 slots, or by growth after the first 20
+1. File length: grows to 8 slots plus the ring base (134,221,824 bytes) in
+   the first 15 to 18 minutes of row time, and never passes 9 slots
+   (150,999,040 bytes). Allocated equals apparent within one block.
+   Refuted by any sample above 9 slots, or by growth after the first 20
    minutes of row time.
 2. Retained span (`RingStats`, `newest_ts - oldest_ts`): at least 900 s
    at every sample after the first 900 s of row time, and at most about
-   1,450 s (the window, two fill times, and `max_age`, since a segment
+   1,470 s (the window, two fill times, and `max_age`, since a segment
    written into a slot holds rows up to 300 s older than the slot). Refuted
    by any sample under 900 s, or by a row newer than the window that a read
    does not return.
-3. Slot changes: about every 121 s of row time (6 s of wall time at 20
+3. Slot changes: about every 133 s of row time (6.7 s of wall time at 20
    ticks a second). The longest tick delay at a reuse slot change: two
-   `fdatasync`s and about 44 KB of writes, under 20 ms. Refuted by any
-   reuse slot change over 50 ms.
-4. Growth slot changes (the first 9): with the 8 MiB pieces of Choice 13
+   `fdatasync`s and about 760 KB of writes (the header block and a
+   757 KB `Index`), under 30 ms. Refuted by any reuse slot change over
+   50 ms.
+4. Growth slot changes (the first 8): with the 8 MiB pieces of Choice 13
    B, no tick delayed more than a linear writer's tick that crosses its
-   zeros (one 8 MiB write and an extending sync). Without
-   the pieces (an arm with Choice 13 A): about 16 MiB of zeros, 75 to
-   135 ms at 125 to 220 MB/s. Refuted by a growth change over 250 ms in
-   that arm.
+   zeros (one 8 MiB write and an extending sync). Without the pieces (an
+   arm with Choice 13 A): about 16 MiB of zeros, 75 to 135 ms at 125 to
+   220 MB/s. Refuted by a growth change over 250 ms in that arm.
 5. Tick latency between slot changes: no worse than the linear writer's at
    the same load (Gate 2's W1 tick median and p99), since every write is an
    overwrite. Refuted by a median more than the A-vs-A floor above linear.
 6. No punch, no rebase, no truncate in a syscall count over the run.
+7. Bytes written: about 434 MB an hour of row time for the ring, against
+   linear's 1,017 to 1,122 MB in I3 (§1.1). Refuted by a ring rate above
+   500 MB an hour.
 
 The noise floor is the A-vs-A difference of two runs of the same arm; a
 prediction that depends on a difference is judged against it.
 
 ## 12. Measured bytes
 
-Command: `cargo test --release --test ring_sizes -- --nocapture`
-(`tests/ring_sizes.rs`), on an Apple M4 Max, APFS. Byte counts only; no
-timing from this machine is used.
+Byte counts only; no timing from this machine (an Apple M4 Max, APFS) is
+used. Where each input comes from is also in the journal entry, "Hindsight's
+bytes".
 
-Inputs, chosen from measurements elsewhere, not measured here: one source
-with 22,229 bytes of metadata (the largest single-host archive among
-rezolus's `site/viewer/data` files) or 77,980 (the largest there, a
-multi-node capture); 49 streams (the 9.6-hour rezolus archive in
-journal/2026-10-19-segment-index-table.md); one tick a second of 49
-2,550-byte rows (Gate 2's I2 appended about 490 MB an hour, 41 MB of it
-live, which leaves about 125 KB a tick); a 70,000-byte segment per stream
-every 300 ticks, staggered (41 MB an hour over 49 streams sealing 12 times
-an hour), with one clock observation per seal; `evict_before` at the
-newest row minus 900 s after every tick. `SealPolicy::default`'s `max_age`
-of 300 s fires before its `max_rows` of 900 at a 1 s interval, so a
-segment holds about 300 rows, not 900.
+Measured in Gate 2's I3 run of `rezolus hindsight` (SystemsLab, the iop
+instance, four runs, `DENDRO_SPACE_STATS` lines read from the job logs):
+live tick records of 101,537 to 110,245 bytes (mean per run); about 383
+live segments per 15 minutes, 30,183 to 30,843 bytes on average per run;
+an `Index` of 734,456 to 750,968 bytes; 1,017 to 1,122 MB an hour appended;
+allocated size 24,416,256 to 88,956,928 bytes.
 
-Records, from a 1,500-tick run:
+Measured from the 4-hour rezolus recording Gate 2 made as I4's input (the
+probe's `catalog`): one source with 708,161 bytes of metadata, 112 streams,
+5,505 segments, 141,085,607 segment bytes.
+
+`tests/ring_sizes.rs` (`cargo test --release --test ring_sizes --
+--nocapture`) builds a buffer of that shape with `ArchiveMut`: 112 streams,
+920-byte rows each tick, a 34,750-byte segment per stream every 300 ticks,
+staggered, a clock observation per seal, eviction at the newest row minus
+900 s. From a 1,500-tick run:
 
 | record | bytes |
 |---|---|
-| tick commit (49 rows of 2,550 bytes) | 126,800 (1,850 of framing and row entries, 37.8 per row) |
-| seal commit, one 70,000-byte segment and a clock observation | 70,160 (meta 99) |
+| tick commit (112 rows of 920 bytes) | 107,152 |
+| seal commit, one 34,750-byte segment and a clock observation | 34,912 (meta 99) |
 | sync marker | 64 |
 | eviction commit | 112 |
 | `Header` | 144 |
 | `Closed` | 64 |
 
-The log grew 208,946,328 bytes over the 1,500 ticks: 139,298 a tick, or
-501 MB an hour, against I2's measured 490.
+The log grew 167,359,080 bytes over the last 1,200 ticks: 139,466 a tick,
+502 MB an hour. `ArchiveMut` writes no `Index` after a retention pass; the
+`Writer` does (§10), which is why I3 appended about twice this.
 
-`Index` at close of that run (147 segments retained, 299 live records):
-39,968 bytes. Sections: `Archive` 42, `Sources` 22,368, `Streams` 3,710,
-`Segments` 8,977 (about 57 bytes a segment after 12 a stream), `LiveRecords`
-2,402, `ClockOffsets` 2,370, `CallerRuns`, `Bounds` and `Documents` 10 each.
+`Index` at close (336 segments retained, 299 live records): 745,328 bytes.
+Sections: `Archive` 42, `Sources` 708,300, `Streams` 8,586, `Segments`
+20,506 (61 bytes a segment), `LiveRecords` 2,402, `ClockOffsets` 5,394,
+`CallerRuns`, `Bounds` and `Documents` 10 each. The catalog alone (the part
+Choice 6 B restates) as a record: 716,136 bytes.
 
-The catalog alone (the part Choice 6 B restates, without references): as a
-record, 25,832 bytes with 22,229 bytes of metadata and 49 streams, and
-81,584 with 77,980; in the run above, with 148 clock observations, 28,576.
+Through the `Writer` (the probe's `replay_writer`, 1,800 ticks of the same
+shape with each stream's segment size from the recording): in the second
+half, 900 tick calls appended 99,907,280 bytes, 333 seals 8,172,872, and
+900 retention passes 366,787,568, of which 493 passes appended more than
+600 kB each (an `Index`). The ticks run back to back, faster than real
+time; I3, at one tick a second, appended about one `Index` every 4 s
+(inferred from its rate less ticks and segments).
 
-Derived for a ring at hindsight's defaults, computed from the rows above
-(not measured as a ring, which does not exist):
-
-- bytes a ring writes a second: tick 126,800, marker 64, seals 49 × 70,160
-  / 300 = 11,459: about 138,323, so 124.5 MB per 15-minute window;
-- per slot: a 4,096-byte header and an `Index` of about 43,700 bytes (the
-  measured 39,968 plus 8 bytes of `seq` for each of the 147 segment and 299
-  live-record references and a `Slots` section of about 300 bytes),
-  together 0.28% of a 16 MiB slot. The 147 segments are what `evict_before`
-  at 900 s kept; a 9-slot ring keeps about 1,089 s of seals, about 178
-  segments, which adds about 2 KB;
-- a 16 MiB slot fills in about 121 s; the window needs 8 slots plus the one
-  being written, so the file plateaus at 9 slots, 151 MB. Gate 2's I3
-  measured the linear buffer's allocated size at 26 to 88 MB and its
-  apparent size up to about 1 GiB between rebases;
-- at a 24-hour window: about 12 GB of slots, and an `Index` of about 0.95 MB
-  (49 streams × 288 segments × 65 bytes, plus the catalog), 0.4% of a
-  256 MiB slot.
+Derived for a ring (not measured as a ring, which does not exist): §1.1.
 
 ## 13. Amendments to FORMAT-v6.md on adoption
 
