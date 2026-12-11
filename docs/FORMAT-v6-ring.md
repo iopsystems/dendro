@@ -665,8 +665,11 @@ change in progress, the oldest retained slot, or the growth position
 (§3.2). Readers use that (Choice 16).
 
 The window is measured from the newest row timestamp the ring holds, not
-from the clock, as hindsight's `evict_before` cutoff is today (rezolus
-`src/hindsight/buffer.rs`, the comment on the cutoff). A slot is reused
+from the clock, as hindsight's `evict_before` cutoff is today
+(metriken-recorder 0.17.0, `recorder.rs` lines 1586 to 1621: the cutoff is
+each source's newest stamp less the retention, applied after `maybe_seal`;
+rezolus's `HindsightBuffer` in `src/hindsight/buffer.rs`, which round 1
+cited, has the same rule but is compiled for tests only). A slot is reused
 only when every row and segment in it is older than the window, so the ring
 never holds less than the window unless the cap forces a reuse.
 
