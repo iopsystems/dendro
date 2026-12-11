@@ -228,13 +228,18 @@ const TRIES: u32 = 3;
 /// [`read_snapshot`](Archive::read_snapshot), whose view cannot move, and
 /// after [`TRIES`] views with differing problems, the result is
 /// [`Error::Evicted`]. Problems in a view the file has not moved past are
-/// reported.
+/// reported, and so are problems that are all `LostSyncMarker`.
 pub(super) fn verify(db: &Archive, depth: Depth) -> Result<Report> {
     let mut tries = 0;
     let mut previous: Option<Vec<Problem>> = None;
     loop {
         let report = verify_view(db, depth)?;
-        if report.problems.is_empty()
+        // A lost sync marker is in the file whatever a writer punched
+        // since the view, so it alone does not call for a newer view.
+        if report
+            .problems
+            .iter()
+            .all(|p| matches!(p, Problem::LostSyncMarker { .. }))
             || previous.as_ref() == Some(&report.problems)
             || !db.index_past_view()?
         {
