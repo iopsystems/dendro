@@ -553,7 +553,8 @@ fn an_empty_commit_reports_a_failed_commits_unfinished_truncate() {
 fn the_idle_sync_truncates_a_failed_commit_first() {
     let (fs, path, faults, mut w, id) = a_failed_commit_and_truncate();
     w.make_full_sync_due();
-    assert!(w.sync_if_due().is_err(), "the truncate cannot run yet");
+    let e = w.sync_if_due().unwrap_err();
+    assert!(e.to_string().contains("truncate"), "{e}");
     faults.set(None);
     w.make_full_sync_due();
     w.sync_if_due().unwrap();

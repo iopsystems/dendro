@@ -1417,20 +1417,16 @@ impl LogWriter {
         Ok(())
     }
 
-    /// Finish the cleanup a failed commit left owed, and write nothing
-    /// else: the `torn_tail` truncate (which syncs), and a sync while
-    /// `rewrite_due` is set. Returns that cleanup's error. With nothing
-    /// owed it does nothing. This is what an empty commit does: it must not
-    /// report success while a failed commit's bytes could still become
-    /// durable, and it must not write a `Commit` record, which with no
-    /// operations is a sync marker (§2.4).
+    /// Truncate a failed commit's bytes when that truncate is owed
+    /// (`torn_tail`; the truncate syncs), and write nothing else. Returns
+    /// the truncate's error; with nothing owed it does nothing. This is
+    /// what an empty commit does: it must not report success while a
+    /// failed commit's bytes could still become durable, and it must not
+    /// write a `Commit` record, which with no operations is a sync marker
+    /// (§2.4).
     pub(crate) fn settle(&mut self) -> Result<()> {
         if self.torn_tail {
             return self.truncate_tail();
-        }
-        if self.rewrite_due {
-            self.sync_log(Durability::Commit)
-                .map_err(io(&self.path, "sync"))?;
         }
         Ok(())
     }
@@ -1869,12 +1865,13 @@ impl LogWriter {
     /// [`DURABLE_INTERVAL`] has passed (§7). The writer has no thread of its
     /// own; whatever drives it calls this at least that often.
     ///
-    /// First, the bytes of a commit that failed and whose truncate failed
-    /// too are truncated (§2.4), so the sync does not make them durable;
-    /// that truncate's error is returned. Then a sync marker whose write
-    /// failed after a commit is written again (§2.4), so an idle writer's
-    /// last commit becomes shippable at the next check rather than at its
-    /// next commit.
+    /// First, if a failed commit's bytes are still past the end of the log,
+    /// they are truncated (§2.4), so the sync does not make them durable.
+    /// If that truncate fails, its error is returned and the marker and the
+    /// full sync do not run; while it keeps failing, no full sync runs
+    /// (§7). Then a sync marker whose write failed after a commit is
+    /// written again (§2.4), so an idle writer's last commit becomes
+    /// shippable at the next check rather than at its next commit.
     pub(crate) fn sync_if_due(&mut self) -> Result<()> {
         if self.torn_tail {
             self.truncate_tail()?;

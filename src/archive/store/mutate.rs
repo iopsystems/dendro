@@ -257,10 +257,9 @@ impl ArchiveMut {
     /// the catalog first, so a refused operation writes nothing.
     ///
     /// An empty `ops` writes no record (an empty `Commit` is a sync marker,
-    /// FORMAT-v6.md §2.4). It returns the error of a failed commit's
-    /// unfinished cleanup (the truncate of its bytes, or the sync that
-    /// follows a failed sync), and otherwise writes nothing and returns
-    /// `Ok`.
+    /// FORMAT-v6.md §2.4). It retries the truncate of an earlier failed
+    /// commit's bytes when that is owed and returns its error, and
+    /// otherwise writes nothing and returns `Ok`.
     pub(crate) fn commit_ops<B: AsRef<[u8]>>(&mut self, ops: &[Op<B>]) -> Result<()> {
         let mut state = self.db.state.borrow_mut();
         let State::Writer(w) = &mut *state else {
