@@ -477,6 +477,16 @@ impl Space {
         s
     }
 
+    /// Count the 64 bytes at `at`, where the open stepped over a lost sync marker
+    /// (FORMAT-v6 §2.4), as dead. They hold no record, so they are dead at once
+    /// instead of awaiting an index. A block holding them is punched once the rest
+    /// of the block is dead; the commits around them die only after a newer index.
+    pub(crate) fn lost_marker(&mut self, at: u64) {
+        let end = at + super::log::MARKER_LEN;
+        self.dead.insert(at, end);
+        self.gone.insert(at, end);
+    }
+
     fn add(&mut self, a: Added) {
         self.records.insert(
             a.offset,

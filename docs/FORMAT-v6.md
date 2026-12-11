@@ -1468,6 +1468,10 @@ The writer tracks each record's live content. A record is dead when:
   is punched), and
 - it is not the newest `Index`, the `Header`, or the last record.
 
+The 64 bytes where a writer's open stepped over a lost sync marker (§2.4) are
+dead from that open. A block holding them is punched once every other byte in
+it is dead, which for the commits beside them needs a newer index (§10.3).
+
 A tick record holds every stream's rows at that tick, so it dies when the
 slowest of those streams seals past it. `SealPolicy::default`'s `max_age` of
 300 s bounds how old a stream's oldest unsealed row gets, for a caller that
@@ -1480,7 +1484,7 @@ criterion S2 bounds it.
 ### 10.3 Punching
 
 After a commit that kills records is durable, the writer punches each maximal
-run of dead records once the run's whole filesystem blocks total at least
+run of dead bytes (dead records, and lost sync markers per §10.2) once the run's whole filesystem blocks total at least
 1 MiB, and, after each `Index` is durable, every run of at least one whole
 block: `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on Linux,
 `fcntl(F_PUNCHHOLE)` on macOS. The partial blocks at a run's two ends stay
@@ -1754,9 +1758,11 @@ punching.
 - `awaiting_index_bytes`: records dead except that no index after them is
   durable yet, or that the newest durable index still lists in
   `LiveRecords` (§10.2);
-- dead bytes not yet punched, and punched bytes;
+- dead bytes not yet punched, including the 64 bytes of each lost sync
+  marker (§2.4) from the writer's open, and punched bytes;
 - `punchable_bytes`: the bytes of whole filesystem blocks inside maximal
-  runs of records that are dead or counted in `awaiting_index_bytes`, not
+  runs of dead or awaiting bytes (records counted dead or in
+  `awaiting_index_bytes`, and lost sync markers per §10.2), not
   yet punched. It is what §10.3 punches once the next `Index` is durable,
   and it leaves out the partial blocks at each run's ends, which stay
   allocated. The writer keeps it as it kills and punches records;
