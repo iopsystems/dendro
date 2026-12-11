@@ -249,9 +249,7 @@ sync"). The one record written without a sync of its own is the sync
 marker: a `Commit` record with no operations, 64 bytes, that the writer
 appends after a commit's sync returns. It changes no state; it puts
 bytes after the commit, so a reader can take the commit as synced
-without waiting for the next commit. A marker is written only while the
-commit is still the last record: when an index follows the commit, the
-index serves.
+without waiting for the next commit.
 
 So a reader takes a commit with operations as synced when, read after
 the commit was framed, the 4 bytes after the commit (the next record's
@@ -291,18 +289,41 @@ did not return success:
   sync returned.
 
 A commit with no marker after it waits until something follows it:
-- A marker whose write fails is truncated by the next append, like any
-  failed append. If no record has followed the commit by the writer's next
-  periodic sync check (the call that runs §7's full sync when one is due;
-  `Writer` makes it every `CHECKPOINT_INTERVAL`, 10 s by default), that
-  check writes the marker. `ArchiveMut` has no thread and makes no such
-  call, so there the commit waits for the next commit, the handle's
-  close (which appends an `Index` and `Closed`), or the next writer open.
+- A marker whose write fails is truncated, like any failed append, and
+  written again before the next record. If no record has followed the
+  commit by the writer's next periodic sync check (the call that runs
+  §7's full sync when one is due; `Writer` makes it every
+  `CHECKPOINT_INTERVAL`, 10 s by default), that check writes the marker.
+  `ArchiveMut` has no thread and makes no such call, so there the commit
+  waits for the next commit, the handle's close (which appends an
+  `Index` and `Closed`), or the next writer open, each of which writes
+  the marker first.
 - A writer opening a file whose last record is a commit with operations
   writes a marker after its open sync.
 - A marker lost in a crash, or a writer killed between a commit's sync and
   its marker, leaves that commit held back from a publisher until a writer
   opens the file again.
+
+A writer with markers on writes no record directly after a `Commit` with
+operations except that commit's marker. Before any other record follows
+the commit (the next commit, a carry commit (§10.4), an `Index` (§4.3,
+§4.4), or a rebase's `Superseded` (§10.6)), the writer writes the
+marker if it is not there yet, then the record. This covers a marker
+whose write failed: its bytes are truncated, and the next record's call
+writes it again first. If that write fails, the call fails and writes
+nothing else. An `Index` after a commit gets the marker too, although a
+lost head before an `Index` cannot forge a record ("A forged record
+after a lost head" below), so that one rule holds for every kind of
+record. Writers with markers off write a record directly after a commit:
+- An in-memory archive (§11.2) has no power loss, and a serialized image
+  is a complete copy, so no record's head is lost apart from the rest.
+- A copy written under a temporary name and renamed to its path (a
+  rebase's, §10.6; a conversion's, §14.3; `snapshot_into`, §11.2) is
+  synced in full before the rename. A power loss before the rename
+  leaves a temporary file that no open of the path reads, and after it
+  every byte the copy wrote is durable.
+- An open's copy of a v4 or v5 file (§14.3) is an unlinked temporary
+  file, which no open reads after the process ends.
 
 The cost of the marker, measured as the file's growth per `Writer` tick
 over 1000 ticks with no seals, before markers: 127 bytes with one 8-byte
@@ -311,6 +332,11 @@ with a 4 KiB row, and 16449 with 100 streams of 128-byte rows. The marker
 adds 64 bytes to each (50%, 17%, 3.1%, 1.5% and 0.4%) and one write, and
 no sync. Markers count toward `INDEX_EVERY_BYTES` and not toward
 `INDEX_EVERY_RECORDS`, so they do not make indexes more frequent by count.
+Writing the marker before an `Index` that follows a commit adds 64 bytes
+per such `Index`. In the runs above it adds none, by the bounds of §4.3
+rather than by a new measurement: no run writes 4,096 commits or 16 MiB,
+nothing but markers is punchable without seals, and the close's `Index`
+follows a marker already written.
 A marker written only when the writer goes idle would save the bytes while
 commits arrive back to back, but a publisher would then lag one commit, and
 `ArchiveMut`, which has no thread, would need a new call to write it.
@@ -374,19 +400,24 @@ span, so there it is media damage.
 
 **A forged record after a lost head.** A record X written directly after a
 `Commit` C with operations, with no marker between them, has its own bytes
-at C's end plus 64. A writer does this when an `Index` or a carry commit
-(§10.4) follows C before its marker, and when C's marker failed (it is
-truncated, and the next record is written where it was). An `Index` holds
-its file's uuid there, which a caller does not choose; a commit holds
-caller-supplied fields. If a power loss
-then loses X's head and keeps the bytes after it, and those bytes hold a
-record that checks, numbered two past C and naming C's index, the rule
-reads that record as the next record of the log and applies it. Those
-bytes are inside X's meta or body, and a caller's string or blob can hold
-them. Without the rule the open fails with `Error::Corrupt` on such a file
-(§4.2, "The end of the log"). This needs a caller that writes record-shaped
-bytes at that position of a commit that follows C with no marker between,
-and a power loss that loses X's head; it is not detected.
+at C's end plus 64. If a power loss loses X's head and keeps the bytes
+after it, and those bytes hold a record that checks, numbered two past C
+and naming C's index, the rule reads that record as the next record of
+the log and applies it. In a commit those bytes are inside X's meta or
+body, and a caller's string or blob can hold them; an `Index` holds its
+file's uuid there, which a caller does not choose. Without the rule the
+open fails with `Error::Corrupt` on such a file (§4.2, "The end of the
+log").
+
+A writer with markers on never writes X ("Synced records" above), so the
+case cannot arise in a file written by this version on. It can arise in a
+file written by 0.9.0-alpha.1, 0.9.0-alpha.2 or a build before this rule,
+which wrote an `Index` or a carry commit (§10.4) after C before its
+marker, and after a failed marker wrote the next record where the marker
+had been. It needs a caller that wrote record-shaped bytes at that
+position of such a commit, and a power loss before X's sync returned,
+while that build wrote X, that lost X's head and kept the rest. It is not
+detected.
 
 **Zeros.** A punched range reads as zeros (§10.3), and so do the bytes a
 writer keeps after its log (§10.1). `sync` and `end_sync` are non-zero, so
@@ -1475,7 +1506,9 @@ overhead at a constant factor of v5's for any sealing pattern. rezolus seals
 every stream within `max_age`, so Gate 2's recordings are not expected to
 trigger it; a functional test must (entry, implementation scope).
 
-This build checks the condition after each commit. Each carry restates
+This build checks the condition after each commit. A carry commit, like
+any record after a commit with operations, follows that commit's sync
+marker (§2.4, "Synced records"). Each carry restates
 every live row of each stream holding a live row in the single oldest
 record that holds one, through that stream's newest live row (or its
 previous carry's `through_ts`, if higher), so that record dies; it repeats
