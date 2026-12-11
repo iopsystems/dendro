@@ -477,6 +477,13 @@ impl Space {
         s
     }
 
+    /// A lost sync marker holds no content and needs no index to become dead.
+    pub(crate) fn lost_marker(&mut self, at: u64) {
+        let end = at + super::log::MARKER_LEN;
+        self.dead.insert(at, end);
+        self.gone.insert(at, end);
+    }
+
     fn add(&mut self, a: Added) {
         self.records.insert(
             a.offset,

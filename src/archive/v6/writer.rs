@@ -1083,6 +1083,7 @@ impl LogWriter {
             sys::remove_v5_sidecars(path, &file);
             let opened_kind = opened.last_kind;
             let was_closed = opened_kind == Kind::Closed as u8;
+            let lost_markers = opened.lost_markers.clone();
             let mut w = Self::from_opened(Media::File(file), path, faults, opened);
             if was_closed {
                 w.closed_at_open = Some(w.end);
@@ -1158,7 +1159,7 @@ impl LogWriter {
             // §8.1: rebuild the liveness state, release what a killed
             // writer preallocated, punch what it left dead, and remove a
             // stale rebase file.
-            w.rebuild_space()?;
+            w.rebuild_space(&lost_markers)?;
             w.release_stale_preallocation();
             // Until the length moves, a punch could go unseen by a reader
             // that read this length (§10.1); the truncate moved it.
@@ -1191,7 +1192,9 @@ impl LogWriter {
             newest_index: o.newest_index,
             last_index_len: o.newest_index_len,
             since_index_records: o.since_index_records,
-            since_index_bytes: o.since_index_bytes,
+            // Lost markers still occupy bytes since the index, just as intact
+            // markers do when appended, so include them in the index cadence.
+            since_index_bytes: o.since_index_bytes + o.lost_markers.len() as u64 * log::MARKER_LEN,
             last_full_sync: monotonic_now(),
             sync_markers: false,
             marker_due: false,
@@ -1731,7 +1734,7 @@ impl LogWriter {
     /// Rebuild the record table of §10.2 for a file this handle opened
     /// (§8.1): walk the records from the header, then classify each against
     /// the catalog and the newest index's `LiveRecords`.
-    fn rebuild_space(&mut self) -> Result<()> {
+    fn rebuild_space(&mut self, lost_markers: &[u64]) -> Result<()> {
         let Media::File(f) = &self.media else {
             return Ok(());
         };
@@ -1760,7 +1763,7 @@ impl LogWriter {
             });
         }
         let pins = space::all_pins(&self.catalog);
-        self.space = Some(Space::opened(
+        let mut sp = Space::opened(
             sys::block_size(f),
             self.end,
             &added,
@@ -1768,7 +1771,11 @@ impl LogWriter {
             &pins,
             self.newest_index,
             index.live_records,
-        ));
+        );
+        for &at in lost_markers {
+            sp.lost_marker(at);
+        }
+        self.space = Some(sp);
         Ok(())
     }
 

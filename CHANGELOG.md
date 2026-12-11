@@ -129,6 +129,9 @@ prerelease, but does not publish to crates.io.
   units, 8 of every 512 with 4 KiB units. Open, a reader's refresh and a
   writer's open now read past the marker and keep both commits.
   0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
+  As a refinement of this lost-marker handling, a writer's `space_stats`
+  counts each marker's 64-byte hole as dead space from the open, and those
+  bytes count toward the next index's byte threshold.
 - A reader of a version 6 file (`Archive::open`, or a refresh of an open
   `Archive`) could panic with "chain[0] is an index record" while a writer
   wrote the file and the sync of the writer's `Index` record failed. The

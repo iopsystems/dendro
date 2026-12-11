@@ -4461,6 +4461,29 @@ fn a_lost_marker_before_a_whole_commit_is_stepped_over() {
     }
 }
 
+#[test]
+fn a_writer_counts_lost_markers_as_dead_space_at_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (bytes, a) = commit_a(&path);
+    let mut head_lost = marker_after(&a);
+    head_lost[..32].fill(0);
+    for gap in [vec![0u8; 64], head_lost] {
+        let mut image = bytes.clone();
+        for n in 1..=2 {
+            image.extend(&gap);
+            image.extend(rows_commit(
+                a.head.number + 2 * n,
+                a.head.index_offset,
+                &[n as i64 + 1],
+            ));
+            std::fs::write(&path, &image).unwrap();
+            let w = crate::archive::ArchiveMut::open(&path).unwrap();
+            assert_eq!(w.space_stats().unwrap().dead_bytes, n * log::MARKER_LEN);
+        }
+    }
+}
+
 /// The record at `at` in `bytes`.
 fn records_at(bytes: &[u8], at: u64) -> Framed {
     read_framed(bytes, at, bytes.len() as u64).unwrap().unwrap()
