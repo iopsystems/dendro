@@ -1,0 +1,58 @@
+# run.sh on a fresh ext4 or xfs filesystem, from the binaries build.toml made
+# (copied to the context as {BINS}) and the source tarball {SRC}.
+name = "dendro-hindsight-v5-v6-{FS}-set{SET}"
+
+[params]
+FS = "ext4"
+SET = "1"
+SRC = "dendro-src.tgz"
+BINS = "h-bins.tgz"
+RUN_S = "27600"
+
+[[jobs]]
+name = "run"
+tags = ["ec2-c7i-xlarge"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the source"
+name = "{SRC}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the binaries"
+name = "{BINS}"
+path = "bins.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "run on {FS}, set {SET}"
+run = '''
+set +e
+export HOME=/root
+mkdir -p /tmp/job/src /tmp/job/out
+echo 1 > /tmp/job/out/status
+tar --warning=no-unknown-keyword -xzf src.tgz -C /tmp/job/src || { echo UNTAR FAILED; exit 0; }
+tar -xzf bins.tgz -C /tmp/job || { echo UNTAR BINS FAILED; exit 0; }
+for i in 1 2 3 4 5 6; do command -v mkfs.xfs >/dev/null && command -v curl >/dev/null && break; apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq xfsprogs curl libelf1 >/dev/null 2>&1 || sleep 20; done
+cat /tmp/job/bin/COMMITS | tee /tmp/job/out/commit.txt
+H=/tmp/job/src/docs/journal/2026-12-11-hindsight-v5-v6
+H_RUN_S={RUN_S} bash $H/run.sh {FS} {SET} /tmp/job/bin /tmp/job/out > /tmp/job/out/run.log 2>&1 &
+RUN=$!
+tail -n +1 -f /tmp/job/out/run.log --pid=$RUN | grep --line-buffered -E '^(RESULT crit=(host|start|early_exit|space|df|live_cost)|[0-9]{4}-|MOUNT|AGENT|IMAGE)'
+wait $RUN
+grep -q "Z done$" /tmp/job/out/run.log && echo 0 > /tmp/job/out/status
+cd /tmp/job/out && tar -czf /tmp/job/out-{FS}-set{SET}.tgz .
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+label = "upload results"
+path = "/tmp/job/out-{FS}-set{SET}.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "re-raise the run's status"
+run = 'rc=$(cat /tmp/job/out/status); echo "run exited $rc"; exit "$rc"'

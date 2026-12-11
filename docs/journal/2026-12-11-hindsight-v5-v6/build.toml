@@ -1,0 +1,56 @@
+# Build rezolus-v5, rezolus-v6main, rezolus-v6fix, gate2bench and loadgen
+# (build.sh) from the source tarball {SRC}, and upload them as h-bins-{SRC}.
+name = "dendro-hindsight-v5-v6-build"
+
+[params]
+SRC = "dendro-src.tgz"
+
+[[jobs]]
+name = "build"
+tags = ["ec2-c7i-xlarge"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the source"
+name = "{SRC}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "build"
+run = '''
+set +e
+export HOME=/root
+mkdir -p /tmp/job/src /tmp/job/bin
+echo 1 > /tmp/job/status
+tar --warning=no-unknown-keyword -xzf src.tgz -C /tmp/job/src || { echo UNTAR FAILED; exit 0; }
+for i in 1 2 3 4 5 6; do command -v clang >/dev/null && command -v patch >/dev/null && break; apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq git build-essential clang libelf-dev zlib1g-dev pkg-config curl patch xfsprogs zstd >/dev/null 2>&1 || sleep 20; done
+curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal >/dev/null 2>&1
+export PATH="$HOME/.cargo/bin:$PATH"
+rustup component add rustfmt >/dev/null 2>&1
+rustc --version
+H=/tmp/job/src/docs/journal/2026-12-11-hindsight-v5-v6
+git clone -q https://github.com/iopsystems/dendro /tmp/job/dendro-git || { echo CLONE FAILED; exit 0; }
+git clone -q https://github.com/iopsystems/rezolus /tmp/job/rezolus && git -C /tmp/job/rezolus checkout -q 34b1e426d57bd9036eb5b8300d8c3f8598a560e0 || { echo REZOLUS CLONE FAILED; exit 0; }
+# As Gate 2's build: LTO off, 16 codegen units, no debuginfo; every arm alike.
+export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_DEBUG=0
+export CARGO_TARGET_DIR=/tmp/job/target
+$H/build.sh /tmp/job/dendro-git /tmp/job/rezolus /tmp/job/bin 2>&1 | grep -vE '^\s+(Compiling|Downloaded|Downloading)' | tail -40
+cc -O2 -pthread -o /tmp/job/bin/loadgen /tmp/job/src/docs/journal/2026-11-19-segment-encoding/probe/rack/loadgen.c
+{ echo "src $(cat /tmp/job/src/DENDRO_COMMIT)"; echo "rezolus 34b1e426d57bd9036eb5b8300d8c3f8598a560e0"; rustc --version; } >> /tmp/job/bin/COMMITS
+ls -l /tmp/job/bin; cat /tmp/job/bin/COMMITS /tmp/job/bin/dendro-*.txt
+n=$(ls /tmp/job/bin | grep -cE '^(gate2bench|rezolus-v5|rezolus-v6main|rezolus-v6fix|loadgen)$')
+[ "$n" = 5 ] && echo 0 > /tmp/job/status
+tar -czf /tmp/job/h-bins-{SRC} -C /tmp/job bin
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+label = "upload the binaries"
+path = "/tmp/job/h-bins-{SRC}"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "re-raise the build's status"
+run = 'rc=$(cat /tmp/job/status); echo "build exited $rc"; exit "$rc"'
