@@ -258,7 +258,7 @@ impl ArchiveMut {
     ///
     /// An empty `ops` writes no record (an empty `Commit` is a sync marker,
     /// FORMAT-v6.md §2.4). It retries the truncate of an earlier failed
-    /// commit's bytes when that is owed and returns its error, and
+    /// write's bytes when that is owed and returns its error, and
     /// otherwise writes nothing and returns `Ok`.
     pub(crate) fn commit_ops<B: AsRef<[u8]>>(&mut self, ops: &[Op<B>]) -> Result<()> {
         let mut state = self.db.state.borrow_mut();
@@ -291,9 +291,10 @@ impl ArchiveMut {
     /// against the catalog as it is issued, and written as one `Commit`
     /// record when `f` returns `Ok`. Nothing is written when `f` returns
     /// `Err` or an operation is refused. When `f` issues no operation, no
-    /// record is written. If an earlier commit failed and its bytes could
-    /// not be removed from the file, the call tries again and returns that
-    /// error, discarding `f`'s result.
+    /// record is written. If an earlier write failed (a commit, or the sync
+    /// marker or index written after one) and its bytes could not be
+    /// removed from the file, the call tries again and returns that error,
+    /// discarding `f`'s result.
     pub fn transaction<T>(&mut self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let tx = Transaction::new(&self.db);
         let out = f(&tx)?;
@@ -472,7 +473,7 @@ impl ArchiveMut {
     /// `discard` accepts, keeping their segments, caller rows and the
     /// source's clock offsets. Returns the number of rows retired. One
     /// commit, or none when `discard` accepts no stream. With no commit to
-    /// write, it still retries the truncate of an earlier failed commit's
+    /// write, it still retries the truncate of an earlier failed write's
     /// bytes and returns that error.
     ///
     /// Each stream's newest row is recorded as its bound first (FORMAT.md

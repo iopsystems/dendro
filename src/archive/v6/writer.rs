@@ -1417,11 +1417,12 @@ impl LogWriter {
         Ok(())
     }
 
-    /// Truncate a failed commit's bytes when that truncate is owed
-    /// (`torn_tail`; the truncate syncs), and write nothing else. Returns
-    /// the truncate's error; with nothing owed it does nothing. This is
-    /// what an empty commit does: it must not report success while a
-    /// failed commit's bytes could still become durable, and it must not
+    /// Truncate the bytes of a failed write (a commit, or the sync marker,
+    /// index or carry after one) when that truncate is owed (`torn_tail`;
+    /// the truncate syncs), and write nothing else. Returns the truncate's
+    /// error; with nothing owed it does nothing. This is what an empty
+    /// commit does: it must not report success while a failed commit's
+    /// bytes could still become durable, and it must not
     /// write a `Commit` record, which with no operations is a sync marker
     /// (§2.4).
     pub(crate) fn settle(&mut self) -> Result<()> {
@@ -1865,7 +1866,7 @@ impl LogWriter {
     /// [`DURABLE_INTERVAL`] has passed (§7). The writer has no thread of its
     /// own; whatever drives it calls this at least that often.
     ///
-    /// First, if a failed commit's bytes are still past the end of the log,
+    /// First, if a failed write's bytes are still past the end of the log,
     /// they are truncated (§2.4), so the sync does not make them durable.
     /// If that truncate fails, its error is returned and the marker and the
     /// full sync do not run; while it keeps failing, no full sync runs
