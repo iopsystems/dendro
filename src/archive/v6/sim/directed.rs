@@ -568,6 +568,39 @@ fn the_idle_sync_truncates_a_failed_commit_first() {
     );
 }
 
+/// A cleanup whose truncate succeeds but whose sync fails must not write
+/// zeros past the new EOF when it retries the sync through the fallback.
+#[test]
+fn a_failed_cleanup_sync_does_not_extend_the_truncated_file() {
+    let (fs, path, faults, mut w, id) = a_failed_commit_and_truncate();
+    faults.set(None);
+    faults.set_refuse_punches(true);
+    let before_cleanup = fs.len_of("a.dendro").unwrap();
+    let truncated_len = Arc::new(Mutex::new(None));
+    fs.before_failed_sync(Who::Writer, {
+        let fs = fs.clone();
+        let truncated_len = truncated_len.clone();
+        move || {
+            let len = fs.len_of("a.dendro").unwrap();
+            assert!(len < before_cleanup, "the truncate succeeded");
+            *truncated_len.lock().unwrap() = Some(len);
+        }
+    });
+    w.make_full_sync_due();
+    w.sync_if_due().unwrap();
+    assert_eq!(fs.hooks_pending(), 0, "the cleanup sync failed");
+    let after_cleanup = fs.len_of("a.dendro").unwrap();
+    assert!(after_cleanup <= before_cleanup);
+    assert_eq!(
+        Some(after_cleanup),
+        *truncated_len.lock().unwrap(),
+        "the fallback kept the truncated length"
+    );
+    fs.crash(&mut |_| 0);
+    drop(w);
+    assert_eq!(live(&Archive::open(&path).unwrap(), id), vec![1]);
+}
+
 /// A full APFS volume refuses the failed commit's truncate with ENOSPC.
 /// Hold the cleanup until the idle check, then allow either punching the
 /// zeros past the log or only overwriting allocated bytes. Both paths

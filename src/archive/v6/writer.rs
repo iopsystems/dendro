@@ -1219,17 +1219,20 @@ impl LogWriter {
             Ok(()) => true,
             Err(e) => {
                 // A shrinking ftruncate can fail with ENOSPC on APFS.
-                // Free whole blocks past the log and try again. If no
-                // space was freed or the retry failed, overwrite allocated
-                // bytes after the log with zeros, without allocating a
-                // block. The failed record's head then no longer checks.
+                // Free whole blocks past the log and try again. If the
+                // punch did not return Done or the retry failed, overwrite
+                // nonzero bytes in allocated extents after the log with
+                // zeros. The failed record's head then no longer checks.
                 if self.punch_past_end() && self.truncate_and_sync_tail().is_ok() {
                     true
                 } else {
                     let Media::File(f) = &self.media else {
                         return Err(e);
                     };
-                    if sys::zero_allocated(f, &self.faults, self.end, l).is_err() {
+                    // The truncate may have succeeded before its sync failed.
+                    // Keep zeroing inside the current file length.
+                    let to = f.len_now().map_err(io(&self.path, "stat"))?.min(l);
+                    if sys::zero_allocated(f, &self.faults, self.end, to).is_err() {
                         return Err(e);
                     }
                     self.sync_log(Durability::Commit)
