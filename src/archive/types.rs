@@ -396,7 +396,8 @@ pub enum Problem {
     /// power-fail write unit (512 bytes or 4 KiB, say): the next record's
     /// unit reached the disk and the marker's did not. Where the marker
     /// lies inside the unit the next record starts in, it indicates media
-    /// damage.
+    /// damage, or the residual case FORMAT-v6.md §2.4 names "A forged
+    /// record after a lost head".
     LostSyncMarker {
         /// The marker's offset in the file.
         offset: u64,

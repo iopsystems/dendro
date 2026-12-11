@@ -751,8 +751,9 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
         // appended the marker and `next`. A writer writes the marker
         // before the record after it, so a read now, after `next` checked,
         // finds the marker if it was written. Then the read is not past a
-        // lost marker: the walk stops here and the attempt restarts, as
-        // for any record of the log after one that did not check.
+        // lost marker, and the walk stops at `prev`. The attempt goes on
+        // as for any walk that stops there: it can return the log ending
+        // at `prev`, or restart when it set `next` aside as a candidate.
         if self.framed(prev.end)?.is_some() {
             return Ok(None);
         }

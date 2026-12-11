@@ -234,8 +234,9 @@ pub(super) fn verify(db: &Archive, depth: Depth) -> Result<Report> {
     let mut previous: Option<Vec<Problem>> = None;
     loop {
         let report = verify_view(db, depth)?;
-        // A lost sync marker is in the file whatever a writer punched
-        // since the view, so it alone does not call for a newer view.
+        // A punch since the view cannot make a lost sync marker appear (it
+        // zeros whole blocks, so the records around the gap would not
+        // check), so lost markers alone do not call for a newer view.
         if report
             .problems
             .iter()
