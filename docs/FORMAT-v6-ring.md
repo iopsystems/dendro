@@ -87,7 +87,9 @@ the wrong error. FORMAT-v6 §14.6 makes a framing change version 7.
   - Against: a ring is not a later version of linear, and the number 7 is
     then spent on a mode. A later real version 7 needs another number.
     `sniff` reports `Stamped { version: 7 }` for a file this build writes
-    today, which every caller that compares versions has to learn.
+    today, which every caller that compares versions has to learn
+    (metriken-storage's `is_archive` accepts any `Stamped`, so it is not one
+    of them).
 - B. `format_version` 6, and the header's reserved `u16` becomes `mode`
   (this draft's layout).
   - For: every v6 build that has shipped refuses a non-zero value there
@@ -116,15 +118,15 @@ build does not implement; and linear files keep the version they have.
 
 A slot starts with a slot header: a record framed as FORMAT-v6 §2.2, kind
 `Slot` (6), `number` 0, `index_offset` 0, no body, followed by zeros to the
-slot's first 4096 bytes. Its `meta_crc` is computed with seed 0 (§2.3).
+slot's first 4096 bytes. Its `meta_crc` is computed as in a linear file, with no seed.
 Meta:
 
 ```
 u64    seq             this slot's sequence number, at least 1
 u32    position        p; must equal (offset - ring_base) / slot_bytes
 fileid file_uuid       must equal the header's
-u64    prev_seq        the seq of the slot the writer wrote before this one; 0 for the first slot
-u64    prev_end        file offset where the log of the previous slot ends (§2.4); 0 for the first slot
+u64    prev_seq        the seq of the base slot (§4.2): the last slot whose Index sync returned; 0 for the first slot
+u64    prev_end        file offset where the base slot's log ends (§2.4); 0 for the first slot
 u8     prev_abandoned  1 when the writer left the previous slot after a failed write or sync, or after an unclean end (§5.4)
 u64    first_number    the `number` of the Index that follows this header
 ```
@@ -143,7 +145,7 @@ position, makes its slot empty: no reader takes anything from it.
   - Against: a 15-minute buffer and a 24-hour one need different sizes.
     At a 24-hour window the `Index` restated at each slot start grows to
     about 0.95 MB (§12), 5.7% of a 16 MiB slot; at 15 minutes a 256 MiB
-    slot would be 31 minutes of data, twice the window.
+    slot would be 32 minutes of data, twice the window.
 - B. Chosen at create (`RingPolicy::slot_bytes`, §4.4), stored in the
   header, never changed. A multiple of 1 MiB, from 4 MiB to 1 GiB.
   - For: each file sizes its slots for its window and rate.
@@ -152,8 +154,8 @@ position, makes its slot empty: no reader takes anything from it.
 
 Recommendation: B. Evidence: the per-slot `Index` measured 39,968 bytes at
 hindsight's defaults and grows by about 65 bytes per retained segment
-(§12), so the slot size that keeps it under 1% differs by a factor of about
-16 between a 15-minute and a 24-hour window.
+(§12), so the smallest slot that keeps it under 1% is about 4.4 MB at a
+15-minute window and about 95 MB at a 24-hour one, a factor of about 22.
 
 **Choice 3 (open): the default slot size.**
 
@@ -186,10 +188,12 @@ about 138 KB a second written, §12):
   fills in 121 s, so the oldest slot of a 9-slot ring is about 970 s old
   and holds no live row.
 
-Recommendation: B, which gives 16 MiB for any cap up to 2 GiB, so
-hindsight's buffer gets 16 MiB, and 256 MiB for a cap of 16 GiB or more (a
-24-hour window at this rate needs about 12 GB). Evidence: the table above,
-and the `Index` growth in §12.
+Recommendation: B. It gives 16 MiB for any cap below 2 GiB, 128 MiB for a
+12 GB cap (a 24-hour window at this rate needs about 12 GB; the `Index` is
+then about 0.7% of a slot), and 256 MiB for a cap of 16 GiB or more.
+Hindsight has no byte cap today, so its switch to a ring adds one; a cap
+of 1 GiB, about 8 windows at the default rate, gives 16 MiB slots.
+Evidence: the table above, and the `Index` growth in §12.
 
 **Choice 4 (open): a record larger than a slot.**
 
@@ -208,7 +212,7 @@ A record never spans two slots. The space for records in a slot is
 - C. A run of consecutive slots for one record.
   - Against: slots stop being one size, reuse needs a run of free
     positions, and the reader's next-slot prediction (Choice 16) no longer
-    has two candidates.
+    has three candidates.
 - D. In the `Writer`, re-encode the stream's rows as two segments of half
   the rows each, repeating until each fits; a seal batch that does not fit
   the rest of the slot moves to a new slot, and one that does not fit an
@@ -221,6 +225,12 @@ splits a backlog by rows (`SourceWriter::seal_capped`); a seal batch is one
 commit for convenience, not for a rule of the format (each `Segment`
 operation is valid alone, FORMAT-v6 §3.2); at a 16 MiB slot only a segment
 above about 16.7 MB is split, which rezolus's 8 MiB `max_bytes` makes rare.
+`seal_capped` gives up its split and seals one segment when the encoder
+drops rows at the edges (its doc comment, `src/writer.rs`); D needs the
+same fall back stated: such a seal fails with `RecordTooLarge`, is counted
+as a deferred seal (FORMAT-v6 §15, audit finding 9) and retried at the next
+policy check, and the stream's rows stay live and pin their slots
+(Choice 7).
 
 ### 2.3 Records in a slot
 
@@ -331,6 +341,8 @@ refuses the header first). It lists every retained slot in `seq` order:
 u32 count, count × (u32 position, u64 seq, i64 oldest_ts, i64 newest_ts, u64 end)
 ```
 
+The growth position is one past the highest position the section names.
+
 `oldest_ts` and `newest_ts` are the oldest and newest row timestamps of
 rows and segments written into the slot (a segment counts its `first_ts`
 and `last_ts`); both are `i64::MIN` for a slot that holds none. `end` is the
@@ -391,6 +403,9 @@ does not hold for live rows.
 When the writer moves on (the slot is full, §5.2, or it leaves it after a
 failure or an unclean end, §5.3, §5.4), it takes:
 
+0. the position of a slot change in progress, if there is one (§4.2): a
+   change whose `Index` sync has not returned is completed at the same
+   position, never moved;
 1. the retained slot with the lowest `seq`, if that slot holds no live row
    (Choice 7) and either its `newest_ts` is below the ring's newest row
    timestamp minus `window`, or one more slot would make the file longer
@@ -399,10 +414,15 @@ failure or an unclean end, §5.3, §5.4), it takes:
    the end of the file;
 3. otherwise (the cap is reached and the oldest slot holds a live row) the
    writer seals the streams with a live row in that slot (Choice 7) and
-   takes it.
+   takes it. The seals must be durable before the slot's header changes,
+   so they go into the current slot: once the current slot is seven
+   eighths full and the next change will be this case, the writer seals
+   those streams then, and it keeps the last eighth of each slot free for
+   such seals.
 
-So the next slot is always one of two positions: the oldest retained slot,
-or the position after the last. Readers use that (Choice 16).
+So the next slot is always one of three positions: the position of a
+change in progress, the oldest retained slot, or the growth position
+(§3.2). Readers use that (Choice 16).
 
 The window is measured from the newest row timestamp the ring holds, not
 from the clock, as hindsight's `evict_before` cutoff is today (rezolus
@@ -415,13 +435,23 @@ whole slots, and does not shrink by itself (Choice 12).
 
 ### 4.2 Slot change
 
-1. Growth only: write zeros over the new slot's bytes (Choice 13).
-2. Write the slot header with `seq` one more than the highest, `prev_seq`,
-   `prev_end` and `prev_abandoned` describing the slot being left. Sync.
-   From this sync on, records of the slot's earlier generation fail their
-   check (§2.3).
-3. Write the `Index` (§3), then sync.
+The base slot is the last slot whose `Index` sync returned. A slot change
+is in progress from its header write until its `Index` sync returns.
+
+1. Growth only: make sure the new position's bytes are written zeros
+   (Choice 13).
+2. Write the slot header with `seq` one more than the highest in the file,
+   and `prev_seq`, `prev_end` and `prev_abandoned` describing the base
+   slot. Sync. From this sync on, records of the position's earlier
+   generation fail their check (§2.3).
+3. Write the `Index` (§3), then sync. The new slot is now the base.
 4. Write commits as in a linear log.
+
+If step 2's or step 3's write or sync fails, the change is retried at the
+next commit at the same position, from step 2, with the same `prev_*`
+fields and a `seq` one more again. No commit is written until the change
+completes. So at most one slot in the file is a change in progress, and it
+is always the slot with the highest `seq`.
 
 The header's sync comes before any record of the new generation, so a power
 loss cannot keep a new record under an old header. A reader that read a
@@ -439,8 +469,8 @@ about 38 MB (§12).
 
 - A. Pin: a slot that holds a live row is not reused. When the cap forces
   its reuse, the `Writer` first seals every stream that has a live row in
-  it (as `evict_before` force-seals in metriken-storage today), then reuses
-  it. An `ArchiveMut` has no encoder: its commit fails with a new
+  it (as `evict_before` force-seals in metriken-storage today), into the
+  current slot's reserved last eighth (§4.1), then reuses it. An `ArchiveMut` has no encoder: its commit fails with a new
   `Error::RingFull` naming the stream, and the caller seals or discards.
   - For: no extra bytes in steady state: with a window longer than
     `max_age` plus one slot's fill time, the oldest slot holds no live row
@@ -591,7 +621,7 @@ keep.
 
 - A. Never: the file stays at its high-water mark until it is deleted.
   - For: no free-slot state in the format, and the next slot stays one of
-    two positions (Choice 16). Hindsight creates a new buffer in a private
+    three positions (Choice 16). Hindsight creates a new buffer in a private
     temporary directory at each start and removes it at a clean exit
     (rezolus `src/hindsight/mod.rs`, the staging directory; `docs/usage.md`),
     so a high-water mark lasts one process.
@@ -599,13 +629,15 @@ keep.
   some position to the end is expired, and the ring holds more slots than
   the last window needed plus one, cut them off.
   - Against: positions become free, so the next slot is no longer one of
-    two; readers must handle a slot position that vanished (a short read);
+    three; readers must handle a slot position that vanished (a short read);
     expired slots sit at the end only by chance, since reuse goes in `seq`
     order.
 - C. Punch expired slots (`FALLOC_FL_PUNCH_HOLE`).
   - Against: brings back punching, which the ring exists to remove, and a
-    later reuse writes into holes, which Gate 2 measured at about 1.8 to
-    2.2 times an overwrite's cost on xfs and ext4 (FORMAT-v6 §10.1).
+    later reuse writes into holes. Gate 2 measured extending writes and
+    writes into allocated, unwritten extents at about 1.8 to 2.2 times an
+    overwrite on xfs and ext4 (FORMAT-v6 §10.1); writes into holes were not
+    measured, and I expect the same cost, since they also allocate.
 - D. Only on request: a call that copies the retained slots into a new,
   smaller ring and renames it over the path, as a rebase does.
   - Against: a rebase, which the ring exists to avoid; `snapshot_into`
@@ -620,27 +652,37 @@ or that breaks the two-candidate rule.
 
 **Choice 13 (open): how a new slot's bytes are allocated.**
 
-- A. Write zeros over the whole slot before its header (this draft), in
-  pieces ahead of time: while the next slot change will be a growth (§4.1),
-  each commit also writes the next 1 MiB of zeros of the next position, so
-  the change itself writes only the rest.
-  - For: once the ring is full, every write is an overwrite of written
-    blocks: no change of size, no allocation, no unwritten-extent
-    conversion in any sync. Also no `ENOSPC` after growth stops, except on a
-    copy-on-write filesystem.
-  - Against: each position is written once as zeros, `slot_bytes` per slot
-    over the file's life.
-- B. Extend the file by records as a linear log does, without zeros.
-  - Against: until the ring is full every commit extends the file, which
-    Gate 2 measured at about 2.2 and 1.8 times an overwrite on ext4 and xfs
-    (FORMAT-v6 §10.1), and the slot's length is implied by the file's.
-- C. `fallocate` the slot.
+- A. At the slot change, write zeros over the whole new position, then the
+  header.
+  - For: one rule; the zeros and the header share one sync.
+  - Against: a pause of `slot_bytes` of writes at each growth change:
+    16 MiB at Gate 2's 125 to 220 MB/s is 75 to 135 ms (computed).
+- B. FORMAT-v6 §10.1's zeros ahead of the log, applied to positions: when
+  the next change will be a growth, a commit that ends within 8 MiB of the
+  end of the zeros written so far also writes the next 8 MiB of zeros past
+  them, before its sync (this draft).
+  - For: the code exists for linear files; each piece costs one sync that
+    commits a change of size, once per 8 MiB, as in a linear file; no pause
+    larger than one piece.
+  - Against: during growth, one commit in every 8 MiB pays an extending
+    sync, as every linear commit that crosses its zeros does.
+- C. No zeros: records extend the file until the ring is full.
+  - Against: every commit's sync commits a change of size until the ring
+    is full, which Gate 2 measured at about 2.2 and 1.8 times an overwrite
+    on ext4 and xfs (FORMAT-v6 §10.1); that is why linear files write zeros
+    ahead.
+- D. `fallocate` each position.
   - Against: Gate 2 measured writes into allocated, unwritten extents at
     the same cost as extending (FORMAT-v6 §10.1).
 
-Recommendation: A. Evidence: Gate 2's `i1sync` measurement (FORMAT-v6
-§10.1), and A's cost is paid once per position, while B's and C's are paid
-on every commit until the ring is full.
+With A or B, once the ring is full every write is an overwrite of written
+blocks: no change of size, no allocation and no unwritten-extent
+conversion in any sync, and no `ENOSPC` except on a copy-on-write
+filesystem.
+
+Recommendation: B. Evidence: Gate 2's `i1sync` measurement, which chose
+the same mechanism for linear files (FORMAT-v6 §10.1); B bounds the pause
+at one 8 MiB piece where A pays a whole slot.
 
 ## 5. The writer
 
@@ -681,16 +723,25 @@ This replaces, for a ring, FORMAT-v6 §2.4's truncate of a failed append and
 
 A writer opening a ring reads it as a reader does (§6.1), then:
 
-- If the newest slot's last record is `Closed`, it continues after it in
-  the same slot.
-- Otherwise the previous writer ended uncleanly. Let C be the last commit
-  with operations in the newest slot's log. If no marker or other record
-  follows C, C's sync may have failed in the previous writer, and on Linux
-  its pages may be clean and not on disk (the simulation's finding 7 (a)).
-  The open writes C's bytes again at the same offset, from the copy it
-  read and checked (meta and every blob CRC), and syncs. Then it changes
-  slot with `prev_end` at the end of C (or of the last commit with
-  operations, if a marker follows it) and `prev_abandoned` 1 (Choice 14).
+1. If a slot change is in progress (§6.1), it completes it at the same
+   position (§4.2, from step 2, with the in-progress header's `prev_*`
+   fields). The base slot's log ends at `prev_end`, every byte of which a
+   sync covered, so nothing is written again.
+2. Otherwise it writes again the base slot's unsynced tail: every record
+   after the last commit with operations that a record follows (a marker,
+   so its sync returned), through the end of the log; and, when no record
+   follows the last commit with operations, that commit too. That is the
+   tail main rewrites (FORMAT-v6 §7, "A failed sync"): the last commit and
+   the markers before it after a kill, or the marker, `Index` and `Closed`
+   after a clean close whose full sync failed. The open writes the bytes it
+   read and checked (meta and every blob CRC), at the same offsets, and
+   syncs. A commit in the tail is the simulation's finding 7 (a): its sync
+   may have failed in the previous writer, leaving clean pages that are not
+   on disk.
+3. If the base slot's last record is `Closed`, it continues after it in
+   the same slot. Otherwise the previous writer ended uncleanly, and it
+   changes slot with `prev_end` at the end of the log and `prev_abandoned`
+   1 (Choice 14).
 
 **Choice 14 (open): writer open after an unclean end.**
 
@@ -751,30 +802,32 @@ Recommendation: A. Evidence: proposal item 8; `snapshot_into` (FORMAT-v6
 2. Read the slot header at every position the file's length holds whole
    (`(len - ring_base) / slot_bytes`, rounded down). A position whose header
    does not check is empty.
-3. Take the newest slot. Read its `Index` and the slot's log after it
-   (§2.4), and the metas of the records `LiveRecords` names, as FORMAT-v6
-   §4.2 step 5 does.
-4. Check the `Slots` section against the headers read in step 2. A listed
-   slot whose header holds the listed `seq` is retained. A listed slot whose
-   header holds another `seq`, or does not check, is gone, and its items are
-   dropped from the catalog, when it is the listed slot with the lowest
-   `seq` (the writer reuses only that one; its header write may have been
-   torn by a power loss, §8). For any other listed slot: a reader restarts
-   at step 2 (the writer moved on during the open); a writer, which holds
-   the lock, reports `Corrupt`.
-5. Read the newest slot's header again. If its `seq` changed, restart. After
-   three restarts, fail with `Evicted`.
-
-If the newest slot's header checks but its `Index` does not, either a power
-loss fell between §4.2's two syncs, or the `Index` is damaged. The writer
-writes nothing after the `Index` before the `Index`'s sync returns, so the
-open searches the rest of the slot for an 8-aligned record that checks
-under the slot's `seq`. If it finds one, the `Index` is damaged and the open
-fails with `Corrupt`, as a linear open reports an undecodable newest index
-(FORMAT-v6 §4.2 step 3). If it finds none, it takes the slot named by
-`prev_seq`, reads its `Index` and its log to the `prev_end` in the newest
-slot's header, and continues with the newest slot treated as empty. The
-search costs a read of one slot, in this case only.
+3. Take the slot with the highest `seq`. If its `Index` checks, it is the
+   base slot. If not, either a slot change was in progress (a power loss or
+   a kill between §4.2's two syncs, or a failed `Index` sync), or the
+   `Index` is damaged. The writer writes nothing after the `Index` before
+   the `Index`'s sync returns, so the open searches the rest of the slot
+   for an 8-aligned record that checks under the slot's `seq`. If it finds
+   one, the `Index` is damaged and the open fails with `Corrupt`, as a
+   linear open reports an undecodable newest index (FORMAT-v6 §4.2 step 3);
+   the search costs a read of one slot, in this case only. If it finds
+   none, the slot is a change in progress, and the base slot is the slot
+   its `prev_seq` names, whose log ends at its `prev_end`. That slot's
+   `Index` must check; otherwise `Corrupt`.
+4. Read the base slot's `Index` and its log (§2.4), and the metas of the
+   records `LiveRecords` names, as FORMAT-v6 §4.2 step 5 does.
+5. Check the `Slots` section against the headers read in step 2. A listed
+   slot whose header holds the listed `seq` is retained. The position of a
+   change in progress loses the items the section lists there, and must be
+   the listed slot with the lowest `seq` or the growth position. The
+   lowest-`seq` listed slot may also hold a header that does not check: a
+   power loss tore the header of a change in progress whose `prev_*` and
+   `seq` were not kept; its items are dropped, and the writer takes that
+   position next (§4.1 step 0). Any other listed slot whose header differs:
+   a reader restarts at step 2 (the writer moved on during the open); a
+   writer, which holds the lock, reports `Corrupt`.
+6. Read the base slot's header again, and the in-progress slot's if any.
+   If either changed, restart. After three restarts, fail with `Evicted`.
 
 An open reads N slot headers (one small read each), one `Index`, the newest
 slot's records, and the live records' metas. No backward search, no length
@@ -793,23 +846,30 @@ holds the retained slots' positions and `seq`s from the `Slots` section.
    under the view: open again (§6.1).
 2. Read forward from the view's last record in its slot, as FORMAT-v6
    §12.1 does, comparing the last record's tail as it does.
-3. If nothing new is found, read the slot headers at the two positions the
-   writer can move to (§4.1): the lowest-`seq` retained slot and the
-   position after the last. If one holds the view's `seq` plus one, read
-   that slot's `Index` and log and take them as the new view; repeat while
-   a further slot follows. If neither does, the writer has not moved.
-4. If the view's slot is no longer the newest and step 3 finds no successor
-   (the reader fell behind by more than a full ring), open again.
+3. If nothing new is found, read the slot headers at the positions the
+   writer can move to next (§4.1): the view's change in progress if it has
+   one, the lowest-`seq` retained slot, and the growth position. If one
+   holds a `seq` above the view's and its `Index` checks, open again
+   (§6.1). A header with a higher `seq` whose `Index` does not check yet is
+   a change in progress: keep the view, and probe that position on the next
+   refresh too. A header that does not check is a write in progress: keep
+   the view.
 
-Each refresh of an idle ring costs three small reads.
+The writer moves to one of these positions from the view's base, and each
+later move starts from a slot newer than the view, which itself is reused
+only after the view's slot (reuse goes in `seq` order, and step 1 sees
+that). So a reader that has missed any number of moves finds the first at
+one of the probed positions. Each refresh of an idle ring costs four small
+reads: the view's header, the tail, and two or three candidate headers.
 
 `ArchivePublisher`'s synced view uses §2.5's test.
 
 **Choice 16 (open): how refresh finds the writer's next slot.**
 
-- A. Probe the two candidate positions (step 3 above).
-  - For: three small reads per idle refresh, whatever the ring's size.
-  - Against: depends on §4.1 keeping the next slot one of two positions;
+- A. Probe the candidate positions (step 3 above).
+  - For: four or five small reads per idle refresh, whatever the ring's
+    size.
+  - Against: depends on §4.1 keeping the next slot one of three positions;
     Choice 12 B or Choice 4 C would break it.
 - B. Read every slot header at each refresh that finds no new record.
   - For: no rule about the writer's choice.
@@ -820,7 +880,7 @@ Each refresh of an idle ring costs three small reads.
   - Against: a write in place of a value that must stay valid across a
     torn write, with a fall back to B when it is torn or stale.
 
-Recommendation: A. Evidence: §4.1 already makes the next slot one of two,
+Recommendation: A. Evidence: §4.1 already makes the next slot one of three,
 and the other choices recommended here keep it so.
 
 ### 6.3 Reading a blob
@@ -831,7 +891,8 @@ then reads the slot's header:
 - the `seq` is the view's: the bytes are the item's, or, when the CRC
   failed, FORMAT-v6 §12.3's re-check decides between `Evicted` and
   `Corrupt`;
-- the `seq` changed: `Evicted`, whatever the CRC said.
+- the `seq` changed, or the header does not check (a reuse whose header
+  write is in progress): `Evicted`, whatever the CRC said.
 
 The header is read after the blob because the writer syncs a new header
 before it writes any record of the new generation (§4.2): if the blob read
@@ -955,9 +1016,9 @@ returned success to its caller.
 | filling, a commit's write or sync in progress | the commit whole, torn, or absent | the log to the last record that checks (§2.4); the commit only if whole, as in a linear file. Every acknowledged commit is before it |
 | filling, a marker lost before the next commit (FORMAT-v6 §2.4) | commit C, a span of 64 bytes that does not check, commit R | the lost-marker rule reads past the span. Bytes of an earlier generation cannot satisfy the rule: they do not check under the slot's `seq` |
 | growth, zeros of the new position in progress | the file longer, a partial position | the partial position is not read (step 2 reads whole positions); the slot is still the previous one. The next growth writes the zeros again |
-| growth, header written, not synced | a header that checks, or not | if not: as above. If it checks but no `Index` follows: the fall back of §6.1 |
-| reuse, header write torn | the oldest slot's header does not check | that slot is empty; the newest `Index` lists it as the lowest `seq`, so its items are dropped as evicted (§6.1 step 4). Nothing acknowledged is lost: the writer was about to reuse it |
-| reuse, header synced, `Index` not | the new header, old or torn records after it | the fall back of §6.1: the previous slot's `Index` and log to `prev_end`; the reused slot's old items are gone, as the writer decided |
+| growth, header written, not synced | a header that checks, or not | if not: as above. If it checks but no `Index` follows: a change in progress (§6.1 step 3); the base slot is the previous one, read to `prev_end`; the next writer completes the change at that position |
+| reuse, header write torn | the oldest slot's header does not check | its items are dropped as evicted (§6.1 step 5), and the next writer takes that position first (§4.1 step 0), so no position is lost. Nothing acknowledged is lost: the writer was about to reuse it |
+| reuse, header synced, `Index` not (power loss, kill, or a failed `Index` sync followed by either) | the new header, old or torn records after it | a change in progress: the base slot's `Index` and log to `prev_end`; the reused slot's old items are gone, as the writer decided. A retried change (§4.2) keeps the same `prev_*`, so `prev_seq` always names a slot whose `Index` synced |
 | reuse, `Index` synced | the new slot and its `Index` | the new slot is the newest |
 | a sync fails, then a power loss before the next slot's header is synced | the left slot, possibly missing bytes after its last synced commit | the left slot is still the newest; its log ends at the first record that does not check. Every acknowledged commit precedes the failed one and was synced before it |
 | a sync fails, the writer changes slot | the new header with `prev_end` before the failed record | the left slot is read to `prev_end`; the failed record, any marker after the last synced commit, and dropped pages after it are outside the log (finding 7 (b), §9) |
@@ -979,8 +1040,10 @@ returned success to its caller.
   7 (a) as main does, and adds a check main lacks: the bytes written again
   are the bytes the open checked against their CRCs, so pages the kernel
   evicted between the framing and the read back are detected, not written
-  back. The markers before the last commit are not written again: each
-  follows a commit whose sync returned, and they carry no state.
+  back. The markers before the last commit are written again too, as main
+  does: a failed sync of the last commit can drop their pages as well, and
+  although the lost-marker rule would read past them after a power loss,
+  `verify` would then report them.
 - **A failed write's truncate before the idle sync** (#127): no truncate in
   a ring; a failed write leaves the slot.
 - **An open whose re-read record was replaced** (#126): a record is never
@@ -1134,7 +1197,11 @@ rows, 70,000-byte segments every 300 rows, staggered) at 20 ticks a second
 of wall time, with row timestamps one second apart, for 45 minutes: 54,000
 ticks, 15 hours of row time, 60 windows of 15 minutes. Retention is by row
 timestamp, so the compressed wall time does not switch it off; the 10 s
-full sync fires on wall time, as in production. Window 900 s, cap 1 GiB,
+full sync fires on wall time, as in production. `SealPolicy::max_age` is
+measured on the wall clock (`Instant`, `src/seal.rs`), so the bench sets it
+to 15 s, which is 300 ticks at 20 a second; left at 300 s, `max_rows`
+(900) would seal first, segments would hold 900 rows, and live rows would
+reach back about 900 s of row time, close to the oldest slot. Window 900 s, cap 1 GiB,
 16 MiB slots. Same hosts and filesystems as Gate 2 (`ec2-c7i-xlarge`, a
 fresh ext4 or xfs on a loop device). Two sets per filesystem.
 
@@ -1155,11 +1222,12 @@ Predictions, written before any run:
    ticks a second). The longest tick delay at a reuse slot change: two
    `fdatasync`s and about 44 KB of writes, under 20 ms. Refuted by any
    reuse slot change over 50 ms.
-4. Growth slot changes (the first 9): with the 1 MiB pieces of Choice 13,
-   no tick delayed more than at a reuse change plus one 1 MiB write. Without
-   the pieces (an arm with them off): about 16 MiB of zeros, 75 to 135 ms at
-   125 to 220 MB/s. Refuted by a growth change over 250 ms without the
-   pieces.
+4. Growth slot changes (the first 9): with the 8 MiB pieces of Choice 13
+   B, no tick delayed more than a linear writer's tick that crosses its
+   zeros (one 8 MiB write and an extending sync). Without
+   the pieces (an arm with Choice 13 A): about 16 MiB of zeros, 75 to
+   135 ms at 125 to 220 MB/s. Refuted by a growth change over 250 ms in
+   that arm.
 5. Tick latency between slot changes: no worse than the linear writer's at
    the same load (Gate 2's W1 tick median and p99), since every write is an
    overwrite. Refuted by a median more than the A-vs-A floor above linear.
@@ -1218,7 +1286,9 @@ Derived for a ring at hindsight's defaults, computed from the rows above
 - per slot: a 4,096-byte header and an `Index` of about 43,700 bytes (the
   measured 39,968 plus 8 bytes of `seq` for each of the 147 segment and 299
   live-record references and a `Slots` section of about 300 bytes),
-  together 0.28% of a 16 MiB slot;
+  together 0.28% of a 16 MiB slot. The 147 segments are what `evict_before`
+  at 900 s kept; a 9-slot ring keeps about 1,089 s of seals, about 178
+  segments, which adds about 2 KB;
 - a 16 MiB slot fills in about 121 s; the window needs 8 slots plus the one
   being written, so the file plateaus at 9 slots, 151 MB. Gate 2's I3
   measured the linear buffer's allocated size at 26 to 88 MB and its

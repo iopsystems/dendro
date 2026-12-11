@@ -142,7 +142,7 @@ about 121 s, and a file of 9 slots (151 MB) for hindsight's defaults.
    last commit may have had its sync fail, leaving clean pages that never
    reach the disk. The next writer's catalog includes that commit, and its
    blobs and live rows are read from those pages, so the open still has to
-   write them again before it relies on them, as main does since #125. The
+   write them again before it relies on them, as main does. The
    ring adds one thing: the open writes the bytes it checked against their
    CRCs, so pages the kernel evicted between the open's framing and its read
    back are detected rather than written back (FORMAT-v6-ring §5.4).
@@ -162,6 +162,40 @@ about 121 s, and a file of 9 slots (151 MB) for hindsight's defaults.
    observations; and document bodies, which a linear file keeps forever,
    would vanish with their slot. The draft recommends refusing documents in
    a ring until a caller needs them (Choice 8); hindsight writes none.
+
+## Review of the draft
+
+A fresh reviewer, told to break the draft, found nine problems; each was
+confirmed against the text and fixed in the draft:
+
+- A writer open after `Closed` continued without writing the close's
+  unsynced tail again, so a failed full sync at close followed by new
+  commits and a power loss lost those commits. The open now writes the
+  unsynced tail again in every case, as main does (FORMAT-v6-ring §5.4).
+- A seal forced by the cap had nowhere durable to go: the current slot was
+  full, and the slot it was meant to free loses its live rows once its new
+  header is synced. The writer now seals those streams early, into a
+  reserved last eighth of the current slot (§4.1).
+- A failed `Index` sync followed by a second slot change could leave
+  `prev_seq` naming a slot with no `Index`, and a retry used a new
+  position. A change now completes at its own position with the same
+  `prev_*` fields, so `prev_seq` always names a slot whose `Index` synced,
+  and at most one change is in progress (§4.2, §6.1).
+- A reader that opened during a change in progress probed the wrong
+  positions on every later refresh. Refresh now probes the in-progress
+  position too and opens again on any higher `seq` with an `Index` (§6.2).
+- Document bodies were dropped with their slot (Choice 8, added before the
+  review as well).
+- A torn reuse header lost its position for good; the writer now takes
+  that position first (§4.1 step 0).
+- The SystemsLab plan sealed on wall time: `max_age` is an `Instant`, so at
+  20 ticks a second `max_rows` would seal first. The plan now sets
+  `max_age` to 15 s (§11.4).
+- Choice 13 described the linear log as writing without zeros; it writes
+  8 MiB of zeros ahead (FORMAT-v6 §10.1), and the recommendation is now that
+  mechanism. Arithmetic in Choices 2 and 3 was corrected.
+- The open now writes again the markers before the last commit, as main
+  does, rather than leaving them to the lost-marker rule.
 
 ## Decisions in the draft
 
