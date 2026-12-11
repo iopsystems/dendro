@@ -78,6 +78,138 @@ is inside the range a hindsight user of linear sees today. Above that, the
 ring's size is a steady cost on every host that runs hindsight, for the
 whole run, not a peak.
 
+Inputs. Where each comes from is in the journal entry, "Hindsight's bytes".
+
+| input | value | source |
+|---|---|---|
+| tick commit | 107,200 bytes a second | measured: I3, live tick record bytes over live tick records, 101,537 to 110,245 per run (mean 107,159); `tests/ring_sizes.rs` frames 107,152 |
+| segments | 46.9 MB an hour | measured: I3, about 1,532 segments an hour (383 live per 15 minutes) of 30,461 bytes on average, plus commit framing |
+| markers and evictions | 240 bytes a second | measured locally: 64-byte markers, 112-byte eviction commits (§12) |
+| `Index` | 745,328 bytes at 15 minutes | measured: `tests/ring_sizes.rs`; I3 held 734,456 to 750,968. 708,161 bytes of it are the source's metadata |
+| `Index` at 1 h and 24 h | 854 KB and 3.85 MB | derived: about 85 bytes per retained segment (61 measured in `Segments`, 8 of `seq`, a clock observation) |
+| linear buffer appended | 1,017 to 1,122 MB an hour | measured: I3, apparent growth between samples without a rebase |
+| linear buffer allocated, 15 min | 24,416,256 to 88,956,928 bytes | measured: I3, every sample of the four runs |
+| compact tick | 26,925 bytes a second (16,654 with deltas) | derived: a real 4-hour rezolus recording's rows, see (c) |
+
+A ring writes 433.7 MB an hour at these inputs: ticks 385.9, segments
+46.9, markers and evictions 0.9. Linear writes more than twice that. The
+difference is `Index` records: the `Writer` writes an `Index` after each
+retention pass that leaves a whole block punchable (`reclaim_if_fragmented`,
+`src/writer.rs`), which hindsight runs every second. A replay of
+hindsight's shape through the `Writer` wrote an `Index` in 493 of 900
+retention passes. A ring writes an `Index` only at each slot start, so
+linear's append rate does not carry over: a 15-minute single-class ring is
+134 MB, not the 270 MB that 1 GB an hour would give.
+
+How the sizes are computed (derived, not measured as a ring, which does not
+exist): a slot holds `slot_bytes` less 4,096 for its header and less its
+`Index`; it fills in that over the rate; a class kept for a span `W` holds
+floor(`W` / fill time) + 2 slots (the slots inside the span, the one that
+straddles its start, and the one being written). Slot sizes are Choice 3 B's,
+from a cap 15% above the plateau. A ring's apparent size equals its
+allocated size (plus up to 8 MiB of zeros during growth, Choice 13).
+Linear's 1 h and 24 h sizes are its live bytes (300 s of ticks, the window's
+segments, the `Index`) plus up to the 44 MB above live that I3's peak
+showed.
+
+The options:
+
+- (a) Single class (§2 to §9 as written): every slot holds ticks,
+  segments and catalog commits, and is reused by the window.
+- (b) Two classes: tick slots hold tick commits and are reused once every
+  row in them is sealed; segment slots hold every other commit and are
+  reused by the window. Sketch below.
+- (c) A compact tick commit, for linear and either ring: the `WalRows`
+  operation's payload compressed as one zstd frame per commit. From the
+  rows of a real 4-hour rezolus recording (the probe's `rows`, decoded from
+  its parquet segments, first hour skipped, one hour measured): values as
+  zigzag varints compressed per tick commit, 26,925 bytes a tick; with each
+  value as its difference from the stream's previous row, 16,654.
+  Compressed row by row instead, 99,101 and 50,972: the gain needs the whole
+  commit as the compression unit, so it is a dendro body encoding, not a
+  change to metriken-model's row encoding. The probe's own msgpack-like
+  estimate of the uncompressed rows is 174,734 bytes a tick against 107,200
+  measured, so it overstates the rows and the compact figures are the upper
+  end; scaled by the ratio they would be 16,500 and 10,200. The tables use
+  26,925. Deltas make each row depend on the stream's previous row, which a
+  reader of the live tail would then need; not assumed below.
+- (d) Linear as on main.
+
+Allocated bytes (MB). Apparent equals allocated for (a), (b) and their (c)
+variants.
+
+| window | (a) | (b) | (a) + (c) | (b) + (c) | (d) linear | (d) + (c) | NO-GO limit |
+|---|---|---|---|---|---|---|---|
+| 15 min | 134 (8 × 16 MiB) | 101 (4 tick + 2 segment × 16 MiB) | 67 (4 × 16 MiB) | 67 | 24 to 89, measured | about 24 less | 178 |
+| 1 h | 487 (29 × 16 MiB) | 134 (4 + 4 × 16 MiB) | 185 (11 × 16 MiB) | 101 | 80 to 124 | about 24 less | 248 |
+| 24 h | 10,872 (81 × 128 MiB) | 1,409 (4 × 16 + 20 × 64 MiB) | 3,959 (118 × 32 MiB) | 1,376 | 1,157 to 1,201 | about 24 less | 2,402 |
+
+Linear's apparent size (d):
+
+- 15 min, measured: a cycle from 21.8 MB to 1.02 GB, rebased when it passes
+  1 GiB, about once an hour.
+- 1 h, derived: the same cycle up to max(1 GiB, 16 × live) = about 1.28 GB.
+- 24 h, derived: unbounded. Live bytes pass the rebase's 256 MiB limit
+  (FORMAT-v6 §10.6) at a window of about 5 hours, the rebase while writing
+  stops, and apparent size grows at the append rate, at least 1.07 GB an
+  hour, for the life of the process. Allocated stays near live.
+
+Against the NO-GO: (a) passes at 15 minutes (1.5 times linear's peak) and
+fails at 1 hour and 24 hours. (a) passes up to a window of about 22
+minutes, and (a) + (c) up to about 2 hours (computed in 1-minute steps). (b) and (b) + (c) pass at
+every window computed.
+
+Sketch of (b), so its cost can be judged:
+
+- Two open slots. The slot header gains `u8 class` (0 ticks, 1 segments);
+  `seq` stays one counter over both classes. A commit with only `WalRows`
+  (and `CallerRows`) goes to the tick slot; every other commit to the
+  segment slot. Each slot change writes a full `Index`, as in (a). Commit
+  `number`s stay one sequence across both slots.
+- Durability order. Each commit's sync returns before the next commit is
+  written, as today, so the durable commits are always a prefix of the
+  number sequence, whichever slot each is in.
+- Open merges two logs. It takes the newest `Index` in either class's
+  newest slot, reads forward from it in that slot and in the other class's
+  newest slot from the first record numbered after that `Index`, and at
+  each step takes whichever head holds the next number. It stops when
+  neither does. The lost-marker rule and §6.1's checks apply per slot.
+  Refresh does the same from the view's last number, and probes each
+  class's candidate positions (Choice 16), up to five.
+- Reuse by seal state. A tick slot is reusable when every row in it is
+  sealed or evicted: its newest row timestamp is at or below every stream's
+  watermark that has rows in it. Rows are sealed within `max_age` (300 s),
+  so tick slots cover about 300 s plus two fill times. A segment slot is
+  reused by the window, as in (a). The `Slots` section gains the class.
+  The cap case (Choice 7) applies to tick slots only.
+- The tick slot's `Index` restatement is the cost that grows with the
+  window: at 24 h a 3.85 MB `Index` every 120 s is 118 MB an hour written,
+  27% more than the ticks. 64 MiB tick slots cut it to about 23 MB an hour
+  for 2 more tick slots (+101 MB).
+- What the TLA+ model needs: a class per position and two write heads;
+  commits routed by kind; open and refresh merging by number; reuse of a
+  tick position conditioned on a durable seal covering it. Properties as
+  §11.1, with `Durable` stated as a prefix of the number sequence across
+  both heads. Mutations that must fail: reuse a tick slot whose covering
+  seal is written but not synced; merge without the next-number check (so
+  a record past a gap in the other slot is applied); refresh that probes
+  only one class. The state space grows with the second head and the
+  positions it needs (at least 2 tick and 2 segment positions).
+- Code: a second write head and its failure path in the writer, a routed
+  append, the two-way merge in open, refresh and `verify`, and the class in
+  §4.1's choice. None of this replaces anything in (a); it is added.
+
+Recommendation: (a) for the first version, for hindsight's default window,
+and (c) as a separate change that helps linear and the ring. Evidence: (a)
+passes the NO-GO at the default (134 MB against a limit of 178); it is the
+smallest protocol, and (b) adds a second head, a merge at open and refresh,
+and a reuse rule tied to seal state, each needing model and simulation work.
+(c) is a body encoding of one operation, and makes (a) pass up to about 2
+hours. A hindsight with a longer lookback stays on a linear buffer until
+(b) is built. Build (b) if hindsight lookbacks above 2 hours are in use, or
+if the owner wants linear's rebase while writing removed (Choice 20 C),
+which needs every rolling buffer on a ring.
+
 ## 2. Layout
 
 ```

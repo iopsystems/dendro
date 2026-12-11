@@ -2,7 +2,8 @@
 //! its parquet segments over one hour (after skipping the first): a
 //! msgpack-like estimate (each value as a msgpack integer, one head byte per
 //! cell), zigzag varints, varints zstd-compressed per tick, and varints of
-//! the difference from the stream's previous row, zstd-compressed per tick.
+//! the difference from the stream's previous row, zstd-compressed per tick;
+//! and both varint forms compressed row by row instead of per tick.
 //!
 //! Usage: rows <recording> [hours=1]
 use arrow::array::*;
@@ -32,6 +33,8 @@ fn main() {
     let mut dv: BTreeMap<i64, usize> = BTreeMap::new();
     let mut dbytes: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
     let mut rbytes: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
+    let mut per_row_z: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut per_row_dz: BTreeMap<i64, usize> = BTreeMap::new();
     let mut seg_bytes = 0usize;
     for st in &streams {
         let mut prev: Vec<Vec<i128>> = Vec::new();
@@ -77,6 +80,8 @@ fn main() {
                     *dv.entry(sec).or_default() += d;
                     dbytes.entry(sec).or_default().extend_from_slice(&out);
                     rbytes.entry(sec).or_default().extend_from_slice(&raw);
+                    *per_row_z.entry(sec).or_default() += zstd::encode_all(raw.as_slice(), 3).unwrap().len().min(raw.len() + 1);
+                    *per_row_dz.entry(sec).or_default() += zstd::encode_all(out.as_slice(), 3).unwrap().len().min(out.len() + 1);
                 }
             }
         }
@@ -89,6 +94,7 @@ fn main() {
     let rz: usize = rbytes.values().map(|v| zstd::encode_all(v.as_slice(), 3).unwrap().len()).sum();
     let rr: usize = rbytes.values().map(|v| v.len()).sum();
     println!("varint, no delta {:.0}; + zstd(3) per tick {:.0}", rr as f64 / n, rz as f64 / n);
+    println!("varints zstd(3) per row (or raw if smaller), summed per tick {:.0}; delta-varints the same {:.0}", per_row_z.values().sum::<usize>() as f64 / n, per_row_dz.values().sum::<usize>() as f64 / n);
     println!("delta-varint per tick {:.0}", dvt as f64 / n);
     println!("delta-varint + zstd(3) per tick {:.0}", zt as f64 / n);
 }
