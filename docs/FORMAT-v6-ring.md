@@ -1242,10 +1242,10 @@ and the other choices recommended here keep it so.
 A read of a blob in a retained slot reads the range, checks its CRC, and
 then reads the slot's header:
 
-- the `seq` is the view's: the bytes are the item's, or, when the CRC
+- the `seq` and `nonce` are the view's: the bytes are the item's, or, when the CRC
   failed, FORMAT-v6 §12.3's re-check decides between `Evicted` and
   `Corrupt`;
-- the `seq` changed, or the header does not check (a reuse whose header
+- the `seq` or `nonce` changed, or the header does not check (a reuse whose header
   write is in progress): `Evicted`, whatever the CRC said.
 
 The header is read after the blob because the writer syncs a new header
@@ -1273,8 +1273,8 @@ there.
     makes reads of reused bytes routine for a view older than a slot
     change, where in a linear file they follow only a failed append.
 
-Recommendation: A. Evidence: segment reads are tens of KB (70,000 bytes at
-hindsight's defaults, §12), so a 64-byte header read adds little, and A is
+Recommendation: A. Evidence: segment reads are tens of KB (30,461 bytes on
+average in I3, §1.1), so a small header read adds little, and A is
 the only option that never returns another generation's bytes.
 
 ### 6.4 `Evicted`
@@ -1282,7 +1282,7 @@ the only option that never returns another generation's bytes.
 FORMAT-v6 §12.3 holds, with the slot `seq` as the eviction test. In a
 linear file a read is evicted only by a punch after retention or a failed
 append; in a ring every slot change evicts the reused slot's items under
-any view older than it. At hindsight's defaults that is every 121 s, and
+any view older than it. At hindsight's defaults that is every 133 s, and
 only views that still name the oldest slot are affected.
 
 ## 7. Copies, verify, `open_bytes` and replication
@@ -1310,8 +1310,11 @@ stream one chain of segments. Two differences in how they read:
   records within seconds; in a ring a tick record is reused only with its
   slot, after the window.
 - On `Evicted` they refresh and start again, at most three times, as
-  today. At hindsight's defaults a dump of a 15-minute buffer (about
-  125 MB) has 121 s between slot changes in which to finish.
+  today. A dump copies the window's segments and the live rows, not the
+  tick records: at I3's rates about 11.7 MB of segments (383 of 30,461
+  bytes) and up to 300 s of live rows (at most 32 MB as tick records,
+  less as rows), with the 708 KB of metadata; I3's linear buffer held
+  about 45 MB live. It has 133 s between slot changes in which to finish.
 
 ### 7.3 `verify`
 
@@ -1374,6 +1377,9 @@ returned success to its caller.
 | reuse, header write torn | the oldest slot's header does not check | its items are dropped as evicted (§6.1 step 5), and the next writer takes that position first (§4.1 step 0), so no position is lost. Nothing acknowledged is lost: the writer was about to reuse it |
 | reuse, header synced, `Index` not (power loss, kill, or a failed `Index` sync followed by either) | the new header, old or torn records after it | a change in progress: the base slot's `Index` and log to `prev_end`; the reused slot's old items are gone, as the writer decided. A retried change (§4.2) keeps the same `prev_*`, so `prev_seq` always names a slot whose `Index` synced |
 | reuse, `Index` synced | the new slot and its `Index` | the new slot is the newest |
+| a retried change's header torn, after the first attempt's `Index` sync failed | the position's header does not check; the first attempt's `Index` in its bytes | the next writer takes the position with the first attempt's `seq` again (Choice 5) and a new `nonce`; the old `Index` does not check under the new header, so a reader racing the new `Index` write sees a change in progress, not the old `Index` |
+| the cap is reached, the oldest slot holds a live row, and the writer leaves its slot after a failure or an unclean end | the oldest slot unchanged; possibly one slot past the cap, with or without its seals | the oldest slot's header is not written until the seals in the slot past the cap are synced (§4.1 step 3), so its live rows are either still live in it or sealed. A power loss before the seals are synced leaves a change in progress or a slot past the cap whose log ends before them |
+| a ring created without per-commit sync (Choice 21 B), power loss | any subset of the writes since the last full sync | a prefix of the log, or `Corrupt` where a reference's bytes did not reach the disk; a writer open is refused. hindsight never reopens such a buffer (§5.4) |
 | a sync fails, then a power loss before the next slot's header is synced | the left slot, possibly missing bytes after its last synced commit | the left slot is still the newest; its log ends at the first record that does not check. Every acknowledged commit precedes the failed one and was synced before it |
 | a sync fails, the writer changes slot | the new header with `prev_end` before the failed record | the left slot is read to `prev_end`; the failed record, any marker after the last synced commit, and dropped pages after it are outside the log (finding 7 (b), §9) |
 | the writer is killed after a commit's write, before its sync returns, and its sync failed (finding 7 (a)) | the commit's pages possibly clean and not on disk | the next writer's open writes the commit's checked bytes again and syncs before changing slot (§5.4); if the kernel had evicted them before the open read them, they do not check and the log ends before the commit, which was never acknowledged |
@@ -1441,9 +1447,12 @@ Background. Main rebases while writing when the apparent size passes
 max(1 GiB, 16 × live) with at most 256 MiB live, or when punching is
 refused (FORMAT-v6 §10.6). The branch with the incremental rebase (at
 80edba2, based on 2fee54f, so behind main by every change from #117 on)
-adds 3,876 lines and removes 273 across 19 files: 787 changed lines in
-`src/archive/store/dense.rs`, 443 in `space.rs`, a 728-line test file, and
-185 lines of FORMAT-v6. It copies in 64 MiB steps between messages, drops
+adds 3,876 lines and removes 273 across 19 files. Of those changed lines,
+1,144 are a bench's `Cargo.lock` and about 620 are the journal entry, the
+bench's source and its SystemsLab spec. The library changes are about
+1,340 lines (787 in `src/archive/store/dense.rs`, 443 in `space.rs`, the
+rest in the writer, fault hooks and types), the tests 789, and FORMAT-v6
+185. It copies in 64 MiB steps between messages, drops
 the 256 MiB limit, and triggers at max(1 GiB, 2 × live). Its SystemsLab
 runs on ext4 and xfs (45 minutes, 682 MB live at the end) measured steps of
 139 to 1,021 ms (medians 139 to 547 ms), final steps of 641 to 647 ms, and apparent size 1.26 times
@@ -1459,12 +1468,24 @@ What each serves, from Gate 2:
   live, because dead records are punched (S1, S2 passed).
 - A rolling buffer (hindsight, I3) fired main's trigger three times in 4
   hours, copying 20 to 36 MB in 78 to 170 ms each.
+- A rolling buffer with a lookback of more than about 5 hours passes
+  256 MiB live; main's trigger then stops and its apparent size grows at
+  the append rate, at least 1.07 GB an hour, for the life of the process
+  (§1.1, derived).
 
-With hindsight on a ring, main's trigger serves linear files with
-retention that a caller drives with `evict_before` (none in rezolus after
-the switch), and linear files on filesystems that refuse punching. The
-incremental rebase serves recordings with more than 256 MiB live, which it
-keeps at about 2 times live apparent while writing.
+No released rezolus writes v6: released rezolus depends on dendro 0.8.3,
+and its hindsight buffers are SQLite (v5) files. So no hindsight buffer in
+use depends on main's trigger today; one would if rezolus adopted linear
+v6 before a ring ships.
+
+With hindsight's default lookback on a ring (Choice 0), main's trigger
+serves hindsight buffers whose lookback the ring does not cover (above
+about 22 minutes without Choice 0's (c), about 2 hours with it), linear
+files with retention that another caller drives with `evict_before`, and
+linear files on filesystems that refuse punching. The incremental rebase
+serves recordings with more than 256 MiB live, which it keeps at about 2
+times live apparent while writing, and would bound the apparent size of
+a linear buffer with a long lookback.
 
 - A. Keep main's rebase while writing, and merge the incremental rebase.
   - For: a 24-hour recording stays near 2 GB apparent while recording and
@@ -1477,7 +1498,8 @@ keeps at about 2 times live apparent while writing.
     under 256 MiB live and the no-punch case.
   - Against: a recording above 256 MiB live (about 6.5 hours at I2's rate)
     keeps its holes: about 12 GB apparent and 1 GB allocated after 24 hours,
-    by extrapolation. A non-sparse copy or upload moves the apparent size
+    by extrapolation. A linear hindsight buffer with a lookback above about
+    5 hours grows in apparent size without bound while its process runs. A non-sparse copy or upload moves the apparent size
     unless the recording is first copied dense (`snapshot_into`,
     `recording upgrade`). The rebase at close stays limited to 256 MiB live
     and 5 s.
@@ -1493,13 +1515,26 @@ keeps at about 2 times live apparent while writing.
     their tests.
 
 Recommendation: B now, and C as a separate decision once hindsight runs on
-a ring in a rezolus release and no other linear rolling buffer is known.
-Evidence: the incremental rebase was built for recordings over 256 MiB live
-(its journal entry's goal), whose cost without it is apparent size, not
-disk use (allocated stays near live, Gate 2 S1 and S2); the dense file is
-available on request; and dropping main's trigger before the ring ships
-would leave hindsight's current linear buffers with unbounded apparent
-size.
+a ring in a rezolus release, every lookback it allows is on a ring
+(Choice 0 (b), or a limit on the lookback), and no other linear rolling
+buffer is known. Evidence: the incremental rebase was built for recordings
+over 256 MiB live (its journal entry's goal), whose cost without it is
+apparent size, not disk use (allocated stays near live, Gate 2 S1 and S2);
+the dense file is available on request; and dropping main's trigger while
+hindsight's lookbacks above the ring's range are linear would leave those
+buffers with unbounded apparent size from about 22 minutes of lookback
+instead of about 5 hours.
+
+Separately from this choice, linear mode writes most of a rolling buffer's
+bytes as `Index` records: the `Writer` writes one after every retention
+pass that leaves any whole block punchable (`reclaim_if_fragmented`,
+`src/writer.rs`), and hindsight retains every second. In I3, 1,017 to
+1,122 MB an hour were appended for about 434 MB of ticks, segments and
+small commits (§1.1). Requiring the punch run of FORMAT-v6 §10.3 (1 MiB)
+before that `Index` would bring the append rate near `ArchiveMut`'s
+cadence, which wrote 502 MB an hour in `tests/ring_sizes.rs` (derived;
+not measured through the `Writer`). It lowers the bytes written and the
+rate at which apparent size grows, not allocated size.
 
 What dropping the incremental rebase costs, stated for the owner: a
 recording over about 6.5 hours (at I2's rate) finishes sparse, with
