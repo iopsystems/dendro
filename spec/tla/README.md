@@ -95,6 +95,8 @@ The configs marked "not exhausted" ran for about 3 to 5 hours (`zeros_close` 2 h
 workers each and were stopped with millions of states still queued; the
 journal entry gives the depth each reached. The zeros ones ran on the
 model of the 8cbc678 `punch_held` rule, before the spec modelled 4fb9615.
+The `*_crash_markers` configs ran 47 minutes each with 6 workers; the
+journal entry's finding 5 gives the depth they reached.
 Running every config to the end, one at a time, would take more than a
 day.
 
