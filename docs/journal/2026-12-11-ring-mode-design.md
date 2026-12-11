@@ -335,6 +335,77 @@ and what the draft does now:
 - Tick retention: Choice 0, from hindsight's measured bytes, with the
   NO-GO committed before the numbers (ed0ec14).
 
+## Review of the draft, round 2
+
+A fresh reviewer, told to break §1.1, §4 to §6 and §8 of the revised
+draft, returned 14 findings and recomputed Choice 0. Dispositions:
+
+1. The `ENOSPC` self-cap could leave a ring of one slot, which then
+   reused the slot it was leaving. Fixed: the self-cap has a floor of 4
+   slots, below which the writer stops; a change never reuses the slot it
+   leaves (§4.6).
+2. A base slot whose log was only its `Index`, after that `Index`'s sync
+   failed and the writer was killed, was used as a base without being
+   written again. Fixed: the open writes that `Index` again and syncs it
+   (§5.4 step 2).
+3. The slot past the cap could repeat (a kill between its `Index` and its
+   seals, or a seal that always fails), growing the file without limit.
+   Fixed: the file holds at most the cap plus one slot, after which the
+   live rows are dropped and counted; abandonments are counted across
+   writer opens from the retained headers (§4.1 step 3, §5.3).
+4. The slot past the cap had no zeros written ahead, and §4.6 then sent
+   the change back to a reuse, possibly inside the window. Fixed: a growth
+   writes whatever zeros are missing at the change; below the cap a
+   growth is never replaced by a reuse (§4.1 step 3, §4.6).
+5. Refresh cut only the records it found in the same call, so a commit
+   presented earlier stayed in the view. Fixed: a view that holds any
+   record past a newer header's `prev_end` opens again (§6.2 step 4).
+6. Open read live-record metas in a slot being reused and reported
+   `Corrupt`. Fixed: open drops items in changed slots before reading
+   metas (§6.1 step 4).
+7. Open restarted on a damaged retained header forever and returned
+   `Evicted`. Fixed: two attempts that read the same headers and fail at
+   the same place report `Corrupt` (§6.1).
+8. The writer open could change slot twice after completing a change.
+   Fixed: step 3 runs only when step 1 did not (§5.4).
+9. Limits replaced at a writer open were lost if it closed before a slot
+   change. Fixed: such an open writes an `Index` at once, and a forward
+   read takes the limits from a later `Index` (§2.4, Choice 9). Also
+   stated which of FORMAT-v6 §12.1's rules a ring's forward read drops
+   (§6.2).
+10. An `ArchiveMut` caller's seal after `RingFull` could meet `RingFull`
+    itself. Fixed: a commit that frees the oldest slot may use the slot
+    past the cap (Choice 7).
+11. A non-durable ring never learns of writeback errors, and its writer
+    open and synced view were unspecified. Fixed: it keeps the 10 s full
+    sync, which stops the writer on failure; its writer open and synced
+    view are refused; readers can see `Corrupt` or `Evicted` for up to
+    10 s after such an error (Choice 21).
+12. A commit excluded by a header can come back if that header is lost
+    and a writer open rewrites the slot's last commit. Disputed as a
+    defect, text corrected: a failed sync never promised the bytes are
+    absent, in a linear file either; the draft now says the caller was
+    told the commit failed, not that it is absent (§6.2).
+13. Choice 0 arithmetic: (a) + (c) at 24 h is 56 slots of 64 MiB,
+    3,758 MB, not 118 of 32 MiB; (b) needs a slot size per class, now in
+    the sketch (one size for both gives about 1,577 MB at 24 h); 64 MiB
+    tick slots cost 67 MB more, not 101; the 24-hour tick-slot `Index`
+    writes are 115 MB an hour, 30% of the ticks; linear at 24 h is 1,162
+    to 1,206 MB. Fixed. No NO-GO verdict changed.
+14. Slips: the replay's 493 is passes over 600 kB, the record count was
+    407; the 757 KB `Index` is the derived ring `Index`, now said; 1 GiB is
+    8 times the plateau, not 7; "two-candidate" was "three-candidate";
+    1 GB an hour gives 285 to 319 MB by the slot method, not 270. Fixed.
+
+The reviewer checked and found correct: the rates and plateaus of
+Choice 0 other than item 13, the thresholds of about 22 minutes and about
+2 hours, the Choice 3 table, Choice 5's CRC argument, the
+`tests/ring_sizes.rs` figures, and the code references in `src/writer.rs`.
+It did not check the rezolus and metriken citations, which are outside
+this repository; I checked them (`TempDir::new_in` at
+`src/hindsight/mod.rs` line 202 in rezolus main, and metriken-recorder
+0.17.0 `recorder.rs` lines 1586 to 1621).
+
 ## Decisions in the draft
 
 The draft has 22 choices for the owner (0 to 21), each with a
