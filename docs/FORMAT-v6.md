@@ -265,7 +265,7 @@ has since truncated and replaced with a shorter commit whose sync has not
 returned. A writer's bytes after the end of its log are zeros when it
 writes a record there: its open truncates anything else, or on a full
 volume overwrites it with zeros (§8.1, §10.1), a failed append's cleanup
-truncates it, and an extension writes zeros. So a non-zero
+truncates or zeros it, and an extension writes zeros. So a non-zero
 `sync` after a commit was written after that commit's sync returned. An image
 in memory (§12.4) holds nothing back: no writer is syncing it, and a
 serialized image is a complete copy. Every v6 reader opens a file with
@@ -274,14 +274,16 @@ markers, since a commit with no operations is valid. An in-memory archive
 
 The test is what a reader can check, and it can take a commit whose sync
 did not return success:
-- A commit's sync fails (`EIO`) and the truncate that would remove it
-  fails too. The writer reports the commit as failed and retries the
-  truncate before its next append, its next periodic sync check, and any
-  write call that has no operation to commit. If it is killed first, or its close
-  fails because the retried truncate fails again, the next writer to open
+- A commit's sync fails (`EIO`) and the truncate that would remove it,
+  and the fallback of §10.1, fail too. The writer reports the commit as
+  failed and retries the cleanup before its next append, its next periodic
+  sync check, and any write call that has no operation to commit. If it is
+  killed first, or its close
+  fails because the retried cleanup fails again, the next writer to open
   the file syncs it, finds the commit is the last
   record, and writes its marker. The commit is then durable and ships to
-  publishers, although its caller was told it failed.
+  publishers, although its caller was told it failed. If the cleanup's
+  punch removed the record's body, the next open drops it instead.
 - After a power loss, a truncate that was not made durable can leave the
   file at the length it had before: a shorter commit the writer wrote at
   the truncated record's offset is then followed by the old record's
@@ -836,7 +838,7 @@ lost head", in which such a copy is applied instead of refused.
   back to exactly L before the reader's step 6. The reader returns the
   older log.
 - For a reader only: the length returns to a value the reader read.
-  Within one writer's life a punch runs only once the length has passed
+  Within one writer's life a punch of dead records runs only once the length has passed
   every length the writer has had (§10.1), so the length the reader read
   differs from the length at the punch. After the punch the length can
   come back to the reader's value only when a failed append's truncate
@@ -1089,12 +1091,13 @@ does not order writes. v6 states what it delivers:
   `F_FULLFSYNC` (at most `DURABLE_INTERVAL` of commits), and never holds a
   later record without an earlier one, because `F_BARRIERFSYNC` orders the
   drive's writes. §2.4's final-record rule depends on that ordering.
-  While a failed commit's truncate keeps failing (§2.4), the periodic
-  check runs no `F_FULLFSYNC`, since that sync would make the failed
-  commit durable. No later commit succeeds in that time, because each
-  append retries the truncate first. The commits written before the
-  failed one stay exposed to a power loss until the truncate succeeds and
-  a full sync runs.
+  After a failed commit (§2.4), the periodic check first removes its bytes
+  by §10.1's cleanup: truncate; else punch and truncate again; else zero
+  the bytes after the log. If the cleanup or its sync fails, the check
+  returns the error and runs no `F_FULLFSYNC`. While the cleanup keeps
+  failing, each append retries it first and fails, so no later commit
+  succeeds. The commits written before the failed one stay exposed to a
+  power loss until a full sync runs.
 
 The reason not to use `F_FULLFSYNC` per commit: in the container entry's
 probe (`journal/2026-11-18-single-file-log-container.md`, section
@@ -1409,27 +1412,40 @@ zeros frees space only while they are allocated; once the bytes after the
 log are a hole and the volume is full again, punching waits until space is
 freed elsewhere.
 
-A writer's open truncates a killed writer's file to its log (§8.1). On a
-full APFS volume that shrink fails with `ENOSPC` even when it stays inside
-one block (measured on a 64 MiB disk image; a shrink across blocks fails on
-the same volume). When the truncate fails, the writer punches the whole
-blocks after the log, which are not part of it, and truncates again. When
-that fails too, because no whole block follows the log or its blocks were
-holes already and the punch freed nothing, the writer keeps the length and
-makes the bytes after the log read as zeros: it overwrites with zeros each
-allocated block after the log that holds a byte that is not zero, which
-needs no new block, and syncs. The
-file is then as a running writer leaves it, zeros after the log (§4.2
-step 2), and no reader's log reaches past the end the open found, so none
-of the overwritten bytes is in a reader's log (§2.4). The length did not
-move, so the open punches no dead record until a later index or crossing
-moves it. A block that reads as zeros is not written: on the same image,
+A writer's open truncates a killed writer's file to its log (§8.1). A
+failed append's cleanup also truncates to the log. Both use the following
+fallback. On a full APFS volume that shrink fails with `ENOSPC` even when
+it stays inside one block (measured on a 64 MiB disk image; a shrink across
+blocks fails on the same volume). When the truncate or its sync fails,
+the writer punches the whole blocks after the log, which are not part of
+it, and truncates again. When the punch does not return `Done` or the
+retry fails, the writer keeps the current length and makes the bytes
+after the log read as zeros: it overwrites bytes in allocated extents
+after the log with zeros, skipping blocks that read as zeros, and syncs.
+Zeroing stops at the smaller of the current length and the length before
+cleanup.
+The bound keeps zeroing inside the file when the truncate succeeded but
+its sync failed. After the open's fallback no reader's log reaches past
+the end the open found. After a failed append's fallback a reader may hold
+the failed record. A refresh drops it when its tail no longer matches
+(§12.1). When the punch left the tail and removed body blocks, the record's
+meta or blobs fail their CRCs, an open drops it as the final record (§2.4),
+and a read of it returns `Evicted`. When the cleanup ends on the zero path,
+the open punches no dead record until a later index or crossing moves the
+length.
+
+A block that reads as zeros is not written: on the same image,
 after a write into the block before a hole, the open's sync failed with
 `ENOSPC`. So on a full APFS volume the open still fails when the block
 before a hole holds bytes after the log that are not zeros, such as the
 start of a record the killed writer was writing (measured, two runs: the
 sync fails with `ENOSPC`). Truncating alone fails that open too, at the
-truncate.
+truncate. The punch after a failed truncate leaves that same layout: a
+block before a hole. So on a full APFS volume the zero path is expected to
+succeed only when no whole block follows the log; this was inferred from the
+open's measurement, not measured for a failed append.
+`the_idle_sync_zeros_a_failed_commit_on_a_full_apfs_volume`
+(src/archive/v6/sim/directed.rs) reaches the zero path by refusing punches.
 
 **Releasing preallocation.** At close, after the truncate, and at every
 writer open (§8.1), the writer releases blocks allocated past the end of
@@ -1998,9 +2014,9 @@ longer holds the item, or holds it at another range, the read fails with
 rule applies inside and outside `read_snapshot`, so damage is never
 reported as retryable.
 
-Bytes under a view change only when a writer truncates. It truncates to
-remove a failed append (§2.4), and when it opens a file whose tail is torn
-(§8.1). A torn tail is never in a view: its framing does not check, or it
+Bytes under a view change only when a writer removes a failed append (it
+truncates it or, on a full volume, punches and zeros it, §10.1), or when it
+opens a file whose tail is torn (§8.1). A torn tail is never in a view: its framing does not check, or it
 fails the check of the final record's blobs (§2.4), so a view ends before
 it. Bytes under a view also change when a writer punches (§10.3): a record
 dies only once a commit after it has dropped what it held and an index

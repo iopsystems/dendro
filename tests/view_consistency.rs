@@ -258,17 +258,21 @@ fn a_damaged_caller_row_is_corrupt_inside_and_outside_a_snapshot() {
 }
 
 /// An archive holding caller row 1, then a commit of rows 2 and 3 whose
-/// write landed and whose sync and truncate failed: the record is in the
-/// file and the writer reported the commit as failed.
+/// write landed and whose sync and truncate failed and whose punch was refused:
+/// the record is in the file and the writer reported the commit as failed.
 fn failed_caller_commit_on_disk(path: &std::path::Path) -> (ArchiveMut, i64) {
     let faults = Faults::new();
     let mut db = ArchiveMut::create_with_faults(path, &faults).unwrap();
     let id = db.insert_source(&meta()).unwrap();
     db.insert_caller_rows(id, "c", &[caller(1, 0x11)]).unwrap();
+    // Keep the failed record intact: the cleanup's punch is not a
+    // counted call, so fail_from_in alone does not prevent it.
+    faults.refuse_punches(true);
     faults.fail_from_in(2);
     db.insert_caller_rows(id, "c", &[caller(2, 0x22), caller(3, 0x23)])
         .unwrap_err();
     faults.clear();
+    faults.refuse_punches(false);
     (db, id)
 }
 

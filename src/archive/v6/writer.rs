@@ -1101,45 +1101,16 @@ impl LogWriter {
             // dirty.
             w.reread_from = Some(log::unsynced_tail(&w.media, w.end).map_err(io(path, "read"))?);
             w.rewrite_due = true;
-            let mut truncated = len > w.end;
-            if truncated {
-                // Syncs after truncating. On a full APFS volume a shrinking
-                // `ftruncate` fails too (§10.1), even within one block, and
-                // every open after a killed writer kept zeros truncates.
-                // Punch the whole blocks after the log and try again. If
-                // that fails too (no whole block after the log, or its
-                // blocks were holes already and the punch freed nothing),
-                // overwrite the allocated bytes after the log with zeros,
-                // which needs no new block, and keep the length. No
-                // reader's log reaches past the end this open found, so
-                // these bytes are in no reader's log. A reader that read a
-                // non-zero `sync` at the end took the commit before it as
-                // synced; it is, because the killed writer wrote these
-                // bytes after that commit's sync returned, and this open
-                // syncs before its first append. Only here: after a failed
-                // append, a reader may have taken the record past the end
-                // (§2.4).
-                if let Err(e) = w.truncate_tail() {
-                    if !(w.punch_past_end() && w.truncate_tail().is_ok()) {
-                        let Media::File(f) = &w.media else {
-                            return Err(e);
-                        };
-                        if sys::zero_allocated(f, &w.faults, w.end, len).is_err() {
-                            return Err(e);
-                        }
-                        w.sync_log(Durability::Commit).map_err(io(path, "sync"))?;
-                        w.torn_tail = false;
-                        // The length did not move: punching waits for it.
-                        truncated = false;
-                    }
-                }
+            let truncated = if len > w.end {
+                w.truncate_tail()?
             } else {
                 // The previous writer may have been killed between a
                 // commit's write and its sync. A reader takes every record
                 // that has a non-zero `sync` after it as synced (§2.4), so that record
                 // is made durable before anything is appended after it.
                 w.sync_log(Durability::Commit).map_err(io(path, "sync"))?;
-            }
+                false
+            };
             // A rebased file: the rebasing writer's directory sync after its
             // rename may have failed before it was killed (§10.6). Sync the
             // directory before this writer reports any commit durable.
@@ -1232,17 +1203,53 @@ impl LogWriter {
     }
 
     /// Remove bytes after the end of the log (§2.4, §8.1) and sync.
+    /// Returns true when the truncate, or the truncate after a punch,
+    /// succeeded and synced. Returns false when the cleanup ended by zeroing
+    /// (§10.1), which includes a truncate that succeeded but whose sync
+    /// failed.
     ///
     /// First records the file's current length in `max_len`: a failed write
     /// (short, or a sync marker's) may have moved the length past every
     /// length the handle had seen without an extension recording it, and
     /// the next extension must go past it (§10.1).
-    fn truncate_tail(&mut self) -> Result<()> {
+    fn truncate_tail(&mut self) -> Result<bool> {
         // A failed stat skips the truncate: `torn_tail` stays set and the
         // next append tries again, rather than shrink the file with a
         // largest length that may be stale.
         let l = self.media.len_now().map_err(io(&self.path, "stat"))?;
         self.max_len = self.max_len.max(l);
+        let truncated = match self.truncate_and_sync_tail() {
+            Ok(()) => true,
+            Err(e) => {
+                // A shrinking ftruncate can fail with ENOSPC on APFS.
+                // Free whole blocks past the log and try again. If the
+                // punch did not return Done or the retry failed, overwrite
+                // nonzero bytes in allocated extents after the log with
+                // zeros. The failed record's head then no longer checks.
+                if self.punch_past_end() && self.truncate_and_sync_tail().is_ok() {
+                    true
+                } else {
+                    let Media::File(f) = &self.media else {
+                        return Err(e);
+                    };
+                    // The truncate may have succeeded before its sync failed.
+                    // Keep zeroing inside the current file length.
+                    let to = f.len_now().map_err(io(&self.path, "stat"))?.min(l);
+                    if sys::zero_allocated(f, &self.faults, self.end, to).is_err() {
+                        return Err(e);
+                    }
+                    self.sync_log(Durability::Commit)
+                        .map_err(io(&self.path, "sync"))?;
+                    false
+                }
+            }
+        };
+        self.torn_tail = false;
+        Ok(truncated)
+    }
+
+    /// Truncate and sync, before trying the full-volume fallback.
+    fn truncate_and_sync_tail(&mut self) -> Result<()> {
         self.media
             .truncate(&self.faults, self.end)
             .map_err(io(&self.path, "truncate"))?;
@@ -1254,7 +1261,6 @@ impl LogWriter {
         }
         self.sync_log(Durability::Commit)
             .map_err(io(&self.path, "sync"))?;
-        self.torn_tail = false;
         Ok(())
     }
 
@@ -1344,9 +1350,9 @@ impl LogWriter {
 
     /// Append `record` (encoded with `self.next_number`) and sync it. On
     /// failure the catalog and `end` are unchanged and the bytes written are
-    /// truncated at once, so a commit reported as failed is not in the file
-    /// a later open reads. If that truncate fails too (a crash fault, a dead
-    /// disk), the next append retries it; until then a reader or a later
+    /// truncated or zeroed at once, so a commit reported as failed is not
+    /// in the file a later open reads. If cleanup fails too (a crash fault,
+    /// a dead disk), the next append retries it; until then a reader or a later
     /// writer can still find the record, as after a kill between the write
     /// and its acknowledgement.
     fn append(&mut self, record: &[u8]) -> Result<()> {
@@ -1444,17 +1450,17 @@ impl LogWriter {
         Ok(())
     }
 
-    /// Truncate the bytes of a failed write (a commit, or the sync marker,
-    /// index or carry after one) when that truncate is owed (`torn_tail`;
-    /// the truncate syncs), and write nothing else. Returns the truncate's
-    /// error; with nothing owed it does nothing. This is what an empty
+    /// Remove or zero the bytes of a failed write (a commit, or the sync
+    /// marker, index or carry after one) when cleanup is owed (`torn_tail`),
+    /// and sync. Returns the cleanup's error; with nothing owed it does
+    /// nothing. This is what an empty
     /// commit does: it must not report success while a failed commit's
     /// bytes could still become durable, and it must not
     /// write a `Commit` record, which with no operations is a sync marker
     /// (§2.4).
     pub(crate) fn settle(&mut self) -> Result<()> {
         if self.torn_tail {
-            return self.truncate_tail();
+            return self.truncate_tail().map(|_| ());
         }
         Ok(())
     }
@@ -1918,11 +1924,11 @@ impl LogWriter {
     /// own; whatever drives it calls this at least that often.
     ///
     /// First, if a failed write's bytes are still past the end of the log,
-    /// they are truncated (§2.4), so the sync does not make them durable.
-    /// If that truncate fails, its error is returned and the marker and the
-    /// full sync do not run; while it keeps failing, no full sync runs
-    /// (§7). Then a sync marker whose write failed after a commit is
-    /// written again (§2.4), so an idle writer's last commit becomes
+    /// they are truncated or zeroed (§2.4, §10.1), so the sync does not
+    /// make them durable. If cleanup cannot be completed and synced, the
+    /// error is returned and the marker and the full sync do not run. Then
+    /// a sync marker whose write failed after a commit is written again
+    /// (§2.4), so an idle writer's last commit becomes
     /// shippable at the next check rather than at its next commit.
     pub(crate) fn sync_if_due(&mut self) -> Result<()> {
         if self.torn_tail {

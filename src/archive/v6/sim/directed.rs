@@ -567,3 +567,111 @@ fn the_idle_sync_truncates_a_failed_commit_first() {
         "the failed commit is not in the file"
     );
 }
+
+/// A cleanup whose truncate succeeds but whose sync fails must not write
+/// zeros past the new EOF when it retries the sync through the fallback.
+#[test]
+fn a_failed_cleanup_sync_does_not_extend_the_truncated_file() {
+    let (fs, path, faults, mut w, id) = a_failed_commit_and_truncate();
+    faults.set(None);
+    faults.set_refuse_punches(true);
+    let before_cleanup = fs.len_of("a.dendro").unwrap();
+    let truncated_len = Arc::new(Mutex::new(None));
+    fs.before_failed_sync(Who::Writer, {
+        let fs = fs.clone();
+        let truncated_len = truncated_len.clone();
+        move || {
+            let len = fs.len_of("a.dendro").unwrap();
+            assert!(len < before_cleanup, "the truncate succeeded");
+            *truncated_len.lock().unwrap() = Some(len);
+        }
+    });
+    w.make_full_sync_due();
+    w.sync_if_due().unwrap();
+    assert_eq!(fs.hooks_pending(), 0, "the cleanup sync failed");
+    let after_cleanup = fs.len_of("a.dendro").unwrap();
+    assert!(after_cleanup <= before_cleanup);
+    assert_eq!(
+        Some(after_cleanup),
+        *truncated_len.lock().unwrap(),
+        "the fallback kept the truncated length"
+    );
+    fs.crash(&mut |_| 0);
+    drop(w);
+    assert_eq!(live(&Archive::open(&path).unwrap(), id), vec![1]);
+}
+
+/// A full APFS volume refuses the failed commit's truncate with ENOSPC.
+/// Hold the cleanup until the idle check, then allow either punching the
+/// zeros past the log or only overwriting allocated bytes. Both paths
+/// must let the full sync run without making the failed commit durable.
+fn an_idle_sync_after_a_failed_commit_on_a_full_apfs_volume(punch: bool) {
+    let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Apfs);
+    let path = fs.path("a.dendro");
+    let faults = Faults::none();
+    let mut w = ArchiveMut::create_with(&path, faults.clone()).unwrap();
+    let id = w.insert_source(&source()).unwrap();
+    w.insert_wal_rows(id, &[row(1)]).unwrap();
+    fs.set_free_blocks(Some(0));
+    faults.set_refuse_punches(true);
+    fs.before_failed_sync(Who::Writer, {
+        let faults = faults.clone();
+        move || {
+            // Let the truncate reach the full filesystem, then fail the
+            // zero write so cleanup is still owed at the idle check.
+            faults.set(Some(Fault::FailFrom {
+                at: faults.count() + 2,
+            }));
+        }
+    });
+    let before = fs.stats();
+    assert!(w.insert_wal_rows(id, &[row(2)]).is_err());
+    assert_eq!(fs.hooks_pending(), 0, "the failed sync ran");
+    assert_eq!(fs.stats().enospc, before.enospc + 1, "truncate got ENOSPC");
+    assert_eq!(live(&Archive::open(&path).unwrap(), id), vec![1, 2]);
+
+    faults.set(None);
+    faults.set_refuse_punches(!punch);
+    let before = fs.stats();
+    let len = fs.len_of("a.dendro").unwrap();
+    w.make_full_sync_due();
+    w.sync_if_due().unwrap();
+    assert_eq!(
+        fs.stats().syncs,
+        before.syncs + 2,
+        "the cleanup sync and idle full sync both ran"
+    );
+    assert!(
+        fs.stats().enospc > before.enospc,
+        "truncate still got ENOSPC"
+    );
+    if punch {
+        assert!(fs.stats().punches > before.punches);
+        assert!(fs.len_of("a.dendro").unwrap() < len);
+    } else {
+        assert_eq!(fs.stats().punches, before.punches);
+        assert_eq!(
+            fs.len_of("a.dendro").unwrap(),
+            len,
+            "zeroing kept the length"
+        );
+    }
+    fs.crash(&mut |_| 0);
+    drop(w);
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(
+        live(&db, id),
+        vec![1],
+        "the failed commit is not in the file"
+    );
+}
+
+#[test]
+fn the_idle_sync_punches_a_failed_commit_on_a_full_apfs_volume() {
+    an_idle_sync_after_a_failed_commit_on_a_full_apfs_volume(true);
+}
+
+#[test]
+fn the_idle_sync_zeros_a_failed_commit_on_a_full_apfs_volume() {
+    an_idle_sync_after_a_failed_commit_on_a_full_apfs_volume(false);
+}

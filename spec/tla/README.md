@@ -5,8 +5,8 @@ process and reader processes sharing one file, with crashes. TLC checks it
 over every interleaving of a small model. The constant `Variant` picks the
 design: `"zeros"` is main at 4fb9615, which keeps zeros after the log
 (`punch_held`, `written_after`, the truncate at close and open, the
-full-volume fallback); `"pre-zeros"` is the design before it, at ef65025,
-which is now superseded code. `Rebase.tla` models the rebase
+full-volume fallback at open); `"pre-zeros"` is the design before it, at
+ef65025, which is now superseded code. `Rebase.tla` models the rebase
 (§10.6) and its incremental form.
 
 The model's findings and the run results are in
@@ -225,9 +225,10 @@ commit; zeros: a non-zero cell follows it) and the capped open.
   sync.
 - The writer open's full-volume path (`zero_allocated` when the truncate
   and the punch-then-truncate both fail) is not modelled: the open's
-  truncate always succeeds.
+  truncate always succeeds. The failed append's tail-cleanup fallback is
+  not modelled either.
 - `Punch` may run at any point where the writer is idle. The code punches
-  only after a commit's sync returns (`writer.rs:1393` at 4fb9615), after
+  dead records only after a commit's sync returns (`writer.rs:1393` at 4fb9615), after
   an Index (`writer.rs:1894`) and at a writer's open (`writer.rs:1142`).
   The model therefore allows punches the code does not make; a
   counterexample that needs a punch has to be checked against those three
