@@ -55,6 +55,29 @@ Terms:
 - the newest slot: the slot whose header checks and has the highest `seq`.
 - retained slots: the slots the newest slot's `Index` lists (§3.2).
 
+### 1.1 Tick retention
+
+**Choice 0 (open): how a ring keeps tick records.**
+
+The NO-GO below was written before the numbers in this section were
+computed.
+
+NO-GO: do not ship a single-class ring (every slot holds every kind of
+record, reused by the window) as hindsight's buffer if its plateau
+allocated size at hindsight's default window of 15 minutes exceeds 2 times
+the linear buffer's peak allocated size in Gate 2's I3 run (88,956,928
+bytes, the largest sample over the four runs), that is above 178 MB. For
+windows of 1 hour and 24 hours, do not recommend any ring shape whose
+allocated size there exceeds 2 times linear's allocated size at the same
+window.
+
+Why 2: linear's allocated size already moved by a factor of 3.6 within one
+I3 run (24,416,256 to 88,956,928 bytes, xfs set 5), with the rebase cycle
+and the 16 MiB preallocation chunk. A ring at up to 2 times linear's peak
+is inside the range a hindsight user of linear sees today. Above that, the
+ring's size is a steady cost on every host that runs hindsight, for the
+whole run, not a peak.
+
 ## 2. Layout
 
 ```
