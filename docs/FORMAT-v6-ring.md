@@ -1570,9 +1570,15 @@ when its slot's `seq` changed after the view was taken); `RetainsWindow`
 (a slot is reused only under §4.1's conditions); `WriterReopens`.
 Mutations that must each give a counterexample: no header sync before the
 `Index`; blob read checking the header before the blob; an unseeded
-`meta_crc`; a writer that continues in the slot after a failed sync; an
-open that does not rewrite the last commit; reuse of a slot with a live
-row.
+`meta_crc`; a seed without the `nonce` (with a torn retry header); a
+writer that continues in the slot after a failed sync; an open that does
+not rewrite the last commit; reuse of a slot with a live row; a forced
+seal written after the oldest slot's new header; an open that reports
+`Corrupt` without reading the `Index` again (§6.1 step 3); an open that
+does not re-read a live record's slot header (§6.1 step 4); a refresh that
+probes only when the forward read found nothing (§6.2). For Choice 21 B, a
+second configuration without sync actions, whose properties are
+`NoCorrupt` and `ViewsSound` for live readers only.
 
 ### 11.2 The simulation harness
 
