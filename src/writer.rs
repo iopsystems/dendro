@@ -1568,9 +1568,10 @@ impl SourceWriter {
 
     /// Ask the writer to apply retention at `cutoff_ts`.
     ///
-    /// After a successful pass, request an `Index` when at least 1 MiB of
-    /// whole blocks is punchable. Smaller amounts wait for a later pass or
-    /// the regular index cadence (FORMAT-v6.md §4.3, §10.3).
+    /// After a successful pass the writer writes an `Index` when at least
+    /// 1 MiB of whole blocks is punchable and no punch has been refused.
+    /// Smaller amounts wait for a later pass or the regular index cadence
+    /// (FORMAT-v6.md §4.3, §10.3).
     ///
     /// It goes through the writer thread rather than a second connection for
     /// the same reason everything else does: the writer OWNS this file, and

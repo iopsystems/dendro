@@ -76,6 +76,9 @@ prerelease, but does not publish to crates.io.
   later pass or the regular index cadence, reducing repeated metadata
   writes in rolling buffers. Explicit `ArchiveMut::reclaim` calls and
   reclaim at clean close keep their previous behaviour.
+  `writer::reclaim_if_fragmented`, which the `Writer` runs after each
+  retention pass, now does nothing until at least 1 MiB of whole blocks is
+  punchable; call `ArchiveMut::reclaim` to punch everything at once.
 
 - A writing handle on a v6 file keeps the file longer than its log: it writes
   zeros up to the next 8 MiB past the log when an append crosses the file's

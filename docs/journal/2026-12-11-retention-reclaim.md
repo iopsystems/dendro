@@ -8,7 +8,7 @@ updated: 2026-12-11
 
 The background `Writer` called `ArchiveMut::reclaim` after every successful
 retention pass. That method requests an `Index` whenever any whole block
-is punchable. With a source catalog of about 708 KB, each request appended
+is punchable. With source metadata of about 708 KB, each request appended
 about 744 KB of metadata to reclaim as little as one filesystem block.
 
 The automatic retention helper now waits for at least 1 MiB of punchable
@@ -21,7 +21,8 @@ retention helper.
 ## Why the replay wrote more indexes than the live buffer
 
 The extra retention pass is not the cause. The replay uses one pass per
-tick. The storage adapter uses two: ordinary streams at the cutoff, then
+tick. rezolus hindsight's storage adapter (metriken-storage, outside this
+repository) uses two: ordinary streams at the cutoff, then
 occupant streams at a cutoff lagged by 300 seconds. Replacing the replay's
 single pass with those two passes changed the measured Index count only
 slightly.
@@ -49,14 +50,17 @@ baseline build, with a 900-tick retention window.
 | Policy hash over about 150 ticks | 2 | 251 | 1,004 |
 
 Repeating the uniform single-pass, uniform two-pass and policy two-pass
-controls against the historical library at 35b19e2 counted the same 493,
-483 and 251 indexes. The library changes since that replay are therefore
-not the cause of the difference in these controls. The previously reported
-407-index instrumented run was not reproduced; these direct counts match
-the original probe's 493 large retention calls.
+controls against the library as of fb567ff counted the same 493, 483 and
+251 indexes, so library changes since then do not explain the difference in
+these controls. The ring-mode design work reported 407 Index records from
+an uncommitted print; that run was not reproduced. Its other figure, 493
+retention calls that appended more than 600 kB, matches the 493 direct
+Index count here.
 
 The last control is about one Index every 3.6 synthetic ticks. Gate 2's
-I3 estimate was about one every four seconds, inferred by subtracting
+I3 run (`rezolus hindsight` for 4 hours;
+[2026-11-18-single-file-log-container.md](2026-11-18-single-file-log-container.md),
+"S3 (I3)") wrote about one every four seconds, inferred by subtracting
 estimated tick and segment bytes from log growth. It was not a direct
 record count. The control explains the approximate factor of two; it does
 not establish an exact I3 count. The replay uses constant segment sizes,
@@ -66,12 +70,14 @@ wall time and the byte and row caps.
 
 ## Measurement
 
-The input is the four-hour recording used by Gate 2's I4, extracted outside
-the repository. Its SHA-256 is
+The input is the four-hour recording used by Gate 2's I4 (same entry,
+"Inputs"; SystemsLab artifact 01a25914-2660-7313-0a15-88e59018aac6),
+extracted outside the repository. Its SHA-256 is
 `d7b8eb2331f70d922f20cbb67619bb39d8433fc210056f67e1e0ecbd7f71c299`.
 The machine was a Mac with APFS and 4,096-byte filesystem blocks. The
 baseline is b5f87cd; the changed implementation is 5c992d2. Both use
-`replay_writer` from 35b19e2, built against the respective library source.
+[`replay_writer`](2026-12-11-retention-reclaim/probe/src/bin/replay_writer.rs),
+built against the respective library source.
 The threshold comparison keeps the original uniform seal schedule and
 single retention pass.
 
@@ -93,6 +99,11 @@ retention. Index counts fell by 83.0% and 69.9%. The 15-minute endpoint's
 allocated size rose by 1,675,264 bytes; the change reduces appends and does
 not promise a smaller allocated size at every sample.
 
+End apparent size depends on when the last rebase ran, and a rebase while
+writing runs only while live bytes are at most 256 MiB (FORMAT-v6 §10.6).
+The four-hour apparent sizes are one sample of that cycle, not a measure of
+the change.
+
 The probe's original log-end subtraction is insufficient when a rebase
 replaces the file. Both four-hour runs rebased during the measured half.
 The reported append totals instead sum successful record lengths in
@@ -105,13 +116,11 @@ Index count: one call can append other records or several indexes.
 
 ## Reproducing the counts
 
-Use a separate checkout of 35b19e2 for the probe, and set its `dendro` path
-dependency to the library checkout being measured. Keep the build output
-in the caller's `CARGO_TARGET_DIR`. The retained
-[probe patch](2026-12-11-retention-reclaim/replay-writer.patch) adds the
-measurement boundaries, makes the diagnostic log subtraction tolerate a
-rebase, and adds the two optional controls. Apply it in the probe checkout.
-The [record-count patch](2026-12-11-retention-reclaim/record-count.patch)
+The [probe](2026-12-11-retention-reclaim/probe) is a standalone crate whose
+`dendro` path dependency is this repository. To measure another library
+checkout, change that path. Keep the build output in the caller's
+`CARGO_TARGET_DIR`. The
+[record-count patch](2026-12-11-retention-reclaim/record-count.patch)
 adds identical instrumentation to each library build. Remove that patch
 after saving the executable.
 
@@ -159,7 +168,7 @@ Removing the threshold fails the first pass's zero-Index assertion.
 Changing `>=` to `>` fails the second pass's one-Index assertion.
 Restoring the implementation passes.
 
-All requested gates passed:
+These gates passed at 5c992d2:
 
 ```sh
 cargo fmt --check
