@@ -220,6 +220,16 @@ Core(ch, fc, lim) == Search(ch, fc, lim, lim, <<>>)
 (* log.rs `build`: frame every record of the chain again (fresh reads),     *)
 (* check the final commit's blob, frame every record the index lists in    *)
 (* LiveRecords, and apply the commits after the index.                     *)
+(*                                                                         *)
+(* A chain record framed again must match the walk's frame in number,      *)
+(* kind, end and index offset (log.rs compares `Info`).  The walk framed   *)
+(* it in this attempt at the same length, so one that differs or no longer *)
+(* checks means the writer changed the bytes: the restart names no damaged *)
+(* record (dam = -1), and §4.2's rule for two restarts on one record does  *)
+(* not count it.  A record LiveRecords lists that does not check is named. *)
+
+SameFrame(f, g) == f.st = "ok" /\ f.num = g.num /\ f.kind = g.kind /\ f.end = g.end
+                   /\ f.idx = g.idx
 
 ApplyOne(cat, i) ==
     IF i.kind = "C"
@@ -232,10 +242,10 @@ CatFold(fr, k, m, cat) == IF k > m THEN cat ELSE CatFold(fr, k + 1, m, ApplyOne(
 Build(c, cur, lim, nodes) ==
     LET n == Len(nodes)
         fr == TLCEval([k \in 1..n |-> FrameRead(c, cur, lim, nodes[k].off)])
-        badk == {k \in 1..n : fr[k].st # "ok" \/ fr[k].num # nodes[k].num}
+        badk == {k \in 1..n : ~SameFrame(fr[k], nodes[k])}
     IN IF badk # {}
        THEN IF fr[Min(badk)].st = "short" THEN [t |-> "short"]
-            ELSE [t |-> "restart", last |-> nodes[n].off, dam |-> nodes[Min(badk)].off]
+            ELSE [t |-> "restart", last |-> nodes[n].off, dam |-> -1]
        ELSE
          LET last == fr[n]
              blobShort == n > 1 /\ last.kind = "C" /\ rec[last.id].len = 3 /\ last.off + 1 >= cur
