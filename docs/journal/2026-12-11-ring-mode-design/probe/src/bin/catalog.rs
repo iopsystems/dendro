@@ -1,4 +1,4 @@
-//! A recording's source metadata size, and per stream its segments, rows and bytes.
+//! A recording's source metadata size (and each key's), and per stream its segments, rows and bytes.
 //!
 //! Usage: catalog <recording>
 use dendro::archive::Archive;
@@ -11,6 +11,7 @@ fn main() {
         let mdb: usize = md.iter().map(|(k,v)| k.len()+v.len()).sum();
         let streams = db.all_streams(id).unwrap();
         println!("source {id} metadata {} keys {mdb} bytes, {} streams", md.len(), streams.len());
+        for (k, v) in &md { println!("  metadata {k}: {} bytes", k.len() + v.len()); }
         let mut tot_rows=0u64; let mut tot_bytes=0u64; let mut tot_segs=0u64;
         let mut lines=vec![];
         for st in &streams {

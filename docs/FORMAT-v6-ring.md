@@ -278,6 +278,7 @@ Meta:
 
 ```
 u64    seq             this slot's sequence number, at least 1
+u64    nonce           random, chosen afresh at every write of a slot header, including a retry (§2.3)
 u32    position        p; must equal (offset - ring_base) / slot_bytes
 fileid file_uuid       must equal the header's
 u64    prev_seq        the seq of the base slot (§4.2): the last slot whose Index sync returned; 0 for the first slot
@@ -298,19 +299,21 @@ position, makes its slot empty: no reader takes anything from it.
 - A. One size for every ring file, set by the format (for example 16 MiB).
   - For: no parameter to choose or validate.
   - Against: a 15-minute buffer and a 24-hour one need different sizes.
-    At a 24-hour window the `Index` restated at each slot start grows to
-    about 0.95 MB (§12), 5.7% of a 16 MiB slot; at 15 minutes a 256 MiB
-    slot would be 32 minutes of data, twice the window.
+    The `Index` restated at each slot start is 745 KB at a 15-minute
+    window and about 3.85 MB at a 24-hour one (§1.1, §12): 4.5% and 23% of
+    a 16 MiB slot. At 15 minutes a 256 MiB slot would be 37 minutes of
+    data, more than twice the window.
 - B. Chosen at create (`RingPolicy::slot_bytes`, §4.4), stored in the
   header, never changed. A multiple of 1 MiB, from 4 MiB to 1 GiB.
   - For: each file sizes its slots for its window and rate.
   - Against: a field to validate, and a file cannot change it later except
     by copying into a new ring.
 
-Recommendation: B. Evidence: the per-slot `Index` measured 39,968 bytes at
-hindsight's defaults and grows by about 65 bytes per retained segment
-(§12), so the smallest slot that keeps it under 1% is about 4.4 MB at a
-15-minute window and about 95 MB at a 24-hour one, a factor of about 22.
+Recommendation: B. Evidence: the per-slot `Index` measured 745,328 bytes
+at hindsight's defaults, 708,161 of them the source's metadata, and grows
+by about 85 bytes per retained segment (§12). A slot small enough for a
+15-minute ring to pass Choice 0's NO-GO (16 or 32 MiB) spends 4.5% or 2.3%
+of itself on the `Index`; at 24 hours the same 16 MiB slot would spend 23%.
 
 **Choice 3 (open): the default slot size.**
 
@@ -320,35 +323,37 @@ hindsight's defaults and grows by about 65 bytes per retained segment
 - C. Derived from the window and a measured rate. The writer does not know
   the rate at create.
 
-What the size trades, at hindsight's defaults (1 s interval, 49 streams,
-about 138 KB a second written, §12):
+What the size trades, at hindsight's defaults (1 s interval, 112 streams,
+about 120.5 KB a second written, a 757 KB `Index`; §1.1, §12):
 
-| slot | fill time | slots for a 15-minute window | Index per slot | open reads |
-|---|---|---|---|---|
-| 4 MiB | 30 s | 31 | 1.0% | 31 headers |
-| 16 MiB | 121 s | 9 | 0.26% | 9 headers |
-| 64 MiB | 485 s | 3 | 0.07% | 3 headers |
+| slot | fill time | slots for a 15-minute window | file | Index per slot | open reads |
+|---|---|---|---|---|---|
+| 4 MiB | 29 s | 33 | 138 MB | 18% | 33 headers |
+| 16 MiB | 133 s | 8 | 134 MB | 4.5% | 8 headers |
+| 32 MiB | 272 s | 5 | 168 MB | 2.3% | 5 headers |
+| 64 MiB | 551 s | 3 | 201 MB | 1.1% | 3 headers |
 
 - Retention granularity: the ring keeps the slots written in the last
   window and up to one fill time more, so 16 MiB keeps 15 to 17 minutes of
-  writes and 64 MiB 15 to 23. By row timestamp the span is longer, since a
+  writes and 64 MiB 15 to 24. By row timestamp the span is longer, since a
   segment holds rows up to `max_age` older than the slot it is written into
   (§11.4, prediction 2).
 - The largest record must fit (Choice 4). At hindsight's defaults the
-  largest is a tick, 126,800 bytes; a segment can reach `max_bytes`
+  largest is a tick, 107,152 bytes; a segment can reach `max_bytes`
   (8 MiB, approximate) and was 35.6 MB in one rezolus 5.22.0 per-thread
   table (rezolus journal 2026-09-25, dendro archive layout).
 - A slot holding a live row cannot be reused (Choice 7). Rows stay live up
-  to `max_age`, 300 s, which is about 38 MB of ticks. A slot of 16 MiB
-  fills in 121 s, so the oldest slot of a 9-slot ring is about 970 s old
-  and holds no live row.
+  to `max_age`, 300 s, which is about 32 MB of ticks. A slot of 16 MiB
+  fills in 133 s, so the oldest slot of an 8-slot ring holds data 800 to
+  930 s old and no live row.
 
 Recommendation: B. It gives 16 MiB for any cap below 2 GiB, 128 MiB for a
-12 GB cap (a 24-hour window at this rate needs about 12 GB; the `Index` is
-then about 0.7% of a slot), and 256 MiB for a cap of 16 GiB or more.
-Hindsight has no byte cap today, so its switch to a ring adds one; a cap
-of 1 GiB, about 8 windows at the default rate, gives 16 MiB slots.
-Evidence: the table above, and the `Index` growth in §12.
+12 GB cap (a 24-hour single-class ring at this rate needs about 10.9 GB;
+the `Index` is then about 2.9% of a slot), and 256 MiB for a cap of 16 GiB
+or more. Hindsight has no byte cap today, so its switch to a ring adds
+one; a cap of 1 GiB, 7 times the 15-minute plateau, gives 16 MiB slots.
+Evidence: the table above (16 MiB is the size at which the 15-minute file
+is smallest), and the `Index` growth in §12.
 
 **Choice 4 (open): a record larger than a slot.**
 
@@ -379,7 +384,7 @@ Recommendation: D. Evidence: the `Writer` holds the encoder and already
 splits a backlog by rows (`SourceWriter::seal_capped`); a seal batch is one
 commit for convenience, not for a rule of the format (each `Segment`
 operation is valid alone, FORMAT-v6 §3.2); at a 16 MiB slot only a segment
-above about 16.7 MB is split, which rezolus's 8 MiB `max_bytes` makes rare.
+above about 16.0 MB is split, which rezolus's 8 MiB `max_bytes` makes rare.
 `seal_capped` gives up its split and seals one segment when the encoder
 drops rows at the edges (its doc comment, `src/writer.rs`); D needs the
 same fall back stated: such a seal fails with `RecordTooLarge`, is counted
@@ -390,14 +395,17 @@ policy check, and the stream's rows stay live and pin their slots
 ### 2.3 Records in a slot
 
 Every record in a slot is framed as FORMAT-v6 §2.2. One thing changes: the
-slot's `seq` seeds `meta_crc`. `meta_crc` is CRC32C over the 8 bytes of
-`seq` (little-endian) followed by head and meta; the tail's copy holds the
-same value. Blob CRCs are not seeded.
+slot header's `seq` and `nonce` seed `meta_crc`. `meta_crc` is CRC32C over
+the 8 bytes of `seq` and the 8 bytes of `nonce` (each little-endian)
+followed by head and meta; the tail's copy holds the same value. Blob CRCs
+are not seeded. "Checks under the slot" below means checks under this
+seed.
 
-A record written into the slot under an earlier `seq` therefore does not
-check under the current one. The bytes of earlier generations after the
-end of a slot's log need no truncation or zeros: the forward read stops at
-the first record that does not check under the slot's `seq`.
+A record written into the slot under an earlier header therefore does not
+check under the current one (Choice 5 gives the argument). The bytes of
+earlier generations after the end of a slot's log need no truncation or
+zeros: the forward read stops at the first record that does not check
+under the slot.
 
 Record `number`s run across slots: the first record of a slot (its
 `Index`) is numbered one more than the last record of the previous slot's
@@ -405,7 +413,19 @@ log. `index_offset` names the newest `Index` in the same slot.
 
 **Choice 5 (open): how the sequence number enters each record's check.**
 
-- A. Seed `meta_crc` with `seq` (this draft).
+A `seq` can be used twice at one position. A slot change whose `Index`
+sync fails is retried at the same position with `seq` one more (§4.2). If
+the retry's header write is torn by a power loss, the position's header
+does not check, the highest `seq` that does is two below the torn one, and
+the next writer takes that position again (§4.1 step 0) with `seq` one
+more than that highest: the `seq` of the first attempt, whose `Index` is
+still in the slot's bytes and checks under that `seq` alone. A reader that
+reads the new header before the new `Index` is written would take the old
+`Index` as current. The nonce closes this.
+
+- A0. Seed `meta_crc` with `seq` alone (round 1 of this draft).
+  - Against: the reuse above.
+- A. Seed `meta_crc` with `seq` and the header's `nonce` (this draft).
   - For: no new bytes; a stale record fails the same check a damaged one
     does, so no reader can accept one by forgetting a comparison.
   - Against: checking a record needs its slot's `seq`, which is at a
@@ -426,10 +446,23 @@ header anyway to find the newest slot (§6.1), and the failure A guards
 against (a stale record read as current) is silent, while A's cost is one
 read the reader already makes.
 
+Why a stale record fails. CRC32C is affine over GF(2): for two seeds `x`
+and `y` of the same length and any bytes `m`, CRC(`x`‖`m`) xor CRC(`y`‖`m`)
+is the CRC's linear part applied to (`x` xor `y`) followed by zeros, which
+is zero only when the generator polynomial (degree 32) divides the
+polynomial of `x` xor `y`. Two seeds that differ only in `seq`, with both
+`seq`s below 2^32, differ only within 32 consecutive bits, and no
+polynomial of degree below 32 is divisible by one of degree 32: a record
+written under one such seed never checks under the other. (At one slot
+change a second, 2^32 changes take 136 years.) When the nonces differ, the
+difference spans more than 32 bits and a stale record checks with
+probability 2^-32 for each frame a read examines; to be taken it must also
+frame at the end of the log with the next `number`.
+
 ### 2.4 A slot's log and its end
 
 A slot's log is its `Index` and the records after it, read forward, each
-checking under the slot's `seq` with consecutive numbers, applying FORMAT-v6
+checking under the slot with consecutive numbers, applying FORMAT-v6
 §2.4's lost-marker rule at a span that does not check.
 
 - A slot other than the newest ends at `prev_end` of the slot whose
@@ -439,6 +472,16 @@ checking under the slot's `seq` with consecutive numbers, applying FORMAT-v6
 - The newest slot ends at the first span that does not check, or at the
   slot's end. Its final record's blobs are checked before the record is
   used, as FORMAT-v6 §2.4 requires for the final record of a linear log.
+- An `Index` after the slot's first is part of the log: a forward read
+  accepts it and continues past it, taking from it nothing it has not
+  already built. A slot holds one when a clean close wrote an `Index` and
+  `Closed` and a later writer continued in the same slot (§5.4 step 3).
+  This differs from a linear forward read, which rejects an `Index` after
+  the newest as `Corrupt` ("a second index", `build` in
+  `src/archive/v6/log.rs`): there the search should have started from it,
+  so meeting it means the search raced the writer (the simulation's
+  finding 3). In a ring the search does not choose the `Index`: open always
+  starts at the slot's first.
 
 `prev_end` is the end of the last record the writer counts as durable in
 that slot (§5.3, §5.4). It never includes a record the writer could not
@@ -450,7 +493,7 @@ with operations: those carry no state.
 FORMAT-v6 §2.4 takes a commit as synced when the 4 bytes after it are not
 zero. In a ring the bytes after the log are an earlier generation's, not
 zeros, so the test changes: a commit with operations is synced when the
-next record after it checks under the slot's `seq` and is numbered one
+next record after it checks under the slot and is numbered one
 more, or when the slot is not the newest and the commit ends at or before
 its `prev_end`. The rest of FORMAT-v6 §2.4, "Synced records", holds inside
 a slot: a writer writes a marker after each commit's sync returns, and
@@ -508,15 +551,17 @@ change (Choice 9): `i64 window, u64 max_bytes`.
 ### 3.3 Cadence
 
 A ring writes an `Index` at each slot start and before `Closed` at a clean
-close (FORMAT-v6 §4.4). It writes none on FORMAT-v6 §4.3's cadence: the
-forward read after the newest `Index` is bounded by the slot.
+close (FORMAT-v6 §4.4). It writes none on FORMAT-v6 §4.3's cadence and
+none after a retention pass: the forward read after the slot's first
+`Index` is bounded by the slot. A later `Index` in the slot is read past
+(§2.4).
 
 **Choice 6 (open): what each slot restates.**
 
 The proposal asked that "a slot can be read without any other slot". Live
 rows make that impossible at hindsight's rates with any slot size short of
-about 64 MiB: a row stays live up to 300 s, which is about 38 MB of tick
-records (§12), so live rows are spread over the last two or three 16 MiB
+about 64 MiB: a row stays live up to 300 s, which is about 32 MB of tick
+records (§12), so live rows are spread over the last three or four 16 MiB
 slots. Choice 7 covers how they are kept. This choice is about the rest of
 the catalog.
 
@@ -524,19 +569,20 @@ the catalog.
   (this draft, §3).
   - For: open and refresh are a linear open's: N slot-header reads, then
     one `Index` and the records after it in one slot, then the metas of the
-    live records. Measured `Index` at hindsight's defaults: 39,968 bytes,
-    0.24% of a 16 MiB slot.
-  - Against: the `Index` grows with the retained segments, about 57 bytes
-    each measured plus 8 for the `seq`: about 0.95 MB at a 24-hour window
-    (Choice 3 then picks 256 MiB slots, 0.4%). Damage to the newest slot's
+    live records. Measured `Index` at hindsight's defaults: 745,328 bytes,
+    4.4% of a 16 MiB slot.
+  - Against: the `Index` grows with the retained segments, about 85 bytes
+    each (61 measured in `Segments`, 8 for the `seq`, a clock
+    observation): about 3.85 MB at a 24-hour window, for which Choice 3 B
+    gives 128 MiB slots, 2.9%. Damage to the newest slot's
     `Index` makes the open fail with `Corrupt` (§6.1), as damage to a linear
     file's newest index does.
 - B. Each slot starts with the catalog without references (sources,
   streams, clock observations, bounds, documents) and ends with an `Index`
   of its own segments, written when the writer leaves it.
-  - For: the restated part does not grow with the window: 25,832 bytes
-    measured with 22,229 bytes of source metadata, 81,584 with 77,980. A
-    damaged slot loses only its own segments.
+  - For: the restated part does not grow with the window: 716,136 bytes
+    measured as a record with hindsight's 708,161 bytes of source metadata
+    and 112 streams. A damaged slot loses only its own segments.
   - Against: open reads every retained slot's end `Index`, N reads where A
     reads one, plus a forward read of every slot without one (the newest,
     and any the writer left after a failure or a kill). Refresh must merge
@@ -545,11 +591,19 @@ the catalog.
     Live rows still reference older slots, so B's slot is not readable
     alone either.
 
-Recommendation: A. Evidence: the measured overhead is under 0.3% at
-hindsight's defaults and stays under 1% at a 24-hour window with Choice 3's
-slot size; A reuses the linear open and refresh, which the simulation and
-the TLA+ model already cover; and B's main benefit, a slot readable alone,
-does not hold for live rows.
+Recommendation: A. Evidence: at hindsight's defaults the source's metadata
+is 95% of the `Index` (708,161 of 745,328 bytes), so B restates almost as
+much as A at 15 minutes (716 KB against 745 KB) and saves the segment
+references only at long windows (3.1 MB of 3.85 MB at 24 hours); A reuses
+the linear open and refresh, which the simulation and the TLA+ model
+already cover; and B's main benefit, a slot readable alone, does not hold
+for live rows. The cost that matters is the metadata: 4.4% of every
+16 MiB slot. Restating it by reference to an older slot would make the
+catalog depend on that slot, so this draft restates it. Making the
+metadata smaller is a rezolus question: in the recording measured, the
+keys `metriken.layer.producer` (339,808 bytes), `dashboard` (150,815),
+`metriken.layer.recorder` (146,111) and `descriptions` (69,938) are 99%
+of it.
 
 ## 4. Growth, reuse and retention
 
@@ -962,7 +1016,7 @@ Recommendation: A. Evidence: proposal item 8; `snapshot_into` (FORMAT-v6
    a kill between §4.2's two syncs, or a failed `Index` sync), or the
    `Index` is damaged. The writer writes nothing after the `Index` before
    the `Index`'s sync returns, so the open searches the rest of the slot
-   for an 8-aligned record that checks under the slot's `seq`. If it finds
+   for an 8-aligned record that checks under the slot. If it finds
    one, the `Index` is damaged and the open fails with `Corrupt`, as a
    linear open reports an undecodable newest index (FORMAT-v6 §4.2 step 3);
    the search costs a read of one slot, in this case only. If it finds
@@ -1169,7 +1223,7 @@ returned success to its caller.
 | when | on disk after a power loss or kill | open recovers |
 |---|---|---|
 | filling, a commit's write or sync in progress | the commit whole, torn, or absent | the log to the last record that checks (§2.4); the commit only if whole, as in a linear file. Every acknowledged commit is before it |
-| filling, a marker lost before the next commit (FORMAT-v6 §2.4) | commit C, a span of 64 bytes that does not check, commit R | the lost-marker rule reads past the span. Bytes of an earlier generation cannot satisfy the rule: they do not check under the slot's `seq` |
+| filling, a marker lost before the next commit (FORMAT-v6 §2.4) | commit C, a span of 64 bytes that does not check, commit R | the lost-marker rule reads past the span. Bytes of an earlier generation cannot satisfy the rule: they do not check under the slot |
 | growth, zeros of the new position in progress | the file longer, a partial position | the partial position is not read (step 2 reads whole positions); the slot is still the previous one. The next growth writes the zeros again |
 | growth, header written, not synced | a header that checks, or not | if not: as above. If it checks but no `Index` follows: a change in progress (§6.1 step 3); the base slot is the previous one, read to `prev_end`; the next writer completes the change at that position |
 | reuse, header write torn | the oldest slot's header does not check | its items are dropped as evicted (§6.1 step 5), and the next writer takes that position first (§4.1 step 0), so no position is lost. Nothing acknowledged is lost: the writer was about to reuse it |
