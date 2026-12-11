@@ -247,6 +247,15 @@ impl ArchiveMut {
         }
     }
 
+    /// Set the floor of the writer's carry test (FORMAT-v6.md §10.4).
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn set_carry_floor(&mut self, floor: u64) {
+        if let State::Writer(w) = &mut *self.db.state.borrow_mut() {
+            w.set_carry_floor(floor);
+        }
+    }
+
     /// How many `Commit` records this handle has written.
     #[cfg(any(test, feature = "test-support"))]
     pub fn commits(&self) -> u64 {
