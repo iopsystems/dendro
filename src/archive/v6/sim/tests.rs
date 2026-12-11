@@ -7,8 +7,8 @@ use super::sched::Rates;
 
 /// The bounded run's workload: smaller than the long run's, so a debug
 /// build gets through it in seconds. Crash images keep each file's
-/// unsynced writes in call order; the image that does not is the open
-/// finding `a_lost_marker_before_a_whole_commit_leaves_the_acknowledged_commit`.
+/// unsynced writes in call order; an image that does not is the case
+/// `a_lost_marker_before_a_whole_commit_leaves_the_acknowledged_commit`.
 fn small(mode: CrashMode) -> Config {
     let mut cfg = Config::random(mode);
     cfg.writer_ops = 20;
@@ -222,7 +222,22 @@ fn seeds_from_env() {
 /// touch it (`fs::sector_masks`). Returns the live rows the file holds
 /// after the crash, or the open's error.
 fn marker_then_crash(picks: &[usize]) -> crate::error::Result<usize> {
-    use crate::archive::{Archive, ArchiveMut, Faults, SourceMeta, WalRow};
+    let (_fs, path, id, _) = marker_then_crash_image(picks);
+    let db = crate::archive::Archive::open(&path)?;
+    Ok(db.live_wal(id, "w")?.len())
+}
+
+/// The file [`marker_then_crash`] opens, on its filesystem: the path, the
+/// source's id, and B's offset and length.
+fn marker_then_crash_image(
+    picks: &[usize],
+) -> (
+    std::sync::Arc<super::fs::SimFs>,
+    std::path::PathBuf,
+    i64,
+    (u64, u64),
+) {
+    use crate::archive::{ArchiveMut, Faults, SourceMeta, WalRow};
     use std::collections::BTreeMap;
     let fs = super::fs::SimFs::new(CrashMode::Adversarial, super::fs::FullVolume::Linux);
     let path = fs.path("a.dendro");
@@ -253,10 +268,10 @@ fn marker_then_crash(picks: &[usize]) -> crate::error::Result<usize> {
     let pending = fs.pending_writes("a.dendro");
     assert_eq!(pending.len(), 2, "{pending:?}");
     assert_eq!(pending[1].0, 1056);
+    let b = pending[1];
     let mut picks = picks.iter().copied();
     fs.crash(&mut |_n| picks.next().unwrap_or(0));
-    let db = Archive::open(&path)?;
-    Ok(db.live_wal(id, "w")?.len())
+    (fs, path, id, b)
 }
 
 /// The controls of the case below: the marker lands whole, with or without
@@ -279,14 +294,80 @@ fn a_kept_marker_opens_after_a_power_loss() {
 /// second, so a device that writes each sector whole from the page cache
 /// can leave this: POSIX orders neither write before the sync (FORMAT-v6.md
 /// §2.4 makes the marker the one record written without a sync of its
-/// own). Commit A was acknowledged, so the file must open and hold it. On
-/// main the open fails with `Corrupt` ("the record at offset 992, which
-/// the log or the newest index's LiveRecords names, does not check", from
-/// `damaged_record` in `log.rs`'s `open_counting`): a valid record
-/// numbered past one that does not check is taken as damage, for every
-/// reader and writer.
+/// own). Commit A was acknowledged, so the file must open and hold it.
+/// §2.4's lost-marker rule steps over the marker and keeps B, which was
+/// written and not acknowledged. Without the rule the open fails with
+/// `Corrupt` ("the record at offset 992, which the log or the newest
+/// index's LiveRecords names, does not check"): a valid record numbered
+/// past one that does not check is taken as damage, for every reader and
+/// writer.
 #[test]
-#[ignore = "fails on main: a torn sync marker before a whole commit is reported as damage"]
 fn a_lost_marker_before_a_whole_commit_leaves_the_acknowledged_commit() {
-    assert_eq!(marker_then_crash(&[2, 0, 1, 1]).expect("the file opens"), 1);
+    assert_eq!(marker_then_crash(&[2, 0, 1, 1]).expect("the file opens"), 2);
+}
+
+/// The image of the case above, opened by a writer (FORMAT-v6.md §2.4, "A
+/// lost sync marker"). The open succeeds; before its sync it writes B
+/// again, read back from the file, and writes nothing where the marker was
+/// (§7, "A failed sync"). A and B are read, the next commit appends after
+/// B, and `verify` reports the marker: at both depths while the hole is
+/// after the newest index, and only at `Full` once the close's index
+/// follows it.
+#[test]
+fn a_writer_opens_after_a_lost_marker_and_appends() {
+    use super::fs::{SimCall, Who};
+    use crate::archive::{Archive, ArchiveMut, Depth, Problem, WalRow};
+    use std::sync::{Arc, Mutex};
+    let (fs, path, id, (b_at, b_len)) = marker_then_crash_image(&[2, 0, 1, 1]);
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    {
+        let writes = writes.clone();
+        fs.before_call(
+            move |who, call| {
+                if let (Who::Writer, SimCall::Write { off, len }) = (who, call) {
+                    writes.lock().unwrap().push((off, len));
+                }
+                false
+            },
+            || {},
+        );
+    }
+    let mut w = ArchiveMut::open(&path).expect("the writer opens");
+    let at_open = std::mem::take(&mut *writes.lock().unwrap());
+    assert!(
+        at_open
+            .iter()
+            .any(|&(off, len)| off == b_at && len >= b_len),
+        "B is written again: {at_open:?}"
+    );
+    assert!(
+        at_open
+            .iter()
+            .all(|&(off, len)| off >= b_at || off + len <= 992),
+        "nothing is written where the marker was: {at_open:?}"
+    );
+    let ts =
+        |db: &Archive| -> Vec<i64> { db.live_wal(id, "w").unwrap().iter().map(|r| r.ts).collect() };
+    assert_eq!(ts(&Archive::open(&path).unwrap()), vec![1, 2]);
+    w.insert_wal_rows(
+        id,
+        &[WalRow {
+            stream: "w".into(),
+            ts: 3,
+            wall_offset: 0,
+            row: vec![7; 10],
+        }],
+    )
+    .unwrap();
+    let lost = vec![Problem::LostSyncMarker { offset: 992 }];
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(ts(&db), vec![1, 2, 3]);
+    assert_eq!(db.verify(Depth::Quick).unwrap().problems, lost);
+    assert_eq!(db.verify(Depth::Full).unwrap().problems, lost);
+    drop(db);
+    drop(w);
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(ts(&db), vec![1, 2, 3]);
+    assert!(db.verify(Depth::Quick).unwrap().problems.is_empty());
+    assert_eq!(db.verify(Depth::Full).unwrap().problems, lost);
 }

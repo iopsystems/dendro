@@ -61,6 +61,14 @@ prerelease, but does not publish to crates.io.
   crash image against a model. A build without `test-support` makes the
   same file calls as before.
 
+- `Problem::LostSyncMarker { offset }`, which `verify` reports for a version
+  6 sync marker that does not check between a commit and the next record,
+  which does. The marker carries no data, so nothing was lost; a power loss
+  can leave it when the marker ends at or crosses a boundary of the
+  device's power-fail write unit. Like any problem it
+  makes `Report::is_sound` return `false`. `Problem` is `#[non_exhaustive]`,
+  so a match with a wildcard arm still compiles.
+
 ### Changed
 
 - A writing handle on a v6 file keeps the file longer than its log: it writes
@@ -84,6 +92,21 @@ prerelease, but does not publish to crates.io.
   `serialize`, a rebase before its rename) keep preallocating with
   `FALLOC_FL_KEEP_SIZE` instead.
 
+- A writing handle on a version 6 file now writes a commit's sync marker
+  before any other record that follows the commit. 0.9.0-alpha.1 and
+  0.9.0-alpha.2 wrote an `Index` or a carry commit directly after a
+  commit when it came before the marker, and after a marker's write failed
+  wrote the next record where the marker had been. If a power loss then
+  lost that record's head, bytes a caller wrote into it could be read as
+  a later commit by the rule that reads past a lost marker (see Fixed).
+  Files written from this version on cannot hold that case; files written
+  by those builds still can. Two effects are visible: an `Index` written
+  after a commit is preceded by a 64-byte marker, and after a marker's
+  write fails, the next commit, `reclaim` and the close write the marker
+  first and return its error, writing nothing else, if it fails again;
+  `rebase` then leaves the old file without `Superseded`, as for any
+  failed `Superseded`.
+
 ### Fixed
 
 - On a version 6 file, when a commit failed and the writer's truncate of
@@ -95,6 +118,17 @@ prerelease, but does not publish to crates.io.
   no rows, a retention or prune with nothing to remove) also retries it
   and returns its error instead of `Ok`. With nothing owed, these calls
   write and sync nothing. Affects 0.9.0-alpha.1 and 0.9.0-alpha.2.
+- After a power loss, a version 6 file whose sync marker was lost while the
+  commit written after it was kept could not be opened: every reader and
+  writer got `Corrupt` ("the record at offset N, which the log or the newest
+  index's LiveRecords names, does not check"), and the acknowledged commit
+  before the marker was lost with the file. A device can keep the later
+  commit and lose the marker when the two lie in different units of its
+  power-fail write atomicity, that is when the marker ends at or crosses a
+  boundary of that unit: 8 of every 64 marker positions with 512-byte
+  units, 8 of every 512 with 4 KiB units. Open, a reader's refresh and a
+  writer's open now read past the marker and keep both commits.
+  0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
 - A reader of a version 6 file (`Archive::open`, or a refresh of an open
   `Archive`) could panic with "chain[0] is an index record" while a writer
   wrote the file and the sync of the writer's `Index` record failed. The

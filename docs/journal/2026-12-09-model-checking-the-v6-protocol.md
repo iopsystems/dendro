@@ -468,6 +468,18 @@ tears a write inside one bio, cannot reach this state.
 No candidate fix is modelled. `prezeros_crash` and `zeros_crash` run with
 markers off to check the rest of the crash behaviour.
 
+Status, 2026-12-10: fixed by FORMAT-v6.md §2.4's lost-marker rule, which
+the spec models as `FixLostMarker`. The configs named above as
+`*_crash_markers` are now `*_crash_markers_nofix` (`WriterReopens` in 1 s
+each); `*_crash_markers` turn the rule on, and `FixLenRepeat` with it as
+in the crash configs. With the rule on and `FixLenRepeat` off,
+`prezeros_crash_markers` stopped at finding 4 (`NoCorrupt`, 20 states, no
+marker in the trace) after 4 min 38 s. With both on, the two configs ran
+47 min each with 6 workers and were stopped with no violation:
+`prezeros_crash_markers` at depth 27, 14,482,596 distinct states, 3,115,534
+queued; `zeros_crash_markers` at depth 28, 18,372,981 distinct states,
+4,131,449 queued.
+
 ### 6. The repeated-damaged-record rule counts a replaced record and then a punched one (both designs)
 
 Traces: `spec/tla/traces/zeros-damaged-twice-after-failed-append.txt`

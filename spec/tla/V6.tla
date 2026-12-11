@@ -47,8 +47,10 @@ CONSTANTS
     FixNoIndexError,  \* in neither branch: "no record leads back to an index" stands
                       \* only on an unchanged length, like the search bound's error
                       \* (finding 2's candidate fix)
-    FixLenRepeat      \* an oracle, not a fix: a reader can tell a length that went
+    FixLenRepeat,     \* an oracle, not a fix: a reader can tell a length that went
                       \* down and came back from an unchanged one (finding 4)
+    FixLostMarker     \* §2.4's lost-marker rule (finding 5's fix, in the code): the
+                      \* forward reads step over a lost sync marker
 
 ASSUME Variant \in {"pre-zeros", "zeros"}
 ASSUME Pub \subseteq Readers
@@ -132,14 +134,41 @@ Anchor(i) == IF i.kind = "I" THEN i.off ELSE i.idx
 (*   [t |-> "chain", nodes]: the forward read from the index;              *)
 (*   [t |-> "restart", last, dam] or [t |-> "corrupt", key].               *)
 
+(* §2.4, "A lost sync marker".  The span at `o`, after the record `p`,     *)
+(* that does not check is a marker's length.  The code tells this by       *)
+(* bytes: a marker is 64 bytes and a commit with an operation at least 72, *)
+(* so a span of 64 bytes after a commit held a marker.  A cell does not    *)
+(* carry a length that tells them apart, so the model reads it from the    *)
+(* record table: the record the writer wrote at `o`, numbered one past     *)
+(* `p`, is a marker.                                                       *)
+MarkerSized(o, n) ==
+    /\ \E id \in Ids : rec[id].off = o /\ rec[id].num = n /\ rec[id].kind = "M"
+    /\ \A id \in Ids : (rec[id].off = o /\ rec[id].num = n) => rec[id].kind = "M"
+
+(* The record after a lost marker following `p`, when frame `g` at `p.end` *)
+(* does not check and frame `h` one cell on is a record numbered two past  *)
+(* `p` that names `p`'s index, and `p` is a commit with an operation ("C"; *)
+(* the model's commits all carry one).                                     *)
+LostMarker(p, g, h) ==
+    /\ FixLostMarker
+    /\ p.kind = "C"
+    /\ g.st = "none"
+    /\ h.st = "ok" /\ h.num = p.num + 2 /\ h.idx = p.idx
+    /\ MarkerSized(p.end, p.num + 1)
+
 RECURSIVE RunFrom(_, _)
 RunFrom(fc, nodes) ==
     LET p == nodes[Len(nodes)] IN
     IF p.end >= N THEN [t |-> "run", nodes |-> nodes]
     ELSE IF fc[p.end].st = "unk" THEN [t |-> "need", o |-> p.end]
-    ELSE IF fc[p.end].st # "ok" THEN [t |-> "run", nodes |-> nodes]
-    ELSE IF fc[p.end].num # p.num + 1 THEN [t |-> "run", nodes |-> nodes]
-    ELSE RunFrom(fc, Append(nodes, fc[p.end]))
+    ELSE IF fc[p.end].st = "ok" /\ fc[p.end].num = p.num + 1
+    THEN RunFrom(fc, Append(nodes, fc[p.end]))
+    ELSE IF ~FixLostMarker \/ p.kind # "C" \/ fc[p.end].st # "none" \/ p.end + 1 >= N
+    THEN [t |-> "run", nodes |-> nodes]
+    ELSE IF fc[p.end + 1].st = "unk" THEN [t |-> "need", o |-> p.end + 1]
+    ELSE IF LostMarker(p, fc[p.end], fc[p.end + 1])
+    THEN RunFrom(fc, Append(nodes, fc[p.end + 1]))
+    ELSE [t |-> "run", nodes |-> nodes]
 
 Finish(nodes, a, failed) ==
     LET last == nodes[Len(nodes)]
@@ -1009,12 +1038,18 @@ FLen(r) ==
     /\ RUnch
     /\ UNCHANGED <<rop, view, rx, rsave, rseen, rchg, rbad, rops>>
 
-RECURSIVE Fwd(_, _, _, _)
-Fwd(l, at, num, acc) ==
-    LET f == FrameRead(cells, len, l, at) IN
+(* append_forward: the records after the view's last record `p`, stepping *)
+(* over a lost marker as the open does (§2.4).                             *)
+RECURSIVE Fwd(_, _, _)
+Fwd(l, p, acc) ==
+    LET f == FrameRead(cells, len, l, p.end)
+        h == FrameRead(cells, len, l, p.end + 1) IN
     IF f.st = "short" THEN [t |-> "eof", fr |-> acc]
-    ELSE IF f.st # "ok" \/ f.num # num + 1 THEN [t |-> "ok", fr |-> acc]
-    ELSE Fwd(l, f.end, f.num, Append(acc, f))
+    ELSE IF f.st = "ok" /\ f.num = p.num + 1 THEN Fwd(l, f, Append(acc, f))
+    ELSE IF f.st = "ok" \/ p.end + 1 >= N THEN [t |-> "ok", fr |-> acc]
+    ELSE IF h.st = "short" THEN [t |-> "eof", fr |-> acc]
+    ELSE IF LostMarker(p, f, h) THEN Fwd(l, h, Append(acc, h))
+    ELSE [t |-> "ok", fr |-> acc]
 
 (* The record ending at the end of the file `l`: the index it names. *)
 IndexAtEnd(l) ==
@@ -1031,7 +1066,8 @@ FFwd(r) ==
     /\ rpc[r] = "f_fwd"
     /\ LET v == view[r]
            l == A[r].L
-           fw == Fwd(l, v.end, v.lastNum, <<>>)
+           fw == Fwd(l, [end |-> v.end, num |-> v.lastNum, kind |-> v.lastKind,
+                         idx |-> rec[v.lastId].idx], <<>>)
            fr0 == fw.fr
            n0 == Len(fr0)
            dropBlob == n0 > 0 /\ fr0[n0].kind = "C" /\ ~BlobOK(cells, len, fr0[n0])

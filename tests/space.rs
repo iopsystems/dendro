@@ -632,7 +632,7 @@ fn verify_full_reports_a_damaged_record_holding_one_zero_page() {
         .unwrap();
     // As in the test below: the index lands, and the writer dies at its
     // sync, before the punch.
-    faults.crash_in(4, None);
+    faults.crash_in(5, None);
     let _ = db.evict_before(id, 2);
     assert!(faults.fired());
     drop(db);
@@ -668,10 +668,11 @@ fn the_next_writer_punches_what_a_killed_writer_left_dead() {
     db.insert_wal_rows(id, &[row("s", 1, 64)]).unwrap();
     db.insert_segment(id, "s", 1, &segment(1, 1), &vec![3u8; 8 << 20])
         .unwrap();
-    // The eviction's write (1) and sync (2) succeed; the index §4.3 then
-    // writes (3) lands, and the process dies at its sync (4), before the
-    // punch that follows it.
-    faults.crash_in(4, None);
+    // The eviction's write (1) and sync (2) succeed, then its sync
+    // marker's write (3, FORMAT-v6.md §2.4); the index §4.3 then writes
+    // (4) lands, and the process dies at its sync (5), before the punch
+    // that follows it.
+    faults.crash_in(5, None);
     let _ = db.evict_before(id, 2);
     assert!(faults.fired());
     drop(db);

@@ -308,6 +308,25 @@ impl Pend {
     }
 }
 
+/// A write of one whole sync marker (FORMAT-v6.md §2.4): 64 bytes whose
+/// head is a `Commit`'s. A `Commit` with an operation is at least 72 bytes,
+/// so no other record's write matches. A marker the writer writes again as
+/// part of a longer write (its rewrite before a sync) is not matched; its
+/// first write was.
+fn is_marker_write(data: &WData) -> bool {
+    use crate::archive::v6::log::MARKER_LEN;
+    use crate::archive::v6::record::{Head, Kind, HEAD_LEN};
+    let WData::Bytes(b) = data else {
+        return false;
+    };
+    b.len() as u64 == MARKER_LEN
+        && b[..HEAD_LEN as usize]
+            .try_into()
+            .ok()
+            .and_then(Head::decode)
+            .is_some_and(|h| h.kind == Kind::Commit as u8)
+}
+
 #[derive(Debug)]
 struct Inode {
     cur: Image,
@@ -409,6 +428,9 @@ struct State {
     /// Per inode, the lengths a reader read since the last punch of it,
     /// and whether a punch followed each.
     seen_lens: BTreeMap<u64, BTreeMap<u64, bool>>,
+    /// Per inode, the offsets at which a sync marker's write was issued
+    /// (see [`is_marker_write`]), whether or not it succeeded or survived.
+    markers: BTreeMap<u64, BTreeSet<u64>>,
     /// Writer descriptions whose open has finished, by ofd.
     settled_writers: BTreeSet<u64>,
 }
@@ -515,6 +537,7 @@ impl SimFs {
                 in_order: false,
                 stats: FsStats::default(),
                 seen_lens: BTreeMap::new(),
+                markers: BTreeMap::new(),
                 settled_writers: BTreeSet::new(),
             }),
             #[cfg(test)]
@@ -572,6 +595,17 @@ impl SimFs {
                 o.locked = false;
             }
         }
+    }
+
+    /// The offsets in the file now at `name` at which a sync marker's
+    /// write was issued, by any handle, since the file was created.
+    pub fn markers_written(&self, name: &str) -> BTreeSet<u64> {
+        let st = self.lock();
+        st.names
+            .get(name)
+            .and_then(|ino| st.markers.get(ino))
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// The current length of `name`, without a scheduling point.
@@ -1223,6 +1257,12 @@ impl SimFile {
     }
 
     fn write_data(&self, data: WData, off: u64) -> io::Result<()> {
+        if is_marker_write(&data) {
+            let mut st = self.fs().lock();
+            if let Some(ino) = st.ofds.get(&self.0.ofd).map(|o| o.ino) {
+                st.markers.entry(ino).or_default().insert(off);
+            }
+        }
         // A large write is seen by readers in pieces: split it at a sector
         // boundary the chooser picks, each piece its own call.
         let len = data.len();

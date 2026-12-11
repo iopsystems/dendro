@@ -4361,3 +4361,276 @@ fn an_open_restarts_when_one_offset_is_replaced_twice() {
         );
     }
 }
+
+/// A file whose log ends in commit A (rows at ts 1), the bytes of A's
+/// image, and A's frame: the start of the lost-marker images below.
+fn commit_a(path: &Path) -> (Vec<u8>, Framed) {
+    let mut w = LogWriter::create(path, ends_at_log()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1]),
+    ])
+    .unwrap();
+    let end = w.end() as usize;
+    drop(w);
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes.truncate(end);
+    let a = records(&bytes).pop().unwrap();
+    assert_eq!(a.head.kind, Kind::Commit as u8);
+    assert_eq!(a.end(), bytes.len() as u64);
+    (bytes, a)
+}
+
+/// The sync marker a writer appends after `a`, numbered one more.
+fn marker_after(a: &Framed) -> Vec<u8> {
+    let (meta, body) = super::ops::encode_commit::<Vec<u8>>(&[]);
+    encode(
+        Kind::Commit as u8,
+        a.head.number + 1,
+        a.head.index_offset,
+        &meta,
+        &body,
+    )
+}
+
+/// A commit of rows at `ts`, numbered `number` and naming the index at
+/// `index_offset`.
+fn rows_commit(number: u64, index_offset: u64, ts: &[i64]) -> Vec<u8> {
+    let (meta, body) = super::ops::encode_commit(&[rows(1, 1, ts)]);
+    encode(Kind::Commit as u8, number, index_offset, &meta, &body)
+}
+
+/// The live row timestamps of stream 1 of source 1.
+fn live_ts(c: &Catalog) -> Vec<i64> {
+    c.sources[&1].streams[&1].live.keys().copied().collect()
+}
+
+// §2.4, "A lost sync marker": a sync marker is 64 bytes, and a commit with
+// an operation is longer, so the gap a lost marker leaves cannot hold a
+// record that changes state.
+#[test]
+fn a_marker_is_64_bytes_and_a_commit_with_an_operation_is_longer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, a) = commit_a(&archive_path(&dir));
+    assert_eq!(marker_after(&a).len() as u64, log::MARKER_LEN);
+    let (meta, body) = super::ops::encode_commit::<Vec<u8>>(&[Op::Beat { beats: vec![] }]);
+    let smallest = encode(Kind::Commit as u8, 1, 0, &meta, &body);
+    assert!(
+        smallest.len() as u64 > log::MARKER_LEN,
+        "{}",
+        smallest.len()
+    );
+}
+
+// §2.4, "A lost sync marker": commit A, its marker lost (all zeros, or its
+// head lost and its tail kept, as when it crosses a sector boundary and
+// only its second sector reaches the disk), then commit B whole. The open
+// keeps A and B and records the marker's offset.
+#[test]
+fn a_lost_marker_before_a_whole_commit_is_stepped_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bytes, a) = commit_a(&archive_path(&dir));
+    let marker = marker_after(&a);
+    let mut head_lost = marker.clone();
+    head_lost[..32].fill(0);
+    let b = rows_commit(a.head.number + 2, a.head.index_offset, &[2]);
+    for gap in [vec![0u8; 64], head_lost] {
+        let mut image = bytes.clone();
+        image.extend(&gap);
+        image.extend(&b);
+        let (opened, counts) = log::open_counting(&image[..], "lost");
+        let opened = opened.unwrap();
+        assert_eq!(counts.restarts, 0);
+        assert_eq!(opened.end, image.len() as u64);
+        assert_eq!(opened.last_number, a.head.number + 2);
+        assert_eq!(live_ts(&opened.catalog), vec![1, 2]);
+        assert_eq!(opened.lost_markers, vec![a.end()]);
+        // A later commit after B, and B's own marker: the rule still
+        // applies on the next open.
+        let mut later = image.clone();
+        later.extend(marker_after(&records_at(&image, a.end() + 64)));
+        later.extend(rows_commit(a.head.number + 4, a.head.index_offset, &[3]));
+        let opened = open(&later[..], "later").unwrap();
+        assert_eq!(live_ts(&opened.catalog), vec![1, 2, 3]);
+        assert_eq!(opened.lost_markers, vec![a.end()]);
+    }
+}
+
+/// The record at `at` in `bytes`.
+fn records_at(bytes: &[u8], at: u64) -> Framed {
+    read_framed(bytes, at, bytes.len() as u64).unwrap().unwrap()
+}
+
+// §2.4, "A lost sync marker": the final record after the gap is checked as
+// any final record is, blobs included. B torn inside its body ends the log
+// at A, with no marker recorded.
+#[test]
+fn a_torn_commit_after_a_lost_marker_ends_the_log_at_the_commit_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bytes, a) = commit_a(&archive_path(&dir));
+    let b = rows_commit(a.head.number + 2, a.head.index_offset, &[2]);
+    let mut image = bytes.clone();
+    image.extend([0u8; 64]);
+    let b_at = image.len();
+    image.extend(&b);
+    let f = records_at(&image, b_at as u64);
+    image[f.body_start() as usize] ^= 0xff;
+    let opened = open(&image[..], "torn").unwrap();
+    assert_eq!(opened.end, a.end());
+    assert_eq!(live_ts(&opened.catalog), vec![1]);
+    assert!(opened.lost_markers.is_empty());
+}
+
+/// Whether an open of `image` is `Corrupt`.
+fn is_corrupt(image: &[u8]) -> bool {
+    matches!(open(image, "image"), Err(Error::Corrupt { .. }))
+}
+
+// §2.4, "A lost sync marker": each image below differs from a lost marker
+// in one condition, and the open does not read past the gap. All but the
+// last stay `Corrupt`: a record of the log after one that does not check
+// (§4.2, "The end of the log"). The last ends the log before the gap.
+#[test]
+fn a_gap_that_is_not_a_lost_marker_is_not_read_past() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bytes, a) = commit_a(&archive_path(&dir));
+    let (n, i) = (a.head.number, a.head.index_offset);
+    let image = |prefix: &[u8], gap: usize, b: &[u8]| {
+        let mut out = prefix.to_vec();
+        out.extend(vec![0u8; gap]);
+        out.extend(b);
+        out
+    };
+    // The control: a lost marker opens.
+    assert!(open(
+        &image(&bytes, 64, &rows_commit(n + 2, i, &[2]))[..],
+        "control"
+    )
+    .is_ok());
+    // A gap of 72 bytes, the length of the shortest commit with an
+    // operation, and of 56.
+    assert!(is_corrupt(&image(&bytes, 72, &rows_commit(n + 2, i, &[2]))));
+    assert!(is_corrupt(&image(&bytes, 56, &rows_commit(n + 2, i, &[2]))));
+    // The record after the gap numbered three past the commit.
+    assert!(is_corrupt(&image(&bytes, 64, &rows_commit(n + 3, i, &[2]))));
+    // The record after the gap naming another index: an offset in the gap,
+    // where an index punched under the open would lie.
+    assert!(is_corrupt(&image(
+        &bytes,
+        64,
+        &rows_commit(n + 2, a.end(), &[2])
+    )));
+    // A 64-byte gap after an empty commit: a kept marker, then a lost
+    // record of 64 bytes.
+    let mut with_marker = bytes.clone();
+    with_marker.extend(marker_after(&a));
+    assert!(is_corrupt(&image(
+        &with_marker,
+        64,
+        &rows_commit(n + 3, i, &[2])
+    )));
+
+    // A 64-byte gap after an `Index`.
+    let path = dir.path().join("index.dendro");
+    let mut w = LogWriter::create(&path, ends_at_log()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.write_index().unwrap();
+    let end = w.end() as usize;
+    drop(w);
+    let mut indexed = std::fs::read(&path).unwrap();
+    indexed.truncate(end);
+    let index = records(&indexed).pop().unwrap();
+    assert_eq!(index.head.kind, Kind::Index as u8);
+    let (meta, body) = super::ops::encode_commit::<Vec<u8>>(&[Op::DefineStream {
+        source_id: 1,
+        stream_id: 1,
+        name: "cpu".into(),
+    }]);
+    // Numbered two past the index and naming the index's own
+    // `index_offset`, as a record after a marker after a commit would: it
+    // differs from a lost marker only in following an `Index`. It names an
+    // older index than the log's, so it is not a later record of this log,
+    // and the log ends at the index.
+    let after = encode(
+        Kind::Commit as u8,
+        index.head.number + 2,
+        index.head.index_offset,
+        &meta,
+        &body,
+    );
+    let opened = open(&image(&indexed, 64, &after)[..], "after an index").unwrap();
+    assert_eq!(opened.end, index.end());
+    assert!(opened.lost_markers.is_empty());
+}
+
+// §2.4, "A lost sync marker", and §12.1: a reader whose view ends at commit
+// A takes the commits after lost markers on its next refresh.
+#[test]
+fn a_reader_refresh_steps_over_a_lost_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let (bytes, a) = commit_a(&path);
+    std::fs::write(&path, &bytes).unwrap();
+    let db = crate::archive::Archive::open(&path).unwrap();
+    let ts = |db: &crate::archive::Archive| -> Vec<i64> {
+        db.live_wal(1, "cpu")
+            .unwrap()
+            .iter()
+            .map(|r| r.ts)
+            .collect()
+    };
+    assert_eq!(ts(&db), vec![1]);
+    // B after a lost marker after A, the view's last record, and C after a
+    // lost marker after B, a record this refresh read.
+    let mut image = bytes.clone();
+    image.extend([0u8; 64]);
+    image.extend(rows_commit(a.head.number + 2, a.head.index_offset, &[2]));
+    image.extend([0u8; 64]);
+    image.extend(rows_commit(a.head.number + 4, a.head.index_offset, &[3]));
+    std::fs::write(&path, &image).unwrap();
+    assert_eq!(ts(&db), vec![1, 2, 3]);
+}
+
+// §2.4, "A lost sync marker", and §4.2: a writer appends commit A's marker
+// M and commit B over the zeros it keeps after its log while an open runs.
+// The open can find nothing at M's offset and then find B. M is in the
+// file, so the open reads the gap again after B checks and does not step
+// over it: it returns the log ending at A or the one ending at B, with no
+// lost marker. Each `swap_at` puts the append before a different read of
+// B's offset, so one falls between the read of M's offset and B's.
+#[test]
+fn a_marker_appended_during_an_open_is_not_taken_for_a_lost_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bytes, a) = commit_a(&archive_path(&dir));
+    let b = rows_commit(a.head.number + 2, a.head.index_offset, &[2]);
+    let mut after = bytes.clone();
+    after.extend(marker_after(&a));
+    after.extend(&b);
+    after.extend([0u8; 4096]);
+    let mut before = bytes.clone();
+    before.resize(after.len(), 0);
+    let mut stepped = 0;
+    for swap_at in 1..=12 {
+        let racing = Swap {
+            before: &before,
+            after: &after,
+            at: a.end() + log::MARKER_LEN,
+            reads_left: std::cell::Cell::new(swap_at),
+        };
+        let opened = open(&racing, "racing").unwrap();
+        assert!(
+            opened.lost_markers.is_empty(),
+            "swap at read {swap_at}: {:?}",
+            opened.lost_markers
+        );
+        let want: &[i64] = if opened.end == a.end() { &[1] } else { &[1, 2] };
+        assert_eq!(live_ts(&opened.catalog), want, "swap at read {swap_at}");
+        stepped += usize::from(opened.end != a.end());
+    }
+    assert!(stepped > 0, "no swap point let the open reach B");
+}

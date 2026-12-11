@@ -312,10 +312,13 @@ pub(crate) struct LogWriter {
     /// if that fails, until one succeeds.
     dir_unsynced: bool,
     /// The last record is a commit with operations and no sync marker
-    /// follows it: its marker failed, or the file was opened so. With
-    /// `sync_markers`, the next idle sync check writes one
-    /// ([`sync_if_due`](Self::sync_if_due)), and so does the switch that
-    /// turns markers on ([`mark_synced_commits`](Self::mark_synced_commits)).
+    /// follows it: its marker failed, the file was opened so, or the commit
+    /// was just appended. With `sync_markers`, the next record's caller
+    /// writes one before it
+    /// ([`write_owed_marker`](Self::write_owed_marker)), and so do the
+    /// next idle sync check ([`sync_if_due`](Self::sync_if_due)) and
+    /// the switch that turns markers on
+    /// ([`mark_synced_commits`](Self::mark_synced_commits)).
     marker_due: bool,
     /// A record was appended after the last full sync.
     unsynced: bool,
@@ -775,6 +778,7 @@ impl LogWriter {
     /// Nothing is written after it.
     pub(crate) fn supersede(&mut self, new_file_uuid: &FileId) -> Result<()> {
         self.closed = true;
+        self.write_owed_marker()?;
         let record = encode(
             Kind::Superseded as u8,
             self.next_number,
@@ -1351,7 +1355,15 @@ impl LogWriter {
     /// [`append`](Self::append); with `move_len`, as for an `Index`, the
     /// file's length also moves after the record's bytes are written, on a
     /// handle that keeps the file longer than its log (§10.1).
+    ///
+    /// The caller has written any marker owed first
+    /// ([`write_owed_marker`](Self::write_owed_marker)), before it encoded
+    /// `record`.
     fn append_moving(&mut self, record: &[u8], move_len: bool) -> Result<()> {
+        debug_assert!(
+            !(self.sync_markers && self.marker_due),
+            "a record directly after a commit whose sync marker is owed"
+        );
         if self.torn_tail {
             self.truncate_tail()?;
         }
@@ -1417,6 +1429,20 @@ impl LogWriter {
         Ok(())
     }
 
+    /// FORMAT-v6.md §2.4, "Synced records": with markers on, the record
+    /// directly after a commit with operations is its sync marker. When
+    /// that marker is owed (`marker_due`: its write failed, or the commit
+    /// was just appended and an index or carry follows it), write it now,
+    /// before the caller encodes its record: the marker moves `end` and
+    /// `next_number`, which the record's encoding uses. On error nothing
+    /// else may be written, and the marker stays owed.
+    fn write_owed_marker(&mut self) -> Result<()> {
+        if self.sync_markers && self.marker_due {
+            self.write_marker()?;
+        }
+        Ok(())
+    }
+
     /// Truncate the bytes of a failed write (a commit, or the sync marker,
     /// index or carry after one) when that truncate is owed (`torn_tail`;
     /// the truncate syncs), and write nothing else. Returns the truncate's
@@ -1434,7 +1460,9 @@ impl LogWriter {
 
     /// Write one commit (§3): check every operation against the catalog,
     /// append the record, sync, and only then apply it. A refused
-    /// operation writes nothing. May then append an index (§4.3).
+    /// operation writes nothing. A sync marker owed after the last commit
+    /// is written before the record (§2.4). May then append an index
+    /// (§4.3).
     pub(crate) fn commit<B: AsRef<[u8]>>(&mut self, ops: &[Op<B>]) -> Result<()> {
         let (meta, body) = encode_commit(ops);
         check_meta(&meta)?;
@@ -1457,6 +1485,17 @@ impl LogWriter {
                 "{}: the rebase passed its deadline",
                 self.path.display()
             )));
+        }
+        if self.sync_markers && self.marker_due {
+            // Checked against the catalog before the owed marker, so a
+            // refused operation writes nothing; the offsets the commit
+            // records are taken after it.
+            self.catalog.clone().apply_commit(
+                self.end,
+                self.end + layout.body_start,
+                &decoded.ops,
+            )?;
+            self.write_owed_marker()?;
         }
         let mut staged = self.catalog.clone();
         staged.apply_commit(self.end, self.end + layout.body_start, &decoded.ops)?;
@@ -1816,11 +1855,21 @@ impl LogWriter {
     /// publisher ship the commit without waiting for the next one. Its
     /// record is 64 bytes. It carries nothing, so it needs no sync of its
     /// own: lost in a crash, it only delays the commit before it until the
-    /// next record. A failure is not the commit's: the marker is truncated
-    /// away by the next append, as a failed append is, and written again by
-    /// the next [`sync_if_due`](Self::sync_if_due) if no record follows the
-    /// commit by then.
+    /// next record, and a next record kept without it is read past it
+    /// (FORMAT-v6.md §2.4, "A lost sync marker"). A failure is not the
+    /// commit's: the marker's bytes are truncated, and the marker is
+    /// written again before the next record, by that record's caller
+    /// ([`write_owed_marker`](Self::write_owed_marker)), or by the next
+    /// [`sync_if_due`](Self::sync_if_due) if no record follows the commit by
+    /// then.
     fn mark_synced(&mut self) {
+        let _ = self.write_marker();
+    }
+
+    /// [`mark_synced`](Self::mark_synced), returning the error of the
+    /// truncate before the marker or of the marker's write. On error
+    /// `marker_due` stays set.
+    fn write_marker(&mut self) -> Result<()> {
         let (meta, body) = encode_commit::<Vec<u8>>(&[]);
         let record = encode(
             Kind::Commit as u8,
@@ -1829,17 +1878,13 @@ impl LogWriter {
             &meta,
             &body,
         );
-        if self.torn_tail && self.truncate_tail().is_err() {
-            return;
+        if self.torn_tail {
+            self.truncate_tail()?;
         }
-        if self
-            .media
-            .write_at(&self.faults, &record, self.end)
-            .is_err()
-        {
+        if let Err(e) = self.media.write_at(&self.faults, &record, self.end) {
             self.torn_tail = true;
             let _ = self.truncate_tail();
-            return;
+            return Err(io(&self.path, "append to")(e));
         }
         self.unsynced = true;
         // Not synced until the next record's sync.
@@ -1860,6 +1905,7 @@ impl LogWriter {
         self.end += record.len() as u64;
         self.next_number += 1;
         self.marker_due = false;
+        Ok(())
     }
 
     /// A full sync when records were appended since the last one and
@@ -1894,6 +1940,13 @@ impl LogWriter {
         Ok(())
     }
 
+    /// Set the floor of §10.4's carry test, so a test can make a carry
+    /// due without 64 MiB of rows.
+    #[cfg(test)]
+    pub(crate) fn set_carry_floor(&mut self, floor: u64) {
+        self.carry_floor = floor;
+    }
+
     /// Make the next [`sync_if_due`](Self::sync_if_due) run its full sync.
     #[cfg(test)]
     pub(crate) fn make_full_sync_due(&mut self) {
@@ -1903,6 +1956,7 @@ impl LogWriter {
 
     /// Append an `Index` record of the catalog as of the last record (§4.1).
     pub(crate) fn write_index(&mut self) -> Result<()> {
+        self.write_owed_marker()?;
         let live = self.catalog.live_records();
         self.write_index_meta(
             super::index::encode_index_listing(&self.catalog, live.clone(), self.end),
@@ -1954,6 +2008,7 @@ impl LogWriter {
         &mut self,
         live: std::collections::BTreeSet<u64>,
     ) -> Result<()> {
+        self.write_owed_marker()?;
         self.write_index_meta(
             super::index::encode_index_listing(&self.catalog, live.clone(), self.end),
             live,
@@ -1964,6 +2019,7 @@ impl LogWriter {
     /// for tests of what open does with an index this build cannot read.
     #[cfg(test)]
     pub(crate) fn write_index_with(&mut self, edit: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
+        self.write_owed_marker()?;
         let mut meta = encode_index(&self.catalog, self.end);
         edit(&mut meta);
         self.write_index_meta(meta, self.catalog.live_records())

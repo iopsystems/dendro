@@ -2,7 +2,8 @@
 # Long configs, not run to the end (stopped with states queued, no
 # violation found); their "pass" is the expectation, not a result:
 # prezeros_readers, zeros_readers, prezeros_crash, zeros_crash, zeros_reopen,
-# zeros_close, mut_nonumbercheck_crash. The zeros ones were run on the model
+# zeros_close, mut_nonumbercheck_crash, prezeros_crash_markers,
+# zeros_crash_markers. The zeros ones were run on the model
 # of the 8cbc678 punch_held rule, not on the 4fb9615 one.
 # mut_nonumbercheck_faults has not been run: its base stops at finding 6,
 # so it is expected to stop there too.
@@ -14,8 +15,10 @@ prezeros_faults               NoCorrupt
 zeros_faults                  NoCorrupt
 prezeros_crash                pass
 zeros_crash                   pass
-prezeros_crash_markers        WriterReopens
-zeros_crash_markers           WriterReopens
+prezeros_crash_markers        pass
+zeros_crash_markers           pass
+prezeros_crash_markers_nofix  WriterReopens
+zeros_crash_markers_nofix     WriterReopens
 zeros_fullvolume              pass
 zeros_fullvolume_faults       NoCorrupt
 zeros_reopen                  pass

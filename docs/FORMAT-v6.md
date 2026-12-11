@@ -217,11 +217,13 @@ Nothing is repaired before a read.
 **Only the final record's blobs need checking before its meta is used.** The
 writer issues each record's write only after the previous record's sync has
 returned, except after a sync marker ("Synced records" below), which has no
-blobs and no sync of its own; the next record's sync covers the marker's
-write too. §7's sync on every platform orders the device's writes. So a
-valid record followed by another valid record is whole on disk, blobs
-included. The final valid record may have been torn inside its body with its
-tail intact. A reader therefore checks every blob CRC of the final record
+blobs and no sync of its own. §7's sync on every platform orders the
+device's writes. So a valid record followed by another valid record is
+whole on disk, blobs included. A marker followed by the next record is the
+exception: the two writes are unordered until the next record's sync
+returns, and a power loss before then can keep the next record and lose
+the marker ("A lost sync marker" below). The final valid record may have
+been torn inside its body with its tail intact. A reader therefore checks every blob CRC of the final record
 before it uses that record, and treats a failure as the end of the log.
 Every other blob is checked when it is read; a failure there is damage or
 eviction under the reader (§12.3), not the end of the log.
@@ -247,9 +249,7 @@ sync"). The one record written without a sync of its own is the sync
 marker: a `Commit` record with no operations, 64 bytes, that the writer
 appends after a commit's sync returns. It changes no state; it puts
 bytes after the commit, so a reader can take the commit as synced
-without waiting for the next commit. A marker is written only while the
-commit is still the last record: when an index follows the commit, the
-index serves.
+without waiting for the next commit.
 
 So a reader takes a commit with operations as synced when, read after
 the commit was framed, the 4 bytes after the commit (the next record's
@@ -289,18 +289,41 @@ did not return success:
   sync returned.
 
 A commit with no marker after it waits until something follows it:
-- A marker whose write fails is truncated by the next append, like any
-  failed append. If no record has followed the commit by the writer's next
-  periodic sync check (the call that runs §7's full sync when one is due;
-  `Writer` makes it every `CHECKPOINT_INTERVAL`, 10 s by default), that
-  check writes the marker. `ArchiveMut` has no thread and makes no such
-  call, so there the commit waits for the next commit, the handle's
-  close (which appends an `Index` and `Closed`), or the next writer open.
+- A marker whose write fails is truncated, like any failed append, and
+  written again before the next record. If no record has followed the
+  commit by the writer's next periodic sync check (the call that runs
+  §7's full sync when one is due; `Writer` makes it every
+  `CHECKPOINT_INTERVAL`, 10 s by default), that check writes the marker.
+  `ArchiveMut` has no thread and makes no such call, so there the commit
+  waits for the next commit, the handle's close (which appends an
+  `Index` and `Closed`), or the next writer open, each of which writes
+  the marker first.
 - A writer opening a file whose last record is a commit with operations
   writes a marker after its open sync.
 - A marker lost in a crash, or a writer killed between a commit's sync and
   its marker, leaves that commit held back from a publisher until a writer
   opens the file again.
+
+A writer with markers on writes no record directly after a `Commit` with
+operations except that commit's marker. Before any other record follows
+the commit (the next commit, a carry commit (§10.4), an `Index` (§4.3,
+§4.4), or a rebase's `Superseded` (§10.6)), the writer writes the
+marker if it is not there yet, then the record. This covers a marker
+whose write failed: its bytes are truncated, and the next record's call
+writes it again first. If that write fails, the call fails and writes
+nothing else. An `Index` after a commit gets the marker too, although a
+forged record after a lost `Index` head is not practical ("A forged
+record after a lost head" below), so that one rule holds for every kind
+of record. Writers with markers off write a record directly after a commit:
+- An in-memory archive (§11.2) has no power loss, and a serialized image
+  is a complete copy, so no record's head is lost apart from the rest.
+- A copy written under a temporary name and renamed to its path (a
+  rebase's, §10.6; a conversion's, §14.3; `snapshot_into`, §11.2) is
+  synced in full before the rename. A power loss before the rename
+  leaves a temporary file that no open of the path reads, and after it
+  every byte the copy wrote is durable.
+- An open's copy of a v4 or v5 file (§14.3) is an unlinked temporary
+  file, which no open reads after the process ends.
 
 The cost of the marker, measured as the file's growth per `Writer` tick
 over 1000 ticks with no seals, before markers: 127 bytes with one 8-byte
@@ -309,9 +332,94 @@ with a 4 KiB row, and 16449 with 100 streams of 128-byte rows. The marker
 adds 64 bytes to each (50%, 17%, 3.1%, 1.5% and 0.4%) and one write, and
 no sync. Markers count toward `INDEX_EVERY_BYTES` and not toward
 `INDEX_EVERY_RECORDS`, so they do not make indexes more frequent by count.
+Writing the marker before an `Index` that follows a commit adds 64 bytes
+per such `Index`. In the runs above it adds none, by the bounds of §4.3
+rather than by a new measurement: no run writes 4,096 commits or 16 MiB,
+nothing but markers is punchable without seals, and the close's `Index`
+follows a marker already written.
 A marker written only when the writer goes idle would save the bytes while
 commits arrive back to back, but a publisher would then lag one commit, and
 `ArchiveMut`, which has no thread, would need a new call to write it.
+
+**A lost sync marker.** A device keeps, in each unit of its power-fail
+write atomicity, a prefix of the writes to that unit. After a commit C's
+sync, its marker M, and the write of the next record R, a power loss
+before R's sync returns can keep R whole and lose M wherever the two
+writes touch different units: when M ends at a unit boundary, M can be
+lost whole, and when M crosses one, its first unit can be lost while its
+second, which holds R's head, survives. When M lies inside the unit that R
+starts in, R cannot survive without M. The bytes where M was then do not
+check, and R, numbered two past C, follows them. With 512-byte units this
+happens for 8 of the 64 8-aligned positions of M in a sector; with 4 KiB
+units, for 8 of 512.
+
+The forward read from an index (§4.2 steps 4 and 5) treats a span that does
+not check as a lost marker, and reads on past it, only when all of these
+hold:
+- the last record that checked before it is a `Commit` with at least one
+  operation;
+- the next record starts exactly 64 bytes, a marker's length, after that
+  commit's end;
+- that record is numbered two more than the commit, one more than the
+  marker would be;
+- its `index_offset` equals the commit's;
+- it checks by the ordinary rules, including the blob check above when it
+  is the final record. A final record that fails that check ends the log
+  at the commit.
+
+A record the writer wrote in the span changed no state. A marker is 64
+bytes, and a `Commit` with any operation is at least 72. The only other
+record of 64 bytes is `Closed`, which follows only an `Index` (§4.4). So
+the only record of this log that fits in the span after a `Commit` with
+operations is a marker, and the catalog read past it is the catalog the
+writer had. The rule does not show that the record after the span is a
+record of this log; see "A forged record after a lost head" below. Any
+other span that does not check ends the log,
+or is a record of the log after one that no longer checks (§4.2, "The end
+of the log"), as before: a 64-byte span after an `Index` or after a
+`Commit` with no operations, a span of any other length, and a record after
+it numbered or anchored otherwise.
+
+The record after the span is kept, with every record after it:
+- After a power loss, R's sync had not returned, so R was not acknowledged.
+  Keeping it gives the state of a writer killed between R's write and its
+  acknowledgement, which a reader may already have seen (§2.4, "Reading
+  while written").
+- If R was acknowledged, its sync covered M's write, so M was durable and
+  was damaged later on the medium. Keeping R is then the only correct
+  result.
+
+Nothing is written into the span. The writer's open truncates nothing
+before it, and its rewrite before its first sync (§7, "A failed sync")
+starts at R, since the bytes before R do not check as a marker. Later opens
+apply the rule again until an `Index` written after the span becomes the
+newest. A reader's refresh (§12.1) applies it when it reads forward from
+its view. `verify` reports the span (§12.5). Where M lies inside the unit
+of power-fail atomicity that R starts in, a power loss cannot leave the
+span, so there it is media damage.
+
+**A forged record after a lost head.** A record X written directly after a
+`Commit` C with operations, with no marker between them, has its own bytes
+at C's end plus 64. If a power loss loses X's head and keeps the bytes
+after it, and those bytes hold a record that checks, numbered two past C
+and naming C's index, the rule reads that record as the next record of
+the log and applies it. In a commit those bytes are inside X's meta or
+body, and a caller's string or blob can hold them; an `Index` holds
+there the last bytes of its file's uuid and its counters
+(`next_source_id`, the document count, its own offset), not a caller's
+string or blob, so a forged record there is not practical. Without the rule the
+open fails with `Error::Corrupt` on such a file (§4.2, "The end of the
+log").
+
+A writer with markers on never writes X ("Synced records" above), so the
+case cannot arise in a file written by this version on. It can arise in a
+file written by 0.9.0-alpha.1, 0.9.0-alpha.2 or a build before this rule,
+which wrote an `Index` or a carry commit (§10.4) after C before its
+marker, and after a failed marker wrote the next record where the marker
+had been. It needs a caller that wrote record-shaped bytes at that
+position of such a commit, and a power loss before X's sync returned,
+while that build wrote X, that lost X's head and kept the rest. It is not
+detected.
 
 **Zeros.** A punched range reads as zeros (§10.3), and so do the bytes a
 writer keeps after its log (§10.1). `sync` and `end_sync` are non-zero, so
@@ -515,7 +623,8 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
    log that lands, or when "The end of the log" below takes it for a record
    of this log, unless the file's length changed ("Errors and the length"
    below). The writer refuses the file and truncates nothing.
-4. Read forward from the index, checking consecutive `number`s.
+4. Read forward from the index, checking consecutive `number`s, and
+   stepping over a lost sync marker (§2.4, "A lost sync marker").
    - If the reading lands on the candidate's offset, the candidate is the
      last record found so far; go on to step 5.
    - If the reading passes the candidate's offset without landing on it, the
@@ -533,7 +642,7 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
      `Error::Corrupt`: a file written by a writer always holds at least the
      index written at create.
 5. Read on past the candidate to the last record that checks, with
-   consecutive numbers. Apply "The end of the log" below, and build the
+   consecutive numbers, stepping over a lost sync marker as in step 4. Apply "The end of the log" below, and build the
    catalog from the index and the records read. Bodies are not read, except the final
    record's blobs (§2.4). The live rows are rebuilt by reading the metas,
    not the bodies, of the records the index lists in `LiveRecords`: an open
@@ -664,8 +773,13 @@ a damaged record in a file a writer keeps appending to gives
 `Error::Evicted` on every open while the writer runs, because each
 attempt reads a different length.
 
-**The end of the log.** Say the reading of step 5 stops at offset E, after
-the record numbered n, and the index is at offset I. A candidate set aside
+**The end of the log.** The reading of steps 4 and 5 applies §2.4's
+lost-marker rule at each span that does not check, before this rule: a
+span the lost-marker rule accepts is read past, so the record after it is
+part of the log and is never set aside as a later record of this log, and
+an open of such a file neither restarts nor reports `Error::Corrupt` on
+it. Say the reading of step 5 stops at offset E, after the record numbered
+n, and the index is at offset I. A candidate set aside
 in steps 3 to 5 that lies at or after E is one of two things:
 
 - bytes inside a torn final record that starts at E, whatever its head
@@ -701,7 +815,9 @@ restarts, and on an unchanging file fails with `Error::Corrupt`; the writer
 refuses the file and truncates nothing. A record of another file meets the
 condition only if its number is above n + 1 and its `index_offset` happens
 to be I or to fall in that range. A copied `Index` is never taken for this
-log's: it stores an offset other than the one it sits at (step 3).
+log's: it stores an offset other than the one it sits at (step 3). §2.4's
+lost-marker rule has a related residual case, "A forged record after a
+lost head", in which such a copy is applied instead of refused.
 
 **Two further residual cases.**
 
@@ -745,7 +861,8 @@ bounded.
   checked against its CRC. Past the bound, open fails with
   `Error::Corrupt`. An undamaged file stays under it: each meta is checked at most three times (by the search or the
   forward read, again for an index's fields, and again to build the
-  catalog) and the final record's blobs once. Record-shaped blobs nested
+  catalog; a commit before a lost sync marker once more, to decode its
+  operations) and the final record's blobs once. Record-shaped blobs nested
   inside each other would otherwise cost the nesting depth times the
   file's length.
 - Forward steps: the forward reads of steps 4 and 5 step onto each offset
@@ -1031,7 +1148,10 @@ The writer handles two cases:
 - A writer's open cannot see an error reported to a killed predecessor's
   description, so before each of its syncs, until one succeeds, it writes
   again the log's last record and the sync markers immediately before it,
-  read back from the file in 1 MiB pieces. A killed writer can have kept
+  read back from the file in 1 MiB pieces. A lost sync marker before the
+  last record (§2.4) is not among them: its bytes do not check, so the
+  rewrite starts at the last record and writes nothing where the marker
+  was. A killed writer can have kept
   no other bytes in the log without a successful sync: it syncs every
   record but a marker, and writes a marker only after its commit's sync
   returned. The open framed these bytes from the page cache; if the kernel
@@ -1388,7 +1508,9 @@ overhead at a constant factor of v5's for any sealing pattern. rezolus seals
 every stream within `max_age`, so Gate 2's recordings are not expected to
 trigger it; a functional test must (entry, implementation scope).
 
-This build checks the condition after each commit. Each carry restates
+This build checks the condition after each commit. A carry commit, like
+any record after a commit with operations, follows that commit's sync
+marker (§2.4, "Synced records"). Each carry restates
 every live row of each stream holding a live row in the single oldest
 record that holds one, through that stream's newest live row (or its
 previous carry's `through_ts`, if higher), so that record dies; it repeats
@@ -1940,10 +2062,16 @@ Because a blob is at a known file offset, a reader over HTTP range requests
   every blob a read can return (segments, their indexes, live rows, caller
   rows, document bodies) matches its CRC. That reads every live byte, as
   v5's `quick_check` read every page, so blob damage is found at this depth.
+- Either depth: a lost sync marker (§2.4) is reported as
+  `Problem::LostSyncMarker` with the marker's offset, not as damage. The
+  marker carried no data, so no data was lost. `Depth::Quick` reports the
+  ones the open read past, after the newest index; `Depth::Full` also
+  reports those before it, by the same rule applied to the walk below. Like
+  any problem, it makes `Report::is_sound` false.
 - `Depth::Full`: also every record from the header forward that is not
   punched checks, decodes and is numbered one after the record before it,
   so damage in a dead record is found too. Two records with a punched range
-  between them need not be numbered consecutively. A byte range between
+  or a lost sync marker between them need not be numbered consecutively. A byte range between
   two records that does not frame passes only when it holds at least one
   whole block (the filesystem's `f_frsize`, the block the writer punches)
   and every whole block in it is a hole the filesystem reports
@@ -2663,6 +2791,12 @@ a later read reaches by offset, also needs a high-bit index section, so
 that open refuses the archive. Anything else, a change to framing or to an
 existing field's meaning, is version 7, and ships as v6 did (§14): a
 reader for the previous version and a copy-forward.
+
+A later change may not add a record of exactly 64 bytes that can follow a
+`Commit` with operations, whatever its kind. §2.4's lost-marker rule reads
+past a 64-byte span that does not check after such a commit, because only a
+sync marker, which changes no state, can fill it; a damaged record of the
+new kind there would be read past and its state lost without an error.
 
 One case of this is named because a flag could otherwise express it: a head
 flag, or any other change, that alters how an `Index` record's section

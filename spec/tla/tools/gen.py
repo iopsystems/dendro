@@ -4,7 +4,7 @@ BASE = dict(Variant='"zeros"', N=10, MaxId=6, Chunk=4, Salts="{1}", DistinctSalt
             PowerLoss="FALSE", SyncFail="FALSE", TruncFail="FALSE", ExtendFail="FALSE",
             Markers="FALSE", MutNoPunchHeld="FALSE", MutNoStep6="FALSE",
             MutNoNumberCheck="FALSE", FixSecondIndex="FALSE", FixNoIndexError="FALSE",
-            FixCapped="FALSE", FixLenRepeat="FALSE")
+            FixCapped="FALSE", FixLenRepeat="FALSE", FixLostMarker="FALSE")
 INV = "TypeOK NoCorrupt ViewsSound WriterReopens Durable PunchSafe QuietOpen ClosedIsLog"
 T, F = "TRUE", "FALSE"
 CONFIGS = {
@@ -21,21 +21,26 @@ CONFIGS = {
     # ExtendFail is off: zeros_fullvolume_faults has it on.
     "zeros_faults": dict(SyncFail=T, TruncFail=T, Markers=T, Pub="{r1}",
                        FixSecondIndex=T, FixNoIndexError=T, FixCapped=T, FixLenRepeat=T),
-    # Markers off: with them on, finding 5 (a power loss keeps the commit
-    # after a sync marker and loses the marker) is the first counterexample,
-    # in the *_crash_markers configs.
+    # Markers off; the *_crash_markers configs below are these with markers.
     "prezeros_crash": dict(Variant='"pre-zeros"', MaxCrash=1, MaxOpens=1, PowerLoss=T,
                        Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T,
                        FixCapped=T, FixLenRepeat=T),
     "zeros_crash": dict(MaxCrash=1, MaxOpens=1, PowerLoss=T, Pub="{r1}",
                       Salts="{1, 2}", DistinctSalts=T, FixSecondIndex=T, FixNoIndexError=T,
                       FixCapped=T, FixLenRepeat=T),
+    # The crash configs with sync markers and FixLostMarker, the code's rule
+    # for finding 5 (a power loss keeps the commit after a sync marker and
+    # loses the marker; FORMAT-v6.md §2.4, "A lost sync marker").
+    # FixLenRepeat is on as in the crash configs: without it the first
+    # counterexample past finding 5 is finding 4.
     "prezeros_crash_markers": dict(Variant='"pre-zeros"', MaxCrash=1, MaxOpens=1, PowerLoss=T,
                                Markers=T, Pub="{r1}", FixSecondIndex=T,
-                               FixNoIndexError=T, FixCapped=T),
+                               FixNoIndexError=T, FixCapped=T, FixLenRepeat=T,
+                               FixLostMarker=T),
     "zeros_crash_markers": dict(MaxCrash=1, MaxOpens=1, PowerLoss=T, Markers=T, Pub="{r1}",
                               Salts="{1, 2}", DistinctSalts=T, FixSecondIndex=T,
-                              FixNoIndexError=T, FixCapped=T),
+                              FixNoIndexError=T, FixCapped=T, FixLenRepeat=T,
+                              FixLostMarker=T),
     # Finding 4: failed syncs on a full volume (about 1 h 15 min to the trace with 3 workers).
     "zeros_fullvolume_faults": dict(SyncFail=T, TruncFail=T, ExtendFail=T, Markers=T,
                                   Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T,
@@ -50,6 +55,9 @@ CONFIGS = {
 # configs above without FixLenRepeat.
 F4 = {"f4_prezeros_faults": "prezeros_faults", "f4_zeros_faults": "zeros_faults",
       "f4_zeros_reopen": "zeros_reopen", "f4_zeros_fullvolume": "zeros_fullvolume"}
+# Finding 5: the *_crash_markers configs without the lost-marker rule.
+NOFIX = {"prezeros_crash_markers_nofix": "prezeros_crash_markers",
+         "zeros_crash_markers_nofix": "zeros_crash_markers"}
 MUTANTS = {
     "mut_nostep6_prezeros": ("prezeros_asis", dict(MutNoStep6=T, FixNoIndexError=T)),
     "mut_nostep6_zeros": ("zeros_asis", dict(MutNoStep6=T, FixSecondIndex=T, FixNoIndexError=T)),
@@ -86,6 +94,8 @@ for n, base in F4.items():
 # NoCorrupt checked, TLC stops at the Corrupt form of the same path first.
 write("f4_zeros_faults_views", dict(CONFIGS["zeros_faults"], FixLenRepeat=F),
       inv="TypeOK ViewsSound")
+for n, base in NOFIX.items():
+    write(n, dict(CONFIGS[base], FixLostMarker=F))
 for n, (base, o) in MUTANTS.items():
     write(n, dict(CONFIGS[base], **o))
 for n, o in LIVE.items():

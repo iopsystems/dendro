@@ -116,7 +116,8 @@ fn catalog_problems(c: &Catalog, problems: &mut Vec<Problem>) {
 /// range's two ends keep the bytes of the records a punch cut. Damage that
 /// leaves a nonzero byte in a whole block of such a range is reported; a
 /// damaged record whose whole blocks all read as zeros cannot be told from
-/// a punched one and passes.
+/// a punched one and passes. A range that is a lost sync marker
+/// ([`log::is_lost_marker`]) is reported as `LostSyncMarker`, not as damage.
 fn scan_records<R: ReadAt + ?Sized>(r: &R, end: u64, problems: &mut Vec<Problem>) {
     let walked = match super::super::v6::space::walk(r, HEADER_OFFSET, end) {
         Ok(w) => w,
@@ -127,6 +128,22 @@ fn scan_records<R: ReadAt + ?Sized>(r: &R, end: u64, problems: &mut Vec<Problem>
     };
     let block = r.block_size();
     for g in &walked.gaps {
+        // A lost sync marker: the records on both sides check, and the
+        // gap is a marker's length. Quick reports the ones after the newest
+        // index; this finds those before it too.
+        let i = walked.records.partition_point(|f| f.offset < g.hi);
+        if let (Some(prev), Some(next)) = (
+            i.checked_sub(1).and_then(|p| walked.records.get(p)),
+            walked.records.get(i),
+        ) {
+            if prev.end() == g.lo && next.offset == g.hi && log::is_lost_marker(prev, next) {
+                let p = Problem::LostSyncMarker { offset: g.lo };
+                if !problems.contains(&p) {
+                    problems.push(p);
+                }
+                continue;
+            }
+        }
         if g.hi >= end || !punched(r, g, block) {
             problems.push(Problem::Corrupt(format!(
                 "the bytes from offset {} to {}, before the end of the log at {end}, are not \
@@ -211,13 +228,19 @@ const TRIES: u32 = 3;
 /// [`read_snapshot`](Archive::read_snapshot), whose view cannot move, and
 /// after [`TRIES`] views with differing problems, the result is
 /// [`Error::Evicted`]. Problems in a view the file has not moved past are
-/// reported.
+/// reported, and so are problems that are all `LostSyncMarker`.
 pub(super) fn verify(db: &Archive, depth: Depth) -> Result<Report> {
     let mut tries = 0;
     let mut previous: Option<Vec<Problem>> = None;
     loop {
         let report = verify_view(db, depth)?;
-        if report.problems.is_empty()
+        // A punch since the view cannot make a lost sync marker appear (it
+        // zeros whole blocks, so the records around the gap would not
+        // check), so lost markers alone do not call for a newer view.
+        if report
+            .problems
+            .iter()
+            .all(|p| matches!(p, Problem::LostSyncMarker { .. }))
             || previous.as_ref() == Some(&report.problems)
             || !db.index_past_view()?
         {
@@ -259,6 +282,11 @@ fn verify_view(db: &Archive, depth: Depth) -> Result<Report> {
     };
     let catalog = state.catalog();
     if let Some(o) = &opened {
+        problems.extend(
+            o.lost_markers
+                .iter()
+                .map(|&offset| Problem::LostSyncMarker { offset }),
+        );
         if &o.catalog != catalog {
             problems.push(Problem::Corrupt(
                 "the catalog built from the file differs from the handle's view".into(),

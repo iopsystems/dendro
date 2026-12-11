@@ -432,6 +432,49 @@ fn held_back(io: &Io, f: &Framed, c: &CommitMeta) -> std::io::Result<bool> {
     Ok(!read_tail(io, f.end()).is_ok_and(|t| t == f.tail()))
 }
 
+/// The record after a lost sync marker at `at` (FORMAT-v6.md §2.4, "A
+/// lost sync marker"), where nothing checks: `prev` is the record before
+/// `at`, or, when `None`, the view's last record, read again and matched
+/// by its tail. `None` when the bytes at `at` are not a lost marker.
+fn after_lost_marker(
+    io: &Io,
+    view: &View,
+    prev: Option<&Framed>,
+    at: u64,
+    len: u64,
+) -> std::io::Result<Option<Framed>> {
+    let read;
+    let prev = match prev {
+        Some(f) => f,
+        None => match log::commit_ending_at(io, at)? {
+            Some((f, _)) if f.tail() == view.last_tail => {
+                read = f;
+                &read
+            }
+            _ => return Ok(None),
+        },
+    };
+    let Some(next_at) = at.checked_add(log::MARKER_LEN) else {
+        return Ok(None);
+    };
+    let Some(next) = read_framed(io, next_at, len)? else {
+        return Ok(None);
+    };
+    if !log::is_lost_marker(prev, &next) {
+        return Ok(None);
+    }
+    // Read `at` again, now that `next` checked. A writer from 0.9.0-alpha.2
+    // or earlier whose marker failed writes its next record X at `at`; if
+    // X landed after the read above, `next` is bytes inside X, and X is
+    // found now. A current writer writes the marker there, which this read
+    // finds too; stepping over it would change nothing. Stopping leaves the view where it is, and the next refresh
+    // reads on from it. No test races this: `Io` reads a real file.
+    if read_framed(io, at, len)?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(next))
+}
+
 /// The newest index the record ending at `len`, the end of the file,
 /// names: itself when it is an index, else its `index_offset`. `None` when
 /// the file does not end in a record that frames (a write in progress, a
@@ -998,21 +1041,28 @@ impl Archive {
         synced: bool,
     ) -> Result<bool> {
         let mut at = view.end;
-        let mut frames = Vec::new();
+        let mut frames: Vec<Framed> = Vec::new();
+        let mut number = view.last_number;
         // `len` was read before the frames. A read past the end of the file
         // means the writer has since truncated a record whose append failed
         // (§2.4): open the file again, as for any record that changed.
         let eof = |e: &std::io::Error| e.kind() == std::io::ErrorKind::UnexpectedEof;
         loop {
             let f = match read_framed(io, at, len) {
-                Ok(Some(f)) => f,
-                Ok(None) => break,
+                Ok(Some(f)) if number.checked_add(1) == Some(f.head.number) => f,
+                Ok(Some(_)) => return Ok(false),
+                // Nothing checks here: the end of the log, or a lost sync
+                // marker, which §4.2 steps over.
+                Ok(None) => match after_lost_marker(io, view, frames.last(), at, len) {
+                    Ok(Some(f)) => f,
+                    Ok(None) => break,
+                    Err(e) if eof(&e) => return Ok(false),
+                    Err(e) => return Err(read_failed(what, e)),
+                },
                 Err(e) if eof(&e) => return Ok(false),
                 Err(e) => return Err(read_failed(what, e)),
             };
-            if f.head.number != view.last_number + 1 + frames.len() as u64 {
-                return Ok(false);
-            }
+            number = f.head.number;
             at = f.end();
             let last = f.head.kind;
             frames.push(f);
@@ -3053,25 +3103,40 @@ mod tests {
         assert!(!names_superseded(&f, &path), "the later rebase's file");
     }
 
-    /// FORMAT-v6.md §2.4: a sync marker follows a commit only while the
-    /// commit is the last record. A commit large enough to make an index
-    /// due is followed by that index and no marker. Control: a small
-    /// commit is followed by a marker.
+    /// The end of the log at `path`: where the next record goes.
+    fn log_end(path: &Path) -> u64 {
+        log::open(&File::open(path).unwrap(), "m").unwrap().end
+    }
+
+    /// The kind of the record directly after the commit at `at` in `f`,
+    /// and whether it is a sync marker: a `Commit` with no operations, 64
+    /// bytes long.
+    fn after_commit(f: &File, at: u64) -> (u8, bool) {
+        let len = f.metadata().unwrap().len();
+        let commit = crate::archive::v6::record::read_framed(f, at, len)
+            .unwrap()
+            .expect("the commit");
+        assert_eq!(commit.head.kind, Kind::Commit as u8);
+        let next = crate::archive::v6::record::read_framed(f, commit.end(), len)
+            .unwrap()
+            .expect("a record after the commit");
+        let marker = next.end() - next.offset == log::MARKER_LEN
+            && matches!(log::decode(&next), Ok((log::Decoded::Commit(c), _)) if c.ops.is_empty());
+        (next.head.kind, marker)
+    }
+
+    /// FORMAT-v6.md §2.4: the record directly after a commit with
+    /// operations is its sync marker, also when an index follows the
+    /// commit. A commit large enough to make an index due is followed by
+    /// its marker and then the index.
     #[test]
-    fn no_marker_follows_a_commit_an_index_follows() {
+    fn a_marker_follows_a_commit_an_index_follows() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("i.dendro");
         let mut db = ArchiveMut::create(&path).unwrap();
         let id = db.insert_source(&seed()).unwrap();
         db.insert_wal_rows(id, &[row(1, 64)]).unwrap();
-        let last = |path: &Path| {
-            let opened = log::open(&File::open(path).unwrap(), "i").unwrap();
-            let (f, c) = log::commit_ending_at(&File::open(path).unwrap(), opened.end)
-                .unwrap()
-                .map_or((None, None), |(f, c)| (Some(f), Some(c)));
-            (opened.last_kind, f.is_some() && c.unwrap().ops.is_empty())
-        };
-        assert_eq!(last(&path), (Kind::Commit as u8, true), "a marker");
+        let at = log_end(&path);
         let meta = SegmentMeta {
             rows: 1,
             first_ts: 1,
@@ -3079,7 +3144,161 @@ mod tests {
         };
         db.insert_segment(id, "s", 1, &meta, &vec![7u8; 17 << 20])
             .unwrap();
-        assert_eq!(last(&path), (Kind::Index as u8, false), "an index");
+        let f = File::open(&path).unwrap();
+        assert_eq!(after_commit(&f, at), (Kind::Commit as u8, true));
+        let opened = log::open(&f, "i").unwrap();
+        assert_eq!(opened.last_kind, Kind::Index as u8, "the index is last");
+        assert_eq!(
+            opened.newest_index,
+            log_end_of_commit(&f, at) + log::MARKER_LEN
+        );
+    }
+
+    /// The end of the commit at `at` in `f`.
+    fn log_end_of_commit(f: &File, at: u64) -> u64 {
+        let len = f.metadata().unwrap().len();
+        crate::archive::v6::record::read_framed(f, at, len)
+            .unwrap()
+            .expect("the commit")
+            .end()
+    }
+
+    /// FORMAT-v6.md §2.4, §10.4: a carry commit that follows a commit
+    /// with operations comes after that commit's marker. Commit 1 holds a
+    /// small row of `s` and a large row of `t`; a segment of `t` retires
+    /// the large row, so commit 1 holds more dead bytes than the carry
+    /// factor allows, and a carry follows the segment's commit.
+    #[test]
+    fn a_marker_follows_a_commit_a_carry_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.dendro");
+        let mut db = ArchiveMut::create(&path).unwrap();
+        db.set_carry_floor(0);
+        let id = db.insert_source(&seed()).unwrap();
+        let big = WalRow {
+            stream: "t".to_string(),
+            ts: 1,
+            wall_offset: 0,
+            row: vec![9; 4096],
+        };
+        db.insert_wal_rows(id, &[row(1, 8), big]).unwrap();
+        let at = log_end(&path);
+        let meta = SegmentMeta {
+            rows: 1,
+            first_ts: 1,
+            last_ts: 1,
+        };
+        db.insert_segment(id, "t", 1, &meta, &[5u8; 64]).unwrap();
+        let f = File::open(&path).unwrap();
+        assert_eq!(after_commit(&f, at), (Kind::Commit as u8, true));
+        // The carry is the record after the marker, and has its own marker.
+        let carry = log_end_of_commit(&f, at) + log::MARKER_LEN;
+        let len = f.metadata().unwrap().len();
+        let framed = crate::archive::v6::record::read_framed(&f, carry, len)
+            .unwrap()
+            .expect("the carry");
+        assert!(
+            matches!(log::decode(&framed), Ok((log::Decoded::Commit(c), _))
+                if matches!(c.ops.first(), Some(crate::archive::v6::ops::Op::CarryRows { .. }))),
+            "a carry follows the marker"
+        );
+        assert_eq!(after_commit(&f, carry), (Kind::Commit as u8, true));
+    }
+
+    /// A commit whose marker failed, and the store's call that follows it.
+    /// Returns the handle, the commit's offset and the fault hook.
+    fn failed_marker(path: &Path) -> (ArchiveMut, i64, u64, super::super::v6::fault::Faults) {
+        use super::super::v6::fault::{Fault, Faults};
+        let faults = Faults::none();
+        let mut db = ArchiveMut::create_with(path, faults.clone()).unwrap();
+        let id = db.insert_source(&seed()).unwrap();
+        db.insert_wal_rows(id, &[row(1, 64)]).unwrap();
+        let at = log_end(path);
+        // Call 1 is the commit's write, 2 its sync, 3 the marker's write.
+        // The truncate after it succeeds.
+        faults.set(Some(Fault::Fail {
+            at: faults.count() + 3,
+        }));
+        db.insert_wal_rows(id, &[row(2, 64)]).unwrap();
+        faults.set(None);
+        let f = File::open(path).unwrap();
+        assert_eq!(
+            log::open(&f, "m").unwrap().end,
+            log_end_of_commit(&f, at),
+            "the marker was truncated"
+        );
+        (db, id, at, faults)
+    }
+
+    /// FORMAT-v6.md §2.4: after a marker's write fails, the next commit
+    /// writes the marker first.
+    #[test]
+    fn a_commit_after_a_failed_marker_follows_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.dendro");
+        let (mut db, id, at, _faults) = failed_marker(&path);
+        db.insert_wal_rows(id, &[row(3, 64)]).unwrap();
+        let f = File::open(&path).unwrap();
+        assert_eq!(after_commit(&f, at), (Kind::Commit as u8, true));
+        assert_eq!(
+            synced_rows(&Archive::open(&path).unwrap(), id),
+            vec![1, 2, 3]
+        );
+    }
+
+    /// FORMAT-v6.md §2.4, §4.4: after a marker's write fails, the close's
+    /// `Index` comes after the marker.
+    #[test]
+    fn a_close_after_a_failed_marker_follows_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.dendro");
+        let (db, _, at, _faults) = failed_marker(&path);
+        drop(db);
+        let f = File::open(&path).unwrap();
+        assert_eq!(after_commit(&f, at), (Kind::Commit as u8, true));
+        assert_eq!(log::open(&f, "f").unwrap().last_kind, Kind::Closed as u8);
+    }
+
+    /// FORMAT-v6.md §2.4, §10.6: after a marker's write fails, a rebase's
+    /// `Superseded` on the old file comes after the marker.
+    #[test]
+    fn a_rebase_after_a_failed_marker_supersedes_after_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.dendro");
+        let (mut db, _, at, _faults) = failed_marker(&path);
+        let old = File::open(&path).unwrap();
+        db.rebase().unwrap();
+        assert_eq!(after_commit(&old, at), (Kind::Commit as u8, true));
+        assert_eq!(
+            log::open(&old, "old").unwrap().last_kind,
+            Kind::Superseded as u8
+        );
+    }
+
+    /// FORMAT-v6.md §2.4: after a marker's write fails and the retried
+    /// marker fails too, the next commit is refused and writes nothing,
+    /// rather than write its record directly after the commit.
+    #[test]
+    fn a_commit_whose_owed_marker_fails_is_refused() {
+        use super::super::v6::fault::Fault;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.dendro");
+        let (mut db, id, at, faults) = failed_marker(&path);
+        // Call 1 is the retried marker's write.
+        faults.set(Some(Fault::Fail {
+            at: faults.count() + 1,
+        }));
+        db.insert_wal_rows(id, &[row(3, 64)]).unwrap_err();
+        faults.set(None);
+        let f = File::open(&path).unwrap();
+        assert_eq!(log::open(&f, "f").unwrap().end, log_end_of_commit(&f, at));
+        db.insert_wal_rows(id, &[row(4, 64)]).unwrap();
+        let f = File::open(&path).unwrap();
+        assert_eq!(after_commit(&f, at), (Kind::Commit as u8, true));
+        assert_eq!(
+            synced_rows(&Archive::open(&path).unwrap(), id),
+            vec![1, 2, 4]
+        );
     }
 
     /// A rebased archive with one row, at `path`.
