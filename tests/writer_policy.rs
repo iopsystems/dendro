@@ -753,8 +753,8 @@ fn a_segment_that_cannot_exist_is_refused() {
 
 /// The automatic reclaim waits for 1 MiB of punchable whole blocks. Two
 /// retention passes retire separate segments; the second reaches exactly
-/// 1 MiB and writes one Index. Counting the appended records also checks that the first pass
-/// did not just write an Index without returning blocks.
+/// 1 MiB and writes one Index. Counting the appended records also checks
+/// that the first pass did not just write an Index without returning blocks.
 #[test]
 fn retention_waits_for_a_mib_before_writing_an_index() {
     use std::io::{Read, Seek, SeekFrom};

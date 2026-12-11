@@ -1,0 +1,24 @@
+diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
+index 6f37d26..4ff1271 100644
+--- a/src/archive/v6/writer.rs
++++ b/src/archive/v6/writer.rs
+@@ -1431,6 +1431,9 @@ impl LogWriter {
+         self.marker_due = false;
+         // Synced with the record (or, without `durable`, never to be).
+         self.since_sync.clear();
++        if std::env::var_os("DENDRO_MEASURE_INDEX").is_some() {
++            eprintln!("MEASURE_RECORD {} {}", record[4], record.len());
++        }
+         self.end += record.len() as u64;
+         self.next_number += 1;
+         Ok(())
+@@ -1913,6 +1916,9 @@ impl LogWriter {
+         // counts every record after the newest index, markers included,
+         // which brings only the first index after it forward.
+         self.since_index_bytes += record.len() as u64;
++        if std::env::var_os("DENDRO_MEASURE_INDEX").is_some() {
++            eprintln!("MEASURE_RECORD {} {}", record[4], record.len());
++        }
+         self.end += record.len() as u64;
+         self.next_number += 1;
+         self.marker_due = false;
