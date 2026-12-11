@@ -1080,9 +1080,10 @@ filesystem gives in program order without any sync, not on durability.
     last commit at open (§5.4 step 2) and the simulation's finding 7,
     which are about failed syncs; and Choice 14, since a writer open of a
     ring that did not end with `Closed` is refused (a new
-    `Error::RingNotClosed`; readers still open it). The tick latency of
-    `fdatasync` per commit is gone (Gate 2's W1 measured v6 tick medians of
-    9.4 to 10.7 ms on ext4 and xfs, most of it the sync).
+    `Error::RingNotClosed`; readers still open it). The `fdatasync` per
+    commit leaves the tick path; it is part of Gate 2's W1 v6 tick medians
+    of 9.4 to 10.7 ms on ext4 and xfs, and I have not measured how large a
+    part.
   - What B keeps: the seeded checks, the header written before the new
     generation's records, `prev_end`, the probes of refresh, the blob read
     before the header read, the forced seals of §4.1 step 3 (they protect
@@ -1138,15 +1139,23 @@ Recommendation: A. Evidence: proposal item 8; `snapshot_into` (FORMAT-v6
    a kill between §4.2's two syncs, or a failed `Index` sync), or the
    `Index` is damaged. The writer writes nothing after the `Index` before
    the `Index`'s sync returns, so the open searches the rest of the slot
-   for an 8-aligned record that checks under the slot. If it finds
-   one, the `Index` is damaged and the open fails with `Corrupt`, as a
-   linear open reports an undecodable newest index (FORMAT-v6 §4.2 step 3);
-   the search costs a read of one slot, in this case only. If it finds
-   none, the slot is a change in progress, and the base slot is the slot
-   its `prev_seq` names, whose log ends at its `prev_end`. That slot's
-   `Index` must check; otherwise `Corrupt`.
+   for an 8-aligned record that checks under the slot. If it finds one,
+   it reads the `Index` again: the writer may have finished writing it,
+   synced it and appended records while the search ran. If the `Index`
+   now checks, restart at step 2. If it still does not, the `Index` is
+   damaged and the open fails with `Corrupt`, as a linear open reports an
+   undecodable newest index (FORMAT-v6 §4.2 step 3). The search costs a
+   read of one slot, in this case only. If it finds none, the slot is a
+   change in progress, and the base slot is the slot its `prev_seq`
+   names, whose log ends at its `prev_end`. That slot's `Index` must
+   check; otherwise `Corrupt`.
 4. Read the base slot's `Index` and its log (§2.4), and the metas of the
-   records `LiveRecords` names, as FORMAT-v6 §4.2 step 5 does.
+   records `LiveRecords` names, as FORMAT-v6 §4.2 step 5 does. Those
+   records can be in any retained slot, whose headers step 2 read before
+   the writer may have reused one. When a live record's meta does not
+   check, read its slot's header again: if the header's `seq` or `nonce`
+   changed, or it no longer checks, restart at step 2; otherwise the
+   record is damaged and the open fails with `Corrupt`.
 5. Check the `Slots` section against the headers read in step 2. A listed
    slot whose header holds the listed `seq` is retained. The position of a
    change in progress loses the items the section lists there, and must be
@@ -1173,24 +1182,39 @@ holds the retained slots' positions and `seq`s from the `Slots` section.
 
 `refresh`:
 
-1. Read the view's slot header. If its `seq` changed, the slot was reused
-   under the view: open again (§6.1).
+1. Read the view's slot header. If its `seq` or `nonce` changed, the slot
+   was reused under the view; if it does not check, a reuse of it is being
+   written. In both cases open again (§6.1).
 2. Read forward from the view's last record in its slot, as FORMAT-v6
    §12.1 does, comparing the last record's tail as it does.
-3. If nothing new is found, read the slot headers at the positions the
-   writer can move to next (§4.1): the view's change in progress if it has
-   one, the lowest-`seq` retained slot, and the growth position. If one
-   holds a `seq` above the view's and its `Index` checks, open again
-   (§6.1). A header with a higher `seq` whose `Index` does not check yet is
-   a change in progress: keep the view, and probe that position on the next
-   refresh too. A header that does not check is a write in progress: keep
-   the view.
+3. On every refresh, whether or not step 2 found records, read the slot
+   headers at the positions the writer can move to next (§4.1): the view's
+   change in progress if it has one, the lowest-`seq` retained slot, and
+   the growth position. These reads come after step 2's.
+4. If a probed header that checks has a `seq` above the view's and names
+   the view's slot as `prev_seq`, the writer has left the view's slot and
+   its log ends at that header's `prev_end`: drop the records step 2 found
+   past it. They are commits the writer did not count as durable (a
+   failed sync, §5.3) or markers, and no later state holds them.
+5. Present the records that remain. Then, if a probed header with a
+   higher `seq` has an `Index` that checks, open again (§6.1). A header
+   with a higher `seq` whose `Index` does not check yet is a change in
+   progress: keep the view, and probe that position on the next refresh
+   too. A header that does not check is a write in progress: keep the
+   view.
+
+A plain view can still present a commit whose sync has not returned, and
+that sync can fail after the refresh. That is a linear file's behavior too
+(FORMAT-v6 §12.1); the synced view of §2.5 is for a caller that must not
+see one. What step 4 adds is that once the writer has written the header
+that excludes a commit, no refresh presents it, because the probes are
+read after the forward read.
 
 The writer moves to one of these positions from the view's base, and each
 later move starts from a slot newer than the view, which itself is reused
 only after the view's slot (reuse goes in `seq` order, and step 1 sees
 that). So a reader that has missed any number of moves finds the first at
-one of the probed positions. Each refresh of an idle ring costs four small
+one of the probed positions. Each refresh costs at least four small
 reads: the view's header, the tail, and two or three candidate headers.
 
 `ArchivePublisher`'s synced view uses §2.5's test.
@@ -1198,8 +1222,7 @@ reads: the view's header, the tail, and two or three candidate headers.
 **Choice 16 (open): how refresh finds the writer's next slot.**
 
 - A. Probe the candidate positions (step 3 above).
-  - For: four or five small reads per idle refresh, whatever the ring's
-    size.
+  - For: four or five small reads per refresh, whatever the ring's size.
   - Against: depends on §4.1 keeping the next slot one of three positions;
     Choice 12 B or Choice 4 C would break it.
 - B. Read every slot header at each refresh that finds no new record.
@@ -1392,12 +1415,22 @@ returned success to its caller.
   (no rebase), so a reader on a ring never moves files; the device and
   inode comparison of FORMAT-v6 §12.1 still reports a file replaced by
   something else.
-- **The simulation's findings 3, 4 and 6 and the model's findings 1 to 4
-  and 6**, each a `Corrupt` from a reader racing a punch, an index written
-  into the zeros, or a length that returns: a ring has no punch, no zeros
-  ahead of the log and no length rule, so none of their mechanisms exists.
-  Finding 5 (a create whose directory sync failed) is about create and
-  applies to a ring unchanged.
+- **The simulation's findings 2, 4 and 6 and the model's findings 1 to 4
+  and 6**, each a `Corrupt` or a stale view from a reader racing a punch,
+  an index written into the zeros, a truncate, or a length that returns:
+  a ring has no punch, no zeros ahead of its log once it is full, no
+  truncate and no length rule, so none of their mechanisms exists.
+- **The simulation's finding 3**, an open whose forward read meets an
+  `Index` the writer appended after the open's search: no punch or zeros
+  is involved, and the ring has the same race in two places. A reader can
+  search a slot whose `Index` is being written while the writer finishes
+  it and appends records; §6.1 step 3 reads the `Index` again before it
+  reports `Corrupt`, and restarts if it now checks. A forward read can
+  also meet the `Index` a clean close writes before `Closed`; §2.4 accepts
+  a later `Index` in a slot. A ring writes no `Index` part way through a
+  slot otherwise (§3.3).
+- **The simulation's finding 5** (a create whose directory sync failed) is
+  about create and applies to a ring unchanged.
 
 ## 10. Linear mode
 
