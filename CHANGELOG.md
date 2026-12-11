@@ -86,6 +86,15 @@ prerelease, but does not publish to crates.io.
 
 ### Fixed
 
+- On a version 6 file, when a commit failed and the writer's truncate of
+  its bytes failed too, the threaded `Writer`'s periodic sync could sync
+  those bytes, so after a power loss the file could hold a commit whose
+  call had returned `Err`. The sync now retries the truncate first. Any
+  call that would write a commit but has no operation to write (a
+  `transaction` whose closure issues no operation, `insert_wal_rows` with
+  no rows, a retention or prune with nothing to remove) also retries it
+  and returns its error instead of `Ok`. With nothing owed, these calls
+  write and sync nothing. Affects 0.9.0-alpha.1 and 0.9.0-alpha.2.
 - A reader of a version 6 file (`Archive::open`, or a refresh of an open
   `Archive`) could panic with "chain[0] is an index record" while a writer
   wrote the file and the sync of the writer's `Index` record failed. The

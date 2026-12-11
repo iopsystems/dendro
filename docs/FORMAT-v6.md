@@ -276,7 +276,8 @@ The test is what a reader can check, and it can take a commit whose sync
 did not return success:
 - A commit's sync fails (`EIO`) and the truncate that would remove it
   fails too. The writer reports the commit as failed and retries the
-  truncate before its next append. If it is killed first, or its close
+  truncate before its next append, its next periodic sync check, and any
+  write call that has no operation to commit. If it is killed first, or its close
   fails because the retried truncate fails again, the next writer to open
   the file syncs it, finds the commit is the last
   record, and writes its marker. The commit is then durable and ships to
@@ -971,6 +972,12 @@ does not order writes. v6 states what it delivers:
   `F_FULLFSYNC` (at most `DURABLE_INTERVAL` of commits), and never holds a
   later record without an earlier one, because `F_BARRIERFSYNC` orders the
   drive's writes. §2.4's final-record rule depends on that ordering.
+  While a failed commit's truncate keeps failing (§2.4), the periodic
+  check runs no `F_FULLFSYNC`, since that sync would make the failed
+  commit durable. No later commit succeeds in that time, because each
+  append retries the truncate first. The commits written before the
+  failed one stay exposed to a power loss until the truncate succeeds and
+  a full sync runs.
 
 The reason not to use `F_FULLFSYNC` per commit: in the container entry's
 probe (`journal/2026-11-18-single-file-log-container.md`, section

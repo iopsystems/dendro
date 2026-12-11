@@ -238,6 +238,15 @@ impl ArchiveMut {
         }
     }
 
+    /// Make the next [`sync_if_due`](Self::sync_if_due) run its full sync.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn make_full_sync_due(&mut self) {
+        if let State::Writer(w) = &mut *self.db.state.borrow_mut() {
+            w.make_full_sync_due();
+        }
+    }
+
     /// How many `Commit` records this handle has written.
     #[cfg(any(test, feature = "test-support"))]
     pub fn commits(&self) -> u64 {
@@ -246,14 +255,19 @@ impl ArchiveMut {
 
     /// Write `ops` as one `Commit` record (FORMAT-v6.md §3): checked against
     /// the catalog first, so a refused operation writes nothing.
+    ///
+    /// An empty `ops` writes no record (an empty `Commit` is a sync marker,
+    /// FORMAT-v6.md §2.4). It retries the truncate of an earlier failed
+    /// write's bytes when that is owed and returns its error, and
+    /// otherwise writes nothing and returns `Ok`.
     pub(crate) fn commit_ops<B: AsRef<[u8]>>(&mut self, ops: &[Op<B>]) -> Result<()> {
-        if ops.is_empty() {
-            return Ok(());
-        }
         let mut state = self.db.state.borrow_mut();
         let State::Writer(w) = &mut *state else {
             unreachable!("an ArchiveMut holds a writer");
         };
+        if ops.is_empty() {
+            return w.settle();
+        }
         w.commit(ops).map_err(|e| match e {
             Error::Message(m) => Error::Message(format!("{}: {m}", self.db.what)),
             other => other,
@@ -276,7 +290,11 @@ impl ArchiveMut {
     /// Run `f` as one commit: every write the closure issues is checked
     /// against the catalog as it is issued, and written as one `Commit`
     /// record when `f` returns `Ok`. Nothing is written when `f` returns
-    /// `Err` or an operation is refused.
+    /// `Err` or an operation is refused. When `f` issues no operation, no
+    /// record is written. If an earlier write failed (a commit, or the sync
+    /// marker or index written after one) and its bytes could not be
+    /// removed from the file, the call tries again and returns that error,
+    /// discarding `f`'s result.
     pub fn transaction<T>(&mut self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let tx = Transaction::new(&self.db);
         let out = f(&tx)?;
@@ -454,7 +472,9 @@ impl ArchiveMut {
     /// Retire the live rows (FORMAT.md §3.3) of `source_id`'s streams that
     /// `discard` accepts, keeping their segments, caller rows and the
     /// source's clock offsets. Returns the number of rows retired. One
-    /// commit, or none when `discard` accepts no stream.
+    /// commit, or none when `discard` accepts no stream. With no commit to
+    /// write, it still retries the truncate of an earlier failed write's
+    /// bytes and returns that error.
     ///
     /// Each stream's newest row is recorded as its bound first (FORMAT.md
     /// §3.7), so a writer on this file drops a later row at or below it.
@@ -470,6 +490,7 @@ impl ArchiveMut {
             .filter(|s| discard(s))
             .collect();
         if streams.is_empty() {
+            self.commit_ops::<&[u8]>(&[])?;
             return Ok(0);
         }
         self.transaction(|tx| {

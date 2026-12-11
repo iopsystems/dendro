@@ -1417,6 +1417,21 @@ impl LogWriter {
         Ok(())
     }
 
+    /// Truncate the bytes of a failed write (a commit, or the sync marker,
+    /// index or carry after one) when that truncate is owed (`torn_tail`;
+    /// the truncate syncs), and write nothing else. Returns the truncate's
+    /// error; with nothing owed it does nothing. This is what an empty
+    /// commit does: it must not report success while a failed commit's
+    /// bytes could still become durable, and it must not
+    /// write a `Commit` record, which with no operations is a sync marker
+    /// (§2.4).
+    pub(crate) fn settle(&mut self) -> Result<()> {
+        if self.torn_tail {
+            return self.truncate_tail();
+        }
+        Ok(())
+    }
+
     /// Write one commit (§3): check every operation against the catalog,
     /// append the record, sync, and only then apply it. A refused
     /// operation writes nothing. May then append an index (§4.3).
@@ -1851,10 +1866,17 @@ impl LogWriter {
     /// [`DURABLE_INTERVAL`] has passed (§7). The writer has no thread of its
     /// own; whatever drives it calls this at least that often.
     ///
-    /// First, a sync marker whose write failed after a commit is written
-    /// again (§2.4), so an idle writer's last commit becomes shippable at
-    /// the next check rather than at its next commit.
+    /// First, if a failed write's bytes are still past the end of the log,
+    /// they are truncated (§2.4), so the sync does not make them durable.
+    /// If that truncate fails, its error is returned and the marker and the
+    /// full sync do not run; while it keeps failing, no full sync runs
+    /// (§7). Then a sync marker whose write failed after a commit is
+    /// written again (§2.4), so an idle writer's last commit becomes
+    /// shippable at the next check rather than at its next commit.
     pub(crate) fn sync_if_due(&mut self) -> Result<()> {
+        if self.torn_tail {
+            self.truncate_tail()?;
+        }
         if self.sync_markers && self.marker_due {
             self.mark_synced();
         }
@@ -1870,6 +1892,13 @@ impl LogWriter {
         }
         self.stats_if_due();
         Ok(())
+    }
+
+    /// Make the next [`sync_if_due`](Self::sync_if_due) run its full sync.
+    #[cfg(test)]
+    pub(crate) fn make_full_sync_due(&mut self) {
+        self.last_full_sync = None;
+        self.unsynced = true;
     }
 
     /// Append an `Index` record of the catalog as of the last record (§4.1).
