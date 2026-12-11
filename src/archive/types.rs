@@ -476,9 +476,9 @@ pub struct SpaceStats {
     /// reported as holes at the open in ranges that hold no record the
     /// catalog names, plus what this handle punched.
     pub punched_bytes: u64,
-    /// Bytes of whole filesystem blocks inside runs of records that are
-    /// dead or awaiting an index, not yet punched: what the punch after the
-    /// next index frees.
+    /// Bytes of whole filesystem blocks inside runs of dead or awaiting
+    /// bytes (records dead or awaiting an index, and lost sync markers), not
+    /// yet punched: what the punch after the next index frees.
     pub punchable_bytes: u64,
     /// Zero when the most recent record is an index whose punch has run;
     /// otherwise how much the most recent record raised `punchable_bytes`.
