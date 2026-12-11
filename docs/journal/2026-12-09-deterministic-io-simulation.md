@@ -270,10 +270,16 @@ before 2e3d625 do not reproduce at 5632347 and are not cited.
    library's calls changed since 5632347); of out-of-order seeds 0..3000,
    this finding's message is given by adversarial 823, ext4 2269 and xfs
    823 and 2269 (the record at offset 496, sector offset 496, for 823; at
-   7785920, sector offset 448, for 2269; not traced further). With the fix all four pass, and so do 563 and 2840. With
-   the open's rule removed and the refresh's kept, ext4 and xfs 2269 fail
-   again with this finding; 823 passes, because the refresh's extra reads
-   change its schedule.
+   7785920, sector offset 448, for 2269). With the fix all four pass, and
+   so do 563 and 2840, but the fix adds file calls, which changes each
+   seed's schedule. In ext4 and xfs 2269 the open applies the rule (at
+   7785920); in 823 it never does, so 823's pass is not evidence for the
+   fix. With the open's rule removed, ext4 and xfs 2269 fail again with
+   this finding. Of out-of-order seeds 0..3000 with the fix, no seed fails
+   with this finding's message ("the file a dead writer left does not
+   open"); 15, 13 and 14 seeds (adversarial, ext4, xfs) fail with the other
+   findings' messages (findings 3 and 4 and invariant 1's missing file),
+   against 17, 19 and 20 at 80a145d. These counts are at 8e17c95.
 2. **A plain refresh can stop at a punched record after its view.**
    `append_forward` (`src/archive/store/mod.rs:911`) frames records after
    the view's end; when a punch removed a record there and some records were
