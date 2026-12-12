@@ -554,6 +554,37 @@ appended; I6 punched with I8 appended), switching between them at given
 calls. Switching at the open's calls 8, 8 and 24 gives the `Corrupt`. It
 needs a reader whose open spans the writing of two Indexes. Not fixed.
 
+### 8. Restarts on a record replaced at an unchanged length count as an unchanged file (zeros design; pre-zeros not yet run)
+
+Trace: `spec/tla/traces/zeros-replaced-at-one-length-corrupt.txt` (48
+states). Config `zeros_faults` on the model with both model errors
+fixed: 29,910,312 distinct states, 2 h 17 min, 2 workers, on a heavily
+loaded machine.
+
+1. The writer appends at offset X, and the sync fails. It truncates the
+   record and writes a different record at X with the same number. Its
+   sync fails too, and the writer writes a third record there.
+2. Two consecutive attempts of one open each read a length of 6 cells. In
+   each, the walk frames the record at X. Before `build` reads it again,
+   the writer replaces it. Each attempt restarts with length 6 and
+   candidate X, and names no damaged record (80a145d).
+3. `open_counting` has now restarted more than `RESTARTS` times, and the
+   last two attempts are equal and not changed. It reports `Corrupt`:
+   "the newest index, or a record between it and the last record (at
+   ...), does not check".
+
+`build`'s own comment says a re-read that differs means the writer
+changed the bytes. Still, the restart is counted as one that an unchanged
+file would repeat. Reproduced in Rust at 48b7584. A test switches between
+two images: the log with commit P at X, and with a longer commit R
+at X, same number, both padded with zeros to one length. The switches
+fall at calls c, c + d, c + 2d and c + 3d of one open. 144 of 1,800 (c, d)
+pairs give the `Corrupt` above, for example (13, 32). Candidate fix, not
+made: `build` returns a changed attempt instead of a restart when a
+re-read differs, so the restart limit gives `Evicted`. It needs at least
+two failed syncs at one offset, and records that end at the length an
+earlier attempt read. Not fixed.
+
 ## Mutation runs
 
 Each mutation removes one mechanism and must give a counterexample. The
