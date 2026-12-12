@@ -1106,17 +1106,17 @@ fn attempt<R: ReadAt + ?Sized>(
         // A restart on a record that does not check counts towards open's
         // repeated-damaged-record rule only when the file's length did not
         // change during the attempt (§4.2, "Restarts"). A writer punches a
-        // record only after it wrote a newer index and then moved the
-        // length: past every length it has had, or, at a writer's open,
-        // down by its truncate of the tail (§8.1, §10.1). When the attempt
-        // read `len`, the newest index ending at or before `len`, the
-        // records after it up to `len` and the records its `LiveRecords`
-        // lists were not punched: punching any of them needs a newer index
-        // and then a length other than `len`. So a record this attempt found
-        // punched was punched after `len` was read, after a move of the
-        // length that a read now sees, however many indexes the writer
-        // wrote and punched during the open. A length that returned to
-        // `len` (§4.2's residual cases) defeats this, as it does step 6.
+        // record only after a newer index is in the file and the writer has
+        // then moved the length: past every length it has had, or, at a
+        // writer's open, down by its truncate of the tail (§8.1, §10.1). When
+        // the attempt read `len`, the newest index ending at or before `len`,
+        // the records after it up to `len` and the records its `LiveRecords`
+        // lists were not punched: punching any of them needs a newer index and
+        // then a length other than `len`. So a record this attempt found
+        // punched was punched after `len` was read, after a move of the length
+        // that a read now sees, however many indexes the writer wrote and
+        // punched during the open. A length that returned to `len` (§4.2's
+        // residual cases) defeats this, as it does step 6.
         Err(
             restart @ Attempt::Restart {
                 damaged: Some(_), ..

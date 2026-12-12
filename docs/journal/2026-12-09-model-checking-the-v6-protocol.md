@@ -640,20 +640,20 @@ repeated-damaged-record rule never counts it and the restart limit gives
 argument above.
 
 Why it holds for any number of Indexes punched during one open: the
-writer punches a record only after it has written a newer Index and then
-moved the length past every length it has had (§10.1; an Index's
-`extend_past` is forced and sets `punch_held` first), or, at a writer's
-open, after its truncate of the tail moved the length down
+writer punches a record only after a newer Index is in the file and the
+writer has then moved the length past every length it has had (§10.1; an
+Index's `extend_past` is forced and sets `punch_held` first), or, at a
+writer's open, after its truncate of the tail moved the length down
 (writer.rs, `punch_held = w.extends_ahead() && !truncated`). Say an
-attempt read
-length L. At that instant the newest Index ending at or before L, the
-records after it up to L, and the records its `LiveRecords` lists were
-not punched, because punching any of them needs a newer Index and then a
-length other than L. So a record the attempt finds punched was punched after
-it read L, after a length move that its second read sees. Each attempt is
-judged on its own length, so the count of Indexes written and punched
-during the open does not enter. The argument fails only when the length
-returns to L, which is finding 4, and step 6 fails there in the same way.
+attempt read length L. At that instant the newest Index ending at or
+before L, the records after it up to L, and the records its
+`LiveRecords` lists were not punched, because punching any of them needs
+a newer Index and then a length other than L. So a record the attempt
+finds punched was punched after it read L, after a length move that its
+second read sees. Each attempt is judged on its own length, so the count
+of Indexes written and punched during the open does not enter. The
+argument fails only when the length returns to L, which is finding 4,
+and step 6 fails there in the same way.
 
 This is the second option the finding's follow-up named (read the length
 again), applied at the restart rather than when the walk meets a punched
