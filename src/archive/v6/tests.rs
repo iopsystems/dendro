@@ -2621,6 +2621,134 @@ fn a_damaged_live_record_in_a_file_growing_during_each_attempt_is_corrupt() {
     assert_eq!(counts.restarts, 2);
 }
 
+// The same, with the damage in the record's `body_len` and the zeros a
+// writer keeps ahead of its log after the last record. The length the
+// damaged head gives reaches those zeros; the check for a punched record
+// reads only up to the newest index, so the record still reads as damaged
+// in place and the open reports `Corrupt`.
+#[test]
+fn a_damaged_length_field_in_a_file_growing_during_each_attempt_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1]),
+    ])
+    .unwrap();
+    let live_at = w.catalog().live_records().into_iter().next().unwrap();
+    w.write_index().unwrap();
+    let mut ends = Vec::new();
+    for ts in 2..9 {
+        w.commit(&[rows(1, 1, &[ts])]).unwrap();
+        ends.push(w.end());
+    }
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    // The high byte of `body_len`, the head's last field.
+    bytes[(live_at + HEAD_LEN - 1) as usize] ^= 0x01;
+    bytes.resize(bytes.len() + 8192, 0);
+    let mut lens = vec![ends[0]];
+    lens.extend(ends.windows(2).flat_map(|p| [p[0], p[1] + 8192]));
+    let r = ScriptedLengths {
+        bytes: &bytes,
+        lens,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "growing");
+    match res {
+        Err(Error::Corrupt { detail, .. }) => {
+            assert!(detail.contains(&format!("offset {live_at}")), "{detail}")
+        }
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    assert_eq!(counts.restarts, 2);
+}
+
+// §4.2 "Restarts", §10.3: every record a punch of whole blocks zeroed
+// part of reads as one a punch could have left, for each run of
+// consecutive records a punch could free and blocks of 512 and 4096
+// bytes, including punches that start or end inside a record's head. A
+// record damaged in place, in its meta or in its length, does not, even
+// with zeros after the log.
+#[test]
+fn a_record_a_punch_zeroed_part_of_reads_as_punched_and_a_damaged_one_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    let mut spans = Vec::new();
+    let mut start = w.end();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    spans.push((start, w.end()));
+    for i in 0..40i64 {
+        start = w.end();
+        let n = 1 + (i * 37 % 61);
+        let ts: Vec<i64> = (0..n).map(|t| i * 100 + t + 1).collect();
+        w.commit(&[rows(1, 1, &ts)]).unwrap();
+        spans.push((start, w.end()));
+    }
+    drop(w);
+    let bytes = std::fs::read(&path).unwrap();
+    let len = bytes.len() as u64;
+    let (mut ends_in_head, mut starts_in_head, mut cases) = (0, 0, 0);
+    for bs in [512u64, 4096] {
+        for i in 0..spans.len() {
+            for j in i..spans.len() {
+                let (p, q) = (spans[i].0.div_ceil(bs) * bs, spans[j].1 / bs * bs);
+                if p >= q {
+                    continue;
+                }
+                let mut image = bytes.clone();
+                image[p as usize..q as usize].fill(0);
+                for &(at, end) in &spans[i..=j] {
+                    if q <= at || end <= p {
+                        continue;
+                    }
+                    cases += 1;
+                    ends_in_head += usize::from(at < q && q < at + HEAD_LEN);
+                    starts_in_head += usize::from(at < p && p < at + HEAD_LEN);
+                    assert!(
+                        log::may_be_punched_at(&image[..], at, end, len).unwrap(),
+                        "block {bs}, punch {p}..{q}, record {at}..{end}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        ends_in_head > 0 && starts_in_head > 0,
+        "{ends_in_head} {starts_in_head}"
+    );
+    assert!(cases > 1000, "{cases}");
+    // Damaged in place, with 8 KiB of zeros after the log.
+    let mut padded = bytes.clone();
+    padded.resize(bytes.len() + 8192, 0);
+    let now = padded.len() as u64;
+    for &(at, end) in &spans {
+        for flip in [at + HEAD_LEN, at + HEAD_LEN - 1] {
+            let mut image = padded.clone();
+            image[flip as usize] ^= 0x01;
+            assert!(
+                !log::may_be_punched_at(&image[..], at, end, now).unwrap(),
+                "record {at}..{end}, byte {flip}"
+            );
+        }
+    }
+}
+
 /// §10.6: the check just before the rename. Another file renamed over the
 /// path after the rebase's copy started is not replaced: `finish_rebase`
 /// refuses, and the file at the path is the one renamed there.

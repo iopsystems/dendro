@@ -174,8 +174,11 @@ prerelease, but does not publish to crates.io.
   punched one: its head is all zeros, or a 512-byte-aligned block of it is
   all zeros. A damaged record of that kind, in a file whose length changes
   during every read of the log, now gives `Evicted` until the writer stops
-  or no longer needs the record; other damage, such as a flipped bit, still
-  gives `Corrupt`. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
+  or no longer needs the record; this includes a record whose damaged
+  length reaches a punched range before the next record the reader needs.
+  Damage that leaves no all-zero block, such as a flipped bit in a record
+  without long runs of zeros, still gives `Corrupt`. 0.9.0-alpha.1 and
+  0.9.0-alpha.2 have it.
 - Opening a damaged version 6 file whose record head gives a body length
   within 8 bytes of `u64::MAX` panicked with an arithmetic overflow in a
   build with overflow checks, such as a debug build, in

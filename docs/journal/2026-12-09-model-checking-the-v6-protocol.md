@@ -634,8 +634,10 @@ needs a reader whose open spans the writing of two Indexes. Not fixed.
 Status, 2026-12-12: fixed by the change that adds the test below.
 `attempt` (`src/archive/v6/log.rs`) reads the file's length again when it
 restarts naming a record that does not check. If the length moved and the
-record reads as one a punch could have left (`may_be_punched`: its head is
-all zeros, or a 512-byte-aligned block overlapping it is all zeros), the
+record reads as one a punch could have left (`may_be_punched`: the
+512-byte-aligned block holding its first byte, its head, or a
+512-byte-aligned block overlapping its extent reads all zeros, the extent
+cut at the next record the attempt needs), the
 attempt returns `Attempt::Changed` and names no record, so the
 repeated-damaged-record rule never counts it and the restart limit gives
 `Evicted`. FORMAT-v6.md §4.2, "Restarts", states the rule and replaces the
@@ -648,11 +650,20 @@ where the code before the fix gave `Corrupt` after two; the rule exists to
 report that file as `Corrupt`. §10.3 punches whole blocks of the
 filesystem's block size, which `sys::block_size_os` takes from `statvfs`
 only when it is a power of two in [512, 1 MiB] (4096 otherwise; the
-simulator uses 4096). So a punched record has a head of zeros or overlaps
-an all-zero 512-byte-aligned block. Records start on 8-byte boundaries, so
-a punch starting inside a record's 40-byte head keeps its `sync` and zeros
-whole 8-byte fields, and `body_len` is either intact or zero; the extent
-the head gives then still reaches the zeroed block. The writer writes
+simulator uses 4096). So a byte of a record that a punch zeroed lies in an
+all-zero 512-byte-aligned block. Records start on 8-byte boundaries. A
+punch ending inside a record's 40-byte head zeros its `sync`, so the head
+does not decode; the block holding the head's first byte is then all
+zeros, and the check reads it first. A punch starting inside the head
+keeps its `sync` and zeros whole 8-byte fields, and `body_len` is either
+intact or zero; the extent the head gives then still reaches the zeroed
+block. A whole dead record X followed in the same block by a live record
+gives the first shape: the punch of X's run ends at the block boundary
+inside X's head. The extent is cut at the offset of the next record the
+attempt needs (`Damaged::before`: the newest index, or the later record of
+the log). Without the cut, a flipped bit in a live record's `body_len`
+gave an extent reaching the zeros a writer keeps after its log, and the
+open gave `Evicted`. The writer writes
 zeros in two other places, the zeros ahead of the log and the zero
 fallback of `truncate_tail` after a failed append on a full volume. Both
 write only past the writer's log end, so a record they zero was never
@@ -691,12 +702,15 @@ already names no record since 80a145d. A capped open (finding 3) reads
 its cap on both reads when the file is at least the cap long
 (`Capped::len_now` is the smaller of the file's length and the cap), so
 for it the length then never changes and nothing differs from before. The
-cost is on damaged files: a damaged record whose head reads all zeros or
-that contains a whole all-zero 512-byte-aligned block, in a file whose
-length changes during every attempt, gives `Evicted` until the writer
-stops or no longer needs the record, where the rule gave `Corrupt` once
-two attempts had each seen an unchanged length. A record damaged in
-other ways, such as by a flipped bit, still gives `Corrupt`.
+cost is on damaged files: a damaged record that reads as punched, in a
+file whose length changes during every attempt, gives `Evicted` until the
+writer stops or no longer needs the record, where the rule gave `Corrupt`
+once two attempts had each seen an unchanged length. That covers damage
+that zeroed a head or a whole aligned block, a commit whose rows already
+hold 512 aligned zero bytes, and a damaged length field whose extent
+reaches a punched run before the next record the attempt needs. Damage
+that leaves no all-zero block, such as a flipped bit in a meta or body
+without long runs of zeros, still gives `Corrupt`.
 
 The test `restarts_after_two_newest_indexes_punched_under_one_open_are_changed_attempts`
 (`src/archive/v6/tests.rs`) feeds an open the four images above and
@@ -714,6 +728,19 @@ does not change during an attempt. The test
 scripts the next record's end as the second read, so the append lands
 during each attempt, and expects `Corrupt` after two restarts; making
 `may_be_punched` always return `true` makes it give `Evicted`.
+`a_damaged_length_field_in_a_file_growing_during_each_attempt_is_corrupt`
+does the same with the high byte of `body_len` flipped and 8 KiB of zeros
+after the log; removing the cut at `Damaged::before` makes it give
+`Evicted`.
+`a_record_a_punch_zeroed_part_of_reads_as_punched_and_a_damaged_one_does_not`
+calls `may_be_punched` directly on a file of 41 commits of varied size.
+For blocks of 512 and 4096 bytes and every run of consecutive records, it
+zeros the run's whole blocks, as §10.3 does, and checks every record the
+punch reached reads as punched. The cases include punches that start and
+that end inside a head. It then flips a byte of each record's meta and of
+its `body_len`, with zeros after the log, and checks none reads as
+punched. Removing the check of the first byte's block, or the block scan,
+fails it; so does removing the cut.
 
 0.9.0-alpha.1 and alpha.2 have the bug. I ran the same four images and
 the same 11,480 triples against the v0.9.0-alpha.2 source: 2,573 give the
