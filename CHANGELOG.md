@@ -161,6 +161,14 @@ prerelease, but does not publish to crates.io.
   failed twice in a row and each was replaced by a longer record. The
   reader now reads the log again without counting the replaced record as
   damaged. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
+- A reader's open of a version 6 file (`Archive::open`, or a refresh of an
+  open `Archive`) could fail with `Corrupt` ("the record at offset N ...
+  does not check"), which is not retryable, from a file that was not
+  damaged. It needed a writer whose sync failed at least twice in a row at
+  one offset, and an open whose last two attempts read the same file length
+  and each read the record at that offset before and after the writer
+  replaced it. Such an open now ends with `Evicted`, which the caller can
+  retry. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
 - Opening a damaged version 6 file whose record head gives a body length
   within 8 bytes of `u64::MAX` panicked with an arithmetic overflow in a
   build with overflow checks, such as a debug build, in

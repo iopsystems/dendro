@@ -4848,3 +4848,84 @@ fn an_open_restarts_twice_on_one_punched_record_when_the_first_was_a_reread() {
     }
     assert!(twice > 0, "no pair of switch points restarted twice");
 }
+
+// §4.2, "Restarts": a writer's append of commit P at X fails its sync; it
+// truncates P and writes a longer commit R at X with P's number. R's sync
+// fails too, and it writes P's bytes there again, and so on. Two
+// consecutive attempts of one open read the same length, and in each the
+// walk frames the record at X and `build` reads a different record there.
+// Neither attempt meets a damaged record: the file changed under each one.
+// The images switch at calls c, c + d, c + 2d and c + 3d, so the last two
+// attempts can read one length and one candidate. Each open returns P's
+// log, R's log, the log ending before X (the file between the truncate and
+// the next append), or `Evicted`; none returns `Corrupt`.
+//
+// Mutation checked by hand: `build` returning a restart with no damaged
+// record when a re-read differs (the code before this test) fails it with
+// `Corrupt` on 78 of the 1,800 pairs with P first, among them (19, 30).
+#[test]
+fn restarts_on_a_record_replaced_at_one_length_are_changed_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bytes, a) = commit_a(&archive_path(&dir));
+    let p = rows_commit(a.head.number + 1, a.head.index_offset, &[2]);
+    let r = rows_commit(
+        a.head.number + 1,
+        a.head.index_offset,
+        &[2, 3, 4, 5, 6, 7, 8],
+    );
+    assert!(r.len() > p.len());
+    let len = bytes.len() + r.len() + 4096;
+    let image = |rec: &[u8]| {
+        let mut i = bytes.clone();
+        i.extend(rec);
+        i.resize(len, 0);
+        i
+    };
+    let (with_p, with_r) = (image(&p), image(&r));
+    // Between P and R the writer truncated the file back to X, so the
+    // log ending at A existed too.
+    let logs = [
+        open(&with_p[..], "p").unwrap(),
+        open(&with_r[..], "r").unwrap(),
+        open(&bytes[..], "a").unwrap(),
+    ];
+    assert_eq!(logs[2].end, a.end());
+    assert_eq!(live_ts(&logs[0].catalog), [1, 2]);
+    assert_eq!(live_ts(&logs[1].catalog), [1, 2, 3, 4, 5, 6, 7, 8]);
+
+    for (first, second) in [(&with_p, &with_r), (&with_r, &with_p)] {
+        let images = [
+            first.clone(),
+            second.clone(),
+            first.clone(),
+            second.clone(),
+            first.clone(),
+        ];
+        let (mut evicted, mut failed) = (0, Vec::new());
+        for c in 1..=60 {
+            for d in 1..=30 {
+                let racing = Script {
+                    images: &images,
+                    at: &[c, c + d, c + 2 * d, c + 3 * d],
+                    calls: std::cell::Cell::new(0),
+                };
+                match open(&racing, "racing") {
+                    Ok(opened) => {
+                        let log = logs
+                            .iter()
+                            .find(|l| l.end == opened.end)
+                            .unwrap_or_else(|| panic!("switch at {c}, {d}: end {}", opened.end));
+                        assert_eq!(opened.catalog, log.catalog, "switch at {c}, {d}");
+                    }
+                    Err(Error::Evicted { .. }) => evicted += 1,
+                    Err(e) => failed.push(format!("switch at {c}, {d}: {e}")),
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{} of 1800: {failed:#?}", failed.len());
+        assert!(
+            evicted > 0,
+            "no pair of switch points restarted to the limit"
+        );
+    }
+}

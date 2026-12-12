@@ -256,8 +256,7 @@ fn read_err(what: &str, e: std::io::Error) -> Attempt {
 enum Attempt {
     /// Start again from the end (§4.2 steps 4 and 5): a candidate was set
     /// aside and none landed, a record of the log after its end was set
-    /// aside, a record `LiveRecords` names does not check, or a record the
-    /// forward read named differs when `build` reads it again. The file may
+    /// aside, or a record `LiveRecords` names does not check. The file may
     /// have changed under the open, or a record may be damaged in a file
     /// that does not change. Carries the file's length and the candidate's
     /// offset, which open compares between attempts, and the offset of the
@@ -277,9 +276,11 @@ enum Attempt {
     /// in the last two attempts at the restart limit, open reports the read
     /// error.
     Short(Error, u64),
-    /// The file's length changed during the attempt, and what the attempt
-    /// found does not stand: a log ending before the attempt's length at
-    /// step 6, or an error. Open restarts; at the restart limit it reports
+    /// The file changed during the attempt, and what the attempt found does
+    /// not stand: its length changed and the log ends before the attempt's
+    /// length at step 6, or the attempt found an error; or a record of the
+    /// chain differs when `build` reads it again, which needs no change of
+    /// length. Open restarts; at the restart limit it reports
     /// [`Error::Evicted`]. A short read whose length read again differs is
     /// [`Attempt::Short`]; open counts it as a changed attempt too.
     Changed {
@@ -1270,9 +1271,13 @@ fn build<R: ReadAt + ?Sized>(
             // truncates it away and writes its next record at the same
             // offset with the same number, which can be another kind (a
             // sync marker where an `Index` was) or longer than the length
-            // this attempt read. The record is not damaged, so the restart
-            // names no offset.
-            _ => return Err(restart(None)),
+            // this attempt read. The record is not damaged and the file
+            // changed, so the attempt is a changed one, and the restart
+            // limit reports `Evicted`. As a restart it would compare equal
+            // to the next attempt's when that one reads the same length and
+            // meets another replacement at the same offset, and the limit
+            // would report `Corrupt`.
+            _ => return Err(Attempt::Changed { len }),
         };
         match decode(&f) {
             Ok(d) => decoded.push(d),

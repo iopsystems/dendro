@@ -747,9 +747,10 @@ while it opens.
   last two attempts.
 
 **Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
-§12.3) if the file's length changed during either of the last two attempts
-(a restart of step 6 or of "Errors and the length", or a short read whose
-length read again differed), or if the file's size or the candidate's
+§12.3) if the file changed during either of the last two attempts (a
+restart of step 6 or of "Errors and the length", a short read whose
+length read again differed, or a record read twice in one attempt that
+differs, below), or if the file's size or the candidate's
 offset differs between the last two attempts. Otherwise, on a network
 filesystem, reopen the file and try once more (the reason is §8.3's: a
 client's cached pages can be stale); then fail with `Error::Corrupt`, or,
@@ -770,7 +771,13 @@ that framed the truncated record and then reads it again may find the
 record written in its place, or bytes that no longer check. Within one
 attempt the reader reads the same length, so an unchanged file reads the
 same bytes twice; a difference means the file changed, and the reader
-restarts without counting the record under this rule. Without this rule,
+restarts without counting the record under this rule. The restart counts
+as one during which the file changed, so the restart limit gives
+`Error::Evicted`. Two consecutive attempts can read the same length and
+each meet a different replacement at the same offset (a writer whose
+sync fails twice there), and their size and candidate are then equal; if
+the restart were counted as one an unchanged file repeats, the limit
+would report `Error::Corrupt` for a file that is not damaged. Without this rule,
 a damaged record in a file a writer keeps appending to gives
 `Error::Evicted` on every open while the writer runs, because each
 attempt reads a different length.
