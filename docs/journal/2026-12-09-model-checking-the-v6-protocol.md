@@ -740,10 +740,10 @@ zeros the run's whole blocks, as §10.3 does, and checks every record the
 punch reached reads as punched. The cases include punches that start and
 that end inside a head. It then flips a byte of each record's meta and of
 its `body_len`, with zeros after the log, and checks none reads as
-punched, including on a file cut to a length that is not a multiple of
-512, with a run of fewer than 512 zeros before it. Removing the check of
-the first byte's block, the block scan or the cut fails it, and so does
-rounding that length up rather than down. Two open-level tests,
+punched. It also checks that a file cut to a length that is not a
+multiple of 512, with a run of fewer than 512 zeros before it, does not.
+Removing the check of the first byte's block, the block scan or the cut
+fails it, and so does using that length unrounded, or rounding it up. Two open-level tests,
 `a_live_record_punched_after_its_head_in_a_file_growing_during_each_attempt_is_evicted`
 and
 `a_record_at_the_log_end_punched_after_its_head_in_a_file_growing_during_each_attempt_is_evicted`,

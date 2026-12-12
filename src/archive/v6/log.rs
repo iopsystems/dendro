@@ -1087,12 +1087,12 @@ const PUNCH_SCAN_CHUNK: u64 = 64 << 10;
 ///   boundaries, so a punch that ends inside the 40-byte head zeros `sync`
 ///   and this block;
 /// - a head of all zeros;
-/// - any block that overlaps the record, from its offset to the end its
-///   head gives, cut at `d.before` and at `now`. A punch that starts
-///   inside the head keeps `sync` and zeros whole 8-byte fields, so the
-///   end it gives still reaches the zeroed block. The cut at `d.before`
-///   keeps a damaged length field from reaching the zeros a writer keeps
-///   after its log (§10.1).
+/// - any block that overlaps the record, from its offset to the end its head
+///   gives, cut at `d.before`, and that ends at or before `now`. A punch that
+///   starts inside the head keeps `sync` and zeros whole 8-byte fields, so the
+///   end it gives still reaches the zeroed block. The cut at `d.before` keeps a
+///   damaged length field from reaching the zeros a writer keeps after its log
+///   (§10.1).
 ///
 /// A head that reaches past `now`, or a read that meets the file's end, is
 /// read as punched: the length moved below the record during the attempt.

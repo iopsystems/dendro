@@ -2674,9 +2674,9 @@ fn a_damaged_length_field_in_a_file_growing_during_each_attempt_is_corrupt() {
 // index and then commits (`index_after`), or by commits only, with
 // a 512-byte block inside `big`'s meta zeroed as a punch of whole blocks
 // leaves it: its head intact, so only the scan of its extent finds the
-// zeros. An open reads one length for the header, then one per attempt
-// and the next record's end when it restarts. Returns the result, the restart count and `big`'s
-// offset.
+// zeros. An open reads one length for the header, then one per
+// attempt and the next record's end when it restarts. Returns the
+// result, the restart count and `big`'s offset.
 fn open_with_a_punched_meta_block(index_after: bool) -> (crate::error::Result<()>, u64, u64) {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
