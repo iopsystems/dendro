@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-09
-updated: 2026-12-11
+updated: 2026-12-12
 ---
 
 # Model checking the v6 writer and reader protocol
@@ -66,6 +66,14 @@ main at 4fb9615.
    reproduced in Rust. Fixed: the attempt counts as changed, so the
    restart limit gives `Evicted`. `zeros_faults` passes on the model with
    the same change.
+9. Not a TLC finding: two ways a damaged record in a file a writer
+   appends to gave `Evicted` where the rule is meant to give `Corrupt`.
+   The pair rule compared only lengths, which a writer that extends the
+   file ahead of its log keeps unchanged between extensions; and finding
+   7's punch check read any all-zero 512-byte block as a punch. Fixed: the
+   rule also compares the last candidate, and the punch check reads only
+   the blocks a punch must zero. The model has the new rule; the
+   configs below pass or give their expected counterexamples.
 
 Removing step 6's restart, `punch_held`, or the length read that fixes
 finding 7 gives counterexamples; removing
@@ -858,6 +866,115 @@ it to `Outer` as a changed attempt (`Outer(r, a.L, CHANGED, -1, TRUE,
 FALSE)`), as `open_counting` records `Attempt::Changed`. `zeros_faults`
 on that model passes: 30,356,220 distinct states, depth 74, 46 min 8 s
 with 6 workers and no other TLC run on the machine.
+
+### 9. A damaged record in a file a writer appends to gives `Evicted` (found in Rust)
+
+Two problems, each making a damaged record in a file a writer appends to
+give `Evicted` (retryable) where §4.2's rule for two restarts on one
+damaged record is meant to give `Corrupt`.
+
+(a) The rule fired only when the two attempts' lengths differed. The
+writer extends the file ahead of its log (`extends_ahead`,
+`src/archive/v6/writer.rs`; §10.1), so between two extensions its appends
+leave the length unchanged and only the log's last record moves. At the
+restart limit the last two attempts then differ in their last candidate,
+and the open gives `Evicted`. A reviewer's probe (a writer thread
+committing in a loop, a flipped byte in a live record, 500 opens; a debug
+build on a MacBook, no noise floor, so the counts are indicative only)
+gave 157 `Corrupt` and 343 `Evicted` with a commit every 2 ms on a new
+file, 10 and 490 on a file grown by 3,000 commits first, and 2 and 498
+with a commit every 200 µs. A trace showed the length at 8,396,192 in
+every attempt while the last candidate went 880, 1008, 1136 and on.
+
+(b) Finding 7's fix reads a record as punched, when the length moved
+during the attempt, if any whole 512-byte-aligned block of its extent
+reads all zeros. Row payloads are stored as written, so a commit of
+histogram-like rows often holds such a block. A commit of 20 rows, each 2
+KiB of zeros with a nonzero byte at each end, with a bit flipped in its
+meta, gave `Evicted` in a file growing during each attempt; the code
+before finding 7's fix gave `Corrupt`.
+
+Status, 2026-12-12: fixed by the change that adds the tests below.
+
+For (a), `open_counting` keys the rule on the record's offset, the
+attempt's length and its last candidate, and fires when the offset is the
+same and either of the other two differs. Why this lets no record a
+writer replaced or punched under the open reach the rule: an attempt
+names a record only when the length did not change during it, or when it
+changed and the record does not read as punched. A punched record is
+never named, by finding 7's argument, unless the length returns to the
+value read (finding 4), whatever the last candidate. A replaced record is
+never named either. Apart from punching, the writer changes bytes only
+past the end of its log, which lies past every record whose append
+returned (`truncate_tail` truncates or zeros from `self.end`;
+`sync_log`'s rewrite writes earlier bytes again as they read). A named
+record is one the newest index lists, appended before that index, or one
+that a later record of the log follows, appended before that record, so
+the writer never rewrites it. A writer's open truncates the tail, which
+moves the length, and a record it removed reads past the length read
+again, which reads as punched. Finding 8's replacement is met in `build`'s
+re-read, which names no record, and finding 2's rule sees only errors
+`attempt` stores. The model's `Outer` now compares `<<dam, l, last>>` the
+same way; it has no damaged records, so in it the rule can only fire
+wrongly, and the runs below check that it does not.
+
+For (b), `may_be_punched` reads, besides the block holding the first
+byte and the head, the 512-byte block holding the last byte of the
+extent, and all of `[round_up(at, bs), round_down(end, bs))` for the
+largest power of two `bs` from 512 bytes to 1 MiB that leaves it
+non-empty. §10.3 punches `[round_up(s, bs), round_down(e, bs))` of a dead
+run `[s, e)` with `s <= at` and `e >= end`, so a punch that reached the
+record covers its first byte, covers its last byte, or zeros that range
+for its own `bs`; the ranges shrink as `bs` grows, so the one read lies
+inside the punched one. The bounds on `bs` are `sys::block_size_os`'s,
+now named `PUNCH_BLOCK_MIN` and `PUNCH_BLOCK_MAX` in `log.rs`. The limit
+that remains: a record of one row of a few KiB that is mostly zeros reads
+as punched, because a punch of a smaller block than its range could have
+reached it, and `bs` is not known to the reader (a copied file or a
+network filesystem can have another).
+
+A probe like the reviewer's, not kept: a `LogWriter` on a thread
+committing one row then sleeping for the interval, a flipped byte in the
+meta of the record the index lists, and 300 opens through
+`log::open_counting`. Release build on the MacBook, one run per setting,
+with a TLC run on the same machine, so the counts are indicative only.
+
+| interval | commits before | main: `Corrupt` / `Evicted` | this change |
+|---|---|---|---|
+| 2 ms | 0 | 213 / 87 | 300 / 0 |
+| 2 ms | 3,000 | 129 / 171 | 300 / 0 |
+| 200 µs | 0 | 3 / 297 | 300 / 0 |
+
+Tests (`src/archive/v6/tests.rs`), each checked by mutation:
+
+- `a_damaged_live_record_in_a_file_appended_to_inside_one_length_is_corrupt`
+  and `a_damaged_record_at_the_log_end_in_a_file_appended_to_inside_one_length_is_corrupt`
+  read through `GrowingInZeros`, which returns one length throughout and
+  shows each attempt a log one commit longer, padded with zeros. Both give
+  `Corrupt` after two restarts. With the rule comparing lengths alone, and
+  with `log.rs` from main before this change, both give `Evicted`.
+- `a_damaged_commit_whose_rows_hold_zero_runs_in_a_file_growing_during_each_attempt_is_corrupt`
+  is the 20-row commit above. It gives `Corrupt`; with main's `log.rs`,
+  and with a scan of every 512-byte block of the extent, it gives
+  `Evicted`.
+- `a_live_record_whose_head_a_punch_ends_inside_in_a_file_growing_during_each_attempt_is_evicted`
+  zeros the 512-byte block holding a live record's first byte, which ends
+  inside its head, and expects `Evicted`; dropping the first-block check
+  gives `Corrupt`. Before this, only the direct test of `may_be_punched`
+  covered a punch ending inside a head.
+- The two tests of a punch after the head
+  (`a_live_record_punched_after_its_head_...` and
+  `a_record_at_the_log_end_punched_after_its_head_...`) zeroed one
+  512-byte block inside a meta with nonzero bytes on both sides, which no
+  punch produces. They now zero `[round_up(at, bs), round_down(end, bs))`
+  for the smallest `bs` that keeps the head whole (1024 bytes for the
+  record they use). Dropping the range check, cutting the extent at the
+  record's own offset, or reading the range for the smallest `bs` rather
+  than the largest makes the first give `Corrupt`; the first two also fail
+  the second.
+- `a_record_a_punch_zeroed_part_of_reads_as_punched_and_a_damaged_one_does_not`,
+  unchanged, fails when any one of the first-block, last-block and range
+  checks is dropped.
 
 ## Mutation runs
 

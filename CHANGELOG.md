@@ -171,14 +171,31 @@ prerelease, but does not publish to crates.io.
   `Index` records and the punch of the records each one made dead. The
   reader now reads the log again, without counting the record as damaged,
   when the file's length changed while it read and the record reads as a
-  punched one: its head is all zeros, or a 512-byte-aligned block of it is
-  all zeros, or the file now ends inside its head. A damaged record of that kind, in a file whose length changes
-  during every read of the log, now gives `Evicted` until the writer stops
-  or no longer needs the record; this includes a record whose damaged
-  length reaches a punched range before the next record the reader needs.
-  Damage that leaves no all-zero block, such as a flipped bit in a record
-  without long runs of zeros, still gives `Corrupt`. 0.9.0-alpha.1 and
-  0.9.0-alpha.2 have it.
+  punched one: its head is all zeros, the 512-byte-aligned block holding
+  its first or its last byte is all zeros, the whole blocks inside it are
+  all zeros for some block size from 512 bytes to 1 MiB, or the file now
+  ends inside its head (FORMAT-v6.md §4.2, "Restarts"). A damaged record
+  of that kind, in a file whose length changes during every read of the
+  log, now gives `Evicted` until the writer stops or no longer needs the
+  record. That includes a record whose damaged length reaches a punched
+  range before the next record the reader needs, and a commit of one row
+  of a few KiB that is mostly zeros. Other damage, such as a flipped bit
+  in a commit whose rows hold runs of zeros between nonzero bytes, still
+  gives `Corrupt`. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
+- A reader of a version 6 file (`Archive::open`, or a refresh of an open
+  `Archive`) got `Evicted` on almost every open, instead of `Corrupt`
+  ("the record at offset N, which the log or the newest index's
+  LiveRecords names, does not check"), when a record of the file was
+  damaged and a writer from this release was appending to it. Such a
+  writer keeps the file longer than its log, so its appends between two
+  extensions leave the file's length unchanged, and the reader counted a
+  record that failed to check in two reads of the log as damage only when
+  the length differed between them. It now also counts it when the logs
+  the two reads found end at different records. 0.9.0-alpha.1 and
+  0.9.0-alpha.2 readers count it the old way; their writers change the
+  file's length with every append, so they give `Corrupt` on files those
+  writers write, and `Evicted` on such a file while a writer from this
+  release appends to it.
 - Opening a damaged version 6 file whose record head gives a body length
   within 8 bytes of `u64::MAX` panicked with an arithmetic overflow in a
   build with overflow checks, such as a debug build, in

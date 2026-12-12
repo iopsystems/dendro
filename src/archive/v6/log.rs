@@ -432,11 +432,12 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
             // names no record when the file's length changed during the
             // attempt and the record reads as punched (`may_be_punched`), so
             // a record punched under the open is not counted, however many
-            // indexes the writer punches during the open. The writer
-            // rewrites or zeros bytes only past the end of its log, after
-            // every record whose append returned, and a named record is one
-            // that the newest index lists or that a later record of the log
-            // follows, so the writer never rewrites a named record in place.
+            // indexes the writer punches during the open. Apart from
+            // punching, the writer changes bytes only past the end of its
+            // log, after every record whose append returned, and a named
+            // record is one that the newest index lists or that a later
+            // record of the log follows, so the writer never replaces a
+            // named record.
             // Without this rule a damaged record in a file a writer keeps
             // appending to gives `Evicted` on every open while the writer
             // runs, because each attempt reads a different log. The last
