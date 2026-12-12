@@ -2571,6 +2571,56 @@ fn a_damaged_live_record_in_a_growing_file_is_corrupt() {
     assert_eq!(counts.restarts, 2);
 }
 
+// As above, but the writer's append lands during each attempt: the attempt
+// reads one length, restarts on the damaged record, and reads the next
+// record's end when it checks whether the length moved. The record was not
+// punched (no 512-byte-aligned block of it reads all zeros), so the moved
+// length does not make the attempt a changed one, and the open reports the
+// record as `Corrupt` rather than `Evicted` at the restart limit.
+#[test]
+fn a_damaged_live_record_in_a_file_growing_during_each_attempt_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1]),
+    ])
+    .unwrap();
+    let live_at = w.catalog().live_records().into_iter().next().unwrap();
+    w.write_index().unwrap();
+    let mut ends = Vec::new();
+    for ts in 2..9 {
+        w.commit(&[rows(1, 1, &[ts])]).unwrap();
+        ends.push(w.end());
+    }
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[(live_at + HEAD_LEN) as usize] ^= 0x01;
+    // The header's read, then per attempt its length and the next record's
+    // end.
+    let mut lens = vec![ends[0]];
+    lens.extend(ends.windows(2).flat_map(|p| [p[0], p[1]]));
+    let r = ScriptedLengths {
+        bytes: &bytes,
+        lens,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "growing");
+    match res {
+        Err(Error::Corrupt { detail, .. }) => {
+            assert!(detail.contains(&format!("offset {live_at}")), "{detail}")
+        }
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    assert_eq!(counts.restarts, 2);
+}
+
 /// §10.6: the check just before the rename. Another file renamed over the
 /// path after the rebase's copy started is not replaced: `finish_rebase`
 /// refuses, and the file at the path is the one renamed there.

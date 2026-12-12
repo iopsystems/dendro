@@ -1054,6 +1054,59 @@ fn decode_or_fail(what: &str, f: &Framed) -> Result<(Decoded, bool)> {
     })
 }
 
+/// The smallest block a writer punches: `sys::block_size_os` returns a
+/// power of two of at least this, and §10.3 punches whole blocks.
+const PUNCH_BLOCK_MIN: u64 = 512;
+
+/// Whether the record at `at`, which an attempt restarted on because it
+/// does not check, could be one a writer punched, read against the length
+/// `now` (§4.2, "Restarts"). §10.3 punches only whole blocks of a power of
+/// two of at least 512 bytes, so a punched record overlaps a
+/// 512-byte-aligned block that reads all zeros, or, when its head starts a
+/// block, has a head of all zeros. A record that does not check because
+/// its bytes changed in place (a flipped bit) has no such block. The head
+/// is read first: records start on 8-byte boundaries, so a punch that
+/// starts inside the head leaves its `sync` and zeros whole fields, and
+/// the length it gives still reaches the zeroed block. A head that reaches
+/// past `now`, or past the file's end, is read as punched: the length moved
+/// below it during the attempt.
+fn may_be_punched<R: ReadAt + ?Sized>(r: &R, at: u64, now: u64) -> std::io::Result<bool> {
+    let eof = |e: &std::io::Error| e.kind() == std::io::ErrorKind::UnexpectedEof;
+    if at.checked_add(HEAD_LEN).is_none_or(|e| e > now) {
+        return Ok(true);
+    }
+    let mut bytes = [0u8; HEAD_LEN as usize];
+    match r.read_exact_at(&mut bytes, at) {
+        Ok(()) => {}
+        Err(e) if eof(&e) => return Ok(true),
+        Err(e) => return Err(e),
+    }
+    if bytes.iter().all(|&b| b == 0) {
+        return Ok(true);
+    }
+    let Some(head) = Head::decode(&bytes) else {
+        return Ok(false);
+    };
+    let Some(layout) = Layout::of(head.meta_len, head.body_len) else {
+        return Ok(false);
+    };
+    let end = at.saturating_add(layout.record_len).min(now);
+    let mut block = vec![0u8; PUNCH_BLOCK_MIN as usize];
+    let mut b = at / PUNCH_BLOCK_MIN * PUNCH_BLOCK_MIN;
+    while b < end && b + PUNCH_BLOCK_MIN <= now {
+        match r.read_exact_at(&mut block, b) {
+            Ok(()) => {}
+            Err(e) if eof(&e) => return Ok(true),
+            Err(e) => return Err(e),
+        }
+        if block.iter().all(|&x| x == 0) {
+            return Ok(true);
+        }
+        b += PUNCH_BLOCK_MIN;
+    }
+    Ok(false)
+}
+
 /// One attempt at §4.2 steps 2 to 6. A `Corrupt` or `UnsupportedFeature`
 /// it finds is reported if the file's length is still the length the
 /// attempt read, or if the attempt before this one restarted on an equal
@@ -1104,8 +1157,9 @@ fn attempt<R: ReadAt + ?Sized>(
         }
         Err(Attempt::Short(e, _)) => Err(Attempt::Short(e, len)),
         // A restart on a record that does not check counts towards open's
-        // repeated-damaged-record rule only when the file's length did not
-        // change during the attempt (§4.2, "Restarts"). A writer punches a
+        // repeated-damaged-record rule unless the file's length changed
+        // during the attempt and the record reads as one a punch could have
+        // left (§4.2, "Restarts"). A writer punches a
         // record only after a newer index is in the file and the writer has
         // then moved the length: past every length it has had, or, at a
         // writer's open, down by its truncate of the tail (§8.1, §10.1). When
@@ -1116,14 +1170,17 @@ fn attempt<R: ReadAt + ?Sized>(
         // punched was punched after `len` was read, after a move of the length
         // that a read now sees, however many indexes the writer wrote and
         // punched during the open. A length that returned to `len` (§4.2's
-        // residual cases) defeats this, as it does step 6.
+        // residual cases) defeats this, as it does step 6. A moved length
+        // alone does not show a punch, since a writer appending to a file
+        // with a damaged record moves it too; `may_be_punched` separates a
+        // punched record from one damaged in place.
         Err(
             restart @ Attempt::Restart {
-                damaged: Some(_), ..
+                damaged: Some(at), ..
             },
         ) => {
             let now = r.len_now().map_err(|e| io_err(what, e))?;
-            if now == len {
+            if now == len || !may_be_punched(r, at, now).map_err(|e| io_err(what, e))? {
                 Err(restart)
             } else {
                 Err(Attempt::Changed { len: now })

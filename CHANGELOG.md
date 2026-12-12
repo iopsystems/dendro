@@ -169,11 +169,13 @@ prerelease, but does not publish to crates.io.
   log or the newest index's LiveRecords names, does not check") on a file
   that was not damaged, when its open spanned a writer's writing of two
   `Index` records and the punch of the records each one made dead. The
-  reader now counts a record that does not check as damaged only when the
-  file's length did not change while it read, and otherwise reads the log
-  again. A damaged record in a file whose length changes during every read
-  of the log now gives `Evicted` until the writer stops or no longer needs
-  the record. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
+  reader now reads the log again, without counting the record as damaged,
+  when the file's length changed while it read and the record reads as a
+  punched one: its head is all zeros, or a 512-byte-aligned block of it is
+  all zeros. A damaged record of that kind, in a file whose length changes
+  during every read of the log, now gives `Evicted` until the writer stops
+  or no longer needs the record; other damage, such as a flipped bit, still
+  gives `Corrupt`. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
 - Opening a damaged version 6 file whose record head gives a body length
   within 8 bytes of `u64::MAX` panicked with an arithmetic overflow in a
   build with overflow checks, such as a debug build, in

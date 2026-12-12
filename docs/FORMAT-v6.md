@@ -751,8 +751,8 @@ the length while it opens.
 §12.3) if the file changed during either of the last two attempts (a
 restart of step 6 or of "Errors and the length", a short read whose
 length read again differed, a record read twice in one attempt that
-differs, or a restart on a record that does not check whose length read
-again differed, below), or if the file's size or the candidate's
+differs, or a restart on a record that does not check and reads as
+punched whose length read again differed, below), or if the file's size or the candidate's
 offset differs between the last two attempts. Otherwise, on a network
 filesystem, reopen the file and try once more (the reason is §8.3's: a
 client's cached pages can be stale); then fail with `Error::Corrupt`, or,
@@ -766,10 +766,14 @@ record in a file a writer keeps appending to gives `Error::Evicted` on
 every open while the writer runs, because each attempt reads a different
 length. The record is one `LiveRecords` lists (step 5), or the record at
 the end of the log that a later record of the log follows ("The end of
-the log"). An attempt counts under this rule only if the file's length,
-read again when the attempt restarts on the record, is still the length
-it read in step 2. Otherwise the file changed during the attempt, and
-the attempt counts as such for the restart limit. Reason: a writer
+the log"). An attempt does not count under this rule when two things
+hold: the file's length, read again when the attempt restarts on the
+record, differs from the length it read in step 2; and the record reads
+as one a punch could have left, which means its head reads all zeros, or
+a 512-byte-aligned block that overlaps it reads all zeros (the record's
+extent taken from its head, cut at the length read again). Such an
+attempt counts as one during which the file changed, for the restart
+limit. Reason: a writer
 punches a record only after a newer index is in the file and the writer
 has then moved the length: past every length it has had, or, at a
 writer's open, down by its truncate of the tail (§8.1, §10.1). Say an
@@ -783,9 +787,26 @@ however many indexes the writer writes and punches during the open,
 since each attempt is judged on its own length. Consecutive attempts can
 meet the same punched record on different lengths: when the newer index
 is itself punched under the next attempt, that attempt falls back to the
-same older index. Cost: a damaged record in a file whose length changes
-during every attempt gives `Error::Evicted` (§12.3) until the writer
-stops, or writes an index that does not need the record. A length that
+same older index. The moved length alone does not show a punch, since a
+writer appending to a file with a damaged record moves it too. A punch
+zeros only whole blocks of the filesystem's block size, a power of two
+of at least 512 bytes (§10.3). So a punched record has a head of zeros
+or overlaps an all-zero 512-byte-aligned block. Records start on 8-byte
+boundaries, so a punch that starts inside a head keeps the head's `sync`
+and zeros whole fields of it, and the extent the head then gives still
+reaches the zeroed block. A record damaged in place, such as by a
+flipped bit, has neither. The writer writes zeros in two other places:
+the zeros ahead of the log, and the cleanup of a failed append on a full
+volume (§10.1). Both lie past the writer's log end, so a record they
+zero was never committed. An attempt that restarts on such a record
+while the length moves counts as one during which the file changed,
+which gives
+`Error::Evicted`, not `Error::Corrupt`, for a file that is not damaged.
+Cost: a damaged record whose head reads all zeros or that contains a
+whole all-zero 512-byte-aligned block, in a file whose length changes
+during every attempt, gives `Error::Evicted` (§12.3) until the writer
+stops, or writes an index that does not need the record. Other damage,
+such as a flipped bit, still gives `Error::Corrupt`. A length that
 returns to L during the attempt (the residual cases below) lets a
 punched record count. A writer changes the bytes of a written record in
 one other way: after a failed append it truncates that record and writes

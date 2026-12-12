@@ -633,11 +633,31 @@ needs a reader whose open spans the writing of two Indexes. Not fixed.
 
 Status, 2026-12-12: fixed by the change that adds the test below.
 `attempt` (`src/archive/v6/log.rs`) reads the file's length again when it
-restarts naming a record that does not check. If the length moved, the
+restarts naming a record that does not check. If the length moved and the
+record reads as one a punch could have left (`may_be_punched`: its head is
+all zeros, or a 512-byte-aligned block overlapping it is all zeros), the
 attempt returns `Attempt::Changed` and names no record, so the
 repeated-damaged-record rule never counts it and the restart limit gives
 `Evicted`. FORMAT-v6.md §4.2, "Restarts", states the rule and replaces the
 argument above.
+
+The zero-block condition is needed because a moved length alone does not
+show a punch. Without it, a record damaged by a flipped bit in a file a
+writer appends to during every attempt gave `Evicted` after four restarts,
+where the code before the fix gave `Corrupt` after two; the rule exists to
+report that file as `Corrupt`. §10.3 punches whole blocks of the
+filesystem's block size, which `sys::block_size_os` takes from `statvfs`
+only when it is a power of two in [512, 1 MiB] (4096 otherwise; the
+simulator uses 4096). So a punched record has a head of zeros or overlaps
+an all-zero 512-byte-aligned block. Records start on 8-byte boundaries, so
+a punch starting inside a record's 40-byte head keeps its `sync` and zeros
+whole 8-byte fields, and `body_len` is either intact or zero; the extent
+the head gives then still reaches the zeroed block. The writer writes
+zeros in two other places, the zeros ahead of the log and the zero
+fallback of `truncate_tail` after a failed append on a full volume. Both
+write only past the writer's log end, so a record they zero was never
+committed; an attempt that restarts on one while the length moves gives
+`Changed`, as every moved length did before the condition was added.
 
 Why it holds for any number of Indexes punched during one open: the
 writer punches a record only after a newer Index is in the file and the
@@ -668,11 +688,15 @@ rule (finding 2) sees only errors `attempt` stores, which a restart is
 not. Finding 4's paths need the length to return to the value read, and
 then this rule counts the record as before. Finding 6's first restart
 already names no record since 80a145d. A capped open (finding 3) reads
-its cap on both reads, so for it the length never changes and nothing
-differs from before. The cost is on damaged files: a
-damaged record in a file whose length changes during every attempt gives
-`Evicted` until the writer stops or no longer needs the record, where the
-rule gave `Corrupt` once two attempts had each seen an unchanged length.
+its cap on both reads when the file is at least the cap long
+(`Capped::len_now` is the smaller of the file's length and the cap), so
+for it the length then never changes and nothing differs from before. The
+cost is on damaged files: a damaged record whose head reads all zeros or
+that contains a whole all-zero 512-byte-aligned block, in a file whose
+length changes during every attempt, gives `Evicted` until the writer
+stops or no longer needs the record, where the rule gave `Corrupt` once
+two attempts had each seen an unchanged length. A record damaged in
+other ways, such as by a flipped bit, still gives `Corrupt`.
 
 The test `restarts_after_two_newest_indexes_punched_under_one_open_are_changed_attempts`
 (`src/archive/v6/tests.rs`) feeds an open the four images above and
@@ -681,9 +705,15 @@ open returns one image's log or `Evicted`. On the code before the fix,
 2,573 triples give `Corrupt` at offset 344, among them (8, 24, 24) and
 (8, 8, 24). Keeping the second length read but naming the record whatever
 it returns fails 2,688 triples; the extra read shifts the call numbers, so
-the failing triples differ. The test `a_damaged_live_record_in_a_growing_file_is_corrupt`,
-which scripts one length per call, now gives each attempt its length
-twice, so that the length does not change during an attempt.
+the failing triples differ. Making `may_be_punched` always return
+`false` also fails 2,688 triples. The test
+`a_damaged_live_record_in_a_growing_file_is_corrupt`, which scripts one
+length per call, gives each attempt its length twice, so that the length
+does not change during an attempt. The test
+`a_damaged_live_record_in_a_file_growing_during_each_attempt_is_corrupt`
+scripts the next record's end as the second read, so the append lands
+during each attempt, and expects `Corrupt` after two restarts; making
+`may_be_punched` always return `true` makes it give `Evicted`.
 
 0.9.0-alpha.1 and alpha.2 have the bug. I ran the same four images and
 the same 11,480 triples against the v0.9.0-alpha.2 source: 2,573 give the
@@ -710,7 +740,11 @@ C3, and the walk from I1 stops at C3 with C4, which names I1, set aside
 after it. The second attempt reads a length holding I5; the writer writes
 C6 and I7 and punches I5, and the attempt falls back to I1 and meets C3
 again. The first attempt met the punched record directly rather than
-through a punched newer Index. Run results are in "Results".
+through a punched newer Index. Run results are in "Results". The model
+has no damaged records, so it does not check the zero-block condition;
+in it every named record is punched, and `ODamLen` is the rule with the
+condition always true. The Rust tests above are the check of the
+condition.
 
 ### 8. Restarts on a record replaced at an unchanged length count as an unchanged file (zeros design)
 
