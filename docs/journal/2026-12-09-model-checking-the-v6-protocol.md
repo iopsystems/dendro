@@ -169,6 +169,17 @@ variant, whose transitions are the same in both.
 | `rebase_live` | pass | 3,469,247 | 11 min 59 s |
 | `rebase_live_nofair` | `Finishes` (as intended) | 86,505 | 3 s |
 
+Runs on the model with both model errors fixed (eb3b7fa), 2026-12-11,
+with up to four TLC runs at once on the same machine. These replace the
+rows above for the same configs.
+
+| config | result | states | time |
+|---|---|---|---|
+| `prezeros_faults` | pass, depth 69 | 29,110,305 | 2 h 52 min, 2 workers |
+| `zeros_faults` | `NoCorrupt`, finding 8, 48 states | 29,910,312 | 2 h 17 min, 2 workers |
+| `prezeros_crash_markers` | pass, depth 72 | 79,457,887 | 4 h 39 min, 5 workers |
+| `zeros_crash_markers` | pass, depth 85 | 174,883,089 | 6 h 25 min, 5 workers |
+
 The smoke configs used while building the model (one reader, no faults,
 the `asis` bounds, with the fixes for findings 1 and 2 on) passed on the
 8cbc678 model: pre-zeros 2,300,575 states in 1 min 52 s, zeros (8cbc678)
