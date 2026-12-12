@@ -768,15 +768,15 @@ of the log follows ("The end of the log"). An attempt does not count
 under this rule when two things hold: the file's length, read again when
 the attempt restarts on the record, differs from the length it read in
 step 2; and the record reads as punched. A record reads as punched when
-the 512-byte-aligned block holding its first byte reads all zeros, when
-its head reads all zeros, when a 512-byte-aligned block that overlaps
-its extent and ends at or before the length read again reads all zeros,
-or when its head lies past the length read again, or when a read of one
-of these blocks or of its head meets the end of the file. Its extent
-runs from its offset to the end its head gives, cut at the offset of the
-next record the attempt needs (the newest index, or the later record of
-the log) and at the length read again. Such an attempt counts as one
-during which the file changed, for the restart limit.
+a 512-byte-aligned block that ends at or before the length read again
+reads all zeros and either holds its first byte or overlaps its extent,
+when its head reads all zeros, when its head ends past the length read
+again, or when a read of one of these blocks or of its head meets the
+end of the file. Its extent runs from its offset to the end its head
+gives, cut at the offset of the next record the attempt needs (the
+newest index, or the later record of the log) and at the length read
+again. Such an attempt counts as one during which the file changed, for
+the restart limit.
 
 Reason: without this rule, a damaged record in a file a writer keeps
 appending to gives `Error::Evicted` on every open while the writer runs,
