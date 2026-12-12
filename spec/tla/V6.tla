@@ -873,7 +873,9 @@ Outer(r, l, last, dam, changed, short) ==
         n == Len(seen2)
         final == IF damRule THEN "corrupt"
                  ELSE IF n > RESTARTS
-                      THEN IF changed \/ seen2[n - 1] # seen2[n - 2] THEN "evicted"
+                      \* the last two attempts (log.rs `seen[n - 1] != seen[n - 2]` on a
+                      \* 0-indexed Vec; a TLA+ sequence is 1-indexed)
+                      THEN IF changed \/ seen2[n] # seen2[n - 1] THEN "evicted"
                            ELSE IF short THEN "ioerr" ELSE "corrupt"
                       ELSE "-"
     IN IF final # "-"
