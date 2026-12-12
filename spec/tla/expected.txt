@@ -14,6 +14,19 @@
 # likely never binds. None of these was rerun on the model with finding
 # 7's length read after a restart on a record that does not check
 # (ODamLen).
+# On the model whose repeated-damaged-record rule compares the attempts'
+# last candidates as well as their lengths (Outer's prevDam holds
+# <<dam, l, last>>), 2026-12-12, one TLC run at a time:
+# prezeros_faults pass, depth 71, 29,140,879 distinct states, 20 min 1 s
+# with 8 workers; zeros_faults pass, depth 74, 30,271,543, 15 min 30 s
+# with 8 workers; prezeros_shape7 pass, depth 65, 46,601,881, 15 min 54 s
+# with 12; zeros_shape7 pass, depth 75, 196,317,735, 47 min 47 s with 12.
+# prezeros_asis, zeros_asis, f7_prezeros_shape7 and f7_zeros_shape7 gave
+# NoCorrupt with traces of 25, 17, 31 and 37 states.
+# At these bounds no attempt counts a named record at all: a throwaway
+# copy whose rule fires on any named record passes zeros_faults (the
+# journal's finding 9), so these runs check that no punched or replaced
+# record reaches the rule, not the rule's key.
 prezeros_asis                 NoCorrupt
 zeros_asis                    NoCorrupt
 prezeros_readers              pass

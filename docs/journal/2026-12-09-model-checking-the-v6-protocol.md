@@ -247,6 +247,44 @@ in under 70 s with 10 workers: `prezeros_asis`, `zeros_asis`,
 `f4_zeros_fullvolume`. Each counterexample has the length given for it
 above. The long configs were not rerun.
 
+Run on the model whose repeated-damaged-record rule also compares the
+two attempts' last candidates (finding 9), 2026-12-12, one TLC run at a
+time; a `cargo test` run and a short probe shared the machine during
+`prezeros_shape7` and `zeros_shape7`.
+
+| config | result | states | time |
+|---|---|---|---|
+| `prezeros_faults` | pass, depth 71 | 29,140,879 | 20 min 1 s, 8 workers |
+| `zeros_faults` | pass, depth 74 | 30,271,543 | 15 min 30 s, 8 workers |
+| `prezeros_shape7` | pass, depth 65 | 46,601,881 | 15 min 54 s, 12 workers |
+| `zeros_shape7` | pass, depth 75 | 196,317,735 | 47 min 47 s, 12 workers |
+| `prezeros_asis`, `zeros_asis` | `NoCorrupt`, 25 and 17 states | 998,747; 12,095 | 18 s; under 1 s |
+| `f7_prezeros_shape7`, `f7_zeros_shape7` | `NoCorrupt`, 31 and 37 states | 3,750,284; 7,275,269 | 55 s; 1 min 22 s |
+
+The `*_shape7` runs found the same distinct-state counts as on the model
+before the change. That made me check whether any run reaches the rule at
+all. Two throwaway copies of `V6.tla`, not kept, change `damRule` in
+`Outer`: one fires on any restart that names a record (`dam # -1`), the
+other on two consecutive restarts that name the same record, whatever
+their lengths and candidates. Neither gives a counterexample:
+
+| copy | config | result | states | time |
+|---|---|---|---|---|
+| fires on any named record | `zeros_faults` | pass, depth 74 | 30,219,884 | 12 min 37 s, 10 workers |
+| fires on the same record twice | `zeros_faults` | pass, depth 74 | 30,240,169 | 12 min 35 s, 10 workers |
+| fires on the same record twice | `prezeros_faults` | pass, depth 71 | 29,103,055 | 16 min 28 s, 10 workers |
+| fires on the same record twice | `zeros_shape7` | pass, depth 75 | 196,317,735 | 54 min 21 s, 10 workers |
+
+So at these bounds no attempt ever counts a named record. Every record
+the model names was punched or replaced under the open, `ODamLen` turns a
+restart on one that moved the length into a changed attempt, and
+`FixLenRepeat` rules out the length returning (finding 4). The model has
+no damaged records. These runs therefore do not exercise the rule's key,
+old or new. What they check is the premise of the argument above: no
+record that a writer punched or replaced under the open reaches the
+rule. Given that premise, no choice of key makes the rule fire on an
+undamaged file. The Rust tests check the key itself.
+
 The smoke configs used while building the model (one reader, no faults,
 the `asis` bounds, with the fixes for findings 1 and 2 on) passed on the
 8cbc678 model: pre-zeros 2,300,575 states in 1 min 52 s, zeros (8cbc678)
@@ -915,8 +953,10 @@ moves the length, and a record it removed reads past the length read
 again, which reads as punched. Finding 8's replacement is met in `build`'s
 re-read, which names no record, and finding 2's rule sees only errors
 `attempt` stores. The model's `Outer` now compares `<<dam, l, last>>` the
-same way; it has no damaged records, so in it the rule can only fire
-wrongly, and the runs below check that it does not.
+same way. It has no damaged records, so in it the rule can only fire
+wrongly. The runs in "Results" show more: at those bounds no attempt
+counts a named record at all, so they check the premise above rather
+than the key.
 
 For (b), `may_be_punched` reads, besides the block holding the first
 byte and the head, the 512-byte block holding the last byte of the
