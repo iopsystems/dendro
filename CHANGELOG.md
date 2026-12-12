@@ -172,7 +172,7 @@ prerelease, but does not publish to crates.io.
   reader now reads the log again, without counting the record as damaged,
   when the file's length changed while it read and the record reads as a
   punched one: its head is all zeros, or a 512-byte-aligned block of it is
-  all zeros. A damaged record of that kind, in a file whose length changes
+  all zeros, or the file now ends inside its head. A damaged record of that kind, in a file whose length changes
   during every read of the log, now gives `Evicted` until the writer stops
   or no longer needs the record; this includes a record whose damaged
   length reaches a punched range before the next record the reader needs.

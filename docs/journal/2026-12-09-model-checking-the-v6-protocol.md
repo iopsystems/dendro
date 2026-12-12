@@ -58,8 +58,8 @@ main at 4fb9615.
    an older Index and restart on the same punched record, and the open
    reports `Corrupt`. Found in Rust after 80a145d, and by TLC (both
    designs) once the model allowed seven records. Fixed: a restart on a
-   record that does not check counts as damage only if the length did
-   not change during the attempt.
+   record that does not check counts as damage unless the length changed
+   during the attempt and the record reads as punched.
 8. Restarts on a record that a failed append's successor replaced at an
    unchanged length count as an unchanged file, and the open reports
    `Corrupt`. Found by TLC on the corrected model (zeros design) and
