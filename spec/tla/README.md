@@ -59,7 +59,7 @@ journal entry has state counts and run times.
 |---|---|---|
 | `prezeros_asis`, `zeros_asis` | the design as it is | `NoCorrupt` (findings 1 and 2) |
 | `prezeros_readers`, `zeros_readers` | two readers, one keeping the synced view; sync markers | none found (not exhausted) |
-| `prezeros_faults`, `zeros_faults` | failed syncs and truncates; synced view; markers | pre-zeros: pass; zeros: `NoCorrupt` (finding 8) |
+| `prezeros_faults`, `zeros_faults` | failed syncs and truncates; synced view; markers | pre-zeros: pass; zeros: pass (finding 8 fixed; see the journal) |
 | `prezeros_crash`, `zeros_crash` | one kill or power loss and one reopen; synced view; zeros: two salts | none found (not exhausted) |
 | `prezeros_crash_markers`, `zeros_crash_markers` | the crash configs with sync markers and `FixLostMarker` | pass |
 | `*_crash_markers_nofix` | the `*_crash_markers` config without `FixLostMarker` | `WriterReopens` (finding 5) |

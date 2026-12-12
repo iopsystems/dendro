@@ -759,7 +759,10 @@ during them, with that read error.
 
 Two consecutive attempts that each restart because the same record does
 not check, at the same offset, fail with `Error::Corrupt` at once when
-the file's length differs between them. The record is one `LiveRecords`
+the file's length differs between them. Without this rule, a damaged
+record in a file a writer keeps appending to gives `Error::Evicted` on
+every open while the writer runs, because each attempt reads a different
+length. The record is one `LiveRecords`
 lists (step 5), or the record at the end of the log that a later record
 of the log follows ("The end of the log"). A record punched under the
 open is named by no index newer than the one the attempt read, and the
@@ -770,17 +773,12 @@ its next record at the same offset with the same number (§2.4). A reader
 that framed the truncated record and then reads it again may find the
 record written in its place, or bytes that no longer check. Within one
 attempt the reader reads the same length, so an unchanged file reads the
-same bytes twice; a difference means the file changed, and the reader
-restarts without counting the record under this rule. The restart counts
-as one during which the file changed, so the restart limit gives
-`Error::Evicted`. Two consecutive attempts can read the same length and
-each meet a different replacement at the same offset (a writer whose
-sync fails twice there), and their size and candidate are then equal; if
-the restart were counted as one an unchanged file repeats, the limit
-would report `Error::Corrupt` for a file that is not damaged. Without this rule,
-a damaged record in a file a writer keeps appending to gives
-`Error::Evicted` on every open while the writer runs, because each
-attempt reads a different length.
+same bytes twice. A difference means the file changed. The reader
+restarts, does not count the record under this rule, and counts the
+attempt as one during which the file changed, so the restart limit gives
+`Error::Evicted`. This holds when two consecutive attempts read the same
+length and each meets a different replacement at the same offset (a
+writer whose sync fails twice there).
 
 **The end of the log.** The reading of steps 4 and 5 applies §2.4's
 lost-marker rule at each span that does not check, before this rule: a

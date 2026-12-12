@@ -277,10 +277,15 @@ enum Attempt {
     /// error.
     Short(Error, u64),
     /// The file changed during the attempt, and what the attempt found does
-    /// not stand: its length changed and the log ends before the attempt's
-    /// length at step 6, or the attempt found an error; or a record of the
-    /// chain differs when `build` reads it again, which needs no change of
-    /// length. Open restarts; at the restart limit it reports
+    /// not stand. One of:
+    ///
+    /// - its length changed and the log ends before the attempt's length
+    ///   at step 6;
+    /// - its length changed and the attempt found an error;
+    /// - a record of the chain differs when `build` reads it again, which
+    ///   needs no change of length.
+    ///
+    /// Open restarts; at the restart limit it reports
     /// [`Error::Evicted`]. A short read whose length read again differs is
     /// [`Attempt::Short`]; open counts it as a changed attempt too.
     Changed {
@@ -1273,10 +1278,7 @@ fn build<R: ReadAt + ?Sized>(
             // sync marker where an `Index` was) or longer than the length
             // this attempt read. The record is not damaged and the file
             // changed, so the attempt is a changed one, and the restart
-            // limit reports `Evicted`. As a restart it would compare equal
-            // to the next attempt's when that one reads the same length and
-            // meets another replacement at the same offset, and the limit
-            // would report `Corrupt`.
+            // limit reports `Evicted`.
             _ => return Err(Attempt::Changed { len }),
         };
         match decode(&f) {

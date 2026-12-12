@@ -29,10 +29,11 @@ named in each finding's status.
 ## Summary
 
 Eight findings against the design, each with a concrete scenario below.
-Findings 1 to 6 and 8 are TLC counterexamples. Finding 7 was reproduced
-in Rust by a test that was not kept, and finding 8 by a test that is
-kept; findings 1 to 6 were not reproduced in Rust. Lines 1 to 6 say whether the finding holds on main at
-4fb9615.
+Findings 1 to 6 and 8 are TLC counterexamples. Findings 7 and 8 were
+reproduced in Rust by tests that were not kept; the regression test kept
+with finding 8's fix fails when the fix is reverted. Findings 1 to 6 were
+not reproduced in Rust. Lines 1 to 6 say whether the finding holds on
+main at 4fb9615.
 
 1. A reader frames an Index written before the length moves and reports
    `Corrupt`. Holds at 4fb9615. The pre-zeros design reaches the same error
@@ -182,7 +183,7 @@ variant, whose transitions are the same in both.
 | `rebase_live` | pass | 3,469,247 | 11 min 59 s |
 | `rebase_live_nofair` | `Finishes` (as intended) | 86,505 | 3 s |
 
-Runs on the model with both model errors fixed (eb3b7fa), 2026-12-11,
+Runs on the model with both model errors fixed (#132), 2026-12-11,
 with up to five TLC runs at once on the same machine. These replace the
 rows above for the same configs.
 
@@ -193,7 +194,7 @@ rows above for the same configs.
 | `prezeros_crash_markers` | pass, depth 72 | 79,457,887 | 4 h 39 min, 5 workers |
 | `zeros_crash_markers` | pass, depth 85 | 174,883,089 | 6 h 25 min, 5 workers |
 
-The shorter configs also gave their expected results on the eb3b7fa model:
+The shorter configs also gave their expected results on that model:
 `prezeros_asis`, `zeros_asis`, `f4_prezeros_faults`, `f4_zeros_faults`,
 `f4_zeros_reopen`, `f4_zeros_faults_views`, `f4_zeros_fullvolume`,
 `mut_nostep6_prezeros`, `mut_nostep6_zeros`, `mut_nopunchheld_fullvolume`,
@@ -592,7 +593,7 @@ punches X after I4, I4 after I6 and I6 after I8.
 FORMAT-v6.md §4.2 argues that a record punched under the open is not met
 again, because the next attempt reads a length that holds the newer
 Index. That fails when that Index is itself punched under the next
-attempt. A Rust test reproduced it at 66d65b9. The test feeds an open
+attempt. A Rust test, not kept, reproduced it. The test feeds an open
 four images of the file (X punched; I4 punched with I6 appended; C7
 appended; I6 punched with I8 appended), switching between them at given
 calls, where a call is one `len_now` or `read_exact_at` and
@@ -623,8 +624,7 @@ loaded machine.
 
 `build`'s own comment says a re-read that differs means the writer
 changed the bytes. Still, the restart is counted as one that an unchanged
-file would repeat. Reproduced in Rust at 48b7584, by a test that was not
-kept. It needs at least two failed syncs at one offset, and records that
+file would repeat. Reproduced in Rust by a test that was not kept. It needs at least two failed syncs at one offset, and records that
 end at the length an earlier attempt read. `prezeros_faults` on the same model
 passes (29,110,305 distinct states, depth 69, 2 h 52 min with 2
 workers). Within TLC's bounds, only the zeros design reaches this. I do not know
@@ -690,7 +690,7 @@ zeros rows ran on the 4fb9615 model unless marked †.
 | no `punch_held` | the zeros smoke bounds, no faults† | no counterexample, the same 2,235,697 distinct states as the base. In `append_moving` the zeros after an Index are written before its sync and the punch runs after the sync, so the length has always moved before the punch; `punch_held` binds only when the extension fails or at a writer open. |
 | no `punch_held` | `mut_nopunchheld_reopen` | `NoCorrupt` violated, 23 states, 2,085,240 states, 7 min 13 s (`traces/mut-nopunchheld-reopen.txt`): the writer writes an Index into the zeros and is killed before `extend_past`; the next writer's open finds the Index as the end of the log with nothing to truncate, and punches the records before it at once; a reader whose length was read before the kill gets "no record after the header leads back to an index" with the length unchanged. The code sets `punch_held` at this open (`writer.rs:1131`). |
 | no number check in `written_after` | the zeros smoke bounds† | no counterexample, 2,235,697 distinct states. |
-| no number check in `written_after` | `mut_nonumbercheck_crash`† | none found; stopped at depth 28 with 11,917,240 states after 2 h 48 min. Its base, `zeros_crash`, found none either. On the model with finding 8's fix, `mut_nonumbercheck_faults` passes with the same 30,356,220 distinct states and depth 74 as its base, `zeros_faults` (30 min 4 s, 6 workers): at these bounds the number check never changes which states are reachable. |
+| no number check in `written_after` | `mut_nonumbercheck_crash`† | none found; stopped at depth 28 with 11,917,240 states after 2 h 48 min. Its base, `zeros_crash`, found none either. On the model with finding 8's fix, `mut_nonumbercheck_faults` passes with the same 30,356,220 distinct states and depth 74 as its base, `zeros_faults` (30 min 4 s, 6 workers), so at these bounds the number check most likely never binds. |
 | rebase: a step does not drop copies the archive no longer holds | `rebase_mut_nodrop` | `NeverAbandoned` violated, 6 states, 1,027 states, under 1 s: a segment is copied, retention drops it, `finish` compares and fails. |
 | rebase: a step keeps a copy while its seq is held, whatever its data | `rebase_mut_keyonly` | `NeverAbandoned` violated, 7 states, 2,425 states, 1 s: a segment is copied, retention drops it, a new seal takes the same seq, and the copy keeps the old data. |
 

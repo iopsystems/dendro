@@ -4,14 +4,14 @@
 # prezeros_readers, zeros_readers, prezeros_crash, zeros_crash, zeros_reopen,
 # zeros_close, mut_nonumbercheck_crash. The zeros ones were run on the
 # model of the 8cbc678 punch_held rule, not on the 4fb9615 one.
-# Run to the end on the eb3b7fa model: prezeros_faults,
+# Run to the end on the model of #132: prezeros_faults,
 # prezeros_crash_markers, zeros_crash_markers. zeros_faults was run to the
 # end on the model with the fix for finding 8 (changed attempt in Build):
 # pass, 30,356,220 distinct states, depth 74, 46 min 8 s with 6 workers.
 # mut_nonumbercheck_faults was run to the end on the same model: pass,
 # with the same 30,356,220 distinct states and depth 74 as zeros_faults,
-# 30 min 4 s with 6 workers. The mutation does not change any reachable
-# state at these bounds.
+# 30 min 4 s with 6 workers, so at these bounds the number check most
+# likely never binds.
 prezeros_asis                 NoCorrupt
 zeros_asis                    NoCorrupt
 prezeros_readers              pass
