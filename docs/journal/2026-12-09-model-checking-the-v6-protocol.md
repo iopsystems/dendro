@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-09
-updated: 2026-12-09
+updated: 2026-12-11
 ---
 
 # Model checking the v6 writer and reader protocol
@@ -519,6 +519,41 @@ new Index and its punch. The `max_len` rule does not affect it: no
 `punch_held` is set until the new Index, and that Index's extension
 succeeds before the punch.
 
+Status, 2026-12-11: the code changed in 80a145d (#126). `build` now
+restarts with no damaged record when a chain record it reads again differs
+from the walk's frame. It compares number, kind, end and index offset.
+Until 2026-12-11 the model's `Build` still named that record's offset and
+compared only the number. The model now does what the code does (see
+"Model errors found and fixed"). Step 3's restart therefore names no
+record, and the two traces above no longer violate `NoCorrupt`. The results
+table's rows for `prezeros_faults` and `zeros_faults` are from the model
+before that change.
+
+### 7. Two attempts in a row find the newest Index punched (both designs, found in Rust)
+
+Found while writing the test for the model error below. TLC did not find
+it: the model's `MaxId = 6` allows too few records. A writer has a dead
+record X right after Index I1, then I4, commit C5, I6, commit C7 and I8.
+It punches X after I4, I4 after I6 and I6 after I8.
+
+1. An open's first attempt reads a length that ends at C5. It finds I4
+   punched (I6 has been written), falls back to I1, and stops at X. C5 is
+   a later record of the log, so the attempt restarts with X as the damaged
+   record.
+2. The second attempt reads a length that ends at I6. It finds I6 punched
+   (C7 and I8 have been written), falls back to I1, and restarts on X again.
+   The length differs from the first attempt's.
+3. `open_counting` reports "the record at offset ... does not check".
+
+FORMAT-v6.md §4.2 argues that a record punched under the open is not met
+again, because the next attempt reads a length that holds the newer
+Index. That fails when that Index is itself punched under the next
+attempt. A Rust test reproduced it at 66d65b9. The test feeds an open
+four images of the file (X punched; I4 punched with I6 appended; C7
+appended; I6 punched with I8 appended), switching between them at given
+calls. Switching at the open's calls 8, 8 and 24 gives the `Corrupt`. It
+needs a reader whose open spans the writing of two Indexes. Not fixed.
+
 ## Mutation runs
 
 Each mutation removes one mechanism and must give a counterexample. The
@@ -555,6 +590,33 @@ says the model cannot reach the case, not that the check is unneeded.
 - `Rebase.tla` had a property, `ReaderCurrent`, that ended in `\/ TRUE`
   and so held in every state, and a ghost variable `wrong` that no action
   set. Both were removed.
+
+Found on 2026-12-11, after the first complete runs of the
+`*_crash_markers` configs:
+
+- `Build` restarted with the offset of a chain record that no longer
+  framed as the damaged record, and compared only the record's number.
+  The code stopped doing so in 80a145d (#126). In
+  `prezeros_crash_markers` (3 h 47 min, 36,552,053 distinct states) and
+  `zeros_crash_markers` (4 h 24 min, 72,872,539) the model's open walked
+  Index 1 to a `Closed` record and restarted when `build` found it
+  punched. It then restarted again on the same offset as the end of
+  Index 1's log, once the newer Index had been punched under it, and
+  reported `Corrupt`. The test
+  `an_open_restarts_twice_on_one_punched_record_when_the_first_was_a_reread`
+  (`src/archive/v6/tests.rs`) replays that sequence of files against the
+  code. The code returns a log at every pair of switch points. The test
+  fails if `build` names the record again. The fix also removes finding 6.
+- `Outer` compared the second and third newest attempts when the restart
+  limit was reached. `open_counting` compares the newest two
+  (`seen[n - 1] != seen[n - 2]` on a 0-indexed `Vec`), and the model had
+  copied the indices onto a 1-indexed sequence. `zeros_faults`, run on the
+  model with the first fix (1 h 49 min, 19,510,252 distinct states), gave a
+  36-state trace (`spec/tla/traces/model-error-zeros-faults-restart-comparison.txt`).
+  Its attempts were `<<6, CHANGED>>`, `<<3, CHANGED>>`, `<<3, CHANGED>>`
+  and `<<3, 2>>`. The model reported `Corrupt` and the code reports
+  `Evicted`. The code's result comes from reading `open_counting`; no
+  Rust test was written for it.
 
 ## What is not modelled
 
