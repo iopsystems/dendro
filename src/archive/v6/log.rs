@@ -281,7 +281,9 @@ enum Attempt {
     ///
     /// - its length changed and the log ends before the attempt's length
     ///   at step 6;
-    /// - its length changed and the attempt found an error;
+    /// - its length changed and the attempt found a `Corrupt` or
+    ///   `UnsupportedFeature` error that differs from the previous attempt's,
+    ///   or the search budget's error (see `attempt`);
     /// - a record of the chain differs when `build` reads it again, which
     ///   needs no change of length.
     ///

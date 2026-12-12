@@ -251,12 +251,12 @@ Findings 1 to 3 and 6, and four of the five paths of finding 4, are
 fault damaged. Finding 4 (c) also gives a `ViewsSound` counterexample, and
 finding 5 is a `WriterReopens` one. Findings 1 to 6 were not reproduced in
 Rust; their reachability verdicts come from reading the code. Findings 7
-and 8 were reproduced in Rust by tests that were not kept. The candidate fixes named
-below are what the model's `Fix*` switches do, to look past the finding;
-they are not proposals checked against the rest of the code. Line numbers
-are at 4fb9615 unless they say ef65025. The two commits after it on main,
-7ea1fae and 13da9d3, change none of the code cited here; they move
-`Capped::len_now` in `io.rs` from line 108 to line 146, and leave the
+and 8 were reproduced in Rust by tests that were not kept. The candidate
+fixes named below are what the model's `Fix*` switches do, to look past
+the finding; they are not proposals checked against the rest of the code.
+Line numbers are at 4fb9615 unless they say ef65025. The two commits after
+it on main, 7ea1fae and 13da9d3, change none of the code cited here; they
+move `Capped::len_now` in `io.rs` from line 108 to line 146, and leave the
 cited lines of `log.rs`, `writer.rs` and `store/mod.rs` where they are.
 
 ### 1. A reader reads an Index written into the zeros before the length moves (zeros), or written over a failed commit (pre-zeros)
@@ -622,13 +622,14 @@ loaded machine.
    "the newest index, or a record between it and the last record (at
    ...), does not check".
 
-`build`'s own comment says a re-read that differs means the writer
-changed the bytes. Still, the restart is counted as one that an unchanged
-file would repeat. Reproduced in Rust by a test that was not kept. It needs at least two failed syncs at one offset, and records that
-end at the length an earlier attempt read. `prezeros_faults` on the same model
-passes (29,110,305 distinct states, depth 69, 2 h 52 min with 2
-workers). Within TLC's bounds, only the zeros design reaches this. I do not know
-whether pre-zeros reaches it with more records.
+`build`'s own comment says a re-read that differs means the writer changed
+the bytes. Still, the restart is counted as one that an unchanged file
+would repeat. Reproduced in Rust by a test that was not kept. It needs at
+least two failed syncs at one offset, and records that end at the length
+an earlier attempt read. `prezeros_faults` on the same model passes
+(29,110,305 distinct states, depth 69, 2 h 52 min with 2 workers). Within
+TLC's bounds, only the zeros design reaches this. I do not know whether
+pre-zeros reaches it with more records.
 
 Status, 2026-12-11: fixed by the change that adds the test below. `build` returns `Attempt::Changed`
 when a chain record it reads again differs from the walk's frame, and

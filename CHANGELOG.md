@@ -156,18 +156,14 @@ prerelease, but does not publish to crates.io.
   checks the record's kind, length and index offset as well as its number,
   and reads the log again when they differ. 0.9.0-alpha.1 and
   0.9.0-alpha.2 have it.
-- A reader of a version 6 file could fail with `Corrupt` ("the record at
-  offset N ... does not check") while a writer's appends at one offset
-  failed twice in a row and each was replaced by a longer record. The
-  reader now reads the log again without counting the replaced record as
-  damaged. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
-- A reader's open of a version 6 file (`Archive::open`, or a refresh of an
-  open `Archive`) could fail with `Corrupt` ("the record at offset N ...
-  does not check") on a file that was not damaged. It needed a writer
-  whose sync failed several times in a row at one offset, writing records
-  of two lengths there in turn, and two attempts of the open that read the
-  same file length. The open now fails with `Evicted`, which is
-  retryable. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
+- A reader of a version 6 file (`Archive::open`, or a refresh of an open
+  `Archive`) could fail with `Corrupt` ("the record at offset N ... does
+  not check") on a file that was not damaged, while a writer's sync failed
+  two or more times in a row at one offset and the writer replaced the
+  record there each time. The reader now reads the log again without
+  counting the replaced record as damaged, and if it reaches the restart
+  limit fails with `Evicted`, which is retryable. 0.9.0-alpha.1 and
+  0.9.0-alpha.2 have it.
 - Opening a damaged version 6 file whose record head gives a body length
   within 8 bytes of `u64::MAX` panicked with an arithmetic overflow in a
   build with overflow checks, such as a debug build, in
