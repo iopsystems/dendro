@@ -204,11 +204,12 @@ these configs give. `zeros_fullvolume` and `zeros_fullvolume_faults` were not
 rerun.
 
 Run on the model with finding 8's fix, 2026-12-11, one TLC run
-at a time. This replaces the `zeros_faults` row above.
+at a time. The `zeros_faults` row replaces the one above.
 
 | config | result | states | time |
 |---|---|---|---|
 | `zeros_faults` | pass, depth 74 | 30,356,220 | 46 min 8 s, 6 workers |
+| `mut_nonumbercheck_faults` | pass, depth 74 | 30,356,220 | 30 min 4 s, 6 workers |
 
 The smoke configs used while building the model (one reader, no faults,
 the `asis` bounds, with the fixes for findings 1 and 2 on) passed on the
@@ -689,7 +690,7 @@ zeros rows ran on the 4fb9615 model unless marked †.
 | no `punch_held` | the zeros smoke bounds, no faults† | no counterexample, the same 2,235,697 distinct states as the base. In `append_moving` the zeros after an Index are written before its sync and the punch runs after the sync, so the length has always moved before the punch; `punch_held` binds only when the extension fails or at a writer open. |
 | no `punch_held` | `mut_nopunchheld_reopen` | `NoCorrupt` violated, 23 states, 2,085,240 states, 7 min 13 s (`traces/mut-nopunchheld-reopen.txt`): the writer writes an Index into the zeros and is killed before `extend_past`; the next writer's open finds the Index as the end of the log with nothing to truncate, and punches the records before it at once; a reader whose length was read before the kill gets "no record after the header leads back to an index" with the length unchanged. The code sets `punch_held` at this open (`writer.rs:1131`). |
 | no number check in `written_after` | the zeros smoke bounds† | no counterexample, 2,235,697 distinct states. |
-| no number check in `written_after` | `mut_nonumbercheck_crash`† | none found; stopped at depth 28 with 11,917,240 states after 2 h 48 min. Its base, `zeros_crash`, found none either. `mut_nonumbercheck_faults` was not run, because its base stops at finding 6 (finding 8 since eb3b7fa). |
+| no number check in `written_after` | `mut_nonumbercheck_crash`† | none found; stopped at depth 28 with 11,917,240 states after 2 h 48 min. Its base, `zeros_crash`, found none either. On the model with finding 8's fix, `mut_nonumbercheck_faults` passes with the same 30,356,220 distinct states and depth 74 as its base, `zeros_faults` (30 min 4 s, 6 workers): at these bounds the number check never changes which states are reachable. |
 | rebase: a step does not drop copies the archive no longer holds | `rebase_mut_nodrop` | `NeverAbandoned` violated, 6 states, 1,027 states, under 1 s: a segment is copied, retention drops it, `finish` compares and fails. |
 | rebase: a step keeps a copy while its seq is held, whatever its data | `rebase_mut_keyonly` | `NeverAbandoned` violated, 7 states, 2,425 states, 1 s: a segment is copied, retention drops it, a new seal takes the same seq, and the copy keeps the old data. |
 
