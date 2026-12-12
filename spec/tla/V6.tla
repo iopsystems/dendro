@@ -40,6 +40,8 @@ CONSTANTS
     MutNoPunchHeld,   \* mutation: punch without waiting for the length to move
     MutNoStep6,       \* mutation: §4.2 step 6 never restarts
     MutNoNumberCheck, \* mutation: written_after takes a record of any number
+    MutNoDamLen,      \* mutation: a restart on a record that does not check names it
+                      \* without reading the length again (the code before finding 7's fix)
     FixSecondIndex,   \* in neither branch: a second Index in the chain restarts the
                       \* attempt instead of failing it (finding 1's candidate fix)
     FixCapped,        \* in neither branch: a capped open's error is Evicted, not
@@ -337,7 +339,8 @@ NoView == [ok |-> FALSE, end |-> 0, lastId |-> 0, lastNum |-> 0, lastKind |-> "-
 NoOpened == [t |-> "-", end |-> 0, lastId |-> 0, lastNum |-> 0, lastKind |-> "-",
              cat |-> {}, idx |-> 0, idxId |-> 0, clEnd |-> 0, clNum |-> 0, L |-> 0]
 NoA == [L |-> 0, ch |-> [i \in Cells |-> Zero], fc |-> [i \in Cells |-> UnkFrame],
-        nodes |-> <<>>, op |-> NoOpened, now |-> 0, lastErr |-> <<"-", 0>>]
+        nodes |-> <<>>, op |-> NoOpened, now |-> 0, lastErr |-> <<"-", 0>>,
+        rlast |-> 0, rdam |-> -1]
 NoO == [seen |-> <<>>, prevErr |-> <<"-", 0>>, prevDam |-> <<-1, -1>>]
 
 -----------------------------------------------------------------------------
@@ -751,7 +754,8 @@ OpenExt ==
 -----------------------------------------------------------------------------
 (* Readers. *)
 
-OpenPhases == {"o_len", "o_chunk", "o_core", "o_build", "o_s6len", "o_s6head", "o_errlen"}
+OpenPhases == {"o_len", "o_chunk", "o_core", "o_build", "o_s6len", "o_s6head", "o_errlen",
+               "o_damlen"}
 
 Upd(f, r, v) == [f EXCEPT ![r] = v]
 
@@ -886,6 +890,27 @@ Outer(r, l, last, dam, changed, short) ==
             /\ rpc' = Upd(rpc, r, "o_len")
             /\ UNCHANGED <<rop, rsub, rcap, view, rx, rres, rsave, rseen, rchg, rbad, rops>>
 
+(* A restart.  One on a record that does not check reads the length again *)
+(* first (log.rs `attempt`): the record counts towards the repeated-       *)
+(* damaged-record rule only on an unchanged length, and otherwise the      *)
+(* attempt is a changed one.                                               *)
+Restart(r, last, dam) ==
+    IF dam = -1 \/ MutNoDamLen
+    THEN /\ A' = A
+         /\ Outer(r, A[r].L, last, dam, FALSE, FALSE)
+    ELSE /\ A' = Upd(A, r, [A[r] EXCEPT !.rlast = last, !.rdam = dam])
+         /\ rpc' = Upd(rpc, r, "o_damlen")
+         /\ UNCHANGED <<O, rop, rsub, rcap, view, rx, rres, rsave, rseen, rchg, rbad, rops>>
+
+ODamLen(r) ==
+    /\ rpc[r] = "o_damlen"
+    /\ LET now == LenFor(r) IN
+       /\ A' = A
+       /\ IF SameLen(r, now)
+          THEN Outer(r, A[r].L, A[r].rlast, A[r].rdam, FALSE, FALSE)
+          ELSE Outer(r, now, CHANGED, -1, TRUE, FALSE)
+    /\ RUnch
+
 (* A read inside the attempt's length met the end of the file. *)
 ShortOuter(r) ==
     LET now == LenFor(r) IN
@@ -919,9 +944,7 @@ OCore(r) ==
                  /\ A' = Upd(A, r, [a EXCEPT !.nodes = out.nodes])
                  /\ rpc' = Upd(rpc, r, "o_build")
                  /\ UNCHANGED <<O, rop, rsub, rcap, view, rx, rres, rsave, rseen, rchg, rbad, rops>>
-            [] out.t = "restart" ->
-                 /\ A' = A
-                 /\ Outer(r, a.L, out.last, out.dam, FALSE, FALSE)
+            [] out.t = "restart" -> Restart(r, out.last, out.dam)
             [] out.t = "corrupt" ->
                  /\ A' = A
                  /\ rsave' = Upd(rsave, r, out.key)
@@ -936,9 +959,7 @@ OBuild(r) ==
        IN CASE b.t = "short" ->
                  /\ A' = A
                  /\ ShortOuter(r)
-            [] b.t = "restart" ->
-                 /\ A' = A
-                 /\ Outer(r, a.L, b.last, b.dam, FALSE, FALSE)
+            [] b.t = "restart" -> Restart(r, b.last, b.dam)
             [] b.t = "changed" ->
                  /\ A' = A
                  /\ Outer(r, a.L, CHANGED, -1, TRUE, FALSE)
@@ -1144,7 +1165,7 @@ RBlob2(r) ==
 
 ReaderStep(r) ==
     \/ StartOp(r) \/ OLen(r) \/ OChunk(r) \/ OCore(r) \/ OBuild(r) \/ OS6Len(r)
-    \/ OS6Head(r) \/ OErrLen(r) \/ FLen(r) \/ FFwd(r) \/ RBlob(r) \/ RBlob2(r)
+    \/ OS6Head(r) \/ OErrLen(r) \/ ODamLen(r) \/ FLen(r) \/ FFwd(r) \/ RBlob(r) \/ RBlob2(r)
 
 -----------------------------------------------------------------------------
 WriterStep ==
@@ -1163,6 +1184,16 @@ Spec == Init /\ [][Next]_vars
 WriterInFlight == MarkerWrite \/ Trunc \/ Write \/ Ext \/ SyncDone \/ SyncFailed \/ CloseRecord
                   \/ CloseTrunc \/ CloseSync \/ OpenExt
 FairSpec == Spec /\ WF_vars(WriterInFlight) /\ \A r \in Readers : WF_vars(ReaderStep(r) /\ rpc[r] # "idle")
+
+-----------------------------------------------------------------------------
+(* A state constraint for the *_shape7 configs: the writer's records after *)
+(* the first Index are, in order, two 1-cell commits, then Index, commit,  *)
+(* Index, commit and Index: finding 7's log, in which the second commit    *)
+(* can kill the first's item, leaving dead records right after the first   *)
+(* Index.  The order of writer, punch and reader steps stays free.         *)
+Shape7 == \A id \in 3..MaxId :
+              id < nextId => /\ rec[id].len = 1
+                             /\ rec[id].kind = IF id \in {5, 7, 9} THEN "I" ELSE "C"
 
 -----------------------------------------------------------------------------
 (* Invariants. *)

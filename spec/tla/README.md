@@ -52,7 +52,8 @@ state counts are in the journal entry.
 
 `tools/gen.py` writes every V6 config from a base (N = 10 cells, MaxId = 6
 records, Chunk = 4, one reader, MaxOps = 1, no faults, no crashes) and the
-overrides below. `expected.txt` lists the result each config gives; the
+overrides below. A config may also name a state constraint (TLC's `CONSTRAINT`),
+which `gen.py` writes into it. `expected.txt` lists the result each config gives; the
 journal entry has state counts and run times.
 
 | config | what it adds to the base | expected |
@@ -67,6 +68,8 @@ journal entry has state counts and run times.
 | `zeros_fullvolume_faults` | full volume, failed syncs and truncates | `NoCorrupt` (finding 4 (c)) |
 | `zeros_reopen` | one kill and one reopen, two salts | none found (not exhausted) |
 | `zeros_close` | one kill and one reopen, markers, two operations per reader | none found (not exhausted) |
+| `prezeros_shape7`, `zeros_shape7` | MaxId = 9 (zeros: N = 13), one reader that only opens, the fixes for findings 1, 2 and 4; the state constraint `Shape7` fixes the records' kinds and lengths to finding 7's log | pass |
+| `f7_<base>` | the config `<base>` with `MutNoDamLen`: a restart on a record that does not check names it without reading the length again | `NoCorrupt` (finding 7) |
 | `f4_<base>` | the config `<base>` (named after the prefix) without `FixLenRepeat` | finding 4 |
 | `f4_zeros_faults_views` | `f4_zeros_faults` checking only `TypeOK` and `ViewsSound` | `ViewsSound` (finding 4 (c)) |
 | `prezeros_live`, `zeros_live` | `OpsEnd` and `CloseEnds` under `FairSpec`, N = 8, MaxId = 4 | pass |

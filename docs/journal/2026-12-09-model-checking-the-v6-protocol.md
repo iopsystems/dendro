@@ -29,9 +29,9 @@ named in each finding's status.
 ## Summary
 
 Eight findings against the design, each with a concrete scenario below.
-Findings 1 to 6 and 8 are TLC counterexamples. Findings 7 and 8 were
-reproduced in Rust by tests that were not kept; the regression test kept
-with finding 8's fix fails when the fix is reverted. Findings 1 to 6 were
+Findings 1 to 6 and 8 are TLC counterexamples, and 7 is one on the model
+without its fix. Findings 7 and 8 were reproduced in Rust; the regression
+tests kept with their fixes fail when the fix is reverted. Findings 1 to 6 were
 not reproduced in Rust. Lines 1 to 6 say whether the finding holds on
 main at 4fb9615.
 
@@ -56,7 +56,10 @@ main at 4fb9615.
    reaches it.
 7. Two attempts in a row each find the newest Index punched, fall back to
    an older Index and restart on the same punched record, and the open
-   reports `Corrupt`. Found in Rust after 80a145d; not fixed.
+   reports `Corrupt`. Found in Rust after 80a145d, and by TLC (both
+   designs) once the model allowed seven records. Fixed: a restart on a
+   record that does not check counts as damage unless the length changed
+   during the attempt and the record reads as punched.
 8. Restarts on a record that a failed append's successor replaced at an
    unchanged length count as an unchanged file, and the open reports
    `Corrupt`. Found by TLC on the corrected model (zeros design) and
@@ -64,7 +67,8 @@ main at 4fb9615.
    restart limit gives `Evicted`. `zeros_faults` passes on the model with
    the same change.
 
-Removing step 6's restart or `punch_held` gives counterexamples; removing
+Removing step 6's restart, `punch_held`, or the length read that fixes
+finding 7 gives counterexamples; removing
 `written_after`'s number check does not, within the model. The
 incremental rebase passes, and both of its mutations fail. Its liveness
 property passes under fairness and fails without it. Seven runs were
@@ -116,6 +120,8 @@ Index. `Chunk = 4` cells is the zeros design's extension step. MaxOps = 1:
 each reader opens and then refreshes or reads once. A writing handle draws
 its salt (the offset added to the extension target) from `Salts`; with
 `DistinctSalts` a new handle draws one other than the last handle's.
+The `*_shape7` configs, added for finding 7, allow MaxId = 9 under a
+state constraint that fixes the kinds and lengths of the records.
 
 | config | readers | faults | crashes |
 |---|---|---|---|
@@ -212,6 +218,27 @@ at a time. The `zeros_faults` row replaces the one above.
 | `zeros_faults` | pass, depth 74 | 30,356,220 | 46 min 8 s, 6 workers |
 | `mut_nonumbercheck_faults` | pass, depth 74 | 30,356,220 | 30 min 4 s, 6 workers |
 
+Run on the model with finding 7's fix, 2026-12-12, one TLC run at a time
+(a cargo test run shared the machine for part of `zeros_shape7`). The
+`*_shape7` configs run under the state constraint `Shape7` (finding 7).
+
+| config | result | states | time |
+|---|---|---|---|
+| `prezeros_shape7` | pass, depth 65 | 46,601,881 | 20 min 51 s, 10 workers |
+| `zeros_shape7` | pass, depth 75 | 196,317,735 | 56 min 9 s, 12 workers |
+| `f7_prezeros_shape7` | `NoCorrupt`, finding 7, 31 states | 4,053,791 | 1 min 10 s, 10 workers |
+| `f7_zeros_shape7` | `NoCorrupt`, finding 7, 37 states | 6,580,530 | 1 min 22 s, 10 workers |
+
+The shorter configs also gave their expected results on that model, each
+in under 70 s with 10 workers: `prezeros_asis`, `zeros_asis`,
+`mut_nostep6_prezeros`, `mut_nostep6_zeros`,
+`prezeros_crash_markers_nofix`, `zeros_crash_markers_nofix`,
+`mut_nopunchheld_fullvolume`, `mut_nopunchheld_reopen`, `prezeros_live`,
+`zeros_live`, `prezeros_live_nofair`, `f4_prezeros_faults`,
+`f4_zeros_faults`, `f4_zeros_faults_views`, `f4_zeros_reopen` and
+`f4_zeros_fullvolume`. Each counterexample has the length given for it
+above. The long configs were not rerun.
+
 The smoke configs used while building the model (one reader, no faults,
 the `asis` bounds, with the fixes for findings 1 and 2 on) passed on the
 8cbc678 model: pre-zeros 2,300,575 states in 1 min 52 s, zeros (8cbc678)
@@ -251,7 +278,8 @@ Findings 1 to 3 and 6, and four of the five paths of finding 4, are
 fault damaged. Finding 4 (c) also gives a `ViewsSound` counterexample, and
 finding 5 is a `WriterReopens` one. Findings 1 to 6 were not reproduced in
 Rust; their reachability verdicts come from reading the code. Findings 7
-and 8 were reproduced in Rust by tests that were not kept. The candidate
+and 8 were first reproduced in Rust by tests that were not kept; each fix
+added a test that reproduces its finding when the fix is reverted. The candidate
 fixes named below are what the model's `Fix*` switches do, to look past
 the finding; they are not proposals checked against the rest of the code.
 Line numbers are at 4fb9615 unless they say ef65025. The two commits after
@@ -573,7 +601,7 @@ record, and the two traces above no longer violate `NoCorrupt`. The results
 table's rows for `prezeros_faults` and `zeros_faults` are from the model
 before that change.
 
-### 7. Two attempts in a row find the newest Index punched (zeros design, found in Rust; pre-zeros not checked)
+### 7. Two attempts in a row find the newest Index punched (both designs; found in Rust)
 
 Found while writing the test for the model error below. TLC did not find
 it: the model's `MaxId = 6` allows too few records. A writer has a dead
@@ -602,6 +630,159 @@ gives the sequence above (the third image is then skipped) and the
 `Corrupt`. Switching at 8, 8 and 24 skips the second image, so the second
 attempt reads a length ending at C7, and also gives the `Corrupt`. It
 needs a reader whose open spans the writing of two Indexes. Not fixed.
+
+Status, 2026-12-12: fixed by the change that adds the test below.
+`attempt` (`src/archive/v6/log.rs`) reads the file's length again when it
+restarts naming a record that does not check. If the length moved and the
+record reads as one a punch could have left (`may_be_punched`: the
+512-byte-aligned block holding its first byte, its head, or a
+512-byte-aligned block overlapping its extent reads all zeros, the extent
+cut at the next record the attempt needs), the
+attempt returns `Attempt::Changed` and names no record, so the
+repeated-damaged-record rule never counts it and the restart limit gives
+`Evicted`. FORMAT-v6.md §4.2, "Restarts", states the rule and replaces the
+argument above.
+
+The zero-block condition is needed because a moved length alone does not
+show a punch. Without it, a record damaged by a flipped bit in a file a
+writer appends to during every attempt gave `Evicted` after four restarts,
+where the code before the fix gave `Corrupt` after two; the rule exists to
+report that file as `Corrupt`. §10.3 punches whole blocks of the
+filesystem's block size, which `sys::block_size_os` takes from `statvfs`
+only when it is a power of two in [512, 1 MiB] (4096 otherwise; the
+simulator uses 4096). So a byte of a record that a punch zeroed lies in an
+all-zero 512-byte-aligned block. Records start on 8-byte boundaries. A
+punch ending inside a record's 40-byte head zeros its `sync`, so the head
+does not decode; the block holding the head's first byte is then all
+zeros, and the check reads it first. A punch starting inside the head
+keeps its `sync` and zeros whole 8-byte fields, and `body_len` is either
+intact or zero; the extent the head gives then still reaches the zeroed
+block. A whole dead record X followed in the same block by a live record
+gives the first shape: the punch of X's run ends at the block boundary
+inside X's head. The extent is cut at the offset of the next record the
+attempt needs (`Damaged::before`: the newest index, or the later record of
+the log). Without the cut, a flipped bit in a live record's `body_len`
+gave an extent reaching the zeros a writer keeps after its log, and the
+open gave `Evicted`. The writer zeros bytes in four other places: the
+zeros ahead of the log, and, on a full volume, `truncate_tail`'s
+`punch_past_end` and zero fallback after a failed append, and the punch
+in `extend_past`'s grow fallback. All four write only past the writer's
+log end, so a record they zero was never
+committed; an attempt that restarts on one while the length moves gives
+`Changed`, as every moved length did before the condition was added.
+
+Why it holds for any number of Indexes punched during one open: the
+writer punches a record only after a newer Index is in the file and the
+writer has then moved the length past every length it has had (§10.1; an
+Index's `extend_past` is forced and sets `punch_held` first), or, at a
+writer's open, after its truncate of the tail moved the length down
+(writer.rs, `punch_held = w.extends_ahead() && !truncated`). Say an
+attempt read length L. At that instant the newest Index ending at or
+before L, the records after it up to L, and the records its
+`LiveRecords` lists were not punched, because punching any of them needs
+a newer Index and then a length other than L. So a record the attempt
+finds punched was punched after it read L, after a length move that its
+second read sees. Each attempt is judged on its own length, so the count
+of Indexes written and punched during the open does not enter. The
+argument fails only when the length returns to L, which is finding 4,
+and step 6 fails there in the same way.
+
+This is the second option the finding's follow-up named (read the length
+again), applied at the restart rather than when the walk meets a punched
+span. The first option, naming no damaged record when the set-aside
+record names an Index other than the walk's, does not cover the shape TLC
+found (below), in which the set-aside record names the walk's own Index.
+
+Effect on findings 2, 4 and 6: the change only turns a restart that named
+a damaged record into a changed attempt, which can end an open in
+`Evicted` where it ended in `Corrupt`, never the reverse. The equal-error
+rule (finding 2) sees only errors `attempt` stores, which a restart is
+not. Finding 4's paths need the length to return to the value read, and
+then this rule counts the record as before. Finding 6's first restart
+already names no record since 80a145d. A capped open (finding 3) reads
+its cap on both reads when the file is at least the cap long
+(`Capped::len_now` is the smaller of the file's length and the cap), so
+for it the length then never changes and nothing differs from before. The
+cost is on damaged files: a damaged record that reads as punched, in a
+file whose length changes during every attempt, gives `Evicted` until the
+writer stops or no longer needs the record, where the rule gave `Corrupt`
+once two attempts had each seen an unchanged length. That covers damage
+that zeroed a head or a whole aligned block, a commit whose rows already
+hold 512 aligned zero bytes, and a damaged length field whose extent
+reaches a punched run before the next record the attempt needs. Damage
+that leaves no all-zero block, such as a flipped bit in a meta or body
+without long runs of zeros, still gives `Corrupt`.
+
+The test `restarts_after_two_newest_indexes_punched_under_one_open_are_changed_attempts`
+(`src/archive/v6/tests.rs`) feeds an open the four images above and
+switches at every triple of calls a ≤ b ≤ c ≤ 40 (11,480 triples). Every
+open returns one image's log or `Evicted`. On the code before the fix,
+2,573 triples give `Corrupt` at offset 344, among them (8, 24, 24) and
+(8, 8, 24). Keeping the second length read but naming the record whatever
+it returns fails 2,688 triples; the extra read shifts the call numbers, so
+the failing triples differ. Making `may_be_punched` always return
+`false` also fails 2,688 triples. The test
+`a_damaged_live_record_in_a_growing_file_is_corrupt`, which scripts one
+length per call, gives each attempt its length twice, so that the length
+does not change during an attempt. The test
+`a_damaged_live_record_in_a_file_growing_during_each_attempt_is_corrupt`
+scripts the next record's end as the second read, so the append lands
+during each attempt, and expects `Corrupt` after two restarts; making
+`may_be_punched` always return `true` makes it give `Evicted`.
+`a_damaged_length_field_in_a_file_growing_during_each_attempt_is_corrupt`
+does the same with the high byte of `body_len` flipped and 8 KiB of zeros
+after the log; removing the cut at `Damaged::before` makes it give
+`Evicted`.
+`a_record_a_punch_zeroed_part_of_reads_as_punched_and_a_damaged_one_does_not`
+calls `may_be_punched` directly on a file of 41 commits of varied size.
+For blocks of 512 and 4096 bytes and every run of consecutive records,
+it zeros the run's whole blocks, as §10.3 does, and checks every record
+the punch reached reads as punched. The cases include punches that start
+and that end inside a head. It then flips a byte of each record's meta
+and of its `body_len`, with zeros after the log, and checks none reads
+as punched. It also checks that the largest record does not read as
+punched in a file cut to a length that is not a multiple of 512, with a
+run of fewer than 512 zeros before that length. Removing the check of
+the first byte's block, the block scan or the cut fails it, and so does
+using that length unrounded, or rounding it up. Two open-level tests,
+`a_live_record_punched_after_its_head_in_a_file_growing_during_each_attempt_is_evicted`
+and
+`a_record_at_the_log_end_punched_after_its_head_in_a_file_growing_during_each_attempt_is_evicted`,
+zero a 512-byte block of a record's meta and keep its head, so only the
+scan of its extent finds the zeros; they expect `Evicted`. Setting
+`before` to the record's own offset at either construction site makes
+the matching test give `Corrupt`.
+
+0.9.0-alpha.1 and alpha.2 have the bug. I ran the same four images and
+the same 11,480 triples against the v0.9.0-alpha.2 source: 2,573 give the
+same `Corrupt`, including both triples above. alpha.1's `log.rs`, `io.rs`,
+`record.rs`, `codec.rs` and `index.rs` are identical to alpha.2's.
+
+The model now does the same: `Restart` in `V6.tla` reads the length
+before a restart that names a record (`ODamLen`), and the mutation
+`MutNoDamLen` removes that read. TLC could not reach the finding before
+because it needs seven records and `MaxId = 6` allows six. The configs
+`prezeros_shape7` and `zeros_shape7` raise MaxId to 9 (zeros: N = 13) and
+add the state constraint `Shape7`, which fixes the kinds and lengths of
+the records to the log of this finding (two 1-cell commits, then Index,
+commit, Index, commit, Index), so that breadth-first search can finish;
+the order of writer, punch and reader steps stays free. With the
+mutation, TLC finds the `Corrupt` in both designs:
+`spec/tla/traces/prezeros-two-indexes-punched-under-one-open.txt` (31
+states, `f7_prezeros_shape7`) and
+`spec/tla/traces/zeros-two-indexes-punched-under-one-open.txt` (37
+states, `f7_zeros_shape7`). Its counterexample is shorter than the Rust
+one. The log is H, I1, C3 (adds an item), C4 (kills it); the first
+attempt reads the length ending at C4, the writer writes I5 and punches
+C3, and the walk from I1 stops at C3 with C4, which names I1, set aside
+after it. The second attempt reads a length holding I5; the writer writes
+C6 and I7 and punches I5, and the attempt falls back to I1 and meets C3
+again. The first attempt met the punched record directly rather than
+through a punched newer Index. Run results are in "Results". The model
+has no damaged records, so it does not check the zero-block condition;
+in it every named record is punched, and `ODamLen` is the rule with the
+condition always true. The Rust tests above are the check of the
+condition.
 
 ### 8. Restarts on a record replaced at an unchanged length count as an unchanged file (zeros design)
 
@@ -692,6 +873,7 @@ zeros rows ran on the 4fb9615 model unless marked †.
 | no `punch_held` | `mut_nopunchheld_reopen` | `NoCorrupt` violated, 23 states, 2,085,240 states, 7 min 13 s (`traces/mut-nopunchheld-reopen.txt`): the writer writes an Index into the zeros and is killed before `extend_past`; the next writer's open finds the Index as the end of the log with nothing to truncate, and punches the records before it at once; a reader whose length was read before the kill gets "no record after the header leads back to an index" with the length unchanged. The code sets `punch_held` at this open (`writer.rs:1131`). |
 | no number check in `written_after` | the zeros smoke bounds† | no counterexample, 2,235,697 distinct states. |
 | no number check in `written_after` | `mut_nonumbercheck_crash`† | none found; stopped at depth 28 with 11,917,240 states after 2 h 48 min. Its base, `zeros_crash`, found none either. On the model with finding 8's fix, `mut_nonumbercheck_faults` passes with the same 30,356,220 distinct states and depth 74 as its base, `zeros_faults` (30 min 4 s, 6 workers), so at these bounds the number check most likely never binds. |
+| a restart on a record that does not check names it without reading the length again (finding 7's fix removed) | `f7_prezeros_shape7`, `f7_zeros_shape7` | `NoCorrupt` violated, 31 and 37 states (`traces/prezeros-two-indexes-punched-under-one-open.txt`, `traces/zeros-two-indexes-punched-under-one-open.txt`); see finding 7. |
 | rebase: a step does not drop copies the archive no longer holds | `rebase_mut_nodrop` | `NeverAbandoned` violated, 6 states, 1,027 states, under 1 s: a segment is copied, retention drops it, `finish` compares and fails. |
 | rebase: a step keeps a copy while its seq is held, whatever its data | `rebase_mut_keyonly` | `NeverAbandoned` violated, 7 states, 2,425 states, 1 s: a segment is copied, retention drops it, a new seal takes the same seq, and the copy keeps the old data. |
 

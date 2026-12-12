@@ -2521,9 +2521,10 @@ fn a_short_read_after_a_changed_error_attempt_is_evicted() {
 
 // §4.2 "Restarts": a record the newest index lists in `LiveRecords` that
 // does not check, in a file a writer keeps appending to. Each attempt reads
-// a length holding one more record, so the attempts' lengths all differ;
-// the second attempt to restart on the same damaged record reports it as
-// `Corrupt`, naming its offset, rather than `Evicted` at the restart limit.
+// a length holding one more record, so the attempts' lengths all differ,
+// and the length does not change during an attempt; the second attempt to
+// restart on the same damaged record reports it as `Corrupt`, naming its
+// offset, rather than `Evicted` at the restart limit.
 #[test]
 fn a_damaged_live_record_in_a_growing_file_is_corrupt() {
     let dir = tempfile::tempdir().unwrap();
@@ -2550,9 +2551,11 @@ fn a_damaged_live_record_in_a_growing_file_is_corrupt() {
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[(live_at + HEAD_LEN) as usize] ^= 0x01;
     // The header's read, then one length per attempt, one record longer
-    // each time.
+    // each time. Each attempt reads its length twice: at its start, and
+    // again when it restarts on the damaged record, to check that no writer
+    // punched it during the attempt.
     let mut lens = vec![ends[0]];
-    lens.extend(ends.iter().copied());
+    lens.extend(ends.iter().flat_map(|&e| [e, e]));
     let r = ScriptedLengths {
         bytes: &bytes,
         lens,
@@ -2566,6 +2569,275 @@ fn a_damaged_live_record_in_a_growing_file_is_corrupt() {
         other => panic!("expected Corrupt, got {other:?}"),
     }
     assert_eq!(counts.restarts, 2);
+}
+
+// As above, but the writer's append lands during each attempt: the attempt
+// reads one length, restarts on the damaged record, and reads the next
+// record's end when it checks whether the length moved. The record was not
+// punched (no 512-byte-aligned block of it reads all zeros), so the moved
+// length does not make the attempt a changed one, and the open reports the
+// record as `Corrupt` rather than `Evicted` at the restart limit.
+#[test]
+fn a_damaged_live_record_in_a_file_growing_during_each_attempt_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1]),
+    ])
+    .unwrap();
+    let live_at = w.catalog().live_records().into_iter().next().unwrap();
+    w.write_index().unwrap();
+    let mut ends = Vec::new();
+    for ts in 2..9 {
+        w.commit(&[rows(1, 1, &[ts])]).unwrap();
+        ends.push(w.end());
+    }
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[(live_at + HEAD_LEN) as usize] ^= 0x01;
+    // The header's read, then per attempt its length and the next record's
+    // end.
+    let mut lens = vec![ends[0]];
+    lens.extend(ends.windows(2).flat_map(|p| [p[0], p[1]]));
+    let r = ScriptedLengths {
+        bytes: &bytes,
+        lens,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "growing");
+    match res {
+        Err(Error::Corrupt { detail, .. }) => {
+            assert!(detail.contains(&format!("offset {live_at}")), "{detail}")
+        }
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    assert_eq!(counts.restarts, 2);
+}
+
+// The same, with the damage in the record's `body_len` and the zeros a
+// writer keeps ahead of its log after the last record. The length the
+// damaged head gives reaches those zeros; the check for a punched record
+// reads only up to the newest index, so the record still reads as damaged
+// in place and the open reports `Corrupt`.
+#[test]
+fn a_damaged_length_field_in_a_file_growing_during_each_attempt_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1]),
+    ])
+    .unwrap();
+    let live_at = w.catalog().live_records().into_iter().next().unwrap();
+    w.write_index().unwrap();
+    let mut ends = Vec::new();
+    for ts in 2..9 {
+        w.commit(&[rows(1, 1, &[ts])]).unwrap();
+        ends.push(w.end());
+    }
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    // The high byte of `body_len`, the head's last field.
+    bytes[(live_at + HEAD_LEN - 1) as usize] ^= 0x01;
+    bytes.resize(bytes.len() + 8192, 0);
+    let mut lens = vec![ends[0]];
+    lens.extend(ends.windows(2).flat_map(|p| [p[0], p[1] + 8192]));
+    let r = ScriptedLengths {
+        bytes: &bytes,
+        lens,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "growing");
+    match res {
+        Err(Error::Corrupt { detail, .. }) => {
+            assert!(detail.contains(&format!("offset {live_at}")), "{detail}")
+        }
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    assert_eq!(counts.restarts, 2);
+}
+
+// A file whose record `big` has a meta of several KiB, followed by an
+// index and then commits (`index_after`), or by commits only, with
+// a 512-byte block inside `big`'s meta zeroed as a punch of whole blocks
+// leaves it: its head intact, so only the scan of its extent finds the
+// zeros. An open reads one length for the header, then one per
+// attempt and the next record's end when it restarts. Returns the
+// result, the restart count and `big`'s offset.
+fn open_with_a_punched_meta_block(index_after: bool) -> (crate::error::Result<()>, u64, u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    if !index_after {
+        w.write_index().unwrap();
+    }
+    let ts: Vec<i64> = (1..=300).collect();
+    w.commit(&[rows(1, 1, &ts)]).unwrap();
+    if index_after {
+        w.write_index().unwrap();
+    }
+    let mut ends = Vec::new();
+    for t in 301..308 {
+        w.commit(&[rows(1, 1, &[t])]).unwrap();
+        ends.push(w.end());
+    }
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let big = records(&bytes)
+        .into_iter()
+        .max_by_key(|f| f.layout.meta_crc_at)
+        .unwrap();
+    let block = (big.offset + HEAD_LEN).div_ceil(512) * 512;
+    assert!(
+        block + 512 <= big.offset + big.layout.meta_crc_at,
+        "meta too short"
+    );
+    bytes[block as usize..(block + 512) as usize].fill(0);
+    let mut lens = vec![ends[0]];
+    lens.extend(ends.windows(2).flat_map(|p| [p[0], p[1]]));
+    let r = ScriptedLengths {
+        bytes: &bytes,
+        lens,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "punched");
+    (res.map(|_| ()), counts.restarts, big.offset)
+}
+
+// §4.2 "Restarts": a record the newest index lists in `LiveRecords`, with
+// its head intact and a whole block of its meta zeroed, in a file whose
+// length moves during each attempt, reads as punched: no attempt names
+// it, and the open gives `Evicted` at the restart limit. Mutation checked
+// by hand: cutting the scan at the record's own offset, rather than at the
+// index, gives `Corrupt`.
+#[test]
+fn a_live_record_punched_after_its_head_in_a_file_growing_during_each_attempt_is_evicted() {
+    let (res, restarts, _) = open_with_a_punched_meta_block(true);
+    assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
+    assert_eq!(restarts, log::RESTARTS as u64 + 1);
+}
+
+// The same for the record at the end of the log that later records of the
+// log follow. Mutation checked by hand: cutting the scan at the record's
+// own offset, rather than at the later record, gives `Corrupt`.
+#[test]
+fn a_record_at_the_log_end_punched_after_its_head_in_a_file_growing_during_each_attempt_is_evicted()
+{
+    let (res, restarts, _) = open_with_a_punched_meta_block(false);
+    assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
+    assert_eq!(restarts, log::RESTARTS as u64 + 1);
+}
+
+// §4.2 "Restarts", §10.3: every record a punch of whole blocks zeroed
+// part of reads as one a punch could have left, for each run of
+// consecutive records a punch could free and blocks of 512 and 4096
+// bytes, including punches that start or end inside a record's head. A
+// record damaged in place, in its meta or in its length, does not, even
+// with zeros after the log.
+#[test]
+fn a_record_a_punch_zeroed_part_of_reads_as_punched_and_a_damaged_one_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    let mut spans = Vec::new();
+    let mut start = w.end();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    spans.push((start, w.end()));
+    for i in 0..40i64 {
+        start = w.end();
+        let n = 1 + (i * 37 % 61);
+        let ts: Vec<i64> = (0..n).map(|t| i * 100 + t + 1).collect();
+        w.commit(&[rows(1, 1, &ts)]).unwrap();
+        spans.push((start, w.end()));
+    }
+    drop(w);
+    let bytes = std::fs::read(&path).unwrap();
+    let len = bytes.len() as u64;
+    let (mut ends_in_head, mut starts_in_head, mut cases) = (0, 0, 0);
+    for bs in [512u64, 4096] {
+        for i in 0..spans.len() {
+            for j in i..spans.len() {
+                let (p, q) = (spans[i].0.div_ceil(bs) * bs, spans[j].1 / bs * bs);
+                if p >= q {
+                    continue;
+                }
+                let mut image = bytes.clone();
+                image[p as usize..q as usize].fill(0);
+                for &(at, end) in &spans[i..=j] {
+                    if q <= at || end <= p {
+                        continue;
+                    }
+                    cases += 1;
+                    ends_in_head += usize::from(at < q && q < at + HEAD_LEN);
+                    starts_in_head += usize::from(at < p && p < at + HEAD_LEN);
+                    assert!(
+                        log::may_be_punched_at(&image[..], at, end, len).unwrap(),
+                        "block {bs}, punch {p}..{q}, record {at}..{end}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        ends_in_head > 0 && starts_in_head > 0,
+        "{ends_in_head} {starts_in_head}"
+    );
+    assert!(cases > 1000, "{cases}");
+    // Damaged in place, with 8 KiB of zeros after the log.
+    let mut padded = bytes.clone();
+    padded.resize(bytes.len() + 8192, 0);
+    let now = padded.len() as u64;
+    for &(at, end) in &spans {
+        for flip in [at + HEAD_LEN, at + HEAD_LEN - 1] {
+            let mut image = padded.clone();
+            image[flip as usize] ^= 0x01;
+            assert!(
+                !log::may_be_punched_at(&image[..], at, end, now).unwrap(),
+                "record {at}..{end}, byte {flip}"
+            );
+        }
+    }
+    // A file cut to a length that ends inside the largest record, 50 bytes
+    // before its end and not on a 512-byte boundary, with the damage a run
+    // of zeros from the last boundary up to that length: less than a
+    // block, so not what a punch leaves.
+    let &(at, end) = spans.iter().max_by_key(|&&(a, e)| e - a).unwrap();
+    let now = end - 50;
+    let from = now / 512 * 512;
+    assert!(at + HEAD_LEN < from && from < now, "{at}..{end}");
+    let mut image = bytes.clone();
+    image[from as usize..now as usize].fill(0);
+    assert!(!log::may_be_punched_at(&image[..now as usize], at, end, now).unwrap());
 }
 
 /// §10.6: the check just before the rename. Another file renamed over the
@@ -4928,4 +5200,123 @@ fn restarts_on_a_record_replaced_at_one_length_are_changed_attempts() {
             "no pair of switch points restarted to the limit"
         );
     }
+}
+
+// §4.2, "Restarts": a writer closes, reopens, and appends Index I4, commit
+// C5, Index I6, commit C7 and Index I8, punching the `Closed` record X
+// after I4, I4 after I6 and I6 after I8. The labels are positions in the
+// log. The four images are the file after each punch or append: X punched;
+// I4 punched with I6 appended; C7 appended; I6 punched with I8 appended.
+// An attempt that read a length ending at C5 and then reads the second
+// image finds I4 punched, falls back to I1, stops at X, and restarts on X
+// as the record at the end of the log. The next attempt, reading a length
+// ending at I6 (switch points 8, 24, 24) or at C7 (8, 8, 24), finds I6
+// punched too and restarts on X again on a different length. Each restart
+// re-reads the file's length, finds it moved, and counts as a changed
+// attempt, so the open does not report X as damaged. Every triple of
+// switch points opens to one image's log or gives `Evicted`.
+//
+// Mutation checked by hand: the code before this test, where such a
+// restart names X whatever the length, fails 2,573 of the 11,480 triples
+// with "the record at offset 344 ... does not check", among them (8, 24, 24)
+// and (8, 8, 24). Keeping the re-read but naming X when the length moved
+// fails 2,688; the re-read shifts the calls by one, so the triples differ.
+#[test]
+fn restarts_after_two_newest_indexes_punched_under_one_open_are_changed_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    LogWriter::create(&path, ends_at_log())
+        .unwrap()
+        .close()
+        .unwrap();
+    let mut w = LogWriter::open(&path, ends_at_log()).unwrap();
+    w.stop_punching();
+    w.write_index().unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1, 2]),
+    ])
+    .unwrap();
+    w.write_index().unwrap();
+    w.commit(&[rows(1, 1, &[3])]).unwrap();
+    w.write_index().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.truncate(w.end() as usize);
+    drop(w);
+
+    let recs = records(&bytes);
+    let kinds: Vec<u8> = recs.iter().skip(1).map(|f| f.head.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            Kind::Index,
+            Kind::Closed,
+            Kind::Index,
+            Kind::Commit,
+            Kind::Index,
+            Kind::Commit,
+            Kind::Index
+        ]
+        .map(|k| k as u8)
+    );
+    let (x, i4, c5, i6, c7, i8) = (&recs[2], &recs[3], &recs[4], &recs[5], &recs[6], &recs[7]);
+    let image = |end: &Framed, punched: &[&Framed]| {
+        let mut image = bytes[..end.end() as usize].to_vec();
+        for f in punched {
+            image[f.offset as usize..f.end() as usize].fill(0);
+        }
+        image
+    };
+    let images = [
+        image(c5, &[x]),
+        image(i6, &[x, i4]),
+        image(c7, &[x, i4]),
+        image(i8, &[x, i4, i6]),
+    ];
+    let logs: Vec<_> = images
+        .iter()
+        .map(|i| open(&i[..], "image").unwrap())
+        .collect();
+    let ends: Vec<u64> = logs.iter().map(|l| l.end).collect();
+    assert_eq!(ends, [c5.end(), i6.end(), c7.end(), i8.end()]);
+
+    let (mut restarted, mut failed) = (0, Vec::new());
+    for a in 1..=40 {
+        for b in a..=40 {
+            for c in b..=40 {
+                let racing = Script {
+                    images: &images,
+                    at: &[a, b, c],
+                    calls: std::cell::Cell::new(0),
+                };
+                let (opened, counts) = log::open_counting(&racing, "racing");
+                restarted += usize::from(counts.restarts >= 2);
+                match opened {
+                    Ok(opened) => {
+                        let log = logs
+                            .iter()
+                            .find(|l| l.end == opened.end)
+                            .unwrap_or_else(|| {
+                                panic!("switch at {a}, {b}, {c}: end {}", opened.end)
+                            });
+                        assert_eq!(opened.catalog, log.catalog, "switch at {a}, {b}, {c}");
+                    }
+                    Err(Error::Evicted { .. }) => {}
+                    Err(e) => failed.push(format!("switch at {a}, {b}, {c}: {e}")),
+                }
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of 11480: {:#?}",
+        failed.len(),
+        &failed[..failed.len().min(10)]
+    );
+    assert!(restarted > 0, "no triple of switch points restarted twice");
 }

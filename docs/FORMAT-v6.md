@@ -709,18 +709,19 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
 again first. The error stands if the length is still the one read in
 step 2, or if the attempt before this one restarted on an equal error
 (the same variant and text). Otherwise restart at step 2. A punch under
-the open follows a move of the length after a newer index (§10.1), so the
-length differs, and what the attempt found may be what the punch left: an older
-index this build cannot decode, now the newest that survives, or a record
-of the log half removed. The next attempt reads a length that holds the
-newer index, so it finds that index's log or its error. On a file a
-writer only appends to, the next attempt finds the same error, which then
-stands, with one exception, the search bound's `Error::Corrupt` below. The
-residual case: a writer that punches under two consecutive attempts, each
-time down to undecodable records whose errors are equal (same variant and
-text), makes the open report that error. Only a reader meets this rule: a
-writer holds the lock (§8.1), so no other process changes the length
-while it opens.
+the open follows a move of the length after a newer index (§10.1), so
+the length differs, and what the attempt found may be what the punch
+left: an older index this build cannot decode, now the newest that
+survives, or a record of the log half removed. The next attempt reads a
+length that holds the newer index, so unless that index is punched under
+it in turn, it finds that index's log or its error. On a file a writer
+only appends to, the next attempt finds the same error, which then
+stands, with one exception, the search bound's `Error::Corrupt` below.
+The residual case: a writer that punches under two consecutive attempts,
+each time down to undecodable records whose errors are equal (same
+variant and text), makes the open report that error. Only a reader meets
+this rule: a writer holds the lock (§8.1), so no other process changes
+the length while it opens.
 
 - The search bound's `Error::Corrupt` ("The bound on the search") stands
   only if the length is still the one read in step 2; if the length
@@ -746,36 +747,94 @@ while it opens.
   truncates and regrows the file to the same length within each of the
   last two attempts.
 
-**Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
-§12.3) if the file changed during either of the last two attempts (a
-restart of step 6 or of "Errors and the length", a short read whose
-length read again differed, or a record read twice in one attempt that
-differs, below), or if the file's size or the candidate's
-offset differs between the last two attempts. Otherwise, on a network
-filesystem, reopen the file and try once more (the reason is §8.3's: a
-client's cached pages can be stale); then fail with `Error::Corrupt`, or,
-when the last two attempts each read short of a length that did not change
-during them, with that read error.
+**Restarts.** After three restarts, fail with `Error::Evicted`
+(retryable, §12.3) if the file changed during either of the last two
+attempts (a restart of step 6 or of "Errors and the length", a short
+read whose length read again differed, a record read twice in one
+attempt that differs, or a restart on a record that does not check, when
+the length read again differed and the record reads as punched, below),
+or if the file's size or the candidate's offset differs between the last
+two attempts. Otherwise, on a network filesystem, reopen the file and
+try once more (the reason is §8.3's: a client's cached pages can be
+stale); then fail with `Error::Corrupt`, or, when the last two attempts
+each read short of a length that did not change during them, with that
+read error.
 
 Two consecutive attempts that each restart because the same record does
 not check, at the same offset, fail with `Error::Corrupt` at once when
-the file's length differs between them. Without this rule, a damaged
-record in a file a writer keeps appending to gives `Error::Evicted` on
-every open while the writer runs, because each attempt reads a different
-length. The record is one `LiveRecords` lists (step 5), or the record at
-the end of the log that a later record of the log follows ("The end of
-the log"). A record punched under the open is named by no index newer
-than the one the attempt read, and the next attempt reads a length that
-holds such an index, so it does not meet the record again. A writer
-changes the bytes of a written record in one other way: after a failed
-append it truncates that record and writes its next record at the same
-offset with the same number (§2.4). A reader that framed the truncated
-record and then reads it again may find the record written in its place,
-or bytes that no longer check. Within one attempt the reader reads the
-same length, so an unchanged file reads the same bytes twice. A
-difference means the file changed. The reader restarts, does not count
-the record under this rule, and counts the attempt as one during which
-the file changed, so the restart limit gives `Error::Evicted`. The
+the file's length differs between them. The record is one `LiveRecords`
+lists (step 5), or the record at the end of the log that a later record
+of the log follows ("The end of the log"). An attempt does not count
+under this rule when two things hold: the file's length, read again when
+the attempt restarts on the record, differs from the length it read in
+step 2; and the record reads as punched. A record reads as punched when
+a 512-byte-aligned block that ends at or before the length read again
+reads all zeros and either holds its first byte or overlaps its extent,
+when its head reads all zeros, when its head ends past the length read
+again, or when a read of one of these blocks or of its head meets the
+end of the file. Its extent runs from its offset to the end its head
+gives, cut at the offset of the next record the attempt needs (the
+newest index, or the later record of the log) and at the length read
+again. Such an attempt counts as one during which the file changed, for
+the restart limit.
+
+Reason: without this rule, a damaged record in a file a writer keeps
+appending to gives `Error::Evicted` on every open while the writer runs,
+because each attempt reads a different length. A writer punches a record
+only after a newer index is in the file and the writer has then moved
+the length: past every length it has had, or, at a writer's open, down
+by its truncate of the tail (§8.1, §10.1). Say an attempt read length L.
+When it read L, nothing the attempt needs was punched: not the newest
+index ending at or before L, not the records after it up to L, and not
+the records its `LiveRecords` lists. Punching any of them needs an index
+newer than that one and then a length other than L. So a record the
+attempt finds punched was punched after L was read, after a move of the
+length that the read again sees. This holds however many indexes the
+writer writes and punches during the open, since each attempt is judged
+on its own length. Consecutive attempts can meet the same punched record
+on different lengths: when the newer index is itself punched under the
+next attempt, that attempt falls back to the same older index. A moved
+length alone does not show a punch, since a writer appending to a file
+with a damaged record moves it too.
+
+A punch zeros only whole blocks of a power of two of at least 512 bytes
+(§10.3), so a byte of a record that a punch zeroed lies in an all-zero
+512-byte-aligned block. Records start on 8-byte boundaries and a head is
+40 bytes. A punch that ends inside a head zeros the head's first byte
+and the block holding it. A punch that starts inside a head keeps its
+`sync` and zeros whole 8-byte fields, and the end the head then gives
+still reaches the zeroed block. The cut at the next record the attempt
+needs keeps a damaged length field from reaching the zeros a writer
+keeps after its log (§10.1). The writer also zeros bytes past its log
+end: the zeros ahead of the log, and, on a full volume, the punch and
+the zero fallback in the cleanup of a failed append and the punches in
+an extension's grow fallback (§10.1). A record they zero was never
+committed. An attempt that restarts on such a record while the length
+moves counts as one during which the file changed, which gives
+`Error::Evicted`, not `Error::Corrupt`, for a file that is not damaged.
+
+Cost: a damaged record that reads as punched, in a file whose length
+changes during every attempt, gives `Error::Evicted` (§12.3) until the
+writer stops, or writes an index that does not need the record. That is
+a record whose damage zeroed its head or a whole 512-byte-aligned block
+of it, a record that already holds such a block (a commit whose rows
+hold 512 aligned zero bytes), or a record whose damaged length field
+gives an extent that reaches such a block before that next record, such
+as a punched run. A record whose head lies past a length read again that
+moved below it also reads as punched. Damage that leaves no such block,
+such as a flipped bit in a meta or body without long runs of zeros,
+gives `Error::Corrupt`. A length that returns to L during the attempt
+(the residual cases below) lets a punched record count.
+
+A writer changes the bytes of a written record in one other way: after a
+failed append it truncates that record and writes its next record at the
+same offset with the same number (§2.4). A reader that framed the
+truncated record and then reads it again may find the record written in
+its place, or bytes that no longer check. Within one attempt the reader
+reads the same length, so an unchanged file reads the same bytes twice.
+A difference means the file changed. The reader restarts, does not count
+the record under the rule above, and counts the attempt as one during
+which the file changed, so the restart limit gives `Error::Evicted`. The
 restart limit gives `Error::Evicted` even when two consecutive attempts
 read the same length and each meets a different replacement at the same
 offset (a writer whose sync fails at least twice there), so that their
@@ -1510,7 +1569,10 @@ run of dead bytes (dead records, and lost sync markers per §10.2) once the run'
 1 MiB, and, after each `Index` is durable, every run of at least one whole
 block: `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on Linux,
 `fcntl(F_PUNCHHOLE)` on macOS. The partial blocks at a run's two ends stay
-allocated. The header's block is never punched.
+allocated. The header's block is never punched. The block is the
+filesystem's `f_frsize` when that is a power of two from 512 bytes to
+1 MiB, and 4096 bytes otherwise, so every punched block is a whole
+number of 512-byte-aligned blocks; §4.2's "Restarts" relies on this.
 
 Retention is the same mechanism: an eviction commit drops segments and caller
 rows, their records die, and they are punched. The container entry's probe

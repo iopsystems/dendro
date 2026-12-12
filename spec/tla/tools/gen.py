@@ -3,7 +3,7 @@ BASE = dict(Variant='"zeros"', N=10, MaxId=6, Chunk=4, Salts="{1}", DistinctSalt
             Readers="{r1}", Pub="{}", MaxOps=1, MaxCrash=0, MaxOpens=0,
             PowerLoss="FALSE", SyncFail="FALSE", TruncFail="FALSE", ExtendFail="FALSE",
             Markers="FALSE", MutNoPunchHeld="FALSE", MutNoStep6="FALSE",
-            MutNoNumberCheck="FALSE", FixSecondIndex="FALSE", FixNoIndexError="FALSE",
+            MutNoNumberCheck="FALSE", MutNoDamLen="FALSE", FixSecondIndex="FALSE", FixNoIndexError="FALSE",
             FixCapped="FALSE", FixLenRepeat="FALSE", FixLostMarker="FALSE")
 INV = "TypeOK NoCorrupt ViewsSound WriterReopens Durable PunchSafe QuietOpen ClosedIsLog"
 T, F = "TRUE", "FALSE"
@@ -50,11 +50,26 @@ CONFIGS = {
                        FixSecondIndex=T, FixNoIndexError=T, FixLenRepeat=T),
     "zeros_close": dict(MaxCrash=1, MaxOpens=1, Salts="{1, 2}", Markers=T, MaxOps=2,
                       FixSecondIndex=T, FixNoIndexError=T, FixLenRepeat=T),
+    # Finding 7 (two attempts in a row find the newest Index punched) needs
+    # the log H, I1, a dead record, I, C, I, C, I. A dead record after I1
+    # takes two records in the model (a commit adding an item and one
+    # killing it), so MaxId = 9; the zeros design's extension past the
+    # ninth cell needs N = 13. One reader that only opens. The state
+    # constraint Shape7 fixes the kinds and lengths of the records, which
+    # leaves a state space breadth-first search can finish.
+    "prezeros_shape7": dict(Variant='"pre-zeros"', MaxId=9, MaxOps=0, FixSecondIndex=T,
+                            FixNoIndexError=T, FixLenRepeat=T),
+    "zeros_shape7": dict(N=13, MaxId=9, MaxOps=0, FixSecondIndex=T, FixNoIndexError=T,
+                         FixLenRepeat=T),
 }
+CONSTRAINED = {"prezeros_shape7": "Shape7", "zeros_shape7": "Shape7"}
 # Finding 4's paths (the length returns to a value a reader read): the
 # configs above without FixLenRepeat.
 F4 = {"f4_prezeros_faults": "prezeros_faults", "f4_zeros_faults": "zeros_faults",
       "f4_zeros_reopen": "zeros_reopen", "f4_zeros_fullvolume": "zeros_fullvolume"}
+# Finding 7: the *_shape7 configs without the length read after a restart on a
+# record that does not check.
+F7 = {"f7_prezeros_shape7": "prezeros_shape7", "f7_zeros_shape7": "zeros_shape7"}
 # Finding 5: the *_crash_markers configs without the lost-marker rule.
 NOFIX = {"prezeros_crash_markers_nofix": "prezeros_crash_markers",
          "zeros_crash_markers_nofix": "zeros_crash_markers"}
@@ -76,24 +91,29 @@ LIVE = {
                      Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
 }
 
-def write(name, over, live=None, inv=INV):
+def write(name, over, live=None, inv=INV, constraint=None):
     c = dict(BASE, **over)
     lines = ["CONSTANTS"] + [f"    {k} = {v}" for k, v in c.items()]
     if live:
         lines += [f"SPECIFICATION {live}", f"INVARIANTS {inv}",
                   "PROPERTIES OpsEnd CloseEnds", "CHECK_DEADLOCK FALSE", ""]
     else:
-        lines += ["SPECIFICATION Spec", f"INVARIANTS {inv}", "CHECK_DEADLOCK FALSE", ""]
+        lines += ["SPECIFICATION Spec", f"INVARIANTS {inv}"]
+        if constraint:
+            lines += [f"CONSTRAINT {constraint}"]
+        lines += ["CHECK_DEADLOCK FALSE", ""]
     open(f"{name}.cfg", "w").write("\n".join(lines))
 
 for n, o in CONFIGS.items():
-    write(n, o)
+    write(n, o, constraint=CONSTRAINED.get(n))
 for n, base in F4.items():
     write(n, dict(CONFIGS[base], FixLenRepeat=F))
 # Finding 4 (c) also returns a view that ends before a synced commit; with
 # NoCorrupt checked, TLC stops at the Corrupt form of the same path first.
 write("f4_zeros_faults_views", dict(CONFIGS["zeros_faults"], FixLenRepeat=F),
       inv="TypeOK ViewsSound")
+for n, base in F7.items():
+    write(n, dict(CONFIGS[base], MutNoDamLen=T), constraint=CONSTRAINED[base])
 for n, base in NOFIX.items():
     write(n, dict(CONFIGS[base], FixLostMarker=F))
 for n, (base, o) in MUTANTS.items():
