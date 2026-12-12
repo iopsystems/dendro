@@ -11,7 +11,7 @@ prezeros_asis                 NoCorrupt
 zeros_asis                    NoCorrupt
 prezeros_readers              pass
 zeros_readers                 pass
-prezeros_faults               NoCorrupt
+prezeros_faults               pass
 zeros_faults                  NoCorrupt
 prezeros_crash                pass
 zeros_crash                   pass

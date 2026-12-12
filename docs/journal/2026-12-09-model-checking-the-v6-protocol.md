@@ -554,7 +554,7 @@ appended; I6 punched with I8 appended), switching between them at given
 calls. Switching at the open's calls 8, 8 and 24 gives the `Corrupt`. It
 needs a reader whose open spans the writing of two Indexes. Not fixed.
 
-### 8. Restarts on a record replaced at an unchanged length count as an unchanged file (zeros design; pre-zeros not yet run)
+### 8. Restarts on a record replaced at an unchanged length count as an unchanged file (zeros design)
 
 Trace: `spec/tla/traces/zeros-replaced-at-one-length-corrupt.txt` (48
 states). Config `zeros_faults` on the model with both model errors
@@ -583,7 +583,10 @@ pairs give the `Corrupt` above, for example (13, 32). Candidate fix, not
 made: `build` returns a changed attempt instead of a restart when a
 re-read differs, so the restart limit gives `Evicted`. It needs at least
 two failed syncs at one offset, and records that end at the length an
-earlier attempt read. Not fixed.
+earlier attempt read. Not fixed. `prezeros_faults` on the same model
+passes (29,110,305 distinct states, depth 69, 2 h 52 min with 2
+workers). Within TLC's bounds, only the zeros design reaches this. I do not know
+whether pre-zeros reaches it with more records.
 
 ## Mutation runs
 
