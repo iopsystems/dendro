@@ -164,6 +164,16 @@ prerelease, but does not publish to crates.io.
   counting the replaced record as damaged, and if it reaches the restart
   limit fails with `Evicted`, which is retryable. 0.9.0-alpha.1 and
   0.9.0-alpha.2 have it.
+- A reader of a version 6 file (`Archive::open`, or a refresh of an open
+  `Archive`) could fail with `Corrupt` ("the record at offset N, which the
+  log or the newest index's LiveRecords names, does not check") on a file
+  that was not damaged, when its open spanned a writer's writing of two
+  `Index` records and the punch of the records each one made dead. The
+  reader now counts a record that does not check as damaged only when the
+  file's length did not change while it read, and otherwise reads the log
+  again. A damaged record in a file whose length changes during every read
+  of the log now gives `Evicted` until the writer stops or no longer needs
+  the record. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
 - Opening a damaged version 6 file whose record head gives a body length
   within 8 bytes of `u64::MAX` panicked with an arithmetic overflow in a
   build with overflow checks, such as a debug build, in

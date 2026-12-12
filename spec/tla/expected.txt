@@ -47,3 +47,7 @@ f4_zeros_fullvolume           NoCorrupt
 prezeros_live                 pass
 zeros_live                    pass
 prezeros_live_nofair          OpsEnd
+prezeros_shape7               pass
+zeros_shape7                  pass
+f7_prezeros_shape7            NoCorrupt
+f7_zeros_shape7               NoCorrupt
