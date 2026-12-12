@@ -749,8 +749,9 @@ while it opens.
 **Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
 §12.3) if the file changed during either of the last two attempts (a
 restart of step 6 or of "Errors and the length", a short read whose
-length read again differed, or a record read twice in one attempt that
-differs, below), or if the file's size or the candidate's
+length read again differed, a record read twice in one attempt that
+differs, or a restart on a record that does not check whose length read
+again differed, below), or if the file's size or the candidate's
 offset differs between the last two attempts. Otherwise, on a network
 filesystem, reopen the file and try once more (the reason is §8.3's: a
 client's cached pages can be stale); then fail with `Error::Corrupt`, or,
@@ -764,10 +765,30 @@ record in a file a writer keeps appending to gives `Error::Evicted` on
 every open while the writer runs, because each attempt reads a different
 length. The record is one `LiveRecords` lists (step 5), or the record at
 the end of the log that a later record of the log follows ("The end of
-the log"). A record punched under the open is named by no index newer
-than the one the attempt read, and the next attempt reads a length that
-holds such an index, so it does not meet the record again. A writer
-changes the bytes of a written record in one other way: after a failed
+the log"). An attempt counts under this rule only if the file's length,
+read again when the attempt restarts on the record, is still the length
+it read in step 2. Otherwise the file changed during the attempt, and
+the attempt counts as such for the restart limit. Reason: a writer
+punches a record only after it has written a newer index and then moved
+the length past every length it has had (§10.1). Say an attempt read
+length L. When it read L, nothing the attempt needs was punched: not the
+newest index ending at or before L, not the records after it up to L, and
+not the records its `LiveRecords` lists. Punching any of them needs an
+index newer than that one and then a length above L. So a record the
+attempt finds punched was punched after L was read, after a move of the
+length that the read again sees. This holds however many indexes the
+writer writes and punches during the open, since each attempt is judged
+on its own length. An earlier draft argued instead that the next attempt
+reads a length that holds the newer index, so it does not meet the
+punched record again. That fails when the newer index is itself punched
+under the next attempt: an open that spanned the writing of two indexes
+fell back to the same older index twice, met the same punched record on
+two different lengths, and reported `Error::Corrupt` on an undamaged
+file. Cost: a damaged record in a file whose length changes during every
+attempt gives `Error::Evicted` (§12.3) until the writer stops, or writes
+an index that does not need the record. A length that returns to L
+during the attempt (the residual cases below) lets a punched record
+count. A writer changes the bytes of a written record in one other way: after a failed
 append it truncates that record and writes its next record at the same
 offset with the same number (§2.4). A reader that framed the truncated
 record and then reads it again may find the record written in its place,

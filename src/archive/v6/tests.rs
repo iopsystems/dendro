@@ -2521,9 +2521,10 @@ fn a_short_read_after_a_changed_error_attempt_is_evicted() {
 
 // §4.2 "Restarts": a record the newest index lists in `LiveRecords` that
 // does not check, in a file a writer keeps appending to. Each attempt reads
-// a length holding one more record, so the attempts' lengths all differ;
-// the second attempt to restart on the same damaged record reports it as
-// `Corrupt`, naming its offset, rather than `Evicted` at the restart limit.
+// a length holding one more record, so the attempts' lengths all differ,
+// and the length does not change during an attempt; the second attempt to
+// restart on the same damaged record reports it as `Corrupt`, naming its
+// offset, rather than `Evicted` at the restart limit.
 #[test]
 fn a_damaged_live_record_in_a_growing_file_is_corrupt() {
     let dir = tempfile::tempdir().unwrap();
@@ -2550,9 +2551,11 @@ fn a_damaged_live_record_in_a_growing_file_is_corrupt() {
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[(live_at + HEAD_LEN) as usize] ^= 0x01;
     // The header's read, then one length per attempt, one record longer
-    // each time.
+    // each time. Each attempt reads its length twice: at its start, and
+    // again when it restarts on the damaged record, to check that no writer
+    // punched it during the attempt.
     let mut lens = vec![ends[0]];
-    lens.extend(ends.iter().copied());
+    lens.extend(ends.iter().flat_map(|&e| [e, e]));
     let r = ScriptedLengths {
         bytes: &bytes,
         lens,
@@ -4928,4 +4931,123 @@ fn restarts_on_a_record_replaced_at_one_length_are_changed_attempts() {
             "no pair of switch points restarted to the limit"
         );
     }
+}
+
+// §4.2, "Restarts": a writer closes, reopens, and appends Index I4, commit
+// C5, Index I6, commit C7 and Index I8, punching the `Closed` record X
+// after I4, I4 after I6 and I6 after I8. The labels are positions in the
+// log. The four images are the file after each punch or append: X punched;
+// I4 punched with I6 appended; C7 appended; I6 punched with I8 appended.
+// An attempt that read a length ending at C5 and then reads the second
+// image finds I4 punched, falls back to I1, stops at X, and restarts on X
+// as the record at the end of the log. The next attempt, reading a length
+// ending at I6 (switch points 8, 24, 24) or at C7 (8, 8, 24), finds I6
+// punched too and restarts on X again on a different length. Each restart
+// re-reads the file's length, finds it moved, and counts as a changed
+// attempt, so the open does not report X as damaged. Every triple of
+// switch points opens to one image's log or gives `Evicted`.
+//
+// Mutation checked by hand: the code before this test, where such a
+// restart names X whatever the length, fails 2,573 of the 11,480 triples
+// with "the record at offset 344 ... does not check", among them (8, 24, 24)
+// and (8, 8, 24). Keeping the re-read but naming X when the length moved
+// fails 2,688; the re-read shifts the calls by one, so the triples differ.
+#[test]
+fn restarts_after_two_newest_indexes_punched_under_one_open_are_changed_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    LogWriter::create(&path, ends_at_log())
+        .unwrap()
+        .close()
+        .unwrap();
+    let mut w = LogWriter::open(&path, ends_at_log()).unwrap();
+    w.stop_punching();
+    w.write_index().unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1, 2]),
+    ])
+    .unwrap();
+    w.write_index().unwrap();
+    w.commit(&[rows(1, 1, &[3])]).unwrap();
+    w.write_index().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.truncate(w.end() as usize);
+    drop(w);
+
+    let recs = records(&bytes);
+    let kinds: Vec<u8> = recs.iter().skip(1).map(|f| f.head.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            Kind::Index,
+            Kind::Closed,
+            Kind::Index,
+            Kind::Commit,
+            Kind::Index,
+            Kind::Commit,
+            Kind::Index
+        ]
+        .map(|k| k as u8)
+    );
+    let (x, i4, c5, i6, c7, i8) = (&recs[2], &recs[3], &recs[4], &recs[5], &recs[6], &recs[7]);
+    let image = |end: &Framed, punched: &[&Framed]| {
+        let mut image = bytes[..end.end() as usize].to_vec();
+        for f in punched {
+            image[f.offset as usize..f.end() as usize].fill(0);
+        }
+        image
+    };
+    let images = [
+        image(c5, &[x]),
+        image(i6, &[x, i4]),
+        image(c7, &[x, i4]),
+        image(i8, &[x, i4, i6]),
+    ];
+    let logs: Vec<_> = images
+        .iter()
+        .map(|i| open(&i[..], "image").unwrap())
+        .collect();
+    let ends: Vec<u64> = logs.iter().map(|l| l.end).collect();
+    assert_eq!(ends, [c5.end(), i6.end(), c7.end(), i8.end()]);
+
+    let (mut restarted, mut failed) = (0, Vec::new());
+    for a in 1..=40 {
+        for b in a..=40 {
+            for c in b..=40 {
+                let racing = Script {
+                    images: &images,
+                    at: &[a, b, c],
+                    calls: std::cell::Cell::new(0),
+                };
+                let (opened, counts) = log::open_counting(&racing, "racing");
+                restarted += usize::from(counts.restarts >= 2);
+                match opened {
+                    Ok(opened) => {
+                        let log = logs
+                            .iter()
+                            .find(|l| l.end == opened.end)
+                            .unwrap_or_else(|| {
+                                panic!("switch at {a}, {b}, {c}: end {}", opened.end)
+                            });
+                        assert_eq!(opened.catalog, log.catalog, "switch at {a}, {b}, {c}");
+                    }
+                    Err(Error::Evicted { .. }) => {}
+                    Err(e) => failed.push(format!("switch at {a}, {b}, {c}: {e}")),
+                }
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of 11480: {:#?}",
+        failed.len(),
+        &failed[..failed.len().min(10)]
+    );
+    assert!(restarted > 0, "no triple of switch points restarted twice");
 }

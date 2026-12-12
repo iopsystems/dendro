@@ -413,10 +413,11 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
             counts.restarts += 1;
             // §4.2, "Restarts": two consecutive attempts that restart on the
             // same record not checking, on a length that grew between them,
-            // report it as damage. A record punched under the open is one
-            // a newer index no longer names, and the next attempt, which
-            // reads a length holding that index, does not meet it again; a
-            // writer that only appends never makes a record stop checking.
+            // report it as damage. `attempt` names a damaged record only
+            // when the file's length did not change during the attempt, so
+            // a record punched under the open is never counted, however
+            // many indexes the writer punches during the open; a writer
+            // that only appends never makes a record stop checking.
             // Without this rule a damaged record in a file a writer keeps
             // appending to gives `Evicted` on every open while the writer
             // runs, because each attempt reads a different length.
@@ -1101,6 +1102,31 @@ fn attempt<R: ReadAt + ?Sized>(
             }
         }
         Err(Attempt::Short(e, _)) => Err(Attempt::Short(e, len)),
+        // A restart on a record that does not check counts towards open's
+        // repeated-damaged-record rule only when the file's length did not
+        // change during the attempt (§4.2, "Restarts"). A writer punches a
+        // record only after it wrote a newer index and then moved the
+        // length past every length it has had (§10.1). When the attempt
+        // read `len`, the newest index ending at or before `len`, the
+        // records after it up to `len` and the records its `LiveRecords`
+        // lists were not punched: punching any of them needs a newer index
+        // and then a length above `len`. So a record this attempt found
+        // punched was punched after `len` was read, after a move of the
+        // length that a read now sees, however many indexes the writer
+        // wrote and punched during the open. A length that returned to
+        // `len` (§4.2's residual cases) defeats this, as it does step 6.
+        Err(
+            restart @ Attempt::Restart {
+                damaged: Some(_), ..
+            },
+        ) => {
+            let now = r.len_now().map_err(|e| io_err(what, e))?;
+            if now == len {
+                Err(restart)
+            } else {
+                Err(Attempt::Changed { len: now })
+            }
+        }
         other => other,
     }
 }
