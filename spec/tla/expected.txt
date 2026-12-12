@@ -6,8 +6,8 @@
 # model of the 8cbc678 punch_held rule, not on the 4fb9615 one.
 # Run to the end on the eb3b7fa model: prezeros_faults, zeros_faults,
 # prezeros_crash_markers, zeros_crash_markers.
-# mut_nonumbercheck_faults has not been run: its base stops at finding 6,
-# so it is expected to stop there too.
+# mut_nonumbercheck_faults has not been run: its base, zeros_faults, stops
+# at finding 8, so it is expected to stop there too.
 prezeros_asis                 NoCorrupt
 zeros_asis                    NoCorrupt
 prezeros_readers              pass
