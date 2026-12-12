@@ -1114,10 +1114,11 @@ const PUNCH_SCAN_CHUNK: u64 = 64 << 10;
 /// read that meets the file's end, is read as punched: the length moved
 /// below the record during the attempt.
 ///
-/// A record whose rows hold 512 aligned zero bytes away from both ends
-/// does not read as punched. A record of a few KiB that is mostly zeros
-/// can: with `bs` unknown, a damaged one cannot be told from a punch of a
-/// smaller block.
+/// Zeros inside a record that neither reach its first or last block nor
+/// fill that range, such as rows holding runs of zeros between nonzero
+/// bytes, do not make it read as punched. A record of a few KiB that is
+/// mostly zeros can fill the range: with `bs` unknown, a damaged one cannot
+/// be told from a record a punch of a smaller block reached.
 fn may_be_punched<R: ReadAt + ?Sized>(r: &R, d: Damaged, now: u64) -> std::io::Result<bool> {
     const B: u64 = PUNCH_BLOCK_MIN;
     let Damaged { at, before } = d;
