@@ -11,7 +11,9 @@
 # mut_nonumbercheck_faults was run to the end on the same model: pass,
 # with the same 30,356,220 distinct states and depth 74 as zeros_faults,
 # 30 min 4 s with 6 workers, so at these bounds the number check most
-# likely never binds.
+# likely never binds. None of these was rerun on the model with finding
+# 7's length read after a restart on a record that does not check
+# (ODamLen).
 prezeros_asis                 NoCorrupt
 zeros_asis                    NoCorrupt
 prezeros_readers              pass

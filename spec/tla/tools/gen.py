@@ -67,7 +67,7 @@ CONSTRAINED = {"prezeros_shape7": "Shape7", "zeros_shape7": "Shape7"}
 # configs above without FixLenRepeat.
 F4 = {"f4_prezeros_faults": "prezeros_faults", "f4_zeros_faults": "zeros_faults",
       "f4_zeros_reopen": "zeros_reopen", "f4_zeros_fullvolume": "zeros_fullvolume"}
-# Finding 7: the ids9 configs without the length read after a restart on a
+# Finding 7: the *_shape7 configs without the length read after a restart on a
 # record that does not check.
 F7 = {"f7_prezeros_shape7": "prezeros_shape7", "f7_zeros_shape7": "zeros_shape7"}
 # Finding 5: the *_crash_markers configs without the lost-marker rule.

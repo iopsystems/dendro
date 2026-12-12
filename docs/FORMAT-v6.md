@@ -713,7 +713,8 @@ the open follows a move of the length after a newer index (§10.1), so the
 length differs, and what the attempt found may be what the punch left: an older
 index this build cannot decode, now the newest that survives, or a record
 of the log half removed. The next attempt reads a length that holds the
-newer index, so it finds that index's log or its error. On a file a
+newer index, so unless that index is punched under it in turn (the
+residual case below), it finds that index's log or its error. On a file a
 writer only appends to, the next attempt finds the same error, which then
 stands, with one exception, the search bound's `Error::Corrupt` below. The
 residual case: a writer that punches under two consecutive attempts, each
@@ -770,26 +771,23 @@ read again when the attempt restarts on the record, is still the length
 it read in step 2. Otherwise the file changed during the attempt, and
 the attempt counts as such for the restart limit. Reason: a writer
 punches a record only after it has written a newer index and then moved
-the length past every length it has had (§10.1). Say an attempt read
+the length: past every length it has had, or, at a writer's open, down by
+its truncate of the tail (§8.1, §10.1). Say an attempt read
 length L. When it read L, nothing the attempt needs was punched: not the
 newest index ending at or before L, not the records after it up to L, and
 not the records its `LiveRecords` lists. Punching any of them needs an
-index newer than that one and then a length above L. So a record the
+index newer than that one and then a length other than L. So a record the
 attempt finds punched was punched after L was read, after a move of the
 length that the read again sees. This holds however many indexes the
 writer writes and punches during the open, since each attempt is judged
-on its own length. An earlier draft argued instead that the next attempt
-reads a length that holds the newer index, so it does not meet the
-punched record again. That fails when the newer index is itself punched
-under the next attempt: an open that spanned the writing of two indexes
-fell back to the same older index twice, met the same punched record on
-two different lengths, and reported `Error::Corrupt` on an undamaged
-file. Cost: a damaged record in a file whose length changes during every
+on its own length. Consecutive attempts can meet the same punched record
+on different lengths: when the newer index is itself punched under the
+next attempt, that attempt falls back to the same older index. Cost: a damaged record in a file whose length changes during every
 attempt gives `Error::Evicted` (§12.3) until the writer stops, or writes
 an index that does not need the record. A length that returns to L
 during the attempt (the residual cases below) lets a punched record
-count. A writer changes the bytes of a written record in one other way: after a failed
-append it truncates that record and writes its next record at the same
+count. A writer changes the bytes of a written record in one other way:
+after a failed append it truncates that record and writes its next record at the same
 offset with the same number (§2.4). A reader that framed the truncated
 record and then reads it again may find the record written in its place,
 or bytes that no longer check. Within one attempt the reader reads the
