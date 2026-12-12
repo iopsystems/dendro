@@ -747,17 +747,18 @@ the length while it opens.
   truncates and regrows the file to the same length within each of the
   last two attempts.
 
-**Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
-§12.3) if the file changed during either of the last two attempts (a
-restart of step 6 or of "Errors and the length", a short read whose
-length read again differed, a record read twice in one attempt that
-differs, or a restart on a record that does not check, when the length
-read again differed and the record reads as punched, below), or if the
-file's size or the candidate's offset differs between the last two
-attempts. Otherwise, on a network filesystem, reopen the file and try
-once more (the reason is §8.3's: a client's cached pages can be stale);
-then fail with `Error::Corrupt`, or, when the last two attempts each read
-short of a length that did not change during them, with that read error.
+**Restarts.** After three restarts, fail with `Error::Evicted`
+(retryable, §12.3) if the file changed during either of the last two
+attempts (a restart of step 6 or of "Errors and the length", a short
+read whose length read again differed, a record read twice in one
+attempt that differs, or a restart on a record that does not check, when
+the length read again differed and the record reads as punched, below),
+or if the file's size or the candidate's offset differs between the last
+two attempts. Otherwise, on a network filesystem, reopen the file and
+try once more (the reason is §8.3's: a client's cached pages can be
+stale); then fail with `Error::Corrupt`, or, when the last two attempts
+each read short of a length that did not change during them, with that
+read error.
 
 Two consecutive attempts that each restart because the same record does
 not check, at the same offset, fail with `Error::Corrupt` at once when
@@ -769,12 +770,12 @@ the attempt restarts on the record, differs from the length it read in
 step 2; and the record reads as punched. A record reads as punched when
 the 512-byte-aligned block holding its first byte reads all zeros, when
 its head reads all zeros, when a 512-byte-aligned block that overlaps
-its extent reads all zeros, or when its head or a block of its extent
-lies past the length read again. Its extent runs from its offset to the
-end its head gives, cut at the offset of the next record the attempt
-needs (the newest index, or the later record of the log) and at the
-length read again. Such an attempt counts as one during which the file
-changed, for the restart limit.
+its extent reads all zeros, or when its head lies past the length read
+again, or a read of it meets the end of the file. Its extent runs from
+its offset to the end its head gives, cut at the offset of the next
+record the attempt needs (the newest index, or the later record of the
+log) and at the length read again. Such an attempt counts as one during
+which the file changed, for the restart limit.
 
 Reason: without this rule, a damaged record in a file a writer keeps
 appending to gives `Error::Evicted` on every open while the writer runs,
@@ -804,12 +805,12 @@ and the block holding it. A punch that starts inside a head keeps its
 still reaches the zeroed block. The cut at the next record the attempt
 needs keeps a damaged length field from reaching the zeros a writer
 keeps after its log (§10.1). The writer also zeros bytes past its log
-end: the zeros ahead of the log, and, on a full volume, the punches and
-the zero fallback in the cleanup of a failed append and in an extension
-(§10.1). A record they zero was never committed. An attempt that
-restarts on such a record while the length moves counts as one during
-which the file changed, which gives `Error::Evicted`, not
-`Error::Corrupt`, for a file that is not damaged.
+end: the zeros ahead of the log, and, on a full volume, the punch and
+the zero fallback in the cleanup of a failed append and the punches in
+an extension's grow fallback (§10.1). A record they zero was never
+committed. An attempt that restarts on such a record while the length
+moves counts as one during which the file changed, which gives
+`Error::Evicted`, not `Error::Corrupt`, for a file that is not damaged.
 
 Cost: a damaged record that reads as punched, in a file whose length
 changes during every attempt, gives `Error::Evicted` (§12.3) until the
@@ -818,11 +819,11 @@ a record whose damage zeroed its head or a whole 512-byte-aligned block
 of it, a record that already holds such a block (a commit whose rows
 hold 512 aligned zero bytes), or a record whose damaged length field
 gives an extent that reaches such a block before that next record, such
-as a punched run, or a record whose head lies past a length read again
-that moved below it. Damage that leaves no such block, such as a flipped
-bit in a meta or body without long runs of zeros, gives
-`Error::Corrupt`. A length that returns to L during the attempt (the
-residual cases below) lets a punched record count.
+as a punched run. A record whose head lies past a length read again that
+moved below it also reads as punched. Damage that leaves no such block,
+such as a flipped bit in a meta or body without long runs of zeros,
+gives `Error::Corrupt`. A length that returns to L during the attempt
+(the residual cases below) lets a punched record count.
 
 A writer changes the bytes of a written record in one other way: after a
 failed append it truncates that record and writes its next record at the

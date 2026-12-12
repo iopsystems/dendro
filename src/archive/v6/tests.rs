@@ -2674,8 +2674,8 @@ fn a_damaged_length_field_in_a_file_growing_during_each_attempt_is_corrupt() {
 // index and then commits (`index_after`), or by commits only, with
 // a 512-byte block inside `big`'s meta zeroed as a punch of whole blocks
 // leaves it: its head intact, so only the scan of its extent finds the
-// zeros. An open reads one length per attempt and the next record's end
-// when it restarts. Returns the result, the restart count and `big`'s
+// zeros. An open reads one length for the header, then one per attempt
+// and the next record's end when it restarts. Returns the result, the restart count and `big`'s
 // offset.
 fn open_with_a_punched_meta_block(index_after: bool) -> (crate::error::Result<()>, u64, u64) {
     let dir = tempfile::tempdir().unwrap();
@@ -2827,7 +2827,7 @@ fn a_record_a_punch_zeroed_part_of_reads_as_punched_and_a_damaged_one_does_not()
             );
         }
     }
-    // A length read again that ends inside the largest record, 50 bytes
+    // A file cut to a length that ends inside the largest record, 50 bytes
     // before its end and not on a 512-byte boundary, with the damage a run
     // of zeros from the last boundary up to that length: less than a
     // block, so not what a punch leaves.
@@ -2837,7 +2837,7 @@ fn a_record_a_punch_zeroed_part_of_reads_as_punched_and_a_damaged_one_does_not()
     assert!(at + HEAD_LEN < from && from < now, "{at}..{end}");
     let mut image = bytes.clone();
     image[from as usize..now as usize].fill(0);
-    assert!(!log::may_be_punched_at(&image[..], at, end, now).unwrap());
+    assert!(!log::may_be_punched_at(&image[..now as usize], at, end, now).unwrap());
 }
 
 /// §10.6: the check just before the rename. Another file renamed over the
