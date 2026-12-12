@@ -9,7 +9,9 @@ appended per hour, dendro-writer on-CPU ms per 60 s, process CPU-s per hour
 (utime + stime), VmRSS mean and the last VmHWM. Then, per dump, Q1, Q2 and
 R1: cold (one trial) and warm (median of three) wall time and peak RSS. Q1's
 time is the sum of its sections' times, leaving out every section that ran
-out of memory on any dump on that host. Text only.
+out of memory on any dump on that host. Last, a table per lookback over all
+hosts (and per filesystem): each column's mean and range per arm, the ratio
+v6fix / v5, the v5a-v5b floor and the v6main / v6fix control. Text only.
 """
 import json
 import re
@@ -157,12 +159,87 @@ def f(x, d=1, scale=MB):
     return "-" if x is None else f"{x / scale:.{d}f}"
 
 
+# (label, getter over (summary row, query rows), scale divisor, decimals) for the cross-host table.
+def _q(key, i):
+    return lambda r, q: (q.get(key) or (None, None))[i]
+
+
+COLS = [
+    ("alloc_mean_MB", lambda r, q: r["alloc_mean"], MB, 1),
+    ("alloc_max_MB", lambda r, q: r["alloc_max"], MB, 1),
+    ("apparent_mean_MB", lambda r, q: r["app_mean"], MB, 1),
+    ("appended_MB/h", lambda r, q: r.get("app_per_h"), MB, 1),
+    ("write_bytes_MB/h", lambda r, q: r.get("wbytes_per_h"), MB, 1),
+    ("index_MB/h", lambda r, q: r.get("index_per_h"), MB, 1),
+    ("live_mean_MB", lambda r, q: r.get("live_mean"), MB, 2),
+    ("CPU_s/h", lambda r, q: r.get("cpu_s_per_h"), 1, 1),
+    ("writer_ms/60s", lambda r, q: r.get("writer_ms60_mean"), 1, 0),
+    ("RSS_mean_MB", lambda r, q: r.get("rss_mean_kb"), 1024, 1),
+    ("HWM_MB", lambda r, q: r.get("hwm_kb"), 1024, 1),
+    ("Q1_cold_ms", _q(("Q1", "cold"), 0), 1, 0),
+    ("Q1_cold_RSS_MB", _q(("Q1", "cold"), 1), 1024, 0),
+    ("Q1_warm_ms", _q(("Q1", "warm"), 0), 1, 0),
+    ("Q1_warm_RSS_MB", _q(("Q1", "warm"), 1), 1024, 0),
+    ("Q2_cold_ms", _q(("Q2", "cold"), 0), 1, 0),
+    ("Q2_cold_RSS_MB", _q(("Q2", "cold"), 1), 1024, 1),
+    ("Q2_warm_ms", _q(("Q2", "warm"), 0), 1, 1),
+    ("Q2_warm_RSS_MB", _q(("Q2", "warm"), 1), 1024, 1),
+    ("R1_cold_ms", _q(("R1", "cold"), 0), 1, 0),
+    ("R1_warm_ms", _q(("R1", "warm"), 0), 1, 1),
+]
+
+
+def cross(hosts):
+    """Per lookback: each column's mean over hosts and its range per arm; the
+    ratio v6fix / v5 (v5 = mean of v5a and v5b on the same host), the A-vs-A
+    floor |v5a - v5b| / v5, and the control v6main / v6fix, each as mean and
+    [min, max] over hosts."""
+    def val(h, arm, col):
+        out, qs = h
+        r = out.get(arm)
+        if r is None:
+            return None
+        x = col[1](r, qs.get(arm, {}))
+        return None if x is None else x / col[2]
+
+    def agg(xs):
+        xs = [x for x in xs if x is not None]
+        return (st.mean(xs), min(xs), max(xs)) if xs else None
+
+    print("== across hosts (mean [min, max] over the hosts given)")
+    for lb in ("15m", "4h"):
+        arms = [f"{a}-{lb}" for a in ("v5a", "v5b", "v6main", "v6fix")]
+        print(f"-- lookback {lb}")
+        print(f"{'column':18} " + " ".join(f"{a:>22}" for a in arms)
+              + f" {'v6fix/v5':>20} {'|v5a-v5b|/v5':>20} {'v6main/v6fix':>20}")
+        for col in COLS:
+            cells = []
+            for arm in arms:
+                a = agg(val(h, arm, col) for h in hosts)
+                cells.append("-" if a is None else f"{a[0]:.{col[3]}f} [{a[1]:.{col[3]}f}, {a[2]:.{col[3]}f}]")
+            rat, flo, ctl = [], [], []
+            for h in hosts:
+                a, b = val(h, f"v5a-{lb}", col), val(h, f"v5b-{lb}", col)
+                m, x = val(h, f"v6main-{lb}", col), val(h, f"v6fix-{lb}", col)
+                if a is not None and b is not None and (a + b) > 0:
+                    v5 = (a + b) / 2
+                    flo.append(abs(a - b) / v5)
+                    if x is not None:
+                        rat.append(x / v5)
+                if m is not None and x:
+                    ctl.append(m / x)
+            ratio = [("-" if not z else f"{agg(z)[0]:.2f} [{agg(z)[1]:.2f}, {agg(z)[2]:.2f}]") for z in (rat, flo, ctl)]
+            print(f"{col[0]:18} " + " ".join(f"{c:>22}" for c in cells) + " " + " ".join(f"{c:>20}" for c in ratio))
+
+
 def main():
     allr = {}
+    hosts = []
     for p in sys.argv[1:]:
         host, out = summarise(p)
         name = f"{host.get('fs', '?')} set {host.get('set', '?')} ({host.get('host', '?')})"
         allr[name] = out
+        hosts.append((out, queries(host)[0]))
         print(f"== {name}")
         print("arm          n  alloc_mean alloc_max app_mean app_max live_mean  app/h  idx/h idx_n/h wbytes/h  wr_ms60 med/p90/max/mean  proc_ms60")
         for arm, r in out.items():
@@ -202,6 +279,14 @@ def main():
     for arm in arms:
         vals = [o[arm]["alloc_mean"] / MB for o in allr.values() if arm in o]
         print(f"{arm:12} " + " ".join(f"{v:.1f}" for v in vals) + f"   mean {st.mean(vals):.1f}")
+    cross(hosts)
+    fs = {}
+    for (name, _), h in zip(allr.items(), hosts):
+        fs.setdefault(name.split()[0], []).append(h)
+    if len(fs) > 1:
+        for k, hs in sorted(fs.items()):
+            print(f"== {k} only")
+            cross(hs)
 
 
 if __name__ == "__main__":
