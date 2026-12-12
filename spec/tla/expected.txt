@@ -4,8 +4,10 @@
 # prezeros_readers, zeros_readers, prezeros_crash, zeros_crash, zeros_reopen,
 # zeros_close, mut_nonumbercheck_crash. The zeros ones were run on the
 # model of the 8cbc678 punch_held rule, not on the 4fb9615 one.
-# Run to the end on the eb3b7fa model: prezeros_faults, zeros_faults,
-# prezeros_crash_markers, zeros_crash_markers.
+# Run to the end on the eb3b7fa model: prezeros_faults,
+# prezeros_crash_markers, zeros_crash_markers. zeros_faults was run to the
+# end on the model with the fix for finding 8 (changed attempt in Build):
+# pass, 30,356,220 distinct states, depth 74, 46 min 8 s with 6 workers.
 # mut_nonumbercheck_faults has not been run: its base, zeros_faults, stops
 # at finding 8, so it is expected to stop there too.
 prezeros_asis                 NoCorrupt
@@ -13,7 +15,7 @@ zeros_asis                    NoCorrupt
 prezeros_readers              pass
 zeros_readers                 pass
 prezeros_faults               pass
-zeros_faults                  NoCorrupt
+zeros_faults                  pass
 prezeros_crash                pass
 zeros_crash                   pass
 prezeros_crash_markers        pass

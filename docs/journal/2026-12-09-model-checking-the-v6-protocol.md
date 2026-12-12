@@ -28,8 +28,8 @@ No code is changed by this entry.
 ## Summary
 
 Eight findings against the design, each with a concrete scenario below.
-Findings 1 to 6 and 8 are TLC counterexamples. Findings 7 and 8 were
-reproduced in Rust by tests that were not kept; findings 1 to 6 were not
+Findings 1 to 6 and 8 are TLC counterexamples. Finding 7 was reproduced
+in Rust by a test that was not kept; finding 8's test is kept; findings 1 to 6 were not
 reproduced in Rust. Lines 1 to 6 say whether the finding holds on main at
 4fb9615.
 
@@ -58,7 +58,9 @@ reproduced in Rust. Lines 1 to 6 say whether the finding holds on main at
 8. Restarts on a record that a failed append's successor replaced at an
    unchanged length count as an unchanged file, and the open reports
    `Corrupt`. Found by TLC on the corrected model (zeros design) and
-   reproduced in Rust; not fixed.
+   reproduced in Rust. Fixed in c2e7fb3: the attempt counts as changed, so
+   the restart limit gives `Evicted`; `zeros_faults` passes on the model
+   with the same change.
 
 Removing step 6's restart or `punch_held` gives counterexamples; removing
 `written_after`'s number check does not, within the model. The
@@ -199,6 +201,13 @@ The shorter configs also gave their expected results on the eb3b7fa model:
 `prezeros_live_nofair`. So the model fixes did not hide any counterexample
 these configs give. `zeros_fullvolume` and `zeros_fullvolume_faults` were not
 rerun.
+
+Run on the model with finding 8's fix (c2e7fb3), 2026-12-11, one TLC run
+at a time. This replaces the `zeros_faults` row above.
+
+| config | result | states | time |
+|---|---|---|---|
+| `zeros_faults` | pass, depth 74 | 30,356,220 | 46 min 8 s, 6 workers |
 
 The smoke configs used while building the model (one reader, no faults,
 the `asis` bounds, with the fixes for findings 1 and 2 on) passed on the
@@ -612,19 +621,45 @@ loaded machine.
 
 `build`'s own comment says a re-read that differs means the writer
 changed the bytes. Still, the restart is counted as one that an unchanged
-file would repeat. Reproduced in Rust at 48b7584. A test switches between
-two images: the log with commit P at X, and with a longer commit R
-at X, same number, both padded with zeros to one length. The switches
-fall at calls c, c + d, c + 2d and c + 3d of one open. Many (c, d) pairs
-give the `Corrupt` above, for example (13, 32), with either image first;
-the count depends on the sizes of P and R and the ranges of c and d. Candidate fix, not
-made: `build` returns a changed attempt instead of a restart when a
-re-read differs, so the restart limit gives `Evicted`. It needs at least
-two failed syncs at one offset, and records that end at the length an
-earlier attempt read. Not fixed. `prezeros_faults` on the same model
+file would repeat. Reproduced in Rust at 48b7584, by a test that was not
+kept. It needs at least two failed syncs at one offset, and records that
+end at the length an earlier attempt read. `prezeros_faults` on the same model
 passes (29,110,305 distinct states, depth 69, 2 h 52 min with 2
 workers). Within TLC's bounds, only the zeros design reaches this. I do not know
 whether pre-zeros reaches it with more records.
+
+Status, 2026-12-11: fixed in c2e7fb3. `build` returns `Attempt::Changed`
+when a chain record it reads again differs from the walk's frame, and
+`open_counting` counts that attempt as one during which the file changed,
+so the restart limit reports `Evicted`. The test
+`restarts_on_a_record_replaced_at_one_length_are_changed_attempts`
+(`src/archive/v6/tests.rs`) switches one open between two images: the log
+with commit P at X, and with a longer commit R at X with the same number,
+both padded with zeros to one length. The switches fall at calls c,
+c + d, c + 2d and c + 3d, for c in 1 to 60 and d in 1 to 30, with each
+image first. Every open returns P's log, R's log, the log ending before
+X, or `Evicted`. With `build` restarting as before, 78 of the 1,800 pairs
+with P first give the `Corrupt` above, among them (19, 30). With the
+0.9.0-alpha.1 and alpha.2 behaviour, a restart naming the re-read record
+as damaged, the same 78 pairs give "the record at offset 560 ... does not
+check", so both releases have the bug with that message. That last claim
+rests on main's code with the alphas' line substituted, not on a build of
+either tag.
+
+The fix does not weaken the rule for two restarts on one damaged record
+(finding 6) or the equal-error rule (finding 2). Since 80a145d this case
+already named no damaged record, so the damaged-record rule never counted
+it, and the equal-error rule sees only errors that `attempt` stores,
+which this case is not. What changes is the restart limit's outcome when
+the last two attempts are equal. A file that does not change returns the
+same bytes to both reads of one attempt, so a damaged record in it never
+takes this path, and is still reported as damage.
+
+The model's `Build` returns "changed" in this case, and `OBuild` passes
+it to `Outer` as a changed attempt (`Outer(r, a.L, CHANGED, -1, TRUE,
+FALSE)`), as `open_counting` records `Attempt::Changed`. `zeros_faults`
+on that model passes: 30,356,220 distinct states, depth 74, 46 min 8 s
+with 6 workers and no other TLC run on the machine.
 
 ## Mutation runs
 
