@@ -61,7 +61,7 @@ journal entry has state counts and run times.
 | `prezeros_readers`, `zeros_readers` | two readers, one keeping the synced view; sync markers | none found (not exhausted) |
 | `prezeros_faults`, `zeros_faults` | failed syncs and truncates; synced view; markers | pre-zeros: pass; zeros: `NoCorrupt` (finding 8) |
 | `prezeros_crash`, `zeros_crash` | one kill or power loss and one reopen; synced view; zeros: two salts | none found (not exhausted) |
-| `prezeros_crash_markers`, `zeros_crash_markers` | the crash configs with sync markers and `FixLostMarker` | none found (not exhausted) |
+| `prezeros_crash_markers`, `zeros_crash_markers` | the crash configs with sync markers and `FixLostMarker` | pre-zeros: pass; zeros: see `expected.txt` |
 | `*_crash_markers_nofix` | the `*_crash_markers` config without `FixLostMarker` | `WriterReopens` (finding 5) |
 | `zeros_fullvolume` | full volume: the zero write and the grow fail | pass |
 | `zeros_fullvolume_faults` | full volume, failed syncs and truncates | `NoCorrupt` (finding 4 (c)) |
