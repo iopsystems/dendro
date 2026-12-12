@@ -229,6 +229,16 @@ Run on the model with finding 7's fix, 2026-12-12, one TLC run at a time
 | `f7_prezeros_shape7` | `NoCorrupt`, finding 7, 31 states | 4,053,791 | 1 min 10 s, 10 workers |
 | `f7_zeros_shape7` | `NoCorrupt`, finding 7, 37 states | 6,580,530 | 1 min 22 s, 10 workers |
 
+The shorter configs also gave their expected results on that model, each
+in under 70 s with 10 workers: `prezeros_asis`, `zeros_asis`,
+`mut_nostep6_prezeros`, `mut_nostep6_zeros`,
+`prezeros_crash_markers_nofix`, `zeros_crash_markers_nofix`,
+`mut_nopunchheld_fullvolume`, `mut_nopunchheld_reopen`, `prezeros_live`,
+`zeros_live`, `prezeros_live_nofair`, `f4_prezeros_faults`,
+`f4_zeros_faults`, `f4_zeros_faults_views`, `f4_zeros_reopen` and
+`f4_zeros_fullvolume`. Each counterexample has the length given for it
+above. The long configs were not rerun.
+
 The smoke configs used while building the model (one reader, no faults,
 the `asis` bounds, with the fixes for findings 1 and 2 on) passed on the
 8cbc678 model: pre-zeros 2,300,575 states in 1 min 52 s, zeros (8cbc678)
