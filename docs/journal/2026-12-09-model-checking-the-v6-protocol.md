@@ -23,15 +23,17 @@ The rebase and its incremental form are checked in a second module.
 
 The spec, the configs and the run instructions are in `spec/tla/`
 (`spec/tla/README.md` says what each module models and what it leaves out).
-No code is changed by this entry.
+The entry's runs changed no code. Fixes made since for its findings are
+named in each finding's status.
 
 ## Summary
 
 Eight findings against the design, each with a concrete scenario below.
 Findings 1 to 6 and 8 are TLC counterexamples. Findings 7 and 8 were
-reproduced in Rust by tests that were not kept; findings 1 to 6 were not
-reproduced in Rust. Lines 1 to 6 say whether the finding holds on main at
-4fb9615.
+reproduced in Rust by tests that were not kept; the regression test kept
+with finding 8's fix fails when the fix is reverted. Findings 1 to 6 were
+not reproduced in Rust. Lines 1 to 6 say whether the finding holds on
+main at 4fb9615.
 
 1. A reader frames an Index written before the length moves and reports
    `Corrupt`. Holds at 4fb9615. The pre-zeros design reaches the same error
@@ -58,7 +60,9 @@ reproduced in Rust. Lines 1 to 6 say whether the finding holds on main at
 8. Restarts on a record that a failed append's successor replaced at an
    unchanged length count as an unchanged file, and the open reports
    `Corrupt`. Found by TLC on the corrected model (zeros design) and
-   reproduced in Rust; not fixed.
+   reproduced in Rust. Fixed: the attempt counts as changed, so the
+   restart limit gives `Evicted`. `zeros_faults` passes on the model with
+   the same change.
 
 Removing step 6's restart or `punch_held` gives counterexamples; removing
 `written_after`'s number check does not, within the model. The
@@ -179,7 +183,7 @@ variant, whose transitions are the same in both.
 | `rebase_live` | pass | 3,469,247 | 11 min 59 s |
 | `rebase_live_nofair` | `Finishes` (as intended) | 86,505 | 3 s |
 
-Runs on the model with both model errors fixed (eb3b7fa), 2026-12-11,
+Runs on the model with both model errors fixed (#132), 2026-12-11,
 with up to five TLC runs at once on the same machine. These replace the
 rows above for the same configs.
 
@@ -190,7 +194,7 @@ rows above for the same configs.
 | `prezeros_crash_markers` | pass, depth 72 | 79,457,887 | 4 h 39 min, 5 workers |
 | `zeros_crash_markers` | pass, depth 85 | 174,883,089 | 6 h 25 min, 5 workers |
 
-The shorter configs also gave their expected results on the eb3b7fa model:
+The shorter configs also gave their expected results on that model:
 `prezeros_asis`, `zeros_asis`, `f4_prezeros_faults`, `f4_zeros_faults`,
 `f4_zeros_reopen`, `f4_zeros_faults_views`, `f4_zeros_fullvolume`,
 `mut_nostep6_prezeros`, `mut_nostep6_zeros`, `mut_nopunchheld_fullvolume`,
@@ -199,6 +203,14 @@ The shorter configs also gave their expected results on the eb3b7fa model:
 `prezeros_live_nofair`. So the model fixes did not hide any counterexample
 these configs give. `zeros_fullvolume` and `zeros_fullvolume_faults` were not
 rerun.
+
+Run on the model with finding 8's fix, 2026-12-11, one TLC run
+at a time. The `zeros_faults` row replaces the one above.
+
+| config | result | states | time |
+|---|---|---|---|
+| `zeros_faults` | pass, depth 74 | 30,356,220 | 46 min 8 s, 6 workers |
+| `mut_nonumbercheck_faults` | pass, depth 74 | 30,356,220 | 30 min 4 s, 6 workers |
 
 The smoke configs used while building the model (one reader, no faults,
 the `asis` bounds, with the fixes for findings 1 and 2 on) passed on the
@@ -239,12 +251,12 @@ Findings 1 to 3 and 6, and four of the five paths of finding 4, are
 fault damaged. Finding 4 (c) also gives a `ViewsSound` counterexample, and
 finding 5 is a `WriterReopens` one. Findings 1 to 6 were not reproduced in
 Rust; their reachability verdicts come from reading the code. Findings 7
-and 8 were reproduced in Rust by tests that were not kept. The candidate fixes named
-below are what the model's `Fix*` switches do, to look past the finding;
-they are not proposals checked against the rest of the code. Line numbers
-are at 4fb9615 unless they say ef65025. The two commits after it on main,
-7ea1fae and 13da9d3, change none of the code cited here; they move
-`Capped::len_now` in `io.rs` from line 108 to line 146, and leave the
+and 8 were reproduced in Rust by tests that were not kept. The candidate
+fixes named below are what the model's `Fix*` switches do, to look past
+the finding; they are not proposals checked against the rest of the code.
+Line numbers are at 4fb9615 unless they say ef65025. The two commits after
+it on main, 7ea1fae and 13da9d3, change none of the code cited here; they
+move `Capped::len_now` in `io.rs` from line 108 to line 146, and leave the
 cited lines of `log.rs`, `writer.rs` and `store/mod.rs` where they are.
 
 ### 1. A reader reads an Index written into the zeros before the length moves (zeros), or written over a failed commit (pre-zeros)
@@ -581,7 +593,7 @@ punches X after I4, I4 after I6 and I6 after I8.
 FORMAT-v6.md §4.2 argues that a record punched under the open is not met
 again, because the next attempt reads a length that holds the newer
 Index. That fails when that Index is itself punched under the next
-attempt. A Rust test reproduced it at 66d65b9. The test feeds an open
+attempt. A Rust test, not kept, reproduced it. The test feeds an open
 four images of the file (X punched; I4 punched with I6 appended; C7
 appended; I6 punched with I8 appended), switching between them at given
 calls, where a call is one `len_now` or `read_exact_at` and
@@ -610,21 +622,61 @@ loaded machine.
    "the newest index, or a record between it and the last record (at
    ...), does not check".
 
-`build`'s own comment says a re-read that differs means the writer
-changed the bytes. Still, the restart is counted as one that an unchanged
-file would repeat. Reproduced in Rust at 48b7584. A test switches between
-two images: the log with commit P at X, and with a longer commit R
-at X, same number, both padded with zeros to one length. The switches
-fall at calls c, c + d, c + 2d and c + 3d of one open. Many (c, d) pairs
-give the `Corrupt` above, for example (13, 32), with either image first;
-the count depends on the sizes of P and R and the ranges of c and d. Candidate fix, not
-made: `build` returns a changed attempt instead of a restart when a
-re-read differs, so the restart limit gives `Evicted`. It needs at least
-two failed syncs at one offset, and records that end at the length an
-earlier attempt read. Not fixed. `prezeros_faults` on the same model
-passes (29,110,305 distinct states, depth 69, 2 h 52 min with 2
-workers). Within TLC's bounds, only the zeros design reaches this. I do not know
-whether pre-zeros reaches it with more records.
+`build`'s own comment says a re-read that differs means the writer changed
+the bytes. Still, the restart is counted as one that an unchanged file
+would repeat. Reproduced in Rust by a test that was not kept. It needs at
+least two failed syncs at one offset, and records that end at the length
+an earlier attempt read. `prezeros_faults` on the same model passes
+(29,110,305 distinct states, depth 69, 2 h 52 min with 2 workers). Within
+TLC's bounds, only the zeros design reaches this. I do not know whether
+pre-zeros reaches it with more records.
+
+Status, 2026-12-11: fixed by the change that adds the test below. `build` returns `Attempt::Changed`
+when a chain record it reads again differs from the walk's frame, and
+`open_counting` counts that attempt as one during which the file changed,
+so the restart limit reports `Evicted`. The test
+`restarts_on_a_record_replaced_at_one_length_are_changed_attempts`
+(`src/archive/v6/tests.rs`) switches one open between two images: the log
+with commit P at X, and with a longer commit R at X with the same number,
+both padded with zeros to one length. The switches fall at calls c,
+c + d, c + 2d and c + 3d, for c in 1 to 60 and d in 1 to 30, with each
+image first. Every open returns P's log, R's log, the log ending before
+X, or `Evicted`. With `build` restarting as before, 78 of the 1,800 pairs
+with P first give the `Corrupt` above, among them (19, 30).
+
+0.9.0-alpha.1 and alpha.2 have the bug, with the message "the record at
+offset N ... does not check". Their `build` accepts a re-read record by
+number alone and otherwise restarts naming it as damaged, and their
+writer is the pre-zeros design, which leaves no zeros after the log. I
+ran the same switching scheme against the v0.9.0-alpha.2 source, with
+images not padded, as that writer leaves them, and `open_counting`
+changed to say which check returned. With four switches, every `Corrupt`
+(31 of 1,800 pairs with P first, 28 with R first) came from the
+damaged-record rule across two different lengths, the case 80a145d
+fixed. With eleven switches, P and R alternating, 10 pairs with P first
+and 10 with R first ended at the restart limit with the last two
+attempts equal, at a length of 688 or 952 and candidate 560: this
+finding. In a file, that needs a writer whose sync fails many times in a
+row at one offset, with records of two lengths alternating there. Main
+with the fix gives no `Corrupt` on the same eleven-switch schedules,
+padded or not.
+
+The fix does not weaken the rule for two restarts on one damaged record
+(finding 6) or the equal-error rule (finding 2). Since 80a145d this case
+already named no damaged record, so the damaged-record rule never counted
+it, and the equal-error rule sees only errors that `attempt` stores,
+which this case is not. What changes is the restart limit's outcome when
+the last two attempts are equal. A file that does not change returns the
+same bytes to both reads of one attempt, so a damaged record in it never
+takes this path, and is still reported as damage. A device that returns
+different bytes on two reads of one offset does take it, and now gives
+`Evicted` where it gave `Corrupt`.
+
+The model's `Build` returns "changed" in this case, and `OBuild` passes
+it to `Outer` as a changed attempt (`Outer(r, a.L, CHANGED, -1, TRUE,
+FALSE)`), as `open_counting` records `Attempt::Changed`. `zeros_faults`
+on that model passes: 30,356,220 distinct states, depth 74, 46 min 8 s
+with 6 workers and no other TLC run on the machine.
 
 ## Mutation runs
 
@@ -639,7 +691,7 @@ zeros rows ran on the 4fb9615 model unless marked †.
 | no `punch_held` | the zeros smoke bounds, no faults† | no counterexample, the same 2,235,697 distinct states as the base. In `append_moving` the zeros after an Index are written before its sync and the punch runs after the sync, so the length has always moved before the punch; `punch_held` binds only when the extension fails or at a writer open. |
 | no `punch_held` | `mut_nopunchheld_reopen` | `NoCorrupt` violated, 23 states, 2,085,240 states, 7 min 13 s (`traces/mut-nopunchheld-reopen.txt`): the writer writes an Index into the zeros and is killed before `extend_past`; the next writer's open finds the Index as the end of the log with nothing to truncate, and punches the records before it at once; a reader whose length was read before the kill gets "no record after the header leads back to an index" with the length unchanged. The code sets `punch_held` at this open (`writer.rs:1131`). |
 | no number check in `written_after` | the zeros smoke bounds† | no counterexample, 2,235,697 distinct states. |
-| no number check in `written_after` | `mut_nonumbercheck_crash`† | none found; stopped at depth 28 with 11,917,240 states after 2 h 48 min. Its base, `zeros_crash`, found none either. `mut_nonumbercheck_faults` was not run, because its base stops at finding 6 (finding 8 since eb3b7fa). |
+| no number check in `written_after` | `mut_nonumbercheck_crash`† | none found; stopped at depth 28 with 11,917,240 states after 2 h 48 min. Its base, `zeros_crash`, found none either. On the model with finding 8's fix, `mut_nonumbercheck_faults` passes with the same 30,356,220 distinct states and depth 74 as its base, `zeros_faults` (30 min 4 s, 6 workers), so at these bounds the number check most likely never binds. |
 | rebase: a step does not drop copies the archive no longer holds | `rebase_mut_nodrop` | `NeverAbandoned` violated, 6 states, 1,027 states, under 1 s: a segment is copied, retention drops it, `finish` compares and fails. |
 | rebase: a step keeps a copy while its seq is held, whatever its data | `rebase_mut_keyonly` | `NeverAbandoned` violated, 7 states, 2,425 states, 1 s: a segment is copied, retention drops it, a new seal takes the same seq, and the copy keeps the old data. |
 

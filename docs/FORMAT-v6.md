@@ -747,9 +747,10 @@ while it opens.
   last two attempts.
 
 **Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
-§12.3) if the file's length changed during either of the last two attempts
-(a restart of step 6 or of "Errors and the length", or a short read whose
-length read again differed), or if the file's size or the candidate's
+§12.3) if the file changed during either of the last two attempts (a
+restart of step 6 or of "Errors and the length", a short read whose
+length read again differed, or a record read twice in one attempt that
+differs, below), or if the file's size or the candidate's
 offset differs between the last two attempts. Otherwise, on a network
 filesystem, reopen the file and try once more (the reason is §8.3's: a
 client's cached pages can be stale); then fail with `Error::Corrupt`, or,
@@ -758,22 +759,27 @@ during them, with that read error.
 
 Two consecutive attempts that each restart because the same record does
 not check, at the same offset, fail with `Error::Corrupt` at once when
-the file's length differs between them. The record is one `LiveRecords`
-lists (step 5), or the record at the end of the log that a later record
-of the log follows ("The end of the log"). A record punched under the
-open is named by no index newer than the one the attempt read, and the
-next attempt reads a length that holds such an index, so it does not
-meet the record again. A writer changes the bytes of a written record in
-one other way: after a failed append it truncates that record and writes
-its next record at the same offset with the same number (§2.4). A reader
-that framed the truncated record and then reads it again may find the
-record written in its place, or bytes that no longer check. Within one
-attempt the reader reads the same length, so an unchanged file reads the
-same bytes twice; a difference means the file changed, and the reader
-restarts without counting the record under this rule. Without this rule,
-a damaged record in a file a writer keeps appending to gives
-`Error::Evicted` on every open while the writer runs, because each
-attempt reads a different length.
+the file's length differs between them. Without this rule, a damaged
+record in a file a writer keeps appending to gives `Error::Evicted` on
+every open while the writer runs, because each attempt reads a different
+length. The record is one `LiveRecords` lists (step 5), or the record at
+the end of the log that a later record of the log follows ("The end of
+the log"). A record punched under the open is named by no index newer
+than the one the attempt read, and the next attempt reads a length that
+holds such an index, so it does not meet the record again. A writer
+changes the bytes of a written record in one other way: after a failed
+append it truncates that record and writes its next record at the same
+offset with the same number (§2.4). A reader that framed the truncated
+record and then reads it again may find the record written in its place,
+or bytes that no longer check. Within one attempt the reader reads the
+same length, so an unchanged file reads the same bytes twice. A
+difference means the file changed. The reader restarts, does not count
+the record under this rule, and counts the attempt as one during which
+the file changed, so the restart limit gives `Error::Evicted`. The
+restart limit gives `Error::Evicted` even when two consecutive attempts
+read the same length and each meets a different replacement at the same
+offset (a writer whose sync fails at least twice there), so that their
+size and candidate offset are equal.
 
 **The end of the log.** The reading of steps 4 and 5 applies §2.4's
 lost-marker rule at each span that does not check, before this rule: a

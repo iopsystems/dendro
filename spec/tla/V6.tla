@@ -224,9 +224,10 @@ Core(ch, fc, lim) == Search(ch, fc, lim, lim, <<>>)
 (* A chain record framed again must match the walk's frame in number,      *)
 (* kind, end and index offset (log.rs compares `Info`).  The walk framed   *)
 (* it in this attempt at the same length, so one that differs or no longer *)
-(* checks means the writer changed the bytes: the restart names no damaged *)
-(* record (dam = -1), and §4.2's rule for two restarts on one record does  *)
-(* not count it.  A record LiveRecords lists that does not check is named. *)
+(* checks means the writer changed the bytes: the attempt is a changed one *)
+(* (log.rs `Attempt::Changed`), which names no damaged record and which    *)
+(* the restart limit reports as Evicted.  A record LiveRecords lists that  *)
+(* does not check is named.                                                *)
 
 SameFrame(f, g) == f.st = "ok" /\ f.num = g.num /\ f.kind = g.kind /\ f.end = g.end
                    /\ f.idx = g.idx
@@ -245,7 +246,7 @@ Build(c, cur, lim, nodes) ==
         badk == {k \in 1..n : ~SameFrame(fr[k], nodes[k])}
     IN IF badk # {}
        THEN IF fr[Min(badk)].st = "short" THEN [t |-> "short"]
-            ELSE [t |-> "restart", last |-> nodes[n].off, dam |-> -1]
+            ELSE [t |-> "changed"]
        ELSE
          LET last == fr[n]
              blobShort == n > 1 /\ last.kind = "C" /\ rec[last.id].len = 3 /\ last.off + 1 >= cur
@@ -938,6 +939,9 @@ OBuild(r) ==
             [] b.t = "restart" ->
                  /\ A' = A
                  /\ Outer(r, a.L, b.last, b.dam, FALSE, FALSE)
+            [] b.t = "changed" ->
+                 /\ A' = A
+                 /\ Outer(r, a.L, CHANGED, -1, TRUE, FALSE)
             [] b.t = "corrupt" ->
                  /\ A' = A
                  /\ rsave' = Upd(rsave, r, b.key)
