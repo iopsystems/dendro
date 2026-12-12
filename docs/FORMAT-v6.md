@@ -768,12 +768,13 @@ under this rule when two things hold: the file's length, read again when
 the attempt restarts on the record, differs from the length it read in
 step 2; and the record reads as punched. A record reads as punched when
 the 512-byte-aligned block holding its first byte reads all zeros, when
-its head reads all zeros, or when a 512-byte-aligned block that overlaps
-its extent reads all zeros. Its extent runs from its offset to the end
-its head gives, cut at the offset of the next record the attempt needs
-(the newest index, or the later record of the log) and at the length
-read again. Such an attempt counts as one during which the file changed,
-for the restart limit.
+its head reads all zeros, when a 512-byte-aligned block that overlaps
+its extent reads all zeros, or when its head or a block of its extent
+lies past the length read again. Its extent runs from its offset to the
+end its head gives, cut at the offset of the next record the attempt
+needs (the newest index, or the later record of the log) and at the
+length read again. Such an attempt counts as one during which the file
+changed, for the restart limit.
 
 Reason: without this rule, a damaged record in a file a writer keeps
 appending to gives `Error::Evicted` on every open while the writer runs,
@@ -797,30 +798,31 @@ with a damaged record moves it too.
 A punch zeros only whole blocks of a power of two of at least 512 bytes
 (§10.3), so a byte of a record that a punch zeroed lies in an all-zero
 512-byte-aligned block. Records start on 8-byte boundaries and a head is
-40 bytes. A punch that ends inside a head zeros the head's first byte and
-the block holding it. A punch that starts inside a head keeps its `sync`
-and zeros whole 8-byte fields, and the end the head then gives still
-reaches the zeroed block. The cut at the next record the attempt needs
-keeps a damaged length field from reaching the zeros a writer keeps
-after its log (§10.1). The writer writes zeros in two other places: the
-zeros ahead of the log, and the cleanup of a failed append on a full
-volume (§10.1). Both lie past the writer's log end, so a record they
-zero was never committed. An attempt that restarts on such a record
-while the length moves counts as one during which the file changed,
-which gives `Error::Evicted`, not `Error::Corrupt`, for a file that is
-not damaged.
+40 bytes. A punch that ends inside a head zeros the head's first byte
+and the block holding it. A punch that starts inside a head keeps its
+`sync` and zeros whole 8-byte fields, and the end the head then gives
+still reaches the zeroed block. The cut at the next record the attempt
+needs keeps a damaged length field from reaching the zeros a writer
+keeps after its log (§10.1). The writer also zeros bytes past its log
+end: the zeros ahead of the log, and, on a full volume, the punches and
+the zero fallback in the cleanup of a failed append and in an extension
+(§10.1). A record they zero was never committed. An attempt that
+restarts on such a record while the length moves counts as one during
+which the file changed, which gives `Error::Evicted`, not
+`Error::Corrupt`, for a file that is not damaged.
 
 Cost: a damaged record that reads as punched, in a file whose length
 changes during every attempt, gives `Error::Evicted` (§12.3) until the
 writer stops, or writes an index that does not need the record. That is
 a record whose damage zeroed its head or a whole 512-byte-aligned block
 of it, a record that already holds such a block (a commit whose rows
-hold 512 aligned zero bytes), or a record whose damaged length field gives an extent that
-reaches such a block before that next record, such as a punched run.
-Damage that leaves no such block, such as a flipped bit in a meta or
-body without long runs of zeros, gives `Error::Corrupt`. A length that
-returns to L during the attempt (the residual cases below) lets a
-punched record count.
+hold 512 aligned zero bytes), or a record whose damaged length field
+gives an extent that reaches such a block before that next record, such
+as a punched run, or a record whose head lies past a length read again
+that moved below it. Damage that leaves no such block, such as a flipped
+bit in a meta or body without long runs of zeros, gives
+`Error::Corrupt`. A length that returns to L during the attempt (the
+residual cases below) lets a punched record count.
 
 A writer changes the bytes of a written record in one other way: after a
 failed append it truncates that record and writes its next record at the

@@ -663,10 +663,11 @@ inside X's head. The extent is cut at the offset of the next record the
 attempt needs (`Damaged::before`: the newest index, or the later record of
 the log). Without the cut, a flipped bit in a live record's `body_len`
 gave an extent reaching the zeros a writer keeps after its log, and the
-open gave `Evicted`. The writer writes
-zeros in two other places, the zeros ahead of the log and the zero
-fallback of `truncate_tail` after a failed append on a full volume. Both
-write only past the writer's log end, so a record they zero was never
+open gave `Evicted`. The writer zeros bytes in four other places: the
+zeros ahead of the log, and, on a full volume, `truncate_tail`'s
+`punch_past_end` and zero fallback after a failed append, and the punch
+in `extend_past`'s grow fallback. All four write only past the writer's
+log end, so a record they zero was never
 committed; an attempt that restarts on one while the length moves gives
 `Changed`, as every moved length did before the condition was added.
 
@@ -739,8 +740,17 @@ zeros the run's whole blocks, as §10.3 does, and checks every record the
 punch reached reads as punched. The cases include punches that start and
 that end inside a head. It then flips a byte of each record's meta and of
 its `body_len`, with zeros after the log, and checks none reads as
-punched. Removing the check of the first byte's block, or the block scan,
-fails it; so does removing the cut.
+punched, including with a length read again that is not a multiple of
+512 and a run of fewer than 512 zeros before it. Removing the check of
+the first byte's block, the block scan or the cut fails it, and so does
+rounding that length up rather than down. Two open-level tests,
+`a_live_record_punched_after_its_head_in_a_file_growing_during_each_attempt_is_evicted`
+and
+`a_record_at_the_log_end_punched_after_its_head_in_a_file_growing_during_each_attempt_is_evicted`,
+zero a 512-byte block of a record's meta and keep its head, so only the
+scan of its extent finds the zeros; they expect `Evicted`. Setting
+`before` to the record's own offset at either construction site makes
+the matching test give `Corrupt`.
 
 0.9.0-alpha.1 and alpha.2 have the bug. I ran the same four images and
 the same 11,480 triples against the v0.9.0-alpha.2 source: 2,573 give the

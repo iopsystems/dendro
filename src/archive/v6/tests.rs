@@ -2670,6 +2670,86 @@ fn a_damaged_length_field_in_a_file_growing_during_each_attempt_is_corrupt() {
     assert_eq!(counts.restarts, 2);
 }
 
+// A file whose record `big` has a meta of several KiB, followed by an
+// index and then commits (`index_after`), or by commits only, with
+// a 512-byte block inside `big`'s meta zeroed as a punch of whole blocks
+// leaves it: its head intact, so only the scan of its extent finds the
+// zeros. An open reads one length per attempt and the next record's end
+// when it restarts. Returns the result, the restart count and `big`'s
+// offset.
+fn open_with_a_punched_meta_block(index_after: bool) -> (crate::error::Result<()>, u64, u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, Faults::none()).unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+    ])
+    .unwrap();
+    if !index_after {
+        w.write_index().unwrap();
+    }
+    let ts: Vec<i64> = (1..=300).collect();
+    w.commit(&[rows(1, 1, &ts)]).unwrap();
+    if index_after {
+        w.write_index().unwrap();
+    }
+    let mut ends = Vec::new();
+    for t in 301..308 {
+        w.commit(&[rows(1, 1, &[t])]).unwrap();
+        ends.push(w.end());
+    }
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let big = records(&bytes)
+        .into_iter()
+        .max_by_key(|f| f.layout.meta_crc_at)
+        .unwrap();
+    let block = (big.offset + HEAD_LEN).div_ceil(512) * 512;
+    assert!(
+        block + 512 <= big.offset + big.layout.meta_crc_at,
+        "meta too short"
+    );
+    bytes[block as usize..(block + 512) as usize].fill(0);
+    let mut lens = vec![ends[0]];
+    lens.extend(ends.windows(2).flat_map(|p| [p[0], p[1]]));
+    let r = ScriptedLengths {
+        bytes: &bytes,
+        lens,
+        calls: std::cell::Cell::new(0),
+    };
+    let (res, counts) = log::open_counting(&r, "punched");
+    (res.map(|_| ()), counts.restarts, big.offset)
+}
+
+// §4.2 "Restarts": a record the newest index lists in `LiveRecords`, with
+// its head intact and a whole block of its meta zeroed, in a file whose
+// length moves during each attempt, reads as punched: no attempt names
+// it, and the open gives `Evicted` at the restart limit. Mutation checked
+// by hand: cutting the scan at the record's own offset, rather than at the
+// index, gives `Corrupt`.
+#[test]
+fn a_live_record_punched_after_its_head_in_a_file_growing_during_each_attempt_is_evicted() {
+    let (res, restarts, _) = open_with_a_punched_meta_block(true);
+    assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
+    assert_eq!(restarts, log::RESTARTS as u64 + 1);
+}
+
+// The same for the record at the end of the log that later records of the
+// log follow. Mutation checked by hand: cutting the scan at the record's
+// own offset, rather than at the later record, gives `Corrupt`.
+#[test]
+fn a_record_at_the_log_end_punched_after_its_head_in_a_file_growing_during_each_attempt_is_evicted()
+{
+    let (res, restarts, _) = open_with_a_punched_meta_block(false);
+    assert!(matches!(res, Err(Error::Evicted { .. })), "{res:?}");
+    assert_eq!(restarts, log::RESTARTS as u64 + 1);
+}
+
 // §4.2 "Restarts", §10.3: every record a punch of whole blocks zeroed
 // part of reads as one a punch could have left, for each run of
 // consecutive records a punch could free and blocks of 512 and 4096
@@ -2747,6 +2827,17 @@ fn a_record_a_punch_zeroed_part_of_reads_as_punched_and_a_damaged_one_does_not()
             );
         }
     }
+    // A length read again that ends inside the largest record, 50 bytes
+    // before its end and not on a 512-byte boundary, with the damage a run
+    // of zeros from the last boundary up to that length: less than a
+    // block, so not what a punch leaves.
+    let &(at, end) = spans.iter().max_by_key(|&&(a, e)| e - a).unwrap();
+    let now = end - 50;
+    let from = now / 512 * 512;
+    assert!(at + HEAD_LEN < from && from < now, "{at}..{end}");
+    let mut image = bytes.clone();
+    image[from as usize..now as usize].fill(0);
+    assert!(!log::may_be_punched_at(&image[..], at, end, now).unwrap());
 }
 
 /// §10.6: the check just before the rename. Another file renamed over the
