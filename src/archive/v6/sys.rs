@@ -598,7 +598,10 @@ pub(crate) fn block_size_os(file: &File) -> u64 {
         let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::fstatvfs(file.as_raw_fd(), &mut sv) };
         let frsize = sv.f_frsize as u64;
-        if rc == 0 && frsize.is_power_of_two() && (512..=(1 << 20)).contains(&frsize) {
+        if rc == 0
+            && frsize.is_power_of_two()
+            && (super::log::PUNCH_BLOCK_MIN..=super::log::PUNCH_BLOCK_MAX).contains(&frsize)
+        {
             return frsize;
         }
     }

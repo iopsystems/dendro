@@ -341,7 +341,7 @@ NoOpened == [t |-> "-", end |-> 0, lastId |-> 0, lastNum |-> 0, lastKind |-> "-"
 NoA == [L |-> 0, ch |-> [i \in Cells |-> Zero], fc |-> [i \in Cells |-> UnkFrame],
         nodes |-> <<>>, op |-> NoOpened, now |-> 0, lastErr |-> <<"-", 0>>,
         rlast |-> 0, rdam |-> -1]
-NoO == [seen |-> <<>>, prevErr |-> <<"-", 0>>, prevDam |-> <<-1, -1>>]
+NoO == [seen |-> <<>>, prevErr |-> <<"-", 0>>, prevDam |-> <<-1, -1, -1>>]
 
 -----------------------------------------------------------------------------
 Init ==
@@ -873,7 +873,10 @@ Done(r, res) ==
 (* its candidate (or CHANGED, SHORTL), `dam` the record that did not check. *)
 Outer(r, l, last, dam, changed, short) ==
     LET o == O[r]
-        damRule == dam # -1 /\ o.prevDam[1] = dam /\ o.prevDam[2] # l
+        \* log.rs open_counting: the same record named by two consecutive
+        \* attempts that differ in their length or their last candidate
+        damRule == dam # -1 /\ o.prevDam[1] = dam
+                   /\ (o.prevDam[2] # l \/ o.prevDam[3] # last)
         seen2 == Append(o.seen, <<l, last>>)
         n == Len(seen2)
         final == IF damRule THEN "corrupt"
@@ -886,7 +889,7 @@ Outer(r, l, last, dam, changed, short) ==
     IN IF final # "-"
        THEN Done(r, [NoOpened EXCEPT !.t = final])
        ELSE /\ O' = Upd(O, r, [o EXCEPT !.seen = seen2,
-                                   !.prevDam = IF dam # -1 THEN <<dam, l>> ELSE <<-1, -1>>])
+                                   !.prevDam = IF dam # -1 THEN <<dam, l, last>> ELSE <<-1, -1, -1>>])
             /\ rpc' = Upd(rpc, r, "o_len")
             /\ UNCHANGED <<rop, rsub, rcap, view, rx, rres, rsave, rseen, rchg, rbad, rops>>
 
@@ -1017,7 +1020,7 @@ Outer2(r, now) ==
         n == Len(seen2)
     IN IF n > RESTARTS
        THEN Done(r, [NoOpened EXCEPT !.t = "evicted"])
-       ELSE /\ O' = Upd(O, r, [o EXCEPT !.seen = seen2, !.prevDam = <<-1, -1>>])
+       ELSE /\ O' = Upd(O, r, [o EXCEPT !.seen = seen2, !.prevDam = <<-1, -1, -1>>])
             /\ rpc' = Upd(rpc, r, "o_len")
             /\ UNCHANGED <<rop, rsub, rcap, view, rx, rres, rsave, rseen, rchg, rbad, rops>>
 

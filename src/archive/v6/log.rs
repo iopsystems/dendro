@@ -397,8 +397,9 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
         let mut seen: Vec<(u64, u64)> = Vec::new();
         let mut prev = None;
         // The record that did not check in the previous attempt, when that
-        // attempt restarted on one, and the length it read.
-        let mut prev_damaged: Option<(u64, u64)> = None;
+        // attempt restarted on one, with the length and the last candidate
+        // it read.
+        let mut prev_damaged: Option<(u64, u64, u64)> = None;
         loop {
             let (len, last, short, changed, damaged) =
                 match attempt(r, what, &header_rec, &header, &mut counts, &mut prev) {
@@ -426,22 +427,29 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
                 };
             counts.restarts += 1;
             // §4.2, "Restarts": two consecutive attempts that restart on the
-            // same record not checking, on a length that grew between them,
-            // report it as damage. `attempt` names no record when the
-            // file's length changed during the attempt and the record reads
-            // as punched (`may_be_punched`), so a record punched under the
-            // open is not counted, however many indexes the writer punches
-            // during the open; a writer that only appends never makes a
-            // record stop checking.
+            // same record not checking, and that differ in the length or in
+            // the last candidate they read, report it as damage. `attempt`
+            // names no record when the file's length changed during the
+            // attempt and the record reads as punched (`may_be_punched`), so
+            // a record punched under the open is not counted, however many
+            // indexes the writer punches during the open. The writer
+            // rewrites or zeros bytes only past the end of its log, after
+            // every record whose append returned, and a named record is one
+            // that the newest index lists or that a later record of the log
+            // follows, so the writer never rewrites a named record in place.
             // Without this rule a damaged record in a file a writer keeps
             // appending to gives `Evicted` on every open while the writer
-            // runs, because each attempt reads a different length.
-            if let (Some(at), Some((prev_at, prev_len))) = (damaged, prev_damaged) {
-                if at == prev_at && len != prev_len {
+            // runs, because each attempt reads a different log. The last
+            // candidate is part of the key because a writer that extends the
+            // file ahead of its log (§10.1) appends into zeros inside one
+            // length: the length stays the same between extensions while the
+            // last record moves.
+            if let (Some(at), Some((prev_at, prev_len, prev_last))) = (damaged, prev_damaged) {
+                if at == prev_at && (len != prev_len || last != prev_last) {
                     return Err(damaged_record(what, at));
                 }
             }
-            prev_damaged = damaged.map(|at| (at, len));
+            prev_damaged = damaged.map(|at| (at, len, last));
             seen.push((len, last));
             if seen.len() > RESTARTS {
                 let n = seen.len();
@@ -1070,64 +1078,50 @@ fn decode_or_fail(what: &str, f: &Framed) -> Result<(Decoded, bool)> {
 }
 
 /// The smallest block a writer punches: §10.3 punches whole blocks of a
-/// power of two of at least this.
-const PUNCH_BLOCK_MIN: u64 = 512;
+/// power of two from this to [`PUNCH_BLOCK_MAX`] (`sys::block_size_os`).
+pub(crate) const PUNCH_BLOCK_MIN: u64 = 512;
+
+/// The largest block a writer punches.
+pub(crate) const PUNCH_BLOCK_MAX: u64 = 1 << 20;
 
 /// How many bytes `may_be_punched` reads at a time.
 const PUNCH_SCAN_CHUNK: u64 = 64 << 10;
 
 /// Whether the record `d`, which an attempt restarted on because it does
 /// not check, could be one a writer punched, read against the length `now`
-/// (§4.2, "Restarts"). A punch zeros whole blocks of a power of two of at
-/// least 512 bytes (§10.3), so a byte of the record that a punch zeroed
-/// lies in a 512-byte-aligned block that reads all zeros. The function
-/// looks for one:
+/// (§4.2, "Restarts"). §10.3 punches `[round_up(s, bs), round_down(e, bs))`
+/// for a run of dead records `[s, e)` and a block size `bs` that is a power
+/// of two from 512 bytes to 1 MiB. A record the punch reached, at `at` and
+/// ending at `end`, has `s <= at` and `e >= end`, so one of these reads all
+/// zeros:
 ///
-/// - the block holding the record's first byte, when it ends at or before
-///   `now`. Records start on 8-byte boundaries, so a punch that ends
-///   inside the 40-byte head zeros `sync` and this block;
+/// - the 512-byte-aligned block holding its first byte, when that block
+///   ends at or before `now`. Records start on 8-byte boundaries, so a
+///   punch that ends inside the 40-byte head zeros `sync` and this block;
 /// - a head of all zeros;
-/// - any block that overlaps the record, from its offset to the end its
-///   head gives, cut at `d.before`, and that ends at or before `now`. A
-///   punch that starts inside the head keeps `sync` and zeros whole
-///   8-byte fields, so the end it gives still reaches the zeroed block.
-///   The cut at `d.before` keeps a damaged length field from reaching the
-///   zeros a writer keeps after its log (§10.1).
+/// - the 512-byte-aligned block holding the last byte of its extent, from
+///   its offset to the end its head gives, cut at `d.before`;
+/// - all of `[round_up(at, bs), round_down(end, bs))`, for a punch that
+///   covers neither end. These ranges nest as `bs` grows, so the function
+///   reads only the one for the largest `bs` that leaves it non-empty. A
+///   punch that starts inside the head keeps `sync` and zeros whole 8-byte
+///   fields, so the end it gives still reaches the zeroed range.
 ///
-/// A head that reaches past `now`, or a read that meets the file's end, is
-/// read as punched: the length moved below the record during the attempt.
+/// The cut at `d.before` keeps a damaged length field from reaching the
+/// zeros a writer keeps after its log (§10.1). Blocks and ranges are cut
+/// at `now` rounded down to 512 bytes. A head that reaches past `now`, or a
+/// read that meets the file's end, is read as punched: the length moved
+/// below the record during the attempt.
+///
+/// A record whose rows hold 512 aligned zero bytes away from both ends
+/// does not read as punched. A record of a few KiB that is mostly zeros
+/// can: with `bs` unknown, a damaged one cannot be told from a punch of a
+/// smaller block.
 fn may_be_punched<R: ReadAt + ?Sized>(r: &R, d: Damaged, now: u64) -> std::io::Result<bool> {
     const B: u64 = PUNCH_BLOCK_MIN;
     let Damaged { at, before } = d;
-    // Whether any whole 512-byte block in `[from, to)`, `from` aligned,
-    // reads all zeros; `None` when a read met the file's end.
-    let zero_block = |from: u64, to: u64| -> std::io::Result<Option<bool>> {
-        let mut buf = Vec::new();
-        let mut b = from;
-        while b < to {
-            let n = (to - b).min(PUNCH_SCAN_CHUNK);
-            buf.resize(n as usize, 0);
-            match r.read_exact_at(&mut buf, b) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-                Err(e) => return Err(e),
-            }
-            if buf.chunks(B as usize).any(|c| c.iter().all(|&x| x == 0)) {
-                return Ok(Some(true));
-            }
-            b += n;
-        }
-        Ok(Some(false))
-    };
-    // The whole blocks inside `now` that overlap `[at, end)`.
-    let blocks = |end: u64| {
-        (
-            at / B * B,
-            end.div_ceil(B).saturating_mul(B).min(now / B * B),
-        )
-    };
     let first = at / B * B;
-    if first + B <= now && zero_block(first, first + B)? != Some(false) {
+    if first + B <= now && all_zero(r, first, first + B)? != Some(false) {
         return Ok(true);
     }
     if at.checked_add(HEAD_LEN).is_none_or(|e| e > now) {
@@ -1148,8 +1142,49 @@ fn may_be_punched<R: ReadAt + ?Sized>(r: &R, d: Damaged, now: u64) -> std::io::R
     let Some(layout) = Layout::of(head.meta_len, head.body_len) else {
         return Ok(false);
     };
-    let (from, to) = blocks(at.saturating_add(layout.record_len).min(before));
-    Ok(zero_block(from, to)? != Some(false))
+    let end = at.saturating_add(layout.record_len).min(before);
+    let lim = now / B * B;
+    // The block holding the extent's last byte.
+    if end > at {
+        let last = (end - 1) / B * B;
+        if last + B <= lim && all_zero(r, last, last + B)? != Some(false) {
+            return Ok(true);
+        }
+    }
+    // A punch that covers neither end of the extent zeros, for its block
+    // size bs, all of [round_up(at, bs), round_down(end, bs)); that range
+    // for the largest bs that leaves it non-empty lies inside every other.
+    let mut bs: u64 = PUNCH_BLOCK_MAX;
+    while bs >= B {
+        let p = at.div_ceil(bs).saturating_mul(bs);
+        let q = (end / bs * bs).min(lim);
+        if p < q {
+            return Ok(all_zero(r, p, q)?.unwrap_or(true));
+        }
+        bs /= 2;
+    }
+    Ok(false)
+}
+
+/// Whether `[from, to)` reads all zeros; `None` when a read met the file's
+/// end.
+fn all_zero<R: ReadAt + ?Sized>(r: &R, from: u64, to: u64) -> std::io::Result<Option<bool>> {
+    let mut buf = Vec::new();
+    let mut b = from;
+    while b < to {
+        let n = (to - b).min(PUNCH_SCAN_CHUNK);
+        buf.resize(n as usize, 0);
+        match r.read_exact_at(&mut buf, b) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        if buf.iter().any(|&x| x != 0) {
+            return Ok(Some(false));
+        }
+        b += n;
+    }
+    Ok(Some(true))
 }
 
 /// One attempt at §4.2 steps 2 to 6. A `Corrupt` or `UnsupportedFeature`
