@@ -4731,3 +4731,120 @@ fn a_marker_appended_during_an_open_is_not_taken_for_a_lost_one() {
     }
     assert!(stepped > 0, "no swap point let the open reach B");
 }
+
+/// The file `images[0]`, then `images[1]` from the `at[0]`-th call (length
+/// or read) on, then `images[2]` from the `at[1]`-th, and so on: a writer
+/// that changed the file between two of an open's calls.
+struct Script<'a> {
+    images: &'a [Vec<u8>],
+    at: &'a [u32],
+    calls: std::cell::Cell<u32>,
+}
+
+impl Script<'_> {
+    fn now(&self) -> &[u8] {
+        let n = self.calls.get() + 1;
+        self.calls.set(n);
+        &self.images[self.at.iter().filter(|&&a| a <= n).count()]
+    }
+}
+
+impl super::io::ReadAt for Script<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        Ok(self.now().len() as u64)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.now().read_exact_at(buf, offset)
+    }
+}
+
+// §4.2, "Restarts": a writer closes, reopens, and appends Index I4, commit
+// C5 and Index I6, punching the `Closed` record X after I4 and I4 after
+// I6. An open that walked I1 -> X restarts when `build` finds X punched.
+// Its next attempt reads a longer length, finds I4 punched, falls back to
+// I1, and restarts on X as the record at the end of the log, a second
+// restart on X's offset with a different length. The first restart named
+// no damaged record, so the open does not report X as damaged, and the
+// third attempt opens to I6. Every pair of switch points opens to the log
+// of one of the three files.
+//
+// Mutation checked by hand: restarting `build` with the re-read record's
+// offset as damaged fails this test with "does not check".
+#[test]
+fn an_open_restarts_twice_on_one_punched_record_when_the_first_was_a_reread() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    LogWriter::create(&path, ends_at_log())
+        .unwrap()
+        .close()
+        .unwrap();
+    let mut w = LogWriter::open(&path, ends_at_log()).unwrap();
+    w.stop_punching();
+    w.write_index().unwrap();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1, 2]),
+    ])
+    .unwrap();
+    w.write_index().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.truncate(w.end() as usize);
+    drop(w);
+
+    let recs = records(&bytes);
+    let kinds: Vec<u8> = recs.iter().skip(1).map(|f| f.head.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            Kind::Index,
+            Kind::Closed,
+            Kind::Index,
+            Kind::Commit,
+            Kind::Index
+        ]
+        .map(|k| k as u8)
+    );
+    let (x, i4, c5, i6) = (&recs[2], &recs[3], &recs[4], &recs[5]);
+    let punch = |image: &mut Vec<u8>, f: &Framed| {
+        image[f.offset as usize..f.end() as usize].fill(0);
+    };
+    let first = bytes[..x.end() as usize].to_vec();
+    let mut second = bytes[..c5.end() as usize].to_vec();
+    punch(&mut second, x);
+    let mut third = bytes[..i6.end() as usize].to_vec();
+    punch(&mut third, x);
+    punch(&mut third, i4);
+    let images = [first, second, third];
+    let logs: Vec<_> = images
+        .iter()
+        .map(|i| open(&i[..], "image").unwrap())
+        .collect();
+    assert_eq!(logs[0].end, x.end());
+    assert_eq!(logs[1].end, c5.end());
+    assert_eq!(logs[2].end, i6.end());
+
+    let mut twice = 0;
+    for a in 1..=40 {
+        for b in a..=40 {
+            let racing = Script {
+                images: &images,
+                at: &[a, b],
+                calls: std::cell::Cell::new(0),
+            };
+            let (opened, counts) = log::open_counting(&racing, "racing");
+            let opened = opened.unwrap_or_else(|e| panic!("switch at {a}, {b}: {e}"));
+            let log = logs
+                .iter()
+                .find(|l| l.end == opened.end)
+                .unwrap_or_else(|| panic!("switch at {a}, {b}: end {}", opened.end));
+            assert_eq!(opened.catalog, log.catalog, "switch at {a}, {b}");
+            twice += usize::from(counts.restarts >= 2);
+        }
+    }
+    assert!(twice > 0, "no pair of switch points restarted twice");
+}

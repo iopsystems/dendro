@@ -8,7 +8,8 @@
 set -e
 cd "$(dirname "$0")"
 # ./run.sh classify <log> prints what a TLC log shows: the violated
-# invariant or temporal property, "pass" when TLC finished with no error,
+# invariant or temporal property (the first one named, when TLC reports
+# two at once), "pass" when TLC finished with no error,
 # or "error" for any other error (a false assumption, a parse error, a
 # deadlock) or a run that did not finish.
 classify() {
@@ -18,7 +19,7 @@ classify() {
         return
     fi
     got=$(echo "$first" |
-        sed -n -E 's/^Error: (Invariant|Temporal property) ([A-Za-z0-9_]+) (is|was) violated.*/\2/p')
+        sed -n -E 's/^Error: (Invariant|Temporal propert(y|ies)) ([A-Za-z0-9_]+) .*(is|was|were) violated.*/\3/p')
     echo "${got:-error}"
 }
 if [ "$1" = classify ]; then

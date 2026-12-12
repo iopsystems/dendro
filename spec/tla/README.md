@@ -59,9 +59,9 @@ journal entry has state counts and run times.
 |---|---|---|
 | `prezeros_asis`, `zeros_asis` | the design as it is | `NoCorrupt` (findings 1 and 2) |
 | `prezeros_readers`, `zeros_readers` | two readers, one keeping the synced view; sync markers | none found (not exhausted) |
-| `prezeros_faults`, `zeros_faults` | failed syncs and truncates; synced view; markers | `NoCorrupt` (finding 6) |
+| `prezeros_faults`, `zeros_faults` | failed syncs and truncates; synced view; markers | pre-zeros: pass; zeros: `NoCorrupt` (finding 8) |
 | `prezeros_crash`, `zeros_crash` | one kill or power loss and one reopen; synced view; zeros: two salts | none found (not exhausted) |
-| `prezeros_crash_markers`, `zeros_crash_markers` | the crash configs with sync markers and `FixLostMarker` | none found (not exhausted) |
+| `prezeros_crash_markers`, `zeros_crash_markers` | the crash configs with sync markers and `FixLostMarker` | pass |
 | `*_crash_markers_nofix` | the `*_crash_markers` config without `FixLostMarker` | `WriterReopens` (finding 5) |
 | `zeros_fullvolume` | full volume: the zero write and the grow fail | pass |
 | `zeros_fullvolume_faults` | full volume, failed syncs and truncates | `NoCorrupt` (finding 4 (c)) |
@@ -95,8 +95,8 @@ The configs marked "not exhausted" ran for about 3 to 5 hours (`zeros_close` 2 h
 workers each and were stopped with millions of states still queued; the
 journal entry gives the depth each reached. The zeros ones ran on the
 model of the 8cbc678 `punch_held` rule, before the spec modelled 4fb9615.
-The `*_crash_markers` configs ran 47 minutes each with 6 workers; the
-journal entry's finding 5 gives the depth they reached.
+The `*_crash_markers` configs were run to the end; the journal entry's
+results table gives their state counts and times.
 Running every config to the end, one at a time, would take more than a
 day.
 
