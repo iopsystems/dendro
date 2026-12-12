@@ -23,14 +23,15 @@ The rebase and its incremental form are checked in a second module.
 
 The spec, the configs and the run instructions are in `spec/tla/`
 (`spec/tla/README.md` says what each module models and what it leaves out).
-No code is changed by this entry.
+The entry's runs changed no code. Fixes made since for its findings are
+named in each finding's status.
 
 ## Summary
 
 Eight findings against the design, each with a concrete scenario below.
 Findings 1 to 6 and 8 are TLC counterexamples. Finding 7 was reproduced
-in Rust by a test that was not kept; finding 8's test is kept; findings 1 to 6 were not
-reproduced in Rust. Lines 1 to 6 say whether the finding holds on main at
+in Rust by a test that was not kept, and finding 8 by a test that is
+kept; findings 1 to 6 were not reproduced in Rust. Lines 1 to 6 say whether the finding holds on main at
 4fb9615.
 
 1. A reader frames an Index written before the length moves and reports
@@ -58,9 +59,9 @@ reproduced in Rust. Lines 1 to 6 say whether the finding holds on main at
 8. Restarts on a record that a failed append's successor replaced at an
    unchanged length count as an unchanged file, and the open reports
    `Corrupt`. Found by TLC on the corrected model (zeros design) and
-   reproduced in Rust. Fixed in c2e7fb3: the attempt counts as changed, so
-   the restart limit gives `Evicted`; `zeros_faults` passes on the model
-   with the same change.
+   reproduced in Rust. Fixed: the attempt counts as changed, so the
+   restart limit gives `Evicted`. `zeros_faults` passes on the model with
+   the same change.
 
 Removing step 6's restart or `punch_held` gives counterexamples; removing
 `written_after`'s number check does not, within the model. The
@@ -202,7 +203,7 @@ The shorter configs also gave their expected results on the eb3b7fa model:
 these configs give. `zeros_fullvolume` and `zeros_fullvolume_faults` were not
 rerun.
 
-Run on the model with finding 8's fix (c2e7fb3), 2026-12-11, one TLC run
+Run on the model with finding 8's fix, 2026-12-11, one TLC run
 at a time. This replaces the `zeros_faults` row above.
 
 | config | result | states | time |
@@ -628,7 +629,7 @@ passes (29,110,305 distinct states, depth 69, 2 h 52 min with 2
 workers). Within TLC's bounds, only the zeros design reaches this. I do not know
 whether pre-zeros reaches it with more records.
 
-Status, 2026-12-11: fixed in c2e7fb3. `build` returns `Attempt::Changed`
+Status, 2026-12-11: fixed by the change that adds the test below. `build` returns `Attempt::Changed`
 when a chain record it reads again differs from the walk's frame, and
 `open_counting` counts that attempt as one during which the file changed,
 so the restart limit reports `Evicted`. The test
@@ -639,12 +640,24 @@ both padded with zeros to one length. The switches fall at calls c,
 c + d, c + 2d and c + 3d, for c in 1 to 60 and d in 1 to 30, with each
 image first. Every open returns P's log, R's log, the log ending before
 X, or `Evicted`. With `build` restarting as before, 78 of the 1,800 pairs
-with P first give the `Corrupt` above, among them (19, 30). With the
-0.9.0-alpha.1 and alpha.2 behaviour, a restart naming the re-read record
-as damaged, the same 78 pairs give "the record at offset 560 ... does not
-check", so both releases have the bug with that message. That last claim
-rests on main's code with the alphas' line substituted, not on a build of
-either tag.
+with P first give the `Corrupt` above, among them (19, 30).
+
+0.9.0-alpha.1 and alpha.2 have the bug, with the message "the record at
+offset N ... does not check". Their `build` accepts a re-read record by
+number alone and otherwise restarts naming it as damaged, and their
+writer is the pre-zeros design, which leaves no zeros after the log. I
+ran the same switching scheme against the v0.9.0-alpha.2 source, with
+images not padded, as that writer leaves them, and `open_counting`
+changed to say which check returned. With four switches, every `Corrupt`
+(31 of 1,800 pairs with P first, 28 with R first) came from the
+damaged-record rule across two different lengths, the case 80a145d
+fixed. With eleven switches, P and R alternating, 10 pairs with P first
+and 10 with R first ended at the restart limit with the last two
+attempts equal, at a length of 688 or 952 and candidate 560: this
+finding. In a file, that needs a writer whose sync fails many times in a
+row at one offset, with records of two lengths alternating there. Main
+with the fix gives no `Corrupt` on the same eleven-switch schedules,
+padded or not.
 
 The fix does not weaken the rule for two restarts on one damaged record
 (finding 6) or the equal-error rule (finding 2). Since 80a145d this case
@@ -653,7 +666,9 @@ it, and the equal-error rule sees only errors that `attempt` stores,
 which this case is not. What changes is the restart limit's outcome when
 the last two attempts are equal. A file that does not change returns the
 same bytes to both reads of one attempt, so a damaged record in it never
-takes this path, and is still reported as damage.
+takes this path, and is still reported as damage. A device that returns
+different bytes on two reads of one offset does take it, and now gives
+`Evicted` where it gave `Corrupt`.
 
 The model's `Build` returns "changed" in this case, and `OBuild` passes
 it to `Outer` as a changed attempt (`Outer(r, a.L, CHANGED, -1, TRUE,
