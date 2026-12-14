@@ -2,9 +2,9 @@
 # Live bytes and log length at each rebase while writing, from one
 # replay_carry trace (stderr, with DENDRO_MEASURE_INDEX=1).
 # Usage: trigger.sh <trace>
-# Prints each commit at which live bytes fell by more than 20 MB (a copy
-# commit dying), and the live bytes and log length at the commit before each
-# rebase's copy starts. The log length is the end of the newest record that
+# Prints each MEASURE_SPACE line at which live bytes fell by more than 20 MB
+# (a copy commit dying), and the live bytes and log length at the last
+# MEASURE_SPACE line before each rebase's copy starts. The log length is the end of the newest record that
 # is not part of a copy.
 awk '
 /^SAMPLE/ { s = $2 }
@@ -19,5 +19,5 @@ awk '
     if ($3 > maxlive) maxlive = $3
     prev = $3; live = $3
 }
-END { printf "largest live at any commit: %d\n", maxlive }
+END { printf "largest live in any MEASURE_SPACE line: %d\n", maxlive }
 ' "$1"

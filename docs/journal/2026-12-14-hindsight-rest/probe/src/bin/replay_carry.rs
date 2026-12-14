@@ -193,7 +193,8 @@ fn main() {
         if t > ticks / 2 && t % sample == 0 {
             sw.sync().unwrap();
             // With `measure.patch`, the library dumps each live record in
-            // this call only (it also prints its stats at every `space_stats` call).
+            // this call only (it prints its stats at every `space_stats`
+            // call).
             if dump {
                 std::env::set_var("DENDRO_MEASURE_DUMP", "1");
             }
