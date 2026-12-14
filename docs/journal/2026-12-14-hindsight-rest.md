@@ -6,10 +6,8 @@ updated: 2026-12-14
 
 # The live bytes at 4-hour retention that are neither rows nor segments
 
-The
-[hindsight-carry entry](2026-12-14-hindsight-carry.md)
-replayed a `rezolus hindsight` buffer locally and split a v6 file's live
-bytes (§10.7's `live_bytes`) into segment blob bytes, live row bytes, the
+The [hindsight-carry entry](2026-12-14-hindsight-carry.md) replayed a
+`rezolus hindsight` buffer locally and split a v6 file's live bytes (§10.7's `live_bytes`) into segment blob bytes, live row bytes, the
 records holding a live row, and the rest. At 15-minute retention the rest
 was about 1.1 MB. At 4-hour retention it was 76.8 MB on average and up to
 140.8 MB, it fell at each rebase, and it was the same before and after that
@@ -68,8 +66,9 @@ subtract any segment twice.
 The library is main at 1532d0a with `measure.patch`. Its §10.4 carry
 condition and its `Streams.carry` pin are the hindsight-carry entry's
 "before". These are byte counts from one run each. The replay appends the
-same records on each run; only allocated bytes vary between runs on APFS
-(by about 2 MB at 15 minutes, per that entry).
+same records on each run, unless a rebase misses its deadline (one did,
+below). Otherwise only allocated bytes vary between runs on APFS (by about
+2 MB at 15 minutes, per that entry).
 
 ## The rest, by kind and pin
 
