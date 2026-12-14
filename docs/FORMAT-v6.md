@@ -1255,10 +1255,11 @@ by `ref` (the blob's record) or by record offset (`LiveRecords`,
 to its tail. `Streams.carry` is not among them: open uses its offset and
 `through_ts` only to decide which listed rows are live (§5.1), so a carry's
 record whose rows are no longer live is dead like any other (§10.4).
-Those blocks hold dead records a crashed writer had not punched yet. When the open has such blocks to
-punch and its truncate did not move the file's length, it moves the
-length first (§10.1). Its first append writes the zeros ahead of the log
-again. This build finds the records by walking the file from the header:
+Those blocks hold dead records a crashed writer had not punched yet.
+When the open has such blocks to punch and its truncate did not move the
+file's length, it moves the length first (§10.1). Its first append
+writes the zeros ahead of the log again. This build finds the records by
+walking the file from the header:
 it frames each record, steps over holes with `SEEK_DATA` and, after
 bytes that do not frame, takes the next 8-aligned record that frames and
 is numbered above the last. It punches nothing in bytes the walk could
@@ -1560,9 +1561,10 @@ slowest of those streams seals past it. `SealPolicy::default`'s `max_age` of
 300 s bounds how old a stream's oldest unsealed row gets, for a caller that
 checks the policy every tick (the stagger in `SegmentAccount::open_first`
 only shortens each stream's first segment), so about the last 300 s of ticks
-stay live until a carry (§10.4) restates their live rows. v5 keeps only the unsealed rows of each stream. That difference,
-plus the records awaiting an index, is the expected live overhead of v6, and
-criterion S2 bounds it.
+stay live until a carry (§10.4) restates their live rows. v5 keeps only
+the unsealed rows of each stream. That difference, plus the records
+awaiting an index, is the expected live overhead of v6, and criterion S2
+bounds it.
 
 ### 10.3 Punching
 
@@ -1620,9 +1622,10 @@ carry writes is counted as each row's bytes, plus 32 bytes per row (its
 row (the operation's code and length, `source_id`, `stream_id`,
 `through_ts` and `count`), as §3.2 encodes them.
 
-- The factor keeps the records holding live rows within 1.5 times the
-  rows' bytes plus those per-row and per-stream bytes, plus the commit
-  after which the condition is checked.
+- Once a commit's carries finish, the records holding live rows are within
+  1.5 times the rows' bytes plus those per-row and per-stream bytes, plus
+  that commit. A commit that stops at 64 carries leaves the rest to later
+  commits.
 - A carry of every live row writes the counted bytes plus one record's
   framing, so the records it writes are under the bound and do not by
   themselves make the next carry due. The 1 MiB floor covers that framing

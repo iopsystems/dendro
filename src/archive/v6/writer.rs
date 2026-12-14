@@ -1795,8 +1795,10 @@ impl LogWriter {
         // frees (a stream's rows sit in records other streams keep live),
         // so the total can fall only after several. Once the oldest such
         // record is one this call wrote, every live row has been carried
-        // and another pass would free nothing. The count bounds the passes
-        // per commit.
+        // and another pass would free nothing. With the per-stream bytes in
+        // the estimate this stop does not bind above the floor; it guards
+        // an estimate that falls short. The count bounds the passes per
+        // commit.
         let first_carry = self.end;
         for _ in 0..64 {
             let Some(sp) = &self.space else { return Ok(()) };
