@@ -87,15 +87,14 @@ journal entry has state counts and run times.
 | `rebase_mut_nodrop`, `rebase_mut_keyonly` | a step keeps stale copies; a step compares by seq only | `NeverAbandoned` |
 
 `zeros_close`, `zeros_fullvolume_faults` and `prezeros_faults` use TLC's
-`VIEW NoPowerView` to merge states that differ
-only in `dcells` and `dlen` when `PowerLoss = FALSE`. Enabled actions only
+`VIEW NoPowerView` to merge states that differ only in `dcells` and `dlen` when `PowerLoss = FALSE`. Enabled actions only
 replace or preserve those snapshots; they never use them to compute any
 other next-state field. The only invariant that reads either is `TypeOK`,
 whose `dlen` bound predicate is kept in the view. All other variables,
 including `syncedIds`, stay in it, so every checked invariant has the same
 value and every successor has the same projected behavior. With power
 loss enabled the view retains the complete state. Their bounds
-are unchanged; its earlier raw state counts are labelled without `VIEW`.
+are unchanged; earlier counts describe raw states unless labelled with `VIEW`.
 
 Check the close fallback and its two witnesses sequentially with:
 
