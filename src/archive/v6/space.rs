@@ -5,7 +5,8 @@
 //! A record's live content is counted as pins: a byte offset inside the
 //! record that the catalog still names. A live row's `ref`, a segment's data
 //! and caller index `ref`s, a caller-row run's record offset, and a
-//! stream's `carry` and `rows_from` record offsets are pins. A record with
+//! stream's `rows_from` record offset are pins; a stream's `carry` offset
+//! is not (§10.4). A record with
 //! no pin, no `PutDocument` and not the header or the newest index holds
 //! nothing the catalog needs; it is "content-dead", and that never reverses,
 //! because every later pin is in a later record. A content-dead record is
@@ -46,6 +47,10 @@ pub(crate) const CARRY_FACTOR_HALVES: u64 = 3;
 /// §10.4: what a `CarryRows` writes for a row besides its bytes: `ts`,
 /// `wall_offset` and the blob reference (offset, length, CRC).
 pub(crate) const CARRY_ROW_OVERHEAD: u64 = 32;
+/// §10.4: what a `CarryRows` writes for a stream besides its rows: the
+/// operation's code and length, `source_id`, `stream_id`, `through_ts` and
+/// `count`.
+pub(crate) const CARRY_STREAM_OVERHEAD: u64 = 25;
 
 fn round_up(n: u64, block: u64) -> u64 {
     n.div_ceil(block).saturating_mul(block)
@@ -695,17 +700,25 @@ impl Space {
         self.live_bytes
     }
 
-    /// §10.4's test: the records holding live rows exceed the floor and
+    /// Whether the records holding live rows exceed `floor`: the first half
+    /// of §10.4's test, which needs no count of streams.
+    pub(crate) fn carry_over_floor(&self, floor: u64) -> bool {
+        self.row_record_bytes > floor
+    }
+
+    /// §10.4's test, given the number of streams with a live row: the
+    /// records holding live rows exceed the floor and
     /// [`CARRY_FACTOR_HALVES`] / 2 times what carrying every live row would
-    /// write, [`CARRY_ROW_OVERHEAD`] per row included. Counting the
-    /// overhead keeps a carry's own records under the bound, so a carry
-    /// of small rows does not by itself make the next one due; the floor
-    /// covers the framing of each record and operation.
-    pub(crate) fn carry_due(&self, floor: u64) -> bool {
+    /// write, with [`CARRY_ROW_OVERHEAD`] per row and
+    /// [`CARRY_STREAM_OVERHEAD`] per stream. A carry of every live row
+    /// writes that estimate plus one record's framing, which the floor
+    /// covers, so a carry does not by itself make the next one due.
+    pub(crate) fn carry_due(&self, floor: u64, streams: u64) -> bool {
         let carried = self
             .row_bytes
-            .saturating_add(self.row_count.saturating_mul(CARRY_ROW_OVERHEAD));
-        self.row_record_bytes > floor
+            .saturating_add(self.row_count.saturating_mul(CARRY_ROW_OVERHEAD))
+            .saturating_add(streams.saturating_mul(CARRY_STREAM_OVERHEAD));
+        self.carry_over_floor(floor)
             && u128::from(self.row_record_bytes) * 2
                 > u128::from(carried) * u128::from(CARRY_FACTOR_HALVES)
     }

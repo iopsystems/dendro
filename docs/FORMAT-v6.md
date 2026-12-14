@@ -1254,8 +1254,8 @@ by `ref` (the blob's record) or by record offset (`LiveRecords`,
 `CallerRuns` and `rows_from`), counting each named record from its head
 to its tail. `Streams.carry` is not among them: open uses its offset and
 `through_ts` only to decide which listed rows are live (§5.1), so a carry's
-record whose rows are no longer live is dead like any other (§10.4). Those blocks hold dead records a
-crashed writer had not punched yet. When the open has such blocks to
+record whose rows are no longer live is dead like any other (§10.4).
+Those blocks hold dead records a crashed writer had not punched yet. When the open has such blocks to
 punch and its truncate did not move the file's length, it moves the
 length first (§10.1). Its first append writes the zeros ahead of the log
 again. This build finds the records by walking the file from the header:
@@ -1560,7 +1560,7 @@ slowest of those streams seals past it. `SealPolicy::default`'s `max_age` of
 300 s bounds how old a stream's oldest unsealed row gets, for a caller that
 checks the policy every tick (the stagger in `SegmentAccount::open_first`
 only shortens each stream's first segment), so about the last 300 s of ticks
-stay live. v5 keeps only the unsealed rows of each stream. That difference,
+stay live until a carry (§10.4) restates their live rows. v5 keeps only the unsealed rows of each stream. That difference,
 plus the records awaiting an index, is the expected live overhead of v6, and
 criterion S2 bounds it.
 
@@ -1615,35 +1615,26 @@ When the bytes of the records holding a live row exceed 1 MiB and exceed
 1.5 × what a carry of every live row would write, the writer appends a
 `Commit` of `CarryRows`: for each stream holding one of the oldest live
 records, its live rows up to its newest. The older records then die. What a
-carry writes is counted as each row's bytes plus 32 bytes, the `ts`,
-`wall_offset` and blob reference `CarryRows` stores for it (§3.2).
+carry writes is counted as each row's bytes, plus 32 bytes per row (its
+`ts`, `wall_offset` and blob reference) and 25 bytes per stream with a live
+row (the operation's code and length, `source_id`, `stream_id`,
+`through_ts` and `count`), as §3.2 encodes them.
 
-The numbers, and why:
-
-- 1.5 × bounds the records holding live rows at half the carried bytes
-  above what v5 keeps, plus the commit after which the condition is
-  checked.
-- Counting the 32 bytes per row keeps the records a carry writes under
-  the bound, so a carry of small rows does not by itself make the next one
-  due.
-- The 1 MiB floor covers each record's and operation's framing, which the
-  per-row count leaves out, and keeps an archive with little in its tick
-  records from carrying.
-- The earlier condition, max(64 MiB, 4 × the live rows' bytes), never held
-  in the buffer above: 30 MB is under 64 MiB, and the records were under
-  4 × the rows in the local replay.
-
-Each carry rewrites live rows, so a buffer that carries appends more. In
-the journal's local replay of a hindsight buffer, the writer appended
-584 MB per hour of row time before this condition and 866 MB after at
-15-minute retention, and 645 MB and 955 MB at 4-hour retention;
-allocated bytes fell from a mean of 54.1 to 43.6 MB and from 260.9 to
-245.4 MB.
+- The factor keeps the records holding live rows within 1.5 times the
+  rows' bytes plus those per-row and per-stream bytes, plus the commit
+  after which the condition is checked.
+- A carry of every live row writes the counted bytes plus one record's
+  framing, so the records it writes are under the bound and do not by
+  themselves make the next carry due. The 1 MiB floor covers that framing
+  and keeps an archive with little in its tick records from carrying.
+- Each carry rewrites live rows, so a buffer that carries appends more
+  bytes. The journal entry `2026-12-14-hindsight-carry.md` measures the
+  trade in a replayed hindsight buffer.
 
 A carry's record is live while it holds a live row, like any record.
 `Streams.carry` names it, but open uses that offset and the `through_ts`
 only to decide which rows of the records `LiveRecords` lists are live
-(§5.1), so the name does not keep it (§4.2).
+(§5.1), so the name does not keep it (§8.1).
 
 This build checks the condition after each commit. A carry commit, like
 any record after a commit with operations, follows that commit's sync
@@ -1652,8 +1643,9 @@ every live row of each stream holding a live row in the single oldest
 record that holds one, through that stream's newest live row (or its
 previous carry's `through_ts`, if higher), so that record dies. One carry
 can add more bytes than it frees, since a stream's rows sit in records
-other streams keep live; the total falls after several. It repeats while
-the condition holds, at most 64 times per commit. The tests that trigger
+other streams keep live. It repeats while the condition holds and the
+oldest record holding a live row is older than the first carry of this
+check, at most 64 times per commit. The tests that trigger
 it are in `tests/space.rs`:
 `a_stream_that_never_seals_does_not_keep_every_tick_alive` and
 `a_hindsight_buffer_carries_rows_from_mostly_dead_tick_records`.

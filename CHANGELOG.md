@@ -80,7 +80,9 @@ prerelease, but does not publish to crates.io.
   7 to 9 MB of live rows. A carry rewrites live rows, so such a buffer now
   appends more bytes and holds fewer. A carry's record is now dead once it
   holds no live row; before, it stayed live until the stream's next carry
-  or reset.
+  or reset. `SpaceStats::wal_record_bytes` now counts a carry's record
+  while it holds a live row; it was left out before, because it was also
+  kept live by the carry.
 
 - The background `Writer` requests a post-retention `Index` only when at
   least 1 MiB of whole blocks is punchable. Smaller amounts wait for a

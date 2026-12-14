@@ -1784,7 +1784,8 @@ impl LogWriter {
     }
 
     /// §10.4: while the records holding live rows total more than 1 MiB
-    /// and more than 1.5 × what a carry of those rows would write, append a
+    /// and more than 1.5 × what a carry of those rows would write, and the
+    /// oldest of them is older than this call's first carry, append a
     /// `Commit` of `CarryRows` restating the live rows of every stream with
     /// a row in the oldest of those records, so it and the records like it
     /// die.
@@ -1792,16 +1793,32 @@ impl LogWriter {
         // Each pass carries every stream of the oldest record holding a
         // live row, so that record dies. One pass can add more than it
         // frees (a stream's rows sit in records other streams keep live),
-        // so the total can fall only after several; the count bounds the
-        // passes per commit.
+        // so the total can fall only after several. Once the oldest such
+        // record is one this call wrote, every live row has been carried
+        // and another pass would free nothing. The count bounds the passes
+        // per commit.
+        let first_carry = self.end;
         for _ in 0..64 {
             let Some(sp) = &self.space else { return Ok(()) };
-            if !sp.carry_due(self.carry_floor) {
+            if !sp.carry_over_floor(self.carry_floor) {
+                return Ok(());
+            }
+            let streams = self
+                .catalog
+                .sources
+                .values()
+                .flat_map(|s| s.streams.values())
+                .filter(|st| !st.live.is_empty())
+                .count() as u64;
+            if !sp.carry_due(self.carry_floor, streams) {
                 return Ok(());
             }
             let Some(oldest) = sp.oldest_row_record() else {
                 return Ok(());
             };
+            if oldest >= first_carry {
+                return Ok(());
+            }
             let mut ops = Vec::new();
             for (&sid, s) in &self.catalog.sources {
                 for (&stid, st) in &s.streams {
