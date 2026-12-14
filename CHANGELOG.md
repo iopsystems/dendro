@@ -97,8 +97,7 @@ prerelease, but does not publish to crates.io.
   closed archive is exactly its log, except when the volume is full and
   neither truncate nor punch then truncate succeeds. Close uses the shared
   zero fallback in that case, leaving zeros after the log and still running
-  the full sync; a shrinking truncate's `ENOSPC` on a full APFS volume no
-  longer makes close fail and skip that sync. `SpaceStats` has a new field,
+  the full sync. `SpaceStats` has a new field,
   `log_bytes`, the length of the log, and the space-stats line a new key of
   the same name; the rebase triggers compare the log's length, not `st_size`.
   Copies that write their index only at close (conversion, `snapshot_into`,

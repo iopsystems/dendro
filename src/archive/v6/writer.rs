@@ -2076,9 +2076,12 @@ impl LogWriter {
     /// When the log already ends with an `Index` of the whole log (a
     /// rebase's, or one written since the last append), close writes only
     /// `Closed`. A handle that opened a closed file and added no record
-    /// writes no records; the file already ends with them. It truncates the
-    /// file to the end of the log, removing the zeros a writer keeps ahead
-    /// of it (§10.1) and the bytes of a commit that failed.
+    /// writes no records; the file already ends with them. It removes the
+    /// bytes after the log, the zeros a writer keeps ahead of it (§10.1) and
+    /// the bytes of a commit that failed, by truncating the file to the end
+    /// of the log. On a full volume where neither the truncate nor a punch
+    /// then truncate succeeds, it zeros them instead and still runs the full
+    /// sync (§4.4).
     pub(crate) fn close(mut self) -> Result<()> {
         self.close_in_place()
     }
