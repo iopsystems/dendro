@@ -46,7 +46,9 @@ struct Info {
 }
 
 fn arg<T: std::str::FromStr>(n: usize) -> Option<T> {
-    std::env::args().nth(n).map(|s| s.parse().ok().expect("argument"))
+    std::env::args()
+        .nth(n)
+        .map(|s| s.parse().ok().expect("argument"))
 }
 
 fn main() {
@@ -169,9 +171,8 @@ fn main() {
         }
         if t > ticks / 2 && t % sample == 0 {
             sw.sync().unwrap();
-            let blocks = |p: &str| {
-                std::fs::metadata(p).map_or((0, 0), |m| (m.blocks() * 512, m.len()))
-            };
+            let blocks =
+                |p: &str| std::fs::metadata(p).map_or((0, 0), |m| (m.blocks() * 512, m.len()));
             let (db_alloc, db_len) = blocks(&out);
             let (wal_alloc, wal_len) = blocks(&format!("{out}-wal"));
             let rd = Archive::open(std::path::Path::new(&out)).unwrap();

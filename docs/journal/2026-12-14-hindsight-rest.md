@@ -283,7 +283,27 @@ free pages back with `incremental_vacuum` when the free list passes its
 threshold. It samples the database's and the `-wal` sidecar's allocated
 bytes, the page and free-page counts, and segment bytes.
 
-V5_TABLE
+Means over the same samples, in bytes. The v6 columns are the runs above.
+
+| | 15 min, v5 | 15 min, v6 main | 4 h, v5 | 4 h, v6 main | 4 h, v6 time-ordered copy |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| allocated (v5: database and `-wal`) | 42,700,527 | 54,063,104 | 188,293,803 | 260,952,107 | 188,882,432 |
+| segments | 8,858,730 | 8,858,730 | 130,707,933 | 130,707,933 | 130,707,933 |
+| rows not yet sealed | 16,774,172 | 16,774,172 | 12,717,743 | 12,717,743 | 12,717,743 |
+| v5: pages in use, less segments and rows | 7,464,962 | | 11,069,855 | | |
+| v5: free pages | 906,581 | | 12,668,757 | | |
+| v5: `-wal` sidecar, allocated | 8,502,750 | | 8,589,312 | | |
+| v5: database allocated past its pages | 193,331 | | 12,540,203 | | |
+| v6: records holding a live row, less the rows | 13,511,075 | | 20,563,124 | | 20,449,976 |
+| v6: the rest | 1,132,164 | | 76,823,511 | | 4,466,393 |
+
+v5's own overheads at 4 hours are the B-tree pages around the segments and
+rows (11.1 MB), the free list that `incremental_vacuum` has not yet handed
+back (12.7 MB), the `-wal` sidecar (8.6 MB) and 12.5 MB that APFS allocates
+to the database file past its length. I have not looked into the last one;
+on ext4 and xfs it may differ. In this replay v6 on main allocates 1.39x
+v5 at 4 hours and 1.27x at 15 minutes; with the time-ordered copy, 1.003x
+at 4 hours.
 
 A v5 file has no equivalent of the copy's dead bytes. Segments are rows in
 the `segments` table with their bytes inline; a retention pass deletes the
@@ -304,6 +324,12 @@ removed by the hindsight-carry change.
   depend on the rates, since it follows from the order of `last_ts`.
 - The fix was measured on main only, not together with the hindsight-carry
   change.
+- The SystemsLab comparison
+  ([2026-12-11-hindsight-v5-v6](2026-12-11-hindsight-v5-v6.md)) measured
+  v6 at 1.21x v5's allocated bytes at 4 hours (243.4 against 200.7 MB);
+  this replay gives 1.39x. I do not know how much of the SystemsLab
+  buffer's allocated bytes are copy commits. Each host recorded for 7
+  hours; I do not know how many rebases its 4-hour buffers ran.
 
 ## Reproducing
 
