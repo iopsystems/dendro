@@ -18,175 +18,19 @@
 #![cfg(all(feature = "test-support", feature = "read-v5", unix))]
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use dendro::archive::test_hooks::{self, Point};
 use dendro::archive::{sniff, Archive, ArchiveMut, Sniff};
 use dendro::Error;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-const NEEDS: &str = "needs DENDRO_OLD_FORMAT_HELPER (tools/old-format-helper)";
-
-fn helper_bin() -> PathBuf {
-    PathBuf::from(std::env::var_os("DENDRO_OLD_FORMAT_HELPER").expect(NEEDS))
-}
-
-fn helper(args: &[&str]) -> String {
-    let out = Command::new(helper_bin())
-        .arg("083")
-        .args(args)
-        .output()
-        .expect("spawn the helper");
-    assert!(
-        out.status.success(),
-        "helper {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
-}
-
-fn p(path: &Path) -> &str {
-    path.to_str().unwrap()
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-/// `ROW <source> <stream> <ts> <hex payload>` lines, as the helper's `read`
-/// prints them.
-fn helper_rows(path: &Path) -> BTreeSet<String> {
-    helper(&["read", p(path)])
-        .lines()
-        .filter(|l| l.starts_with("ROW "))
-        .map(String::from)
-        .collect()
-}
-
-/// The same lines from a v6 handle: every segment's parquet rows and every
-/// live row.
-fn rows(db: &Archive) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for s in db.read_sources().unwrap() {
-        for stream in db.all_streams(s.id).unwrap() {
-            for seg in db.read_segments(s.id, &stream).unwrap() {
-                let reader =
-                    ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(seg.bytes))
-                        .unwrap()
-                        .build()
-                        .unwrap();
-                for batch in reader {
-                    let batch = batch.unwrap();
-                    let ts = batch
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<arrow::array::Int64Array>()
-                        .unwrap();
-                    let pl = batch
-                        .column(1)
-                        .as_any()
-                        .downcast_ref::<arrow::array::BinaryArray>()
-                        .unwrap();
-                    for i in 0..batch.num_rows() {
-                        out.insert(format!(
-                            "ROW {} {stream} {} {}",
-                            s.id,
-                            ts.value(i),
-                            hex(pl.value(i))
-                        ));
-                    }
-                }
-            }
-            for r in db.live_wal(s.id, &stream).unwrap() {
-                out.insert(format!("ROW {} {stream} {} {}", s.id, r.ts, hex(&r.row)));
-            }
-        }
-    }
-    out
-}
-
-fn listing(dir: &Path) -> BTreeSet<String> {
-    std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect()
-}
-
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_os_string();
-    s.push(suffix);
-    s.into()
-}
-
-/// A helper process holding a `Writer`, driven over stdin.
-struct Held {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl Held {
-    fn start(args: &[&str]) -> Held {
-        let mut child = Command::new(helper_bin())
-            .arg("083")
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut h = Held {
-            child,
-            stdin,
-            stdout,
-        };
-        assert_eq!(h.line(), "READY");
-        h
-    }
-
-    fn line(&mut self) -> String {
-        let mut l = String::new();
-        self.stdout.read_line(&mut l).unwrap();
-        l.trim_end().to_string()
-    }
-
-    /// One tick; its `ACK` lines.
-    fn tick(&mut self, streams: usize) -> Vec<String> {
-        writeln!(self.stdin, "tick").unwrap();
-        (0..streams)
-            .map(|_| {
-                let l = self.line();
-                assert!(l.starts_with("ACK "), "{l}");
-                l
-            })
-            .collect()
-    }
-
-    fn quit(mut self) {
-        writeln!(self.stdin, "quit").unwrap();
-        assert!(self.child.wait().unwrap().success());
-    }
-}
-
-/// A v5 file the helper created, with `ticks` ticks on one source and one
-/// stream, sealed every 3, finished when `finish`.
-fn v5(dir: &Path, name: &str, ticks: u32, finish: bool) -> PathBuf {
-    let path = dir.join(name);
-    helper(&["create", p(&path)]);
-    let t = ticks.to_string();
-    let mut args = vec!["write", p(&path), "--ticks", &t, "--seal-every", "3"];
-    if finish {
-        args.push("--finish");
-    }
-    helper(&args);
-    assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 5 });
-    path
-}
+#[path = "support/old_format.rs"]
+mod old_format;
+use old_format::*;
 
 /// §15 (i): `Archive::open` of a finished v5 file with no sidecar, of one
 /// whose `-wal` holds commits, and of an unfinished one returns the rows
@@ -335,54 +179,6 @@ fn an_older_writer_waiting_on_the_conversion_meets_the_stamp() {
     let db = Archive::open(&path).unwrap();
     assert_eq!(db.converted_from(), None);
     assert_eq!(rows(&db), want);
-}
-
-/// §15 (m): the conversion cache.
-#[test]
-#[ignore = "needs DENDRO_OLD_FORMAT_HELPER (tools/old-format-helper)"]
-fn the_conversion_cache_converts_an_unchanged_file_once() {
-    let dir = tempfile::tempdir().unwrap();
-    for (name, finish) in [("finished.dendro", true), ("unfinished.dendro", false)] {
-        let path = v5(dir.path(), name, 5, finish);
-        let a = Archive::open(&path).unwrap();
-        let b = Archive::open(&path).unwrap();
-        assert_eq!(test_hooks::conversions(&path), 1, "{name}");
-        assert_eq!(rows(&a), rows(&b));
-    }
-
-    // Live: a 0.8.3 writer holds the file, with no source beating, and its
-    // 10 s checkpoint has run.
-    let path = v5(dir.path(), "live.dendro", 5, false);
-    let mut held = Held::start(&["resume", p(&path), "--source", "1"]);
-    held.tick(1);
-    std::thread::sleep(Duration::from_secs(11));
-    assert!(sidecar(&path, "-wal").exists());
-    let a = Archive::open(&path).unwrap();
-    let b = Archive::open(&path).unwrap();
-    assert_eq!(test_hooks::conversions(&path), 1);
-    assert_eq!(rows(&a), rows(&b));
-    // One more tick, into the `-wal` only.
-    let ack = held.tick(1).remove(0);
-    let ts = ack.split(' ').nth(3).unwrap().to_string();
-    let c = Archive::open(&path).unwrap();
-    assert_eq!(test_hooks::conversions(&path), 2);
-    assert!(
-        rows(&c).iter().any(|r| r.split(' ').nth(3) == Some(&ts)),
-        "{ack}"
-    );
-    held.quit();
-
-    // Five distinct files evict the first.
-    let files: Vec<PathBuf> = (0..5)
-        .map(|i| v5(dir.path(), &format!("e{i}.dendro"), 2, true))
-        .collect();
-    for f in &files {
-        drop(Archive::open(f).unwrap());
-    }
-    drop(Archive::open(&files[0]).unwrap());
-    assert_eq!(test_hooks::conversions(&files[0]), 2);
-    drop(Archive::open(&files[4]).unwrap());
-    assert_eq!(test_hooks::conversions(&files[4]), 1);
 }
 
 /// §15 (o): while an in-place conversion is paused after step 4, `sniff`
