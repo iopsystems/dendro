@@ -8,7 +8,8 @@
 # A record's provenance comes from the MEASURE_RECORD line that appended it
 # in the current file: "copy" for a rebase's copy, "carry" for a carry,
 # "append" for everything else. A rebase starts a new file, so the table of
-# offsets restarts at the first record of each copy.
+# offsets restarts with each copy that was renamed into place; a copy the
+# writer abandoned (its deadline passed) leaves the table as it was.
 #
 # Each live record falls in one class:
 #   header, index (the newest), index-old (another index still listed),
@@ -40,10 +41,22 @@ function cls(   c) {
 # plus the sample interval.
 /^MEASURE_BEGIN/ { on = 1; T = $2 + sample }
 /^MEASURE_RECORD/ {
-    tag = $4; at = $5
-    if (tag == 2 && prev != 2) { delete prov }
-    prov[at] = (tag == 2 ? "copy" : (tag == 1 ? "carry" : "append"))
-    prev = tag
+    kind_ = $2; tag = $4; at = $5
+    # `Superseded` goes to the old file after the rename: not this file.
+    if (kind_ == 5) next
+    if (tag == 2) {
+        if (!pending) { delete pend; pending = 1 }
+        pend[at] = 1; pend_end = at + $3
+        next
+    }
+    if (pending) {
+        # The first record after a copy continues the new file only if the
+        # rename happened; after an abandoned copy it continues the old one.
+        if (at == pend_end) { delete prov; for (o in pend) prov[o] = "copy" }
+        else abandoned++
+        pending = 0
+    }
+    prov[at] = (tag == 1 ? "carry" : "append")
     next
 }
 /^MEASURE_SPACE/ { sl = $3; srr = $5; ss = $9; next }
@@ -89,6 +102,7 @@ END {
     printf "segment bytes in records holding a live row %14.0f\n", SR / n
     printf "analyze.sh rest (live - row records - segments) %14.0f\n", A / n
     printf "largest rest %d at tick %d\n", maxrest, maxt
+    printf "abandoned copies %d\n", abandoned
     if (top > 0) {
         # Sort best by rest, descending (simple selection of the top).
         for (j = 1; j <= top && j <= nb; j++) {
