@@ -1,0 +1,12 @@
+[package]
+name = "hindsight-rest-probe-v5"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Not a workspace member: the same replay as ../probe, written through
+# dendro 0.8.3's v5 (SQLite) writer.
+[workspace]
+
+[dependencies]
+dendro = "=0.8.3"

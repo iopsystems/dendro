@@ -1,0 +1,172 @@
+diff --git a/src/archive/v6/space.rs b/src/archive/v6/space.rs
+index 5ee20ba..60e1724 100644
+--- a/src/archive/v6/space.rs
++++ b/src/archive/v6/space.rs
+@@ -696,8 +696,137 @@ impl Space {
+         self.row_records.first().copied()
+     }
+ 
++    /// One `MEASURE_REC` line per live record: what in the catalog pins it.
++    fn measure_dump(&self, catalog: &Catalog) {
++        #[derive(Default)]
++        struct A {
++            seg: u64,
++            seg_bytes: u64,
++            seg_idx: u64,
++            occ_seg: u64,
++            streams: BTreeSet<(u32, u32)>,
++            min_first: Option<i64>,
++            max_last: Option<i64>,
++            occ_max_last: Option<i64>,
++            other_max_last: Option<i64>,
++            rows: u64,
++            row_bytes: u64,
++            row_min_ts: Option<i64>,
++            row_max_ts: Option<i64>,
++            carry: u64,
++            rows_from: u64,
++            caller: u64,
++        }
++        let mut by: BTreeMap<u64, A> = BTreeMap::new();
++        let sec = 1_000_000_000;
++        for (&sid, s) in &catalog.sources {
++            for (&stid, st) in &s.streams {
++                let occ = st.name.ends_with("/occupants");
++                for g in st.segments.values() {
++                    let Some(at) = self.holder(g.data.offset) else { continue };
++                    let a = by.entry(at).or_default();
++                    a.seg += 1;
++                    a.seg_bytes += u64::from(g.data.len);
++                    a.streams.insert((sid, stid));
++                    if occ {
++                        a.occ_seg += 1;
++                        a.occ_max_last = a.occ_max_last.max(Some(g.last_ts));
++                    } else {
++                        a.other_max_last = a.other_max_last.max(Some(g.last_ts));
++                    }
++                    a.min_first = Some(a.min_first.map_or(g.first_ts, |v| v.min(g.first_ts)));
++                    a.max_last = a.max_last.max(Some(g.last_ts));
++                    if let Some(i) = g.index {
++                        if let Some(at) = self.holder(i.offset) {
++                            let a = by.entry(at).or_default();
++                            a.seg_idx += 1;
++                            a.seg_bytes += u64::from(i.len);
++                        }
++                    }
++                }
++                for (&ts, r) in &st.live {
++                    let Some(at) = self.holder(r.row.offset) else { continue };
++                    let a = by.entry(at).or_default();
++                    a.rows += 1;
++                    a.row_bytes += u64::from(r.row.len);
++                    a.row_min_ts = Some(a.row_min_ts.map_or(ts, |v| v.min(ts)));
++                    a.row_max_ts = a.row_max_ts.max(Some(ts));
++                }
++                if let Some((at, _)) = st.carry {
++                    if let Some(at) = self.holder(at) {
++                        by.entry(at).or_default().carry += 1;
++                    }
++                }
++                if let Some(at) = st.rows_from {
++                    if let Some(at) = self.holder(at) {
++                        by.entry(at).or_default().rows_from += 1;
++                    }
++                }
++            }
++            for n in s.caller.values() {
++                for r in &n.runs {
++                    if let Some(at) = self.holder(r.record) {
++                        by.entry(at).or_default().caller += 1;
++                    }
++                }
++            }
++        }
++        let t = |v: Option<i64>| v.map_or(-1, |v| v / sec);
++        let empty = A::default();
++        for (&at, r) in &self.records {
++            if r.status != Status::Live {
++                continue;
++            }
++            let a = by.get(&at).unwrap_or(&empty);
++            eprintln!(
++                "MEASURE_REC {at} len {} kind {} keep {} newest_index {} rows {} others {} \
++                 seg {} seg_idx {} seg_bytes {} streams {} occ_seg {} seg_first {} seg_last {} \
++                 occ_last {} other_last {} live_rows {} row_bytes {} row_first {} row_last {} \
++                 carry {} rows_from {} caller {}",
++                r.len,
++                r.kind,
++                u8::from(r.keep),
++                u8::from(at == self.newest_index),
++                r.rows,
++                r.others,
++                a.seg,
++                a.seg_idx,
++                a.seg_bytes,
++                a.streams.len(),
++                a.occ_seg,
++                t(a.min_first),
++                t(a.max_last),
++                t(a.occ_max_last),
++                t(a.other_max_last),
++                a.rows,
++                a.row_bytes,
++                t(a.row_min_ts),
++                t(a.row_max_ts),
++                a.carry,
++                a.rows_from,
++                a.caller,
++            );
++        }
++    }
++
+     /// §10.7's fields, from this state and `catalog`.
+     pub(crate) fn stats(&self, catalog: &Catalog) -> Stats {
++        if std::env::var_os("DENDRO_MEASURE_INDEX").is_some() {
++            let seg: u64 = catalog
++                .sources
++                .values()
++                .flat_map(|s| s.streams.values())
++                .flat_map(|st| st.segments.values())
++                .map(|g| u64::from(g.data.len) + g.index.map_or(0, |i| u64::from(i.len)))
++                .sum();
++            eprintln!(
++                "MEASURE_SPACE live {} row_records {} rows {} segments {}",
++                self.live_bytes, self.row_record_bytes, self.row_bytes, seg
++            );
++        }
++        if std::env::var_os("DENDRO_MEASURE_DUMP").is_some() {
++            self.measure_dump(catalog);
++        }
+         let mut wal_bytes = 0;
+         let mut oldest = None;
+         for &at in &self.row_records {
+diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
+index 3da7d8e..6df0882 100644
+--- a/src/archive/v6/writer.rs
++++ b/src/archive/v6/writer.rs
+@@ -1431,6 +1431,15 @@ impl LogWriter {
+         self.marker_due = false;
+         // Synced with the record (or, without `durable`, never to be).
+         self.since_sync.clear();
++        if std::env::var_os("DENDRO_MEASURE_INDEX").is_some() {
++            // 1: a carry; 2: a rebase's copy.
++            let tag = match (self.carrying, self.index_at_close_only) {
++                (true, true) => 2,
++                (true, false) => 1,
++                _ => 0,
++            };
++            eprintln!("MEASURE_RECORD {} {} {tag} {}", record[4], record.len(), self.end);
++        }
+         self.end += record.len() as u64;
+         self.next_number += 1;
+         Ok(())
+@@ -1913,6 +1922,9 @@ impl LogWriter {
+         // counts every record after the newest index, markers included,
+         // which brings only the first index after it forward.
+         self.since_index_bytes += record.len() as u64;
++        if std::env::var_os("DENDRO_MEASURE_INDEX").is_some() {
++            eprintln!("MEASURE_RECORD {} {} 0 {}", record[4], record.len(), self.end);
++        }
+         self.end += record.len() as u64;
+         self.next_number += 1;
+         self.marker_due = false;
