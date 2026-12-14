@@ -357,6 +357,7 @@ states; older results above describe earlier versions of the model.
 | `zeros_close_coverage` | CloseReopenReadUnreachable, 34-state counterexample, depth 34 | 8,287 | 17,921 |
 | `prezeros_live` | pass, depth 45 | 58,287 | 90,154 |
 | `zeros_live` | pass, depth 50 | 151,576 | 271,718 |
+| `prezeros_live_nofair` | CloseEnds, 21-state counterexample, depth 22 | 29,960 | 48,476 |
 
 The mutation skips the zero write while still running both syncs. The
 27-state trace (`spec/tla/traces/mut-close-zero-tail.txt`) reopens a
