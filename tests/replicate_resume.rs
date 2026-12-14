@@ -579,10 +579,17 @@ fn eviction_between_live_polls_reports_missing_rows() {
             assert_eq!(applied.unavailable, 0);
             assert_eq!(shipped_rows(&frames, "s"), vec![10]);
         }
+        // A later seal must still resume from the copy's held segment and
+        // live rows after the publisher advanced through the reported gap.
+        origin.rows("s", 11..=12);
+        origin.seal(&["s"]);
+        let (applied, _) = link.poll(&o);
+        assert_eq!(applied.unavailable, 0);
+        assert_eq!(applied.segments, 1);
         link.close();
-        assert_eq!(readable(&c)["s"], vec![1, 2, 3, 10]);
+        assert_eq!(readable(&c)["s"], vec![1, 2, 3, 10, 11, 12]);
 
-        // Once row 10 is held, a reconnect cannot discover the old gap.
+        // Once later rows are held, a reconnect cannot discover the old gap.
         // The live poll must have reported it when it first crossed it.
         let link = connect(&o, &c);
         assert_eq!(link.opened.unavailable, 0);

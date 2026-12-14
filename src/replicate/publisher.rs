@@ -55,7 +55,7 @@ fn fold_index_state(state: IndexState, ts: i64, blob: &[u8]) -> IndexState {
 /// How far a stream has been published.
 #[derive(Clone, Default)]
 struct StreamCursor {
-    /// Newest WAL row timestamp emitted, if any.
+    /// Newest WAL row timestamp emitted or covered by `Unavailable`, if any.
     wal_after: Option<i64>,
     /// Newest `caller_rows` timestamp emitted, and how many rows at exactly
     /// that timestamp were sent. Several may share a timestamp and they read
@@ -70,7 +70,7 @@ struct StreamCursor {
     /// On a version 2 connection, the copy's newest row of the stream, or
     /// `None` when it holds none: the `P` of each later sync point. Above
     /// the row cursor where the copy kept live rows this publisher has not
-    /// shipped.
+    /// shipped. Also advances through reported retention gaps.
     copy_newest: Option<i64>,
 }
 
@@ -1009,7 +1009,19 @@ impl SourceCursor {
         let mut segments = Vec::new();
         let mut rows = Vec::new();
         let mut cursors: Vec<(String, Option<i64>)> = Vec::new();
-        for stream in db.all_streams(self.source_id)? {
+        let newest_rows = if version_2 {
+            db.newest_rows_of(self.source_id)?
+        } else {
+            BTreeMap::new()
+        };
+        // Include streams retention emptied: their bounds can still be
+        // ahead of rows shipped to the copy.
+        let streams: BTreeSet<_> = db
+            .all_streams(self.source_id)?
+            .into_iter()
+            .chain(newest_rows.keys().cloned())
+            .collect();
+        for stream in streams {
             let after = self.streams.get(&stream).and_then(|e| e.wal_after);
             let watermark = watermarks
                 .get(&self.source_id)
@@ -1048,13 +1060,13 @@ impl SourceCursor {
                     .streams
                     .get(&stream)
                     .and_then(|e| e.copy_spans.iter().map(|(_, last)| *last).max());
+                let copy_newest = copy_newest.max(after).max(copy_watermark).expect("checked");
+                let oldest =
+                    oldest_row(&origin, db.live_wal_span(self.source_id, &stream)?.first_ts);
                 if origin
                     .iter()
                     .any(|(_, last)| copy_watermark.is_none_or(|w| *last > w))
                 {
-                    let copy_newest = copy_newest.max(after).max(copy_watermark).expect("checked");
-                    let oldest =
-                        oldest_row(&origin, db.live_wal_span(self.source_id, &stream)?.first_ts);
                     cursor_sync(
                         self,
                         db,
@@ -1065,6 +1077,29 @@ impl SourceCursor {
                         &mut segments,
                     )?;
                     after = self.streams.get(&stream).and_then(|e| e.wal_after);
+                } else {
+                    // Retention can remove the seal that would trigger a
+                    // sync. Report the gap even without a retained segment,
+                    // then move past it so an empty poll does not repeat it.
+                    let missing = match oldest {
+                        Some(o) if o > copy_newest.saturating_add(1) => {
+                            Some((o, o.saturating_sub(1)))
+                        }
+                        None => newest_rows
+                            .get(&stream)
+                            .filter(|b| **b > copy_newest)
+                            .map(|b| (b.saturating_add(1), *b)),
+                        _ => None,
+                    };
+                    if let Some((before, through)) = missing {
+                        segments.push(Frame::Unavailable {
+                            source: self.ordinal,
+                            stream: stream.clone(),
+                            after: copy_newest,
+                            before,
+                        });
+                        after = Some(through);
+                    }
                 }
             }
             if let (Some(w), None) = (watermark, after) {
