@@ -272,13 +272,21 @@ impl ArchivePublisher {
     /// continues after the request's position, and clock offsets are sent
     /// again from the smallest sync point.
     ///
-    /// While tailing, a seal in this archive goes out as `SegmentAfter`
+    /// While tailing, `P` is the copy's newest row or the last timestamp
+    /// covered by an earlier `Unavailable`, whichever is later. A seal in
+    /// this archive goes out as `SegmentAfter`
     /// frames: with a `Sync` before them when the sync point is not the
     /// copy's watermark, otherwise with a `SegmentGroup` before them when two
     /// or more replace live rows the copy holds, and with an `Unavailable`
-    /// when this archive's oldest row is more than one past the copy's
-    /// newest. On version 2 a seal that outruns a poll is not an error; on
-    /// version 1 it is.
+    /// when this archive's oldest row is more than one past `P`. A poll
+    /// that finds no such segment sends an `Unavailable` from `P` to the
+    /// oldest held row when that is more than one past `P`, or to one past
+    /// the stream's `bounds` entry when the archive holds no row of it and
+    /// that entry is above `P`. `P` then moves to the last timestamp covered
+    /// by the interval. A later seal's `Sync` point can therefore be above
+    /// every row the copy holds; it replaces nothing in that case. On
+    /// version 2 a seal that outruns a poll is not an error; on version 1
+    /// it is.
     ///
     /// # Errors
     ///
@@ -1012,18 +1020,20 @@ impl SourceCursor {
         let mut segments = Vec::new();
         let mut rows = Vec::new();
         let mut cursors: Vec<(String, Option<i64>)> = Vec::new();
-        let newest_rows = if version_2 {
+        let mut streams: BTreeSet<_> = db.all_streams(self.source_id)?.into_iter().collect();
+        // Bounds matter only for a stream retention emptied that already
+        // has a cursor. Avoid scanning newest rows on the ordinary poll.
+        let newest_rows = if version_2
+            && self.streams.iter().any(|(s, e)| {
+                (e.wal_after.is_some() || e.copy_newest.is_some()) && !streams.contains(s)
+            }) {
             db.newest_rows_of(self.source_id)?
         } else {
             BTreeMap::new()
         };
         // Include streams retention emptied: their bounds can still be
         // ahead of rows shipped to the copy.
-        let streams: BTreeSet<_> = db
-            .all_streams(self.source_id)?
-            .into_iter()
-            .chain(newest_rows.keys().cloned())
-            .collect();
+        streams.extend(newest_rows.keys().cloned());
         for stream in streams {
             let after = self.streams.get(&stream).and_then(|e| e.wal_after);
             let watermark = watermarks
@@ -1081,9 +1091,10 @@ impl SourceCursor {
                     )?;
                     after = self.streams.get(&stream).and_then(|e| e.wal_after);
                 } else {
-                    // Retention can remove the seal that would trigger a
-                    // sync. Report the gap even without a retained segment,
-                    // then move past it so an empty poll does not repeat it.
+                    // Retention can remove the segment whose seal would
+                    // trigger a sync. Report the gap even without a retained
+                    // segment, then move past it so an empty poll does not
+                    // repeat it.
                     let missing = match oldest {
                         Some(o) if o > copy_newest.saturating_add(1) => {
                             Some((o, o.saturating_sub(1)))

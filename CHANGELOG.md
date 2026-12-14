@@ -132,7 +132,8 @@ prerelease, but does not publish to crates.io.
 - A live version 2 replication subscriber is now told about rows retention
   removed before they were shipped, even when retention evicted every segment
   of the stream between polls. Previously it could receive later rows with
-  an unreported gap. Affects 0.9.0-alpha.1 and 0.9.0-alpha.2.
+  an unreported gap. Affects 0.8.0 through 0.8.3, 0.9.0-alpha.1 and
+  0.9.0-alpha.2.
 - On a version 6 file on a full APFS volume, after a commit failed, every
   later commit failed with `ENOSPC` until space was freed elsewhere, because
   the truncate of the failed commit's bytes fails there. The writer now
