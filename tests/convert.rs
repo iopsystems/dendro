@@ -1,7 +1,8 @@
 //! The copy-forward of v5 archives written, held and resumed by dendro
 //! 0.8.3 in another process (FORMAT-v6.md §14.3; §15 conversion cases (i),
-//! (j), (k), (l), (m), (o), (q), and finding 2's (c) and (g)), and the
-//! hard-link re-checks of §14.3, "Hard links".
+//! (j), (k), (l), (o), (q), and finding 2's (c) and (g)), and the
+//! hard-link re-checks of §14.3, "Hard links". Case (m), the conversion
+//! cache, is in `tests/convert_cache.rs`, a process of its own.
 //!
 //! The v5 writer is `tools/old-format-helper`, a crate outside the
 //! workspace. Build it and point `DENDRO_OLD_FORMAT_HELPER` at the binary:
@@ -9,7 +10,8 @@
 //! ```text
 //! cargo build --release --manifest-path tools/old-format-helper/Cargo.toml
 //! DENDRO_OLD_FORMAT_HELPER=target/release/old-format-helper \
-//!   cargo test --features test-support --test convert -- --include-ignored
+//!   cargo test --features test-support --test convert --test convert_cache \
+//!     -- --include-ignored
 //! ```
 //!
 //! Every test that runs the helper is `#[ignore]`d, so a plain `cargo
