@@ -369,8 +369,9 @@ queued to move the fault baselines ahead of a full rerun; this is partial
 coverage, not a pass. Its bounds are unchanged.
 
 `zeros_close` now uses `VIEW NoPowerView`, with its original bounds.
-When `PowerLoss = FALSE`, the only action reading `dcells` or `dlen` is
-disabled (`Power`); other actions only replace or preserve them. The only
+When `PowerLoss = FALSE`, `Power` is disabled. Other actions only replace
+or preserve `dcells` and `dlen`, never use them to compute another
+next-state field. The only
 invariant using either is `TypeOK`'s `dlen` bound, which the view keeps as
 a predicate. Every other variable, including `syncedIds`, is retained.
 Thus equal views have equal invariant values and equal projected

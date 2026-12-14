@@ -97,8 +97,9 @@ gVars == <<expect, unsure, refused, durBad, punchBad, crashes, opens>>
 rVars == <<rpc, rop, rsub, rcap, view, A, O, rx, rres, rsave, rseen, rchg, rbad, rops>>
 vars == <<fileVars, rec, nextId, syncedIds, wVars, gVars, rVars>>
 
-(* Safety-check view: without power loss, no enabled action reads the     *)
-(* durable file snapshot. Only TypeOK reads dlen, for this bound check.   *)
+(* Safety-check view: without power loss, durable snapshots are only     *)
+(* replaced or preserved, never used to compute another next-state field.*)
+(* Only TypeOK tests dlen, for the bound predicate kept below.            *)
 (* Keep that predicate and all other variables, including syncedIds.     *)
 (* When power loss is enabled, retain the complete state.                 *)
 NoPowerView == IF PowerLoss THEN vars
