@@ -87,3 +87,5 @@ f7_zeros_shape7               NoCorrupt
 # zeros_close_fullvolume: pass, depth 77; 11,144,035 distinct, 25,818,465 generated.
 # f4_zeros_fullvolume: NoCorrupt, 29-state counterexample, depth 29; 6,074,783 distinct, 11,124,694 generated.
 # zeros_fullvolume: pass, depth 66; 25,224,718 distinct, 49,218,325 generated.
+# zeros_close: stopped without a violation, NOT exhausted; last sampled depth 24,
+# 7,523,014 distinct, 12,657,451 generated, 2,309,367 queued.

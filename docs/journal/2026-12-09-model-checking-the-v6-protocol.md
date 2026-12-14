@@ -362,6 +362,11 @@ states; older results above describe earlier versions of the model.
 | `prezeros_live_nofair` (both temporal properties) | CloseEnds, 21-state counterexample, depth 22 | 29,960 | 48,476 |
 | `zeros_close_coverage` | CloseReopenReadUnreachable, 30-state counterexample, depth 34 | 2,119 | 6,361 |
 | `prezeros_live_nofair` | OpsEnd, 13-state counterexample, depth 23 | 30,955 | 49,994 |
+| `zeros_close` | stopped, no violation found; last sampled depth 24, not exhausted | 7,523,014 | 12,657,451 |
+
+The historical `zeros_close` run was stopped with 2,309,367 states
+queued to move the fault baselines ahead of a full rerun; this is partial
+coverage, not a pass. Its bounds are unchanged.
 
 The 30-state coverage witness (`spec/tla/traces/close-padded-reopen-read.txt`)
 closes with log end 5, file length 6 and a zero at offset 5. The reader
