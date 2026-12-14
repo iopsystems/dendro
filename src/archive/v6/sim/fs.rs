@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use super::sched::{self, Call};
+use crate::archive::v6::sys::Durability;
 
 /// The block size: what a punch covers whole and what `block_size` reports.
 pub(crate) const BS: u64 = 4096;
@@ -401,6 +402,8 @@ pub struct FsStats {
     pub punches: u64,
     pub renames: u64,
     pub syncs: u64,
+    /// Successful syncs requesting durability through the drive's cache.
+    pub full_syncs: u64,
     pub dir_syncs: u64,
     pub shrinks: u64,
 }
@@ -1361,7 +1364,7 @@ impl SimFile {
         }
     }
 
-    pub(crate) fn sync(&self) -> io::Result<()> {
+    pub(crate) fn sync(&self, how: Durability) -> io::Result<()> {
         #[cfg(test)]
         let failed = self.hook(SimCall::Sync);
         #[cfg(not(test))]
@@ -1397,6 +1400,9 @@ impl SimFile {
         }
         let mode = st.mode;
         st.stats.syncs += 1;
+        if how == Durability::Full {
+            st.stats.full_syncs += 1;
+        }
         sched::trace(|| format!("sync ino{ino}"));
         let node = st.inodes.get_mut(&ino).expect("open inode");
         let pending = std::mem::take(&mut node.pending);
@@ -1676,14 +1682,14 @@ mod tests {
             let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Linux);
             let f = open(&fs.path("f"), OpenHow::CreateNew).unwrap();
             f.write_zeros_at(4 * BS, 0).unwrap();
-            f.sync().unwrap();
+            f.sync(Durability::Commit).unwrap();
             f.write_all_at(&[7; 64], BS).unwrap();
             fs.before_failed_sync(Who::Writer, || {});
-            assert!(f.sync().is_err());
+            assert!(f.sync(Durability::Commit).is_err());
             if let Some(at) = later {
                 f.write_all_at(&[9; 8], at).unwrap();
             }
-            f.sync().unwrap();
+            f.sync(Durability::Commit).unwrap();
             fs.crash(&mut |_| 0);
             let g = open(&fs.path("f"), OpenHow::Read).unwrap();
             let mut b = [0u8; 64];
@@ -1702,7 +1708,7 @@ mod tests {
         let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Linux);
         let f = open(&fs.path("f"), OpenHow::CreateNew).unwrap();
         f.write_zeros_at(4 * BS, 0).unwrap();
-        f.sync().unwrap();
+        f.sync(Durability::Commit).unwrap();
         f.write_all_at(&[7; 64], BS).unwrap();
         f.set_len(BS + 100).unwrap();
         // The directory's prefix (nothing pending), then every metadata

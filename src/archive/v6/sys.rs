@@ -276,7 +276,7 @@ fn write_all_at_os(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
 /// Sync `file` (§7).
 pub(crate) fn sync(file: &Handle, faults: &Faults, how: Durability) -> io::Result<()> {
     faults.check(FaultPoint::Sync)?;
-    let f = os_file!(file, |s| s.sync());
+    let f = os_file!(file, |s| s.sync(how));
     sync_file(f, how)
 }
 

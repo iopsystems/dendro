@@ -94,7 +94,11 @@ prerelease, but does not publish to crates.io.
   over 24 MiB. A byte of
   the log is written up to twice: bytes inside the file's length are written
   first as zeros. Close truncates the file to its log, so a
-  closed archive is exactly its log, as before. `SpaceStats` has a new field,
+  closed archive is exactly its log, except when the volume is full and
+  neither truncate nor punch then truncate succeeds. Close uses the shared
+  zero fallback in that case, leaving zeros after the log and still running
+  the full sync; a shrinking truncate's `ENOSPC` on a full APFS volume no
+  longer makes close fail and skip that sync. `SpaceStats` has a new field,
   `log_bytes`, the length of the log, and the space-stats line a new key of
   the same name; the rebase triggers compare the log's length, not `st_size`.
   Copies that write their index only at close (conversion, `snapshot_into`,

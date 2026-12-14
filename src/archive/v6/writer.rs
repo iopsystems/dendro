@@ -2113,17 +2113,12 @@ impl LogWriter {
                 });
             }
         }
-        // §4.4, §10.1: a closed archive is its log. Remove the zeros the
-        // writer kept ahead of the log, and a failed commit's bytes.
+        // §4.4, §10.1: remove the zeros kept ahead of the log and a failed
+        // commit's bytes. On a full volume the fallback may keep trailing
+        // zeros; close must still release preallocation and fully sync.
         if let Media::File(f) = &self.media {
             if f.len_now().map_err(io(&self.path, "stat"))? > self.end {
-                self.media
-                    .truncate(&self.faults, self.end)
-                    .map_err(io(&self.path, "truncate"))?;
-                self.torn_tail = false;
-                if let Some(sp) = &mut self.space {
-                    sp.prealloc_end = sp.prealloc_end.min(self.end);
-                }
+                self.truncate_tail()?;
             }
         }
         self.release_preallocation();
