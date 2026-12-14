@@ -372,6 +372,7 @@ zero tail. Regenerating all 42 configs with `python3 -I tools/gen.py`
 leaves every byte unchanged, including the hand-written rebase configs.
 The installed TLC jar matches the checksum in `spec/tla/README.md`.
 | `zeros_close_fullvolume` | pass, depth 77 | 11,144,035 | 25,818,465 |
+| `f4_zeros_fullvolume` | NoCorrupt, 29-state counterexample, depth 29 | 6,074,783 | 11,124,694 |
 
 The mutation skips the zero write while still running both syncs. The
 27-state trace (`spec/tla/traces/mut-close-zero-tail.txt`) reopens a

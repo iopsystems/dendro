@@ -85,3 +85,4 @@ f7_zeros_shape7               NoCorrupt
 # zeros_close_coverage: CloseReopenReadUnreachable, 30-state counterexample, depth 34; 2,119 distinct, 6,361 generated.
 # prezeros_live_nofair: OpsEnd, 13-state counterexample, depth 23; 30,955 distinct, 49,994 generated.
 # zeros_close_fullvolume: pass, depth 77; 11,144,035 distinct, 25,818,465 generated.
+# f4_zeros_fullvolume: NoCorrupt, 29-state counterexample, depth 29; 6,074,783 distinct, 11,124,694 generated.
