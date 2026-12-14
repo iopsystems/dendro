@@ -68,6 +68,9 @@ CONFIGS = {
                          FixLenRepeat=T),
 }
 CONSTRAINED = {"zeros_close_fullvolume": "ShapeClose", "prezeros_shape7": "Shape7", "zeros_shape7": "Shape7"}
+# Safety-only views; no scenario bounds or invariant inputs are removed.
+VIEWS = {"zeros_fullvolume_faults": "NoPowerView",
+         "prezeros_faults": "NoPowerStoppedView", "zeros_close": "NoPowerStoppedView"}
 # Finding 4's paths (the length returns to a value a reader read): the
 # configs above without FixLenRepeat.
 F4 = {"f4_prezeros_faults": "prezeros_faults", "f4_zeros_faults": "zeros_faults",
@@ -114,7 +117,7 @@ def write(name, over, live=None, inv=INV, constraint=None, properties="OpsEnd Cl
 
 for n, o in CONFIGS.items():
     write(n, o, constraint=CONSTRAINED.get(n),
-          view="NoPowerView" if n in {"zeros_close", "zeros_fullvolume_faults", "prezeros_faults"} else None)
+          view=VIEWS.get(n))
 # Negative reachability check, separate from the invariant regression.
 write("zeros_close_coverage", CONFIGS["zeros_close_fullvolume"],
       inv=INV + " CloseReopenReadUnreachable", constraint="CloseReadCoverage")

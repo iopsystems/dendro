@@ -68,7 +68,7 @@ journal entry has state counts and run times.
 | `zeros_fullvolume` | full volume: the zero write and the grow fail | pass |
 | `zeros_fullvolume_faults` | full volume, failed syncs and truncates | `NoCorrupt` (finding 4 (c)) |
 | `zeros_reopen` | one kill and one reopen, two salts | none found (not exhausted) |
-| `zeros_close` | one kill and one reopen, markers, two operations per reader; `NoPowerView` omits unread durable snapshots | none found (not exhausted) |
+| `zeros_close` | one kill and one reopen, markers, two operations per reader; `NoPowerStoppedView` omits unread durable snapshots and stopped writer internals | none found (not exhausted) |
 | `zeros_close_fullvolume` | failed syncs, truncates and zero writes; one writer reopen; `Chunk = 2`; `ShapeClose` fixes a live commit, Index, `Closed`, then a 3-cell commit that can fail after reopen | pass |
 | `zeros_close_coverage` | the close regression restricted to a successful padded close before any reader starts; a negative reachability assertion for reading the padded log and reopening it | `CloseReopenReadUnreachable` (coverage witness) |
 | `mut_noclosezero` | the close regression with zeroing skipped after the fallback | `ClosedHasZeroTail` |
@@ -86,15 +86,26 @@ journal entry has state counts and run times.
 | `rebase_live_nofair` | `rebase_live` under `Spec`, without fairness | `Finishes`: shows the property can fail |
 | `rebase_mut_nodrop`, `rebase_mut_keyonly` | a step keeps stale copies; a step compares by seq only | `NeverAbandoned` |
 
-`zeros_close`, `zeros_fullvolume_faults` and `prezeros_faults` use TLC's
-`VIEW NoPowerView` to merge states that differ only in `dcells` and `dlen` when `PowerLoss = FALSE`. Enabled actions only
+`zeros_fullvolume_faults` uses TLC's `VIEW NoPowerView` to merge states
+that differ only in `dcells` and `dlen` when `PowerLoss = FALSE`. Enabled
+actions only
 replace or preserve those snapshots; they never use them to compute any
 other next-state field. The only invariant that reads either is `TypeOK`,
 whose `dlen` bound predicate is kept in the view. All other variables,
 including `syncedIds`, stay in it, so every checked invariant has the same
 value and every successor has the same projected behavior. With power
-loss enabled the view retains the complete state. Their bounds
-are unchanged; earlier counts describe raw states unless labelled with `VIEW`.
+loss enabled the view retains the complete state.
+
+`prezeros_faults` and `zeros_close` use `NoPowerStoppedView`, which also
+omits writer internals once it is down, closed or refused and no writer
+opens remain. Every writer action is then disabled, and reader actions
+only preserve those internals. The view retains `wpc` and `wend`, the only
+writer fields read by the checked invariants, plus all other fields of
+`NoPowerView`. It merges stopped handles with the same observable state
+without changing their reader behavior or any invariant value. All scenario
+bounds stay unchanged; earlier counts describe raw states unless labelled
+with `VIEW`.
+
 These views apply only to invariant checks; the liveness configs keep the
 full state. See [Specifying Systems, §14.3.3](https://lamport.azurewebsites.net/tla/xmxx01-06-27.pdf#page=250)
 for TLC's distinction between safety and temporal checking with views.

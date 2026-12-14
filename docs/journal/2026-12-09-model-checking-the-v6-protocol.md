@@ -23,7 +23,7 @@ The rebase and its incremental form are checked in a second module.
 
 The spec, the configs and the run instructions are in `spec/tla/`
 (`spec/tla/README.md` says what each module models and what it leaves out).
-The entry's runs changed no code. Fixes made since for its findings are
+The entry's runs changed no Rust code. Fixes made since for its findings are
 named in each finding's status.
 
 ## Summary
@@ -368,9 +368,8 @@ The historical `zeros_close` run without `VIEW` was stopped with 2,309,367 state
 queued to move the fault baselines ahead of a full rerun; this is partial
 coverage, not a pass. Its bounds are unchanged.
 
-`zeros_close`, `zeros_fullvolume_faults` and `prezeros_faults` now use
-`VIEW NoPowerView`, with their original bounds. The already-running
-`zeros_faults` check keeps its raw state comparison.
+`zeros_fullvolume_faults` uses `VIEW NoPowerView`, with its original
+bounds. The `zeros_faults` check kept its raw state comparison.
 When `PowerLoss = FALSE`, `Power` is disabled. Other actions only replace
 or preserve `dcells` and `dlen`, never use them to compute another
 next-state field. The only
@@ -379,7 +378,17 @@ a predicate. Every other variable, including `syncedIds`, is retained.
 Thus equal views have equal invariant values and equal projected
 successors. If power loss is enabled, the view uses the full state.
 Counts from the earlier raw run and the view must be distinguished.
-Only invariant checks use the view; the liveness configs keep the full state.
+`prezeros_faults` and `zeros_close` use `NoPowerStoppedView`. In addition
+to the durable snapshots, this omits writer internals after the last
+permitted writer is down, closed or refused. With no opens left and power
+loss disabled, every writer action is disabled; reader actions preserve
+the writer and compute their results without its internals. `wpc` and
+`wend`, the only writer fields read by the invariants, are retained.
+Every other variable stays in the view, so both invariant values and
+projected reader successors are preserved. All scenario bounds stay the
+same.
+
+Only invariant checks use these views; the liveness configs keep the full state.
 
 The 30-state coverage witness (`spec/tla/traces/close-padded-reopen-read.txt`)
 closes with log end 5, file length 6 and a zero at offset 5. The reader

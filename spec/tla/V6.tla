@@ -106,6 +106,15 @@ NoPowerView == IF PowerLoss THEN vars
                ELSE <<cells, len, (dlen \in 0..N), rec, nextId, syncedIds,
                       wVars, gVars, rVars>>
 
+(* After the last permitted handle stops, every WriterStep is disabled   *)
+(* (PowerLoss is false when this view is used). Reader steps preserve the *)
+(* writer and never read its internals. Keep wpc/wend for the invariants. *)
+StoppedWriterView == IF opens >= MaxOpens /\ wpc \in {"down", "closed", "refused"}
+                     THEN <<wpc, wend>> ELSE wVars
+NoPowerStoppedView == IF PowerLoss THEN vars
+                      ELSE <<cells, len, (dlen \in 0..N), rec, nextId, syncedIds,
+                             StoppedWriterView, gVars, rVars>>
+
 -----------------------------------------------------------------------------
 (* Frames.  A frame is a record with st \in {"unk", "none", "short", "ok"}. *)
 
