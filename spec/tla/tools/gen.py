@@ -97,12 +97,12 @@ LIVE = {
                      Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
 }
 
-def write(name, over, live=None, inv=INV, constraint=None):
+def write(name, over, live=None, inv=INV, constraint=None, properties="OpsEnd CloseEnds"):
     c = dict(BASE, **over)
     lines = ["CONSTANTS"] + [f"    {k} = {v}" for k, v in c.items()]
     if live:
         lines += [f"SPECIFICATION {live}", f"INVARIANTS {inv}",
-                  "PROPERTIES OpsEnd CloseEnds", "CHECK_DEADLOCK FALSE", ""]
+                  f"PROPERTIES {properties}", "CHECK_DEADLOCK FALSE", ""]
     else:
         lines += ["SPECIFICATION Spec", f"INVARIANTS {inv}"]
         if constraint:
@@ -131,4 +131,6 @@ for n, o in LIVE.items():
     write(n, o, live="FairSpec")
 # A check that run.sh reports a liveness violation: without fairness the
 # writer may stop for good, and OpsEnd fails.
-write("prezeros_live_nofair", LIVE["prezeros_live"], live="Spec")
+# Check just OpsEnd: without fairness CloseEnds can fail too, and with
+# multiple workers either may be the first reported violation.
+write("prezeros_live_nofair", LIVE["prezeros_live"], live="Spec", properties="OpsEnd")

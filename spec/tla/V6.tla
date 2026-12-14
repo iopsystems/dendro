@@ -1267,6 +1267,7 @@ ShapeClose == \A id \in 3..MaxId :
 (* opened the padded log, read its live item, and a writer reopened it.  *)
 CloseReadCoverage ==
     /\ ShapeClose
+    /\ nextId <= 6  \* no new append after Closed in this reachability probe
     /\ wpc # "down"
     /\ (opens = 0 /\ wpc = "closed" => len > wend)
     /\ (opens = 0 /\ wpc # "closed" => \A r \in Readers : rop[r] = "-")

@@ -77,7 +77,7 @@ journal entry has state counts and run times.
 | `f4_<base>` | the config `<base>` (named after the prefix) without `FixLenRepeat` | finding 4 |
 | `f4_zeros_faults_views` | `f4_zeros_faults` checking only `TypeOK` and `ViewsSound` | `ViewsSound` (finding 4 (c)) |
 | `prezeros_live`, `zeros_live` | `OpsEnd` and `CloseEnds` under `FairSpec`, N = 8, MaxId = 4 | pass |
-| `prezeros_live_nofair` | `prezeros_live` under `Spec`, without fairness | `OpsEnd`: shows `run.sh` reports a liveness violation |
+| `prezeros_live_nofair` | `prezeros_live` under `Spec`, checking only `OpsEnd` without fairness (either temporal property can fail; checking one makes the reported name stable) | `OpsEnd`: shows `run.sh` reports a liveness violation |
 | `mut_nostep6_*` | step 6 never restarts | `ViewsSound` |
 | `mut_nopunchheld_*` | the writer punches regardless of `punch_held` | `NoCorrupt` |
 | `mut_nonumbercheck_*` | `written_after` takes a record of any number | none found (see the journal) |
