@@ -341,10 +341,13 @@ read the live item. `Chunk = 2` leaves room for the long failed append and
 its zeros within N = 10; all other bounds retain the generator defaults.
 `zeros_close_coverage` uses a further constraint: the first close succeeds
 with trailing zeros, readers start after that close, and reopens are from
-closed rather than down. It checks the negative reachability assertion
+closed rather than down, with no new append after `Closed`. It checks the negative reachability assertion
 `CloseReopenReadUnreachable`: a counterexample witnesses a reader view
 whose original file length exceeds its log end, a successful item read,
 and a writer reopen. It checks the ordinary invariants as well.
+The unfair liveness config now checks only `OpsEnd`; with both temporal
+properties enabled, four workers can report either `OpsEnd` or `CloseEnds`
+first. The fair configs continue to check both.
 
 Runs on 2026-12-14, sequentially with four workers. Counts are distinct
 states; older results above describe earlier versions of the model.
@@ -354,10 +357,10 @@ states; older results above describe earlier versions of the model.
 | `zeros_close_fullvolume` (exploratory, MaxOpens = 2) | stopped, no violation found; last sampled depth 36, not exhausted | 4,043,602 | 8,653,111 |
 | `mut_noclosezero` (exploratory, MaxOpens = 2) | `ClosedHasZeroTail`, 27-state counterexample | 339,692 | 764,367 |
 | `mut_noclosezero` | ClosedHasZeroTail, 27-state counterexample, depth 27 | 280,047 | 620,102 |
-| `zeros_close_coverage` | CloseReopenReadUnreachable, 34-state counterexample, depth 34 | 8,287 | 17,921 |
 | `prezeros_live` | pass, depth 45 | 58,287 | 90,154 |
 | `zeros_live` | pass, depth 50 | 151,576 | 271,718 |
-| `prezeros_live_nofair` | CloseEnds, 21-state counterexample, depth 22 | 29,960 | 48,476 |
+| `prezeros_live_nofair` (both temporal properties) | CloseEnds, 21-state counterexample, depth 22 | 29,960 | 48,476 |
+| `zeros_close_coverage` | CloseReopenReadUnreachable, 30-state counterexample, depth 34 | 2,119 | 6,361 |
 
 The mutation skips the zero write while still running both syncs. The
 27-state trace (`spec/tla/traces/mut-close-zero-tail.txt`) reopens a
