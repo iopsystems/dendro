@@ -6,7 +6,8 @@ updated: 2026-12-14
 
 # The live bytes at 4-hour retention that are neither rows nor segments
 
-The hindsight-carry entry ([2026-12-14-hindsight-carry](2026-12-14-hindsight-carry.md))
+The
+[hindsight-carry entry](2026-12-14-hindsight-carry.md)
 replayed a `rezolus hindsight` buffer locally and split a v6 file's live
 bytes (§10.7's `live_bytes`) into segment blob bytes, live row bytes, the
 records holding a live row, and the rest. At 15-minute retention the rest
@@ -110,14 +111,14 @@ commits whose only live segments are `/occupants` segments (31%).
 
 The first candidate was that seal commits holding several streams'
 segments stay live until the last of them is dropped, and that
-`/occupants` segments, evicted 300 seconds later, keep them live longer. The dump shows that this
-happens, but it accounts for little at 4 hours. A typical seal commit is
-108,472 bytes with 8 segments of 8 streams, one of them an `/occupants`
-segment. While its segments are live, 660 bytes of it are not segment
-bytes. Seal commits in this replay hold whole segments of streams sealed on
-the same tick, so their segments leave retention together, apart from the
-`/occupants` one. At 4 hours they hold 328,606 bytes of the rest (0.4%).
-At 15 minutes they hold 388,195 bytes (34%).
+`/occupants` segments, evicted 300 seconds later, keep them live longer.
+The dump shows that this happens, but it accounts for little at 4 hours. A
+typical seal commit is 108,472 bytes with 8 segments of 8 streams, one of
+them an `/occupants` segment. While its segments are live, 660 bytes of it
+are not segment bytes. Seal commits in this replay hold whole segments of
+streams sealed on the same tick, so their segments leave retention
+together, apart from the `/occupants` one. At 4 hours they hold 328,606
+bytes of the rest (0.4%). At 15 minutes they hold 388,195 bytes (34%).
 
 ## Mechanism: the rebase's copy writes segments stream by stream
 
