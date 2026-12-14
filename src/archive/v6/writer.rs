@@ -2076,9 +2076,12 @@ impl LogWriter {
     /// When the log already ends with an `Index` of the whole log (a
     /// rebase's, or one written since the last append), close writes only
     /// `Closed`. A handle that opened a closed file and added no record
-    /// writes no records; the file already ends with them. It truncates the
-    /// file to the end of the log, removing the zeros a writer keeps ahead
-    /// of it (§10.1) and the bytes of a commit that failed.
+    /// writes no records; the file already ends with them. It removes the
+    /// bytes after the log, the zeros a writer keeps ahead of it (§10.1) and
+    /// the bytes of a commit that failed, by truncating the file to the end
+    /// of the log. On a full volume where neither the truncate nor a punch
+    /// then truncate succeeds, it zeros them instead and still runs the full
+    /// sync (§4.4).
     pub(crate) fn close(mut self) -> Result<()> {
         self.close_in_place()
     }
@@ -2113,17 +2116,12 @@ impl LogWriter {
                 });
             }
         }
-        // §4.4, §10.1: a closed archive is its log. Remove the zeros the
-        // writer kept ahead of the log, and a failed commit's bytes.
+        // §4.4, §10.1: remove the zeros kept ahead of the log and a failed
+        // commit's bytes. On a full volume the fallback may keep trailing
+        // zeros; close must still release preallocation and fully sync.
         if let Media::File(f) = &self.media {
             if f.len_now().map_err(io(&self.path, "stat"))? > self.end {
-                self.media
-                    .truncate(&self.faults, self.end)
-                    .map_err(io(&self.path, "truncate"))?;
-                self.torn_tail = false;
-                if let Some(sp) = &mut self.space {
-                    sp.prealloc_end = sp.prealloc_end.min(self.end);
-                }
+                self.truncate_tail()?;
             }
         }
         self.release_preallocation();

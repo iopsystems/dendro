@@ -1032,11 +1032,17 @@ dead one would leave a hole (this draft):
 A commit or sync marker appended after the last `Index` means the close
 writes a new `Index` and then `Closed`.
 
-In every case, including the two above, the close then truncates the file
+In every case, including the two above, the close then tries to truncate the file
 to the end of the log. That removes the zeros the writer kept after it
 (§10.1) and the bytes of a commit that failed, so a closed archive is
-exactly its log, and a handle that opened a closed file and added no
-record leaves it byte for byte as it was.
+exactly its log, except on a full volume when neither the truncate nor a
+punch then truncate succeeds. Close then uses §10.1's zero fallback and
+leaves zeros after `Closed`. It still releases preallocation and, for a
+durable handle, fully syncs the log. A successful zero fallback counts as
+successful cleanup; a failed full sync still fails close. The next writer's
+open cleans up the tail as in §8.1.
+A handle that opened a closed file and added no record writes no new
+record; it may remove trailing zeros left by that fallback.
 
 A reader may treat the file as unchanging only while the last record is
 `Closed` with `finished = 1` (audit requirement 2), and must re-check the
@@ -1449,8 +1455,9 @@ had.
 the next multiple of 8 MiB plus an offset the handle draws at random once,
 a multiple of 8 from 8 to 4088 bytes, or one block past the largest
 length the handle has seen when that is further (§10.5 gives the bound
-on the zeros this leaves). A clean close truncates the file to its log (§4.4), and the next writer starts from
-there, so without the offset it would extend to the same lengths as the
+on the zeros this leaves). A clean close normally truncates the file to
+its log (§4.4), and the next writer starts from there, so without the
+offset it would extend to the same lengths as the
 writer before it, and a reader that read one of those lengths before the
 close would take the new writer's for no change (§4.2, residual cases;
 §12.1). With it, two writers in a row reach the same length only when they
@@ -1470,7 +1477,10 @@ writer's open that has records to punch (§8.1) moves the length first,
 unless its truncate of the tail moved it.
 
 **Close truncates the file to its log** (§4.4), so a closed archive is
-exactly its log and its apparent size equals its data.
+exactly its log and its apparent size equals its data, except when the
+full-volume fallback below leaves zeros after `Closed`. Close still
+releases preallocation and, for a durable handle, runs its full sync
+after that fallback succeeds.
 
 **Which handles do not.** An archive in memory, and a copy that writes its
 index only at close (§4.3: a conversion's copy, `snapshot_into`,
@@ -1511,9 +1521,10 @@ zeros frees space only while they are allocated; once the bytes after the
 log are a hole and the volume is full again, punching waits until space is
 freed elsewhere.
 
-A writer's open truncates a killed writer's file to its log (§8.1). A
-failed append's cleanup also truncates to the log. Both use the following
-fallback. On a full APFS volume that shrink fails with `ENOSPC` even when
+A writer's open truncates a killed writer's file to its log (§8.1), or
+removes zeros a previous close left. A failed append's cleanup and close
+also truncate to the log. All three use the following fallback. On a full
+APFS volume that shrink fails with `ENOSPC` even when
 it stays inside one block (measured on a 64 MiB disk image; a shrink across
 blocks fails on the same volume). When the truncate or its sync fails,
 the writer punches the whole blocks after the log, which are not part of
@@ -1540,13 +1551,16 @@ before a hole holds bytes after the log that are not zeros, such as the
 start of a record the killed writer was writing (measured, two runs: the
 sync fails with `ENOSPC`). Truncating alone fails that open too, at the
 truncate. The punch after a failed truncate leaves that same layout: a
-block before a hole. So on a full APFS volume the zero path is expected to
-succeed only when no whole block follows the log; this was inferred from the
-open's measurement, not measured for a failed append.
+block before a hole. So when cleanup must overwrite nonzero bytes on a
+full APFS volume, the zero path is expected to succeed only when no whole
+block follows the log; this was inferred from the open's measurement, not
+measured for a failed append. When the tail already reads as zeros, as at
+close after successful appends, the fallback writes nothing there and
+still syncs.
 `the_idle_sync_zeros_a_failed_commit_on_a_full_apfs_volume`
 (src/archive/v6/sim/directed.rs) reaches the zero path by refusing punches.
 
-**Releasing preallocation.** At close, after the truncate, and at every
+**Releasing preallocation.** At close, after the tail cleanup, and at every
 writer open (§8.1), the writer releases blocks allocated past the end of
 file: those of a copy's preallocation, including one a killed copy or a
 killed writer left. APFS ignores `F_PUNCHHOLE` past the end of
@@ -1676,8 +1690,9 @@ succeeded (§10.1).
 - Indexes written with no append in between add a block each, with no
   limit.
 
-A closed archive has no zeros after its log (§4.4). Rebasing (§10.6)
-gives the dense file wherever that matters.
+A closed archive has no zeros after its log except when close used the
+full-volume zero fallback (§4.4, §10.1). Rebasing (§10.6) gives the dense
+file wherever that matters.
 
 ### 10.6 Rebase: the dense rewrite
 
@@ -1915,7 +1930,8 @@ The criteria use allocated bytes as "bytes on disk".
 
 Copying `<path>` alone gives a valid archive when the writer is not running:
 the log up to the last record the copy holds whole, followed by the zeros
-the writer kept after it (§10.1) if it was not closed. There is no sidecar to
+the writer kept after it (§10.1) if it was not closed or close used the
+full-volume zero fallback. There is no sidecar to
 miss, so v5's staleness bound (`CHECKPOINT_INTERVAL`) is gone. A copy of a
 live archive by a tool that fixes the length before reading (`cp`, `rsync`)
 can be unopenable or report live rows damaged: the writer may punch, during
