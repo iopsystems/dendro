@@ -95,3 +95,4 @@ f7_zeros_shape7               NoCorrupt
 # writer internals once no opens remain; keep wpc/wend and all invariant inputs.
 # Bounds and invariant values are unchanged; view counts differ from raw counts.
 # zeros_faults: pass, depth 74; 33,026,551 distinct, 60,719,363 generated.
+# zeros_fullvolume_faults: NoCorrupt, 26-state counterexample, depth 26; 66,572,274 distinct, 129,632,568 generated.

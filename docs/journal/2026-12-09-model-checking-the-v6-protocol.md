@@ -402,6 +402,7 @@ The installed TLC jar matches the checksum in `spec/tla/README.md`.
 | `f4_zeros_fullvolume` | NoCorrupt, 29-state counterexample, depth 29 | 6,074,783 | 11,124,694 |
 | `zeros_fullvolume` | pass, depth 66 | 25,224,718 | 49,218,325 |
 | `zeros_faults` | pass, depth 74 | 33,026,551 | 60,719,363 |
+| `zeros_fullvolume_faults` | NoCorrupt, 26-state counterexample, depth 26 | 66,572,274 | 129,632,568 |
 
 The mutation skips the zero write while still running both syncs. The
 27-state trace (`spec/tla/traces/mut-close-zero-tail.txt`) reopens a
