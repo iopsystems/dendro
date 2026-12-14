@@ -283,7 +283,9 @@ no damaged records. These runs therefore do not exercise the rule's key,
 old or new. What they check is the premise of the argument above: no
 record that a writer punched or replaced under the open reaches the
 rule. Given that premise, no choice of key makes the rule fire on an
-undamaged file. The Rust tests check the key itself.
+undamaged file. The Rust tests show that `last` must be part of the
+key; no test shows that a key is needed at all, since firing on the same
+record twice whatever the key also passes them.
 
 The smoke configs used while building the model (one reader, no faults,
 the `asis` bounds, with the fixes for findings 1 and 2 on) passed on the
@@ -968,9 +970,9 @@ record covers its first byte, covers its last byte, or zeros that range
 for its own `bs`; the ranges shrink as `bs` grows, so the one read lies
 inside the punched one. The bounds on `bs` are `sys::block_size_os`'s,
 now named `PUNCH_BLOCK_MIN` and `PUNCH_BLOCK_MAX` in `log.rs`. The limit
-that remains: a record of one row of a few KiB that is mostly zeros reads
-as punched, because a punch of a smaller block than its range could have
-reached it, and `bs` is not known to the reader (a copied file or a
+that remains: a record in which a long run of zeros in a row fills that
+range reads as punched, whatever its size or number of rows, because a
+punch could have reached it, and `bs` is not known to the reader (a copied file or a
 network filesystem can have another).
 
 A probe like the reviewer's, not kept: a `LogWriter` on a thread

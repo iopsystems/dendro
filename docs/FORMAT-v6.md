@@ -848,10 +848,11 @@ changes during every attempt, gives `Error::Evicted` (§12.3) until the
 writer stops, or writes an index that does not need the record. That is
 a record whose damage zeroed its head, its first or last 512-byte block,
 or the whole of one of the ranges above, and a record that already reads
-that way. Row payloads are stored as written, so a record of one row of
-a few KiB that is mostly zeros can read as punched: with `bs` unknown, it
-cannot be told apart from a record a punch of a smaller block reached. A
-commit whose rows hold runs of zeros separated by nonzero bytes does not.
+that way. Row payloads are stored as written, so a long run of zeros in
+a row can fill the range for the largest `bs`, whatever the record's size
+or number of rows, and the record then reads as punched: with `bs`
+unknown, it cannot be told apart from a record a punch reached. A commit
+whose rows hold only runs of zeros shorter than that range does not.
 A record whose damaged length field gives an extent that ends in zeros,
 such as a punched run, before that next record also reads as punched, as
 does a record whose head lies past a length read again that moved below

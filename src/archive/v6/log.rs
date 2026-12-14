@@ -434,7 +434,8 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
             // a record punched under the open is not counted, however many
             // indexes the writer punches during the open. Apart from
             // punching, the writer changes bytes only past the end of its
-            // log, after every record whose append returned, and a named
+            // log, after every record whose append returned (`sync_log`'s
+            // rewrite writes earlier bytes again, as they read), and a named
             // record is one that the newest index lists or that a later
             // record of the log follows, so the writer never replaces a
             // named record.
@@ -1115,10 +1116,11 @@ const PUNCH_SCAN_CHUNK: u64 = 64 << 10;
 /// below the record during the attempt.
 ///
 /// Zeros inside a record that neither reach its first or last block nor
-/// fill that range, such as rows holding runs of zeros between nonzero
-/// bytes, do not make it read as punched. A record of a few KiB that is
-/// mostly zeros can fill the range: with `bs` unknown, a damaged one cannot
-/// be told from a record a punch of a smaller block reached.
+/// fill that range, such as rows holding runs of zeros shorter than the
+/// range, do not make it read as punched. A long run of zeros in a row can
+/// fill the range whatever the record's size or number of rows: with `bs`
+/// unknown, a damaged record like that cannot be told from one a punch
+/// reached.
 fn may_be_punched<R: ReadAt + ?Sized>(r: &R, d: Damaged, now: u64) -> std::io::Result<bool> {
     const B: u64 = PUNCH_BLOCK_MIN;
     let Damaged { at, before } = d;
@@ -1135,6 +1137,8 @@ fn may_be_punched<R: ReadAt + ?Sized>(r: &R, d: Damaged, now: u64) -> std::io::R
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(true),
         Err(e) => return Err(e),
     }
+    // A punch that zeros the head also zeros the block holding the first
+    // byte, checked above. This covers a head whose damage zeroed it.
     if bytes.iter().all(|&b| b == 0) {
         return Ok(true);
     }
