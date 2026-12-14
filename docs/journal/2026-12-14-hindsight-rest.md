@@ -353,7 +353,11 @@ git apply -R $J/measure.patch
 cp "$CARGO_TARGET_DIR/release/replay_v5" "$MEASURE_DIR/"
 ```
 
-Then, in `MEASURE_DIR`, for `b` in `main` and `fix`:
+The carry build is 8ffcac3 with the same `measure.patch` (it applies
+there), built the same way from a checkout of that commit with this entry's
+`probe` directory copied in at the same depth, and run as `carry` below.
+
+Then, in `MEASURE_DIR`, for `b` in `main`, `fix` and `carry`:
 
 ```sh
 DENDRO_MEASURE_INDEX=1 REPLAY_DUMP=1 ./replay_carry-$b input/src.dendro \
@@ -371,6 +375,7 @@ $J/rest.sh "$MEASURE_DIR/main-15m.trace" 900 60 15
 $J/rest.sh "$MEASURE_DIR/main-4h.trace" 14400 300 10
 SERIES=1 $J/rest.sh "$MEASURE_DIR/main-4h.trace" 14400 300
 $J/analyze.sh "$MEASURE_DIR/main-4h.trace" 8
+# and the same two for fix-4h and carry-4h
 $J/v5.sh "$MEASURE_DIR/v5-4h.trace"
 $J/v5.sh "$MEASURE_DIR/v5-15m.trace"
 ```
