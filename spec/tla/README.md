@@ -86,6 +86,19 @@ journal entry has state counts and run times.
 | `rebase_live_nofair` | `rebase_live` under `Spec`, without fairness | `Finishes`: shows the property can fail |
 | `rebase_mut_nodrop`, `rebase_mut_keyonly` | a step keeps stale copies; a step compares by seq only | `NeverAbandoned` |
 
+Check the close fallback and its two witnesses sequentially with:
+
+```
+./run.sh zeros_close_fullvolume.cfg 4
+./run.sh mut_noclosezero.cfg 4
+./run.sh zeros_close_coverage.cfg 4
+```
+
+The first must pass. The second must violate `ClosedHasZeroTail` when it
+skips zeroing; the third must violate `CloseReopenReadUnreachable`, which
+witnesses a reader opening the closed zero-padded log, a writer reopening
+it, and a successful item read. Both witness traces are kept in `traces/`.
+
 The configs that look past a finding turn on its switch: `FixSecondIndex`
 (finding 1), `FixNoIndexError` (finding 2), `FixCapped` (finding 3) and
 `FixLenRepeat` (finding 4, an oracle rather than a fix). None of them is
