@@ -1709,10 +1709,28 @@ over the archive:
    one plus one, then `Commit` records holding
    the live content in this order: per source, the source, its streams,
    clock observations and bounds, live rows and caller rows; then every
-   source's segments, each stream's in `seq` order and streams contiguous;
-   documents in id order last. Each record's body is at most 64 MiB, or one blob
-   when a blob is larger. Then an
+   source's segments, in order of `last_ts` across all sources and streams
+   (ties in order of source, stream and `seq`), so each stream's are in
+   `seq` order; documents in id order last. The segments are in records
+   of their own, each with at most 4 MiB of segment bytes, or one segment
+   when a segment is larger. The records before and after them have bodies
+   of at most 64 MiB, or one blob when a blob is larger. Then an
    `Index`, and `Closed` if the handle is closing.
+
+   The segment order is for the file the writer goes on writing.
+   Retention (`evict_before`) drops a segment once its `last_ts` is below
+   the cutoff, and a record is dead once none of its contents is live
+   (§10.2). Segments
+   adjacent in `last_ts` leave retention at about the same time, so the
+   copy's records die in the order they were written, and at any time at
+   most the record whose segments straddle the cutoff is partly dead,
+   with segments that retention keeps for longer (a caller's later cutoff
+   for some streams) the exception. Written stream by stream, each record
+   would hold its streams' segments from the oldest in retention to the
+   newest and stay whole until its newest segment left, about one
+   retention window after the rebase: in a replay of a rolling buffer at
+   4-hour retention, about 70 MB of the copy's records were live for no
+   live content, against about 3 MB in this order.
 3. Copy the old file's mode bits (and owner, where permitted). Sync the file,
    rename it over `<path>`, sync the directory.
 4. Append `Superseded { fileid new_file_uuid }` to the old file and sync it.
@@ -1784,7 +1802,10 @@ rebase opens starts punching again and is refused again. Its decisions:
   the writer, as after any rebase whose directory sync failed.
 - **A deadline on the copy, as at close.** The copy checks
   `REBASE_WHILE_WRITING_BUDGET` (5 s, the same as `REBASE_AT_CLOSE_BUDGET`)
-  before each of its commits and stops once past it. The index, full sync,
+  before its first commit and before each commit that would take the blob
+  bytes committed since the last check past 64 MiB, and stops once past
+  it. The 4 MiB segment records do not make it check more often than
+  records of 64 MiB would, so the copy is not abandoned sooner. The index, full sync,
   rename and directory sync after the copy do not check it, so the pause
   is the copy's time, at most about 5 s, plus those steps, which have no
   bound.
@@ -1845,15 +1866,16 @@ segments took 376 to 425 ms over four runs; 256 MiB of writes at the
 125 MB/s of an AWS gp3 volume's baseline would take about 2.1 s
 (computed). An archive under the limit on a slower device can still run
 out of budget, and then repeats the abandoned copy at each close. The
-copy checks the deadline before each of its commits, each at most 64 MiB
-of body or one larger blob; the index, full sync, rename and directory
+copy checks the deadline before its first commit and then at least once
+per 64 MiB of blobs, before the commit that would pass it; the index, full sync, rename and directory
 sync after the copy and the close's own `Index`, `Closed` and full sync
 do not check it, so a close has no hard time bound.
 
 Its copy
 writes, per source, the source, its streams, clock observations and
 bounds, live rows and caller rows; then every source's segments; and
-documents last: the layout `snapshot_into` writes (§11.2). The order of
+documents last: the layout `snapshot_into` writes (§11.2), except for the
+order and size of the segment records. The order of
 step 2 is not needed for a correct archive. It resolves `<path>`'s
 symlinks first, so the temporary file sits beside the archive and the
 rename replaces the archive, not the link. It refuses to rebase, leaving
@@ -1943,12 +1965,20 @@ writes the holes as zeros (§10.5).
 ### 11.2 `snapshot_into`, `serialize` and in-memory archives
 
 `Archive::snapshot_into(dest)` writes the archive's content as of the
-reader's current view to `dest`, in the rebase layout, under a temporary
-name, and renames it without replacing (§9). It runs beside the writer
+reader's current view to `dest`, in the snapshot layout, under a temporary
+name, and renames it without replacing (§9). The snapshot layout is §10.6
+step 2's with each stream's segments together, in `seq` order, streams in
+order of source and stream id, and every record's body at most 64 MiB (or
+one larger blob), segment records included. It runs beside the writer
 without pausing it. If a blob it needs is punched under it (§12.3), it
 refreshes its view and starts again, at most three times, then fails with
 `Error::Evicted`. It copies live rows before segments, for the reason in
-§11.3. `serialize` returns the same bytes in memory. Both are exactly their log:
+§11.3. A snapshot keeps stream order because nothing drops segments from
+it while it is read; a writer that opens one and evicts frees its records
+only as each stream's newest copied segment leaves retention, until its
+first rebase. A reader fetches each segment's blob with a read of its
+own in either order, so the order changes where those reads land in the
+file, not how many there are or how many bytes they read. `serialize` returns the same bytes in memory. Both are exactly their log:
 they keep no zeros after it (§10.1).
 
 `ArchiveMut::create_in_memory` is a writer over a growable buffer: no lock,
@@ -2549,7 +2579,7 @@ which §15 case (m) tests:
   in id order with their uuids.
 - **It reads the source in one SQLite read transaction**, so a source that
   an older build's writer is appending to is copied as of one commit.
-- **It writes the rebase layout** (§10.6 step 2) with a new `file_uuid` and
+- **It writes the snapshot layout** (§11.2) with a new `file_uuid` and
   a new `lineage_uuid`, ending in an `Index` and `Closed`, whose `finished`
   is 1 when every source is complete.
 - **It compares before the copy is used.** In the same read transaction it
