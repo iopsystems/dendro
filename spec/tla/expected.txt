@@ -83,3 +83,4 @@ f7_zeros_shape7               NoCorrupt
 # zeros_live: pass, depth 50; 151,576 distinct, 271,718 generated.
 # prezeros_live_nofair (both temporal properties): CloseEnds, 21-state counterexample, depth 22; 29,960 distinct, 48,476 generated.
 # zeros_close_coverage: CloseReopenReadUnreachable, 30-state counterexample, depth 34; 2,119 distinct, 6,361 generated.
+# prezeros_live_nofair: OpsEnd, 13-state counterexample, depth 23; 30,955 distinct, 49,994 generated.
