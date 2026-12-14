@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-09
-updated: 2026-12-12
+updated: 2026-12-14
 ---
 
 # Model checking the v6 writer and reader protocol
@@ -94,7 +94,8 @@ stopped before their state spaces were exhausted.
 | `Durable` | after a crash and reopen, every item added by an acknowledged commit and not killed by one is in the catalog, and no item an acknowledged commit killed is. Items touched by a commit whose sync failed or did not return are exempt (§2.4). |
 | `PunchSafe` | the writer never punches a record that holds an item its catalog holds. |
 | `QuietOpen` | an open or refresh during which the file did not change returns a view. |
-| `ClosedIsLog` | zeros: after a close the file is exactly its log. |
+| `ClosedHasZeroTail` | zeros: after a successful close, the file length is at least the log end and every cell past the log end reads as zero. |
+| `ClosedIsLog` | zeros, with truncate faults disabled: after a close the file is exactly its log. |
 | `OpsEnd`, `CloseEnds` | under `FairSpec`: every reader operation ends, and a close that starts ends closed or failed. |
 
 The rule that the writer never punches a record a reader's view may still
@@ -318,6 +319,42 @@ with other work (load average above 90). None found a violation:
 `prezeros_live_nofair` and `rebase_live_nofair`, which drop fairness, show
 that `run.sh` reports a temporal property violation as a failure, and a
 config with a false `ASSUME` is reported as `error`.
+
+## Close on a full volume (1532d0a)
+
+The model now follows `truncate_tail` and `close_in_place` after 1532d0a:
+truncate and commit-sync; on either failure, punch whole blocks past the
+log end and retry truncate and commit-sync; otherwise zero the allocated
+tail and commit-sync. Failure of the zero write or its sync fails close.
+Successful cleanup releases preallocation (not modelled) and runs the full
+sync before returning closed. Each stage allows reader and crash steps
+between it and the next stage. The failed-append and writer-open cleanup
+fallbacks remain outside this model.
+
+`ClosedHasZeroTail` replaces the unconditional `ClosedIsLog` check. The
+latter is retained with `TruncFail = FALSE` as a precondition: a failed
+truncate sync has already cut the tail. `zeros_close_fullvolume` allows
+failed syncs, truncates and zero writes and two writer reopens. Its
+`ShapeClose` constraint fixes a live commit, Index, `Closed`, and a long
+commit after reopening. Reader operations still interleave freely and can
+read the live item. `Chunk = 2` leaves room for the long failed append and
+its zeros within N = 10; all other bounds retain the generator defaults.
+
+Runs on 2026-12-14, sequentially with four workers. Counts are distinct
+states; older results above describe earlier versions of the model.
+
+| config | result | distinct states | generated states |
+|---|---|---|---|
+| `mut_noclosezero` | `ClosedHasZeroTail`, 27-state counterexample | 339,692 | 764,367 |
+
+The mutation skips the zero write while still running both syncs. The
+27-state trace (`spec/tla/traces/mut-close-zero-tail.txt`) reopens a
+`Closed` record whose append sync failed, writes a 3-cell commit whose
+sync and cleanup truncate fail, and closes using the existing `Closed`
+record. Its truncate fails and the punch cannot run or fails. Skipping
+zeroing then returns closed with nonzero cells at offsets 5, 6 and 7,
+log end 5 and file length 9. The invariant rejects those cells even though
+the final sync succeeds.
 
 ## Findings against the design
 

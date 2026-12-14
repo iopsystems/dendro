@@ -43,6 +43,8 @@ zeros_fullvolume              pass
 zeros_fullvolume_faults       NoCorrupt
 zeros_reopen                  pass
 zeros_close                   pass
+zeros_close_fullvolume        pass
+mut_noclosezero               ClosedHasZeroTail
 mut_nostep6_prezeros          ViewsSound
 mut_nostep6_zeros             ViewsSound
 mut_nopunchheld_fullvolume    NoCorrupt
@@ -66,3 +68,8 @@ prezeros_shape7               pass
 zeros_shape7                  pass
 f7_prezeros_shape7            NoCorrupt
 f7_zeros_shape7               NoCorrupt
+# Close fallback model (1532d0a), 2026-12-14, one TLC run at a time,
+# 4 workers. Counts are distinct states; prior entries above are historical.
+# mut_noclosezero: ClosedHasZeroTail, 27-state trace, 339,692 distinct states
+# (764,367 generated), search depth 27. The skipped zero write leaves the
+# failed 3-cell append beyond Closed; see traces/mut-close-zero-tail.txt.

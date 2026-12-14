@@ -2,10 +2,10 @@
 BASE = dict(Variant='"zeros"', N=10, MaxId=6, Chunk=4, Salts="{1}", DistinctSalts="FALSE",
             Readers="{r1}", Pub="{}", MaxOps=1, MaxCrash=0, MaxOpens=0,
             PowerLoss="FALSE", SyncFail="FALSE", TruncFail="FALSE", ExtendFail="FALSE",
-            Markers="FALSE", MutNoPunchHeld="FALSE", MutNoStep6="FALSE",
+            Markers="FALSE", MutNoPunchHeld="FALSE", MutNoCloseZero="FALSE", MutNoStep6="FALSE",
             MutNoNumberCheck="FALSE", MutNoDamLen="FALSE", FixSecondIndex="FALSE", FixNoIndexError="FALSE",
             FixCapped="FALSE", FixLenRepeat="FALSE", FixLostMarker="FALSE")
-INV = "TypeOK NoCorrupt ViewsSound WriterReopens Durable PunchSafe QuietOpen ClosedIsLog"
+INV = "TypeOK NoCorrupt ViewsSound WriterReopens Durable PunchSafe QuietOpen ClosedHasZeroTail ClosedIsLog"
 T, F = "TRUE", "FALSE"
 CONFIGS = {
     # The branches as they are: each stops at its first counterexample.
@@ -50,6 +50,11 @@ CONFIGS = {
                        FixSecondIndex=T, FixNoIndexError=T, FixLenRepeat=T),
     "zeros_close": dict(MaxCrash=1, MaxOpens=1, Salts="{1, 2}", Markers=T, MaxOps=2,
                       FixSecondIndex=T, FixNoIndexError=T, FixLenRepeat=T),
+    # Close on a full volume, reopen the Closed log, then leave a failed
+    # long append after it. ShapeClose keeps the live item available to reads.
+    "zeros_close_fullvolume": dict(Chunk=2, MaxOpens=2, SyncFail=T, TruncFail=T,
+                                   ExtendFail=T, FixSecondIndex=T, FixNoIndexError=T,
+                                   FixLenRepeat=T),
     # Finding 7 (two attempts in a row find the newest Index punched) needs
     # the log H, I1, a dead record, I, C, I, C, I. A dead record after I1
     # takes two records in the model (a commit adding an item and one
@@ -62,7 +67,7 @@ CONFIGS = {
     "zeros_shape7": dict(N=13, MaxId=9, MaxOps=0, FixSecondIndex=T, FixNoIndexError=T,
                          FixLenRepeat=T),
 }
-CONSTRAINED = {"prezeros_shape7": "Shape7", "zeros_shape7": "Shape7"}
+CONSTRAINED = {"zeros_close_fullvolume": "ShapeClose", "prezeros_shape7": "Shape7", "zeros_shape7": "Shape7"}
 # Finding 4's paths (the length returns to a value a reader read): the
 # configs above without FixLenRepeat.
 F4 = {"f4_prezeros_faults": "prezeros_faults", "f4_zeros_faults": "zeros_faults",
@@ -74,6 +79,7 @@ F7 = {"f7_prezeros_shape7": "prezeros_shape7", "f7_zeros_shape7": "zeros_shape7"
 NOFIX = {"prezeros_crash_markers_nofix": "prezeros_crash_markers",
          "zeros_crash_markers_nofix": "zeros_crash_markers"}
 MUTANTS = {
+    "mut_noclosezero": ("zeros_close_fullvolume", dict(MutNoCloseZero=T)),
     "mut_nostep6_prezeros": ("prezeros_asis", dict(MutNoStep6=T, FixNoIndexError=T)),
     "mut_nostep6_zeros": ("zeros_asis", dict(MutNoStep6=T, FixSecondIndex=T, FixNoIndexError=T)),
     "mut_nopunchheld_fullvolume": ("zeros_fullvolume", dict(MutNoPunchHeld=T)),
@@ -117,7 +123,7 @@ for n, base in F7.items():
 for n, base in NOFIX.items():
     write(n, dict(CONFIGS[base], FixLostMarker=F))
 for n, (base, o) in MUTANTS.items():
-    write(n, dict(CONFIGS[base], **o))
+    write(n, dict(CONFIGS[base], **o), constraint=CONSTRAINED.get(base))
 for n, o in LIVE.items():
     write(n, o, live="FairSpec")
 # A check that run.sh reports a liveness violation: without fairness the

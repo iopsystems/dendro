@@ -3,9 +3,10 @@
 `V6.tla` models the single-file log of `docs/FORMAT-v6.md`: one writer
 process and reader processes sharing one file, with crashes. TLC checks it
 over every interleaving of a small model. The constant `Variant` picks the
-design: `"zeros"` is main at 4fb9615, which keeps zeros after the log
-(`punch_held`, `written_after`, the truncate at close and open, the
-full-volume fallback at open); `"pre-zeros"` is the design before it, at
+design: `"zeros"` starts at 4fb9615, with close updated to 1532d0a, and
+keeps zeros after the log
+(`punch_held`, `written_after`, tail cleanup at close and open, and the
+full-volume fallback at close); `"pre-zeros"` is the design before it, at
 ef65025, which is now superseded code. `Rebase.tla` models the rebase
 (§10.6) and its incremental form.
 
@@ -68,6 +69,8 @@ journal entry has state counts and run times.
 | `zeros_fullvolume_faults` | full volume, failed syncs and truncates | `NoCorrupt` (finding 4 (c)) |
 | `zeros_reopen` | one kill and one reopen, two salts | none found (not exhausted) |
 | `zeros_close` | one kill and one reopen, markers, two operations per reader | none found (not exhausted) |
+| `zeros_close_fullvolume` | failed syncs, truncates and zero writes; two writer reopens; `Chunk = 2`; `ShapeClose` fixes a live commit, Index, `Closed`, then a 3-cell commit that can fail after reopen | pass |
+| `mut_noclosezero` | the close regression with zeroing skipped after the fallback | `ClosedHasZeroTail` |
 | `prezeros_shape7`, `zeros_shape7` | MaxId = 9 (zeros: N = 13), one reader that only opens, the fixes for findings 1, 2 and 4; the state constraint `Shape7` fixes the records' kinds and lengths to finding 7's log | pass |
 | `f7_<base>` | the config `<base>` with `MutNoDamLen`: a restart on a record that does not check names it without reading the length again | `NoCorrupt` (finding 7) |
 | `f4_<base>` | the config `<base>` (named after the prefix) without `FixLenRepeat` | finding 4 |
@@ -144,8 +147,15 @@ readers interleave between them:
 - punch one dead record (§10.2: before the newest durable Index, not in its
   `LiveRecords`), keeping or not its first and last cell (the partial
   blocks at a run's ends, §10.3); zeros: not while `punch_held`;
-- close: Index unless the log ends with one, `Closed`, truncate to the
-  log when the file is longer, full sync (§4.4);
+- close: Index unless the log ends with one, then `Closed` (or reuse a
+  `Closed` record found at writer open). When the file is longer, truncate
+  and commit-sync; on failure in the zeros design, punch whole blocks past
+  the log and retry the truncate and commit sync. If the punch cannot run
+  or fails, or the retry fails, zero the allocated tail and commit-sync.
+  A failed zero write or its sync fails close. Finally release preallocation
+  (abstracted away) and full-sync (§4.4, §10.1). A successful close may
+  leave zeros after the log. Punching can preserve the cells at the tail's
+  boundaries, as in the dead-record punch abstraction;
 - kill: the process stops, the file keeps every write;
 - power loss (PowerLoss): each cell written since the last sync keeps its
   new or its old value, independently, and the length is the new or the
@@ -203,7 +213,8 @@ commit; zeros: a non-zero cell follows it) and the capped open.
 | `Durable` | after a reopen, every item added by an acknowledged commit and not killed by one is in the catalog, and no item an acknowledged commit killed is (items touched by a failed commit are exempt, §2.4) |
 | `PunchSafe` | the writer never punches a record holding an item its catalog holds |
 | `QuietOpen` | an open or refresh during which the file did not change returns a view, not `Evicted`, `Corrupt` or a read error |
-| `ClosedIsLog` | zeros: a closed file is exactly its log |
+| `ClosedHasZeroTail` | zeros: a closed file is at least as long as its log, and every cell from the log end to the file length reads as zero |
+| `ClosedIsLog` | zeros, with `TruncFail = FALSE`: a closed file is exactly its log |
 | `OpsEnd`, `CloseEnds` | under `FairSpec` (`*_live` configs): every reader operation ends, and a close that starts ends closed or failed |
 
 ### What is abstracted away
