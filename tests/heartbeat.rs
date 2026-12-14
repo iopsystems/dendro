@@ -68,25 +68,19 @@ fn beats_reach(heartbeat: impl Fn() -> i64, at_least: i64) -> bool {
 }
 
 /// The shortest wall-clock gap between consecutive heartbeat changes over
-/// `changes` changes, polled at `BEAT / 4` while `between` runs once per poll
-/// (to keep a writer busy). `None` if the count did not move that often
-/// within a generous deadline.
+/// `changes` changes, polled at `BEAT / 4`. `None` if the count did not move
+/// that often within a generous deadline.
 ///
 /// The shortest gap, not every gap: a loaded host can stall the writer and
 /// stretch some gaps, but a writer that beats on schedule has short ones,
 /// and a writer slower than a reader's stopped threshold has none.
-fn shortest_beat_gap(
-    path: &std::path::Path,
-    changes: usize,
-    mut between: impl FnMut(),
-) -> Option<Duration> {
+fn shortest_beat_gap(path: &std::path::Path, changes: usize) -> Option<Duration> {
     let deadline = Instant::now() + BEAT * 100;
     let mut last = (source(path).heartbeat.unwrap(), Instant::now());
     let mut seen_first = false;
     let mut shortest: Option<Duration> = None;
     let mut seen = 0;
     while seen < changes && Instant::now() < deadline {
-        between();
         std::thread::sleep(BEAT / 4);
         let now = (source(path).heartbeat.unwrap(), Instant::now());
         if now.0 != last.0 {
@@ -134,7 +128,7 @@ fn an_idle_writer_beats_and_reads_as_live() {
 
     let first = source(&path);
     assert_eq!(first.heartbeat_interval_ns, Some(BEAT.as_nanos() as i64));
-    let gap = shortest_beat_gap(&path, 5, || {});
+    let gap = shortest_beat_gap(&path, 5);
     assert!(under_stopped_threshold(gap), "shortest gap {gap:?}");
     let mut watch = HeartbeatWatch::new();
     assert_eq!(live_across_a_beat(&path, &mut watch), WriterState::Live);
@@ -339,29 +333,78 @@ fn a_nonpositive_interval_reads_as_unknown() {
     );
 }
 
-/// A writer that receives appends between polls still beats at its interval.
-/// This does not catch a writer that skips a beat only while a message is
-/// queued: the appends here drain faster than a beat comes due.
+/// A writer with another seal queued beats whenever its interval is due.
 #[test]
 fn a_busy_writer_beats() {
+    use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+
+    struct GatedEncoder {
+        entered: SyncSender<()>,
+        proceed: Receiver<()>,
+    }
+
+    impl SegmentEncoder for GatedEncoder {
+        fn encode(&self, _ctx: &EncodeContext<'_>, _rows: &[WalRow]) -> EncodeResult {
+            if self.entered.send(()).is_ok() {
+                let _ = self.proceed.recv();
+            }
+            // Keep the WAL row so each queued seal invokes the gate again.
+            Ok(None)
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("busy.dendro");
-    let mut writer = Writer::create_beating_every(&path, Box::new(Never), BEAT).unwrap();
+    let (entered_tx, entered_rx) = sync_channel(0);
+    let (proceed_tx, proceed_rx) = sync_channel(0);
+    let mut writer = Writer::create_beating_every(
+        &path,
+        Box::new(GatedEncoder {
+            entered: entered_tx,
+            proceed: proceed_rx,
+        }),
+        BEAT,
+    )
+    .unwrap();
+    // Drop the gate endpoints before the writer, even on assertion failure,
+    // so its thread can finish and join without waiting on this test.
+    let (entered, proceed) = (entered_rx, proceed_tx);
     let mut handle = writer.add_source(meta()).unwrap();
-    let mut ts = 10_000i64;
-    let gap = shortest_beat_gap(&path, 5, || {
-        for _ in 0..20 {
-            ts += 1;
-            handle
-                .wal(vec![WalRow {
-                    stream: "s".to_string(),
-                    ts,
-                    wall_offset: 0,
-                    row: vec![0],
-                }])
-                .unwrap();
-        }
-    });
+    handle
+        .wal(vec![WalRow {
+            stream: "s".to_string(),
+            ts: 10_000,
+            wall_offset: 0,
+            row: vec![0],
+        }])
+        .unwrap();
+    handle.seal(vec!["s".to_string()]).unwrap();
+    entered
+        .recv_timeout(BEAT * 1000)
+        .expect("the writer did not reach the encoder");
+
+    let mut before = source(&path).heartbeat.unwrap();
+    for interval in 1..=10 {
+        // The writer checks Instant::elapsed(), not the WAL timestamp.
+        // Sleep at least BEAT while it is inside the encoder, with its next
+        // message already queued. A scheduler stall only makes that next
+        // beat more overdue; there is no upper wall-clock bound to exceed.
+        handle.seal(vec!["s".to_string()]).unwrap();
+        std::thread::sleep(BEAT);
+        proceed.send(()).unwrap();
+        entered
+            .recv_timeout(BEAT * 1000)
+            .expect("the writer did not reach the encoder");
+
+        // Between these gates there is exactly one writer-loop iteration:
+        // idle beats cannot hide a skipped beat while work is queued.
+        let after = source(&path).heartbeat.unwrap();
+        assert!(
+            after > before,
+            "no beat at due interval {interval}: before {before}, after {after}"
+        );
+        before = after;
+    }
+    proceed.send(()).unwrap();
     handle.sync().unwrap();
-    assert!(under_stopped_threshold(gap), "shortest gap {gap:?}");
 }
