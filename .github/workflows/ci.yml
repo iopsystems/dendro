@@ -75,7 +75,7 @@ jobs:
             .
             tools/old-format-helper
       - run: cargo build --release --manifest-path tools/old-format-helper/Cargo.toml
-      - run: cargo test --features test-support --test convert -- --include-ignored
+      - run: cargo test --features test-support --test convert --test convert_cache -- --include-ignored
         env:
           DENDRO_OLD_FORMAT_HELPER: tools/old-format-helper/target/release/old-format-helper
 
