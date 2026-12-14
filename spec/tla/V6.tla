@@ -97,6 +97,14 @@ gVars == <<expect, unsure, refused, durBad, punchBad, crashes, opens>>
 rVars == <<rpc, rop, rsub, rcap, view, A, O, rx, rres, rsave, rseen, rchg, rbad, rops>>
 vars == <<fileVars, rec, nextId, syncedIds, wVars, gVars, rVars>>
 
+(* Safety-check view: without power loss, no enabled action reads the     *)
+(* durable file snapshot. Only TypeOK reads dlen, for this bound check.   *)
+(* Keep that predicate and all other variables, including syncedIds.     *)
+(* When power loss is enabled, retain the complete state.                 *)
+NoPowerView == IF PowerLoss THEN vars
+               ELSE <<cells, len, (dlen \in 0..N), rec, nextId, syncedIds,
+                      wVars, gVars, rVars>>
+
 -----------------------------------------------------------------------------
 (* Frames.  A frame is a record with st \in {"unk", "none", "short", "ok"}. *)
 

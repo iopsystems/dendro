@@ -97,7 +97,7 @@ LIVE = {
                      Pub="{r1}", FixSecondIndex=T, FixNoIndexError=T, FixCapped=T),
 }
 
-def write(name, over, live=None, inv=INV, constraint=None, properties="OpsEnd CloseEnds"):
+def write(name, over, live=None, inv=INV, constraint=None, properties="OpsEnd CloseEnds", view=None):
     c = dict(BASE, **over)
     lines = ["CONSTANTS"] + [f"    {k} = {v}" for k, v in c.items()]
     if live:
@@ -107,11 +107,14 @@ def write(name, over, live=None, inv=INV, constraint=None, properties="OpsEnd Cl
         lines += ["SPECIFICATION Spec", f"INVARIANTS {inv}"]
         if constraint:
             lines += [f"CONSTRAINT {constraint}"]
+        if view:
+            lines += [f"VIEW {view}"]
         lines += ["CHECK_DEADLOCK FALSE", ""]
     open(f"{name}.cfg", "w").write("\n".join(lines))
 
 for n, o in CONFIGS.items():
-    write(n, o, constraint=CONSTRAINED.get(n))
+    write(n, o, constraint=CONSTRAINED.get(n),
+          view="NoPowerView" if n == "zeros_close" else None)
 # Negative reachability check, separate from the invariant regression.
 write("zeros_close_coverage", CONFIGS["zeros_close_fullvolume"],
       inv=INV + " CloseReopenReadUnreachable", constraint="CloseReadCoverage")

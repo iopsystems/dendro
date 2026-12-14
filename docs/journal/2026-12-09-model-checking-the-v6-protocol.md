@@ -362,11 +362,20 @@ states; older results above describe earlier versions of the model.
 | `prezeros_live_nofair` (both temporal properties) | CloseEnds, 21-state counterexample, depth 22 | 29,960 | 48,476 |
 | `zeros_close_coverage` | CloseReopenReadUnreachable, 30-state counterexample, depth 34 | 2,119 | 6,361 |
 | `prezeros_live_nofair` | OpsEnd, 13-state counterexample, depth 23 | 30,955 | 49,994 |
-| `zeros_close` | stopped, no violation found; last sampled depth 24, not exhausted | 7,523,014 | 12,657,451 |
+| `zeros_close` (without `VIEW`) | stopped, no violation found; last sampled depth 24, not exhausted | 7,523,014 | 12,657,451 |
 
-The historical `zeros_close` run was stopped with 2,309,367 states
+The historical `zeros_close` run without `VIEW` was stopped with 2,309,367 states
 queued to move the fault baselines ahead of a full rerun; this is partial
 coverage, not a pass. Its bounds are unchanged.
+
+`zeros_close` now uses `VIEW NoPowerView`, with its original bounds.
+When `PowerLoss = FALSE`, the only action reading `dcells` or `dlen` is
+disabled (`Power`); other actions only replace or preserve them. The only
+invariant using either is `TypeOK`'s `dlen` bound, which the view keeps as
+a predicate. Every other variable, including `syncedIds`, is retained.
+Thus equal views have equal invariant values and equal projected
+successors. If power loss is enabled, the view uses the full state.
+Counts from the earlier raw run and the view must be distinguished.
 
 The 30-state coverage witness (`spec/tla/traces/close-padded-reopen-read.txt`)
 closes with log end 5, file length 6 and a zero at offset 5. The reader

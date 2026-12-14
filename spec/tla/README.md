@@ -68,7 +68,7 @@ journal entry has state counts and run times.
 | `zeros_fullvolume` | full volume: the zero write and the grow fail | pass |
 | `zeros_fullvolume_faults` | full volume, failed syncs and truncates | `NoCorrupt` (finding 4 (c)) |
 | `zeros_reopen` | one kill and one reopen, two salts | none found (not exhausted) |
-| `zeros_close` | one kill and one reopen, markers, two operations per reader | none found (not exhausted) |
+| `zeros_close` | one kill and one reopen, markers, two operations per reader; `NoPowerView` omits unread durable snapshots | none found (not exhausted) |
 | `zeros_close_fullvolume` | failed syncs, truncates and zero writes; one writer reopen; `Chunk = 2`; `ShapeClose` fixes a live commit, Index, `Closed`, then a 3-cell commit that can fail after reopen | pass |
 | `zeros_close_coverage` | the close regression restricted to a successful padded close before any reader starts; a negative reachability assertion for reading the padded log and reopening it | `CloseReopenReadUnreachable` (coverage witness) |
 | `mut_noclosezero` | the close regression with zeroing skipped after the fallback | `ClosedHasZeroTail` |
@@ -85,6 +85,15 @@ journal entry has state counts and run times.
 | `rebase_live` | `rebase` under `FairSpec`, checking `Finishes` | pass |
 | `rebase_live_nofair` | `rebase_live` under `Spec`, without fairness | `Finishes`: shows the property can fail |
 | `rebase_mut_nodrop`, `rebase_mut_keyonly` | a step keeps stale copies; a step compares by seq only | `NeverAbandoned` |
+
+`zeros_close` uses TLC's `VIEW NoPowerView` to merge states that differ
+only in `dcells` and `dlen` when `PowerLoss = FALSE`. No enabled action
+reads those snapshots; the only invariant that reads either is `TypeOK`,
+whose `dlen` bound predicate is kept in the view. All other variables,
+including `syncedIds`, stay in it, so every checked invariant has the same
+value and every successor has the same projected behavior. With power
+loss enabled the view retains the complete state. The config's bounds
+are unchanged; its earlier raw state counts are labelled without `VIEW`.
 
 Check the close fallback and its two witnesses sequentially with:
 
