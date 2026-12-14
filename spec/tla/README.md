@@ -95,6 +95,9 @@ including `syncedIds`, stay in it, so every checked invariant has the same
 value and every successor has the same projected behavior. With power
 loss enabled the view retains the complete state. Their bounds
 are unchanged; earlier counts describe raw states unless labelled with `VIEW`.
+These views apply only to invariant checks; the liveness configs keep the
+full state. See [Specifying Systems, §14.3.3](https://lamport.azurewebsites.net/tla/xmxx01-06-27.pdf#page=250)
+for TLC's distinction between safety and temporal checking with views.
 
 Check the close fallback and its two witnesses sequentially with:
 

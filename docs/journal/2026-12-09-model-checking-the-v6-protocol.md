@@ -379,6 +379,7 @@ a predicate. Every other variable, including `syncedIds`, is retained.
 Thus equal views have equal invariant values and equal projected
 successors. If power loss is enabled, the view uses the full state.
 Counts from the earlier raw run and the view must be distinguished.
+Only invariant checks use the view; the liveness configs keep the full state.
 
 The 30-state coverage witness (`spec/tla/traces/close-padded-reopen-read.txt`)
 closes with log end 5, file length 6 and a zero at offset 5. The reader
