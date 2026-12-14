@@ -368,7 +368,9 @@ The historical `zeros_close` run without `VIEW` was stopped with 2,309,367 state
 queued to move the fault baselines ahead of a full rerun; this is partial
 coverage, not a pass. Its bounds are unchanged.
 
-`zeros_close` now uses `VIEW NoPowerView`, with its original bounds.
+`zeros_close`, `zeros_fullvolume_faults` and `prezeros_faults` now use
+`VIEW NoPowerView`, with their original bounds. The already-running
+`zeros_faults` check keeps its raw state comparison.
 When `PowerLoss = FALSE`, `Power` is disabled. Other actions only replace
 or preserve `dcells` and `dlen`, never use them to compute another
 next-state field. The only

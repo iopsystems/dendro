@@ -114,7 +114,7 @@ def write(name, over, live=None, inv=INV, constraint=None, properties="OpsEnd Cl
 
 for n, o in CONFIGS.items():
     write(n, o, constraint=CONSTRAINED.get(n),
-          view="NoPowerView" if n == "zeros_close" else None)
+          view="NoPowerView" if n in {"zeros_close", "zeros_fullvolume_faults", "prezeros_faults"} else None)
 # Negative reachability check, separate from the invariant regression.
 write("zeros_close_coverage", CONFIGS["zeros_close_fullvolume"],
       inv=INV + " CloseReopenReadUnreachable", constraint="CloseReadCoverage")

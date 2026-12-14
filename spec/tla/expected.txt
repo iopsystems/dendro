@@ -89,6 +89,6 @@ f7_zeros_shape7               NoCorrupt
 # zeros_fullvolume: pass, depth 66; 25,224,718 distinct, 49,218,325 generated.
 # zeros_close (without VIEW): stopped without a violation, NOT exhausted; last sampled depth 24,
 # 7,523,014 distinct, 12,657,451 generated, 2,309,367 queued.
-# zeros_close now uses NoPowerView: with PowerLoss=FALSE, omit unread
+# zeros_close, zeros_fullvolume_faults and prezeros_faults use NoPowerView: with PowerLoss=FALSE, omit unread
 # dcells/dlen snapshots but keep TypeOK's dlen bound and all other variables.
 # Bounds and invariant values are unchanged; view counts differ from raw counts.
