@@ -230,67 +230,84 @@ The machine was a Mac on APFS with 4,096-byte blocks. Before is ee26c30, with
 After is this entry's final build (8 MiB floor, records holding only
 rows), with [measure.patch](2026-12-14-hindsight-carry/measure.patch),
 which also prints the records holding only rows.
-These are byte counts. The replay writes the same records each run:
-appended totals of repeated runs agree within 1 KB per hour. Allocated
-bytes on APFS do not: four runs of each build at 15 minutes gave
-allocated means of 52.39 to 54.07 MB before and 42.85 to 45.08 MB after.
-The tables give one run each; at 4 hours there is one run per build, so
-the allocated difference there (6%) has no measured spread.
+These are byte counts. The replay writes nearly the same records each
+run: appended totals of three of four runs per build agree within 1 KB
+per hour, and the fourth before run appended 581,228,192 B/h against
+584,202,720. Allocated bytes on APFS vary more: four runs of each build
+at 15 minutes gave allocated means of 52.95 to 54.61 MB before and 43.60
+to 45.08 MB after. The tables give one run each; at 4 hours there is one
+run per build, so the allocated difference there (6%) has no measured
+spread.
 
 Each tick is one second of row time; a tick commit is about 108,000 bytes.
 The 15-minute run is 1,800 ticks, sampled every 60 ticks in the last 900.
 The 4-hour run is 57,600 ticks, sampled every 300 ticks in the last 28,800
-(8 hours of row time). Its rebases ran at about ticks 32,100 and 46,800
-before the change, so the measured half covers more than one full cycle
-after the first rebase. Values are means over the samples, maximum in
+(8 hours of row time). In both builds the measured half has rebases at
+about ticks 32,000 and 46,500, so it covers one full cycle after the
+first rebase and part of the next. Values are means over the samples, maximum in
 brackets. Appended bytes are per hour of row time.
 
 - allocated: `st_blocks` x 512, from `space_stats`;
 - apparent: `st_size`;
 - live: §10.7's `live_bytes`, split into segment blob bytes, live row
   bytes, the records holding a live row, and the rest (header, index,
-  the other bytes of records holding segments);
+  the other bytes of records holding segments); for the after build also
+  the records holding only rows, which the trigger counts;
 - appended: each record's length, by kind, with carry commits and a
-  rebase's copy apart.
+  rebase's copy apart. The patches tag a record by the writer's `carrying`
+  flag, so an `Index` written inside a carry's commit counts as a carry.
 
 ### 15-minute retention
 
 | | Before | After |
 | --- | ---: | ---: |
-| allocated | 54,070,477 [67,129,344] | 45,078,391 [61,284,352] |
-| allocated, mean of four runs | 52,955,816 (52,394,940 to 54,070,477) | 44,103,816 (42,849,621 to 45,078,391) |
-| apparent | 195,183,329 [268,442,200] | 306,467,428 [419,432,104] |
+| allocated | 52,952,269 [65,486,848] | 43,606,289 [58,650,624] |
+| allocated, mean of four runs | 53,646,131 (52,952,269 to 54,605,141) | 43,973,905 (43,604,378 to 45,075,388) |
+| apparent | 195,182,241 [268,441,112] | 306,465,812 [419,430,488] |
 | live | 40,276,141 [43,781,888] | 32,655,498 [42,065,344] |
 | live: segments | 8,858,730 | 8,858,730 |
 | live: rows | 16,774,172 | 16,774,172 |
 | live: records holding a live row | 30,285,247 [33,177,336] | 22,663,802 [31,459,680] |
+| live: records holding only rows | | 22,663,802 [31,459,680] |
 | live: rest | 1,132,164 | 1,132,965 |
-| appended: tick and seal commits | 432,332,864 | 432,376,192 |
+| appended: tick and seal commits | 432,332,864 | 432,377,408 |
 | appended: carries | 0 | 308,637,760 |
 | appended: indexes | 151,869,856 | 125,173,376 |
-| appended: total | 584,202,720 | 866,187,328 |
+| appended: total | 584,202,720 | 866,188,544 |
+
+Allocated bytes fall 18% on the four-run means, and bytes appended rise
+48%.
 
 ### 4-hour retention
 
 | | Before | After |
 | --- | ---: | ---: |
-| allocated | 260,897,408 [337,092,608] | 245,554,347 [321,458,176] |
-| apparent | 1,395,575,085 [2,634,037,872] | 1,957,960,483 [3,749,717,056] |
-| live | 240,812,311 [304,714,832] | 227,220,497 [291,911,392] |
+| allocated | 261,044,864 [335,814,656] | 246,224,939 [324,558,848] |
+| apparent | 1,395,749,545 [2,634,036,032] | 1,931,834,820 [3,724,550,072] |
+| live | 240,749,062 [304,631,152] | 226,873,402 [291,827,464] |
 | live: segments | 130,707,933 | 130,707,933 |
 | live: rows | 12,717,743 | 12,717,743 |
-| live: records holding a live row | 33,280,867 [38,612,568] | 18,787,920 [19,166,104] |
-| live: rest | 76,823,511 [140,847,023] | 77,724,644 [142,132,416] |
-| appended: tick and seal commits | 432,257,998 | 432,302,591 |
-| appended: carries | 1,398,833 | 324,615,783 |
-| appended: indexes | 177,076,990 | 162,550,050 |
-| appended: a rebase's copy | 34,621,223 | 36,315,233 |
-| appended: total | 645,355,064 | 955,783,677 |
-| rebases in the run (ticks they ran in the measured half) | 3 (about 32,100 and 46,800) | 4 (about 29,100, 31,800 and 46,200) |
+| live: records holding a live row | 33,280,871 [38,612,984] | 19,908,400 [69,013,696] |
+| live: records holding only rows | | 18,499,679 [19,166,104] |
+| live: rest | 76,760,258 [140,763,343] | 76,257,069 [142,137,456] |
+| appended: tick and seal commits | 432,258,644 | 432,302,239 |
+| appended: carries | 1,385,199 | 317,743,548 |
+| appended: indexes | 177,077,169 | 162,818,292 |
+| appended: a rebase's copy | 34,621,223 | 36,318,638 |
+| appended: total | 645,342,255 | 949,182,737 |
+| rebases in the run | 3 | 4 |
 
-Before the change, the measured half holds one full rebase cycle (32,100 to
-46,800) and part of the next. After it, the extra appends make apparent
-size grow faster, and one more rebase ran over the whole run.
+Allocated bytes fall 6% and bytes appended rise 47%. The extra appends
+make apparent size grow faster, and one more rebase ran over the whole
+run, before the measured half.
+
+The after build's maximum of 69 MB in records holding a live row follows
+each rebase. The rebase's copy writes the live rows in one commit with
+the live segments (about 67 MB), and the trigger does not count that
+commit, since carrying its rows would not free it. The rows in it are
+sealed or carried within about 300 ticks, and the commit stays live until
+its segments are dropped. The mean (19.9 MB) is within 1.4 MB of the
+records holding only rows.
 
 ## What this does not show
 
@@ -313,20 +330,24 @@ size grow faster, and one more rebase ran over the whole run.
   rows in a commit of about 67 MB that also holds segments, which is above
   the old 64 MiB floor, and the first commit after the rename carries the
   rows out of it (trace lines `MEASURE_RECORD 2 5635384 1` after the
-  rebase's `MEASURE_RECORD 5 80 0`).
+  rebase's `MEASURE_RECORD 5 80 0`). That carry freed nothing, since the
+  commit's segments keep it live. The after build does not count that
+  commit and does not make this carry.
 
 ## Reproducing
 
 From [the probe](2026-12-14-hindsight-carry/probe), with `MEASURE_DIR` an
-external directory holding `input/src.dendro`, for each of the two library
-commits:
+external directory holding `input/src.dendro`, for each library build:
+ee26c30 with `patch=measure-before.patch` and `build=before`, and the
+final build with `patch=measure.patch` and `build=after`. ee26c30 does not
+hold the probe; copy the probe directory into its tree at the same path.
 
 ```sh
-git apply docs/journal/2026-12-14-hindsight-carry/measure.patch
+git apply "docs/journal/2026-12-14-hindsight-carry/$patch"
 (cd docs/journal/2026-12-14-hindsight-carry/probe &&
     cargo build --release --bin replay_carry)
 cp "$CARGO_TARGET_DIR/release/replay_carry" "$MEASURE_DIR/replay_carry-$build"
-git apply -R docs/journal/2026-12-14-hindsight-carry/measure.patch
+git apply -R "docs/journal/2026-12-14-hindsight-carry/$patch"
 ```
 
 Then, for `build` in `before` and `after`:
@@ -346,25 +367,35 @@ docs/journal/2026-12-14-hindsight-carry/analyze.sh "$MEASURE_DIR/$build-4h.trace
 
 The second argument of `analyze.sh` is the measured half's hours of row
 time. The factor sweep rebuilt the after library with
-`CARRY_FACTOR_HALVES` set to 3, 4 and 5 in `src/archive/v6/space.rs`.
+`CARRY_FACTOR_HALVES` set to 3, 4 and 5 in `src/archive/v6/space.rs`, and
+the floor check rebuilt it with `CARRY_FLOOR` at 1, 4 and 8 MiB.
 
 ## Verification
 
-`tests/space.rs`, `a_hindsight_buffer_carries_rows_from_mostly_dead_tick_records`:
-20 streams of 2 KiB rows, each sealed every 50 ticks at staggered phases,
-200 ticks of retention, 600 ticks. After each tick, the records holding
-live rows must be at most max(1 MiB, 1.5 x the carried bytes) plus 64 KiB,
-and the other live bytes under 256 KiB. Every stream's live rows are
-checked against the replay's own model, and again after reopening, and
-`verify` at full depth is sound.
+All in `tests/space.rs`.
 
-It fails:
+`a_hindsight_buffer_carries_rows_from_mostly_dead_tick_records`: 20
+streams of 16 KiB rows (large enough that the tick records pass the 8 MiB
+floor), each sealed every 50 ticks at staggered phases, 200 ticks of
+retention, 600 ticks. After each tick, the records holding only live rows
+must be at most max(8 MiB, 1.5 x the carried bytes) plus 336 KiB (one tick
+commit), and the other live bytes under 256 KiB. Every stream's live rows
+are checked against the test's own model, and again after reopening, and
+`verify` at full depth is sound. It fails on main's `space.rs` and
+`writer.rs`, and with the floor at 64 MiB: at tick 51, 15,767,040 bytes of
+records for 7,879,680 bytes to carry.
 
-- on ee26c30 (`space.rs` and `writer.rs` of main): at tick 51, 2,004,480
-  bytes of records for 998,400 bytes to carry;
-- with the floor at 64 MiB, and with the factor at 4x: the same;
-- with the `Streams.carry` pin restored: at tick 51, 1,034,448 live bytes
-  besides the tick records.
+`a_stream_that_never_seals_does_not_keep_every_tick_alive`: a 16-byte
+never-sealed stream beside a 64 KiB stream sealed every 10 ticks, 3,200
+ticks. After each tick the records holding only rows must be within the
+same bound plus one tick commit, and allocated bytes must stay under 40
+MiB. It fails on main and with the floor at 64 MiB, at tick 129 (8,475,864
+bytes of records for 596,354 to carry); with that check disabled, the
+allocated bound alone fails at 84,410,368 bytes.
 
-`a_stream_that_never_seals_does_not_keep_every_tick_alive` and
-`streams_that_all_seal_need_no_carry` pass.
+`rows_in_records_that_also_hold_a_segment_are_not_carried`: see "Records
+that hold other content". It passes on main, whose floor never fires.
+
+`streams_that_all_seal_need_no_carry` passes. With the `Streams.carry` pin
+restored, the hindsight test fails at tick 51 with 6,770,032 live bytes
+besides the tick records.
