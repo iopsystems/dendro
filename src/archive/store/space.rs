@@ -304,11 +304,11 @@ impl ArchiveMut {
             LogWriter::create_rebase(&path, &header, faults.clone()).inspect_err(|_| {
                 faults.rebase_ended();
             })?;
-        nw.set_deadline(deadline);
-        let written = dense::copy(&self.db, &mut nw).and_then(|()| {
-            nw.set_deadline(None);
-            nw.finish_rebase(&path, closing, Some(&held))
-        });
+        let written =
+            dense::copy(&self.db, &mut nw, dense::Layout::Retention, deadline).and_then(|()| {
+                nw.set_deadline(None);
+                nw.finish_rebase(&path, closing, Some(&held))
+            });
         let renamed = nw.path() == path;
         if !renamed {
             // Not yet renamed: the archive is as it was. A crash fault
