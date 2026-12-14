@@ -1668,7 +1668,7 @@ after its rows are carried, so carrying them would only append bytes. Such
 a record is counted once the other content dies, if it still holds a live
 row.
 
-When the bytes of the records holding only live rows exceed 1 MiB and
+When the bytes of the records holding only live rows exceed 8 MiB and
 exceed 1.5 × what a carry of every live row would write, the writer appends
 a `Commit` of `CarryRows`: for each stream with a live row in the oldest of
 those records, its live rows up to its newest. That record and the others
@@ -1680,15 +1680,21 @@ operation's code and length, `source_id`, `stream_id`, `through_ts` and
 `count`), as §3.2 encodes them.
 
 - Once a commit's carries finish, the records holding only live rows total
-  at most max(1 MiB, 1.5 × the estimate above), plus that commit. A commit
+  at most max(8 MiB, 1.5 × the estimate above), plus that commit. A commit
   that stops at 64 carries leaves the rest to later commits.
 - A carry of every live row writes the counted bytes plus one record's
   framing, so the records it writes are under the bound and do not by
-  themselves make the next carry due. The 1 MiB floor covers that framing
-  and keeps an archive with little in its tick records from carrying.
+  themselves make the next carry due. The floor covers that framing and
+  keeps an archive with less than 8 MiB in such records from carrying.
 - Each carry rewrites live rows, so a buffer that carries appends more
-  bytes. The journal entry `2026-12-14-hindsight-carry.md` measures the
-  trade in a replayed hindsight buffer.
+  bytes. In a test buffer of 20 streams of 2 KiB rows, each sealed every
+  50 ticks, carries at a 1 MiB floor cut those records by 26% (0.5 MB) and
+  raised bytes appended by 75%; the 8 MiB floor leaves such a buffer
+  alone, and gives up at most a few MB in a larger one. The journal entry
+  `2026-12-14-hindsight-carry.md` measures the trade in a replayed
+  hindsight buffer (+48% appended for 17% fewer allocated bytes) and
+  beside a stream that is never sealed, where the carries rewrite every
+  row of that stream each time the records grow by half the estimate.
 
 A carry's record is live while it holds a live row, like any record.
 `Streams.carry` names it, but open uses that offset and the `through_ts`

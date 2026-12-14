@@ -1784,7 +1784,7 @@ impl LogWriter {
     }
 
     /// §10.4: while the records holding live rows and nothing else total
-    /// more than 1 MiB and more than 1.5 × what a carry of every live row
+    /// more than 8 MiB and more than 1.5 × what a carry of every live row
     /// would write, and the oldest of them is older than this call's first
     /// carry, append a `Commit` of `CarryRows` restating the live rows of
     /// every stream with a row in the oldest of those records, so it and the
@@ -1978,7 +1978,7 @@ impl LogWriter {
     }
 
     /// Set the floor of §10.4's carry test, so a test can make a carry
-    /// due without 1 MiB of rows.
+    /// due without 8 MiB of rows.
     #[cfg(test)]
     pub(crate) fn set_carry_floor(&mut self, floor: u64) {
         self.carry_floor = floor;

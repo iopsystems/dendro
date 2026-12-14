@@ -148,10 +148,10 @@ fn records_listed_by_an_index_are_punched_after_the_next_one() {
 
 /// §10.4: a stream that never seals, beside one that seals every ten
 /// ticks, would keep every tick record alive. The writer carries the live
-/// rows forward once the records holding only live rows pass 1 MiB and 1.5
+/// rows forward once the records holding only live rows pass 8 MiB and 1.5
 /// times what a carry of every live row writes. After every tick those
 /// records are within that bound plus one tick commit, allocated bytes stay
-/// under 32 MiB while about 200 MiB are written, and every row of both
+/// under 40 MiB while about 200 MiB are written, and every row of both
 /// streams still reads.
 #[test]
 fn a_stream_that_never_seals_does_not_keep_every_tick_alive() {
@@ -182,7 +182,7 @@ fn a_stream_that_never_seals_does_not_keep_every_tick_alive() {
         let carried = ts as u64 * (16 + PER_ROW)
             + sealed * (ROW as u64 + PER_ROW)
             + PER_STREAM * if sealed > 0 { 2 } else { 1 };
-        let bound = (1u64 << 20).max(carried * 3 / 2) + (ROW as u64 + (4 << 10));
+        let bound = (8u64 << 20).max(carried * 3 / 2) + (ROW as u64 + (4 << 10));
         let st = db.space_stats().unwrap();
         assert!(
             st.wal_record_bytes <= bound,
@@ -192,11 +192,11 @@ fn a_stream_that_never_seals_does_not_keep_every_tick_alive() {
     }
     let written = db.archive_bytes().unwrap();
     assert!(written > 200 << 20, "{written} bytes written");
-    // About 1 MiB of tick records, the 16 MiB preallocation chunk (§10.1),
+    // Up to 8 MiB of tick records, the 16 MiB preallocation chunk (§10.1),
     // up to 4 MiB awaiting an index (§4.3), and dead runs under 1 MiB not
     // yet punched (§10.3).
     assert!(
-        peak < 32 << 20,
+        peak < 40 << 20,
         "allocated peaked at {peak} while {written} bytes were written"
     );
     let never: Vec<i64> = db
@@ -248,7 +248,8 @@ fn streams_that_all_seal_need_no_carry() {
 #[test]
 fn a_hindsight_buffer_carries_rows_from_mostly_dead_tick_records() {
     const STREAMS: i64 = 20;
-    const ROW: usize = 2 << 10;
+    // Large enough that the tick records pass §10.4's 8 MiB floor.
+    const ROW: usize = 16 << 10;
     const SEAL_EVERY: i64 = 50;
     const WINDOW: i64 = 200;
     const TICKS: i64 = 600;
@@ -296,8 +297,8 @@ fn a_hindsight_buffer_carries_rows_from_mostly_dead_tick_records() {
             rest < 256 << 10,
             "at tick {ts}, {rest} live bytes besides tick records"
         );
-        // A tick record is a little over 20 rows of 2 KiB.
-        let bound = (1u64 << 20).max(carried * 3 / 2) + (64 << 10);
+        // A tick record is a little over 20 rows of 16 KiB.
+        let bound = (8u64 << 20).max(carried * 3 / 2) + (336 << 10);
         assert!(
             records <= bound,
             "at tick {ts}, {records} bytes of tick records hold {live_rows} live rows \
