@@ -99,17 +99,18 @@ is 1.1 MB. Seal commits hold 0.33 MB.
 On the carry build the `Streams.carry` pin is gone, and the copy is 76.4 MB
 of the 77.7 MB (98%). Its copies were larger (a third commit of 9.3 MB
 where main's was 2.5 to 3.1 MB) and it ran four rebases instead of three,
-so the copy's part grew by about what the pin's removal took away. This is
-why the hindsight-carry entry saw the same rest in both builds.
+so the copy's part grew by 6.5 MB where the pin's removal took away 5.5 MB.
+That is why the hindsight-carry entry saw about the same rest in both
+builds. I have not looked into why that build's copies are larger.
 
 At 15 minutes no rebase runs. The rest is the newest index (66%) and seal
 commits whose only live segments are `/occupants` segments (31%).
 
 ## The first candidate: seal commits
 
-The first candidate was that seal commits holding several streams' segments stay
-live until the last of them is dropped, and that `/occupants` segments,
-evicted 300 seconds later, keep them live longer. The dump shows that this
+The first candidate was that seal commits holding several streams'
+segments stay live until the last of them is dropped, and that
+`/occupants` segments, evicted 300 seconds later, keep them live longer. The dump shows that this
 happens, but it accounts for little at 4 hours. A typical seal commit is
 108,472 bytes with 8 segments of 8 streams, one of them an `/occupants`
 segment. While its segments are live, 660 bytes of it are not segment
@@ -152,8 +153,9 @@ about 14,998 ticks old, a segment whose `first_ts` is before the cutoff and
 whose `last_ts` is not. It loses 52 segments, about 2.65 MB, every 600
 ticks.
 
-The same record in the second rebase's file, at the sample where the rest
-was largest (tick 31,200, rest 140,847,023 bytes):
+The five records holding the most of the rest at the sample where the rest
+was largest (tick 31,200, rest 140,847,023 bytes, in the file the first
+rebase wrote):
 
 | Offset | Length | Class | Live segments | Streams | `/occupants` segments | Rest | Age of oldest / newest segment |
 | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
@@ -196,10 +198,11 @@ copy's rest above.
 The order of §10.6 step 2 is not needed for a correct archive (FORMAT-v6
 §10.6 says so). If the copy writes segments in order of `last_ts` across
 all streams, each commit holds segments that leave retention at about the
-same time, and the commit dies with its last one. The batch size bounds
-what is left: only the oldest copy commit is part dead at any time, so the
-copy's rest stays below one commit's bytes. 64 MiB is half this replay's
-segments, so the batch has to be smaller.
+same time, and the commit dies with its last one. Commits then die in the
+order they were written, and at any time only the commit whose segments
+straddle the cutoff is part dead, plus any commit kept by `/occupants`
+segments in the 300 ticks after it. The batch size bounds what is left.
+64 MiB is half this replay's segments, so the batch has to be smaller.
 
 [time-ordered-copy.patch](2026-12-14-hindsight-rest/time-ordered-copy.patch)
 is a measurement aid, not the change. It commits the rows before the
@@ -243,9 +246,10 @@ times instead of 3, and a slow copy is more likely to be abandoned before
 it finishes. This machine's timing is not evidence of how often that
 happens on a real host.
 
-It is a small change in `dense::copy` (about 30 lines) and a rewording of
-§10.6 step 2 ("each stream's in `seq` order and streams contiguous"). Points
-for whoever files it:
+The fix is small and can be filed as it stands: about 30 lines in
+`dense::copy` and a rewording of §10.6 step 2 ("each stream's in `seq`
+order and streams contiguous"), plus a test that a rebased rolling buffer's
+copy commits die as retention passes them. Points for whoever takes it:
 
 - The copy's rows then sit in their own commit below the 64 MiB carry floor,
   so no carry runs after the rebase. With the `Streams.carry` pin gone (the
@@ -294,8 +298,9 @@ removed by the hindsight-carry change.
 - The fix was measured in the local replay only, one run, on APFS. The
   SystemsLab buffers would show its effect on ext4 and xfs.
 - The replay seals every stream every 300 ticks. A buffer whose streams seal
-  at very different rates would fill copy commits differently; the bound of
-  one commit's bytes holds whatever the rates.
+  at very different rates fills copy commits differently. The bound (the
+  commit straddling the cutoff, plus `/occupants` stragglers) does not
+  depend on the rates, since it follows from the order of `last_ts`.
 - The fix was measured on main only, not together with the hindsight-carry
   change.
 
