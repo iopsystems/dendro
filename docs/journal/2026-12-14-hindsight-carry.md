@@ -65,7 +65,7 @@ keeps.
 
 ## The condition
 
-Carry when the records holding a live row exceed 1 MiB and exceed 1.5 x
+Carry when the records holding only live rows exceed 8 MiB and exceed 1.5 x
 what a carry of every live row writes: the rows' bytes, plus 32 bytes per
 row (`ts`, `wall_offset`, the 16-byte blob reference) and 25 bytes per
 stream with a live row (the operation's code and length, `source_id`,
@@ -76,7 +76,8 @@ stream with a live row (the operation's code and length, `source_id`,
   a record of 48 bytes per 16 bytes of row and make the next carry due at
   once.
 - The floor covers the framing of each record, which neither count
-  includes.
+  includes, and keeps a buffer with a few MB of such records from carrying
+  (see "The floor").
 - The loop stops when the condition no longer holds, when the oldest
   record holding a live row is one this check wrote (every live row has
   then been carried), or after 64 carries in one commit.
@@ -89,13 +90,112 @@ Two versions before this one were wrong:
   hold, so the total falls only after several carries. The new
   `tests/space.rs` test failed on that version (at tick 63, 1,538,592
   bytes of records for 977,600 bytes to carry).
-- 90d988d counted 32 bytes per row and nothing per stream. A review found
-  that many streams each holding one row under about 18 bytes make every
-  carry's record exceed the bound, so each commit ran 64 carries. The unit
-  test `a_carry_of_single_small_rows_does_not_repeat` (300 streams of one
-  1-byte row) reproduces it: one small commit appended 567,760 bytes on
-  90d988d. With the stop at this check's own carries and no per-stream
-  bytes, it appended 17,944 bytes; with both, it passes.
+- The first build of the 1.5x condition counted 32 bytes per row and
+  nothing per stream. A review found that many streams each holding one
+  row under about 18 bytes make every carry's record exceed the bound, so
+  each commit ran 64 carries. The unit test
+  `a_carry_of_single_small_rows_does_not_repeat` (300 streams of one 1-byte
+  row) reproduces it: one small commit appended 567,760 bytes on that
+  build. With the stop at this check's own carries and no per-stream bytes,
+  it appended 17,944 bytes; with both, it passes.
+- The second build counted every record holding a live row, including
+  records that also hold a segment or a document. Carrying such a
+  record's rows does not free it, so the carries only appended bytes. See
+  the next section.
+
+## Records that hold other content
+
+A review built a workload where each tick is one transaction holding a
+64 KiB row of stream `s`, sealed every 50 ticks, and a 512 KiB segment of
+stream `t`; 400 ticks, 100 ticks of retention. Every record holding a live
+row of `s` also holds a segment of `t` that retention keeps for 100 ticks.
+ee26c30 appended 236,155,832 bytes with a peak of 59.6 MB live; the second
+build, with a 1 MiB floor, appended 522,899,048 bytes (2.22x) and peaked at
+62.6 MB live.
+
+The trigger now counts only records that hold live rows and nothing else
+(`Rec::rows_only` in `src/archive/v6/space.rs`), the set `space_stats`
+already reported as `wal_record_bytes`. The set is kept as a record's row
+and other pins change, so a record joins it when its segment is dropped.
+Each carry starts from the oldest record in that set. A carried stream's
+rows in records that also hold other content are rewritten too; those
+records stay live until their other content dies.
+
+`tests/space.rs`, `rows_in_records_that_also_hold_a_segment_are_not_carried`,
+is that workload. It requires the log to be under 1.05 x the tick commits'
+bytes. With the second build's `space.rs` it appended 496,633,576 bytes at
+a 1 MiB floor and 279,711,064 at 8 MiB, against a bound of 247,726,080; it
+passes now.
+
+In the hindsight replay, rows and seals are separate commits, so the two
+counts are equal (the after build's `MEASURE_SPACE` lines give the same
+`row_records` and `rows_only`), and the 15-minute replay appends the same
+bytes as the second build: 866,188,544 B/h against 866,187,328.
+
+## The floor
+
+The review measured the second build, with a 1 MiB floor, against
+ee26c30 on small buffers: a hindsight-shaped buffer of 20 streams of
+2 KiB rows appended 75% more, 40 streams of variable row sizes 85% more,
+500 tiny streams beside one 32 KiB stream 16% more, and a never-sealed
+stream beside a 64 KiB stream sealed every tick 155% more. In the first
+of those, carries saved about 0.5 MB.
+
+A sweep of the floor, with the shape of the hindsight test in
+`tests/space.rs` (20 streams, each sealed every 50 ticks at staggered
+phases, 200 ticks of retention, 600 ticks), means over the last 300 ticks
+and bytes appended in them:
+
+| Row | Floor | Live mean | Records holding only rows, mean | Appended |
+| --- | --- | ---: | ---: | ---: |
+| 2 KiB | no carry | 2,030,989 | 2,012,832 | 12,610,680 |
+| 2 KiB | 1 MiB | 1,508,482 | 1,490,131 | 22,109,304 |
+| 2 KiB | 4 or 8 MiB | 2,030,989 | 2,012,832 | 12,610,680 |
+| 8 KiB | no carry | 7,953,805 | 7,935,648 | 49,526,160 |
+| 8 KiB | 1 or 4 MiB | 5,896,533 | 5,878,176 | 87,015,840 |
+| 8 KiB | 8 MiB | 7,953,805 | 7,935,648 | 49,526,160 |
+| 16 KiB | no carry | 15,850,889 | 15,832,736 | 98,736,000 |
+| 16 KiB | 1, 4 or 8 MiB | 11,747,259 | 11,728,902 | 173,551,200 |
+| 32 KiB | no carry | 31,645,069 | 31,626,912 | 197,168,800 |
+| 32 KiB | 1, 4 or 8 MiB | 23,448,715 | 23,430,355 | 346,588,800 |
+
+In this shape a carry cuts the records by about 26% and raises bytes
+appended by about 75%, at every size. The floor sets the largest buffer
+that keeps its records instead. The replayed hindsight buffer's records
+are 20 to 30 MB at 15 minutes; its replay gave the same appended bytes
+(866,188,544 B/h) and the same live means at floors of 1, 4 and 8 MiB. The
+floor is now 8 MiB: a buffer below it holds at most 8 MiB of such records,
+of which a carry would save about a quarter.
+
+## A stream that is never sealed
+
+Beside streams sealed every tick, a never-sealed stream's rows keep every
+tick record live, and they never die. Once 1.5 x the estimate passes the
+floor, each carry rewrites all of that stream's rows, and the next carry
+is due when the records have grown by half the estimate. Carries then
+write about twice what the tick records add. A test with a 64 KiB stream
+sealed every tick and a never-sealed stream, 3,200 ticks, bytes appended
+and live bytes over the last 1,600 ticks:
+
+| Never-sealed row | Floor | Appended | Live mean |
+| --- | --- | ---: | ---: |
+| 16 B | no carry | 212,420,624 | 158,216,484 |
+| 16 B | 1 MiB | 231,841,728 | 1,045,481 |
+| 16 B | 8 MiB | 215,485,848 | 4,742,749 |
+| 1 KiB | no carry | 215,625,944 | 160,636,194 |
+| 1 KiB | 1 MiB | 569,931,496 | 3,636,313 |
+| 1 KiB | 8 MiB | 277,700,288 | 5,891,471 |
+| 4 KiB | no carry | 225,603,672 | 168,010,952 |
+| 4 KiB | 1 MiB | 621,652,808 | 12,838,948 |
+| 4 KiB | 8 MiB | 523,225,904 | 12,838,783 |
+
+(Appended is the whole log; live is the mean over the second half.) The
+floor delays this cost but does not remove it: with 4 KiB rows the 8 MiB
+floor appends 2.3x and the 1 MiB floor 2.8x what no carry appends, while
+holding 13 MB live instead of 168 MB.
+
+These two sweeps ran as scratch tests in `tests/space.rs` with
+`CARRY_FLOOR` edited; they are not committed.
 
 A sweep of the factor at 15-minute retention, all with the 1 MiB floor and
 before the pin was removed, then after:
@@ -125,9 +225,11 @@ Input: the 4-hour v5 recording of Gate 2's I4 (SystemsLab experiment
 01a25914-2660-7313-0a15-88e59018aac6, `src.dendro` inside it), SHA-256
 `d7b8eb2331f70d922f20cbb67619bb39d8433fc210056f67e1e0ecbd7f71c299`, the
 input of [2026-12-11-retention-reclaim](2026-12-11-retention-reclaim.md).
-The machine was a Mac on APFS with 4,096-byte blocks. Before is ee26c30;
-after is 7564487, which adds the per-stream bytes to 90d988d's condition.
-Both carry [measure.patch](2026-12-14-hindsight-carry/measure.patch).
+The machine was a Mac on APFS with 4,096-byte blocks. Before is ee26c30, with
+[measure-before.patch](2026-12-14-hindsight-carry/measure-before.patch).
+After is this entry's final build (8 MiB floor, records holding only
+rows), with [measure.patch](2026-12-14-hindsight-carry/measure.patch),
+which also prints the records holding only rows.
 These are byte counts. The replay writes the same records each run:
 appended totals of repeated runs agree within 1 KB per hour. Allocated
 bytes on APFS do not: four runs of each build at 15 minutes gave

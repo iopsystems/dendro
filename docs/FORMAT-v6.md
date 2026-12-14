@@ -1692,7 +1692,7 @@ operation's code and length, `source_id`, `stream_id`, `through_ts` and
   raised bytes appended by 75%; the 8 MiB floor leaves such a buffer
   alone, and gives up at most a few MB in a larger one. The journal entry
   `2026-12-14-hindsight-carry.md` measures the trade in a replayed
-  hindsight buffer (+48% appended for 17% fewer allocated bytes) and
+  hindsight buffer (+48% appended for 18% fewer allocated bytes) and
   beside a stream that is never sealed, where the carries rewrite every
   row of that stream each time the records grow by half the estimate.
 

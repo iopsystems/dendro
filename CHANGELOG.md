@@ -72,13 +72,20 @@ prerelease, but does not publish to crates.io.
 ### Changed
 
 - A version 6 writer now carries live rows forward (FORMAT-v6.md §10.4)
-  once the records holding live rows exceed 1 MiB and 1.5 times what
-  carrying those rows would write. The previous condition, 64 MiB and 4
-  times the rows' bytes, never held in a rolling buffer such as a
-  15-minute `rezolus hindsight`, whose tick records stayed live about 300
-  seconds after most of their rows were sealed: about 30 MB of records for
-  7 to 9 MB of live rows. A carry rewrites live rows, so such a buffer now
-  appends more bytes and holds fewer. A carry's record is now dead once it
+  once the records holding only live rows exceed 8 MiB and 1.5 times what
+  carrying those rows would write. Records that also hold a segment or a
+  document are not counted, since a carry does not free them. The previous
+  condition, 64 MiB and 4 times the rows' bytes, never held in a rolling
+  buffer such as a 15-minute `rezolus hindsight`, whose tick records stayed
+  live about 300 seconds after most of their rows were sealed: about 30 MB
+  of records for 7 to 9 MB of live rows. A carry rewrites live rows, so
+  such a buffer now appends more bytes and holds fewer. In a replay of a
+  15-minute hindsight buffer, bytes appended rose 48% and allocated bytes
+  fell about 18%. A stream that is never sealed, beside streams sealed
+  every tick, is the costly case: once its rows pass the floor, each carry
+  rewrites all of them, and a test of that shape appended 2.3 to 2.8 times
+  the bytes of a writer that does not carry, while holding 13 MB live
+  instead of 168 MB. A carry's record is now dead once it
   holds no live row; before, it stayed live until the stream's next carry
   or reset. `SpaceStats::wal_record_bytes` now counts a carry's record
   while it holds a live row; it was left out before, because it was also
