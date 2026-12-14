@@ -440,13 +440,16 @@ fn eviction_past_the_copys_newest_is_reported_and_the_copy_keeps_its_rows() {
     origin.close();
 }
 
-/// Lose a connection between segment frames, then evict the segment the
-/// copy last received. Resume needs no origin-side anchor: the copy keeps
+/// Reconnect after losing a connection between segment frames and evicting
+/// the segment the copy last received. The live poll path is covered by
+/// `eviction_between_live_polls_reports_missing_rows`.
+///
+/// Resume needs no origin-side anchor: the copy keeps
 /// that segment, and any undelivered segments retention also removed are
 /// reported as unavailable, including when retention emptied the stream.
 #[test]
 fn eviction_between_segment_frames_resumes_and_reports_missing_rows() {
-    for cutoff in [4, 7, 10] {
+    for cutoff in [4, 10] {
         let dir = tempfile::tempdir().unwrap();
         let (o, c) = (dir.path().join("o"), dir.path().join("c"));
         let mut origin = Origin::create(&o);
@@ -514,6 +517,76 @@ fn eviction_between_segment_frames_resumes_and_reports_missing_rows() {
         sub.finish().unwrap();
         let expected: Vec<i64> = (1..=3).chain(cutoff..=10).collect();
         assert_eq!(readable(&c)["s"], expected, "cutoff {cutoff}");
+        origin.close();
+    }
+}
+
+/// Retention between frames can remove every segment before the next live
+/// poll, with or without a new live row making the stream visible again.
+/// Report the missing range before shipping later rows, once per connection.
+#[test]
+fn eviction_between_live_polls_reports_missing_rows() {
+    for new_row_before_poll in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (o, c) = (dir.path().join("o"), dir.path().join("c"));
+        let mut origin = Origin::create(&o);
+        origin.rows("s", 1..=3);
+        origin.seal(&["s"]);
+        let mut link = connect(&o, &c);
+        assert_eq!(link.opened.segments, 1);
+        assert_eq!(readable(&c)["s"], vec![1, 2, 3]);
+
+        // Neither segment reaches the copy before retention removes it,
+        // along with the segment the copy last received.
+        for first in [4, 7] {
+            origin.rows("s", first..=first + 2);
+            origin.seal(&["s"]);
+        }
+        assert_eq!(origin.w.evict_before(10).unwrap().segments, 3);
+        origin.w.sync().unwrap();
+        if new_row_before_poll {
+            origin.rows("s", [10]);
+        }
+
+        let (applied, frames) = link.poll(&o);
+        assert_eq!(unavailable(&frames), vec![("s".to_string(), 3, 10)]);
+        assert_eq!(applied.unavailable, 1);
+        assert!(!applied.gap, "retention is reported through unavailable");
+        assert_eq!(applied.rows_replaced, 0);
+        assert_eq!(count(&frames, is_sync), 0);
+        assert_eq!(count(&frames, is_segment_after), 0);
+        if new_row_before_poll {
+            let gap = frames
+                .iter()
+                .position(|f| matches!(f, Frame::Unavailable { .. }))
+                .unwrap();
+            let rows = frames
+                .iter()
+                .position(|f| matches!(f, Frame::Rows { rows, .. } if !rows.is_empty()))
+                .unwrap();
+            assert!(gap < rows, "report the gap before rows beyond it");
+            assert_eq!(shipped_rows(&frames, "s"), vec![10]);
+        } else {
+            assert_eq!(applied.rows, 0);
+            assert_eq!(readable(&c)["s"], vec![1, 2, 3]);
+        }
+        let (applied, frames) = link.poll(&o);
+        assert_eq!(applied.unavailable, 0, "do not repeat a reported range");
+        assert!(unavailable(&frames).is_empty());
+        if !new_row_before_poll {
+            origin.rows("s", [10]);
+            let (applied, frames) = link.poll(&o);
+            assert_eq!(applied.unavailable, 0);
+            assert_eq!(shipped_rows(&frames, "s"), vec![10]);
+        }
+        link.close();
+        assert_eq!(readable(&c)["s"], vec![1, 2, 3, 10]);
+
+        // Once row 10 is held, a reconnect cannot discover the old gap.
+        // The live poll must have reported it when it first crossed it.
+        let link = connect(&o, &c);
+        assert_eq!(link.opened.unavailable, 0);
+        link.close();
         origin.close();
     }
 }
