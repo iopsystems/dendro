@@ -72,30 +72,42 @@ same records on each run; only allocated bytes vary between runs on APFS
 
 ## The rest, by kind and pin
 
-Means over the samples, in bytes.
+Means over the samples, in bytes. "Main" is 1532d0a; "carry build" is
+8ffcac3, the hindsight-carry change, with the same `measure.patch`.
 
-| Record (how appended, class) | What keeps it live | 15 min: records | 15 min: rest | 4 h: records | 4 h: rest |
-| --- | --- | ---: | ---: | ---: | ---: |
-| rebase copy, `seg` | its live segments, the newest about one window old | 0 | 0 | 2.0 | 67,495,696 |
-| rebase copy, `seg-occupants-only` | `/occupants` segments, evicted 300 ticks after the rest | 0 | 0 | 0.9 | 2,447,634 |
-| carry commit, `pin` | `Streams.carry` of 88 streams, no live row | 0 | 0 | 1.0 | 5,483,524 |
-| newest index | §10.2, the newest index | 1.0 | 743,825 | 1.0 | 1,067,891 |
-| seal commit, `seg-occupants-only` | `/occupants` segments | 43.8 | 351,920 | 272.2 | 65,494 |
-| seal commit, `seg` | its live segments | 120.2 | 36,275 | 986.9 | 263,112 |
-| header | §10.2 | 1.0 | 144 | 1.0 | 160 |
-| total, by class | | | 1,132,164 | | 76,823,511 |
-| the hindsight-carry entry's rest | | | 1,132,164 | | 76,823,511 |
+| Record (how appended, class) | What keeps it live | 15 min, main: records | rest | 4 h, main: records | rest | 4 h, carry build: records | rest |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| rebase copy, `seg` | its live segments, the newest up to one window old | 0 | 0 | 2.0 | 67,495,696 | 2.9 | 76,152,645 |
+| rebase copy, `seg-occupants-only` | `/occupants` segments, evicted 300 ticks after the others | 0 | 0 | 0.9 | 2,447,634 | 0.1 | 206,917 |
+| carry commit, `pin` | `Streams.carry` of 88 streams; no live row | 0 | 0 | 1.0 | 5,483,524 | 0 | 0 |
+| newest index | §10.2 | 1.0 | 743,825 | 1.0 | 1,067,891 | 1.0 | 1,066,508 |
+| seal commit, `seg-occupants-only` | `/occupants` segments | 43.8 | 351,920 | 272.2 | 65,494 | 259.4 | 47,431 |
+| seal commit, `seg` | its live segments | 120.2 | 36,275 | 986.9 | 263,112 | 941.7 | 250,983 |
+| header | §10.2 | 1.0 | 144 | 1.0 | 160 | 1.0 | 160 |
+| total, by class | | | 1,132,164 | | 76,823,511 | | 77,724,644 |
+| the hindsight-carry entry's rest | | | 1,132,164 | | 76,823,511 | | 77,724,644 |
 
-At 4 hours, the rebase's copy is 69.9 MB of the 76.8 MB (91%), the carry
-commit held by `Streams.carry` is 5.5 MB (7%), and the newest index is 1.1
-MB. Seal commits hold 0.33 MB.
+The last row is that entry's "before" and "after"; both runs reproduce
+them to the byte. The carry build's newest index is counted across the
+records that held it (an ordinary index, a copy's, or one appended during a
+carry).
+
+On main at 4 hours, the rebase's copy is 69.9 MB of the 76.8 MB (91%), the
+carry commit held by `Streams.carry` is 5.5 MB (7%), and the newest index
+is 1.1 MB. Seal commits hold 0.33 MB.
+
+On the carry build the `Streams.carry` pin is gone, and the copy is 76.4 MB
+of the 77.7 MB (98%). Its copies were larger (a third commit of 9.3 MB
+where main's was 2.5 to 3.1 MB) and it ran four rebases instead of three,
+so the copy's part grew by about what the pin's removal took away. This is
+why the hindsight-carry entry saw the same rest in both builds.
 
 At 15 minutes no rebase runs. The rest is the newest index (66%) and seal
 commits whose only live segments are `/occupants` segments (31%).
 
-## The worker's candidate: seal commits
+## The first candidate: seal commits
 
-The candidate was that seal commits holding several streams' segments stay
+The first candidate was that seal commits holding several streams' segments stay
 live until the last of them is dropped, and that `/occupants` segments,
 evicted 300 seconds later, keep them live longer. The dump shows that this
 happens, but it accounts for little at 4 hours. A typical seal commit is
