@@ -147,11 +147,12 @@ fn records_listed_by_an_index_are_punched_after_the_next_one() {
 }
 
 /// §10.4: a stream that never seals, beside one that seals every ten
-/// ticks, would keep every tick record alive. The writer carries the
-/// unsealed stream's rows forward once the records holding live rows pass
-/// 64 MiB and four times the rows in them, so allocated bytes stay bounded
-/// while about 200 MiB are written, and every row of both streams still
-/// reads.
+/// ticks, would keep every tick record alive. The writer carries the live
+/// rows forward once the records holding only live rows pass 1 MiB and 1.5
+/// times what a carry of every live row writes. After every tick those
+/// records are within that bound plus one tick commit, allocated bytes stay
+/// under 32 MiB while about 200 MiB are written, and every row of both
+/// streams still reads.
 #[test]
 fn a_stream_that_never_seals_does_not_keep_every_tick_alive() {
     let dir = tempfile::tempdir().unwrap();
@@ -160,6 +161,10 @@ fn a_stream_that_never_seals_does_not_keep_every_tick_alive() {
     let id = db.insert_source(&meta()).unwrap();
     const ROW: usize = 64 << 10;
     const TICKS: i64 = 3200;
+    /// What a `CarryRows` writes per row and per stream besides the rows'
+    /// bytes (§3.2).
+    const PER_ROW: u64 = 32;
+    const PER_STREAM: u64 = 25;
     let mut peak = 0;
     for ts in 1..=TICKS {
         db.insert_wal_rows(id, &[row("never", ts, 16), row("sealed", ts, ROW)])
@@ -171,17 +176,29 @@ fn a_stream_that_never_seals_does_not_keep_every_tick_alive() {
                 .unwrap();
         }
         peak = peak.max(allocated(&path));
+        // "never" holds every tick's row; "sealed" the rows since its
+        // last seal.
+        let sealed = (ts % 10) as u64;
+        let carried = ts as u64 * (16 + PER_ROW)
+            + sealed * (ROW as u64 + PER_ROW)
+            + PER_STREAM * if sealed > 0 { 2 } else { 1 };
+        let bound = (1u64 << 20).max(carried * 3 / 2) + (ROW as u64 + (4 << 10));
+        let st = db.space_stats().unwrap();
+        assert!(
+            st.wal_record_bytes <= bound,
+            "at tick {ts}, {} bytes of tick records for {carried} bytes to carry",
+            st.wal_record_bytes
+        );
     }
     let written = db.archive_bytes().unwrap();
     assert!(written > 200 << 20, "{written} bytes written");
-    // The records holding live rows stay near 64 MiB, plus the
-    // preallocation chunk, the records awaiting an index and a seal batch.
+    // About 1 MiB of tick records, the 16 MiB preallocation chunk (§10.1),
+    // up to 4 MiB awaiting an index (§4.3), and dead runs under 1 MiB not
+    // yet punched (§10.3).
     assert!(
-        peak < 112 << 20,
+        peak < 32 << 20,
         "allocated peaked at {peak} while {written} bytes were written"
     );
-    let st = db.space_stats().unwrap();
-    assert!(st.wal_record_bytes < 80 << 20, "{st:?}");
     let never: Vec<i64> = db
         .live_wal(id, "never")
         .unwrap()
