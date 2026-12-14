@@ -1805,8 +1805,9 @@ rebase opens starts punching again and is refused again. Its decisions:
   before its first commit and before each commit that would take the blob
   bytes committed since the last check past 64 MiB, and stops once past
   it. The 4 MiB segment records do not make it check more often than
-  records of 64 MiB would, so the copy is not abandoned sooner. The index, full sync,
-  rename and directory sync after the copy do not check it, so the pause
+  records of 64 MiB would, so the copy is not abandoned sooner. The
+  index, full sync, rename and directory sync after the copy do not check
+  it, so the pause
   is the copy's time, at most about 5 s, plus those steps, which have no
   bound.
 - **A rebase at shutdown delays it.** A rebase that starts just before
@@ -1867,8 +1868,8 @@ segments took 376 to 425 ms over four runs; 256 MiB of writes at the
 (computed). An archive under the limit on a slower device can still run
 out of budget, and then repeats the abandoned copy at each close. The
 copy checks the deadline before its first commit and then at least once
-per 64 MiB of blobs, before the commit that would pass it; the index, full sync, rename and directory
-sync after the copy and the close's own `Index`, `Closed` and full sync
+per 64 MiB of blobs, before the commit that would pass it; the index,
+full sync, rename and directory sync after the copy and the close's own `Index`, `Closed` and full sync
 do not check it, so a close has no hard time bound.
 
 Its copy
@@ -1978,8 +1979,8 @@ it while it is read; a writer that opens one and evicts frees its records
 only as each stream's newest copied segment leaves retention, until its
 first rebase. A reader fetches each segment's blob with a read of its
 own in either order, so the order changes where those reads land in the
-file, not how many there are or how many bytes they read. `serialize` returns the same bytes in memory. Both are exactly their log:
-they keep no zeros after it (§10.1).
+file, not how many there are or how many bytes they read. `serialize`
+returns the same bytes in memory. Both are exactly their log: they keep no zeros after it (§10.1).
 
 `ArchiveMut::create_in_memory` is a writer over a growable buffer: no lock,
 no sync, no punching; its `serialize` is its buffer after a rebase.
