@@ -1788,8 +1788,9 @@ impl LogWriter {
     /// would write, and the oldest of them is older than this call's first
     /// carry, append a `Commit` of `CarryRows` restating the live rows of
     /// every stream with a row in the oldest of those records, so it and the
-    /// records like it die. A record that also holds a segment or a
-    /// document is left out: carrying its rows would not free it.
+    /// records like it die. A record that also holds a segment, a
+    /// document or a stream's newest reset is left out: carrying its rows
+    /// would not free it.
     fn carry_if_due(&mut self) -> Result<()> {
         // Each pass carries every stream of the oldest record holding only
         // live rows, so that record dies. One pass can add more than it

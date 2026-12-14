@@ -192,11 +192,14 @@ fn a_stream_that_never_seals_does_not_keep_every_tick_alive() {
     }
     let written = db.archive_bytes().unwrap();
     assert!(written > 200 << 20, "{written} bytes written");
-    // Up to 8 MiB of tick records, the 16 MiB preallocation chunk (§10.1),
-    // up to 4 MiB awaiting an index (§4.3), and dead runs under 1 MiB not
-    // yet punched (§10.3).
+    // Up to 8 MiB of tick records, up to 8 MiB of zeros the writer keeps
+    // ahead of its log (§10.1), up to 4 MiB awaiting an index (§4.3), dead
+    // runs under 1 MiB not yet punched (§10.3), and the blocks the small
+    // live seal commits keep. The margin above that covers xfs's
+    // speculative preallocation past the end of the file, which counts in
+    // st_blocks until it is trimmed.
     assert!(
-        peak < 40 << 20,
+        peak < 48 << 20,
         "allocated peaked at {peak} while {written} bytes were written"
     );
     let never: Vec<i64> = db

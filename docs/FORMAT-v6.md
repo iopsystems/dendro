@@ -1662,8 +1662,8 @@ sealing patterns keep tick records live while most of their rows are not:
   (journal `2026-12-14-hindsight-carry.md`).
 
 The condition counts only the records that hold live rows and nothing
-else: no segment, caller index, caller-row run or document, and not the
-header. A record that holds a live row and also a live segment stays live
+else: no segment, caller index, caller-row run, document or stream's
+newest reset, and not the header. A record that holds a live row and also a live segment stays live
 after its rows are carried, so carrying them would only append bytes. Such
 a record is counted once the other content dies, if it still holds a live
 row.
@@ -1687,14 +1687,8 @@ operation's code and length, `source_id`, `stream_id`, `through_ts` and
   themselves make the next carry due. The floor covers that framing and
   keeps an archive with less than 8 MiB in such records from carrying.
 - Each carry rewrites live rows, so a buffer that carries appends more
-  bytes. In a test buffer of 20 streams of 2 KiB rows, each sealed every
-  50 ticks, carries at a 1 MiB floor cut those records by 26% (0.5 MB) and
-  raised bytes appended by 75%; the 8 MiB floor leaves such a buffer
-  alone, and gives up at most a few MB in a larger one. The journal entry
-  `2026-12-14-hindsight-carry.md` measures the trade in a replayed
-  hindsight buffer (+48% appended for 18% fewer allocated bytes) and
-  beside a stream that is never sealed, where the carries rewrite every
-  row of that stream each time the records grow by half the estimate.
+  bytes. The journal entry `2026-12-14-hindsight-carry.md` measures the
+  trade, and the choice of the floor.
 
 A carry's record is live while it holds a live row, like any record.
 `Streams.carry` names it, but open uses that offset and the `through_ts`

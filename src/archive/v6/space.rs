@@ -358,8 +358,8 @@ pub(crate) struct Space {
     awaiting_bytes: u64,
     /// Bytes of the records that hold live rows and nothing else
     /// ([`Rec::rows_only`]), and of every live row (§10.4). A record that
-    /// also holds a segment or a document stays live after its rows are
-    /// carried, so it is not counted.
+    /// also holds a segment, a document or a stream's newest reset stays
+    /// live after its rows are carried, so it is not counted.
     row_record_bytes: u64,
     row_bytes: u64,
     /// The number of live rows.
