@@ -286,9 +286,12 @@ pub enum Frame {
         source: u32,
         /// The stream.
         stream: String,
-        /// The newest timestamp of the stream the copy holds.
+        /// The copy's newest row of the stream, or the last timestamp covered
+        /// by an earlier `Unavailable` interval for it on this connection
+        /// (`before - 1`), whichever is later.
         after: i64,
-        /// The publisher's oldest held timestamp of the stream.
+        /// The publisher's oldest held timestamp of the stream, or one past
+        /// its `bounds` entry when it holds no row of the stream.
         before: i64,
     },
 

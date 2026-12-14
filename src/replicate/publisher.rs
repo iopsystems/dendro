@@ -55,7 +55,7 @@ fn fold_index_state(state: IndexState, ts: i64, blob: &[u8]) -> IndexState {
 /// How far a stream has been published.
 #[derive(Clone, Default)]
 struct StreamCursor {
-    /// Newest WAL row timestamp emitted, if any.
+    /// Newest WAL row timestamp emitted or covered by `Unavailable`, if any.
     wal_after: Option<i64>,
     /// Newest `caller_rows` timestamp emitted, and how many rows at exactly
     /// that timestamp were sent. Several may share a timestamp and they read
@@ -70,7 +70,7 @@ struct StreamCursor {
     /// On a version 2 connection, the copy's newest row of the stream, or
     /// `None` when it holds none: the `P` of each later sync point. Above
     /// the row cursor where the copy kept live rows this publisher has not
-    /// shipped.
+    /// shipped. Also advances through reported retention gaps.
     copy_newest: Option<i64>,
 }
 
@@ -248,13 +248,21 @@ impl ArchivePublisher {
     /// continues after the request's position, and clock offsets are sent
     /// again from the smallest sync point.
     ///
-    /// While tailing, a seal in this archive goes out as `SegmentAfter`
+    /// While tailing, `P` is the copy's newest row or the last timestamp
+    /// covered by an earlier `Unavailable`, whichever is later. A seal in
+    /// this archive goes out as `SegmentAfter`
     /// frames: with a `Sync` before them when the sync point is not the
     /// copy's watermark, otherwise with a `SegmentGroup` before them when two
     /// or more replace live rows the copy holds, and with an `Unavailable`
-    /// when this archive's oldest row is more than one past the copy's
-    /// newest. On version 2 a seal that outruns a poll is not an error; on
-    /// version 1 it is.
+    /// when this archive's oldest row is more than one past `P`. A poll
+    /// that finds no such segment sends an `Unavailable` from `P` to the
+    /// oldest held row when that is more than one past `P`, or to one past
+    /// the stream's `bounds` entry when the archive holds no row of it and
+    /// that entry is above `P`. `P` then moves to the last timestamp covered
+    /// by the interval. A later seal's `Sync` point can therefore be above
+    /// every row the copy holds; it replaces nothing in that case. On
+    /// version 2 a seal that outruns a poll is not an error; on version 1
+    /// it is.
     ///
     /// # Errors
     ///
@@ -606,6 +614,8 @@ fn open_resumed_source(
                     after: newest,
                     before: o,
                 });
+                // The first poll must not report this same gap again.
+                entry.wal_after = Some(o.saturating_sub(1));
             }
             lowest_point = lowest_point.min(newest);
             continue;
@@ -634,6 +644,7 @@ fn open_resumed_source(
                 after: copy.newest,
                 before: bound.saturating_add(1),
             });
+            entry.wal_after = Some(*bound);
         }
         lowest_point = lowest_point.min(copy.newest);
     }
@@ -986,7 +997,21 @@ impl SourceCursor {
         let mut segments = Vec::new();
         let mut rows = Vec::new();
         let mut cursors: Vec<(String, Option<i64>)> = Vec::new();
-        for stream in db.all_streams(self.source_id)? {
+        let mut streams: BTreeSet<_> = db.all_streams(self.source_id)?.into_iter().collect();
+        // Bounds matter only for a stream retention emptied that already
+        // has a cursor. Avoid scanning newest rows on the ordinary poll.
+        let newest_rows = if version_2
+            && self.streams.iter().any(|(s, e)| {
+                (e.wal_after.is_some() || e.copy_newest.is_some()) && !streams.contains(s)
+            }) {
+            db.newest_rows_of(self.source_id)?
+        } else {
+            BTreeMap::new()
+        };
+        // Include streams retention emptied: their bounds can still be
+        // ahead of rows shipped to the copy.
+        streams.extend(newest_rows.keys().cloned());
+        for stream in streams {
             let after = self.streams.get(&stream).and_then(|e| e.wal_after);
             let watermark = watermarks
                 .get(&self.source_id)
@@ -1025,13 +1050,13 @@ impl SourceCursor {
                     .streams
                     .get(&stream)
                     .and_then(|e| e.copy_spans.iter().map(|(_, last)| *last).max());
+                let copy_newest = copy_newest.max(after).max(copy_watermark).expect("checked");
+                let oldest =
+                    oldest_row(&origin, db.live_wal_span(self.source_id, &stream)?.first_ts);
                 if origin
                     .iter()
                     .any(|(_, last)| copy_watermark.is_none_or(|w| *last > w))
                 {
-                    let copy_newest = copy_newest.max(after).max(copy_watermark).expect("checked");
-                    let oldest =
-                        oldest_row(&origin, db.live_wal_span(self.source_id, &stream)?.first_ts);
                     cursor_sync(
                         self,
                         db,
@@ -1042,6 +1067,30 @@ impl SourceCursor {
                         &mut segments,
                     )?;
                     after = self.streams.get(&stream).and_then(|e| e.wal_after);
+                } else {
+                    // Retention can remove the segment whose seal would
+                    // trigger a sync. Report the gap even without a retained
+                    // segment, then move past it so an empty poll does not
+                    // repeat it.
+                    let missing = match oldest {
+                        Some(o) if o > copy_newest.saturating_add(1) => {
+                            Some((o, o.saturating_sub(1)))
+                        }
+                        None => newest_rows
+                            .get(&stream)
+                            .filter(|b| **b > copy_newest)
+                            .map(|b| (b.saturating_add(1), *b)),
+                        _ => None,
+                    };
+                    if let Some((before, through)) = missing {
+                        segments.push(Frame::Unavailable {
+                            source: self.ordinal,
+                            stream: stream.clone(),
+                            after: copy_newest,
+                            before,
+                        });
+                        after = Some(through);
+                    }
                 }
             }
             if let (Some(w), None) = (watermark, after) {

@@ -383,8 +383,8 @@ otherwise.
 ```
 u32          source
 str          stream
-i64          after                  the copy's newest row of the stream
-i64          before                 the publisher's oldest held row of it
+i64          after                  the resume position (see below)
+i64          before                 the publisher's oldest held row, or bound + 1
 ```
 
 The publisher holds no row of the stream in the open interval
@@ -392,7 +392,10 @@ The publisher holds no row of the stream in the open interval
 because retention removed them before the copy received them. Applying it
 changes nothing in the copy, so the kind is skippable, and a subscriber that
 skips it holds the same rows. A `Subscriber` counts it in
-`Applied::unavailable`.
+`Applied::unavailable`. `after` is the copy's newest row of the stream, or
+the last timestamp covered by an earlier `Unavailable` interval for it on
+this connection (`before - 1`), whichever is later. When the publisher holds
+no row of the stream, `before` is one past its `bounds` entry for it.
 
 ### 4.10 `SegmentGroup` (kind 10, version 2)
 
@@ -672,14 +675,24 @@ continues from; the copy ignores one it holds.
 
 While tailing, the publisher keeps the copy's spans (the request's, then
 every segment it ships, less those a `Sync` deleted) and the copy's newest
-row of each stream. A poll that finds a segment ending past the copy's
-watermark runs the same procedure, with that newest row as `P`, the
+row of each stream, or the last timestamp covered by an earlier
+`Unavailable` interval for it, whichever is later, as `P`. A poll that finds
+a segment ending past the copy's watermark runs the same procedure, the
 `Unavailable` included. When `X` is the copy's watermark, the segments go
 out as `SegmentAfter` frames, preceded by a `SegmentGroup` when two or more
 of them have a `first_ts` at or below `P`, as above; otherwise a `Sync`
-precedes them. A source created after the publisher opened, and a source
-the request did not name, are caught up from `since_for_new_sources`; the
-copy's spans for them start as every segment the archive holds.
+precedes them. A poll that finds no such segment sends an `Unavailable`
+from `P` to the oldest held row when that is more than one past `P`, or to
+one past the stream's `bounds` entry when the archive holds no row of it and
+that entry is above `P`. `P` then moves to the last timestamp covered by the
+interval (`before - 1`). A later seal's `Sync` point can therefore be the
+end of a reported gap rather than a row the copy holds. For example, a copy
+whose newest row is 5 can receive a gap through 9 followed by `Sync(9)`;
+it holds nothing above 9, so that sync replaces nothing.
+
+A source created after the publisher opened, and a source the request did
+not name, are caught up from `since_for_new_sources`; the copy's spans for
+them start as every segment the archive holds.
 
 Limits:
 
