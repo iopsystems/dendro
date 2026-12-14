@@ -107,12 +107,23 @@ prerelease, but does not publish to crates.io.
   over 24 MiB. A byte of
   the log is written up to twice: bytes inside the file's length are written
   first as zeros. Close truncates the file to its log, so a
-  closed archive is exactly its log, as before. `SpaceStats` has a new field,
+  closed archive is exactly its log, except when the volume is full and
+  neither truncate nor punch then truncate succeeds. Close uses the shared
+  zero fallback in that case, leaving zeros after the log and still running
+  the full sync. `SpaceStats` has a new field,
   `log_bytes`, the length of the log, and the space-stats line a new key of
   the same name; the rebase triggers compare the log's length, not `st_size`.
   Copies that write their index only at close (conversion, `snapshot_into`,
   `serialize`, a rebase before its rename) keep preallocating with
   `FALLOC_FL_KEEP_SIZE` instead.
+  Because such a writer appends without changing the file's length, a
+  reader counts a record that fails to check in two reads of the log as
+  damage when the logs the two reads found end at different records, not
+  only when the length differs (FORMAT-v6.md §4.2, "Restarts"). A
+  0.9.0-alpha.1 or 0.9.0-alpha.2 reader counts it only when the length
+  differs, so on a damaged file that a writer from this release is
+  appending to it can give `Evicted` instead of `Corrupt`, more often the
+  faster the writer commits.
 
 - A writing handle on a version 6 file now writes a commit's sync marker
   before any other record that follows the commit. 0.9.0-alpha.1 and
@@ -184,14 +195,18 @@ prerelease, but does not publish to crates.io.
   `Index` records and the punch of the records each one made dead. The
   reader now reads the log again, without counting the record as damaged,
   when the file's length changed while it read and the record reads as a
-  punched one: its head is all zeros, or a 512-byte-aligned block of it is
-  all zeros, or the file now ends inside its head. A damaged record of that kind, in a file whose length changes
-  during every read of the log, now gives `Evicted` until the writer stops
-  or no longer needs the record; this includes a record whose damaged
-  length reaches a punched range before the next record the reader needs.
-  Damage that leaves no all-zero block, such as a flipped bit in a record
-  without long runs of zeros, still gives `Corrupt`. 0.9.0-alpha.1 and
-  0.9.0-alpha.2 have it.
+  punched one: its head is all zeros, the 512-byte-aligned block holding
+  its first or its last byte is all zeros, the whole blocks inside it are
+  all zeros for some block size from 512 bytes to 1 MiB, or the file now
+  ends inside its head (FORMAT-v6.md §4.2, "Restarts"). A damaged record
+  of that kind, in a file whose length changes during every read of the
+  log, now gives `Evicted` until the writer stops or no longer needs the
+  record. That includes a record whose damaged length reaches a punched
+  range before the next record the reader needs, and a record in which a
+  long run of zeros in a row covers the whole blocks inside it, whatever
+  its size or number of rows. Other damage, such as a flipped bit in a
+  commit whose rows hold short runs of zeros, still gives `Corrupt`.
+  0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
 - Opening a damaged version 6 file whose record head gives a body length
   within 8 bytes of `u64::MAX` panicked with an arithmetic overflow in a
   build with overflow checks, such as a debug build, in

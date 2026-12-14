@@ -276,7 +276,7 @@ fn write_all_at_os(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
 /// Sync `file` (§7).
 pub(crate) fn sync(file: &Handle, faults: &Faults, how: Durability) -> io::Result<()> {
     faults.check(FaultPoint::Sync)?;
-    let f = os_file!(file, |s| s.sync());
+    let f = os_file!(file, |s| s.sync(how));
     sync_file(f, how)
 }
 
@@ -598,7 +598,10 @@ pub(crate) fn block_size_os(file: &File) -> u64 {
         let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::fstatvfs(file.as_raw_fd(), &mut sv) };
         let frsize = sv.f_frsize as u64;
-        if rc == 0 && frsize.is_power_of_two() && (512..=(1 << 20)).contains(&frsize) {
+        if rc == 0
+            && frsize.is_power_of_two()
+            && (super::log::PUNCH_BLOCK_MIN..=super::log::PUNCH_BLOCK_MAX).contains(&frsize)
+        {
             return frsize;
         }
     }
