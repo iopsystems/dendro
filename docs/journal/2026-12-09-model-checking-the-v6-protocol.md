@@ -363,6 +363,16 @@ states; older results above describe earlier versions of the model.
 | `zeros_close_coverage` | CloseReopenReadUnreachable, 30-state counterexample, depth 34 | 2,119 | 6,361 |
 | `prezeros_live_nofair` | OpsEnd, 13-state counterexample, depth 23 | 30,955 | 49,994 |
 
+The 30-state coverage witness (`spec/tla/traces/close-padded-reopen-read.txt`)
+closes with log end 5, file length 6 and a zero at offset 5. The reader
+opens that file before the writer's reopen truncates it to length 5, then
+successfully reads the live commit after the reopen. No later append is
+allowed in this probe, so the extra length comes from the closed file's
+zero tail. Regenerating all 42 configs with `python3 -I tools/gen.py`
+leaves every byte unchanged, including the hand-written rebase configs.
+The installed TLC jar matches the checksum in `spec/tla/README.md`.
+| `zeros_close_fullvolume` | pass, depth 77 | 11,144,035 | 25,818,465 |
+
 The mutation skips the zero write while still running both syncs. The
 27-state trace (`spec/tla/traces/mut-close-zero-tail.txt`) reopens a
 `Closed` record whose append sync failed, writes a 3-cell commit whose
