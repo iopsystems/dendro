@@ -1783,15 +1783,17 @@ impl LogWriter {
         Ok(())
     }
 
-    /// §10.4: while the records holding live rows total more than
-    /// max(64 MiB, 4 × the live rows in them), append a `Commit` of
-    /// `CarryRows` restating the live rows of every stream with a row in
-    /// the oldest of those records, so it and the records like it die.
+    /// §10.4: while the records holding live rows total more than 1 MiB
+    /// and more than 1.5 × what a carry of those rows would write, append a
+    /// `Commit` of `CarryRows` restating the live rows of every stream with
+    /// a row in the oldest of those records, so it and the records like it
+    /// die.
     fn carry_if_due(&mut self) -> Result<()> {
         // Each pass carries every stream of the oldest record holding a
-        // live row, so that record dies; the bound stops a loop that
-        // cannot shrink the total, which a carry of rows larger than
-        // their records would be.
+        // live row, so that record dies. One pass can add more than it
+        // frees (a stream's rows sit in records other streams keep live),
+        // so the total can fall only after several; the count bounds the
+        // passes per commit.
         for _ in 0..64 {
             let Some(sp) = &self.space else { return Ok(()) };
             if !sp.carry_due(self.carry_floor) {
@@ -1952,7 +1954,7 @@ impl LogWriter {
     }
 
     /// Set the floor of §10.4's carry test, so a test can make a carry
-    /// due without 64 MiB of rows.
+    /// due without 1 MiB of rows.
     #[cfg(test)]
     pub(crate) fn set_carry_floor(&mut self, floor: u64) {
         self.carry_floor = floor;

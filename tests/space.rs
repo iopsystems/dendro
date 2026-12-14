@@ -220,6 +220,94 @@ fn streams_that_all_seal_need_no_carry() {
     assert!(st.wal_record_bytes < 1 << 20, "{st:?}");
 }
 
+/// A hindsight-shaped buffer (FORMAT-v6.md §10.4): every stream writes a
+/// row each tick and seals every 50 ticks, the streams' seals spread over
+/// those 50 ticks, and retention keeps 200 ticks. Every row is sealed
+/// within 50 ticks and the live bytes stay far below 64 MiB, yet without a
+/// carry each tick record lives until the stream sealed longest ago seals
+/// again, so the tick records hold about twice the live rows. With the
+/// carry, they stay within 1.5x of what carrying those rows writes, plus
+/// the one commit after which the test is checked.
+#[test]
+fn a_hindsight_buffer_carries_rows_from_mostly_dead_tick_records() {
+    const STREAMS: i64 = 20;
+    const ROW: usize = 2 << 10;
+    const SEAL_EVERY: i64 = 50;
+    const WINDOW: i64 = 200;
+    const TICKS: i64 = 600;
+    /// What a `CarryRows` writes per row besides its bytes (§3.2).
+    const PER_ROW: u64 = 32;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hindsight.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    let name = |s: i64| format!("s{s:02}");
+    // Each stream's oldest unsealed tick, and its next segment number.
+    let mut unsealed: Vec<Option<i64>> = vec![None; STREAMS as usize];
+    let mut seq = vec![0u64; STREAMS as usize];
+    for ts in 1..=TICKS {
+        let rows: Vec<WalRow> = (0..STREAMS).map(|s| row(&name(s), ts, ROW)).collect();
+        db.insert_wal_rows(id, &rows).unwrap();
+        for s in 0..STREAMS {
+            unsealed[s as usize].get_or_insert(ts);
+            // Stream s seals at ts = s * 50 / 20 + 1, then every 50.
+            if (ts - 1 - s * SEAL_EVERY / STREAMS).rem_euclid(SEAL_EVERY) == 0 {
+                let first = unsealed[s as usize].take().unwrap();
+                seq[s as usize] += 1;
+                db.insert_segment(id, &name(s), seq[s as usize], &segment(first, ts), b"seg")
+                    .unwrap();
+            }
+        }
+        if ts > WINDOW {
+            db.evict_before(id, ts - WINDOW).unwrap();
+        }
+        if ts <= SEAL_EVERY {
+            continue;
+        }
+        let live_rows: u64 = unsealed
+            .iter()
+            .flatten()
+            .map(|&first| (ts - first + 1) as u64)
+            .sum();
+        let carried = live_rows * (ROW as u64 + PER_ROW);
+        let st = db.space_stats().unwrap();
+        let records = st.wal_record_bytes;
+        // The rest of the live bytes: the header, the index, the segment
+        // and eviction commits, and no carry whose rows have all died.
+        let rest = st.live_bytes - records;
+        assert!(
+            rest < 256 << 10,
+            "at tick {ts}, {rest} live bytes besides tick records"
+        );
+        // A tick record is a little over 20 rows of 2 KiB.
+        let bound = (1u64 << 20).max(carried * 3 / 2) + (64 << 10);
+        assert!(
+            records <= bound,
+            "at tick {ts}, {records} bytes of tick records hold {live_rows} live rows \
+             ({carried} bytes to carry)"
+        );
+    }
+    for s in 0..STREAMS {
+        let want: Vec<i64> = unsealed[s as usize].map_or(vec![], |f| (f..=TICKS).collect());
+        let got: Vec<i64> = db
+            .live_wal(id, &name(s))
+            .unwrap()
+            .iter()
+            .map(|r| r.ts)
+            .collect();
+        assert_eq!(got, want, "stream {s}");
+    }
+    drop(db);
+    let r = Archive::open(&path).unwrap();
+    for s in 0..STREAMS {
+        let want: Vec<i64> = unsealed[s as usize].map_or(vec![], |f| (f..=TICKS).collect());
+        let rows = r.live_wal(id, &name(s)).unwrap();
+        assert_eq!(rows.iter().map(|w| w.ts).collect::<Vec<_>>(), want);
+        assert!(rows.iter().all(|w| w.row == vec![w.ts as u8; ROW]));
+    }
+    assert!(r.verify(dendro::archive::Depth::Full).unwrap().is_sound());
+}
+
 /// What a rebase test checks the archive against.
 struct Expected {
     id: i64,

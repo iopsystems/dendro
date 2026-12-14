@@ -71,6 +71,17 @@ prerelease, but does not publish to crates.io.
 
 ### Changed
 
+- A version 6 writer now carries live rows forward (FORMAT-v6.md §10.4)
+  once the records holding live rows exceed 1 MiB and 1.5 times what
+  carrying those rows would write. The previous condition, 64 MiB and 4
+  times the rows' bytes, never held in a rolling buffer such as a
+  15-minute `rezolus hindsight`, whose tick records stayed live about 300
+  seconds after most of their rows were sealed: about 30 MB of records for
+  7 to 9 MB of live rows. A carry rewrites live rows, so such a buffer now
+  appends more bytes and holds fewer. A carry's record is now dead once it
+  holds no live row; before, it stayed live until the stream's next carry
+  or reset.
+
 - The background `Writer` requests a post-retention `Index` only when at
   least 1 MiB of whole blocks is punchable. Smaller amounts wait for a
   later pass or the regular index cadence, reducing repeated metadata

@@ -38,10 +38,14 @@ pub(crate) const PUNCH_RUN: u64 = 1 << 20;
 /// §4.3: an index once `punchable_bytes` reaches this.
 pub(crate) const INDEX_PUNCHABLE: u64 = 4 << 20;
 /// §10.4: rows are carried forward once the records holding live rows total
-/// more than this and more than [`CARRY_FACTOR`] times the live rows in them.
-pub(crate) const CARRY_FLOOR: u64 = 64 << 20;
-/// §10.4.
-pub(crate) const CARRY_FACTOR: u64 = 4;
+/// more than this and more than [`CARRY_FACTOR_HALVES`] / 2 times what a
+/// carry of those rows would write.
+pub(crate) const CARRY_FLOOR: u64 = 1 << 20;
+/// §10.4: the factor, in halves: 3 is 1.5x.
+pub(crate) const CARRY_FACTOR_HALVES: u64 = 3;
+/// §10.4: what a `CarryRows` writes for a row besides its bytes: `ts`,
+/// `wall_offset` and the blob reference (offset, length, CRC).
+pub(crate) const CARRY_ROW_OVERHEAD: u64 = 32;
 
 fn round_up(n: u64, block: u64) -> u64 {
     n.div_ceil(block).saturating_mul(block)
@@ -167,9 +171,10 @@ fn stream_pins(st: &Stream, out: &mut Vec<(u64, Pin)>) {
     for r in st.live.values() {
         out.push((r.row.offset, Pin::Row(r.row.len)));
     }
-    if let Some((at, _)) = st.carry {
-        out.push((at, Pin::Other));
-    }
+    // `st.carry` is not a pin: open applies its offset and `through_ts`
+    // to the rows `LiveRecords` lists (§5.1), from the index, without
+    // reading the carry's record. That record is live while it holds a
+    // live row, like any other (§10.4).
     if let Some(at) = st.rows_from {
         out.push((at, Pin::Other));
     }
@@ -344,6 +349,8 @@ pub(crate) struct Space {
     /// rows themselves (§10.4).
     row_record_bytes: u64,
     row_bytes: u64,
+    /// The number of live rows.
+    row_count: u64,
     /// Records holding a live row, oldest first.
     row_records: BTreeSet<u64>,
     /// Where the preallocated range ends (§10.1).
@@ -410,6 +417,7 @@ impl Space {
             awaiting_bytes: 0,
             row_record_bytes: 0,
             row_bytes: 0,
+            row_count: 0,
             row_records: BTreeSet::new(),
             prealloc_end: end,
             can_prealloc: true,
@@ -513,8 +521,10 @@ impl Space {
         if let Pin::Row(len) = pin {
             if n > 0 {
                 self.row_bytes += u64::from(len);
+                self.row_count += 1;
             } else {
                 self.row_bytes = self.row_bytes.saturating_sub(u64::from(len));
+                self.row_count = self.row_count.saturating_sub(1);
             }
         }
         let Some(off) = self.holder(at) else { return };
@@ -686,9 +696,18 @@ impl Space {
     }
 
     /// §10.4's test: the records holding live rows exceed the floor and
-    /// [`CARRY_FACTOR`] times the rows in them.
+    /// [`CARRY_FACTOR_HALVES`] / 2 times what carrying every live row would
+    /// write, [`CARRY_ROW_OVERHEAD`] per row included. Counting the
+    /// overhead keeps a carry's own records under the bound, so a carry
+    /// of small rows does not by itself make the next one due; the floor
+    /// covers the framing of each record and operation.
     pub(crate) fn carry_due(&self, floor: u64) -> bool {
-        self.row_record_bytes > floor.max(CARRY_FACTOR.saturating_mul(self.row_bytes))
+        let carried = self
+            .row_bytes
+            .saturating_add(self.row_count.saturating_mul(CARRY_ROW_OVERHEAD));
+        self.row_record_bytes > floor
+            && u128::from(self.row_record_bytes) * 2
+                > u128::from(carried) * u128::from(CARRY_FACTOR_HALVES)
     }
 
     /// The oldest record holding a live row.

@@ -1251,8 +1251,10 @@ sync"), syncs the file, rebuilds its liveness state (§10.2) from the
 catalog, and punches every whole block between the header's block and
 the newest index that holds no byte of a record the newest index names,
 by `ref` (the blob's record) or by record offset (`LiveRecords`,
-`CallerRuns`, `Streams.carry` and `rows_from`), counting each named
-record from its head to its tail. Those blocks hold dead records a
+`CallerRuns` and `rows_from`), counting each named record from its head
+to its tail. `Streams.carry` is not among them: open uses its offset and
+`through_ts` only to decide which listed rows are live (§5.1), so a carry's
+record whose rows are no longer live is dead like any other (§10.4). Those blocks hold dead records a
 crashed writer had not punched yet. When the open has such blocks to
 punch and its truncate did not move the file's length, it moves the
 length first (§10.1). Its first append writes the zeros ahead of the log
