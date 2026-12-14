@@ -60,27 +60,42 @@ Open does not read that record. It applies `Streams.carry`'s offset and
 `through_ts` to the rows of the records `LiveRecords` lists (§5.1,
 `Stream::admits`), and the index stores both values. The pin was removed,
 so a carry's record is now live only while it holds a live row. FORMAT-v6
-§4.2 no longer lists `Streams.carry` among the records whose blocks open
+§8.1 no longer lists `Streams.carry` among the records whose blocks open
 keeps.
 
 ## The condition
 
 Carry when the records holding a live row exceed 1 MiB and exceed 1.5 x
-what a carry of every live row writes: the rows' bytes plus 32 bytes per row
-(`ts`, `wall_offset`, the 16-byte blob reference).
+what a carry of every live row writes: the rows' bytes, plus 32 bytes per
+row (`ts`, `wall_offset`, the 16-byte blob reference) and 25 bytes per
+stream with a live row (the operation's code and length, `source_id`,
+`stream_id`, `through_ts`, `count`).
 
-- The 32 bytes per row keep a carry's own records under the bound. Without
-  them, a stream of 16-byte rows carried at 1.5x would write a record of
-  48 bytes per 16 bytes of row and make the next carry due at once.
-- The floor covers record and operation framing that the per-row count
-  leaves out.
-- The loop stops when the condition no longer holds, at most 64 carries
-  per commit. A first version also stopped when a carry did not shrink the
-  total. That was wrong: carrying the one stream that holds the oldest
-  record can write more than that record frees, because the stream's other
-  rows sit in records other streams still hold. The total falls after
-  several carries. The new test failed on that version (at tick 63,
-  1,538,592 bytes of records for 977,600 bytes to carry).
+- The per-row and per-stream bytes keep a carry's own records under the
+  bound. Without them, a stream of 16-byte rows carried at 1.5x would write
+  a record of 48 bytes per 16 bytes of row and make the next carry due at
+  once.
+- The floor covers the framing of each record, which neither count
+  includes.
+- The loop stops when the condition no longer holds, when the oldest
+  record holding a live row is one this check wrote (every live row has
+  then been carried), or after 64 carries in one commit.
+
+Two versions before this one were wrong:
+
+- One also stopped when a carry did not shrink the total. Carrying the one
+  stream that holds the oldest record can write more than that record
+  frees, because the stream's other rows sit in records other streams still
+  hold, so the total falls only after several carries. The new
+  `tests/space.rs` test failed on that version (at tick 63, 1,538,592
+  bytes of records for 977,600 bytes to carry).
+- 90d988d counted 32 bytes per row and nothing per stream. A review found
+  that many streams each holding one row under about 18 bytes make every
+  carry's record exceed the bound, so each commit ran 64 carries. The unit
+  test `a_carry_of_single_small_rows_does_not_repeat` (300 streams of one
+  1-byte row) reproduces it: one small commit appended 567,760 bytes on
+  90d988d. With the stop at this check's own carries and no per-stream
+  bytes, it appended 17,944 bytes; with both, it passes.
 
 A sweep of the factor at 15-minute retention, all with the 1 MiB floor and
 before the pin was removed, then after:
@@ -96,8 +111,10 @@ before the pin was removed, then after:
 
 These sweep runs used the loop guard that was later removed, and a tag that
 counted a rebase's copied commits as carries. No rebase ran at 15 minutes.
-Without the guard, the 1.5x row moves from 42.5 to 43.6 MB allocated (the
-results below). 1.5x was chosen: it gives the lowest allocated size, and
+Each row is one run. Allocated bytes on APFS vary by about 2 MB between
+identical runs (see Results), so the sweep separates 1.5x from 2x and 2.5x
+(about 7 MB) but not 2x from 2.5x. 1.5x was chosen: it gives the lowest
+allocated size, and
 the SystemsLab buffer's records were about 4x its rows, so the gain there
 should be larger than the replay's.
 
@@ -109,14 +126,19 @@ Input: the 4-hour v5 recording of Gate 2's I4 (SystemsLab experiment
 `d7b8eb2331f70d922f20cbb67619bb39d8433fc210056f67e1e0ecbd7f71c299`, the
 input of [2026-12-11-retention-reclaim](2026-12-11-retention-reclaim.md).
 The machine was a Mac on APFS with 4,096-byte blocks. Before is ee26c30;
-after is 90d988d, the commit that changes the condition. Both carry
-[measure.patch](2026-12-14-hindsight-carry/measure.patch). These are byte
-counts, one run per cell; the replay is deterministic in what it writes.
+after is 7564487, which adds the per-stream bytes to 90d988d's condition.
+Both carry [measure.patch](2026-12-14-hindsight-carry/measure.patch).
+These are byte counts. The replay writes the same records each run:
+appended totals of repeated runs agree within 1 KB per hour. Allocated
+bytes on APFS do not: four runs of each build at 15 minutes gave
+allocated means of 52.39 to 54.07 MB before and 42.85 to 45.08 MB after.
+The tables give one run each; at 4 hours there is one run per build, so
+the allocated difference there (6%) has no measured spread.
 
 Each tick is one second of row time; a tick commit is about 108,000 bytes.
 The 15-minute run is 1,800 ticks, sampled every 60 ticks in the last 900.
 The 4-hour run is 57,600 ticks, sampled every 300 ticks in the last 28,800
-(8 hours of row time). Its rebases ran at about ticks 33,000 and 48,000
+(8 hours of row time). Its rebases ran at about ticks 32,100 and 46,800
 before the change, so the measured half covers more than one full cycle
 after the first rebase. Values are means over the samples, maximum in
 brackets. Appended bytes are per hour of row time.
@@ -133,34 +155,35 @@ brackets. Appended bytes are per hour of row time.
 
 | | Before | After |
 | --- | ---: | ---: |
-| allocated | 54,070,477 [67,129,344] | 43,606,016 [58,650,624] |
-| apparent | 195,183,329 [268,442,200] | 306,468,052 [419,432,728] |
+| allocated | 54,070,477 [67,129,344] | 45,078,391 [61,284,352] |
+| allocated, mean of four runs | 52,955,816 (52,394,940 to 54,070,477) | 44,103,816 (42,849,621 to 45,078,391) |
+| apparent | 195,183,329 [268,442,200] | 306,467,428 [419,432,104] |
 | live | 40,276,141 [43,781,888] | 32,655,498 [42,065,344] |
 | live: segments | 8,858,730 | 8,858,730 |
 | live: rows | 16,774,172 | 16,774,172 |
 | live: records holding a live row | 30,285,247 [33,177,336] | 22,663,802 [31,459,680] |
 | live: rest | 1,132,164 | 1,132,965 |
-| appended: tick and seal commits | 432,332,864 | 432,376,800 |
+| appended: tick and seal commits | 432,332,864 | 432,376,192 |
 | appended: carries | 0 | 308,637,760 |
 | appended: indexes | 151,869,856 | 125,173,376 |
-| appended: total | 584,202,720 | 866,187,936 |
+| appended: total | 584,202,720 | 866,187,328 |
 
 ### 4-hour retention
 
 | | Before | After |
 | --- | ---: | ---: |
-| allocated | 260,897,408 [337,092,608] | 245,409,067 [315,871,232] |
-| apparent | 1,395,575,085 [2,634,037,872] | 1,956,738,831 [3,749,711,328] |
-| live | 240,812,311 [304,714,832] | 227,219,374 [291,911,392] |
+| allocated | 260,897,408 [337,092,608] | 245,554,347 [321,458,176] |
+| apparent | 1,395,575,085 [2,634,037,872] | 1,957,960,483 [3,749,717,056] |
+| live | 240,812,311 [304,714,832] | 227,220,497 [291,911,392] |
 | live: segments | 130,707,933 | 130,707,933 |
 | live: rows | 12,717,743 | 12,717,743 |
-| live: records holding a live row | 33,280,867 [38,612,568] | 18,786,797 [19,166,104] |
-| live: rest | 76,823,511 [140,847,023] | 77,724,643 [142,132,416] |
-| appended: tick and seal commits | 432,257,998 | 432,302,474 |
-| appended: carries | 1,398,833 | 323,824,336 |
-| appended: indexes | 177,076,990 | 162,817,057 |
+| live: records holding a live row | 33,280,867 [38,612,568] | 18,787,920 [19,166,104] |
+| live: rest | 76,823,511 [140,847,023] | 77,724,644 [142,132,416] |
+| appended: tick and seal commits | 432,257,998 | 432,302,591 |
+| appended: carries | 1,398,833 | 324,615,783 |
+| appended: indexes | 177,076,990 | 162,550,050 |
 | appended: a rebase's copy | 34,621,223 | 36,315,233 |
-| appended: total | 645,355,064 | 955,259,120 |
+| appended: total | 645,355,064 | 955,783,677 |
 | rebases in the run (ticks they ran in the measured half) | 3 (about 32,100 and 46,800) | 4 (about 29,100, 31,800 and 46,200) |
 
 Before the change, the measured half holds one full rebase cycle (32,100 to
