@@ -334,18 +334,25 @@ fallbacks remain outside this model.
 `ClosedHasZeroTail` replaces the unconditional `ClosedIsLog` check. The
 latter is retained with `TruncFail = FALSE` as a precondition: a failed
 truncate sync has already cut the tail. `zeros_close_fullvolume` allows
-failed syncs, truncates and zero writes and two writer reopens. Its
+failed syncs, truncates and zero writes and one writer reopen. Its
 `ShapeClose` constraint fixes a live commit, Index, `Closed`, and a long
 commit after reopening. Reader operations still interleave freely and can
 read the live item. `Chunk = 2` leaves room for the long failed append and
 its zeros within N = 10; all other bounds retain the generator defaults.
+`zeros_close_coverage` uses a further constraint: the first close succeeds
+with trailing zeros, readers start after that close, and reopens are from
+closed rather than down. It checks the negative reachability assertion
+`CloseReopenReadUnreachable`: a counterexample witnesses a reader view
+whose original file length exceeds its log end, a successful item read,
+and a writer reopen. It checks the ordinary invariants as well.
 
 Runs on 2026-12-14, sequentially with four workers. Counts are distinct
 states; older results above describe earlier versions of the model.
 
 | config | result | distinct states | generated states |
 |---|---|---|---|
-| `mut_noclosezero` | `ClosedHasZeroTail`, 27-state counterexample | 339,692 | 764,367 |
+| `zeros_close_fullvolume` (exploratory, MaxOpens = 2) | stopped, no violation found; last sampled depth 36, not exhausted | 4,043,602 | 8,653,111 |
+| `mut_noclosezero` (exploratory, MaxOpens = 2) | `ClosedHasZeroTail`, 27-state counterexample | 339,692 | 764,367 |
 
 The mutation skips the zero write while still running both syncs. The
 27-state trace (`spec/tla/traces/mut-close-zero-tail.txt`) reopens a

@@ -635,12 +635,13 @@ Punch(k, kh, kt) ==
 (* A truncate is followed by a commit sync. On either failure, punch whole *)
 (* blocks past the log and retry once; then zero allocated tail bytes and *)
 (* commit-sync. Only then release preallocation (abstracted) and full-sync.*)
-(* The superseded pre-zeros design still fails a failed truncate/sync.    *)
+(* The superseded pre-zeros close keeps its truncate-then-full-sync path.*)
 CloseTrunc ==
     /\ wpc \in {"ctrunc", "cretry"}
     /\ IF len > wend
        THEN \/ /\ cells' = Cut(cells, wend) /\ len' = wend
-                  /\ wpc' = IF wpc = "ctrunc" THEN "ctsync" ELSE "crsync"
+                  /\ wpc' = IF ~Extends THEN "csync"
+                            ELSE IF wpc = "ctrunc" THEN "ctsync" ELSE "crsync"
             \/ /\ TruncFail /\ UNCHANGED <<cells, len>>
                   /\ wpc' = IF ~Extends THEN "down"
                             ELSE IF wpc = "ctrunc" THEN "cpunch" ELSE "czero"
@@ -1259,6 +1260,20 @@ ShapeClose == \A id \in 3..MaxId :
                                                           [] OTHER -> "C"
                                  /\ rec[id].len = (IF id = 6 THEN 3 ELSE 1)
                                  /\ (id = 3 => rec[id].item)
+
+(* A reachability probe: first close must succeed with trailing zeros;    *)
+(* readers start only once it has closed. Reopens must be from closed,    *)
+(* not from a failed close/append. A counterexample proves the reader    *)
+(* opened the padded log, read its live item, and a writer reopened it.  *)
+CloseReadCoverage ==
+    /\ ShapeClose
+    /\ wpc # "down"
+    /\ (opens = 0 /\ wpc = "closed" => len > wend)
+    /\ (opens = 0 /\ wpc # "closed" => \A r \in Readers : rop[r] = "-")
+CloseReopenReadUnreachable ==
+    ~(opens > 0 /\ \E r \in Readers : /\ rop[r] = "read" /\ rres[r] = "ok"
+                                     /\ view[r].lastKind = "X"
+                                     /\ view[r].olen > view[r].end)
 
 -----------------------------------------------------------------------------
 (* Invariants. *)

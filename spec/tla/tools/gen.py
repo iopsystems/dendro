@@ -52,7 +52,7 @@ CONFIGS = {
                       FixSecondIndex=T, FixNoIndexError=T, FixLenRepeat=T),
     # Close on a full volume, reopen the Closed log, then leave a failed
     # long append after it. ShapeClose keeps the live item available to reads.
-    "zeros_close_fullvolume": dict(Chunk=2, MaxOpens=2, SyncFail=T, TruncFail=T,
+    "zeros_close_fullvolume": dict(Chunk=2, MaxOpens=1, SyncFail=T, TruncFail=T,
                                    ExtendFail=T, FixSecondIndex=T, FixNoIndexError=T,
                                    FixLenRepeat=T),
     # Finding 7 (two attempts in a row find the newest Index punched) needs
@@ -112,6 +112,9 @@ def write(name, over, live=None, inv=INV, constraint=None):
 
 for n, o in CONFIGS.items():
     write(n, o, constraint=CONSTRAINED.get(n))
+# Negative reachability check, separate from the invariant regression.
+write("zeros_close_coverage", CONFIGS["zeros_close_fullvolume"],
+      inv=INV + " CloseReopenReadUnreachable", constraint="CloseReadCoverage")
 for n, base in F4.items():
     write(n, dict(CONFIGS[base], FixLenRepeat=F))
 # Finding 4 (c) also returns a view that ends before a synced commit; with
