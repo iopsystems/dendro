@@ -379,7 +379,9 @@ fn a_busy_writer_beats() {
         }])
         .unwrap();
     handle.seal(vec!["s".to_string()]).unwrap();
-    entered.recv().unwrap();
+    entered
+        .recv_timeout(BEAT * 1000)
+        .expect("the writer did not reach the encoder");
 
     let mut before = source(&path).heartbeat.unwrap();
     for interval in 1..=10 {
@@ -390,7 +392,9 @@ fn a_busy_writer_beats() {
         handle.seal(vec!["s".to_string()]).unwrap();
         std::thread::sleep(BEAT);
         proceed.send(()).unwrap();
-        entered.recv().unwrap();
+        entered
+            .recv_timeout(BEAT * 1000)
+            .expect("the writer did not reach the encoder");
 
         // Between these gates there is exactly one writer-loop iteration:
         // idle beats cannot hide a skipped beat while work is queued.
