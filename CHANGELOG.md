@@ -126,6 +126,21 @@ prerelease, but does not publish to crates.io.
   first and return its error, writing nothing else, if it fails again;
   `rebase` then leaves the old file without `Superseded`, as for any
   failed `Superseded`.
+- A rebase of a version 6 file writes its segments in order of `last_ts`
+  across all streams, in commits of at most 4 MiB of segment bytes, with
+  the live rows in a commit of their own. It used to write each stream's
+  segments together in commits of up to 64 MiB. Retention drops segments
+  oldest `last_ts` first, so each of those commits stayed allocated until
+  its newest segment left retention, about one window after the rebase.
+  In a local replay of a 4-hour rolling buffer, mean allocated bytes fall
+  from 260.8 MB to 188.9 MB (27.6%) and the maximum from 337.0 MB to
+  197.7 MB. Bytes appended and the number of rebases are unchanged; 0.8.3
+  (version 5) allocates 188.3 MB on the same replay. At 15-minute
+  retention, where no rebase runs, nothing changes. The copy still checks
+  its 5 s deadline about once per 64 MiB, not per commit. `snapshot_into`,
+  `serialize` and v5 conversion keep each stream's segments together, so a
+  converted rolling buffer takes the new layout at its first rebase. A
+  reader makes the same number of reads of the same size either way.
 
 ### Fixed
 
