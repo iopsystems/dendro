@@ -629,6 +629,8 @@ fn open_resumed_source(
                     after: newest,
                     before: o,
                 });
+                // The first poll must not report this same gap again.
+                entry.wal_after = Some(o.saturating_sub(1));
             }
             lowest_point = lowest_point.min(newest);
             continue;
@@ -657,6 +659,7 @@ fn open_resumed_source(
                 after: copy.newest,
                 before: bound.saturating_add(1),
             });
+            entry.wal_after = Some(*bound);
         }
         lowest_point = lowest_point.min(copy.newest);
     }
