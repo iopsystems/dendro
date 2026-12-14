@@ -78,3 +78,4 @@ f7_zeros_shape7               NoCorrupt
 # NOT exhausted; last sample depth 36, 4,043,602 distinct, 8,653,111 generated.
 # Final regression bounds use one reopen, enough to reopen the padded Closed
 # log, read its live item, and fail a long append before another close.
+# mut_noclosezero: ClosedHasZeroTail, 27-state counterexample, depth 27; 280,047 distinct, 620,102 generated.

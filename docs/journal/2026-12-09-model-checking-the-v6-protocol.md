@@ -353,6 +353,7 @@ states; older results above describe earlier versions of the model.
 |---|---|---|---|
 | `zeros_close_fullvolume` (exploratory, MaxOpens = 2) | stopped, no violation found; last sampled depth 36, not exhausted | 4,043,602 | 8,653,111 |
 | `mut_noclosezero` (exploratory, MaxOpens = 2) | `ClosedHasZeroTail`, 27-state counterexample | 339,692 | 764,367 |
+| `mut_noclosezero` | ClosedHasZeroTail, 27-state counterexample, depth 27 | 280,047 | 620,102 |
 
 The mutation skips the zero write while still running both syncs. The
 27-state trace (`spec/tla/traces/mut-close-zero-tail.txt`) reopens a
