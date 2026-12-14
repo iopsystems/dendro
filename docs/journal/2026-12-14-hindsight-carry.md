@@ -1,0 +1,245 @@
+---
+status: implemented
+opened: 2026-12-14
+updated: 2026-12-14
+---
+
+# Carrying live rows forward at hindsight scale
+
+A SystemsLab comparison of `rezolus hindsight` buffers on v5 and v6
+([2026-12-11-hindsight-v5-v6](2026-12-11-hindsight-v5-v6.md)) measured v6 at
+about 1.55x v5's allocated bytes with a 15-minute lookback. Segment bytes
+were equal. v6 held 28.8 to 31.6 MB of records with at least one live row,
+and the live rows in them were 6.6 to 8.6 MB; v5 holds the same rows in 6.5
+to 9.5 MB.
+
+FORMAT-v6 §10.4's `CarryRows` restates live rows so the records that held
+them die. It fired only when those records exceeded max(64 MiB, 4 x the live
+rows' bytes). 30 MB is below 64 MiB, so it never fired in that buffer.
+
+This entry finds why the records stay live, changes the condition, and
+measures both sides by local replay: allocated bytes, and bytes appended.
+
+## Why the records stay live
+
+The replay (below) follows rezolus hindsight's storage adapter: 112 streams
+from a real 4-hour recording, a row per stream per tick at the stream's
+rate, first seals at the seal policy's stagger (about 150 to 300 ticks),
+then a seal every 300 ticks per stream, and two retention passes per tick.
+Every `sample` ticks it notes, from its own seal schedule, which streams
+hold the oldest unsealed row.
+
+At 15-minute retention, before the change, over the measured half:
+
+- The oldest live tick record was on average 272 ticks old (`HOLD` age).
+- About 5 streams had an unsealed row within 5 ticks of it, and they held
+  2.5 MB of the 16.8 MB of unsealed rows.
+- 88 of 112 streams had unsealed rows at the end; none was past the
+  retention cutoff, since every stream seals within 300 ticks and retention
+  is 900.
+
+So the oldest records are not held by unsealed streams that never seal,
+nor by rows waiting on retention. They are held by rows above the floor
+waiting on a seal that is at most 300 ticks away. Each stream seals every
+300 ticks at its own phase, so at any tick some stream is about to seal
+and still has a row in a record about 300 ticks old. Tick records stay live
+for about 300 ticks while each stream's live rows go back about 150 ticks
+on average. The records then hold about twice the live rows in the replay
+(30.3 MB for 16.8 MB) and about four times on SystemsLab, where the rows
+were smaller (6.6 to 8.6 MB) and the records the same size.
+
+## A second cause: carries pinned their records
+
+The first build of the new condition cut the row-holding records but left
+allocated bytes higher, because other live bytes rose from 1.1 to 17.4 MB.
+The writer pinned the record that each stream's `Streams.carry` names, as
+it pins a segment's record. A carry's record therefore stayed live until the
+stream was carried again or reset, long after its rows were sealed.
+
+Open does not read that record. It applies `Streams.carry`'s offset and
+`through_ts` to the rows of the records `LiveRecords` lists (§5.1,
+`Stream::admits`), and the index stores both values. The pin was removed,
+so a carry's record is now live only while it holds a live row. FORMAT-v6
+§4.2 no longer lists `Streams.carry` among the records whose blocks open
+keeps.
+
+## The condition
+
+Carry when the records holding a live row exceed 1 MiB and exceed 1.5 x
+what a carry of every live row writes: the rows' bytes plus 32 bytes per row
+(`ts`, `wall_offset`, the 16-byte blob reference).
+
+- The 32 bytes per row keep a carry's own records under the bound. Without
+  them, a stream of 16-byte rows carried at 1.5x would write a record of
+  48 bytes per 16 bytes of row and make the next carry due at once.
+- The floor covers record and operation framing that the per-row count
+  leaves out.
+- The loop stops when the condition no longer holds, at most 64 carries
+  per commit. A first version also stopped when a carry did not shrink the
+  total. That was wrong: carrying the one stream that holds the oldest
+  record can write more than that record frees, because the stream's other
+  rows sit in records other streams still hold. The total falls after
+  several carries. The new test failed on that version (at tick 63,
+  1,538,592 bytes of records for 977,600 bytes to carry).
+
+A sweep of the factor at 15-minute retention, all with the 1 MiB floor and
+before the pin was removed, then after:
+
+| Factor | Pin | Allocated mean | Live row records mean | Other live mean | Appended carry B/h | Appended total B/h |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1.5 | kept | 59,274,581 | 22,651,886 | 17,389,550 | 297,831,936 | 819,637,952 |
+| 2.0 | kept | 58,109,133 | 25,507,907 | 14,320,907 | 215,558,752 | 728,385,312 |
+| 2.5 | kept | 58,362,812 | 27,284,748 | 8,963,556 | 134,267,264 | 685,781,792 |
+| 1.5 | removed | 42,487,535 | 22,651,886 | 1,132,964 | 291,906,784 | 873,302,624 |
+| 2.0 | removed | 49,406,771 | 25,509,601 | 1,132,630 | 212,711,584 | 773,224,544 |
+| 2.5 | removed | 49,543,031 | 27,284,748 | 1,132,229 | 137,248,736 | 700,670,464 |
+
+These sweep runs used the loop guard that was later removed, and a tag that
+counted a rebase's copied commits as carries. No rebase ran at 15 minutes.
+Without the guard, the 1.5x row moves from 42.5 to 43.6 MB allocated (the
+results below). 1.5x was chosen: it gives the lowest allocated size, and
+the SystemsLab buffer's records were about 4x its rows, so the gain there
+should be larger than the replay's.
+
+## Results
+
+Input: the 4-hour v5 recording of Gate 2's I4 (SystemsLab experiment
+01a25837-6993-7149-76bd-1a3a9f8767d4, artifact
+01a25914-2660-7313-0a15-88e59018aac6, `src.dendro` inside it), SHA-256
+`d7b8eb2331f70d922f20cbb67619bb39d8433fc210056f67e1e0ecbd7f71c299`, the
+input of [2026-12-11-retention-reclaim](2026-12-11-retention-reclaim.md).
+The machine was a Mac on APFS with 4,096-byte blocks. Before is ee26c30;
+after is 90d988d, the commit that changes the condition. Both carry
+[measure.patch](2026-12-14-hindsight-carry/measure.patch). These are byte
+counts, one run per cell; the replay is deterministic in what it writes.
+
+Each tick is one second of row time; a tick commit is about 108,000 bytes.
+The 15-minute run is 1,800 ticks, sampled every 60 ticks in the last 900.
+The 4-hour run is 57,600 ticks, sampled every 300 ticks in the last 28,800
+(8 hours of row time). Its rebases ran at about ticks 33,000 and 48,000
+before the change, so the measured half covers more than one full cycle
+after the first rebase. Values are means over the samples, maximum in
+brackets. Appended bytes are per hour of row time.
+
+- allocated: `st_blocks` x 512, from `space_stats`;
+- apparent: `st_size`;
+- live: §10.7's `live_bytes`, split into segment blob bytes, live row
+  bytes, the records holding a live row, and the rest (header, index,
+  the other bytes of records holding segments);
+- appended: each record's length, by kind, with carry commits and a
+  rebase's copy apart.
+
+### 15-minute retention
+
+| | Before | After |
+| --- | ---: | ---: |
+| allocated | 54,070,477 [67,129,344] | 43,606,016 [58,650,624] |
+| apparent | 195,183,329 [268,442,200] | 306,468,052 [419,432,728] |
+| live | 40,276,141 [43,781,888] | 32,655,498 [42,065,344] |
+| live: segments | 8,858,730 | 8,858,730 |
+| live: rows | 16,774,172 | 16,774,172 |
+| live: records holding a live row | 30,285,247 [33,177,336] | 22,663,802 [31,459,680] |
+| live: rest | 1,132,164 | 1,132,965 |
+| appended: tick and seal commits | 432,332,864 | 432,376,800 |
+| appended: carries | 0 | 308,637,760 |
+| appended: indexes | 151,869,856 | 125,173,376 |
+| appended: total | 584,202,720 | 866,187,936 |
+
+### 4-hour retention
+
+| | Before | After |
+| --- | ---: | ---: |
+| allocated | 260,897,408 [337,092,608] | 245,409,067 [315,871,232] |
+| apparent | 1,395,575,085 [2,634,037,872] | 1,956,738,831 [3,749,711,328] |
+| live | 240,812,311 [304,714,832] | 227,219,374 [291,911,392] |
+| live: segments | 130,707,933 | 130,707,933 |
+| live: rows | 12,717,743 | 12,717,743 |
+| live: records holding a live row | 33,280,867 [38,612,568] | 18,786,797 [19,166,104] |
+| live: rest | 76,823,511 [140,847,023] | 77,724,643 [142,132,416] |
+| appended: tick and seal commits | 432,257,998 | 432,302,474 |
+| appended: carries | 1,398,833 | 323,824,336 |
+| appended: indexes | 177,076,990 | 162,817,057 |
+| appended: a rebase's copy | 34,621,223 | 36,315,233 |
+| appended: total | 645,355,064 | 955,259,120 |
+| rebases in the run (ticks they ran in the measured half) | 3 (about 32,100 and 46,800) | 4 (about 29,100, 31,800 and 46,200) |
+
+Before the change, the measured half holds one full rebase cycle (32,100 to
+46,800) and part of the next. After it, the extra appends make apparent
+size grow faster, and one more rebase ran over the whole run.
+
+## What this does not show
+
+- The replay's live rows are about twice the SystemsLab buffer's for
+  the same records (16.8 against 6.6 to 8.6 MB at 15 minutes), because it
+  spreads each stream's rows evenly over ticks. The SystemsLab rerun
+  measures the effect on the real buffer.
+- Appended bytes rise by about half. The SystemsLab comparison measured
+  v6's writer CPU at 0.16 to 0.23 of v5's; whether that holds with the
+  extra carries is not measured here, and timings on this Mac are not
+  evidence.
+- The 4-hour "rest" of the live bytes, 77 MB on average and up to 141 MB,
+  is the same in both builds and is not rows. It falls at each rebase.
+  I have not decomposed it; one candidate is seal commits that hold several
+  streams' segments and stay live until the last of them is dropped, with
+  `/occupants` streams evicted 300 seconds later than the others. It is
+  outside this change.
+- The before build appended 1.4 MB/h of carries at 4 hours: one carry of
+  about 5.6 MB after each of its rebases. The rebase's copy puts the live
+  rows in a commit of about 67 MB that also holds segments, which is above
+  the old 64 MiB floor, and the first commit after the rename carries the
+  rows out of it (trace lines `MEASURE_RECORD 2 5635384 1` after the
+  rebase's `MEASURE_RECORD 5 80 0`).
+
+## Reproducing
+
+From [the probe](2026-12-14-hindsight-carry/probe), with `MEASURE_DIR` an
+external directory holding `input/src.dendro`, for each of the two library
+commits:
+
+```sh
+git apply docs/journal/2026-12-14-hindsight-carry/measure.patch
+(cd docs/journal/2026-12-14-hindsight-carry/probe &&
+    cargo build --release --bin replay_carry)
+cp "$CARGO_TARGET_DIR/release/replay_carry" "$MEASURE_DIR/replay_carry-$build"
+git apply -R docs/journal/2026-12-14-hindsight-carry/measure.patch
+```
+
+Then, for `build` in `before` and `after`:
+
+```sh
+DENDRO_MEASURE_INDEX=1 "$MEASURE_DIR/replay_carry-$build" \
+    "$MEASURE_DIR/input/src.dendro" 1800 108000 900 \
+    "$MEASURE_DIR/$build-15m.dendro" 60 \
+    > "$MEASURE_DIR/$build-15m.out" 2> "$MEASURE_DIR/$build-15m.trace"
+DENDRO_MEASURE_INDEX=1 "$MEASURE_DIR/replay_carry-$build" \
+    "$MEASURE_DIR/input/src.dendro" 57600 108000 14400 \
+    "$MEASURE_DIR/$build-4h.dendro" 300 \
+    > "$MEASURE_DIR/$build-4h.out" 2> "$MEASURE_DIR/$build-4h.trace"
+docs/journal/2026-12-14-hindsight-carry/analyze.sh "$MEASURE_DIR/$build-15m.trace" 0.25
+docs/journal/2026-12-14-hindsight-carry/analyze.sh "$MEASURE_DIR/$build-4h.trace" 8
+```
+
+The second argument of `analyze.sh` is the measured half's hours of row
+time. The factor sweep rebuilt the after library with
+`CARRY_FACTOR_HALVES` set to 3, 4 and 5 in `src/archive/v6/space.rs`.
+
+## Verification
+
+`tests/space.rs`, `a_hindsight_buffer_carries_rows_from_mostly_dead_tick_records`:
+20 streams of 2 KiB rows, each sealed every 50 ticks at staggered phases,
+200 ticks of retention, 600 ticks. After each tick, the records holding
+live rows must be at most max(1 MiB, 1.5 x the carried bytes) plus 64 KiB,
+and the other live bytes under 256 KiB. Every stream's live rows are
+checked against the replay's own model, and again after reopening, and
+`verify` at full depth is sound.
+
+It fails:
+
+- on ee26c30 (`space.rs` and `writer.rs` of main): at tick 51, 2,004,480
+  bytes of records for 998,400 bytes to carry;
+- with the floor at 64 MiB, and with the factor at 4x: the same;
+- with the `Streams.carry` pin restored: at tick 51, 1,034,448 live bytes
+  besides the tick records.
+
+`a_stream_that_never_seals_does_not_keep_every_tick_alive` and
+`streams_that_all_seal_need_no_carry` pass.

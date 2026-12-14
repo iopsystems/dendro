@@ -1,0 +1,54 @@
+diff --git a/src/archive/v6/space.rs b/src/archive/v6/space.rs
+index 5ee20ba..6cc2153 100644
+--- a/src/archive/v6/space.rs
++++ b/src/archive/v6/space.rs
+@@ -698,6 +698,19 @@ impl Space {
+ 
+     /// §10.7's fields, from this state and `catalog`.
+     pub(crate) fn stats(&self, catalog: &Catalog) -> Stats {
++        if std::env::var_os("DENDRO_MEASURE_INDEX").is_some() {
++            let seg: u64 = catalog
++                .sources
++                .values()
++                .flat_map(|s| s.streams.values())
++                .flat_map(|st| st.segments.values())
++                .map(|g| u64::from(g.data.len) + g.index.map_or(0, |i| u64::from(i.len)))
++                .sum();
++            eprintln!(
++                "MEASURE_SPACE live {} row_records {} rows {} segments {}",
++                self.live_bytes, self.row_record_bytes, self.row_bytes, seg
++            );
++        }
+         let mut wal_bytes = 0;
+         let mut oldest = None;
+         for &at in &self.row_records {
+diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
+index 6f37d26..3c6f73d 100644
+--- a/src/archive/v6/writer.rs
++++ b/src/archive/v6/writer.rs
+@@ -1431,6 +1431,15 @@ impl LogWriter {
+         self.marker_due = false;
+         // Synced with the record (or, without `durable`, never to be).
+         self.since_sync.clear();
++        if std::env::var_os("DENDRO_MEASURE_INDEX").is_some() {
++            // 1: a carry; 2: a rebase's copy.
++            let tag = match (self.carrying, self.index_at_close_only) {
++                (true, true) => 2,
++                (true, false) => 1,
++                _ => 0,
++            };
++            eprintln!("MEASURE_RECORD {} {} {tag}", record[4], record.len());
++        }
+         self.end += record.len() as u64;
+         self.next_number += 1;
+         Ok(())
+@@ -1913,6 +1922,9 @@ impl LogWriter {
+         // counts every record after the newest index, markers included,
+         // which brings only the first index after it forward.
+         self.since_index_bytes += record.len() as u64;
++        if std::env::var_os("DENDRO_MEASURE_INDEX").is_some() {
++            eprintln!("MEASURE_RECORD {} {} 0", record[4], record.len());
++        }
+         self.end += record.len() as u64;
+         self.next_number += 1;
+         self.marker_due = false;

@@ -1597,25 +1597,66 @@ Where punching is refused, the writer counts it and relies on the rebase
 
 ### 10.4 Carrying live rows forward (this draft)
 
-A stream that is never sealed, beside streams that are, would keep every
-tick record since its first row alive, and with them every other stream's
-rows. When the bytes of live tick records exceed max(64 MiB, 4 × the bytes of
-the rows in them that are live), the writer appends a `Commit` of
-`CarryRows`: for each stream holding one of the oldest live records, its live
-rows up to its newest. The older records then die. This bounds the live
-overhead at a constant factor of v5's for any sealing pattern. rezolus seals
-every stream within `max_age`, so Gate 2's recordings are not expected to
-trigger it; a functional test must (entry, implementation scope).
+A tick record holds a row of each stream that wrote at that tick, so it
+stays live until the last of those streams seals past it (§10.2). Two
+sealing patterns keep tick records live while most of their rows are not:
+
+- A stream that is never sealed, beside streams that are, keeps every tick
+  record since its first row live, and with them every other stream's
+  rows.
+- Streams that each seal every 300 s, at staggered times, as rezolus
+  hindsight's do, keep about the last 300 s of tick records live, while
+  each stream's live rows span from its last seal, about half that on
+  average. In a 15-minute buffer on SystemsLab, v6 held 28.8 to 31.6 MB of
+  such records for 6.6 to 8.6 MB of live rows; v5 holds only the rows
+  (journal `2026-12-14-hindsight-carry.md`).
+
+When the bytes of the records holding a live row exceed 1 MiB and exceed
+1.5 × what a carry of every live row would write, the writer appends a
+`Commit` of `CarryRows`: for each stream holding one of the oldest live
+records, its live rows up to its newest. The older records then die. What a
+carry writes is counted as each row's bytes plus 32 bytes, the `ts`,
+`wall_offset` and blob reference `CarryRows` stores for it (§3.2).
+
+The numbers, and why:
+
+- 1.5 × bounds the records holding live rows at half the carried bytes
+  above what v5 keeps, plus the commit after which the condition is
+  checked.
+- Counting the 32 bytes per row keeps the records a carry writes under
+  the bound, so a carry of small rows does not by itself make the next one
+  due.
+- The 1 MiB floor covers each record's and operation's framing, which the
+  per-row count leaves out, and keeps an archive with little in its tick
+  records from carrying.
+- The earlier condition, max(64 MiB, 4 × the live rows' bytes), never held
+  in the buffer above: 30 MB is under 64 MiB, and the records were under
+  4 × the rows in the local replay.
+
+Each carry rewrites live rows, so a buffer that carries appends more. In
+the journal's local replay of a hindsight buffer, the writer appended
+584 MB per hour of row time before this condition and 866 MB after at
+15-minute retention, and 645 MB and 955 MB at 4-hour retention;
+allocated bytes fell from a mean of 54.1 to 43.6 MB and from 260.9 to
+245.4 MB.
+
+A carry's record is live while it holds a live row, like any record.
+`Streams.carry` names it, but open uses that offset and the `through_ts`
+only to decide which rows of the records `LiveRecords` lists are live
+(§5.1), so the name does not keep it (§4.2).
 
 This build checks the condition after each commit. A carry commit, like
 any record after a commit with operations, follows that commit's sync
 marker (§2.4, "Synced records"). Each carry restates
 every live row of each stream holding a live row in the single oldest
 record that holds one, through that stream's newest live row (or its
-previous carry's `through_ts`, if higher), so that record dies; it repeats
-while the condition holds, at most 64 times per commit. The test that
-triggers it is `tests/space.rs`,
-`a_stream_that_never_seals_does_not_keep_every_tick_alive`.
+previous carry's `through_ts`, if higher), so that record dies. One carry
+can add more bytes than it frees, since a stream's rows sit in records
+other streams keep live; the total falls after several. It repeats while
+the condition holds, at most 64 times per commit. The tests that trigger
+it are in `tests/space.rs`:
+`a_stream_that_never_seals_does_not_keep_every_tick_alive` and
+`a_hindsight_buffer_carries_rows_from_mostly_dead_tick_records`.
 
 ### 10.5 Apparent size
 
