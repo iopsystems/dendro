@@ -43,8 +43,11 @@ lines to the library, written to stderr when `DENDRO_MEASURE_INDEX` is set:
 
 - `MEASURE_RECORD`: one per appended record, with its kind, length, file
   offset and whether it was appended by a carry or by a rebase's copy.
-- `MEASURE_SPACE`: one per commit, with live bytes, the bytes of records
-  holding a live row, live row bytes and segment bytes.
+- `MEASURE_SPACE`: one per `space_stats` call, with live bytes, the bytes
+  of records holding a live row, live row bytes and segment bytes. The
+  replay calls `space_stats` after each retention pass and at each sample,
+  so the trace has about two per tick and none for the tick commits
+  themselves.
 - `MEASURE_REC`: with `REPLAY_DUMP=1`, `Space::measure_dump` writes one
   per record in the writer's table with status live, at each sample. The
   line has the record's offset, length,
@@ -154,7 +157,9 @@ writes the live rows first and then every stream's segments, one stream
 after another in `seq` order. It writes them in commits of up to 64 MiB of
 blobs. In this replay a copy is three commits: about 67.6 MB (the live rows
 and the segments of the first 26 streams), 67.3 MB (the next 62 streams)
-and 2.5 MB (the last 25 streams).
+and 2.5 MB (the last 25 streams). The counts add to 113 for 112 streams
+because the copy closes a commit between two segments, not between two
+streams, so one stream's segments are split between two commits.
 
 Each of those commits holds every segment of its streams, from the oldest
 in retention to the newest. Retention drops the oldest segments first, so
@@ -167,9 +172,10 @@ In this replay the two large copy commits die just before the next rebase,
 and their deaths are what let it run. Trigger 1 of §10.6
 (`RebaseWhileWriting::trigger` in `src/archive/store/space.rs`) holds when
 live bytes are at most 256 MiB (268,435,456) and the log is longer than
-both 1 GiB and 16 times the live bytes, and it is checked at every
-commit. In a rerun of the main replay without the dump, from the
-`MEASURE_SPACE` line of each commit, around the third rebase:
+both 1 GiB and 16 times the live bytes. The writer thread checks it
+between messages, before taking each one (§10.6), and one message can
+hold several commits. In a rerun of the main replay without the dump,
+from the `MEASURE_SPACE` lines around the third rebase:
 
 | Point | Live | Log | Log / 16 | What stops trigger 1 |
 | --- | ---: | ---: | ---: | --- |
@@ -237,10 +243,12 @@ the copy plus the copied rows.
 
 The carry commit is the second part. After each rebase the copy's first
 commit holds the live rows and exceeds §10.4's 64 MiB floor, so the first
-commit after the rename carries the rows out (the hindsight-carry entry saw
+commit after the rename carries the rows out (the unmerged hindsight-carry
+entry saw
 this as one carry of about 5.6 MB per rebase). On main, `Streams.carry`
 pins that carry's record (§8.1), so it stays live after every row in it is
-sealed, until the next rebase. The hindsight-carry change removes that pin.
+sealed, until the next rebase. The hindsight-carry change, not yet merged,
+removes that pin.
 The copied rows left behind in the copy's first commit are part of the
 copy's rest above.
 
@@ -278,6 +286,7 @@ gives:
 | appended: carries | 1,398,833 | 0 |
 | appended: indexes | 177,076,966 | 176,842,855 |
 | appended: a rebase's copy | 34,621,223 | 34,758,772 |
+| appended: superseded records | 20 | 20 |
 | appended: total | 645,355,382 | 643,859,496 |
 | rebases in the run | 3 | 3 |
 
@@ -295,7 +304,9 @@ allocated mean (188,576,128) were close to the run above. The copy checks
 its deadline before each commit, so with 4 MiB commits it checks about 35
 times instead of 3, and a slow copy is more likely to be abandoned before
 it finishes. This machine's timing is not evidence of how often that
-happens on a real host.
+happens on a real host. Counting a rerun made in review of this entry,
+two of four patched runs abandoned a rebase, against none of six runs of
+main, all on this machine under load.
 
 The fix is small and can be filed as it stands: about 30 lines in
 `dense::copy` and a rewording of §10.6 step 2 ("each stream's in `seq`
@@ -304,7 +315,7 @@ copy commits die as retention passes them. Points for whoever takes it:
 
 - The copy's rows then sit in their own commit below the 64 MiB carry floor,
   so no carry runs after the rebase. With the `Streams.carry` pin gone (the
-  hindsight-carry change) this matters less.
+  unmerged hindsight-carry change) this matters less.
 - What is left of the copy's rest is mostly one commit whose `/occupants`
   segments outlive the other segments in it by the 300-tick lag. A smaller
   batch, or ordering by when each segment leaves retention, would cut it;
@@ -314,14 +325,14 @@ copy commits die as retention passes them. Points for whoever takes it:
   (§11.2) uses the same `dense::copy`; whether to keep stream order there is
   a separate choice.
 - The rebase trigger compares the log's length with 16 times the live
-  bytes (`REBASE_WHILE_WRITING_LIVE_FACTOR`), at every commit. Lower live
+  bytes (`REBASE_WHILE_WRITING_LIVE_FACTOR`), between messages. Lower live
   bytes make it fire at a shorter log. On main, as shown above, the rebase
   waits for both large copy commits to die. With the patch, live bytes
-  never exceed 256 MiB (the largest value at any commit in the run is
+  never exceed 256 MiB (the largest value in any `MEASURE_SPACE` line is
   173,470,464), and the trigger fires on the log's length alone. Live
   bytes average 168 MB at the samples but swing between about 150 and 173
   MB within each 300-tick seal cycle, and the trigger fires at the first
-  commit where the log exceeds 16 times the live bytes, near a low point.
+  check where the log exceeds 16 times the live bytes, near a low point.
   In the third patched run, the second rebase started with live
   152,148,088 and the log 2,473,078,896 (16 x live is 2,434,369,408), and
   the third with live 152,069,328 and the log 2,473,002,256. The patch did
@@ -360,7 +371,7 @@ back (12.7 MB), the `-wal` sidecar (8.6 MB) and 12.5 MB that APFS allocates
 to the database file past its length. I have not looked into the last one;
 on ext4 and xfs it may differ. In this replay v6 on main allocates 1.39x
 v5 at 4 hours and 1.27x at 15 minutes. With the time-ordered copy, v6 is
-within 0.3% of v5 at 4 hours (1.003x) in one local APFS run of each. That
+0.31% above v5 at 4 hours (1.003x) in one local APFS run of each. That
 comparison includes the 12.5 MB that APFS allocates past v5's database
 file, which nothing here explains and which may differ on ext4 and xfs.
 
@@ -371,7 +382,7 @@ once. No live segment keeps a dropped segment's pages allocated, and v5 has
 no rebase. The `/occupants` lag keeps the same segments in both formats, as
 segment bytes. So the copy's part of the rest, about 70 MB at 4 hours, is
 v6 overhead; the carry commit's 5.5 MB is v6 overhead on main and is
-removed by the hindsight-carry change.
+removed by the hindsight-carry change, not yet merged.
 
 ## What this does not show
 
@@ -381,24 +392,29 @@ removed by the hindsight-carry change.
   at very different rates fills copy commits differently. The bound (the
   commit straddling the cutoff, plus `/occupants` stragglers) does not
   depend on the rates, since it follows from the order of `last_ts`.
-- The fix was measured on main only, not together with the hindsight-carry
-  change.
+- The fix was measured on main only, not together with the unmerged
+  hindsight-carry change.
 - A SystemsLab comparison of v5 and v6 hindsight buffers on ext4 and xfs,
   in another companion entry, "hindsight-v5-v6" (not yet merged), measured
   v6 at 1.21x v5's allocated bytes at 4 hours (243.4 against 200.7 MB);
   this replay gives 1.39x (261.0 against 188.3 MB). v5 roughly agrees
   between the two (200.7 against 188.3 MB), so the difference is on the v6
-  side. The hindsight-carry entry notes that the replay's live rows are
-  about twice the real buffer's (16.8 against 6.6 to 8.6 MB at 15
-  minutes), because the replay spreads each stream's rows evenly over
-  ticks. I do not know how much
-  of the SystemsLab buffer's allocated bytes are copy commits. Each host
-  recorded for 7 hours; I do not know how many rebases its 4-hour buffers
-  ran.
+  side. The unmerged hindsight-carry entry notes that the replay's live
+  rows are about twice the real buffer's (16.8 against 6.6 to 8.6 MB at
+  15 minutes), because the replay spreads each stream's rows evenly over
+  ticks. The records holding a live row carry 20.6 MB beyond the rows
+  themselves at 4 hours (the v5 comparison table above), and that overhead
+  grows with the live rows, so the doubled rows may explain part of the
+  gap between 1.39x and 1.21x. I have not measured how much. I do not know
+  how much of the SystemsLab buffer's allocated bytes are copy commits.
+  Each host recorded for 7 hours; I do not know how many rebases its
+  4-hour buffers ran.
 
 ## Reproducing
 
-`MEASURE_DIR` is a directory outside the repository holding
+Set `CARGO_TARGET_DIR` to a directory of your own before building; the
+commands copy the binaries from it. `MEASURE_DIR` is a directory outside
+the repository holding
 `input/src.dendro`, from SystemsLab artifact
 01a25914-2660-7313-0a15-88e59018aac6 (`i4src-ext4-set4h.tar.zst`).
 
@@ -442,7 +458,7 @@ $J/rest.sh "$MEASURE_DIR/main-15m.trace" 900 60 15
 $J/rest.sh "$MEASURE_DIR/main-4h.trace" 14400 300 10
 SERIES=1 $J/rest.sh "$MEASURE_DIR/main-4h.trace" 14400 300
 $J/analyze.sh "$MEASURE_DIR/main-4h.trace" 8
-# and the same two for fix-4h and carry-4h
+# and the same three for fix-4h and carry-4h
 $J/v5.sh "$MEASURE_DIR/v5-4h.trace"
 $J/v5.sh "$MEASURE_DIR/v5-15m.trace"
 ```
