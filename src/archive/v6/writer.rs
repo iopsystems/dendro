@@ -1783,15 +1783,16 @@ impl LogWriter {
         Ok(())
     }
 
-    /// §10.4: while the records holding live rows total more than 1 MiB
-    /// and more than 1.5 × what a carry of those rows would write, and the
-    /// oldest of them is older than this call's first carry, append a
-    /// `Commit` of `CarryRows` restating the live rows of every stream with
-    /// a row in the oldest of those records, so it and the records like it
-    /// die.
+    /// §10.4: while the records holding live rows and nothing else total
+    /// more than 1 MiB and more than 1.5 × what a carry of every live row
+    /// would write, and the oldest of them is older than this call's first
+    /// carry, append a `Commit` of `CarryRows` restating the live rows of
+    /// every stream with a row in the oldest of those records, so it and the
+    /// records like it die. A record that also holds a segment or a
+    /// document is left out: carrying its rows would not free it.
     fn carry_if_due(&mut self) -> Result<()> {
-        // Each pass carries every stream of the oldest record holding a
-        // live row, so that record dies. One pass can add more than it
+        // Each pass carries every stream of the oldest record holding only
+        // live rows, so that record dies. One pass can add more than it
         // frees (a stream's rows sit in records other streams keep live),
         // so the total can fall only after several. Once the oldest such
         // record is one this call wrote, every live row has been carried
@@ -1799,6 +1800,10 @@ impl LogWriter {
         // the estimate this stop does not bind above the floor; it guards
         // an estimate that falls short. The count bounds the passes per
         // commit.
+        //
+        // Each check over the floor counts the streams with a live row, and
+        // each pass scans every stream for rows in the oldest record: a walk
+        // of the catalog per commit while the floor is passed.
         let first_carry = self.end;
         for _ in 0..64 {
             let Some(sp) = &self.space else { return Ok(()) };

@@ -1661,19 +1661,27 @@ sealing patterns keep tick records live while most of their rows are not:
   such records for 6.6 to 8.6 MB of live rows; v5 holds only the rows
   (journal `2026-12-14-hindsight-carry.md`).
 
-When the bytes of the records holding a live row exceed 1 MiB and exceed
-1.5 × what a carry of every live row would write, the writer appends a
-`Commit` of `CarryRows`: for each stream holding one of the oldest live
-records, its live rows up to its newest. The older records then die. What a
-carry writes is counted as each row's bytes, plus 32 bytes per row (its
-`ts`, `wall_offset` and blob reference) and 25 bytes per stream with a live
-row (the operation's code and length, `source_id`, `stream_id`,
-`through_ts` and `count`), as §3.2 encodes them.
+The condition counts only the records that hold live rows and nothing
+else: no segment, caller index, caller-row run or document, and not the
+header. A record that holds a live row and also a live segment stays live
+after its rows are carried, so carrying them would only append bytes. Such
+a record is counted once the other content dies, if it still holds a live
+row.
 
-- Once a commit's carries finish, the records holding live rows are within
-  1.5 times the rows' bytes plus those per-row and per-stream bytes, plus
-  that commit. A commit that stops at 64 carries leaves the rest to later
-  commits.
+When the bytes of the records holding only live rows exceed 1 MiB and
+exceed 1.5 × what a carry of every live row would write, the writer appends
+a `Commit` of `CarryRows`: for each stream with a live row in the oldest of
+those records, its live rows up to its newest. That record and the others
+holding only rows of the carried streams then die. A record that also holds
+other content stays live until that content dies. What a carry writes is
+counted as each row's bytes, plus 32 bytes per row (its `ts`, `wall_offset`
+and blob reference) and 25 bytes per stream with a live row (the
+operation's code and length, `source_id`, `stream_id`, `through_ts` and
+`count`), as §3.2 encodes them.
+
+- Once a commit's carries finish, the records holding only live rows total
+  at most max(1 MiB, 1.5 × the estimate above), plus that commit. A commit
+  that stops at 64 carries leaves the rest to later commits.
 - A carry of every live row writes the counted bytes plus one record's
   framing, so the records it writes are under the bound and do not by
   themselves make the next carry due. The 1 MiB floor covers that framing
@@ -1691,15 +1699,17 @@ This build checks the condition after each commit. A carry commit, like
 any record after a commit with operations, follows that commit's sync
 marker (§2.4, "Synced records"). Each carry restates
 every live row of each stream holding a live row in the single oldest
-record that holds one, through that stream's newest live row (or its
+record that holds only rows, through that stream's newest live row (or its
 previous carry's `through_ts`, if higher), so that record dies. One carry
 can add more bytes than it frees, since a stream's rows sit in records
 other streams keep live. It repeats while the condition holds and the
-oldest record holding a live row is older than the first carry of this
+oldest record holding only rows is older than the first carry of this
 check, at most 64 times per commit. The tests that trigger
 it are in `tests/space.rs`:
 `a_stream_that_never_seals_does_not_keep_every_tick_alive` and
-`a_hindsight_buffer_carries_rows_from_mostly_dead_tick_records`.
+`a_hindsight_buffer_carries_rows_from_mostly_dead_tick_records`;
+`rows_in_records_that_also_hold_a_segment_are_not_carried` checks that
+records holding other content do not trigger it.
 
 ### 10.5 Apparent size
 

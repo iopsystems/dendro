@@ -303,6 +303,12 @@ impl Rec {
     fn pinned(&self) -> bool {
         self.rows > 0 || self.others > 0 || self.keep || self.kind == Kind::Header as u8
     }
+
+    /// Whether the record holds live rows and nothing else, so that
+    /// carrying its rows frees it (§10.4).
+    fn rows_only(&self) -> bool {
+        self.rows > 0 && self.others == 0 && !self.keep
+    }
 }
 
 /// Counts of refused and failed space calls, rebases, and the reason the
@@ -350,13 +356,15 @@ pub(crate) struct Space {
     punched: u64,
     live_bytes: u64,
     awaiting_bytes: u64,
-    /// Bytes of the records holding at least one live row, and of the live
-    /// rows themselves (§10.4).
+    /// Bytes of the records that hold live rows and nothing else
+    /// ([`Rec::rows_only`]), and of every live row (§10.4). A record that
+    /// also holds a segment or a document stays live after its rows are
+    /// carried, so it is not counted.
     row_record_bytes: u64,
     row_bytes: u64,
     /// The number of live rows.
     row_count: u64,
-    /// Records holding a live row, oldest first.
+    /// The records that hold live rows and nothing else, oldest first.
     row_records: BTreeSet<u64>,
     /// Where the preallocated range ends (§10.1).
     pub(crate) prealloc_end: u64,
@@ -534,19 +542,24 @@ impl Space {
         }
         let Some(off) = self.holder(at) else { return };
         let r = self.records.get_mut(&off).expect("holder is in the table");
+        let was = r.rows_only();
         match pin {
-            Pin::Row(_) => {
-                let before = r.rows;
-                r.rows = r.rows.saturating_add_signed(n);
-                if before == 0 && r.rows > 0 {
-                    self.row_record_bytes += r.len;
-                    self.row_records.insert(off);
-                } else if before > 0 && r.rows == 0 {
-                    self.row_record_bytes -= r.len;
-                    self.row_records.remove(&off);
-                }
-            }
+            Pin::Row(_) => r.rows = r.rows.saturating_add_signed(n),
             Pin::Other => r.others = r.others.saturating_add_signed(n),
+        }
+        // A record enters or leaves the set as its rows or its other pins
+        // change: a record holding a row and a segment joins once the
+        // segment is dropped.
+        match (was, r.rows_only()) {
+            (false, true) => {
+                self.row_record_bytes += r.len;
+                self.row_records.insert(off);
+            }
+            (true, false) => {
+                self.row_record_bytes -= r.len;
+                self.row_records.remove(&off);
+            }
+            _ => {}
         }
     }
 
@@ -700,14 +713,15 @@ impl Space {
         self.live_bytes
     }
 
-    /// Whether the records holding live rows exceed `floor`: the first half
-    /// of §10.4's test, which needs no count of streams.
+    /// Whether the records holding live rows and nothing else exceed
+    /// `floor`: the first half of §10.4's test, which needs no count of
+    /// streams.
     pub(crate) fn carry_over_floor(&self, floor: u64) -> bool {
         self.row_record_bytes > floor
     }
 
     /// §10.4's test, given the number of streams with a live row: the
-    /// records holding live rows exceed the floor and
+    /// records holding live rows and nothing else exceed the floor and
     /// [`CARRY_FACTOR_HALVES`] / 2 times what carrying every live row would
     /// write, with [`CARRY_ROW_OVERHEAD`] per row and
     /// [`CARRY_STREAM_OVERHEAD`] per stream. A carry of every live row
@@ -723,24 +737,15 @@ impl Space {
                 > u128::from(carried) * u128::from(CARRY_FACTOR_HALVES)
     }
 
-    /// The oldest record holding a live row.
+    /// The oldest record holding live rows and nothing else.
     pub(crate) fn oldest_row_record(&self) -> Option<u64> {
         self.row_records.first().copied()
     }
 
     /// §10.7's fields, from this state and `catalog`.
     pub(crate) fn stats(&self, catalog: &Catalog) -> Stats {
-        let mut wal_bytes = 0;
-        let mut oldest = None;
-        for &at in &self.row_records {
-            let r = &self.records[&at];
-            if r.others == 0 && !r.keep {
-                wal_bytes += r.len;
-                if oldest.is_none() {
-                    oldest = Some(at);
-                }
-            }
-        }
+        let wal_bytes = self.row_record_bytes;
+        let oldest = self.row_records.first().copied();
         let oldest_wal_record_ts = oldest.and_then(|at| {
             catalog
                 .sources

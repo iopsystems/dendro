@@ -308,6 +308,69 @@ fn a_hindsight_buffer_carries_rows_from_mostly_dead_tick_records() {
     assert!(r.verify(dendro::archive::Depth::Full).unwrap().is_sound());
 }
 
+/// §10.4 counts only the records that hold live rows and nothing else. A
+/// record that also holds a segment stays live after its rows are carried,
+/// so carrying its rows frees nothing. Each tick here is one transaction
+/// with a 64 KiB row of `s`, which seals every 50 ticks, and a 512 KiB
+/// segment of `t`, which retention keeps for 100 ticks. Every record holding
+/// a live row of `s` also holds a live segment, so no carry is due and the
+/// log is the tick commits plus a few indexes. Counting those records made
+/// every tick carry `s`'s rows and wrote about 2.2 times as many bytes.
+#[test]
+fn rows_in_records_that_also_hold_a_segment_are_not_carried() {
+    const ROW: usize = 64 << 10;
+    const SEG: usize = 512 << 10;
+    const SEAL_EVERY: i64 = 50;
+    const WINDOW: i64 = 100;
+    const TICKS: i64 = 400;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    let blob = vec![7u8; SEG];
+    let mut first_unsealed = 1;
+    for ts in 1..=TICKS {
+        db.transaction(|tx| {
+            tx.insert_wal_rows(id, &[row("s", ts, ROW)])?;
+            tx.insert_segment(id, "t", ts as u64, &segment(ts, ts), &blob)?;
+            if ts % SEAL_EVERY == 0 {
+                tx.insert_segment(
+                    id,
+                    "s",
+                    (ts / SEAL_EVERY) as u64,
+                    &segment(first_unsealed, ts),
+                    b"seg",
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        if ts % SEAL_EVERY == 0 {
+            first_unsealed = ts + 1;
+        }
+        if ts > WINDOW {
+            db.evict_before(id, ts - WINDOW).unwrap();
+        }
+    }
+    let st = db.space_stats().unwrap();
+    // The tick commits are 576 KiB each plus framing; 5% covers the
+    // framing, the seals, the evictions and the indexes.
+    let ticks = TICKS as u64 * (ROW + SEG) as u64;
+    assert!(
+        st.log_bytes < ticks + ticks / 20,
+        "{} bytes appended for {ticks} bytes of tick commits: {st:?}",
+        st.log_bytes
+    );
+    let live: Vec<i64> = db.live_wal(id, "s").unwrap().iter().map(|r| r.ts).collect();
+    assert_eq!(live, (first_unsealed..=TICKS).collect::<Vec<_>>());
+    drop(db);
+    let r = Archive::open(&path).unwrap();
+    let rows = r.live_wal(id, "s").unwrap();
+    assert_eq!(rows.len(), (TICKS - first_unsealed + 1) as usize);
+    assert!(rows.iter().all(|w| w.row == vec![w.ts as u8; ROW]));
+    assert!(r.verify(dendro::archive::Depth::Full).unwrap().is_sound());
+}
+
 /// What a rebase test checks the archive against.
 struct Expected {
     id: i64,
