@@ -440,6 +440,84 @@ fn eviction_past_the_copys_newest_is_reported_and_the_copy_keeps_its_rows() {
     origin.close();
 }
 
+/// Lose a connection between segment frames, then evict the segment the
+/// copy last received. Resume needs no origin-side anchor: the copy keeps
+/// that segment, and any undelivered segments retention also removed are
+/// reported as unavailable, including when retention emptied the stream.
+#[test]
+fn eviction_between_segment_frames_resumes_and_reports_missing_rows() {
+    for cutoff in [4, 7, 10] {
+        let dir = tempfile::tempdir().unwrap();
+        let (o, c) = (dir.path().join("o"), dir.path().join("c"));
+        let mut origin = Origin::create(&o);
+        for first in [1, 4, 7] {
+            origin.rows("s", first..=first + 2);
+            origin.seal(&["s"]);
+        }
+
+        let (mut sub, request) = resume_copy(&c);
+        let (_, mut frames) =
+            ArchivePublisher::resuming(&Archive::open(&o).unwrap(), &request).unwrap();
+        assert_eq!(count(&frames, |f| matches!(f, Frame::Segment { .. })), 3);
+        let first_segment = frames
+            .iter()
+            .position(|f| matches!(f, Frame::Segment { meta, .. } if meta.last_ts == 3))
+            .unwrap();
+        let undelivered = frames.split_off(first_segment + 1);
+        assert!(matches!(
+            &undelivered[0],
+            Frame::Segment { meta, .. } if meta.first_ts == 4
+        ));
+        assert_eq!(pump(frames, &mut sub).segments, 1);
+        assert_eq!(readable(&c)["s"], vec![1, 2, 3]);
+
+        // Retention commits after the first segment was received, before
+        // the next frame is delivered. Discard the old connection's frames.
+        let evicted = origin.w.evict_before(cutoff).unwrap();
+        assert_eq!(evicted.segments, (cutoff / 3) as usize);
+        origin.w.sync().unwrap();
+        assert_eq!(
+            Archive::open(&o)
+                .unwrap()
+                .read_segment_meta(origin.w.source_id(), "s")
+                .unwrap()
+                .len(),
+            3 - evicted.segments
+        );
+        drop(undelivered);
+        drop(sub);
+
+        let (mut sub, request) = resume_copy(&c);
+        let stream = &request.sources[0].streams[0];
+        assert_eq!(stream.newest, 3);
+        assert_eq!(stream.spans, vec![(1, 3)]);
+        let (mut publisher, frames) =
+            ArchivePublisher::resuming(&Archive::open(&o).unwrap(), &request).unwrap();
+        let expected_unavailable = if cutoff == 4 {
+            Vec::new()
+        } else {
+            vec![("s".to_string(), 3, cutoff)]
+        };
+        assert_eq!(unavailable(&frames), expected_unavailable);
+        assert_eq!(count(&frames, is_sync), 0);
+        assert_eq!(count(&frames, is_segment_after), 3 - evicted.segments);
+        let applied = pump(frames, &mut sub);
+        assert_eq!(applied.unavailable, expected_unavailable.len());
+        assert_eq!(applied.rows_replaced, 0);
+        assert!(!applied.gap, "retention is reported through unavailable");
+
+        // The resumed connection also continues receiving new live rows.
+        origin.rows("s", [10]);
+        let frames = publisher.next(&Archive::open(&o).unwrap()).unwrap();
+        assert_eq!(shipped_rows(&frames, "s"), vec![10]);
+        assert_eq!(pump(frames, &mut sub).rows, 1);
+        sub.finish().unwrap();
+        let expected: Vec<i64> = (1..=3).chain(cutoff..=10).collect();
+        assert_eq!(readable(&c)["s"], expected, "cutoff {cutoff}");
+        origin.close();
+    }
+}
+
 /// A stream the origin evicted to nothing is not refused.
 #[test]
 fn a_stream_evicted_to_nothing_is_not_refused() {
