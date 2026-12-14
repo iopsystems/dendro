@@ -81,3 +81,4 @@ f7_zeros_shape7               NoCorrupt
 # mut_noclosezero: ClosedHasZeroTail, 27-state counterexample, depth 27; 280,047 distinct, 620,102 generated.
 # zeros_close_coverage: CloseReopenReadUnreachable, 34-state counterexample, depth 34; 8,287 distinct, 17,921 generated.
 # prezeros_live: pass, depth 45; 58,287 distinct, 90,154 generated.
+# zeros_live: pass, depth 50; 151,576 distinct, 271,718 generated.
