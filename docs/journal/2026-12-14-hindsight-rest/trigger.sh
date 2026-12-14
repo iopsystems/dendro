@@ -4,8 +4,8 @@
 # Usage: trigger.sh <trace>
 # Prints each MEASURE_SPACE line at which live bytes fell by more than 20 MB
 # (a copy commit dying), and the live bytes and log length at the last
-# MEASURE_SPACE line before each rebase's copy starts. The log length is the end of the newest record that
-# is not part of a copy.
+# MEASURE_SPACE line before each rebase's copy starts. The log length is the
+# end of the newest record that is not part of a copy.
 awk '
 /^SAMPLE/ { s = $2 }
 /^MEASURE_RECORD/ {

@@ -43,7 +43,7 @@ lines to the library, written to stderr when `DENDRO_MEASURE_INDEX` is set:
 
 - `MEASURE_RECORD`: one per appended record, with its kind, length, file
   offset and whether it was appended by a carry or by a rebase's copy.
-- `MEASURE_SPACE`: one per `space_stats` call, with live bytes, the bytes
+- `MEASURE_SPACE`: one per `Space::stats` call, with live bytes, the bytes
   of records holding a live row, live row bytes and segment bytes. The
   writer thread calls `space_stats` after each retention pass
   (`reclaim_if_fragmented`), the library reaches `Space::stats` in a
@@ -86,9 +86,9 @@ All runs are local, on APFS. Run counts:
   entry. Their allocated means span 260.90 to 261.29 MB. The rest and the
   carry commit's bytes differ between some runs by tens of KB (one rerun
   gave a rest of 76,863,861 against 76,823,511, with the copy's classes
-  matching to the byte; the latest rerun gave 76,823,511 again). The
-  tables use one run, and the trigger table below uses the latest rerun,
-  which ran without the dump. The review's rerun, also without the dump,
+  matching to the byte; the fifth run gave 76,823,511 again). The tables
+  use one run, and the trigger table below uses the fifth run, which ran
+  without the dump. The review's rerun, also without the dump,
   matched every live-byte figure in that table; its log lengths were
   1,065,128 bytes shorter.
 - v6 with the time-ordered copy at 4 hours: three runs, and a fourth made
