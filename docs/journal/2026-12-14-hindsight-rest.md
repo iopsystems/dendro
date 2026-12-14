@@ -208,7 +208,40 @@ stream's segments stay in `seq` order), and commits them in batches of at
 most 4 MiB. With it applied over `measure.patch`, the same 4-hour replay
 gives:
 
-FIX_TABLE
+| | Main | Time-ordered copy |
+| --- | ---: | ---: |
+| allocated | 260,952,107 [335,945,728] | 188,882,432 [198,737,920] |
+| apparent | 1,395,662,704 [2,634,037,640] | 1,367,525,490 [2,474,648,824] |
+| live | 240,812,311 [304,714,832] | 168,342,045 [169,985,280] |
+| live: segments | 130,707,933 | 130,707,933 |
+| live: rows | 12,717,743 | 12,717,743 |
+| live: records holding a live row | 33,280,867 [38,612,568] | 33,167,719 [33,325,696] |
+| live: rest | 76,823,511 [140,847,023] | 4,466,393 [5,968,312] |
+| rest: the copy's commits | 69,943,330 | 3,092,745 |
+| rest: the carry commit | 5,483,524 | 0 |
+| rest: newest index, seal commits, header | 1,396,657 | 1,373,648 |
+| appended: tick and seal commits | 432,258,340 | 432,257,849 |
+| appended: carries | 1,398,833 | 0 |
+| appended: indexes | 177,076,966 | 176,842,855 |
+| appended: a rebase's copy | 34,621,223 | 34,758,772 |
+| appended: total | 645,355,382 | 643,859,496 |
+| rebases in the run | 3 | 3 |
+
+Values are means over the 96 samples, maximum in brackets; appended bytes
+are per hour of row time. Mean allocated falls by 72.1 MB (27.6%) and the
+maximum by 137.2 MB. Appended bytes are unchanged. The copy's rest is
+about one 4 MiB commit: at the largest sample, the commit at offset
+123,786,072 (4,196,144 bytes) held only 30 `/occupants` segments, 14,476
+ticks old, and 3,358,208 bytes of it were not live segment bytes.
+
+A first run of the patch, made while three other replays ran on the same
+machine, abandoned one rebase at its 5-second deadline (`rebases_skipped`
+1, 111.7 MB written to the abandoned copy). Its rest (4,061,658) and
+allocated mean (188,576,128) were close to the run above. The copy checks
+its deadline before each commit, so with 4 MiB commits it checks about 35
+times instead of 3, and a slow copy is more likely to be abandoned before
+it finishes. This machine's timing is not evidence of how often that
+happens on a real host.
 
 It is a small change in `dense::copy` (about 30 lines) and a rewording of
 §10.6 step 2 ("each stream's in `seq` order and streams contiguous"). Points
@@ -227,8 +260,15 @@ for whoever files it:
   a separate choice.
 - The rebase trigger compares apparent bytes with 16 x live bytes
   (`REBASE_WHILE_WRITING_LIVE_FACTOR`). Lower live bytes make the trigger
-  fire at a lower apparent size, so rebases run more often and the copy's
-  appended bytes rise. FIX_REBASES
+  fire at a lower apparent size. In this replay that did not add rebases:
+  on main, live bytes before a rebase are above
+  `REBASE_WHILE_WRITING_MAX_LIVE` (256 MiB), which blocks the trigger until
+  a copy commit dies and live bytes drop (live was 304,099,208 at tick
+  45,900 and 239,086,296 at 46,200; the rebase ran by 46,800). With the
+  patch, live bytes stay near 168 MB and the trigger fires on apparent size
+  alone. Both runs rebased at about the same ticks: the samples first show the
+  second and third rebases at ticks 31,200 and 45,000 with the patch, and
+  32,100 and 46,800 on main.
 
 ## v5 under the same replay
 
@@ -256,7 +296,8 @@ removed by the hindsight-carry change.
 - The replay seals every stream every 300 ticks. A buffer whose streams seal
   at very different rates would fill copy commits differently; the bound of
   one commit's bytes holds whatever the rates.
-- CARRY_RUN
+- The fix was measured on main only, not together with the hindsight-carry
+  change.
 
 ## Reproducing
 
