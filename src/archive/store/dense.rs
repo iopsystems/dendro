@@ -455,4 +455,41 @@ mod tests {
             2
         );
     }
+
+    /// `serialize` and `snapshot_into` keep each stream's segments
+    /// together in `seq` order (§11.2), whatever the order of `last_ts`
+    /// across streams; only a rebase orders them by `last_ts` (§10.6).
+    #[test]
+    fn a_snapshot_keeps_each_streams_segments_together() {
+        let mut db = ArchiveMut::create_in_memory().unwrap();
+        let id = db.insert_source(&meta("a")).unwrap();
+        for seq in 0..3u64 {
+            for (stream, at) in [("cpu", 0), ("net", 5)] {
+                let first = seq as i64 * 10 + at;
+                db.insert_segment(
+                    id,
+                    stream,
+                    seq,
+                    &SegmentMeta {
+                        rows: 1,
+                        first_ts: first,
+                        last_ts: first + 1,
+                    },
+                    b"segment",
+                )
+                .unwrap();
+            }
+        }
+        let got: Vec<(u32, u64)> = ops_from_start(&db.serialize().unwrap())
+            .iter()
+            .filter_map(|op| match op {
+                Op::Segment(s) => Some((s.stream_id, s.seq)),
+                _ => None,
+            })
+            .collect();
+        let mut want = got.clone();
+        want.sort_unstable();
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 6);
+    }
 }
