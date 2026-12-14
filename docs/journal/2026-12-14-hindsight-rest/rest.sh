@@ -23,9 +23,11 @@
 # those records, and their share of the rest; and analyze.sh's definition of
 # the rest (live - records holding a live row - all segment bytes), which
 # also subtracts the segments that sit in records holding a live row.
+# With SERIES=1 in the environment, also prints one SERIES line per sample:
+# the tick, the rebases so far, and the rest by provenance.
 # With top > 0, prints the `top` records with the largest rest at the sample
 # where the rest is largest.
-awk -v window="$2" -v sample="$3" -v top="${4:-0}" '
+awk -v window="$2" -v sample="$3" -v top="${4:-0}" -v series="${SERIES:-0}" '
 function cls(   c) {
     if (kind == 1) return "header"
     if (kind == 3) return newest ? "index" : "index-old"
@@ -55,7 +57,7 @@ function cls(   c) {
     k = p " " c
     n_[k]++; b_[k] += len
     r = 0
-    if (c != "rows") { r = len - segb; rest_[k] += r; rest += r }
+    if (c != "rows") { r = len - segb; rest_[k] += r; rest += r; prest[p] += r }
     else segrows += segb
     if (top > 0) {
         nr++
@@ -71,11 +73,12 @@ function cls(   c) {
         for (k in n_) { N[k] += n_[k]; B[k] += b_[k]; R[k] += rest_[k]; seen[k] = 1 }
         a = sl - srr - ss
         A += a; REST += rest; SR += segrows
+        if (series) printf "SERIES %d rebases %d rest %d copy %d carry %d append %d\n", t, $16, rest, prest["copy"], prest["carry"], prest["append"]
         if (rest > maxrest) { maxrest = rest; maxt = t
             if (top > 0) { delete best; nb = nr; for (i = 1; i <= nr; i++) { best[i] = line[i]; brest[i] = lrest[i] } }
         }
     }
-    delete n_; delete b_; delete rest_; rest = 0; segrows = 0; nr = 0; delete line; delete lrest
+    delete n_; delete b_; delete rest_; delete prest; rest = 0; segrows = 0; nr = 0; delete line; delete lrest
     next
 }
 END {

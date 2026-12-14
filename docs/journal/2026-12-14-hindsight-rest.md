@@ -1,0 +1,291 @@
+---
+status: resolved
+opened: 2026-12-14
+updated: 2026-12-14
+---
+
+# The live bytes at 4-hour retention that are neither rows nor segments
+
+The hindsight-carry entry ([2026-12-14-hindsight-carry](2026-12-14-hindsight-carry.md))
+replayed a `rezolus hindsight` buffer locally and split a v6 file's live
+bytes (§10.7's `live_bytes`) into segment blob bytes, live row bytes, the
+records holding a live row, and the rest. At 15-minute retention the rest
+was about 1.1 MB. At 4-hour retention it was 76.8 MB on average and up to
+140.8 MB, it fell at each rebase, and it was the same before and after that
+entry's carry change. The replay's allocated mean at 4 hours was about 261
+MB, of which 131 MB was segments.
+
+This entry splits the rest by record and by what keeps each record live,
+finds the mechanism, measures a fix without merging it, and measures a v5
+file under the same replay.
+
+## Method
+
+The replay is the hindsight-carry entry's `replay_carry`, copied to
+[probe](2026-12-14-hindsight-rest/probe) with one addition: with
+`REPLAY_DUMP=1`, it asks the library for a dump of every live record at
+each sample. The input, ticks, window and sample interval are that entry's:
+the 4-hour recording `src.dendro` (SHA-256
+`d7b8eb2331f70d922f20cbb67619bb39d8433fc210056f67e1e0ecbd7f71c299`), 112
+streams, a tick commit of about 108,000 bytes, a seal every 300 ticks per
+stream, and two retention passes per tick, the second for `/occupants`
+streams 300 ticks behind the first. The 4-hour run is 57,600 ticks, sampled
+every 300 ticks over the last 28,800. The 15-minute run is 1,800 ticks,
+sampled every 60 over the last 900.
+
+[measure.patch](2026-12-14-hindsight-rest/measure.patch) is the
+hindsight-carry entry's patch plus two things:
+
+- `MEASURE_RECORD` lines carry each record's file offset.
+- `Space::measure_dump` writes one `MEASURE_REC` line per record in the
+  writer's table with status live. The line has the record's offset, length,
+  kind, and its row and other pin counts from `Space`. It also has what the
+  catalog places in the record, found with `Space::holder` on each pin
+  `stream_pins` and the caller runs produce: live segments (count, bytes,
+  streams, how many are `/occupants` segments, oldest `first_ts`, newest
+  `last_ts`), live rows, `Streams.carry` pins, `Streams.rows_from` pins and
+  caller runs.
+
+[rest.sh](2026-12-14-hindsight-rest/rest.sh) reads the trace. It tags each
+record with how it was appended: `copy` for a rebase's copy, `carry` for a
+carry commit, `append` for any other record. It then puts each live record
+in one class:
+
+- `header`;
+- `index`: the newest index;
+- `rows`: holds a live row (outside the rest);
+- `seg`: holds a live segment and no live row; `seg-occupants-only` when
+  every live segment in it is an `/occupants` segment;
+- `pin`: holds only `Streams.carry`, `rows_from` or caller-run pins.
+
+A record's share of the rest is its length minus the live segment bytes in
+it. The sum over classes equals the hindsight-carry entry's rest (live minus
+records holding a live row minus segment bytes) in every run below. No
+record held both a live row and a live segment, so that definition did not
+subtract any segment twice.
+
+The library is main at 1532d0a with `measure.patch`. Its §10.4 carry
+condition and its `Streams.carry` pin are the hindsight-carry entry's
+"before". These are byte counts from one run each. The replay appends the
+same records on each run; only allocated bytes vary between runs on APFS
+(by about 2 MB at 15 minutes, per that entry).
+
+## The rest, by kind and pin
+
+Means over the samples, in bytes.
+
+| Record (how appended, class) | What keeps it live | 15 min: records | 15 min: rest | 4 h: records | 4 h: rest |
+| --- | --- | ---: | ---: | ---: | ---: |
+| rebase copy, `seg` | its live segments, the newest about one window old | 0 | 0 | 2.0 | 67,495,696 |
+| rebase copy, `seg-occupants-only` | `/occupants` segments, evicted 300 ticks after the rest | 0 | 0 | 0.9 | 2,447,634 |
+| carry commit, `pin` | `Streams.carry` of 88 streams, no live row | 0 | 0 | 1.0 | 5,483,524 |
+| newest index | §10.2, the newest index | 1.0 | 743,825 | 1.0 | 1,067,891 |
+| seal commit, `seg-occupants-only` | `/occupants` segments | 43.8 | 351,920 | 272.2 | 65,494 |
+| seal commit, `seg` | its live segments | 120.2 | 36,275 | 986.9 | 263,112 |
+| header | §10.2 | 1.0 | 144 | 1.0 | 160 |
+| total, by class | | | 1,132,164 | | 76,823,511 |
+| the hindsight-carry entry's rest | | | 1,132,164 | | 76,823,511 |
+
+At 4 hours, the rebase's copy is 69.9 MB of the 76.8 MB (91%), the carry
+commit held by `Streams.carry` is 5.5 MB (7%), and the newest index is 1.1
+MB. Seal commits hold 0.33 MB.
+
+At 15 minutes no rebase runs. The rest is the newest index (66%) and seal
+commits whose only live segments are `/occupants` segments (31%).
+
+## The worker's candidate: seal commits
+
+The candidate was that seal commits holding several streams' segments stay
+live until the last of them is dropped, and that `/occupants` segments,
+evicted 300 seconds later, keep them live longer. The dump shows that this
+happens, but it accounts for little at 4 hours. A typical seal commit is
+108,472 bytes with 8 segments of 8 streams, one of them an `/occupants`
+segment. While its segments are live, 660 bytes of it are not segment
+bytes. Seal commits in this replay hold whole segments of streams sealed on
+the same tick, so their segments leave retention together, apart from the
+`/occupants` one. At 4 hours they hold 328,606 bytes of the rest (0.4%).
+At 15 minutes they hold 388,195 bytes (34%).
+
+## Mechanism: the rebase's copy writes segments stream by stream
+
+A rebase (§10.6 step 2, `dense::copy` in `src/archive/store/dense.rs`)
+writes the live rows first and then every stream's segments, one stream
+after another in `seq` order. It writes them in commits of up to 64 MiB of
+blobs. In this replay a copy is three commits: about 67.6 MB (the live rows
+and the segments of the first 26 streams), 67.3 MB (the next 62 streams)
+and 2.5 MB (the last 25 streams).
+
+Each of those commits holds every segment of its streams, from the oldest
+in retention to the newest. Retention drops the oldest segments first, so
+from the rebase on, each commit loses segments steadily while its newest
+segments stay live for one more window. A record is dead only when it holds
+no pin (§10.2), so each copy commit stays allocated in full until its last
+segment is dropped. In this replay the next rebase comes first, about
+14,700 ticks later.
+
+The copy's first commit at offset 168, in the file written by the third
+rebase (at about tick 46,500), sampled every 600 ticks:
+
+| Tick | Live segments | Streams | Live segment bytes | Rest | Age of newest segment (ticks) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 46,800 | 1,219 | 26 | 60,520,138 | 7,145,542 | 313 |
+| 47,700 | 1,141 | 26 | 56,538,451 | 11,127,229 | 1,213 |
+| 49,500 | 985 | 26 | 48,575,077 | 19,090,603 | 3,013 |
+| 52,500 | 725 | 26 | 35,302,787 | 32,362,893 | 6,013 |
+| 55,500 | 465 | 26 | 22,030,497 | 45,635,183 | 9,013 |
+| 57,300 | 309 | 26 | 14,067,123 | 53,598,557 | 10,813 |
+
+The record is 67,665,680 bytes throughout. Its oldest content is always
+about 14,998 ticks old, a segment whose `first_ts` is before the cutoff and
+whose `last_ts` is not. It loses 52 segments, about 2.65 MB, every 600
+ticks.
+
+The same record in the second rebase's file, at the sample where the rest
+was largest (tick 31,200, rest 140,847,023 bytes):
+
+| Offset | Length | Class | Live segments | Streams | `/occupants` segments | Rest | Age of oldest / newest segment |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| 168 | 67,619,024 | copy, `seg` | 25 | 25 | 0 | 66,911,670 | 14,540 / 14,113 |
+| 67,619,192 | 67,303,224 | copy, `seg` | 75 | 59 | 27 | 63,647,558 | 14,998 / 14,099 |
+| 139,232,808 | 5,592,976 | carry, `pin` | 0 | 0 | 0 | 5,592,976 | none; 88 `Streams.carry` pins |
+| 134,922,416 | 3,136,928 | copy, `seg` | 49 | 28 | 47 | 3,031,389 | 14,776 / 14,168 |
+| 2,526,872,304 | 1,067,824 | newest index | 0 | 0 | 0 | 1,067,824 | |
+
+The rest over the measured half, every 1,200 ticks (`SERIES=1 rest.sh`):
+
+| Tick | Rebases so far | Rest | From the copy | From the carry commit | Other |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 29,100 | 1 | 121,846,612 | 114,678,612 | 5,592,976 | 1,574,864 |
+| 31,500 | 1 | 75,942,392 | 68,673,308 | 5,592,976 | 1,675,948 |
+| 32,700 | 2 | 20,855,604 | 14,114,116 | 5,635,384 | 1,105,944 |
+| 36,300 | 2 | 53,412,293 | 46,518,740 | 5,635,384 | 1,258,009 |
+| 41,100 | 2 | 96,823,674 | 89,727,531 | 5,635,384 | 1,460,599 |
+| 45,900 | 2 | 140,232,328 | 132,933,649 | 5,635,384 | 1,663,135 |
+| 47,100 | 3 | 18,098,236 | 11,449,577 | 5,555,280 | 1,093,219 |
+| 51,900 | 3 | 61,517,621 | 54,666,427 | 5,555,280 | 1,295,754 |
+| 56,700 | 3 | 104,918,399 | 97,864,486 | 5,555,280 | 1,498,473 |
+
+The rest grows by about 9 MB per 1,000 ticks after a rebase: the rate at
+which retention drops segment bytes from the copy (130.7 MB of segments over
+a 14,400-tick window). At each rebase it falls to the bytes dropped since
+the copy plus the copied rows.
+
+The carry commit is the second part. After each rebase the copy's first
+commit holds the live rows and exceeds §10.4's 64 MiB floor, so the first
+commit after the rename carries the rows out (the hindsight-carry entry saw
+this as one carry of about 5.6 MB per rebase). On main, `Streams.carry`
+pins that carry's record (§8.1), so it stays live after every row in it is
+sealed, until the next rebase. The hindsight-carry change removes that pin.
+The copied rows left behind in the copy's first commit are part of the
+copy's rest above.
+
+## The fix: order the copy's segments by `last_ts`, in small commits
+
+The order of §10.6 step 2 is not needed for a correct archive (FORMAT-v6
+§10.6 says so). If the copy writes segments in order of `last_ts` across
+all streams, each commit holds segments that leave retention at about the
+same time, and the commit dies with its last one. The batch size bounds
+what is left: only the oldest copy commit is part dead at any time, so the
+copy's rest stays below one commit's bytes. 64 MiB is half this replay's
+segments, so the batch has to be smaller.
+
+[time-ordered-copy.patch](2026-12-14-hindsight-rest/time-ordered-copy.patch)
+is a measurement aid, not the change. It commits the rows before the
+segments, sorts the segments by `(last_ts, source, stream, seq)` (each
+stream's segments stay in `seq` order), and commits them in batches of at
+most 4 MiB. With it applied over `measure.patch`, the same 4-hour replay
+gives:
+
+FIX_TABLE
+
+It is a small change in `dense::copy` (about 30 lines) and a rewording of
+§10.6 step 2 ("each stream's in `seq` order and streams contiguous"). Points
+for whoever files it:
+
+- The copy's rows then sit in their own commit below the 64 MiB carry floor,
+  so no carry runs after the rebase. With the `Streams.carry` pin gone (the
+  hindsight-carry change) this matters less.
+- What is left of the copy's rest is mostly one commit whose `/occupants`
+  segments outlive the other segments in it by the 300-tick lag. A smaller
+  batch, or ordering by when each segment leaves retention, would cut it;
+  the library does not know the lag.
+- A reader of one stream's history from a rebased file reads segments spread
+  over the copy instead of one contiguous run. The `snapshot_into` copy
+  (§11.2) uses the same `dense::copy`; whether to keep stream order there is
+  a separate choice.
+- The rebase trigger compares apparent bytes with 16 x live bytes
+  (`REBASE_WHILE_WRITING_LIVE_FACTOR`). Lower live bytes make the trigger
+  fire at a lower apparent size, so rebases run more often and the copy's
+  appended bytes rise. FIX_REBASES
+
+## v5 under the same replay
+
+[probe-v5](2026-12-14-hindsight-rest/probe-v5) runs the same replay through
+dendro 0.8.3's v5 writer, which deletes each evicted segment's row and hands
+free pages back with `incremental_vacuum` when the free list passes its
+threshold. It samples the database's and the `-wal` sidecar's allocated
+bytes, the page and free-page counts, and segment bytes.
+
+V5_TABLE
+
+A v5 file has no equivalent of the copy's dead bytes. Segments are rows in
+the `segments` table with their bytes inline; a retention pass deletes the
+rows of the segments it drops, and SQLite frees their pages for reuse at
+once. No live segment keeps a dropped segment's pages allocated, and v5 has
+no rebase. The `/occupants` lag keeps the same segments in both formats, as
+segment bytes. So the copy's part of the rest, about 70 MB at 4 hours, is
+v6 overhead; the carry commit's 5.5 MB is v6 overhead on main and is
+removed by the hindsight-carry change.
+
+## What this does not show
+
+- The fix was measured in the local replay only, one run, on APFS. The
+  SystemsLab buffers would show its effect on ext4 and xfs.
+- The replay seals every stream every 300 ticks. A buffer whose streams seal
+  at very different rates would fill copy commits differently; the bound of
+  one commit's bytes holds whatever the rates.
+- CARRY_RUN
+
+## Reproducing
+
+`MEASURE_DIR` is a directory outside the repository holding
+`input/src.dendro`, from SystemsLab artifact
+01a25914-2660-7313-0a15-88e59018aac6 (`i4src-ext4-set4h.tar.zst`).
+
+```sh
+J=docs/journal/2026-12-14-hindsight-rest
+# main, and main with the time-ordered copy
+git apply $J/measure.patch
+(cd $J/probe && cargo build --release --bin replay_carry)
+cp "$CARGO_TARGET_DIR/release/replay_carry" "$MEASURE_DIR/replay_carry-main"
+git apply $J/time-ordered-copy.patch
+(cd $J/probe && cargo build --release --bin replay_carry)
+cp "$CARGO_TARGET_DIR/release/replay_carry" "$MEASURE_DIR/replay_carry-fix"
+git apply -R $J/time-ordered-copy.patch
+git apply -R $J/measure.patch
+# v5, through dendro 0.8.3 from crates.io
+(cd $J/probe-v5 && cargo build --release --bin replay_v5)
+cp "$CARGO_TARGET_DIR/release/replay_v5" "$MEASURE_DIR/"
+```
+
+Then, in `MEASURE_DIR`, for `b` in `main` and `fix`:
+
+```sh
+DENDRO_MEASURE_INDEX=1 REPLAY_DUMP=1 ./replay_carry-$b input/src.dendro \
+    57600 108000 14400 $b-4h.dendro 300 > $b-4h.out 2> $b-4h.trace
+DENDRO_MEASURE_INDEX=1 REPLAY_DUMP=1 ./replay_carry-main input/src.dendro \
+    1800 108000 900 main-15m.dendro 60 > main-15m.out 2> main-15m.trace
+./replay_v5 input/src.dendro 57600 108000 14400 v5-4h.dendro 300 2> v5-4h.trace
+./replay_v5 input/src.dendro 1800 108000 900 v5-15m.dendro 60 2> v5-15m.trace
+```
+
+And from the repository:
+
+```sh
+$J/rest.sh "$MEASURE_DIR/main-15m.trace" 900 60 15
+$J/rest.sh "$MEASURE_DIR/main-4h.trace" 14400 300 10
+SERIES=1 $J/rest.sh "$MEASURE_DIR/main-4h.trace" 14400 300
+$J/analyze.sh "$MEASURE_DIR/main-4h.trace" 8
+$J/v5.sh "$MEASURE_DIR/v5-4h.trace"
+$J/v5.sh "$MEASURE_DIR/v5-15m.trace"
+```
