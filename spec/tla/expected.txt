@@ -91,8 +91,9 @@ f7_zeros_shape7               NoCorrupt
 # 7,523,014 distinct, 12,657,451 generated, 2,309,367 queued.
 # zeros_fullvolume_faults uses NoPowerView, omitting unread dcells/dlen
 # snapshots while retaining TypeOK's dlen bound and all other variables.
-# prezeros_faults and zeros_close use NoPowerStoppedView: also omit stopped
-# writer internals once no opens remain; keep wpc/wend and all invariant inputs.
+# prezeros_faults uses NoPowerStoppedView: also omit stopped writer internals
+# once no opens remain. zeros_close uses NoPowerIdleView, also folding writers
+# with no enabled WriterStep. Both retain wpc/wend and all invariant inputs.
 # Bounds and invariant values are unchanged; view counts differ from raw counts.
 # zeros_faults: pass, depth 74; 33,026,551 distinct, 60,719,363 generated.
 # zeros_fullvolume_faults (NoPowerView): NoCorrupt, 26-state counterexample, depth 26; 66,572,274 distinct, 129,632,568 generated.

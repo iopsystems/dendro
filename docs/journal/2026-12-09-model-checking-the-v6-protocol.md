@@ -378,7 +378,7 @@ a predicate. Every other variable, including `syncedIds`, is retained.
 Thus equal views have equal invariant values and equal projected
 successors. If power loss is enabled, the view uses the full state.
 Counts from the earlier raw run and the view must be distinguished.
-`prezeros_faults` and `zeros_close` use `NoPowerStoppedView`. In addition
+`prezeros_faults` uses `NoPowerStoppedView`. In addition
 to the durable snapshots, this omits writer internals after the last
 permitted writer is down, closed or refused. With no opens left and power
 loss disabled, every writer action is disabled; reader actions preserve
@@ -388,7 +388,20 @@ Every other variable stays in the view, so both invariant values and
 projected reader successors are preserved. All scenario bounds stay the
 same.
 
+`zeros_close` uses `NoPowerIdleView`, extending that writer projection to
+states with no enabled `WriterStep`, including quota-exhausted idle
+writers. Reader actions preserve all non-reader state and writer
+enablement does not depend on reader-private state, so a disabled writer
+remains disabled. Reader results do not read writer internals; only `wpc`
+and `wend` enter the invariants, and both are kept. Thus the same safety
+equivalence applies without changing the config's bounds.
+
 Only invariant checks use these views; the liveness configs keep the full state.
+
+The viewed `zeros_fullvolume_faults` counterexample is still finding 4 (c):
+a reader's length 4 returns to 4 through failed-append cleanup, and the
+old Index is punched before the reader checks the length again. Its
+26-state trace contains no close-fallback action.
 
 The 30-state coverage witness (`spec/tla/traces/close-padded-reopen-read.txt`)
 closes with log end 5, file length 6 and a zero at offset 5. The reader

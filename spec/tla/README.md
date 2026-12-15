@@ -68,7 +68,7 @@ journal entry has state counts and run times.
 | `zeros_fullvolume` | full volume: the zero write and the grow fail | pass |
 | `zeros_fullvolume_faults` | full volume, failed syncs and truncates | `NoCorrupt` (finding 4 (c)) |
 | `zeros_reopen` | one kill and one reopen, two salts | none found (not exhausted) |
-| `zeros_close` | one kill and one reopen, markers, two operations per reader; `NoPowerStoppedView` omits unread durable snapshots and stopped writer internals | none found (not exhausted) |
+| `zeros_close` | one kill and one reopen, markers, two operations per reader; `NoPowerIdleView` omits unread durable snapshots and inactive writer internals | none found (not exhausted) |
 | `zeros_close_fullvolume` | failed syncs, truncates and zero writes; one writer reopen; `Chunk = 2`; `ShapeClose` fixes a live commit, Index, `Closed`, then a 3-cell commit that can fail after reopen | pass |
 | `zeros_close_coverage` | the close regression restricted to a successful padded close before any reader starts; a negative reachability assertion for reading the padded log and reopening it | `CloseReopenReadUnreachable` (coverage witness) |
 | `mut_noclosezero` | the close regression with zeroing skipped after the fallback | `ClosedHasZeroTail` |
@@ -96,7 +96,7 @@ including `syncedIds`, stay in it, so every checked invariant has the same
 value and every successor has the same projected behavior. With power
 loss enabled the view retains the complete state.
 
-`prezeros_faults` and `zeros_close` use `NoPowerStoppedView`, which also
+`prezeros_faults` uses `NoPowerStoppedView`, which also
 omits writer internals once it is down, closed or refused and no writer
 opens remain. Every writer action is then disabled, and reader actions
 only preserve those internals. The view retains `wpc` and `wend`, the only
@@ -105,6 +105,14 @@ writer fields read by the checked invariants, plus all other fields of
 without changing their reader behavior or any invariant value. All scenario
 bounds stay unchanged; earlier counts describe raw states unless labelled
 with `VIEW`.
+
+`zeros_close` uses `NoPowerIdleView`: it also omits writer internals when
+`ENABLED WriterStep` is false, retaining `wpc` and `wend`. This includes
+idle writers whose quotas are exhausted. Writer enablement depends only
+on the non-reader state; reader actions preserve that state, so a disabled
+writer stays disabled. Reader results do not use writer internals, and
+the invariants use only the retained status/end fields. Equal views thus
+have equal invariant values and projected successors here too.
 
 These views apply only to invariant checks; the liveness configs keep the
 full state. See [Specifying Systems, §14.3.3](https://lamport.azurewebsites.net/tla/xmxx01-06-27.pdf#page=250)

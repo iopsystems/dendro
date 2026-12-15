@@ -70,7 +70,7 @@ CONFIGS = {
 CONSTRAINED = {"zeros_close_fullvolume": "ShapeClose", "prezeros_shape7": "Shape7", "zeros_shape7": "Shape7"}
 # Safety-only views; no scenario bounds or invariant inputs are removed.
 VIEWS = {"zeros_fullvolume_faults": "NoPowerView",
-         "prezeros_faults": "NoPowerStoppedView", "zeros_close": "NoPowerStoppedView"}
+         "prezeros_faults": "NoPowerStoppedView", "zeros_close": "NoPowerIdleView"}
 # Finding 4's paths (the length returns to a value a reader read): the
 # configs above without FixLenRepeat.
 F4 = {"f4_prezeros_faults": "prezeros_faults", "f4_zeros_faults": "zeros_faults",

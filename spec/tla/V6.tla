@@ -1252,6 +1252,14 @@ WriterStep ==
     \/ \E k \in wknown, kh \in BOOLEAN, kt \in BOOLEAN : Punch(k, kh, kt)
     \/ CloseTrunc \/ ClosePunch \/ CloseZero \/ CloseTailSync \/ CloseSync \/ Kill \/ Power \/ Reopen \/ OpenExt
 
+(* Writer enablement depends only on the non-reader state. ReaderStep    *)
+(* preserves that state, so a disabled writer remains disabled forever. *)
+(* This also folds quota-exhausted idle writers, not just stopped handles.*)
+InactiveWriterView == IF ENABLED WriterStep THEN wVars ELSE <<wpc, wend>>
+NoPowerIdleView == IF PowerLoss THEN vars
+                   ELSE <<cells, len, (dlen \in 0..N), rec, nextId, syncedIds,
+                          InactiveWriterView, gVars, rVars>>
+
 Next == WriterStep \/ \E r \in Readers : ReaderStep(r)
 
 Spec == Init /\ [][Next]_vars
