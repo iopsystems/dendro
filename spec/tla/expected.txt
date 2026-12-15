@@ -1,9 +1,10 @@
 # config                      result run.sh all expects ("pass" or the violated property)
-# Incomplete current checks have no result row; their progress is recorded below.
 # Long configs, not run to the end (stopped with states queued, no
 # violation found); their "pass" is the expectation, not a result:
 # prezeros_readers, zeros_readers, prezeros_crash, zeros_crash, zeros_reopen,
-# mut_nonumbercheck_crash. The zeros ones were run on the
+# mut_nonumbercheck_crash, and on the model of the close fallback
+# prezeros_faults (NoPowerStoppedView) and zeros_close (NoPowerIdleView),
+# each stopped at a 75-minute limit. The zeros ones were run on the
 # model of the 8cbc678 punch_held rule, not on the 4fb9615 one.
 # Run to the end on the model of #132: prezeros_faults,
 # prezeros_crash_markers, zeros_crash_markers. zeros_faults was run to the
@@ -32,6 +33,7 @@ prezeros_asis                 NoCorrupt
 zeros_asis                    NoCorrupt
 prezeros_readers              pass
 zeros_readers                 pass
+prezeros_faults               pass
 zeros_faults                  pass
 prezeros_crash                pass
 zeros_crash                   pass
@@ -42,6 +44,7 @@ zeros_crash_markers_nofix     WriterReopens
 zeros_fullvolume              pass
 zeros_fullvolume_faults       NoCorrupt
 zeros_reopen                  pass
+zeros_close                   pass
 zeros_close_fullvolume        pass
 zeros_close_coverage          CloseReopenReadUnreachable
 mut_noclosezero               ClosedHasZeroTail

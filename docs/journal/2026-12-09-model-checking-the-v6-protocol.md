@@ -327,8 +327,12 @@ truncate and commit-sync; on either failure, punch whole blocks past the
 log end and retry truncate and commit-sync; otherwise zero the allocated
 tail and commit-sync. Failure of the zero write or its sync fails close.
 Successful cleanup releases preallocation (not modelled) and runs the full
-sync before returning closed. Each stage allows reader and crash steps
-between it and the next stage. The failed-append and writer-open cleanup
+sync before returning closed. The spec allows reader and crash steps
+between each stage and the next, but no config checks a crash inside the
+fallback: `zeros_close_fullvolume` has `MaxCrash = 0`, and every config
+with `PowerLoss = TRUE` has `TruncFail = SyncFail = FALSE`, so the
+punch, zero and zero-sync stages are never reached with a kill or a
+power loss. The failed-append and writer-open cleanup
 fallbacks remain outside this model.
 
 `ClosedHasZeroTail` replaces the unconditional `ClosedIsLog` check. The
@@ -341,7 +345,8 @@ read the live item. `Chunk = 2` leaves room for the long failed append and
 its zeros within N = 10; all other bounds retain the generator defaults.
 `zeros_close_coverage` uses a further constraint: the first close succeeds
 with trailing zeros, readers start after that close, and reopens are from
-closed rather than down, with no new append after `Closed`. It checks the negative reachability assertion
+closed rather than down, with no new append after `Closed`. It checks
+the negative reachability assertion
 `CloseReopenReadUnreachable`: a counterexample witnesses a reader view
 whose original file length exceeds its log end, a successful item read,
 and a writer reopen. It checks the ordinary invariants as well.
@@ -360,7 +365,7 @@ states; older results above describe earlier versions of the model.
 | `prezeros_live` | pass, depth 45 | 58,287 | 90,154 |
 | `zeros_live` | pass, depth 50 | 151,576 | 271,718 |
 | `prezeros_live_nofair` (both temporal properties) | CloseEnds, 21-state counterexample, depth 22 | 29,960 | 48,476 |
-| `zeros_close_coverage` | CloseReopenReadUnreachable, 30-state counterexample, depth 34 | 2,119 | 6,361 |
+| `zeros_close_coverage` | CloseReopenReadUnreachable, 30-state counterexample (31 in a review rerun; the length depends on worker scheduling), depth 34 | 2,119 | 6,361 |
 | `prezeros_live_nofair` | OpsEnd, 13-state counterexample, depth 23 | 30,955 | 49,994 |
 | `zeros_close` (without `VIEW`) | stopped, no violation found; last sampled depth 24, not exhausted | 7,523,014 | 12,657,451 |
 | `zeros_close_fullvolume` | pass, depth 77 | 11,144,035 | 25,818,465 |
@@ -425,7 +430,8 @@ a reader's length 4 returns to 4 through failed-append cleanup, and the
 old Index is punched before the reader checks the length again. Its
 26-state trace contains no close-fallback action.
 
-The 30-state coverage witness (`spec/tla/traces/close-padded-reopen-read.txt`)
+The saved 30-state coverage witness
+(`spec/tla/traces/close-padded-reopen-read.txt`)
 closes with log end 5, file length 6 and a zero at offset 5. The reader
 opens that file before the writer's reopen truncates it to length 5, then
 successfully reads the live commit after the reopen. No later append is

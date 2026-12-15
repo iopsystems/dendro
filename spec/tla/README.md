@@ -54,9 +54,11 @@ state counts are in the journal entry.
 `tools/gen.py` writes every V6 config from a base (N = 10 cells, MaxId = 6
 records, Chunk = 4, one reader, MaxOps = 1, no faults, no crashes) and the
 overrides below. A config may also name a state constraint (TLC's `CONSTRAINT`),
-which `gen.py` writes into it. `expected.txt` lists completed results and
-historical expectations for `run.sh all`; incomplete current checks have
-no result row. The journal entry has state counts and historical run times.
+which `gen.py` writes into it. `expected.txt` gives the result `run.sh all`
+expects for each config. For a config that was never run to the end, "pass"
+is an expectation, not a result; `expected.txt` lists those configs.
+`run.sh` counts a run as passed only when TLC reports that it finished. The
+journal entry has state counts and historical run times.
 
 | config | what it adds to the base | expected |
 |---|---|---|
@@ -91,13 +93,10 @@ no result row. The journal entry has state counts and historical run times.
 The historical `zeros_close` check without `VIEW` remains incomplete at its
 unchanged bounds: last sampled depth 24, 7,523,014 distinct states and
 12,657,451 generated, with no violation found and 2,309,367 states queued.
-It is not a pass. The earlier model's run was also incomplete.
 
 The viewed checks below ran sequentially with four workers and a
 75-minute limit each. Both stopped at the limit without a violation and
-remain incomplete. Counts are the last TLC progress sample; neither has a
-completed result row in `expected.txt`. Run them individually for further
-verification.
+remain incomplete. Counts are the last TLC progress sample.
 
 | config and view | depth | distinct projected states | generated states | queued |
 |---|---|---|---|---|
@@ -293,7 +292,14 @@ commit; zeros: a non-zero cell follows it) and the capped open.
   dead. `CarryRows` and the index cadence are not modelled: the writer
   writes an Index whenever it likes.
 - Preallocation (`fallocate KEEP_SIZE`) and its release, including the
-  one-byte grow and cut at open.
+  one-byte grow and cut at open. After close's zero fallback the
+  preallocation end is not lowered, so the release (`set_len(end + 1)`,
+  then `set_len(end)`) can shorten the file before the full sync; the
+  model keeps the length unchanged from the zero step to the full sync.
+- A punch that fails is modelled as freeing nothing. Whether
+  `fallocate` punch-hole can fail after freeing part of its range is not
+  known here; if it can, a later failed zero write leaves zeros that are
+  not a prefix of the tail.
 - The search budget (`OverBudget`) and the network-filesystem reopen.
 - Rebase and `Superseded` in `V6.tla`; `Rebase.tla` models them apart.
 - The chunk of the backward search is read in one step; on a file larger
