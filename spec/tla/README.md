@@ -54,8 +54,9 @@ state counts are in the journal entry.
 `tools/gen.py` writes every V6 config from a base (N = 10 cells, MaxId = 6
 records, Chunk = 4, one reader, MaxOps = 1, no faults, no crashes) and the
 overrides below. A config may also name a state constraint (TLC's `CONSTRAINT`),
-which `gen.py` writes into it. `expected.txt` lists the result each config gives; the
-journal entry has state counts and run times.
+which `gen.py` writes into it. `expected.txt` lists completed results and
+historical expectations for `run.sh all`; incomplete current checks have
+no result row. The journal entry has state counts and historical run times.
 
 | config | what it adds to the base | expected |
 |---|---|---|
@@ -85,6 +86,11 @@ journal entry has state counts and run times.
 | `rebase_live` | `rebase` under `FairSpec`, checking `Finishes` | pass |
 | `rebase_live_nofair` | `rebase_live` under `Spec`, without fairness | `Finishes`: shows the property can fail |
 | `rebase_mut_nodrop`, `rebase_mut_keyonly` | a step keeps stale copies; a step compares by seq only | `NeverAbandoned` |
+
+The historical `zeros_close` check without `VIEW` remains incomplete at its
+unchanged bounds: last sampled depth 24, 7,523,014 distinct states and
+12,657,451 generated, with no violation found and 2,309,367 states queued.
+It is not a pass. The earlier model's run was also incomplete.
 
 `zeros_fullvolume_faults` uses TLC's `VIEW NoPowerView` to merge states
 that differ only in `dcells` and `dlen` when `PowerLoss = FALSE`. Enabled

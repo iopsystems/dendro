@@ -363,10 +363,17 @@ states; older results above describe earlier versions of the model.
 | `zeros_close_coverage` | CloseReopenReadUnreachable, 30-state counterexample, depth 34 | 2,119 | 6,361 |
 | `prezeros_live_nofair` | OpsEnd, 13-state counterexample, depth 23 | 30,955 | 49,994 |
 | `zeros_close` (without `VIEW`) | stopped, no violation found; last sampled depth 24, not exhausted | 7,523,014 | 12,657,451 |
+| `zeros_close_fullvolume` | pass, depth 77 | 11,144,035 | 25,818,465 |
+| `f4_zeros_fullvolume` | NoCorrupt, 29-state counterexample, depth 29 | 6,074,783 | 11,124,694 |
+| `zeros_fullvolume` | pass, depth 66 | 25,224,718 | 49,218,325 |
+| `zeros_faults` | pass, depth 74 | 33,026,551 | 60,719,363 |
+| `zeros_fullvolume_faults` (`NoPowerView`) | NoCorrupt, 26-state counterexample, depth 26 | 66,572,274 | 129,632,568 |
 
 The historical `zeros_close` run without `VIEW` was stopped with 2,309,367 states
-queued to move the fault baselines ahead of a full rerun; this is partial
-coverage, not a pass. Its bounds are unchanged.
+queued; this is incomplete coverage, not a pass, and has no result row in
+`expected.txt`. Its bounds are unchanged, and the historical runs did not
+exhaust those bounds either. No attempt is made to exhaust this unviewed
+check here.
 
 `zeros_fullvolume_faults` uses `VIEW NoPowerView`, with its original
 bounds. The `zeros_faults` check kept its raw state comparison.
@@ -411,11 +418,6 @@ allowed in this probe, so the extra length comes from the closed file's
 zero tail. Regenerating all 42 configs with `python3 -I tools/gen.py`
 leaves every byte unchanged, including the hand-written rebase configs.
 The installed TLC jar matches the checksum in `spec/tla/README.md`.
-| `zeros_close_fullvolume` | pass, depth 77 | 11,144,035 | 25,818,465 |
-| `f4_zeros_fullvolume` | NoCorrupt, 29-state counterexample, depth 29 | 6,074,783 | 11,124,694 |
-| `zeros_fullvolume` | pass, depth 66 | 25,224,718 | 49,218,325 |
-| `zeros_faults` | pass, depth 74 | 33,026,551 | 60,719,363 |
-| `zeros_fullvolume_faults` (`NoPowerView`) | NoCorrupt, 26-state counterexample, depth 26 | 66,572,274 | 129,632,568 |
 
 The mutation skips the zero write while still running both syncs. The
 27-state trace (`spec/tla/traces/mut-close-zero-tail.txt`) reopens a

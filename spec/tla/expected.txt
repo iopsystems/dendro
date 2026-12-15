@@ -1,8 +1,9 @@
 # config                      result run.sh all expects ("pass" or the violated property)
+# Incomplete current checks have no result row; their progress is recorded below.
 # Long configs, not run to the end (stopped with states queued, no
 # violation found); their "pass" is the expectation, not a result:
 # prezeros_readers, zeros_readers, prezeros_crash, zeros_crash, zeros_reopen,
-# zeros_close, mut_nonumbercheck_crash. The zeros ones were run on the
+# mut_nonumbercheck_crash. The zeros ones were run on the
 # model of the 8cbc678 punch_held rule, not on the 4fb9615 one.
 # Run to the end on the model of #132: prezeros_faults,
 # prezeros_crash_markers, zeros_crash_markers. zeros_faults was run to the
@@ -42,7 +43,6 @@ zeros_crash_markers_nofix     WriterReopens
 zeros_fullvolume              pass
 zeros_fullvolume_faults       NoCorrupt
 zeros_reopen                  pass
-zeros_close                   pass
 zeros_close_fullvolume        pass
 zeros_close_coverage          CloseReopenReadUnreachable
 mut_noclosezero               ClosedHasZeroTail
@@ -89,6 +89,7 @@ f7_zeros_shape7               NoCorrupt
 # zeros_fullvolume: pass, depth 66; 25,224,718 distinct, 49,218,325 generated.
 # zeros_close (without VIEW): stopped without a violation, NOT exhausted; last sampled depth 24,
 # 7,523,014 distinct, 12,657,451 generated, 2,309,367 queued.
+# This historical incomplete check is not a pass and has no result row above.
 # zeros_fullvolume_faults uses NoPowerView, omitting unread dcells/dlen
 # snapshots while retaining TypeOK's dlen bound and all other variables.
 # prezeros_faults uses NoPowerStoppedView: also omit stopped writer internals
