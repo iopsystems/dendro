@@ -591,7 +591,15 @@ fn main() {
         "stat" => {
             for (arm, p) in &a.arms {
                 let (alloc, app) = archive_space(p);
-                println!("RESULT crit=space arm={arm} alloc={alloc} apparent={app}");
+                // Each file on its own too: v5's main file, -wal and -shm.
+                let mut parts = String::new();
+                for (name, suffix) in [("main", ""), ("wal", "-wal"), ("shm", "-shm")] {
+                    let mut q = p.as_os_str().to_owned();
+                    q.push(suffix);
+                    let (x, y) = alloc_bytes(&PathBuf::from(q));
+                    parts.push_str(&format!(" alloc_{name}={x} apparent_{name}={y}"));
+                }
+                println!("RESULT crit=space arm={arm} alloc={alloc} apparent={app}{parts}");
             }
         }
         _ => usage(),

@@ -1,25 +1,43 @@
 #!/usr/bin/env python3
-"""Summarise run.sh output: analyze.py <run.log>... (one per host).
+"""Summarise run.sh output: analyze.py <run.log>... (one per host; each
+run.log's directory also holds that host's space-stats-<arm> files).
 
 Per host and arm, over the steady window (15m arms: from 1800 s; 4h arms:
-from 15000 s): allocated and apparent bytes (mean, max, mean per v6 rebase
-interval), live bytes (v5: segment + live-row bytes; v6: L), bytes appended
-per hour (v6 space-stats; all arms /proc write_bytes), Index (kind 3) bytes
-appended per hour, dendro-writer on-CPU ms per 60 s, process CPU-s per hour
-(utime + stime), VmRSS mean and the last VmHWM. Then, per dump, Q1, Q2 and
-R1: cold (one trial) and warm (median of three) wall time and peak RSS. Q1's
-time is the sum of its sections' times, leaving out every section that ran
-out of memory on any dump on that host. Last, a table per lookback over all
-hosts (and per filesystem): each column's mean and range per arm, the ratio
-v6fix / v5, the v5a-v5b floor and the v6main / v6fix control. Text only.
+from 15000 s): allocated and apparent bytes (mean, max; v5's main file,
+-wal and -shm apart), the bytes eofmap finds beyond each file's size, live
+bytes (v5: segment + live-row bytes; v6: L), bytes appended per hour (v6
+space-stats; all arms /proc write_bytes), Index (kind 3) bytes appended per
+hour, dendro-writer on-CPU ms per 60 s, process CPU-s per hour (utime +
+stime), VmRSS mean and the last VmHWM.
+
+Each v6 arm's rebases, from its space-stats file: when each ran or was
+skipped (seconds from the start), its trigger, time and bytes, the reason
+for a skip, and the end counters `rebases` and `rebases_skipped`. Allocated
+at every sample, per arm, so the cycle shows. Over whole rebase cycles in
+the steady window (from the first rebase at or after the window's start to
+the last rebase), each v6 arm's mean and max allocated against v5's over
+the same samples.
+
+Then, per dump, Q1, Q2 and R1: cold (one trial) and warm (median of the
+three warm trials) wall time and peak RSS. Q1 is given two ways: the sum of
+its sections' times, leaving out every section that ran out of memory on
+any dump on that host, and the process's wall time. R1's time is the one
+its own process printed, paired with that process's time line.
+
+Last, a table per lookback over all hosts (and per filesystem): each
+column's mean and range per arm, each v6 arm over v5 (v5 = mean of v5a and
+v5b on the same host), the v5a-v5b floor, and the v6 arms against each
+other. Text only.
 """
 import json
+import os
 import re
 import statistics as st
 import sys
 
 STEADY = {"15m": 1800, "4h": 15000}
 MB = 1e6
+V6 = ("v6main", "v6fix", "v6carry", "v6cc")
 
 
 def kv(line):
@@ -27,18 +45,34 @@ def kv(line):
 
 
 def parse(path):
-    host = {}
-    space, live, stats, proc = {}, {}, {}, {}
+    host = {"fs": {}}
+    space, live, stats, proc, eof = {}, {}, {}, {}, {}
     q = {"time": [], "sec": [], "oom": [], "r1": []}
+    last_r1 = None
     for line in open(path, errors="replace"):
+        if " hindsight started at " in line and "t0_ms" not in host:
+            host["t0_ms"] = int(line.split()[-1]) * 1000
         if not line.startswith("RESULT "):
             continue
         d = kv(line)
         c = d.get("crit")
         if c == "host":
-            host = d
+            host.update(d)
+            if "plan" not in d:  # the first run: one filesystem per host
+                host["fs"] = {"15m": d.get("fs", "?"), "4h": d.get("fs", "?")}
+        elif c == "fs":
+            host["fs"][d["lb"]] = d["fs"]
+        elif c == "t0":
+            host["t0_ms"] = int(d["wall_ms"])
         elif c == "space":
-            space.setdefault(d["arm"], []).append((int(d["at_s"]), int(d["alloc"]), int(d["apparent"])))
+            space.setdefault(d["arm"], []).append(
+                (int(d["at_s"]), int(d["alloc"]), int(d["apparent"]),
+                 {k: int(d.get(f"alloc_{k}", 0)) for k in ("main", "wal", "shm")}))
+        elif c == "eofmap":
+            e = eof.setdefault(d["arm"], {}).setdefault(int(d["at_s"]), [0, 0, 0])
+            e[0] += int(d["beyond_eof"])
+            e[1] += int(d["in_eof"])
+            e[2] += int(d["blocks_bytes"])
         elif c == "live":
             v = int(d["seg_bytes"]) + int(d["live_row_bytes"]) if d["arm"].startswith("v5") else int(d["L"])
             live.setdefault(d["arm"], []).append((int(d["at_s"]), v))
@@ -52,15 +86,45 @@ def parse(path):
                  int(d.get("hwm_kb", 0) or 0))
             )
         elif c == "time":
+            if d["q"] == "R1":
+                d["r1_ms"] = None if last_r1 is None else float(last_r1["ms"])
+                last_r1 = None
             q["time"].append(d)
         elif c == "Q1" and d.get("section") != "TOTAL":
             q["sec"].append(d)
         elif c == "oom":
             q["oom"].append(d)
         elif c == "R1":
-            q["r1"].append(d)
+            last_r1 = d
     host["q"] = q
-    return host, space, live, stats, proc
+    host["rebases"] = rebase_events(path, host.get("t0_ms"))
+    return host, space, live, stats, proc, eof
+
+
+def rebase_events(path, t0_ms):
+    """{arm: (events, last line)} from space-stats-<arm> beside run.log. An
+    event is (at_s, ran|skipped, trigger, ms, live_bytes, copied_bytes,
+    reason, close)."""
+    out = {}
+    d = os.path.dirname(os.path.abspath(path))
+    for name in sorted(os.listdir(d)):
+        if not name.startswith("space-stats-"):
+            continue
+        arm = name[len("space-stats-"):]
+        ev, last = [], None
+        for line in open(os.path.join(d, name), errors="replace"):
+            try:
+                j = json.loads(line)
+            except ValueError:
+                continue
+            last = j
+            if "rebase" in j:
+                at = None if t0_ms is None else (j["wall_ms"] - t0_ms) / 1000
+                ev.append((at, j["rebase"], j.get("rebase_trigger", "close" if j.get("close") else "?"),
+                           j.get("rebase_ms"), j.get("rebase_live_bytes"), j.get("rebase_copied_bytes"),
+                           j.get("rebase_reason"), bool(j.get("close"))))
+        out[arm] = (ev, last)
+    return out
 
 
 def per_hour(pts):
@@ -70,64 +134,96 @@ def per_hour(pts):
     return (pts[-1][1] - pts[0][1]) * 3600 / (pts[-1][0] - pts[0][0])
 
 
+def lb_of(arm):
+    return arm.rsplit("-", 1)[1]
+
+
+def v_of(arm):
+    return arm.rsplit("-", 1)[0]
+
+
 def summarise(path):
-    host, space, live, stats, proc = parse(path)
+    host, space, live, stats, proc, eof = parse(path)
     out = {}
     for arm, s in sorted(space.items()):
-        lb = arm.split("-")[1]
-        t0 = STEADY[lb]
+        t0 = STEADY[lb_of(arm)]
         ss = [x for x in s if x[0] >= t0]
         if not ss:
             continue
         r = {
             "n": len(ss),
+            "series": [(x[0], x[1]) for x in s],
             "alloc_mean": st.mean(x[1] for x in ss),
             "alloc_max": max(x[1] for x in ss),
             "app_mean": st.mean(x[2] for x in ss),
             "app_max": max(x[2] for x in ss),
+            "parts_mean": {k: st.mean(x[3][k] for x in ss) for k in ("main", "wal", "shm")},
         }
+        e = eof.get(arm, {})
+        es = [e[t][0] for t, *_ in ss if t in e]
+        r["beyond_eof_mean"] = st.mean(es) if es else None
+        r["beyond_eof_max"] = max(es) if es else None
+        r["beyond_eof"] = {t: v[0] for t, v in e.items()}
+        r["eof_check"] = max((abs(v[2] - v[0] - v[1]) for v in e.values()), default=None)
         lv = [v for t, v in live.get(arm, []) if t >= t0]
         r["live_mean"] = st.mean(lv) if lv else None
         sl = [(t, j) for t, j in stats.get(arm, []) if t >= t0]
         if sl:
-            reb = {t: j.get("rebases", 0) for t, j in sl}
-            r["rebases"] = (sl[0][1].get("rebases", 0), sl[-1][1].get("rebases", 0))
-            by = {}
-            for t, a, p in ss:
-                if t in reb:
-                    by.setdefault(reb[t], []).append((a, p))
-            r["per_rebase"] = {k: (st.mean(a for a, _ in v), st.mean(p for _, p in v), len(v)) for k, v in sorted(by.items())}
             tot = [(t, sum(b for _, b in j.get("appended", {}).values())) for t, j in sl]
             idx = [(t, j.get("appended", {}).get("3", [0, 0])[1]) for t, j in sl]
             r["app_per_h"] = per_hour(tot)
             r["index_per_h"] = per_hour(idx)
-            r["index_n_per_h"] = per_hour([(t, j.get("appended", {}).get("3", [0, 0])[0]) for t, j in sl])
         pr = proc.get(arm, [])
         t_start = pr[0][0] if pr else 0
         pr = [x for x in pr if (x[0] - t_start) / 1000 >= t0]
         if len(pr) >= 2:
-            w = [
-                (b[1] - a[1]) / 1e6 * 60000 / (b[0] - a[0])
-                for a, b in zip(pr, pr[1:])
-                if b[0] > a[0]
-            ]
-            w.sort()
-            r["writer_ms60_median"] = st.median(w)
-            r["writer_ms60_p90"] = w[int(0.9 * (len(w) - 1))]
-            r["writer_ms60_max"] = w[-1]
+            w = [(b[1] - a[1]) / 1e6 * 60000 / (b[0] - a[0]) for a, b in zip(pr, pr[1:]) if b[0] > a[0]]
             r["writer_ms60_mean"] = st.mean(w)
-            r["proc_ms60_mean"] = (pr[-1][2] - pr[0][2]) / 1e6 * 60000 / (pr[-1][0] - pr[0][0])
+            r["writer_ms60_max"] = max(w)
             r["wbytes_per_h"] = per_hour([(x[0] / 1000, x[3]) for x in pr])
             tck = int(host.get("clk_tck", 100))
             r["cpu_s_per_h"] = per_hour([(x[0] / 1000, x[4] / tck) for x in pr])
             r["rss_mean_kb"] = st.mean(x[5] for x in pr)
             r["hwm_kb"] = pr[-1][6]
         out[arm] = r
+    cycles(host, out)
     return host, out
 
 
+def cycles(host, out):
+    """Per v6 arm: the ran rebases' times; the whole cycles in the steady
+    window; mean and max allocated over them, and v5's (mean of v5a and v5b)
+    over the same samples. Without two rebases in the window, `cyc` is None."""
+    for arm, r in out.items():
+        if not v_of(arm).startswith("v6"):
+            continue
+        ev, last = host["rebases"].get(arm, ([], None))
+        ran = [e[0] for e in ev if e[1] == "ran" and not e[7] and e[0] is not None]
+        r["ran_at"] = ran
+        r["rebase_events"] = ev
+        r["rebases_end"] = None if last is None else (last.get("rebases"), last.get("rebases_skipped"))
+        lb = lb_of(arm)
+        inwin = [t for t in ran if t >= STEADY[lb]]
+        r["cyc"] = None
+        if len(inwin) < 2:
+            continue
+        lo, hi = inwin[0], inwin[-1]
+        mine = [(t, a) for t, a in r["series"] if lo <= t < hi]
+        a5 = dict(out.get(f"v5a-{lb}", {}).get("series", []))
+        b5 = dict(out.get(f"v5b-{lb}", {}).get("series", []))
+        v5 = [(a5[t] + b5[t]) / 2 for t, _ in mine if t in a5 and t in b5]
+        if not mine or not v5:
+            continue
+        r["cyc"] = {
+            "lo": lo, "hi": hi, "n": len(mine), "cycles": len(inwin) - 1,
+            "mean": st.mean(a for _, a in mine), "max": max(a for _, a in mine),
+            "v5_mean": st.mean(v5), "v5_max": max(v5),
+        }
+
+
 def queries(host):
-    """{arm: {(q, mode): (wall_ms, maxrss_kb, ok)}}, warm as the median."""
+    """{arm: {(q, mode): (ms, maxrss_kb, ok, process wall ms, n)}}; warm is the
+    median over the warm trials. Q1's ms is the section sum."""
     q = host["q"]
     bad = {d["section"] for d in q["oom"]}
     rows = {}
@@ -136,22 +232,21 @@ def queries(host):
         key = (d["q"], d["mode"])
         ok = d["rc"] == "0"
         if d["q"] == "Q1":
-            ms = sum(float(x["ms"]) for x in q["sec"]
-                     if x["arm"] == arm and x["trial"] == trial and x["section"] not in bad)
             if not ok:
                 continue  # its retry, with the section skipped, is the one counted
+            ms = sum(float(x["ms"]) for x in q["sec"]
+                     if x["arm"] == arm and x["trial"] == trial and x["section"] not in bad)
         elif d["q"] == "R1":
-            ms = next((float(x["ms"]) for x in q["r1"] if x["arm"] == arm and x["trial"] == "0"
-                       and x["cold"] == ("linux" if d["mode"] == "cold" else "none")), None)
-            ms = float(d["wall_ms"]) if ms is None else ms
+            ms = d["r1_ms"] if d.get("r1_ms") is not None else float(d["wall_ms"])
         else:
             ms = float(d["wall_ms"])
-        rows.setdefault(arm, {}).setdefault(key, []).append((ms, int(d["maxrss_kb"]), ok, float(d["wall_ms"])))
+        rows.setdefault(arm, {}).setdefault(key, []).append((ms, int(d["maxrss_kb"]), ok, float(d["wall_ms"]), trial))
     out = {}
     for arm, ks in rows.items():
         for key, v in ks.items():
             out.setdefault(arm, {})[key] = (
-                st.median(x[0] for x in v), max(x[1] for x in v), all(x[2] for x in v), st.median(x[3] for x in v), len(v))
+                st.median(x[0] for x in v), max(x[1] for x in v), all(x[2] for x in v),
+                st.median(x[3] for x in v), len({x[4] for x in v}))
     return out, bad
 
 
@@ -159,14 +254,21 @@ def f(x, d=1, scale=MB):
     return "-" if x is None else f"{x / scale:.{d}f}"
 
 
-# (label, getter over (summary row, query rows), scale divisor, decimals) for the cross-host table.
 def _q(key, i):
-    return lambda r, q: (q.get(key) or (None, None))[i]
+    return lambda r, q: (q.get(key) or (None,) * 5)[i]
+
+
+def _cyc(k):
+    return lambda r, q: (r.get("cyc") or {}).get(k)
 
 
 COLS = [
     ("alloc_mean_MB", lambda r, q: r["alloc_mean"], MB, 1),
     ("alloc_max_MB", lambda r, q: r["alloc_max"], MB, 1),
+    ("alloc-beyondEOF_MB", lambda r, q: None if r.get("beyond_eof_mean") is None else r["alloc_mean"] - r["beyond_eof_mean"], MB, 1),
+    ("beyond_eof_mean_MB", lambda r, q: r.get("beyond_eof_mean"), MB, 1),
+    ("cycle_alloc_mean_MB", _cyc("mean"), MB, 1),
+    ("cycle_alloc_max_MB", _cyc("max"), MB, 1),
     ("apparent_mean_MB", lambda r, q: r["app_mean"], MB, 1),
     ("appended_MB/h", lambda r, q: r.get("app_per_h"), MB, 1),
     ("write_bytes_MB/h", lambda r, q: r.get("wbytes_per_h"), MB, 1),
@@ -176,9 +278,11 @@ COLS = [
     ("writer_ms/60s", lambda r, q: r.get("writer_ms60_mean"), 1, 0),
     ("RSS_mean_MB", lambda r, q: r.get("rss_mean_kb"), 1024, 1),
     ("HWM_MB", lambda r, q: r.get("hwm_kb"), 1024, 1),
-    ("Q1_cold_ms", _q(("Q1", "cold"), 0), 1, 0),
+    ("Q1_cold_sum_ms", _q(("Q1", "cold"), 0), 1, 0),
+    ("Q1_cold_proc_ms", _q(("Q1", "cold"), 3), 1, 0),
     ("Q1_cold_RSS_MB", _q(("Q1", "cold"), 1), 1024, 0),
-    ("Q1_warm_ms", _q(("Q1", "warm"), 0), 1, 0),
+    ("Q1_warm_sum_ms", _q(("Q1", "warm"), 0), 1, 0),
+    ("Q1_warm_proc_ms", _q(("Q1", "warm"), 3), 1, 0),
     ("Q1_warm_RSS_MB", _q(("Q1", "warm"), 1), 1024, 0),
     ("Q2_cold_ms", _q(("Q2", "cold"), 0), 1, 0),
     ("Q2_cold_RSS_MB", _q(("Q2", "cold"), 1), 1024, 1),
@@ -189,11 +293,11 @@ COLS = [
 ]
 
 
-def cross(hosts):
-    """Per lookback: each column's mean over hosts and its range per arm; the
-    ratio v6fix / v5 (v5 = mean of v5a and v5b on the same host), the A-vs-A
-    floor |v5a - v5b| / v5, and the control v6main / v6fix, each as mean and
-    [min, max] over hosts."""
+def cross(hosts, title):
+    """Per lookback: each column's mean over hosts and its range per arm; each
+    v6 arm over v5 (v5 = mean of v5a and v5b on the same host; for the cycle
+    columns, v5 over the same samples), the A-vs-A floor |v5a - v5b| / v5,
+    and v6carry against v6main and v6cc, each as mean [min, max] over hosts."""
     def val(h, arm, col):
         out, qs = h
         r = out.get(arm)
@@ -202,91 +306,134 @@ def cross(hosts):
         x = col[1](r, qs.get(arm, {}))
         return None if x is None else x / col[2]
 
+    def v5val(h, lb, col, arm):
+        if col[0].startswith("cycle_"):
+            c = (h[0].get(arm) or {}).get("cyc")
+            if not c:
+                return None, None
+            return (c["v5_mean"] if col[0] == "cycle_alloc_mean_MB" else c["v5_max"]) / col[2], None
+        a, b = val(h, f"v5a-{lb}", col), val(h, f"v5b-{lb}", col)
+        if a is None or b is None or a + b <= 0:
+            return None, None
+        return (a + b) / 2, abs(a - b) / ((a + b) / 2)
+
     def agg(xs):
         xs = [x for x in xs if x is not None]
         return (st.mean(xs), min(xs), max(xs)) if xs else None
 
-    print("== across hosts (mean [min, max] over the hosts given)")
+    def cell(a, d):
+        return "-" if a is None else f"{a[0]:.{d}f} [{a[1]:.{d}f}, {a[2]:.{d}f}]"
+
+    print(f"== {title} (mean [min, max] over the hosts given)")
     for lb in ("15m", "4h"):
-        arms = [f"{a}-{lb}" for a in ("v5a", "v5b", "v6main", "v6fix")]
-        print(f"-- lookback {lb}")
-        print(f"{'column':18} " + " ".join(f"{a:>22}" for a in arms)
-              + f" {'v6fix/v5':>20} {'|v5a-v5b|/v5':>20} {'v6main/v6fix':>20}")
+        present = sorted({v_of(a) for h in hosts for a in h[0] if lb_of(a) == lb},
+                         key=lambda v: ("v5a", "v5b") .index(v) if v in ("v5a", "v5b") else 2 + V6.index(v))
+        if not present:
+            continue
+        v6s = [v for v in present if v.startswith("v6")]
+        pairs = [(a, b) for a, b in (("v6carry", "v6main"), ("v6carry", "v6cc"), ("v6cc", "v6main"), ("v6fix", "v6main")) if a in v6s and b in v6s]
+        print(f"-- lookback {lb}: arms")
+        print(f"{'column':20} " + " ".join(f"{a:>22}" for a in present))
+        for col in COLS:
+            cells = [cell(agg(val(h, f"{v}-{lb}", col) for h in hosts), col[3]) for v in present]
+            print(f"{col[0]:20} " + " ".join(f"{c:>22}" for c in cells))
+        print(f"-- lookback {lb}: ratios")
+        heads = [f"{v}/v5" for v in v6s] + ["|v5a-v5b|/v5"] + [f"{a}/{b}" for a, b in pairs]
+        print(f"{'column':20} " + " ".join(f"{x:>20}" for x in heads))
         for col in COLS:
             cells = []
-            for arm in arms:
-                a = agg(val(h, arm, col) for h in hosts)
-                cells.append("-" if a is None else f"{a[0]:.{col[3]}f} [{a[1]:.{col[3]}f}, {a[2]:.{col[3]}f}]")
-            rat, flo, ctl = [], [], []
-            for h in hosts:
-                a, b = val(h, f"v5a-{lb}", col), val(h, f"v5b-{lb}", col)
-                m, x = val(h, f"v6main-{lb}", col), val(h, f"v6fix-{lb}", col)
-                if a is not None and b is not None and (a + b) > 0:
-                    v5 = (a + b) / 2
-                    flo.append(abs(a - b) / v5)
-                    if x is not None:
-                        rat.append(x / v5)
-                if m is not None and x:
-                    ctl.append(m / x)
-            ratio = [("-" if not z else f"{agg(z)[0]:.2f} [{agg(z)[1]:.2f}, {agg(z)[2]:.2f}]") for z in (rat, flo, ctl)]
-            print(f"{col[0]:18} " + " ".join(f"{c:>22}" for c in cells) + " " + " ".join(f"{c:>20}" for c in ratio))
+            for v in v6s:
+                rs = []
+                for h in hosts:
+                    x = val(h, f"{v}-{lb}", col)
+                    v5, _ = v5val(h, lb, col, f"{v}-{lb}")
+                    if x is not None and v5:
+                        rs.append(x / v5)
+                cells.append(cell(agg(rs), 2))
+            fl = [v5val(h, lb, col, None)[1] for h in hosts] if not col[0].startswith("cycle_") else []
+            cells.append(cell(agg(fl), 2))
+            for a, b in pairs:
+                rs = []
+                for h in hosts:
+                    x, y = val(h, f"{a}-{lb}", col), val(h, f"{b}-{lb}", col)
+                    if x is not None and y:
+                        rs.append(x / y)
+                cells.append(cell(agg(rs), 2))
+            print(f"{col[0]:20} " + " ".join(f"{c:>20}" for c in cells))
 
 
 def main():
-    allr = {}
-    hosts = []
+    hosts, names, fss = [], [], []
     for p in sys.argv[1:]:
         host, out = summarise(p)
-        name = f"{host.get('fs', '?')} set {host.get('set', '?')} ({host.get('host', '?')})"
-        allr[name] = out
-        hosts.append((out, queries(host)[0]))
-        print(f"== {name}")
-        print("arm          n  alloc_mean alloc_max app_mean app_max live_mean  app/h  idx/h idx_n/h wbytes/h  wr_ms60 med/p90/max/mean  proc_ms60")
-        for arm, r in out.items():
-            print(
-                f"{arm:12} {r['n']:2} {f(r['alloc_mean']):>10} {f(r['alloc_max']):>9} {f(r['app_mean']):>8} {f(r['app_max']):>7}"
-                f" {f(r['live_mean']):>9} {f(r.get('app_per_h')):>6} {f(r.get('index_per_h')):>6} {f(r.get('index_n_per_h'), 0, 1):>7}"
-                f" {f(r.get('wbytes_per_h')):>8}  {f(r.get('writer_ms60_median'), 0, 1)}/{f(r.get('writer_ms60_p90'), 0, 1)}/{f(r.get('writer_ms60_max'), 0, 1)}/{f(r.get('writer_ms60_mean'), 0, 1)}"
-                f"  {f(r.get('proc_ms60_mean'), 0, 1)}"
-            )
-            if r.get("per_rebase"):
-                print("    per rebase interval (rebases: alloc_mean MB, apparent_mean MB, samples): "
-                      + "; ".join(f"{k}: {a / MB:.1f}, {p / MB:.1f}, {n}" for k, (a, p, n) in r["per_rebase"].items()))
-        print("arm          CPU-s/h  RSS_mean_MB  HWM_MB")
-        for arm, r in out.items():
-            print(f"{arm:12} {f(r.get('cpu_s_per_h'), 1, 1):>8} {f(r.get('rss_mean_kb'), 1, 1024):>12} {f(r.get('hwm_kb'), 1, 1024):>7}")
         qs, bad = queries(host)
-        print(f"queries (ms, peak RSS MB; warm = median of n; Q1 sections excluded: {','.join(sorted(bad)) or 'none'})")
+        name = f"set {host.get('set', '?')} ({host.get('host', '?')}; {','.join(f'{k}:{v}' for k, v in sorted(host['fs'].items()))})"
+        names.append(name)
+        hosts.append((out, qs))
+        fss.append(host["fs"])
+        print(f"== {name}")
+        print("arm            n alloc_mean alloc_max  main   wal   shm beyondEOF(mean/max) app_mean live_mean  app/h  idx/h wbytes/h wr_ms60(mean/max) CPU-s/h RSS_MB HWM_MB")
+        for arm, r in out.items():
+            pm = r["parts_mean"]
+            print(
+                f"{arm:13} {r['n']:2} {f(r['alloc_mean']):>10} {f(r['alloc_max']):>9} {f(pm['main']):>5} {f(pm['wal']):>5} {f(pm['shm']):>5}"
+                f" {f(r.get('beyond_eof_mean')):>9}/{f(r.get('beyond_eof_max')):<9} {f(r['app_mean']):>8} {f(r['live_mean'], 2):>9}"
+                f" {f(r.get('app_per_h')):>6} {f(r.get('index_per_h')):>6} {f(r.get('wbytes_per_h')):>8}"
+                f" {f(r.get('writer_ms60_mean'), 0, 1):>8}/{f(r.get('writer_ms60_max'), 0, 1):<8}"
+                f" {f(r.get('cpu_s_per_h'), 1, 1):>7} {f(r.get('rss_mean_kb'), 1, 1024):>6} {f(r.get('hwm_kb'), 1, 1024):>6}"
+            )
+            if r.get("eof_check") is not None:
+                print(f"    eofmap check: max |blocks - in_eof - beyond_eof| over samples {r['eof_check']} bytes")
+        for lb in ("15m", "4h"):
+            arms = [a for a in out if lb_of(a) == lb]
+            if not arms:
+                continue
+            print(f"allocated MB at every sample, {lb} (beyond EOF in parentheses where nonzero):")
+            print(f"  {'at_s':>6} " + " ".join(f"{a:>17}" for a in arms))
+            ts = sorted({t for a in arms for t, _ in out[a]["series"]})
+            ser = {a: dict(out[a]["series"]) for a in arms}
+            for t in ts:
+                row = []
+                for a in arms:
+                    x = ser[a].get(t)
+                    b = out[a]["beyond_eof"].get(t, 0)
+                    row.append("-" if x is None else (f"{x / MB:.1f}" + (f" ({b / MB:.1f})" if b else "")))
+                print(f"  {t:>6} " + " ".join(f"{c:>17}" for c in row))
+        for arm, r in out.items():
+            if "rebase_events" not in r:
+                continue
+            end = r.get("rebases_end")
+            print(f"rebases {arm}: end counters rebases={end and end[0]} rebases_skipped={end and end[1]}")
+            for at, what, trig, ms, lv, cp, why, close in r["rebase_events"]:
+                print(f"    at_s={'-' if at is None else f'{at:.0f}'} {what} trigger={trig} ms={ms} live={f(lv)} copied={f(cp)} MB"
+                      + (" close" if close else "") + (f" reason={why}" if why else ""))
+            c = r.get("cyc")
+            if c:
+                print(f"    whole cycles in the steady window: {c['cycles']} from {c['lo']:.0f} to {c['hi']:.0f} s, {c['n']} samples;"
+                      f" mean {c['mean'] / MB:.1f} MB (v5 {c['v5_mean'] / MB:.1f}, {c['mean'] / c['v5_mean']:.2f}x),"
+                      f" max {c['max'] / MB:.1f} MB (v5 {c['v5_max'] / MB:.1f}, {c['max'] / c['v5_max']:.2f}x)")
+            else:
+                print(f"    no whole rebase cycle in the steady window (from {STEADY[lb_of(arm)]} s)")
+        print(f"queries (ms, peak RSS MB; warm = median of n distinct trials; Q1 = section sum | process wall;"
+              f" Q1 sections excluded: {','.join(sorted(bad)) or 'none'})")
         for arm in sorted(qs):
             cells = []
             for qq in ("Q1", "Q2", "R1"):
                 for m in ("cold", "warm"):
                     v = qs[arm].get((qq, m))
-                    cells.append(f"{qq}{m[0]} " + ("-" if not v else f"{v[0]:.0f}/{v[1] / 1024:.0f}{'' if v[2] else '!'}(n{v[4]})"))
-            print(f"  {arm:12} " + "  ".join(cells))
-        for lb in ("15m", "4h"):
-            a, b = out.get(f"v5a-{lb}"), out.get(f"v5b-{lb}")
-            if a and b:
-                print(f"  floor {lb}: |v5a-v5b| alloc_mean {abs(a['alloc_mean'] - b['alloc_mean']) / MB:.1f} MB, "
-                      f"live_mean {abs((a['live_mean'] or 0) - (b['live_mean'] or 0)) / MB:.1f} MB")
-                v5 = (a["alloc_mean"] + b["alloc_mean"]) / 2
-                for v in ("v6main", "v6fix"):
-                    r = out.get(f"{v}-{lb}")
-                    if r:
-                        print(f"  {v}-{lb} / v5 mean alloc: {r['alloc_mean'] / v5:.2f}x; max: {r['alloc_max'] / max(a['alloc_max'], b['alloc_max']):.2f}x")
-    print("== across hosts: alloc_mean MB per host")
-    arms = sorted({a for o in allr.values() for a in o})
-    for arm in arms:
-        vals = [o[arm]["alloc_mean"] / MB for o in allr.values() if arm in o]
-        print(f"{arm:12} " + " ".join(f"{v:.1f}" for v in vals) + f"   mean {st.mean(vals):.1f}")
-    cross(hosts)
-    fs = {}
-    for (name, _), h in zip(allr.items(), hosts):
-        fs.setdefault(name.split()[0], []).append(h)
-    if len(fs) > 1:
-        for k, hs in sorted(fs.items()):
-            print(f"== {k} only")
-            cross(hs)
+                    if not v:
+                        cells.append(f"{qq}{m[0]} -")
+                        continue
+                    extra = f"|{v[3]:.0f}" if qq == "Q1" else ""
+                    cells.append(f"{qq}{m[0]} {v[0]:.0f}{extra}/{v[1] / 1024:.0f}{'' if v[2] else '!'}(n{v[4]})")
+            print(f"  {arm:13} " + "  ".join(cells))
+    cross(hosts, "across hosts")
+    by = {}
+    for fs, h in zip(fss, hosts):
+        by.setdefault(tuple(sorted(fs.items())), []).append(h)
+    if len(by) > 1:
+        for k, hs in sorted(by.items()):
+            cross(hs, "hosts with " + ",".join(f"{a}:{b}" for a, b in k))
 
 
 if __name__ == "__main__":

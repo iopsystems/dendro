@@ -1,14 +1,15 @@
-# run.sh on a fresh ext4 or xfs filesystem (RUN_S of recording, then dumps
-# and at most QUERY_S of queries), from the binaries build.toml made
-# (copied to the context as {BINS}) and the source tarball {SRC}.
-name = "dendro-hindsight-v5-v6-{FS}-set{SET}"
+# run.sh with each lookback on its own fresh filesystem, as PLAN gives
+# (RUN_S of recording, then dumps and at most QUERY_S of queries), from the
+# binaries build.toml made (copied to the context as {BINS}) and the source
+# tarball {SRC}.
+name = "dendro-hindsight-v5-v6-set{SET}"
 
 [params]
-FS = "ext4"
+PLAN = "4h:ext4 15m:xfs"
 SET = "1"
 SRC = "dendro-src.tgz"
 BINS = "h-bins.tgz"
-RUN_S = "25200"
+RUN_S = "57600"
 QUERY_S = "2700"
 
 [[jobs]]
@@ -29,7 +30,7 @@ path = "bins.tgz"
 
 [[jobs.steps]]
 uses = "systemslab/shell"
-label = "run on {FS}, set {SET}"
+label = "run {PLAN}, set {SET}"
 run = '''
 set +e
 export HOME=/root
@@ -41,19 +42,19 @@ for i in 1 2 3 4 5 6; do command -v mkfs.xfs >/dev/null && command -v curl >/dev
 [ -x /usr/bin/time ] || { echo NO /usr/bin/time; exit 0; }
 cat /tmp/job/bin/COMMITS | tee /tmp/job/out/commit.txt
 H=/tmp/job/src/docs/journal/2026-12-11-hindsight-v5-v6
-H_RUN_S={RUN_S} H_QUERY_S={QUERY_S} bash $H/run.sh {FS} {SET} /tmp/job/bin /tmp/job/out > /tmp/job/out/run.log 2>&1 &
+H_PLAN="{PLAN}" H_RUN_S={RUN_S} H_QUERY_S={QUERY_S} bash $H/run.sh {SET} /tmp/job/bin /tmp/job/out > /tmp/job/out/run.log 2>&1 &
 RUN=$!
-tail -n +1 -f /tmp/job/out/run.log --pid=$RUN | grep --line-buffered -E '^(RESULT crit=(host|start|early_exit|space|df|live_cost|dump|dumpspace|oom|qfail|qskip|time)|[0-9]{4}-|MOUNT|AGENT|IMAGE)'
+tail -n +1 -f /tmp/job/out/run.log --pid=$RUN | grep --line-buffered -E '^(RESULT crit=(image|nospace|fs|host|t0|start|early_exit|space|df|live_cost|dump|dumpspace|oom|qfail|qskip|time)|[0-9]{4}-|MOUNT|AGENT|IMAGE)'
 wait $RUN
 grep -q "Z done$" /tmp/job/out/run.log && echo 0 > /tmp/job/out/status
-cd /tmp/job/out && tar -czf /tmp/job/out-{FS}-set{SET}.tgz .
+cd /tmp/job/out && tar -czf /tmp/job/out-set{SET}.tgz .
 exit 0
 '''
 
 [[jobs.steps]]
 uses = "systemslab/upload-artifact"
 label = "upload results"
-path = "/tmp/job/out-{FS}-set{SET}.tgz"
+path = "/tmp/job/out-set{SET}.tgz"
 
 [[jobs.steps]]
 uses = "systemslab/shell"

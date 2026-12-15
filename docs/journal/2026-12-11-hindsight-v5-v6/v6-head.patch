@@ -84,16 +84,13 @@ diff -ruN a/src/archive/v6/log.rs b/src/archive/v6/log.rs
 diff -ruN a/src/archive/v6/sys.rs b/src/archive/v6/sys.rs
 --- a/src/archive/v6/sys.rs	2026-12-11 13:04:01
 +++ b/src/archive/v6/sys.rs	2026-12-11 13:06:45
-@@ -276,6 +276,9 @@
+@@ -276,3 +276,6 @@
  /// Sync `file` (§7).
  pub(crate) fn sync(file: &Handle, faults: &Faults, how: Durability) -> io::Result<()> {
-     faults.check(FaultPoint::Sync)?;
 +    if matches!(how, Durability::Full) {
 +        crate::gate2::count(&crate::gate2::TIMER_SYNCS, 1);
 +    }
-     let f = os_file!(file, |s| s.sync());
-     sync_file(f, how)
- }
+     faults.check(FaultPoint::Sync)?;
 @@ -303,6 +306,15 @@
      match how {
          // A filesystem without barrier support refuses `F_BARRIERFSYNC`;
