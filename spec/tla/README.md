@@ -70,7 +70,7 @@ no result row. The journal entry has state counts and historical run times.
 | `zeros_fullvolume` | full volume: the zero write and the grow fail | pass |
 | `zeros_fullvolume_faults` | full volume, failed syncs and truncates | `NoCorrupt` (finding 4 (c)) |
 | `zeros_reopen` | one kill and one reopen, two salts | none found (not exhausted) |
-| `zeros_close` | one kill and one reopen, markers, two operations per reader; `NoPowerIdleView` omits unread durable snapshots and inactive writer internals | none found (not exhausted) |
+| `zeros_close` | one kill and one reopen, markers, two operations per reader; `NoPowerIdleView` omits unread durable snapshots and inactive writer internals | incomplete at the 75-minute limit, no violation found |
 | `zeros_close_fullvolume` | failed syncs, truncates and zero writes; one writer reopen; `Chunk = 2`; `ShapeClose` fixes a live commit, Index, `Closed`, then a 3-cell commit that can fail after reopen | pass |
 | `zeros_close_coverage` | the close regression restricted to a successful padded close before any reader starts; a negative reachability assertion for reading the padded log and reopening it | `CloseReopenReadUnreachable` (coverage witness) |
 | `mut_noclosezero` | the close regression with zeroing skipped after the fallback | `ClosedHasZeroTail` |
@@ -93,11 +93,16 @@ unchanged bounds: last sampled depth 24, 7,523,014 distinct states and
 12,657,451 generated, with no violation found and 2,309,367 states queued.
 It is not a pass. The earlier model's run was also incomplete.
 
-The bounded `prezeros_faults` rerun with four workers and
-`NoPowerStoppedView` also remains incomplete at the 75-minute limit: last
-sampled depth 31, 14,844,564 distinct projected states, 29,771,421 generated
-and 1,429,738 queued, with no violation found. It has no completed result
-row in `expected.txt`; run it individually to continue verification.
+The viewed checks below ran sequentially with four workers and a
+75-minute limit each. Both stopped at the limit without a violation and
+remain incomplete. Counts are the last TLC progress sample; neither has a
+completed result row in `expected.txt`. Run them individually for further
+verification.
+
+| config and view | depth | distinct projected states | generated states | queued |
+|---|---|---|---|---|
+| `prezeros_faults` (`NoPowerStoppedView`) | 31 | 14,844,564 | 29,771,421 | 1,429,738 |
+| `zeros_close` (`NoPowerIdleView`) | 25 | 10,408,749 | 18,785,285 | 2,909,143 |
 
 `zeros_fullvolume_faults` uses TLC's `VIEW NoPowerView` to merge states
 that differ only in `dcells` and `dlen` when `PowerLoss = FALSE`. Enabled

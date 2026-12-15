@@ -101,3 +101,6 @@ f7_zeros_shape7               NoCorrupt
 # prezeros_faults (NoPowerStoppedView): incomplete at the limit, no violation found;
 # last sampled depth 31, 14,844,564 distinct projected states, 29,771,421 generated,
 # 1,429,738 queued. No completed result row above; historical passes used earlier models.
+# zeros_close (NoPowerIdleView): incomplete at the limit, no violation found;
+# last sampled depth 25, 10,408,749 distinct projected states, 18,785,285 generated,
+# 2,909,143 queued. No completed result row above.

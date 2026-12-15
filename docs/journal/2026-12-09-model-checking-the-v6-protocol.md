@@ -383,10 +383,12 @@ sample, using the named safety view at unchanged scenario bounds.
 | config | result | distinct projected states | generated states |
 |---|---|---|---|
 | `prezeros_faults` (`NoPowerStoppedView`) | incomplete at the limit, no violation found; last sampled depth 31 | 14,844,564 | 29,771,421 |
+| `zeros_close` (`NoPowerIdleView`) | incomplete at the limit, no violation found; last sampled depth 25 | 10,408,749 | 18,785,285 |
 
-The interrupted `prezeros_faults` check had 1,429,738 states queued. The
-historical passes above used earlier model versions; this rerun is not a
-pass and has no completed result row in `expected.txt`.
+The interrupted `prezeros_faults` check had 1,429,738 states queued;
+`zeros_close` had 2,909,143. Neither is a pass, and both are omitted from
+the completed result rows in `expected.txt`. The historical
+`prezeros_faults` passes above used earlier model versions.
 
 `zeros_fullvolume_faults` uses `VIEW NoPowerView`, with its original
 bounds. The `zeros_faults` check kept its raw state comparison.
