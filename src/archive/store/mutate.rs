@@ -42,9 +42,11 @@ use crate::error::{Error, Result};
 /// source is complete, punched bytes are at least a quarter of the file's
 /// size, and live bytes are at most 256 MiB. The rebase replaces the file
 /// at the path with a new inode. Its copy checks a 5 s deadline before its
-/// first commit and then at least once per 64 MiB of blobs, and is
-/// abandoned past it. The index, syncs, rename and directory sync after
-/// the copy do not check the deadline, so the drop has no hard time bound.
+/// first commit and then at least once per 64 MiB of blobs, writing the
+/// copy back to the device before each of those later checks, and is
+/// abandoned past it. The commits after the last check, and the index,
+/// syncs, rename and directory sync after the copy, do not check the
+/// deadline, so the drop has no hard time bound.
 pub struct ArchiveMut {
     pub(super) db: Archive,
     /// The budget and size limit of the rebase at close (FORMAT-v6.md §10.6).
