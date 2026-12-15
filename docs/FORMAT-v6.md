@@ -1830,9 +1830,8 @@ rebase opens starts punching again and is refused again. Its decisions:
   rebase that runs resets it. An archive whose copy never finishes in 5 s
   (a slow device) then costs a pause of about 5 s plus the sync before
   the check that abandons it (at most about 64 MiB written back), and up
-  to 256 MiB
-  written to `<path>.dendro-rebase` and deleted, once an hour after the
-  first hour. One whose directory sync fails after the rename is counted
+  to 256 MiB written to `<path>.dendro-rebase` and deleted, once an hour
+  after the first hour. One whose directory sync fails after the rename is counted
   in `rebases`, as for any rebase, and the writer keeps writing the new
   file.
 - **No interval after a rebase that ran.** The thresholds give the
