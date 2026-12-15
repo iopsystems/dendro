@@ -44,19 +44,41 @@ pub(super) enum Layout {
     Retention,
 }
 
+/// Which commits of a rebase's copy check its deadline: the first, and
+/// each one that would take the blob bytes committed since the last check
+/// past [`BATCH_BYTES`]. A copy in commits of [`SEGMENT_BATCH_BYTES`] then
+/// checks about as often per byte as one in commits of [`BATCH_BYTES`].
+#[derive(Debug, Default)]
+struct DeadlineGate {
+    /// Blob bytes committed since the last check; `None` before the first.
+    unchecked: Option<usize>,
+}
+
+impl DeadlineGate {
+    /// Whether a commit of `bytes` blob bytes checks the deadline. Counts
+    /// the commit as made.
+    fn commit(&mut self, bytes: usize) -> bool {
+        let check = self.unchecked.is_none_or(|n| n + bytes > BATCH_BYTES);
+        let since = if check {
+            0
+        } else {
+            self.unchecked.unwrap_or(0)
+        };
+        self.unchecked = Some(since + bytes);
+        check
+    }
+}
+
 /// Commits ops in batches of about `limit` bytes of blobs.
 struct Batcher<'a> {
     w: &'a mut LogWriter,
     ops: Vec<Op<Vec<u8>>>,
     bytes: usize,
     limit: usize,
-    /// The rebase's deadline, checked by the writer before a commit that
-    /// would take the blob bytes committed since the last check past
-    /// [`BATCH_BYTES`].
+    /// The rebase's deadline, checked by the writer on the commits
+    /// [`DeadlineGate`] picks.
     deadline: Option<Instant>,
-    /// Blob bytes committed since the deadline was last checked; `None`
-    /// before the first check.
-    unchecked: Option<usize>,
+    gate: DeadlineGate,
 }
 
 impl<'a> Batcher<'a> {
@@ -67,7 +89,7 @@ impl<'a> Batcher<'a> {
             bytes: 0,
             limit: BATCH_BYTES,
             deadline,
-            unchecked: None,
+            gate: DeadlineGate::default(),
         }
     }
 
@@ -80,27 +102,18 @@ impl<'a> Batcher<'a> {
         Ok(())
     }
 
-    /// Commit the ops pushed so far. The deadline is checked before a
-    /// commit that would take the bytes since the last check past
-    /// [`BATCH_BYTES`], so a copy in small commits checks it about as often
-    /// as one in commits of [`BATCH_BYTES`] and is abandoned no sooner.
+    /// Commit the ops pushed so far, checking the deadline if
+    /// [`DeadlineGate`] says this commit does.
     fn flush(&mut self) -> Result<()> {
         if self.ops.is_empty() {
             return Ok(());
         }
-        let check =
-            self.deadline.is_some() && self.unchecked.is_none_or(|n| n + self.bytes > BATCH_BYTES);
         if self.deadline.is_some() {
+            let check = self.gate.commit(self.bytes);
             self.w
                 .set_deadline(if check { self.deadline } else { None });
         }
         self.w.commit(&self.ops)?;
-        let since = if check {
-            0
-        } else {
-            self.unchecked.unwrap_or(0)
-        };
-        self.unchecked = Some(since + self.bytes);
         self.ops.clear();
         self.bytes = 0;
         Ok(())
@@ -491,5 +504,33 @@ mod tests {
         want.sort_unstable();
         assert_eq!(got, want);
         assert_eq!(got.len(), 6);
+    }
+
+    /// The commits of `sizes` that check the deadline, by index.
+    fn checked(sizes: &[usize]) -> Vec<usize> {
+        let mut gate = super::DeadlineGate::default();
+        (0..sizes.len())
+            .filter(|&i| gate.commit(sizes[i]))
+            .collect()
+    }
+
+    // 100 MiB in commits of 4 MiB: a check at the first commit and at the
+    // one that would take the bytes since it past 64 MiB, the 17th.
+    #[test]
+    fn a_copy_in_small_commits_checks_its_deadline_once_per_64_mib() {
+        assert_eq!(checked(&[4 << 20; 25]), vec![0, 16]);
+        assert_eq!(checked(&[4 << 20; 16]), vec![0]);
+        // Rows in a commit of their own, then segments.
+        let mut sizes = vec![1 << 20];
+        sizes.extend([4 << 20; 25]);
+        assert_eq!(checked(&sizes), vec![0, 16]);
+    }
+
+    // A blob over 64 MiB is a commit of its own, and each such commit
+    // checks.
+    #[test]
+    fn a_commit_over_64_mib_always_checks_the_deadline() {
+        assert_eq!(checked(&[65 << 20; 3]), vec![0, 1, 2]);
+        assert_eq!(checked(&[4 << 20, 65 << 20, 4 << 20]), vec![0, 1, 2]);
     }
 }

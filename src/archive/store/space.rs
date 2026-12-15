@@ -266,7 +266,8 @@ impl ArchiveMut {
     }
 
     /// The rebase, writing `Closed` after the index when `closing`, and
-    /// abandoned at the first commit after `deadline`.
+    /// abandoned at the first commit after `deadline` that checks it
+    /// (`dense::copy`: the first, and one per 64 MiB of blobs).
     pub(super) fn rebase_with(
         &mut self,
         closing: bool,
