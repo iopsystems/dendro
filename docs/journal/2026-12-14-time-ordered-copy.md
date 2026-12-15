@@ -215,8 +215,15 @@ and the test fails at the `unwrap_err` of the first rebase.
 The deterministic I/O simulation did not cover a power loss during a
 rebase: its exhaustive power-loss workload was `[AddSource, Tick]`.
 `exhaustive_power_losses_across_a_rebase` (`src/archive/v6/sim/tests.rs`)
-adds `Rebase` after the tick and loses power at every call that changes a
-file.
+adds `Rebase` after the tick, with no reader, and loses power at every
+call that changes a file, with every crash image that keeps each file's
+writes in call order: 205 runs. With the full sync moved after the
+rename, it fails: after a power loss the archive's path holds a file
+shorter than the v6 magic. The existing `exhaustive_power_losses` passes
+under that mutation, since its workload does not rebase. The rebase in
+this workload is `ArchiveMut::rebase`, which has no deadline, so the
+write-back syncs are not exercised under power loss; they make nothing
+durable that the protocol relies on.
 
 Nothing else relies on a copy commit being synced. The space accounting
 (`Space::on_commit`) and the punch after a commit do not look at
@@ -224,7 +231,7 @@ Nothing else relies on a copy commit being synced. The space accounting
 crash, since the file is discarded. `extends_ahead` is already off for
 the copy (`index_at_close_only`). The deadline is checked before the
 append, so it is unaffected. The deterministic I/O simulation
-(`cargo test --features write,test-support sim`, 32 tests) passes. The
+(`cargo test --features write,test-support sim`) passes. The
 TLA+ rebase model (`spec/tla/Rebase.tla`) already models the copy as
 synced once, at its final step, so it needs no change: the write-back
 syncs make nothing durable that the model tracks, since a crash before
