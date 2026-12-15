@@ -375,6 +375,19 @@ queued; this is incomplete coverage, not a pass, and has no result row in
 exhaust those bounds either. No attempt is made to exhaust this unviewed
 check here.
 
+Follow-up checks run sequentially with four workers and a 75-minute limit
+per config. A check stopped at that limit is incomplete even when no
+violation was found. Counts for interrupted checks are the last TLC progress
+sample, using the named safety view at unchanged scenario bounds.
+
+| config | result | distinct projected states | generated states |
+|---|---|---|---|
+| `prezeros_faults` (`NoPowerStoppedView`) | incomplete at the limit, no violation found; last sampled depth 31 | 14,844,564 | 29,771,421 |
+
+The interrupted `prezeros_faults` check had 1,429,738 states queued. The
+historical passes above used earlier model versions; this rerun is not a
+pass and has no completed result row in `expected.txt`.
+
 `zeros_fullvolume_faults` uses `VIEW NoPowerView`, with its original
 bounds. The `zeros_faults` check kept its raw state comparison.
 When `PowerLoss = FALSE`, `Power` is disabled. Other actions only replace

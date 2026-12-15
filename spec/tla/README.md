@@ -62,7 +62,8 @@ no result row. The journal entry has state counts and historical run times.
 |---|---|---|
 | `prezeros_asis`, `zeros_asis` | the design as it is | `NoCorrupt` (findings 1 and 2) |
 | `prezeros_readers`, `zeros_readers` | two readers, one keeping the synced view; sync markers | none found (not exhausted) |
-| `prezeros_faults`, `zeros_faults` | failed syncs and truncates; synced view; markers | pre-zeros: pass; zeros: pass (finding 8 fixed; see the journal) |
+| `prezeros_faults` | failed syncs and truncates; synced view; markers; `NoPowerStoppedView` | incomplete at the 75-minute limit, no violation found (historical runs passed) |
+| `zeros_faults` | failed syncs and truncates; synced view; markers | pass (finding 8 fixed; see the journal) |
 | `prezeros_crash`, `zeros_crash` | one kill or power loss and one reopen; synced view; zeros: two salts | none found (not exhausted) |
 | `prezeros_crash_markers`, `zeros_crash_markers` | the crash configs with sync markers and `FixLostMarker` | pass |
 | `*_crash_markers_nofix` | the `*_crash_markers` config without `FixLostMarker` | `WriterReopens` (finding 5) |
@@ -91,6 +92,12 @@ The historical `zeros_close` check without `VIEW` remains incomplete at its
 unchanged bounds: last sampled depth 24, 7,523,014 distinct states and
 12,657,451 generated, with no violation found and 2,309,367 states queued.
 It is not a pass. The earlier model's run was also incomplete.
+
+The bounded `prezeros_faults` rerun with four workers and
+`NoPowerStoppedView` also remains incomplete at the 75-minute limit: last
+sampled depth 31, 14,844,564 distinct projected states, 29,771,421 generated
+and 1,429,738 queued, with no violation found. It has no completed result
+row in `expected.txt`; run it individually to continue verification.
 
 `zeros_fullvolume_faults` uses TLC's `VIEW NoPowerView` to merge states
 that differ only in `dcells` and `dlen` when `PowerLoss = FALSE`. Enabled
@@ -149,10 +156,11 @@ span from a commit's, so the model reads it from the record table
 (`MarkerSized`): the record the writer wrote in that cell, numbered one past
 the commit before it, is a marker.
 
-The configs marked "not exhausted" ran for about 3 to 5 hours (`zeros_close` 2 h 48 min) with 2 or 3
-workers each and were stopped with millions of states still queued; the
-journal entry gives the depth each reached. The zeros ones ran on the
-model of the 8cbc678 `punch_held` rule, before the spec modelled 4fb9615.
+Earlier unviewed runs of the reader, crash, reopen and close configs were
+stopped with millions of states still queued; the journal entry gives
+their depths and state counts. Those zeros runs used the model of the
+8cbc678 `punch_held` rule, before the spec modelled 4fb9615. The close
+fallback checks and the safety views described above are newer.
 The `*_crash_markers` configs were run to the end; the journal entry's
 results table gives their state counts and times.
 Running every config to the end, one at a time, would take more than a

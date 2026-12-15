@@ -32,7 +32,6 @@ prezeros_asis                 NoCorrupt
 zeros_asis                    NoCorrupt
 prezeros_readers              pass
 zeros_readers                 pass
-prezeros_faults               pass
 zeros_faults                  pass
 prezeros_crash                pass
 zeros_crash                   pass
@@ -98,3 +97,7 @@ f7_zeros_shape7               NoCorrupt
 # Bounds and invariant values are unchanged; view counts differ from raw counts.
 # zeros_faults: pass, depth 74; 33,026,551 distinct, 60,719,363 generated.
 # zeros_fullvolume_faults (NoPowerView): NoCorrupt, 26-state counterexample, depth 26; 66,572,274 distinct, 129,632,568 generated.
+# Follow-up bounded checks: one at a time, 4 workers, at most 75 minutes each.
+# prezeros_faults (NoPowerStoppedView): incomplete at the limit, no violation found;
+# last sampled depth 31, 14,844,564 distinct projected states, 29,771,421 generated,
+# 1,429,738 queued. No completed result row above; historical passes used earlier models.
