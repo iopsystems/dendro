@@ -1470,7 +1470,8 @@ fn commits_inside_the_zeros_ahead_of_the_log_keep_the_apparent_size() {
 /// written. 16 streams of 48 segments of 64 KiB (48 MiB), each stream's
 /// segments staggered against the others'. At every cutoff the live bytes
 /// that are not live segments stay within one copy commit (4 MiB) plus
-/// 1 MiB for the header, index and metadata records. With the segments in
+/// 256 KiB for the header, index and metadata records, which measure
+/// 44,784 bytes once every segment is dropped. With the segments in
 /// stream order in one commit of up to 64 MiB, that commit stays live until
 /// its newest segment is dropped, and the bytes it holds for dropped
 /// segments grow to most of the 48 MiB.
@@ -1500,7 +1501,7 @@ fn a_rebased_buffer_frees_the_copy_commits_in_time_order() {
     }
     db.rebase().unwrap();
     assert_eq!(db.space_stats().unwrap().rebases, 1);
-    let bound = (4u64 << 20) + (1 << 20);
+    let bound = (4u64 << 20) + (256 << 10);
     let mut worst = 0;
     for cutoff in (0..=PER_STREAM * ROUND).step_by(ROUND as usize / 4) {
         db.evict_before(id, cutoff).unwrap();
