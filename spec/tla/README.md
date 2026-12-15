@@ -292,10 +292,11 @@ commit; zeros: a non-zero cell follows it) and the capped open.
   dead. `CarryRows` and the index cadence are not modelled: the writer
   writes an Index whenever it likes.
 - Preallocation (`fallocate KEEP_SIZE`) and its release, including the
-  one-byte grow and cut at open. After close's zero fallback the
-  preallocation end is not lowered, so the release (`set_len(end + 1)`,
-  then `set_len(end)`) can shorten the file before the full sync; the
-  model keeps the length unchanged from the zero step to the full sync.
+  one-byte grow and cut at open. After a failed truncate the
+  preallocation end is not lowered, so after close's zero fallback the
+  release (`set_len(end + 1)`, then `set_len(end)`) can shorten the file
+  before the full sync; the model keeps the length unchanged from the
+  zero step to the full sync.
 - A punch that fails is modelled as freeing nothing. Whether
   `fallocate` punch-hole can fail after freeing part of its range is not
   known here; if it can, a later failed zero write leaves zeros that are

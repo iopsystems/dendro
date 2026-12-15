@@ -2,10 +2,10 @@
 # Long configs, not run to the end (stopped with states queued, no
 # violation found); their "pass" is the expectation, not a result:
 # prezeros_readers, zeros_readers, prezeros_crash, zeros_crash, zeros_reopen,
-# mut_nonumbercheck_crash, and on the model of the close fallback
-# prezeros_faults (NoPowerStoppedView) and zeros_close (NoPowerIdleView),
-# each stopped at a 75-minute limit. The zeros ones were run on the
-# model of the 8cbc678 punch_held rule, not on the 4fb9615 one.
+# mut_nonumbercheck_crash; the zeros ones among these were run on the
+# model of the 8cbc678 punch_held rule, not on the 4fb9615 one. On the
+# model of the close fallback, prezeros_faults (NoPowerStoppedView) and
+# zeros_close (NoPowerIdleView) each stopped at a 75-minute limit.
 # Run to the end on the model of #132: prezeros_faults,
 # prezeros_crash_markers, zeros_crash_markers. zeros_faults was run to the
 # end on the model with the fix for finding 8 (changed attempt in Build):
@@ -91,7 +91,7 @@ f7_zeros_shape7               NoCorrupt
 # zeros_fullvolume: pass, depth 66; 25,224,718 distinct, 49,218,325 generated.
 # zeros_close (without VIEW): stopped without a violation, NOT exhausted; last sampled depth 24,
 # 7,523,014 distinct, 12,657,451 generated, 2,309,367 queued.
-# This historical incomplete check is not a pass and has no result row above.
+# Not a pass; its "pass" row above is the expectation.
 # zeros_fullvolume_faults uses NoPowerView, omitting unread dcells/dlen
 # snapshots while retaining TypeOK's dlen bound and all other variables.
 # prezeros_faults uses NoPowerStoppedView: also omit stopped writer internals
@@ -103,7 +103,8 @@ f7_zeros_shape7               NoCorrupt
 # Follow-up bounded checks: one at a time, 4 workers, at most 75 minutes each.
 # prezeros_faults (NoPowerStoppedView): incomplete at the limit, no violation found;
 # last sampled depth 31, 14,844,564 distinct projected states, 29,771,421 generated,
-# 1,429,738 queued. No completed result row above; historical passes used earlier models.
+# 1,429,738 queued. Its "pass" row above is the expectation, not a result;
+# historical passes used earlier models.
 # zeros_close (NoPowerIdleView): incomplete at the limit, no violation found;
 # last sampled depth 25, 10,408,749 distinct projected states, 18,785,285 generated,
-# 2,909,143 queued. No completed result row above.
+# 2,909,143 queued. Its "pass" row above is the expectation, not a result.

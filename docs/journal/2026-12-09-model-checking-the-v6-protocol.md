@@ -329,11 +329,11 @@ tail and commit-sync. Failure of the zero write or its sync fails close.
 Successful cleanup releases preallocation (not modelled) and runs the full
 sync before returning closed. The spec allows reader and crash steps
 between each stage and the next, but no config checks a crash inside the
-fallback: `zeros_close_fullvolume` has `MaxCrash = 0`, and every config
-with `PowerLoss = TRUE` has `TruncFail = SyncFail = FALSE`, so the
-punch, zero and zero-sync stages are never reached with a kill or a
-power loss. The failed-append and writer-open cleanup
-fallbacks remain outside this model.
+fallback. The fallback starts only after a failed truncate or sync, and
+every config with `MaxCrash = 1` has `TruncFail = SyncFail = FALSE`, so
+the punch, zero and zero-sync stages are never reached with a kill or a
+power loss. The failed-append and writer-open cleanup fallbacks remain
+outside this model.
 
 `ClosedHasZeroTail` replaces the unconditional `ClosedIsLog` check. The
 latter is retained with `TruncFail = FALSE` as a precondition: a failed
@@ -365,7 +365,7 @@ states; older results above describe earlier versions of the model.
 | `prezeros_live` | pass, depth 45 | 58,287 | 90,154 |
 | `zeros_live` | pass, depth 50 | 151,576 | 271,718 |
 | `prezeros_live_nofair` (both temporal properties) | CloseEnds, 21-state counterexample, depth 22 | 29,960 | 48,476 |
-| `zeros_close_coverage` | CloseReopenReadUnreachable, 30-state counterexample (31 in a review rerun; the length depends on worker scheduling), depth 34 | 2,119 | 6,361 |
+| `zeros_close_coverage` | CloseReopenReadUnreachable, 30-state counterexample (31 in a second run; the length depends on worker scheduling), depth 34 | 2,119 | 6,361 |
 | `prezeros_live_nofair` | OpsEnd, 13-state counterexample, depth 23 | 30,955 | 49,994 |
 | `zeros_close` (without `VIEW`) | stopped, no violation found; last sampled depth 24, not exhausted | 7,523,014 | 12,657,451 |
 | `zeros_close_fullvolume` | pass, depth 77 | 11,144,035 | 25,818,465 |
@@ -374,11 +374,11 @@ states; older results above describe earlier versions of the model.
 | `zeros_faults` | pass, depth 74 | 33,026,551 | 60,719,363 |
 | `zeros_fullvolume_faults` (`NoPowerView`) | NoCorrupt, 26-state counterexample, depth 26 | 66,572,274 | 129,632,568 |
 
-The historical `zeros_close` run without `VIEW` was stopped with 2,309,367 states
-queued; this is incomplete coverage, not a pass, and has no result row in
-`expected.txt`. Its bounds are unchanged, and the historical runs did not
-exhaust those bounds either. No attempt is made to exhaust this unviewed
-check here.
+The historical `zeros_close` run without `VIEW` was stopped with 2,309,367
+states queued; this is incomplete coverage, not a pass; its `expected.txt`
+row gives the expected result. Its bounds are unchanged, and the historical
+runs did not exhaust those bounds either. No attempt is made to exhaust
+this unviewed check here.
 
 Follow-up checks run sequentially with four workers and a 75-minute limit
 per config. A check stopped at that limit is incomplete even when no
@@ -391,8 +391,8 @@ sample, using the named safety view at unchanged scenario bounds.
 | `zeros_close` (`NoPowerIdleView`) | incomplete at the limit, no violation found; last sampled depth 25 | 10,408,749 | 18,785,285 |
 
 The interrupted `prezeros_faults` check had 1,429,738 states queued;
-`zeros_close` had 2,909,143. Neither is a pass, and both are omitted from
-the completed result rows in `expected.txt`. The historical
+`zeros_close` had 2,909,143. Neither is a pass; their `pass` rows in
+`expected.txt` are expectations. The historical
 `prezeros_faults` passes above used earlier model versions.
 
 `zeros_fullvolume_faults` uses `VIEW NoPowerView`, with its original
