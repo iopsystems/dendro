@@ -41,10 +41,12 @@ use crate::error::{Error, Result};
 /// Dropping the handle of a file first rebases it (§10.6) when every
 /// source is complete, punched bytes are at least a quarter of the file's
 /// size, and live bytes are at most 256 MiB. The rebase replaces the file
-/// at the path with a new inode. Its copy checks a 5 s deadline before each
-/// commit of at most 64 MiB of body (or one larger blob) and is abandoned
-/// past it. The index, syncs, rename and directory sync after the copy do
-/// not check the deadline, so the drop has no hard time bound.
+/// at the path with a new inode. Its copy checks a 5 s deadline before its
+/// first commit and then at least once per 64 MiB of blobs, writing the
+/// copy back to the device before each of those later checks, and is
+/// abandoned past it. The commits after the last check, and the index,
+/// syncs, rename and directory sync after the copy, do not check the
+/// deadline, so the drop has no hard time bound.
 pub struct ArchiveMut {
     pub(super) db: Archive,
     /// The budget and size limit of the rebase at close (FORMAT-v6.md §10.6).
@@ -82,8 +84,8 @@ impl Drop for ArchiveMut {
     ///
     /// `drop` has no hard time bound. The rebase at close runs only for an
     /// archive with at most 256 MiB of live bytes, and checks its 5 s
-    /// deadline before each commit of its copy, each at most 64 MiB of body
-    /// or one larger blob. The index, full sync, rename and directory sync
+    /// deadline before the first commit of its copy and then at least once
+    /// per 64 MiB of blobs. The index, full sync, rename and directory sync
     /// after the copy, and the close's own `Index`, `Closed` and full sync,
     /// do not check the deadline: `drop` returns when those calls return.
     fn drop(&mut self) {

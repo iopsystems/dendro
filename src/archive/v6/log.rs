@@ -252,21 +252,32 @@ fn read_err(what: &str, e: std::io::Error) -> Attempt {
     }
 }
 
+/// A record an attempt restarted on because it does not check: one
+/// `LiveRecords` names, or the record at the end of the log that a later
+/// record of the log follows.
+#[derive(Debug, Clone, Copy)]
+struct Damaged {
+    /// The record's offset.
+    at: u64,
+    /// The offset of the next record the attempt needs: the newest index,
+    /// for a record `LiveRecords` names, or the later record of the log.
+    /// The record ends at or before it.
+    before: u64,
+}
+
 /// Why one attempt at §4.2 did not finish.
 enum Attempt {
     /// Start again from the end (§4.2 steps 4 and 5): a candidate was set
     /// aside and none landed, a record of the log after its end was set
-    /// aside, a record `LiveRecords` names does not check, or a record the
-    /// forward read named differs when `build` reads it again. The file may
+    /// aside, or a record `LiveRecords` names does not check. The file may
     /// have changed under the open, or a record may be damaged in a file
     /// that does not change. Carries the file's length and the candidate's
-    /// offset, which open compares between attempts, and the offset of the
-    /// record `LiveRecords` names or of the record at the end of the log,
-    /// when the restart is on one that does not check.
+    /// offset, which open compares between attempts, and, when the restart
+    /// is on a record that does not check, that record (see [`Damaged`]).
     Restart {
         len: u64,
         last: u64,
-        damaged: Option<u64>,
+        damaged: Option<Damaged>,
     },
     Failed(Error),
     /// A read inside the length the attempt read met end of file. Carries
@@ -277,9 +288,20 @@ enum Attempt {
     /// in the last two attempts at the restart limit, open reports the read
     /// error.
     Short(Error, u64),
-    /// The file's length changed during the attempt, and what the attempt
-    /// found does not stand: a log ending before the attempt's length at
-    /// step 6, or an error. Open restarts; at the restart limit it reports
+    /// The file changed during the attempt, and what the attempt found does
+    /// not stand. One of:
+    ///
+    /// - its length changed and the log ends before the attempt's length
+    ///   at step 6;
+    /// - its length changed and the attempt found a `Corrupt` or
+    ///   `UnsupportedFeature` error that differs from the previous attempt's,
+    ///   or the search budget's error (see `attempt`);
+    /// - a record of the chain differs when `build` reads it again, which
+    ///   needs no change of length;
+    /// - its length changed and the attempt restarted on a record that does
+    ///   not check and reads as punched (see `attempt`).
+    ///
+    /// Open restarts; at the restart limit it reports
     /// [`Error::Evicted`]. A short read whose length read again differs is
     /// [`Attempt::Short`]; open counts it as a changed attempt too.
     Changed {
@@ -375,8 +397,9 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
         let mut seen: Vec<(u64, u64)> = Vec::new();
         let mut prev = None;
         // The record that did not check in the previous attempt, when that
-        // attempt restarted on one, and the length it read.
-        let mut prev_damaged: Option<(u64, u64)> = None;
+        // attempt restarted on one, with the length and the last candidate
+        // it read.
+        let mut prev_damaged: Option<(u64, u64, u64)> = None;
         loop {
             let (len, last, short, changed, damaged) =
                 match attempt(r, what, &header_rec, &header, &mut counts, &mut prev) {
@@ -399,25 +422,36 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
                     }
                     Err(Attempt::Changed { len }) => (len, CHANGED, None, true, None),
                     Err(Attempt::Restart { len, last, damaged }) => {
-                        (len, last, None, false, damaged)
+                        (len, last, None, false, damaged.map(|d| d.at))
                     }
                 };
             counts.restarts += 1;
             // §4.2, "Restarts": two consecutive attempts that restart on the
-            // same record not checking, on a length that grew between them,
-            // report it as damage. A record punched under the open is one
-            // a newer index no longer names, and the next attempt, which
-            // reads a length holding that index, does not meet it again; a
-            // writer that only appends never makes a record stop checking.
+            // same record not checking, and that differ in the length or in
+            // the last candidate they read, report it as damage. `attempt`
+            // names no record when the file's length changed during the
+            // attempt and the record reads as punched (`may_be_punched`), so
+            // a record punched under the open is not counted, however many
+            // indexes the writer punches during the open. Apart from
+            // punching, the writer changes bytes only past the end of its
+            // log, after every record whose append returned (`sync_log`'s
+            // rewrite writes earlier bytes again, as they read), and a named
+            // record is one that the newest index lists or that a later
+            // record of the log follows, so the writer never replaces a
+            // named record.
             // Without this rule a damaged record in a file a writer keeps
             // appending to gives `Evicted` on every open while the writer
-            // runs, because each attempt reads a different length.
-            if let (Some(at), Some((prev_at, prev_len))) = (damaged, prev_damaged) {
-                if at == prev_at && len != prev_len {
+            // runs, because each attempt reads a different log. The last
+            // candidate is part of the key because a writer that extends the
+            // file ahead of its log (§10.1) appends into zeros inside one
+            // length: the length stays the same between extensions while the
+            // last record moves.
+            if let (Some(at), Some((prev_at, prev_len, prev_last))) = (damaged, prev_damaged) {
+                if at == prev_at && (len != prev_len || last != prev_last) {
                     return Err(damaged_record(what, at));
                 }
             }
-            prev_damaged = damaged.map(|at| (at, len));
+            prev_damaged = damaged.map(|at| (at, len, last));
             seen.push((len, last));
             if seen.len() > RESTARTS {
                 let n = seen.len();
@@ -1045,6 +1079,120 @@ fn decode_or_fail(what: &str, f: &Framed) -> Result<(Decoded, bool)> {
     })
 }
 
+/// The smallest block a writer punches: §10.3 punches whole blocks of a
+/// power of two from this to [`PUNCH_BLOCK_MAX`] (`sys::block_size_os`).
+pub(crate) const PUNCH_BLOCK_MIN: u64 = 512;
+
+/// The largest block a writer punches.
+pub(crate) const PUNCH_BLOCK_MAX: u64 = 1 << 20;
+
+/// How many bytes `may_be_punched` reads at a time.
+const PUNCH_SCAN_CHUNK: u64 = 64 << 10;
+
+/// Whether the record `d`, which an attempt restarted on because it does
+/// not check, could be one a writer punched, read against the length `now`
+/// (§4.2, "Restarts"). §10.3 punches `[round_up(s, bs), round_down(e, bs))`
+/// for a run of dead records `[s, e)` and a block size `bs` that is a power
+/// of two from 512 bytes to 1 MiB. A record the punch reached, at `at` and
+/// ending at `end`, has `s <= at` and `e >= end`, so one of these reads all
+/// zeros:
+///
+/// - the 512-byte-aligned block holding its first byte, when that block
+///   ends at or before `now`. Records start on 8-byte boundaries, so a
+///   punch that ends inside the 40-byte head zeros `sync` and this block;
+/// - a head of all zeros;
+/// - the 512-byte-aligned block holding the last byte of its extent, from
+///   its offset to the end its head gives, cut at `d.before`;
+/// - all of `[round_up(at, bs), round_down(end, bs))`, for a punch that
+///   covers neither end. These ranges nest as `bs` grows, so the function
+///   reads only the one for the largest `bs` that leaves it non-empty. A
+///   punch that starts inside the head keeps `sync` and zeros whole 8-byte
+///   fields, so the end it gives still reaches the zeroed range.
+///
+/// The cut at `d.before` keeps a damaged length field from reaching the
+/// zeros a writer keeps after its log (§10.1). Blocks and ranges are cut
+/// at `now` rounded down to 512 bytes. A head that reaches past `now`, or a
+/// read that meets the file's end, is read as punched: the length moved
+/// below the record during the attempt.
+///
+/// Zeros inside a record that neither reach its first or last block nor
+/// fill that range, such as rows holding runs of zeros shorter than the
+/// range, do not make it read as punched. A long run of zeros in a row can
+/// fill the range whatever the record's size or number of rows: with `bs`
+/// unknown, a damaged record like that cannot be told from one a punch
+/// reached.
+fn may_be_punched<R: ReadAt + ?Sized>(r: &R, d: Damaged, now: u64) -> std::io::Result<bool> {
+    const B: u64 = PUNCH_BLOCK_MIN;
+    let Damaged { at, before } = d;
+    let first = at / B * B;
+    if first + B <= now && all_zero(r, first, first + B)? != Some(false) {
+        return Ok(true);
+    }
+    if at.checked_add(HEAD_LEN).is_none_or(|e| e > now) {
+        return Ok(true);
+    }
+    let mut bytes = [0u8; HEAD_LEN as usize];
+    match r.read_exact_at(&mut bytes, at) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(true),
+        Err(e) => return Err(e),
+    }
+    // A punch that zeros the head also zeros the block holding the first
+    // byte, checked above. This covers a head whose damage zeroed it.
+    if bytes.iter().all(|&b| b == 0) {
+        return Ok(true);
+    }
+    let Some(head) = Head::decode(&bytes) else {
+        return Ok(false);
+    };
+    let Some(layout) = Layout::of(head.meta_len, head.body_len) else {
+        return Ok(false);
+    };
+    let end = at.saturating_add(layout.record_len).min(before);
+    let lim = now / B * B;
+    // The block holding the extent's last byte.
+    if end > at {
+        let last = (end - 1) / B * B;
+        if last + B <= lim && all_zero(r, last, last + B)? != Some(false) {
+            return Ok(true);
+        }
+    }
+    // A punch that covers neither end of the extent zeros, for its block
+    // size bs, all of [round_up(at, bs), round_down(end, bs)); that range
+    // for the largest bs that leaves it non-empty lies inside every other.
+    let mut bs: u64 = PUNCH_BLOCK_MAX;
+    while bs >= B {
+        let p = at.div_ceil(bs).saturating_mul(bs);
+        let q = (end / bs * bs).min(lim);
+        if p < q {
+            return Ok(all_zero(r, p, q)?.unwrap_or(true));
+        }
+        bs /= 2;
+    }
+    Ok(false)
+}
+
+/// Whether `[from, to)` reads all zeros; `None` when a read met the file's
+/// end.
+fn all_zero<R: ReadAt + ?Sized>(r: &R, from: u64, to: u64) -> std::io::Result<Option<bool>> {
+    let mut buf = Vec::new();
+    let mut b = from;
+    while b < to {
+        let n = (to - b).min(PUNCH_SCAN_CHUNK);
+        buf.resize(n as usize, 0);
+        match r.read_exact_at(&mut buf, b) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        if buf.iter().any(|&x| x != 0) {
+            return Ok(Some(false));
+        }
+        b += n;
+    }
+    Ok(Some(true))
+}
+
 /// One attempt at §4.2 steps 2 to 6. A `Corrupt` or `UnsupportedFeature`
 /// it finds is reported if the file's length is still the length the
 /// attempt read, or if the attempt before this one restarted on an equal
@@ -1054,8 +1202,9 @@ fn decode_or_fail(what: &str, f: &Framed) -> Result<(Decoded, bool)> {
 /// length differs, and what
 /// the attempt found may be what the punch left: an older index this build
 /// cannot decode, now the newest that survives, or a record half read. The
-/// next attempt reads a length that holds the newer index, and finds a
-/// different log or a different error; a file that is only appended to
+/// next attempt reads a length that holds the newer index, and, unless that
+/// index is punched under it in turn, finds a different log or a different
+/// error; a file that is only appended to
 /// gives the same error again. The search budget's `Corrupt`
 /// (`Attempt::OverBudget`) is not subject to the equal-error rule: it is
 /// reported only when the length has not changed, and restarts otherwise.
@@ -1093,6 +1242,35 @@ fn attempt<R: ReadAt + ?Sized>(
             }
         }
         Err(Attempt::Short(e, _)) => Err(Attempt::Short(e, len)),
+        // A restart on a record that does not check counts towards open's
+        // repeated-damaged-record rule unless the file's length changed during
+        // the attempt and the record reads as one a punch could have left
+        // (§4.2, "Restarts"). A writer punches a record only after a newer
+        // index is in the file and the writer has then moved the length: past
+        // every length it has had, or, at a writer's open, down by its truncate
+        // of the tail (§8.1, §10.1). When the attempt read `len`, the newest
+        // index ending at or before `len`, the records after it up to `len` and
+        // the records its `LiveRecords` lists were not punched: punching any of
+        // them needs a newer index and then a length other than `len`. So a
+        // record this attempt found punched was punched after `len` was read,
+        // after a move of the length that a read now sees, however many indexes
+        // the writer wrote and punched during the open. A length that returned
+        // to `len` (§4.2's residual cases) defeats this, as it does step 6. A
+        // moved length alone does not show a punch, since a writer appending to
+        // a file with a damaged record moves it too, so `may_be_punched` also
+        // looks for the all-zero block a punch leaves.
+        Err(
+            restart @ Attempt::Restart {
+                damaged: Some(d), ..
+            },
+        ) => {
+            let now = r.len_now().map_err(|e| io_err(what, e))?;
+            if now == len || !may_be_punched(r, d, now).map_err(|e| io_err(what, e))? {
+                Err(restart)
+            } else {
+                Err(Attempt::Changed { len: now })
+            }
+        }
         other => other,
     }
 }
@@ -1216,7 +1394,10 @@ fn attempt_at<R: ReadAt + ?Sized>(
             return Err(Attempt::Restart {
                 len,
                 last: f.info.offset,
-                damaged: Some(last.end),
+                damaged: Some(Damaged {
+                    at: last.end,
+                    before: f.info.offset,
+                }),
             });
         }
         let opened = build(&mut s, header, &chain)?;
@@ -1258,7 +1439,7 @@ fn build<R: ReadAt + ?Sized>(
     let what = s.what;
     let len = s.len;
     let last = chain.last().expect("holds the index").offset;
-    let restart = |damaged: Option<u64>| Attempt::Restart { len, last, damaged };
+    let restart = |damaged: Option<Damaged>| Attempt::Restart { len, last, damaged };
     let mut records = Vec::with_capacity(chain.len());
     let mut decoded = Vec::with_capacity(chain.len());
     for (i, info) in chain.iter().enumerate() {
@@ -1270,9 +1451,10 @@ fn build<R: ReadAt + ?Sized>(
             // truncates it away and writes its next record at the same
             // offset with the same number, which can be another kind (a
             // sync marker where an `Index` was) or longer than the length
-            // this attempt read. The record is not damaged, so the restart
-            // names no offset.
-            _ => return Err(restart(None)),
+            // this attempt read. The record is not damaged and the file
+            // changed, so the attempt is a changed one, and the restart
+            // limit reports `Evicted`.
+            _ => return Err(Attempt::Changed { len }),
         };
         match decode(&f) {
             Ok(d) => decoded.push(d),
@@ -1306,7 +1488,10 @@ fn build<R: ReadAt + ?Sized>(
     if let Some(at) = rebuild_live(s, &index, &mut catalog, index_rec.offset)? {
         // A record the index lists no longer checks: punched after a newer
         // index was written (§10.3), or damaged. §4.2 step 4 starts again.
-        return Err(restart(Some(at)));
+        return Err(restart(Some(Damaged {
+            at,
+            before: index_rec.offset,
+        })));
     }
     check_live(&index, &catalog).map_err(|m| corrupt(what, m.0))?;
 
@@ -1455,6 +1640,18 @@ fn rebuild_live<R: ReadAt + ?Sized>(
         }
     }
     Ok(None)
+}
+
+/// [`may_be_punched`] for the record at `at` that ends at or before
+/// `before`, for tests.
+#[cfg(test)]
+pub(crate) fn may_be_punched_at<R: ReadAt + ?Sized>(
+    r: &R,
+    at: u64,
+    before: u64,
+    now: u64,
+) -> std::io::Result<bool> {
+    may_be_punched(r, Damaged { at, before }, now)
 }
 
 /// Every operation of every commit from the header forward, in file order,

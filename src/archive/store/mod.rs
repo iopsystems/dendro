@@ -1662,8 +1662,10 @@ impl Archive {
     /// The file's length in bytes (its apparent size). Records are only
     /// appended, and punching frees blocks without shortening the file
     /// (FORMAT-v6.md §10.5), so this is every byte a writer has written
-    /// since the last rebase, live or not, plus, while a writer runs or
-    /// after one was killed, the zeros it keeps after the log, which
+    /// since the last rebase, live or not, plus, while a writer runs, after
+    /// one was killed, or after a close on a full volume that could not
+    /// shorten the file (FORMAT-v6.md §4.4), the zeros it keeps after the
+    /// log, which
     /// FORMAT-v6.md §10.5 bounds; after a failed append of a
     /// 16,776,824-byte record and a small commit they came to a little
     /// over 24 MiB.
@@ -1677,8 +1679,9 @@ impl Archive {
     }
 
     /// The archive file's length in 4096-byte pages: live and dead records,
-    /// plus, while a writer runs or after one was killed, the zeros it keeps
-    /// after the log (FORMAT-v6.md §10.1). On a writing handle,
+    /// plus, while a writer runs, after one was killed, or after a close on
+    /// a full volume that could not shorten the file (FORMAT-v6.md §4.4),
+    /// the zeros it keeps after the log (FORMAT-v6.md §10.1). On a writing handle,
     /// [`free`](PageStats::free) counts the pages of records that are dead
     /// or awaiting an index and not yet punched (FORMAT-v6.md §10.2,
     /// §10.7), the partial blocks a punch leaves at a run's ends included.

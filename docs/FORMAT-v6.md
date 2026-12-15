@@ -709,18 +709,19 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
 again first. The error stands if the length is still the one read in
 step 2, or if the attempt before this one restarted on an equal error
 (the same variant and text). Otherwise restart at step 2. A punch under
-the open follows a move of the length after a newer index (§10.1), so the
-length differs, and what the attempt found may be what the punch left: an older
-index this build cannot decode, now the newest that survives, or a record
-of the log half removed. The next attempt reads a length that holds the
-newer index, so it finds that index's log or its error. On a file a
-writer only appends to, the next attempt finds the same error, which then
-stands, with one exception, the search bound's `Error::Corrupt` below. The
-residual case: a writer that punches under two consecutive attempts, each
-time down to undecodable records whose errors are equal (same variant and
-text), makes the open report that error. Only a reader meets this rule: a
-writer holds the lock (§8.1), so no other process changes the length
-while it opens.
+the open follows a move of the length after a newer index (§10.1), so
+the length differs, and what the attempt found may be what the punch
+left: an older index this build cannot decode, now the newest that
+survives, or a record of the log half removed. The next attempt reads a
+length that holds the newer index, so unless that index is punched under
+it in turn, it finds that index's log or its error. On a file a writer
+only appends to, the next attempt finds the same error, which then
+stands, with one exception, the search bound's `Error::Corrupt` below.
+The residual case: a writer that punches under two consecutive attempts,
+each time down to undecodable records whose errors are equal (same
+variant and text), makes the open report that error. Only a reader meets
+this rule: a writer holds the lock (§8.1), so no other process changes
+the length while it opens.
 
 - The search bound's `Error::Corrupt` ("The bound on the search") stands
   only if the length is still the one read in step 2; if the length
@@ -746,34 +747,132 @@ while it opens.
   truncates and regrows the file to the same length within each of the
   last two attempts.
 
-**Restarts.** After three restarts, fail with `Error::Evicted` (retryable,
-§12.3) if the file's length changed during either of the last two attempts
-(a restart of step 6 or of "Errors and the length", or a short read whose
-length read again differed), or if the file's size or the candidate's
-offset differs between the last two attempts. Otherwise, on a network
-filesystem, reopen the file and try once more (the reason is §8.3's: a
-client's cached pages can be stale); then fail with `Error::Corrupt`, or,
-when the last two attempts each read short of a length that did not change
-during them, with that read error.
+**Restarts.** After three restarts, fail with `Error::Evicted`
+(retryable, §12.3) if the file changed during either of the last two
+attempts (a restart of step 6 or of "Errors and the length", a short
+read whose length read again differed, a record read twice in one
+attempt that differs, or a restart on a record that does not check, when
+the length read again differed and the record reads as punched, below),
+or if the file's size or the candidate's offset differs between the last
+two attempts. Otherwise, on a network filesystem, reopen the file and
+try once more (the reason is §8.3's: a client's cached pages can be
+stale); then fail with `Error::Corrupt`, or, when the last two attempts
+each read short of a length that did not change during them, with that
+read error.
 
 Two consecutive attempts that each restart because the same record does
 not check, at the same offset, fail with `Error::Corrupt` at once when
-the file's length differs between them. The record is one `LiveRecords`
-lists (step 5), or the record at the end of the log that a later record
-of the log follows ("The end of the log"). A record punched under the
-open is named by no index newer than the one the attempt read, and the
-next attempt reads a length that holds such an index, so it does not
-meet the record again. A writer changes the bytes of a written record in
-one other way: after a failed append it truncates that record and writes
-its next record at the same offset with the same number (§2.4). A reader
-that framed the truncated record and then reads it again may find the
-record written in its place, or bytes that no longer check. Within one
-attempt the reader reads the same length, so an unchanged file reads the
-same bytes twice; a difference means the file changed, and the reader
-restarts without counting the record under this rule. Without this rule,
-a damaged record in a file a writer keeps appending to gives
-`Error::Evicted` on every open while the writer runs, because each
-attempt reads a different length.
+the file's length, or the offset of the last candidate, differs between
+them. The record is one `LiveRecords` lists (step 5), or the record at the
+end of the log that a later record of the log follows ("The end of the
+log"). The last candidate is the last record of the log the attempt read,
+for the first, and the later record, for the second. An attempt does not
+count under this rule when two things hold: the file's length, read again
+when the attempt restarts on the record, differs from the length it read
+in step 2; and the record reads as punched. Such an attempt counts as one
+during which the file changed, for the restart limit.
+
+A record at offset `at` reads as punched when one of these holds, where
+its extent runs from `at` to the end its head gives, cut at the offset of
+the next record the attempt needs (the newest index, or the later record
+of the log), and a block or range is considered only up to the length
+read again rounded down to 512 bytes:
+
+- the 512-byte-aligned block holding its first byte reads all zeros;
+- its head reads all zeros, or ends past the length read again;
+- the 512-byte-aligned block holding the last byte of its extent reads
+  all zeros;
+- for the largest power of two `bs` from 512 bytes to 1 MiB for which the
+  range `[round_up(at, bs), round_down(end, bs))` of its extent is not
+  empty, that range reads all zeros;
+- a read of one of these meets the end of the file.
+
+Reason: without this rule, a damaged record in a file a writer keeps
+appending to gives `Error::Evicted` on every open while the writer runs,
+because each attempt reads a different log. With a writer that extends
+the file ahead of its log (§10.1), the length stays the same between
+extensions while the log grows into the zeros, so consecutive attempts
+read the same length and logs that end at different records; that is why
+the last candidate is compared as well as the length. A writer punches a
+record only after a newer index is in the file and the writer has then
+moved the length: past every length it has had, or, at a writer's open,
+down by its truncate of the tail (§8.1, §10.1). Say an attempt read
+length L. When it read L, nothing the attempt needs was punched: not the
+newest index ending at or before L, not the records after it up to L, and
+not the records its `LiveRecords` lists. Punching any of them needs an
+index newer than that one and then a length other than L. So a record the
+attempt finds punched was punched after L was read, after a move of the
+length that the read again sees. This holds however many indexes the
+writer writes and punches during the open, since each attempt is judged
+on its own length. Consecutive attempts can meet the same punched record
+on different lengths: when the newer index is itself punched under the
+next attempt, that attempt falls back to the same older index. A moved
+length alone does not show a punch, since a writer appending to a file
+with a damaged record moves it too.
+
+The rule never counts a record a writer replaced, so comparing the last
+candidate does not let a replacement under the open reach it. Apart from
+punching, a writer changes bytes only past the end of its log, which lies
+past every record whose append returned (§2.4, §10.1); after a failed
+sync it writes bytes before that end again, as they read. A record
+that `LiveRecords` lists was appended before that index, and a record
+that a later record of the log follows was appended before that later
+record, so the writer never rewrites either in place. A writer's open
+truncates the tail, which moves the length, and a record it removed
+reads past the length read again, so it reads as punched.
+
+§10.3 punches `[round_up(s, bs), round_down(e, bs))` of a run of dead
+records `[s, e)`, for the filesystem's block size `bs`, a power of two
+from 512 bytes to 1 MiB. A record the punch reached has `s <= at` and
+`e >= end`, so the punch either covers its first byte, covers the last
+byte of its extent, or zeros all of `[round_up(at, bs), round_down(end,
+bs))`. These ranges nest as `bs` grows, and the reader does not know
+`bs`, so it reads the range for the largest `bs` that leaves it
+non-empty, which lies inside the range of every smaller `bs`. Records
+start on 8-byte boundaries and a head is 40 bytes. A punch that ends
+inside a head zeros the head's first byte and the block holding it. A
+punch that starts inside a head keeps its `sync` and zeros whole 8-byte
+fields, and the end the head then gives still reaches the zeroed range.
+The cut at the next record the attempt needs keeps a damaged length field
+from reaching the zeros a writer keeps after its log (§10.1). The writer
+also zeros bytes past its log end: the zeros ahead of the log, and, on a
+full volume, the punch and the zero fallback in the cleanup of a failed
+append and the punches in an extension's grow fallback (§10.1). A record
+they zero was never committed. An attempt that restarts on such a record
+while the length moves counts as one during which the file changed,
+which gives `Error::Evicted`, not `Error::Corrupt`, for a file that is
+not damaged.
+
+Cost: a damaged record that reads as punched, in a file whose length
+changes during every attempt, gives `Error::Evicted` (§12.3) until the
+writer stops, or writes an index that does not need the record. That is
+a record whose damage zeroed its head, its first or last 512-byte block,
+or the whole of one of the ranges above, and a record that already reads
+that way. Row payloads are stored as written, so a long run of zeros in
+a row can fill the range for the largest `bs`, whatever the record's size
+or number of rows, and the record then reads as punched: with `bs`
+unknown, it cannot be told apart from a record a punch reached. A commit
+whose rows hold only runs of zeros shorter than that range does not.
+A record whose damaged length field gives an extent that ends in zeros,
+such as a punched run, before that next record also reads as punched, as
+does a record whose head lies past a length read again that moved below
+it. Damage that leaves none of these, such as a flipped bit in a meta or
+body, gives `Error::Corrupt`. A length that returns to L during the
+attempt (the residual cases below) lets a punched record count.
+
+A writer changes the bytes of a written record in one other way: after a
+failed append it truncates that record and writes its next record at the
+same offset with the same number (§2.4). A reader that framed the
+truncated record and then reads it again may find the record written in
+its place, or bytes that no longer check. Within one attempt the reader
+reads the same length, so an unchanged file reads the same bytes twice.
+A difference means the file changed. The reader restarts, does not count
+the record under the rule above, and counts the attempt as one during
+which the file changed, so the restart limit gives `Error::Evicted`. The
+restart limit gives `Error::Evicted` even when two consecutive attempts
+read the same length and each meets a different replacement at the same
+offset (a writer whose sync fails at least twice there), so that their
+size and candidate offset are equal.
 
 **The end of the log.** The reading of steps 4 and 5 applies §2.4's
 lost-marker rule at each span that does not check, before this rule: a
@@ -933,11 +1032,17 @@ dead one would leave a hole (this draft):
 A commit or sync marker appended after the last `Index` means the close
 writes a new `Index` and then `Closed`.
 
-In every case, including the two above, the close then truncates the file
+In every case, including the two above, the close then tries to truncate the file
 to the end of the log. That removes the zeros the writer kept after it
 (§10.1) and the bytes of a commit that failed, so a closed archive is
-exactly its log, and a handle that opened a closed file and added no
-record leaves it byte for byte as it was.
+exactly its log, except on a full volume when neither the truncate nor a
+punch then truncate succeeds. Close then uses §10.1's zero fallback and
+leaves zeros after `Closed`. It still releases preallocation and, for a
+durable handle, fully syncs the log. A successful zero fallback counts as
+successful cleanup; a failed full sync still fails close. The next writer's
+open cleans up the tail as in §8.1.
+A handle that opened a closed file and added no record writes no new
+record; it may remove trailing zeros left by that fallback.
 
 A reader may treat the file as unchanging only while the last record is
 `Closed` with `finished = 1` (audit requirement 2), and must re-check the
@@ -1350,8 +1455,9 @@ had.
 the next multiple of 8 MiB plus an offset the handle draws at random once,
 a multiple of 8 from 8 to 4088 bytes, or one block past the largest
 length the handle has seen when that is further (§10.5 gives the bound
-on the zeros this leaves). A clean close truncates the file to its log (§4.4), and the next writer starts from
-there, so without the offset it would extend to the same lengths as the
+on the zeros this leaves). A clean close normally truncates the file to
+its log (§4.4), and the next writer starts from there, so without the
+offset it would extend to the same lengths as the
 writer before it, and a reader that read one of those lengths before the
 close would take the new writer's for no change (§4.2, residual cases;
 §12.1). With it, two writers in a row reach the same length only when they
@@ -1371,7 +1477,10 @@ writer's open that has records to punch (§8.1) moves the length first,
 unless its truncate of the tail moved it.
 
 **Close truncates the file to its log** (§4.4), so a closed archive is
-exactly its log and its apparent size equals its data.
+exactly its log and its apparent size equals its data, except when the
+full-volume fallback below leaves zeros after `Closed`. Close still
+releases preallocation and, for a durable handle, runs its full sync
+after that fallback succeeds.
 
 **Which handles do not.** An archive in memory, and a copy that writes its
 index only at close (§4.3: a conversion's copy, `snapshot_into`,
@@ -1412,9 +1521,10 @@ zeros frees space only while they are allocated; once the bytes after the
 log are a hole and the volume is full again, punching waits until space is
 freed elsewhere.
 
-A writer's open truncates a killed writer's file to its log (§8.1). A
-failed append's cleanup also truncates to the log. Both use the following
-fallback. On a full APFS volume that shrink fails with `ENOSPC` even when
+A writer's open truncates a killed writer's file to its log (§8.1), or
+removes zeros a previous close left. A failed append's cleanup and close
+also truncate to the log. All three use the following fallback. On a full
+APFS volume that shrink fails with `ENOSPC` even when
 it stays inside one block (measured on a 64 MiB disk image; a shrink across
 blocks fails on the same volume). When the truncate or its sync fails,
 the writer punches the whole blocks after the log, which are not part of
@@ -1441,13 +1551,16 @@ before a hole holds bytes after the log that are not zeros, such as the
 start of a record the killed writer was writing (measured, two runs: the
 sync fails with `ENOSPC`). Truncating alone fails that open too, at the
 truncate. The punch after a failed truncate leaves that same layout: a
-block before a hole. So on a full APFS volume the zero path is expected to
-succeed only when no whole block follows the log; this was inferred from the
-open's measurement, not measured for a failed append.
+block before a hole. So when cleanup must overwrite nonzero bytes on a
+full APFS volume, the zero path is expected to succeed only when no whole
+block follows the log; this was inferred from the open's measurement, not
+measured for a failed append. When the tail already reads as zeros, as at
+close after successful appends, the fallback writes nothing there and
+still syncs.
 `the_idle_sync_zeros_a_failed_commit_on_a_full_apfs_volume`
 (src/archive/v6/sim/directed.rs) reaches the zero path by refusing punches.
 
-**Releasing preallocation.** At close, after the truncate, and at every
+**Releasing preallocation.** At close, after the tail cleanup, and at every
 writer open (§8.1), the writer releases blocks allocated past the end of
 file: those of a copy's preallocation, including one a killed copy or a
 killed writer left. APFS ignores `F_PUNCHHOLE` past the end of
@@ -1504,7 +1617,10 @@ run of dead bytes (dead records, and lost sync markers per §10.2) once the run'
 1 MiB, and, after each `Index` is durable, every run of at least one whole
 block: `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on Linux,
 `fcntl(F_PUNCHHOLE)` on macOS. The partial blocks at a run's two ends stay
-allocated. The header's block is never punched.
+allocated. The header's block is never punched. The block is the
+filesystem's `f_frsize` when that is a power of two from 512 bytes to
+1 MiB, and 4096 bytes otherwise. §4.2's "Restarts" relies on both
+bounds.
 
 Retention is the same mechanism: an eviction commit drops segments and caller
 rows, their records die, and they are punched. The container entry's probe
@@ -1574,8 +1690,9 @@ succeeded (§10.1).
 - Indexes written with no append in between add a block each, with no
   limit.
 
-A closed archive has no zeros after its log (§4.4). Rebasing (§10.6)
-gives the dense file wherever that matters.
+A closed archive has no zeros after its log except when close used the
+full-volume zero fallback (§4.4, §10.1). Rebasing (§10.6) gives the dense
+file wherever that matters.
 
 ### 10.6 Rebase: the dense rewrite
 
@@ -1592,10 +1709,27 @@ over the archive:
    one plus one, then `Commit` records holding
    the live content in this order: per source, the source, its streams,
    clock observations and bounds, live rows and caller rows; then every
-   source's segments, each stream's in `seq` order and streams contiguous;
-   documents in id order last. Each record's body is at most 64 MiB, or one blob
-   when a blob is larger. Then an
-   `Index`, and `Closed` if the handle is closing.
+   source's segments, in order of `last_ts` across all sources and streams
+   (ties in order of source, stream and `seq`), so each stream's are in
+   `seq` order; documents in id order last. The segments are in records
+   of their own, each with at most 4 MiB of segment bytes, or one segment
+   when a segment is larger. The records before and after them have bodies
+   of at most 64 MiB, or one blob when a blob is larger. Then an
+   `Index`, and `Closed` if the handle is closing. None of these records
+   is synced when written: nothing opens the file before step 3, and a
+   kill before the rename leaves only the file step 1 removes, so step
+   3's sync is the one that makes them durable. A rebase with a deadline
+   also syncs the file, at the per-commit strength of §7, before each
+   check of the deadline after the first (below), so that the check
+   counts the time to write the copy to the device.
+
+   Retention (`evict_before`) drops a segment once its `last_ts` is below
+   the cutoff, and a record is dead once none of its contents is live
+   (§10.2). Segments adjacent in `last_ts` leave retention at about the
+   same time, so the copy's records die in the order they were written,
+   and at any time at most the record whose segments straddle the cutoff
+   is partly dead, with segments that retention keeps for longer (a
+   caller's later cutoff for some streams) the exception.
 3. Copy the old file's mode bits (and owner, where permitted). Sync the file,
    rename it over `<path>`, sync the directory.
 4. Append `Superseded { fileid new_file_uuid }` to the old file and sync it.
@@ -1667,14 +1801,28 @@ rebase opens starts punching again and is refused again. Its decisions:
   the writer, as after any rebase whose directory sync failed.
 - **A deadline on the copy, as at close.** The copy checks
   `REBASE_WHILE_WRITING_BUDGET` (5 s, the same as `REBASE_AT_CLOSE_BUDGET`)
-  before each of its commits and stops once past it. The index, full sync,
-  rename and directory sync after the copy do not check it, so the pause
-  is the copy's time, at most about 5 s, plus those steps, which have no
-  bound.
+  before its first commit and before each commit that would take the blob
+  bytes committed since the last check past 64 MiB, and stops once past
+  it. Before each check after the first it syncs the file at the
+  per-commit strength of §7 (step 2), so the check covers writing the
+  copy so far to the device. The commits after the last check, at most
+  about 64 MiB of blobs, are read from the archive and written to the
+  page cache, and they, the index, the full sync that writes them back,
+  the rename and the directory sync do not check the deadline. So the
+  pause is at most about 5 s, plus reading those 64 MiB and writing them
+  back with the index, plus the rename and the directory sync, which have
+  no bound. On a device that reads and writes 20 MB/s, reading and
+  writing back the 64 MiB after the last check take up to about 3.4 s
+  each (computed). On macOS the per-commit sync is `F_BARRIERFSYNC`,
+  which does not flush the drive's cache, and the full sync is
+  `F_FULLFSYNC`, which does, so the full sync also waits for the drive to
+  flush its cache, which can hold part of the earlier copy; on Linux and
+  Windows the two are the same call.
 - **A rebase at shutdown delays it.** A rebase that starts just before
   SIGTERM runs to its end before the writer takes the seals and the close
-  queued behind it, which takes up to 5 s plus the steps after the copy
-  out of the "order of ten seconds" that `SealPolicy` plans for.
+  queued behind it, which takes up to 5 s plus the commits after the
+  last check and the steps after the copy out of the "order of ten
+  seconds" that `SealPolicy` plans for.
 - **A skipped rebase waits, longer each time.** One that fails before its
   rename, or runs past its deadline, is counted in `rebases_skipped` with a
   reason starting "while writing (apparent)" or "while writing
@@ -1683,10 +1831,12 @@ rebase opens starts punching again and is refused again. Its decisions:
   does not start a copy after every message. Each further skip in a row
   doubles the wait, up to `REBASE_WHILE_WRITING_MAX_RETRY` (1 h), and a
   rebase that runs resets it. An archive whose copy never finishes in 5 s
-  (a slow device) then costs a pause of about 5 s, and up to 256 MiB
-  written to `<path>.dendro-rebase` and deleted, once an hour after the
-  first hour. One whose directory sync fails after the rename is counted
-  in `rebases`, as for any rebase, and the writer keeps writing the new
+  (a slow device) then costs a pause of about 5 s plus the commits since
+  the previous check and the sync before the check that abandons it (at
+  most about 64 MiB read and written back), and up to 256 MiB written to
+  `<path>.dendro-rebase` and deleted, once an hour after the first hour.
+  One whose directory sync fails after the rename is counted in
+  `rebases`, as for any rebase, and the writer keeps writing the new
   file.
 - **No interval after a rebase that ran.** The thresholds give the
   hysteresis: after a rebase the apparent size is about the live bytes, so
@@ -1728,15 +1878,19 @@ segments took 376 to 425 ms over four runs; 256 MiB of writes at the
 125 MB/s of an AWS gp3 volume's baseline would take about 2.1 s
 (computed). An archive under the limit on a slower device can still run
 out of budget, and then repeats the abandoned copy at each close. The
-copy checks the deadline before each of its commits, each at most 64 MiB
-of body or one larger blob; the index, full sync, rename and directory
-sync after the copy and the close's own `Index`, `Closed` and full sync
-do not check it, so a close has no hard time bound.
+copy checks the deadline before its first commit and then at least once
+per 64 MiB of blobs, before the commit that would pass it, syncing the
+file before each check after the first; the commits after the last
+check, the index, full sync, rename and directory sync after the copy
+and the close's own `Index`, `Closed` and full sync do not check it, so a
+close has no hard time bound.
 
 Its copy
 writes, per source, the source, its streams, clock observations and
 bounds, live rows and caller rows; then every source's segments; and
-documents last: the layout `snapshot_into` writes (§11.2). The order of
+documents last: the layout `snapshot_into` writes (§11.2), except that
+the segments are in records of their own, in order of `last_ts`, of at
+most 4 MiB each. The order of
 step 2 is not needed for a correct archive. It resolves `<path>`'s
 symlinks first, so the temporary file sits beside the archive and the
 rename replaces the archive, not the link. It refuses to rebase, leaving
@@ -1813,7 +1967,8 @@ The criteria use allocated bytes as "bytes on disk".
 
 Copying `<path>` alone gives a valid archive when the writer is not running:
 the log up to the last record the copy holds whole, followed by the zeros
-the writer kept after it (§10.1) if it was not closed. There is no sidecar to
+the writer kept after it (§10.1) if it was not closed or close used the
+full-volume zero fallback. There is no sidecar to
 miss, so v5's staleness bound (`CHECKPOINT_INTERVAL`) is gone. A copy of a
 live archive by a tool that fixes the length before reading (`cp`, `rsync`)
 can be unopenable or report live rows damaged: the writer may punch, during
@@ -1825,13 +1980,23 @@ writes the holes as zeros (§10.5).
 ### 11.2 `snapshot_into`, `serialize` and in-memory archives
 
 `Archive::snapshot_into(dest)` writes the archive's content as of the
-reader's current view to `dest`, in the rebase layout, under a temporary
-name, and renames it without replacing (§9). It runs beside the writer
+reader's current view to `dest`, in the snapshot layout, under a temporary
+name, and renames it without replacing (§9). The snapshot layout is §10.6
+step 2's with two differences: each stream's segments are together, in
+`seq` order, streams in order of source and stream id; and segments do
+not have records of their own, so one record can hold the last rows or
+caller rows, segments and the first documents, every record's body at
+most 64 MiB (or one larger blob). It runs beside the writer
 without pausing it. If a blob it needs is punched under it (§12.3), it
 refreshes its view and starts again, at most three times, then fails with
 `Error::Evicted`. It copies live rows before segments, for the reason in
-§11.3. `serialize` returns the same bytes in memory. Both are exactly their log:
-they keep no zeros after it (§10.1).
+§11.3. A snapshot keeps stream order because nothing drops segments from
+it while it is read; a writer that opens one and evicts frees its records
+only as each stream's newest copied segment leaves retention, until its
+first rebase. A reader fetches each segment's blob with a read of its
+own in either order, so the order changes where those reads land in the
+file, not how many there are or how many bytes they read. `serialize`
+returns the same bytes in memory. Both are exactly their log: they keep no zeros after it (§10.1).
 
 `ArchiveMut::create_in_memory` is a writer over a growable buffer: no lock,
 no sync, no punching; its `serialize` is its buffer after a rebase.
@@ -2431,7 +2596,7 @@ which §15 case (m) tests:
   in id order with their uuids.
 - **It reads the source in one SQLite read transaction**, so a source that
   an older build's writer is appending to is copied as of one commit.
-- **It writes the rebase layout** (§10.6 step 2) with a new `file_uuid` and
+- **It writes the snapshot layout** (§11.2) with a new `file_uuid` and
   a new `lineage_uuid`, ending in an `Index` and `Closed`, whose `finished`
   is 1 when every source is complete.
 - **It compares before the copy is used.** In the same read transaction it

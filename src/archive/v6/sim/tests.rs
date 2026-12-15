@@ -117,6 +117,25 @@ fn exhaustive_power_losses() {
     eprintln!("exhaustive power losses: {runs} runs");
 }
 
+/// A power loss at every call that changes a file, as above, with a
+/// rebase after the tick (§10.6). The rebase's copy is unsynced until the
+/// full sync before its rename, so a power loss before that sync must
+/// leave the old archive, and one after the rename the new one with the
+/// tick.
+#[test]
+fn exhaustive_power_losses_across_a_rebase() {
+    let mut cfg = exhaustive_config(Rates {
+        crash: 0.5,
+        max_crashes: 1,
+        ..Rates::none()
+    });
+    cfg.writer_script = Some(vec![WOp::AddSource, WOp::Tick, WOp::Rebase]);
+    cfg.writer_ops = 3;
+    cfg.readers = 0;
+    let runs = run_exhaustive(&cfg, 2_000);
+    eprintln!("exhaustive power losses across a rebase: {runs} runs");
+}
+
 /// The fuzz target's run on a few inputs: one per crash mode, with and
 /// without the punch-heavy workload.
 #[test]

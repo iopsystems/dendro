@@ -2,17 +2,39 @@
 # Long configs, not run to the end (stopped with states queued, no
 # violation found); their "pass" is the expectation, not a result:
 # prezeros_readers, zeros_readers, prezeros_crash, zeros_crash, zeros_reopen,
-# zeros_close, mut_nonumbercheck_crash, prezeros_crash_markers,
-# zeros_crash_markers. The zeros ones were run on the model
-# of the 8cbc678 punch_held rule, not on the 4fb9615 one.
-# mut_nonumbercheck_faults has not been run: its base stops at finding 6,
-# so it is expected to stop there too.
+# mut_nonumbercheck_crash; the zeros ones among these were run on the
+# model of the 8cbc678 punch_held rule, not on the 4fb9615 one. On the
+# model of the close fallback, prezeros_faults (NoPowerStoppedView) and
+# zeros_close (NoPowerIdleView) each stopped at a 75-minute limit.
+# Run to the end on the model of #132: prezeros_faults,
+# prezeros_crash_markers, zeros_crash_markers. zeros_faults was run to the
+# end on the model with the fix for finding 8 (changed attempt in Build):
+# pass, 30,356,220 distinct states, depth 74, 46 min 8 s with 6 workers.
+# mut_nonumbercheck_faults was run to the end on the same model: pass,
+# with the same 30,356,220 distinct states and depth 74 as zeros_faults,
+# 30 min 4 s with 6 workers, so at these bounds the number check most
+# likely never binds. None of these was rerun on the model with finding
+# 7's length read after a restart on a record that does not check
+# (ODamLen).
+# On the model whose repeated-damaged-record rule compares the attempts'
+# last candidates as well as their lengths (Outer's prevDam holds
+# <<dam, l, last>>), 2026-12-12, one TLC run at a time:
+# prezeros_faults pass, depth 71, 29,140,879 distinct states, 20 min 1 s
+# with 8 workers; zeros_faults pass, depth 74, 30,271,543, 15 min 30 s
+# with 8 workers; prezeros_shape7 pass, depth 65, 46,601,881, 15 min 54 s
+# with 12; zeros_shape7 pass, depth 75, 196,317,735, 47 min 47 s with 12.
+# prezeros_asis, zeros_asis, f7_prezeros_shape7 and f7_zeros_shape7 gave
+# NoCorrupt with traces of 25, 17, 31 and 37 states.
+# At these bounds no attempt counts a named record at all: a throwaway
+# copy whose rule fires on any named record passes zeros_faults (the
+# journal's finding 9), so these runs check that no punched or replaced
+# record reaches the rule, not the rule's key.
 prezeros_asis                 NoCorrupt
 zeros_asis                    NoCorrupt
 prezeros_readers              pass
 zeros_readers                 pass
-prezeros_faults               NoCorrupt
-zeros_faults                  NoCorrupt
+prezeros_faults               pass
+zeros_faults                  pass
 prezeros_crash                pass
 zeros_crash                   pass
 prezeros_crash_markers        pass
@@ -23,11 +45,14 @@ zeros_fullvolume              pass
 zeros_fullvolume_faults       NoCorrupt
 zeros_reopen                  pass
 zeros_close                   pass
+zeros_close_fullvolume        pass
+zeros_close_coverage          CloseReopenReadUnreachable
+mut_noclosezero               ClosedHasZeroTail
 mut_nostep6_prezeros          ViewsSound
 mut_nostep6_zeros             ViewsSound
 mut_nopunchheld_fullvolume    NoCorrupt
 mut_nopunchheld_reopen        NoCorrupt
-mut_nonumbercheck_faults      NoCorrupt
+mut_nonumbercheck_faults      pass
 mut_nonumbercheck_crash       pass
 rebase                        pass
 rebase_live                   pass
@@ -42,3 +67,44 @@ f4_zeros_fullvolume           NoCorrupt
 prezeros_live                 pass
 zeros_live                    pass
 prezeros_live_nofair          OpsEnd
+prezeros_shape7               pass
+zeros_shape7                  pass
+f7_prezeros_shape7            NoCorrupt
+f7_zeros_shape7               NoCorrupt
+# Close fallback model (1532d0a), 2026-12-14, one TLC run at a time,
+# 4 workers. Counts are distinct states; prior entries above are historical.
+# Exploratory MaxOpens=2: mut_noclosezero: ClosedHasZeroTail, 27-state trace, 339,692 distinct states
+# (764,367 generated), search depth 27. The skipped zero write leaves the
+# failed 3-cell append beyond Closed; see traces/mut-close-zero-tail.txt.
+# Exploratory MaxOpens=2: zeros_close_fullvolume stopped without a violation,
+# NOT exhausted; last sample depth 36, 4,043,602 distinct, 8,653,111 generated.
+# Final regression bounds use one reopen, enough to reopen the padded Closed
+# log, read its live item, and fail a long append before another close.
+# mut_noclosezero: ClosedHasZeroTail, 27-state counterexample, depth 27; 280,047 distinct, 620,102 generated.
+# prezeros_live: pass, depth 45; 58,287 distinct, 90,154 generated.
+# zeros_live: pass, depth 50; 151,576 distinct, 271,718 generated.
+# prezeros_live_nofair (both temporal properties): CloseEnds, 21-state counterexample, depth 22; 29,960 distinct, 48,476 generated.
+# zeros_close_coverage: CloseReopenReadUnreachable, 30-state counterexample, depth 34; 2,119 distinct, 6,361 generated.
+# prezeros_live_nofair: OpsEnd, 13-state counterexample, depth 23; 30,955 distinct, 49,994 generated.
+# zeros_close_fullvolume: pass, depth 77; 11,144,035 distinct, 25,818,465 generated.
+# f4_zeros_fullvolume: NoCorrupt, 29-state counterexample, depth 29; 6,074,783 distinct, 11,124,694 generated.
+# zeros_fullvolume: pass, depth 66; 25,224,718 distinct, 49,218,325 generated.
+# zeros_close (without VIEW): stopped without a violation, NOT exhausted; last sampled depth 24,
+# 7,523,014 distinct, 12,657,451 generated, 2,309,367 queued.
+# Not a pass; its "pass" row above is the expectation.
+# zeros_fullvolume_faults uses NoPowerView, omitting unread dcells/dlen
+# snapshots while retaining TypeOK's dlen bound and all other variables.
+# prezeros_faults uses NoPowerStoppedView: also omit stopped writer internals
+# once no opens remain. zeros_close uses NoPowerIdleView, also folding writers
+# with no enabled WriterStep. Both retain wpc/wend and all invariant inputs.
+# Bounds and invariant values are unchanged; view counts differ from raw counts.
+# zeros_faults: pass, depth 74; 33,026,551 distinct, 60,719,363 generated.
+# zeros_fullvolume_faults (NoPowerView): NoCorrupt, 26-state counterexample, depth 26; 66,572,274 distinct, 129,632,568 generated.
+# Follow-up bounded checks: one at a time, 4 workers, at most 75 minutes each.
+# prezeros_faults (NoPowerStoppedView): incomplete at the limit, no violation found;
+# last sampled depth 31, 14,844,564 distinct projected states, 29,771,421 generated,
+# 1,429,738 queued. Its "pass" row above is the expectation, not a result;
+# historical passes used earlier models.
+# zeros_close (NoPowerIdleView): incomplete at the limit, no violation found;
+# last sampled depth 25, 10,408,749 distinct projected states, 18,785,285 generated,
+# 2,909,143 queued. Its "pass" row above is the expectation, not a result.

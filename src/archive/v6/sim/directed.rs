@@ -675,3 +675,128 @@ fn the_idle_sync_punches_a_failed_commit_on_a_full_apfs_volume() {
 fn the_idle_sync_zeros_a_failed_commit_on_a_full_apfs_volume() {
     an_idle_sync_after_a_failed_commit_on_a_full_apfs_volume(false);
 }
+
+/// Close with a shrinking truncate refused by a full APFS volume. The
+/// last index is already written, so close only appends Closed before
+/// cleaning up: no extension or retention punch can free space first.
+fn close_on_a_full_apfs_volume(punch: bool) -> (Arc<SimFs>, std::path::PathBuf, i64, u64) {
+    use crate::archive::v6::io::ReadAt;
+    use crate::archive::v6::ops::{Op, WalRowOp};
+    use crate::archive::v6::record::{read_framed, Kind};
+    use crate::archive::v6::writer::LogWriter;
+
+    let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Apfs);
+    let path = fs.path("a.dendro");
+    let mut w = ArchiveMut::create(&path).unwrap();
+    let id = w.insert_source(&source()).unwrap();
+    w.insert_wal_rows(id, &[row(1)]).unwrap();
+    drop(w);
+
+    let faults = Faults::none();
+    let mut w = LogWriter::open(&path, faults.clone()).unwrap();
+    let (&stream_id, _) = w.catalog().sources[&(id as u32)]
+        .streams
+        .iter()
+        .find(|(_, s)| s.name == "w")
+        .unwrap();
+    w.commit(&[Op::WalRows {
+        source_id: id as u32,
+        rows: vec![WalRowOp {
+            stream_id,
+            ts: 2,
+            wall_offset: 0,
+            row: row(2).row,
+        }],
+    }])
+    .unwrap();
+    w.write_index().unwrap();
+    let closed_at = w.end();
+    let len = fs.len_of("a.dendro").unwrap();
+    fs.set_free_blocks(Some(0));
+    faults.set_refuse_punches(!punch);
+    let before = fs.stats();
+
+    w.close_in_place().unwrap();
+    let after = fs.stats();
+    assert_eq!(after.enospc, before.enospc + 1, "truncate got ENOSPC");
+    assert_eq!(
+        after.syncs,
+        before.syncs + 3,
+        "Closed append, cleanup and close synced"
+    );
+    assert_eq!(
+        after.full_syncs,
+        before.full_syncs + 1,
+        "close fully synced"
+    );
+    let end = w.end();
+    let closed = read_framed(w.media(), closed_at, end).unwrap().unwrap();
+    assert_eq!(closed.head.kind, Kind::Closed as u8);
+    assert_eq!(closed.end(), end);
+    if punch {
+        assert_eq!(after.punches, before.punches + 1);
+        assert_eq!(after.shrinks, before.shrinks + 1, "retry truncated");
+        assert_eq!(fs.len_of("a.dendro").unwrap(), end, "only the log remains");
+    } else {
+        assert_eq!(after.punches, before.punches);
+        assert_eq!(after.shrinks, before.shrinks);
+        assert!(len > end);
+        assert_eq!(
+            fs.len_of("a.dendro").unwrap(),
+            len,
+            "zeroing kept the length"
+        );
+        assert!(w
+            .media()
+            .read_vec_at(end, (len - end) as usize)
+            .unwrap()
+            .iter()
+            .all(|&b| b == 0));
+    }
+    drop(w);
+    // Discard every unsynced operation: the Closed record and all rows
+    // must survive, including when cleanup retained the trailing zeros.
+    fs.crash(&mut |_| 0);
+    (fs, path, id, end)
+}
+
+#[test]
+fn close_punches_then_truncates_on_a_full_apfs_volume() {
+    let (_fs, path, id, _) = close_on_a_full_apfs_volume(true);
+    assert_eq!(live(&Archive::open(&path).unwrap(), id), vec![1, 2]);
+}
+
+#[test]
+fn a_closed_log_with_trailing_zeros_opens_for_reading() {
+    let (_fs, path, id, _) = close_on_a_full_apfs_volume(false);
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(live(&db, id), vec![1, 2]);
+    assert_eq!(db.live_wal(id, "w").unwrap(), vec![row(1), row(2)]);
+}
+
+#[test]
+fn a_closed_log_with_trailing_zeros_verifies() {
+    use crate::archive::Depth;
+
+    let (_fs, path, _, _) = close_on_a_full_apfs_volume(false);
+    let db = Archive::open(&path).unwrap();
+    for depth in [Depth::Quick, Depth::Full] {
+        let report = db.verify(depth).unwrap();
+        assert!(report.is_sound(), "{depth:?}: {:?}", report.problems);
+    }
+}
+
+#[test]
+fn the_next_writer_opens_a_closed_log_with_trailing_zeros() {
+    for free in [Some(0), None] {
+        let (fs, path, id, end) = close_on_a_full_apfs_volume(false);
+        // Test both a still-full volume (open punches then truncates) and
+        // one where space has become available (open truncates directly).
+        fs.set_free_blocks(free);
+        let mut w = ArchiveMut::open(&path).unwrap();
+        assert_eq!(fs.len_of("a.dendro").unwrap(), end);
+        w.insert_wal_rows(id, &[row(3)]).unwrap();
+        drop(w);
+        assert_eq!(live(&Archive::open(&path).unwrap(), id), vec![1, 2, 3]);
+    }
+}

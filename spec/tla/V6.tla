@@ -10,9 +10,10 @@
 (* write, so two records written at one offset with one number differ, as  *)
 (* their CRCs would.  `rec[id]` holds what the record's bytes say.         *)
 (*                                                                         *)
-(* Variant "zeros" is origin/main at 4fb9615: the zeros kept after the    *)
-(* log, punch_held, written_after, the truncate at close and open, and the *)
-(* full-volume fallback.  "pre-zeros" is the design before it (ef65025),   *)
+(* Variant "zeros" keeps zeros after the log, with punch_held,           *)
+(* written_after and tail cleanup at close and open. It starts at        *)
+(* 4fb9615, with close's full-volume fallback updated to 1532d0a.         *)
+(* "pre-zeros" predates that design (ef65025), and is                     *)
 (* now superseded code.  The Mut* constants                                *)
 (* remove one rule each, to show the model is not vacuous.                 *)
 (*                                                                         *)
@@ -38,8 +39,11 @@ CONSTANTS
     ExtendFail,       \* zeros: a write of zeros may fail (a full volume)
     Markers,          \* the writer appends sync markers (a Writer, not ArchiveMut)
     MutNoPunchHeld,   \* mutation: punch without waiting for the length to move
+    MutNoCloseZero,   \* mutation: close skips zeroing after failed truncates
     MutNoStep6,       \* mutation: §4.2 step 6 never restarts
     MutNoNumberCheck, \* mutation: written_after takes a record of any number
+    MutNoDamLen,      \* mutation: a restart on a record that does not check names it
+                      \* without reading the length again (the code before finding 7's fix)
     FixSecondIndex,   \* in neither branch: a second Index in the chain restarts the
                       \* attempt instead of failing it (finding 1's candidate fix)
     FixCapped,        \* in neither branch: a capped open's error is Evicted, not
@@ -92,6 +96,24 @@ wVars == <<wpc, wop, wcur, wpos, wat, wlen0, wend, wnum, widx, wdidx, wdidxId,
 gVars == <<expect, unsure, refused, durBad, punchBad, crashes, opens>>
 rVars == <<rpc, rop, rsub, rcap, view, A, O, rx, rres, rsave, rseen, rchg, rbad, rops>>
 vars == <<fileVars, rec, nextId, syncedIds, wVars, gVars, rVars>>
+
+(* Safety-check view: without power loss, durable snapshots are only     *)
+(* replaced or preserved, never used to compute another next-state field.*)
+(* Only TypeOK tests dlen, for the bound predicate kept below.            *)
+(* Keep that predicate and all other variables, including syncedIds.     *)
+(* When power loss is enabled, retain the complete state.                 *)
+NoPowerView == IF PowerLoss THEN vars
+               ELSE <<cells, len, (dlen \in 0..N), rec, nextId, syncedIds,
+                      wVars, gVars, rVars>>
+
+(* After the last permitted handle stops, every WriterStep is disabled   *)
+(* (PowerLoss is false when this view is used). Reader steps preserve the *)
+(* writer and never read its internals. Keep wpc/wend for the invariants. *)
+StoppedWriterView == IF opens >= MaxOpens /\ wpc \in {"down", "closed", "refused"}
+                     THEN <<wpc, wend>> ELSE wVars
+NoPowerStoppedView == IF PowerLoss THEN vars
+                      ELSE <<cells, len, (dlen \in 0..N), rec, nextId, syncedIds,
+                             StoppedWriterView, gVars, rVars>>
 
 -----------------------------------------------------------------------------
 (* Frames.  A frame is a record with st \in {"unk", "none", "short", "ok"}. *)
@@ -220,6 +242,17 @@ Core(ch, fc, lim) == Search(ch, fc, lim, lim, <<>>)
 (* log.rs `build`: frame every record of the chain again (fresh reads),     *)
 (* check the final commit's blob, frame every record the index lists in    *)
 (* LiveRecords, and apply the commits after the index.                     *)
+(*                                                                         *)
+(* A chain record framed again must match the walk's frame in number,      *)
+(* kind, end and index offset (log.rs compares `Info`).  The walk framed   *)
+(* it in this attempt at the same length, so one that differs or no longer *)
+(* checks means the writer changed the bytes: the attempt is a changed one *)
+(* (log.rs `Attempt::Changed`), which names no damaged record and which    *)
+(* the restart limit reports as Evicted.  A record LiveRecords lists that  *)
+(* does not check is named.                                                *)
+
+SameFrame(f, g) == f.st = "ok" /\ f.num = g.num /\ f.kind = g.kind /\ f.end = g.end
+                   /\ f.idx = g.idx
 
 ApplyOne(cat, i) ==
     IF i.kind = "C"
@@ -232,10 +265,10 @@ CatFold(fr, k, m, cat) == IF k > m THEN cat ELSE CatFold(fr, k + 1, m, ApplyOne(
 Build(c, cur, lim, nodes) ==
     LET n == Len(nodes)
         fr == TLCEval([k \in 1..n |-> FrameRead(c, cur, lim, nodes[k].off)])
-        badk == {k \in 1..n : fr[k].st # "ok" \/ fr[k].num # nodes[k].num}
+        badk == {k \in 1..n : ~SameFrame(fr[k], nodes[k])}
     IN IF badk # {}
        THEN IF fr[Min(badk)].st = "short" THEN [t |-> "short"]
-            ELSE [t |-> "restart", last |-> nodes[n].off, dam |-> nodes[Min(badk)].off]
+            ELSE [t |-> "changed"]
        ELSE
          LET last == fr[n]
              blobShort == n > 1 /\ last.kind = "C" /\ rec[last.id].len = 3 /\ last.off + 1 >= cur
@@ -326,8 +359,9 @@ NoView == [ok |-> FALSE, end |-> 0, lastId |-> 0, lastNum |-> 0, lastKind |-> "-
 NoOpened == [t |-> "-", end |-> 0, lastId |-> 0, lastNum |-> 0, lastKind |-> "-",
              cat |-> {}, idx |-> 0, idxId |-> 0, clEnd |-> 0, clNum |-> 0, L |-> 0]
 NoA == [L |-> 0, ch |-> [i \in Cells |-> Zero], fc |-> [i \in Cells |-> UnkFrame],
-        nodes |-> <<>>, op |-> NoOpened, now |-> 0, lastErr |-> <<"-", 0>>]
-NoO == [seen |-> <<>>, prevErr |-> <<"-", 0>>, prevDam |-> <<-1, -1>>]
+        nodes |-> <<>>, op |-> NoOpened, now |-> 0, lastErr |-> <<"-", 0>>,
+        rlast |-> 0, rdam |-> -1]
+NoO == [seen |-> <<>>, prevErr |-> <<"-", 0>>, prevDam |-> <<-1, -1, -1>>]
 
 -----------------------------------------------------------------------------
 Init ==
@@ -409,7 +443,7 @@ WriteIndex ==
     /\ UnchangedReaders
 
 (* §4.4: close writes an Index unless the log ends with one, then Closed,   *)
-(* then (zeros, and pre-zeros for a failed commit's bytes) truncates to the log.   *)
+(* then removes the tail, with the zeros design's full-volume fallback.    *)
 Close ==
     /\ wpc = "idle"
     /\ IF wclosedAt = wend
@@ -616,16 +650,69 @@ Punch(k, kh, kt) ==
     /\ UnchangedReaders
     /\ Observe
 
-(* Close: truncate the file to the log (zeros: the zeros; both: a failed     *)
-(* commit's bytes), then a full sync.                                       *)
+(* §4.4, §10.1, writer.rs truncate_tail / close_in_place at 1532d0a.       *)
+(* A truncate is followed by a commit sync. On either failure, punch whole *)
+(* blocks past the log and retry once; then zero allocated tail bytes and *)
+(* commit-sync. Only then release preallocation (abstracted) and full-sync.*)
+(* The superseded pre-zeros close keeps its truncate-then-full-sync path.*)
 CloseTrunc ==
-    /\ wpc = "ctrunc"
+    /\ wpc \in {"ctrunc", "cretry"}
     /\ IF len > wend
-       THEN \/ /\ cells' = Cut(cells, wend) /\ len' = wend /\ wpc' = "csync"
-            \/ /\ TruncFail /\ UNCHANGED <<cells, len>> /\ wpc' = "down"
-       ELSE UNCHANGED <<cells, len>> /\ wpc' = "csync"
+       THEN \/ /\ cells' = Cut(cells, wend) /\ len' = wend
+                  /\ wpc' = IF ~Extends THEN "csync"
+                            ELSE IF wpc = "ctrunc" THEN "ctsync" ELSE "crsync"
+            \/ /\ TruncFail /\ UNCHANGED <<cells, len>>
+                  /\ wpc' = IF ~Extends THEN "down"
+                            ELSE IF wpc = "ctrunc" THEN "cpunch" ELSE "czero"
+       ELSE /\ UNCHANGED <<cells, len>>
+            /\ wpc' = IF wpc = "ctrunc" THEN "csync" ELSE "crsync"
+    /\ wmax' = IF wpc = "ctrunc" /\ len > wend THEN TailMax ELSE wmax
     /\ UNCHANGED <<dcells, dlen, rec, nextId, syncedIds, wop, wcur, wpos, wat, wlen0, wend,
-                   wnum, widx, wdidx, wdidxId, wcat, wknown, wtorn, wheld, wmax, wsalt,
+                   wnum, widx, wdidx, wdidxId, wcat, wknown, wtorn, wheld, wsalt,
+                   wlastSalt, wmark, wclosedAt, widxEnds, gVars>>
+    /\ UnchangedReaders
+    /\ Observe
+
+CloseTailSync ==
+    /\ wpc \in {"ctsync", "crsync", "czsync"}
+    /\ \/ /\ SyncOK /\ wpc' = "csync"
+       \/ /\ SyncFail /\ UNCHANGED <<dcells, dlen, syncedIds>>
+             /\ wpc' = IF ~Extends \/ wpc = "czsync" THEN "down"
+                       ELSE IF wpc = "ctsync" THEN "cpunch" ELSE "czero"
+    /\ UNCHANGED <<cells, len, rec, nextId, wop, wcur, wpos, wat, wlen0, wend, wnum, widx,
+                   wdidx, wdidxId, wcat, wknown, wtorn, wheld, wmax, wsalt, wlastSalt, wmark,
+                   wclosedAt, widxEnds, gVars, rseen, rchg>>
+    /\ UnchangedReaders
+
+(* Like Punch, abstract the partial blocks at either end by allowing the *)
+(* first/last cell to survive. No whole block, refusal or failure skips   *)
+(* the retry and proceeds to zeroing. Punching never changes the length. *)
+ClosePunch ==
+    /\ wpc = "cpunch"
+    /\ \/ /\ \E kh, kt \in BOOLEAN :
+                  LET lo == wend + (IF kh THEN 1 ELSE 0)
+                      hi == len - (IF kt THEN 1 ELSE 0)
+                  IN /\ lo < hi
+                     /\ cells' = [i \in Cells |-> IF lo <= i /\ i < hi THEN Zero ELSE cells[i]]
+             /\ wpc' = "cretry"
+       \/ /\ UNCHANGED cells /\ wpc' = "czero"
+    /\ UNCHANGED <<len, dcells, dlen, rec, nextId, syncedIds, wop, wcur, wpos, wat, wlen0,
+                   wend, wnum, widx, wdidx, wdidxId, wcat, wknown, wtorn, wheld, wmax, wsalt,
+                   wlastSalt, wmark, wclosedAt, widxEnds, gVars>>
+    /\ UnchangedReaders
+    /\ Observe
+
+CloseZero ==
+    /\ wpc = "czero"
+    /\ \/ /\ cells' = (IF MutNoCloseZero THEN cells ELSE Cut(cells, wend))
+             /\ wpc' = "czsync"
+       \/ /\ ExtendFail
+             \* A failed zero write may have zeroed only a prefix; close fails.
+             /\ \E to \in wend..len :
+                   cells' = [i \in Cells |-> IF wend <= i /\ i < to THEN Zero ELSE cells[i]]
+             /\ wpc' = "down"
+    /\ UNCHANGED <<len, dcells, dlen, rec, nextId, syncedIds, wop, wcur, wpos, wat, wlen0,
+                   wend, wnum, widx, wdidx, wdidxId, wcat, wknown, wtorn, wheld, wmax, wsalt,
                    wlastSalt, wmark, wclosedAt, widxEnds, gVars>>
     /\ UnchangedReaders
     /\ Observe
@@ -740,7 +827,8 @@ OpenExt ==
 -----------------------------------------------------------------------------
 (* Readers. *)
 
-OpenPhases == {"o_len", "o_chunk", "o_core", "o_build", "o_s6len", "o_s6head", "o_errlen"}
+OpenPhases == {"o_len", "o_chunk", "o_core", "o_build", "o_s6len", "o_s6head", "o_errlen",
+               "o_damlen"}
 
 Upd(f, r, v) == [f EXCEPT ![r] = v]
 
@@ -858,20 +946,46 @@ Done(r, res) ==
 (* its candidate (or CHANGED, SHORTL), `dam` the record that did not check. *)
 Outer(r, l, last, dam, changed, short) ==
     LET o == O[r]
-        damRule == dam # -1 /\ o.prevDam[1] = dam /\ o.prevDam[2] # l
+        \* log.rs open_counting: the same record named by two consecutive
+        \* attempts that differ in their length or their last candidate
+        damRule == dam # -1 /\ o.prevDam[1] = dam
+                   /\ (o.prevDam[2] # l \/ o.prevDam[3] # last)
         seen2 == Append(o.seen, <<l, last>>)
         n == Len(seen2)
         final == IF damRule THEN "corrupt"
                  ELSE IF n > RESTARTS
-                      THEN IF changed \/ seen2[n - 1] # seen2[n - 2] THEN "evicted"
+                      \* the last two attempts (log.rs `seen[n - 1] != seen[n - 2]` on a
+                      \* 0-indexed Vec; a TLA+ sequence is 1-indexed)
+                      THEN IF changed \/ seen2[n] # seen2[n - 1] THEN "evicted"
                            ELSE IF short THEN "ioerr" ELSE "corrupt"
                       ELSE "-"
     IN IF final # "-"
        THEN Done(r, [NoOpened EXCEPT !.t = final])
        ELSE /\ O' = Upd(O, r, [o EXCEPT !.seen = seen2,
-                                   !.prevDam = IF dam # -1 THEN <<dam, l>> ELSE <<-1, -1>>])
+                                   !.prevDam = IF dam # -1 THEN <<dam, l, last>> ELSE <<-1, -1, -1>>])
             /\ rpc' = Upd(rpc, r, "o_len")
             /\ UNCHANGED <<rop, rsub, rcap, view, rx, rres, rsave, rseen, rchg, rbad, rops>>
+
+(* A restart.  One on a record that does not check reads the length again *)
+(* first (log.rs `attempt`): the record counts towards the repeated-       *)
+(* damaged-record rule only on an unchanged length, and otherwise the      *)
+(* attempt is a changed one.                                               *)
+Restart(r, last, dam) ==
+    IF dam = -1 \/ MutNoDamLen
+    THEN /\ A' = A
+         /\ Outer(r, A[r].L, last, dam, FALSE, FALSE)
+    ELSE /\ A' = Upd(A, r, [A[r] EXCEPT !.rlast = last, !.rdam = dam])
+         /\ rpc' = Upd(rpc, r, "o_damlen")
+         /\ UNCHANGED <<O, rop, rsub, rcap, view, rx, rres, rsave, rseen, rchg, rbad, rops>>
+
+ODamLen(r) ==
+    /\ rpc[r] = "o_damlen"
+    /\ LET now == LenFor(r) IN
+       /\ A' = A
+       /\ IF SameLen(r, now)
+          THEN Outer(r, A[r].L, A[r].rlast, A[r].rdam, FALSE, FALSE)
+          ELSE Outer(r, now, CHANGED, -1, TRUE, FALSE)
+    /\ RUnch
 
 (* A read inside the attempt's length met the end of the file. *)
 ShortOuter(r) ==
@@ -906,9 +1020,7 @@ OCore(r) ==
                  /\ A' = Upd(A, r, [a EXCEPT !.nodes = out.nodes])
                  /\ rpc' = Upd(rpc, r, "o_build")
                  /\ UNCHANGED <<O, rop, rsub, rcap, view, rx, rres, rsave, rseen, rchg, rbad, rops>>
-            [] out.t = "restart" ->
-                 /\ A' = A
-                 /\ Outer(r, a.L, out.last, out.dam, FALSE, FALSE)
+            [] out.t = "restart" -> Restart(r, out.last, out.dam)
             [] out.t = "corrupt" ->
                  /\ A' = A
                  /\ rsave' = Upd(rsave, r, out.key)
@@ -923,9 +1035,10 @@ OBuild(r) ==
        IN CASE b.t = "short" ->
                  /\ A' = A
                  /\ ShortOuter(r)
-            [] b.t = "restart" ->
+            [] b.t = "restart" -> Restart(r, b.last, b.dam)
+            [] b.t = "changed" ->
                  /\ A' = A
-                 /\ Outer(r, a.L, b.last, b.dam, FALSE, FALSE)
+                 /\ Outer(r, a.L, CHANGED, -1, TRUE, FALSE)
             [] b.t = "corrupt" ->
                  /\ A' = A
                  /\ rsave' = Upd(rsave, r, b.key)
@@ -980,7 +1093,7 @@ Outer2(r, now) ==
         n == Len(seen2)
     IN IF n > RESTARTS
        THEN Done(r, [NoOpened EXCEPT !.t = "evicted"])
-       ELSE /\ O' = Upd(O, r, [o EXCEPT !.seen = seen2, !.prevDam = <<-1, -1>>])
+       ELSE /\ O' = Upd(O, r, [o EXCEPT !.seen = seen2, !.prevDam = <<-1, -1, -1>>])
             /\ rpc' = Upd(rpc, r, "o_len")
             /\ UNCHANGED <<rop, rsub, rcap, view, rx, rres, rsave, rseen, rchg, rbad, rops>>
 
@@ -1128,7 +1241,7 @@ RBlob2(r) ==
 
 ReaderStep(r) ==
     \/ StartOp(r) \/ OLen(r) \/ OChunk(r) \/ OCore(r) \/ OBuild(r) \/ OS6Len(r)
-    \/ OS6Head(r) \/ OErrLen(r) \/ FLen(r) \/ FFwd(r) \/ RBlob(r) \/ RBlob2(r)
+    \/ OS6Head(r) \/ OErrLen(r) \/ ODamLen(r) \/ FLen(r) \/ FFwd(r) \/ RBlob(r) \/ RBlob2(r)
 
 -----------------------------------------------------------------------------
 WriterStep ==
@@ -1137,7 +1250,15 @@ WriterStep ==
     \/ WriteIndex \/ Close \/ CloseRecord
     \/ Trunc \/ Write \/ Ext \/ SyncDone \/ SyncFailed \/ Marker \/ MarkerWrite
     \/ \E k \in wknown, kh \in BOOLEAN, kt \in BOOLEAN : Punch(k, kh, kt)
-    \/ CloseTrunc \/ CloseSync \/ Kill \/ Power \/ Reopen \/ OpenExt
+    \/ CloseTrunc \/ ClosePunch \/ CloseZero \/ CloseTailSync \/ CloseSync \/ Kill \/ Power \/ Reopen \/ OpenExt
+
+(* Writer enablement depends only on the non-reader state. ReaderStep    *)
+(* preserves that state, so a disabled writer remains disabled forever. *)
+(* This also folds quota-exhausted idle writers, not just stopped handles.*)
+InactiveWriterView == IF ENABLED WriterStep THEN wVars ELSE <<wpc, wend>>
+NoPowerIdleView == IF PowerLoss THEN vars
+                   ELSE <<cells, len, (dlen \in 0..N), rec, nextId, syncedIds,
+                          InactiveWriterView, gVars, rVars>>
 
 Next == WriterStep \/ \E r \in Readers : ReaderStep(r)
 
@@ -1145,8 +1266,42 @@ Spec == Init /\ [][Next]_vars
 
 \* Liveness: the writer's in-flight steps and every reader step are fair.
 WriterInFlight == MarkerWrite \/ Trunc \/ Write \/ Ext \/ SyncDone \/ SyncFailed \/ CloseRecord
-                  \/ CloseTrunc \/ CloseSync \/ OpenExt
+                  \/ CloseTrunc \/ ClosePunch \/ CloseZero \/ CloseTailSync \/ CloseSync \/ OpenExt
 FairSpec == Spec /\ WF_vars(WriterInFlight) /\ \A r \in Readers : WF_vars(ReaderStep(r) /\ rpc[r] # "idle")
+
+-----------------------------------------------------------------------------
+(* A state constraint for the *_shape7 configs: the writer's records after *)
+(* the first Index are, in order, two 1-cell commits, then Index, commit,  *)
+(* Index, commit and Index: finding 7's log, in which the second commit    *)
+(* can kill the first's item, leaving dead records right after the first   *)
+(* Index.  The order of writer, punch and reader steps stays free.         *)
+Shape7 == \A id \in 3..MaxId :
+              id < nextId => /\ rec[id].len = 1
+                             /\ rec[id].kind = IF id \in {5, 7, 9} THEN "I" ELSE "C"
+
+(* Focused close regression: a live item, Index, Closed, then a failed   *)
+(* long append after reopening. Its bytes can survive past Closed.        *)
+ShapeClose == \A id \in 3..MaxId :
+                  id < nextId => /\ rec[id].kind = CASE id = 4 -> "I"
+                                                          [] id = 5 -> "X"
+                                                          [] OTHER -> "C"
+                                 /\ rec[id].len = (IF id = 6 THEN 3 ELSE 1)
+                                 /\ (id = 3 => rec[id].item)
+
+(* A reachability probe: first close must succeed with trailing zeros;    *)
+(* readers start only once it has closed. Reopens must be from closed,    *)
+(* not from a failed close/append. A counterexample proves the reader    *)
+(* opened the padded log, read its live item, and a writer reopened it.  *)
+CloseReadCoverage ==
+    /\ ShapeClose
+    /\ nextId <= 6  \* no new append after Closed in this reachability probe
+    /\ wpc # "down"
+    /\ (opens = 0 /\ wpc = "closed" => len > wend)
+    /\ (opens = 0 /\ wpc # "closed" => \A r \in Readers : rop[r] = "-")
+CloseReopenReadUnreachable ==
+    ~(opens > 0 /\ \E r \in Readers : /\ rop[r] = "read" /\ rres[r] = "ok"
+                                     /\ view[r].lastKind = "X"
+                                     /\ view[r].olen > view[r].end)
 
 -----------------------------------------------------------------------------
 (* Invariants. *)
@@ -1172,16 +1327,20 @@ Durable == ~durBad
 PunchSafe == ~punchBad
 
 (* 5, as safety: an open of a file nothing changed during it returns a    *)
-(* log; a closed file is exactly its log (zeros).                            *)
+(* log; a closed file has only zeros after its log (zeros).              *)
 QuietOpen == \A r \in Readers :
                 (rop[r] \in {"open", "refresh"} /\ rpc[r] = "idle" /\ ~rchg[r].any)
                     => rres[r] \notin {"evicted", "ioerr", "corrupt"}
-ClosedIsLog == (Variant = "zeros" /\ wpc = "closed") => len = wend
+ClosedHasZeroTail == (Extends /\ wpc = "closed") =>
+                        /\ len >= wend
+                        /\ \A i \in wend..(len - 1) : cells[i] = Zero
+(* With no truncate faults, even a failed truncate sync already cut the tail. *)
+ClosedIsLog == (Extends /\ ~TruncFail /\ wpc = "closed") => len = wend
 
 (* 5, liveness, under FairSpec: every reader operation ends (the writer   *)
 (* stops after MaxId records, so this includes an open on a file the       *)
 (* writer has stopped changing), and a close that starts ends, closed or   *)
-(* failed; ClosedIsLog then says the length is the log's end.              *)
+(* failed; ClosedHasZeroTail covers either successful cleanup outcome.   *)
 OpsEnd == \A r \in Readers : (rpc[r] # "idle") ~> (rpc[r] = "idle")
 CloseEnds == (wpc = "ctrunc") ~> (wpc \in {"closed", "down"})
 

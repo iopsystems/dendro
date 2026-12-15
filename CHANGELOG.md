@@ -94,12 +94,23 @@ prerelease, but does not publish to crates.io.
   over 24 MiB. A byte of
   the log is written up to twice: bytes inside the file's length are written
   first as zeros. Close truncates the file to its log, so a
-  closed archive is exactly its log, as before. `SpaceStats` has a new field,
+  closed archive is exactly its log, except when the volume is full and
+  neither truncate nor punch then truncate succeeds. Close uses the shared
+  zero fallback in that case, leaving zeros after the log and still running
+  the full sync. `SpaceStats` has a new field,
   `log_bytes`, the length of the log, and the space-stats line a new key of
   the same name; the rebase triggers compare the log's length, not `st_size`.
   Copies that write their index only at close (conversion, `snapshot_into`,
   `serialize`, a rebase before its rename) keep preallocating with
   `FALLOC_FL_KEEP_SIZE` instead.
+  Because such a writer appends without changing the file's length, a
+  reader counts a record that fails to check in two reads of the log as
+  damage when the logs the two reads found end at different records, not
+  only when the length differs (FORMAT-v6.md §4.2, "Restarts"). A
+  0.9.0-alpha.1 or 0.9.0-alpha.2 reader counts it only when the length
+  differs, so on a damaged file that a writer from this release is
+  appending to it can give `Evicted` instead of `Corrupt`, more often the
+  faster the writer commits.
 
 - A writing handle on a version 6 file now writes a commit's sync marker
   before any other record that follows the commit. 0.9.0-alpha.1 and
@@ -115,9 +126,43 @@ prerelease, but does not publish to crates.io.
   first and return its error, writing nothing else, if it fails again;
   `rebase` then leaves the old file without `Superseded`, as for any
   failed `Superseded`.
+- A rebase of a version 6 file writes its segments in order of `last_ts`
+  across all streams, in commits of at most 4 MiB of segment bytes, with
+  the live rows in a commit of their own. It used to write each stream's
+  segments together in commits of up to 64 MiB. Retention drops segments
+  oldest `last_ts` first, so each of those commits stayed allocated until
+  its newest segment left retention, about one window after the rebase.
+  In a local replay of a 4-hour rolling buffer, mean allocated bytes fall
+  from 260.8 MB to 188.9 MB (27.6%) and the maximum from 337.0 MB to
+  197.7 MB. Bytes appended and the number of rebases are unchanged; 0.8.3
+  (version 5) allocates 188.3 MB on the same replay. At 15-minute
+  retention, where no rebase runs, nothing changes. The copy checks its
+  5 s deadline before its first commit and then before each commit that
+  would pass another 64 MiB of copied blobs; it used to check before every
+  commit, which with 64 MiB commits was about as often, and a copy past
+  the deadline is still abandoned at the next check. The copy's commits
+  are no longer synced one by one. Before each check of the deadline
+  after the first, the rebase writes the copy back to the device with one
+  sync, so the check covers that write, and it syncs the new file fully
+  once before renaming it over the archive, as before. Worked out from
+  the code and the replay's commit counts (not counted in a run), the
+  replay's 138 MB copy makes 3 syncs, where the previous release makes 5.
+  After the last check at most about 64 MiB of the copy is read from the
+  archive and written back with no deadline, so a rebase's pause is at
+  most about 5 s plus reading and writing back those 64 MiB, the rename
+  and the directory sync. On macOS the final full sync (`F_FULLFSYNC`)
+  also waits for the drive to flush its cache. `snapshot_into`,
+  `serialize` and v5 conversion keep each stream's segments together, so a
+  converted rolling buffer takes the new layout at its first rebase. A
+  reader makes the same number of reads of the same size either way.
 
 ### Fixed
 
+- A live version 2 replication subscriber is now told about rows retention
+  removed before they were shipped, even when retention evicted every segment
+  of the stream between polls. Previously it could receive later rows with
+  an unreported gap. Affects 0.8.0 through 0.8.3, 0.9.0-alpha.1 and
+  0.9.0-alpha.2.
 - On a version 6 file on a full APFS volume, after a commit failed, every
   later commit failed with `ENOSPC` until space was freed elsewhere, because
   the truncate of the failed commit's bytes fails there. The writer now
@@ -156,11 +201,33 @@ prerelease, but does not publish to crates.io.
   checks the record's kind, length and index offset as well as its number,
   and reads the log again when they differ. 0.9.0-alpha.1 and
   0.9.0-alpha.2 have it.
-- A reader of a version 6 file could fail with `Corrupt` ("the record at
-  offset N ... does not check") while a writer's appends at one offset
-  failed twice in a row and each was replaced by a longer record. The
-  reader now reads the log again without counting the replaced record as
-  damaged. 0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
+- A reader of a version 6 file (`Archive::open`, or a refresh of an open
+  `Archive`) could fail with `Corrupt` ("the record at offset N ... does
+  not check") on a file that was not damaged, while a writer's sync failed
+  two or more times in a row at one offset and the writer replaced the
+  record there each time. The reader now reads the log again without
+  counting the replaced record as damaged, and if it reaches the restart
+  limit fails with `Evicted`, which is retryable. 0.9.0-alpha.1 and
+  0.9.0-alpha.2 have it.
+- A reader of a version 6 file (`Archive::open`, or a refresh of an open
+  `Archive`) could fail with `Corrupt` ("the record at offset N, which the
+  log or the newest index's LiveRecords names, does not check") on a file
+  that was not damaged, when its open spanned a writer's writing of two
+  `Index` records and the punch of the records each one made dead. The
+  reader now reads the log again, without counting the record as damaged,
+  when the file's length changed while it read and the record reads as a
+  punched one: its head is all zeros, the 512-byte-aligned block holding
+  its first or its last byte is all zeros, the whole blocks inside it are
+  all zeros for some block size from 512 bytes to 1 MiB, or the file now
+  ends inside its head (FORMAT-v6.md §4.2, "Restarts"). A damaged record
+  of that kind, in a file whose length changes during every read of the
+  log, now gives `Evicted` until the writer stops or no longer needs the
+  record. That includes a record whose damaged length reaches a punched
+  range before the next record the reader needs, and a record in which a
+  long run of zeros in a row covers the whole blocks inside it, whatever
+  its size or number of rows. Other damage, such as a flipped bit in a
+  commit whose rows hold short runs of zeros, still gives `Corrupt`.
+  0.9.0-alpha.1 and 0.9.0-alpha.2 have it.
 - Opening a damaged version 6 file whose record head gives a body length
   within 8 bytes of `u64::MAX` panicked with an arithmetic overflow in a
   build with overflow checks, such as a debug build, in
