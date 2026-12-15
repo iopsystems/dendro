@@ -15,6 +15,8 @@
 
 use std::io;
 
+use super::sys::Durability;
+
 /// A call the hook can interrupt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FaultPoint {
@@ -137,6 +139,11 @@ mod imp {
         /// The OS error every directory sync gets in place of its own
         /// result, as on a filesystem that refuses to sync a directory.
         dir_sync_errno: Option<i32>,
+        /// The strength of each file sync that passed its check, in order.
+        syncs: Vec<Durability>,
+        /// How long each file sync that passes its check sleeps first, as
+        /// on a slow device.
+        sync_delay: Option<std::time::Duration>,
     }
 
     /// The hook. Clones share one counter.
@@ -174,6 +181,8 @@ mod imp {
                 rebase_fault: None,
                 rebase_armed: None,
                 dir_sync_errno: None,
+                syncs: Vec::new(),
+                sync_delay: None,
             })))
         }
 
@@ -234,6 +243,32 @@ mod imp {
         /// The OS error set by [`set_dir_sync_errno`](Self::set_dir_sync_errno).
         pub(crate) fn dir_sync_errno(&self) -> Option<i32> {
             self.0.lock().expect("fault state").dir_sync_errno
+        }
+
+        /// Record a file sync of strength `how` that passed its check, and
+        /// sleep for the delay set by [`set_sync_delay`](Self::set_sync_delay).
+        pub(crate) fn synced(&self, how: Durability) {
+            let delay = {
+                let mut s = self.0.lock().expect("fault state");
+                s.syncs.push(how);
+                s.sync_delay
+            };
+            if let Some(d) = delay {
+                std::thread::sleep(d);
+            }
+        }
+
+        /// The strength of each file sync so far, in order.
+        #[cfg(test)]
+        pub(crate) fn syncs(&self) -> Vec<Durability> {
+            self.0.lock().expect("fault state").syncs.clone()
+        }
+
+        /// Make each file sync sleep for `delay` before it runs; `None`
+        /// clears it.
+        #[cfg(test)]
+        pub(crate) fn set_sync_delay(&self, delay: Option<std::time::Duration>) {
+            self.0.lock().expect("fault state").sync_delay = delay;
         }
 
         /// Whether the fault has fired.
@@ -468,6 +503,9 @@ mod imp {
 
         #[inline(always)]
         pub(crate) fn synced_dir(&self, _path: &std::path::Path) {}
+
+        #[inline(always)]
+        pub(crate) fn synced(&self, _how: Durability) {}
 
         #[inline(always)]
         pub(crate) fn dir_sync_errno(&self) -> Option<i32> {

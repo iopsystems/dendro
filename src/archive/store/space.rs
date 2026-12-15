@@ -610,6 +610,69 @@ fn json_string(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive::v6::fault::Faults;
+    use crate::archive::v6::sys::Durability;
+    use crate::archive::{SegmentMeta, SourceMeta};
+
+    /// §10.6: a rebase's copy is written without syncs, so each check of
+    /// the deadline after the first writes it back to the device first.
+    /// On a device whose syncs take the whole budget, the copy is abandoned
+    /// at its second check, with one write-back sync made, and the archive
+    /// is as it was. With time to spare, the copy makes that write-back
+    /// and then the full sync before the rename.
+    #[test]
+    fn a_copy_that_writes_back_slowly_is_abandoned_at_its_deadline() {
+        const SEG: usize = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.dendro");
+        let faults = Faults::none();
+        let mut db = ArchiveMut::create_with(&path, faults.clone()).unwrap();
+        let id = db
+            .insert_source(&SourceMeta {
+                labels: Default::default(),
+                metadata: Default::default(),
+                clock_anchor_wall_ns: 0,
+            })
+            .unwrap();
+        // 68 MiB of segments: the copy checks its deadline at its first
+        // commit and once more, past 64 MiB.
+        for j in 0..34u64 {
+            for stream in ["a", "b"] {
+                let ts = j as i64;
+                let meta = SegmentMeta {
+                    rows: 1,
+                    first_ts: ts,
+                    last_ts: ts,
+                };
+                db.insert_segment(id, stream, j, &meta, &vec![j as u8; SEG])
+                    .unwrap();
+            }
+        }
+        let old = db.file_uuid();
+        let budget = Duration::from_secs(2);
+        faults.set_sync_delay(Some(budget));
+        let from = faults.syncs().len();
+        let err = db
+            .rebase_with(false, Some(Instant::now() + budget))
+            .unwrap_err();
+        assert!(err.to_string().contains("deadline"), "{err}");
+        assert_eq!(faults.syncs()[from..], [Durability::Commit]);
+        assert_eq!(db.file_uuid(), old);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["a.dendro"]);
+
+        faults.set_sync_delay(None);
+        let from = faults.syncs().len();
+        db.rebase_with(false, Some(Instant::now() + Duration::from_secs(600)))
+            .unwrap();
+        assert_ne!(db.file_uuid(), old);
+        let syncs = faults.syncs()[from..].to_vec();
+        let full = syncs.iter().position(|&d| d == Durability::Full).unwrap();
+        assert_eq!(syncs[..=full], [Durability::Commit, Durability::Full]);
+    }
 
     /// §10.6: each skip in a row doubles the wait, up to the cap, and a
     /// rebase that runs resets it.

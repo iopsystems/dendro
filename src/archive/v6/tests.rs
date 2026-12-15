@@ -12,6 +12,7 @@ use super::ops::{AddSource, CarryRowOp, Op, PutDocument, SegmentOp, WalRowOp};
 use super::record::{
     encode, encode_superseded, read_framed, Framed, Kind, HEADER_OFFSET, HEAD_LEN, TAIL_LEN,
 };
+use super::sys::Durability;
 use super::writer::LogWriter;
 use crate::error::Error;
 
@@ -4017,6 +4018,7 @@ fn a_rebase_syncs_its_copy_once_before_the_rename() {
         }
         assert_eq!(syncs(from), 0, "the copy's commits are not synced");
         let at = faults.calls().len();
+        let synced = faults.syncs().len();
         nw.finish_rebase(&path, closing, Some(&held)).unwrap();
         let calls = faults.calls()[at..].to_vec();
         let rename = calls.iter().position(|&c| c == FaultPoint::Rename).unwrap();
@@ -4027,6 +4029,12 @@ fn a_rebase_syncs_its_copy_once_before_the_rename() {
                 .count(),
             1,
             "closing {closing}: {calls:?}"
+        );
+        // That sync takes the copy out of the drive's cache too (§7).
+        assert_eq!(
+            faults.syncs()[synced..].first(),
+            Some(&Durability::Full),
+            "closing {closing}"
         );
         drop(w);
         if !closing {

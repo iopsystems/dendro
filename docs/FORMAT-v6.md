@@ -1718,20 +1718,18 @@ over the archive:
    `Index`, and `Closed` if the handle is closing. None of these records
    is synced when written: nothing opens the file before step 3, and a
    kill before the rename leaves only the file step 1 removes, so step
-   3's sync is the one that makes them durable.
+   3's sync is the one that makes them durable. A rebase with a deadline
+   also syncs the file, at the per-commit strength of §7, before each
+   check of the deadline after the first (below), so that the check
+   counts the time to write the copy to the device.
 
-   The segment order is for the file the writer goes on writing.
    Retention (`evict_before`) drops a segment once its `last_ts` is below
    the cutoff, and a record is dead once none of its contents is live
-   (§10.2). Segments
-   adjacent in `last_ts` leave retention at about the same time, so the
-   copy's records die in the order they were written, and at any time at
-   most the record whose segments straddle the cutoff is partly dead,
-   with segments that retention keeps for longer (a caller's later cutoff
-   for some streams) the exception. Written stream by stream, each record
-   would hold its streams' segments from the oldest in retention to the
-   newest and stay whole until its newest segment left, about one
-   retention window after the rebase.
+   (§10.2). Segments adjacent in `last_ts` leave retention at about the
+   same time, so the copy's records die in the order they were written,
+   and at any time at most the record whose segments straddle the cutoff
+   is partly dead, with segments that retention keeps for longer (a
+   caller's later cutoff for some streams) the exception.
 3. Copy the old file's mode bits (and owner, where permitted). Sync the file,
    rename it over `<path>`, sync the directory.
 4. Append `Superseded { fileid new_file_uuid }` to the old file and sync it.
@@ -1805,12 +1803,19 @@ rebase opens starts punching again and is refused again. Its decisions:
   `REBASE_WHILE_WRITING_BUDGET` (5 s, the same as `REBASE_AT_CLOSE_BUDGET`)
   before its first commit and before each commit that would take the blob
   bytes committed since the last check past 64 MiB, and stops once past
-  it, so the 4 MiB segment records do not make it check more often per
-  byte than records of 64 MiB would. The
-  index, full sync, rename and directory sync after the copy do not check
-  it, so the pause
-  is the copy's time, at most about 5 s, plus those steps, which have no
-  bound.
+  it. Before each check after the first it syncs the file at the
+  per-commit strength of §7 (step 2), so the check covers writing the
+  copy so far to the device. The commits after the last check, at most
+  about 64 MiB of blobs, are written to the page cache, and the index,
+  the full sync that writes them back, the rename and the directory sync
+  do not check the deadline. So the pause is at most about 5 s, plus
+  writing back those 64 MiB and the index, plus the rename and the
+  directory sync, which have no bound. On a device that writes 20 MB/s,
+  the write-back after the last check alone takes up to about 3.4 s
+  (computed). On macOS the per-commit sync is `F_BARRIERFSYNC`, which
+  leaves the drive's own cache to the full sync's `F_FULLFSYNC`, so the
+  full sync also waits for whatever of the earlier copy the drive still
+  caches; on Linux and Windows the two are the same call.
 - **A rebase at shutdown delays it.** A rebase that starts just before
   SIGTERM runs to its end before the writer takes the seals and the close
   queued behind it, which takes up to 5 s plus the steps after the copy
@@ -1823,7 +1828,9 @@ rebase opens starts punching again and is refused again. Its decisions:
   does not start a copy after every message. Each further skip in a row
   doubles the wait, up to `REBASE_WHILE_WRITING_MAX_RETRY` (1 h), and a
   rebase that runs resets it. An archive whose copy never finishes in 5 s
-  (a slow device) then costs a pause of about 5 s, and up to 256 MiB
+  (a slow device) then costs a pause of about 5 s plus the sync before
+  the check that abandons it (at most about 64 MiB written back), and up
+  to 256 MiB
   written to `<path>.dendro-rebase` and deleted, once an hour after the
   first hour. One whose directory sync fails after the rename is counted
   in `rebases`, as for any rebase, and the writer keeps writing the new
@@ -1869,9 +1876,11 @@ segments took 376 to 425 ms over four runs; 256 MiB of writes at the
 (computed). An archive under the limit on a slower device can still run
 out of budget, and then repeats the abandoned copy at each close. The
 copy checks the deadline before its first commit and then at least once
-per 64 MiB of blobs, before the commit that would pass it; the index,
-full sync, rename and directory sync after the copy and the close's own `Index`, `Closed` and full sync
-do not check it, so a close has no hard time bound.
+per 64 MiB of blobs, before the commit that would pass it, syncing the
+file before each check after the first; the commits after the last
+check, the index, full sync, rename and directory sync after the copy
+and the close's own `Index`, `Closed` and full sync do not check it, so a
+close has no hard time bound.
 
 Its copy
 writes, per source, the source, its streams, clock observations and

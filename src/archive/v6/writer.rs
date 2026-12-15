@@ -815,6 +815,16 @@ impl LogWriter {
         self.deadline = at;
     }
 
+    /// Write a rebase's unsynced copy back to the device before a check of
+    /// its deadline (§10.6), so the deadline measures bytes the device has
+    /// taken, not bytes in the page cache. `Durability::Commit`: the data
+    /// reaches the device, and the drive's cache is left to the full sync
+    /// before the rename. The copy stays unsynced for every other purpose.
+    pub(crate) fn write_back(&mut self) -> Result<()> {
+        let path = self.path.clone();
+        self.sync_log(Durability::Commit).map_err(io(&path, "sync"))
+    }
+
     /// Whether the archive is on a file (not in memory).
     pub(crate) fn on_file(&self) -> bool {
         matches!(self.media, Media::File(_))

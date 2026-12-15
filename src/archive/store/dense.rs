@@ -46,8 +46,8 @@ pub(super) enum Layout {
 
 /// Which commits of a rebase's copy check its deadline: the first, and
 /// each one that would take the blob bytes committed since the last check
-/// past [`BATCH_BYTES`]. A copy in commits of [`SEGMENT_BATCH_BYTES`] then
-/// checks about as often per byte as one in commits of [`BATCH_BYTES`].
+/// past [`BATCH_BYTES`]. Each check after the first first writes the copy
+/// back to the device ([`LogWriter::write_back`]).
 #[derive(Debug, Default)]
 struct DeadlineGate {
     /// Blob bytes committed since the last check; `None` before the first.
@@ -109,7 +109,14 @@ impl<'a> Batcher<'a> {
             return Ok(());
         }
         if self.deadline.is_some() {
+            let first = self.gate.unchecked.is_none();
             let check = self.gate.commit(self.bytes);
+            if check && !first {
+                // The copy is unsynced (`create_rebase`): write what it has
+                // committed back to the device, so the check below covers
+                // that write-back too.
+                self.w.write_back()?;
+            }
             self.w
                 .set_deadline(if check { self.deadline } else { None });
         }
