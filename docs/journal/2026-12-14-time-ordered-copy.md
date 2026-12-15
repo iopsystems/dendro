@@ -111,19 +111,19 @@ until its newest segment left, about one retention window after the
 rebase. In `last_ts` order the commits die in the order written, and at
 most the commit straddling the cutoff is partly dead.
 
-**The 5 s deadline is checked per 64 MiB, not per commit.** The rebase
-sets the deadline on the new file's writer, and the writer checks it
-before a commit. Checked before every commit, a copy in 4 MiB commits
-would check it 34 times instead of main's 3. `DeadlineGate` in
-`dense.rs` picks the commits that check it: the first, and any commit
-that would take the blob bytes committed since the last check past
-64 MiB (`BATCH_BYTES`). `Batcher::flush` clears the deadline on every
-other commit. So the 4 MiB segment commits do not make the copy check
-more often per byte than main's 64 MiB commits did. `copies.sh` counts the checks from each replay's records
-under that rule: 3 per copy in every build, the same as main. No replay
-below abandoned a rebase (`rebases_skipped` 0 in all seven). A copy past
-its deadline is still abandoned at the next check, at most 64 MiB later,
-as on main.
+**The 5 s deadline is checked per 64 MiB, not per commit.** The rebase sets
+the deadline on the new file's writer, and the writer checks it before a
+commit. Checked before every commit, a copy in 4 MiB commits would check it
+34 times instead of main's 3. `DeadlineGate` in `dense.rs` picks the
+commits that check it: the first, and any commit that would take the blob
+bytes committed since the last check past 64 MiB (`BATCH_BYTES`).
+`Batcher::flush` clears the deadline on every other commit. So the 4 MiB
+segment commits do not make the copy check more often per byte than main's
+64 MiB commits did. `copies.sh` counts the checks from each replay's
+records under that rule: 3 per copy in every build, the same as main. No
+replay below abandoned a rebase (`rebases_skipped` 0 in all seven). A copy
+past its deadline is still abandoned at the next check, at most 64 MiB
+later, as on main.
 
 The gating does not explain why the hindsight-rest entry's patch
 abandoned rebases. That patch checked before every commit, and two of its
@@ -339,13 +339,13 @@ segment bytes. Its split by provenance comes from `rest.sh`.
 
 In the carry run, `rest.sh`'s classes sum to 77,390,587, which is 275,203
 less than the rest above. That build's copy puts the live rows in a commit
-with segments (1,408,721 bytes on average, 1,133,518 of them segments).
-The carry build counts only records holding nothing but rows as records
-holding a live row, so the rest above includes that commit less its
-segments. `rest.sh` classes it as holding a live row. The class split
-above uses `rest.sh`'s numbers. The other three runs agree within 1 byte, from rounding of the means.
-The 8 and 16 MiB runs are in the batch-size table. Their full output is
-reproducible with the commands below.
+with segments (1,408,721 bytes on average, 1,133,518 of them segments). The
+carry build counts only records holding nothing but rows as records holding
+a live row, so the rest above includes that commit less its segments.
+`rest.sh` classes it as holding a live row. The class split above uses
+`rest.sh`'s numbers. The other three runs agree within 1 byte, from
+rounding of the means. The 8 and 16 MiB runs are in the batch-size table.
+Their full output is reproducible with the commands below.
 
 Against main, the 4 MiB build lowers mean allocated bytes by 71,912,363
 (27.6%) and the maximum by 139.4 MB. Appended bytes are unchanged within
@@ -371,10 +371,10 @@ Means over 15 samples, maximum in brackets.
 
 No rebase runs at 15 minutes, so the change should do nothing here, and it
 does nothing. Live bytes agree within 6 bytes. The allocated difference
-(0.6 MB) is inside the 2 MB run-to-run spread measured on this machine
-at 15 minutes by the hindsight-carry entry, which is not merged. No
-run-to-run spread was measured at 4 hours. The appended difference is one fewer `Index` in
-the run (743,480 bytes over a quarter hour of row time); the
+(0.6 MB) is inside the 2 MB run-to-run spread measured on this machine at
+15 minutes by the hindsight-carry entry, which is not merged. No run-to-run
+spread was measured at 4 hours. The appended difference is one fewer
+`Index` in the run (743,480 bytes over a quarter hour of row time); the
 hindsight-carry entry recorded the same two totals (581,228,192 and
 584,202,720 B/h) across four runs of one build.
 
@@ -402,14 +402,14 @@ combined run checked its deadline 3 times, as in the others.
 
 The carry change's copies are larger, as the hindsight-rest entry noted:
 its third commit was 9.3 MB where main's was 2.5 to 3.1 MB. The carry run
-here reproduces that. Its second and third copies in the measured half
-are 144.2 MB, with a third commit of 9,315,464 bytes, against 138.0 MB
-for main and for its own first copy in the half. The extra bytes are live
-rows. Just before those two copies, the carry build held 12.1 MB of live
-rows. Before every copy in main and the 4 MiB build, and every copy after
-the first in the combined run, the build held 5.07 to 5.37 MB. The live segments
-were the same, within 0.7 MB. The copy writes every live row, so a rebase
-that lands when more rows are unsealed writes a larger copy. I have not
+here reproduces that. Its second and third copies in the measured half are
+144.2 MB, with a third commit of 9,315,464 bytes, against 138.0 MB for main
+and for its own first copy in the half. The extra bytes are live rows. Just
+before those two copies, the carry build held 12.1 MB of live rows. Before
+every copy in main and the 4 MiB build, and every copy after the first in
+the combined run, the build held 5.07 to 5.37 MB. The live segments were
+the same, within 0.7 MB. The copy writes every live row, so a rebase that
+lands when more rows are unsealed writes a larger copy. I have not
 established why the carry build's rebases land at those points. The
 combined run's copies after its first (60.9 MB, before the measured half,
 when less was live) are all 137.8 to 138.0 MB, and do not show it.
@@ -417,12 +417,12 @@ when less was live) are all 137.8 to 138.0 MB, and do not show it.
 ## What this does not show
 
 - Every number is from one run per build on APFS, on a shared, loaded
-  machine. Effects much larger than the run-to-run spread (allocated
-  bytes vary by about 2 MB at 15 minutes, in the unmerged hindsight-carry
-  entry; no spread was measured at 4 hours) are the ones to rely on. The
-  1.5 MB difference between 4 and 8 MiB is inside the 15-minute spread. The ordering
-  4 < 8 < 16 of the copy's rest is not: rest is a count of live bytes, and
-  it does not vary between runs that append the same records.
+  machine. Effects much larger than the run-to-run spread (allocated bytes
+  vary by about 2 MB at 15 minutes, in the unmerged hindsight-carry entry;
+  no spread was measured at 4 hours) are the ones to rely on. The 1.5 MB
+  difference between 4 and 8 MiB is inside the 15-minute spread. The
+  ordering 4 < 8 < 16 of the copy's rest is not: rest is a count of live
+  bytes, and it does not vary between runs that append the same records.
 - The only timings are the local rebase timings above, from a loaded
   machine. Whether a rebased file's scattered segments slow a reader of
   one stream is not measured.

@@ -1806,16 +1806,18 @@ rebase opens starts punching again and is refused again. Its decisions:
   it. Before each check after the first it syncs the file at the
   per-commit strength of §7 (step 2), so the check covers writing the
   copy so far to the device. The commits after the last check, at most
-  about 64 MiB of blobs, are written to the page cache, and the index,
-  the full sync that writes them back, the rename and the directory sync
-  do not check the deadline. So the pause is at most about 5 s, plus
-  writing back those 64 MiB and the index, plus the rename and the
-  directory sync, which have no bound. On a device that writes 20 MB/s,
-  the write-back after the last check alone takes up to about 3.4 s
-  (computed). On macOS the per-commit sync is `F_BARRIERFSYNC`, which
-  leaves the drive's own cache to the full sync's `F_FULLFSYNC`, so the
-  full sync also waits for whatever of the earlier copy the drive still
-  caches; on Linux and Windows the two are the same call.
+  about 64 MiB of blobs, are read from the archive and written to the
+  page cache, and they, the index, the full sync that writes them back,
+  the rename and the directory sync do not check the deadline. So the
+  pause is at most about 5 s, plus reading those 64 MiB and writing them
+  back with the index, plus the rename and the directory sync, which have
+  no bound. On a device that reads and writes 20 MB/s, reading and
+  writing back the 64 MiB after the last check take up to about 3.4 s
+  each (computed). On macOS the per-commit sync is `F_BARRIERFSYNC`,
+  which does not flush the drive's cache, and the full sync is
+  `F_FULLFSYNC`, which does, so the full sync also waits for the drive to
+  flush its cache, which can hold part of the earlier copy; on Linux and
+  Windows the two are the same call.
 - **A rebase at shutdown delays it.** A rebase that starts just before
   SIGTERM runs to its end before the writer takes the seals and the close
   queued behind it, which takes up to 5 s plus the steps after the copy
@@ -1828,11 +1830,12 @@ rebase opens starts punching again and is refused again. Its decisions:
   does not start a copy after every message. Each further skip in a row
   doubles the wait, up to `REBASE_WHILE_WRITING_MAX_RETRY` (1 h), and a
   rebase that runs resets it. An archive whose copy never finishes in 5 s
-  (a slow device) then costs a pause of about 5 s plus the sync before
-  the check that abandons it (at most about 64 MiB written back), and up
-  to 256 MiB written to `<path>.dendro-rebase` and deleted, once an hour
-  after the first hour. One whose directory sync fails after the rename is counted
-  in `rebases`, as for any rebase, and the writer keeps writing the new
+  (a slow device) then costs a pause of about 5 s plus the commits since
+  the previous check and the sync before the check that abandons it (at
+  most about 64 MiB read and written back), and up to 256 MiB written to
+  `<path>.dendro-rebase` and deleted, once an hour after the first hour.
+  One whose directory sync fails after the rename is counted in
+  `rebases`, as for any rebase, and the writer keeps writing the new
   file.
 - **No interval after a rebase that ran.** The thresholds give the
   hysteresis: after a rebase the apparent size is about the live bytes, so

@@ -13,7 +13,8 @@ use crate::error::{Error, Result};
 /// its first commit and then at least once per 64 MiB of blobs, each
 /// later check after writing the copy back to the device (`dense::copy`);
 /// past it, the rebase is abandoned and the archive closed as it is. The
-/// index, sync, rename and directory sync after the copy do not check it.
+/// commits after the last check, and the index, sync, rename and directory
+/// sync after the copy, do not check it.
 pub(crate) const REBASE_AT_CLOSE_BUDGET: Duration = Duration::from_secs(5);
 
 /// §10.6: the most live bytes the rebase at close copies. A larger archive

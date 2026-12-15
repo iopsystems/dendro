@@ -145,11 +145,13 @@ prerelease, but does not publish to crates.io.
   after the first, the rebase writes the copy back to the device with one
   sync, so the check covers that write, and it syncs the new file fully
   once before renaming it over the archive, as before. Worked out from
-  the code and the replay's commit counts (not counted in a run), a
-  138 MB copy makes 3 syncs, where main makes 5. After the last check at
-  most about 64 MiB of the copy is written back with no deadline, so a
-  rebase's pause is at most about 5 s plus that write-back, the rename
-  and the directory sync. `snapshot_into`,
+  the code and the replay's commit counts (not counted in a run), the
+  replay's 138 MB copy makes 3 syncs, where the previous release makes 5.
+  After the last check at most about 64 MiB of the copy is read from the
+  archive and written back with no deadline, so a rebase's pause is at
+  most about 5 s plus reading and writing back those 64 MiB, the rename
+  and the directory sync. On macOS the final full sync (`F_FULLFSYNC`)
+  also waits for the drive to flush its cache. `snapshot_into`,
   `serialize` and v5 conversion keep each stream's segments together, so a
   converted rolling buffer takes the new layout at its first rebase. A
   reader makes the same number of reads of the same size either way.

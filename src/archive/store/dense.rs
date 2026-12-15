@@ -46,8 +46,8 @@ pub(super) enum Layout {
 
 /// Which commits of a rebase's copy check its deadline: the first, and
 /// each one that would take the blob bytes committed since the last check
-/// past [`BATCH_BYTES`]. Each check after the first first writes the copy
-/// back to the device ([`LogWriter::write_back`]).
+/// past [`BATCH_BYTES`]. Before each check after the first, the copy is
+/// written back to the device ([`LogWriter::write_back`]).
 #[derive(Debug, Default)]
 struct DeadlineGate {
     /// Blob bytes committed since the last check; `None` before the first.
