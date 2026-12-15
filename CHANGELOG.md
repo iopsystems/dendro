@@ -141,10 +141,15 @@ prerelease, but does not publish to crates.io.
   would pass another 64 MiB of copied blobs; it used to check before every
   commit, which with 64 MiB commits was about as often, and a copy past
   the deadline is still abandoned at the next check. The copy's commits
-  are no longer synced one by one: the rebase syncs the new file once
-  before renaming it over the archive, as it already did, so a copy in
-  4 MiB commits makes 1 sync where it would have made about 36, and main
-  made 5 in the replay. `snapshot_into`,
+  are no longer synced one by one. Before each check of the deadline
+  after the first, the rebase writes the copy back to the device with one
+  sync, so the check covers that write, and it syncs the new file fully
+  once before renaming it over the archive, as before. Worked out from
+  the code and the replay's commit counts (not counted in a run), a
+  138 MB copy makes 3 syncs, where main makes 5. After the last check at
+  most about 64 MiB of the copy is written back with no deadline, so a
+  rebase's pause is at most about 5 s plus that write-back, the rename
+  and the directory sync. `snapshot_into`,
   `serialize` and v5 conversion keep each stream's segments together, so a
   converted rolling buffer takes the new layout at its first rebase. A
   reader makes the same number of reads of the same size either way.

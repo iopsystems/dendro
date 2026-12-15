@@ -17,8 +17,9 @@ what v5 did. That entry measured a patch that orders the copy's segments
 by `last_ts` and commits them in batches of 4 MiB. This entry records the
 change built from it: the choice of batch size, the replays before and
 after, how each of the trade-offs that entry listed is handled, and the
-copy's commits left unsynced until the rename, which the owner decided
-after review.
+copy's commits left unsynced except for a write-back at each deadline
+check and the full sync before the rename, which the owner decided after
+review.
 
 ## The change
 
@@ -34,12 +35,15 @@ after review.
   order and the old 64 MiB commits.
 
 `LogWriter::create_rebase` creates the copy's writer with `durable` off,
-so its commits are written without a sync. `finish_rebase` writes the
-`Index` (and `Closed` when closing), turns `durable` on, and syncs the file
-once before the rename.
+so its commits are written without a sync. Before each check of the
+deadline after the first, `Batcher::flush` calls `LogWriter::write_back`,
+which syncs the file at `Durability::Commit`. `finish_rebase` writes the
+`Index` (and `Closed` when closing), turns `durable` on, and syncs the
+file at `Durability::Full` before the rename.
 
-FORMAT-v6 §10.6 step 2 states the new order and record size, and why, and
-that the copy's records are synced only at step 3. §11.2 defines the
+FORMAT-v6 §10.6 step 2 states the new order and record size, that the
+copy's records are made durable only at step 3, and the write-back
+before each deadline check. §11.2 defines the
 snapshot layout separately. §14 says conversion writes the snapshot
 layout.
 
@@ -101,6 +105,12 @@ interleaves the streams.
 converted rolling buffer therefore carries the old layout until its first
 rebase, and holds dead copy bytes in that window as main did.
 
+Written stream by stream, as on main, each copy commit held its streams'
+segments from the oldest in retention to the newest, and stayed whole
+until its newest segment left, about one retention window after the
+rebase. In `last_ts` order the commits die in the order written, and at
+most the commit straddling the cutoff is partly dead.
+
 **The 5 s deadline is checked per 64 MiB, not per commit.** The rebase
 sets the deadline on the new file's writer, and the writer checks it
 before a commit. Checked before every commit, a copy in 4 MiB commits
@@ -108,7 +118,8 @@ would check it 34 times instead of main's 3. `DeadlineGate` in
 `dense.rs` picks the commits that check it: the first, and any commit
 that would take the blob bytes committed since the last check past
 64 MiB (`BATCH_BYTES`). `Batcher::flush` clears the deadline on every
-other commit. `copies.sh` counts the checks from each replay's records
+other commit. So the 4 MiB segment commits do not make the copy check
+more often per byte than main's 64 MiB commits did. `copies.sh` counts the checks from each replay's records
 under that rule: 3 per copy in every build, the same as main. No replay
 below abandoned a rebase (`rebases_skipped` 0 in all seven). A copy past
 its deadline is still abandoned at the next check, at most 64 MiB later,
@@ -132,24 +143,80 @@ the check to false fails both, and forcing it to true fails the first.
 Every rebase test in the suite runs with a zero deadline, so before these
 tests neither mutation failed anything.
 
-**The copy's commits are synced once, before the rename.** Each copy
-commit used to be appended with a sync, as any commit is. With 34 commits
-that is 36 syncs per rebase in the replay (34 commits, the `Index`, and
-the full sync before the rename), against 5 on main (3 commits). A
+**The copy's commits are not synced one by one.** Each copy commit used
+to be appended with a sync, as any commit is. Worked out from the
+replay's commit counts (not counted in a run), that is 36 syncs of the
+new file per rebase with 4 MiB commits (34 commits, the `Index`, and the
+full sync before the rename), against 5 on main (3 commits, the `Index`
+and the full sync); a closing rebase adds one for `Closed` on both. A
 rebase's copy is not opened by anything before `finish_rebase` renames
 it: readers open the archive by path, and the temporary file
 `<path>.dendro-rebase` is only named by `create_rebase`, which removes a
 stale one, and by the rebase's own cleanup. A kill before the rename
 leaves that file and the old archive intact. So the full sync before the
-rename is enough, and the owner decided to drop the others. After this
-change a rebase makes 1 sync for the copy in any layout.
+rename is enough for durability, and the owner decided to drop the
+others.
 `a_rebase_syncs_its_copy_once_before_the_rename` (`src/archive/v6/tests.rs`)
 counts the sync calls through the fault hook: none during the copy's
 commits, exactly one between the start of `finish_rebase` and the rename,
 whether closing or not, and one per commit after the rename. Three
 mutations fail it: `durable: true` in `create_rebase`; no
 `self.durable = true` in `finish_rebase` (the commit after the rename is
-not synced); and no sync in `finish_rebase`.
+not synced); and no sync in `finish_rebase`. The test also asserts that
+the sync before the rename is `Durability::Full`; with `Durability::Commit`
+there it fails (`left: Some(Commit)`).
+
+**The copy is written back at each deadline check after the first.**
+With no sync until the rename, the deadline checks measured only writes
+to the page cache. A 256 MiB copy finished inside 5 s on any device, and
+the full sync then wrote it all back with no bound: about 13 s on a
+device that writes 20 MB/s, where main would have abandoned the copy
+near 5 s. So `Batcher::flush` now syncs the file before each check after
+the first (`LogWriter::write_back`). The first check needs none: only
+the header precedes it.
+
+The sync is `Durability::Commit`. On Linux that is `fdatasync` and on
+Windows `FlushFileBuffers`, the same call as `Full`. On macOS it is
+`F_BARRIERFSYNC`, which returns once the data is written to the device
+but does not flush the drive's cache, where `F_FULLFSYNC` does. The point
+of this sync is to make the deadline count the device's write time, and
+the write to the device is what `F_BARRIERFSYNC` waits for; the flush of
+the drive's cache is left to the one full sync before the rename. The
+write-back sync does not change `durable`, `unsynced` or the time of the
+last full sync, and a failed one fails the copy, which is then abandoned
+like any other failure before the rename.
+
+Worked out from the code (not counted in a run): a 138 MB copy like the
+replay's checks at 0, 67.0 and 132.0 MB, so it makes 2 write-back syncs
+and the full sync, 3 syncs of the new file against main's 5. A 256 MiB
+copy makes 3 write-backs and the full sync, 4.
+
+The bound this gives: the deadline covers the copy up to its last check,
+including writing it to the device. After the last check, at most about
+64 MiB of blobs, the `Index` (and `Closed`) go to the page cache and the
+full sync writes them back, with no deadline. That sync can still take
+long in two cases. On a slow device, 64 MiB at 20 MB/s is about 3.4 s
+(computed). On macOS, `F_FULLFSYNC` also waits for whatever the drive's
+cache still holds of the earlier copy, which `F_BARRIERFSYNC` left there;
+how much that is depends on the drive's cache, and I have not measured
+it. A copy abandoned at a check pauses the writer for about 5 s plus the
+write-back sync before that check, which writes at most about 64 MiB.
+
+`a_copy_that_writes_back_slowly_is_abandoned_at_its_deadline`
+(`src/archive/store/space.rs`) copies 68 MiB of segments with a 2 s
+deadline, through a fault hook that sleeps 2 s in each sync. The rebase
+is abandoned with exactly one sync made, a `Commit`; the archive keeps
+its `file_uuid` and no temporary file remains. With the delay off, the
+rebase runs and its syncs up to the first `Full` are `Commit, Full`. With
+the write-back removed from `Batcher::flush`, the copy finishes inside
+the deadline, the delayed full sync runs after the deadline is cleared,
+and the test fails at the `unwrap_err` of the first rebase.
+
+The deterministic I/O simulation did not cover a power loss during a
+rebase: its exhaustive power-loss workload was `[AddSource, Tick]`.
+`exhaustive_power_losses_across_a_rebase` (`src/archive/v6/sim/tests.rs`)
+adds `Rebase` after the tick and loses power at every call that changes a
+file.
 
 Nothing else relies on a copy commit being synced. The space accounting
 (`Space::on_commit`) and the punch after a commit do not look at
@@ -159,7 +226,9 @@ the copy (`index_at_close_only`). The deadline is checked before the
 append, so it is unaffected. The deterministic I/O simulation
 (`cargo test --features write,test-support sim`, 32 tests) passes. The
 TLA+ rebase model (`spec/tla/Rebase.tla`) already models the copy as
-synced once, at its final step, so it needs no change.
+synced once, at its final step, so it needs no change: the write-back
+syncs make nothing durable that the model tracks, since a crash before
+the rename discards the copy either way.
 
 Timing, as local evidence on a loaded machine (load average about 40,
 APFS), not as a threshold: a scratch test (not committed) built 16
@@ -267,7 +336,7 @@ with segments (1,408,721 bytes on average, 1,133,518 of them segments).
 The carry build counts only records holding nothing but rows as records
 holding a live row, so the rest above includes that commit less its
 segments. `rest.sh` classes it as holding a live row. The class split
-above uses `rest.sh`'s numbers. The other three runs agree to the byte.
+above uses `rest.sh`'s numbers. The other three runs agree within 1 byte, from rounding of the means.
 The 8 and 16 MiB runs are in the batch-size table. Their full output is
 reproducible with the commands below.
 
@@ -295,8 +364,9 @@ Means over 15 samples, maximum in brackets.
 
 No rebase runs at 15 minutes, so the change should do nothing here, and it
 does nothing. Live bytes agree within 6 bytes. The allocated difference
-(0.6 MB) is inside the 2 MB run-to-run spread the hindsight-carry entry
-measured on this machine. The appended difference is one fewer `Index` in
+(0.6 MB) is inside the 2 MB run-to-run spread measured on this machine
+at 15 minutes by the hindsight-carry entry, which is not merged. No
+run-to-run spread was measured at 4 hours. The appended difference is one fewer `Index` in
 the run (743,480 bytes over a quarter hour of row time); the
 hindsight-carry entry recorded the same two totals (581,228,192 and
 584,202,720 B/h) across four runs of one build.
@@ -341,16 +411,20 @@ when less was live) are all 137.8 to 138.0 MB, and do not show it.
 
 - Every number is from one run per build on APFS, on a shared, loaded
   machine. Effects much larger than the run-to-run spread (allocated
-  bytes vary by about 2 MB at 15 minutes) are the ones to rely on. The
-  1.5 MB difference between 4 and 8 MiB is inside that spread. The ordering
+  bytes vary by about 2 MB at 15 minutes, in the unmerged hindsight-carry
+  entry; no spread was measured at 4 hours) are the ones to rely on. The
+  1.5 MB difference between 4 and 8 MiB is inside the 15-minute spread. The ordering
   4 < 8 < 16 of the copy's rest is not: rest is a count of live bytes, and
   it does not vary between runs that append the same records.
 - The only timings are the local rebase timings above, from a loaded
   machine. Whether a rebased file's scattered segments slow a reader of
   one stream is not measured.
-- The replays ran with the copy's commits synced. The unsynced copy was
-  not replayed, so the claim that it abandons no more rebases than main
-  rests on reading the code and on the local timings, not on a replay.
+- The replays ran with the copy's commits synced. The copy with the
+  write-back at each check was not replayed. It writes the same records,
+  so the byte counts stand. Whether it abandons more or fewer rebases
+  than main under load was not measured; from the code, its checks fall
+  at the same points of the copy as main's and each one follows a
+  write-back of the copy so far, as main's followed a synced commit.
 - The replay seals every stream every 300 ticks. The bound on the copy's
   rest (one commit straddling the cutoff, plus commits held by streams on
   a later cutoff, here `/occupants`) does not depend on the seal rates,
