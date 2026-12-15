@@ -1715,7 +1715,10 @@ over the archive:
    of their own, each with at most 4 MiB of segment bytes, or one segment
    when a segment is larger. The records before and after them have bodies
    of at most 64 MiB, or one blob when a blob is larger. Then an
-   `Index`, and `Closed` if the handle is closing.
+   `Index`, and `Closed` if the handle is closing. None of these records
+   is synced when written: nothing opens the file before step 3, and a
+   kill before the rename leaves only the file step 1 removes, so step
+   3's sync is the one that makes them durable.
 
    The segment order is for the file the writer goes on writing.
    Retention (`evict_before`) drops a segment once its `last_ts` is below
@@ -1728,9 +1731,7 @@ over the archive:
    for some streams) the exception. Written stream by stream, each record
    would hold its streams' segments from the oldest in retention to the
    newest and stay whole until its newest segment left, about one
-   retention window after the rebase: in a replay of a rolling buffer at
-   4-hour retention, about 70 MB of the copy's records were live for no
-   live content, against about 3 MB in this order.
+   retention window after the rebase.
 3. Copy the old file's mode bits (and owner, where permitted). Sync the file,
    rename it over `<path>`, sync the directory.
 4. Append `Superseded { fileid new_file_uuid }` to the old file and sync it.
@@ -1804,8 +1805,8 @@ rebase opens starts punching again and is refused again. Its decisions:
   `REBASE_WHILE_WRITING_BUDGET` (5 s, the same as `REBASE_AT_CLOSE_BUDGET`)
   before its first commit and before each commit that would take the blob
   bytes committed since the last check past 64 MiB, and stops once past
-  it. The 4 MiB segment records do not make it check more often than
-  records of 64 MiB would, so the copy is not abandoned sooner. The
+  it, so the 4 MiB segment records do not make it check more often per
+  byte than records of 64 MiB would. The
   index, full sync, rename and directory sync after the copy do not check
   it, so the pause
   is the copy's time, at most about 5 s, plus those steps, which have no
@@ -1875,8 +1876,9 @@ do not check it, so a close has no hard time bound.
 Its copy
 writes, per source, the source, its streams, clock observations and
 bounds, live rows and caller rows; then every source's segments; and
-documents last: the layout `snapshot_into` writes (§11.2), except for the
-order and size of the segment records. The order of
+documents last: the layout `snapshot_into` writes (§11.2), except that
+the segments are in records of their own, in order of `last_ts`, of at
+most 4 MiB each. The order of
 step 2 is not needed for a correct archive. It resolves `<path>`'s
 symlinks first, so the temporary file sits beside the archive and the
 rename replaces the archive, not the link. It refuses to rebase, leaving
@@ -1968,9 +1970,11 @@ writes the holes as zeros (§10.5).
 `Archive::snapshot_into(dest)` writes the archive's content as of the
 reader's current view to `dest`, in the snapshot layout, under a temporary
 name, and renames it without replacing (§9). The snapshot layout is §10.6
-step 2's with each stream's segments together, in `seq` order, streams in
-order of source and stream id, and every record's body at most 64 MiB (or
-one larger blob), segment records included. It runs beside the writer
+step 2's with two differences: each stream's segments are together, in
+`seq` order, streams in order of source and stream id; and segments do
+not have records of their own, so one record can hold the last rows or
+caller rows, segments and the first documents, every record's body at
+most 64 MiB (or one larger blob). It runs beside the writer
 without pausing it. If a blob it needs is punched under it (§12.3), it
 refreshes its view and starts again, at most three times, then fails with
 `Error::Evicted`. It copies live rows before segments, for the reason in
