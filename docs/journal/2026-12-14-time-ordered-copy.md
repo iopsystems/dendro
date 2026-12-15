@@ -193,14 +193,15 @@ copy makes 3 write-backs and the full sync, 4.
 
 The bound this gives: the deadline covers the copy up to its last check,
 including writing it to the device. After the last check, at most about
-64 MiB of blobs, the `Index` (and `Closed`) go to the page cache and the
-full sync writes them back, with no deadline. That sync can still take
-long in two cases. On a slow device, 64 MiB at 20 MB/s is about 3.4 s
-(computed). On macOS, `F_FULLFSYNC` also waits for whatever the drive's
-cache still holds of the earlier copy, which `F_BARRIERFSYNC` left there;
-how much that is depends on the drive's cache, and I have not measured
-it. A copy abandoned at a check pauses the writer for about 5 s plus the
-write-back sync before that check, which writes at most about 64 MiB.
+64 MiB of blobs are read from the archive and written to the page cache
+with the `Index` (and `Closed`), and the full sync writes them back, with
+no deadline. On a slow device, reading and writing back 64 MiB at
+20 MB/s take about 3.4 s each (computed). On macOS, `F_FULLFSYNC` also
+waits for the drive to flush its cache, which can hold part of the
+earlier copy; I have not measured how much that adds. A copy abandoned
+at a check pauses the writer for about 5 s plus the commits since the
+previous check and the write-back sync before that check, at most about
+64 MiB read and written back.
 
 `a_copy_that_writes_back_slowly_is_abandoned_at_its_deadline`
 (`src/archive/store/space.rs`) copies 68 MiB of segments with a 2 s

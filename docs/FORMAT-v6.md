@@ -1820,8 +1820,9 @@ rebase opens starts punching again and is refused again. Its decisions:
   Windows the two are the same call.
 - **A rebase at shutdown delays it.** A rebase that starts just before
   SIGTERM runs to its end before the writer takes the seals and the close
-  queued behind it, which takes up to 5 s plus the steps after the copy
-  out of the "order of ten seconds" that `SealPolicy` plans for.
+  queued behind it, which takes up to 5 s plus the commits after the
+  last check and the steps after the copy out of the "order of ten
+  seconds" that `SealPolicy` plans for.
 - **A skipped rebase waits, longer each time.** One that fails before its
   rename, or runs past its deadline, is counted in `rebases_skipped` with a
   reason starting "while writing (apparent)" or "while writing
