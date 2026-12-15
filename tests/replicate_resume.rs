@@ -440,6 +440,171 @@ fn eviction_past_the_copys_newest_is_reported_and_the_copy_keeps_its_rows() {
     origin.close();
 }
 
+/// Reconnect after losing a connection between segment frames and evicting
+/// the segment the copy last received. The live poll path is covered by
+/// `eviction_between_live_polls_reports_missing_rows`.
+///
+/// The copy keeps that segment. Segments retention removed before delivery
+/// are reported as unavailable, including when retention emptied the stream.
+#[test]
+fn eviction_between_segment_frames_resumes_and_reports_missing_rows() {
+    for cutoff in [4, 7, 10] {
+        let dir = tempfile::tempdir().unwrap();
+        let (o, c) = (dir.path().join("o"), dir.path().join("c"));
+        let mut origin = Origin::create(&o);
+        for first in [1, 4, 7] {
+            origin.rows("s", first..=first + 2);
+            origin.seal(&["s"]);
+        }
+
+        let (mut sub, request) = resume_copy(&c);
+        let (_, mut frames) =
+            ArchivePublisher::resuming(&Archive::open(&o).unwrap(), &request).unwrap();
+        assert_eq!(count(&frames, |f| matches!(f, Frame::Segment { .. })), 3);
+        let first_segment = frames
+            .iter()
+            .position(|f| matches!(f, Frame::Segment { meta, .. } if meta.last_ts == 3))
+            .unwrap();
+        let undelivered = frames.split_off(first_segment + 1);
+        assert!(matches!(
+            &undelivered[0],
+            Frame::Segment { meta, .. } if meta.first_ts == 4
+        ));
+        assert_eq!(pump(frames, &mut sub).segments, 1);
+        assert_eq!(readable(&c)["s"], vec![1, 2, 3]);
+
+        // Retention commits after the first segment was received, before
+        // the next frame is delivered. Discard the old connection's frames.
+        let evicted = origin.w.evict_before(cutoff).unwrap();
+        assert_eq!(evicted.segments, (cutoff / 3) as usize);
+        origin.w.sync().unwrap();
+        assert_eq!(
+            Archive::open(&o)
+                .unwrap()
+                .read_segment_meta(origin.w.source_id(), "s")
+                .unwrap()
+                .len(),
+            3 - evicted.segments
+        );
+        drop(undelivered);
+        drop(sub);
+
+        let (mut sub, request) = resume_copy(&c);
+        let stream = &request.sources[0].streams[0];
+        assert_eq!(stream.newest, 3);
+        assert_eq!(stream.spans, vec![(1, 3)]);
+        let (mut publisher, frames) =
+            ArchivePublisher::resuming(&Archive::open(&o).unwrap(), &request).unwrap();
+        let expected_unavailable = if cutoff == 4 {
+            Vec::new()
+        } else {
+            vec![("s".to_string(), 3, cutoff)]
+        };
+        assert_eq!(unavailable(&frames), expected_unavailable);
+        assert_eq!(count(&frames, is_sync), 0);
+        assert_eq!(count(&frames, is_segment_after), 3 - evicted.segments);
+        let applied = pump(frames, &mut sub);
+        assert_eq!(applied.unavailable, expected_unavailable.len());
+        assert_eq!(applied.rows_replaced, 0);
+        assert!(!applied.gap, "retention is reported through unavailable");
+
+        // The resumed connection also continues receiving new live rows.
+        origin.rows("s", [10]);
+        let frames = publisher.next(&Archive::open(&o).unwrap()).unwrap();
+        assert_eq!(shipped_rows(&frames, "s"), vec![10]);
+        assert_eq!(pump(frames, &mut sub).rows, 1);
+        sub.finish().unwrap();
+        let expected: Vec<i64> = (1..=3).chain(cutoff..=10).collect();
+        assert_eq!(readable(&c)["s"], expected, "cutoff {cutoff}");
+        origin.close();
+    }
+}
+
+/// Retention between polls can remove every segment before the next live
+/// poll, with or without a new live row making the stream visible again.
+/// Report each missing range before shipping later rows.
+#[test]
+fn eviction_between_live_polls_reports_missing_rows() {
+    for new_row_before_poll in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (o, c) = (dir.path().join("o"), dir.path().join("c"));
+        let mut origin = Origin::create(&o);
+        origin.rows("s", 1..=3);
+        origin.seal(&["s"]);
+        let mut link = connect(&o, &c);
+        assert_eq!(link.opened.segments, 1);
+        assert_eq!(readable(&c)["s"], vec![1, 2, 3]);
+
+        // Neither segment reaches the copy before retention removes it,
+        // along with the segment the copy last received.
+        for first in [4, 7] {
+            origin.rows("s", first..=first + 2);
+            origin.seal(&["s"]);
+        }
+        assert_eq!(origin.w.evict_before(10).unwrap().segments, 3);
+        origin.w.sync().unwrap();
+        if new_row_before_poll {
+            origin.rows("s", [10]);
+        }
+
+        let (applied, frames) = link.poll(&o);
+        assert_eq!(unavailable(&frames), vec![("s".to_string(), 3, 10)]);
+        assert_eq!(applied.unavailable, 1);
+        assert!(!applied.gap, "retention is reported through unavailable");
+        assert_eq!(applied.rows_replaced, 0);
+        assert_eq!(count(&frames, is_sync), 0);
+        assert_eq!(count(&frames, is_segment_after), 0);
+        if new_row_before_poll {
+            let gap = frames
+                .iter()
+                .position(|f| matches!(f, Frame::Unavailable { .. }))
+                .unwrap();
+            let rows = frames
+                .iter()
+                .position(|f| matches!(f, Frame::Rows { rows, .. } if !rows.is_empty()))
+                .unwrap();
+            assert!(gap < rows, "report the gap before rows beyond it");
+            assert_eq!(shipped_rows(&frames, "s"), vec![10]);
+        } else {
+            assert_eq!(applied.rows, 0);
+            assert_eq!(readable(&c)["s"], vec![1, 2, 3]);
+        }
+        let (applied, frames) = link.poll(&o);
+        assert_eq!(applied.unavailable, 0, "do not repeat a reported range");
+        assert!(unavailable(&frames).is_empty());
+        let next_row = if new_row_before_poll { 10 } else { 20 };
+        if !new_row_before_poll {
+            origin.rows("s", [next_row]);
+            let (applied, frames) = link.poll(&o);
+            // Conservatively report a second range: the publisher cannot
+            // distinguish sparse timestamps from a segment sealed and
+            // evicted between polls. The seal path reports the same way.
+            assert_eq!(unavailable(&frames), vec![("s".to_string(), 9, 20)]);
+            assert_eq!(applied.unavailable, 1);
+            assert_eq!(shipped_rows(&frames, "s"), vec![next_row]);
+        }
+        // A later seal must still resume from the copy's held segment and
+        // live rows after the publisher advanced through the reported gap.
+        origin.rows("s", next_row + 1..=next_row + 2);
+        origin.seal(&["s"]);
+        let (applied, _) = link.poll(&o);
+        assert_eq!(applied.unavailable, 0);
+        assert_eq!(applied.segments, 1);
+        link.close();
+        assert_eq!(
+            readable(&c)["s"],
+            vec![1, 2, 3, next_row, next_row + 1, next_row + 2]
+        );
+
+        // Once later rows are held, a reconnect cannot discover the old gap.
+        // The live poll must have reported it when it first crossed it.
+        let link = connect(&o, &c);
+        assert_eq!(link.opened.unavailable, 0);
+        link.close();
+        origin.close();
+    }
+}
+
 /// A stream the origin evicted to nothing is not refused.
 #[test]
 fn a_stream_evicted_to_nothing_is_not_refused() {
