@@ -6,7 +6,7 @@ updated: 2026-12-14
 
 # A rebase's copy in order of `last_ts`, in commits of 4 MiB
 
-The hindsight-rest entry (`2026-12-14-hindsight-rest.md`, which decomposes the
+The [hindsight-rest entry](2026-12-14-hindsight-rest.md) (which decomposes the
 live bytes at 4-hour retention that are neither rows nor segments) found
 that a rebase's copy (§10.6 step 2, `dense::copy`) wrote each stream's
 segments together in commits of up to 64 MiB. Each such commit stays
@@ -16,7 +16,9 @@ about 70 MB of live bytes for no live content, and v6 allocated 1.39x
 what v5 did. That entry measured a patch that orders the copy's segments
 by `last_ts` and commits them in batches of 4 MiB. This entry records the
 change built from it: the choice of batch size, the replays before and
-after, and how each of the trade-offs that entry listed is handled.
+after, how each of the trade-offs that entry listed is handled, and the
+copy's commits left unsynced until the rename, which the owner decided
+after review.
 
 ## The change
 
@@ -31,9 +33,15 @@ after, and how each of the trade-offs that entry listed is handled.
 - `Layout::Streams`, used by `snapshot_into` and `serialize`: the old
   order and the old 64 MiB commits.
 
-FORMAT-v6 §10.6 step 2 states the new order and record size, and why. §11.2
-defines the snapshot layout separately. §14 says conversion writes the
-snapshot layout.
+`LogWriter::create_rebase` creates the copy's writer with `durable` off,
+so its commits are written without a sync. `finish_rebase` writes the
+`Index` (and `Closed` when closing), turns `durable` on, and syncs the file
+once before the rename.
+
+FORMAT-v6 §10.6 step 2 states the new order and record size, and why, and
+that the copy's records are synced only at step 3. §11.2 defines the
+snapshot layout separately. §14 says conversion writes the snapshot
+layout.
 
 ## Batch size
 
@@ -47,13 +55,16 @@ Three candidates were replayed at 4-hour retention against main: 4, 8 and
 | 8 MiB | 190,383,360 | 5,974,857 [9,584,400] | 4,601,210 | 18 | 3 |
 | 16 MiB | 194,055,936 | 10,058,687 [17,728,420] | 8,663,432 | 10 | 3 |
 
-The rest left in the copy's commits roughly doubles with each doubling of
-the batch past 4 MiB. Allocated bytes rise by 1.5 MB at 8 MiB and by
-5.2 MB at 16 MiB. A larger batch saves no deadline checks, because the
-copy checks its deadline per 64 MiB of blobs, not per commit (see below).
-It also saves no appended bytes: the copy's appended bytes are 34.76 MB/h
-in all three. The only thing a smaller batch adds is records: 34 commits
-per copy instead of 10, each with a record header. I chose 4 MiB.
+The rest left in the copy's commits rises 1.49x from 4 to 8 MiB and 1.88x
+from 8 to 16 MiB. Allocated bytes are 1.5 MB higher at 8 MiB, which is
+inside the run-to-run spread (see "What this does not show"), and 5.2 MB
+higher at 16 MiB, which is above it. A larger batch saves no deadline
+checks, because the copy checks its deadline per 64 MiB of blobs, not per
+commit (see below), and no syncs, because the copy's commits are not
+synced (see below). It also saves no appended bytes: the copy's appended
+bytes are 34.76 MB/h in all three. The only thing a smaller batch adds is
+records: 34 commits per copy instead of 10, each with a record header. I
+chose 4 MiB.
 
 The copy's first commit holds only the live rows and caller rows. In this
 replay it is the largest of the copy's commits, 6.0 to 6.3 MB. It is below
@@ -91,18 +102,77 @@ converted rolling buffer therefore carries the old layout until its first
 rebase, and holds dead copy bytes in that window as main did.
 
 **The 5 s deadline is checked per 64 MiB, not per commit.** The rebase
-used to set the deadline once on the new file's writer, and the writer
-checks it before every commit. With 4 MiB commits that would be about 35
-checks per copy instead of 3. The hindsight-rest entry's first patched run
-abandoned one rebase under load, and more checks give a slow copy more
-points at which to be abandoned. `Batcher::flush` therefore sets the
-deadline only on the first commit, and on any commit that would take the
-blob bytes committed since the last check past 64 MiB (`BATCH_BYTES`). On
-every other commit it clears the deadline. `copies.sh` counts the checks
-from each replay's records under that rule: 3 per copy in every build,
-the same as main. No replay below abandoned a rebase (`rebases_skipped`
-0 in all seven). A copy past its deadline is still abandoned at the next
-check, at most 64 MiB later, as before.
+sets the deadline on the new file's writer, and the writer checks it
+before a commit. Checked before every commit, a copy in 4 MiB commits
+would check it 34 times instead of main's 3. `DeadlineGate` in
+`dense.rs` picks the commits that check it: the first, and any commit
+that would take the blob bytes committed since the last check past
+64 MiB (`BATCH_BYTES`). `Batcher::flush` clears the deadline on every
+other commit. `copies.sh` counts the checks from each replay's records
+under that rule: 3 per copy in every build, the same as main. No replay
+below abandoned a rebase (`rebases_skipped` 0 in all seven). A copy past
+its deadline is still abandoned at the next check, at most 64 MiB later,
+as on main.
+
+The gating does not explain why the hindsight-rest entry's patch
+abandoned rebases. That patch checked before every commit, and two of its
+four runs at 4 hours abandoned a rebase, against none of six runs of
+main on the same machine. Under this rule the checks of a 138.1 MB copy
+land at 0, 67.0 and 132.0 MB, and the first abandoned run had written
+111.7 MB, so the check at 132.0 MB would have abandoned it too if it was
+still past the deadline. The likelier cause is that each of the patch's
+34 commits was synced (next paragraph). I kept the gating for a different
+reason: it keeps the deadline's tolerance where main has it, about
+64 MiB of copy past the deadline, so this change does not also change
+which slow copies are abandoned. Checking every commit would enforce the
+5 s more tightly; that is a separate decision about the deadline.
+`a_copy_in_small_commits_checks_its_deadline_once_per_64_mib` and
+`a_commit_over_64_mib_always_checks_the_deadline` test the rule; forcing
+the check to false fails both, and forcing it to true fails the first.
+Every rebase test in the suite runs with a zero deadline, so before these
+tests neither mutation failed anything.
+
+**The copy's commits are synced once, before the rename.** Each copy
+commit used to be appended with a sync, as any commit is. With 34 commits
+that is 36 syncs per rebase in the replay (34 commits, the `Index`, and
+the full sync before the rename), against 5 on main (3 commits). A
+rebase's copy is not opened by anything before `finish_rebase` renames
+it: readers open the archive by path, and the temporary file
+`<path>.dendro-rebase` is only named by `create_rebase`, which removes a
+stale one, and by the rebase's own cleanup. A kill before the rename
+leaves that file and the old archive intact. So the full sync before the
+rename is enough, and the owner decided to drop the others. After this
+change a rebase makes 1 sync for the copy in any layout.
+`a_rebase_syncs_its_copy_once_before_the_rename` (`src/archive/v6/tests.rs`)
+counts the sync calls through the fault hook: none during the copy's
+commits, exactly one between the start of `finish_rebase` and the rename,
+whether closing or not, and one per commit after the rename. Three
+mutations fail it: `durable: true` in `create_rebase`; no
+`self.durable = true` in `finish_rebase` (the commit after the rename is
+not synced); and no sync in `finish_rebase`.
+
+Nothing else relies on a copy commit being synced. The space accounting
+(`Space::on_commit`) and the punch after a commit do not look at
+`durable`, and a punch in the temporary file needs no ordering against a
+crash, since the file is discarded. `extends_ahead` is already off for
+the copy (`index_at_close_only`). The deadline is checked before the
+append, so it is unaffected. The deterministic I/O simulation
+(`cargo test --features write,test-support sim`, 32 tests) passes. The
+TLA+ rebase model (`spec/tla/Rebase.tla`) already models the copy as
+synced once, at its final step, so it needs no change.
+
+Timing, as local evidence on a loaded machine (load average about 40,
+APFS), not as a threshold: a scratch test (not committed) built 16
+streams of 128 segments of 64 KiB (128 MiB) and timed `db.rebase()` in a
+release build, runs interleaved. The medians were 72 ms with the copy
+unsynced (8 runs, 63 to 201 ms), 97 ms with 4 MiB commits each synced
+(8 runs, 89 to 156 ms), and 99 ms with 64 MiB commits each synced (4 runs,
+92 to 123 ms). The review of the previous version measured about 350 ms
+against about 170 ms for 4 MiB and 64 MiB synced commits on its own
+128 MiB build. The replays below ran before this change. It changes no
+byte the copy writes (the records and their order are the same; only the
+sync calls go), so their byte counts stand; I did not replay it to count
+abandoned rebases.
 
 ## Test
 
@@ -111,15 +181,21 @@ builds 16 streams of 48 segments of 64 KiB each (48 MiB), with each
 stream's segments offset in time against the others'. It rebases, then
 steps the eviction cutoff through the whole range. At every cutoff it
 asserts that the live bytes not in live segments stay within 4 MiB (one
-copy commit) plus 1 MiB for the header, index and metadata.
+copy commit) plus 256 KiB for the header, index and metadata records. Those
+records measure 44,784 bytes once every segment is dropped, and the
+largest rest over the cutoffs is 4,031,472 bytes.
 
 Mutations, each run against the test alone:
 
 | Mutation | Result |
 | --- | --- |
-| the rebase calls `dense::copy` with `Layout::Streams` (main's layout) | fails at cutoff 800: 5,341,896 bytes over the 5,242,880 bound |
-| `SEGMENT_BATCH_BYTES` = 64 MiB | fails at cutoff 800: 5,341,488 |
-| `SEGMENT_BATCH_BYTES` = 8 MiB | fails at cutoff 800: 5,341,808 |
+| the rebase calls `dense::copy` with `Layout::Streams` (main's layout) | fails at cutoff 680: 4,555,464 bytes over the 4,456,448 bound |
+| `SEGMENT_BATCH_BYTES` = 64 MiB | fails at cutoff 680: 4,555,056 |
+| `SEGMENT_BATCH_BYTES` = 8 MiB | fails at cutoff 680: 4,555,376 |
+| `SEGMENT_BATCH_BYTES` = 5 MiB | fails at cutoff 680: 4,555,632 |
+
+An earlier bound of 4 MiB plus 1 MiB let a 5 MiB batch pass (largest
+rest 5,079,920).
 
 The test stops at the first cutoff over the bound. With stream order the
 rest would go on growing toward the 48 MiB copied.
@@ -269,9 +345,12 @@ when less was live) are all 137.8 to 138.0 MB, and do not show it.
   1.5 MB difference between 4 and 8 MiB is inside that spread. The ordering
   4 < 8 < 16 of the copy's rest is not: rest is a count of live bytes, and
   it does not vary between runs that append the same records.
-- No timings. Whether a 4 MiB copy commit costs more wall time per byte
-  than a 64 MiB one, and whether a rebased file's scattered segments
-  slow a reader of one stream, are not measured.
+- The only timings are the local rebase timings above, from a loaded
+  machine. Whether a rebased file's scattered segments slow a reader of
+  one stream is not measured.
+- The replays ran with the copy's commits synced. The unsynced copy was
+  not replayed, so the claim that it abandons no more rebases than main
+  rests on reading the code and on the local timings, not on a replay.
 - The replay seals every stream every 300 ticks. The bound on the copy's
   rest (one commit straddling the cutoff, plus commits held by streams on
   a later cutoff, here `/occupants`) does not depend on the seal rates,

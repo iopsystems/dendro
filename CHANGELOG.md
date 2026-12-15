@@ -136,8 +136,15 @@ prerelease, but does not publish to crates.io.
   from 260.8 MB to 188.9 MB (27.6%) and the maximum from 337.0 MB to
   197.7 MB. Bytes appended and the number of rebases are unchanged; 0.8.3
   (version 5) allocates 188.3 MB on the same replay. At 15-minute
-  retention, where no rebase runs, nothing changes. The copy still checks
-  its 5 s deadline about once per 64 MiB, not per commit. `snapshot_into`,
+  retention, where no rebase runs, nothing changes. The copy checks its
+  5 s deadline before its first commit and then before each commit that
+  would pass another 64 MiB of copied blobs; it used to check before every
+  commit, which with 64 MiB commits was about as often, and a copy past
+  the deadline is still abandoned at the next check. The copy's commits
+  are no longer synced one by one: the rebase syncs the new file once
+  before renaming it over the archive, as it already did, so a copy in
+  4 MiB commits makes 1 sync where it would have made about 36, and main
+  made 5 in the replay. `snapshot_into`,
   `serialize` and v5 conversion keep each stream's segments together, so a
   converted rolling buffer takes the new layout at its first rebase. A
   reader makes the same number of reads of the same size either way.
