@@ -1,7 +1,11 @@
 # run.sh with each lookback on its own fresh filesystem, as PLAN gives
 # (RUN_S of recording, then dumps and at most QUERY_S of queries), from the
 # binaries build.toml made (copied to the context as {BINS}) and the source
-# tarball {SRC}.
+# tarball {SRC}. AGENT_PORT is where the harness's agent listens (run.sh's
+# H_AGENT_PORT; 4241 replaces the host's own agent, as the first two runs
+# did). memprobe.sh samples memory, tmpfs files and their writers every
+# PROBE_IV seconds into probe.log, with its crit=mem, crit=openfd and /tmp
+# crit=tmpfs lines also on stdout.
 name = "dendro-hindsight-v5-v6-set{SET}"
 
 [params]
@@ -11,6 +15,8 @@ SRC = "dendro-src.tgz"
 BINS = "h-bins.tgz"
 RUN_S = "57600"
 QUERY_S = "2700"
+AGENT_PORT = "4251"
+PROBE_IV = "60"
 
 [[jobs]]
 name = "run"
@@ -42,10 +48,15 @@ for i in 1 2 3 4 5 6; do command -v mkfs.xfs >/dev/null && command -v curl >/dev
 [ -x /usr/bin/time ] || { echo NO /usr/bin/time; exit 0; }
 cat /tmp/job/bin/COMMITS | tee /tmp/job/out/commit.txt
 H=/tmp/job/src/docs/journal/2026-12-11-hindsight-v5-v6
-H_PLAN="{PLAN}" H_RUN_S={RUN_S} H_QUERY_S={QUERY_S} bash $H/run.sh {SET} /tmp/job/bin /tmp/job/out > /tmp/job/out/run.log 2>&1 &
+bash $H/memprobe.sh {PROBE_IV} /tmp/job/probe.stop 4241 {AGENT_PORT} > /tmp/job/out/probe.log 2>&1 &
+PROBE=$!
+tail -n +1 -f /tmp/job/out/probe.log --pid=$PROBE | grep --line-buffered -E '^RESULT crit=(mem|openfd|probe0|shmrss)|^RESULT crit=tmpfs .*mnt=/tmp ' &
+H_PLAN="{PLAN}" H_RUN_S={RUN_S} H_QUERY_S={QUERY_S} H_AGENT_PORT={AGENT_PORT} bash $H/run.sh {SET} /tmp/job/bin /tmp/job/out > /tmp/job/out/run.log 2>&1 &
 RUN=$!
-tail -n +1 -f /tmp/job/out/run.log --pid=$RUN | grep --line-buffered -E '^(RESULT crit=(image|nospace|fs|host|t0|start|early_exit|space|df|live_cost|dump|dumpspace|oom|qfail|qskip|time)|[0-9]{4}-|MOUNT|AGENT|IMAGE)'
+tail -n +1 -f /tmp/job/out/run.log --pid=$RUN | grep --line-buffered -E '^(RESULT crit=(sysagent|image|nospace|fs|host|t0|start|early_exit|space|df|live_cost|dump|dumpspace|oom|qfail|qskip|time)|[0-9]{4}-|MOUNT|AGENT|IMAGE)'
 wait $RUN
+touch /tmp/job/probe.stop
+wait $PROBE
 grep -q "Z done$" /tmp/job/out/run.log && echo 0 > /tmp/job/out/status
 cd /tmp/job/out && tar -czf /tmp/job/out-set{SET}.tgz .
 exit 0
