@@ -222,9 +222,13 @@ Predictions:
 ### Owner's decisions (2026-12-16)
 
 - The 15-minute buffer with the carry change and the time-ordered copy is
-  accepted. Most of its excess over v5 is xfs allocation beyond EOF
-  (0.75x to 0.82x v5 without it), and it is cheaper to write and as fast
-  or faster to query; Q2's peak RSS is the one measure above v5.
+  accepted, though on set 1 before the squeeze it is 1.27x, inside the
+  band where the rule asks for lower query peak RSS. Before the squeeze
+  the allocation beyond EOF accounts for all of its excess over v5
+  (0.75x and 0.82x v5 without it; 0.63x after the squeeze). It costs
+  0.17x to 0.24x v5's writer CPU and queries as fast or faster. Above v5
+  are Q2's peak RSS (about 1.2x), and on set 1 before the squeeze its
+  writer HWM (1.04x, with mean RSS equal to v5's).
 - The carry change is merged (#143), so main is now the v6cc build.
 - A confirming 4-hour run on a second host, with an xfs `allocsize=64k`
   arm, follows once the shmem growth below is found.
