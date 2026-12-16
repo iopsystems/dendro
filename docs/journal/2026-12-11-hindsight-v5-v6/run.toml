@@ -2,8 +2,10 @@
 # (RUN_S of recording, then dumps and at most QUERY_S of queries), from the
 # binaries build.toml made (copied to the context as {BINS}) and the source
 # tarball {SRC}. AGENT_PORT is where the harness's agent listens (run.sh's
-# H_AGENT_PORT; 4241 replaces the host's own agent, as the first two runs
-# did). memprobe.sh samples memory, tmpfs files and their writers every
+# H_AGENT_PORT). With the default, 4251, a second agent with no per-cgroup or
+# per-task series answers on 4241 for SystemsLab's recorder, whose file on
+# the /tmp tmpfs otherwise grows about 1 GB/h (recorder-memory.md). 4241
+# replaces the host's own agent, as the first two runs did. memprobe.sh samples memory, tmpfs files and their writers every
 # PROBE_IV seconds into probe.log, with its crit=mem, crit=openfd and /tmp
 # crit=tmpfs lines also on stdout.
 name = "dendro-hindsight-v5-v6-set{SET}-port{AGENT_PORT}"
