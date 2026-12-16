@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 
 # Shipping a linear v6 recording to S3 while it records
@@ -23,7 +23,7 @@ bound, looks at S3 Express One Zone appends, and reports a local probe,
 [`tests/ship_chunks.rs`](../../tests/ship_chunks.rs). The probe found one
 mechanism that breaks the plan as proposed: the writer can punch records
 before the uploader has shipped them. The design needs one writer change
-(not a format change) to prevent that. Nothing in the writer or the format
+(not a format change) to prevent that: a punch floor, W1 below. Nothing in the writer or the format
 changes in this entry.
 
 ## The design
@@ -43,9 +43,17 @@ object, where `end` is the end of the last record it knows is synced:
 
 - a record followed by a nonzero `sync` word is synced. The writer writes
   nothing after a record until that record's sync has returned (§2.4,
-  "Synced records"). For the last record in the range, the uploader reads
-  the 4 bytes after it again, after framing it, as §2.4 requires of a
-  reader;
+  "Synced records"). For the last record in the range, the uploader makes
+  §2.4's test after framing it: it reads the 4 bytes after the record
+  again, and then reads the record at the same offset again and checks
+  that it is still the one framed, by `record_len` and `meta_crc`. The
+  second half matters. Suppose the uploader frames a long commit C whose
+  sync then fails. The writer truncates C and writes a shorter C′ at the
+  same offset; C′ syncs, and later records reach C's old end. The word
+  after C is now nonzero, and without the second check the uploader would
+  ship C's stale bytes, a commit the writer reported as failed. The probe
+  makes both checks, and `a_replaced_last_record_is_not_shipped` stages
+  this case by hand;
 - a trailing sync marker (a `Commit` with no operations, 64 bytes) is also
   shipped. The writer writes it only after its commit's sync returns. It
   changes no state, and if its write fails the writer writes it again with
@@ -91,35 +99,83 @@ No public call returns `generation`. The probe reads it from the header
 bytes (`generation` in `tests/ship_chunks.rs`). An `Archive::generation()`
 accessor would replace that.
 
-**At close, the finished file goes up as one object, and then the chunks
-are deleted.** The close may rebase (§10.6, "At close"), which makes a new
-file with a new `file_uuid` and `generation`. So the uploader reads the
-finished file from the path, not from the descriptor it shipped chunks
-from. It uploads the file as `recording.dendro`, with a multipart upload
-when the file is large, and deletes the chunk prefixes only after the
-upload completes. If the host dies before that, the chunks are the
-recording: a reader downloads and concatenates them.
+**At close, the finished recording goes up as one object, and then the
+chunks are deleted.** The close may rebase (§10.6, "At close"), which makes
+a new file with a new `file_uuid` and `generation`. So the uploader reads
+the finished file from the path, not from the descriptor it shipped chunks
+from. It uploads `recording.dendro`, with a multipart upload when it is
+large, and deletes the chunk prefixes only after the upload completes. If
+the host dies before that, the chunks are the recording: a reader
+downloads and concatenates them.
+
+**The finished file is not always dense.** The close rebases only while
+live bytes are at most 256 MiB (`REBASE_AT_CLOSE_MAX_LIVE`,
+`src/archive/store/space.rs`). [The container
+entry](2026-11-18-single-file-log-container.md) ("S1 on I2") measured
+about 41 MB of live bytes an hour on its I2 run, which passes 256 MiB after
+about 6.5 hours, and an apparent size of about 12 times live after 4
+hours. Past that limit the finished file keeps its holes, and a plain
+read returns them as zeros (§10.5). By that entry's linear extrapolation,
+not a measurement, a 24-hour recording finishes at about 12 GB apparent
+for about 1 GB live, so uploading the file as read would send and store
+about 12 GB. **Recommended: upload a dense copy.** `snapshot_into` (§11.2)
+writes the content as its log alone, with no holes and no zeros after it,
+beside the writer or after it closes. The copy has a new `file_uuid` and
+`lineage_uuid` (§2.3), so the object's key keeps the recording's lineage
+and the object's own header names the copy's. The cost is one more local
+write of the live bytes before the upload. A sparse-aware upload (reading
+only the data extents, with `SEEK_DATA`) would save reading the holes
+from disk, but S3 has no sparse objects: the zeros still have to be sent,
+or built server-side with `UploadPartCopy` from a zero-filled object, and
+they are stored and downloaded either way. It saves less than the dense
+copy and is not recommended.
 
 **Rebase while writing.** §10.6 rebases a file while writing when its
 apparent size exceeds max(1 GiB, 16 × live bytes), or, where punching is
 unavailable, when the bytes that are not live exceed max(64 MiB, live
-bytes). Both triggers apply only while live bytes are at most 256 MiB. A
-linear recording's apparent size stays near its live size, so the first
-trigger is not expected to fire. The second can fire on a filesystem that
+bytes). Both triggers apply only while live bytes are at most 256 MiB.
+A linear recording's apparent size does not stay near its live size: the
+container entry measured about 12 times live after 4 hours on I2. But
+that is under 16 times, and on I2 the first trigger never held, and at
+I2's rate live bytes pass 256 MiB, where the trigger stops applying,
+after about 6.5 hours (both from that entry; the second by linear
+extrapolation). So the first trigger is not expected to fire, though a
+recording with a different ratio of dead to live bytes could reach it.
+The second can fire on a filesystem that
 refuses punches, early in a recording, because dead tick rows grow faster
 than the segments that replace them. When the path names a new
 `file_uuid`, the uploader starts a new prefix at offset 0 for the new
 file, which costs one upload of at most 256 MiB of live bytes. It deletes
 the old prefix once the new prefix has caught up.
 
-**Restarting the uploader.** The uploader LISTs
-`<lineage>/files/`, takes the newest prefix, and sets `shipped` to the
-last key's `to`. Before shipping past it, it compares the last 16 bytes of
-the last object (the last record's tail) with the local file at
-`shipped - 16`. That is the 12-byte tail check of §12.1, with the
-`end_sync` word added. A writer that reopens the file after a kill
-truncates only after the end of its log (§2.4), and every shipped record
-was whole and synced, so the shipped prefix stays a prefix of the file.
+**Restarting the uploader.** The uploader keeps no state of its own; it
+recovers it from the bucket. It LISTs `<lineage>/files/`, takes the
+newest prefix (and checks that the prefix's `file_uuid` is the one in the
+local file's header), and recovers:
+
+- `shipped`: the last key's `to`;
+- `last_number`: the `number` of the last record shipped. Every object
+  ends on a record boundary and holds whole records, so the last 16 bytes
+  of the last object are that record's tail; its `record_len` gives the
+  head's offset in the same object, and the head gives `number`. Two
+  ranged GETs;
+- `index_shipped`: true if any object exists, since the first object
+  always holds an `Index` (above).
+
+It then checks that the local file continues the shipped prefix. It
+cannot simply compare the last record's tail with the local file at
+`shipped - 16`: under the punch floor (W1 below) the writer may have
+punched the record just below `shipped` once it died, and if that record
+ends on a block boundary its tail is zeros locally, so the comparison
+fails although nothing is wrong. Instead the uploader frames the record
+at `shipped` in the local file and requires its `number` to be
+`last_number + 1`. A writer that reopens the file after a kill truncates
+only after the end of its log (§2.4), and every shipped record was whole
+and synced, so the shipped prefix stays a prefix of the file and the next
+record follows it. Where the local bytes below `shipped` are not zeros,
+the uploader may also compare the tail, as §12.1's 12-byte tail check
+plus the `end_sync` word. A mismatch, or a record at `shipped` that does
+not frame while nonzero bytes follow (a stall), stops the uploader.
 
 **Ring capture.** Hindsight writes its buffer to a finished file with
 `snapshot_into` (§11.2). That file has a new lineage, and it uploads as one
@@ -178,22 +234,49 @@ The probe reproduces the race three ways:
    made the records dead and punchable.
    The test now writes 3,000 rows, which stays under the 4 MiB trigger.
 
-**Requirement W1 (writer change, not a format change): the writer must not
-punch bytes the uploader has not shipped.** There are two ways to meet it:
+**Requirement W1 (writer change, not a format change): a punch floor.
+Recommended, and the owner's choice (2026-12-16).** The uploader tells the
+writer how far it has shipped, and the writer punches only below that
+offset:
 
-- **A punch floor.** The uploader tells the writer how far it has shipped,
-  and the writer punches only dead runs that end at or below that offset.
-  Dead records past the floor wait for a later punch. This keeps space
-  reclaim, which lags the uploader by one period. **Recommended.**
-- **No punching while shipping.** The local file then keeps every dead tick
-  row until the close, which rebases it when at least 25% is punched
-  (§10.6). This is simpler, but the local file grows by the dead tick rows.
+- **Punching.** Of each dead run §10.3 would punch, the writer punches only
+  the whole blocks that end at or below the floor. Dead records past the
+  floor wait for a later punch, after the floor has moved past them. Space
+  reclaim then lags the uploader by about one period, or by the length of
+  an outage.
+- **§4.3's index trigger.** `index_due` (`src/archive/v6/writer.rs`)
+  appends an `Index` once `punchable()` reaches 4 MiB, and `punchable()`
+  is `gone.whole()` (`src/archive/v6/space.rs`), which drops only when a
+  punch happens (`punched`). With a floor and 4 MiB or more of dead whole
+  blocks above it, nothing punches them, so the trigger stays true and the
+  writer would append a full-catalog `Index` after every commit until the
+  uploader catches up: during an S3 outage, for the whole outage. So only
+  whole blocks below the floor count toward §4.3's `punchable_bytes`
+  trigger. Bytes above it are dead but not yet punchable.
+- **Not a refusal.** A held-back punch must not count as a refused punch.
+  A refused punch sets `can_punch` false and counts `punches_refused`,
+  which turns off §4.3's trigger and turns on §10.6's "punching is
+  unavailable" rebase while writing (§10.3). That rebase would start a new
+  file and re-upload it. The writer already holds punches back without
+  counting them: `punch_held` (`src/archive/v6/writer.rs`, the field and
+  the early return at the top of `punch`) skips punching while an `Index`
+  has been appended and the file's length has not moved, and counts
+  nothing. The floor is a second reason of the same kind.
+- **The floor's start.** A writer that opens a file to be shipped starts
+  with its floor at 0, so it punches nothing until the uploader reports.
+  A writer with no uploader has no floor.
 
-Either way, holding a punch back must not count as a refused punch. A
-refused punch turns on §10.6's "punching is unavailable" rebase while
-writing (§10.3), which would start a new file and re-upload it. With W1 in
-place, the stall stays as the uploader's defence against damage and
-against a writer without the floor.
+With W1 in place, the uploader's stall stays as its defence against damage
+and against a writer without the floor.
+
+**Rejected: no punching while shipping.** The writer would punch nothing
+until close. This is simpler: no floor to pass, and §4.3's punchable
+trigger simply never fires. But the local file's allocated size then
+equals its apparent size, which reached about 12 times live after 4
+hours on the container entry's I2 run, where punching freed the dead
+blocks as it went. On I2 that is about 2 GB on disk for about 165 MB of
+data at 4 hours (by extrapolation, about 12 GB at 24 hours), held until
+the close, which rebases only while live bytes are at most 256 MiB.
 
 **Requirement W2 (reader-side API, not a format change): dendro should
 expose the uploader's file-reading half.** The probe frames records itself
@@ -203,8 +286,10 @@ whole blocks inside a large record's body leaves the head, the tail and
 the meta intact, so framing alone passes it, and only the blob CRCs catch
 it. An API that returns the next shippable range, having checked the
 framing, `meta_crc`, every blob CRC, consecutive numbers, the synced test
-and the first-`Index` rule, keeps the record layout inside dendro. The S3
-half (PUT, retry, LIST, delete) belongs in rezolus.
+(the word after the last record, then that record re-read and matched by
+`record_len` and `meta_crc`, §2.4) and the first-`Index` rule, keeps the
+record layout inside dendro. The S3 half (PUT, retry, LIST, delete)
+belongs in rezolus.
 
 ## Cost against the loss bound
 
@@ -236,18 +321,26 @@ LIST runs only when the uploader restarts. DELETEs at close are free.
 | DeleteObjects keys per request | **unchecked** (1,000 as remembered) | not on the pages fetched |
 
 **Bytes.** The chunks hold every byte appended, dead tick rows and markers
-included, so the S3 copy is larger than the finished file until the close
-upload replaces it. §2.4 measured a `Writer`'s file growth per tick before
+included: the file's apparent size less the zeros after the log. That is
+about 12 times live after 4 hours on the container entry's I2 run, about
+2 GB of chunks for about 165 MB of data, and by that entry's linear
+extrapolation about 12 GB for about 1 GB at 24 hours. The chunks are
+stored until the close upload replaces them, so a recording pays for
+about 12 times its live bytes in storage for its own length (S3 Standard
+storage price unchecked, below). The close upload should be a dense copy
+(above), or it stores the same 12 times again for as long as it is kept.
+§2.4 measured a `Writer`'s file growth per tick before
 markers: 127 bytes for one 8-byte row, up to 16,449 bytes for 100 streams
 of 128-byte rows. The marker adds 64 bytes. At one tick a second, which is
 an assumption about rezolus's rate and not a measurement, a 5 s object is
-about 1 KiB to 80 KiB. The request count, not the bytes, sets the cost of
-the chunks.
+about 1 KiB to 80 KiB. For the requests, the count, not the bytes, sets
+the cost.
 
 **The trade.** Halving N halves the loss window and doubles the PUTs. A
 loss bound of "seconds", which is the owner's, fits N from 1 s to 10 s:
 86,400 to 8,640 PUTs a day. The close upload adds about
-ceil(size / part size) + 2 requests, once per recording.
+ceil(size / part size) + 2 requests, once per recording, where size is
+the dense copy's, about live, not the apparent size.
 
 ## S3 Express One Zone appends
 
@@ -318,8 +411,12 @@ in progress:
    last 16 bytes of the last object are the newest record's tail. Its head
    gives `index_offset`, and the `Index` there gives the catalog. An open
    is a LIST, a ranged GET of the tail, one of the head and one of the
-   `Index`, then the records after the `Index` (at most 16 MiB or 4,096
-   records by §4.3) and the metas of the `LiveRecords` entries. The
+   `Index`, then the records after the `Index` and the metas of the
+   `LiveRecords` entries. §4.3 bounds the records after the `Index`: a
+   writer appends an `Index` once those records total max(16 MiB, 4 × the
+   last index's size), or number 4,096. Sync markers count toward the
+   bytes and not toward the 4,096 records (FORMAT-v6 §2.4, after "Synced
+   records"). The
    backward search over zeros and the restart rules for a punch during an
    open (§4.2 steps 2 and 6) never run.
 4. **Everything in the bucket is synced.** The uploader ships only synced
@@ -359,18 +456,35 @@ cargo test --features test-support --test ship_chunks
   the uploader ships. After each object, the concatenation is written to a
   file. It must open with `Archive::open`, give a sound report from
   `verify` at `Depth::Quick` and `Depth::Full`, open with `open_bytes`,
-  verify sound at `Depth::Full`, and hold rows `1..=ts` in every stream:
-  every acknowledged row, at every boundary. At close, the finished file
-  is uploaded as `recording.dendro`, the chunks are deleted, and the
-  object is checked the same way.
+  verify sound at `Depth::Full`, and give `ts` rows in every stream: the
+  sealed row count (`total_rows`) plus the live rows, whose timestamps
+  must run on from the sealed count to `ts`. It does not read the sealed
+  segments' contents. At every boundary, then, the copy counts every
+  acknowledged row. At close, the finished file is uploaded as read (a
+  small recording, rebased at close or not; not a dense copy) as
+  `recording.dendro`, the chunks are deleted, and the object is checked
+  the same way.
 - `every_chunk_boundary_opens_across_a_kill`: the `append-until-killed`
   fixture writes 3,000 rows in its own process while the uploader ships
   in a loop, checking each boundary as above and that the row count never
   goes down. The fixture is SIGKILLed after its final sync. The uploader
-  then ships the rest. The copy holds all 3,000 rows, and the last pass
-  ships nothing and does not stall.
+  then ships the rest, in as many passes as it takes, and the copy is
+  checked once, after the last of them: the chunks shipped after the kill
+  are checked only as a whole, not at each of their boundaries. The copy
+  holds all 3,000 rows, and the last pass ships nothing and does not
+  stall. If the fixture exits or hangs before it reports ready, the test
+  fails with a message (a 120 s deadline) rather than spinning.
 - `an_uploader_behind_a_punch_stalls_instead_of_shipping_zeros` and
   `a_seal_can_punch_ticks_the_uploader_has_not_shipped`: the race above.
+  Both need a filesystem that allows punching. Where a punch is refused
+  they print why and return without checking anything.
+- `a_replaced_last_record_is_not_shipped`: §2.4's re-check. The test
+  takes a real long commit and its marker from a recording, stages a file
+  ending in the long commit, and, through a hook between framing and the
+  re-check, rewrites it with the marker at the commit's offset and
+  nonzero bytes past the commit's old end. The uploader ships nothing.
+  With the re-check removed, it ships the stale commit. The writer's sync
+  never fails in this test; the file is staged by hand.
 
 The probe shows correctness only, on one local filesystem, with no timings.
 It does not show:
@@ -380,11 +494,15 @@ It does not show:
 - a rebase while writing, or a close that rebased. The first test's close
   is not checked for having rebased;
 - a real object store: PUT failures, retries, partial LIST pages;
-- an uploader restart, or a writer reopening a shipped file.
+- an uploader restart, or a writer reopening a shipped file;
+- the punch floor (W1), which does not exist yet;
+- a dense close upload, or a recording large enough to keep holes at
+  close.
 
 ## Left to do
 
-- W1 and W2 above, then an uploader in rezolus over W2.
+- W1 (the punch floor, with its §4.3 trigger change) and W2 above, then
+  an uploader in rezolus over W2, uploading a dense copy at close.
 - An `Archive::generation()` accessor.
 - Check the unchecked prices against AWS's pricing page, including S3
   Express One Zone's storage and request prices.
