@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Summarise run.sh output: analyze.py [--until=S] <run.log>... (one per
-host; each run.log's directory also holds that host's space-stats-<arm>
-files). --until=S applies to the run.log after it: samples taken after S
-seconds from the start, and rebases after it, are left out (for a run whose
-recording stopped at S), and that host's queries are printed but left out of
-the tables across hosts, since its dumps hold what the buffers held at S.
+"""Summarise run.sh output: analyze.py [--from=S] [--until=S] <run.log>...
+(one per host; each run.log's directory also holds that host's
+space-stats-<arm> files). --until=S applies to the run.log after it: samples
+taken after S seconds from the start, and rebases after it, are left out
+(for a run whose recording stopped at S, or to look at the part of a run
+before some event), and that host's queries are printed but left out of the
+tables across hosts, since its dumps hold what the buffers held at S.
+--from=S applies to the run.log after it: the steady window starts at S (or
+at the lookback's own start, if later), for the size, write-cost and cycle
+figures alike; its queries are kept. The two together cut a run into
+regimes, for example before and after a change on the host partway through.
 
 Per host and arm, over the steady window (15m arms: from 1800 s; 4h arms:
 from 15000 s): allocated and apparent bytes (mean, max; v5's main file,
@@ -154,17 +159,23 @@ def v_of(arm):
     return arm.rsplit("-", 1)[0]
 
 
-def summarise(path, until=None):
+def steady(host, lb):
+    return max(STEADY[lb], host.get("from") or 0)
+
+
+def summarise(path, until=None, frm=None):
     host, space, live, stats, proc, eof = parse(path, until)
+    host["from"] = frm
     out = {}
     for arm, s in sorted(space.items()):
-        t0 = STEADY[lb_of(arm)]
+        t0 = steady(host, lb_of(arm))
         ss = [x for x in s if x[0] >= t0]
         if not ss:
             continue
         r = {
             "n": len(ss),
             "series": [(x[0], x[1]) for x in s],
+            "wal_series": [(x[0], x[3]["wal"]) for x in s],
             "alloc_mean": st.mean(x[1] for x in ss),
             "alloc_max": max(x[1] for x in ss),
             "app_mean": st.mean(x[2] for x in ss),
@@ -215,7 +226,7 @@ def cycles(host, out):
         r["rebase_events"] = ev
         r["rebases_end"] = None if last is None else (last.get("rebases"), last.get("rebases_skipped"))
         lb = lb_of(arm)
-        inwin = [t for t in ran if t >= STEADY[lb]]
+        inwin = [t for t in ran if t >= steady(host, lb)]
         r["cyc"] = None
         if len(inwin) < 2:
             continue
@@ -389,19 +400,23 @@ def cross(hosts, title):
 
 def main():
     hosts, names, fss = [], [], []
-    until = None
+    until = frm = None
     for p in sys.argv[1:]:
         if p.startswith("--until="):
             until = int(p.split("=", 1)[1])
             continue
-        host, out = summarise(p, until)
-        cut, until = host["until"], None
+        if p.startswith("--from="):
+            frm = int(p.split("=", 1)[1])
+            continue
+        host, out = summarise(p, until, frm)
+        cut, until, frm = host["until"], None, None
         qs, bad = queries(host)
         name = f"set {host.get('set', '?')} ({host.get('host', '?')}; {','.join(f'{k}:{v}' for k, v in sorted(host['fs'].items()))})"
         names.append(name)
         hosts.append((out, qs, cut is not None))
         fss.append(host["fs"])
-        print(f"== {name}" + (f"; samples to {cut} s only (--until)" if cut is not None else ""))
+        print(f"== {name}" + (f"; samples to {cut} s only (--until)" if cut is not None else "")
+              + (f"; steady window from {host['from']} s (--from)" if host.get("from") else ""))
         print("arm            n alloc_mean alloc_max  main   wal   shm beyondEOF(mean/max) app_mean live_mean  app/h  idx/h wbytes/h wr_ms60(mean/max) CPU-s/h RSS_MB HWM_MB")
         for arm, r in out.items():
             pm = r["parts_mean"]
@@ -429,6 +444,12 @@ def main():
                     b = out[a]["beyond_eof"].get(t, 0)
                     row.append("-" if x is None else (f"{x / MB:.1f}" + (f" ({b / MB:.1f})" if b else "")))
                 print(f"  {t:>6} " + " ".join(f"{c:>17}" for c in row))
+            v5s = [a for a in arms if v_of(a).startswith("v5")]
+            if v5s:
+                print(f"v5 -wal MB at every sample, {lb}:")
+                wal = {a: dict(out[a]["wal_series"]) for a in v5s}
+                for t in ts:
+                    print(f"  {t:>6} " + " ".join(f"{a}={f(wal[a].get(t))}" for a in v5s))
         for arm, r in out.items():
             if "rebase_events" not in r:
                 continue
@@ -444,7 +465,7 @@ def main():
                       f" max {c['max'] / MB:.1f} MB (v5 {c['v5_max'] / MB:.1f}, {c['max'] / c['v5_max']:.2f}x);"
                       f" floor |v5a-v5b|/v5 over the same samples: mean {c['floor_mean']:.3f}, max {c['floor_max']:.3f}")
             else:
-                print(f"    no whole rebase cycle in the steady window (from {STEADY[lb_of(arm)]} s)")
+                print(f"    no whole rebase cycle in the steady window (from {steady(host, lb_of(arm))} s)")
         print(f"queries (ms, peak RSS MB; warm = median of n distinct trials; Q1 = section sum | process wall;"
               f" Q1 sections excluded: {','.join(sorted(bad)) or 'none'})"
               + ("; left out of the tables across hosts (--until)" if cut is not None else ""))
