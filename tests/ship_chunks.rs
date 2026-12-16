@@ -16,9 +16,10 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dendro::archive::{Archive, ArchiveMut, Depth, SegmentMeta, SourceMeta, WalRow};
 use dendro::segment::{EncodeContext, EncodeResult, Segment, SegmentEncoder};
@@ -52,6 +53,7 @@ struct Framed {
     len: usize,
     kind: u8,
     number: u64,
+    meta_crc: u32,
 }
 
 /// Frame the record at the start of `b` (FORMAT-v6.md §2.2): `sync`,
@@ -78,7 +80,12 @@ fn frame(b: &[u8]) -> Option<Framed> {
         && u32_at(tail, 8) == meta_crc
         && u32_at(tail, 12) == END_SYNC
         && crc32c::crc32c(&b[..HEAD + meta_len]) == meta_crc;
-    whole.then_some(Framed { len, kind, number })
+    whole.then_some(Framed {
+        len,
+        kind,
+        number,
+        meta_crc,
+    })
 }
 
 /// What one pass of the uploader did.
@@ -176,6 +183,10 @@ struct Uploader {
     /// An `Index` record is in the bucket. Until one is, a copy holds a
     /// header and no index, which open refuses (§4.2 step 4).
     index_shipped: bool,
+    /// Called after the records are framed and before the last one is
+    /// re-checked: lets a test change the file in that window, as a writer
+    /// whose sync failed would.
+    before_recheck: Option<Box<dyn FnMut()>>,
 }
 
 impl Uploader {
@@ -188,6 +199,7 @@ impl Uploader {
             shipped: 0,
             last_number: None,
             index_shipped: false,
+            before_recheck: None,
         }
     }
 
@@ -215,8 +227,8 @@ impl Uploader {
 
         // The first chunk starts with the magic, which is not a record.
         let mut at = if self.shipped == 0 { MAGIC } else { 0 };
-        // Records that frame whole, as (end in `buf`, kind, len).
-        let mut whole: Vec<(usize, u8, usize)> = Vec::new();
+        // Records that frame whole, as (end in `buf`, kind, len, meta_crc).
+        let mut whole: Vec<(usize, u8, usize, u32)> = Vec::new();
         let mut number = self.last_number;
         while let Some(r) = frame(&buf[at..]) {
             // Numbers are consecutive within a log with nothing punched; the
@@ -227,9 +239,9 @@ impl Uploader {
             }
             number = Some(r.number);
             at += r.len;
-            whole.push((at, r.kind, r.len));
+            whole.push((at, r.kind, r.len, r.meta_crc));
         }
-        let Some(&(last_end, last_kind, last_len)) = whole.last() else {
+        let Some(&(last_end, last_kind, last_len, last_crc)) = whole.last() else {
             // Nothing frames at `shipped`. A record in progress is followed
             // only by the zeros the writer keeps ahead of its log (§10.1):
             // the writer writes nothing after a record until its sync
@@ -251,14 +263,27 @@ impl Uploader {
                 Shipped::Nothing
             };
         };
-        // Read the word after the last whole record again, after framing it.
+        // §2.4's test for the last whole record, made after framing it: the
+        // word after it is in the file and nonzero, and then the record at
+        // its offset is still the one framed, by `record_len` and
+        // `meta_crc`. Without the second half, a long commit whose sync
+        // failed, truncated and replaced by a shorter commit at the same
+        // offset, would pass once later bytes reached the long one's end,
+        // and the uploader would ship the failed commit's stale bytes.
+        if let Some(hook) = self.before_recheck.as_mut() {
+            hook();
+        }
         let mut after = [0u8; 4];
         let after_at = self.shipped + last_end as u64;
         let after_ok = after_at + 4 <= self.file.metadata().unwrap().len()
             && self.file.read_exact_at(&mut after, after_at).is_ok()
             && u32::from_le_bytes(after) != 0;
+        let last_at = self.shipped + (last_end - last_len) as u64;
+        let mut again = vec![0u8; last_len];
+        let still = self.file.read_exact_at(&mut again, last_at).is_ok()
+            && frame(&again).is_some_and(|r| r.len == last_len && r.meta_crc == last_crc);
         let is_marker = last_kind == KIND_COMMIT && last_len as u64 == MARKER_LEN;
-        let (end, records) = if after_ok || is_marker {
+        let (end, records) = if still && (after_ok || is_marker) {
             (last_end, whole.len())
         } else if whole.len() >= 2 {
             (whole[whole.len() - 2].0, whole.len() - 1)
@@ -448,9 +473,10 @@ fn every_chunk_boundary_opens_across_a_kill() {
     let path = dir.path().join("killed.dendro");
     let rows = 3_000i64;
     // The fixture seals once, after the last row. That seal kills every
-    // tick record, and with 1 MiB of them the writer punches the ones the
-    // uploader has not shipped yet (the next test); 3,000 one-byte rows
-    // stay under that.
+    // tick record. Once 4 MiB of them is punchable the writer writes an
+    // index and punches them (§4.3, §10.3), shipped or not, as
+    // `a_seal_can_punch_ticks_the_uploader_has_not_shipped` shows; 3,000
+    // one-byte rows stay under that.
     let mut child = Command::new(env!("CARGO_BIN_EXE_append-until-killed"))
         .arg(&path)
         .arg(rows.to_string())
@@ -471,15 +497,35 @@ fn every_chunk_boundary_opens_across_a_kill() {
         })
     };
 
+    // A fixture that fails or hangs fails the test instead of hanging it.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let alive = |child: &mut Child, what: &str| {
+        if let Some(status) = child.try_wait().expect("poll the fixture") {
+            panic!("the fixture writer exited ({status}) {what}");
+        }
+        assert!(Instant::now() < deadline, "timed out {what}");
+    };
+
     // The file exists once the writer's create has renamed it into place
     // (§9); the uploader starts then, as it would beside a new recording.
     while Archive::open(&path).is_err() {
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        alive(&mut child, "before its file opened");
+        std::thread::sleep(Duration::from_millis(1));
     }
     let mut up = Uploader::new(&path);
     let mut seen = 0i64;
     let mut during = 0;
     while !ready.load(Ordering::SeqCst) {
+        if reader.is_finished() {
+            // The reader thread ended without setting `ready`: join it to
+            // report its panic.
+            if ready.load(Ordering::SeqCst) {
+                break;
+            }
+            reader.join().expect("the fixture's readiness line");
+            unreachable!("the reader ends only after `ready` or a panic");
+        }
+        alive(&mut child, "before it reported ready");
         if let Shipped::Chunk { .. } = up.ship(&bucket) {
             during += 1;
             let got = check_copy(&concatenate(&bucket, &up.prefix), scratch.path());
@@ -510,6 +556,47 @@ fn every_chunk_boundary_opens_across_a_kill() {
     );
 }
 
+/// Write eight 256 KiB segments to `db`, evict seven, and `reclaim`.
+/// Returns the bytes punched: 0 where the filesystem refuses punches.
+fn punch_dead_segments(db: &mut ArchiveMut, id: i64) -> u64 {
+    for seq in 1..=8u64 {
+        let ts = seq as i64;
+        let meta = SegmentMeta {
+            rows: 1,
+            first_ts: ts,
+            last_ts: ts,
+        };
+        db.insert_segment(id, "s", seq, &meta, &vec![seq as u8; 256 << 10])
+            .unwrap();
+    }
+    db.evict_before(id, 8).unwrap();
+    let punched = db.reclaim().unwrap();
+    assert!(
+        punched > 0 || db.space_stats().unwrap().punches_refused > 0,
+        "nothing was punched, and no punch was refused"
+    );
+    punched
+}
+
+/// Whether the filesystem under `dir` lets a writer punch: the race tests
+/// need it, and are skipped where a punch is refused.
+fn punching_works(dir: &Path) -> bool {
+    let path = dir.join("punch-probe.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&seed()).unwrap();
+    let works = punch_dead_segments(&mut db, id) > 0;
+    drop(db);
+    fs::remove_file(&path).unwrap();
+    works
+}
+
+fn skip_no_punch(dir: &Path) {
+    eprintln!(
+        "skipped: the filesystem under {} refused a punch, so no punch can race the uploader",
+        dir.display()
+    );
+}
+
 /// An uploader that falls behind a punch does not ship the zeros: it stops
 /// at the first record that no longer frames. The archive is written with
 /// `ArchiveMut`, whose `reclaim` punches whatever is dead.
@@ -527,19 +614,10 @@ fn an_uploader_behind_a_punch_stalls_instead_of_shipping_zeros() {
     assert!(matches!(up.ship(&bucket), Shipped::Chunk { from: 0, .. }));
     let shipped = up.shipped;
 
-    for seq in 1..=8u64 {
-        let ts = seq as i64;
-        let meta = SegmentMeta {
-            rows: 1,
-            first_ts: ts,
-            last_ts: ts,
-        };
-        db.insert_segment(id, "s", seq, &meta, &vec![seq as u8; 256 << 10])
-            .unwrap();
+    if punch_dead_segments(&mut db, id) == 0 {
+        skip_no_punch(dir.path());
+        return;
     }
-    db.evict_before(id, 8).unwrap();
-    let punched = db.reclaim().unwrap();
-    assert!(punched > 0, "nothing was punched");
 
     assert_eq!(up.ship(&bucket), Shipped::Stalled { at: shipped });
     // What was shipped before the punch is still a valid copy.
@@ -560,6 +638,10 @@ fn a_seal_can_punch_ticks_the_uploader_has_not_shipped() {
     let bucket = Bucket {
         root: dir.path().join("bucket"),
     };
+    if !punching_works(dir.path()) {
+        skip_no_punch(dir.path());
+        return;
+    }
     let path = dir.path().join("sealed.dendro");
     let (archive, mut w) = Writer::single(&path, Box::new(Tags), seed()).unwrap();
     let mut up = Uploader::new(&path);
@@ -593,4 +675,59 @@ fn a_seal_can_punch_ticks_the_uploader_has_not_shipped() {
     let got = check_copy(&concatenate(&bucket, &up.prefix), scratch.path());
     assert!(got.get("s").copied().unwrap_or(0) < 6_000, "{got:?}");
     archive.finalize_single(w, (6_000, 0)).unwrap();
+}
+
+/// §2.4's re-check of the last record: the uploader frames a long commit
+/// whose sync then fails; the writer truncates it, writes a shorter record
+/// at the same offset, and later bytes reach the long commit's old end. The
+/// word after the long commit is now nonzero, but the record at its offset
+/// is no longer the one framed, so the uploader holds it back instead of
+/// shipping a commit the writer reported as failed. The file is staged by
+/// hand from a real recording's records; the writer's sync never fails here.
+#[test]
+fn a_replaced_last_record_is_not_shipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket {
+        root: dir.path().join("bucket"),
+    };
+    let path = dir.path().join("rec.dendro");
+    let (archive, mut w) = Writer::single(&path, Box::new(Tags), seed()).unwrap();
+    let mut up = Uploader::new(&path);
+    w.sync().unwrap();
+    assert!(matches!(up.ship(&bucket), Shipped::Chunk { .. }));
+    let shipped = up.shipped as usize;
+    // A long commit, then its sync marker.
+    w.wal(vec![WalRow {
+        stream: "s".to_string(),
+        ts: 1,
+        wall_offset: 0,
+        row: vec![7; 64 << 10],
+    }])
+    .unwrap();
+    w.sync().unwrap();
+    let file = fs::read(&path).unwrap();
+    let long = frame(&file[shipped..]).expect("the long commit frames");
+    let marker_at = shipped + long.len;
+    let marker = frame(&file[marker_at..]).expect("its marker frames");
+    assert_eq!(marker.len as u64, MARKER_LEN);
+    archive.finalize_single(w, (1, 0)).unwrap();
+
+    // As framed: the long commit is the last record, its sync not yet
+    // returned. After its sync fails: a shorter record at its offset, and
+    // nonzero bytes past the long commit's end.
+    let mut framed = file[..marker_at].to_vec();
+    framed.resize(marker_at + 4096, 0);
+    let mut replaced = file[..shipped].to_vec();
+    replaced.extend_from_slice(&file[marker_at..marker_at + marker.len]);
+    replaced.resize(marker_at + 4096, 0xff);
+
+    let staged = dir.path().join("staged.dendro");
+    fs::write(&staged, &framed).unwrap();
+    up.file = fs::File::open(&staged).unwrap();
+    let swap = staged.clone();
+    up.before_recheck = Some(Box::new(move || fs::write(&swap, &replaced).unwrap()));
+    let before = bucket.list(&up.prefix);
+    assert_eq!(up.ship(&bucket), Shipped::Nothing);
+    assert_eq!(up.shipped as usize, shipped);
+    assert_eq!(bucket.list(&up.prefix), before, "nothing was put");
 }
