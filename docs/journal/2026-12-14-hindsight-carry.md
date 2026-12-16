@@ -309,6 +309,16 @@ sealed or carried within about 300 ticks, and the commit stays live until
 its segments are dropped. The mean (19.9 MB) is within 1.4 MB of the
 records holding only rows.
 
+These two builds predate the time-ordered rebase copy
+([2026-12-14-time-ordered-copy](2026-12-14-time-ordered-copy.md)). With it,
+the copy writes the live rows in a commit of their own, holding no segment,
+so the trigger counts that commit and a later carry frees it. In one probe
+of 20 streams of 16 KiB rows with staggered seals and a rebase at tick 150,
+no carry fired at the rename, the first carry came at tick 161 and freed the
+copy's rows commit, every row read back after reopen, and `verify` found the
+file sound. The paragraph above and the last item below record the builds
+measured here, not current behaviour.
+
 ## What this does not show
 
 - The replay's live rows are about twice the SystemsLab buffer's for

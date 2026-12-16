@@ -73,8 +73,9 @@ prerelease, but does not publish to crates.io.
 
 - A version 6 writer now carries live rows forward (FORMAT-v6.md §10.4)
   once the records holding only live rows exceed 8 MiB and 1.5 times what
-  carrying those rows would write. Records that also hold a segment or a
-  document are not counted, since a carry does not free them. The previous
+  carrying those rows would write. Records that also hold content a carry
+  does not free (a segment, a caller index, a caller-row run, a document or
+  a stream's newest reset) are not counted. The previous
   condition, 64 MiB and 4 times the rows' bytes, never held in a rolling
   buffer such as a 15-minute `rezolus hindsight`, whose tick records stayed
   live about 300 seconds after most of their rows were sealed: about 30 MB
@@ -154,8 +155,10 @@ prerelease, but does not publish to crates.io.
   its newest segment left retention, about one window after the rebase.
   In a local replay of a 4-hour rolling buffer, mean allocated bytes fall
   from 260.8 MB to 188.9 MB (27.6%) and the maximum from 337.0 MB to
-  197.7 MB. Bytes appended and the number of rebases are unchanged; 0.8.3
-  (version 5) allocates 188.3 MB on the same replay. At 15-minute
+  197.7 MB. Bytes appended and the number of rebases are unchanged by
+  this change alone; 0.8.3 (version 5) allocates 188.3 MB on the same
+  replay. With the carry change above as well, the same replay allocates
+  171.1 MB, with six rebases instead of four. At 15-minute
   retention, where no rebase runs, nothing changes. The copy checks its
   5 s deadline before its first commit and then before each commit that
   would pass another 64 MiB of copied blobs; it used to check before every
