@@ -8,12 +8,14 @@
 # "4h:ext4 15m:xfs"); H_RUN_S, seconds to record (default 57600); H_QUERY_S,
 # the query phase's deadline in seconds (default 2700); H_AGENT_PORT, the
 # port the harness's agent listens on and the hindsight processes read
-# (default 4241, the system agent's port). With any other port, the host's
-# own rezolus service is left running on 4241 for SystemsLab's job-wide
-# recorder, which records whatever answers there: recording this agent
-# (task attribution, per-task and per-cgroup series) grew the recorder's
-# file on the /tmp tmpfs by about 0.9 GB/h, which ran the host out of
-# memory about 3 h into an 11 h run.
+# (default 4241, the system agent's port, as the first runs did). SystemsLab's
+# job-wide recorder (`rezolus record --url http://0.0.0.0:4241`) records
+# whatever answers on 4241 into a file on the /tmp tmpfs. With any other port,
+# the host's rezolus service is stopped and a second rezolus-v6main with no
+# per-cgroup and no per-task series answers on 4241 for the recorder: the
+# loadgen's churn (a new cgroup per job, about 5 a second) recorded with
+# per-cgroup series, as the host's agent and this one export them by
+# default, grew the recorder's file, and with it shmem, by about 0.9 GB/h.
 # Every 600 s: allocated and apparent bytes (st_blocks * 512 and st_size;
 # the file, -wal and -shm summed and each alone), each file's extents below
 # and beyond its size (eofmap, FIEMAP), live bytes (gate2bench live), and
@@ -64,11 +66,17 @@ done
 echo "RESULT crit=host set=$SET plan=$(echo $PLAN | tr ' ' ,) kernel=$(uname -r) host=$(hostname) cpus=$(nproc) mem_kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo) run_s=$RUN_S clk_tck=$(getconf CLK_TCK) page=$(getconf PAGESIZE)"
 
 PORT=${H_AGENT_PORT:-4241}
+RECAGENT=
 if [ "$PORT" = 4241 ]; then
   systemctl stop rezolus >/dev/null 2>&1 || true
   printf '[samplers.cpu_usage]\ntask_attribution = true\n' > /tmp/job/agent.toml
 else
-  echo "RESULT crit=sysagent port=4241 service=$(systemctl is-active rezolus 2>&1) up=$(curl -sf -o /dev/null http://127.0.0.1:4241/ && echo true || echo false)"
+  systemctl stop rezolus >/dev/null 2>&1 || true
+  printf '[general]\nlisten = "0.0.0.0:4241"\n\n[defaults]\ncgroup_attribution = false\n\n[samplers.cpu_perf]\nenabled = false\n' > /tmp/job/rec-agent.toml
+  "$BIN/rezolus-v6main" /tmp/job/rec-agent.toml > "$OUT/rec-agent.log" 2>&1 &
+  RECAGENT=$!
+  for i in $(seq 1 120); do curl -sf http://127.0.0.1:4241/ >/dev/null && break; sleep 1; done
+  echo "RESULT crit=sysagent port=4241 pid=$RECAGENT service=$(systemctl is-active rezolus 2>&1) up=$(curl -sf -o /dev/null http://127.0.0.1:4241/ && echo true || echo false)"
   printf '[general]\nlisten = "127.0.0.1:%s"\n\n[samplers.cpu_usage]\ntask_attribution = true\n' $PORT > /tmp/job/agent.toml
 fi
 "$BIN/rezolus-v6main" /tmp/job/agent.toml > "$OUT/agent.log" 2>&1 &
@@ -200,8 +208,8 @@ for k in $(seq 0 $(( n - 1 ))); do
   echo "RESULT crit=dump arm=$arm ok=$([ $rc = 0 ] && [ -n "$f" ] && echo true || echo false) exit=$rc ms=$(( $(now_ms) - t )) file=${f:-none}"
   tail -3 "$OUT/hs-$arm.log"
 done
-kill $LOADGEN $AGENT 2>/dev/null
-wait $LOADGEN $AGENT 2>/dev/null
+kill $LOADGEN $AGENT ${RECAGENT:-} 2>/dev/null
+wait $LOADGEN $AGENT ${RECAGENT:-} 2>/dev/null
 sync
 DUMPS=()
 for arm in "${ARMS[@]}"; do
