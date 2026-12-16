@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Summarise run.sh output: analyze.py <run.log>... (one per host; each
-run.log's directory also holds that host's space-stats-<arm> files).
+"""Summarise run.sh output: analyze.py [--until=S] <run.log>... (one per
+host; each run.log's directory also holds that host's space-stats-<arm>
+files). --until=S applies to the run.log after it: samples taken after S
+seconds from the start, and rebases after it, are left out (for a run whose
+recording stopped at S), and that host's queries are printed but left out of
+the tables across hosts, since its dumps hold what the buffers held at S.
 
 Per host and arm, over the steady window (15m arms: from 1800 s; 4h arms:
 from 15000 s): allocated and apparent bytes (mean, max; v5's main file,
@@ -16,7 +20,7 @@ for a skip, and the end counters `rebases` and `rebases_skipped`. Allocated
 at every sample, per arm, so the cycle shows. Over whole rebase cycles in
 the steady window (from the first rebase at or after the window's start to
 the last rebase), each v6 arm's mean and max allocated against v5's over
-the same samples.
+the same samples, and the floor |v5a - v5b| / v5 over those samples.
 
 Then, per dump, Q1, Q2 and R1: cold (one trial) and warm (median of the
 three warm trials) wall time and peak RSS. Q1 is given two ways: the sum of
@@ -44,7 +48,7 @@ def kv(line):
     return dict(re.findall(r"(\w+)=(\S+)", line))
 
 
-def parse(path):
+def parse(path, until=None):
     host = {"fs": {}}
     space, live, stats, proc, eof = {}, {}, {}, {}, {}
     q = {"time": [], "sec": [], "oom": [], "r1": []}
@@ -56,6 +60,11 @@ def parse(path):
             continue
         d = kv(line)
         c = d.get("crit")
+        if until is not None and "at_s" in d and int(d["at_s"]) > until:
+            continue
+        if (until is not None and c == "proc" and "t0_ms" in host
+                and (int(d["wall_ms"]) - host["t0_ms"]) / 1000 > until):
+            continue
         if c == "host":
             host.update(d)
             if "plan" not in d:  # the first run: one filesystem per host
@@ -97,11 +106,12 @@ def parse(path):
         elif c == "R1":
             last_r1 = d
     host["q"] = q
-    host["rebases"] = rebase_events(path, host.get("t0_ms"))
+    host["until"] = until
+    host["rebases"] = rebase_events(path, host.get("t0_ms"), until)
     return host, space, live, stats, proc, eof
 
 
-def rebase_events(path, t0_ms):
+def rebase_events(path, t0_ms, until=None):
     """{arm: (events, last line)} from space-stats-<arm> beside run.log. An
     event is (at_s, ran|skipped, trigger, ms, live_bytes, copied_bytes,
     reason, close)."""
@@ -120,6 +130,8 @@ def rebase_events(path, t0_ms):
             last = j
             if "rebase" in j:
                 at = None if t0_ms is None else (j["wall_ms"] - t0_ms) / 1000
+                if until is not None and at is not None and at > until:
+                    continue
                 ev.append((at, j["rebase"], j.get("rebase_trigger", "close" if j.get("close") else "?"),
                            j.get("rebase_ms"), j.get("rebase_live_bytes"), j.get("rebase_copied_bytes"),
                            j.get("rebase_reason"), bool(j.get("close"))))
@@ -142,8 +154,8 @@ def v_of(arm):
     return arm.rsplit("-", 1)[0]
 
 
-def summarise(path):
-    host, space, live, stats, proc, eof = parse(path)
+def summarise(path, until=None):
+    host, space, live, stats, proc, eof = parse(path, until)
     out = {}
     for arm, s in sorted(space.items()):
         t0 = STEADY[lb_of(arm)]
@@ -214,10 +226,15 @@ def cycles(host, out):
         v5 = [(a5[t] + b5[t]) / 2 for t, _ in mine if t in a5 and t in b5]
         if not mine or not v5:
             continue
+        pa = [a5[t] for t, _ in mine if t in a5 and t in b5]
+        pb = [b5[t] for t, _ in mine if t in a5 and t in b5]
         r["cyc"] = {
             "lo": lo, "hi": hi, "n": len(mine), "cycles": len(inwin) - 1,
             "mean": st.mean(a for _, a in mine), "max": max(a for _, a in mine),
             "v5_mean": st.mean(v5), "v5_max": max(v5),
+            # The A-vs-A floor over the same samples.
+            "floor_mean": abs(st.mean(pa) - st.mean(pb)) / st.mean(v5),
+            "floor_max": abs(max(pa) - max(pb)) / max(v5),
         }
 
 
@@ -297,13 +314,16 @@ def cross(hosts, title):
     """Per lookback: each column's mean over hosts and its range per arm; each
     v6 arm over v5 (v5 = mean of v5a and v5b on the same host; for the cycle
     columns, v5 over the same samples), the A-vs-A floor |v5a - v5b| / v5,
-    and v6carry against v6main and v6cc, each as mean [min, max] over hosts."""
+    and v6carry against v6main and v6cc, each as mean [min, max] over hosts.
+    For the cycle columns the floor is over each v6 arm's own cycle samples;
+    the cell shows the largest of those over the v6 arms, per host. A host
+    given with --until contributes no query columns."""
     def val(h, arm, col):
-        out, qs = h
+        out, qs, _ = h
         r = out.get(arm)
         if r is None:
             return None
-        x = col[1](r, qs.get(arm, {}))
+        x = col[1](r, {} if h[2] else qs.get(arm, {}))
         return None if x is None else x / col[2]
 
     def v5val(h, lb, col, arm):
@@ -350,7 +370,12 @@ def cross(hosts, title):
                     if x is not None and v5:
                         rs.append(x / v5)
                 cells.append(cell(agg(rs), 2))
-            fl = [v5val(h, lb, col, None)[1] for h in hosts] if not col[0].startswith("cycle_") else []
+            if col[0].startswith("cycle_"):
+                k = "floor_mean" if col[0] == "cycle_alloc_mean_MB" else "floor_max"
+                fl = [max((r["cyc"][k] for a, r in h[0].items()
+                           if lb_of(a) == lb and r.get("cyc")), default=None) for h in hosts]
+            else:
+                fl = [v5val(h, lb, col, None)[1] for h in hosts]
             cells.append(cell(agg(fl), 2))
             for a, b in pairs:
                 rs = []
@@ -364,14 +389,19 @@ def cross(hosts, title):
 
 def main():
     hosts, names, fss = [], [], []
+    until = None
     for p in sys.argv[1:]:
-        host, out = summarise(p)
+        if p.startswith("--until="):
+            until = int(p.split("=", 1)[1])
+            continue
+        host, out = summarise(p, until)
+        cut, until = host["until"], None
         qs, bad = queries(host)
         name = f"set {host.get('set', '?')} ({host.get('host', '?')}; {','.join(f'{k}:{v}' for k, v in sorted(host['fs'].items()))})"
         names.append(name)
-        hosts.append((out, qs))
+        hosts.append((out, qs, cut is not None))
         fss.append(host["fs"])
-        print(f"== {name}")
+        print(f"== {name}" + (f"; samples to {cut} s only (--until)" if cut is not None else ""))
         print("arm            n alloc_mean alloc_max  main   wal   shm beyondEOF(mean/max) app_mean live_mean  app/h  idx/h wbytes/h wr_ms60(mean/max) CPU-s/h RSS_MB HWM_MB")
         for arm, r in out.items():
             pm = r["parts_mean"]
@@ -411,11 +441,13 @@ def main():
             if c:
                 print(f"    whole cycles in the steady window: {c['cycles']} from {c['lo']:.0f} to {c['hi']:.0f} s, {c['n']} samples;"
                       f" mean {c['mean'] / MB:.1f} MB (v5 {c['v5_mean'] / MB:.1f}, {c['mean'] / c['v5_mean']:.2f}x),"
-                      f" max {c['max'] / MB:.1f} MB (v5 {c['v5_max'] / MB:.1f}, {c['max'] / c['v5_max']:.2f}x)")
+                      f" max {c['max'] / MB:.1f} MB (v5 {c['v5_max'] / MB:.1f}, {c['max'] / c['v5_max']:.2f}x);"
+                      f" floor |v5a-v5b|/v5 over the same samples: mean {c['floor_mean']:.3f}, max {c['floor_max']:.3f}")
             else:
                 print(f"    no whole rebase cycle in the steady window (from {STEADY[lb_of(arm)]} s)")
         print(f"queries (ms, peak RSS MB; warm = median of n distinct trials; Q1 = section sum | process wall;"
-              f" Q1 sections excluded: {','.join(sorted(bad)) or 'none'})")
+              f" Q1 sections excluded: {','.join(sorted(bad)) or 'none'})"
+              + ("; left out of the tables across hosts (--until)" if cut is not None else ""))
         for arm in sorted(qs):
             cells = []
             for qq in ("Q1", "Q2", "R1"):
