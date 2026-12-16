@@ -138,18 +138,31 @@ fn hex(id: [u8; 16]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The chunk prefix of one physical file: `<lineage>/chunks/<file>`.
-/// `lineage_uuid` survives a rebase and `file_uuid` does not (§2.3), so a
-/// rebase at close starts a new prefix rather than a new offset sequence
-/// in the old one.
-fn chunk_prefix(lineage: [u8; 16], file: [u8; 16]) -> String {
-    format!("{}/chunks/{}", hex(lineage), hex(file))
+/// The chunk prefix of one physical file:
+/// `<lineage>/files/<generation>-<file>`. `lineage_uuid` survives a rebase
+/// and `file_uuid` does not (§2.3), so a rebase starts a new prefix in the
+/// same lineage, and the zero-padded `generation` sorts the newest last.
+fn chunk_prefix(lineage: [u8; 16], generation: u64, file: [u8; 16]) -> String {
+    format!("{}/files/{generation:020}-{}", hex(lineage), hex(file))
 }
 
-/// A chunk's key: its first byte's file offset, zero-padded so that byte
-/// order is offset order.
-fn chunk_key(prefix: &str, offset: u64) -> String {
-    format!("{prefix}/{offset:020}")
+/// A chunk's key: the file offsets of its first byte and of the byte after
+/// its last, zero-padded so that byte order is offset order, and so that a
+/// reader knows each chunk's range from a LIST alone.
+fn chunk_key(prefix: &str, from: u64, to: u64) -> String {
+    format!("{prefix}/{from:020}-{to:020}")
+}
+
+/// The header's `generation` (FORMAT-v6.md §2.3), which no public call
+/// returns: after the magic and the 40-byte head, the meta holds
+/// `format_version`, a reserved `u16`, `file_uuid`, `opt<fileid>
+/// rebased_from`, `lineage_uuid`, then `generation`.
+fn generation(path: &Path) -> u64 {
+    let b = fs::read(path).unwrap();
+    let meta = MAGIC + HEAD;
+    let opt = meta + 4 + 16;
+    let lineage = opt + if b[opt] == 0 { 1 } else { 17 };
+    u64_at(&b, lineage + 16)
 }
 
 /// The uploader for one physical file.
@@ -168,7 +181,7 @@ struct Uploader {
 impl Uploader {
     fn new(path: &Path) -> Uploader {
         let reader = Archive::open(path).unwrap();
-        let prefix = chunk_prefix(reader.lineage_uuid(), reader.file_uuid());
+        let prefix = chunk_prefix(reader.lineage_uuid(), generation(path), reader.file_uuid());
         Uploader {
             file: fs::File::open(path).unwrap(),
             prefix,
@@ -260,7 +273,7 @@ impl Uploader {
         let shipped_number = self.last_number.map_or(0, |n| n + 1) + records as u64 - 1;
         let from = self.shipped;
         let to = from + end as u64;
-        bucket.put(&chunk_key(&self.prefix, from), &buf[..end]);
+        bucket.put(&chunk_key(&self.prefix, from, to), &buf[..end]);
         self.shipped = to;
         self.last_number = Some(shipped_number);
         Shipped::Chunk { from, to }
@@ -272,9 +285,12 @@ impl Uploader {
 fn concatenate(bucket: &Bucket, prefix: &str) -> Vec<u8> {
     let mut out = Vec::new();
     for key in bucket.list(prefix) {
-        let offset: u64 = key.rsplit('/').next().unwrap().parse().unwrap();
-        assert_eq!(offset, out.len() as u64, "chunk {key} is not contiguous");
+        let name = key.rsplit('/').next().unwrap();
+        let (from, to) = name.split_once('-').unwrap();
+        let (from, to): (u64, u64) = (from.parse().unwrap(), to.parse().unwrap());
+        assert_eq!(from, out.len() as u64, "chunk {key} is not contiguous");
         out.extend(bucket.get(&key));
+        assert_eq!(to, out.len() as u64, "chunk {key} is not its named length");
     }
     out
 }
@@ -359,6 +375,12 @@ fn every_chunk_boundary_of_a_live_recording_opens_and_verifies() {
     let path = dir.path().join("rec.dendro");
     let (archive, mut w) = Writer::single(&path, Box::new(Tags), seed()).unwrap();
     let mut up = Uploader::new(&path);
+    // A created file is generation 0 (§2.3); the header parse found it.
+    assert!(
+        up.prefix.contains(&format!("/files/{:020}-", 0)),
+        "{}",
+        up.prefix
+    );
 
     let ticks = 400i64;
     let mut chunks = 0;
