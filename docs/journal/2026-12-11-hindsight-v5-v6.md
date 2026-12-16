@@ -219,6 +219,16 @@ Predictions:
   at 15 minutes, above the floor. Whether it merges is the owner's
   decision. Its gain on top of the copy was not isolated.
 
+### Owner's decisions (2026-12-16)
+
+- The 15-minute buffer with the carry change and the time-ordered copy is
+  accepted. Most of its excess over v5 is xfs allocation beyond EOF
+  (0.75x to 0.82x v5 without it), and it is cheaper to write and as fast
+  or faster to query; Q2's peak RSS is the one measure above v5.
+- The carry change is merged (#143), so main is now the v6cc build.
+- A confirming 4-hour run on a second host, with an xfs `allocsize=64k`
+  arm, follows once the shmem growth below is found.
+
 ### Open
 
 - What grows the host's shmem by about 1 GB/h on these runs. It ended
