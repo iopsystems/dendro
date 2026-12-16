@@ -3,9 +3,12 @@
 #   build.sh <dendro git clone> <rezolus checkout at 34b1e426> <out dir>
 # Writes to <out dir>: rezolus-v5 (dendro 3dc5c1b + gate2/v5.patch, as Gate 2's
 # I3), rezolus-v6main (fdbf0fc, main before the time-ordered copy),
-# rezolus-v6carry (e9281db, the carry change, unmerged), rezolus-v6cc (f441cb4,
-# main with the time-ordered copy, merged with e9281db; the merge is made here
-# and its tree must be 2aaa0c68), each v6 tree with v6-head.patch;
+# rezolus-v6carry (e9281db, the carry change as reviewed, before main was
+# merged into it for pull request #143; #143 is squash-merged, so e9281db is
+# never on main and is fetched from refs/pull/143/head), rezolus-v6cc
+# (f441cb4, main with the time-ordered copy, merged with e9281db; the merge
+# is made here and its tree must be 2aaa0c68), each v6 tree with
+# v6-head.patch;
 # gate2bench (v5 and v6cc), gate2query-v5 and gate2query-v6 (query/, against
 # the v5 and v6cc trees), eofmap (eofmap.c) and loadgen.
 # The rerun of 2026-12-15 replaced the first run's v6 arms (b5f87cd and
@@ -32,8 +35,12 @@ setver "$w/v5" 0.8.4-alpha.0 0.8.4
 # v6cc: f441cb4 merged with e9281db. The one conflict is the journal index's
 # rows; both are kept, f441cb4's first.
 CC_TREE=2aaa0c68e448d1ba88966635cdbf35c4c1b0409f
-git -C "$dg" cat-file -e e9281db^{commit} 2>/dev/null \
-  || git -C "$dg" fetch -q origin e9281db31fc8127329d26182697b7048dcda4d0c
+# e9281db is an ancestor of refs/pull/143/head (#143's head before its squash
+# merge), and never on main.
+CARRY=e9281db31fc8127329d26182697b7048dcda4d0c
+git -C "$dg" cat-file -e "$CARRY^{commit}" 2>/dev/null \
+  || git -C "$dg" fetch -q origin refs/pull/143/head
+git -C "$dg" cat-file -e "$CARRY^{commit}"
 m=$(mktemp -d)
 git -C "$dg" worktree add -q --detach "$m" f441cb4
 git -C "$m" -c user.name=build -c user.email=build@invalid merge -q --no-commit e9281db >/dev/null 2>&1 || true

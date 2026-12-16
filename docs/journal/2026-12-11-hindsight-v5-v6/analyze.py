@@ -10,6 +10,12 @@ tables across hosts, since its dumps hold what the buffers held at S.
 at the lookback's own start, if later), for the size, write-cost and cycle
 figures alike; its queries are kept. The two together cut a run into
 regimes, for example before and after a change on the host partway through.
+Two limits: the HWM column is the process's VmHWM at its last sample kept,
+a lifetime peak, so --from does not scope it (after --from it is the whole
+run's peak; with --until, the peak up to S). And the proc figures (CPU,
+writer ms, write_bytes, RSS) are windowed from the first proc sample's
+time, while --until and the other figures count from the host's t0; the
+two differ by under a second in the 2026-12-15 runs.
 
 Per host and arm, over the steady window (15m arms: from 1800 s; 4h arms:
 from 15000 s): allocated and apparent bytes (mean, max; v5's main file,
@@ -197,7 +203,7 @@ def summarise(path, until=None, frm=None):
             r["app_per_h"] = per_hour(tot)
             r["index_per_h"] = per_hour(idx)
         pr = proc.get(arm, [])
-        t_start = pr[0][0] if pr else 0
+        t_start = pr[0][0] if pr else 0  # first proc sample, not t0
         pr = [x for x in pr if (x[0] - t_start) / 1000 >= t0]
         if len(pr) >= 2:
             w = [(b[1] - a[1]) / 1e6 * 60000 / (b[0] - a[0]) for a, b in zip(pr, pr[1:]) if b[0] > a[0]]
@@ -207,7 +213,7 @@ def summarise(path, until=None, frm=None):
             tck = int(host.get("clk_tck", 100))
             r["cpu_s_per_h"] = per_hour([(x[0] / 1000, x[4] / tck) for x in pr])
             r["rss_mean_kb"] = st.mean(x[5] for x in pr)
-            r["hwm_kb"] = pr[-1][6]
+            r["hwm_kb"] = pr[-1][6]  # lifetime peak: not scoped by --from
         out[arm] = r
     cycles(host, out)
     return host, out
