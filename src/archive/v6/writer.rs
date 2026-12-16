@@ -1801,23 +1801,50 @@ impl LogWriter {
         Ok(())
     }
 
-    /// §10.4: while the records holding live rows total more than
-    /// max(64 MiB, 4 × the live rows in them), append a `Commit` of
-    /// `CarryRows` restating the live rows of every stream with a row in
-    /// the oldest of those records, so it and the records like it die.
+    /// §10.4: while the records holding live rows and nothing else total
+    /// more than 8 MiB and more than 1.5 × what a carry of every live row
+    /// would write, and the oldest of them is older than this call's first
+    /// carry, append a `Commit` of `CarryRows` restating the live rows of
+    /// every stream with a row in the oldest of those records, so it and the
+    /// records like it die. A record that also holds a segment, a
+    /// document or a stream's newest reset is left out: carrying its rows
+    /// would not free it.
     fn carry_if_due(&mut self) -> Result<()> {
-        // Each pass carries every stream of the oldest record holding a
-        // live row, so that record dies; the bound stops a loop that
-        // cannot shrink the total, which a carry of rows larger than
-        // their records would be.
+        // Each pass carries every stream of the oldest record holding only
+        // live rows, so that record dies. One pass can add more than it
+        // frees (a stream's rows sit in records other streams keep live),
+        // so the total can fall only after several. Once the oldest such
+        // record is one this call wrote, every live row has been carried
+        // and another pass would free nothing. With the per-stream bytes in
+        // the estimate this stop does not bind above the floor; it guards
+        // an estimate that falls short. The count bounds the passes per
+        // commit.
+        //
+        // Each check over the floor counts the streams with a live row, and
+        // each pass scans every stream for rows in the oldest record: a walk
+        // of the catalog per commit while the floor is passed.
+        let first_carry = self.end;
         for _ in 0..64 {
             let Some(sp) = &self.space else { return Ok(()) };
-            if !sp.carry_due(self.carry_floor) {
+            if !sp.carry_over_floor(self.carry_floor) {
+                return Ok(());
+            }
+            let streams = self
+                .catalog
+                .sources
+                .values()
+                .flat_map(|s| s.streams.values())
+                .filter(|st| !st.live.is_empty())
+                .count() as u64;
+            if !sp.carry_due(self.carry_floor, streams) {
                 return Ok(());
             }
             let Some(oldest) = sp.oldest_row_record() else {
                 return Ok(());
             };
+            if oldest >= first_carry {
+                return Ok(());
+            }
             let mut ops = Vec::new();
             for (&sid, s) in &self.catalog.sources {
                 for (&stid, st) in &s.streams {
@@ -1970,7 +1997,7 @@ impl LogWriter {
     }
 
     /// Set the floor of §10.4's carry test, so a test can make a carry
-    /// due without 64 MiB of rows.
+    /// due without 8 MiB of rows.
     #[cfg(test)]
     pub(crate) fn set_carry_floor(&mut self, floor: u64) {
         self.carry_floor = floor;

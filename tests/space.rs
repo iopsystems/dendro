@@ -147,11 +147,12 @@ fn records_listed_by_an_index_are_punched_after_the_next_one() {
 }
 
 /// §10.4: a stream that never seals, beside one that seals every ten
-/// ticks, would keep every tick record alive. The writer carries the
-/// unsealed stream's rows forward once the records holding live rows pass
-/// 64 MiB and four times the rows in them, so allocated bytes stay bounded
-/// while about 200 MiB are written, and every row of both streams still
-/// reads.
+/// ticks, would keep every tick record alive. The writer carries the live
+/// rows forward once the records holding only live rows pass 8 MiB and 1.5
+/// times what a carry of every live row writes. After every tick those
+/// records are within that bound plus one tick commit, allocated bytes stay
+/// under 40 MiB while about 200 MiB are written, and every row of both
+/// streams still reads.
 #[test]
 fn a_stream_that_never_seals_does_not_keep_every_tick_alive() {
     let dir = tempfile::tempdir().unwrap();
@@ -160,6 +161,10 @@ fn a_stream_that_never_seals_does_not_keep_every_tick_alive() {
     let id = db.insert_source(&meta()).unwrap();
     const ROW: usize = 64 << 10;
     const TICKS: i64 = 3200;
+    /// What a `CarryRows` writes per row and per stream besides the rows'
+    /// bytes (§3.2).
+    const PER_ROW: u64 = 32;
+    const PER_STREAM: u64 = 25;
     let mut peak = 0;
     for ts in 1..=TICKS {
         db.insert_wal_rows(id, &[row("never", ts, 16), row("sealed", ts, ROW)])
@@ -171,17 +176,32 @@ fn a_stream_that_never_seals_does_not_keep_every_tick_alive() {
                 .unwrap();
         }
         peak = peak.max(allocated(&path));
+        // "never" holds every tick's row; "sealed" the rows since its
+        // last seal.
+        let sealed = (ts % 10) as u64;
+        let carried = ts as u64 * (16 + PER_ROW)
+            + sealed * (ROW as u64 + PER_ROW)
+            + PER_STREAM * if sealed > 0 { 2 } else { 1 };
+        let bound = (8u64 << 20).max(carried * 3 / 2) + (ROW as u64 + (4 << 10));
+        let st = db.space_stats().unwrap();
+        assert!(
+            st.wal_record_bytes <= bound,
+            "at tick {ts}, {} bytes of tick records for {carried} bytes to carry",
+            st.wal_record_bytes
+        );
     }
     let written = db.archive_bytes().unwrap();
     assert!(written > 200 << 20, "{written} bytes written");
-    // The records holding live rows stay near 64 MiB, plus the
-    // preallocation chunk, the records awaiting an index and a seal batch.
+    // Up to 8 MiB of tick records, up to 8 MiB of zeros the writer keeps
+    // ahead of its log (§10.1), up to 4 MiB awaiting an index (§4.3), dead
+    // runs under 1 MiB not yet punched (§10.3), and the blocks the small
+    // live seal commits keep. The margin above that covers xfs's
+    // speculative preallocation past the end of the file, which counts in
+    // st_blocks until it is trimmed.
     assert!(
-        peak < 112 << 20,
+        peak < 48 << 20,
         "allocated peaked at {peak} while {written} bytes were written"
     );
-    let st = db.space_stats().unwrap();
-    assert!(st.wal_record_bytes < 80 << 20, "{st:?}");
     let never: Vec<i64> = db
         .live_wal(id, "never")
         .unwrap()
@@ -218,6 +238,158 @@ fn streams_that_all_seal_need_no_carry() {
     }
     let st = db.space_stats().unwrap();
     assert!(st.wal_record_bytes < 1 << 20, "{st:?}");
+}
+
+/// A hindsight-shaped buffer (FORMAT-v6.md §10.4): every stream writes a
+/// row each tick and seals every 50 ticks, the streams' seals spread over
+/// those 50 ticks, and retention keeps 200 ticks. Every row is sealed
+/// within 50 ticks and the live bytes stay far below 64 MiB, yet without a
+/// carry each tick record lives until the stream sealed longest ago seals
+/// again, so the tick records hold about twice the live rows. With the
+/// carry, they stay within 1.5x of what carrying those rows writes, plus
+/// the one commit after which the test is checked.
+#[test]
+fn a_hindsight_buffer_carries_rows_from_mostly_dead_tick_records() {
+    const STREAMS: i64 = 20;
+    // Large enough that the tick records pass §10.4's 8 MiB floor.
+    const ROW: usize = 16 << 10;
+    const SEAL_EVERY: i64 = 50;
+    const WINDOW: i64 = 200;
+    const TICKS: i64 = 600;
+    /// What a `CarryRows` writes per row besides its bytes (§3.2).
+    const PER_ROW: u64 = 32;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hindsight.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    let name = |s: i64| format!("s{s:02}");
+    // Each stream's oldest unsealed tick, and its next segment number.
+    let mut unsealed: Vec<Option<i64>> = vec![None; STREAMS as usize];
+    let mut seq = vec![0u64; STREAMS as usize];
+    for ts in 1..=TICKS {
+        let rows: Vec<WalRow> = (0..STREAMS).map(|s| row(&name(s), ts, ROW)).collect();
+        db.insert_wal_rows(id, &rows).unwrap();
+        for s in 0..STREAMS {
+            unsealed[s as usize].get_or_insert(ts);
+            // Stream s seals at ts = s * 50 / 20 + 1, then every 50.
+            if (ts - 1 - s * SEAL_EVERY / STREAMS).rem_euclid(SEAL_EVERY) == 0 {
+                let first = unsealed[s as usize].take().unwrap();
+                seq[s as usize] += 1;
+                db.insert_segment(id, &name(s), seq[s as usize], &segment(first, ts), b"seg")
+                    .unwrap();
+            }
+        }
+        if ts > WINDOW {
+            db.evict_before(id, ts - WINDOW).unwrap();
+        }
+        if ts <= SEAL_EVERY {
+            continue;
+        }
+        let live_rows: u64 = unsealed
+            .iter()
+            .flatten()
+            .map(|&first| (ts - first + 1) as u64)
+            .sum();
+        let carried = live_rows * (ROW as u64 + PER_ROW);
+        let st = db.space_stats().unwrap();
+        let records = st.wal_record_bytes;
+        // The rest of the live bytes: the header, the index, the segment
+        // and eviction commits, and no carry whose rows have all died.
+        let rest = st.live_bytes - records;
+        assert!(
+            rest < 256 << 10,
+            "at tick {ts}, {rest} live bytes besides tick records"
+        );
+        // A tick record is a little over 20 rows of 16 KiB.
+        let bound = (8u64 << 20).max(carried * 3 / 2) + (336 << 10);
+        assert!(
+            records <= bound,
+            "at tick {ts}, {records} bytes of tick records hold {live_rows} live rows \
+             ({carried} bytes to carry)"
+        );
+    }
+    for s in 0..STREAMS {
+        let want: Vec<i64> = unsealed[s as usize].map_or(vec![], |f| (f..=TICKS).collect());
+        let got: Vec<i64> = db
+            .live_wal(id, &name(s))
+            .unwrap()
+            .iter()
+            .map(|r| r.ts)
+            .collect();
+        assert_eq!(got, want, "stream {s}");
+    }
+    drop(db);
+    let r = Archive::open(&path).unwrap();
+    for s in 0..STREAMS {
+        let want: Vec<i64> = unsealed[s as usize].map_or(vec![], |f| (f..=TICKS).collect());
+        let rows = r.live_wal(id, &name(s)).unwrap();
+        assert_eq!(rows.iter().map(|w| w.ts).collect::<Vec<_>>(), want);
+        assert!(rows.iter().all(|w| w.row == vec![w.ts as u8; ROW]));
+    }
+    assert!(r.verify(dendro::archive::Depth::Full).unwrap().is_sound());
+}
+
+/// §10.4 counts only the records that hold live rows and nothing else. A
+/// record that also holds a segment stays live after its rows are carried,
+/// so carrying its rows frees nothing. Each tick here is one transaction
+/// with a 64 KiB row of `s`, which seals every 50 ticks, and a 512 KiB
+/// segment of `t`, which retention keeps for 100 ticks. Every record holding
+/// a live row of `s` also holds a live segment, so no carry is due and the
+/// log is the tick commits plus a few indexes. Counting those records made
+/// every tick carry `s`'s rows and wrote about 2.2 times as many bytes.
+#[test]
+fn rows_in_records_that_also_hold_a_segment_are_not_carried() {
+    const ROW: usize = 64 << 10;
+    const SEG: usize = 512 << 10;
+    const SEAL_EVERY: i64 = 50;
+    const WINDOW: i64 = 100;
+    const TICKS: i64 = 400;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    let blob = vec![7u8; SEG];
+    let mut first_unsealed = 1;
+    for ts in 1..=TICKS {
+        db.transaction(|tx| {
+            tx.insert_wal_rows(id, &[row("s", ts, ROW)])?;
+            tx.insert_segment(id, "t", ts as u64, &segment(ts, ts), &blob)?;
+            if ts % SEAL_EVERY == 0 {
+                tx.insert_segment(
+                    id,
+                    "s",
+                    (ts / SEAL_EVERY) as u64,
+                    &segment(first_unsealed, ts),
+                    b"seg",
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        if ts % SEAL_EVERY == 0 {
+            first_unsealed = ts + 1;
+        }
+        if ts > WINDOW {
+            db.evict_before(id, ts - WINDOW).unwrap();
+        }
+    }
+    let st = db.space_stats().unwrap();
+    // The tick commits are 576 KiB each plus framing; 5% covers the
+    // framing, the seals, the evictions and the indexes.
+    let ticks = TICKS as u64 * (ROW + SEG) as u64;
+    assert!(
+        st.log_bytes < ticks + ticks / 20,
+        "{} bytes appended for {ticks} bytes of tick commits: {st:?}",
+        st.log_bytes
+    );
+    let live: Vec<i64> = db.live_wal(id, "s").unwrap().iter().map(|r| r.ts).collect();
+    assert_eq!(live, (first_unsealed..=TICKS).collect::<Vec<_>>());
+    drop(db);
+    let r = Archive::open(&path).unwrap();
+    let rows = r.live_wal(id, "s").unwrap();
+    assert_eq!(rows.len(), (TICKS - first_unsealed + 1) as usize);
+    assert!(rows.iter().all(|w| w.row == vec![w.ts as u8; ROW]));
+    assert!(r.verify(dendro::archive::Depth::Full).unwrap().is_sound());
 }
 
 /// What a rebase test checks the archive against.

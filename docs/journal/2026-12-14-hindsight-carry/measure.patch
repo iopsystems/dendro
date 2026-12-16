@@ -1,0 +1,62 @@
+diff --git a/src/archive/v6/space.rs b/src/archive/v6/space.rs
+index b4912c6..e350d49 100644
+--- a/src/archive/v6/space.rs
++++ b/src/archive/v6/space.rs
+@@ -744,6 +744,27 @@ impl Space {
+ 
+     /// §10.7's fields, from this state and `catalog`.
+     pub(crate) fn stats(&self, catalog: &Catalog) -> Stats {
++        if std::env::var_os("DENDRO_MEASURE_INDEX").is_some() {
++            let seg: u64 = catalog
++                .sources
++                .values()
++                .flat_map(|s| s.streams.values())
++                .flat_map(|st| st.segments.values())
++                .map(|g| u64::from(g.data.len) + g.index.map_or(0, |i| u64::from(i.len)))
++                .sum();
++            // Every record holding a live row, as the trigger counted
++            // before it left out records holding other content.
++            let any: u64 = self
++                .records
++                .values()
++                .filter(|r| r.rows > 0)
++                .map(|r| r.len)
++                .sum();
++            eprintln!(
++                "MEASURE_SPACE live {} row_records {} rows {} segments {} rows_only {}",
++                self.live_bytes, any, self.row_bytes, seg, self.row_record_bytes
++            );
++        }
+         let wal_bytes = self.row_record_bytes;
+         let oldest = self.row_records.first().copied();
+         let oldest_wal_record_ts = oldest.and_then(|at| {
+diff --git a/src/archive/v6/writer.rs b/src/archive/v6/writer.rs
+index 2c49563..6515651 100644
+--- a/src/archive/v6/writer.rs
++++ b/src/archive/v6/writer.rs
+@@ -1431,6 +1431,15 @@ impl LogWriter {
+         self.marker_due = false;
+         // Synced with the record (or, without `durable`, never to be).
+         self.since_sync.clear();
++        if std::env::var_os("DENDRO_MEASURE_INDEX").is_some() {
++            // 1: a carry; 2: a rebase's copy.
++            let tag = match (self.carrying, self.index_at_close_only) {
++                (true, true) => 2,
++                (true, false) => 1,
++                _ => 0,
++            };
++            eprintln!("MEASURE_RECORD {} {} {tag}", record[4], record.len());
++        }
+         self.end += record.len() as u64;
+         self.next_number += 1;
+         Ok(())
+@@ -1939,6 +1948,9 @@ impl LogWriter {
+         // counts every record after the newest index, markers included,
+         // which brings only the first index after it forward.
+         self.since_index_bytes += record.len() as u64;
++        if std::env::var_os("DENDRO_MEASURE_INDEX").is_some() {
++            eprintln!("MEASURE_RECORD {} {} 0", record[4], record.len());
++        }
+         self.end += record.len() as u64;
+         self.next_number += 1;
+         self.marker_due = false;

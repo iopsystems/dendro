@@ -5,7 +5,8 @@
 //! A record's live content is counted as pins: a byte offset inside the
 //! record that the catalog still names. A live row's `ref`, a segment's data
 //! and caller index `ref`s, a caller-row run's record offset, and a
-//! stream's `carry` and `rows_from` record offsets are pins. A record with
+//! stream's `rows_from` record offset are pins; a stream's `carry` offset
+//! is not (§10.4). A record with
 //! no pin, no `PutDocument` and not the header or the newest index holds
 //! nothing the catalog needs; it is "content-dead", and that never reverses,
 //! because every later pin is in a later record. A content-dead record is
@@ -38,10 +39,18 @@ pub(crate) const PUNCH_RUN: u64 = 1 << 20;
 /// §4.3: an index once `punchable_bytes` reaches this.
 pub(crate) const INDEX_PUNCHABLE: u64 = 4 << 20;
 /// §10.4: rows are carried forward once the records holding live rows total
-/// more than this and more than [`CARRY_FACTOR`] times the live rows in them.
-pub(crate) const CARRY_FLOOR: u64 = 64 << 20;
-/// §10.4.
-pub(crate) const CARRY_FACTOR: u64 = 4;
+/// more than this and more than [`CARRY_FACTOR_HALVES`] / 2 times what a
+/// carry of those rows would write.
+pub(crate) const CARRY_FLOOR: u64 = 8 << 20;
+/// §10.4: the factor, in halves: 3 is 1.5x.
+pub(crate) const CARRY_FACTOR_HALVES: u64 = 3;
+/// §10.4: what a `CarryRows` writes for a row besides its bytes: `ts`,
+/// `wall_offset` and the blob reference (offset, length, CRC).
+pub(crate) const CARRY_ROW_OVERHEAD: u64 = 32;
+/// §10.4: what a `CarryRows` writes for a stream besides its rows: the
+/// operation's code and length, `source_id`, `stream_id`, `through_ts` and
+/// `count`.
+pub(crate) const CARRY_STREAM_OVERHEAD: u64 = 25;
 
 fn round_up(n: u64, block: u64) -> u64 {
     n.div_ceil(block).saturating_mul(block)
@@ -167,9 +176,10 @@ fn stream_pins(st: &Stream, out: &mut Vec<(u64, Pin)>) {
     for r in st.live.values() {
         out.push((r.row.offset, Pin::Row(r.row.len)));
     }
-    if let Some((at, _)) = st.carry {
-        out.push((at, Pin::Other));
-    }
+    // `st.carry` is not a pin: open applies its offset and `through_ts`
+    // to the rows `LiveRecords` lists (§5.1), from the index, without
+    // reading the carry's record. That record is live while it holds a
+    // live row, like any other (§10.4).
     if let Some(at) = st.rows_from {
         out.push((at, Pin::Other));
     }
@@ -293,6 +303,12 @@ impl Rec {
     fn pinned(&self) -> bool {
         self.rows > 0 || self.others > 0 || self.keep || self.kind == Kind::Header as u8
     }
+
+    /// Whether the record holds live rows and nothing else, so that
+    /// carrying its rows frees it (§10.4).
+    fn rows_only(&self) -> bool {
+        self.rows > 0 && self.others == 0 && !self.keep
+    }
 }
 
 /// Counts of refused and failed space calls, rebases, and the reason the
@@ -340,11 +356,15 @@ pub(crate) struct Space {
     punched: u64,
     live_bytes: u64,
     awaiting_bytes: u64,
-    /// Bytes of the records holding at least one live row, and of the live
-    /// rows themselves (§10.4).
+    /// Bytes of the records that hold live rows and nothing else
+    /// ([`Rec::rows_only`]), and of every live row (§10.4). A record that
+    /// also holds a segment, a document or a stream's newest reset stays
+    /// live after its rows are carried, so it is not counted.
     row_record_bytes: u64,
     row_bytes: u64,
-    /// Records holding a live row, oldest first.
+    /// The number of live rows.
+    row_count: u64,
+    /// The records that hold live rows and nothing else, oldest first.
     row_records: BTreeSet<u64>,
     /// Where the preallocated range ends (§10.1).
     pub(crate) prealloc_end: u64,
@@ -410,6 +430,7 @@ impl Space {
             awaiting_bytes: 0,
             row_record_bytes: 0,
             row_bytes: 0,
+            row_count: 0,
             row_records: BTreeSet::new(),
             prealloc_end: end,
             can_prealloc: true,
@@ -513,25 +534,32 @@ impl Space {
         if let Pin::Row(len) = pin {
             if n > 0 {
                 self.row_bytes += u64::from(len);
+                self.row_count += 1;
             } else {
                 self.row_bytes = self.row_bytes.saturating_sub(u64::from(len));
+                self.row_count = self.row_count.saturating_sub(1);
             }
         }
         let Some(off) = self.holder(at) else { return };
         let r = self.records.get_mut(&off).expect("holder is in the table");
+        let was = r.rows_only();
         match pin {
-            Pin::Row(_) => {
-                let before = r.rows;
-                r.rows = r.rows.saturating_add_signed(n);
-                if before == 0 && r.rows > 0 {
-                    self.row_record_bytes += r.len;
-                    self.row_records.insert(off);
-                } else if before > 0 && r.rows == 0 {
-                    self.row_record_bytes -= r.len;
-                    self.row_records.remove(&off);
-                }
-            }
+            Pin::Row(_) => r.rows = r.rows.saturating_add_signed(n),
             Pin::Other => r.others = r.others.saturating_add_signed(n),
+        }
+        // A record enters or leaves the set as its rows or its other pins
+        // change: a record holding a row and a segment joins once the
+        // segment is dropped.
+        match (was, r.rows_only()) {
+            (false, true) => {
+                self.row_record_bytes += r.len;
+                self.row_records.insert(off);
+            }
+            (true, false) => {
+                self.row_record_bytes -= r.len;
+                self.row_records.remove(&off);
+            }
+            _ => {}
         }
     }
 
@@ -685,30 +713,39 @@ impl Space {
         self.live_bytes
     }
 
-    /// §10.4's test: the records holding live rows exceed the floor and
-    /// [`CARRY_FACTOR`] times the rows in them.
-    pub(crate) fn carry_due(&self, floor: u64) -> bool {
-        self.row_record_bytes > floor.max(CARRY_FACTOR.saturating_mul(self.row_bytes))
+    /// Whether the records holding live rows and nothing else exceed
+    /// `floor`: the first half of §10.4's test, which needs no count of
+    /// streams.
+    pub(crate) fn carry_over_floor(&self, floor: u64) -> bool {
+        self.row_record_bytes > floor
     }
 
-    /// The oldest record holding a live row.
+    /// §10.4's test, given the number of streams with a live row: the
+    /// records holding live rows and nothing else exceed the floor and
+    /// [`CARRY_FACTOR_HALVES`] / 2 times what carrying every live row would
+    /// write, with [`CARRY_ROW_OVERHEAD`] per row and
+    /// [`CARRY_STREAM_OVERHEAD`] per stream. A carry of every live row
+    /// writes that estimate plus one record's framing, which the floor
+    /// covers, so a carry does not by itself make the next one due.
+    pub(crate) fn carry_due(&self, floor: u64, streams: u64) -> bool {
+        let carried = self
+            .row_bytes
+            .saturating_add(self.row_count.saturating_mul(CARRY_ROW_OVERHEAD))
+            .saturating_add(streams.saturating_mul(CARRY_STREAM_OVERHEAD));
+        self.carry_over_floor(floor)
+            && u128::from(self.row_record_bytes) * 2
+                > u128::from(carried) * u128::from(CARRY_FACTOR_HALVES)
+    }
+
+    /// The oldest record holding live rows and nothing else.
     pub(crate) fn oldest_row_record(&self) -> Option<u64> {
         self.row_records.first().copied()
     }
 
     /// §10.7's fields, from this state and `catalog`.
     pub(crate) fn stats(&self, catalog: &Catalog) -> Stats {
-        let mut wal_bytes = 0;
-        let mut oldest = None;
-        for &at in &self.row_records {
-            let r = &self.records[&at];
-            if r.others == 0 && !r.keep {
-                wal_bytes += r.len;
-                if oldest.is_none() {
-                    oldest = Some(at);
-                }
-            }
-        }
+        let wal_bytes = self.row_record_bytes;
+        let oldest = self.row_records.first().copied();
         let oldest_wal_record_ts = oldest.and_then(|at| {
             catalog
                 .sources

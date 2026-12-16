@@ -3166,6 +3166,55 @@ mod tests {
             .end()
     }
 
+    /// FORMAT-v6.md §10.4: a carry of many streams' single small rows
+    /// writes more per stream than per row, and does not make the next
+    /// carry due. 300 streams hold one 1-byte row each beside a 64 KiB row
+    /// of `t`; sealing `t` leaves the tick record mostly dead, so one carry
+    /// runs, and later small commits each append about one tick record.
+    #[test]
+    fn a_carry_of_single_small_rows_does_not_repeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.dendro");
+        let mut db = ArchiveMut::create(&path).unwrap();
+        db.set_carry_floor(8 << 10);
+        let id = db.insert_source(&seed()).unwrap();
+        let mut rows: Vec<WalRow> = (0..300)
+            .map(|i| WalRow {
+                stream: format!("s{i:03}"),
+                ts: 1,
+                wall_offset: 0,
+                row: vec![1],
+            })
+            .collect();
+        rows.push(WalRow {
+            stream: "t".to_string(),
+            ts: 1,
+            wall_offset: 0,
+            row: vec![9; 64 << 10],
+        });
+        db.insert_wal_rows(id, &rows).unwrap();
+        let meta = SegmentMeta {
+            rows: 1,
+            first_ts: 1,
+            last_ts: 1,
+        };
+        db.insert_segment(id, "t", 1, &meta, &[5u8; 64]).unwrap();
+        for ts in 2..=5 {
+            let at = log_end(&path);
+            db.insert_wal_rows(id, &[row(ts, 8)]).unwrap();
+            let grew = log_end(&path) - at;
+            assert!(
+                grew < 4096,
+                "a commit of one row at {ts} appended {grew} bytes"
+            );
+        }
+        for i in 0..300 {
+            let live = db.live_wal(id, &format!("s{i:03}")).unwrap();
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].row, vec![1]);
+        }
+    }
+
     /// FORMAT-v6.md §2.4, §10.4: a carry commit that follows a commit
     /// with operations comes after that commit's marker. Commit 1 holds a
     /// small row of `s` and a large row of `t`; a segment of `t` retires

@@ -1,0 +1,12 @@
+[package]
+name = "hindsight-carry-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Not a workspace member: run from this directory with
+# `cargo run --release --bin replay_carry -- <args>`.
+[workspace]
+
+[dependencies]
+dendro = { path = "../../../.." }
