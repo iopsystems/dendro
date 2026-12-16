@@ -54,8 +54,11 @@ with its claims corrected in place.
   because of the 12 h job limit.
 - The prediction is in the context's description and was written before
   any run.
-- Numbers come from `python3 -I analyze.py set1/run.log --until=10801
-  set2/run.log`.
+- Numbers come from analyze.py. The whole run: `python3 -I analyze.py
+  set1/run.log --until=10801 set2/run.log`. Before the memory squeeze
+  (below), per host: `analyze.py --until=10200 set<n>/run.log`. After it,
+  set 1: `analyze.py --from=13800 set1/run.log`. `--from` starts the
+  steady window later; it was added to split the run at the squeeze.
 - The size headline is mean allocated over whole rebase cycles, against v5
   over the same samples. The A-vs-A floor is computed over the same
   samples.
@@ -77,12 +80,24 @@ with its claims corrected in place.
 - Both hosts ran out of memory at about 11,000 s (SystemsLab
   `memory_available`: 0.66 MB on set 1 and 0.25 MB on set 2). Set 1's
   streams came back within seconds.
-  - Measured on set 2: shmem grew linearly to 3.1 GB, while the 10
-    hindsight processes held 3.0 GB of RSS. SystemsLab's own recording
-    ended, and its artifact was uploaded, at that moment on both hosts.
+  - Measured on set 2: shmem jumped from 15.9 MB to 453 MB in the first
+    33 s, then grew about 0.93 GB/h to 3.28 GB, while the 10 hindsight
+    processes held 3.0 GB of RSS. SystemsLab's own recording ended, and
+    its artifact was uploaded, at that moment on both hosts.
   - The first run's recording also ends at 11,668 s.
   - Inferred: SystemsLab's recorder filling the host's tmpfs. Not
     confirmed. A follow-up was filed.
+- The squeeze split the run into two regimes. After it, on set 1, the
+  agent sent fewer series (v5's median live rows fell from about 6,800 to
+  4,300 to 4,900), and v5's `-wal` file stepped up in both lookbacks and
+  stayed there (4 hours: 13.7 and 11.4 MB at 10,200 s, 22.9 and 24.0 MB
+  from 11,400 s; 15 minutes: means of 11.2 MB before and 17.3 MB after). The 4-hour v5 baseline fell from 232 MB at
+  15,000 s to 186 MB at 27,600 s, then stayed flat. Results are given
+  before the squeeze (1,800 to 10,200 s, two hosts) and after it (13,800
+  to 39,600 s, set 1 only). The 4-hour window, from 15,000 s, lies wholly
+  after it.
+- Set 2's 4-hour dumps hold 3 h 3 m 38 s to 3 h 3 m 40 s of metrics and
+  its 15-minute dumps 24 m 40 s to 24 m 42 s.
 
 ### Results
 
@@ -98,18 +113,28 @@ with its claims corrected in place.
 - No arm skipped a rebase.
 - v6cc's allocated at every sample in the window was 0.76x to 0.86x v5's.
   Its peak, 184.6 MB, is below v5's level of 186 to 233 MB.
+- The v5 baseline includes the `-wal` step from the squeeze. Taking out
+  a step of 7.8 to 10.9 MB gives about 0.84x for v6cc, 1.34x for v6carry
+  and 1.50x for v6main. That is arithmetic, not a measurement.
 
-15 minutes, xfs, two hosts. Each figure is the mean [min, max] of the
-per-host ratios to v5:
+15 minutes, xfs, mean allocated against v5, per regime and per host:
 
-| | v6main | v6carry | v6cc | floor |
+| window | v6main | v6carry | v6cc | floor |
 |---|---|---|---|---|
-| allocated mean | 1.69 [1.62, 1.77] | 1.19 [1.14, 1.24] | 1.08 [1.07, 1.09] | 0.04 [0.01, 0.07] |
-| allocated minus beyond-EOF | 1.35 | 0.85 | 0.72 | 0.03 |
-| over whole cycles | 1.62 (one host) | 1.18 | 1.09 | 0.04 |
-| allocated max | 2.57 | 1.60 | 1.35 | 0.04 |
+| before the squeeze, set 1 | 1.82 | 1.28 | 1.27 | 0.02 |
+| before the squeeze, set 2 | 1.83 | 1.27 | 1.11 | 0.06 |
+| after the squeeze, set 1 | 1.57 | 1.09 | 1.00 | 0.00 |
+| minus beyond-EOF, before, set 1 / set 2 | 1.47 / 1.46 | 0.93 / 0.96 | 0.82 / 0.79 | 0.02 / 0.04 |
+| minus beyond-EOF, after, set 1 | 1.23 | 0.74 | 0.63 | 0.00 |
 
-- Each v6 buffer on xfs carries 13 to 16 MB beyond EOF on average. The
+- This entry first gave whole-run means over the two hosts (v6main 1.69,
+  v6carry 1.19, v6cc 1.08). Those mix the two regimes and are not used
+  for the verdict.
+- After the squeeze, v5's allocated stayed at 38 to 39 MB while its live
+  bytes fell from about 20 to 15 MB: its larger `-wal` made up the
+  difference. The v6 arms have no `-wal`, so their ratios to v5 fell.
+
+- Each v6 buffer on xfs carries 12 to 18 MB beyond EOF on average. The
   amounts at each sample are 8, 16, 32 or 64 MiB, flagged unwritten. v5
   on the same filesystem carries 0.0 to 1.0 MB. No v6 buffer on ext4 has
   any. Inferred: xfs speculative preallocation. v6's own `fallocate`
@@ -117,9 +142,10 @@ per-host ratios to v5:
   with written zeros.
 
 Write and query cost, v6 against v5:
-- Process CPU: 0.23x at 15 minutes and 0.17x to 0.18x at 4 hours, every
-  v6 arm. Floor 0.01.
-- RSS mean: 0.92x to 0.99x.
+- Process CPU: 0.21x to 0.24x at 15 minutes and 0.17x to 0.18x at 4
+  hours, every v6 arm, in every regime. Floor 0.01.
+- RSS mean: 0.90x to 1.00x. v6cc on set 1 before the squeeze is 1.00x,
+  with HWM 1.04x.
 - Set 1 queries:
   - Q1 process wall: 0.86x to 0.90x cold and 0.95x warm at 15 minutes;
     0.90x to 0.92x cold and 0.98x to 0.99x warm at 4 hours.
@@ -131,8 +157,11 @@ Write and query cost, v6 against v5:
   smoke run measured 0.41.
 
 The carry change, v6carry against v6main:
-- Allocated: 0.70x at 15 minutes and 0.90x at 4 hours.
-- CPU 0.98x to 0.99x; RSS mean 1.01x to 1.04x; HWM 1.02x to 1.05x.
+- Allocated: 0.69x to 0.71x at 15 minutes in every regime, and 0.90x at 4
+  hours.
+- CPU 0.98x to 1.01x. RSS mean at 15 minutes 1.03x to 1.05x, against an
+  A-vs-A floor of 0.01 to 0.02, so above the floor; 1.01x at 4 hours.
+  HWM 1.00x to 1.11x.
 - Q1 time and peak RSS are within 2%.
 - With the copy as well (v6cc), allocated at 4 hours is 0.57x v6carry's.
 - No arm had the copy without carry.
@@ -141,7 +170,8 @@ Predictions:
 - v6cc at or below about 1.1x at 4 hours: held, 0.80x. The order v6main >
   v6carry > v6cc held.
 - The 15-minute v6carry and v6cc figures without beyond-EOF are at most
-  1.25x: held.
+  1.25x: held in both regimes (before: v6carry 0.93 and 0.96, v6cc 0.82
+  and 0.79; after: 0.74 and 0.63).
 - CPU at most 0.3x, RSS within the floor or below, and v6carry within 10%
   of v6main and v6cc: held.
 - Q1 at or below v5: held.
@@ -151,23 +181,34 @@ Predictions:
 
 ### Verdict against the owner's rules
 
-- 4 hours, ext4: v6cc is 0.80x v5 over two whole cycles, well under 1.5x.
-  Hindsight stays on v6 with the time-ordered copy. This rests on one
-  host.
+- 4 hours, ext4: v6cc is 0.80x v5 over two whole cycles, and 0.76x to
+  0.86x at every sample; about 0.84x with v5's `-wal` step taken out. The
+  owner's rule is not triggered for v6cc. This rests on one host, after
+  the squeeze.
 - 15 minutes, xfs:
-  - v6cc (1.08x) and v6carry (1.19x) are acceptable.
-  - v6main (1.69x) is above 1.5x and needs the owner's judgement. It is
-    cheaper to write and faster to query, but its Q2 peak RSS is 1.8 MB
-    higher.
-- The carry change costs nothing measurable in writer CPU or query cost
-  and cuts allocated, which supports merging it. Its gain on top of the
-  copy was not isolated.
+  - Before the squeeze, v6carry is 1.28x and 1.27x on the two hosts, and
+    v6cc 1.27x on set 1: on the 1.25x line. In the 1.25x to 1.5x band the
+    rule requires lower query peak RSS, and Q2's peak RSS is 1.19x to
+    1.22x v5's. Whether they are acceptable is the owner's call. This
+    entry first called them acceptable at 1.19x and 1.08x; that is
+    withdrawn.
+  - After the squeeze, on set 1, v6cc (1.00x) and v6carry (1.09x) are
+    within 1.25x.
+  - v6main (1.82x and 1.83x before, 1.57x after) is above 1.5x and needs
+    the owner's judgement. It is cheaper to write and faster to query,
+    but its Q2 peak RSS is 1.8 MB higher.
+- The carry change cuts allocated by about 30% at 15 minutes and 10% at 4
+  hours, at equal writer CPU and Q1 cost, but with 3% to 5% more mean RSS
+  at 15 minutes, above the floor. Whether it merges is the owner's
+  decision. Its gain on top of the copy was not isolated.
 
 ### Open
 
 - What grows the host's shmem by about 1 GB/h on these runs. It ended
   SystemsLab's recording on both hosts, and set 2's agent stream with it.
-- The 4-hour result on a second host.
+- The 4-hour result on a second host, and a run without the squeeze.
+- Why every arm's mean RSS roughly doubled after the squeeze (15
+  minutes: about 230 to 260 MB before, 435 to 470 MB after).
 - Whether xfs speculative preallocation is the whole beyond-EOF amount.
   An `allocsize` mount would test it.
 
@@ -199,7 +240,11 @@ write-up, with every per-arm number, is in the project's experiment notes.
   - 01a26747-1aca-71ad-e246-58dbbc0d2193 (xfs)
   - 01a26747-1b7d-71df-9ce5-cd2df3abd9da (xfs)
 - 8 processes shared 4 vCPUs. This entry first said that was twice I3's
-  load. That was wrong: the processes used about 1.2 to 1.5 vCPU in all.
+  load. That was wrong. The per-arm CPU above sums to about 1,533 CPU-s/h
+  per host (15 minutes 271.4 + 270.7 + 63.4 + 62.0, 4 hours 365.6 +
+  365.1 + 67.7 + 67.2), or 0.43 vCPU for the 8 processes. A later
+  correction here said 1.2 to 1.5 vCPU; that probably counted the whole
+  host, loadgen and agent included, and was also wrong.
 - Each host recorded for 7 h. Each process then dumped its buffer, and Q1
   (dashboard sections), Q2 (one histogram query) and R1 (open and catalog)
   ran on each dump, once cold and three times warm.
