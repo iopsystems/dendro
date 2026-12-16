@@ -345,7 +345,9 @@ pub(crate) struct LogWriter {
     /// `close` ran: a later `close` writes nothing.
     closed: bool,
     /// Sync the file. Off for a conversion's private copy in a temporary
-    /// directory (FORMAT-v6.md §14.3), which nothing reads after a crash.
+    /// directory (FORMAT-v6.md §14.3), which nothing reads after a crash,
+    /// and for a rebase's copy until `finish_rebase` syncs it once before
+    /// the rename (§10.6).
     durable: bool,
     /// The record table and dead-record state of §10 for a file; `None`
     /// for an in-memory archive, which neither preallocates nor punches.
@@ -702,8 +704,11 @@ impl LogWriter {
                 torn_tail: false,
                 dir_unsynced: false,
                 closed: false,
-                // A rebase replaces the archive, so its copy is synced.
-                durable: true,
+                // Unsynced until `finish_rebase`, whose full sync before
+                // the rename covers every commit of the copy. Nothing opens
+                // the copy before the rename, and an open after a crash
+                // before it removes the temporary file (`create_rebase`).
+                durable: false,
                 space: Some(Space::header_only(block, header_len)),
                 carry_floor: space::CARRY_FLOOR,
                 // A copy restates live rows; it never carries them.
@@ -724,7 +729,7 @@ impl LogWriter {
                 return Err(io(&tmp, "write")(e));
             }
             w.end = head.len() as u64;
-            // Unsynced until the first append's sync.
+            // Unsynced until `finish_rebase`'s sync.
             w.since_sync = head;
             return Ok(w);
         }
@@ -748,14 +753,17 @@ impl LogWriter {
         replaces: Option<&Handle>,
     ) -> Result<()> {
         let tmp = self.path.clone();
+        // The copy's records were written without syncs (`create_rebase`):
+        // this one sync makes all of them durable before the rename.
         if closing {
             self.close_in_place()?;
         } else {
             self.write_index()?;
-            self.sync_log(Durability::Full).map_err(io(&tmp, "sync"))?;
-            self.last_full_sync = monotonic_now();
-            self.unsynced = false;
         }
+        self.durable = true;
+        self.sync_log(Durability::Full).map_err(io(&tmp, "sync"))?;
+        self.last_full_sync = monotonic_now();
+        self.unsynced = false;
         if let Media::File(f) = &self.media {
             sys::copy_owner(f, path);
         }
@@ -805,6 +813,16 @@ impl LogWriter {
     /// Fail any commit after `at` (the rebase at close, §10.6).
     pub(crate) fn set_deadline(&mut self, at: Option<Instant>) {
         self.deadline = at;
+    }
+
+    /// Write a rebase's unsynced copy back to the device before a check of
+    /// its deadline (§10.6), so the deadline measures bytes the device has
+    /// taken, not bytes in the page cache. `Durability::Commit`: the data
+    /// reaches the device, and the drive's cache is left to the full sync
+    /// before the rename. The copy stays unsynced for every other purpose.
+    pub(crate) fn write_back(&mut self) -> Result<()> {
+        let path = self.path.clone();
+        self.sync_log(Durability::Commit).map_err(io(&path, "sync"))
     }
 
     /// Whether the archive is on a file (not in memory).

@@ -1,0 +1,56 @@
+diff --git a/src/archive/store/dense.rs b/src/archive/store/dense.rs
+index 5192ca2..97fb7ae 100644
+--- a/src/archive/store/dense.rs
++++ b/src/archive/store/dense.rs
+@@ -16,6 +16,9 @@ use crate::error::{Error, Result};
+ /// larger (§10.6 step 2).
+ const BATCH_BYTES: usize = 64 << 20;
+ 
++/// The most segment bytes one commit of a copy holds.
++const SEGMENT_BATCH_BYTES: usize = 4 << 20;
++
+ /// How many times a copy starts again when a blob it needs is evicted
+ /// under it (§11.2).
+ const ATTEMPTS: usize = 3;
+@@ -172,9 +175,28 @@ pub(super) fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
+         // archive within seconds, segments only retention and compaction
+         // punch. A segment's `last_ts` is below every live row of its
+         // stream, so committing it after them retires none.
+-        for (&sid, s) in &catalog.sources {
+-            for (&stid, st) in &s.streams {
+-                for (&seq, g) in &st.segments {
++        //
++        // Segments in order of `last_ts` across streams, in commits of at
++        // most `SEGMENT_BATCH_BYTES`, so that each commit's segments leave
++        // retention at about the same time and the commit dies with them.
++        // The rows go in commits of their own.
++        b.flush()?;
++        let mut order: Vec<(i64, u32, u32, u64)> = catalog
++            .sources
++            .iter()
++            .flat_map(|(&sid, s)| {
++                s.streams.iter().flat_map(move |(&stid, st)| {
++                    st.segments
++                        .iter()
++                        .map(move |(&seq, g)| (g.last_ts, sid, stid, seq))
++                })
++            })
++            .collect();
++        order.sort_unstable();
++        for (_, sid, stid, seq) in order {
++            {
++                {
++                    let g = &catalog.sources[&sid].streams[&stid].segments[&seq];
+                     let seg = |c: &Catalog| {
+                         c.sources
+                             .get(&sid)
+@@ -188,6 +210,9 @@ pub(super) fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
+                         None => None,
+                     };
+                     let n = data.len() + index.as_ref().map_or(0, Vec::len);
++                    if !b.ops.is_empty() && b.bytes + n > SEGMENT_BATCH_BYTES {
++                        b.flush()?;
++                    }
+                     b.push(
+                         Op::Segment(SegmentOp {
+                             source_id: sid,

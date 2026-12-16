@@ -1,7 +1,7 @@
 //! The copy-forward over v5 files written by the SQLite store this build
 //! keeps (FORMAT-v6.md §14.3). The cases that need a v5 writer in another
-//! process are in `tests/convert.rs`, with the helper built against dendro
-//! 0.8.3.
+//! process are in `tests/convert.rs` and, for the conversion cache,
+//! `tests/convert_cache.rs`, with the helper built against dendro 0.8.3.
 
 use std::collections::BTreeMap;
 use std::path::Path;

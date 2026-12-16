@@ -1,9 +1,12 @@
-//! Dense copies of a view: `snapshot_into` and `serialize` (FORMAT-v6.md
-//! §11.2). The copy holds the view's content in commits of at most 64 MiB
-//! of blobs each, live rows and caller rows before segments, then an
-//! `Index` and `Closed`.
+//! Dense copies of a view: the rebase's copy (FORMAT-v6.md §10.6 step 2),
+//! `snapshot_into` and `serialize` (§11.2). The copy holds the view's
+//! content in commits, live rows and caller rows before segments, then an
+//! `Index` and `Closed`. A snapshot holds each stream's segments together
+//! in commits of at most 64 MiB of blobs; a rebase holds every segment in
+//! order of `last_ts`, in commits of at most 4 MiB.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use super::super::v6::catalog::Catalog;
 use super::super::v6::fault::Faults;
@@ -13,23 +16,85 @@ use super::{read_failed, Archive};
 use crate::error::{Error, Result};
 
 /// The most blob bytes one commit of a copy holds, unless one blob is
-/// larger (§10.6 step 2).
+/// larger (§10.6 step 2). Also the most blob bytes a rebase's copy commits
+/// between two checks of its deadline.
 const BATCH_BYTES: usize = 64 << 20;
+
+/// The most segment bytes one commit of a rebase's copy holds, unless one
+/// segment is larger (§10.6 step 2). Retention drops a commit's segments
+/// together, since they are adjacent in `last_ts`, and the commit is dead
+/// once the last of them is dropped: a smaller commit is freed sooner.
+const SEGMENT_BATCH_BYTES: usize = 4 << 20;
 
 /// How many times a copy starts again when a blob it needs is evicted
 /// under it (§11.2).
 const ATTEMPTS: usize = 3;
 
-/// Commits ops in batches of about [`BATCH_BYTES`] of blobs.
+/// How a copy lays out its segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Layout {
+    /// Each stream's segments in `seq` order, streams contiguous, in
+    /// commits of at most [`BATCH_BYTES`]: `snapshot_into` and `serialize`
+    /// (§11.2), a file nothing retires segments from while it is read.
+    Streams,
+    /// Every segment in order of `last_ts`, in commits of at most
+    /// [`SEGMENT_BATCH_BYTES`] holding segments only: a rebase (§10.6),
+    /// whose file a writer keeps writing and retention keeps dropping
+    /// segments from, oldest `last_ts` first.
+    Retention,
+}
+
+/// Which commits of a rebase's copy check its deadline: the first, and
+/// each one that would take the blob bytes committed since the last check
+/// past [`BATCH_BYTES`]. Before each check after the first, the copy is
+/// written back to the device ([`LogWriter::write_back`]).
+#[derive(Debug, Default)]
+struct DeadlineGate {
+    /// Blob bytes committed since the last check; `None` before the first.
+    unchecked: Option<usize>,
+}
+
+impl DeadlineGate {
+    /// Whether a commit of `bytes` blob bytes checks the deadline. Counts
+    /// the commit as made.
+    fn commit(&mut self, bytes: usize) -> bool {
+        let check = self.unchecked.is_none_or(|n| n + bytes > BATCH_BYTES);
+        let since = if check {
+            0
+        } else {
+            self.unchecked.unwrap_or(0)
+        };
+        self.unchecked = Some(since + bytes);
+        check
+    }
+}
+
+/// Commits ops in batches of about `limit` bytes of blobs.
 struct Batcher<'a> {
     w: &'a mut LogWriter,
     ops: Vec<Op<Vec<u8>>>,
     bytes: usize,
+    limit: usize,
+    /// The rebase's deadline, checked by the writer on the commits
+    /// [`DeadlineGate`] picks.
+    deadline: Option<Instant>,
+    gate: DeadlineGate,
 }
 
-impl Batcher<'_> {
+impl<'a> Batcher<'a> {
+    fn new(w: &'a mut LogWriter, deadline: Option<Instant>) -> Self {
+        Batcher {
+            w,
+            ops: Vec::new(),
+            bytes: 0,
+            limit: BATCH_BYTES,
+            deadline,
+            gate: DeadlineGate::default(),
+        }
+    }
+
     fn push(&mut self, op: Op<Vec<u8>>, bytes: usize) -> Result<()> {
-        if !self.ops.is_empty() && self.bytes + bytes > BATCH_BYTES {
+        if !self.ops.is_empty() && self.bytes + bytes > self.limit {
             self.flush()?;
         }
         self.bytes += bytes;
@@ -37,25 +102,42 @@ impl Batcher<'_> {
         Ok(())
     }
 
+    /// Commit the ops pushed so far, checking the deadline if
+    /// [`DeadlineGate`] says this commit does.
     fn flush(&mut self) -> Result<()> {
-        if !self.ops.is_empty() {
-            self.w.commit(&self.ops)?;
-            self.ops.clear();
-            self.bytes = 0;
+        if self.ops.is_empty() {
+            return Ok(());
         }
+        if self.deadline.is_some() {
+            let first = self.gate.unchecked.is_none();
+            let check = self.gate.commit(self.bytes);
+            if check && !first {
+                // The copy is unsynced (`create_rebase`): write what it has
+                // committed back to the device, so the check below covers
+                // that write-back too.
+                self.w.write_back()?;
+            }
+            self.w
+                .set_deadline(if check { self.deadline } else { None });
+        }
+        self.w.commit(&self.ops)?;
+        self.ops.clear();
+        self.bytes = 0;
         Ok(())
     }
 }
 
-/// Write the view's content into `w`.
-pub(super) fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
+/// Write the view's content into `w`, its segments laid out as `layout`
+/// says. Past `deadline`, a commit fails and the copy stops (§10.6).
+pub(super) fn copy(
+    db: &Archive,
+    w: &mut LogWriter,
+    layout: Layout,
+    deadline: Option<Instant>,
+) -> Result<()> {
     db.read_snapshot(|db| {
         let catalog: Catalog = db.state.borrow().catalog().clone();
-        let mut b = Batcher {
-            w,
-            ops: Vec::new(),
-            bytes: 0,
-        };
+        let mut b = Batcher::new(w, deadline);
         for (&sid, s) in &catalog.sources {
             b.push(
                 Op::AddSource(AddSource {
@@ -172,38 +254,61 @@ pub(super) fn copy(db: &Archive, w: &mut LogWriter) -> Result<()> {
         // archive within seconds, segments only retention and compaction
         // punch. A segment's `last_ts` is below every live row of its
         // stream, so committing it after them retires none.
-        for (&sid, s) in &catalog.sources {
-            for (&stid, st) in &s.streams {
-                for (&seq, g) in &st.segments {
-                    let seg = |c: &Catalog| {
-                        c.sources
-                            .get(&sid)
-                            .and_then(|s| s.streams.get(&stid))
-                            .and_then(|st| st.segments.get(&seq))
-                            .cloned()
-                    };
-                    let data = db.blob_at(g.data, |c| seg(c).map(|g| g.data))?;
-                    let index = match g.index {
-                        Some(r) => Some(db.blob_at(r, |c| seg(c).and_then(|g| g.index))?),
-                        None => None,
-                    };
-                    let n = data.len() + index.as_ref().map_or(0, Vec::len);
-                    b.push(
-                        Op::Segment(SegmentOp {
-                            source_id: sid,
-                            stream_id: stid,
-                            seq,
-                            rows: g.rows,
-                            first_ts: g.first_ts,
-                            last_ts: g.last_ts,
-                            dropped_leading: g.dropped_leading,
-                            data,
-                            index,
-                        }),
-                        n,
-                    )?;
-                }
-            }
+        let mut order: Vec<(i64, u32, u32, u64)> = catalog
+            .sources
+            .iter()
+            .flat_map(|(&sid, s)| {
+                s.streams.iter().flat_map(move |(&stid, st)| {
+                    st.segments
+                        .iter()
+                        .map(move |(&seq, g)| (g.last_ts, sid, stid, seq))
+                })
+            })
+            .collect();
+        if layout == Layout::Retention {
+            // Each commit then holds segments that leave retention at about
+            // the same time, and dies with the last of them; commits die in
+            // the order they were written. A stream's segments do not
+            // overlap in time, so each stream's stay in `seq` order.
+            order.sort_unstable();
+            b.flush()?;
+            b.limit = SEGMENT_BATCH_BYTES;
+        }
+        for (_, sid, stid, seq) in order {
+            let g = &catalog.sources[&sid].streams[&stid].segments[&seq];
+            let seg = |c: &Catalog| {
+                c.sources
+                    .get(&sid)
+                    .and_then(|s| s.streams.get(&stid))
+                    .and_then(|st| st.segments.get(&seq))
+                    .cloned()
+            };
+            let data = db.blob_at(g.data, |c| seg(c).map(|g| g.data))?;
+            let index = match g.index {
+                Some(r) => Some(db.blob_at(r, |c| seg(c).and_then(|g| g.index))?),
+                None => None,
+            };
+            let n = data.len() + index.as_ref().map_or(0, Vec::len);
+            b.push(
+                Op::Segment(SegmentOp {
+                    source_id: sid,
+                    stream_id: stid,
+                    seq,
+                    rows: g.rows,
+                    first_ts: g.first_ts,
+                    last_ts: g.last_ts,
+                    dropped_leading: g.dropped_leading,
+                    data,
+                    index,
+                }),
+                n,
+            )?;
+        }
+        if layout == Layout::Retention {
+            // A commit holding a document stays live (§10.2), so the
+            // documents do not share one with segments.
+            b.flush()?;
+            b.limit = BATCH_BYTES;
         }
         for (i, d) in catalog.documents.iter().enumerate() {
             let content = match &d.content {
@@ -252,7 +357,7 @@ fn retrying<T>(db: &Archive, mut f: impl FnMut() -> Result<T>) -> Result<T> {
 pub(super) fn serialize(db: &Archive) -> Result<Vec<u8>> {
     retrying(db, || {
         let mut w = LogWriter::create_in_memory("<memory>", Faults::none())?.index_at_close_only();
-        copy(db, &mut w)?;
+        copy(db, &mut w, Layout::Streams, None)?;
         w.close_in_place()?;
         Ok(w.into_memory().expect("an in-memory writer"))
     })
@@ -272,7 +377,7 @@ pub(super) fn snapshot_into(db: &Archive, dest: &Path) -> Result<()> {
     let result = retrying(db, || {
         let _ = std::fs::remove_file(&tmp);
         let mut w = LogWriter::create(&tmp, Faults::none())?.index_at_close_only();
-        copy(db, &mut w)?;
+        copy(db, &mut w, Layout::Streams, None)?;
         w.close()
     })
     .and_then(|()| {
@@ -369,5 +474,70 @@ mod tests {
             ops.iter().filter(|op| matches!(op, Op::Segment(_))).count(),
             2
         );
+    }
+
+    /// `serialize` and `snapshot_into` keep each stream's segments
+    /// together in `seq` order (§11.2), whatever the order of `last_ts`
+    /// across streams; only a rebase orders them by `last_ts` (§10.6).
+    #[test]
+    fn a_snapshot_keeps_each_streams_segments_together() {
+        let mut db = ArchiveMut::create_in_memory().unwrap();
+        let id = db.insert_source(&meta("a")).unwrap();
+        for seq in 0..3u64 {
+            for (stream, at) in [("cpu", 0), ("net", 5)] {
+                let first = seq as i64 * 10 + at;
+                db.insert_segment(
+                    id,
+                    stream,
+                    seq,
+                    &SegmentMeta {
+                        rows: 1,
+                        first_ts: first,
+                        last_ts: first + 1,
+                    },
+                    b"segment",
+                )
+                .unwrap();
+            }
+        }
+        let got: Vec<(u32, u64)> = ops_from_start(&db.serialize().unwrap())
+            .iter()
+            .filter_map(|op| match op {
+                Op::Segment(s) => Some((s.stream_id, s.seq)),
+                _ => None,
+            })
+            .collect();
+        let mut want = got.clone();
+        want.sort_unstable();
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 6);
+    }
+
+    /// The commits of `sizes` that check the deadline, by index.
+    fn checked(sizes: &[usize]) -> Vec<usize> {
+        let mut gate = super::DeadlineGate::default();
+        (0..sizes.len())
+            .filter(|&i| gate.commit(sizes[i]))
+            .collect()
+    }
+
+    // 100 MiB in commits of 4 MiB: a check at the first commit and at the
+    // one that would take the bytes since it past 64 MiB, the 17th.
+    #[test]
+    fn a_copy_in_small_commits_checks_its_deadline_once_per_64_mib() {
+        assert_eq!(checked(&[4 << 20; 25]), vec![0, 16]);
+        assert_eq!(checked(&[4 << 20; 16]), vec![0]);
+        // Rows in a commit of their own, then segments.
+        let mut sizes = vec![1 << 20];
+        sizes.extend([4 << 20; 25]);
+        assert_eq!(checked(&sizes), vec![0, 16]);
+    }
+
+    // A blob over 64 MiB is a commit of its own, and each such commit
+    // checks.
+    #[test]
+    fn a_commit_over_64_mib_always_checks_the_deadline() {
+        assert_eq!(checked(&[65 << 20; 3]), vec![0, 1, 2]);
+        assert_eq!(checked(&[4 << 20, 65 << 20, 4 << 20]), vec![0, 1, 2]);
     }
 }

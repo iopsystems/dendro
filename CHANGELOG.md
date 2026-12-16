@@ -146,9 +146,43 @@ prerelease, but does not publish to crates.io.
   first and return its error, writing nothing else, if it fails again;
   `rebase` then leaves the old file without `Superseded`, as for any
   failed `Superseded`.
+- A rebase of a version 6 file writes its segments in order of `last_ts`
+  across all streams, in commits of at most 4 MiB of segment bytes, with
+  the live rows in a commit of their own. It used to write each stream's
+  segments together in commits of up to 64 MiB. Retention drops segments
+  oldest `last_ts` first, so each of those commits stayed allocated until
+  its newest segment left retention, about one window after the rebase.
+  In a local replay of a 4-hour rolling buffer, mean allocated bytes fall
+  from 260.8 MB to 188.9 MB (27.6%) and the maximum from 337.0 MB to
+  197.7 MB. Bytes appended and the number of rebases are unchanged; 0.8.3
+  (version 5) allocates 188.3 MB on the same replay. At 15-minute
+  retention, where no rebase runs, nothing changes. The copy checks its
+  5 s deadline before its first commit and then before each commit that
+  would pass another 64 MiB of copied blobs; it used to check before every
+  commit, which with 64 MiB commits was about as often, and a copy past
+  the deadline is still abandoned at the next check. The copy's commits
+  are no longer synced one by one. Before each check of the deadline
+  after the first, the rebase writes the copy back to the device with one
+  sync, so the check covers that write, and it syncs the new file fully
+  once before renaming it over the archive, as before. Worked out from
+  the code and the replay's commit counts (not counted in a run), the
+  replay's 138 MB copy makes 3 syncs, where the previous release makes 5.
+  After the last check at most about 64 MiB of the copy is read from the
+  archive and written back with no deadline, so a rebase's pause is at
+  most about 5 s plus reading and writing back those 64 MiB, the rename
+  and the directory sync. On macOS the final full sync (`F_FULLFSYNC`)
+  also waits for the drive to flush its cache. `snapshot_into`,
+  `serialize` and v5 conversion keep each stream's segments together, so a
+  converted rolling buffer takes the new layout at its first rebase. A
+  reader makes the same number of reads of the same size either way.
 
 ### Fixed
 
+- A live version 2 replication subscriber is now told about rows retention
+  removed before they were shipped, even when retention evicted every segment
+  of the stream between polls. Previously it could receive later rows with
+  an unreported gap. Affects 0.8.0 through 0.8.3, 0.9.0-alpha.1 and
+  0.9.0-alpha.2.
 - On a version 6 file on a full APFS volume, after a commit failed, every
   later commit failed with `ENOSPC` until space was freed elsewhere, because
   the truncate of the failed commit's bytes fails there. The writer now

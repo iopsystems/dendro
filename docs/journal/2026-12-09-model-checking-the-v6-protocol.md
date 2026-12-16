@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-09
-updated: 2026-12-12
+updated: 2026-12-14
 ---
 
 # Model checking the v6 writer and reader protocol
@@ -23,7 +23,7 @@ The rebase and its incremental form are checked in a second module.
 
 The spec, the configs and the run instructions are in `spec/tla/`
 (`spec/tla/README.md` says what each module models and what it leaves out).
-The entry's runs changed no code. Fixes made since for its findings are
+The entry's runs changed no Rust code. Fixes made since for its findings are
 named in each finding's status.
 
 ## Summary
@@ -94,7 +94,8 @@ stopped before their state spaces were exhausted.
 | `Durable` | after a crash and reopen, every item added by an acknowledged commit and not killed by one is in the catalog, and no item an acknowledged commit killed is. Items touched by a commit whose sync failed or did not return are exempt (§2.4). |
 | `PunchSafe` | the writer never punches a record that holds an item its catalog holds. |
 | `QuietOpen` | an open or refresh during which the file did not change returns a view. |
-| `ClosedIsLog` | zeros: after a close the file is exactly its log. |
+| `ClosedHasZeroTail` | zeros: after a successful close, the file length is at least the log end and every cell past the log end reads as zero. |
+| `ClosedIsLog` | zeros, with truncate faults disabled: after a close the file is exactly its log. |
 | `OpsEnd`, `CloseEnds` | under `FairSpec`: every reader operation ends, and a close that starts ends closed or failed. |
 
 The rule that the writer never punches a record a reader's view may still
@@ -318,6 +319,135 @@ with other work (load average above 90). None found a violation:
 `prezeros_live_nofair` and `rebase_live_nofair`, which drop fairness, show
 that `run.sh` reports a temporal property violation as a failure, and a
 config with a false `ASSUME` is reported as `error`.
+
+## Close on a full volume (1532d0a)
+
+The model now follows `truncate_tail` and `close_in_place` after 1532d0a:
+truncate and commit-sync; on either failure, punch whole blocks past the
+log end and retry truncate and commit-sync; otherwise zero the allocated
+tail and commit-sync. Failure of the zero write or its sync fails close.
+Successful cleanup releases preallocation (not modelled) and runs the full
+sync before returning closed. The spec allows reader and crash steps
+between each stage and the next, but no config checks a crash inside the
+fallback. The fallback starts only after a failed truncate or sync, and
+every config with `MaxCrash = 1` has `TruncFail = SyncFail = FALSE`, so
+the punch, zero and zero-sync stages are never reached with a kill or a
+power loss. The failed-append and writer-open cleanup fallbacks remain
+outside this model.
+
+`ClosedHasZeroTail` replaces the unconditional `ClosedIsLog` check. The
+latter is retained with `TruncFail = FALSE` as a precondition: a failed
+truncate sync has already cut the tail. `zeros_close_fullvolume` allows
+failed syncs, truncates and zero writes and one writer reopen. Its
+`ShapeClose` constraint fixes a live commit, Index, `Closed`, and a long
+commit after reopening. Reader operations still interleave freely and can
+read the live item. `Chunk = 2` leaves room for the long failed append and
+its zeros within N = 10; all other bounds retain the generator defaults.
+`zeros_close_coverage` uses a further constraint: the first close succeeds
+with trailing zeros, readers start after that close, and reopens are from
+closed rather than down, with no new append after `Closed`. It checks
+the negative reachability assertion
+`CloseReopenReadUnreachable`: a counterexample witnesses a reader view
+whose original file length exceeds its log end, a successful item read,
+and a writer reopen. It checks the ordinary invariants as well.
+The unfair liveness config now checks only `OpsEnd`; with both temporal
+properties enabled, four workers can report either `OpsEnd` or `CloseEnds`
+first. The fair configs continue to check both.
+
+Runs on 2026-12-14, sequentially with four workers. Counts are distinct
+states; older results above describe earlier versions of the model.
+
+| config | result | distinct states | generated states |
+|---|---|---|---|
+| `zeros_close_fullvolume` (exploratory, MaxOpens = 2) | stopped, no violation found; last sampled depth 36, not exhausted | 4,043,602 | 8,653,111 |
+| `mut_noclosezero` (exploratory, MaxOpens = 2) | `ClosedHasZeroTail`, 27-state counterexample | 339,692 | 764,367 |
+| `mut_noclosezero` | ClosedHasZeroTail, 27-state counterexample, depth 27 | 280,047 | 620,102 |
+| `prezeros_live` | pass, depth 45 | 58,287 | 90,154 |
+| `zeros_live` | pass, depth 50 | 151,576 | 271,718 |
+| `prezeros_live_nofair` (both temporal properties) | CloseEnds, 21-state counterexample, depth 22 | 29,960 | 48,476 |
+| `zeros_close_coverage` | CloseReopenReadUnreachable, 30-state counterexample (31 in a second run; the length depends on worker scheduling), depth 34 | 2,119 | 6,361 |
+| `prezeros_live_nofair` | OpsEnd, 13-state counterexample, depth 23 | 30,955 | 49,994 |
+| `zeros_close` (without `VIEW`) | stopped, no violation found; last sampled depth 24, not exhausted | 7,523,014 | 12,657,451 |
+| `zeros_close_fullvolume` | pass, depth 77 | 11,144,035 | 25,818,465 |
+| `f4_zeros_fullvolume` | NoCorrupt, 29-state counterexample, depth 29 | 6,074,783 | 11,124,694 |
+| `zeros_fullvolume` | pass, depth 66 | 25,224,718 | 49,218,325 |
+| `zeros_faults` | pass, depth 74 | 33,026,551 | 60,719,363 |
+| `zeros_fullvolume_faults` (`NoPowerView`) | NoCorrupt, 26-state counterexample, depth 26 | 66,572,274 | 129,632,568 |
+
+The historical `zeros_close` run without `VIEW` was stopped with 2,309,367
+states queued; this is incomplete coverage, not a pass; its `expected.txt`
+row gives the expected result. Its bounds are unchanged, and the historical
+runs did not exhaust those bounds either. No attempt is made to exhaust
+this unviewed check here.
+
+Follow-up checks run sequentially with four workers and a 75-minute limit
+per config. A check stopped at that limit is incomplete even when no
+violation was found. Counts for interrupted checks are the last TLC progress
+sample, using the named safety view at unchanged scenario bounds.
+
+| config | result | distinct projected states | generated states |
+|---|---|---|---|
+| `prezeros_faults` (`NoPowerStoppedView`) | incomplete at the limit, no violation found; last sampled depth 31 | 14,844,564 | 29,771,421 |
+| `zeros_close` (`NoPowerIdleView`) | incomplete at the limit, no violation found; last sampled depth 25 | 10,408,749 | 18,785,285 |
+
+The interrupted `prezeros_faults` check had 1,429,738 states queued;
+`zeros_close` had 2,909,143. Neither is a pass; their `pass` rows in
+`expected.txt` are expectations. The historical
+`prezeros_faults` passes above used earlier model versions.
+
+`zeros_fullvolume_faults` uses `VIEW NoPowerView`, with its original
+bounds. The `zeros_faults` check kept its raw state comparison.
+When `PowerLoss = FALSE`, `Power` is disabled. Other actions only replace
+or preserve `dcells` and `dlen`, never use them to compute another
+next-state field. The only
+invariant using either is `TypeOK`'s `dlen` bound, which the view keeps as
+a predicate. Every other variable, including `syncedIds`, is retained.
+Thus equal views have equal invariant values and equal projected
+successors. If power loss is enabled, the view uses the full state.
+Counts from the earlier raw run and the view must be distinguished.
+`prezeros_faults` uses `NoPowerStoppedView`. In addition
+to the durable snapshots, this omits writer internals after the last
+permitted writer is down, closed or refused. With no opens left and power
+loss disabled, every writer action is disabled; reader actions preserve
+the writer and compute their results without its internals. `wpc` and
+`wend`, the only writer fields read by the invariants, are retained.
+Every other variable stays in the view, so both invariant values and
+projected reader successors are preserved. All scenario bounds stay the
+same.
+
+`zeros_close` uses `NoPowerIdleView`, extending that writer projection to
+states with no enabled `WriterStep`, including quota-exhausted idle
+writers. Reader actions preserve all non-reader state and writer
+enablement does not depend on reader-private state, so a disabled writer
+remains disabled. Reader results do not read writer internals; only `wpc`
+and `wend` enter the invariants, and both are kept. Thus the same safety
+equivalence applies without changing the config's bounds.
+
+Only invariant checks use these views; the liveness configs keep the full state.
+
+The viewed `zeros_fullvolume_faults` counterexample is still finding 4 (c):
+a reader's length 4 returns to 4 through failed-append cleanup, and the
+old Index is punched before the reader checks the length again. Its
+26-state trace contains no close-fallback action.
+
+The saved 30-state coverage witness
+(`spec/tla/traces/close-padded-reopen-read.txt`)
+closes with log end 5, file length 6 and a zero at offset 5. The reader
+opens that file before the writer's reopen truncates it to length 5, then
+successfully reads the live commit after the reopen. No later append is
+allowed in this probe, so the extra length comes from the closed file's
+zero tail. Regenerating all 42 configs with `python3 -I tools/gen.py`
+leaves every byte unchanged, including the hand-written rebase configs.
+The installed TLC jar matches the checksum in `spec/tla/README.md`.
+
+The mutation skips the zero write while still running both syncs. The
+27-state trace (`spec/tla/traces/mut-close-zero-tail.txt`) reopens a
+`Closed` record whose append sync failed, writes a 3-cell commit whose
+sync and cleanup truncate fail, and closes using the existing `Closed`
+record. Its truncate fails and the punch cannot run or fails. Skipping
+zeroing then returns closed with nonzero cells at offsets 5, 6 and 7,
+log end 5 and file length 9. The invariant rejects those cells even though
+the final sync succeeds.
 
 ## Findings against the design
 

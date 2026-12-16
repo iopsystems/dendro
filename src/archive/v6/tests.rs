@@ -12,6 +12,7 @@ use super::ops::{AddSource, CarryRowOp, Op, PutDocument, SegmentOp, WalRowOp};
 use super::record::{
     encode, encode_superseded, read_framed, Framed, Kind, HEADER_OFFSET, HEAD_LEN, TAIL_LEN,
 };
+use super::sys::Durability;
 use super::writer::LogWriter;
 use crate::error::Error;
 
@@ -3982,6 +3983,66 @@ fn a_rebased_handle_extends_ahead_where_preallocation_is_refused() {
     assert!(len > nw.end(), "{len} {}", nw.end());
     nw.commit(&[rows(1, 1, &[2])]).unwrap();
     assert_eq!(file_len(&path), len);
+}
+
+// A rebase's copy is not synced commit by commit: `finish_rebase` syncs
+// it once, before the rename (§10.6 step 3), and the handle syncs each
+// commit again from then on.
+#[test]
+fn a_rebase_syncs_its_copy_once_before_the_rename() {
+    for closing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = archive_path(&dir);
+        let faults = Faults::none();
+        let w = one_stream(&path, faults.clone());
+        let held = w.file_clone().unwrap();
+        let syncs = |from: usize| {
+            faults.calls()[from..]
+                .iter()
+                .filter(|&&c| c == FaultPoint::Sync)
+                .count()
+        };
+        let from = faults.calls().len();
+        let mut nw = LogWriter::create_rebase(&path, w.header(), faults.clone()).unwrap();
+        nw.commit(&[
+            add_source(1),
+            Op::DefineStream {
+                source_id: 1,
+                stream_id: 1,
+                name: "cpu".into(),
+            },
+        ])
+        .unwrap();
+        for ts in 0..10 {
+            nw.commit(&[rows(1, 1, &[ts])]).unwrap();
+        }
+        assert_eq!(syncs(from), 0, "the copy's commits are not synced");
+        let at = faults.calls().len();
+        let synced = faults.syncs().len();
+        nw.finish_rebase(&path, closing, Some(&held)).unwrap();
+        let calls = faults.calls()[at..].to_vec();
+        let rename = calls.iter().position(|&c| c == FaultPoint::Rename).unwrap();
+        assert_eq!(
+            calls[..rename]
+                .iter()
+                .filter(|&&c| c == FaultPoint::Sync)
+                .count(),
+            1,
+            "closing {closing}: {calls:?}"
+        );
+        // That sync takes the copy out of the drive's cache too (§7).
+        assert_eq!(
+            faults.syncs()[synced..].first(),
+            Some(&Durability::Full),
+            "closing {closing}"
+        );
+        drop(w);
+        if !closing {
+            let at = faults.calls().len();
+            nw.commit(&[rows(1, 1, &[10])]).unwrap();
+            assert_eq!(syncs(at), 1, "a commit after the rename is synced");
+        }
+    }
 }
 
 /// What a killed writer can leave after its log, in the zeros it kept

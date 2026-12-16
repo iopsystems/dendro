@@ -5,7 +5,7 @@
 //! `rewrite::copy_forward` to a named destination ([`to_path`]).
 //!
 //! Every one reads the source in one SQLite read transaction, writes the
-//! rebase layout (one `Commit` per 64 MiB of blobs, then an `Index` and
+//! snapshot layout (one `Commit` per 64 MiB of blobs, then an `Index` and
 //! `Closed`), and, in the same transaction, compares the copy with the
 //! source before the copy is used.
 

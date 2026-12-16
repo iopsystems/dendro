@@ -1757,10 +1757,27 @@ over the archive:
    one plus one, then `Commit` records holding
    the live content in this order: per source, the source, its streams,
    clock observations and bounds, live rows and caller rows; then every
-   source's segments, each stream's in `seq` order and streams contiguous;
-   documents in id order last. Each record's body is at most 64 MiB, or one blob
-   when a blob is larger. Then an
-   `Index`, and `Closed` if the handle is closing.
+   source's segments, in order of `last_ts` across all sources and streams
+   (ties in order of source, stream and `seq`), so each stream's are in
+   `seq` order; documents in id order last. The segments are in records
+   of their own, each with at most 4 MiB of segment bytes, or one segment
+   when a segment is larger. The records before and after them have bodies
+   of at most 64 MiB, or one blob when a blob is larger. Then an
+   `Index`, and `Closed` if the handle is closing. None of these records
+   is synced when written: nothing opens the file before step 3, and a
+   kill before the rename leaves only the file step 1 removes, so step
+   3's sync is the one that makes them durable. A rebase with a deadline
+   also syncs the file, at the per-commit strength of §7, before each
+   check of the deadline after the first (below), so that the check
+   counts the time to write the copy to the device.
+
+   Retention (`evict_before`) drops a segment once its `last_ts` is below
+   the cutoff, and a record is dead once none of its contents is live
+   (§10.2). Segments adjacent in `last_ts` leave retention at about the
+   same time, so the copy's records die in the order they were written,
+   and at any time at most the record whose segments straddle the cutoff
+   is partly dead, with segments that retention keeps for longer (a
+   caller's later cutoff for some streams) the exception.
 3. Copy the old file's mode bits (and owner, where permitted). Sync the file,
    rename it over `<path>`, sync the directory.
 4. Append `Superseded { fileid new_file_uuid }` to the old file and sync it.
@@ -1832,14 +1849,28 @@ rebase opens starts punching again and is refused again. Its decisions:
   the writer, as after any rebase whose directory sync failed.
 - **A deadline on the copy, as at close.** The copy checks
   `REBASE_WHILE_WRITING_BUDGET` (5 s, the same as `REBASE_AT_CLOSE_BUDGET`)
-  before each of its commits and stops once past it. The index, full sync,
-  rename and directory sync after the copy do not check it, so the pause
-  is the copy's time, at most about 5 s, plus those steps, which have no
-  bound.
+  before its first commit and before each commit that would take the blob
+  bytes committed since the last check past 64 MiB, and stops once past
+  it. Before each check after the first it syncs the file at the
+  per-commit strength of §7 (step 2), so the check covers writing the
+  copy so far to the device. The commits after the last check, at most
+  about 64 MiB of blobs, are read from the archive and written to the
+  page cache, and they, the index, the full sync that writes them back,
+  the rename and the directory sync do not check the deadline. So the
+  pause is at most about 5 s, plus reading those 64 MiB and writing them
+  back with the index, plus the rename and the directory sync, which have
+  no bound. On a device that reads and writes 20 MB/s, reading and
+  writing back the 64 MiB after the last check take up to about 3.4 s
+  each (computed). On macOS the per-commit sync is `F_BARRIERFSYNC`,
+  which does not flush the drive's cache, and the full sync is
+  `F_FULLFSYNC`, which does, so the full sync also waits for the drive to
+  flush its cache, which can hold part of the earlier copy; on Linux and
+  Windows the two are the same call.
 - **A rebase at shutdown delays it.** A rebase that starts just before
   SIGTERM runs to its end before the writer takes the seals and the close
-  queued behind it, which takes up to 5 s plus the steps after the copy
-  out of the "order of ten seconds" that `SealPolicy` plans for.
+  queued behind it, which takes up to 5 s plus the commits after the
+  last check and the steps after the copy out of the "order of ten
+  seconds" that `SealPolicy` plans for.
 - **A skipped rebase waits, longer each time.** One that fails before its
   rename, or runs past its deadline, is counted in `rebases_skipped` with a
   reason starting "while writing (apparent)" or "while writing
@@ -1848,10 +1879,12 @@ rebase opens starts punching again and is refused again. Its decisions:
   does not start a copy after every message. Each further skip in a row
   doubles the wait, up to `REBASE_WHILE_WRITING_MAX_RETRY` (1 h), and a
   rebase that runs resets it. An archive whose copy never finishes in 5 s
-  (a slow device) then costs a pause of about 5 s, and up to 256 MiB
-  written to `<path>.dendro-rebase` and deleted, once an hour after the
-  first hour. One whose directory sync fails after the rename is counted
-  in `rebases`, as for any rebase, and the writer keeps writing the new
+  (a slow device) then costs a pause of about 5 s plus the commits since
+  the previous check and the sync before the check that abandons it (at
+  most about 64 MiB read and written back), and up to 256 MiB written to
+  `<path>.dendro-rebase` and deleted, once an hour after the first hour.
+  One whose directory sync fails after the rename is counted in
+  `rebases`, as for any rebase, and the writer keeps writing the new
   file.
 - **No interval after a rebase that ran.** The thresholds give the
   hysteresis: after a rebase the apparent size is about the live bytes, so
@@ -1893,15 +1926,19 @@ segments took 376 to 425 ms over four runs; 256 MiB of writes at the
 125 MB/s of an AWS gp3 volume's baseline would take about 2.1 s
 (computed). An archive under the limit on a slower device can still run
 out of budget, and then repeats the abandoned copy at each close. The
-copy checks the deadline before each of its commits, each at most 64 MiB
-of body or one larger blob; the index, full sync, rename and directory
-sync after the copy and the close's own `Index`, `Closed` and full sync
-do not check it, so a close has no hard time bound.
+copy checks the deadline before its first commit and then at least once
+per 64 MiB of blobs, before the commit that would pass it, syncing the
+file before each check after the first; the commits after the last
+check, the index, full sync, rename and directory sync after the copy
+and the close's own `Index`, `Closed` and full sync do not check it, so a
+close has no hard time bound.
 
 Its copy
 writes, per source, the source, its streams, clock observations and
 bounds, live rows and caller rows; then every source's segments; and
-documents last: the layout `snapshot_into` writes (§11.2). The order of
+documents last: the layout `snapshot_into` writes (§11.2), except that
+the segments are in records of their own, in order of `last_ts`, of at
+most 4 MiB each. The order of
 step 2 is not needed for a correct archive. It resolves `<path>`'s
 symlinks first, so the temporary file sits beside the archive and the
 rename replaces the archive, not the link. It refuses to rebase, leaving
@@ -1991,13 +2028,23 @@ writes the holes as zeros (§10.5).
 ### 11.2 `snapshot_into`, `serialize` and in-memory archives
 
 `Archive::snapshot_into(dest)` writes the archive's content as of the
-reader's current view to `dest`, in the rebase layout, under a temporary
-name, and renames it without replacing (§9). It runs beside the writer
+reader's current view to `dest`, in the snapshot layout, under a temporary
+name, and renames it without replacing (§9). The snapshot layout is §10.6
+step 2's with two differences: each stream's segments are together, in
+`seq` order, streams in order of source and stream id; and segments do
+not have records of their own, so one record can hold the last rows or
+caller rows, segments and the first documents, every record's body at
+most 64 MiB (or one larger blob). It runs beside the writer
 without pausing it. If a blob it needs is punched under it (§12.3), it
 refreshes its view and starts again, at most three times, then fails with
 `Error::Evicted`. It copies live rows before segments, for the reason in
-§11.3. `serialize` returns the same bytes in memory. Both are exactly their log:
-they keep no zeros after it (§10.1).
+§11.3. A snapshot keeps stream order because nothing drops segments from
+it while it is read; a writer that opens one and evicts frees its records
+only as each stream's newest copied segment leaves retention, until its
+first rebase. A reader fetches each segment's blob with a read of its
+own in either order, so the order changes where those reads land in the
+file, not how many there are or how many bytes they read. `serialize`
+returns the same bytes in memory. Both are exactly their log: they keep no zeros after it (§10.1).
 
 `ArchiveMut::create_in_memory` is a writer over a growable buffer: no lock,
 no sync, no punching; its `serialize` is its buffer after a rebase.
@@ -2597,7 +2644,7 @@ which §15 case (m) tests:
   in id order with their uuids.
 - **It reads the source in one SQLite read transaction**, so a source that
   an older build's writer is appending to is copied as of one commit.
-- **It writes the rebase layout** (§10.6 step 2) with a new `file_uuid` and
+- **It writes the snapshot layout** (§11.2) with a new `file_uuid` and
   a new `lineage_uuid`, ending in an `Index` and `Closed`, whose `finished`
   is 1 when every source is complete.
 - **It compares before the copy is used.** In the same read transaction it

@@ -1635,3 +1635,61 @@ fn commits_inside_the_zeros_ahead_of_the_log_keep_the_apparent_size() {
         (b.len() - b.iter().rev().take_while(|&&x| x == 0).count()) as u64
     });
 }
+
+/// FORMAT-v6.md §10.6 step 2: a rebase's copy writes segments in order of
+/// `last_ts` in commits of at most 4 MiB, so as retention advances through
+/// a rebased rolling buffer the copy's commits die in the order they were
+/// written. 16 streams of 48 segments of 64 KiB (48 MiB), each stream's
+/// segments staggered against the others'. At every cutoff the live bytes
+/// that are not live segments stay within one copy commit (4 MiB) plus
+/// 256 KiB for the header, index and metadata records, which measure
+/// 44,784 bytes once every segment is dropped. With the segments in
+/// stream order in one commit of up to 64 MiB, that commit stays live until
+/// its newest segment is dropped, and the bytes it holds for dropped
+/// segments grow to most of the 48 MiB.
+#[test]
+fn a_rebased_buffer_frees_the_copy_commits_in_time_order() {
+    const STREAMS: i64 = 16;
+    const PER_STREAM: i64 = 48;
+    const SEG: usize = 64 << 10;
+    const ROUND: i64 = 160;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    // Stream `i`'s segment `j` covers [j*ROUND + i*10, j*ROUND + i*10 + 9].
+    let last_ts = |i: i64, j: i64| j * ROUND + i * 10 + 9;
+    for j in 0..PER_STREAM {
+        for i in 0..STREAMS {
+            db.insert_segment(
+                id,
+                &format!("s{i:02}"),
+                j as u64,
+                &segment(last_ts(i, j) - 9, last_ts(i, j)),
+                &vec![j as u8; SEG],
+            )
+            .unwrap();
+        }
+    }
+    db.rebase().unwrap();
+    assert_eq!(db.space_stats().unwrap().rebases, 1);
+    let bound = (4u64 << 20) + (256 << 10);
+    let mut worst = 0;
+    for cutoff in (0..=PER_STREAM * ROUND).step_by(ROUND as usize / 4) {
+        db.evict_before(id, cutoff).unwrap();
+        let live_segments = (0..STREAMS)
+            .flat_map(|i| (0..PER_STREAM).map(move |j| last_ts(i, j)))
+            .filter(|&t| t >= cutoff)
+            .count() as u64
+            * SEG as u64;
+        let st = db.space_stats().unwrap();
+        let rest = st.live_bytes - live_segments;
+        worst = worst.max(rest);
+        assert!(
+            rest <= bound,
+            "cutoff {cutoff}: {rest} live bytes are not live segments \
+             ({live_segments} are), over {bound}: {st:?}"
+        );
+    }
+    assert!(worst > 0);
+}
