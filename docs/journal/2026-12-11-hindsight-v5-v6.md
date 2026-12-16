@@ -1,7 +1,7 @@
 ---
 status: resolved
 opened: 2026-12-11
-updated: 2026-12-12
+updated: 2026-12-16
 ---
 
 # A hindsight buffer on v5 and v6: size, write cost and query cost
@@ -16,6 +16,162 @@ The owner's rule, on v6 allocated / v5 allocated:
   and to query (faster, and less peak RSS for the same query);
 - above 1.5x: the owner weighs it if v6 is cheaper to write and to query;
   otherwise not acceptable.
+
+For the rerun the owner added a rule for 4 hours on ext4. If v6 with the
+time-ordered copy is above 1.5x v5 over a full rebase cycle, hindsight goes
+back to v5 or a v5-shaped design.
+
+Two runs are recorded here. The rerun (2026-12-15) comes first and
+supersedes the first run's verdicts. The first run (2026-12-11) follows,
+with its claims corrected in place.
+
+## Rerun (2026-12-15): v5, v6 main, v6 + carry, v6 + carry + time-ordered copy
+
+### Method
+
+- Arms. The dendro build linked into rezolus 34b1e426 is the one thing
+  that varies:
+  - v5a and v5b: dendro 3dc5c1b plus Gate 2's v5 patch;
+  - v6main: fdbf0fc, main before the time-ordered copy;
+  - v6carry: e9281db, the carry change (FORMAT §10.4 carry at this
+    scale), not yet merged;
+  - v6cc: f441cb4, main with the time-ordered copy (#142), merged with
+    e9281db (tree 2aaa0c68e448d1ba88966635cdbf35c4c1b0409f).
+  - Every v6 arm carries v6-head.patch.
+- Hosts. Two EC2 c7i.xlarge hosts (sets 1 and 2), each running both
+  lookbacks at once: the five 4-hour buffers on an ext4 loop filesystem
+  and the five 15-minute buffers on an xfs one. That is 10 hindsight
+  processes per host.
+- Runs. Each host recorded for 11 h (39,600 s), then dumped each buffer
+  and ran Q1, Q2 and R1 on it: once cold, and three times warm, using the
+  median of the warm trials.
+- Experiments, in SystemsLab context 01a27a85-1350-706d-add1-ecfc6ad4c30c:
+  - build 01a27a85-5015-7199-4b3d-10cae87e4296;
+  - set 1 01a27b26-deb1-71ca-a6e2-02f6cf0a859a;
+  - set 2 01a27b26-df7b-71c7-5454-af09971e64e1.
+- Two earlier 16 h runs, 01a27acf-8f32-71d3-66ff-ccff7c6b4515 and
+  01a27acf-8fe5-71f1-890c-8b48611e65d7, were cancelled before any result
+  because of the 12 h job limit.
+- The prediction is in the context's description and was written before
+  any run.
+- Numbers come from `python3 -I analyze.py set1/run.log --until=10801
+  set2/run.log`.
+- The size headline is mean allocated over whole rebase cycles, against v5
+  over the same samples. The A-vs-A floor is computed over the same
+  samples.
+
+### What ran
+
+- Both runs succeeded with status 0. All 20 dumps were written and every
+  query exited 0, except as noted below.
+- Set 2 lost its recording at about 11,024 s. Every hindsight process's
+  stream from the agent ended between 11,024 and 11,048 s and never
+  reconnected, so every set 2 buffer froze there.
+  - Set 2's 4-hour arms have no data in the steady window (from 15,000 s)
+    and are void.
+  - Its 15-minute arms are used from 1,800 to 10,801 s.
+  - Its queries ran on the frozen dumps. They are left out of every ratio.
+  - On those dumps, Q1 cold's first attempt ran out of memory in
+    `/cgroups` on all five 4-hour arms. The retry without that section
+    passed.
+- Both hosts ran out of memory at about 11,000 s (SystemsLab
+  `memory_available`: 0.66 MB on set 1 and 0.25 MB on set 2). Set 1's
+  streams came back within seconds.
+  - Measured on set 2: shmem grew linearly to 3.1 GB, while the 10
+    hindsight processes held 3.0 GB of RSS. SystemsLab's own recording
+    ended, and its artifact was uploaded, at that moment on both hosts.
+  - The first run's recording also ends at 11,668 s.
+  - Inferred: SystemsLab's recorder filling the host's tmpfs. Not
+    confirmed. A follow-up was filed.
+
+### Results
+
+4 hours, ext4, set 1 only (one run per arm):
+
+| arm | rebases (s) | whole cycles in window | cycle mean vs v5 | cycle max vs v5 | last sample vs v5 |
+|---|---|---|---|---|---|
+| v6cc | 4729, 16159, 26092, 35980 | 2 | 160.2 vs 199.2 MB, 0.80x | 0.81x | 0.80x |
+| v6carry | 4728, 19425, 33938 | 1 | 248.2 vs 195.0 MB, 1.27x | 1.44x | 1.10x |
+| v6main | 18023, 32738 | 1 | 283.1 vs 197.7 MB, 1.43x | 1.60x | 1.31x |
+
+- The floor over the same samples is at most 0.010.
+- No arm skipped a rebase.
+- v6cc's allocated at every sample in the window was 0.76x to 0.86x v5's.
+  Its peak, 184.6 MB, is below v5's level of 186 to 233 MB.
+
+15 minutes, xfs, two hosts. Each figure is the mean [min, max] of the
+per-host ratios to v5:
+
+| | v6main | v6carry | v6cc | floor |
+|---|---|---|---|---|
+| allocated mean | 1.69 [1.62, 1.77] | 1.19 [1.14, 1.24] | 1.08 [1.07, 1.09] | 0.04 [0.01, 0.07] |
+| allocated minus beyond-EOF | 1.35 | 0.85 | 0.72 | 0.03 |
+| over whole cycles | 1.62 (one host) | 1.18 | 1.09 | 0.04 |
+| allocated max | 2.57 | 1.60 | 1.35 | 0.04 |
+
+- Each v6 buffer on xfs carries 13 to 16 MB beyond EOF on average. The
+  amounts at each sample are 8, 16, 32 or 64 MiB, flagged unwritten. v5
+  on the same filesystem carries 0.0 to 1.0 MB. No v6 buffer on ext4 has
+  any. Inferred: xfs speculative preallocation. v6's own `fallocate`
+  (16 MiB, `space::CHUNK`) applies only to copies; a live writer extends
+  with written zeros.
+
+Write and query cost, v6 against v5:
+- Process CPU: 0.23x at 15 minutes and 0.17x to 0.18x at 4 hours, every
+  v6 arm. Floor 0.01.
+- RSS mean: 0.92x to 0.99x.
+- Set 1 queries:
+  - Q1 process wall: 0.86x to 0.90x cold and 0.95x warm at 15 minutes;
+    0.90x to 0.92x cold and 0.98x to 0.99x warm at 4 hours.
+  - Q2: 0.27x to 0.66x.
+  - Cold open: 0.01x to 0.08x.
+  - Q1 peak RSS is equal. Q2 peak RSS is 1.19x to 1.22x at 15 minutes
+    (+1.8 MB) and 0.55x to 0.57x at 4 hours.
+- The 10 hindsight processes used 0.47 vCPU of 4 on set 1. The 20-minute
+  smoke run measured 0.41.
+
+The carry change, v6carry against v6main:
+- Allocated: 0.70x at 15 minutes and 0.90x at 4 hours.
+- CPU 0.98x to 0.99x; RSS mean 1.01x to 1.04x; HWM 1.02x to 1.05x.
+- Q1 time and peak RSS are within 2%.
+- With the copy as well (v6cc), allocated at 4 hours is 0.57x v6carry's.
+- No arm had the copy without carry.
+
+Predictions:
+- v6cc at or below about 1.1x at 4 hours: held, 0.80x. The order v6main >
+  v6carry > v6cc held.
+- The 15-minute v6carry and v6cc figures without beyond-EOF are at most
+  1.25x: held.
+- CPU at most 0.3x, RSS within the floor or below, and v6carry within 10%
+  of v6main and v6cc: held.
+- Q1 at or below v5: held.
+- v6carry within 5% on queries: refuted on Q2 cold at 15 minutes only,
+  where v6carry was faster (one cold trial).
+- No skipped rebases: held.
+
+### Verdict against the owner's rules
+
+- 4 hours, ext4: v6cc is 0.80x v5 over two whole cycles, well under 1.5x.
+  Hindsight stays on v6 with the time-ordered copy. This rests on one
+  host.
+- 15 minutes, xfs:
+  - v6cc (1.08x) and v6carry (1.19x) are acceptable.
+  - v6main (1.69x) is above 1.5x and needs the owner's judgement. It is
+    cheaper to write and faster to query, but its Q2 peak RSS is 1.8 MB
+    higher.
+- The carry change costs nothing measurable in writer CPU or query cost
+  and cuts allocated, which supports merging it. Its gain on top of the
+  copy was not isolated.
+
+### Open
+
+- What grows the host's shmem by about 1 GB/h on these runs. It ended
+  SystemsLab's recording on both hosts, and set 2's agent stream with it.
+- The 4-hour result on a second host.
+- Whether xfs speculative preallocation is the whole beyond-EOF amount.
+  An `allocsize` mount would test it.
+
+## First run (2026-12-11): v5, v6 b5f87cd, v6 67cd656
 
 The harness, build spec and analyzer are in
 [2026-12-11-hindsight-v5-v6/](2026-12-11-hindsight-v5-v6/). The full
@@ -42,8 +198,8 @@ write-up, with every per-arm number, is in the project's experiment notes.
   - 01a26747-1a31-713c-4859-5eea1aa283b3 (ext4)
   - 01a26747-1aca-71ad-e246-58dbbc0d2193 (xfs)
   - 01a26747-1b7d-71df-9ce5-cd2df3abd9da (xfs)
-- The 8 processes contended for 4 vCPUs, twice I3's load. CPU and RSS were
-  measured under that contention.
+- 8 processes shared 4 vCPUs. This entry first said that was twice I3's
+  load. That was wrong: the processes used about 1.2 to 1.5 vCPU in all.
 - Each host recorded for 7 h. Each process then dumped its buffer, and Q1
   (dashboard sections), Q2 (one histogram query) and R1 (open and catalog)
   ran on each dump, once cold and three times warm.
@@ -54,6 +210,7 @@ write-up, with every per-arm number, is in the project's experiment notes.
 - Numbers: `python3 analyze.py */run.log`. Each is the mean over the four
   hosts. Ratios are per host and given as mean [min, max]. The floor is
   |v5a - v5b| / v5.
+- The smoke run was 01a26732 (ext4, set 0).
 
 ## Results (v6fix / v5)
 
@@ -66,7 +223,8 @@ write-up, with every per-arm number, is in the project's experiment notes.
 | dendro-writer thread on-CPU | 0.16 | 0.14 | 0.01 |
 | RSS mean | 0.95 | 0.97 | 0.02 / 0.03 |
 | VmHWM | 0.96 [0.91, 1.05] | 0.98 [0.95, 1.01] | 0.03 / 0.04 |
-| Q1 warm time / peak RSS | 0.96 / 0.99 | 0.98 / 0.99 | time 0.03 / 0.02; RSS 0.04 / 0.01 |
+| Q1 warm time (sum of section times) / peak RSS | 0.96 / 0.99 | 0.98 / 0.99 | time 0.03 / 0.02; RSS 0.04 / 0.01 |
+| Q1 process wall, cold / warm | 0.84 / 0.95 | 0.93 / 0.98 | |
 | Q2 warm time / peak RSS | 0.53 / 1.21 (11.0 vs 20.8 ms; 10.4 vs 8.6 MB) | 0.46 / 0.57 | time 0.05 / 0.02; RSS 0.02 / 0.01 |
 | Q2 cold time | 0.38 | 0.63 | 0.12 / 0.02 |
 | R1 cold open | 0.08 (14 vs 174 ms) | 0.01 (17 vs 2208 ms) | 0.35 / 0.06 |
@@ -102,7 +260,23 @@ Predictions:
 - The local replay's 330 MB at 4 hours was not reproduced: the runs
   measured 243 MB.
 
-## Verdict against the owner's rule
+## Verdict against the owner's rule (superseded by the rerun)
+
+Corrections, from a method review of this run:
+- **The 4-hour verdict below does not hold.** The window (15,000 to
+  25,200 s) held only the first part of one rebase cycle of about 4.5 h,
+  and allocated was still rising at its end: ext4 set 1 went from 199 to
+  273 MB. The last-sample v6fix / v5 ratios were 1.49 and 1.53 on ext4,
+  and 1.52 and 1.59 on xfs. The rerun measured whole cycles.
+- **The xfs excess is blocks beyond EOF.** They account for about 13 MB
+  at 15 minutes. The 1.79x 4-hour max is one sample with 134.7 MiB beyond
+  EOF. `write_bytes` counts dirtied pages, not device writes.
+- **The 15-minute gap is mostly-dead tick records kept whole.** Those
+  records total 28.8 to 31.6 MB and hold 6.6 to 8.6 MB of live rows. The
+  carry change addresses this.
+- **"Q1" times below are sums of section times.** Process wall times are
+  in the table above.
+- The R1 warm median used the first trial three times.
 
 This uses the mean allocated size; the rule does not say mean or max.
 
@@ -123,11 +297,10 @@ At 4 hours, v6 is 1.21x overall and 1.17x on ext4, which is acceptable.
 - If the rule is read on the max, xfs is 1.57x and needs the owner's
   judgement.
 
-## Open
+## Open (first run)
 
-- v6 allocates more on xfs than on ext4: 63 vs 51 MB at 15 minutes. It also
-  writes 2.7x the bytes on xfs (2990 vs 1121 MB/h, `/proc/pid/io`), while v5
-  is the same on both. Not explained. One candidate is xfs speculative
-  preallocation around punched ranges; this has not been measured.
+- v6 allocates more on xfs than on ext4: 63 vs 51 MB at 15 minutes.
+  Answered by the review and the rerun: blocks beyond EOF, inferred to be
+  xfs speculative preallocation.
 - Why Q2's peak RSS is higher on v6 at 15 minutes and lower at 4 hours.
-- Whether the CPU ratio holds without 2x CPU oversubscription.
+  Still open; the rerun shows the same thing.
