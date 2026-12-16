@@ -158,7 +158,8 @@ prerelease, but does not publish to crates.io.
   197.7 MB. Bytes appended and the number of rebases are unchanged by
   this change alone; 0.8.3 (version 5) allocates 188.3 MB on the same
   replay. With the carry change above as well, the same replay allocates
-  171.1 MB, with six rebases instead of four. At 15-minute
+  171.1 MB, with six rebases against three in the previous release (four
+  with the carry change alone). At 15-minute
   retention, where no rebase runs, nothing changes. The copy checks its
   5 s deadline before its first commit and then before each commit that
   would pass another 64 MiB of copied blobs; it used to check before every
