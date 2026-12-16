@@ -6,7 +6,7 @@
 # did). memprobe.sh samples memory, tmpfs files and their writers every
 # PROBE_IV seconds into probe.log, with its crit=mem, crit=openfd and /tmp
 # crit=tmpfs lines also on stdout.
-name = "dendro-hindsight-v5-v6-set{SET}"
+name = "dendro-hindsight-v5-v6-set{SET}-port{AGENT_PORT}"
 
 [params]
 PLAN = "4h:ext4 15m:xfs"
