@@ -455,6 +455,17 @@ ce5c42d, because since 5632347 a later write into a dropped block writes
 it again (see finding 7). Two classes are not traced: the synced read of
 8254, and the punch profile's plain-read `Corrupt`.
 
+Status, 2026-12-17: the long run above, repeated on the fix of findings 3
+and 4 (and of the model-checking entry's finding 2), on one 16-core
+machine at load average 50 to 170, 8 shards per configuration: 54,000
+seeds, no `Corrupt` from a reader in any configuration. The ext4 and xfs
+modes fail no seed in any profile. Adversarial mode fails 13 random, 51
+punch and 3 out-of-order seeds: all but one are finding 5's class (an
+open finds no file, or the file a dead writer left is gone). The other,
+random 4557, is the file a dead writer left failing to open with "no
+record after the header leads back to an index"; it fails the same way
+on main before the fix, and is not traced.
+
 ## The length-return case
 
 A case left open by the zeros-after-the-log change (#118): a file's
