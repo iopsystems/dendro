@@ -61,6 +61,24 @@ harder reader.
    the dense copy at close) are more than 20 times the dense copy's
    bytes.
 
+**The cleaning rule A and B are measured with**, fixed before the numbers
+(second commit of this entry, before the model ran):
+
+- A segment (a file in A, a region in B) with no live record is freed at
+  once, at no cost.
+- While the segments in use total more than F times the live bytes, the
+  writer cleans one closed segment: the one with the fewest live bytes,
+  the oldest on a tie. It copies the segment's live content forward and
+  then frees it. It does not clean a segment more than half live; if no
+  closed segment qualifies, it waits.
+- Live content copied forward is written apart from new appends: segment
+  blobs into "cold" segments of their own, in `last_ts` order, and rows
+  as `CarryRows` into the head. So a blob that never dies is copied at
+  most once, and blobs copied together die together.
+- F is 1.5, the carry's factor (FORMAT-v6 §10.4). F of 1.25 and 2, and no
+  copying at all (a segment is freed only when wholly dead, the ring's
+  rule), are reported beside it as sensitivity, not used for the verdict.
+
 None of these decides the one-file requirement. A breaks it by
 construction. Whether that is acceptable is the owner's question, and
 this entry only states what A does to it.
