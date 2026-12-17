@@ -2602,8 +2602,9 @@ smaller items.
   which no crash sweep injects, so no sweep's call count changes (the
   full suite passes unchanged).
 - `Media::Memory` ignored `Allow::Short`. It now lands the first bytes and
-  fails, as `sys::write_at` does, so a fault set on an in-memory writer
-  means the same as on a file. New test
+  fails, as `sys::write_at` does, so a short write on an in-memory writer
+  lands its bytes and fails as on a file; its sync and truncate are not
+  fault points. New test
   `an_in_memory_short_write_fails_its_commit`: red when the short write
   is ignored (the commit succeeds).
 - Text: §2.4 gives the open's order (truncate; punch the whole blocks

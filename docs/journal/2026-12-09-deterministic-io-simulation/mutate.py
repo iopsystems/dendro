@@ -54,11 +54,40 @@ M = {
                 self.punch_held = false;
             }""",
         """            self.punch_held = false;"""),
+    # 7. A writing handle truncates the bytes after its log, as before the
+    # length was kept within a handle's life (§10.1): a failed append's
+    # cleanup, the retries of it, and the close.
+    "clean-tail-truncates": ("src/archive/v6/writer.rs",
+        """        self.max_len = self.max_len.max(l);
+        if self.keeps_len() {""",
+        """        self.max_len = self.max_len.max(l);
+        if false {"""),
+    # 8. After a rebase, the handle releases the copy's preallocation at
+    # its close, which cuts the file to its log, rather than before the
+    # rename (§10.1, "Releasing preallocation"). Two replacements.
+    "release-at-close-after-rebase": [
+        ("src/archive/v6/writer.rs",
+         """            self.write_index()?;
+            // Free what the copy preallocated past its log while nothing
+            // reads it: after the rename this handle keeps the length
+            // (§10.1), and its close releases nothing below it.
+            self.release_preallocation();""",
+         """            self.write_index()?;"""),
+        ("src/archive/v6/writer.rs",
+         """    fn release_preallocation(&mut self) {
+        if self.keeps_len() {
+            return;
+        }
+""",
+         """    fn release_preallocation(&mut self) {
+"""),
+    ],
 }
 
 name = sys.argv[1]
-path, old, new = M[name]
-s = open(path).read()
-assert s.count(old) == 1, f"{name}: the text to replace matches {s.count(old)} times"
-open(path, "w").write(s.replace(old, new))
-print(f"applied {name} to {path}")
+edits = M[name] if isinstance(M[name], list) else [M[name]]
+for path, old, new in edits:
+    s = open(path).read()
+    assert s.count(old) == 1, f"{name}: the text to replace matches {s.count(old)} times"
+    open(path, "w").write(s.replace(old, new))
+    print(f"applied {name} to {path}")

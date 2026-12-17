@@ -1403,15 +1403,19 @@ fn attempt_at<R: ReadAt + ?Sized>(
         let opened = build(&mut s, header, &chain)?;
         // §4.2 step 6. A writer punches records only after it has written
         // the index that made them dead and then moved the file's length
-        // (§10.1), so a punch after this attempt read the length changes
-        // it. Records punched before the
+        // past every length it has had, and within a writing handle's life
+        // the length never decreases (§10.1). So after a punch that
+        // follows this attempt's read of the length, the length differs
+        // from the one read, except where the next writer's open truncates
+        // back to it (§4.2, "Two further residual cases"). Records punched
+        // before the
         // search read them leave a log that ends before that length and
         // checks, with nothing set aside. So a log that ends before the
         // length read, in a file whose length has since changed, restarts,
         // unless the bytes at its end are the head of a record reaching past
         // the length read: that record was being written when the length was
-        // read, or the writer truncated back to the log's end after a failed
-        // append and wrote it there. Either way the log read was the file's
+        // read, or the writer removed a failed append at the log's end and
+        // wrote it there. Either way the log read was the file's
         // log at some instant during the open. Also unless the record at
         // its end now checks whole, blobs included, numbered one more than
         // its last record: that record was written after the search read

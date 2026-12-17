@@ -44,6 +44,26 @@ prerelease, but does not publish to crates.io.
 
 ## [Unreleased]
 
+### Changed
+
+- A version 6 writing handle no longer takes the file's length down while
+  it runs. After a failed commit it overwrites the commit's bytes with
+  zeros instead of truncating them, and its close zeros what follows the
+  log and punches the zeros instead of truncating the file to its log.
+  Before, after a failed commit or at close, the length could come back
+  to a value a reader had read before records were punched; the reader
+  then kept an older view, or its open reported `Corrupt` or `Evicted` on
+  a file that was not damaged, but it never read wrong bytes (0.9.0-alpha.1
+  to 0.9.0-alpha.3). The next writer's open can still bring it back
+  (FORMAT-v6.md §4.2, "Two further residual cases"). A
+  closed version 6 file is therefore longer than its log: its apparent
+  size includes up to about 8 MiB of zeros, which take no space where
+  holes can be punched, and a reader's open steps over them. The next
+  writer's open still truncates them. If zeroing a failed commit's bytes
+  fails, the writer no longer falls back to truncating: the cleanup stays
+  owed and the next write call retries it. FORMAT-v6.md §4.4 and §10.1
+  have the rules.
+
 ## [0.9.0-alpha.3] - 2026-12-16
 
 ### Added
