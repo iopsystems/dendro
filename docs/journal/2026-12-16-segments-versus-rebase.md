@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-17
 ---
 
 # Segments or the rebase: a directory of segment files, segments inside one file, or today's single file
@@ -21,9 +21,9 @@ v6](2026-12-11-hindsight-v5-v6.md)). But it costs:
   entry](2026-11-18-single-file-log-container.md));
 - an S3 uploader that needs a punch floor, so the writer does not punch
   bytes the uploader has not shipped ([shipping a recording in
-  chunks](2026-12-15-shipping-a-recording-in-chunks.md), requirements W1
-  and W2; that entry has passed review but was not merged when this was
-  written, so the link resolves once it is).
+  chunks](2026-12-15-shipping-a-recording-in-chunks.md), requirement W1,
+  the punch floor, and W2, an API that returns a range of the file safe
+  to ship).
 
 The owner prefers segments to the rebase and asked for this comparison
 before v6 is frozen for 0.9.0. This entry compares three options. It
@@ -90,11 +90,14 @@ divided into regions of S bytes. Each region starts with a header (a
 sequence number and the previous region's end). Records are appended to
 the head region. A region with no live record is reused for the next
 head region, the lowest-numbered free region first. A mostly dead region
-is cleaned as in A, into cold regions. This is the ring of the ring-mode design
-draft of 2026-12-11 (journal entry `2026-12-11-ring-mode-design.md` and
-`docs/FORMAT-v6-ring.md`, reviewed three times, not merged) plus cleaning. The ring draft keeps live rows where they are and reuses
-only wholly dead slots (its Choice 7), which is the "no copying" row
-below.
+is cleaned as in A, into cold regions. This is close to a ring-mode
+design drafted for hindsight buffers on 2026-12-11 (reviewed three times,
+not merged, so not public), plus cleaning. That draft divides the file
+into fixed slots, each opened by a slot header with a sequence number,
+and reuses the oldest slot once it is dead. It keeps live rows where they
+are: a slot holding a live row is not reused, and when its size cap
+forces reuse, the writer first seals every stream with a live row in it.
+That is the "no copying" row below.
 
 Does B help a linear recording, since a file's front cannot be cut? Only
 through reuse. Regions at the front are not cut, they are written again
@@ -102,14 +105,24 @@ once cleaned, so the file stops growing at the regions in use. Without
 reuse, B is C without punching. The price of reuse is that bytes at an
 offset change: no reader may assume that bytes before the end are either
 the same or zeros, which §2.4's synced test, §12.1's refresh and the S3
-uploader all assume today (ring design, finding 3).
+uploader all assume today. The ring draft found this too: §2.4's test
+takes a commit as synced when the 4 bytes after it are not zero, and in a
+reused region those bytes belong to an earlier pass, so the draft checks
+the next record against the region's sequence number instead.
 
 ## NO-GO, written before the numbers
 
 The NO-GOs and the cleaning rule below are as committed before the
-results. The NO-GOs (ba4dc0d) were committed before I had read any output
-of this entry's runs. The cleaning rule (cf738e9) was committed after I had
-read C's 15-minute figures and before the model existed.
+results. The pull request that adds this entry carries them as commits of
+their own, ahead of the commits with the model and the results. The
+NO-GOs' commit came before I had read any output of this entry's runs.
+The cleaning rule's commit came after I had read C's 15-minute figures,
+and before the commit that adds the model. That is commit order, not
+elapsed time: git shows which came first, not how long the model had
+been in hand. The model's `Index` size (`INDEX_BASE` and `INDEX_PER_SEG`
+in `segmodel.rs`) is fitted to C's measured `Index` sizes at 15 minutes
+and at 4 hours, so C's 4-hour run had been read before the model was
+written, and A's and B's figures depend on C's run in that one respect.
 
 Each threshold compares an option with C in the same replay, so it does
 not depend on how this machine's filesystem allocates. "Allocated" is the
@@ -145,7 +158,7 @@ harder reader.
    bytes.
 
 **The cleaning rule A and B are measured with**, fixed before the numbers
-(second commit of this entry, before the model ran):
+(its own commit, ahead of the commit that adds the model):
 
 - A segment (a file in A, a region in B) with no live record is freed at
   once, at no cost.
@@ -189,10 +202,13 @@ hindsight-carry entry's `measure.patch` applied for the build and
 reverted, through its `replay_carry` probe, on a Mac (APFS, 4,096-byte
 blocks). Allocated bytes on APFS vary by about 2 MB between identical
 runs at 15 minutes (that entry, four runs each). One run per
-configuration here. For the 24-hour recording, a second build added
+configuration here. A second build added
 [`no-carry.patch`](2026-12-16-segments-versus-rebase/no-carry.patch),
-which raises §10.4's floor out of reach, to see what the carry costs a
-linear recording.
+which raises §10.4's floor out of reach, to see what the carry costs; it
+ran all three workloads. Every C figure below is in
+[`c-results.txt`](2026-12-16-segments-versus-rebase/c-results.txt): each
+run's `end:` line, `analyze.sh`'s summary of each rolling buffer's
+measured half, and the bytes appended by record kind and tag.
 
 **A and B are modelled**, since neither exists:
 [`segmodel`](2026-12-16-segments-versus-rebase/probe/src/bin/segmodel.rs)
@@ -206,8 +222,8 @@ A and B need no `Index` to punch, so they have no post-retention
 minutes, 1,066,760 at 4 hours): 721,500 bytes plus 64 per live segment.
 Records go into segments of S bytes. A record is live while it holds an
 unsealed row or an unexpired segment blob, until an `Index` follows it,
-and while it is the newest `Index`. Cleaning follows the rule committed
-before the model ran (above).
+and while it is the newest `Index`. Cleaning follows the committed rule
+(above).
 
 **How well the model matches C** on what does not depend on layout, at
 15 minutes: mean live rows 16,774,172 bytes in both; mean live segment
@@ -235,7 +251,9 @@ commits cleaning writes: carried rows and copied blobs in A and B, the
 carry's commits and the rebase's copy commits in C. The `Index` column
 counts every `Index`, including those written inside a carry's commit or
 a rebase in C, and those a cleaning wrote in A and B. Every A and B figure is at F = 1.5 unless the
-row says otherwise. Raw output: [`model-results.txt`](2026-12-16-segments-versus-rebase/model-results.txt)
+row says otherwise. Raw output: C's in
+[`c-results.txt`](2026-12-16-segments-versus-rebase/c-results.txt), A's
+and B's in [`model-results.txt`](2026-12-16-segments-versus-rebase/model-results.txt)
 and [`posthoc.txt`](2026-12-16-segments-versus-rebase/posthoc.txt).
 
 ### 15-minute buffer
@@ -275,13 +293,17 @@ bytes. The 64 MiB rows are also from a run only about seven fills long.
 C's copies are 277.1 MB an hour of carry commits and 51.7 of the
 rebase's copy commits (six rebases, about 138 MB each, as in the
 time-ordered copy entry). The carry-off rows are a build with
-`no-carry.patch`; they match the hindsight-carry entry's "before" build,
-and are here because Recommendation 2 turns on them.
+`no-carry.patch`, and are here because Recommendation 2 turns on them.
+They match the hindsight-carry entry's "before" build in bytes appended
+(643.7 MB an hour here, 645 there) and, at 15 minutes, in allocated bytes
+(52.4 MB here, 53.0 there). At 4 hours they do not: 186.4 MB here against
+260.9 there, because the time-ordered copy landed on main after that
+entry's runs, and this build has it.
 
 ### Cleaning target, sensitivity
 
 Not used for any verdict. F = 1.25 and 2 were fixed as sensitivity
-before the model ran; F = 1.1 and 4 MiB segments were added after the
+in a commit ahead of the model's; F = 1.1 and 4 MiB segments were added after the
 numbers above were seen. Every run in `posthoc.txt` is listed.
 
 | run | A allocated | B file | appended | of which copies |
@@ -356,21 +378,32 @@ caps it.
 
 ## The verdicts against the NO-GOs
 
-**A: NO-GO**, by criterion 1 at 4 hours. Its best allocated mean at F =
-1.5 is 239.0 MB (64 MiB), 1.41 times C's 170.1. At 15 minutes it passes
-(50.5 MB at 16 MiB, 1.13 times). Criterion 2 passes everywhere: A appends
-0.51 to 0.65 times C's bytes at 4 hours, and 0.52 to 0.71 at 15 minutes.
-Criterion 3 does not trip: A cannot hold a loss bound of seconds without
-shipping its open file in ranges (below), but its bytes uploaded are below
-C's. F = 1.25 at 16 MiB, fixed beforehand as sensitivity, brings A to
-1.18 times C at 4 hours at no extra copying; the rule chose 1.5 for the
-verdict, so the NO-GO stands as written, but it is a NO-GO of A at
-F = 1.5 more than of A's layout (see "Cleaning target, sensitivity").
-Against C with the carry off (186.4 MB), A at F = 1.5 is 1.28 times.
+**A: NO-GO at the committed F = 1.5**, by criterion 1 at 4 hours, and
+it could not have passed there. The cleaner holds A near F times its live
+bytes (243.2 MB against 1.5 x 167.8 at 16 MiB), and A's live bytes are
+above C's, 167 MB against 154, because without punching a tick record
+that holds one unsealed row stays whole. At F = 1.5, A passes 1.25 times
+C only with live bytes below about 142 MB. Its best allocated mean is
+239.0 MB (64 MiB). At 15 minutes it passes (50.5 MB at 16 MiB, against
+C's 44.5). Criterion 2 passes everywhere: A appends 0.51 to 0.65 times
+C's bytes at 4 hours, and 0.52 to 0.71 at 15 minutes. Criterion 3 does
+not trip: A cannot hold a loss bound of seconds without shipping its open
+file in ranges (below), but its bytes uploaded are below C's.
+
+**With F = 1.25 at 16 MiB, A passes every NO-GO.** That setting was
+committed before the numbers as a sensitivity run. At 4 hours A allocates
+201.2 MB, 1.18 times C's 170.1; at 15 minutes 44.3 MB, 1.00 times C's
+44.5; it appends 494.8 MB an hour at 4 hours, 0.51 times C's 970.7, and
+497.2 at 15 minutes, 0.57 times C's 866.2; over 24 hours it appends
+511.4 MB an hour (`model-results.txt`), about 12.3 GB, or 13.1 GB with
+the export at close, below C's 22.2 GB uploaded.
 
 **B: NO-GO**, by criterion 1 at both retentions: 75.4 MB at 15 minutes
 (1.69 times C) and 282.7 MB at 4 hours (1.66 times), at its best size,
-16 MiB. B is larger than A at every size because a freed region below the
+16 MiB. Unlike A, no setting tried rescues it: at F = 1.25 it is 1.33
+times C at 15 minutes and 1.36 at 4 hours, and its best run of all,
+4 MiB regions at F = 1.1 (chosen after the numbers), is 215.0 MB at
+4 hours, 1.26 times. B is larger than A at every size because a freed region below the
 highest one in use stays allocated: the file cannot shrink from the
 middle. It passes its linear criterion: its file ends at 1.54 to 1.59
 times its live bytes, against C's apparent 22 times.
@@ -380,14 +413,23 @@ times its live bytes, against C's apparent 22 times.
 copy at close, estimated as the live bytes, 0.80 GB; no `snapshot_into`
 was run), 27.7 times the dense copy, against the threshold of 20. The
 committed text says C stays the baseline unless this holds; it holds.
-No NO-GO provided a remedy. As a diagnosis, not a verdict: with the carry
-off, C uploads about 13.9 GB, 17.0 times, and allocates 186.4 MB at 4
-hours, 0.99 times v5, so it passes both conditions. Condition 1 holds
-neither way: with the carry, 170.1 MB is 0.90 times v5's 188.3 MB.
+Condition 1 holds neither way: with the carry, 170.1 MB is 0.90 times
+v5's 188.3 MB.
 
-So every option tripped a gate as measured. The recommendation below
-ranks C first by judgement, on the size of each failure and its cost to
-fix, not by the committed rule.
+**With the carry off, C passes both conditions:** it uploads about
+13.9 GB, 17.0 times the dense copy, and allocates 186.4 MB at 4 hours,
+0.99 times v5. That setting was not committed beforehand: the carry-off
+build was added as a diagnosis of the 24-hour result.
+
+So A and C stand alike. Each fails its committed rule as measured, and
+each passes every one of its conditions with one setting changed, a
+writer policy and not a format change: the cleaning target for A, the
+carry for C. A's setting was fixed before the numbers; C's was not. B
+fails at every setting tried. Allocated bytes do not separate A from C:
+with A at F = 1.25 and C with the carry on, A is 1.18 times C at 4 hours
+and equal at 15 minutes; against C with the carry off, A at F = 1.25 is
+1.08 times at 4 hours (201.2 against 186.4). What separates them is in
+"What each option does to 0.9.0's date" and in the one-file requirement.
 
 ## S3: the 24-hour linear recording uploaded
 
@@ -433,18 +475,18 @@ What each needs instead of the shipping entry's W1 and W2:
 
 | | C | A | B |
 | --- | --- | --- | --- |
-| one file in every state | kept; one exception today: a writer killed during a rebase leaves `<path>.dendro-rebase` beside the archive until the next rebase removes it (§10.6 step 1) | broken while open and after a crash: the archive is a directory; restored for a finished recording only by an export at close, and not above the export's size limit | kept |
-| rezolus's live readers | as built | the ring design (2026-12-11) ruled out one file per slot because rezolus's viewer, MCP tools and `recording metadata` open the hindsight buffer as one ordinary archive, live; A brings that back for every live archive | as built |
-| `Archive::open` | as built | lists the directory, opens every file the newest index names (an open descriptor per file: 16 mean, 17 most at 4 hours with 16 MiB), and treats a file unlinked under it as §12.3's evicted case | finds the newest region by reading every region header, as the ring draft's §6.1, with restarts when a region is reused during the open |
-| `refresh` | as built (§12.1), follows rebases by `Superseded` and `generation` | follows the head into the next file; no rebase to follow | must notice that bytes it read were overwritten by a reuse; the ring draft's §6.2 probes region headers on every refresh |
+| one file in every state | kept; one exception today: a writer killed during a rebase leaves `<path>.dendro-rebase` beside the archive until the next rebase (§10.6 step 1) or the next writer's open (§8.1) removes it | broken while open and after a crash: the archive is a directory; restored for a finished recording only by an export at close, and not above the export's size limit | kept |
+| rezolus's live readers | as built | the ring draft ruled out one file per slot because rezolus's viewer, MCP tools and `recording metadata` open the hindsight buffer as one ordinary archive, live (rezolus `src/hindsight/buffer.rs`, header comment); A brings that back for every live archive | as built |
+| `Archive::open` | as built | lists the directory, opens every file the newest index names (an open descriptor per file: 16 mean, 17 most at 4 hours with 16 MiB), and treats a file unlinked under it as §12.3's evicted case | finds the newest region by reading every region header and taking the highest sequence number, as the ring draft's open does, and starts again when a region is reused during the open |
+| `refresh` | as built (§12.1), follows rebases by `Superseded` and `generation` | follows the head into the next file; no rebase to follow | must notice that bytes it read were overwritten by a reuse; the ring draft's refresh rereads its own region's header, and on every refresh the headers of the regions the writer can move to next |
 | `open_bytes`, the browser reader | as built | needs the single-file export; a directory is not a byte slice | a byte slice of the file works, with a region-aware parser |
 | WIRE replication | unchanged (§13: the publisher uses the read API) | unchanged protocol; the publisher's view is A's | unchanged protocol; the publisher's view is B's |
 | locking (§8) | `flock` on the file | a lock on the directory: `flock` on a directory descriptor, or a lock file inside it, which on Windows needs its own scheme | as C |
-| crash recovery | as built, checked by crash replay, the simulation and TLA+ | per file as C, plus the directory: a file created, a relocation commit, an unlink and a directory sync, any of which a crash can split; open must remove files no index names | per region, with the ring draft's rules for a reuse half written (its §5.4) |
+| crash recovery | as built, checked by crash replay, the simulation and TLA+ | per file as C, plus the directory: a file created, a relocation commit, an unlink and a directory sync, any of which a crash can split; open must remove files no index names | per region, plus a reuse half written: a region whose header is new and whose records are not, which an open must tell from damage (the ring draft's open searches the region for a record that checks under the new header) |
 | TLA+ (`spec/tla`, 1,568 lines) | as built | a new model: `V6.tla` models one file of cells; files, directory operations and cleaning are new; `Rebase.tla`'s rename and directory sync is the nearest part | a new model of reuse; the ring draft has a plan and its mutations |
 | simulation (`src/archive/v6/sim`, 4,952 lines) | as built | its filesystem already models a directory (renames, creates, removals, durable after a directory sync, `fs.rs`); the harness, oracle and directed cases are rewritten | the filesystem fits; the oracle is rewritten for reuse |
 | conversion from v5 (`src/archive/convert`) | as built | writes the dense single-file form, which A's writer would take over on its first write open, or a directory | writes the region layout |
-| punching, carry, rebase (§10.1 to §10.6) | as built | all three go; cleaning replaces them; the zeros after the log (§10.1) stay for the head file | all three go; cleaning replaces them; the zeros after the log do not hold in a reused region (ring finding 3) |
+| punching, carry, rebase (§10.1 to §10.6) | as built | all three go; cleaning replaces them; the zeros after the log (§10.1) stay for the head file | all three go; cleaning replaces them; the zeros after the log do not hold in a reused region (above) |
 
 ## What each option does to 0.9.0's date
 
@@ -487,8 +529,9 @@ directory fails at open (it is not a file) rather than misreading it.
 What it would cost rezolus users: a release of rezolus that opens and
 copies directories; live archives (hindsight buffers, recordings in
 progress) not readable by an older rezolus; and two formats to support
-in dendro. A hindsight buffer starts empty at every start (ring design,
-"What hindsight writes"), so nothing needs converting there.
+in dendro. hindsight creates a new buffer at every start and never
+reopens an old one (rezolus `src/hindsight/mod.rs`, as the ring draft
+reads it), so nothing needs converting there.
 
 **B, yes, if the freeze keeps the hook.** A 0.9.0 build already refuses a
 header whose reserved `u16` after `format_version` is not zero
@@ -496,20 +539,27 @@ header whose reserved `u16` after `format_version` is not zero
 field in the header"), so a later region layout can set it and old
 readers refuse rather than misread. FORMAT-v6 §14.6 does not yet say that
 such a field may change the framing of the records after the header; the
-ring draft asks for that amendment (its §13). Writing it into §14.6
+ring draft asks for that amendment: "a header field that every 6.0
+reader refuses at open step 1 may change the framing of the records after
+the header". Writing it into §14.6
 before the freeze costs one paragraph and keeps B a 6.x change. Without
 it, B is version 7, with a copy-forward as v6 had (§14).
 
 ## Recommendation
 
-1. **Ship C as 0.9.0, by judgement.** All three options tripped a gate:
-   A by 1.41 times C's allocated bytes at 4 hours, B by 1.66 to 1.69
-   times, C by uploading 27.7 times its dense copy for a 24-hour linear
-   recording. C's failure has a writer-policy fix measured here (carry
-   off: 17.0 times, and 0.99 times v5 at 4 hours); A's and B's need a
-   different cleaner and weeks of format work. This does not decide the
-   one-file requirement; it says that no segmented option measured here
-   beats C on allocated bytes.
+1. **Ship C as 0.9.0, by judgement, on the schedule and the one-file
+   requirement.** A and C each fail their committed rule and each pass
+   with one setting changed (cleaning target 1.25 for A, which was
+   committed as sensitivity; the carry off for C, which was not). B fails
+   at every setting. On allocated bytes A at F = 1.25 is within the
+   gate of C, so bytes do not choose between them. Two things do. C is
+   about 2 to 3 weeks from 0.9.0 and A about 7 to 10, since A rewrites
+   most of FORMAT-v6, the TLA+ model and the simulation's harness. And C
+   keeps one file in every state, while A breaks it while open and after
+   a crash. If the owner keeps the requirement, A is out whatever its
+   bytes. If the owner drops it, the schedule still favours shipping C
+   now and taking A later as a live layout (item 4, and "Could A or B
+   come later").
 2. **Before the freeze, decide the carry for a linear recording that
    ships.** As measured, C's own condition 2 holds: 27.7 times the dense
    copy uploaded, against 20. With the carry off it is 17.0 times, at
@@ -529,12 +579,13 @@ it, B is version 7, with a copy-forward as v6 had (§14).
    gap is C's carry and its post-retention indexes. It needs no punching, no rebase, no deadline and no punch floor, ships
    closed files as they are, and works the same where punching is
    refused, though it needs an unlink floor to ship (S3 section). Its
-   cost is allocated bytes at long lookbacks: 1.41 times C at 4 hours at
-   F = 1.5, 1.18 times at F = 1.25 (fixed beforehand as sensitivity), and
-   1.13 times at the best target tried after the fact. A lower target is
-   not better by itself (F = 1.1 at 16 MiB is worse than 1.25). A design
-   should lower A's live floor (a carry inside the head file) and be
-   measured on SystemsLab against C, not in this model alone.
+   allocated bytes settle near F times its live bytes, and its live bytes
+   are above C's (167 MB against 154 at 4 hours): 1.18 times C at 4 hours
+   at F = 1.25, and 1.13 times at the best target tried after the fact. A
+   lower target is not better by itself (F = 1.1 at 16 MiB is worse than
+   1.25). A design should choose F with that in mind, lower A's live floor
+   (a carry inside the head file), and be measured on SystemsLab against
+   C, not in this model alone.
 
 ## What this does not show
 
@@ -557,6 +608,14 @@ it, B is version 7, with a copy-forward as v6 had (§14).
   `snapshot_into` was run on these files.
 - C's figures are one run each on APFS; allocated bytes vary by about
   2 MB between identical runs at 15 minutes.
+- C's allocated figure is `sys::allocated_bytes` on the archive's own
+  handle (`space_report`, `src/archive/v6/writer.rs`). It never includes
+  `<path>.dendro-rebase`, which grows during a rebase to the live bytes,
+  about 138 MB per rebase at 4 hours. So C's bracketed maximum, 182.0 MB
+  at 4 hours, understates its peak on disk, which during a rebase can be
+  up to about 138 MB more; A's and B's maxima count every byte they hold.
+  C's means leave that file out too, for as long as each rebase runs,
+  which this replay did not measure.
 - The replay is the hindsight shape for all three workloads, including
   the linear recording; a `rezolus record` run has other rates
   (about 490 MB an hour appended on Gate 2's I2, against 893 here with
@@ -599,7 +658,9 @@ docs/journal/2026-12-14-hindsight-carry/analyze.sh $M/c-4h.trace 8
 ```
 
 The 24-hour figures are the run's `end:` line and the sum of its
-`MEASURE_RECORD` lengths by kind and tag over the whole trace.
+`MEASURE_RECORD` lengths by kind and tag over the whole trace. The
+outputs of these runs, and the `awk` lines that sum the traces by kind
+and tag, are in `c-results.txt`.
 
 A and B:
 
