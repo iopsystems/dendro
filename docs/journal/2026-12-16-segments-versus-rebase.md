@@ -113,8 +113,8 @@ the next record against the region's sequence number instead.
 ## NO-GO, written before the numbers
 
 The NO-GOs and the cleaning rule below are as committed before the
-results. The pull request that adds this entry carries them as commits of
-their own, ahead of the commits with the model and the results. The
+results. The pull request that adds this entry (#148) carries them as
+commits of their own, ahead of the commits with the model and the results. The
 NO-GOs' commit came before I had read any output of this entry's runs.
 The cleaning rule's commit came after I had read C's 15-minute figures,
 and before the commit that adds the model. That is commit order, not
