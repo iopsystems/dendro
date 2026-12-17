@@ -44,6 +44,28 @@ prerelease, but does not publish to crates.io.
 
 ## [Unreleased]
 
+### Fixed
+
+- Opening or reading a version 6 file while a writer appended, wrote an
+  index or punched dead records could fail with `Error::Corrupt` on a
+  healthy file. These races now restart the open, or return the retryable
+  `Error::Evicted`, instead:
+  - an open that read an index the writer had just written ahead of the
+    file's length ("record N after the newest index is a second index");
+    affects 0.9.0-alpha.3, and 0.9.0-alpha.1 and alpha.2 after a failed
+    sync;
+  - a synced read (`ArchivePublisher`) that left out an unsynced last
+    commit while the writer punched the index it was reading from ("the
+    record at offset N, which the log or the newest index's LiveRecords
+    names, does not check"); now `Error::Evicted`; affects 0.9.0-alpha.1
+    through 0.9.0-alpha.3;
+  - an open during which the writer twice punched every record below the
+    length it read ("no record after the header leads back to an index");
+    affects 0.9.0-alpha.1 through 0.9.0-alpha.3.
+
+  A file whose bytes do not change still reports `Error::Corrupt` in each
+  case.
+
 ## [0.9.0-alpha.3] - 2026-12-16
 
 ### Added

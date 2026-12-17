@@ -642,10 +642,19 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
      error, subject to "Errors and the length" below. With none set aside,
      fail with
      `Error::Corrupt`: a file written by a writer always holds at least the
-     index written at create.
+     index written at create. That error stands only if the length is
+     unchanged ("Errors and the length").
 5. Read on past the candidate to the last record that checks, with
    consecutive numbers, stepping over a lost sync marker as in step 4. Apply "The end of the log" below, and build the
-   catalog from the index and the records read. Bodies are not read, except the final
+   catalog from the index and the records read. A record after the index
+   that is itself an `Index` restarts at step 2: in a file a writer wrote,
+   it is a newer index that the search of step 2 did not find, so it was
+   written after the search read the bytes there. A
+   writer that keeps zeros after its log (§10.1) writes an index into them
+   before it moves the length, so the length read again does not show it;
+   the next attempt's search finds it. On a file that does not change,
+   every attempt restarts the same way, and "Restarts" below fails the
+   open with `Error::Corrupt`. Bodies are not read, except the final
    record's blobs (§2.4). The live rows are rebuilt by reading the metas,
    not the bodies, of the records the index lists in `LiveRecords`: an open
    costs those metas as well as the index and the records after it. A
@@ -716,7 +725,9 @@ survives, or a record of the log half removed. The next attempt reads a
 length that holds the newer index, so unless that index is punched under
 it in turn, it finds that index's log or its error. On a file a writer
 only appends to, the next attempt finds the same error, which then
-stands, with one exception, the search bound's `Error::Corrupt` below.
+stands, with two exceptions, the search bound's `Error::Corrupt` and the
+`Error::Corrupt` of a search that finds no record leading back to an
+index, below.
 The residual case: a writer that punches under two consecutive attempts,
 each time down to undecodable records whose errors are equal (same
 variant and text), makes the open report that error. Only a reader meets
@@ -733,6 +744,13 @@ the length while it opens.
   holds both hostile nested records and an undecodable newest index, can give
   `Error::Evicted` (see "Restarts") until the writer stops, and then
   `Error::Corrupt`.
+- The `Error::Corrupt` of step 4 when no record after the header leads
+  back to an index and none was set aside stands only if the length is
+  still the one read in step 2; if the length changed, restart, whatever
+  the attempt before found. Reason: a writer that, under each of two
+  attempts, writes an index past the length the attempt read and punches
+  every record below that length gives this error, with the same text,
+  on both. A file that does not change reports it on the first attempt.
 - A read inside the length read in step 2 that meets the end of the file
   means the file was shorter than that length when read: a writer
   truncated it after the length was read (a writer's open removing a
@@ -2202,7 +2220,14 @@ handle's own. It is built and refreshed by the same rules, except that a
 last record that is a commit with operations is left out unless, read
 after the record was framed, a non-zero `sync` follows the record and the
 record at its offset is still the one framed (§2.4, "Synced records"). An
-image in memory (`open_bytes`) leaves nothing out. Every frame the publisher builds comes
+image in memory (`open_bytes`) leaves nothing out. To leave the record
+out, the reader opens the file again cut at the record's start: the cut
+is the length that open reads, so it cannot see the file's length move,
+and §4.2's checks of the length cannot tell a punch under it from damage.
+That open reads records the open before it has just checked, under the
+same newest index, so it fails only when a writer punched them after
+writing a newer index (§10.3). Its `Error::Corrupt` is reported as
+`Error::Evicted`, and the next call opens from the newer index. Every frame the publisher builds comes
 from that view, so it ships only commits the view takes as synced: a
 commit whose sync failed and which the writer truncated is never framed,
 and the commit the writer writes in its place is. §2.4 lists the cases
