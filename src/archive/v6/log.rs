@@ -358,17 +358,27 @@ pub(crate) fn read_header<R: ReadAt + ?Sized>(
             reads: i64::from(FORMAT_VERSION),
         });
     }
+    // The reserved header fields (§14.6): a later 6.x may set a bit of the
+    // meta's `reserved` field and lay out everything after the header
+    // differently, so these are refused before any byte after the header
+    // record is read, never ignored.
     if f.head.uses_unknown_feature() {
         return Err(Error::UnsupportedFeature {
             what: what.to_string(),
-            feature: format!("header flags {:#x}", f.head.flags),
+            feature: format!(
+                "header flags {:#x}, head reserved fields {:#x} and {:#x}",
+                f.head.flags, f.head.reserved16, f.head.reserved32
+            ),
         });
     }
-    if f.meta.get(2..4).is_some_and(|r| r != [0, 0]) {
-        return Err(Error::UnsupportedFeature {
-            what: what.to_string(),
-            feature: "a non-zero reserved field in the header".into(),
-        });
+    if let Some(&[lo, hi]) = f.meta.get(2..4) {
+        let bits = u16::from_le_bytes([lo, hi]);
+        if bits != 0 {
+            return Err(Error::UnsupportedFeature {
+                what: what.to_string(),
+                feature: format!("a non-zero reserved field in the header ({bits:#06x})"),
+            });
+        }
     }
     let (header, extra) =
         HeaderMeta::decode(&f.meta).map_err(|m| corrupt(what, format!("header: {}", m.0)))?;

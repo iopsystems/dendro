@@ -588,7 +588,10 @@ earlier drop is read, as v5's `ArchiveMut::insert_caller_rows` allows
 1. Read the magic and the header record. Refuse another magic
    (`Error::NotAnArchive`), and a `format_version` this build does not read
    (`Error::UnsupportedSchema`). The version is read before anything else
-   in the header, head flags included.
+   in the header, head flags included. Then refuse a header with a non-zero
+   head `flags` bit or reserved field, or a non-zero meta `reserved` field
+   (`Error::UnsupportedFeature`, §14.6), before reading any byte after the
+   header record.
 2. Find the last valid record: read the 16-byte tail at the end of the file,
    check `end_sync`, step back `record_len`, and check the head. If that
    fails (a torn tail, or a write in progress), search backwards in 4 MiB
@@ -3062,10 +3065,12 @@ records open does not decode, such as a commit holding segment blobs that
 a later read reaches by offset, also needs a high-bit index section, so
 that open refuses the archive. Anything else, a change to framing or to an
 existing field's meaning, is version 7, and ships as v6 did (§14): a
-reader for the previous version and a copy-forward.
+reader for the previous version and a copy-forward, unless it is made
+under a reserved header field, below.
 
-A later change may not add a record of exactly 64 bytes that can follow a
-`Commit` with operations, whatever its kind. §2.4's lost-marker rule reads
+A later change that sets no reserved header bit (below) may not add a
+record of exactly 64 bytes that can follow a `Commit` with operations,
+whatever its kind. §2.4's lost-marker rule reads
 past a 64-byte span that does not check after such a commit, because only a
 sync marker, which changes no state, can fill it; a damaged record of the
 new kind there would be read past and its state lost without an error.
@@ -3073,10 +3078,66 @@ new kind there would be read past and its state lost without an error.
 One case of this is named because a flag could otherwise express it: a head
 flag, or any other change, that alters how an `Index` record's section
 framing (`section_count` and each section's `code` and `len`) or its
-`Archive` section is laid out is version 7. Open finds and decodes the
+`Archive` section is laid out is version 7, unless it is made under a
+reserved header bit (below), which a 6.0 reader refuses before it reads
+any index. Open finds and decodes the
 `Archive` section of an index it cannot otherwise decode by the 6.0 layout,
 whatever the head flags (§4.2 step 3), and a different layout there would
 make it set this file's newest index aside as bytes inside a blob.
+
+**Reserved header fields (owner, 2026-12-17).** The header record has
+four fields a 6.0 writer writes as zero, at fixed file offsets:
+
+| file bytes | field |
+|---|---|
+| 13 | the head's `flags` (§2.2) |
+| 14 and 15 | the head's `reserved` `u16` |
+| 36 to 39 | the head's `reserved` `u32` |
+| 50 and 51 | the meta's `reserved` `u16`, after `format_version` (§2.3) |
+
+A reader never ignores a non-zero value in any of them. Every v6 reader,
+from dendro 0.9.0-alpha.1 on, refuses such a file at open step 1 (§4.2),
+after checking `format_version` and before it reads any byte after the
+header record, with `Error::UnsupportedFeature`. A writing handle refuses
+it the same way. A `refresh` that would follow such a file, such as a
+rebase's file at its path, does not move to it: the handle keeps reading
+its own file, as for any file that is not its successor (§12.1). `sniff`
+reads only `format_version` and still reports version 6.
+
+The meta's `reserved` field is a set of 16 feature bits. A later 6.x
+revision of this document may define one, from bit 0 up, and a writer that
+implements the revision sets the bit in every file whose content depends on
+it. Under a bit, everything after the header record may change, framing
+included: the shape and placement of records, the layout of the file after
+the header (fixed regions inside one file, say), the meaning of an
+existing field, and how open finds the end of the log. What must not
+change is what a 6.0 reader reads to reach the refusal: the magic, and a
+header record at offset 8 that is valid by §2.2 with `kind` 1 and
+`number` 0, holding `format_version` and this field at their offsets.
+Fields after `created_by` may still be added (above). A reader that
+implements every bit set reads the file; a reader that finds a bit it
+does not implement refuses it as above, never reads it as damage or as
+the end of the log.
+
+A bit is set only in the header of a new physical file (a create, a
+rebase's file, a snapshot, a conversion's copy), never added to the header
+of an existing file. The header record is written once (§2.3), and a
+reader that holds a file does not read its header again before it reads
+forward: its refresh reads the records after its view (§12.1), and
+re-reads the header only when it reopens. Records in a new layout would be
+read by 6.0 rules before that reopen, so a bit added to an existing file
+could be read as 6.0 records rather than refused. A rebase's file is a
+new file, so a writer that implements a bit may move a 6.0 file to it by a
+rebase; a reader holding the old file then refuses to follow and keeps its
+last consistent view, which is stale but never wrong. A writer that opens
+a file without the bit writes it by the rules of the bits that file's
+header sets. A layout under a bit is therefore 6.x, not version 7, and
+needs no copy-forward: a reader that implements it reads 6.0 files as
+well.
+
+The head's `flags` and `reserved` fields keep §2.2's rule on every record,
+the header included: a bit there may not change framing. A change that
+does uses a bit of the meta field.
 
 ## 15. Audit requirements, and where this draft meets them
 
