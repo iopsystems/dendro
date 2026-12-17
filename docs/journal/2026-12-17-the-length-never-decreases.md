@@ -79,9 +79,9 @@ machine (load 150 to 200), so the times say nothing about the model:
 | Config | Path | Result | Distinct states | Generated | Time |
 | --- | --- | --- | --- | --- | --- |
 | `f4_zeros_fullvolume` | (e) | pass, run to the end, depth 66 | 25,311,040 | 50,204,417 | 1 h 06 min |
-| `f4_zeros_faults` | (c), `NoCorrupt` and `ViewsSound` | running, no violation at depth 35 (sample at 1 h 28 min), 1,921,945 queued | 19,589,089 | 37,520,108 | |
+| `f4_zeros_faults` | (c), `NoCorrupt` and `ViewsSound` | pass, run to the end, depth 81, with `FixSecondIndex` counting its restart as changed (below); with the earlier form, `NoCorrupt` in 46 states, 35,477,294 distinct, 1 h 50 min | 37,083,164 | 72,089,426 | 42 min 36 s |
 | `f4_zeros_faults_views` | (c), `ViewsSound` only | stopped at the 75-minute limit, no violation, last sample at depth 29 (the old counterexample has 26 states), 1,688,415 queued | 9,960,546 | 18,890,889 | 75 min |
-| `zeros_fullvolume_faults` | (c) on a full volume, `NoPowerView` | running, no violation at depth 25 (sample at 22 min), 5,075,951 queued | 18,323,909 | 34,671,582 | |
+| `zeros_fullvolume_faults` | (c) on a full volume, `NoPowerView` | stopped at the 75-minute limit, no violation, last sample at depth 28 (the old counterexample has 26 states), 10,821,015 queued | 49,368,091 | 94,223,797 | 75 min |
 | `f4_zeros_reopen` | (d) | `NoCorrupt`, 24 states, the same path as before | 2,762,969 | 4,628,672 | 21 min 15 s |
 | `f4_zeros_reopen_openkeeplen` | (d) with the open keeping the length | stopped at 65 minutes, no violation, last sample at depth 28, 1,562,719 queued | 7,556,988 | 13,606,986 | 65 min |
 
@@ -90,6 +90,41 @@ gave counterexamples of 29, 26, 26, 26 and 24 states, after 6.4, 4.3, 4.6,
 66.2 (1 h 14 min) and 3.0 million states (the model-checking entry's
 results table). `f4_zeros_faults` checks
 `ViewsSound` too, over the same states as `f4_zeros_faults_views`.
+
+**`f4_zeros_faults` reaches finding 1 through the kept length.** Trace
+`spec/tla/traces/zeros-keeplen-second-index-restarts-corrupt.txt`. The
+length never decreases in it and nothing is punched, so it is not finding
+4. The log is the header, an Index and a commit, with zeros to 6 cells. The
+writer writes an Index into the zeros after the commit, and its sync fails.
+The cleanup zeros it at the same length, the writer writes the next Index
+at the same offset, and that sync fails too, three times. Each time, the
+reader's walk frames the new Index after the newest one, a second index.
+The configs run with `FixSecondIndex`, finding 1's candidate fix, which
+restarts naming no damaged record but does not count the attempt as one
+during which the file changed. The reader's last three attempts all read
+6 cells and end at the same candidate, so `open_counting`'s restart limit
+finds the last two equal and reports `Corrupt`. On the model before this
+change, the cleanup's truncate moved the length between attempts, the
+attempts differed, and the limit gave `Evicted`; `zeros_faults` passed
+on that model, run to the end (30,356,220 distinct states, depth 74).
+
+In the code, finding 1 is still open, so the first such attempt already
+reports `Corrupt`, with or without this change. What the trace shows is
+about finding 1's fix: with the length kept, a fix that only restarts is
+not enough. The fix must count the second-index restart as a changed
+attempt, as finding 8's fix does for a record replaced at one length.
+The model's `FixSecondIndex` now does that (`Build` returns "changed",
+which `OBuild` passes to `Outer` as a changed attempt). With it,
+`f4_zeros_faults` runs to the end with no violation (37,083,164 distinct
+states, depth 81, 42 min 36 s, with one other TLC run on the machine): it
+checks `NoCorrupt`, `ViewsSound` and every other invariant, so path (c) is
+closed in the model, given that form of finding 1's fix. The change only
+turns a restart-limit `Corrupt` into `Evicted`, so a config that passed
+with the earlier form passes with this one.
+
+`zeros_faults`, the same config with `FixLenRepeat` on, was not rerun; the
+oracle only adds failures to the reader's length check, so I expect it to
+pass as `f4_zeros_faults` does.
 
 ## Simulation
 

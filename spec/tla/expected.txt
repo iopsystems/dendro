@@ -126,7 +126,18 @@ f7_zeros_shape7               NoCorrupt
 # f4_zeros_reopen_openkeeplen: stopped at 65 minutes, no violation; last
 # sample depth 28, 7,556,988 distinct, 13,606,986 generated, 1,562,719
 # queued. Its "pass" is the expectation, not a result.
-# f4_zeros_faults and zeros_fullvolume_faults: see the journal entry
-# 2026-12-17-the-length-never-decreases.md for where they stopped.
+# f4_zeros_faults: pass, run to the end, depth 81; 37,083,164 distinct,
+# 72,089,426 generated, 42 min 36 s (one other TLC run on the machine), on
+# the model whose FixSecondIndex counts its restart as changed. On the model
+# before that, NoCorrupt with a 46-state counterexample (35,477,294
+# distinct, 1 h 50 min): not finding 4 but finding 1 under the weaker
+# FixSecondIndex, the length kept across three failed syncs at one offset
+# (traces/zeros-keeplen-second-index-restarts-corrupt.txt; the journal
+# entry 2026-12-17-the-length-never-decreases.md). zeros_faults, which
+# differs only in FixLenRepeat, was not rerun; its "pass" is the
+# expectation.
+# zeros_fullvolume_faults: stopped at the 75-minute limit, no violation;
+# last sample depth 28, 49,368,091 distinct, 94,223,797 generated,
+# 10,821,015 queued. Its "pass" is the expectation, not a result.
 # mut_nokeeplen_*: the model before KeepLen; their rows are what the f4
 # configs gave on it (the model-checking entry's results table), not rerun.

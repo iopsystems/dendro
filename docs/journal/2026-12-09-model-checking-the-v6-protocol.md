@@ -511,6 +511,16 @@ with `FixSecondIndex` on.
 Candidate fix modelled (`FixSecondIndex`): treat the second-index failure as
 a race, restarting like a changed length.
 
+Status, 2026-12-17: with the length kept within a writing handle's life
+(the model's `KeepLen`), a restart alone is not enough. Three failed syncs
+of an Index at one offset, each zeroed at an unchanged length, give a
+reader attempts that all look equal, and the restart limit reports
+`Corrupt` (`spec/tla/traces/zeros-keeplen-second-index-restarts-corrupt.txt`,
+46 states, `f4_zeros_faults`). `FixSecondIndex` now counts the restart as
+an attempt during which the file changed, as finding 8's fix does, and
+`f4_zeros_faults` passes. A fix in the code needs the same form. Details in
+`2026-12-17-the-length-never-decreases.md`.
+
 ### 2. The equal-error rule keeps a `Corrupt` the length change should have cleared (both designs)
 
 Traces: `spec/tla/traces/prezeros-noindex-equal-error.txt` (25 states),
@@ -674,9 +684,10 @@ while readers may hold an older one, or a second value read with it) would
 pass the same checks; I have not designed one. The `f4_<base>` configs are
 the config `<base>` without the oracle.
 
-Status, 2026-12-17: (c) and (e) are closed by the rule that a writing
-handle never takes the length down after its open (FORMAT-v6.md §10.1;
-the model's `KeepLen`); (d) holds, since it passes through the next
+Status, 2026-12-17: (c) and (e) are closed in the model by the rule that
+a writing handle never takes the length down after its open (FORMAT-v6.md
+§10.1; the model's `KeepLen`), (c) given finding 1's fix in the form
+described there; (d) holds, since it passes through the next
 writer's open, which still truncates. Runs and the options for (d) are in
 `2026-12-17-the-length-never-decreases.md`; the runs of this finding with
 the truncates of a living handle are the `mut_nokeeplen_*` configs.

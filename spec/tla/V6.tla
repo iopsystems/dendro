@@ -45,7 +45,10 @@ CONSTANTS
     MutNoDamLen,      \* mutation: a restart on a record that does not check names it
                       \* without reading the length again (the code before finding 7's fix)
     FixSecondIndex,   \* in neither branch: a second Index in the chain restarts the
-                      \* attempt instead of failing it (finding 1's candidate fix)
+                      \* attempt instead of failing it, counted as an attempt during
+                      \* which the file changed (finding 1's candidate fix; counted as
+                      \* changed from 2026-12-17, since with KeepLen a restart alone
+                      \* ends in Corrupt at the restart limit)
     FixCapped,        \* in neither branch: a capped open's error is Evicted, not
                       \* Corrupt (finding 3's candidate fix)
     FixNoIndexError,  \* in neither branch: "no record leads back to an index" stands
@@ -290,7 +293,7 @@ Build(c, cur, lim, nodes) ==
                  ELSE [t |-> "restart", last |-> nodes[n].off, dam |-> rec[x].off]
             ELSE IF second # {}
             THEN IF FixSecondIndex
-                 THEN [t |-> "restart", last |-> nodes[n].off, dam |-> -1]
+                 THEN [t |-> "changed"]
                  ELSE [t |-> "corrupt", key |-> <<"second", fr[Min(second)].off>>]
             ELSE [t |-> "opened", end |-> fr[m].end, lastId |-> fr[m].id,
                   lastNum |-> fr[m].num, lastKind |-> fr[m].kind,

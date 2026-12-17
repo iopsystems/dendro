@@ -78,7 +78,7 @@ journal entry has state counts and historical run times.
 | `mut_noclosezero` | the close regression with zeroing skipped after the fallback | `ClosedHasZeroTail` |
 | `prezeros_shape7`, `zeros_shape7` | MaxId = 9 (zeros: N = 13), one reader that only opens, the fixes for findings 1, 2 and 4; the state constraint `Shape7` fixes the records' kinds and lengths to finding 7's log | pass |
 | `f7_<base>` | the config `<base>` with `MutNoDamLen`: a restart on a record that does not check names it without reading the length again | `NoCorrupt` (finding 7) |
-| `f4_<base>` | the config `<base>` (named after the prefix) without `FixLenRepeat` | finding 4 (a) for `prezeros`, (d) for `zeros_reopen`; none found for the others with `KeepLen` |
+| `f4_<base>` | the config `<base>` (named after the prefix) without `FixLenRepeat` | finding 4 (a) for `prezeros`, (d) for `zeros_reopen`; with `KeepLen`, `NoCorrupt` for `zeros_faults` from finding 1 under `FixSecondIndex` (see `expected.txt`), none found for the others |
 | `f4_zeros_faults_views` | `f4_zeros_faults` checking only `TypeOK` and `ViewsSound` | none found (finding 4 (c) closed by `KeepLen`; see `expected.txt`) |
 | `mut_nokeeplen_<base>` | the config `f4_<base>` with `KeepLen` off: the writer truncates within its life, the model of the finding-4 runs | finding 4 (c), (d), (e) as before |
 | `f4_zeros_reopen_openkeeplen` | `f4_zeros_reopen` with `OpenKeepLen`: the writer's open keeps the length too | see `expected.txt` |
@@ -153,7 +153,10 @@ it, and a successful item read. Both witness traces are kept in `traces/`.
 The configs that look past a finding turn on its switch: `FixSecondIndex`
 (finding 1), `FixNoIndexError` (finding 2), `FixCapped` (finding 3) and
 `FixLenRepeat` (finding 4, an oracle rather than a fix). None of them is
-in either design. `FixLostMarker` (finding 5) is in the code: the forward
+in either design. From 2026-12-17 `FixSecondIndex` counts its restart as
+an attempt during which the file changed, so the restart limit gives
+`Evicted`; results with it recorded before then used a restart that was
+not counted as changed. `FixLostMarker` (finding 5) is in the code: the forward
 reads of an open and of a refresh step over a lost sync marker
 (FORMAT-v6.md §2.4, "A lost sync marker"). It is on only in the
 `*_crash_markers` configs; the other configs' results were found without
