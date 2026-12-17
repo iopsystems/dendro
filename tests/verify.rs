@@ -175,9 +175,12 @@ fn damage_inside_the_file_is_found_at_either_depth() {
         }
     }
 
-    // Scribble over the middle of the file, well past page 1.
+    // Scribble over the middle of the log, well past page 1. A closed file
+    // keeps zeros after its log (FORMAT-v6.md §4.4); the log ends with the
+    // last record's nonzero `end_sync`.
     let mut bytes = std::fs::read(&path).unwrap();
-    let middle = bytes.len() / 2;
+    let log_end = bytes.iter().rposition(|&b| b != 0).unwrap() + 1;
+    let middle = log_end / 2;
     for b in &mut bytes[middle..middle + 4096] {
         *b ^= 0xff;
     }

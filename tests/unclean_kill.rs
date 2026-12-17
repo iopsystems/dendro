@@ -126,9 +126,11 @@ fn a_write_open_of_a_killed_archive_keeps_every_committed_row() {
 /// A killed writer leaves its file longer than its log: zeros it wrote
 /// ahead of the log so that a commit overwrites blocks inside the file
 /// (FORMAT-v6.md §10.1). A reader and an image in memory read the log
-/// through them; a writing session's close cuts the file to its log.
+/// through them. A writing session's open cuts the file to its log, and its
+/// close keeps the length it reached and leaves zeros after the log
+/// (§4.4).
 #[test]
-fn a_killed_archive_is_longer_than_its_log_until_a_writer_closes_it() {
+fn a_killed_archive_is_longer_than_its_log_and_a_close_leaves_zeros() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("killed.dendro");
     write_then_kill(&path, 5, 3);
@@ -142,12 +144,14 @@ fn a_killed_archive_is_longer_than_its_log_until_a_writer_closes_it() {
     let db = ArchiveMut::open(&path).expect("a killed archive opens for writing");
     drop(db);
     let closed = std::fs::read(&path).unwrap();
+    let log_end = closed.len() - closed.iter().rev().take_while(|&&b| b == 0).count();
     assert_eq!(
-        closed.last(),
-        Some(&0x44),
-        "the file ends in the last record's end_sync"
+        closed[log_end - 1],
+        0x44,
+        "the log ends in the last record's end_sync"
     );
-    assert!(closed.len() < bytes.len() - zeros + 4096);
+    assert!(log_end < closed.len(), "zeros follow the closed log");
+    assert!(log_end < bytes.len() - zeros + 4096);
     assert_eq!(rows_of(&Archive::open(&path).unwrap()), want);
 }
 

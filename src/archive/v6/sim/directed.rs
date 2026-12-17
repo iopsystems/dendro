@@ -37,8 +37,8 @@ fn live(db: &Archive, id: i64) -> Vec<i64> {
 /// FORMAT-v6.md §2.4, §8.1: a writer's open syncs a last record that a
 /// killed writer left unsynced, before it appends after it.
 ///
-/// A closed file ends at its log, so a writer's first commit after opening
-/// it crosses the length. That writer is killed after the commit's bytes
+/// A writer's open cuts a closed file to its log (§8.1), so its first
+/// commit crosses the length. That writer is killed after the commit's bytes
 /// (row 2) landed in the page cache and before the zeros after them or its
 /// sync: the file ends at the commit, unsynced. The next writer's open
 /// finds the length equal to the log's end and syncs. Its first commit

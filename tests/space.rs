@@ -1284,10 +1284,11 @@ fn an_archive_larger_than_the_rebase_at_close_limit_is_not_rebased_at_close() {
     check(&path, &e);
 }
 
-/// §10.1: a failed append's truncate frees the preallocated blocks past
-/// the end of file, and the next append preallocates a chunk again.
+/// §10.1: a failed append's cleanup zeros the bytes after the log in place
+/// and keeps the length, so the preallocated chunk stays, and the next
+/// append commits inside it.
 #[test]
-fn an_append_after_a_failed_one_preallocates_again() {
+fn an_append_after_a_failed_one_commits_inside_the_kept_chunk() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("p.dendro");
     let faults = Faults::new();
@@ -1295,12 +1296,15 @@ fn an_append_after_a_failed_one_preallocates_again() {
     let id = db.insert_source(&meta()).unwrap();
     db.insert_wal_rows(id, &[row("s", 1, 64)]).unwrap();
     assert!(allocated(&path) >= 8 << 20, "a chunk is preallocated");
-    // The write lands, its sync fails, and the truncate after it runs.
+    let before = std::fs::metadata(&path).unwrap().len();
+    // The write lands, its sync fails, and the cleanup after it runs.
     faults.fail_in(2);
     assert!(db.insert_wal_rows(id, &[row("s", 2, 64)]).is_err());
     let size = std::fs::metadata(&path).unwrap().len();
-    assert!(allocated(&path) < 1 << 20, "the truncate freed the chunk");
+    assert_eq!(size, before, "the cleanup kept the length");
+    assert!(allocated(&path) >= 8 << 20, "the cleanup kept the chunk");
     db.insert_wal_rows(id, &[row("s", 3, 64)]).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
     assert!(
         allocated(&path) >= 8 << 20,
         "allocated {} for a file of {size} bytes",
@@ -1612,7 +1616,8 @@ fn readers_follow_a_chain_of_rebases_run_with_the_clock_stepped_back() {
 
 /// FORMAT-v6.md §10.1: a writing handle keeps the file longer than its log,
 /// so commits inside the zeros it wrote leave `st_size` where it is, and
-/// `space_stats` reports both lengths.
+/// `space_stats` reports both lengths. The close keeps the length too, with
+/// zeros after the log (§4.4).
 #[test]
 fn commits_inside_the_zeros_ahead_of_the_log_keep_the_apparent_size() {
     let dir = tempfile::tempdir().unwrap();
@@ -1630,10 +1635,14 @@ fn commits_inside_the_zeros_ahead_of_the_log_keep_the_apparent_size() {
     assert_eq!(st.apparent_bytes, first.apparent_bytes);
     assert_eq!(std::fs::metadata(&path).unwrap().len(), st.apparent_bytes);
     drop(db);
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), {
-        let b = std::fs::read(&path).unwrap();
-        (b.len() - b.iter().rev().take_while(|&&x| x == 0).count()) as u64
-    });
+    assert!(std::fs::metadata(&path).unwrap().len() >= st.apparent_bytes);
+    let b = std::fs::read(&path).unwrap();
+    let log_end = b.len() - b.iter().rev().take_while(|&&x| x == 0).count();
+    assert!(
+        log_end as u64 > st.log_bytes,
+        "the close appended to the log"
+    );
+    assert!((log_end as u64) < st.apparent_bytes, "zeros follow the log");
 }
 
 /// FORMAT-v6.md §10.6 step 2: a rebase's copy writes segments in order of

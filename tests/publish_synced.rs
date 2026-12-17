@@ -117,14 +117,18 @@ fn the_newest_synced_commit_is_published_without_waiting_for_another() {
 /// A writer opening a file makes the records it holds durable before it
 /// appends: a reader takes a record with bytes after it as synced, and the
 /// previous writer may have been killed between a write and its sync. So
-/// the open's first call to the file is a sync, and an open whose sync
-/// fails is refused.
+/// on a file that ends at its log the open's first call to the file is a
+/// sync, and an open whose sync fails is refused. (A file with zeros after
+/// its log, as a close leaves it, is truncated to the log first, and the
+/// sync follows the truncate.)
 #[test]
 fn a_writer_open_syncs_before_it_appends() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("o.dendro");
     {
-        let mut db = ArchiveMut::create(&path).unwrap();
+        let first = Faults::new();
+        first.end_at_log(true);
+        let mut db = ArchiveMut::create_with_faults(&path, &first).unwrap();
         db.insert_source(&meta()).unwrap();
     }
     let faults = Faults::new();

@@ -40,6 +40,13 @@ fn live(path: &Path, id: i64) -> Vec<(i64, usize)> {
         .collect()
 }
 
+/// The file's length without the zeros after the log's last record, whose
+/// `end_sync` ends in a nonzero byte.
+fn log_len(path: &Path) -> u64 {
+    let b = std::fs::read(path).unwrap();
+    (b.len() - b.iter().rev().take_while(|&&x| x == 0).count()) as u64
+}
+
 fn file_len(path: &Path) -> u64 {
     std::fs::metadata(path).unwrap().len()
 }
@@ -94,7 +101,8 @@ fn a_writer_whose_append_failed_removes_the_record_before_the_next() {
     let mut lens = Vec::new();
     for (path, fail) in [(&ctrl, false), (&torn, true)] {
         let faults = Faults::new();
-        // The file ends at its log, so its length shows what lies past it
+        // No zeros ahead of the log, so the bytes past it are what the
+        // failed append left. Its cleanup zeros them and keeps the length
         // (FORMAT-v6.md §10.1).
         faults.end_at_log(true);
         let mut db = ArchiveMut::create_with_faults(path, &faults).unwrap();
@@ -108,7 +116,7 @@ fn a_writer_whose_append_failed_removes_the_record_before_the_next() {
             assert!(file_len(path) > BIG as u64);
         }
         db.insert_wal_rows(id, &[row(1, 8)]).unwrap();
-        lens.push(file_len(path));
+        lens.push(log_len(path));
         drop(db);
         assert_eq!(live(path, id), vec![(1, 8)]);
     }
