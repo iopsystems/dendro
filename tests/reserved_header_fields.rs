@@ -6,9 +6,10 @@
 //!
 //! Mutations seen red: dropping the meta `reserved` check in
 //! `log::read_header` fails the two open tests; dropping it there and in
-//! `HeaderMeta::decode` also fails the refresh test, which then moves to
-//! the successor; dropping the head's reserved fields from
-//! `Head::uses_unknown_feature` fails the two open tests.
+//! `HeaderMeta::decode` also fails the refresh test's meta case, which
+//! then moves to the successor; dropping the head's reserved fields from
+//! `Head::uses_unknown_feature` fails the two open tests and the refresh
+//! test's head cases.
 #![cfg(all(feature = "write", unix))]
 
 use std::collections::BTreeMap;
@@ -153,13 +154,14 @@ fn a_reserved_bit_is_refused_before_anything_after_the_header_is_read() {
     }
 }
 
-/// A rebase's file that sets a meta bit is not followed: the refresh
-/// returns `Ok`, the reader stays on its file and reads its rows, and
-/// `path_refused` reports the path (§12.1). The same file with the bit
-/// clear is followed.
+/// A rebase's file with a reserved field set, in the meta or in the head,
+/// is not followed: the refresh returns `Ok`, the reader stays on its file
+/// and reads its rows, and `path_refused` reports the path (§12.1). The
+/// same file with every field zero is followed.
 #[test]
-fn a_refresh_does_not_move_to_a_successor_with_a_reserved_bit() {
-    for bit in [false, true] {
+fn a_refresh_does_not_move_to_a_successor_with_a_reserved_field_set() {
+    let cases = std::iter::once(None).chain(FIELDS.into_iter().map(Some));
+    for field in cases {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.dendro");
         let (mut db, id) = archive(&path);
@@ -168,9 +170,9 @@ fn a_refresh_does_not_move_to_a_successor_with_a_reserved_bit() {
         db.rebase().unwrap();
         db.insert_wal_rows(id, &[row(3)]).unwrap();
         drop(db);
-        if bit {
+        if let Some((_, at, width)) = field {
             let mut b = std::fs::read(&path).unwrap();
-            set(&mut b, 50, 2, 1);
+            set(&mut b, at, width, 1);
             std::fs::write(&path, &b).unwrap();
         }
         reader.refresh().unwrap();
@@ -180,10 +182,10 @@ fn a_refresh_does_not_move_to_a_successor_with_a_reserved_bit() {
             .iter()
             .map(|w| w.ts)
             .collect();
-        if bit {
-            assert!(reader.path_refused());
-            assert_eq!(reader.file_uuid(), held);
-            assert_eq!(ts, vec![1, 2], "the held file's rows");
+        if let Some((name, _, _)) = field {
+            assert!(reader.path_refused(), "{name}");
+            assert_eq!(reader.file_uuid(), held, "{name}");
+            assert_eq!(ts, vec![1, 2], "{name}: the held file's rows");
         } else {
             assert!(!reader.path_refused());
             assert_ne!(reader.file_uuid(), held);
