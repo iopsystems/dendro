@@ -1,0 +1,155 @@
+# C's measured outputs for the segments-versus-rebase entry.
+#
+# Runs: replay_carry from docs/journal/2026-12-14-hindsight-carry/probe,
+# built at faff172 with that entry's measure.patch; the "carry off" runs
+# add no-carry.patch (beside this file). Input: src.dendro of Gate 2's I4
+# recording, SHA-256 d7b8eb2331f70d922f20cbb67619bb39d8433fc210056f67e1e0ecbd7f71c299.
+# One run per configuration, on APFS. Commands: the entry's "Reproducing".
+#
+# For each rolling buffer:
+#   - the run's stdout (its last line is "end:", the state at the end);
+#   - analyze.sh <trace> <hours> over the measured half (0.25 h for
+#     15 minutes, 8 h for 4 hours);
+#   - bytes appended per hour of row time in the measured half, by record
+#     kind and tag (kind 2 Commit, 3 Index, 4 Closed, 5 Superseded;
+#     tag 0 ordinary, 1 carry, 2 rebase copy), from:
+#     awk -v h=<hours> '/^MEASURE_BEGIN/{on=1;next} /^MEASURE_END/{on=0}
+#       on&&/^MEASURE_RECORD/{a[$2"/"$4]+=$3}
+#       END{for(k in a) printf "kind/tag %-5s %14.0f B/h\n",k,a[k]/h}'
+# For the 24-hour recording: stdout, and bytes appended over the whole
+# run by kind and tag, from:
+#     awk '/^MEASURE_RECORD/{k=$2"/"$4; a[k]+=$3; t+=$3}
+#       END{for(k in a) printf "kind/tag %-5s %14d B\n",k,a[k];
+#       printf "total          %14d B\n",t}'
+
+
+## 15 minutes, carry on
+### stdout
+streams 112 span_s 14402 k 11.0246 tick_bytes_est 107959 uniform false one_pass false
+end: allocated 45948928 apparent 419432680 log 413027456 live 29745664 wal_record 18962400 rebases 0 skipped 0 punched 381878272
+### analyze.sh, 0.25 h
+samples 15 rebases_at_end 0
+allocated          mean     44523247  max     58953728
+apparent           mean    306468004  max    419432680
+live               mean     32655498  max     42065344
+live_segments      mean      8858730  max      9197184
+live_rows          mean     16774172  max     20745434
+live_row_records   mean     22663802  max     31459680
+live_other         mean      1132965  max      1589596
+live_rows_only_records mean     22663802  max     31459680
+hold: mean age 272.2 ticks, streams within 5 ticks 5.4, their unsealed bytes 2501622 of 16774172
+appended carry         308637760 B/h
+appended index         125173376 B/h
+appended commit        432376192 B/h
+appended total         866187328 B/h
+### by kind and tag, measured half
+kind/tag 2/0        432376192 B/h
+kind/tag 2/1        272874912 B/h
+kind/tag 3/0        125173376 B/h
+kind/tag 3/1         35762848 B/h
+
+## 15 minutes, carry off
+### stdout
+streams 112 span_s 14402 k 11.0246 tick_bytes_est 107959 uniform false one_pass false
+end: allocated 58753024 apparent 268441872 log 262419416 live 43750680 wal_record 32967408 rebases 0 skipped 0 punched 218075136
+### analyze.sh, 0.25 h
+samples 15 rebases_at_end 0
+allocated          mean     52394940  max     66260992
+apparent           mean    195183001  max    268441872
+live               mean     40276141  max     43781888
+live_segments      mean      8858730  max      9197184
+live_rows          mean     16774172  max     20745434
+live_row_records   mean     30285247  max     33177336
+live_other         mean      1132164  max      1589628
+live_rows_only_records mean     30285247  max     33177336
+hold: mean age 272.2 ticks, streams within 5 ticks 5.4, their unsealed bytes 2501622 of 16774172
+appended index         151869856 B/h
+appended commit        432331648 B/h
+appended total         584201504 B/h
+### by kind and tag, measured half
+kind/tag 2/0        432331648 B/h
+kind/tag 3/0        151869856 B/h
+
+## 4 hours, carry on
+### stdout
+streams 112 span_s 14402 k 11.0246 tick_bytes_est 107959 uniform false one_pass false
+end: allocated 174321664 apparent 2055209136 log 2049008192 live 153916200 wal_record 18817360 rebases 6 skipped 0 punched 1889280000
+### analyze.sh, 8 h
+samples 96 rebases_at_end 6
+allocated          mean    170113109  max    182038528
+apparent           mean   1332922304  max   2365589960
+live               mean    153912898  max    155683952
+live_segments      mean    130707933  max    130718732
+live_rows          mean     12717743  max     12856252
+live_row_records   mean     18822190  max     19166104
+live_other         mean      4382775  max      5876453
+live_rows_only_records mean     18822190  max     19166104
+hold: mean age 298.0 ticks, streams within 5 ticks 3.0, their unsealed bytes 7564401 of 12717743
+appended rebase_commit       51725350 B/h
+appended rebase_index         399137 B/h
+appended kind5                30 B/h
+appended carry         324269789 B/h
+appended index         162017223 B/h
+appended commit        432302007 B/h
+appended total         970713536 B/h
+### by kind and tag, measured half
+kind/tag 2/0        432302007 B/h
+kind/tag 2/1        277068595 B/h
+kind/tag 2/2         51725350 B/h
+kind/tag 3/0        162017223 B/h
+kind/tag 3/1         47201194 B/h
+kind/tag 3/2           399137 B/h
+kind/tag 5/0               30 B/h
+
+## 4 hours, carry off
+### stdout
+streams 112 span_s 14402 k 11.0246 tick_bytes_est 107959 uniform false one_pass false
+end: allocated 190898176 apparent 2323652584 log 2318062184 live 168171864 wal_record 32986320 rebases 3 skipped 0 punched 2141143040
+### analyze.sh, 8 h
+samples 96 rebases_at_end 3
+allocated          mean    186449749  max    196472832
+apparent           mean   1367176996  max   2474649584
+live               mean    168342044  max    169985280
+live_segments      mean    130707933  max    130718732
+live_rows          mean     12717743  max     12856252
+live_row_records   mean     33167719  max     33325696
+live_other         mean      4466392  max      5968312
+live_rows_only_records mean     33167719  max     33325696
+hold: mean age 298.0 ticks, streams within 5 ticks 3.0, their unsealed bytes 7564401 of 12717743
+appended rebase_commit       34492699 B/h
+appended rebase_index         266073 B/h
+appended kind5                20 B/h
+appended index         176709746 B/h
+appended commit        432257545 B/h
+appended total         643726083 B/h
+### by kind and tag, measured half
+kind/tag 2/0        432257545 B/h
+kind/tag 2/2         34492699 B/h
+kind/tag 3/0        176709746 B/h
+kind/tag 3/2           266073 B/h
+kind/tag 5/0               20 B/h
+
+## 24 hours linear, carry on
+### stdout
+streams 112 span_s 14402 k 11.0246 tick_bytes_est 107959 uniform false one_pass false
+end: allocated 868708352 apparent 17750299360 log 17749967904 live 801850240 wal_record 18748200 rebases 2 skipped 0 punched 16898367488
+### by kind and tag, whole run
+kind/tag 2/0      10526981912 B
+kind/tag 2/1       6548204816 B
+kind/tag 2/2        207932016 B
+kind/tag 3/0       1720693520 B
+kind/tag 3/1       2429036096 B
+kind/tag 3/2          1923816 B
+kind/tag 4/0              128 B
+kind/tag 5/0              160 B
+total             21434772464 B
+
+## 24 hours linear, carry off
+### stdout
+streams 112 span_s 14402 k 11.0246 tick_bytes_est 107959 uniform false one_pass false
+end: allocated 893517824 apparent 12884903568 log 12879114336 live 816355760 wal_record 33004272 rebases 0 skipped 0 punched 11999776768
+### by kind and tag, whole run
+kind/tag 2/0      10525926264 B
+kind/tag 3/0       2512305768 B
+kind/tag 4/0              128 B
+total             13038232160 B

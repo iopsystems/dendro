@@ -1,0 +1,13 @@
+diff --git a/src/archive/v6/space.rs b/src/archive/v6/space.rs
+index 2249e55..d9bf968 100644
+--- a/src/archive/v6/space.rs
++++ b/src/archive/v6/space.rs
+@@ -41,7 +41,7 @@ pub(crate) const INDEX_PUNCHABLE: u64 = 4 << 20;
+ /// §10.4: rows are carried forward once the records holding live rows total
+ /// more than this and more than [`CARRY_FACTOR_HALVES`] / 2 times what a
+ /// carry of those rows would write.
+-pub(crate) const CARRY_FLOOR: u64 = 8 << 20;
++pub(crate) const CARRY_FLOOR: u64 = u64::MAX / 4;
+ /// §10.4: the factor, in halves: 3 is 1.5x.
+ pub(crate) const CARRY_FACTOR_HALVES: u64 = 3;
+ /// §10.4: what a `CarryRows` writes for a row besides its bytes: `ts`,
