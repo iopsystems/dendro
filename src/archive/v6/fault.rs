@@ -117,6 +117,10 @@ mod imp {
         /// Keep no zeros ahead of the log (§10.1), so the file ends at the
         /// log's end, as a writer whose extension failed leaves it.
         no_extend: bool,
+        /// Clean the tail after a failed commit and at a close by
+        /// truncating, as writers did before the length was kept within a
+        /// handle's life (§10.1), and as an open still does.
+        truncate_tail: bool,
         /// The offset a writer adds to the lengths it extends to (§10.1),
         /// in place of a random one.
         len_salt: Option<u64>,
@@ -174,6 +178,7 @@ mod imp {
                 refuse_punches: false,
                 refuse_preallocation: false,
                 no_extend: false,
+                truncate_tail: false,
                 len_salt: None,
                 fail_allocate: false,
                 fail_resize: false,
@@ -327,6 +332,18 @@ mod imp {
         /// Whether a writer is to keep no zeros ahead of the log.
         pub(crate) fn no_extend(&self) -> bool {
             self.0.lock().expect("fault state").no_extend
+        }
+
+        /// Clean the tail by truncating from now on (`false` goes back to
+        /// keeping the length).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn set_truncate_tail(&self, on: bool) {
+            self.0.lock().expect("fault state").truncate_tail = on;
+        }
+
+        /// Whether a writer is to clean its tail by truncating.
+        pub(crate) fn truncate_tail(&self) -> bool {
+            self.0.lock().expect("fault state").truncate_tail
         }
 
         /// Fix the offset a writer adds to the lengths it extends to.
@@ -529,6 +546,11 @@ mod imp {
 
         #[inline(always)]
         pub(crate) fn no_extend(&self) -> bool {
+            false
+        }
+
+        #[inline(always)]
+        pub(crate) fn truncate_tail(&self) -> bool {
             false
         }
 

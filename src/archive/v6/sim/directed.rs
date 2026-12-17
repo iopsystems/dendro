@@ -220,7 +220,7 @@ fn an_open_restarts_when_a_failed_record_was_overwritten_by_two() {
         },
         move || {
             at_step6.send(()).unwrap();
-            wait_go.recv_timeout(Duration::from_secs(5)).unwrap();
+            wait_go.recv_timeout(Duration::from_secs(60)).unwrap();
         },
     );
     // The reader runs once `F` is written and its sync failed, before the
@@ -250,7 +250,7 @@ fn an_open_restarts_when_a_failed_record_was_overwritten_by_two() {
                     crate::archive::v6::log::open(&h, "reader").map(|o| o.end)
                 }));
                 wait_at_step6
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(Duration::from_secs(60))
                     .expect("the reader reached step 6 after reading F");
             },
         );

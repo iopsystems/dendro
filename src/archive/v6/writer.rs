@@ -1639,12 +1639,15 @@ impl LogWriter {
     /// and the close zero the bytes after the log instead of truncating
     /// them ([`clean_tail`](Self::clean_tail)). Every handle that extends
     /// ahead keeps the length, and so does one whose zeros are turned off
-    /// in a test.
+    /// in a test. A test can make a handle truncate instead, as writers
+    /// before this rule did, to build the images readers must still take;
+    /// such a handle does not extend ahead either.
     fn keeps_len(&self) -> bool {
         matches!(self.media, Media::File(_))
             && self.durable
             && !self.index_at_close_only
             && self.space.is_some()
+            && !self.faults.truncate_tail()
     }
 
     /// §10.1: after a record ending at `need` was written into a file whose

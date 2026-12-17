@@ -2360,10 +2360,11 @@ mod tests {
         assert!(reader.read_sources().unwrap()[0].complete);
     }
 
-    /// FORMAT-v6.md §10.1: a clean close truncates the file to its log, so
-    /// the next writer extends from where the previous one did. Each
-    /// writing handle adds its own offset to the lengths it extends to, so
-    /// a reader that read the first writer's length sees the second
+    /// FORMAT-v6.md §10.1: a clean close keeps the length and zeros what
+    /// lies past the log, and the next writer's open truncates the file to
+    /// its log, so that writer extends from where the previous one did.
+    /// Each writing handle adds its own offset to the lengths it extends
+    /// to, so a reader that read the first writer's length sees the second
     /// writer's as a change and opens the file again, rather than keeping a
     /// view whose next record the close punched.
     #[cfg(unix)]
@@ -2387,9 +2388,12 @@ mod tests {
         drop(db);
         // The close ends in its index and `Closed`; the punch of what lies
         // between the view and that index, as the reader reads it: zeros.
-        let bytes = std::fs::read(&path).unwrap();
-        let closed = read_tail(&bytes, bytes.len() as u64).unwrap();
-        let closed_at = bytes.len() as u64 - u64::from_le_bytes(closed[..8].try_into().unwrap());
+        let mut bytes = std::fs::read(&path).unwrap();
+        let end = log::open_path(&path).unwrap().end;
+        assert!(bytes[end as usize..].iter().all(|&b| b == 0));
+        bytes.truncate(end as usize);
+        let closed = read_tail(&bytes, end).unwrap();
+        let closed_at = end - u64::from_le_bytes(closed[..8].try_into().unwrap());
         let index_at = u64::from_le_bytes(
             bytes[closed_at as usize + 16..closed_at as usize + 24]
                 .try_into()
@@ -2566,8 +2570,11 @@ mod tests {
         let path = dir.join("w.dendro");
         let faults = Faults::none();
         // The images differ in length only when the file ends at its log:
-        // no zeros kept ahead of it (FORMAT-v6.md §10.1).
+        // no zeros kept ahead of it, and a failed commit's cleanup that
+        // truncates, as writers before §10.1's length rule did and as an
+        // open still does (FORMAT-v6.md §10.1).
         faults.set_no_extend(true);
+        faults.set_truncate_tail(true);
         let mut db = ArchiveMut::create_with(&path, faults.clone()).unwrap();
         let id = db.insert_source(&seed()).unwrap();
         db.insert_wal_rows(id, &[row(1, 64)]).unwrap();
