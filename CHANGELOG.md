@@ -44,6 +44,8 @@ prerelease, but does not publish to crates.io.
 
 ## [Unreleased]
 
+## [0.9.0-alpha.3] - 2026-12-16
+
 ### Added
 
 - `Archive::path_refused`: after a refresh, whether the path the handle was
@@ -58,9 +60,9 @@ prerelease, but does not publish to crates.io.
   one writer and several readers on it, interleaved at every file call,
   with process kills, power losses, I/O errors, short writes and full
   volumes chosen by a seed or by fuzz input, and checks each read and
-  crash image against a model. A build without `test-support` makes the
-  same file calls as before.
-
+  crash image against a model. It is hidden from the documentation and is
+  not part of the API: it can change in any release. A build without
+  `test-support` makes the same file calls as before.
 - `Problem::LostSyncMarker { offset }`, which `verify` reports for a version
   6 sync marker that does not check between a commit and the next record,
   which does. The marker carries no data, so nothing was lost; a power loss
@@ -71,26 +73,32 @@ prerelease, but does not publish to crates.io.
 
 ### Changed
 
+- This prerelease, and the 0.9.0 prereleases after it, are not published
+  to crates.io; 0.9.0-alpha.1 and 0.9.0-alpha.2 were, and are now yanked.
+  Depend on the git tag instead: `dendro = { git =
+  "https://github.com/iopsystems/dendro", tag = "v0.9.0-alpha.3" }`.
+  Releases are still published.
 - A version 6 writer now carries live rows forward (FORMAT-v6.md §10.4)
   once the records holding only live rows exceed 8 MiB and 1.5 times what
   carrying those rows would write. Records that also hold content a carry
-  does not free (a segment, a caller index, a caller-row run, a document or
-  a stream's newest reset) are not counted. The previous
-  condition, 64 MiB and 4 times the rows' bytes, never held in a rolling
-  buffer such as a 15-minute `rezolus hindsight`, whose tick records stayed
-  live about 300 seconds after most of their rows were sealed: about 30 MB
-  of records for 7 to 9 MB of live rows. A carry rewrites live rows, so
-  such a buffer now appends more bytes and holds fewer. In a replay of a
-  15-minute hindsight buffer, bytes appended rose 48% and allocated bytes
-  fell about 18%. A stream that is never sealed, beside streams sealed
-  every tick, is the costly case: once its rows pass the floor, each carry
-  rewrites all of them, and a test of that shape appended 2.3 to 2.8 times
-  the bytes of a writer that does not carry, while holding 13 MB live
-  instead of 168 MB. A carry's record is now dead once it
-  holds no live row; before, it stayed live until the stream's next carry
-  or reset. `SpaceStats::wal_record_bytes` now counts a carry's record
-  while it holds a live row; it was left out before, because it was also
-  kept live by the carry.
+  does not free (a segment, a caller index, a caller-row run, a document
+  or a stream's newest reset) are not counted. The previous condition, 64
+  MiB and 4 times the rows' bytes, never held in a rolling buffer such as
+  a 15-minute `rezolus hindsight`, whose tick records stayed live about
+  300 seconds after most of their rows were sealed: about 30 MB of records
+  for 7 to 9 MB of live rows. A carry rewrites live rows, so such a buffer
+  now appends more bytes and holds fewer. A stream that is never sealed,
+  beside streams sealed every tick, is the costly case: once its rows pass
+  the floor, each carry rewrites all of them, so the writer appends a
+  multiple of the bytes it would without carrying, while holding far fewer
+  live. `docs/journal/2026-12-14-hindsight-carry.md` has the measurements.
+  Because the file grows faster, a rolling buffer that rebases while
+  writing rebases more often (`docs/journal/2026-12-14-hindsight-carry.md`
+  counts them). A carry's record is now dead once it holds no live row;
+  before, it stayed live until the stream's next carry or reset.
+  `SpaceStats::wal_record_bytes` now counts a carry's record while it
+  holds a live row; it was left out before, because it was also kept live
+  by the carry.
 
 - The background `Writer` requests a post-retention `Index` only when at
   least 1 MiB of whole blocks is punchable. Smaller amounts wait for a
@@ -105,8 +113,9 @@ prerelease, but does not publish to crates.io.
   zeros up to the next 8 MiB past the log when an append crosses the file's
   length, so later commits overwrite blocks inside the file and their sync
   commits no change of size (FORMAT-v6.md §10.1). The file's length
-  (`st_size`, `Archive::archive_bytes`) is now longer than the log while a
-  writer runs or after one was killed: by less than 8 MiB plus 4 KiB past
+  (`st_size`, `Archive::archive_bytes`, `Overview::bytes`,
+  `SpaceStats::apparent_bytes`) is now longer than the log while a writer
+  runs or after one was killed: by less than 8 MiB plus 4 KiB past
   the furthest byte of a record written, a failed append's included, plus
   a block for each index, failed append and writer open since the last
   append that ended past the largest length the writer had seen and whose
@@ -114,7 +123,8 @@ prerelease, but does not publish to crates.io.
   record and a small commit, the zeros came to 25,173,376 bytes, a little
   over 24 MiB. A byte of
   the log is written up to twice: bytes inside the file's length are written
-  first as zeros. Close truncates the file to its log, so a
+  first as zeros. Opening such a file reads the zeros after the log to find
+  its end. Close truncates the file to its log, so a
   closed archive is exactly its log, except when the volume is full and
   neither truncate nor punch then truncate succeeds. Close uses the shared
   zero fallback in that case, leaving zeros after the log and still running
@@ -148,44 +158,43 @@ prerelease, but does not publish to crates.io.
   `rebase` then leaves the old file without `Superseded`, as for any
   failed `Superseded`.
 - A rebase of a version 6 file writes its segments in order of `last_ts`
-  across all streams, in commits of at most 4 MiB of segment bytes, with
-  the live rows in a commit of their own. It used to write each stream's
-  segments together in commits of up to 64 MiB. Retention drops segments
-  oldest `last_ts` first, so each of those commits stayed allocated until
-  its newest segment left retention, about one window after the rebase.
-  In a local replay of a 4-hour rolling buffer, mean allocated bytes fall
-  from 260.8 MB to 188.9 MB (27.6%) and the maximum from 337.0 MB to
-  197.7 MB. Bytes appended and the number of rebases are unchanged by
-  this change alone; 0.8.3 (version 5) allocates 188.3 MB on the same
-  replay. With the carry change above as well, the same replay allocates
-  171.1 MB, with six rebases against three in the previous release (four
-  with the carry change alone). At 15-minute
-  retention, where no rebase runs, nothing changes. The copy checks its
-  5 s deadline before its first commit and then before each commit that
-  would pass another 64 MiB of copied blobs; it used to check before every
-  commit, which with 64 MiB commits was about as often, and a copy past
-  the deadline is still abandoned at the next check. The copy's commits
-  are no longer synced one by one. Before each check of the deadline
-  after the first, the rebase writes the copy back to the device with one
-  sync, so the check covers that write, and it syncs the new file fully
-  once before renaming it over the archive, as before. Worked out from
-  the code and the replay's commit counts (not counted in a run), the
-  replay's 138 MB copy makes 3 syncs, where the previous release makes 5.
-  After the last check at most about 64 MiB of the copy is read from the
-  archive and written back with no deadline, so a rebase's pause is at
-  most about 5 s plus reading and writing back those 64 MiB, the rename
-  and the directory sync. On macOS the final full sync (`F_FULLFSYNC`)
-  also waits for the drive to flush its cache. `snapshot_into`,
-  `serialize` and v5 conversion keep each stream's segments together, so a
-  converted rolling buffer takes the new layout at its first rebase. A
-  reader makes the same number of reads of the same size either way.
+  across all streams, in commits of at most 4 MiB of segment bytes, after
+  the live rows and caller rows, which are in commits of their own. It
+  used to write each stream's segments together in commits of up to 64
+  MiB. Retention drops segments oldest `last_ts` first, so each of those
+  commits stayed allocated until its newest segment left retention, about
+  one window after the rebase. Now they leave in the order written, so a
+  rolling buffer that rebases holds less between rebases, and bytes
+  appended are unchanged; `docs/journal/2026-12-14-time-ordered-copy.md`
+  has the measurements. At 15-minute retention, where no rebase runs,
+  nothing changes. The copy checks its 5 s deadline before its first
+  commit and then before each commit that would pass another 64 MiB of
+  copied blobs; it used to check before every commit, which with 64 MiB
+  commits was about as often, and a copy past the deadline is still
+  abandoned at the next check. The copy's commits are no longer synced one
+  by one. Before each check of the deadline after the first, the rebase
+  writes the copy back to the device with one sync, so the check covers
+  that write, and it syncs the new file fully once before renaming it over
+  the archive, as before, so a copy makes fewer syncs than it did. After
+  the last check at most about 64 MiB of the copy is read from the archive
+  and written back with no deadline, so a rebase's pause is at most about
+  5 s plus reading and writing back those 64 MiB, the rename and the
+  directory sync. On macOS the final full sync (`F_FULLFSYNC`) also waits
+  for the drive to flush its cache. `snapshot_into`, `serialize` and v5
+  conversion keep each stream's segments together, so a converted rolling
+  buffer takes the new layout at its first rebase. A reader makes the same
+  number of reads of the same size either way.
 
 ### Fixed
 
 - A live version 2 replication subscriber is now told about rows retention
   removed before they were shipped, even when retention evicted every segment
   of the stream between polls. Previously it could receive later rows with
-  an unreported gap. Affects 0.8.0 through 0.8.3, 0.9.0-alpha.1 and
+  an unreported gap. `Frame::Unavailable`'s `after` can now be the end of a
+  gap already reported on the connection rather than a row the copy holds,
+  and when the publisher holds no row of the stream its `before` is one
+  past the stream's bound; a later `Sync` point can then be above every
+  row the copy holds. Affects 0.8.0 through 0.8.3, 0.9.0-alpha.1 and
   0.9.0-alpha.2.
 - On a version 6 file on a full APFS volume, after a commit failed, every
   later commit failed with `ENOSPC` until space was freed elsewhere, because
