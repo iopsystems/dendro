@@ -48,51 +48,146 @@ had shown this.
 
 **A recorder-facing agent without per-cgroup series stops the growth.** Fix
 v2 (01a280a7-d345-7103-f951-44a895851e25, `H_AGENT_PORT=4251`, 3360 s of
-recording) stops the host's service and runs a second rezolus-v6main on 4241
-for the recorder, configured as:
-
-```toml
-[defaults]
-cgroup_attribution = false
-
-[samplers.cpu_perf]
-enabled = false
-```
-
-The harness's own agent, which every hindsight process reads, keeps
-`task_attribution = true` on 4251.
+recording) stopped the host's service and ran a second rezolus-v6main on 4241
+for the recorder, with `[defaults] cgroup_attribution = false` and
+`[samplers.cpu_perf] enabled = false`. The harness's own agent, which every
+hindsight process reads, kept `task_attribution = true` on 4251.
 
 | at | Shmem | MemAvailable | AnonPages | hindsight VmRSS, 10 summed |
 | --- | --- | --- | --- | --- |
 | 300 s | 440 MB | 4.40 GB | 1.78 GB | 1.34 GB |
 | 3300 s | 486 MB | 3.50 GB | 2.57 GB | 2.08 GB |
 
-Shmem now grows about 55 MB/h, against about 1.0 GB/h in the control. The
-uploaded recording is 50,274,304 B for 3393 s. MemAvailable still falls
-about 0.9 GB/h. Of that, 0.74 GB is the hindsight processes' own RSS
-growth, which follows the same course as in the control (1.42 GB at 300 s
-and 1.72 GB at 1200 s there, against 1.34 GB and 1.66 GB here). The run
-finished with status 0, and all ten dumps were written.
+Shmem grew about 55 MB/h, against about 1.0 GB/h in the control. The
+uploaded recording is 50,274,304 B for 3393 s. MemAvailable still fell
+about 0.9 GB/h.
 
-About 0.43 GB of /tmp is in use before anything runs. It is the unpacked
-binaries in /tmp/job/bin (about 310 MB) and the runner's downloaded copy of
-the binaries tarball (94 MB).
+**Fix v2 changed what the arms record.** Its recorder-facing agent started
+before the harness's agent and kept its other PMU samplers (cpu_branch,
+cpu_dtlb). The harness's agent then logged `core PMU budget 5/cpu ... core
+demand 6/cpu`, `sampler cpu_dtlb: not started — PMU budget exhausted` and
+`31 healthy`, against `32 healthy` in the control, and every arm's dump has
+112 tables against the control's 114. Fix v2's arm data is therefore not
+comparable with the other runs'.
+
+**Round 2: the harness's agent first and checked, the recorder's agent on
+procfs only.** Run 01a2817a-b7fe-71c9-3a53-22c30bc1b619 (source e01711f,
+3360 s of recording, status 0, all ten dumps written) changes the harness
+so that:
+
+- the harness's agent starts first and alone, and run.sh stops before any
+  hindsight starts if its log says `not started` or `PMU budget`, or its
+  healthy count is not `AGENT_HEALTHY` (32 on c7i.xlarge, the control's);
+- the recorder's agent has `[defaults] enabled = false` and only
+  cpu_cores, memory_meminfo, memory_vmstat, filesystem, xfs_stats, tcp_mib
+  and rezolus_rusage on: no BPF and no perf-event sampler;
+- recording stops early, with the dumps still taken, if MemAvailable falls
+  below `MIN_AVAIL_KB` (500,000 kB);
+- the binaries are unpacked under /var/tmp and the downloaded tarball is
+  deleted, so /tmp holds 19–24 MB instead of about 0.43 GB;
+- each hindsight process's RSS is split into RssAnon, RssFile and RssShmem.
+
+In that run the harness's agent logged `32 healthy, 6 unsupported, 0
+degraded, 0 failed` and no PMU message (`crit=agentcheck ok=true`), and all
+ten dumps have 114 tables, as in the control. The recorder's agent logged
+`core PMU budget 3/cpu ... core demand 6/cpu` and `cpu_branch` and
+`cpu_dtlb: not started`, then `7 healthy, 2 unsupported`: rezolus at
+34b1e426 plans the PMU budget over every PMU sampler before it looks at
+`enabled` (src/agent/mod.rs, the plan precedes the sampler loop), so a
+disabled sampler can still be reported as starved. Seven healthy is the
+seven samplers enabled; none of them opens a perf event. SystemsLab's
+recording of that run has `cpu_cycles`, `cpu_dtlb_miss` and
+`cgroup_syscall` series only from 00:51:09 to 00:51:21Z, while the host's
+own rezolus still answered on 4241 before run.sh stopped it.
+
+Memory in round 2, from SystemsLab's `memory_available` and
+`memory_shmem` (1 s samples; the mean over the minute centred on each time,
+t0 = 1797468684) and run.sh's `crit=proc` lines (sums over the ten
+processes of the sample round that starts at each time; one round reads the
+ten processes within about a second):
+
+| at | MemAvailable | Shmem | hindsight RssAnon, 10 summed | hindsight RssFile, 10 summed |
+| --- | --- | --- | --- | --- |
+| 300 s | 5.49 GB | 21 MB | 1.110 GB | 0.244 GB |
+| 1200 s | 5.06 GB | 22 MB | 1.509 GB | 0.244 GB |
+| 1800 s | 4.97 GB | 23 MB | 1.575 GB | 0.244 GB |
+| 3000 s | 4.53 GB | 25 MB | 1.961 GB | 0.244 GB |
+| 3300 s | 4.61 GB | 25 MB | 1.940 GB | 0.244 GB |
+
+- MemAvailable starts about 1.1 GB higher than in fix v2 (5.49 against
+  4.40 GB at 300 s). Shmem accounts for 0.42 GB of that (440 MB in fix v2,
+  the binaries, their tarball and the recording on /tmp; 21 MB here). The
+  rest is not broken down: fix v2's probe did not split RSS.
+- MemAvailable still falls: 0.88 GB from 300 s to 3300 s, about 1.06 GB/h;
+  0.36 GB from 1800 s to 3300 s, about 0.87 GB/h.
+- The decline is the hindsight processes' anonymous memory, which the
+  kernel cannot reclaim: their RssAnon rises 0.83 GB over 300–3300 s, while
+  their RssFile stays at 0.244 GB and Shmem grows 4 MB. The harness's agent
+  stays at 109 MB anon throughout, and the recorder's agent never enters the
+  probe's eight largest processes.
+- The 15-minute arms grow as much as the 4-hour arms. Between the mean of
+  the rounds at 1500–2100 s and the mean of those at 3000–3360 s, each 15m
+  arm's RssAnon grew 26–58 MB and each 4h arm's 29–43 MB. Over the same
+  span the 15m buffers hold a constant amount: `gate2bench live` reports
+  about 380 segments and 11.0–11.3 MB of segment bytes at 1800, 2400 and
+  3000 s for v5b-15m and v6main-15m. What grows in the 15m arms is not
+  their window.
+
+RSS sums here count one sample per process from the same run.sh round,
+rounded to the nearest minute after t0. Earlier figures in this note (fix
+v2: 1.34 GB at 300 s) use the same method; a sum taken from samples
+nearest a time in the probe's clock, which starts before t0, can differ.
+
+About 0.43 GB of /tmp was in use before anything ran in the control and fix
+v2: the unpacked binaries in /tmp/job/bin (about 310 MB) and the runner's
+downloaded copy of the binaries tarball (94 MB). Round 2 moved both off.
 
 ## Inferred, not measured
 
-- The memory left over 11 h. Without the recorder's growth, the remaining
-  decline is the hindsight buffers' RSS. The 15-minute arms' RSS should
-  level off once their window is full, and the 4-hour arms' RSS at 4 h. No
-  run here went past 1 h, so whether an 11 h run fits in 8 GB is not shown.
+- **What the hindsight processes' anon growth is.** Every arm, v5 and v6,
+  records through the same metriken-recorder and metriken-storage writer
+  (rezolus 34b1e426 locks metriken-storage 0.15.1; its `src/writer.rs` is
+  the same as 0.15.0's). In that writer each long table's `GroupState`
+  keeps `occupants: HashMap<String, u64>`, the occupant number of every
+  series identity (`__uid__`, or the serialized labels) ever seen, and
+  `described: HashSet<u64>` beside it. Entries are added when a new series
+  first appears (writer.rs about lines 1228 and 1608 at
+  metriken-recorder-v0.17.0) and nothing removes them: retention
+  (`evict_before`) deletes rows on disk only, and new numbers are taken
+  from `occupants.len()`. The harness's agent sends a new series for each
+  loadgen cgroup and task; the control's SystemsLab recording held 103,462
+  `cgroup_syscall` and 96,829 `task_cpu_usage` series for 1229 s, roughly
+  590,000 new identities an hour for those two metrics alone. At about
+  90 MB/h per process that is on the order of 150 B per identity, which
+  fits a map entry keyed by a label string. This explains why the
+  15-minute arms grow as much as the 4-hour arms. It is not shown: no heap
+  profile was taken.
+- **How long a run fits.** At round 2's rate, about 0.9–1.06 GB/h from
+  4.61 GB at 3300 s, MemAvailable would reach the 0.5 GB abort at about
+  5–5.5 h of recording, and an 11 h run does not fit. A 4.5 h run would end
+  with roughly 1 GB left, if the 4-hour arms add little beyond this
+  per-series growth while their windows fill; in round 2 they grew no
+  faster than the 15-minute arms, but no run here passed 1 h.
 - In the rerun's set 2, the agent's log ends at the starvation burst, and
   no hindsight stream reconnected afterwards. The agent probably hung or
   was killed. Nothing here shows which.
 
 ## For the next long run
 
-- Pass `-p AGENT_PORT=4251` (run.toml's default now) for any run longer than
-  about 2 h. `AGENT_PORT=4241` reproduces the old setup and its growth.
-- The recorder's series now leave out per-cgroup and per-task detail. The
-  host's memory, CPU, disk and network totals are all still there.
-- The second agent adds its own BPF and sampling cost to the host. It does
-  not use cpu_perf, so it does not compete for PMU counters.
+- Keep `AGENT_PORT=4251` (run.toml's default) for any run longer than about
+  2 h. `AGENT_PORT=4241` reproduces the old setup and its recorder growth.
+- The run stops before any hindsight starts if the harness's agent is short
+  of PMU counters or reports a healthy count other than `AGENT_HEALTHY`.
+  Set `AGENT_HEALTHY` from a run on the same host class with one agent.
+- The recorder's series now leave out per-cgroup and per-task detail, CPU
+  usage (a BPF sampler) and every perf counter. Memory, vmstat, filesystem,
+  xfs, TCP MIB, core counts and the recorder agent's own rusage remain.
+- The recorder's agent runs no BPF program and opens no perf event, so it
+  takes no PMU counter from the harness's agent. It does log
+  `not started — PMU budget exhausted` for samplers it has disabled, which
+  is rezolus planning the budget before it checks `enabled`; run.sh checks
+  only the harness's agent's log.
+- The hindsight processes' memory still grows with every new series the
+  agent sends, about 1 GB/h for the ten of them under this loadgen. The
+  `MIN_AVAIL_KB` abort makes a host that runs short stop recording, dump,
+  and upload instead of being cut off.
