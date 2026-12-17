@@ -44,6 +44,16 @@ prerelease, but does not publish to crates.io.
 
 ## [Unreleased]
 
+### Changed
+
+- FORMAT-v6.md §14.6 now states the rule for the four reserved fields of a
+  version 6 file's header: a reader refuses a file with a non-zero value in
+  any of them with `Error::UnsupportedFeature`, and a later 6.x may use a
+  bit of the header's `reserved` field to lay out everything after the
+  header differently, without a version 7. Every 0.9.0 prerelease already
+  refuses such a file, so none misreads one. The error now names the value
+  it found. Files this release writes are unchanged.
+
 ## [0.9.0-alpha.3] - 2026-12-16
 
 ### Added
