@@ -2,10 +2,10 @@
 
 The rerun's two c7i.xlarge hosts ran out of memory about 3 h into an 11 h
 run. Shmem grew about 0.92 GB/h. This note names the writer and gives the
-harness change that stops the growth. All runs are on the iop-aws SystemsLab
+harness change that stops that growth, and what still grows. All runs are on the iop-aws SystemsLab
 instance, context 01a2808f-5c9e-70ea-e595-c76375ad8908. Each is one
 c7i.xlarge with PLAN "4h:ext4 15m:xfs", set 1, the rerun's binaries and
-`memprobe.sh` sampling every 60 s.
+`memprobe.sh` sampling every 60 s (every 300 s in round 2).
 
 ## Measured
 
