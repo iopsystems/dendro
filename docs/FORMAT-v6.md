@@ -3095,17 +3095,19 @@ does not implement refuses it as above, never reads it as damage or as
 the end of the log.
 
 A bit is set only in the header of a new physical file (a create, a
-rebase's file, a snapshot, a conversion's copy), never added to the
-header of an existing file. The header record is written once (§2.3), and
-a reader that holds a file does not read its header again: its refresh
-reads the records after its view forward (§12.1), so it would take
-records in a new layout for the end of the log and return stale data
-without an error. A rebase's file is a new file, so a writer that
-implements a bit may move a 6.0 file to it by a rebase, and a reader
-holding the old file then refuses to follow. A writer that opens a file
-without the bit writes it by the rules of the bits it has. A layout under
-a bit is therefore 6.x, not version 7,
-and needs no copy-forward: a reader that implements it reads 6.0 files as
+rebase's file, a snapshot, a conversion's copy), never added to the header
+of an existing file. The header record is written once (§2.3), and a
+reader that holds a file does not read its header again before it reads
+forward: its refresh reads the records after its view (§12.1), and
+re-reads the header only when it reopens. Records in a new layout would be
+read by 6.0 rules before that reopen, so a bit added to an existing file
+could be read as 6.0 records rather than refused. A rebase's file is a
+new file, so a writer that implements a bit may move a 6.0 file to it by a
+rebase; a reader holding the old file then refuses to follow and keeps its
+last consistent view, which is stale but never wrong. A writer that opens
+a file without the bit writes it by the rules of the bits that file's
+header sets. A layout under a bit is therefore 6.x, not version 7, and
+needs no copy-forward: a reader that implements it reads 6.0 files as
 well.
 
 The head's `flags` and `reserved` fields keep §2.2's rule on every record,
