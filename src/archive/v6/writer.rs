@@ -759,6 +759,10 @@ impl LogWriter {
             self.close_in_place()?;
         } else {
             self.write_index()?;
+            // Free what the copy preallocated past its log while nothing
+            // reads it: after the rename this handle keeps the length
+            // (§10.1), and its close releases nothing below it.
+            self.release_preallocation();
         }
         self.durable = true;
         self.sync_log(Durability::Full).map_err(io(&tmp, "sync"))?;
@@ -1119,8 +1123,12 @@ impl LogWriter {
             // dirty.
             w.reread_from = Some(log::unsynced_tail(&w.media, w.end).map_err(io(path, "read"))?);
             w.rewrite_due = true;
+            // The space is not built yet, so this truncates (`keeps_len` is
+            // false): the length comes down to the end of the log. A reader
+            // that read a length from the previous writer can see it again
+            // (FORMAT-v6.md §4.2, "Two further residual cases").
             let truncated = if len > w.end {
-                w.truncate_tail()?
+                w.clean_tail()?
             } else {
                 // The previous writer may have been killed between a
                 // commit's write and its sync. A reader takes every record
@@ -1220,22 +1228,48 @@ impl LogWriter {
         hi > lo && sys::punch(f, &self.faults, lo, hi - lo) == SpaceCall::Done
     }
 
-    /// Remove bytes after the end of the log (§2.4, §8.1) and sync.
-    /// Returns true when the truncate, or the truncate after a punch,
-    /// succeeded and synced. Returns false when the cleanup ended by zeroing
-    /// (§10.1), which includes a truncate that succeeded but whose sync
-    /// failed.
+    /// Remove the bytes after the end of the log (§2.4, §8.1, §10.1) and
+    /// sync: a failed append's, and at close the zeros kept ahead of the
+    /// log.
+    ///
+    /// On a handle that keeps the length ([`keeps_len`](Self::keeps_len)),
+    /// overwrite them with zeros and leave the length as it is: within a
+    /// writing handle's life the file's length never decreases (§10.1), so
+    /// it never comes back to a length a reader read before a punch (§4.2
+    /// step 6, §12.1). A failed zero write or sync is returned, with
+    /// `torn_tail` still set, and the next append, sync check or close
+    /// tries again; nothing falls back to a truncate, which would take the
+    /// length down. Returns false.
+    ///
+    /// On any other handle (a copy nothing reads until it is renamed, an
+    /// in-memory archive, or a writer's open, which has not built its
+    /// space yet), truncate to the end of the log. Returns true when the
+    /// truncate, or the truncate after a punch, succeeded and synced.
+    /// Returns false when the cleanup ended by zeroing (§10.1), which
+    /// includes a truncate that succeeded but whose sync failed.
     ///
     /// First records the file's current length in `max_len`: a failed write
     /// (short, or a sync marker's) may have moved the length past every
     /// length the handle had seen without an extension recording it, and
     /// the next extension must go past it (§10.1).
-    fn truncate_tail(&mut self) -> Result<bool> {
-        // A failed stat skips the truncate: `torn_tail` stays set and the
+    fn clean_tail(&mut self) -> Result<bool> {
+        // A failed stat skips the cleanup: `torn_tail` stays set and the
         // next append tries again, rather than shrink the file with a
         // largest length that may be stale.
         let l = self.media.len_now().map_err(io(&self.path, "stat"))?;
         self.max_len = self.max_len.max(l);
+        if self.keeps_len() {
+            if let Media::File(f) = &self.media {
+                if l > self.end {
+                    sys::zero_allocated(f, &self.faults, self.end, l)
+                        .map_err(io(&self.path, "zero the tail of"))?;
+                }
+            }
+            self.sync_log(Durability::Commit)
+                .map_err(io(&self.path, "sync"))?;
+            self.torn_tail = false;
+            return Ok(false);
+        }
         let truncated = match self.truncate_and_sync_tail() {
             Ok(()) => true,
             Err(e) => {
@@ -1390,7 +1424,7 @@ impl LogWriter {
             "a record directly after a commit whose sync marker is owed"
         );
         if self.torn_tail {
-            self.truncate_tail()?;
+            self.clean_tail()?;
         }
         let how = if self
             .last_full_sync
@@ -1436,7 +1470,7 @@ impl LogWriter {
             });
         if let Err(e) = written {
             self.torn_tail = true;
-            let _ = self.truncate_tail();
+            let _ = self.clean_tail();
             return Err(io(&self.path, "append to")(e));
         }
         if how == Durability::Full {
@@ -1478,7 +1512,7 @@ impl LogWriter {
     /// (§2.4).
     pub(crate) fn settle(&mut self) -> Result<()> {
         if self.torn_tail {
-            return self.truncate_tail().map(|_| ());
+            return self.clean_tail().map(|_| ());
         }
         Ok(())
     }
@@ -1594,10 +1628,22 @@ impl LogWriter {
     /// nothing reads those while they are written, and writing their bytes
     /// twice would slow them.
     fn extends_ahead(&self) -> bool {
+        self.keeps_len() && !self.faults.no_extend()
+    }
+
+    /// Whether this handle never takes the file's length down (§10.1): a
+    /// writing handle on a file that syncs its commits, once its open has
+    /// built the record table. Readers may watch such a file, and a length
+    /// that came back to a value a reader read before a punch would look
+    /// unchanged to it (§4.2 step 6, §12.1). The cleanup of a failed append
+    /// and the close zero the bytes after the log instead of truncating
+    /// them ([`clean_tail`](Self::clean_tail)). Every handle that extends
+    /// ahead keeps the length, and so does one whose zeros are turned off
+    /// in a test.
+    fn keeps_len(&self) -> bool {
         matches!(self.media, Media::File(_))
             && self.durable
             && !self.index_at_close_only
-            && !self.faults.no_extend()
             && self.space.is_some()
     }
 
@@ -1622,7 +1668,7 @@ impl LogWriter {
         if need > len0 {
             // The record's own write moved the length. It may have moved it
             // back to a length this handle left earlier (a failed short
-            // write that `truncate_tail` cut back), so a held punch is
+            // write that `clean_tail` cut back), so a held punch is
             // released only past every length the handle has had (§10.1).
             if need > self.max_len {
                 self.punch_held = false;
@@ -1935,11 +1981,11 @@ impl LogWriter {
             &body,
         );
         if self.torn_tail {
-            self.truncate_tail()?;
+            self.clean_tail()?;
         }
         if let Err(e) = self.media.write_at(&self.faults, &record, self.end) {
             self.torn_tail = true;
-            let _ = self.truncate_tail();
+            let _ = self.clean_tail();
             return Err(io(&self.path, "append to")(e));
         }
         self.unsynced = true;
@@ -1977,7 +2023,7 @@ impl LogWriter {
     /// shippable at the next check rather than at its next commit.
     pub(crate) fn sync_if_due(&mut self) -> Result<()> {
         if self.torn_tail {
-            self.truncate_tail()?;
+            self.clean_tail()?;
         }
         if self.sync_markers && self.marker_due {
             self.mark_synced();
@@ -2162,11 +2208,19 @@ impl LogWriter {
             }
         }
         // §4.4, §10.1: remove the zeros kept ahead of the log and a failed
-        // commit's bytes. On a full volume the fallback may keep trailing
-        // zeros; close must still release preallocation and fully sync.
+        // commit's bytes. A handle that keeps the length zeros a failed
+        // commit's bytes and then punches the whole blocks after the log,
+        // so they take no space; the length stays. Any other handle
+        // truncates, and on a full volume its fallback may keep trailing
+        // zeros. Close must still release preallocation and fully sync.
         if let Media::File(f) = &self.media {
             if f.len_now().map_err(io(&self.path, "stat"))? > self.end {
-                self.truncate_tail()?;
+                self.clean_tail()?;
+                // After the zeros are synced: on a full APFS volume a
+                // write into the block before a hole fails its sync.
+                if self.keeps_len() {
+                    self.punch_past_end();
+                }
             }
         }
         self.release_preallocation();
@@ -2195,7 +2249,15 @@ impl LogWriter {
     }
 
     /// §10.1 at close: free what was preallocated past the end of file.
+    /// Only a handle that does not keep the length preallocates (§10.1);
+    /// a rebase's copy releases its preallocation before its rename
+    /// ([`finish_rebase`](Self::finish_rebase)). A handle that keeps the
+    /// length never releases here, since the release cuts the file to the
+    /// end of the log.
     fn release_preallocation(&mut self) {
+        if self.keeps_len() {
+            return;
+        }
         let (Media::File(f), Some(sp)) = (&self.media, &mut self.space) else {
             return;
         };

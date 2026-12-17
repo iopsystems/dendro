@@ -53,8 +53,13 @@ CONSTANTS
                       \* (finding 2's candidate fix)
     FixLenRepeat,     \* an oracle, not a fix: a reader can tell a length that went
                       \* down and came back from an unchanged one (finding 4)
-    FixLostMarker     \* §2.4's lost-marker rule (finding 5's fix, in the code): the
+    FixLostMarker,    \* §2.4's lost-marker rule (finding 5's fix, in the code): the
                       \* forward reads step over a lost sync marker
+    KeepLen,          \* zeros, in the code: within a writing handle's life the length
+                      \* never decreases; a failed append's cleanup and the close
+                      \* zero the bytes after the log instead of truncating them
+    OpenKeepLen       \* zeros, in neither branch: the writer's open also zeros the
+                      \* bytes after the log instead of truncating them (finding 4 (d))
 
 ASSUME Variant \in {"pre-zeros", "zeros"}
 ASSUME Pub \subseteq Readers
@@ -317,6 +322,11 @@ CurLog == StaticOpenLog(cells, len)
 Cut(c, e) == [i \in Cells |-> IF i >= e THEN Zero ELSE c[i]]
 IdsIn(c) == {c[i][1] : i \in Cells} \ {0}
 Extends == Variant = "zeros"
+(* writer.rs truncate_tail on a handle that extends ahead: zero the bytes  *)
+(* after the log and keep the length (zero_allocated).  The zero write can *)
+(* fail like the truncate it replaces (EIO), or part way on a full volume. *)
+Keeps == Extends /\ KeepLen
+ZeroFail == TruncFail \/ ExtendFail
 
 Dead(o, id) == o >= HdrEnd /\ o < wdidx /\ id \notin rec[wdidxId].live
 HasDead == \E k \in wknown : Dead(k[1], k[2])
@@ -476,15 +486,15 @@ TailMax == IF Extends THEN Max(wmax, len) ELSE wmax
 (* truncate_tail before an append. *)
 Trunc ==
     /\ wpc = "trunc"
-    /\ \/ /\ TruncFail
+    /\ \/ /\ (IF Keeps THEN ZeroFail ELSE TruncFail)
           /\ wpc' = FailPc
           /\ wmax' \in {wmax, TailMax}
           /\ UNCHANGED <<fileVars, syncedIds, wtorn, wlen0>>
-       \/ /\ cells' = Cut(cells, wend) /\ len' = wend
+       \/ /\ cells' = Cut(cells, wend) /\ len' = (IF Keeps THEN len ELSE wend)
           /\ wmax' = TailMax
           /\ \/ /\ dcells' = cells' /\ dlen' = wend
                 /\ syncedIds' = syncedIds \cup IdsIn(cells')
-                /\ wtorn' = FALSE /\ wpc' = "write" /\ wlen0' = wend
+                /\ wtorn' = FALSE /\ wpc' = "write" /\ wlen0' = len'
              \/ /\ SyncFail
                 /\ UNCHANGED <<dcells, dlen, syncedIds, wtorn, wlen0>>
                 /\ wpc' = FailPc
@@ -580,13 +590,13 @@ SyncFailed ==
     /\ wpc = "sync"
     /\ SyncFail
     /\ unsure' = unsure \cup (IF wop = "commit" THEN {wcur} \cup rec[wcur].kills ELSE {})
-    /\ \/ /\ TruncFail
+    /\ \/ /\ (IF Keeps THEN ZeroFail ELSE TruncFail)
           /\ wtorn' = TRUE
           /\ wmax' \in {wmax, TailMax}
           /\ UNCHANGED <<cells, len, dcells, dlen, syncedIds>>
-       \/ /\ cells' = Cut(cells, wat) /\ len' = wat
+       \/ /\ cells' = Cut(cells, wat) /\ len' = (IF Keeps THEN len ELSE wat)
           /\ wmax' = TailMax
-          /\ \/ /\ dcells' = cells' /\ dlen' = wat
+          /\ \/ /\ dcells' = cells' /\ dlen' = len'
                 /\ syncedIds' = syncedIds \cup IdsIn(cells')
                 /\ wtorn' = FALSE
              \/ /\ UNCHANGED <<dcells, dlen, syncedIds>>
@@ -657,7 +667,10 @@ Punch(k, kh, kt) ==
 (* The superseded pre-zeros close keeps its truncate-then-full-sync path.*)
 CloseTrunc ==
     /\ wpc \in {"ctrunc", "cretry"}
-    /\ IF len > wend
+    /\ IF Keeps
+       THEN /\ UNCHANGED <<cells, len>>
+            /\ wpc' = IF len > wend THEN "czero" ELSE "csync"
+       ELSE IF len > wend
        THEN \/ /\ cells' = Cut(cells, wend) /\ len' = wend
                   /\ wpc' = IF ~Extends THEN "csync"
                             ELSE IF wpc = "ctrunc" THEN "ctsync" ELSE "crsync"
@@ -666,7 +679,7 @@ CloseTrunc ==
                             ELSE IF wpc = "ctrunc" THEN "cpunch" ELSE "czero"
        ELSE /\ UNCHANGED <<cells, len>>
             /\ wpc' = IF wpc = "ctrunc" THEN "csync" ELSE "crsync"
-    /\ wmax' = IF wpc = "ctrunc" /\ len > wend THEN TailMax ELSE wmax
+    /\ wmax' = IF wpc = "ctrunc" /\ len > wend /\ ~Keeps THEN TailMax ELSE wmax
     /\ UNCHANGED <<dcells, dlen, rec, nextId, syncedIds, wop, wcur, wpos, wat, wlen0, wend,
                    wnum, widx, wdidx, wdidxId, wcat, wknown, wtorn, wheld, wsalt,
                    wlastSalt, wmark, wclosedAt, widxEnds, gVars>>
@@ -706,7 +719,7 @@ CloseZero ==
     /\ wpc = "czero"
     /\ \/ /\ cells' = (IF MutNoCloseZero THEN cells ELSE Cut(cells, wend))
              /\ wpc' = "czsync"
-       \/ /\ ExtendFail
+       \/ /\ (IF Keeps THEN ZeroFail ELSE ExtendFail)
              \* A failed zero write may have zeroed only a prefix; close fails.
              /\ \E to \in wend..len :
                    cells' = [i \in Cells |-> IF wend <= i /\ i < to THEN Zero ELSE cells[i]]
@@ -780,8 +793,8 @@ Reopen ==
                            wknown, wtorn, wheld, wmax, wsalt, wlastSalt, wmark, wclosedAt,
                            widxEnds, durBad, expect, unsure>>
        ELSE LET E == s.end
-                tr == len > E
-                c2 == IF tr THEN Cut(cells, E) ELSE cells
+                tr == len > E /\ ~(Extends /\ OpenKeepLen)
+                c2 == IF len > E THEN Cut(cells, E) ELSE cells
             IN /\ cells' = c2 /\ len' = (IF tr THEN E ELSE len)
                /\ dcells' = c2 /\ dlen' = len'
                /\ syncedIds' = syncedIds \cup IdsIn(c2)
@@ -1335,7 +1348,7 @@ ClosedHasZeroTail == (Extends /\ wpc = "closed") =>
                         /\ len >= wend
                         /\ \A i \in wend..(len - 1) : cells[i] = Zero
 (* With no truncate faults, even a failed truncate sync already cut the tail. *)
-ClosedIsLog == (Extends /\ ~TruncFail /\ wpc = "closed") => len = wend
+ClosedIsLog == (Extends /\ ~Keeps /\ ~TruncFail /\ wpc = "closed") => len = wend
 
 (* 5, liveness, under FairSpec: every reader operation ends (the writer   *)
 (* stops after MaxId records, so this includes an open on a file the       *)

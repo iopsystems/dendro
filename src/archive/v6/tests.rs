@@ -60,6 +60,21 @@ fn rows(source_id: u32, stream_id: u32, ts: &[i64]) -> Op<Vec<u8>> {
     }
 }
 
+/// The bytes of the log of the file at `path`, which a writer has closed:
+/// the file cut at the end of its log, after checking that every byte past
+/// it is zero. A writing handle keeps the file's length at close and
+/// leaves zeros after `Closed` (FORMAT-v6.md §4.4, §10.1).
+fn closed_log(path: &Path) -> Vec<u8> {
+    let mut bytes = std::fs::read(path).unwrap();
+    let end = log::open_path(path).unwrap().end;
+    assert!(
+        bytes[end as usize..].iter().all(|&b| b == 0),
+        "a byte after the log's end at {end} is not zero"
+    );
+    bytes.truncate(end as usize);
+    bytes
+}
+
 /// Every record of the log from the header on, read forward. Only for files
 /// nothing has punched.
 fn records(bytes: &[u8]) -> Vec<Framed> {
@@ -178,7 +193,7 @@ fn one_of_each_kind(path: &Path) -> Vec<u8> {
     ])
     .unwrap();
     w.close().unwrap();
-    let mut bytes = std::fs::read(path).unwrap();
+    let mut bytes = closed_log(path);
     let recs = records(&bytes);
     let last = recs.last().unwrap();
     let index_at = recs[recs.len() - 2].offset;
@@ -3232,9 +3247,9 @@ fn an_open_of_a_file_ending_in_an_index_closes_with_only_closed() {
         .unwrap()
         .close()
         .unwrap();
-    let after = std::fs::read(&path).unwrap();
+    // The close kept the file's length and zeros after its log (§4.4).
+    let after = closed_log(&path);
     assert!(after.starts_with(&before));
-    // The close truncated the file to its log (§4.4).
     assert_eq!(records(&after).last().unwrap().end(), after.len() as u64);
     let added: Vec<u8> = records(&after)
         .iter()
@@ -3262,8 +3277,10 @@ fn a_session_that_appends_nothing_leaves_a_closed_file_as_it_was() {
     ])
     .unwrap();
     w.close().unwrap();
-    let before = std::fs::read(&path).unwrap();
+    let before = closed_log(&path);
 
+    // The open truncates the zeros the close kept (§8.1); the close then
+    // writes nothing.
     LogWriter::open(&path, Faults::none())
         .unwrap()
         .close()
@@ -3419,17 +3436,19 @@ fn a_close_after_a_rebase_that_added_nothing_writes_only_closed_and_leaves_no_ho
     db.rebase().unwrap();
     drop(db);
 
-    let bytes = std::fs::read(&path).unwrap();
+    let bytes = closed_log(&path);
     let opened = open(&bytes[..], "rebased").unwrap();
     let m = std::fs::metadata(&path).unwrap();
     assert!(
         opened.newest_index_len >= 4 * m.blksize(),
         "the Index spans whole blocks a punch would free"
     );
-    let (apparent, allocated) = (m.len(), m.blocks() * 512);
+    // The close punched the zeros after the log (§4.4), so the log's end
+    // stands for the apparent size here.
+    let (apparent, allocated) = (opened.end, m.blocks() * 512);
     assert!(
         allocated + m.blksize() >= apparent,
-        "apparent {apparent}, allocated {allocated}"
+        "log {apparent}, allocated {allocated}"
     );
 
     let kinds: Vec<u8> = records(&bytes).iter().map(|f| f.head.kind).collect();
@@ -3460,7 +3479,7 @@ fn a_close_after_a_rebase_and_an_append_writes_an_index_and_closed() {
         .unwrap();
     drop(db);
 
-    let bytes = std::fs::read(&path).unwrap();
+    let bytes = closed_log(&path);
     let len = bytes.len() as u64;
     let opened = open(&bytes[..], "closed").unwrap();
     assert_eq!(opened.last_kind, Kind::Closed as u8);
@@ -3488,30 +3507,37 @@ fn a_close_after_a_rebase_and_an_append_writes_an_index_and_closed() {
 }
 
 // A handle that opened a closed file and whose only commit failed, with
-// the truncate of its bytes failing too, truncates them at close and
-// leaves the file as it was (§4.4). Preallocation is stopped because the
-// release of the commit's preallocation at close also truncates past the
-// end of the log, and the test would then pass without the truncate.
+// the cleanup of its bytes failing too, zeros them at close and leaves the
+// log as it was, at the length the failed commit reached (§4.4, §10.1).
+// The zeros ahead of the log are turned off, so the failed commit's write
+// is what moves the length.
 #[test]
-fn a_close_after_a_failed_commit_on_a_closed_file_truncates_it() {
+fn a_close_after_a_failed_commit_on_a_closed_file_zeros_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
     let mut w = LogWriter::create(&path, Faults::none()).unwrap();
     w.commit(&[add_source(1)]).unwrap();
     w.close().unwrap();
     let faults = Faults::none();
-    let before_bytes = std::fs::read(&path).unwrap();
+    let before_bytes = closed_log(&path);
     let mut w = LogWriter::open(&path, faults.clone()).unwrap();
     w.stop_preallocating();
     let before = w.catalog().clone();
-    // The commit's write lands; its sync and the truncate after it fail.
+    // The commit's write lands; its sync and the zeroing after it fail.
     faults.set(Some(Fault::FailFrom {
         at: faults.count() + 2,
     }));
     assert!(w.commit(&[add_source(2)]).is_err());
     faults.set(None);
+    let failed_len = file_len(&path);
+    assert!(failed_len > before_bytes.len() as u64);
     w.close().unwrap();
-    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(
+        file_len(&path),
+        failed_len,
+        "the close took the length down"
+    );
+    let bytes = closed_log(&path);
     let kinds: Vec<u8> = records(&bytes).iter().map(|f| f.head.kind).collect();
     assert_eq!(
         kinds[kinds.len() - 2..],
@@ -3640,9 +3666,9 @@ fn an_append_past_the_length_extends_to_the_next_chunk() {
 
 // §10.5: the bound on the file's length past its log counts from the
 // furthest byte of a record written, a failed append's included. A failed
-// append has already written its zeros when its sync fails, and the next
-// extension goes past that length, though the truncate after the failure
-// cut the file back to the log.
+// append has already written its zeros when its sync fails, and the
+// cleanup after the failure zeros the record and keeps that length
+// (§10.1).
 #[test]
 fn the_length_bound_counts_a_failed_appends_record() {
     let chunk = super::space::EXTEND_CHUNK;
@@ -3693,18 +3719,18 @@ fn the_length_bound_counts_a_failed_appends_record() {
     let len = file_len(&path);
     // Past what a bound counted from the log allows.
     assert!(len > end + chunk + 2 * block, "{end} {len}");
-    // Past what §10.5 allowed when the failed append, which ended past the
-    // largest length, was read as the last such append: no block.
-    assert!(len >= furthest + chunk + block, "{furthest} {len}");
+    // The length the failed append's zeros reached, kept.
+    assert_eq!(len, furthest.div_ceil(chunk) * chunk + salt);
     // Inside the bound of §10.5: one failed append since the last append
     // that ended past the largest length and whose sync succeeded.
     assert!(len < furthest + chunk + block + block, "{furthest} {len}");
 }
 
 // §10.1: a failed write that moved the file's length is recorded, so the
-// next extension goes past that length rather than back to it. A short
-// write crosses the length to exactly one block past it, which is where
-// the next extension would go if the short write's length went unrecorded.
+// next extension goes past that length rather than back to it, and the
+// cleanup keeps it. A short write crosses the length to exactly one block
+// past it, which is where the next extension would go if the short
+// write's length went unrecorded.
 #[test]
 fn a_failed_short_writes_length_does_not_come_back() {
     let dir = tempfile::tempdir().unwrap();
@@ -3732,16 +3758,34 @@ fn a_failed_short_writes_length_does_not_come_back() {
     .unwrap_err();
     faults.set(None);
     assert_eq!(w.end(), end);
-    assert_eq!(file_len(&path), end, "the failed append was truncated");
+    assert_eq!(file_len(&path), crossed, "the cleanup kept the length");
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(
+        bytes[end as usize..].iter().all(|&b| b == 0),
+        "the cleanup zeroed the failed append"
+    );
     w.commit(&[rows(1, 1, &[2])]).unwrap();
+    assert_eq!(file_len(&path), crossed);
+    // A record that crosses that length extends past it.
+    let past = usize::try_from(crossed - w.end()).unwrap();
+    w.commit(&[Op::WalRows {
+        source_id: 1,
+        rows: vec![WalRowOp {
+            stream_id: 1,
+            ts: 3,
+            wall_offset: 0,
+            row: vec![7u8; past],
+        }],
+    }])
+    .unwrap();
     let after = file_len(&path);
-    assert!(after > crossed, "{crossed} {after}");
+    assert!(after > crossed + block, "{crossed} {after}");
 }
 
 // §10.1: when the zeros fail, a record's own write can end at a length the
-// handle left earlier (here, one a failed short write reached before the
-// truncate cut it back). The writer punches nothing until the length
-// passes every length it has had.
+// handle has had (here, one a failed short write reached, which the
+// cleanup keeps). The writer punches nothing until the length passes
+// every length it has had.
 #[test]
 fn a_record_that_ends_at_a_length_left_earlier_does_not_release_a_punch() {
     let dir = tempfile::tempdir().unwrap();
@@ -3798,7 +3842,7 @@ fn a_record_that_ends_at_a_length_left_earlier_does_not_release_a_punch() {
     }])
     .unwrap_err();
     faults.set(None);
-    assert_eq!(file_len(&path), end, "the failed append was truncated");
+    assert_eq!(file_len(&path), left, "the cleanup kept the length");
     let before = w.space_report().unwrap().2.unwrap().punched_bytes;
     w.commit(&more()).unwrap();
     w.write_index().unwrap();
@@ -3866,25 +3910,165 @@ fn an_index_moves_the_file_length() {
     assert_eq!(file_len(&path), after);
 }
 
-// §4.4, §10.1: a closed archive is its log: close removes the zeros.
+// §4.4, §10.1: close keeps the file's length. The zeros after `Closed`
+// stay, punched, so the file takes the space of its log. The next writer's
+// open truncates them, and a session that appends nothing leaves the log.
+#[cfg(unix)]
 #[test]
-fn a_closed_archive_is_exactly_its_log() {
+fn a_close_keeps_the_length_and_punches_the_zeros() {
+    use std::os::unix::fs::MetadataExt;
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
     let mut w = one_stream(&path, Faults::none());
     w.commit(&[rows(1, 1, &[1, 2])]).unwrap();
-    assert!(file_len(&path) > w.end());
+    let len = file_len(&path);
+    assert!(len > w.end());
     w.close().unwrap();
-    let bytes = std::fs::read(&path).unwrap();
+    assert!(file_len(&path) >= len, "the close took the length down");
+    let bytes = closed_log(&path);
     let last = records(&bytes).pop().unwrap();
     assert_eq!(last.head.kind, Kind::Closed as u8);
     assert_eq!(last.end(), bytes.len() as u64);
-    // A session that appends nothing to it leaves it as it was.
+    let m = std::fs::metadata(&path).unwrap();
+    let allocated = m.blocks() * 512;
+    assert!(
+        allocated <= (bytes.len() as u64).div_ceil(m.blksize()) * m.blksize() + m.blksize(),
+        "log {}, allocated {allocated}: the zeros after it were not punched",
+        bytes.len()
+    );
+    // A session that appends nothing to it leaves the log.
     LogWriter::open(&path, Faults::none())
         .unwrap()
         .close()
         .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+// §10.1: within a writing handle's life the file's length never
+// decreases. Each test below takes one path that removes a failed write's
+// bytes after the end of the log, on a handle that keeps the zeros ahead of
+// it, and checks that the length stays and the bytes read as zeros. A
+// truncate on any of these paths would take the length back to the end of
+// the log, a length a reader may have read before a punch (§4.2 step 6).
+
+/// A writer whose file is longer than its log, and that file's length.
+fn keeping_writer(path: &Path, faults: Faults) -> (LogWriter, u64) {
+    let mut w = one_stream(path, faults);
+    w.commit(&[rows(1, 1, &[1])]).unwrap();
+    let len = file_len(path);
+    assert!(len > w.end() + (1 << 20), "zeros ahead of the log");
+    (w, len)
+}
+
+/// The file at `path` is `len` bytes, and every byte after the log's end
+/// `end` is zero.
+fn assert_kept(path: &Path, len: u64, end: u64, what: &str) {
+    assert_eq!(file_len(path), len, "{what} changed the length");
+    let bytes = std::fs::read(path).unwrap();
+    assert!(
+        bytes[end as usize..].iter().all(|&b| b == 0),
+        "{what} left a byte after the log that is not zero"
+    );
+}
+
+/// A commit whose sync fails, and whose cleanup fails too when
+/// `cleanup_fails`: the writer is left with the failed bytes to remove.
+fn fail_a_commit(w: &mut LogWriter, faults: &Faults, cleanup_fails: bool) {
+    let at = faults.count() + 2;
+    faults.set(Some(if cleanup_fails {
+        Fault::FailFrom { at }
+    } else {
+        Fault::Fail { at }
+    }));
+    w.commit(&[rows(1, 1, &[2])]).unwrap_err();
+    faults.set(None);
+}
+
+#[test]
+fn a_failed_commits_cleanup_keeps_the_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let faults = Faults::none();
+    let (mut w, len) = keeping_writer(&path, faults.clone());
+    let end = w.end();
+    fail_a_commit(&mut w, &faults, false);
+    assert_eq!(w.end(), end);
+    assert_kept(&path, len, end, "the cleanup of a failed commit");
+}
+
+#[test]
+fn the_next_append_retries_the_cleanup_and_keeps_the_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let faults = Faults::none();
+    let (mut w, len) = keeping_writer(&path, faults.clone());
+    let end = w.end();
+    fail_a_commit(&mut w, &faults, true);
+    assert_eq!(file_len(&path), len);
+    w.commit(&[rows(1, 1, &[3])]).unwrap();
+    assert_kept(&path, len, w.end(), "the next append's cleanup");
+    assert!(w.end() > end);
+}
+
+#[test]
+fn an_empty_commit_retries_the_cleanup_and_keeps_the_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let faults = Faults::none();
+    let (mut w, len) = keeping_writer(&path, faults.clone());
+    let end = w.end();
+    fail_a_commit(&mut w, &faults, true);
+    w.settle().unwrap();
+    assert_kept(&path, len, end, "an empty commit's cleanup");
+}
+
+#[test]
+fn the_idle_sync_check_retries_the_cleanup_and_keeps_the_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let faults = Faults::none();
+    let (mut w, len) = keeping_writer(&path, faults.clone());
+    let end = w.end();
+    fail_a_commit(&mut w, &faults, true);
+    w.sync_if_due().unwrap();
+    assert_kept(&path, len, end, "the idle sync check's cleanup");
+}
+
+#[test]
+fn a_failed_sync_markers_cleanup_keeps_the_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let faults = Faults::none();
+    let (mut w, len) = keeping_writer(&path, faults.clone());
+    w.mark_synced_commits();
+    let end = w.end();
+    // The commit's write, its sync, then the marker's write, which fails.
+    faults.set(Some(Fault::Fail {
+        at: faults.count() + 3,
+    }));
+    w.commit(&[rows(1, 1, &[2])]).unwrap();
+    faults.set(None);
+    assert!(w.end() > end);
+    assert_kept(&path, len, w.end(), "the cleanup of a failed sync marker");
+}
+
+// §4.4, §10.1: close after a failed commit whose cleanup failed zeros its
+// bytes and keeps the length.
+#[test]
+fn a_close_after_a_failed_cleanup_keeps_the_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let faults = Faults::none();
+    let (mut w, _) = keeping_writer(&path, faults.clone());
+    fail_a_commit(&mut w, &faults, true);
+    let len = file_len(&path);
+    w.close().unwrap();
+    // The close's `Index` moves the length past every length the handle
+    // has had (§10.1); the cleanup after `Closed` keeps it there.
+    let after = file_len(&path);
+    assert!(after > len, "{len} {after}");
+    let end = log::open_path(&path).unwrap().end;
+    assert_kept(&path, after, end, "the close");
 }
 
 // §4.3, §10.1: a copy that writes its index only at close (a conversion,
@@ -3942,13 +4126,9 @@ fn a_rebased_handle_extends_ahead_of_its_log() {
     nw.commit(&[rows(1, 1, &[2])]).unwrap();
     assert_eq!(file_len(&path), len);
     nw.close().unwrap();
-    assert_eq!(
-        records(&std::fs::read(&path).unwrap())
-            .last()
-            .unwrap()
-            .end(),
-        file_len(&path)
-    );
+    let log = closed_log(&path);
+    assert_eq!(records(&log).last().unwrap().end(), log.len() as u64);
+    assert!(file_len(&path) >= len, "the close took the length down");
 }
 
 // §8.4, §10.1: where preallocation is refused (a filesystem without

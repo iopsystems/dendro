@@ -164,14 +164,14 @@ fn segment_record_len(seq: u64, n: usize) -> u64 {
 /// when it is numbered next.
 ///
 /// The writer's commit `F` (a segment) is written at the end of the log
-/// and its sync fails; before the writer truncates, a reader's
+/// and its sync fails; before the writer's cleanup, a reader's
 /// `log::open` reads `F` as the last record and stops before step 6's read
-/// of the length. The writer truncates the file to the log's end, then
+/// of the length. The writer zeros `F` (keeping the length, §10.1), then
 /// commits `G` (a segment 64 bytes shorter than `F`) and its 64-byte
-/// marker, which together end where `F` ended, and a row commit `H` that
-/// starts there. The length changed, and the record at `F`'s end checks
-/// whole but is numbered two past `F`. The open restarts and returns the
-/// log as the writer left it. If `written_after` took a record of any
+/// marker, which together end where `F` ended, a row commit `H` that
+/// starts there, and a segment that crosses the length. The length
+/// changed, and the record at `F`'s end checks whole but is numbered two
+/// past `F`. The open restarts and returns the log as the writer left it. If `written_after` took a record of any
 /// number (mutation `written-after-any-number`), the open would return the
 /// log ending at `F`, whose bytes `G` and its marker overwrote.
 ///
@@ -263,12 +263,21 @@ fn an_open_restarts_when_a_failed_record_was_overwritten_by_two() {
         .insert_segment(id, "s", 10, &seg_meta(10), &seg_bytes(10, f_len))
         .is_err());
     faults.set(None);
-    assert_eq!(fs.len_of("a.dendro").unwrap(), e, "F was truncated");
+    assert_eq!(
+        fs.len_of("a.dendro").unwrap(),
+        len0,
+        "F was zeroed and the length kept"
+    );
     // `G` and its marker end where `F` did; `H` starts there.
     w.insert_segment(id, "s", 11, &seg_meta(11), &seg_bytes(11, g_len))
         .unwrap();
     assert_eq!(log_end(&fs), f_end, "G and its marker end where F ended");
     w.insert_wal_rows(id, &[row(2)]).unwrap();
+    assert_eq!(fs.len_of("a.dendro").unwrap(), len0);
+    // A segment past the length moves it.
+    let cross = usize::try_from(len0 - log_end(&fs)).unwrap() + 4096;
+    w.insert_segment(id, "s", 12, &seg_meta(12), &seg_bytes(12, cross))
+        .unwrap();
     assert_ne!(fs.len_of("a.dendro").unwrap(), len0, "the length changed");
     go.send(()).unwrap();
     let handle = reader.lock().unwrap().take().expect("the reader started");
@@ -497,7 +506,7 @@ fn a_record_whose_sync_failed_survives_a_failed_sync_in_the_next_writers_open() 
     a_failed_sync_then_a_new_writer_after(true, row(1), true);
 }
 
-/// A writer whose commit of `row(2)` failed, and whose truncate of that
+/// A writer whose commit of `row(2)` failed, and whose cleanup of that
 /// commit's bytes failed too: every counted call from the failed sync on
 /// fails until `faults` is cleared.
 fn a_failed_commit_and_truncate() -> (Arc<SimFs>, std::path::PathBuf, Faults, ArchiveMut, i64) {
@@ -520,11 +529,11 @@ fn a_failed_commit_and_truncate() -> (Arc<SimFs>, std::path::PathBuf, Faults, Ar
     (fs, path, faults, w, id)
 }
 
-/// An empty commit after a failed commit whose truncate also failed must
-/// not report success while the truncate is owed. It returns the
-/// truncate's error, and `Ok` once the truncate has run; the failed commit
+/// An empty commit after a failed commit whose cleanup also failed must
+/// not report success while the cleanup is owed. It returns the
+/// cleanup's error, and `Ok` once the cleanup has run; the failed commit
 /// is then not in the file after a power loss. The crash comes before the
-/// handle is dropped, because a close truncates the failed bytes itself.
+/// handle is dropped, because a close removes the failed bytes itself.
 #[test]
 fn an_empty_commit_reports_a_failed_commits_unfinished_truncate() {
     let (fs, path, faults, mut w, id) = a_failed_commit_and_truncate();
@@ -546,18 +555,20 @@ fn an_empty_commit_reports_a_failed_commits_unfinished_truncate() {
     );
 }
 
-/// The idle full sync (`sync_if_due`) truncates a failed commit's bytes
-/// before it syncs, so it does not make that commit durable. The crash
-/// keeps only what was synced.
+/// The idle full sync (`sync_if_due`) zeros a failed commit's bytes
+/// before it syncs, so it does not make that commit durable, and keeps the
+/// file's length (§10.1). The crash keeps only what was synced.
 #[test]
-fn the_idle_sync_truncates_a_failed_commit_first() {
+fn the_idle_sync_zeros_a_failed_commit_first() {
     let (fs, path, faults, mut w, id) = a_failed_commit_and_truncate();
+    let len = fs.len_of("a.dendro").unwrap();
     w.make_full_sync_due();
     let e = w.sync_if_due().unwrap_err();
-    assert!(e.to_string().contains("truncate"), "{e}");
+    assert!(e.to_string().contains("zero"), "{e}");
     faults.set(None);
     w.make_full_sync_due();
     w.sync_if_due().unwrap();
+    assert_eq!(fs.len_of("a.dendro").unwrap(), len, "the length was kept");
     fs.crash(&mut |_| 0);
     drop(w);
     let db = Archive::open(&path).unwrap();
@@ -568,44 +579,41 @@ fn the_idle_sync_truncates_a_failed_commit_first() {
     );
 }
 
-/// A cleanup whose truncate succeeds but whose sync fails must not write
-/// zeros past the new EOF when it retries the sync through the fallback.
+/// A cleanup whose zeros are written but whose sync fails is owed again:
+/// the idle check returns the error, keeps the length, and the next check
+/// zeros and syncs. No step of it truncates (§10.1).
 #[test]
-fn a_failed_cleanup_sync_does_not_extend_the_truncated_file() {
+fn a_failed_cleanup_sync_keeps_the_length_and_is_retried() {
     let (fs, path, faults, mut w, id) = a_failed_commit_and_truncate();
     faults.set(None);
-    faults.set_refuse_punches(true);
     let before_cleanup = fs.len_of("a.dendro").unwrap();
-    let truncated_len = Arc::new(Mutex::new(None));
     fs.before_failed_sync(Who::Writer, {
         let fs = fs.clone();
-        let truncated_len = truncated_len.clone();
         move || {
             let len = fs.len_of("a.dendro").unwrap();
-            assert!(len < before_cleanup, "the truncate succeeded");
-            *truncated_len.lock().unwrap() = Some(len);
+            assert_eq!(len, before_cleanup, "the zeros kept the length");
         }
     });
     w.make_full_sync_due();
-    w.sync_if_due().unwrap();
+    w.sync_if_due().unwrap_err();
     assert_eq!(fs.hooks_pending(), 0, "the cleanup sync failed");
-    let after_cleanup = fs.len_of("a.dendro").unwrap();
-    assert!(after_cleanup <= before_cleanup);
-    assert_eq!(
-        Some(after_cleanup),
-        *truncated_len.lock().unwrap(),
-        "the fallback kept the truncated length"
-    );
+    assert_eq!(fs.len_of("a.dendro").unwrap(), before_cleanup);
+    w.make_full_sync_due();
+    w.sync_if_due().unwrap();
+    assert_eq!(fs.len_of("a.dendro").unwrap(), before_cleanup);
     fs.crash(&mut |_| 0);
     drop(w);
     assert_eq!(live(&Archive::open(&path).unwrap(), id), vec![1]);
 }
 
-/// A full APFS volume refuses the failed commit's truncate with ENOSPC.
-/// Hold the cleanup until the idle check, then allow either punching the
-/// zeros past the log or only overwriting allocated bytes. Both paths
-/// must let the full sync run without making the failed commit durable.
-fn an_idle_sync_after_a_failed_commit_on_a_full_apfs_volume(punch: bool) {
+/// On a full APFS volume a shrinking truncate fails with `ENOSPC`; the
+/// cleanup of a failed commit does not truncate (§10.1), it overwrites the
+/// commit's bytes in blocks already allocated, which needs no free block.
+/// Hold the cleanup until the idle check: it zeros, syncs, keeps the
+/// length, and lets the full sync run without making the failed commit
+/// durable.
+#[test]
+fn the_idle_sync_zeros_a_failed_commit_on_a_full_apfs_volume() {
     let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Apfs);
     let path = fs.path("a.dendro");
     let faults = Faults::none();
@@ -617,45 +625,36 @@ fn an_idle_sync_after_a_failed_commit_on_a_full_apfs_volume(punch: bool) {
     fs.before_failed_sync(Who::Writer, {
         let faults = faults.clone();
         move || {
-            // Let the truncate reach the full filesystem, then fail the
-            // zero write so cleanup is still owed at the idle check.
+            // Fail the cleanup's zero write, so cleanup is still owed at
+            // the idle check.
             faults.set(Some(Fault::FailFrom {
-                at: faults.count() + 2,
+                at: faults.count() + 1,
             }));
         }
     });
-    let before = fs.stats();
     assert!(w.insert_wal_rows(id, &[row(2)]).is_err());
     assert_eq!(fs.hooks_pending(), 0, "the failed sync ran");
-    assert_eq!(fs.stats().enospc, before.enospc + 1, "truncate got ENOSPC");
     assert_eq!(live(&Archive::open(&path).unwrap(), id), vec![1, 2]);
 
     faults.set(None);
-    faults.set_refuse_punches(!punch);
     let before = fs.stats();
     let len = fs.len_of("a.dendro").unwrap();
     w.make_full_sync_due();
     w.sync_if_due().unwrap();
+    let after = fs.stats();
     assert_eq!(
-        fs.stats().syncs,
+        after.syncs,
         before.syncs + 2,
         "the cleanup sync and idle full sync both ran"
     );
-    assert!(
-        fs.stats().enospc > before.enospc,
-        "truncate still got ENOSPC"
+    assert_eq!(after.enospc, before.enospc, "nothing needed a free block");
+    assert_eq!(after.punches, before.punches);
+    assert_eq!(after.shrinks, before.shrinks);
+    assert_eq!(
+        fs.len_of("a.dendro").unwrap(),
+        len,
+        "zeroing kept the length"
     );
-    if punch {
-        assert!(fs.stats().punches > before.punches);
-        assert!(fs.len_of("a.dendro").unwrap() < len);
-    } else {
-        assert_eq!(fs.stats().punches, before.punches);
-        assert_eq!(
-            fs.len_of("a.dendro").unwrap(),
-            len,
-            "zeroing kept the length"
-        );
-    }
     fs.crash(&mut |_| 0);
     drop(w);
     let db = Archive::open(&path).unwrap();
@@ -666,19 +665,12 @@ fn an_idle_sync_after_a_failed_commit_on_a_full_apfs_volume(punch: bool) {
     );
 }
 
-#[test]
-fn the_idle_sync_punches_a_failed_commit_on_a_full_apfs_volume() {
-    an_idle_sync_after_a_failed_commit_on_a_full_apfs_volume(true);
-}
-
-#[test]
-fn the_idle_sync_zeros_a_failed_commit_on_a_full_apfs_volume() {
-    an_idle_sync_after_a_failed_commit_on_a_full_apfs_volume(false);
-}
-
-/// Close with a shrinking truncate refused by a full APFS volume. The
+/// Close on a full APFS volume, where a shrinking truncate would fail. The
 /// last index is already written, so close only appends Closed before
-/// cleaning up: no extension or retention punch can free space first.
+/// cleaning up: no extension or retention punch can free space first. The
+/// close keeps the length (§4.4, §10.1): it zeros what is not zero after
+/// the log, which here is nothing, syncs, and punches the whole blocks
+/// after the log when punching is allowed.
 fn close_on_a_full_apfs_volume(punch: bool) -> (Arc<SimFs>, std::path::PathBuf, i64, u64) {
     use crate::archive::v6::io::ReadAt;
     use crate::archive::v6::ops::{Op, WalRowOp};
@@ -718,7 +710,7 @@ fn close_on_a_full_apfs_volume(punch: bool) -> (Arc<SimFs>, std::path::PathBuf, 
 
     w.close_in_place().unwrap();
     let after = fs.stats();
-    assert_eq!(after.enospc, before.enospc + 1, "truncate got ENOSPC");
+    assert_eq!(after.enospc, before.enospc, "nothing needed a free block");
     assert_eq!(
         after.syncs,
         before.syncs + 3,
@@ -733,26 +725,24 @@ fn close_on_a_full_apfs_volume(punch: bool) -> (Arc<SimFs>, std::path::PathBuf, 
     let closed = read_framed(w.media(), closed_at, end).unwrap().unwrap();
     assert_eq!(closed.head.kind, Kind::Closed as u8);
     assert_eq!(closed.end(), end);
-    if punch {
-        assert_eq!(after.punches, before.punches + 1);
-        assert_eq!(after.shrinks, before.shrinks + 1, "retry truncated");
-        assert_eq!(fs.len_of("a.dendro").unwrap(), end, "only the log remains");
-    } else {
-        assert_eq!(after.punches, before.punches);
-        assert_eq!(after.shrinks, before.shrinks);
-        assert!(len > end);
-        assert_eq!(
-            fs.len_of("a.dendro").unwrap(),
-            len,
-            "zeroing kept the length"
-        );
-        assert!(w
-            .media()
-            .read_vec_at(end, (len - end) as usize)
-            .unwrap()
-            .iter()
-            .all(|&b| b == 0));
-    }
+    assert_eq!(
+        after.punches,
+        before.punches + u64::from(punch),
+        "the zeros after the log were punched when allowed"
+    );
+    assert_eq!(after.shrinks, before.shrinks);
+    assert!(len > end);
+    assert_eq!(
+        fs.len_of("a.dendro").unwrap(),
+        len,
+        "the close kept the length"
+    );
+    assert!(w
+        .media()
+        .read_vec_at(end, (len - end) as usize)
+        .unwrap()
+        .iter()
+        .all(|&b| b == 0));
     drop(w);
     // Discard every unsynced operation: the Closed record and all rows
     // must survive, including when cleanup retained the trailing zeros.
@@ -761,7 +751,7 @@ fn close_on_a_full_apfs_volume(punch: bool) -> (Arc<SimFs>, std::path::PathBuf, 
 }
 
 #[test]
-fn close_punches_then_truncates_on_a_full_apfs_volume() {
+fn close_punches_the_zeros_on_a_full_apfs_volume() {
     let (_fs, path, id, _) = close_on_a_full_apfs_volume(true);
     assert_eq!(live(&Archive::open(&path).unwrap(), id), vec![1, 2]);
 }

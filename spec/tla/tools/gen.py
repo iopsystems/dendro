@@ -4,7 +4,8 @@ BASE = dict(Variant='"zeros"', N=10, MaxId=6, Chunk=4, Salts="{1}", DistinctSalt
             PowerLoss="FALSE", SyncFail="FALSE", TruncFail="FALSE", ExtendFail="FALSE",
             Markers="FALSE", MutNoPunchHeld="FALSE", MutNoCloseZero="FALSE", MutNoStep6="FALSE",
             MutNoNumberCheck="FALSE", MutNoDamLen="FALSE", FixSecondIndex="FALSE", FixNoIndexError="FALSE",
-            FixCapped="FALSE", FixLenRepeat="FALSE", FixLostMarker="FALSE")
+            FixCapped="FALSE", FixLenRepeat="FALSE", FixLostMarker="FALSE",
+            KeepLen="TRUE", OpenKeepLen="FALSE")
 INV = "TypeOK NoCorrupt ViewsSound WriterReopens Durable PunchSafe QuietOpen ClosedHasZeroTail ClosedIsLog"
 T, F = "TRUE", "FALSE"
 CONFIGS = {
@@ -127,6 +128,16 @@ for n, base in F4.items():
 # NoCorrupt checked, TLC stops at the Corrupt form of the same path first.
 write("f4_zeros_faults_views", dict(CONFIGS["zeros_faults"], FixLenRepeat=F),
       inv="TypeOK ViewsSound")
+# Finding 4 as it was before the writer kept the length within a handle's
+# life: a failed append's cleanup and the close truncate (KeepLen off).
+for n, base in F4.items():
+    if n != "f4_prezeros_faults":
+        write("mut_nokeeplen_" + n[3:], dict(CONFIGS[base], FixLenRepeat=F, KeepLen=F))
+write("mut_nokeeplen_zeros_faults_views", dict(CONFIGS["zeros_faults"], FixLenRepeat=F, KeepLen=F),
+      inv="TypeOK ViewsSound")
+# Finding 4 (d) with the writer's open also keeping the length (in neither
+# branch): an option the journal weighs, not the code.
+write("f4_zeros_reopen_openkeeplen", dict(CONFIGS["zeros_reopen"], FixLenRepeat=F, OpenKeepLen=T))
 for n, base in F7.items():
     write(n, dict(CONFIGS[base], MutNoDamLen=T), constraint=CONSTRAINED[base])
 for n, base in NOFIX.items():

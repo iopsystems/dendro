@@ -18,9 +18,12 @@
 //!    every acknowledged commit;
 //! 3. every state a reader read through a synced view is an ancestor of the
 //!    state recovered after the next power loss or writer open;
-//! 4. after a close with no fault, the file's length is its log's end;
+//! 4. after a close with no fault, every byte after the log's end reads as
+//!    zero (the writer keeps the length, FORMAT-v6.md §4.4, §10.1);
 //! 5. `verify` passes on every image a writer left and every crash image;
-//! 6. no task panics and the run ends within its step budget.
+//! 6. no task panics and the run ends within its step budget;
+//! 7. within a writing handle's life, once its open has settled, the file's
+//!    length never decreases (FORMAT-v6.md §10.1).
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -505,6 +508,12 @@ pub fn run(cfg: &Config, chooser: Box<dyn Chooser>, rng_seed: u64) -> Result<Rep
     report.steps = sched.steps();
     report.fs = fs.stats();
     report.crashes = sched.crashes();
+    if report.fs.len_decreases_in_life > 0 {
+        o.violation(format!(
+            "invariant 7: a writing handle took the file's length down {} times",
+            report.fs.len_decreases_in_life
+        ));
+    }
     if o.violations.is_empty() {
         Ok(report)
     } else {
@@ -963,13 +972,33 @@ fn close_and_check(env: &Env, st: &mut WriterState, what: &str) {
     let name = "a.dendro";
     sched::quiet(|| {
         let len = env.fs.len_of(name);
-        let opened =
-            crate::archive::v6::sys::open(&env.path, crate::archive::v6::sys::OpenHow::Read)
-                .map_err(|e| e.to_string())
-                .and_then(|h| super::super::log::open(&h, "sim").map_err(|e| e.to_string()));
+        use crate::archive::v6::sys;
+        let opened = sys::open(&env.path, sys::OpenHow::Read)
+            .map_err(|e| e.to_string())
+            .and_then(|h| {
+                let o = super::super::log::open(&h, "sim").map_err(|e| e.to_string())?;
+                // The first byte after the log's end that is not zero.
+                let mut nonzero = None;
+                let mut at = o.end;
+                let mut buf = vec![0u8; 1 << 16];
+                while nonzero.is_none() {
+                    let n = sys::read_at(&h, &mut buf, at).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    nonzero = buf[..n].iter().position(|&b| b != 0).map(|i| at + i as u64);
+                    at += n as u64;
+                }
+                Ok((o, nonzero))
+            });
         match (len, opened) {
-            (Some(len), Ok(o)) if o.end != len => env.oracle().violation(format!(
+            (Some(len), Ok((o, _))) if o.end > len => env.oracle().violation(format!(
                 "invariant 4: after {what} the file is {len} bytes and its log ends at {}",
+                o.end
+            )),
+            (Some(len), Ok((o, Some(at)))) => env.oracle().violation(format!(
+                "invariant 4: after {what} the file is {len} bytes, its log ends at {}, \
+                 and the byte at {at} is not zero",
                 o.end
             )),
             (_, Err(e)) => env
