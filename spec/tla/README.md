@@ -62,7 +62,10 @@ journal entry has state counts and historical run times.
 
 | config | what it adds to the base | expected |
 |---|---|---|
-| `prezeros_asis`, `zeros_asis` | the design as it is | `NoCorrupt` (findings 1 and 2) |
+| `prezeros_asis`, `zeros_asis` | the design as it is, with findings 1 to 3's fixes | pass |
+| `prezeros_asis_nofix`, `zeros_asis_nofix` | the `*_asis` config without `FixSecondIndex` and `FixNoIndexError` | `NoCorrupt` (finding 2 in pre-zeros, finding 1 in zeros) |
+| `zeros_synced` | the base with its reader keeping the synced view | pass |
+| `zeros_synced_nofix` | `zeros_synced` without `FixCapped` | `NoCorrupt` (finding 3) |
 | `prezeros_readers`, `zeros_readers` | two readers, one keeping the synced view; sync markers | none found (not exhausted) |
 | `prezeros_faults` | failed syncs and truncates; synced view; markers; `NoPowerStoppedView` | incomplete at the 75-minute limit, no violation found (historical runs passed) |
 | `zeros_faults` | failed syncs and truncates; synced view; markers | pass (finding 8 fixed; see the journal) |
@@ -148,10 +151,14 @@ skips zeroing; the third must violate `CloseReopenReadUnreachable`, which
 witnesses a reader opening the closed zero-padded log, a writer reopening
 it, and a successful item read. Both witness traces are kept in `traces/`.
 
-The configs that look past a finding turn on its switch: `FixSecondIndex`
-(finding 1), `FixNoIndexError` (finding 2), `FixCapped` (finding 3) and
-`FixLenRepeat` (finding 4, an oracle rather than a fix). None of them is
-in either design. `FixLostMarker` (finding 5) is in the code: the forward
+`FixSecondIndex` (finding 1), `FixNoIndexError` (finding 2) and
+`FixCapped` (finding 3) are in the code: an `Index` after the newest index
+restarts the attempt (`build`), "no record after the header leads back to
+an index" stands only on an unchanged length (`Attempt::IfUnchanged`), and
+the synced view's capped open reports `Corrupt` as `Evicted` (`open_view`).
+They are on in every config except the `*_nofix` ones that reproduce the
+findings. `FixLenRepeat` (finding 4) is an oracle rather than a fix; the
+configs that look past finding 4 turn it on. `FixLostMarker` (finding 5) is in the code: the forward
 reads of an open and of a refresh step over a lost sync marker
 (FORMAT-v6.md §2.4, "A lost sync marker"). It is on only in the
 `*_crash_markers` configs; the other configs' results were found without

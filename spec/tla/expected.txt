@@ -29,8 +29,12 @@
 # copy whose rule fires on any named record passes zeros_faults (the
 # journal's finding 9), so these runs check that no punched or replaced
 # record reaches the rule, not the rule's key.
-prezeros_asis                 NoCorrupt
-zeros_asis                    NoCorrupt
+prezeros_asis                 pass
+zeros_asis                    pass
+prezeros_asis_nofix           NoCorrupt
+zeros_asis_nofix              NoCorrupt
+zeros_synced                  pass
+zeros_synced_nofix            NoCorrupt
 prezeros_readers              pass
 zeros_readers                 pass
 prezeros_faults               pass
@@ -108,3 +112,13 @@ f7_zeros_shape7               NoCorrupt
 # zeros_close (NoPowerIdleView): incomplete at the limit, no violation found;
 # last sampled depth 25, 10,408,749 distinct projected states, 18,785,285 generated,
 # 2,909,143 queued. Its "pass" row above is the expectation, not a result.
+# Findings 1 to 3's fixes in the code (FixSecondIndex, FixNoIndexError and
+# FixCapped on in every config but the *_nofix ones), 2026-12-17, 4 workers
+# on a machine at load average 50 to 170 (other TLC and test runs):
+# zeros_asis: pass, depth 64; 2,049,070 distinct, 3,862,274 generated, 8 min 21 s.
+# prezeros_asis: pass, depth 43; 2,192,355 distinct, 5,008,939 generated, 8 min 49 s.
+# zeros_synced: pass, depth 74; 2,252,031 distinct, 4,222,213 generated, 20 min 57 s.
+# zeros_asis_nofix: NoCorrupt, 17-state trace (finding 1).
+# prezeros_asis_nofix: NoCorrupt, 25-state trace (finding 2).
+# zeros_synced_nofix (FixCapped off only): NoCorrupt, 23-state trace (finding 3).
+# mut_nostep6_zeros, mut_nostep6_prezeros: ViewsSound, as before.

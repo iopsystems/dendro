@@ -44,13 +44,13 @@ CONSTANTS
     MutNoNumberCheck, \* mutation: written_after takes a record of any number
     MutNoDamLen,      \* mutation: a restart on a record that does not check names it
                       \* without reading the length again (the code before finding 7's fix)
-    FixSecondIndex,   \* in neither branch: a second Index in the chain restarts the
-                      \* attempt instead of failing it (finding 1's candidate fix)
-    FixCapped,        \* in neither branch: a capped open's error is Evicted, not
-                      \* Corrupt (finding 3's candidate fix)
-    FixNoIndexError,  \* in neither branch: "no record leads back to an index" stands
-                      \* only on an unchanged length, like the search bound's error
-                      \* (finding 2's candidate fix)
+    FixSecondIndex,   \* in the code: a second Index in the chain restarts the
+                      \* attempt instead of failing it (finding 1's fix, `build`)
+    FixCapped,        \* in the code: a capped open's Corrupt is Evicted (finding 3's
+                      \* fix, `open_view`)
+    FixNoIndexError,  \* in the code: "no record leads back to an index" stands only
+                      \* on an unchanged length, like the search bound's error
+                      \* (finding 2's fix, `Attempt::IfUnchanged`)
     FixLenRepeat,     \* an oracle, not a fix: a reader can tell a length that went
                       \* down and came back from an unchanged one (finding 4)
     FixLostMarker     \* §2.4's lost-marker rule (finding 5's fix, in the code): the

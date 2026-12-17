@@ -511,6 +511,17 @@ with `FixSecondIndex` on.
 Candidate fix modelled (`FixSecondIndex`): treat the second-index failure as
 a race, restarting like a changed length.
 
+Status, 2026-12-17: fixed. `build` (`src/archive/v6/log.rs`) restarts on
+an `Index` after the newest index, naming no damaged record; a file that
+does not change restarts the same way each time and the restart limit
+reports `Corrupt`. `FixSecondIndex` is now on in every config but the
+`*_asis_nofix` ones. `zeros_asis` passes with it (2,049,070 distinct
+states, depth 64, 8 min 21 s with 4 workers on a machine at load average
+50 to 170); `zeros_asis_nofix` stops at this finding (17 states). The
+Rust test is `an_index_written_into_the_zeros_under_the_search_restarts_the_open`
+(`src/archive/v6/tests.rs`); with `log.rs` from before the fix, switch
+points from 9 on give "record 4 after the newest index is a second index".
+
 ### 2. The equal-error rule keeps a `Corrupt` the length change should have cleared (both designs)
 
 Traces: `spec/tla/traces/prezeros-noindex-equal-error.txt` (25 states),
@@ -543,6 +554,13 @@ indexes. The zeros trace has no truncate, so the 4fb9615 rule for
 Candidate fix modelled (`FixNoIndexError`): this error stands only on an
 unchanged length, as `OverBudget` already does.
 
+Status, 2026-12-17: fixed as modelled. `Attempt::OverBudget` is now
+`Attempt::IfUnchanged`, and the search that finds no record leading back
+to an index returns it too. `prezeros_asis_nofix` stops at this finding
+(25 states); `prezeros_asis` with the fixes passes (2,192,355 distinct
+states, depth 43, 8 min 49 s). The Rust test is
+`no_record_leading_to_an_index_under_two_attempts_on_a_moving_length_restarts`.
+
 ### 3. The synced view's capped open cannot see the length move (both designs)
 
 Traces: `spec/tla/traces/prezeros-capped-open-corrupt.txt` (20 states),
@@ -566,6 +584,17 @@ affect it.
 Candidate fix modelled (`FixCapped`): a capped open's `Corrupt` is reported
 as `Evicted`, since the bytes it needs were removed by a punch the full
 length would have shown.
+
+Status, 2026-12-17: fixed as modelled, in `open_view`
+(`src/archive/store/mod.rs`). The config `zeros_synced` (the base with its
+one reader keeping the synced view) passes: 2,252,031 distinct states,
+depth 74, 20 min 57 s with 4 workers. `zeros_synced_nofix`, without
+`FixCapped`, stops at this finding (23 states, as the trace above). The
+Rust test is
+`a_synced_open_capped_over_an_index_punched_under_it_is_evicted`; with
+`open_view` from before the fix, switch points 3 and 4 give "the
+record at offset 344 ... does not check", the message the simulation's
+finding 4 gives.
 
 ### 4. The length returns to a value a reader read (both designs)
 

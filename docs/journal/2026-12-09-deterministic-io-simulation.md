@@ -310,6 +310,11 @@ before 2e3d625 do not reproduce at 5632347 and are not cited.
    ("record N after the newest index is a second index",
    `src/archive/v6/log.rs:1216`). No crash is needed. Random in-order seeds
    1050 and 1688, in all three modes; punch in-order 374 and 821.
+   Status, 2026-12-17: fixed; `build` restarts on such an index (the
+   model-checking entry's finding 1). The seeds above no longer reproduce
+   on main before the fix (its file calls have changed since); there,
+   random in-order adversarial seeds 0..3000 give this message on 1045,
+   2379 and 2672, and punch 0..1500 on 1032. All four pass with the fix.
 4. **A synced read reopens over a capped file whose index was punched.**
    `open_view` with `synced` (`src/archive/store/mod.rs:391`) reopens over
    `Capped`, whose length is fixed. When the first open legitimately
@@ -319,6 +324,11 @@ before 2e3d625 do not reproduce at 5632347 and are not cited.
    reports `Corrupt` with `damaged_record`'s message. Random in-order seeds
    129 and 225 in all three modes; the largest class in every
    configuration of the long run.
+   Status, 2026-12-17: fixed; `open_view` reports the capped open's
+   `Corrupt` as `Evicted` (the model-checking entry's finding 3). On main
+   before the fix, random in-order adversarial seeds 0..3000 give this
+   class on 20, 644, 738, 1939 and 2851, and punch 0..1500 on 23 seeds
+   (62 and 154 among them). All pass with the fix.
 5. **A create whose directory sync failed is never made durable.**
    `create_in` (`src/archive/v6/writer.rs:463`) returns the error after the
    rename; a retry gets `AlreadyExists`; `ArchiveMut::open` syncs the
@@ -341,6 +351,13 @@ before 2e3d625 do not reproduce at 5632347 and are not cited.
    in-order seeds 93 and 159 fail with the same message from an open in
    all three modes (not re-traced at this commit), and so do random
    in-order seeds 1410 and 2705 (not traced).
+   Status, 2026-12-17: not reached on main. Since 80a145d `build` names no
+   record when a re-read differs, and since the fix of the model-checking
+   entry's finding 7 an attempt whose length moved names no record that
+   reads as punched, so neither the replaced record nor the punched one
+   is counted. Seeds 93, 159, 1410 and 2705 pass on main, and no seed of
+   the sweeps above gives this message from an open, before or after the
+   fix of findings 3 and 4.
 7. **A record or marker written before a failed sync stays in the log
    unwritten.** A failed `fsync` marks the pages it could not write clean
    and reports the error once (see "A failed sync" above). The writer

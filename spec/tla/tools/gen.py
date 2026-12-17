@@ -3,15 +3,20 @@ BASE = dict(Variant='"zeros"', N=10, MaxId=6, Chunk=4, Salts="{1}", DistinctSalt
             Readers="{r1}", Pub="{}", MaxOps=1, MaxCrash=0, MaxOpens=0,
             PowerLoss="FALSE", SyncFail="FALSE", TruncFail="FALSE", ExtendFail="FALSE",
             Markers="FALSE", MutNoPunchHeld="FALSE", MutNoCloseZero="FALSE", MutNoStep6="FALSE",
-            MutNoNumberCheck="FALSE", MutNoDamLen="FALSE", FixSecondIndex="FALSE", FixNoIndexError="FALSE",
-            FixCapped="FALSE", FixLenRepeat="FALSE", FixLostMarker="FALSE")
+            MutNoNumberCheck="FALSE", MutNoDamLen="FALSE",
+            # Findings 1 to 3's fixes, in the code; the *_nofix configs turn them off.
+            FixSecondIndex="TRUE", FixNoIndexError="TRUE", FixCapped="TRUE",
+            FixLenRepeat="FALSE", FixLostMarker="FALSE")
 INV = "TypeOK NoCorrupt ViewsSound WriterReopens Durable PunchSafe QuietOpen ClosedHasZeroTail ClosedIsLog"
 T, F = "TRUE", "FALSE"
 CONFIGS = {
-    # The branches as they are: each stops at its first counterexample.
+    # The designs as they are, with no faults: findings 1 and 2 were found
+    # here, and the *_asis_nofix configs below stop at them.
     "prezeros_asis": dict(Variant='"pre-zeros"'),
     "zeros_asis": dict(),
-    # With the candidate fixes for findings 1 and 2, to look past them.
+    # A reader that keeps the synced view, with no faults: finding 3 (the
+    # capped open) needs it, and zeros_synced_nofix stops at it.
+    "zeros_synced": dict(Pub="{r1}"),
     "prezeros_readers": dict(Variant='"pre-zeros"', Readers="{r1, r2}", Pub="{r2}", Markers=T,
                          FixSecondIndex=T, FixNoIndexError=T, FixCapped=T, FixLenRepeat=T),
     "zeros_readers": dict(Readers="{r1, r2}", Pub="{r2}", Markers=T,
@@ -81,6 +86,13 @@ F7 = {"f7_prezeros_shape7": "prezeros_shape7", "f7_zeros_shape7": "zeros_shape7"
 # Finding 5: the *_crash_markers configs without the lost-marker rule.
 NOFIX = {"prezeros_crash_markers_nofix": "prezeros_crash_markers",
          "zeros_crash_markers_nofix": "zeros_crash_markers"}
+# Findings 1 to 3 without their fixes: a second index fails the attempt,
+# the equal-error rule keeps "no record leads back to an index", and a capped
+# open's Corrupt is returned. zeros_synced_nofix keeps findings 1 and 2's
+# fixes, so that it stops at finding 3 rather than at finding 1.
+NOFIX13 = {"prezeros_asis_nofix": ("prezeros_asis", dict(FixSecondIndex=F, FixNoIndexError=F)),
+           "zeros_asis_nofix": ("zeros_asis", dict(FixSecondIndex=F, FixNoIndexError=F)),
+           "zeros_synced_nofix": ("zeros_synced", dict(FixCapped=F))}
 MUTANTS = {
     "mut_noclosezero": ("zeros_close_fullvolume", dict(MutNoCloseZero=T)),
     "mut_nostep6_prezeros": ("prezeros_asis", dict(MutNoStep6=T, FixNoIndexError=T)),
@@ -131,6 +143,8 @@ for n, base in F7.items():
     write(n, dict(CONFIGS[base], MutNoDamLen=T), constraint=CONSTRAINED[base])
 for n, base in NOFIX.items():
     write(n, dict(CONFIGS[base], FixLostMarker=F))
+for n, (base, o) in NOFIX13.items():
+    write(n, dict(CONFIGS[base], **o))
 for n, (base, o) in MUTANTS.items():
     write(n, dict(CONFIGS[base], **o), constraint=CONSTRAINED.get(base))
 for n, o in LIVE.items():
