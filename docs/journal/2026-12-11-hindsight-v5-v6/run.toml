@@ -1,8 +1,21 @@
 # run.sh with each lookback on its own fresh filesystem, as PLAN gives
 # (RUN_S of recording, then dumps and at most QUERY_S of queries), from the
 # binaries build.toml made (copied to the context as {BINS}) and the source
-# tarball {SRC}.
-name = "dendro-hindsight-v5-v6-set{SET}"
+# tarball {SRC}. AGENT_PORT is where the harness's agent listens (run.sh's
+# H_AGENT_PORT). With the default, 4251, a second agent with only procfs and
+# sysfs samplers (no per-cgroup or per-task series, no BPF, no PMU counters)
+# answers on 4241 for SystemsLab's recorder, whose file on the /tmp tmpfs
+# otherwise grows about 1 GB/h (recorder-memory.md). 4241 replaces the host's
+# own agent, as the first two runs did. AGENT_HEALTHY is the healthy-sampler
+# count the harness's agent must report on this host class (32 on
+# c7i.xlarge, from a run with no second agent); MIN_AVAIL_KB, the
+# MemAvailable below which recording stops early and the dumps are taken.
+# The binaries are unpacked under /var/tmp (disk) and the downloaded tarball
+# deleted, to keep about 0.4 GB off the /tmp tmpfs. memprobe.sh samples
+# memory, tmpfs files and their writers every PROBE_IV seconds into
+# probe.log, with its crit=mem, crit=rss, crit=openfd and /tmp crit=tmpfs
+# lines also on stdout.
+name = "dendro-hindsight-v5-v6-set{SET}-port{AGENT_PORT}"
 
 [params]
 PLAN = "4h:ext4 15m:xfs"
@@ -11,6 +24,10 @@ SRC = "dendro-src.tgz"
 BINS = "h-bins.tgz"
 RUN_S = "57600"
 QUERY_S = "2700"
+AGENT_PORT = "4251"
+PROBE_IV = "300"
+AGENT_HEALTHY = "32"
+MIN_AVAIL_KB = "500000"
 
 [[jobs]]
 name = "run"
@@ -37,16 +54,23 @@ export HOME=/root
 mkdir -p /tmp/job/src /tmp/job/out
 echo 1 > /tmp/job/out/status
 tar --warning=no-unknown-keyword -xzf src.tgz -C /tmp/job/src || { echo UNTAR FAILED; exit 0; }
-tar -xzf bins.tgz -C /tmp/job || { echo UNTAR BINS FAILED; exit 0; }
+mkdir -p /var/tmp/job
+tar -xzf bins.tgz -C /var/tmp/job || { echo UNTAR BINS FAILED; exit 0; }
+rm -f bins.tgz
 for i in 1 2 3 4 5 6; do command -v mkfs.xfs >/dev/null && command -v curl >/dev/null && [ -x /usr/bin/time ] && break; apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq xfsprogs curl libelf1 time >/dev/null 2>&1 || sleep 20; done
 [ -x /usr/bin/time ] || { echo NO /usr/bin/time; exit 0; }
-cat /tmp/job/bin/COMMITS | tee /tmp/job/out/commit.txt
+cat /var/tmp/job/bin/COMMITS | tee /tmp/job/out/commit.txt
 H=/tmp/job/src/docs/journal/2026-12-11-hindsight-v5-v6
-H_PLAN="{PLAN}" H_RUN_S={RUN_S} H_QUERY_S={QUERY_S} bash $H/run.sh {SET} /tmp/job/bin /tmp/job/out > /tmp/job/out/run.log 2>&1 &
+bash $H/memprobe.sh {PROBE_IV} /tmp/job/probe.stop 4241 {AGENT_PORT} > /tmp/job/out/probe.log 2>&1 &
+PROBE=$!
+tail -n +1 -f /tmp/job/out/probe.log --pid=$PROBE | grep --line-buffered -E '^RESULT crit=(mem|rss|openfd|probe0|shmrss)|^RESULT crit=tmpfs .*mnt=/tmp ' &
+H_PLAN="{PLAN}" H_RUN_S={RUN_S} H_QUERY_S={QUERY_S} H_AGENT_PORT={AGENT_PORT} H_AGENT_HEALTHY={AGENT_HEALTHY} H_MIN_AVAIL_KB={MIN_AVAIL_KB} bash $H/run.sh {SET} /var/tmp/job/bin /tmp/job/out > /tmp/job/out/run.log 2>&1 &
 RUN=$!
-tail -n +1 -f /tmp/job/out/run.log --pid=$RUN | grep --line-buffered -E '^(RESULT crit=(image|nospace|fs|host|t0|start|early_exit|space|df|live_cost|dump|dumpspace|oom|qfail|qskip|time)|[0-9]{4}-|MOUNT|AGENT|IMAGE)'
+tail -n +1 -f /tmp/job/out/run.log --pid=$RUN | grep --line-buffered -E '^(RESULT crit=(sysagent|agentcheck|abort|image|nospace|fs|host|t0|start|early_exit|space|df|live_cost|dump|dumpspace|oom|qfail|qskip|time)|[0-9]{4}-|MOUNT|AGENT|IMAGE)'
 wait $RUN
-grep -q "Z done$" /tmp/job/out/run.log && echo 0 > /tmp/job/out/status
+touch /tmp/job/probe.stop
+wait $PROBE
+grep -q "Z done$" /tmp/job/out/run.log && ! grep -q "^RESULT crit=abort" /tmp/job/out/run.log && echo 0 > /tmp/job/out/status
 cd /tmp/job/out && tar -czf /tmp/job/out-set{SET}.tgz .
 exit 0
 '''

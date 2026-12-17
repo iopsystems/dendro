@@ -6,15 +6,37 @@
 #   run.sh <set> <bin dir> <out dir>
 # Env: H_PLAN, the lookbacks and the filesystem each runs on (default
 # "4h:ext4 15m:xfs"); H_RUN_S, seconds to record (default 57600); H_QUERY_S,
-# the query phase's deadline in seconds (default 2700).
+# the query phase's deadline in seconds (default 2700); H_AGENT_PORT, the
+# port the harness's agent listens on and the hindsight processes read
+# (default 4241, the system agent's port, as the first runs did);
+# H_AGENT_HEALTHY, the healthy-sampler count the harness's agent must report
+# (unset: not checked); H_MIN_AVAIL_KB, the MemAvailable below which
+# recording stops early (default 500000). SystemsLab's job-wide recorder
+# (`rezolus record --url http://0.0.0.0:4241`) records whatever answers on
+# 4241 into a file on the /tmp tmpfs. With any other port, the host's rezolus
+# service is stopped, the harness's agent starts first, and then a second
+# rezolus-v6main answers on 4241 for the recorder with only samplers that
+# read procfs or sysfs: no BPF, no perf events, so no per-cgroup or per-task
+# series and no PMU counters taken from the harness's agent. The loadgen's
+# churn (a new cgroup per job, about 5 a second) recorded with per-cgroup
+# series, as the host's agent and the harness's export them by default, grew
+# the recorder's file, and with it shmem, by about 0.9 GB/h.
+# The harness's agent must start at full health: if its log says a sampler
+# was not started or the PMU budget was short, or its healthy count is not
+# H_AGENT_HEALTHY, the run stops before any hindsight starts
+# (crit=agentcheck ok=false). If MemAvailable falls below H_MIN_AVAIL_KB
+# while recording, recording stops (crit=abort), the dumps are still taken,
+# and the query phase is skipped, so a failing host still leaves its data.
 # Every 600 s: allocated and apparent bytes (st_blocks * 512 and st_size;
 # the file, -wal and -shm summed and each alone), each file's extents below
 # and beyond its size (eofmap, FIEMAP), live bytes (gate2bench live), and
 # each v6 process's newest space-stats line. Every 60 s: each process's I/O
 # counters, the CPU time of its dendro-writer thread and of the whole
-# process (schedstat, and utime + stime from /proc/<pid>/stat), VmRSS and
-# VmHWM. The space-stats files, with one line per rebase tried, are copied
-# out before the dumps.
+# process (schedstat, and utime + stime from /proc/<pid>/stat), VmRSS,
+# VmHWM, and VmRSS's parts RssAnon, RssFile and RssShmem (anon pages cannot
+# be reclaimed; file pages, of the buffers on the images, can). The
+# space-stats files, with one line per rebase tried, are copied out before
+# the dumps.
 # At the end: each process gets SIGTERM in turn, which makes hindsight dump
 # its buffer beside its output path and exit. With the agent, loadgen and
 # every hindsight stopped, each dump gets the query bench: Q1 (the dashboard
@@ -56,13 +78,44 @@ for pf in $PLAN; do
 done
 echo "RESULT crit=host set=$SET plan=$(echo $PLAN | tr ' ' ,) kernel=$(uname -r) host=$(hostname) cpus=$(nproc) mem_kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo) run_s=$RUN_S clk_tck=$(getconf CLK_TCK) page=$(getconf PAGESIZE)"
 
+PORT=${H_AGENT_PORT:-4241}
+RECAGENT=
 systemctl stop rezolus >/dev/null 2>&1 || true
-printf '[samplers.cpu_usage]\ntask_attribution = true\n' > /tmp/job/agent.toml
+if [ "$PORT" = 4241 ]; then
+  printf '[samplers.cpu_usage]\ntask_attribution = true\n' > /tmp/job/agent.toml
+else
+  printf '[general]\nlisten = "127.0.0.1:%s"\n\n[samplers.cpu_usage]\ntask_attribution = true\n' $PORT > /tmp/job/agent.toml
+fi
+# The harness's agent starts first and alone, so its PMU samplers get the
+# counters they would get with no other agent on the host.
 "$BIN/rezolus-v6main" /tmp/job/agent.toml > "$OUT/agent.log" 2>&1 &
 AGENT=$!
-for i in $(seq 1 120); do curl -sf http://127.0.0.1:4241/ >/dev/null && break; sleep 1; done
-curl -sf http://127.0.0.1:4241/ >/dev/null || { echo "AGENT NOT UP"; tail -20 "$OUT/agent.log"; exit 1; }
-log "agent up pid $AGENT"
+for i in $(seq 1 120); do curl -sf http://127.0.0.1:$PORT/ >/dev/null && break; sleep 1; done
+curl -sf http://127.0.0.1:$PORT/ >/dev/null || { echo "AGENT NOT UP"; tail -20 "$OUT/agent.log"; exit 1; }
+for i in $(seq 1 60); do grep -q 'samplers: [0-9]* healthy' "$OUT/agent.log" && break; sleep 1; done
+HEALTHY=$(grep -o 'samplers: [0-9]* healthy' "$OUT/agent.log" | tail -1 | awk '{print $2}')
+BAD=$(grep -cE 'not started|PMU budget' "$OUT/agent.log")
+OK=true
+[ -n "$HEALTHY" ] && [ "$BAD" = 0 ] || OK=false
+[ -n "${H_AGENT_HEALTHY:-}" ] && [ "$HEALTHY" != "$H_AGENT_HEALTHY" ] && OK=false
+echo "RESULT crit=agentcheck ok=$OK healthy=${HEALTHY:-none} want=${H_AGENT_HEALTHY:-any} pmu_or_not_started_lines=$BAD"
+[ $OK = true ] || { echo "AGENT NOT HEALTHY"; grep -E 'not started|PMU budget|healthy' "$OUT/agent.log"; kill $AGENT; exit 1; }
+log "agent up pid $AGENT port $PORT"
+if [ "$PORT" != 4241 ]; then
+  # Procfs and sysfs readers only. Every BPF sampler (cpu_usage, scheduler,
+  # syscall, blockio, network, tcp latency) and every perf-event sampler
+  # (cpu_perf, cpu_branch, cpu_dtlb, cpu_l3, cpu_frequency) stays off.
+  {
+    printf '[general]\nlisten = "0.0.0.0:4241"\n\n[defaults]\nenabled = false\n'
+    for smp in cpu_cores memory_meminfo memory_vmstat filesystem xfs_stats tcp_mib rezolus_rusage; do
+      printf '\n[samplers.%s]\nenabled = true\n' $smp
+    done
+  } > /tmp/job/rec-agent.toml
+  "$BIN/rezolus-v6main" /tmp/job/rec-agent.toml > "$OUT/rec-agent.log" 2>&1 &
+  RECAGENT=$!
+  for i in $(seq 1 120); do curl -sf http://127.0.0.1:4241/ >/dev/null && break; sleep 1; done
+  echo "RESULT crit=sysagent port=4241 pid=$RECAGENT service=$(systemctl is-active rezolus 2>&1) up=$(curl -sf -o /dev/null http://127.0.0.1:4241/ && echo true || echo false) $(grep -o 'samplers: .*' "$OUT/rec-agent.log" | tail -1 | tr ' ,' '_ ')"
+fi
 "$BIN/loadgen" $(( RUN_S + 1200 )) 5 100 5 50 > "$OUT/loadgen.log" 2>&1 &
 LOADGEN=$!
 
@@ -78,7 +131,7 @@ for v in v5a v5b v6main v6carry v6cc; do
     MNTA[$arm]=$MNT
     mkdir -p $MNT/$arm
     mkdir -p $MNT/dump-$arm
-    printf '[general]\nduration = "%s"\nbuffer_dir = "%s"\noutput = "%s"\n' $lb $MNT/$arm $MNT/dump-$arm/snap.dendro > /tmp/job/hs-$arm.toml
+    printf '[general]\nduration = "%s"\nsource = "127.0.0.1:%s"\nbuffer_dir = "%s"\noutput = "%s"\n' $lb $PORT $MNT/$arm $MNT/dump-$arm/snap.dendro > /tmp/job/hs-$arm.toml
   done
 done
 # Start order rotated by set, so no arm always starts first.
@@ -109,7 +162,7 @@ proc_sample() { # one line per arm: CPU and I/O counters
     local io; io=$(awk '{printf "%s=%s ", $1, $2}' /proc/$p/io 2>/dev/null | tr -d ':')
     # Fields after the ")" that ends comm: utime and stime are the 12th and 13th.
     local ut; ut=$(sed 's/.*) //' /proc/$p/stat 2>/dev/null | awk '{print "utime=" $12 " stime=" $13}')
-    local mem; mem=$(awk '/^VmRSS:/ {r=$2} /^VmHWM:/ {h=$2} END {print "rss_kb=" r " hwm_kb=" h}' /proc/$p/status 2>/dev/null)
+    local mem; mem=$(awk '/^VmRSS:/ {r=$2} /^VmHWM:/ {h=$2} /^RssAnon:/ {a=$2} /^RssFile:/ {f=$2} /^RssShmem:/ {m=$2} END {print "rss_kb=" r " hwm_kb=" h " anon_kb=" a " file_kb=" f " shmem_kb=" m}' /proc/$p/status 2>/dev/null)
     echo "RESULT crit=proc arm=$arm wall_ms=$t writer_threads=$wn writer_run_ns=$wr proc_run_ns=$pr $ut $mem $io"
   done
 }
@@ -144,8 +197,16 @@ size_sample() {
 }
 
 next_size=$(( T0 + 600 ))
+MIN_AVAIL=${H_MIN_AVAIL_KB:-500000}
+ABORT=
 while [ $(date +%s) -lt $(( T0 + RUN_S )) ]; do
   proc_sample
+  av=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+  if [ "$av" -lt "$MIN_AVAIL" ]; then
+    ABORT=1
+    echo "RESULT crit=abort reason=memavail at_s=$(( $(date +%s) - T0 )) avail_kb=$av min_kb=$MIN_AVAIL"
+    break
+  fi
   for arm in "${ARMS[@]}"; do
     if [ -n "${PID[$arm]}" ] && ! kill -0 ${PID[$arm]} 2>/dev/null; then
       wait ${PID[$arm]}; rc=$?
@@ -187,8 +248,8 @@ for k in $(seq 0 $(( n - 1 ))); do
   echo "RESULT crit=dump arm=$arm ok=$([ $rc = 0 ] && [ -n "$f" ] && echo true || echo false) exit=$rc ms=$(( $(now_ms) - t )) file=${f:-none}"
   tail -3 "$OUT/hs-$arm.log"
 done
-kill $LOADGEN $AGENT 2>/dev/null
-wait $LOADGEN $AGENT 2>/dev/null
+kill $LOADGEN $AGENT ${RECAGENT:-} 2>/dev/null
+wait $LOADGEN $AGENT ${RECAGENT:-} 2>/dev/null
 sync
 DUMPS=()
 for arm in "${ARMS[@]}"; do
@@ -202,6 +263,8 @@ log "query phase"
 # Query phase: nothing else runs. Each measurement is its own process, as the
 # OOM killer's first choice, under /usr/bin/time -v for its peak RSS.
 QDEADLINE=$(( $(date +%s) + ${H_QUERY_S:-2700} ))
+# After an abort, the dumps are what matters: no queries.
+[ -n "$ABORT" ] && QDEADLINE=0
 dropc() { sync; echo 3 > /proc/sys/vm/drop_caches; }
 RC=0
 timed() { # <tag> <cmd...>: prints the command's RESULT lines and one crit=time line
