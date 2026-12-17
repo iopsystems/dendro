@@ -392,7 +392,21 @@ fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
         inner: io,
         end: opened.end - record_len,
     };
-    let mut view = View::of(log::open(&cut, what)?);
+    // The capped open reads the records the first open just checked, up to
+    // the held-back commit, with the same newest index. It cannot see the
+    // length move: `Capped::len_now` stays at the cut while the file is
+    // longer. When it finds them no longer checking, a writer punched them
+    // after writing a newer index the first open did not read (§10.3), and
+    // the length checks of §4.2 that would restart it compare the cut with
+    // itself. So its `Corrupt` is a race, not damage: report `Evicted`, and
+    // the call again opens from the newer index. Damage in those records
+    // the first open would have reported.
+    let mut view = View::of(log::open(&cut, what).map_err(|e| match e {
+        Error::Corrupt { .. } => Error::Evicted {
+            what: what.to_string(),
+        },
+        e => e,
+    })?);
     view.opened_len = opened.len;
     Ok(view)
 }
@@ -2743,6 +2757,83 @@ mod tests {
             assert_eq!(read_tail(&file, view.end).unwrap(), view.last_tail);
         }
         assert_eq!(synced_rows(&db, id), vec![1]);
+    }
+
+    /// The synced view's first open finds its last commit, C2, held back
+    /// (nothing follows it yet) and opens again over the file cut at C2,
+    /// with index I1 as the newest. Before or during that capped open, the
+    /// writer appends index I2 and a commit after C2 and punches I1, which
+    /// I2 made dead. The capped open cannot see the length move, since it
+    /// reads the cut as the length: it falls back to the index written at
+    /// create, meets I1 punched as the record after it, and restarts on
+    /// I1 until its restart limit. That is a writer's race, not damage: the
+    /// read is `Evicted`, and the next one opens from I2. Every switch
+    /// point, on each length read of the synced read, gives a view or
+    /// `Evicted`.
+    ///
+    /// Before this test the capped open's `Corrupt` was returned ("the
+    /// record at offset 344 ... does not check"), at switch points 3 and 4.
+    #[test]
+    fn a_synced_open_capped_over_an_index_punched_under_it_is_evicted() {
+        use super::super::v6::fault::Faults;
+        use super::super::v6::ops::AddSource;
+        let dir = tempfile::tempdir().unwrap();
+        let w_path = dir.path().join("w.dendro");
+        let faults = Faults::none();
+        faults.set_no_extend(true);
+        let add = |id: u32| {
+            Op::<Vec<u8>>::AddSource(AddSource {
+                source_id: id,
+                uuid: format!("source-{id}"),
+                origin: None,
+                labels: BTreeMap::from([("host".into(), "h".into())]),
+                metadata: BTreeMap::new(),
+                clock_anchor_wall_ns: 1,
+                complete: false,
+                heartbeat: Some(0),
+                heartbeat_interval_ns: Some(5_000_000_000),
+            })
+        };
+        let mut w = LogWriter::create(&w_path, faults).unwrap();
+        let i1 = w.end();
+        w.write_index().unwrap();
+        let i1_end = w.end();
+        w.commit(&[add(1)]).unwrap();
+        w.commit(&[add(2)]).unwrap();
+        let c2_end = w.end() as usize;
+        w.write_index().unwrap();
+        w.commit(&[add(3)]).unwrap();
+        let end = w.end() as usize;
+        drop(w);
+        let full = std::fs::read(&w_path).unwrap();
+        let before = full[..c2_end].to_vec();
+        let mut after = full[..end].to_vec();
+        after[i1 as usize..i1_end as usize].fill(0);
+        let index = read_framed(&before[..], i1, before.len() as u64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(index.head.kind, Kind::Index as u8);
+
+        let path = dir.path().join("r.dendro");
+        let (mut evicted, mut failed) = (0, Vec::new());
+        for at in 1..=12 {
+            for when_before in [true, false] {
+                std::fs::write(&path, &before).unwrap();
+                let db = scripted(&path);
+                rewrite_on_len(&db, &path, after.clone(), at, when_before);
+                match db.read_synced(|a| a.with(|c| c.sources.len())) {
+                    Ok(_) => {}
+                    Err(Error::Evicted { .. }) => {
+                        evicted += 1;
+                        let n = db.read_synced(|a| a.with(|c| c.sources.len())).unwrap();
+                        assert_eq!(n, 2, "at {at}, {when_before}: I2 lists sources 1 and 2");
+                    }
+                    Err(e) => failed.push(format!("at {at}, {when_before}: {e}")),
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+        assert!(evicted > 0, "no switch point raced the capped open");
     }
 
     /// The synced view's first open frames a commit whose sync has not

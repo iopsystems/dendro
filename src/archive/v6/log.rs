@@ -307,10 +307,12 @@ enum Attempt {
     Changed {
         len: u64,
     },
-    /// The search verified more bytes than its budget allows. `attempt`
-    /// reports it when the file's length has not changed, and restarts
-    /// otherwise, whatever the attempt before found.
-    OverBudget(Error),
+    /// A `Corrupt` that `attempt` reports only when the file's length has
+    /// not changed, and restarts on otherwise, whatever the attempt before
+    /// found (§4.2, "Errors and the length"): the search verified more
+    /// bytes than its budget allows, or no record after the header leads
+    /// back to an index.
+    IfUnchanged(Error),
 }
 
 impl From<Error> for Attempt {
@@ -407,7 +409,7 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
                         opened.header_extra = header_extra;
                         return Ok(opened);
                     }
-                    Err(Attempt::Failed(e) | Attempt::OverBudget(e)) => return Err(e),
+                    Err(Attempt::Failed(e) | Attempt::IfUnchanged(e)) => return Err(e),
                     // A read inside the attempt's length met end of file.
                     // If the length is now different from the attempt's, a
                     // writer changed the file during the attempt: record it
@@ -652,7 +654,7 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
         self.used = self.used.saturating_add(n);
         self.counts.verified = self.counts.verified.saturating_add(n);
         if self.used > self.limit {
-            return Err(Attempt::OverBudget(corrupt(
+            return Err(Attempt::IfUnchanged(corrupt(
                 self.what,
                 format!(
                     "finding the end of the log verified more than {BUDGET_FACTOR} times the \
@@ -1037,7 +1039,8 @@ fn written_after<R: ReadAt + ?Sized>(
         }
     })();
     match checked {
-        Err(Attempt::OverBudget(_)) => Ok(false),
+        // Over the search's budget.
+        Err(Attempt::IfUnchanged(_)) => Ok(false),
         other => other,
     }
 }
@@ -1205,9 +1208,11 @@ fn all_zero<R: ReadAt + ?Sized>(r: &R, from: u64, to: u64) -> std::io::Result<Op
 /// next attempt reads a length that holds the newer index, and, unless that
 /// index is punched under it in turn, finds a different log or a different
 /// error; a file that is only appended to
-/// gives the same error again. The search budget's `Corrupt`
-/// (`Attempt::OverBudget`) is not subject to the equal-error rule: it is
-/// reported only when the length has not changed, and restarts otherwise.
+/// gives the same error again. The search budget's `Corrupt` and the
+/// `Corrupt` of a search that finds no record leading back to an index
+/// (`Attempt::IfUnchanged`) are not subject to the equal-error rule: each
+/// is reported only when the length has not changed, and restarts
+/// otherwise.
 fn attempt<R: ReadAt + ?Sized>(
     r: &R,
     what: &str,
@@ -1232,8 +1237,9 @@ fn attempt<R: ReadAt + ?Sized>(
         }
         // Not subject to the equal-error rule: a record still being
         // written can hold record-shaped bytes that exceed the budget on
-        // every attempt while it grows.
-        Err(Attempt::OverBudget(e)) => {
+        // every attempt while it grows, and a writer punching under each
+        // attempt gives "no record leads back to an index" on each.
+        Err(Attempt::IfUnchanged(e)) => {
             let now = r.len_now().map_err(|e| io_err(what, e))?;
             if now == len {
                 Err(Attempt::Failed(e))
@@ -1319,12 +1325,15 @@ fn attempt_at<R: ReadAt + ?Sized>(
                     damaged: None,
                 });
             }
-            return Err(corrupt(
+            // Not subject to the equal-error rule: a writer that punches
+            // every record below each length an attempt reads, after an
+            // index it writes past that length, gives this text on every
+            // such attempt, so two of them are equal while the length moves.
+            return Err(Attempt::IfUnchanged(corrupt(
                 what,
                 "no record after the header leads back to an index; a file a writer \
                  created always holds one",
-            )
-            .into());
+            )));
         };
         search_end = cand.end - 8;
         // Step 3. A record's index lies before it; one that names an offset
@@ -1506,17 +1515,23 @@ fn build<R: ReadAt + ?Sized>(
                         format!("record {} at offset {}: {e}", f.head.number, f.offset),
                     )
                 })?,
-            Decoded::Header(_) | Decoded::Index(_) => {
+            // §4.2 step 5: an `Index` after the newest index was written
+            // after the search read the bytes there. A writer that extends
+            // the file ahead of its log (§10.1) writes an index into the
+            // zeros below the length before it moves the length, so the
+            // search's chunk read zeros there and the forward read, which
+            // reads the file as it is now, frames the index. The length
+            // read again is unchanged, so this is not an error the length
+            // can clear: start again, and the next search finds the index.
+            // A file that does not change gives the same restart each
+            // time, and the restart limit reports it as `Corrupt`.
+            Decoded::Index(_) => return Err(restart(None)),
+            Decoded::Header(_) => {
                 return Err(corrupt(
                     what,
                     format!(
-                        "record {} after the newest index is a {}",
-                        f.head.number,
-                        if f.head.kind == Kind::Header as u8 {
-                            "header"
-                        } else {
-                            "second index"
-                        }
+                        "record {} after the newest index is a header",
+                        f.head.number
                     ),
                 )
                 .into());

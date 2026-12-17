@@ -5634,3 +5634,163 @@ fn restarts_after_two_newest_indexes_punched_under_one_open_are_changed_attempts
     );
     assert!(restarted > 0, "no triple of switch points restarted twice");
 }
+
+// §4.2 step 5: a writer that keeps zeros after its log (§10.1) writes an
+// index into them before it moves the length. An attempt whose search read
+// the zeros there, and whose forward read then frames the index, finds a
+// second index after the newest one on an unchanged length. That is the
+// file changing under the attempt, not damage: the attempt restarts, and
+// the next one opens from the new index. Two images of one length: the
+// log ending at commit C, and the same log with index I after C. Every
+// switch point opens to one image's log.
+//
+// Before this test, `build` failed the attempt with "record N after the
+// newest index is a second index", and the unchanged length let it stand.
+#[test]
+fn an_index_written_into_the_zeros_under_the_search_restarts_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, ends_at_log()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.commit(&[add_source(2)]).unwrap();
+    let c = w.end() as usize;
+    w.write_index().unwrap();
+    let i = w.end() as usize;
+    drop(w);
+    let bytes = std::fs::read(&path).unwrap();
+    let len = i + 4096;
+    let image = |end: usize| {
+        let mut image = bytes[..end].to_vec();
+        image.resize(len, 0);
+        image
+    };
+    let images = [image(c), image(i)];
+    let logs: Vec<_> = images
+        .iter()
+        .map(|i| open(&i[..], "image").unwrap())
+        .collect();
+    assert_eq!(logs[0].end, c as u64);
+    assert_eq!(logs[1].end, i as u64);
+    assert_eq!(logs[1].newest_index, c as u64);
+
+    let (mut restarted, mut failed) = (0, Vec::new());
+    for k in 1..=80 {
+        let racing = Script {
+            images: &images,
+            at: &[k],
+            calls: std::cell::Cell::new(0),
+        };
+        let (opened, counts) = log::open_counting(&racing, "racing");
+        restarted += usize::from(counts.restarts > 0);
+        match opened {
+            Ok(opened) => {
+                let log = logs
+                    .iter()
+                    .find(|l| l.end == opened.end)
+                    .unwrap_or_else(|| panic!("switch at {k}: end {}", opened.end));
+                assert_eq!(opened.catalog, log.catalog, "switch at {k}");
+            }
+            Err(e) => failed.push(format!("switch at {k}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert!(restarted > 0, "no switch point restarted the open");
+}
+
+// The restart above does not hide a second index in a file that does not
+// change: a record after index I2 that names the older index I1, so that
+// the forward read from I1 to it passes I2. Every attempt restarts the
+// same way, and the restart limit reports `Corrupt`.
+#[test]
+fn a_record_naming_an_index_before_the_newest_is_corrupt_on_an_unchanging_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, ends_at_log()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    w.write_index().unwrap();
+    let end = w.end() as usize;
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.truncate(end);
+    let recs = records(&bytes);
+    let (i1, i2) = (&recs[1], recs.last().unwrap());
+    assert_eq!(i1.head.kind, Kind::Index as u8);
+    assert_eq!(i2.head.kind, Kind::Index as u8);
+    bytes.extend(small_commit(i2.head.number + 1, i1.offset));
+    let (result, counts) = log::open_counting(&bytes[..], "static");
+    assert!(
+        matches!(result, Err(Error::Corrupt { .. })),
+        "{:?}",
+        result.map(|o| o.end)
+    );
+    assert_eq!(counts.restarts, log::RESTARTS as u64 + 1);
+}
+
+// §4.2, "Errors and the length": a writer that, under each of two
+// consecutive attempts, writes an index past the length the attempt read
+// and punches every record below that length leaves each attempt with no
+// record after the header that leads back to an index. The error text is
+// the same both times, but the length moved during each attempt, so the
+// error does not stand: like the search bound's error, it is reported only
+// on an unchanged length. The third attempt reads the file whole.
+//
+// Before this test the equal-error rule reported the second attempt's
+// `Corrupt`.
+#[test]
+fn no_record_leading_to_an_index_under_two_attempts_on_a_moving_length_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, ends_at_log()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let l1 = w.end();
+    w.write_index().unwrap();
+    w.commit(&[add_source(2)]).unwrap();
+    let l2 = w.end();
+    w.write_index().unwrap();
+    let held = w.catalog().clone();
+    drop(w);
+    let full = std::fs::read(&path).unwrap();
+    let header_end = records(&full)[0].end() as usize;
+    let punched = |len: u64| {
+        let mut image = full[..len as usize].to_vec();
+        image[header_end..].fill(0);
+        image
+    };
+    let len = full.len() as u64;
+    let r = Snapshots {
+        snaps: vec![
+            (full.clone(), len),
+            (punched(l1), l1),
+            (punched(l2), l2),
+            (full.clone(), len),
+        ],
+        at: std::cell::Cell::new(0),
+        read: std::cell::Cell::new(false),
+    };
+    let (result, counts) = log::open_counting(&r, "racing");
+    assert_eq!(result.unwrap().catalog, held);
+    assert_eq!(counts.restarts, 2);
+}
+
+// The same error stands on a file whose length does not change.
+#[test]
+fn no_record_leading_to_an_index_on_an_unchanging_file_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let mut w = LogWriter::create(&path, ends_at_log()).unwrap();
+    w.commit(&[add_source(1)]).unwrap();
+    let end = w.end() as usize;
+    drop(w);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.truncate(end);
+    let header_end = records(&bytes)[0].end() as usize;
+    bytes[header_end..].fill(0);
+    let (result, counts) = log::open_counting(&bytes[..], "static");
+    let e = result.map(|o| o.end).unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("no record after the header leads back"),
+        "{e}"
+    );
+    assert_eq!(counts.restarts, 0);
+}
