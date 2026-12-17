@@ -92,7 +92,7 @@ the head region. A region with no live record is reused for the next
 head region, the lowest-numbered free region first. A mostly dead region
 is cleaned as in A, into cold regions. This is close to a ring-mode
 design drafted for hindsight buffers on 2026-12-11 (reviewed three times,
-not merged, so not public), plus cleaning. That draft divides the file
+not merged), plus cleaning. That draft divides the file
 into fixed slots, each opened by a slot header with a sequence number,
 and reuses the oldest slot once it is dead. It keeps live rows where they
 are: a slot holding a live row is not reused, and when its size cap
@@ -408,13 +408,13 @@ highest one in use stays allocated: the file cannot shrink from the
 middle. It passes its linear criterion: its file ends at 1.54 to 1.59
 times its live bytes, against C's apparent 22 times.
 
-**C: condition 2 holds as measured, so C also fails a gate.** For the
-24-hour recording, C uploads 22.2 GB (the chunks, 21.4 GB, plus a dense
-copy at close, estimated as the live bytes, 0.80 GB; no `snapshot_into`
-was run), 27.7 times the dense copy, against the threshold of 20. The
-committed text says C stays the baseline unless this holds; it holds.
-Condition 1 holds neither way: with the carry, 170.1 MB is 0.90 times
-v5's 188.3 MB.
+**C fails its upload gate (condition 2) as measured.** For the 24-hour
+recording, C uploads 22.2 GB (the chunks, 21.4 GB, plus a dense copy at
+close, estimated as the live bytes, 0.80 GB; no `snapshot_into` was run),
+27.7 times the dense copy, against the threshold of 20. The committed text
+says C stays the baseline unless this holds; it holds. C passes the 4-hour
+gate (condition 1) either way: with the carry, 170.1 MB is 0.90 times v5's
+188.3 MB.
 
 **With the carry off, C passes both conditions:** it uploads about
 13.9 GB, 17.0 times the dense copy, and allocates 186.4 MB at 4 hours,
@@ -561,13 +561,13 @@ it, B is version 7, with a copy-forward as v6 had (§14).
    now and taking A later as a live layout (item 4, and "Could A or B
    come later").
 2. **Before the freeze, decide the carry for a linear recording that
-   ships.** As measured, C's own condition 2 holds: 27.7 times the dense
-   copy uploaded, against 20. With the carry off it is 17.0 times, at
-   2.9% more allocated, with no rebase. That is a writer policy, not a
-   format change, so it need not block the freeze, but the shipping
-   entry's byte estimates (about 12 GB at 24 hours, by extrapolation
-   from I2) assumed a recording that appends about what this one appends
-   with the carry off. Check it on a real `rezolus record` run before
+   ships.** As measured, C fails its own upload gate (condition 2): 27.7
+   times the dense copy uploaded, against 20. With the carry off it is
+   17.0 times, at 2.9% more allocated, with no rebase. That is a writer
+   policy, not a format change, so it need not block the freeze, but the
+   shipping entry's byte estimates (about 12 GB at 24 hours, by
+   extrapolation from I2) assumed a recording that appends about what
+   this one appends with the carry off. Check it on a real `rezolus record` run before
    deciding.
 3. **Before the freeze, add the header-field rule to §14.6**, so that B
    can come as 6.x if it is ever wanted.
