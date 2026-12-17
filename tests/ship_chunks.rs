@@ -321,8 +321,10 @@ fn concatenate(bucket: &Bucket, prefix: &str) -> Vec<u8> {
 }
 
 /// What a reader of a downloaded copy finds: the copy opens from a file and
-/// from memory, verifies sound at both depths, and holds the rows of each
-/// stream as `1..=n`. Returns `n` per stream.
+/// from memory, verifies sound at both depths, and counts `n` rows in each
+/// stream: its sealed row count plus its live rows, whose timestamps run on
+/// from the sealed count to `n`. It does not read the sealed segments'
+/// contents. Returns `n` per stream.
 fn check_copy(bytes: &[u8], scratch: &Path) -> BTreeMap<String, i64> {
     let path = scratch.join("copy.dendro");
     fs::write(&path, bytes).unwrap();

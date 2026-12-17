@@ -165,14 +165,19 @@ local file's header), and recovers:
 It then checks that the local file continues the shipped prefix. It
 cannot simply compare the last record's tail with the local file at
 `shipped - 16`: under the punch floor (W1 below) the writer may have
-punched the record just below `shipped` once it died, and if that record
+punched the record just below `shipped` after the uploader died, and if that record
 ends on a block boundary its tail is zeros locally, so the comparison
 fails although nothing is wrong. Instead the uploader frames the record
 at `shipped` in the local file and requires its `number` to be
 `last_number + 1`. A writer that reopens the file after a kill truncates
-only after the end of its log (§2.4), and every shipped record was whole
-and synced, so the shipped prefix stays a prefix of the file and the next
-record follows it. Where the local bytes below `shipped` are not zeros,
+only after the end of its log (§2.4), and every shipped record other than
+a trailing sync marker was whole and synced, so the shipped prefix stays a
+prefix of the file and the next record follows it. A trailing marker is
+shipped before its own sync (above), so after a power loss the bucket can
+hold a marker the local file lost. The check still holds: the writer
+writes the same marker again (`write_marker` in
+`src/archive/v6/writer.rs` takes the same next number and newest index),
+and §2.4's lost-marker case numbers the next record on. Where the local bytes below `shipped` are not zeros,
 the uploader may also compare the tail, as §12.1's 12-byte tail check
 plus the `end_sync` word. A mismatch, or a record at `shipped` that does
 not frame while nonzero bytes follow (a stall), stops the uploader.
@@ -253,6 +258,16 @@ offset:
   uploader catches up: during an S3 outage, for the whole outage. So only
   whole blocks below the floor count toward §4.3's `punchable_bytes`
   trigger. Bytes above it are dead but not yet punchable.
+- **The post-retention trigger.** `reclaim_if_fragmented`
+  (`src/writer.rs`) runs after every retention pass and asks for an `Index`
+  once `punchable_bytes` reaches `PUNCH_RUN` (1 MiB). With a floor and
+  1 MiB of dead blocks above it, each retention pass during an outage
+  would append an `Index` that punches nothing. This is per pass, not per
+  commit, and matters only where retention runs on a shipped recording,
+  but the same rule applies: only whole blocks below the floor count. The
+  simplest form keeps one count for both triggers. Whether §10.7's
+  reported `punchable_bytes` also excludes the blocks above the floor, or
+  the triggers get a count of their own, is left to the implementation.
 - **Not a refusal.** A held-back punch must not count as a refused punch.
   A refused punch sets `can_punch` false and counts `punches_refused`,
   which turns off §4.3's trigger and turns on §10.6's "punching is
@@ -268,6 +283,13 @@ offset:
 
 With W1 in place, the uploader's stall stays as its defence against damage
 and against a writer without the floor.
+
+**Prior art.** Litestream copies SQLite's WAL to a replica, such as S3,
+and solves the same problem. It holds a long-running read transaction so
+that no other process can checkpoint and restart the WAL over pages it
+has not copied, and it runs the checkpoints itself once it has copied
+them (litestream.io, "How it works"). The punch floor is the same idea,
+with the uploader's shipped offset in place of the read transaction.
 
 **Rejected: no punching while shipping.** The writer would punch nothing
 until close. This is simpler: no floor to pass, and §4.3's punchable
