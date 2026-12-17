@@ -55,8 +55,8 @@ hindsight process reads, kept `task_attribution = true` on 4251.
 
 | at | Shmem | MemAvailable | AnonPages | hindsight VmRSS, 10 summed |
 | --- | --- | --- | --- | --- |
-| 300 s | 440 MB | 4.40 GB | 1.78 GB | 1.34 GB |
-| 3300 s | 486 MB | 3.50 GB | 2.57 GB | 2.08 GB |
+| 300 s | 440 MB | 4.40 GB | 1.78 | 1.34 |
+| 3300 s | 486 MB | 3.50 GB | 2.57 | 2.08 |
 
 Shmem grew about 55 MB/h, against about 1.0 GB/h in the control. The
 uploaded recording is 50,274,304 B for 3393 s. MemAvailable still fell
@@ -71,8 +71,8 @@ demand 6/cpu`, `sampler cpu_dtlb: not started — PMU budget exhausted` and
 comparable with the other runs'.
 
 **Round 2: the harness's agent first and checked, the recorder's agent on
-procfs only.** Run 01a2817a-b7fe-71c9-3a53-22c30bc1b619 (source e01711f,
-3360 s of recording, status 0, all ten dumps written) changes the harness
+procfs only.** Run 01a2817a-b7fe-71c9-3a53-22c30bc1b619 (the harness as
+committed with this note, 3360 s of recording, status 0, all ten dumps written) changes the harness
 so that:
 
 - the harness's agent starts first and alone, and run.sh stops before any
@@ -104,15 +104,16 @@ Memory in round 2, from SystemsLab's `memory_available` and
 `memory_shmem` (1 s samples; the mean over the minute centred on each time,
 t0 = 1797468684) and run.sh's `crit=proc` lines (sums over the ten
 processes of the sample round that starts at each time; one round reads the
-ten processes within about a second):
+ten processes within about a second). The RSS columns are
+/proc's kB divided by 10⁶, so 1 unit is 1.024 GB:
 
-| at | MemAvailable | Shmem | hindsight RssAnon, 10 summed | hindsight RssFile, 10 summed |
+| at | MemAvailable | Shmem | hindsight RssAnon, 10 summed (10⁶ kB) | hindsight RssFile, 10 summed (10⁶ kB) |
 | --- | --- | --- | --- | --- |
-| 300 s | 5.49 GB | 21 MB | 1.110 GB | 0.244 GB |
-| 1200 s | 5.06 GB | 22 MB | 1.509 GB | 0.244 GB |
-| 1800 s | 4.97 GB | 23 MB | 1.575 GB | 0.244 GB |
-| 3000 s | 4.53 GB | 25 MB | 1.961 GB | 0.244 GB |
-| 3300 s | 4.61 GB | 25 MB | 1.940 GB | 0.244 GB |
+| 300 s | 5.49 GB | 21 MB | 1.110 | 0.244 |
+| 1200 s | 5.06 GB | 22 MB | 1.509 | 0.244 |
+| 1800 s | 4.97 GB | 23 MB | 1.575 | 0.244 |
+| 3000 s | 4.53 GB | 25 MB | 1.961 | 0.244 |
+| 3300 s | 4.61 GB | 25 MB | 1.940 | 0.244 |
 
 - MemAvailable starts about 1.1 GB higher than in fix v2 (5.49 against
   4.40 GB at 300 s). Shmem accounts for 0.42 GB of that (440 MB in fix v2,
