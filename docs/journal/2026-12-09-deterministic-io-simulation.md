@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-09
-updated: 2026-12-09
+updated: 2026-12-17
 ---
 
 # A deterministic simulation of the v6 log's file I/O
@@ -134,10 +134,13 @@ built on, acknowledged or not. After every step, crash and reopen it checks:
 2. after a power loss or a kill, the recovered state descends from every
    acknowledged commit;
 3. it also descends from every state a synced view returned;
-4. after a close with no fault, the file's length is the log's end;
+4. after a close with no fault, every byte after the log's end reads as
+   zero (before 2026-12-17: the file's length is the log's end);
 5. `verify` passes on every image a writer left and on every crash image
    after reopen;
-6. no task panics and the run ends within its step budget.
+6. no task panics and the run ends within its step budget;
+7. (from 2026-12-17) no file's length decreases while a writer handle
+   that finished its open has it open (FORMAT-v6.md §10.1).
 
 `Config::strict` (on by default) also fails a run on any `Corrupt`, since
 the simulation damages no byte. `strict_stale` fails a plain read that
@@ -457,6 +460,12 @@ profile, adversarial, in-order, seeds 0..10000, 9944 passing runs: 1817
 returns in 1229 runs; reads after a return: 9358 current, 12 stale (among
 them seeds 114 and 2404, not traced), 135 `Evicted`, 0 `Corrupt`, 179 I/O
 errors. No reader was given a state outside the tree after a return.
+
+Status, 2026-12-17: a writing handle no longer takes the length down after
+its open (FORMAT-v6.md §10.1), and invariant 7 fails a run in which it
+does. Seeds 114 and 2404 have no return at fd6b25f. The sweeps with the
+change, and the trace of the returns left to a writer's open, are in
+`2026-12-17-the-length-never-decreases.md`.
 
 ## Mutation checks
 

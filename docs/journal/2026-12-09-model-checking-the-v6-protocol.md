@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-09
-updated: 2026-12-14
+updated: 2026-12-17
 ---
 
 # Model checking the v6 writer and reader protocol
@@ -673,6 +673,13 @@ that gives a reader the same information (a length that never repeats
 while readers may hold an older one, or a second value read with it) would
 pass the same checks; I have not designed one. The `f4_<base>` configs are
 the config `<base>` without the oracle.
+
+Status, 2026-12-17: (c) and (e) are closed by the rule that a writing
+handle never takes the length down after its open (FORMAT-v6.md §10.1;
+the model's `KeepLen`); (d) holds, since it passes through the next
+writer's open, which still truncates. Runs and the options for (d) are in
+`2026-12-17-the-length-never-decreases.md`; the runs of this finding with
+the truncates of a living handle are the `mut_nokeeplen_*` configs.
 
 ### 5. A power loss keeps the commit after a sync marker and loses the marker (both designs)
 

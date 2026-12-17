@@ -78,8 +78,10 @@ journal entry has state counts and historical run times.
 | `mut_noclosezero` | the close regression with zeroing skipped after the fallback | `ClosedHasZeroTail` |
 | `prezeros_shape7`, `zeros_shape7` | MaxId = 9 (zeros: N = 13), one reader that only opens, the fixes for findings 1, 2 and 4; the state constraint `Shape7` fixes the records' kinds and lengths to finding 7's log | pass |
 | `f7_<base>` | the config `<base>` with `MutNoDamLen`: a restart on a record that does not check names it without reading the length again | `NoCorrupt` (finding 7) |
-| `f4_<base>` | the config `<base>` (named after the prefix) without `FixLenRepeat` | finding 4 |
-| `f4_zeros_faults_views` | `f4_zeros_faults` checking only `TypeOK` and `ViewsSound` | `ViewsSound` (finding 4 (c)) |
+| `f4_<base>` | the config `<base>` (named after the prefix) without `FixLenRepeat` | finding 4 (a) for `prezeros`, (d) for `zeros_reopen`; none found for the others with `KeepLen` |
+| `f4_zeros_faults_views` | `f4_zeros_faults` checking only `TypeOK` and `ViewsSound` | none found (finding 4 (c) closed by `KeepLen`; see `expected.txt`) |
+| `mut_nokeeplen_<base>` | the config `f4_<base>` with `KeepLen` off: the writer truncates within its life, the model of the finding-4 runs | finding 4 (c), (d), (e) as before |
+| `f4_zeros_reopen_openkeeplen` | `f4_zeros_reopen` with `OpenKeepLen`: the writer's open keeps the length too | see `expected.txt` |
 | `prezeros_live`, `zeros_live` | `OpsEnd` and `CloseEnds` under `FairSpec`, N = 8, MaxId = 4 | pass |
 | `prezeros_live_nofair` | `prezeros_live` under `Spec`, checking only `OpsEnd` without fairness (either temporal property can fail; checking one makes the reported name stable) | `OpsEnd`: shows `run.sh` reports a liveness violation |
 | `mut_nostep6_*` | step 6 never restarts | `ViewsSound` |
@@ -160,6 +162,15 @@ span from a commit's, so the model reads it from the record table
 (`MarkerSized`): the record the writer wrote in that cell, numbered one past
 the commit before it, is a marker.
 
+`KeepLen` (finding 4 (c) and (e)) is in the code and on in every config
+`tools/gen.py` writes except `mut_nokeeplen_*`: a writing handle that keeps
+zeros ahead of its log never takes the length down after its open
+(FORMAT-v6.md §10.1). With it off the model is the one every result in this
+directory older than 2026-12-17 was found on; with it on, only the configs
+`expected.txt` names under 2026-12-17 were rerun. `OpenKeepLen` (finding 4
+(d)) is in neither branch: an option for the open, on only in
+`f4_zeros_reopen_openkeeplen`.
+
 Earlier unviewed runs of the reader, crash, reopen and close configs were
 stopped with millions of states still queued; the journal entry gives
 their depths and state counts. Those zeros runs used the model of the
@@ -197,22 +208,29 @@ One writer handle at a time, with these steps, each its own TLC action so
 readers interleave between them:
 
 - start an append (a commit that adds an item, 1 or 3 cells; a commit that
-  kills an item; an Index; `Closed`), after truncating a torn tail if the
-  last append failed (`truncate_tail`);
+  kills an item; an Index; `Closed`), after cleaning a torn tail if the
+  last append failed (`clean_tail`): truncating it, or, with `KeepLen` in
+  the zeros design, zeroing it at the same length (§10.1: the length never
+  decreases within a handle's life);
 - write the record one cell at a time (a reader sees any prefix, §2.4);
 - zeros only: `extend_past`, the zeros to the next multiple of `Chunk`
   plus the handle's offset, or one cell past the largest length the handle
   has had (`max_len`); for an Index, `punch_held` is set when its bytes are
   written and cleared when the length moves past `max_len` (§10.1);
 - sync: it returns, or (SyncFail) it fails and the writer truncates the
-  record and syncs, either of which may fail (TruncFail); `truncate_tail`
-  first records the file's length in `max_len`, unless its stat fails;
+  record (with `KeepLen`, zeros it) and syncs, either of which may fail
+  (TruncFail; with `KeepLen`, TruncFail or ExtendFail, `ZeroFail`);
+  `clean_tail` first records the file's length in `max_len`, unless its
+  stat fails;
 - a sync marker, allocated and then written with no sync (§2.4);
 - punch one dead record (§10.2: before the newest durable Index, not in its
   `LiveRecords`), keeping or not its first and last cell (the partial
   blocks at a run's ends, §10.3); zeros: not while `punch_held`;
 - close: Index unless the log ends with one, then `Closed` (or reuse a
-  `Closed` record found at writer open). When the file is longer, truncate
+  `Closed` record found at writer open). With `KeepLen`, when the file is
+  longer, zero the bytes past the log and commit-sync, then punch them;
+  the length stays (a failed zero write or sync fails close). Without it,
+  when the file is longer, truncate
   and commit-sync; on failure in the zeros design, punch whole blocks past
   the log and retry the truncate and commit sync. If the punch cannot run
   or fails, or the retry fails, zero the allocated tail and commit-sync.
@@ -225,7 +243,8 @@ readers interleave between them:
   new or its old value, independently, and the length is the new or the
   synced one; every process stops, readers included;
 - reopen (§8.1): §4.2 on the frozen file, truncate to the end of the log
-  if the file is longer, sync, rebuild the record table; zeros: `punch_held`
+  if the file is longer (with `OpenKeepLen`, an option no branch has, keep
+  the length and zero the bytes past the log instead), sync, rebuild the record table; zeros: `punch_held`
   unless the truncate moved the length, and if there is something to
   punch, move the length first.
 
