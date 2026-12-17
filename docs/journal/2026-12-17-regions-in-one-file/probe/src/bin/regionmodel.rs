@@ -1,0 +1,677 @@
+//! Option B of the segments-versus-rebase entry, fixed regions inside one
+//! file, with each free region punched while it waits for reuse. A copy of
+//! that entry's `segmodel.rs` with these changes, and no others:
+//!
+//! - every region starts with a 4,096-byte header, counted in its bytes;
+//! - every head region starts with a full `Index` (and gets one every
+//!   16 MiB inside it, §4.3's cadence, which a region of 16 MiB or less
+//!   never reaches); cold regions start with none;
+//! - a freed region holds no allocated bytes (it is punched), and the
+//!   file never shrinks: `alloc` is the regions in use, `apparent` is the
+//!   highest region ever used, whole;
+//! - a copy record is at most 4 MiB or half a region, whichever is less.
+//!
+//! What follows is `segmodel.rs`'s own description.
+//!
+//! A byte-level model of a segmented v6 log (options A and B of the
+//! segments-versus-rebase entry), driven by the same workload as
+//! `replay_carry` in the hindsight-carry entry's probe.
+//!
+//! Nothing here runs dendro's writer. The recording gives the workload's
+//! shape (streams, rows per second, bytes per row, segment sizes), derived
+//! exactly as `replay_carry` derives it. The model then appends records:
+//! one tick commit of every row due at the tick, a seal commit of the
+//! segments due, a drop commit when retention drops segments, a 64-byte
+//! sync marker after each commit, and an `Index` whenever 16 MiB has been
+//! appended since the last one. Record sizes follow FORMAT-v6 §2.2 and §3.2;
+//! the `Index` size is fitted to the replay's measured indexes.
+//!
+//! Records go into log segments of `S` bytes (a file in A, a region in B).
+//! A record is live while it holds a live row, a live segment blob, or is
+//! the newest `Index`, and until an `Index` follows it (its state
+//! operations). A log segment with no live record is freed. While the log
+//! segments in use total more than `F` times the live bytes, the closed log
+//! segment with the fewest live bytes (oldest on a tie), if at most half
+//! live, is cleaned: its live rows are restated as `CarryRows` in the head,
+//! its live blobs are copied in `last_ts` order into "cold" log segments in
+//! records of at most 4 MiB, and it is freed. `F` of `inf` never cleans.
+//!
+//! Usage: regionmodel <recording> <ticks> <tick_target> <window> <S MiB> <F|inf> [sample=60] [from=ticks/2]
+//!
+//! Means and per-hour figures cover the ticks after `from`.
+//!
+//! Prints one `RESULT` line of `key value` pairs.
+use dendro::archive::{Archive, SourceMeta};
+use std::collections::{BTreeMap, VecDeque};
+
+const SEC: i64 = 1_000_000_000;
+const SEAL_EVERY: i64 = 300;
+const OCCUPANT_LAG: i64 = 300;
+const MIB: u64 = 1 << 20;
+const INDEX_EVERY: u64 = 16 * MIB;
+const COPY_BATCH: u64 = 4 * MIB;
+const MARKER: u64 = 64;
+/// A region header: one block of its own (the ring draft's slot header).
+const HEADER: u64 = 4096;
+/// An `Index`: a fixed part (the source's metadata dominates it) and one
+/// `Segments` entry per live segment. Fitted to the replay's indexes:
+/// 745,814 bytes mean at about 380 segments, 1,066,760 at about 5,376.
+const INDEX_BASE: u64 = 721_500;
+const INDEX_PER_SEG: u64 = 64;
+
+fn pad8(n: u64) -> u64 {
+    (n + 7) & !7
+}
+
+/// FORMAT-v6 §2.2: head 40, meta, meta_crc 4, pad, body, pad, tail 16.
+fn record(meta: u64, body: u64) -> u64 {
+    pad8(40 + meta + 4) + pad8(body) + 16
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Tick,
+    Seal,
+    Drop,
+    Marker,
+    Index,
+    CarryRows,
+    CopyBlobs,
+}
+
+struct Rec {
+    seg: usize,
+    bytes: u64,
+    /// Live rows and blobs in it.
+    pieces: u32,
+    covered: bool,
+    live: bool,
+}
+
+struct LogSeg {
+    cold: bool,
+    written: u64,
+    closed: bool,
+    freed: bool,
+    live: u64,
+    recs: Vec<usize>,
+    born: i64,
+    region: usize,
+}
+
+struct Row {
+    rec: usize,
+    bytes: u64,
+    copies: u32,
+}
+
+struct Blob {
+    rec: usize,
+    bytes: u64,
+    last_ts: i64,
+    copies: u32,
+}
+
+struct Model {
+    s: u64,
+    copy_batch: u64,
+    f: f64,
+    recs: Vec<Rec>,
+    segs: Vec<LogSeg>,
+    hot: usize,
+    cold: Option<usize>,
+    uncovered: Vec<usize>,
+    newest_index: Option<usize>,
+    since_index: u64,
+    live_total: u64,
+    in_use: u64,
+    regions_free: std::collections::BTreeSet<usize>,
+    regions_hwm: usize,
+    regions_used: std::collections::BTreeSet<usize>,
+    rows: Vec<VecDeque<Row>>,
+    blobs: Vec<VecDeque<Blob>>,
+    t: i64,
+    measuring: bool,
+    appended: BTreeMap<&'static str, u64>,
+    // Rewrite counts.
+    row_bytes_born: u64,
+    row_bytes_carried: u64,
+    max_row_copies: u32,
+    blob_bytes_born: u64,
+    blob_bytes_copied: u64,
+    max_blob_copies: u32,
+    cleans: u64,
+    closed_hot: u64,
+    closed_cold: u64,
+    closed_hot_bytes: u64,
+    closed_cold_bytes: u64,
+    hot_bytes_measured: u64,
+}
+
+impl Model {
+    fn new(s: u64, f: f64, streams: usize) -> Model {
+        let mut m = Model {
+            s,
+            copy_batch: COPY_BATCH.min((s - HEADER) / 2),
+            f,
+            recs: vec![],
+            segs: vec![],
+            hot: 0,
+            cold: None,
+            uncovered: vec![],
+            newest_index: None,
+            since_index: 0,
+            live_total: 0,
+            in_use: 0,
+            regions_free: Default::default(),
+            regions_hwm: 0,
+            regions_used: Default::default(),
+            rows: (0..streams).map(|_| VecDeque::new()).collect(),
+            blobs: (0..streams).map(|_| VecDeque::new()).collect(),
+            t: 0,
+            measuring: false,
+            appended: BTreeMap::new(),
+            row_bytes_born: 0,
+            row_bytes_carried: 0,
+            max_row_copies: 0,
+            blob_bytes_born: 0,
+            blob_bytes_copied: 0,
+            max_blob_copies: 0,
+            cleans: 0,
+            closed_hot: 0,
+            closed_cold: 0,
+            closed_hot_bytes: 0,
+            closed_cold_bytes: 0,
+            hot_bytes_measured: 0,
+        };
+        m.hot = m.new_seg(false);
+        m
+    }
+
+    fn new_seg(&mut self, cold: bool) -> usize {
+        let region = match self.regions_free.iter().next().copied() {
+            Some(r) => {
+                self.regions_free.remove(&r);
+                r
+            }
+            None => {
+                self.regions_hwm += 1;
+                self.regions_hwm - 1
+            }
+        };
+        self.regions_used.insert(region);
+        self.in_use += HEADER;
+        self.segs.push(LogSeg {
+            cold,
+            written: HEADER,
+            closed: false,
+            freed: false,
+            live: 0,
+            recs: vec![],
+            born: self.t,
+            region,
+        });
+        self.segs.len() - 1
+    }
+
+    fn close_seg(&mut self, i: usize) {
+        let s = &mut self.segs[i];
+        s.closed = true;
+        if self.measuring {
+            if s.cold {
+                self.closed_cold += 1;
+                self.closed_cold_bytes += s.written;
+            } else {
+                self.closed_hot += 1;
+                self.closed_hot_bytes += s.written;
+            }
+        }
+        if s.live == 0 {
+            self.free_seg(i);
+        }
+    }
+
+    fn free_seg(&mut self, i: usize) {
+        let s = &mut self.segs[i];
+        if s.freed {
+            return;
+        }
+        assert!(s.live == 0);
+        s.freed = true;
+        self.in_use -= s.written;
+        self.regions_used.remove(&s.region);
+        self.regions_free.insert(s.region);
+    }
+
+    /// The file's length: every region up to the highest ever used, whole.
+    /// It never shrinks.
+    fn b_size(&self) -> u64 {
+        self.regions_hwm as u64 * self.s
+    }
+
+    fn append(&mut self, kind: Kind, bytes: u64, pieces: u32) -> usize {
+        let cold = kind == Kind::CopyBlobs;
+        let target = if cold {
+            match self.cold {
+                Some(c) if self.segs[c].written + bytes <= self.s => c,
+                other => {
+                    if let Some(c) = other {
+                        self.close_seg(c);
+                    }
+                    let c = self.new_seg(true);
+                    self.cold = Some(c);
+                    c
+                }
+            }
+        } else {
+            if self.segs[self.hot].written > HEADER && self.segs[self.hot].written + bytes > self.s {
+                let h = self.hot;
+                self.close_seg(h);
+                self.hot = self.new_seg(false);
+                // A head region starts with a full Index.
+                self.write_index();
+            }
+            self.hot
+        };
+        let id = self.recs.len();
+        self.recs.push(Rec { seg: target, bytes, pieces, covered: false, live: true });
+        let s = &mut self.segs[target];
+        s.written += bytes;
+        assert!(s.written <= self.s, "a record of {bytes} bytes overflows a region");
+        s.live += bytes;
+        s.recs.push(id);
+        self.in_use += bytes;
+        self.live_total += bytes;
+        self.uncovered.push(id);
+        if kind != Kind::Index {
+            self.since_index += bytes;
+        }
+        if self.measuring {
+            let k = match kind {
+                Kind::Tick | Kind::Seal | Kind::Drop | Kind::Marker => "commits",
+                Kind::Index => "index",
+                Kind::CarryRows => "carry",
+                Kind::CopyBlobs => "copy",
+            };
+            *self.appended.entry(k).or_default() += bytes;
+            if !cold {
+                self.hot_bytes_measured += bytes;
+            }
+        }
+        id
+    }
+
+    fn check_dead(&mut self, id: usize) {
+        let r = &self.recs[id];
+        if !r.live || r.pieces > 0 || !r.covered || self.newest_index == Some(id) {
+            return;
+        }
+        let (seg, bytes) = (r.seg, r.bytes);
+        self.recs[id].live = false;
+        self.live_total -= bytes;
+        let s = &mut self.segs[seg];
+        s.live -= bytes;
+        if s.live == 0 && s.closed {
+            self.free_seg(seg);
+        }
+    }
+
+    fn drop_piece(&mut self, id: usize) {
+        self.recs[id].pieces -= 1;
+        self.check_dead(id);
+    }
+
+    fn live_segs(&self) -> u64 {
+        self.blobs.iter().map(|b| b.len() as u64).sum()
+    }
+
+    fn write_index(&mut self) {
+        let bytes = INDEX_BASE + INDEX_PER_SEG * self.live_segs();
+        let id = self.append(Kind::Index, bytes, 0);
+        let old = self.newest_index.replace(id);
+        self.since_index = 0;
+        let unc = std::mem::take(&mut self.uncovered);
+        for r in unc {
+            if r == id {
+                continue;
+            }
+            self.recs[r].covered = true;
+            self.check_dead(r);
+        }
+        self.uncovered.push(id);
+        self.recs[id].covered = true;
+        if let Some(o) = old {
+            self.check_dead(o);
+        }
+    }
+
+    fn commit(&mut self, kind: Kind, bytes: u64, pieces: u32) -> usize {
+        let id = self.append(kind, bytes, pieces);
+        self.append(Kind::Marker, MARKER, 0);
+        id
+    }
+
+    fn after_commit(&mut self) {
+        if self.since_index >= INDEX_EVERY {
+            self.write_index();
+        }
+        self.clean();
+    }
+
+    fn clean(&mut self) {
+        if !self.f.is_finite() {
+            return;
+        }
+        while self.in_use as f64 > self.f * self.live_total as f64 {
+            let victim = self
+                .segs
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.closed && !s.freed && s.live * 2 <= s.written)
+                .min_by_key(|(i, s)| (s.live, *i))
+                .map(|(i, _)| i);
+            let Some(v) = victim else { break };
+            self.clean_one(v);
+        }
+    }
+
+    fn clean_one(&mut self, v: usize) {
+        self.cleans += 1;
+        let recs: Vec<usize> = self.segs[v].recs.clone();
+        let in_victim = |m: &Model, id: usize| m.recs[id].seg == v;
+        // Its state operations and its newest Index must be covered by a
+        // newer Index outside it first.
+        if recs.iter().any(|&r| !self.recs[r].covered || self.newest_index == Some(r)) {
+            self.write_index();
+        }
+        // Live rows: one CarryRows commit, an operation per stream.
+        let (mut meta, mut body, mut n) = (8u64, 0u64, 0u32);
+        let mut moved_rows = vec![];
+        for (si, q) in self.rows.iter().enumerate() {
+            let mut any = false;
+            for (k, row) in q.iter().enumerate() {
+                if in_victim(self, row.rec) {
+                    if !any {
+                        meta += 25 + 5;
+                        any = true;
+                    }
+                    meta += 32;
+                    body += row.bytes;
+                    n += 1;
+                    moved_rows.push((si, k));
+                }
+            }
+        }
+        if n > 0 {
+            let id = self.commit(Kind::CarryRows, record(meta, body), n);
+            for (si, k) in moved_rows {
+                let row = &mut self.rows[si][k];
+                let old = row.rec;
+                row.rec = id;
+                row.copies += 1;
+                let c = row.copies;
+                let b = row.bytes;
+                self.max_row_copies = self.max_row_copies.max(c);
+                if self.measuring {
+                    self.row_bytes_carried += b;
+                }
+                self.drop_piece(old);
+            }
+        }
+        // Live blobs: into cold segments, in last_ts order, 4 MiB records.
+        let mut moved: Vec<(i64, usize, usize)> = vec![];
+        for (si, q) in self.blobs.iter().enumerate() {
+            for (k, b) in q.iter().enumerate() {
+                if in_victim(self, b.rec) {
+                    moved.push((b.last_ts, si, k));
+                }
+            }
+        }
+        moved.sort();
+        let mut i = 0;
+        while i < moved.len() {
+            let (mut meta, mut body, mut j) = (8u64, 0u64, i);
+            while j < moved.len() {
+                let (_, si, k) = moved[j];
+                let b = self.blobs[si][k].bytes;
+                if j > i && body + b > self.copy_batch {
+                    break;
+                }
+                meta += 70;
+                body += b;
+                j += 1;
+            }
+            let id = self.commit(Kind::CopyBlobs, record(meta, body), (j - i) as u32);
+            for &(_, si, k) in &moved[i..j] {
+                let bl = &mut self.blobs[si][k];
+                let old = bl.rec;
+                bl.rec = id;
+                bl.copies += 1;
+                let (c, b) = (bl.copies, bl.bytes);
+                self.max_blob_copies = self.max_blob_copies.max(c);
+                if self.measuring {
+                    self.blob_bytes_copied += b;
+                }
+                self.drop_piece(old);
+            }
+            i = j;
+        }
+        // A commit recording the relocation is durable before the free;
+        // the Index the next commits bring covers it.
+        let s = &self.segs[v];
+        assert!(s.live == 0 || s.freed, "victim still live: {}", s.live);
+        self.free_seg(v);
+    }
+}
+
+struct Info {
+    name: String,
+    rate: f64,
+    row: u64,
+    first_seal: i64,
+    seg: u64,
+    occupants: bool,
+}
+
+fn arg<T: std::str::FromStr>(n: usize) -> Option<T> {
+    std::env::args().nth(n).map(|s| s.parse().ok().expect("argument"))
+}
+
+fn main() {
+    let src: String = arg(1).expect("recording");
+    let ticks: i64 = arg(2).expect("ticks");
+    let tick_target: f64 = arg(3).expect("tick_target");
+    let window: i64 = arg(4).expect("window");
+    let s_mib: u64 = arg(5).expect("S MiB");
+    let f_arg: String = arg(6).expect("F");
+    let f: f64 = if f_arg == "inf" { f64::INFINITY } else { f_arg.parse().unwrap() };
+    let sample: i64 = arg(7).unwrap_or(60);
+    let from: i64 = arg(8).unwrap_or(ticks / 2);
+
+    // The workload's shape, as replay_carry derives it.
+    let db0 = Archive::open(std::path::Path::new(&src)).unwrap();
+    let md = db0.source_metadata(1).unwrap();
+    let streams = db0.all_streams(1).unwrap();
+    let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+    let mut raw = vec![];
+    for st in &streams {
+        let segs = db0.read_segment_meta(1, st).unwrap();
+        if segs.is_empty() {
+            continue;
+        }
+        for m in &segs {
+            lo = lo.min(m.1.first_ts);
+            hi = hi.max(m.1.last_ts);
+        }
+        let rows: u64 = segs.iter().map(|m| m.1.rows).sum();
+        let bytes = db0.stream_bytes(1, st).unwrap();
+        raw.push((st.clone(), rows as f64, bytes as f64 / rows as f64, bytes / segs.len() as u64));
+    }
+    let span = ((hi - lo) / SEC + 1) as f64;
+    let w: f64 = raw.iter().map(|r| r.1 / span * r.2).sum();
+    let k = tick_target / w;
+    let meta = SourceMeta {
+        labels: BTreeMap::from([("host".into(), "ip-172-31-0-1".into())]),
+        metadata: md,
+        clock_anchor_wall_ns: 0,
+    };
+    let stagger_key = dendro::seal::source_stagger_key(&meta.labels);
+    let info: Vec<Info> = raw
+        .into_iter()
+        .map(|(name, rows, bpr, seg)| {
+            let b = dendro::seal::stagger_bucket(&name, &stagger_key) as f64;
+            Info {
+                rate: rows / span,
+                row: ((bpr * k) as usize).max(1) as u64,
+                first_seal: 1 + (SEAL_EVERY as f64 - SEAL_EVERY as f64 / 128.0 * b).ceil() as i64,
+                seg,
+                occupants: name.ends_with("/occupants"),
+                name,
+            }
+        })
+        .collect();
+    let n = info.len();
+    let _ = &info[0].name;
+
+    let mut m = Model::new(s_mib * MIB, f, n);
+    // Create: header and the first Index.
+    m.append(Kind::Index, 4096, 0);
+    m.write_index();
+    let mut emitted = vec![0f64; n];
+    let mut last_row_ts = vec![0i64; n];
+    let mut unsealed = vec![false; n];
+    let (mut sum_a, mut max_a, mut sum_b, mut max_b, mut sum_live, mut max_live) = (0u64, 0, 0u64, 0, 0u64, 0);
+    let (mut sum_files, mut max_files, mut sum_rows, mut sum_blobs, mut samples) = (0u64, 0, 0u64, 0u64, 0u64);
+    for t in 1..=ticks {
+        m.t = t;
+        if t == from + 1 {
+            m.measuring = true;
+        }
+        // Tick commit.
+        let (mut meta, mut body, mut nrows) = (8u64 + 5 + 8, 0u64, 0u32);
+        let mut who = vec![];
+        for (i, inf) in info.iter().enumerate() {
+            emitted[i] += inf.rate;
+            if emitted[i] >= 1.0 {
+                emitted[i] -= 1.0;
+                meta += 36;
+                body += inf.row;
+                nrows += 1;
+                who.push(i);
+            }
+        }
+        if nrows > 0 {
+            let id = m.commit(Kind::Tick, record(meta, body), nrows);
+            for &i in &who {
+                m.rows[i].push_back(Row { rec: id, bytes: info[i].row, copies: 0 });
+                last_row_ts[i] = t;
+                unsealed[i] = true;
+                if m.measuring {
+                    m.row_bytes_born += info[i].row;
+                }
+            }
+            m.after_commit();
+        }
+        // Seal commit.
+        let due: Vec<usize> = (0..n)
+            .filter(|&i| {
+                let f = info[i].first_seal;
+                t >= f && (t - f) % SEAL_EVERY == 0 && unsealed[i]
+            })
+            .collect();
+        if !due.is_empty() {
+            let meta = 8 + 70 * due.len() as u64;
+            let body: u64 = due.iter().map(|&i| info[i].seg).sum();
+            let id = m.commit(Kind::Seal, record(meta, body), due.len() as u32);
+            for &i in &due {
+                m.blobs[i].push_back(Blob { rec: id, bytes: info[i].seg, last_ts: last_row_ts[i], copies: 0 });
+                if m.measuring {
+                    m.blob_bytes_born += info[i].seg;
+                }
+                unsealed[i] = false;
+                while let Some(r) = m.rows[i].pop_front() {
+                    m.drop_piece(r.rec);
+                }
+            }
+            m.after_commit();
+        }
+        // Retention, two passes as in replay_carry.
+        if t > window {
+            for occ in [false, true] {
+                let cut = if occ { (t - window - OCCUPANT_LAG).max(0) } else { t - window };
+                let mut dropped = 0u64;
+                for i in 0..n {
+                    if info[i].occupants != occ {
+                        continue;
+                    }
+                    while m.blobs[i].front().is_some_and(|b| b.last_ts < cut) {
+                        let b = m.blobs[i].pop_front().unwrap();
+                        m.drop_piece(b.rec);
+                        dropped += 1;
+                    }
+                }
+                if dropped > 0 {
+                    m.commit(Kind::Drop, record(8 + 5 + 8 + 12 * dropped, 0), 0);
+                    m.after_commit();
+                }
+            }
+        }
+        if m.measuring && t % sample == 0 {
+            let a = m.in_use;
+            let b = m.b_size();
+            let files = m.segs.iter().filter(|s| !s.freed).count() as u64;
+            samples += 1;
+            sum_a += a;
+            max_a = max_a.max(a);
+            sum_b += b;
+            max_b = max_b.max(b);
+            sum_live += m.live_total;
+            max_live = max_live.max(m.live_total);
+            sum_files += files;
+            max_files = max_files.max(files);
+            sum_rows += m.rows.iter().flatten().map(|r| r.bytes).sum::<u64>();
+            sum_blobs += m.blobs.iter().flatten().map(|b| b.bytes).sum::<u64>();
+        }
+    }
+    let hours = (ticks - from) as f64 / 3600.0;
+    let per_h = |k: &str| *m.appended.get(k).unwrap_or(&0) as f64 / hours;
+    let total: f64 = m.appended.values().sum::<u64>() as f64 / hours;
+    let mean = |s: u64| s as f64 / samples.max(1) as f64;
+    // The oldest log segment in use at the end, in ticks.
+    let oldest = m.segs.iter().filter(|s| !s.freed).map(|s| s.born).min().unwrap_or(ticks);
+    println!(
+        "RESULT S_MiB {s_mib} F {f_arg} ticks {ticks} window {window} \
+         a_alloc_mean {:.0} a_alloc_max {max_a} b_file_mean {:.0} b_file_max {max_b} \
+         live_mean {:.0} live_max {max_live} live_rows_mean {:.0} live_blobs_mean {:.0} \
+         files_mean {:.1} files_max {max_files} \
+         app_commits_h {:.0} app_index_h {:.0} app_carry_h {:.0} app_copy_h {:.0} app_total_h {:.0} \
+         row_rewrites_per_byte {:.3} max_row_copies {} blob_rewrites_per_byte {:.3} max_blob_copies {} \
+         cleans {} closed_hot {} closed_hot_bytes {} closed_cold {} closed_cold_bytes {} \
+         hot_bytes_h {:.0} end_in_use {} end_b_file {} end_live {} oldest_seg_age {}",
+        mean(sum_a),
+        mean(sum_b),
+        mean(sum_live),
+        mean(sum_rows),
+        mean(sum_blobs),
+        sum_files as f64 / samples.max(1) as f64,
+        per_h("commits"),
+        per_h("index"),
+        per_h("carry"),
+        per_h("copy"),
+        total,
+        m.row_bytes_carried as f64 / m.row_bytes_born.max(1) as f64,
+        m.max_row_copies,
+        m.blob_bytes_copied as f64 / m.blob_bytes_born.max(1) as f64,
+        m.max_blob_copies,
+        m.cleans,
+        m.closed_hot,
+        m.closed_hot_bytes,
+        m.closed_cold,
+        m.closed_cold_bytes,
+        m.hot_bytes_measured as f64 / hours,
+        m.in_use,
+        m.b_size(),
+        m.live_total,
+        ticks - oldest,
+    );
+}
