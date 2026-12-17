@@ -122,3 +122,7 @@ f7_zeros_shape7               NoCorrupt
 # prezeros_asis_nofix: NoCorrupt, 25-state trace (finding 2).
 # zeros_synced_nofix (FixCapped off only): NoCorrupt, 23-state trace (finding 3).
 # mut_nostep6_zeros, mut_nostep6_prezeros: ViewsSound, as before.
+# zeros_faults and prezeros_faults (findings 6 and 8) already had all three
+# fixes on, and their configs and the spec's transitions are unchanged by
+# this, so their results above stand (zeros_faults pass; prezeros_faults
+# stopped at its limit with no violation); they were not rerun.

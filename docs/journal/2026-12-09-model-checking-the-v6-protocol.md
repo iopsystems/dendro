@@ -808,6 +808,16 @@ record, and the two traces above no longer violate `NoCorrupt`. The results
 table's rows for `prezeros_faults` and `zeros_faults` are from the model
 before that change.
 
+Status, 2026-12-17: findings 1 to 3's fixes are now in the code and on in
+every config but the `*_nofix` ones. `zeros_faults` and `prezeros_faults`
+already had them on, and neither their configs nor the spec's transitions
+changed, so their results in `spec/tla/expected.txt` stand for the code
+with the fixes: `zeros_faults` passes (33,026,551 distinct states, depth
+74), and `prezeros_faults` was stopped at a 75-minute limit with no
+violation. The simulation's punch and random sweeps give no
+`Corrupt` from an open with this rule's message, before or after those
+fixes (the simulation entry's finding 6).
+
 ### 7. Two attempts in a row find the newest Index punched (both designs; found in Rust)
 
 Found while writing the test for the model error below. TLC did not find
