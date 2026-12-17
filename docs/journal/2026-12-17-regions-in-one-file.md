@@ -186,7 +186,7 @@ they bear on the text.
 | 2 | region size | (a) fixed by the format; (b) per file, in the header, default 16 MiB, 4 MiB to 1 GiB | **(b)**, default 16 MiB: the only size that passed the gate with half C's bytes appended; 4 MiB passes but a fifth of its appends are `Index` records |
 | 3 | cleaning target F | 1.25 (this design's gate); 1.5 (the carry's factor, NO-GO by rule 1) | **1.25**, a writer constant, not a format field |
 | 4 | free regions punched | (a) punched at once; (b) kept allocated for reuse | **(a)**: the gate passes only with (a); on `ENOSPC` the writer stops punching (§R7.6 of the draft) |
-| 5 | how refresh finds the writer's new head region | (a) read every region header when a refresh finds nothing new; (b) a hint record at the end of the old head region; (c) a hint rewritten in the first block | **(a)** for 0.9.0: N small reads only on an idle refresh, N = 14 mean at 4 hours and 16 MiB, at most about 80 for the 24-hour recording; (b) can come later as an optimisation with no format change beyond a new operation |
+| 5 | how refresh finds the writer's new head region | (a) read every region header when a refresh finds nothing new; (b) a hint record at the end of the old head region; (c) a hint rewritten in the first block | **(a)** for 0.9.0: N small reads only on an idle refresh, 13.4 mean at 4 hours and 16 MiB, at most 63 for the 24-hour recording at F = 1.25; (b) can come later as an optimisation with no format change beyond a new operation |
 | 6 | a row carried again and again | (a) no bound (as C); (b) the `Writer` seals a stream whose live rows have been carried twice | **(b)**: bounds a row's rewrites at 2 for `Writer`; `ArchiveMut` has no encoder, and stays unbounded, as in C |
 | 7 | files from 0.9.0-alpha.1 to alpha.3 (C layout) | (a) refused with `UnsupportedFeature`, naming the prerelease layout; (b) converted on open, keeping today's C reader as a copy-forward source, as v5 is | **(a)**: the alphas were never on crates.io as current releases (alpha.1 and alpha.2 were published and are yanked; alpha.3 is a tag only), hindsight makes a new buffer at every start, and (b) keeps the whole C open path, §4.2 and its residual cases, in the tree for one release |
 | 8 | §14.6 | amend as in the draft's §R11 | **amend**: bit 0 is defined, and a 0.9.0 reader refuses a file with bit 0 clear |
@@ -360,7 +360,8 @@ syncs a new header before it writes any record of the new use. So:
 - inside one region's life the log only grows, never truncated or
   rewritten: a failed write or sync makes the writer leave the region
   (below), so there is no record rewritten at an offset and no length
-  that returns. DENDRO-26's rule and the length-return paths do not arise.
+  that returns. The rule that the length never decreases within a writing handle, and
+  the paths by which a length returns, do not arise.
 
 **Open** (draft §R5): read the header; read every region header; take the
 head region with the highest `seq`; if its `Index` does not check, search
@@ -559,8 +560,7 @@ repository uses today; new test names are given where the step adds them.
    `cargo test`, `tests/convert.rs`, the replication tests. 1 week.
 7. **Removal.** Punch, carry trigger, rebase, `Superseded`, `generation`
    following, the length rules, and their tests; FORMAT-v6.md takes the
-   draft's text. Acceptance: `cargo test`, `cargo clippy`, the
-   confidential-terms check, docs build. 3 days.
+   draft's text. Acceptance: `cargo test`, `cargo clippy`, docs build. 3 days.
 8. **Crash replay on ext4 and xfs** on SystemsLab, every workload with a
    positive control. Acceptance: every acknowledged tick present at every
    replay point before and after recovery. 1 week.
@@ -581,11 +581,11 @@ cleaner's own ops, the per-region accounting, or the removal step.
 written by 0.9.0-alpha.1 to alpha.3 with `UnsupportedFeature`, naming the
 prerelease layout: such a file has bit 0 of the header's feature field
 clear and `format_version` 6. An alpha build refuses a 0.9.0 file the same
-way, by §14.6 as merged. Nothing converts between them. A user with an
-alpha recording to keep copies it with an alpha build to v5 (no such path
-exists; `snapshot_into` writes v6) or re-records; I found no user outside
-iopsystems' own testing to ask, and the alphas were not current releases
-on crates.io (alpha.1 and alpha.2 published and yanked, alpha.3 a tag).
+way, by §14.6 as merged. Nothing converts between them: no build
+writes v5 from v6, so an alpha recording that must be kept stays readable
+only by an alpha build. Whether anyone keeps such recordings is unchecked;
+the alphas were not current releases on crates.io (alpha.1 and alpha.2
+were published and are yanked; alpha.3 is a tag).
 Choice 7 (b) is the alternative if the owner knows of recordings worth
 keeping.
 
