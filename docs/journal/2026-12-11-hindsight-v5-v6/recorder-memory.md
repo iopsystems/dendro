@@ -53,7 +53,7 @@ for the recorder, with `[defaults] cgroup_attribution = false` and
 `[samplers.cpu_perf] enabled = false`. The harness's own agent, which every
 hindsight process reads, kept `task_attribution = true` on 4251.
 
-| at | Shmem | MemAvailable | AnonPages | hindsight VmRSS, 10 summed |
+| at | Shmem | MemAvailable | AnonPages (10⁶ kB) | hindsight VmRSS, 10 summed (10⁶ kB) |
 | --- | --- | --- | --- | --- |
 | 300 s | 440 MB | 4.40 GB | 1.78 | 1.34 |
 | 3300 s | 486 MB | 3.50 GB | 2.57 | 2.08 |
@@ -72,7 +72,8 @@ comparable with the other runs'.
 
 **Round 2: the harness's agent first and checked, the recorder's agent on
 procfs only.** Run 01a2817a-b7fe-71c9-3a53-22c30bc1b619 (the harness as
-committed with this note, 3360 s of recording, status 0, all ten dumps written) changes the harness
+committed with this note,
+3360 s of recording, status 0, all ten dumps written) changes the harness
 so that:
 
 - the harness's agent starts first and alone, and run.sh stops before any
@@ -122,8 +123,8 @@ ten processes within about a second). The RSS columns are
 - MemAvailable still falls: 0.88 GB from 300 s to 3300 s, about 1.06 GB/h;
   0.36 GB from 1800 s to 3300 s, about 0.87 GB/h.
 - The decline is the hindsight processes' anonymous memory, which the
-  kernel cannot reclaim: their RssAnon rises 0.83 GB over 300–3300 s, while
-  their RssFile stays at 0.244 GB and Shmem grows 4 MB. The harness's agent
+  kernel cannot reclaim: their RssAnon rises 0.83 × 10⁶ kB (0.85 GB) over 300–3300 s, while
+  their RssFile stays at 0.244 × 10⁶ kB and Shmem grows 4 MB. The harness's agent
   stays at 109 MB anon throughout, and the recorder's agent never enters the
   probe's eight largest processes.
 - The 15-minute arms grow as much as the 4-hour arms. Between the mean of
@@ -136,7 +137,7 @@ ten processes within about a second). The RSS columns are
 
 RSS sums here count one sample per process from the same run.sh round,
 rounded to the nearest minute after t0. Earlier figures in this note (fix
-v2: 1.34 GB at 300 s) use the same method; a sum taken from samples
+v2: 1.34 × 10⁶ kB at 300 s) use the same method; a sum taken from samples
 nearest a time in the probe's clock, which starts before t0, can differ.
 
 About 0.43 GB of /tmp was in use before anything ran in the control and fix
