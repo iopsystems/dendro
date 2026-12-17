@@ -42,7 +42,7 @@ zeros_crash_markers           pass
 prezeros_crash_markers_nofix  WriterReopens
 zeros_crash_markers_nofix     WriterReopens
 zeros_fullvolume              pass
-zeros_fullvolume_faults       NoCorrupt
+zeros_fullvolume_faults       pass
 zeros_reopen                  pass
 zeros_close                   pass
 zeros_close_fullvolume        pass
@@ -60,10 +60,15 @@ rebase_live_nofair            Finishes
 rebase_mut_nodrop             NeverAbandoned
 rebase_mut_keyonly            NeverAbandoned
 f4_prezeros_faults            NoCorrupt
-f4_zeros_faults               NoCorrupt
-f4_zeros_faults_views         ViewsSound
+f4_zeros_faults               pass
+f4_zeros_faults_views         pass
 f4_zeros_reopen               NoCorrupt
-f4_zeros_fullvolume           NoCorrupt
+f4_zeros_fullvolume           pass
+mut_nokeeplen_zeros_faults    NoCorrupt
+mut_nokeeplen_zeros_faults_views ViewsSound
+mut_nokeeplen_zeros_reopen    NoCorrupt
+mut_nokeeplen_zeros_fullvolume NoCorrupt
+f4_zeros_reopen_openkeeplen   pass
 prezeros_live                 pass
 zeros_live                    pass
 prezeros_live_nofair          OpsEnd
@@ -108,3 +113,20 @@ f7_zeros_shape7               NoCorrupt
 # zeros_close (NoPowerIdleView): incomplete at the limit, no violation found;
 # last sampled depth 25, 10,408,749 distinct projected states, 18,785,285 generated,
 # 2,909,143 queued. Its "pass" row above is the expectation, not a result.
+# The length kept within a writing handle's life (KeepLen, on in every
+# generated config but mut_nokeeplen_*), 2026-12-17, 4 workers per run, up
+# to four runs at once on a shared machine:
+# f4_zeros_fullvolume: pass, run to the end, depth 66; 25,311,040 distinct,
+# 50,204,417 generated, 1 h 06 min.
+# f4_zeros_reopen: NoCorrupt, 24-state counterexample (finding 4 (d): the
+# next writer's open truncates); 2,762,969 distinct, 4,628,672 generated.
+# f4_zeros_faults_views: stopped at the 75-minute limit, no violation; last
+# sample depth 29, 9,960,546 distinct, 18,890,889 generated, 1,688,415
+# queued. f4_zeros_faults checks ViewsSound over the same states.
+# f4_zeros_reopen_openkeeplen: stopped at 65 minutes, no violation; last
+# sample depth 28, 7,556,988 distinct, 13,606,986 generated, 1,562,719
+# queued. Its "pass" is the expectation, not a result.
+# f4_zeros_faults and zeros_fullvolume_faults: see the journal entry
+# 2026-12-17-the-length-never-decreases.md for where they stopped.
+# mut_nokeeplen_*: the model before KeepLen; their rows are what the f4
+# configs gave on it (the model-checking entry's results table), not rerun.
