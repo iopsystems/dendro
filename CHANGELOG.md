@@ -71,6 +71,27 @@ prerelease, but does not publish to crates.io.
 
 ### Changed
 
+- A version 6 writer now carries live rows forward (FORMAT-v6.md §10.4)
+  once the records holding only live rows exceed 8 MiB and 1.5 times what
+  carrying those rows would write. Records that also hold content a carry
+  does not free (a segment, a caller index, a caller-row run, a document or
+  a stream's newest reset) are not counted. The previous
+  condition, 64 MiB and 4 times the rows' bytes, never held in a rolling
+  buffer such as a 15-minute `rezolus hindsight`, whose tick records stayed
+  live about 300 seconds after most of their rows were sealed: about 30 MB
+  of records for 7 to 9 MB of live rows. A carry rewrites live rows, so
+  such a buffer now appends more bytes and holds fewer. In a replay of a
+  15-minute hindsight buffer, bytes appended rose 48% and allocated bytes
+  fell about 18%. A stream that is never sealed, beside streams sealed
+  every tick, is the costly case: once its rows pass the floor, each carry
+  rewrites all of them, and a test of that shape appended 2.3 to 2.8 times
+  the bytes of a writer that does not carry, while holding 13 MB live
+  instead of 168 MB. A carry's record is now dead once it
+  holds no live row; before, it stayed live until the stream's next carry
+  or reset. `SpaceStats::wal_record_bytes` now counts a carry's record
+  while it holds a live row; it was left out before, because it was also
+  kept live by the carry.
+
 - The background `Writer` requests a post-retention `Index` only when at
   least 1 MiB of whole blocks is punchable. Smaller amounts wait for a
   later pass or the regular index cadence, reducing repeated metadata
@@ -134,8 +155,11 @@ prerelease, but does not publish to crates.io.
   its newest segment left retention, about one window after the rebase.
   In a local replay of a 4-hour rolling buffer, mean allocated bytes fall
   from 260.8 MB to 188.9 MB (27.6%) and the maximum from 337.0 MB to
-  197.7 MB. Bytes appended and the number of rebases are unchanged; 0.8.3
-  (version 5) allocates 188.3 MB on the same replay. At 15-minute
+  197.7 MB. Bytes appended and the number of rebases are unchanged by
+  this change alone; 0.8.3 (version 5) allocates 188.3 MB on the same
+  replay. With the carry change above as well, the same replay allocates
+  171.1 MB, with six rebases against three in the previous release (four
+  with the carry change alone). At 15-minute
   retention, where no rebase runs, nothing changes. The copy checks its
   5 s deadline before its first commit and then before each commit that
   would pass another 64 MiB of copied blobs; it used to check before every
