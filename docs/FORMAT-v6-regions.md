@@ -7,9 +7,11 @@ adoption its text replaces the sections named in §R1, and this file is
 removed. The measurements and the reasoning are in [the regions journal
 entry](journal/2026-12-17-regions-in-one-file.md), whose "Owner's choices"
 table this draft follows; a block marked **Choice N** names the choice of
-that table it depends on, with the recommendation taken here. A second
-review changed it; the entry's "Changes since round 1" lists each change
-by section.
+that table it depends on, with the recommendation taken here, or the
+owner's decision where one has been made. A second review changed it;
+the entry's "Changes since round 1" lists each change by section. Round 4
+adds `Index` parts (§R3.1, choice 11, decided) and answers the TLA+
+model's findings; the entry's "Changes in round 4" lists each change.
 
 Section numbers `§R` are this file's. "§N" alone is FORMAT-v6's.
 
@@ -30,7 +32,7 @@ are cleaned; and there is no byte cap, so no seal is ever forced by one.
 | §2.2 framing | unchanged except the seed of `meta_crc` (§R2.3) |
 | §2.3 kinds, `Header` | kinds 6 `Region` and 7 `Blobs` added; `Header` gains `region_bytes`; `Superseded` (5) is no longer written; `rebased_from` and `generation` stay in the layout, always absent and 0 |
 | §2.4 | replaced by §R2.4 to §R2.6 |
-| §4.1 | `Regions` section added, `Archive.index_offset` becomes `(seq, offset)` (§R3) |
+| §4.1 | `Regions` and `Parts` sections added; `Segments` and a source's `metadata` hold only what no part holds (§R3.1); `Archive.index_offset` becomes `(seq, offset)` (§R3) |
 | §4.2 open | replaced by §R5 |
 | §4.3 cadence | replaced by §R4 |
 | §4.4 `Closed` | unchanged |
@@ -70,9 +72,11 @@ The `Header` record (§2.3) is unchanged except:
 The header and the zeros after it fill the first 4,096 bytes. It is
 written once, at create.
 
-**Choice 2.** `region_bytes` is chosen per file at create, stored here,
-and never changed; the default is 8 MiB. A file's regions are all one
-size.
+**Choice 2 (decided 2026-12-18).** `region_bytes` is chosen per file at
+create, stored here, and never changed; the default is 8 MiB. A caller
+that writes a linear recording (`rezolus record`) creates it with 16 MiB:
+its `Index` is then a smaller share of what it appends, and a refresh
+reads half as many headers (§R8.2). A file's regions are all one size.
 
 **Records larger than a region.** No record spans two regions. A record
 must fit an empty region after its header (and, in a head region, after
@@ -86,29 +90,28 @@ its `Index`). So:
   that holds four times its largest record (blob or `Index`), up to 1 GiB;
 - a commit, document, segment or `Index` that does not fit is refused
   with `Error::RecordTooLarge`, and the handle is unchanged. The `Writer`
-  splits a seal batch and a too-large segment (§R6.2). An `AddSource`
-  whose metadata would make the `Index` larger than half a region is
-  refused the same way. At about 0.72 MB of metadata per source (the
-  hindsight recording's) and 5,376 segments, an 8 MiB region holds an
-  `Index` for about 5 such sources, and a 16 MiB region about 11; a
-  caller with more creates the file with larger regions. The `Index` a
-  head region starts with costs a larger share of each region as sources
-  are added, and the cleaning target that suits one source is too low for
-  several (the journal entry's sweep, files of 2, 4 and 8 sources).
+  splits a seal batch and a too-large segment (§R6.2).
+- an `Index` is kept small by parts (§R3.1): the writer moves `Segments`
+  entries and source metadata out of it into parts before it would
+  exceed T, the lesser of a quarter of a region and 2 MiB. A part must
+  fit half a region, so an `AddSource` (or a `PatchMetadata` or
+  `SetIdentity`) is refused with `RecordTooLarge` only when one source's
+  metadata alone exceeds half an empty region: 4 MiB less a header at
+  8 MiB. An `Index` that is still larger than half a region after every
+  movable entry has moved (its other sections, §R3.1 "What does not
+  move") is refused the same way.
 
 Records spanning regions are left for a later 6.x bit if a caller needs a
 blob above 1 GiB less a header.
 
-**Choice 11 (round 3, open): the `Index` limit.** The `Index` grows 72
-bytes per live segment, and a head region must hold it. A file that keeps
-its segments can therefore no longer be written once its `Index` fills a
-region. For one source like the journal entry's recording, that is
-about 3.3 days at 8 MiB and 7 days at 16 MiB, and with five sources it
-is hours. Past half a region the `Index` is about half of every byte
-written. The entry recommends `Index` parts: immutable `Blobs` bodies in
-cold regions holding older `Segments` entries and source metadata, named
-from a new `Index` section. Until the owner decides, this draft has no
-parts, and the limit stands as `RecordTooLarge`.
+**Choice 11 (decided 2026-12-18): `Index` parts, named by reference.**
+Without parts, the `Index` grows 72 bytes per live segment, and a head
+region must hold it, so a file that keeps its segments could no longer
+be written once its `Index` filled a region: for one source like the
+journal entry's recording, about 3.3 days at 8 MiB and 7 days at 16 MiB,
+and hours with five sources. Parts (§R3.1) remove that limit: the `Index`
+stays at most T, and older entries live in immutable parts in cold
+regions. Choice 1 (one layout for every file) stands with it.
 
 ### R2.2 Regions and the region header
 
@@ -125,7 +128,7 @@ fileid file_uuid       must equal the header's
 u8     role            0 head, 1 cold
 -- head regions only --
 u64    prev_seq        the seq of the base head region (§R6.3): the last head region whose Index sync returned; 0 for the first
-u64    prev_end        offset within the file where the base region's log ends (§R2.4); 0 for the first
+u64    prev_end        offset within the file where the base region's log ends: the end of its last commit or Index whose sync returned, never past a marker (§R2.4, §R6.3); 0 for the first
 u8     prev_abandoned  1 when the writer left the base region after a failed write or sync, or after an unclean end (§R6.4)
 u64    first_number    the number of the Index that follows this header
 ```
@@ -209,13 +212,14 @@ not write a marker that is still owed when it changes region.
 
 ### R2.6 Cold regions and `Blobs`
 
-A cold region holds copies of segment blobs that cleaning moved (§R7.4),
-in records of kind `Blobs` (7), seeded as §R2.3, `number` 0 and
-`index_offset` 0 (they are not part of the log). Meta: `u32 count`, then
-`count` blobs (§2.1). A `Blobs` record has no operations; the blobs in it
-are named by a `MoveBlobs` operation in the head (§R7.8) as
-`(seq, offset, len, crc)`. A cold region is never the newest head and has
-no `Index`.
+A cold region holds copies of segment blobs that cleaning moved (§R7.4)
+and `Index` parts (§R3.1), in records of kind `Blobs` (7), seeded as
+§R2.3, `number` 0 and `index_offset` 0 (they are not part of the log).
+Meta: `u32 count`, then `count` blobs (§2.1). A `Blobs` record has no
+operations; the blobs in it are named by a `MoveBlobs` operation in the
+head (§R7.8), or, for a part, by an `Index`'s `Parts` section, as
+`(seq, offset, len, crc)`. A part is a `Blobs` record of its own, with
+`count` 1. A cold region is never the newest head and has no `Index`.
 
 ## R3. References and the `Regions` section
 
@@ -249,6 +253,107 @@ and reused. Which regions are in use is decided from the catalog (§R5
 step 5, §R7.2), not from this section. The growth position is one past
 the highest position the file's length holds.
 
+### R3.1 `Index` parts
+
+**Choice 11 (decided).** An `Index` may hold some of its `Segments`
+entries and some sources' metadata in *parts*: immutable blobs in cold
+regions, each in a `Blobs` record of its own (§R2.6), named from the
+`Index` by reference. A part is synced before any `Index` that names it
+is written, and is never changed. The `Index` names its parts in a
+section `Parts` (code `0x8b`, high bit set):
+
+```
+Parts    := u32 count, count × part
+part     := u8 what, u32 source_id, ref body, edits
+edits    := what 0: u32 removed, removed × str key
+            what 1: u32 entries, u32 dead_len, dead_len × u8 dead
+```
+
+The `body` of a part, the bytes its `ref` names:
+
+- `what` 0, a source's metadata: the source's `metadata` map as of the
+  part, in the `Sources` section's encoding of a map. A source has at
+  most one such part.
+- `what` 1, segment entries of one source: `u32 entries, entries ×
+  (u32 stream_id, entry)`, where `entry` is a `Segments` entry (§4.1,
+  with §R3's `seq` in each `ref`), ordered by `stream_id` then the
+  segment's `seq`. An entry's *ordinal* is its position in this list,
+  from 0. A part holds at most 1 MiB of entries (a writer constant).
+
+A `ref` to a part carries its region's `seq`, as a blob's does, and
+§R3's rule holds: a part whose region now holds another `seq` is gone.
+
+**The catalog an `Index` states.** An `Index`'s catalog is its inline
+sections with its parts merged in:
+
+- *Metadata.* For a source with a `what` 0 part: the part's map, less
+  the keys `removed` lists, then the `Sources` entry's inline `metadata`
+  map over it, an inline key replacing the part's. For a source without
+  one, the inline map, as FORMAT-v6 says.
+- *Segments.* For each stream: the entries of its source's `what` 1
+  parts whose `dead` bit is clear, and the stream's inline `Segments`
+  entries, merged by `seq`. `dead` is either empty (`dead_len` 0, no
+  entry dead) or `ceil(entries / 8)` bytes, bit `i % 8` of byte `i / 8`
+  set for a dead ordinal `i`. A segment stated twice (in two parts, or
+  in a part with its bit clear and inline) is damage (`Corrupt`), as is
+  a `dead_len` of another length or an entry of a stream the `Streams`
+  section does not define.
+
+The log after the `Index` applies to this merged catalog exactly as
+FORMAT-v6 §3 says; no operation names a part.
+
+**Frozen entries.** A part never changes, but the catalog does. Each
+`Index` states how the catalog now differs from every part it names:
+
+| what changed since the part was written | how the next `Index` states it |
+|---|---|
+| a segment of a part dropped: `DropSegments` (retention, `delete_segment`, a compaction's inputs) | its `dead` bit set |
+| a segment of a part replaced in place: `SegmentIndex`, or `MoveBlobs` (which changes its data or caller-index `ref`) | its `dead` bit set, and the entry at its current value inline in `Segments` |
+| a segment added, a compaction's merged segment included | inline in `Segments`, as any new entry |
+| `PatchMetadata` of a source whose metadata is in a part | a set key in the inline `metadata` map; a removed key that the part holds in `removed` |
+| `SetIdentity` of such a source | the part is no longer named; the source's metadata is inline again (and may move to a new part) |
+| `SetLabels`, `SetOrigin`, `SetComplete`, `SetHeartbeatInterval`, `Beat` | nothing: labels, origin, `complete` and the heartbeat fields are never in a part; they stay in the inline `Sources` entry |
+
+So an open never brings back a dropped segment or an old `ref`: the
+part's copy of the entry is dead in every `Index` written after the
+change, and before that `Index` the change is in the log, which the open
+applies.
+
+**The writer** keeps three rules (writer constants, not format fields):
+
+- *Moving entries.* Before it writes an `Index` whose inline size would
+  exceed T = min(`region_bytes` / 4, 2 MiB), it moves inline `Segments`
+  entries into new parts, oldest `last_ts` first, one source at a time,
+  then sources' metadata, largest first, until the `Index` is at most T
+  or nothing more can move. An inline entry that replaced a dead one is
+  moved like any other.
+- *Rewriting a part.* A part whose entries are half or more dead is not
+  named again: its live entries return inline, and the same `Index`
+  moves them into new parts. A part whose every entry is dead is simply
+  not named again. A metadata part is rewritten when its `removed` list
+  and the inline map over it together exceed half the part. So dead
+  entries are at most about half of the part bytes in use, and the
+  bitmaps cost 1 bit per entry of a part with any dead entry.
+- *Writing parts.* New parts go into the open cold region (opening one,
+  its header synced, if needed), and are synced before the `Index` that
+  names them is written. At a region change (§R6.3) they are written and
+  synced before the new region's header.
+
+**What does not move.** `Archive`, `Streams`, `LiveRecords`,
+`CallerRuns`, `ClockOffsets`, `Bounds`, `Documents`, `Regions`, `Parts`
+itself and each source's inline `Sources` fields stay inline. Of these,
+`Documents` grows with document revisions, `CallerRuns` with caller-row
+runs and `ClockOffsets` with observations, none measured for long
+recordings; a later 6.x may give them a `what` code of their own
+(§14.6's high-bit rule applies to `what` as to section codes: a reader
+refuses a `what` it does not know).
+
+**Reading.** An open reads each part an `Index` names once, checks its
+CRC and its region's header (§R5 step 4), and keeps it by `(seq, offset)`,
+since it never changes; a refresh reads only parts it has not seen
+(§R8.2). One-source buffers have no parts: their `Index` (about 1.1 MB
+at 4 hours of retention) stays below T.
+
 ## R4. Cadence
 
 A head region starts with an `Index` (written at the region change,
@@ -258,7 +363,9 @@ A head region starts with an `Index` (written at the region change,
   covers (§R7.4);
 - before `Closed` at a clean close (§4.4).
 
-It writes none on §4.3's cadence and none after a retention pass. Open
+It writes none on §4.3's cadence and none after a retention pass. Before
+any `Index`, it moves entries into parts if the `Index` would exceed T
+(§R3.1). Open
 reads a head region's log from its first `Index` (§R5), so the forward
 read is bounded by the region, not by an `Index` cadence: up to 8 MiB at
 the default size, and up to `region_bytes` in general, which is a cost of
@@ -274,7 +381,10 @@ choosing large regions. (The model behind the journal entry also wrote an
 2. Read the region header at every position the file's length holds whole.
    This is the *header vector*: per position, `(seq, nonce, role)` or
    "free".
-3. Take the head region with the highest `seq`. If its `Index` checks, it
+3. Take the head region with the highest `seq`. If the vector has no
+   head region, the attempt fails at this step (a writer may have freed
+   the head while the vector was read, or the file is damaged): see
+   "Errors and the header vector" below. If its `Index` checks, it
    is the base. If not, a region change was in progress (a power loss or a
    kill between the header's sync and the `Index`'s, or a failed `Index`
    sync), or the `Index` is damaged. The writer writes nothing after the
@@ -283,9 +393,10 @@ choosing large regions. (The model behind the journal entry also wrote an
    the header's `first_number` and at most `first_number + region_bytes /
    64`. If one is found, read the `Index` again: the writer may have
    finished it meanwhile. If it now checks, restart at step 2; if not,
-   `Corrupt`. If none is found, the region is a change in progress, and
-   the base is the head region its `prev_seq` names, read to its
-   `prev_end`; that region's `Index` must check, otherwise `Corrupt`.
+   the attempt fails at this step. If none is found, the region is a
+   change in progress, and the base is the head region its `prev_seq`
+   names, read to its `prev_end`; if that region's `Index` does not
+   check, the attempt fails at this step.
 
    The `number` bound keeps the search from taking an earlier use's
    record when the region was not punched (a failed punch, or §R7.6):
@@ -297,12 +408,21 @@ choosing large regions. (The model behind the journal entry also wrote an
    of at most `region_bytes / 64` numbers out of 2^64, and a search
    reports a spurious `Corrupt` with probability below 2^-45 at any
    region size up to 1 GiB.
-4. Read the base's `Index` and its log (§R2.4), applying the log, then
-   the metas of the records `LiveRecords` names, in any region. When a
-   live record's meta does not check, read its region's header again: if
-   it changed, restart at step 2; if not, the record is damaged
-   (`Corrupt`).
-5. Every `(seq, offset)` the resulting catalog names must lie in a region
+4. Read the base's `Index`, then every part its `Parts` section names
+   (§R3.1), in any region, each checked by its CRC; merge them into the
+   catalog; then read the log (§R2.4), applying it. An `Index` later in
+   the log replaces the catalog as FORMAT-v6 says, and its parts are read
+   the same way (a part already read is not read again). Then read the
+   metas of the records `LiveRecords` names, in any region. When a live
+   record's meta or a part does not check, read its region's header
+   again: if it changed, restart at step 2. If not, and the record is in
+   a head region, past every `prev_end` that names that region, with no
+   record after it that checks, it is a failed commit whose pages the
+   kernel dropped (§7), not damage: restart at step 2, and the next
+   attempt's log ends before it. Otherwise the attempt fails at this
+   step.
+5. Every `(seq, offset)` the resulting catalog names, and every part its
+   `Index` names, must lie in a region
    whose header holds that `seq`. A mismatch means the writer freed or
    reused a region during the open: a reader restarts at step 2; a writer,
    which holds the lock and so sees no movement, reports `Corrupt`. The
@@ -335,16 +455,23 @@ choosing large regions. (The model behind the journal entry also wrote an
    An open that still fails returns `Evicted`, which a caller retries.
 
 **Errors and the header vector.** This replaces §4.2's "Errors and the
-length" and step 6. Two consecutive attempts that read the same header
+length" and step 6. An attempt that fails at step 3, 4 or 5 reads every
+region header again and restarts at step 2, the restart counted against
+the limit of step 6. Two consecutive attempts that read the same header
 vector and fail at the same step on the same record or item report that
-error, never `Evicted`: a
-damaged header or a damaged live record in a file whose regions did not
-change is damage, not a writer moving. The file's length is not
+error (`Corrupt`), never `Evicted`; no step reports an error on one
+attempt alone. A region freed and punched between two reads of one
+attempt reads as zeros in both, so only a comparison across attempts
+tells it from damage. Two attempts that fail the same way on the same
+vector mean a damaged header or a damaged live record in a file whose
+regions did not change: damage, not a writer moving. The file's length is not
 evidence: a region's bytes change without it, and a region added at the
 end changes the vector too.
 
-Cost: one 4 KiB read per region, one `Index`, the base region's records,
-the live records' metas, and the vector again. No backward search.
+Cost: one 4 KiB read per region, one `Index` and its parts (about 30 of
+up to 1 MiB for a one-source recording at 14 days), the base region's
+records, the live records' metas, and the vector again. No backward
+search.
 
 ## R6. The writer
 
@@ -371,7 +498,9 @@ The base is the last head region whose `Index` sync returned. A change is
 in progress from its header write until its `Index` sync returns.
 
 1. Take the new position: the free region with the lowest position, or,
-   if none, the growth position (§R7.3).
+   if none, the growth position (§R7.3). If the new `Index` needs new
+   parts (§R3.1), write them into the open cold region and sync them
+   first.
 2. Write the region header with `seq` one more than the highest in the
    file, a fresh `nonce`, and `prev_*` describing the base: `prev_end` is
    the end of the last commit (or `Index`) in the base whose sync
@@ -383,9 +512,10 @@ in progress from its header write until its `Index` sync returns.
 4. Punch the left region from the block after its `prev_end` to its end:
    the zeros ahead of its log (§R7.5) and any unused tail.
 
-If step 2 or 3 fails, the change is retried at the next commit at the same
-position, from step 2, with the same `prev_*`, `seq` one more again, and a
-fresh `nonce`. The one exception is `ENOSPC` (§R7.6): the retry may move
+If step 1's parts, step 2 or step 3 fail, the change is retried at the
+next commit at the same position: its parts are written again if they
+failed, then the change goes from step 2, with the same `prev_*`, `seq`
+one more again, and a fresh `nonce`. The one exception is `ENOSPC` (§R7.6): the retry may move
 to an unpunched free region, with the same `prev_*`. A header left at the
 first position then names the base as `prev_seq` without being the newest
 head; it is a free region (no catalog item names it), and `verify`
@@ -393,7 +523,8 @@ accepts any number of such headers. No commit is written until the change
 completes.
 
 A cold region is opened the same way with `role` 1 and no `Index`; its
-header is synced before any `Blobs` record is written into it.
+header is synced before any `Blobs` record, blobs or a part, is written
+into it.
 
 ### R6.4 A failed write or sync; writer open
 
@@ -406,7 +537,10 @@ same position, so repeated failures do not consume regions. If the writer
 leaves more than max(2, a quarter of the regions in use) regions after
 failures within one hour of commits, it stops with the last error. This
 replaces, inside a handle, §2.4's truncate of a failed append and §7's
-rewrite of unsynced bytes.
+rewrite of unsynced bytes. A failed record can still become durable (a
+later sync in the file, or a kill before the writer leaves the region), so
+the regions it names outside its own are held until the writer has left
+(§R7.2).
 
 A writer opening a file reads it as §R5 does, under the lock, then:
 
@@ -431,13 +565,15 @@ A writer opening a file reads it as §R5 does, under the lock, then:
    §R6.3 step 2).
 
 It then runs §7's full sync and punches every region that is neither
-named by the catalog, nor the base, nor a change in progress, and whose
-header still checks: a writer killed between freeing a region and
-punching it leaves such regions. The catalog here is the one the open
-read, which includes any failed commit whose bytes persisted and which
-step 2 made durable; a cold region such a `MoveBlobs` names is named, and
-kept. The writer open never truncates (§8.1's truncation does not
-apply).
+named by the catalog, nor holding a part that an `Index` in the base's
+log or in a change in progress names, nor the base, nor a change in
+progress, and whose header still checks: a writer killed between freeing
+a region and punching it leaves such regions, and so does one killed
+after writing parts and before the `Index` that names them was durable.
+The catalog here is the one the open read, which includes any failed
+commit or `Index` whose bytes persisted and which step 2 made durable; a
+cold region such a `MoveBlobs` or `Index` names is named, and kept. The
+writer open never truncates (§8.1's truncation does not apply).
 
 ### R6.5 Close
 
@@ -460,6 +596,14 @@ move) subtracts the item's record bytes once its record holds nothing
 live. Per-record detail is computed only for a region being cleaned, by
 walking the catalog's references into it.
 
+A part (§R3.1) is live while an `Index` in the base head region's log, or
+in a change in progress, names it: an open reads the base's first
+`Index` and its parts before it reaches any later `Index` in the log, so
+a part a later `Index` no longer names is still needed until the writer
+has left the region. Its whole `Blobs` record counts as live in its cold
+region, whatever its `dead` bits; the rewrite rule of §R3.1 keeps dead
+entries to about half of a part.
+
 ### R7.2 Free regions
 
 A region is free when all of these hold:
@@ -477,18 +621,25 @@ A region is free when all of these hold:
   the commit that freed the region;
 - when an uploader is attached (§R10), it has shipped the commit that
   freed the region and every commit before it;
-- it is not the cold region that a failed `MoveBlobs` names, until the
-  region change that excludes that `MoveBlobs` has completed (the new
-  head's `Index` sync has returned, §R6.3). A commit whose sync failed
-  can still be on disk, and a writer open adopts it (§R8.2). Without the
-  hold, the cold region is freed and punched at once, and a writer open
-  that adopts the `MoveBlobs` finds the catalog naming blobs in a punched
-  region, which is `Corrupt`. The header alone is not enough: if the new
-  head's `Index` sync fails and the retried header at the same position
-  is torn, the left region is again the newest head, its log runs to its
-  first span that does not check, and the `MoveBlobs` is back in it. Only
-  a `MoveBlobs` needs the hold: any other failed commit names only items
-  in the head region it was written to, which is not free.
+- it is not a region that a failed record names outside its own head
+  region, until the region change that excludes the record has
+  completed: the new head's `Index` sync has returned (§R6.3). Two kinds
+  of record name such regions: a `MoveBlobs` (its cold region) and an
+  `Index` (the cold regions that hold its parts), whether a cleaning's, a
+  close's or a region change's own; for the last, the change that
+  excludes it is the retried change at the same position. A record whose
+  write or sync failed can still become durable: a later sync of
+  anything in the file (the next cold region's header, say) or a kill
+  before the writer leaves the region makes it so, and a writer open
+  adopts it (§R6.4). Without the hold, the region is freed and punched
+  at once, and a writer open that adopts the record finds the catalog
+  naming blobs or parts in a punched region, which is `Corrupt`. The new
+  header alone is not enough: if the new head's `Index` sync fails and
+  the retried header at the same position is torn, the left region is
+  again the newest head, its log runs to its first span that does not
+  check, and the failed record is back in it. Every other failed commit
+  names only items in the head region it was written to, which is not
+  free while it is the base.
 
 ### R7.3 Punching and reuse
 
@@ -517,12 +668,13 @@ in use at once.
 
 ### R7.4 Cleaning
 
-**Choice 3: F = 1.2,** a writer constant, not a format field.
+**Choice 3 (decided 2026-12-18): F = 1.2,** a writer constant, not a
+format field.
 
 While the bytes of regions in use (each counted from its start to the end
 of what is written in it) exceed F times the live bytes, the writer
 cleans one closed region (head or cold, not the base and not the open cold
-region): the one with the fewest live bytes, the lowest `seq` on a tie,
+region; a cold region may hold parts): the one with the fewest live bytes, the lowest `seq` on a tie,
 and only if at most half its bytes are live. If none qualifies, it waits.
 Victims are cleaned after a commit's sync, one after another, until the
 target holds or no closed region qualifies.
@@ -553,7 +705,13 @@ To clean a victim:
    Sync. Then commit `MoveBlobs` in the head naming each blob's new place.
 4. Restate its live caller rows with `CarryCallerRows` and its current
    document revisions with `CarryDocument` (§R7.8).
-5. When those commits are synced, the victim's live count is 0; it is
+5. Write each live part it holds again, as a new part of its live
+   entries (§R3.1's rewrite), into the open cold region, and sync. The
+   next `Index` names the new part in place of the old. That is the
+   opening `Index` of the next region change, so a victim that held parts
+   is freed only after that change: until then the base's log has an
+   `Index` naming the old part (§R7.1).
+6. When those commits are synced, the victim's live count is 0; it is
    freed by §R7.2 and punched by §R7.3.
 
 If a `Blobs` write, its sync, or the `MoveBlobs` commit fails, the cleaning
@@ -568,6 +726,12 @@ region free. A writer killed
 before that leaves the cold region in place, and the next writer open
 either adopts the `MoveBlobs` (its catalog names the cold region) or does
 not (nothing names it, and it is punched).
+
+A part's write or sync that fails is handled as a `Blobs` one: the open
+cold region is closed, nothing names it, and §R7.2 frees it. The `Index`
+that would have named the part is not written; the writer writes the
+parts again, into a new cold region, before it next writes that `Index`
+(the region change is retried as §R6.3 says).
 
 **Choice 6.** A `Writer` that is about to carry a stream's live rows for
 the third time seals the stream instead (as `maybe_seal` would at its
@@ -653,31 +817,82 @@ holds the header vector its open or last rebuild read.
    it does not check, the region was freed or reused under the view: open
    again (§R5).
 2. Read forward from the view's last record, comparing its tail as §12.1
-   does.
-3. Read every region header, whatever step 2 found.
-4. If a header that checks has a `seq` above the view's region's and names
-   it as `prev_seq`, the writer has left the view's region, whose log ends
-   at that header's `prev_end`. If the view, with what step 2 found and
-   what earlier refreshes presented, holds a commit past `prev_end`, open
-   again (§R5): such a commit is one the writer did not count as durable.
-   A marker past `prev_end` is normal at every region change (§R2.5); it
-   carries nothing, and the view drops it without opening again.
-5. Present the records that remain. Then, if a head region with a higher
-   `seq` has an `Index` that checks, open again. A higher head whose
-   `Index` does not check yet is a change in progress: keep the view.
+   does. An `Index` met here names parts: read those the view has not
+   read (§R3.1), and add their regions to the view's header vector as
+   §R8.3 says.
+3. The probe, whatever step 2 found: read the file's length; read every
+   region header (the first pass); read the length again, and the header
+   of every position it adds; read every header a second time (the second
+   pass).
+4. Open again (§R5) if:
+   - a header differs between the two passes;
+   - the view's own header, in either pass, is not the one step 1 read;
+   - a header with a `seq` above the view's region's names it as
+     `prev_seq`, and the view, with what step 2 found and what earlier
+     refreshes presented, holds a commit past that header's `prev_end`:
+     the writer left the region before that commit was durable. A marker
+     past `prev_end` is normal at every region change (§R2.5); it carries
+     nothing, and the view drops it without opening again;
+   - a head region with a higher `seq` has an `Index` that checks. A
+     higher head whose `Index` does not check is a change in progress
+     only while its header is the one the probe read: read that header
+     again after the `Index`, and open again if it changed.
+5. Read again, in one read, the view's last record and every record step
+   2 found. If any no longer checks, open again: a failed commit's pages
+   can be dropped (§7), and once evicted they do not come back, so a
+   record that still checks after the probe was there throughout, at the
+   instant the probe's two passes agree on.
+6. Present the records step 2 found.
 
-**Choice 5:** step 3 reads every header on every refresh, at one 4 KiB
-read per region. Because those reads follow the forward read, once the
-writer has synced the header that excludes a commit, no later refresh
-presents it. A refresh that skipped them when step 2 found a record would
-not hold: a commit whose sync failed can stay readable in the page cache;
-the writer leaves the region with `prev_end` before it and syncs the new
-header; a refresh then finds the commit in step 2, and without step 3 it
-would present a commit the writer has excluded. A refresh can still
-present such a commit when it reads the headers before the writer has
-synced the excluding header, as a plain view presents a commit whose sync
-has not returned (§12.1); the next refresh then finds the header and
-opens again.
+Each condition comes from the TLA+ model (`spec/tla/Regions.tla`;
+findings 2 and 4 of its journal entry,
+`docs/journal/2026-12-17-model-checking-the-regions-layout.md`), where a
+refresh without it
+presented a view the file held at no instant of the refresh. One pass
+misses a writer that moves twice during it: a header read early shows
+the old state, one read late the new. The length is read again because
+the writer grows the file before it writes the new region's header. The
+own-header check catches a region freed and reused after step 1. The
+re-read of step 5 catches a failed commit, and the header that excluded
+it, both dropped and evicted before the probe. A refresh can still present a
+commit that the writer excludes later, when its probe runs before the
+writer has synced the excluding header, as a plain view presents a
+commit whose sync has not returned (§12.1); the next refresh then finds
+the header and opens again.
+
+**Choice 5 (decided 2026-12-18): every refresh reads every header, after
+the forward read, in two passes.** At one 4 KiB read per region per pass,
+that is two reads per region per refresh, twice round 2's estimate: 50
+reads (200 KiB) at 4 hours of retention at 8 MiB, 28 at 16 MiB; 242 for
+the 24-hour recording at 8 MiB, 120 at 16 MiB; and 3,258 (13.3 MB) for a
+14-day linear recording at 8 MiB, 1,614 (6.6 MB) at 16 MiB. A reader on
+the writer's host reads them from the page cache. A refresh once a
+second on a 14-day recording therefore reads about 13 MB a second of
+headers at 8 MiB, which is one reason linear recordings use 16 MiB
+(choice 2). A hint record that tells a refresh where the writer went can
+come later as an optimisation, as a 6.x addition; it must keep every
+condition above.
+
+**Probing only every N refreshes is not sound,** with or without a probe
+whenever step 2 found records:
+
+- a refresh that found records and skips the probe presents them without
+  knowing whether the writer has excluded them (ring finding B5: a commit
+  whose sync failed stays readable in the page cache after the writer
+  has left the region with `prev_end` before it and synced the new
+  header);
+- a refresh that found nothing and skips the probe reports no change
+  while the writer may have left the region and committed in the next
+  one, so its view is the log of an instant before the refresh began
+  (the model's `reg_asis_refresh_lag`), and it does not re-read its tail
+  (step 5), so a dropped failed commit stays in the view.
+
+Both break the property the model checks as `ViewsSound`: a refreshed
+view is the log as the file held it at some instant during the refresh.
+A probe every N refreshes is sound only under a weaker property (the
+log at some instant since the last probe), a new contract for every
+reader of a live file. Under the owner's rule, soundness first, this
+draft does not adopt it.
 
 A plain view can present a commit whose sync has not returned, as in a
 linear file (§12.1); the synced view uses §R2.5's test. As in a linear
@@ -696,16 +911,26 @@ replaced by another.
 A read of a blob reads the range, checks its CRC, then reads its region's
 header:
 
-- the header holds the view's `seq` and `nonce`: the bytes are the item's,
-  or, if the CRC failed, the region is damaged (`Corrupt`) unless the
-  header vector moved (§12.3's re-check);
+- the header holds the view's `seq` and `nonce` and the CRC checks: the
+  bytes are the item's;
+- the header holds them and the CRC failed: read the blob's record again,
+  and the 64 bytes after it. If the record is in a head region, past
+  every `prev_end` that names that region, and neither it nor a record
+  after it checks, it is a failed commit whose pages the kernel dropped
+  (§7) and then evicted: `Evicted`. Only a plain view can hold such a
+  record; a synced view never does (§R2.5). An acknowledged commit that
+  nothing follows yet (its marker not yet written) and that is damaged
+  in place reads the same way, as `Evicted` rather than `Corrupt`; that
+  is the cost of telling dropped pages from damage without the writer.
+  Otherwise the region is damaged (`Corrupt`) unless the header vector
+  moved (§12.3's re-check);
 - otherwise (another `seq`, or a header that does not check): `Evicted`,
   whatever the CRC said.
 
 A view's header vector is extended as it reads: when a reference the view
 holds names a `seq` the vector does not have (a cold region or head region
-created after the view's open, met in a `MoveBlobs` or a later `Index`
-that refresh read), the refresh that read the reference reads that
+created after the view's open, met in a `MoveBlobs`, a later `Index` or
+a part's `ref` that refresh read), the refresh that read the reference reads that
 region's header and adds its `(seq, nonce)` to the vector; if the header
 does not hold that `seq`, the region was already freed or reused, and the
 refresh opens again (§R5). So every blob read compares `seq` and `nonce`.
@@ -740,11 +965,15 @@ changed reports `Evicted`, not `Corrupt`.
 - **`snapshot_into`, `serialize`, `copy_sources_into*`, conversion from
   v4 and v5** write a region file densely: head regions filled in order,
   segments in `last_ts` order as §10.6's copy orders them, documents last,
-  one `Index` at each region start and one before `Closed`. Copies read
+  one `Index` at each region start and one before `Closed`, each at most
+  T, with parts (§R3.1) written to cold regions before the `Index` that
+  first names them. Copies read
   regions oldest `seq` first and restart on `Evicted`, at most three times.
 - **`verify`**: §12.5's checks on the newest head region's log; every
   blob a read can return, with §R8.3's header check; the `Regions` section
-  against the header vector; at `Depth::Full`, every head region's log to
+  against the header vector; every part the newest `Index` names (its
+  CRC, its encoding, its `dead` length, no segment stated twice, §R3.1);
+  at `Depth::Full`, every head region's log to
   its `end`, every cold region's `Blobs` records, the `prev_seq` chain,
   and each header's position and `file_uuid`. Bytes after a region's end
   are an earlier use's and are not checked.
@@ -761,7 +990,10 @@ journal entry's design) becomes per region: a closed head region and a
 closed cold region are shipped once, whole; the newest head region in
 ranges that §R2.5 shows synced, each range an object of its own keyed by
 `(seq, nonce, offset range)`; a head region is never uploaded a second
-time whole, its ranges are its objects. Objects are keyed by the region
+time whole, its ranges are its objects. The open cold region is shipped
+the same way, in ranges, each before the first commit or `Index` that
+names a blob or part in it, so that a restored file never names a range
+that was not shipped. Objects are keyed by the region
 header's `(seq, nonce)`, with the position in their metadata, not by file
 offset. The `seq` alone is not enough, since a `seq` can be issued twice
 (§R8.3): a closed cold region that nothing names yet can be shipped,
@@ -826,3 +1058,9 @@ What open recovers. "Acknowledged": the commit's sync returned success.
 | a sync fails, the writer changes region | the new header, `prev_end` before the failed record | the left region is read to `prev_end`; the failed record and later bytes are outside the log |
 | killed after a commit's write, before its sync returned, the sync having failed | the commit's pages possibly clean and not on disk | the next writer's open writes the checked bytes again and syncs before changing region (§R6.4 step 2); if the pages were evicted, they do not check and the log ends before the commit, which was never acknowledged |
 | `ENOSPC` while extending or reusing | the change or the commit not written | §R7.6; the file is as after a failed commit |
+| parts written and synced, the `Index` that names them not yet durable (a region change, a cleaning's or a close's `Index`) | parts in the open cold region that no durable `Index` names | the base's `Index` and its own parts are read as before; the next writer open punches a cold region that holds nothing named (§R6.4), or keeps one that also holds named blobs or parts, the unnamed parts dead bytes in it |
+| region change: parts and header synced, the new `Index` not | a change in progress; the base's parts, and the new ones | the base is read to `prev_end` with its own parts, which are still live (§R7.1); the next writer completes the change and names the new parts |
+| an `Index` naming parts fails its write or sync, its bytes persist, the writer is killed before it leaves the region | the `Index` in the base's log; its parts' cold region still in place, since §R7.2 held it | the open reads the `Index` and its parts; a writer open writes the `Index` again (§R6.4 step 2) and keeps the parts' region |
+| a part rewritten by cleaning or by §R3.1's rule, the new `Index` durable, the old part's region not yet punched | both copies | the open reads the parts the base's `Index` records name; the old part's region is free once the base has no `Index` naming it, and is punched |
+| a segment of a part dropped or moved after the newest `Index` | the part with the entry live, the `DropSegments` or `MoveBlobs` in the log | the open merges the part's entry, then applies the log; the next `Index` sets its `dead` bit (§R3.1) |
+| a sync fails and drops the commit's pages; a plain view had taken the commit | the head region's header unchanged; the commit's bytes, once evicted, read as what was there before | the open's log ends before the commit; a blob read of it in the plain view returns `Evicted` (§R8.3), and a refresh opens again (§R8.2 step 5) |

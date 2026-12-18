@@ -1,10 +1,66 @@
 ---
 status: open
 opened: 2026-12-17
-updated: 2026-12-17
+updated: 2026-12-18
 ---
 
 # v6 as fixed regions inside one file
+
+## Changes in round 4
+
+The fresh review of round 3 accepted it. The owner then decided five
+choices (2026-12-18), and the TLA+ model of the draft
+(`spec/tla/Regions.tla`, its journal entry
+`docs/journal/2026-12-17-model-checking-the-regions-layout.md`) reported
+five findings. Details are in "Round 4: parts, frozen entries and the
+model's findings".
+
+- **Decided.** Choice 11: `Index` parts named by reference, (a'). Choice
+  1: one layout for every file, with it. Choices 2 and 3: 8 MiB regions
+  by default, 16 MiB for linear recordings, F = 1.2. Choice 5: a refresh
+  reads every region header; a hint record can come later as an
+  optimisation. The choices table marks each as decided.
+- **Draft, parts.** New §R3.1 (the `Parts` section `0x8b`, how an `Index`
+  states a changed entry of an immutable part, the writer's rules); §R1,
+  §R2.1 (the `AddSource` limit is now one source's metadata against half
+  a region), §R2.6, §R4, §R5 step 4 and step 5, §R6.3 step 1, §R6.4,
+  §R7.1 (part liveness), §R7.2 (the hold), §R7.4 step 5 and a failed
+  part write, §R8.2 step 2, §R8.3, §R9, and five §R12 rows.
+- **Draft, frozen entries.** An entry a part holds that was dropped since
+  has its bit set in the part's `dead` bitmap in the `Index`; one replaced
+  in place (`SegmentIndex`, `MoveBlobs`) has its bit set and its current
+  value inline; metadata patches lie over a metadata part inline, with a
+  list of removed keys; a part half dead is rewritten.
+- **Draft, the hold** (§R7.2, with model finding 1): every region that a
+  failed record names outside its own head region is held until the
+  region change that excludes it has completed. That is a failed
+  `MoveBlobs`'s cold region, as before, and now also the cold regions of
+  a failed `Index`'s parts.
+- **Draft, from the model.** §R5 step 3 covers a vector with no head
+  region, and steps 3 to 5 defer every error to the two-attempt rule
+  (finding 3). §R5 step 4, §R8.3 and §R8.2 step 5: a failed commit's
+  dropped pages read as gone, not as damage (finding 4). §R8.2: the probe
+  is two header passes with the length read between them, the view's own
+  header checked, and a later head's header read again after its `Index`
+  (finding 2). Finding 5 was already answered by round 2; §R2.2's field
+  comment now says so.
+- **Draft, §R10.** The open cold region is shipped in ranges, each
+  before the first commit or `Index` that names it. Without this, a
+  restore could name blobs (a `MoveBlobs`, already in round 3) or parts
+  that were never shipped.
+- **Choice 5's cost doubles**: two header passes per refresh, about 50
+  reads of 4 KiB at 4 hours at 8 MiB, and 3,258 (13.3 MB) for a 14-day
+  linear recording at 8 MiB. Probing only every N refreshes is not
+  sound, and is not recommended.
+- **Model.** Two options in `regionmodel.rs` (`REGION_PART_EDITS`,
+  `REGION_META_PARTS`), `grid4.sh` and `model-results-4.txt`. Edits do
+  not change the 14-day figures (1.20 times live; the `Index` 17.9% of
+  appends at 8 MiB, 11.1% at 16 MiB). Several-source buffers with
+  metadata parts: 4 sources at 8 MiB and F = 1.2 fall from 232.0 MB to
+  202.7 MB at 4 hours, and 8 sources now run at 8 MiB (206.7 MB).
+  Rounds 1 to 3 still reproduce byte for byte.
+- **Estimate.** Parts cost about 2.75 weeks, not 2, and the model's
+  findings add 0.25 to step 3: about 16 weeks serial, not 15.
 
 ## Changes in round 3
 
@@ -32,7 +88,7 @@ and asked for one addition and three text fixes.
   24-hour recording.
 
 The draft has no `Index` parts yet. They are written into it once the
-owner decides choice 11.
+owner decides choice 11. (Round 4 writes them, as §R3.1.)
 
 ## Changes since round 1
 
@@ -638,7 +694,8 @@ regions like blobs, for its two large sections.
     replay at 8 MiB that stays writable, reopens and verifies, its
     `Index` never above 2 MiB, 0.5.
 
-  The serial sum becomes about 15 weeks.
+  The serial sum becomes about 15 weeks. (Round 4: 2.75 weeks with
+  frozen entries and the hold, and about 16 weeks; "Round 4", Cost.)
 
 *(b) A region size chosen from the expected recording, or one that
 grows.*
@@ -699,6 +756,219 @@ Its worst margin over F ± 0.05 is 4.5 MB and 6.3 MB (round 2: 5.0 and
 7.2). The other sizes were not run again. Plan step 5 measures the real
 writer, which writes the draft's `Index`.
 
+## Round 4: parts, frozen entries and the model's findings
+
+### The owner's decisions (2026-12-18)
+
+- **Choice 11:** `Index` parts named by reference, (a'). Choice 1, one
+  layout for every file, stands with it.
+- **Choices 2 and 3:** 8 MiB regions by default, 16 MiB for linear
+  recordings, cleaning target F = 1.2.
+- **Choice 5:** a refresh reads every region header. A hint record can
+  come later as an optimisation.
+
+The draft's §R3.1 writes parts in, and the sections that read, keep or
+free them refer to it ("Changes in round 4" lists them).
+
+### Frozen entries
+
+Round 3's sketch left a gap that its fresh review found. A part never
+changes, but FORMAT-v6 has operations that change or remove an entry a
+part may hold:
+
+- `DropSegments`, from retention, `delete_segment` or a compaction that
+  replaces its inputs;
+- `SegmentIndex`, which replaces a segment's caller index;
+- `MoveBlobs`, which changes where a segment's blobs live;
+- `PatchMetadata` and `SetIdentity`, for a source whose metadata is in a
+  part. `SetLabels`, `SetOrigin`, `SetComplete`, `SetHeartbeatInterval`
+  and `Beat` change fields that the draft never puts in a part.
+
+Between two `Index` records the log holds the change, and an open applies
+it. The gap was the next `Index`: if it names the part and says nothing
+more, an open of that `Index` brings back a dropped segment or an old
+`ref`.
+
+Three ways to close it were weighed:
+
+- *Rewrite the part at every change.* No new section, but a part is up
+  to 1 MiB, and changes are frequent. In the 14-day linear run, cleaning
+  moves almost every blob once (0.96 blob bytes copied per byte
+  sealed), and a buffer drops entries all the time. Each change would
+  cost a part.
+- *A per-stream watermark, "dropped through `seq`".* Small, and enough for
+  retention, which drops the oldest entries first, and parts hold the
+  oldest. It does not cover compaction (inputs in the middle of a
+  stream), `SegmentIndex` or `MoveBlobs`.
+- *Mark the part's dead entries in the `Index`, and restate a replaced
+  entry inline* (chosen). Each part's entry in the `Parts` section
+  carries a bitmap of dead ordinals, empty until the first change; a
+  replaced entry's current value goes inline in `Segments`, and moves
+  into a new part like any inline entry when the `Index` reaches T. A
+  part half dead is rewritten from its live entries, so dead bytes stay
+  at about half of the part bytes in use at most, and bitmaps cost 1 bit
+  per entry. A bitmap and not a list of ordinals: a list of 4-byte
+  ordinals is larger once more than 1 entry in 32 is dead, and a list
+  has no bound short of the part's size.
+
+Metadata is a single map, so its part gets an overlay instead: keys set
+since the part was written go into the inline `metadata` map, which
+wins, and keys removed go into the part's `removed` list. `SetIdentity`
+drops the part. A metadata part is rewritten when its overlay exceeds
+half the part.
+
+The reader merges the parts' live entries with the inline ones by `seq`,
+and treats a segment stated twice as damage. That gives `verify` a check
+that the writer's override is complete.
+
+**Liveness and the hold.** A part is live while an `Index` in the base
+head region's log names it, not only the newest `Index`. An open reads
+the base region's first `Index` and its parts before it reaches a later
+`Index` in the region. So a part that a cleaning's `Index` stops naming is
+still read by every open until the writer has left the region. A cold
+region that held parts is therefore freed only after the next region
+change (§R7.1, §R7.4 step 5). At the recording's rate that is under a
+minute at 8 MiB.
+
+The §R7.2 hold now covers every region a failed record names outside its
+own head region. Before, it covered only the cold region of a failed
+`MoveBlobs`; now it also covers the cold regions of a failed `Index`'s
+parts. A failed `Index` is a region change's own (the change is retried
+at the same position), a cleaning's or a close's.
+
+**What does not move.** `Documents`, `CallerRuns` and `ClockOffsets`
+also grow with a recording. Nothing here measures how fast. They stay
+inline, and §R3.1 leaves `what` codes for them.
+
+### The model with edits and metadata parts
+
+Two options were added to `regionmodel.rs` ("Options added in the fourth
+round"). Unset, they change nothing: rounds 1 to 3's `grid.sh`,
+`grid2.sh` and `grid3.sh` output reproduces byte for byte. The runs are
+in [`grid4.sh`](2026-12-17-regions-in-one-file/grid4.sh), whose output
+is [`model-results-4.txt`](2026-12-17-regions-in-one-file/model-results-4.txt).
+These are byte counts by replay, with the draft's `Index` (72-byte
+entries and the `Regions` section), 8 MiB of zeros ahead and the
+stream-wide carry.
+
+- `REGION_PART_EDITS` tracks which segments each part holds. A segment
+  of a part that cleaning moves or retention drops sets its bit. A moved
+  one is restated inline. A part half dead is rewritten, and one wholly
+  dead is dropped.
+- `REGION_META_PARTS` moves a source's metadata (708,269 bytes for the
+  recording) into a part of its own when the `Index` still exceeds T
+  after the segment entries.
+
+**The 14-day linear recording.** The figures do not change. Cleaning
+edited 866 entries of parts at 8 MiB and 4,190 at 16 MiB over 14 days,
+out of about 450,000. No part was rewritten. At the end the file is 1.20
+times live at both sizes. The `Index` is 17.9% of appends at 8 MiB on
+average (round 3: 17.9%) and 11.1% at 16 MiB (11.1%). Appends are 564
+and 522 MB an hour. Cleaning still moves about 0.96 bytes of blob per
+byte sealed, so fewer than 1% of moves touch a part. That suggests a
+blob is moved while its entry is still inline: T keeps about 18,000
+entries inline, about 14 hours of the recording's segments. This is
+inferred, not measured. Round 3's 14-day figure stands.
+
+**Several-source 4-hour buffers.** The `Index`'s metadata is k times
+the recording's, and the rows are one source's, as in round 2. Allocated
+mean, MB:
+
+| sources, size | parts | F 1.15 | F 1.2 | F 1.25 | round 2, no parts (F 1.15 / 1.2 / 1.25) |
+| --- | --- | ---: | ---: | ---: | --- |
+| 2, 8 MiB | none written (the `Index`, 1.83 MB, is below T) | 215.1 | 201.3 | 209.6 | 215.0 / 201.2 / 210.0 |
+| 4, 8 MiB | 2 metadata parts | 217.5 | **202.7** | 211.1 | 237.5 / 232.0 / 210.3 |
+| 8, 8 MiB | 6 metadata parts | 215.8 | **206.7** | 215.1 | does not fit 8 MiB |
+| 4, 16 MiB | 2 metadata parts | 239.3 | 225.8 | 213.4 | 240.5 / 230.6 / 211.8 |
+| 8, 16 MiB | 6 metadata parts | 240.1 | 227.0 | 215.4 | 249.6 / 249.7 / 245.4 |
+
+The `Index` stays at 1.83 to 1.91 MB. At the decided setting, 8 MiB and
+F = 1.2, files of 4 and 8 sources are within 212.6 MB, the one-source
+4-hour limit of rule 2, by 9.9 and 5.9 MB. Without parts, 4 sources were
+19.4 MB over it, and 8 sources did not fit. With F off by 0.05 they
+still fail at F = 1.15, as 2 sources do. The several-source knee is
+unchanged by parts. C was not measured with several sources, so the
+limit is a reference only.
+
+**Several-source buffers with compaction.** No model run is needed for
+the files above. In them no segment entry ever goes into a part: once
+metadata has moved, the `Index` is below T, so retention and compaction
+never edit a part. That changes when the live segment entries alone
+approach T. At about 400 KB of `Index` per source (5,376 entries at
+72 bytes, plus about 13 KB of other sections), that happens from about
+6 sources with their own rows at 4 hours. Retention then drops the oldest
+entries, which are the ones parts hold, so a part mostly dies whole.
+Compaction sets bits in the middle and adds a merged entry inline. The
+model cannot run that cheaply. Its several-source option scales the
+metadata and not the rows, and it has no compaction. So plan step 5
+gains a replay of a buffer with 8 sources' rows and compaction on,
+reopened and verified, its `Index` at most T. Its allocated bytes are
+reported, and part rewrites are counted.
+
+### The model's five findings
+
+`Regions.tla` checked the draft as it stood partway through round 2. So
+the draft already answered one finding, partly answered another, and
+answered three not at all. The model's switch for each is named.
+
+| # | finding (model switch) | already answered? | change in round 4 |
+| --- | --- | --- | --- |
+| 1 | §R7.4, §R7.2: after a failed `MoveBlobs`, or any failed commit, the regions it names must be held until the next change's header that excludes it is synced; a later sync, or a kill before the writer leaves, can make the failed commit durable (`FixFailedHold`) | In part. Round 2 holds a failed `MoveBlobs`'s cold region until the new head's `Index` sync returns. That is later than the model's header sync, and it is needed: with a torn retried header, the left region is the newest head again. In the model's trace, a later cold region's header sync makes the failed commit durable; under the draft the writer leaves the region before its next commit, but the hold does not depend on that. Not answered: other failed records that name other regions | §R7.2 holds every region a failed record names outside its own head region: a `MoveBlobs`'s cold region, and the cold regions of a failed `Index`'s parts (new with parts). §R6.4 says so where a failed write leaves the region. The hold ends when the `Index` sync returns, as round 2 had it |
+| 2 | §R8.2, choice 5: a refresh is sound only with a probe after every forward read: length, every header, length again with any added positions, every header again; open again if the passes differ, the own header changed, a later head excludes what the view holds, or a later head's `Index` checks or its header changed on a second read after the `Index` (`FixRefreshProbe`) | In part. Round 2 already reads every header after every forward read, which answers the model's (a) and (b). Not answered: a second pass, the length, the view's own header in the probe, and the later head's header read again after its `Index` | §R8.2 rewritten as steps 1 to 6. Choice 5's cost doubled and re-stated. Probing every N refreshes, with or without a probe when records were found, is shown unsound and not recommended (below) |
+| 3 | §R5 steps 3 and 4: an error reads the headers again, restarts if they changed, and reports only under the two-attempt rule; step 3 must say what it does with no head region (`FixErrReread`) | No. Steps 3 and 4 reported `Corrupt` at once, and step 3 took a head region for granted | §R5 steps 3 to 5 fail the attempt rather than report; "Errors and the header vector" makes every such failure re-read the headers and restart, and reports only when two attempts on the same vector fail the same way. A vector with no head region fails the attempt at step 3 |
+| 4 | §R8.3, §R5 step 4, §R8.2: a record that no longer checks, with nothing after it that checks, in a head region whose header did not change, is a failed commit's dropped pages, not damage; a blob read reports `Evicted`, an open restarts, and a refresh re-reads its tail after the probe (`FixDropGone`) | No | §R8.3: such a record, past every `prev_end` that names its region, gives `Evicted`. It costs one case: damage to an acknowledged last commit that nothing follows yet also reads as `Evicted`. §R5 step 4 restarts. §R8.2 step 5 re-reads the tail. A §R12 row was added |
+| 5 | §R2.2, §R6.3: `prev_end` is the end of the last record whose sync returned, never past an owed marker no sync covered; §R6.4 step 1's marker rewrite is then unnecessary (`FixPrevEnd`) | Yes, by round 2's fix (§R2.4, §R2.5, §R6.2, §R6.3 step 2, §R6.4 step 1). The model read §R6.2 as writing the owed marker before a change. Since round 2 it does not, and §R6.4 step 1 writes nothing in the base. Checked against §R2.4: a non-newest head region's log ends exactly at `prev_end`, at a record whose sync returned. Such a record's pages cannot be dropped, so its region's log is never shorter than `prev_end` | §R2.2's `prev_end` comment now states the rule |
+
+**Probing every N refreshes.** The model's worker asked whether the
+passes could run only every N refreshes, plus whenever the forward read
+found records. That is not sound. A refresh that skips the probe after
+finding nothing reports no change, while the writer may have left the
+region and committed in the next one. Its view is then the log of an
+instant before the refresh began, which is the model's
+`reg_asis_refresh_lag`. It also skips the tail re-read, so a failed
+commit whose pages were dropped stays in the view. Skipping the probe
+when records were found is round 1's B5. Under a weaker contract, "the
+log at some instant since the last probe", the scheme would be sound,
+but that contract is new to every reader of a live file. The owner's
+rule is soundness first, so the draft keeps the probe on every refresh
+(§R8.2).
+
+**Choice 5's cost, re-stated.** There are two passes of one 4 KiB read
+per region on every refresh:
+
+| file | 8 MiB | 16 MiB |
+| --- | ---: | ---: |
+| 4-hour buffer | 50 reads | 28 |
+| 24-hour recording | 242 | 120 |
+| 14-day recording | 3,258 (13.3 MB) | 1,614 (6.6 MB) |
+
+The length is also read twice, and so is the header of each later head
+whose `Index` is read. A reader on the writer's host reads all of these
+from the page cache. At one refresh a second, a 14-day recording at
+8 MiB costs about 13 MB a second of header reads. That is one more
+reason for 16 MiB in linear recordings, and the case a hint record would
+serve.
+
+### Cost
+
+Round 3 put parts at 2 weeks, 0.5 each in steps 2 to 5. Frozen entries,
+the hold of a failed `Index` and part liveness over the base's log add:
+
+- step 2: part liveness over the base's log, the hold of a failed
+  `Index`'s parts, and an invariant that an open never brings back a
+  dropped or replaced entry. 0.75 week, up from 0.5;
+- step 3: the merge of bitmaps and overlays, its `Corrupt` cases in
+  `verify` and the fuzz targets. 0.75, up from 0.5. Separately, the
+  model's findings 2 to 4 (the two-pass probe, the tail re-read, errors
+  deferred to two attempts, dropped pages) add 0.25 to step 3;
+- step 4: tracking which entries are frozen, writing bits and inline
+  replacements, the rewrite rule. 0.75, up from 0.5;
+- step 5: cleaning rewrites parts; the gate's 4-day linear replay, and
+  now also the several-source compaction replay above. 0.5, unchanged.
+
+Parts cost 2.75 weeks, and the serial sum is about 16 weeks (13 + 2.75
++ 0.25). The 14-day figure is unchanged (above).
+
 ## The design, in one page
 
 The format text is [FORMAT-v6-regions.md](../FORMAT-v6-regions.md), a
@@ -732,31 +1002,38 @@ draft of the sections of FORMAT-v6 that change. In short:
   region in `last_ts` order) while the regions in use exceed 1.2 times
   the live bytes. A freed region is reused, lowest position first. The
   file's length never shrinks.
+- **`Index` parts.** An `Index` stays at most 2 MiB (a quarter of a region
+  at 8 MiB). Older segment entries and large source metadata go into
+  immutable parts in cold regions, named from the `Index`. A part's entry
+  that is dropped or replaced later is marked dead in the `Index`, and a
+  replaced one is restated inline. So a recording has no length limit,
+  and a buffer of several sources keeps a small `Index`.
 - **Readers** read every region header at open (one small read per
   region), take the head region with the highest `seq` whose `Index`
   checks, and read forward inside it. A blob read checks the region
   header after the blob. A refresh checks its own region's header, reads
-  forward, then reads every region header to see whether the writer
-  moved.
+  forward, then reads every region header twice to see whether the writer
+  moved, and reads its new records again before presenting them.
 
 ## Owner's choices
 
 Each with a recommendation. The FORMAT draft marks the same choices where
-they bear on the text.
+they bear on the text. The owner decided choices 1, 2, 3, 5 and 11 on
+2026-12-18, each as recommended; the others are still open.
 
 | # | choice | options | recommendation |
 | --- | --- | --- | --- |
-| 1 | one layout for every file, or regions for rolling buffers only (round 3: conditional) | (a) one layout; (b) regions for buffers, linear recordings as today (C) | **(a)**, below, **if choice 11 is (a')**. Without `Index` parts, a region file stops being writable when its `Index` fills a region (about 3 days for one source at 8 MiB), which today's layout does not; then (b) has to be weighed again ("Round 3") |
-| 2 | region size (round 2: revised) | (a) fixed by the format; (b) per file, in the header, 4 MiB to 1 GiB | **(b)**, default **8 MiB**, and 16 MiB for linear recordings: with choice 11's parts this is for cost, not a limit (at 14 days the `Index` is 11% of appends against 18%, and a refresh reads 807 headers against 1,629). Round 2 also advised 16 MiB for files of more than five sources; with parts that advice goes, since metadata moves into parts (round 3). 8 MiB at F = 1.2 has the largest worst margin over F ± 0.05 on the grid as committed (5.0 MB at 15 minutes, 7.2 MB at 4 hours). 6 MiB at F = 1.15 leads by 0.6 MB once F = 1.1 is added, which happened after results were seen. 16 MiB, round 1's pick, passes rule 2 by 2.6 and 3.1 MB with the zeros counted, and fails at F = 1.3. 4 MiB cannot hold the 24-hour recording with the draft's `Index`: it stops at 23.2 hours (round 3 corrects round 2's reason). A linear recording at 8 MiB appends 10% more than at 16 MiB (its region-start `Index`), and has twice the headers for a refresh to read, at about the same allocation |
-| 3 | cleaning target F (round 2: revised) | 1.1 to 1.5 swept; 1.5 is NO-GO by rule 1 | **1.2**, a writer constant, not a format field: the committed rule's pick at 8 MiB. Round 1's 1.25 gives 205.4 MB at 4 hours at 8 MiB (a 7.2 MB margin) and fails at 1.3. Files of four sources do better at 1.25, so the constant may later depend on the `Index`'s share of a region |
+| 1 | one layout for every file, or regions for rolling buffers only (round 3: conditional) | (a) one layout; (b) regions for buffers, linear recordings as today (C) | **Decided 2026-12-18: (a)**, with choice 11's (a'). The recommendation was **(a)**, below, **if choice 11 is (a')**. Without `Index` parts, a region file stops being writable when its `Index` fills a region (about 3 days for one source at 8 MiB), which today's layout does not; then (b) has to be weighed again ("Round 3") |
+| 2 | region size (round 2: revised) | (a) fixed by the format; (b) per file, in the header, 4 MiB to 1 GiB | **Decided 2026-12-18: (b), 8 MiB by default, 16 MiB for linear recordings.** The recommendation was **(b)**, default **8 MiB**, and 16 MiB for linear recordings: with choice 11's parts this is for cost, not a limit (at 14 days the `Index` is 11% of appends against 18%, and a refresh reads 807 headers against 1,629). Round 2 also advised 16 MiB for files of more than five sources; with parts that advice goes, since metadata moves into parts (round 3). 8 MiB at F = 1.2 has the largest worst margin over F ± 0.05 on the grid as committed (5.0 MB at 15 minutes, 7.2 MB at 4 hours). 6 MiB at F = 1.15 leads by 0.6 MB once F = 1.1 is added, which happened after results were seen. 16 MiB, round 1's pick, passes rule 2 by 2.6 and 3.1 MB with the zeros counted, and fails at F = 1.3. 4 MiB cannot hold the 24-hour recording with the draft's `Index`: it stops at 23.2 hours (round 3 corrects round 2's reason). A linear recording at 8 MiB appends 10% more than at 16 MiB (its region-start `Index`), and has twice the headers for a refresh to read, at about the same allocation |
+| 3 | cleaning target F (round 2: revised) | 1.1 to 1.5 swept; 1.5 is NO-GO by rule 1 | **Decided 2026-12-18: 1.2.** The recommendation was **1.2**, a writer constant, not a format field: the committed rule's pick at 8 MiB. Round 1's 1.25 gives 205.4 MB at 4 hours at 8 MiB (a 7.2 MB margin) and fails at 1.3. Files of four sources do better at 1.25, so the constant may later depend on the `Index`'s share of a region |
 | 4 | free regions punched | (a) punched at once; (b) kept allocated for reuse | **(a)**: the gate passes only with (a); on `ENOSPC` the writer stops punching (§R7.6 of the draft) |
-| 5 | how a refresh learns that the writer left its region (round 2: revised) | (a) read every region header on every refresh, after the forward read; (b) a hint record at the end of the old head region; (c) a hint rewritten in a block of its own | **(a)**, the only option that answers ring finding B5. Round 1's version, reading the headers only when a refresh found nothing new, left B5 open: a commit whose sync failed, still in the page cache, was presented after the writer had excluded it. (b) is not written when the writer leaves after a failed sync, which is the B5 case. (c) is a layout change, with a block rewritten in place, and would have to be decided before 0.9.0. Cost: one 4 KiB read per region per refresh. That is 25 at 4 hours at 8 MiB (14 at 16 MiB), and 121 for the 24-hour recording at 8 MiB (60 at 16 MiB). This cost is one reason for 16 MiB in linear recordings |
+| 5 | how a refresh learns that the writer left its region (round 2: revised) | (a) read every region header on every refresh, after the forward read; (b) a hint record at the end of the old head region; (c) a hint rewritten in a block of its own | **Decided 2026-12-18: (a)**; a hint record ((b) or (c)) can come later as an optimisation. Round 4: the TLA+ model requires two passes over the headers per refresh, with the length read between them (draft §R8.2), which doubles the cost below, to 50 reads at 4 hours at 8 MiB and 3,258 (13.3 MB) for a 14-day recording; probing every N refreshes is not sound ("Round 4"). The recommendation was **(a)**, the only option that answers ring finding B5. Round 1's version, reading the headers only when a refresh found nothing new, left B5 open: a commit whose sync failed, still in the page cache, was presented after the writer had excluded it. (b) is not written when the writer leaves after a failed sync, which is the B5 case. (c) is a layout change, with a block rewritten in place, and would have to be decided before 0.9.0. Cost: one 4 KiB read per region per refresh. That is 25 at 4 hours at 8 MiB (14 at 16 MiB), and 121 for the 24-hour recording at 8 MiB (60 at 16 MiB). This cost is one reason for 16 MiB in linear recordings |
 | 6 | a row carried again and again | (a) no bound (as C); (b) the `Writer` seals a stream whose live rows have been carried twice | **(b)**: bounds a row's rewrites at 2 for `Writer`; `ArchiveMut` has no encoder, and stays unbounded, as in C |
 | 7 | files from 0.9.0-alpha.1 to alpha.3 (C layout) | (a) refused with `UnsupportedFeature`, naming the prerelease layout; (b) converted on open, keeping today's C reader as a copy-forward source, as v5 is | **(a)**: the alphas were never on crates.io as current releases (alpha.1 and alpha.2 were published and are yanked; alpha.3 is a tag only), hindsight makes a new buffer at every start, and (b) keeps the whole C open path, §4.2 and its residual cases, in the tree for one release |
 | 8 | §14.6 | amend as in the draft's §R11 | **amend**: bit 0 is defined, and a 0.9.0 reader refuses a file with bit 0 clear |
 | 9 | order of the formal model and the code | (a) TLA+ region model before the writer's region change and the reader's open; (b) after | **(a)**: every protocol finding on the ring draft came from reading the protocol, not from code; the C protocol's model found eight findings after the code existed |
 | 10 | documents | (a) kept forever, carried by cleaning (`CarryDocument`); (b) refused in a region file | **(a)**: linear recordings, which use documents for annotations, are region files under choice 1 (a) |
-| 11 | the long-recording `Index` limit (round 3, new) | (a) an `Index` split into records, or a delta `Index`; (a') `Index` parts in cold regions, named by reference; (b) a region size chosen from the expected recording, or one that grows; (c) an accepted limit with a clear error | **(a')**: the only option that removes the limit for linear recordings (about 3 days at 8 MiB for one source, 10 hours for five) and for sources added over time. Buffer results unchanged (no part below 2 MiB of `Index`). About 2 weeks, so 15 weeks serial. (a) does not remove the limit; (b) only moves it; (c) makes linear recordings worse than today's layout. See "Round 3" |
+| 11 | the long-recording `Index` limit (round 3, new) | (a) an `Index` split into records, or a delta `Index`; (a') `Index` parts in cold regions, named by reference; (b) a region size chosen from the expected recording, or one that grows; (c) an accepted limit with a clear error | **Decided 2026-12-18: (a')**, written into the draft as §R3.1 with frozen entries stated by a `dead` bitmap and inline restatement ("Round 4"); about 2.75 weeks, so 16 weeks serial with round 4's other changes. The recommendation was **(a')**: the only option that removes the limit for linear recordings (about 3 days at 8 MiB for one source, 10 hours for five) and for sources added over time. Buffer results unchanged (no part below 2 MiB of `Index`). About 2 weeks, so 15 weeks serial. (a) does not remove the limit; (b) only moves it; (c) makes linear recordings worse than today's layout. See "Round 3" |
 
 ### Choice 1: one layout, or regions for rolling buffers only
 
@@ -968,10 +1245,15 @@ changes behind that limit). Same headers, same failure: report it.
 **Refresh** (draft §R8.2): read the view's head region header (reused or
 punched under the view: reopen); read forward from the view's last record
 in that region, as today, comparing the last record's tail; then, whatever
-the forward read found, read every region header, and if a head region
-with a higher `seq` names the view's region as its previous one, check the
-view against that header's `prev_end` (the ring draft's step 4) and
-reopen.
+the forward read found, probe: read every region header twice, with the
+file's length read before and between the passes. Reopen if the passes
+differ, if the view's own header changed, or if a newer head's `Index`
+checks. If a head region with a higher `seq` names the view's region as
+its previous one, check the view against that header's `prev_end` (the
+ring draft's step 4) and reopen when it holds a commit past it. Last,
+read the new records again, and reopen if one no longer checks (a failed
+commit's dropped pages). Round 4 added the second pass, the length, the
+own-header check and the re-read, from the TLA+ model's findings.
 
 **A reader holding a reused region** gets `Evicted` and never wrong rows,
 by two rules: a blob read checks the blob's CRC and then reads its
@@ -1006,8 +1288,8 @@ draft, each answered for B:
 | 1. A reader racing the `Index` write at a region change | The open's search of a head region whose `Index` does not check reads the `Index` again before reporting `Corrupt`, and restarts if it now checks (draft §R5 step 3). The forward read accepts a later `Index` inside the region (a mid-region `Index`, a cleaning's, a close's): it is part of the log and is read past. |
 | 2. A forced seal after a failure or an unclean end | Does not arise: B has no byte cap, so it never reuses a region that holds a live row. A region is reused only once free, and it is free only once the commits that moved or retired its live items are durable. Choice 6's seal is a policy of the `Writer` on a healthy path, and after a failure it simply waits for the next region change. |
 | 3. A `seq` reused after a torn retry header | Answered as the ring draft's round 2 did: `meta_crc` is seeded with `seq` and a fresh `nonce`, chosen at every header write, retries included. |
-| 4. Open reads live-record metas from regions it does not re-check | Open reads every header again after reading the metas, and a meta that does not check sends it to read that region's header first (restart if changed, `Corrupt` if not) (draft §R5 steps 4 and 6). |
-| 5. A refresh presents a commit the durable state excluded | Round 1 claimed this was answered, but it was not: the refresh read the headers only when its forward read found nothing new. Suppose a commit's sync fails, its pages stay in the page cache, and the writer leaves the region with `prev_end` before it. A refresh then found the commit, skipped the headers, and presented it. Round 2: every refresh reads every region header after its forward read, and opens again when a newer head's `prev_end` excludes a record it holds (draft §R8.2 steps 3 and 4). A refresh that reads the headers before the writer has synced the excluding header can still present the commit once, as a plain view presents a commit whose sync has not returned; the next refresh opens again. |
+| 4. Open reads live-record metas from regions it does not re-check | Open reads every header again after reading the metas, and a meta that does not check sends it to read that region's header first (restart if changed, `Corrupt` if not) (draft §R5 steps 4 and 6). Round 4, from the TLA+ model: an unchanged header fails the attempt rather than reporting, and only two attempts on the same vector failing the same way report `Corrupt`; a failed commit's dropped pages restart the open. |
+| 5. A refresh presents a commit the durable state excluded | Round 1 claimed this was answered, but it was not: the refresh read the headers only when its forward read found nothing new. Suppose a commit's sync fails, its pages stay in the page cache, and the writer leaves the region with `prev_end` before it. A refresh then found the commit, skipped the headers, and presented it. Round 2: every refresh reads every region header after its forward read, and opens again when a newer head's `prev_end` excludes a record it holds (draft §R8.2 steps 3 and 4). Round 4: two passes, from the TLA+ model (draft §R8.2 steps 3 to 5). A refresh that reads the headers before the writer has synced the excluding header can still present the commit once, as a plain view presents a commit whose sync has not returned; the next refresh opens again. |
 | 6. Intermittent errors and growth on `ENOSPC` | A failed write or sync leaves the head region (`prev_abandoned`), which costs the unwritten rest of the region in retention but not in allocated bytes: the writer punches the left region from its `prev_end` to its end, the zeros ahead included, once the new header is synced (draft §R6.3 step 4). The ring's bound is kept: more than max(2, a quarter of the regions in use) regions left after failures within one window stops the writer. On `ENOSPC`, the writer stops punching freed regions, so that a later reuse does not allocate, and fails commits as dropped ticks until the abandonment limit or the dropped-tick limit stops it (draft §R7.6). |
 | 7. Wrong claims in the ring draft | Not carried: this design cites none of them. |
 | 8. Operational cost of an orphaned buffer | An orphaned region file holds what it held when killed: F times its live bytes allocated, punched regions free. The ring's orphan was its full cap. Whether hindsight needs per-commit sync at all is the ring draft's Choice 21 and a separate question; B keeps per-commit sync. |
@@ -1154,7 +1436,10 @@ repository uses today; new test names are given where the step adds them.
    in `Transaction::new` remains, as that entry records.
 2. **`Regions.tla` and its mutations.** Acceptance: every invariant holds
    on the small configurations; each mutation above gives a counterexample;
-   `spec/tla/run.sh` and `expected.txt` updated. 1.5 weeks. Step 3's
+   `spec/tla/run.sh` and `expected.txt` updated. With parts (round 4):
+   part liveness over the base's log, the hold of a failed `Index`'s
+   parts, and an invariant that an open never brings back a dropped or
+   replaced entry of a part. 1.5 weeks, plus 0.75 for parts. Step 3's
    primitives (header, region header, seeded check, `ref`) may be written
    alongside it, but no open, refresh or writer change merges before it.
 3. **Format primitives and the reader.** Header bit 0 and `region_bytes`;
@@ -1166,7 +1451,11 @@ repository uses today; new test names are given where the step adds them.
    and `verify` run 10 minutes each without a finding
    (`cargo +nightly fuzz run open_bytes -- -max_total_time=600`); a
    0.9.0-alpha file is refused with `UnsupportedFeature` once step 7
-   flips the default. 2 weeks.
+   flips the default. With parts: the `Parts` section, the merge of
+   bitmaps and overlays and its `Corrupt` cases, in open, refresh,
+   `verify` and the fuzz targets. The model's findings 2 to 4 (round 4)
+   are in §R5 and §R8. 2 weeks, plus 0.75 for parts and 0.25 for the
+   model's findings.
 
    Steps 3 to 6 land behind a writer option that selects the layout,
    default C, so `main` stays green and keeps writing alpha-layout files
@@ -1183,7 +1472,9 @@ repository uses today; new test names are given where the step adds them.
      those at 15 minutes, now that no per-commit work grows with a
      stream's live rows.
 
-   2 weeks.
+   With parts: moving entries into parts, tracking frozen entries,
+   writing `dead` bits and inline replacements, the rewrite rule. 2
+   weeks, plus 0.75 for parts.
 5. **Cleaning and free regions.** `CarryRows` restating, `Blobs`,
    `MoveBlobs`, `CarryCallerRows`, `CarryDocument`; freeing, punching,
    reuse; `ENOSPC`; choice 6's seal.
@@ -1209,7 +1500,12 @@ repository uses today; new test names are given where the step adds them.
    constants (F, the zeros ahead) and the default region size, and the
    result goes to the owner before step 6.
 
-   2 weeks.
+   With parts: cleaning rewrites parts. Two more replays, each reopened
+   and verified, with the `Index` never above 2 MiB: a 4-day linear
+   recording at 8 MiB that stays writable, and a 4-hour buffer with 8
+   sources' rows and compaction on, its allocated bytes reported and its
+   part rewrites counted (round 4: the model cannot run this one). 2
+   weeks, plus 0.5 for parts.
 6. **Copies, conversion and the publisher.** `snapshot_into`,
    `copy_sources_into*`, v4/v5 conversion writing regions,
    `ArchivePublisher` on the new synced test; WIRE tests. Acceptance:
@@ -1239,10 +1535,11 @@ repository uses today; new test names are given where the step adds them.
    model's 4-hour margin is 15.2 MB, or 7.2 MB with F off by 0.05, so this
    can fail. 1 week, then rezolus's check on an alpha.4 tag.
 
-Sum: **about 13 weeks of serial work** (1 + 1.5 + 2 + 2 + 2 + 1 + 1.5 + 1
-+ 1), or **about 15 weeks** with choice 11's `Index` parts (round 3: 0.5
-week each in steps 2 to 5). Round 1 said 11.2 weeks, and under-counted
-three steps:
+Sum: **about 16 weeks of serial work**: 13 weeks without parts (1 + 1.5
++ 2 + 2 + 2 + 1 + 1.5 + 1 + 1), 2.75 for choice 11's `Index` parts (0.75
+in each of steps 2 to 4, 0.5 in step 5), and 0.25 for the model's
+findings in step 3. Round 3 said about 15, with parts at 0.5 a step.
+Round 1 said 11.2 weeks, and under-counted three steps:
 
 - step 1 had no CPU measurement;
 - step 5 had no size gate on the real writer;
@@ -1377,3 +1674,10 @@ of this repository cannot check it here:
   is reasoned from its source and its failure message.
 - The two branches with C fixes were read, not built or run.
 - The schedule is an estimate by components, not from built work.
+- The model's parts are still not placed in regions: their bytes count
+  as appended, allocated and live, and a rewritten or dropped part stops
+  counting at once, where the draft keeps it until the next region
+  change. Cleaning never copies a part in the model. Metadata never
+  changes there, so no metadata overlay or rewrite is modelled. Files
+  of several sources still have one source's rows, and the model has no
+  compaction (round 4, "Several-source buffers with compaction").
