@@ -207,6 +207,26 @@ fn touched_pins(c: &Catalog, t: &Touched, out: &mut Vec<(u64, Pin)>) {
     }
 }
 
+/// The pins a commit can change, as they are before it: what
+/// [`Space::on_commit`] compares the catalog after the commit with. Taken
+/// before the writer applies the commit in place.
+#[derive(Debug)]
+pub(crate) struct PinsBefore {
+    touched: BTreeSet<Touched>,
+    pins: Vec<(u64, Pin)>,
+}
+
+impl PinsBefore {
+    pub(crate) fn of<B>(ops: &[Op<B>], before: &Catalog) -> Self {
+        let touched = touched_by(ops);
+        let mut pins = Vec::new();
+        for t in &touched {
+            touched_pins(before, t, &mut pins);
+        }
+        PinsBefore { touched, pins }
+    }
+}
+
 /// Every pin of a catalog.
 pub(crate) fn all_pins(c: &Catalog) -> Vec<(u64, Pin)> {
     let mut out = Vec::new();
@@ -594,21 +614,15 @@ impl Space {
     }
 
     /// Account for a commit appended at `offset`: its record, then the pins
-    /// it added and removed between `before` and `after`.
-    pub(crate) fn on_commit<B>(
-        &mut self,
-        added: Added,
-        ops: &[Op<B>],
-        before: &Catalog,
-        after: &Catalog,
-    ) {
+    /// it added and removed between `before`, taken before it was applied,
+    /// and `after`.
+    pub(crate) fn on_commit(&mut self, added: Added, before: PinsBefore, after: &Catalog) {
         let start = self.gone.whole();
         self.add(added);
-        let mut old = Vec::new();
+        let PinsBefore { touched, pins: mut old } = before;
         let mut new = Vec::new();
-        for t in touched_by(ops) {
-            touched_pins(before, &t, &mut old);
-            touched_pins(after, &t, &mut new);
+        for t in &touched {
+            touched_pins(after, t, &mut new);
         }
         old.sort_unstable();
         new.sort_unstable();

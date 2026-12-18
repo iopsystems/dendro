@@ -82,10 +82,35 @@ impl Stream {
                 .is_none_or(|(at, through)| record >= at || ts > through)
     }
 
-    fn raise_floor(&mut self, to: i64) {
+    /// Remove the live rows `keep` refuses, noting them in `log`.
+    fn retain_live(&mut self, at: (u32, u32), log: &mut Log, keep: impl Fn(i64, &LiveRow) -> bool) {
+        if !log.on() {
+            self.live.retain(|&ts, r| keep(ts, r));
+            return;
+        }
+        let mut removed = BTreeMap::new();
+        self.live.retain(|&ts, r| {
+            let kept = keep(ts, r);
+            if !kept {
+                removed.insert(ts, *r);
+            }
+            kept
+        });
+        if !removed.is_empty() {
+            log.push(|| Undo::LiveRemoved(at.0, at.1, removed));
+        }
+    }
+
+    /// Note the stream's floor, reset and carry in `log`, before a change.
+    fn note_state(&self, at: (u32, u32), log: &mut Log) {
+        log.push(|| Undo::StreamState(at.0, at.1, self.wal_floor, self.rows_from, self.carry));
+    }
+
+    fn raise_floor(&mut self, at: (u32, u32), log: &mut Log, to: i64) {
+        self.note_state(at, log);
         let floor = self.wal_floor.map_or(to, |f| f.max(to));
         self.wal_floor = Some(floor);
-        self.live.retain(|&ts, _| ts > floor);
+        self.retain_live(at, log, |ts, _| ts > floor);
     }
 }
 
@@ -184,6 +209,70 @@ fn invalid(detail: impl Into<String>) -> Error {
     Error::Message(detail.into())
 }
 
+/// One change [`Catalog::apply`] made, holding what undoes it. Streams are
+/// `(source_id, stream_id)`.
+#[derive(Debug)]
+enum Undo {
+    NextSourceId(u32),
+    AddedSource(u32),
+    DefinedStream(u32, u32),
+    LiveInserted(u32, u32, i64),
+    LiveRemoved(u32, u32, BTreeMap<i64, LiveRow>),
+    /// A stream's `wal_floor`, `rows_from` and `carry` before the change.
+    StreamState(u32, u32, Option<i64>, Option<u64>, Option<(u64, i64)>),
+    SegmentInserted(u32, u32, u64),
+    SegmentRemoved(u32, u32, u64, Segment),
+    SegmentIndex(u32, u32, u64, Option<Ref>),
+    /// A run pushed to a caller-row name, and whether the name was held.
+    CallerRun(u32, String, bool),
+    /// A caller-row name's runs before a drop.
+    Caller(u32, String, CallerName),
+    ClockOffsetInserted(u32, i64),
+    ClockOffsetsRemoved(u32, BTreeMap<i64, i64>),
+    Bound((u32, u8, String), Option<i64>),
+    /// Metadata keys' values before a patch; `None` when not held.
+    MetadataKeys(u32, Vec<(String, Option<String>)>),
+    Labels(u32, BTreeMap<String, String>),
+    Metadata(u32, BTreeMap<String, String>),
+    Origin(u32, Option<String>),
+    HeartbeatInterval(u32, Option<i64>),
+    Heartbeat(u32, Option<u64>),
+    Complete(u32, bool),
+    PushedDocument,
+    SkippedUnknown(bool),
+}
+
+/// The changes one commit made, in order, while the writer applies it
+/// ([`Catalog::try_commit`]); off for a reader, which drops the catalog on
+/// `Err`.
+#[derive(Debug)]
+struct Log(Option<Vec<Undo>>);
+
+impl Log {
+    fn on(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn push(&mut self, undo: impl FnOnce() -> Undo) {
+        if let Some(steps) = &mut self.0 {
+            steps.push(undo());
+        }
+    }
+}
+
+/// What [`Catalog::try_commit`] changed, for [`Catalog::revert`].
+#[derive(Debug)]
+#[must_use = "a commit that is not kept must be reverted"]
+pub(crate) struct Applied(Vec<Undo>);
+
+impl Applied {
+    /// The undo steps' kinds, for a test that every kind is exercised.
+    #[cfg(test)]
+    fn kinds(&self) -> BTreeSet<std::mem::Discriminant<Undo>> {
+        self.0.iter().map(std::mem::discriminant).collect()
+    }
+}
+
 impl Catalog {
     /// The empty catalog of a new file.
     pub(crate) fn new(file_uuid: FileId) -> Self {
@@ -227,9 +316,9 @@ impl Catalog {
     /// Apply one commit's operations, in order, as the record at
     /// `record_offset` whose body starts at `body_start`.
     ///
-    /// On `Err` the catalog may hold some of the operations. The writer
-    /// applies to a copy and keeps it only on `Ok`; a reader reports the
-    /// archive as damaged and drops the catalog.
+    /// On `Err` the catalog may hold some of the operations, and a reader
+    /// reports the archive as damaged and drops it. The writer uses
+    /// [`try_commit`](Self::try_commit), which leaves the catalog as it was.
     ///
     /// Two orderings within one record are refused because open could not
     /// rebuild the same live rows from the index (§4.2): a `ResetStream` of
@@ -243,9 +332,147 @@ impl Catalog {
         body_start: u64,
         ops: &[Op<Blob>],
     ) -> Result<(), Error> {
+        self.apply_logged(record_offset, body_start, ops, &mut Log(None))
+    }
+
+    /// [`apply_commit`](Self::apply_commit), for the writer: on `Err` the
+    /// catalog is as it was, with the same error. On `Ok` the commit is
+    /// applied, and [`revert`](Self::revert) with what this returns undoes
+    /// it, for a commit that is checked and not kept or whose append fails.
+    ///
+    /// This takes the place of applying the commit to a copy of the whole
+    /// catalog: it changes only what the operations name, and keeps what
+    /// each change replaced.
+    pub(crate) fn try_commit(
+        &mut self,
+        record_offset: u64,
+        body_start: u64,
+        ops: &[Op<Blob>],
+    ) -> Result<Applied, Error> {
+        let mut log = Log(Some(Vec::new()));
+        let applied = self.apply_logged(record_offset, body_start, ops, &mut log);
+        let steps = log.0.unwrap_or_default();
+        match applied {
+            Ok(()) => Ok(Applied(steps)),
+            Err(e) => {
+                self.revert(Applied(steps));
+                Err(e)
+            }
+        }
+    }
+
+    /// Undo what [`try_commit`](Self::try_commit) applied, newest change
+    /// first. The catalog must not have changed since.
+    pub(crate) fn revert(&mut self, applied: Applied) {
+        for step in applied.0.into_iter().rev() {
+            self.undo(step);
+        }
+    }
+
+    fn undo(&mut self, step: Undo) {
+        // Each step names what its change made or changed, so the lookups
+        // below find it.
+        fn src(c: &mut Catalog, s: u32) -> &mut Source {
+            c.sources.get_mut(&s).expect("undo: source held")
+        }
+        fn st(c: &mut Catalog, s: u32, t: u32) -> &mut Stream {
+            src(c, s).streams.get_mut(&t).expect("undo: stream held")
+        }
+        match step {
+            Undo::NextSourceId(id) => self.next_source_id = id,
+            Undo::AddedSource(id) => {
+                self.sources.remove(&id);
+            }
+            Undo::DefinedStream(s, t) => {
+                src(self, s).streams.remove(&t);
+            }
+            Undo::LiveInserted(s, t, ts) => {
+                st(self, s, t).live.remove(&ts);
+            }
+            Undo::LiveRemoved(s, t, mut rows) => {
+                let live = &mut st(self, s, t).live;
+                if live.is_empty() {
+                    *live = rows;
+                } else {
+                    live.append(&mut rows);
+                }
+            }
+            Undo::StreamState(s, t, wal_floor, rows_from, carry) => {
+                let stream = st(self, s, t);
+                stream.wal_floor = wal_floor;
+                stream.rows_from = rows_from;
+                stream.carry = carry;
+            }
+            Undo::SegmentInserted(s, t, seq) => {
+                st(self, s, t).segments.remove(&seq);
+            }
+            Undo::SegmentRemoved(s, t, seq, seg) => {
+                st(self, s, t).segments.insert(seq, seg);
+            }
+            Undo::SegmentIndex(s, t, seq, index) => {
+                st(self, s, t)
+                    .segments
+                    .get_mut(&seq)
+                    .expect("undo: segment held")
+                    .index = index;
+            }
+            Undo::CallerRun(s, name, held) => {
+                let caller = &mut src(self, s).caller;
+                if held {
+                    caller.get_mut(&name).expect("undo: name held").runs.pop();
+                } else {
+                    caller.remove(&name);
+                }
+            }
+            Undo::Caller(s, name, runs) => {
+                src(self, s).caller.insert(name, runs);
+            }
+            Undo::ClockOffsetInserted(s, ts) => {
+                src(self, s).clock_offsets.remove(&ts);
+            }
+            Undo::ClockOffsetsRemoved(s, mut removed) => {
+                src(self, s).clock_offsets.append(&mut removed);
+            }
+            Undo::Bound(key, was) => match was {
+                Some(ts) => {
+                    self.bounds.insert(key, ts);
+                }
+                None => {
+                    self.bounds.remove(&key);
+                }
+            },
+            Undo::MetadataKeys(s, was) => {
+                let metadata = &mut src(self, s).metadata;
+                for (k, v) in was.into_iter().rev() {
+                    match v {
+                        Some(v) => metadata.insert(k, v),
+                        None => metadata.remove(&k),
+                    };
+                }
+            }
+            Undo::Labels(s, labels) => src(self, s).labels = labels,
+            Undo::Metadata(s, metadata) => src(self, s).metadata = metadata,
+            Undo::Origin(s, origin) => src(self, s).origin = origin,
+            Undo::HeartbeatInterval(s, v) => src(self, s).heartbeat_interval_ns = v,
+            Undo::Heartbeat(s, v) => src(self, s).heartbeat = v,
+            Undo::Complete(s, v) => src(self, s).complete = v,
+            Undo::PushedDocument => {
+                self.documents.pop();
+            }
+            Undo::SkippedUnknown(v) => self.skipped_unknown = v,
+        }
+    }
+
+    fn apply_logged(
+        &mut self,
+        record_offset: u64,
+        body_start: u64,
+        ops: &[Op<Blob>],
+        log: &mut Log,
+    ) -> Result<(), Error> {
         let mut rows_in_record: BTreeSet<(u32, u32)> = BTreeSet::new();
         for (i, op) in ops.iter().enumerate() {
-            self.apply(record_offset, body_start, i, op, &mut rows_in_record)
+            self.apply(record_offset, body_start, i, op, &mut rows_in_record, log)
                 .map_err(|e| match e {
                     Error::Message(m) => invalid(format!("operation {i}: {m}")),
                     other => other,
@@ -261,6 +488,7 @@ impl Catalog {
         op_index: usize,
         op: &Op<Blob>,
         rows_in_record: &mut BTreeSet<(u32, u32)>,
+        log: &mut Log,
     ) -> Result<(), Error> {
         match op {
             Op::AddSource(a) => {
@@ -275,10 +503,14 @@ impl Catalog {
                         uuid: a.uuid.clone(),
                     });
                 }
-                self.next_source_id = self
+                let next = self
                     .next_source_id
                     .checked_add(1)
                     .ok_or_else(|| invalid("source ids exhausted"))?;
+                log.push(|| Undo::NextSourceId(self.next_source_id));
+                self.next_source_id = next;
+                // `source_id` was the next id, so no source holds it.
+                log.push(|| Undo::AddedSource(a.source_id));
                 self.sources.insert(
                     a.source_id,
                     Source {
@@ -313,6 +545,8 @@ impl Catalog {
                 if source.stream_id(name).is_some() {
                     return Err(invalid(format!("stream {name:?} is already defined")));
                 }
+                // `stream_id` is above every held id, so none holds it.
+                log.push(|| Undo::DefinedStream(*source_id, *stream_id));
                 source.streams.insert(*stream_id, Stream::new(name.clone()));
             }
             Op::WalRows { source_id, rows } => {
@@ -334,6 +568,7 @@ impl Catalog {
                             r.ts, r.stream_id
                         )));
                     }
+                    log.push(|| Undo::LiveInserted(*source_id, r.stream_id, r.ts));
                     stream.live.insert(
                         r.ts,
                         LiveRow {
@@ -355,6 +590,7 @@ impl Catalog {
                         "CarryRows of stream {stream_id} after a row of it in the same record"
                     )));
                 }
+                let at = (*source_id, *stream_id);
                 let stream = self.stream(*source_id, *stream_id)?;
                 if let Some((_, prev)) = stream.carry {
                     if *through_ts < prev {
@@ -363,9 +599,7 @@ impl Catalog {
                         )));
                     }
                 }
-                stream
-                    .live
-                    .retain(|&ts, r| r.record >= record || ts > *through_ts);
+                stream.retain_live(at, log, |ts, r| r.record >= record || ts > *through_ts);
                 for r in rows {
                     if r.ts > *through_ts || stream.wal_floor.is_some_and(|f| r.ts <= f) {
                         return Err(invalid(format!(
@@ -376,6 +610,7 @@ impl Catalog {
                     if stream.live.contains_key(&r.ts) {
                         return Err(invalid(format!("a second live row at ts {}", r.ts)));
                     }
+                    log.push(|| Undo::LiveInserted(at.0, at.1, r.ts));
                     stream.live.insert(
                         r.ts,
                         LiveRow {
@@ -385,9 +620,11 @@ impl Catalog {
                         },
                     );
                 }
+                stream.note_state(at, log);
                 stream.carry = Some((record, *through_ts));
             }
             Op::Segment(s) => {
+                let at = (s.source_id, s.stream_id);
                 let stream = self.stream(s.source_id, s.stream_id)?;
                 if s.first_ts > s.last_ts {
                     return Err(invalid(format!(
@@ -418,6 +655,7 @@ impl Catalog {
                         )));
                     }
                 }
+                log.push(|| Undo::SegmentInserted(at.0, at.1, s.seq));
                 stream.segments.insert(
                     s.seq,
                     Segment {
@@ -429,7 +667,7 @@ impl Catalog {
                         index: s.index.map(|i| i.at(body_start)),
                     },
                 );
-                stream.raise_floor(s.last_ts);
+                stream.raise_floor(at, log, s.last_ts);
             }
             Op::SegmentIndex {
                 source_id,
@@ -442,6 +680,7 @@ impl Catalog {
                     .segments
                     .get_mut(seq)
                     .ok_or_else(|| invalid(format!("segment {seq} does not exist")))?;
+                log.push(|| Undo::SegmentIndex(*source_id, *stream_id, *seq, seg.index));
                 seg.index = index.map(|i| i.at(body_start));
             }
             Op::DropSegments {
@@ -450,9 +689,10 @@ impl Catalog {
             } => {
                 for (stream_id, seq) in segments {
                     let stream = self.stream(*source_id, *stream_id)?;
-                    if stream.segments.remove(seq).is_none() {
+                    let Some(seg) = stream.segments.remove(seq) else {
                         return Err(invalid(format!("segment {seq} does not exist")));
-                    }
+                    };
+                    log.push(|| Undo::SegmentRemoved(*source_id, *stream_id, *seq, seg));
                 }
             }
             Op::RetireRows {
@@ -460,8 +700,11 @@ impl Catalog {
                 stream_id,
                 through_ts,
             } => {
-                self.stream(*source_id, *stream_id)?
-                    .raise_floor(*through_ts);
+                self.stream(*source_id, *stream_id)?.raise_floor(
+                    (*source_id, *stream_id),
+                    log,
+                    *through_ts,
+                );
             }
             Op::CallerRows {
                 source_id,
@@ -472,6 +715,8 @@ impl Catalog {
                 let first_ts = rows.iter().map(|r| r.0).min();
                 let last_ts = rows.iter().map(|r| r.0).max();
                 if let (Some(first_ts), Some(last_ts)) = (first_ts, last_ts) {
+                    let held = source.caller.contains_key(name);
+                    log.push(|| Undo::CallerRun(*source_id, name.clone(), held));
                     let entry = source
                         .caller
                         .entry(name.clone())
@@ -493,6 +738,7 @@ impl Catalog {
             } => {
                 let source = self.source(*source_id)?;
                 if let Some(entry) = source.caller.get_mut(name) {
+                    log.push(|| Undo::Caller(*source_id, name.clone(), entry.clone()));
                     for run in &mut entry.runs {
                         run.below_ts = Some(run.below_ts.map_or(*below_ts, |b| b.max(*below_ts)));
                     }
@@ -509,18 +755,22 @@ impl Catalog {
                 ts,
                 offset_ns,
             } => {
-                self.source(*source_id)?
-                    .clock_offsets
-                    .entry(*ts)
-                    .or_insert(*offset_ns);
+                let offsets = &mut self.source(*source_id)?.clock_offsets;
+                if !offsets.contains_key(ts) {
+                    log.push(|| Undo::ClockOffsetInserted(*source_id, *ts));
+                    offsets.insert(*ts, *offset_ns);
+                }
             }
             Op::DropClockOffsets {
                 source_id,
                 below_ts,
             } => {
-                self.source(*source_id)?
-                    .clock_offsets
-                    .retain(|&ts, _| ts >= *below_ts);
+                let offsets = &mut self.source(*source_id)?.clock_offsets;
+                let kept = offsets.split_off(below_ts);
+                let removed = std::mem::replace(offsets, kept);
+                if !removed.is_empty() {
+                    log.push(|| Undo::ClockOffsetsRemoved(*source_id, removed));
+                }
             }
             Op::Bound {
                 source_id,
@@ -532,11 +782,12 @@ impl Catalog {
                 if *kind != BOUND_STREAM && *kind != BOUND_CALLER_ROWS {
                     return Err(invalid(format!("bound kind {kind} is not 0 or 1")));
                 }
-                let held = self
-                    .bounds
-                    .entry((*source_id, *kind, name.clone()))
-                    .or_insert(*ts);
-                *held = (*held).max(*ts);
+                let key = (*source_id, *kind, name.clone());
+                let was = self.bounds.get(&key).copied();
+                if was.is_none_or(|held| held < *ts) {
+                    log.push(|| Undo::Bound(key.clone(), was));
+                    self.bounds.insert(key, *ts);
+                }
             }
             Op::PatchMetadata {
                 source_id,
@@ -544,15 +795,24 @@ impl Catalog {
                 remove,
             } => {
                 let source = self.source(*source_id)?;
+                let mut was = Vec::new();
                 for (k, v) in set {
-                    source.metadata.insert(k.clone(), v.clone());
+                    let old = source.metadata.insert(k.clone(), v.clone());
+                    if log.on() {
+                        was.push((k.clone(), old));
+                    }
                 }
                 for k in remove {
-                    source.metadata.remove(k);
+                    let old = source.metadata.remove(k);
+                    if log.on() && old.is_some() {
+                        was.push((k.clone(), old));
+                    }
                 }
+                log.push(|| Undo::MetadataKeys(*source_id, was));
             }
             Op::SetLabels { source_id, labels } => {
-                self.source(*source_id)?.labels = labels.clone();
+                let old = std::mem::replace(&mut self.source(*source_id)?.labels, labels.clone());
+                log.push(|| Undo::Labels(*source_id, old));
             }
             Op::SetIdentity {
                 source_id,
@@ -560,30 +820,40 @@ impl Catalog {
                 metadata,
             } => {
                 let source = self.source(*source_id)?;
-                source.labels = labels.clone();
-                source.metadata = metadata.clone();
+                let old_labels = std::mem::replace(&mut source.labels, labels.clone());
+                log.push(|| Undo::Labels(*source_id, old_labels));
+                let old_metadata = std::mem::replace(&mut source.metadata, metadata.clone());
+                log.push(|| Undo::Metadata(*source_id, old_metadata));
             }
             Op::SetOrigin { source_id, origin } => {
-                self.source(*source_id)?.origin = Some(origin.clone());
+                let old = self.source(*source_id)?.origin.replace(origin.clone());
+                log.push(|| Undo::Origin(*source_id, old));
             }
             Op::SetHeartbeatInterval {
                 source_id,
                 interval_ns,
             } => {
-                self.source(*source_id)?.heartbeat_interval_ns = Some(*interval_ns);
+                let old = self
+                    .source(*source_id)?
+                    .heartbeat_interval_ns
+                    .replace(*interval_ns);
+                log.push(|| Undo::HeartbeatInterval(*source_id, old));
             }
             Op::Beat { beats } => {
                 for (source_id, heartbeat) in beats {
-                    self.source(*source_id)?.heartbeat = Some(*heartbeat);
+                    let old = self.source(*source_id)?.heartbeat.replace(*heartbeat);
+                    log.push(|| Undo::Heartbeat(*source_id, old));
                 }
             }
             Op::SetComplete {
                 source_id,
                 complete,
             } => {
-                self.source(*source_id)?.complete = *complete;
+                let old = std::mem::replace(&mut self.source(*source_id)?.complete, *complete);
+                log.push(|| Undo::Complete(*source_id, old));
             }
             Op::PutDocument(d) => {
+                log.push(|| Undo::PushedDocument);
                 self.documents.push(Document {
                     uuid: d.uuid.clone(),
                     kind: d.kind.clone(),
@@ -606,13 +876,21 @@ impl Catalog {
                         "ResetStream of stream {stream_id} after a row of it in the same record"
                     )));
                 }
+                let at = (*source_id, *stream_id);
                 let stream = self.stream(*source_id, *stream_id)?;
+                stream.note_state(at, log);
                 stream.wal_floor = *floor;
                 stream.rows_from = Some(record);
                 stream.carry = None;
-                stream.live.clear();
+                let old = std::mem::take(&mut stream.live);
+                if !old.is_empty() {
+                    log.push(|| Undo::LiveRemoved(at.0, at.1, old));
+                }
             }
-            Op::Unknown { .. } => self.skipped_unknown = true,
+            Op::Unknown { .. } => {
+                log.push(|| Undo::SkippedUnknown(self.skipped_unknown));
+                self.skipped_unknown = true;
+            }
         }
         Ok(())
     }
