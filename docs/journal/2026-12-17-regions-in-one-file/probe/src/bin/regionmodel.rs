@@ -33,6 +33,35 @@
 //!   fitted one-source figure, for a file with k sources of the recording's
 //!   metadata (the rows are the same).
 //!
+//! Options added in the third round, for the long-recording `Index` limit.
+//! Neither changes the `RESULT` line, and unset they change nothing:
+//!
+//! - `REGION_INDEX_SEQ=1`: each `Segments` entry is 72 bytes, not 64 (its
+//!   data `ref` gains the region's `seq`, draft §R3), and every `Index`
+//!   has a `Regions` section (`u32 count`, 29 bytes per region in use,
+//!   `u64 high_seq`).
+//! - `REGION_INDEX_LOG=N`: every N ticks, print a line
+//!   `INDEX t <tick> live_segs <n> index_bytes <b> regions <r>` (the size
+//!   an `Index` written then would have). A record that would overflow a
+//!   region prints `OVERFLOW t <tick> bytes <b> written <w> live_segs <n>`
+//!   and ends the run, in place of the assertion. The line also gives
+//!   the `Index` bytes and all bytes appended since the previous line,
+//!   and the allocated bytes and live bytes now.
+//! - `REGION_INDEX_CHANGE=1`: an `Index` inside a head region (a
+//!   cleaning's, §R7.4 step 1) that does not fit the rest of the region is
+//!   written as the opening `Index` of a new head region, which covers the
+//!   victim just as well. Unset, the model changes region and then writes
+//!   both, so it needs two `Index` records to fit one region.
+//! - `REGION_INDEX_PARTS=T`: the fix the third round recommends. Before
+//!   an `Index` is written, while it would exceed T KiB,
+//!   the oldest 14,563 live `Segments` entries (1 MiB at 72 bytes) are
+//!   frozen into a part, and the `Index` names the part (32 bytes) in
+//!   their place. A part's bytes are appended once and stay live; they are
+//!   counted in the allocated, live and `Index` figures, but not placed
+//!   in a region (2.3 MB a day for the recording, so a region or two a
+//!   week). That is right only for a recording that drops nothing, which
+//!   is the only kind it is run on.
+//!
 //! With any option set, the `RESULT` line gains `vec_changes_h` (region
 //! headers written or punched per hour, each a change of the header vector
 //! a reader sees), `vec_change_ticks_h` (ticks per hour with at least one)
@@ -89,6 +118,10 @@ const HEADER: u64 = 4096;
 /// 745,814 bytes mean at about 380 segments, 1,066,760 at about 5,376.
 const INDEX_BASE: u64 = 721_500;
 const INDEX_PER_SEG: u64 = 64;
+/// `REGION_INDEX_PARTS`: entries in a part (1 MiB at 72 bytes), and the
+/// bytes of a part's entry in the `Index` (a `ref` with its `seq`).
+const PART_SEGS: u64 = 14_563;
+const PART_REF: u64 = 32;
 
 fn pad8(n: u64) -> u64 {
     (n + 7) & !7
@@ -182,6 +215,13 @@ struct Model {
     zeros: u64,
     carry_stream: bool,
     index_base: u64,
+    index_per_seg: u64,
+    regions_section: bool,
+    overflow_exit: bool,
+    index_change: bool,
+    index_cap: u64,
+    frozen_segs: u64,
+    parts: u64,
     max_carry: u64,
     carry_outside: u64,
     vec_changes: u64,
@@ -226,6 +266,13 @@ impl Model {
             zeros: 0,
             carry_stream: false,
             index_base: INDEX_BASE,
+            index_per_seg: INDEX_PER_SEG,
+            regions_section: false,
+            overflow_exit: false,
+            index_change: false,
+            index_cap: 0,
+            frozen_segs: 0,
+            parts: 0,
             max_carry: 0,
             carry_outside: 0,
             vec_changes: 0,
@@ -352,6 +399,15 @@ impl Model {
         };
         let id = self.recs.len();
         self.recs.push(Rec { seg: target, bytes, pieces, covered: false, live: true });
+        if self.overflow_exit && self.segs[target].written + bytes > self.s {
+            println!(
+                "OVERFLOW t {} bytes {bytes} written {} live_segs {}",
+                self.t,
+                self.segs[target].written,
+                self.live_segs()
+            );
+            std::process::exit(0);
+        }
         let s = &mut self.segs[target];
         s.written += bytes;
         assert!(s.written <= self.s, "a record of {bytes} bytes overflows a region");
@@ -402,8 +458,35 @@ impl Model {
         self.blobs.iter().map(|b| b.len() as u64).sum()
     }
 
+    fn index_bytes(&self) -> u64 {
+        let regions = if self.regions_section { 4 + 29 * self.regions_used.len() as u64 + 8 } else { 0 };
+        self.index_base + self.index_per_seg * (self.live_segs() - self.frozen_segs) + PART_REF * self.parts + regions
+    }
+
+    /// `REGION_INDEX_PARTS`: freeze the oldest entries while the `Index`
+    /// would exceed the cap.
+    fn freeze_parts(&mut self) {
+        while self.index_cap > 0 && self.index_bytes() > self.index_cap && self.live_segs() - self.frozen_segs >= PART_SEGS {
+            let bytes = record(8, PART_SEGS * self.index_per_seg);
+            self.frozen_segs += PART_SEGS;
+            self.parts += 1;
+            self.in_use += bytes;
+            self.live_total += bytes;
+            if self.measuring {
+                *self.appended.entry("index").or_default() += bytes;
+            }
+        }
+    }
+
     fn write_index(&mut self) {
-        let bytes = self.index_base + INDEX_PER_SEG * self.live_segs();
+        self.freeze_parts();
+        let bytes = self.index_bytes();
+        let h = self.hot;
+        if self.index_change && self.segs[h].written > HEADER && self.segs[h].written + bytes > self.s {
+            self.close_seg(h);
+            self.hot = self.new_seg(false);
+            return self.write_index();
+        }
         let id = self.append(Kind::Index, bytes, 0);
         let old = self.newest_index.replace(id);
         self.since_index = 0;
@@ -652,6 +735,15 @@ fn main() {
     m.zeros = zeros_mib * MIB;
     m.carry_stream = carry == "stream";
     m.index_base = INDEX_BASE * sources;
+    if env("REGION_INDEX_SEQ").is_some_and(|v| v == "1") {
+        m.index_per_seg = INDEX_PER_SEG + 8;
+        m.regions_section = true;
+    }
+    let index_log: i64 = env("REGION_INDEX_LOG").map_or(0, |v| v.parse().unwrap());
+    m.overflow_exit = index_log > 0;
+    m.index_change = env("REGION_INDEX_CHANGE").is_some_and(|v| v == "1");
+    m.index_cap = env("REGION_INDEX_PARTS").map_or(0, |v| v.parse::<u64>().unwrap() * 1024);
+    let (mut last_index_app, mut last_total_app) = (0u64, 0u64);
     // Create: header and the first Index.
     m.append(Kind::Index, 4096, 0);
     m.write_index();
@@ -733,6 +825,21 @@ fn main() {
                     m.after_commit();
                 }
             }
+        }
+        if index_log > 0 && t % index_log == 0 {
+            let idx = *m.appended.get("index").unwrap_or(&0);
+            let tot: u64 = m.appended.values().sum();
+            println!(
+                "INDEX t {t} live_segs {} index_bytes {} regions {} app_index {} app_total {} alloc {} live {}",
+                m.live_segs(),
+                m.index_bytes(),
+                m.regions_used.len(),
+                idx - last_index_app,
+                tot - last_total_app,
+                m.in_use + m.zeros_ahead(),
+                m.live_total,
+            );
+            (last_index_app, last_total_app) = (idx, tot);
         }
         if m.measuring && t % sample == 0 {
             let a = m.in_use + m.zeros_ahead();

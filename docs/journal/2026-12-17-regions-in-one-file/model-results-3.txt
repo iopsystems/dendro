@@ -1,0 +1,240 @@
+limit seq=0 S=8 INDEX t 21600 live_segs 8002 index_bytes 1233628 regions 34 app_index 345384860 app_total 3124256436 alloc 276173520 live 228593180
+limit seq=0 S=8 INDEX t 43200 live_segs 16030 index_bytes 1747420 regions 63 app_index 567069136 app_total 3345866768 alloc 512451952 live 424015156
+limit seq=0 S=8 INDEX t 64800 live_segs 24061 index_bytes 2261404 regions 92 app_index 822733272 app_total 3603989568 alloc 741434972 live 619629828
+limit seq=0 S=8 INDEX t 86400 live_segs 32089 index_bytes 2775196 regions 121 app_index 1129126528 app_total 3910086352 alloc 980089356 live 815070980
+limit seq=0 S=8 INDEX t 108000 live_segs 40120 index_bytes 3289180 regions 150 app_index 1487141336 app_total 4268932496 alloc 1210755312 live 1010682004
+limit seq=0 S=8 INDEX t 129600 live_segs 48148 index_bytes 3802972 regions 178 app_index 1927047588 app_total 4709133532 alloc 1441632548 live 1206095588
+limit seq=0 S=8 INDEX t 151200 live_segs 56179 index_bytes 4316956 regions 207 app_index 2474529756 app_total 5257944996 alloc 1681542980 live 1401712484
+limit seq=0 S=8 INDEX t 172800 live_segs 64207 index_bytes 4830748 regions 236 app_index 3172446668 app_total 5956671244 alloc 1915339352 live 1597165164
+limit seq=0 S=8 INDEX t 194400 live_segs 72237 index_bytes 5344668 regions 265 app_index 4089179284 app_total 6874098916 alloc 2148895524 live 1792766684
+limit seq=0 S=8 INDEX t 216000 live_segs 80266 index_bytes 5858524 regions 293 app_index 5355410548 app_total 8141439380 alloc 2383376832 live 1988298740
+limit seq=0 S=8 INDEX t 237600 live_segs 88296 index_bytes 6372444 regions 322 app_index 7219815284 app_total 10007579580 alloc 2619023116 live 2183931692
+limit seq=0 S=8 INDEX t 259200 live_segs 96325 index_bytes 6886300 regions 350 app_index 10246556868 app_total 13037096060 alloc 2849716812 live 2379490276
+limit seq=0 S=8 OVERFLOW t 262968 bytes 4117944 written 6977052 live_segs 97679
+limit seq=0 S=16 INDEX t 21600 live_segs 8002 index_bytes 1233628 regions 17 app_index 229765904 app_total 3023440496 alloc 270705060 live 228583644
+limit seq=0 S=16 INDEX t 43200 live_segs 16030 index_bytes 1747420 regions 31 app_index 334296156 app_total 3116104660 alloc 507400976 live 423999772
+limit seq=0 S=16 INDEX t 64800 live_segs 24061 index_bytes 2261404 regions 46 app_index 435150140 app_total 3216580036 alloc 747153260 live 619607060
+limit seq=0 S=16 INDEX t 86400 live_segs 32089 index_bytes 2775196 regions 60 app_index 515387756 app_total 3298822428 alloc 970107860 live 815041268
+limit seq=0 S=16 INDEX t 108000 live_segs 40120 index_bytes 3289180 regions 74 app_index 593913776 app_total 3375756256 alloc 1209084940 live 1010626820
+limit seq=0 S=16 INDEX t 129600 live_segs 48148 index_bytes 3802972 regions 89 app_index 698603276 app_total 3480357836 alloc 1448365800 live 1206044556
+limit seq=0 S=16 INDEX t 151200 live_segs 56179 index_bytes 4316956 regions 104 app_index 832361260 app_total 3615421892 alloc 1688418364 live 1401649372
+limit seq=0 S=16 INDEX t 172800 live_segs 64207 index_bytes 4830748 regions 117 app_index 978979240 app_total 3763643024 alloc 1913755868 live 1597084564
+limit seq=0 S=16 INDEX t 194400 live_segs 72237 index_bytes 5344668 regions 132 app_index 1134744868 app_total 3916475852 alloc 2152335640 live 1792668204
+limit seq=0 S=16 INDEX t 216000 live_segs 80266 index_bytes 5858524 regions 146 app_index 1305288636 app_total 4088592284 alloc 2376254888 live 1988175276
+limit seq=0 S=16 INDEX t 237600 live_segs 88296 index_bytes 6372444 regions 161 app_index 1498365324 app_total 4281525444 alloc 2616507172 live 2183777652
+limit seq=0 S=16 INDEX t 259200 live_segs 96325 index_bytes 6886300 regions 175 app_index 1703831580 app_total 4486212124 alloc 2856309296 live 2379292356
+limit seq=0 S=16 INDEX t 280800 live_segs 104355 index_bytes 7400220 regions 189 app_index 1935926116 app_total 4720463708 alloc 3081312984 live 2574800540
+limit seq=0 S=16 INDEX t 302400 live_segs 112384 index_bytes 7914076 regions 204 app_index 2197828132 app_total 4981466132 alloc 3322002364 live 2770315500
+limit seq=0 S=16 INDEX t 324000 live_segs 120414 index_bytes 8427996 regions 219 app_index 2484367424 app_total 5268560000 alloc 3563115840 live 2965840348
+limit seq=0 S=16 INDEX t 345600 live_segs 128443 index_bytes 8941852 regions 232 app_index 2805649620 app_total 5590158468 alloc 3788144760 live 3161337732
+limit seq=0 S=16 INDEX t 367200 live_segs 136473 index_bytes 9455772 regions 246 app_index 3174044860 app_total 5958702764 alloc 4013081256 live 3356853236
+limit seq=0 S=16 INDEX t 388800 live_segs 144502 index_bytes 9969628 regions 261 app_index 3603818196 app_total 6388683252 alloc 4255289708 live 3552364260
+limit seq=0 S=16 INDEX t 410400 live_segs 152532 index_bytes 10483548 regions 275 app_index 4091420160 app_total 6875817488 alloc 4496755120 live 3747894132
+limit seq=0 S=16 INDEX t 432000 live_segs 160561 index_bytes 10997404 regions 289 app_index 4662202680 app_total 7447951768 alloc 4723084208 live 3943397100
+limit seq=0 S=16 INDEX t 453600 live_segs 168590 index_bytes 11511260 regions 304 app_index 5358231248 app_total 8143463768 alloc 4965151020 live 4138910932
+limit seq=0 S=16 INDEX t 475200 live_segs 176620 index_bytes 12025180 regions 318 app_index 6179941676 app_total 8966161412 alloc 5192111260 live 4334430372
+limit seq=0 S=16 INDEX t 496800 live_segs 184649 index_bytes 12539036 regions 332 app_index 7199434072 app_total 9985478816 alloc 5435273848 live 4529964172
+limit seq=0 S=16 INDEX t 518400 live_segs 192679 index_bytes 13052956 regions 346 app_index 8486553860 app_total 11273662292 alloc 5662894208 live 4725475524
+limit seq=0 S=16 INDEX t 540000 live_segs 200708 index_bytes 13566812 regions 361 app_index 10172670928 app_total 12960082576 alloc 5907150524 live 4921003012
+limit seq=0 S=16 INDEX t 561600 live_segs 208738 index_bytes 14080732 regions 375 app_index 12446989168 app_total 15234847440 alloc 6135819132 live 5116534476
+limit seq=0 S=16 INDEX t 583200 live_segs 216767 index_bytes 14594588 regions 389 app_index 15722655456 app_total 18512028256 alloc 6364796812 live 5312105732
+limit seq=0 S=16 INDEX t 604800 live_segs 224797 index_bytes 15108508 regions 403 app_index 20880681836 app_total 23672598276 alloc 6597060700 live 5507627532
+limit seq=0 S=16 OVERFLOW t 611547 bytes 4132656 written 15269852 live_segs 227254
+limit seq=1 S=8 INDEX t 21600 live_segs 8002 index_bytes 1298642 regions 34 app_index 358033086 app_total 3136248350 alloc 275319770 live 228656618
+limit seq=1 S=8 INDEX t 43200 live_segs 16030 index_bytes 1877499 regions 63 app_index 612266070 app_total 3393241262 alloc 504824671 live 424145560
+limit seq=1 S=8 INDEX t 64800 live_segs 24061 index_bytes 2456601 regions 93 app_index 915761319 app_total 3696303927 alloc 742474484 live 619822998
+limit seq=1 S=8 INDEX t 86400 live_segs 32089 index_bytes 3035458 regions 122 app_index 1278539582 app_total 4059999726 alloc 981388072 live 815331434
+limit seq=1 S=8 INDEX t 108000 live_segs 40120 index_bytes 3614502 regions 150 app_index 1727607270 app_total 4509821558 alloc 1212043389 live 1010992027
+limit seq=1 S=8 INDEX t 129600 live_segs 48148 index_bytes 4193359 regions 179 app_index 2294094464 app_total 5077003856 alloc 1443890486 live 1206486956
+limit seq=1 S=8 INDEX t 151200 live_segs 56179 index_bytes 4772403 regions 207 app_index 3038505552 app_total 5823514248 alloc 1677502267 live 1402170208
+limit seq=1 S=8 INDEX t 172800 live_segs 64207 index_bytes 5351260 regions 236 app_index 4034495340 app_total 6818943020 alloc 1910973970 live 1597690569
+limit seq=1 S=8 INDEX t 194400 live_segs 72237 index_bytes 5930261 regions 265 app_index 5474177821 app_total 8260668205 alloc 2145811914 live 1793362762
+limit seq=1 S=8 INDEX t 216000 live_segs 80266 index_bytes 6509190 regions 294 app_index 7720505282 app_total 10508698186 alloc 2382784130 live 1988970363
+limit seq=1 S=8 OVERFLOW t 234759 bytes 4188344 written 7012813 live_segs 87193
+limit seq=1 S=16 INDEX t 21600 live_segs 8002 index_bytes 1298149 regions 17 app_index 239941259 app_total 3035845867 alloc 270278270 live 228646949
+limit seq=1 S=16 INDEX t 43200 live_segs 16030 index_bytes 1876600 regions 32 app_index 347808416 app_total 3128544832 alloc 506883957 live 424133680
+limit seq=1 S=16 INDEX t 64800 live_segs 24061 index_bytes 2455209 regions 45 app_index 455370947 app_total 3238103819 alloc 730250345 live 619802006
+limit seq=1 S=16 INDEX t 86400 live_segs 32089 index_bytes 3033660 regions 60 app_index 552757258 app_total 3335976386 alloc 969966903 live 815298321
+limit seq=1 S=16 INDEX t 108000 live_segs 40120 index_bytes 3612327 regions 75 app_index 647804913 app_total 3429804753 alloc 1208810844 live 1010949199
+limit seq=1 S=16 INDEX t 129600 live_segs 48148 index_bytes 4190749 regions 89 app_index 788084486 app_total 3569744350 alloc 1447615933 live 1206434253
+limit seq=1 S=16 INDEX t 151200 live_segs 56179 index_bytes 4769416 regions 104 app_index 954404292 app_total 3738747604 alloc 1689211747 live 1402100624
+limit seq=1 S=16 INDEX t 172800 live_segs 64207 index_bytes 5347838 regions 118 app_index 1123284242 app_total 3906636434 alloc 1912821682 live 1597601483
+limit seq=1 S=16 INDEX t 194400 live_segs 72237 index_bytes 5926404 regions 132 app_index 1325062568 app_total 4108127152 alloc 2150449927 live 1793247476
+limit seq=1 S=16 INDEX t 216000 live_segs 80266 index_bytes 6504927 regions 147 app_index 1535763416 app_total 4318697544 alloc 2393104391 live 1988822143
+limit seq=1 S=16 INDEX t 237600 live_segs 88296 index_bytes 7083493 regions 161 app_index 1773654013 app_total 4556846229 alloc 2616827580 live 2184488794
+limit seq=1 S=16 INDEX t 259200 live_segs 96325 index_bytes 7661958 regions 174 app_index 2042449921 app_total 4826550313 alloc 2841506979 live 2380067107
+limit seq=1 S=16 INDEX t 280800 live_segs 104355 index_bytes 8240553 regions 189 app_index 2353692508 app_total 5137920852 alloc 3082718099 live 2575643230
+limit seq=1 S=16 INDEX t 302400 live_segs 112384 index_bytes 8819076 regions 204 app_index 2704204980 app_total 5487689548 alloc 3322939250 live 2771218985
+limit seq=1 S=16 INDEX t 324000 live_segs 120414 index_bytes 9397642 regions 218 app_index 3115745173 app_total 5900610109 alloc 3565173313 live 2966810786
+limit seq=1 S=16 INDEX t 345600 live_segs 128443 index_bytes 9976136 regions 232 app_index 3575238296 app_total 6360154416 alloc 3790713551 live 3162376069
+limit seq=1 S=16 INDEX t 367200 live_segs 136473 index_bytes 10554702 regions 246 app_index 4127582100 app_total 6912920004 alloc 4016567032 live 3357956715
+limit seq=1 S=16 INDEX t 388800 live_segs 144502 index_bytes 11133225 regions 261 app_index 4804979835 app_total 7590581603 alloc 4258891032 live 3553534702
+limit seq=1 S=16 INDEX t 410400 live_segs 152532 index_bytes 11711762 regions 274 app_index 5610147775 app_total 8395979007 alloc 4485415113 live 3749133487
+limit seq=1 S=16 INDEX t 432000 live_segs 160561 index_bytes 12290285 regions 289 app_index 6614758213 app_total 9400721693 alloc 4728807833 live 3944703658
+limit seq=1 S=16 INDEX t 453600 live_segs 168590 index_bytes 12868779 regions 303 app_index 7903044491 app_total 10690650331 alloc 4956653513 live 4140288736
+limit seq=1 S=16 INDEX t 475200 live_segs 176620 index_bytes 13447374 regions 318 app_index 9622990881 app_total 12409121521 alloc 5199782002 live 4335880787
+limit seq=1 S=16 INDEX t 496800 live_segs 184649 index_bytes 14025868 regions 332 app_index 12012354745 app_total 14801820833 alloc 5429161128 live 4531488388
+limit seq=1 S=16 INDEX t 518400 live_segs 192679 index_bytes 14604405 regions 345 app_index 15556909748 app_total 18346272620 alloc 5659537405 live 4727080058
+limit seq=1 S=16 OVERFLOW t 538054 bytes 4038248 written 15131152 live_segs 199932
+change S=8 INDEX t 21600 live_segs 8002 index_bytes 1298642 regions 34 app_index 358033086 app_total 3136248350 alloc 275319770 live 228656618
+change S=8 INDEX t 43200 live_segs 16030 index_bytes 1877499 regions 63 app_index 612266070 app_total 3393241262 alloc 504824671 live 424145560
+change S=8 INDEX t 64800 live_segs 24061 index_bytes 2456601 regions 93 app_index 915761319 app_total 3696303927 alloc 742474484 live 619822998
+change S=8 INDEX t 86400 live_segs 32089 index_bytes 3035458 regions 122 app_index 1278539582 app_total 4059999726 alloc 981388072 live 815331434
+change S=8 INDEX t 108000 live_segs 40120 index_bytes 3614502 regions 150 app_index 1727607270 app_total 4509821558 alloc 1212043389 live 1010992027
+change S=8 INDEX t 129600 live_segs 48148 index_bytes 4193359 regions 179 app_index 2294094464 app_total 5077003856 alloc 1443890486 live 1206486956
+change S=8 INDEX t 151200 live_segs 56179 index_bytes 4772403 regions 207 app_index 3038505552 app_total 5823514248 alloc 1677502267 live 1402170208
+change S=8 INDEX t 172800 live_segs 64207 index_bytes 5351260 regions 236 app_index 4034495340 app_total 6818943020 alloc 1910973970 live 1597690569
+change S=8 INDEX t 194400 live_segs 72237 index_bytes 5930261 regions 265 app_index 5474177821 app_total 8260668205 alloc 2145811914 live 1793362762
+change S=8 INDEX t 216000 live_segs 80266 index_bytes 6509190 regions 294 app_index 7720505282 app_total 10508698186 alloc 2382784130 live 1988970363
+change S=8 OVERFLOW t 234759 bytes 4188344 written 7012813 live_segs 87193
+change S=16 INDEX t 21600 live_segs 8002 index_bytes 1298149 regions 17 app_index 208811455 app_total 3001920159 alloc 270236709 live 228647690
+change S=16 INDEX t 43200 live_segs 16030 index_bytes 1876600 regions 32 app_index 281975854 app_total 3062967662 alloc 507927881 live 424132512
+change S=16 INDEX t 64800 live_segs 24061 index_bytes 2455238 regions 46 app_index 389812040 app_total 3172043888 alloc 747189225 live 619799838
+change S=16 INDEX t 86400 live_segs 32089 index_bytes 3033660 regions 60 app_index 507662942 app_total 3290242742 alloc 969768926 live 815301705
+change S=16 INDEX t 108000 live_segs 40120 index_bytes 3612298 regions 74 app_index 644512914 app_total 3426717594 alloc 1208558961 live 1010950927
+change S=16 INDEX t 129600 live_segs 48148 index_bytes 4190749 regions 89 app_index 792154611 app_total 3575246731 alloc 1449220188 live 1206429749
+change S=16 INDEX t 151200 live_segs 56179 index_bytes 4769416 regions 104 app_index 950164686 app_total 3733397382 alloc 1689554383 live 1402100552
+change S=16 INDEX t 172800 live_segs 64207 index_bytes 5347809 regions 117 app_index 1123282241 app_total 3906653945 alloc 1913280497 live 1597601374
+change S=16 INDEX t 194400 live_segs 72237 index_bytes 5926404 regions 132 app_index 1325060524 app_total 4108150596 alloc 2150912809 live 1793247396
+change S=16 INDEX t 216000 live_segs 80266 index_bytes 6504927 regions 147 app_index 1535761966 app_total 4318737006 alloc 2393567180 live 1988822063
+change S=16 INDEX t 237600 live_segs 88296 index_bytes 7083493 regions 161 app_index 1773652215 app_total 4556860151 alloc 2617290131 live 2184488685
+change S=16 INDEX t 259200 live_segs 96325 index_bytes 7661958 regions 174 app_index 2042447195 app_total 4826547843 alloc 2841969652 live 2380067027
+change S=16 INDEX t 280800 live_segs 104355 index_bytes 8240553 regions 189 app_index 2353689347 app_total 5137934243 alloc 3083180807 live 2575643150
+change S=16 INDEX t 302400 live_segs 112384 index_bytes 8819076 regions 204 app_index 2704201993 app_total 5487714273 alloc 3323401720 live 2771218905
+change S=16 INDEX t 324000 live_segs 120414 index_bytes 9397642 regions 218 app_index 3115743375 app_total 5900610191 alloc 3565636021 live 2966810706
+change S=16 INDEX t 345600 live_segs 128443 index_bytes 9976136 regions 232 app_index 3575236266 app_total 6360158682 alloc 3791176259 live 3162375989
+change S=16 INDEX t 367200 live_segs 136473 index_bytes 10554702 regions 246 app_index 4127579461 app_total 6912917789 alloc 4017029740 live 3357956635
+change S=16 INDEX t 388800 live_segs 144502 index_bytes 11133196 regions 260 app_index 4804977225 app_total 7590614697 alloc 4259349470 live 3553534593
+change S=16 INDEX t 410400 live_segs 152532 index_bytes 11711762 regions 274 app_index 5610144846 app_total 8395977214 alloc 4485877734 live 3749133407
+change S=16 INDEX t 432000 live_segs 160561 index_bytes 12290285 regions 289 app_index 6614755864 app_total 9400697840 alloc 4729270454 live 3944703578
+change S=16 INDEX t 453600 live_segs 168590 index_bytes 12868779 regions 303 app_index 7903043534 app_total 10690655990 alloc 4957116134 live 4140288656
+change S=16 INDEX t 475200 live_segs 176620 index_bytes 13447374 regions 318 app_index 9622986158 app_total 12409371038 alloc 5200533868 live 4335880459
+change S=16 INDEX t 496800 live_segs 184649 index_bytes 14025868 regions 332 app_index 12012360205 app_total 14801335805 alloc 5429623869 live 4531488428
+change S=16 INDEX t 518400 live_segs 192679 index_bytes 14604405 regions 345 app_index 15556905897 app_total 18346304073 alloc 5660000114 live 4727080066
+change S=16 OVERFLOW t 538054 bytes 4038248 written 15131152 live_segs 199932
+parts S=8 INDEX t 21600 live_segs 8002 index_bytes 1298642 regions 34 app_index 358033086 app_total 3136248350 alloc 275319770 live 228656618
+parts S=8 INDEX t 43200 live_segs 16030 index_bytes 1877499 regions 63 app_index 612266070 app_total 3393241262 alloc 504824671 live 424145560
+parts S=8 INDEX t 64800 live_segs 24061 index_bytes 1408068 regions 92 app_index 589554137 app_total 3367848609 alloc 741486260 live 619832025
+parts S=8 INDEX t 86400 live_segs 32089 index_bytes 1986954 regions 122 app_index 666302588 app_total 3446459580 alloc 978582527 live 815330111
+parts S=8 INDEX t 108000 live_segs 40120 index_bytes 1517523 regions 151 app_index 544980793 app_total 3323679369 alloc 1215301521 live 1010989547
+parts S=8 INDEX t 129600 live_segs 48148 index_bytes 2096380 regions 180 app_index 720202576 app_total 3501469448 alloc 1445708073 live 1206477780
+parts S=8 INDEX t 151200 live_segs 56179 index_bytes 1626949 regions 209 app_index 502550022 app_total 3280501614 alloc 1682033078 live 1402154186
+parts S=8 INDEX t 172800 live_segs 64207 index_bytes 1157273 regions 237 app_index 683424942 app_total 3463170446 alloc 1911777925 live 1597664694
+parts S=8 INDEX t 194400 live_segs 72237 index_bytes 1736303 regions 267 app_index 547639107 app_total 3326457771 alloc 2155724045 live 1793318855
+parts S=8 INDEX t 216000 live_segs 80266 index_bytes 1266699 regions 295 app_index 641316834 app_total 3420078602 alloc 2384738280 live 1988900224
+parts S=8 INDEX t 237600 live_segs 88296 index_bytes 1845729 regions 325 app_index 598519324 app_total 3378653724 alloc 2622142089 live 2184572313
+parts S=8 INDEX t 259200 live_segs 96325 index_bytes 1376125 regions 353 app_index 601560364 app_total 3380509020 alloc 2850896224 live 2380159386
+parts S=8 INDEX t 280800 live_segs 104355 index_bytes 1955155 regions 383 app_index 650490238 app_total 3431079126 alloc 3088519060 live 2575739416
+parts S=8 INDEX t 302400 live_segs 112384 index_bytes 1485580 regions 412 app_index 557642000 app_total 3335934784 alloc 3324873234 live 2771323921
+parts S=8 INDEX t 324000 live_segs 120414 index_bytes 2064581 regions 441 app_index 703731079 app_total 3483382007 alloc 3561586632 live 2966923485
+parts S=8 INDEX t 345600 live_segs 128443 index_bytes 1594977 regions 469 app_index 514777734 app_total 3293281078 alloc 3789875237 live 3162492430
+parts S=8 INDEX t 367200 live_segs 136473 index_bytes 1125503 regions 499 app_index 696010987 app_total 3475329979 alloc 4027326064 live 3358078580
+parts S=8 INDEX t 388800 live_segs 144502 index_bytes 1704432 regions 528 app_index 532754432 app_total 3312038896 alloc 4263825489 live 3553657933
+parts S=8 INDEX t 410400 live_segs 152532 index_bytes 1234929 regions 557 app_index 654282297 app_total 3433926513 alloc 4501700706 live 3749259065
+parts S=8 INDEX t 432000 live_segs 160561 index_bytes 1813887 regions 587 app_index 583353511 app_total 3362489359 alloc 4738084533 live 3944825511
+parts S=8 INDEX t 453600 live_segs 168590 index_bytes 1344283 regions 615 app_index 614597594 app_total 3393532490 alloc 4966689047 live 4140408408
+parts S=8 INDEX t 475200 live_segs 176620 index_bytes 1923284 regions 644 app_index 633050773 app_total 3412411053 alloc 5203185220 live 4335992388
+parts S=8 INDEX t 496800 live_segs 184649 index_bytes 1453738 regions 674 app_index 572814139 app_total 3352441867 alloc 5440694163 live 4531587738
+parts S=8 INDEX t 518400 live_segs 192679 index_bytes 2032710 regions 702 app_index 688040512 app_total 3469024760 alloc 5670708668 live 4727158363
+parts S=8 INDEX t 540000 live_segs 200708 index_bytes 1563164 regions 732 app_index 524778310 app_total 3302684142 alloc 5906751380 live 4922744236
+parts S=8 INDEX t 561600 live_segs 208738 index_bytes 1093661 regions 761 app_index 708079802 app_total 3487334826 alloc 6144195450 live 5118325717
+parts S=8 INDEX t 583200 live_segs 216767 index_bytes 1672561 regions 789 app_index 516737949 app_total 3296593581 alloc 6372785175 live 5313939702
+parts S=8 INDEX t 604800 live_segs 224797 index_bytes 1203087 regions 819 app_index 667165436 app_total 3447709828 alloc 6611604255 live 5509493436
+parts S=8 INDEX t 626400 live_segs 232826 index_bytes 1781987 regions 847 app_index 566533012 app_total 3346015812 alloc 6839713469 live 5705107552
+parts S=8 INDEX t 648000 live_segs 240856 index_bytes 1312484 regions 876 app_index 628281370 app_total 3406798114 alloc 7076570555 live 5900675929
+parts S=8 INDEX t 669600 live_segs 248885 index_bytes 1891413 regions 905 app_index 619174247 app_total 3399125855 alloc 7313300684 live 6096274362
+parts S=8 INDEX t 691200 live_segs 256915 index_bytes 1421910 regions 934 app_index 584686380 app_total 3363730092 alloc 7550259888 live 6291825883
+parts S=8 INDEX t 712800 live_segs 264944 index_bytes 2000839 regions 963 app_index 671832859 app_total 3452295979 alloc 7780019283 live 6487439900
+parts S=8 INDEX t 734400 live_segs 272974 index_bytes 1531336 regions 992 app_index 538533952 app_total 3316530888 alloc 8015879088 live 6683009693
+parts S=8 INDEX t 756000 live_segs 281003 index_bytes 1061761 regions 1021 app_index 718952826 app_total 3498217642 alloc 8253334120 live 6878609638
+parts S=8 INDEX t 777600 live_segs 289033 index_bytes 1640791 regions 1051 app_index 503499730 app_total 3283282738 alloc 8490242059 live 7074159943
+parts S=8 INDEX t 799200 live_segs 297062 index_bytes 1171216 regions 1080 app_index 678143631 app_total 3457546719 alloc 8727768195 live 7269775440
+parts S=8 INDEX t 820800 live_segs 305092 index_bytes 1750188 regions 1108 app_index 553054924 app_total 3333152308 alloc 8956131041 live 7465343097
+parts S=8 INDEX t 842400 live_segs 313121 index_bytes 1280613 regions 1137 app_index 639266718 app_total 3417514790 alloc 9193163038 live 7660942365
+parts S=8 INDEX t 864000 live_segs 321151 index_bytes 1859643 regions 1167 app_index 603722049 app_total 3382783545 alloc 9429269961 live 7856492995
+parts S=8 INDEX t 885600 live_segs 329180 index_bytes 1390039 regions 1195 app_index 596375105 app_total 3375939041 alloc 9658854161 live 8052120692
+parts S=8 INDEX t 907200 live_segs 337210 index_bytes 1969040 regions 1224 app_index 655816008 app_total 3435577448 alloc 9895566311 live 8247660749
+parts S=8 INDEX t 928800 live_segs 345239 index_bytes 1499465 regions 1253 app_index 552604847 app_total 3331548855 alloc 10132528796 live 8443244201
+parts S=8 INDEX t 950400 live_segs 353269 index_bytes 2078466 regions 1282 app_index 711039363 app_total 3492131619 alloc 10362414802 live 8638825319
+parts S=8 INDEX t 972000 live_segs 361298 index_bytes 1608891 regions 1311 app_index 509918579 app_total 3289008115 alloc 10599796639 live 8834422376
+parts S=8 INDEX t 993600 live_segs 369328 index_bytes 1139388 regions 1340 app_index 691045614 app_total 3471106782 alloc 10838068971 live 9029991884
+parts S=8 INDEX t 1015200 live_segs 377356 index_bytes 1718245 regions 1369 app_index 538268616 app_total 3317510304 alloc 11074168900 live 9225573957
+parts S=8 INDEX t 1036800 live_segs 385387 index_bytes 1248814 regions 1398 app_index 652284874 app_total 3431730498 alloc 11303976737 live 9421157051
+parts S=8 INDEX t 1058400 live_segs 393415 index_bytes 1827671 regions 1427 app_index 588655301 app_total 3368444805 alloc 11540488286 live 9616750588
+parts S=8 INDEX t 1080000 live_segs 401446 index_bytes 1358240 regions 1456 app_index 608318043 app_total 3386570379 alloc 11777121246 live 9812326856
+parts S=8 INDEX t 1101600 live_segs 409474 index_bytes 1937097 regions 1485 app_index 641945954 app_total 3422386922 alloc 12014622520 live 10007905777
+parts S=8 INDEX t 1123200 live_segs 417505 index_bytes 1467666 regions 1514 app_index 563588183 app_total 3342466503 alloc 12243169349 live 10203491290
+parts S=8 INDEX t 1144800 live_segs 425533 index_bytes 2046494 regions 1542 app_index 693184542 app_total 3473096462 alloc 12471929354 live 10399070587
+parts S=8 INDEX t 1166400 live_segs 433564 index_bytes 1577092 regions 1572 app_index 523977006 app_total 3301888542 alloc 12716363836 live 10594659316
+parts S=8 INDEX t 1188000 live_segs 441592 index_bytes 1107416 regions 1600 app_index 701973451 app_total 3482597643 alloc 12946893324 live 10790238685
+parts S=8 INDEX t 1209600 live_segs 449623 index_bytes 1686489 regions 1629 app_index 523294642 app_total 3301774050 alloc 13182452284 live 10985843622
+parts S=8 RESULT S_MiB 8 F 1.2 ticks 1209600 window 1209600 a_alloc_mean 6630480768 a_alloc_max 13182452284 b_file_mean 6887022202 b_file_max 13673431040 live_mean 5525774434 live_max 10985843622 live_rows_mean 12641836 live_blobs_mean 5459111338 files_mean 820.4 files_max 1629 app_commits_h 432132249 app_index_h 101019728 app_carry_h 37604 app_copy_h 31061267 app_total_h 564250847 row_rewrites_per_byte 0.000 max_row_copies 1 blob_rewrites_per_byte 0.956 max_blob_copies 1 cleans 15113 closed_hot 21519 closed_hot_bytes 179201919645 closed_cold 1303 closed_cold_bytes 10434031288 hot_bytes_h 533095954 end_in_use 13181256298 end_b_file 13673431040 end_live 10985843622 oldest_seg_age 1209127 zeros_MiB 8 carry stream index_sources 1 vec_changes_h 131.0 vec_change_ticks_h 97.8 vec_max_tick 5 max_carry_record 546088 carry_outside_h 0 vec_ticks_ge4_h 2.01
+parts S=16 INDEX t 21600 live_segs 8002 index_bytes 1298149 regions 17 app_index 239941259 app_total 3035845867 alloc 270278270 live 228646949
+parts S=16 INDEX t 43200 live_segs 16030 index_bytes 1876600 regions 32 app_index 347808416 app_total 3128544832 alloc 506883957 live 424133680
+parts S=16 INDEX t 64800 live_segs 24061 index_bytes 1406734 regions 46 app_index 343240158 app_total 3124647142 alloc 744652426 live 619803745
+parts S=16 INDEX t 86400 live_segs 32089 index_bytes 1985185 regions 61 app_index 372325161 app_total 3155014225 alloc 985258239 live 815299065
+parts S=16 INDEX t 108000 live_segs 40120 index_bytes 1515290 regions 74 app_index 322656667 app_total 3103731835 alloc 1206081063 live 1010954543
+parts S=16 INDEX t 129600 live_segs 48148 index_bytes 2093741 regions 89 app_index 392401649 app_total 3175089633 alloc 1446139350 live 1206436050
+parts S=16 INDEX t 151200 live_segs 56179 index_bytes 1623875 regions 103 app_index 311049674 app_total 3092500122 alloc 1684314006 live 1402105315
+parts S=16 INDEX t 172800 live_segs 64207 index_bytes 1153793 regions 117 app_index 378169355 app_total 3160363563 alloc 1908309333 live 1597604497
+parts S=16 INDEX t 194400 live_segs 72237 index_bytes 1732388 regions 132 app_index 324605741 app_total 3106405813 alloc 2143698818 live 1793252705
+parts S=16 INDEX t 216000 live_segs 80266 index_bytes 1262378 regions 146 app_index 364880774 app_total 3146691726 alloc 2384956051 live 1988827319
+parts S=16 INDEX t 237600 live_segs 88296 index_bytes 1840973 regions 161 app_index 344617309 app_total 3125742557 alloc 2621075173 live 2184494194
+parts S=16 INDEX t 259200 live_segs 96325 index_bytes 1370963 regions 175 app_index 349605342 app_total 3132034174 alloc 2842002700 live 2380070774
+parts S=16 INDEX t 280800 live_segs 104355 index_bytes 1949558 regions 190 app_index 365829499 app_total 3146565819 alloc 3095932402 live 2575642790
+parts S=16 INDEX t 302400 live_segs 112384 index_bytes 1479548 regions 204 app_index 324822536 app_total 3107471152 alloc 3320945841 live 2771220561
+parts S=16 INDEX t 324000 live_segs 120414 index_bytes 2058114 regions 218 app_index 389787797 app_total 3171599989 alloc 3557106712 live 2966810735
+parts S=16 INDEX t 345600 live_segs 128443 index_bytes 1588133 regions 233 app_index 317532623 app_total 3099227135 alloc 3796570110 live 3162369749
+parts S=16 INDEX t 367200 live_segs 136473 index_bytes 1118195 regions 247 app_index 389381984 app_total 3170040008 alloc 4034014033 live 3357951278
+parts S=16 INDEX t 388800 live_segs 144502 index_bytes 1696689 regions 261 app_index 315045490 app_total 3097676498 alloc 4256070409 live 3553525294
+parts S=16 INDEX t 410400 live_segs 152532 index_bytes 1226780 regions 276 app_index 368168387 app_total 3150880963 alloc 4496152532 live 3749112895
+parts S=16 INDEX t 432000 live_segs 160561 index_bytes 1805274 regions 290 app_index 337061045 app_total 3117376469 alloc 4733651823 live 3944679159
+parts S=16 INDEX t 453600 live_segs 168590 index_bytes 1335293 regions 305 app_index 355413558 app_total 3137390902 alloc 4972893339 live 4140250965
+parts S=16 INDEX t 475200 live_segs 176620 index_bytes 1913859 regions 319 app_index 361183791 app_total 3144048687 alloc 5212069670 live 4335826859
+parts S=16 INDEX t 496800 live_segs 184649 index_bytes 1443849 regions 333 app_index 333047996 app_total 3114381092 alloc 5434289285 live 4531417926
+parts S=16 INDEX t 518400 live_segs 192679 index_bytes 2022444 regions 348 app_index 380192505 app_total 3161715001 alloc 5672056668 live 4726982425
+parts S=16 INDEX t 540000 live_segs 200708 index_bytes 1552434 regions 362 app_index 322774584 app_total 3104756808 alloc 5909258321 live 4922556106
+parts S=16 INDEX t 561600 live_segs 208738 index_bytes 1082496 regions 376 app_index 386744888 app_total 3168636304 alloc 6133129720 live 5118130368
+parts S=16 INDEX t 583200 live_segs 216767 index_bytes 1661019 regions 391 app_index 317621600 app_total 3099740216 alloc 6387516040 live 5313737059
+parts S=16 INDEX t 604800 live_segs 224797 index_bytes 1191081 regions 405 app_index 376220679 app_total 3157878119 alloc 6611931989 live 5509281481
+parts S=16 INDEX t 626400 live_segs 232826 index_bytes 1769575 regions 419 app_index 330176222 app_total 3112321726 alloc 6833045039 live 5704891394
+parts S=16 INDEX t 648000 live_segs 240856 index_bytes 1299666 regions 434 app_index 358209584 app_total 3138328104 alloc 7087406883 live 5900452213
+parts S=16 INDEX t 669600 live_segs 248885 index_bytes 1878160 regions 448 app_index 349966952 app_total 3131964752 alloc 7307393908 live 6096051005
+parts S=16 INDEX t 691200 live_segs 256915 index_bytes 1408222 regions 462 app_index 344151661 app_total 3126714797 alloc 7549248047 live 6291587291
+parts S=16 INDEX t 712800 live_segs 264944 index_bytes 1986745 regions 477 app_index 370848244 app_total 3152383164 alloc 7788187818 live 6487193617
+parts S=16 INDEX t 734400 live_segs 272974 index_bytes 1516807 regions 491 app_index 324580039 app_total 3107472231 alloc 8009286528 live 6682752962
+parts S=16 INDEX t 756000 live_segs 281003 index_bytes 2095301 regions 505 app_index 397891836 app_total 3179955428 alloc 8250067603 live 6878345514
+parts S=16 INDEX t 777600 live_segs 289033 index_bytes 1625392 regions 520 app_index 306493002 app_total 3087508226 alloc 8487336863 live 7073891176
+parts S=16 INDEX t 799200 live_segs 297062 index_bytes 1155382 regions 534 app_index 376407453 app_total 3157977101 alloc 8726326908 live 7269497566
+parts S=16 INDEX t 820800 live_segs 305092 index_bytes 1733977 regions 549 app_index 325593005 app_total 3107417589 alloc 8963885997 live 7465057617
+parts S=16 INDEX t 842400 live_segs 313121 index_bytes 1263996 regions 564 app_index 366217355 app_total 3148725155 alloc 9203674127 live 7660649895
+parts S=16 INDEX t 864000 live_segs 321151 index_bytes 1842533 regions 577 app_index 344428248 app_total 3126051216 alloc 9424742880 live 7856194034
+parts S=16 INDEX t 885600 live_segs 329180 index_bytes 1372523 regions 591 app_index 352080541 app_total 3134115869 alloc 9650443651 live 8051816579
+parts S=16 INDEX t 907200 live_segs 337210 index_bytes 1951118 regions 606 app_index 362782230 app_total 3143652390 alloc 9889015048 live 8247359062
+parts S=16 INDEX t 928800 live_segs 345239 index_bytes 1481137 regions 621 app_index 335748887 app_total 3118155663 alloc 10131189855 live 8442923036
+parts S=16 INDEX t 950400 live_segs 353269 index_bytes 2059703 regions 635 app_index 385175325 app_total 3167373437 alloc 10369553372 live 8638496799
+parts S=16 INDEX t 972000 live_segs 361298 index_bytes 1589693 regions 649 app_index 311521493 app_total 3092402989 alloc 10605871918 live 8834087565
+parts S=16 INDEX t 993600 live_segs 369328 index_bytes 1119755 regions 663 app_index 382213718 app_total 3165261278 alloc 10832126183 live 9029649200
+parts S=16 INDEX t 1015200 live_segs 377356 index_bytes 1698177 regions 677 app_index 324485599 app_total 3106702855 alloc 11070128296 live 9225222993
+parts S=16 INDEX t 1036800 live_segs 385387 index_bytes 1228340 regions 692 app_index 365218969 app_total 3145671505 alloc 11307362711 live 9420802511
+parts S=16 INDEX t 1058400 live_segs 393415 index_bytes 1806791 regions 707 app_index 334301057 app_total 3117790553 alloc 11548391519 live 9616387335
+parts S=16 INDEX t 1080000 live_segs 401446 index_bytes 1336896 regions 720 app_index 350191506 app_total 3131778426 alloc 11770113625 live 9811955269
+parts S=16 INDEX t 1101600 live_segs 409474 index_bytes 1915347 regions 735 app_index 353744179 app_total 3135026139 alloc 12007347206 live 10007528544
+parts S=16 INDEX t 1123200 live_segs 417505 index_bytes 1445452 regions 748 app_index 335508922 app_total 3117440802 alloc 12229990318 live 10203106556
+parts S=16 INDEX t 1144800 live_segs 425533 index_bytes 2023903 regions 763 app_index 376843188 app_total 3158545764 alloc 12469929275 live 10398677636
+parts S=16 INDEX t 1166400 live_segs 433564 index_bytes 1554037 regions 777 app_index 325149266 app_total 3107322738 alloc 12711180053 live 10594257098
+parts S=16 INDEX t 1188000 live_segs 441592 index_bytes 1083984 regions 792 app_index 392810700 app_total 3174114116 alloc 12949201318 live 10789830432
+parts S=16 INDEX t 1209600 live_segs 449623 index_bytes 1662651 regions 807 app_index 311513746 app_total 3092888618 alloc 13185960629 live 10985426179
+parts S=16 RESULT S_MiB 16 F 1.2 ticks 1209600 window 1209600 a_alloc_mean 6629982155 a_alloc_max 13185960629 b_file_mean 6821036812 b_file_max 13539213312 live_mean 5525567067 live_max 10985426179 live_rows_mean 12641836 live_blobs_mean 5459111338 files_mean 406.0 files_max 807 app_commits_h 432130955 app_index_h 58114236 app_carry_h 107109 app_copy_h 31436566 app_total_h 521788867 row_rewrites_per_byte 0.000 max_row_copies 1 blob_rewrites_per_byte 0.967 max_blob_copies 1 cleans 8833 closed_hot 9926 closed_hot_bytes 164761523532 closed_cold 649 closed_cold_bytes 10563201312 hot_bytes_h 490258675 end_in_use 13175961456 end_b_file 13539213312 end_live 10985426179 oldest_seg_age 1209088 zeros_MiB 8 carry stream index_sources 1 vec_changes_h 60.6 vec_change_ticks_h 52.7 vec_max_tick 4 max_carry_record 1437392 carry_outside_h 0 vec_ticks_ge4_h 0.04
+buffer parts=0 15m RESULT S_MiB 8 F 1.15 ticks 1800 window 900 a_alloc_mean 51108123 a_alloc_max 59814813 b_file_mean 62634940 b_file_max 67108864 live_mean 40546289 live_max 45195336 live_rows_mean 16774172 live_blobs_mean 8858730 files_mean 6.5 files_max 8 app_commits_h 432331744 app_index_h 41802412 app_carry_h 8986080 app_copy_h 39394464 app_total_h 522514700 row_rewrites_per_byte 0.022 max_row_copies 1 blob_rewrites_per_byte 1.212 max_blob_copies 2 cleans 19 closed_hot 14 closed_hot_bytes 116306670 closed_cold 1 closed_cold_bytes 8329544 hot_bytes_h 483120236 end_in_use 48198809 end_b_file 67108864 end_live 43831072 oldest_seg_age 402 zeros_MiB 8 carry stream index_sources 1 vec_changes_h 120.0 vec_change_ticks_h 96.0 vec_max_tick 3 max_carry_record 736616 carry_outside_h 0 vec_ticks_ge4_h 0.00
+buffer parts=0 4h RESULT S_MiB 8 F 1.15 ticks 57600 window 14400 a_alloc_mean 189297770 a_alloc_max 197785013 b_file_mean 209715200 b_file_max 209715200 live_mean 167011571 live_max 168170989 live_rows_mean 12717743 live_blobs_mean 130707933 files_mean 23.6 files_max 25 app_commits_h 432254286 app_index_h 66696591 app_carry_h 435065 app_copy_h 35093935 app_total_h 534479877 row_rewrites_per_byte 0.001 max_row_copies 1 blob_rewrites_per_byte 1.080 max_blob_copies 2 cleans 774 closed_hot 481 closed_hot_bytes 4001741707 closed_cold 35 closed_cold_bytes 283731208 hot_bytes_h 499385942 end_in_use 191163459 end_b_file 209715200 end_live 168170989 oldest_seg_age 14136 zeros_MiB 8 carry stream index_sources 1 vec_changes_h 128.9 vec_change_ticks_h 87.4 vec_max_tick 5 max_carry_record 736616 carry_outside_h 0 vec_ticks_ge4_h 7.62
+buffer parts=0 15m RESULT S_MiB 8 F 1.2 ticks 1800 window 900 a_alloc_mean 49942948 a_alloc_max 57260328 b_file_mean 62634940 b_file_max 67108864 live_mean 40824690 live_max 45772400 live_rows_mean 16774172 live_blobs_mean 8858730 files_mean 6.6 files_max 7 app_commits_h 432331744 app_index_h 41805872 app_carry_h 8668896 app_copy_h 33825696 app_total_h 516632208 row_rewrites_per_byte 0.022 max_row_copies 1 blob_rewrites_per_byte 1.041 max_blob_copies 1 cleans 18 closed_hot 14 closed_hot_bytes 116600615 closed_cold 1 closed_cold_bytes 8078200 hot_bytes_h 482806512 end_in_use 53115603 end_b_file 67108864 end_live 45129128 oldest_seg_age 1327 zeros_MiB 8 carry stream index_sources 1 vec_changes_h 120.0 vec_change_ticks_h 92.0 vec_max_tick 4 max_carry_record 570056 carry_outside_h 0 vec_ticks_ge4_h 4.00
+buffer parts=0 4h RESULT S_MiB 8 F 1.2 ticks 57600 window 14400 a_alloc_mean 197756404 a_alloc_max 207128922 b_file_mean 218103808 b_file_max 218103808 live_mean 167111186 live_max 167471162 live_rows_mean 12717743 live_blobs_mean 130707933 files_mean 24.7 files_max 26 app_commits_h 432253998 app_index_h 66420886 app_carry_h 5686 app_copy_h 33216245 app_total_h 531896816 row_rewrites_per_byte 0.000 max_row_copies 1 blob_rewrites_per_byte 1.022 max_blob_copies 2 cleans 759 closed_hot 479 closed_hot_bytes 3985050831 closed_cold 33 closed_cold_bytes 267837848 hot_bytes_h 498680570 end_in_use 193227549 end_b_file 218103808 end_live 166821106 oldest_seg_age 14699 zeros_MiB 8 carry stream index_sources 1 vec_changes_h 128.1 vec_change_ticks_h 89.2 vec_max_tick 5 max_carry_record 546088 carry_outside_h 0 vec_ticks_ge4_h 7.62
+buffer parts=0 15m RESULT S_MiB 8 F 1.25 ticks 1800 window 900 a_alloc_mean 49933802 a_alloc_max 59081893 b_file_mean 62634940 b_file_max 67108864 live_mean 40658636 live_max 45201008 live_rows_mean 16774172 live_blobs_mean 8858730 files_mean 6.4 files_max 8 app_commits_h 432329952 app_index_h 41807424 app_carry_h 1488576 app_copy_h 39083616 app_total_h 514709568 row_rewrites_per_byte 0.004 max_row_copies 1 blob_rewrites_per_byte 1.203 max_blob_copies 2 cleans 17 closed_hot 14 closed_hot_bytes 116538507 closed_cold 1 closed_cold_bytes 8078216 hot_bytes_h 475625952 end_in_use 51549089 end_b_file 67108864 end_live 43211648 oldest_seg_age 413 zeros_MiB 8 carry stream index_sources 1 vec_changes_h 120.0 vec_change_ticks_h 96.0 vec_max_tick 3 max_carry_record 199952 carry_outside_h 0 vec_ticks_ge4_h 0.00
+buffer parts=0 4h RESULT S_MiB 8 F 1.25 ticks 57600 window 14400 a_alloc_mean 206325633 a_alloc_max 214885818 b_file_mean 226492416 b_file_max 226492416 live_mean 167135821 live_max 167473138 live_rows_mean 12717743 live_blobs_mean 130707933 files_mean 25.7 files_max 27 app_commits_h 432254062 app_index_h 66422809 app_carry_h 9676 app_copy_h 32768702 app_total_h 531455249 row_rewrites_per_byte 0.000 max_row_copies 1 blob_rewrites_per_byte 1.008 max_blob_copies 2 cleans 760 closed_hot 479 closed_hot_bytes 3985693119 closed_cold 33 closed_cold_bytes 266403944 hot_bytes_h 498686547 end_in_use 203738978 end_b_file 226492416 end_live 166822431 oldest_seg_age 15088 zeros_MiB 8 carry stream index_sources 1 vec_changes_h 128.0 vec_change_ticks_h 88.2 vec_max_tick 5 max_carry_record 128864 carry_outside_h 0 vec_ticks_ge4_h 9.12
+buffer parts=2048 15m RESULT S_MiB 8 F 1.15 ticks 1800 window 900 a_alloc_mean 51108123 a_alloc_max 59814813 b_file_mean 62634940 b_file_max 67108864 live_mean 40546289 live_max 45195336 live_rows_mean 16774172 live_blobs_mean 8858730 files_mean 6.5 files_max 8 app_commits_h 432331744 app_index_h 41802412 app_carry_h 8986080 app_copy_h 39394464 app_total_h 522514700 row_rewrites_per_byte 0.022 max_row_copies 1 blob_rewrites_per_byte 1.212 max_blob_copies 2 cleans 19 closed_hot 14 closed_hot_bytes 116306670 closed_cold 1 closed_cold_bytes 8329544 hot_bytes_h 483120236 end_in_use 48198809 end_b_file 67108864 end_live 43831072 oldest_seg_age 402 zeros_MiB 8 carry stream index_sources 1 vec_changes_h 120.0 vec_change_ticks_h 96.0 vec_max_tick 3 max_carry_record 736616 carry_outside_h 0 vec_ticks_ge4_h 0.00
+buffer parts=2048 4h RESULT S_MiB 8 F 1.15 ticks 57600 window 14400 a_alloc_mean 189297770 a_alloc_max 197785013 b_file_mean 209715200 b_file_max 209715200 live_mean 167011571 live_max 168170989 live_rows_mean 12717743 live_blobs_mean 130707933 files_mean 23.6 files_max 25 app_commits_h 432254286 app_index_h 66696591 app_carry_h 435065 app_copy_h 35093935 app_total_h 534479877 row_rewrites_per_byte 0.001 max_row_copies 1 blob_rewrites_per_byte 1.080 max_blob_copies 2 cleans 774 closed_hot 481 closed_hot_bytes 4001741707 closed_cold 35 closed_cold_bytes 283731208 hot_bytes_h 499385942 end_in_use 191163459 end_b_file 209715200 end_live 168170989 oldest_seg_age 14136 zeros_MiB 8 carry stream index_sources 1 vec_changes_h 128.9 vec_change_ticks_h 87.4 vec_max_tick 5 max_carry_record 736616 carry_outside_h 0 vec_ticks_ge4_h 7.62
+buffer parts=2048 15m RESULT S_MiB 8 F 1.2 ticks 1800 window 900 a_alloc_mean 49942948 a_alloc_max 57260328 b_file_mean 62634940 b_file_max 67108864 live_mean 40824690 live_max 45772400 live_rows_mean 16774172 live_blobs_mean 8858730 files_mean 6.6 files_max 7 app_commits_h 432331744 app_index_h 41805872 app_carry_h 8668896 app_copy_h 33825696 app_total_h 516632208 row_rewrites_per_byte 0.022 max_row_copies 1 blob_rewrites_per_byte 1.041 max_blob_copies 1 cleans 18 closed_hot 14 closed_hot_bytes 116600615 closed_cold 1 closed_cold_bytes 8078200 hot_bytes_h 482806512 end_in_use 53115603 end_b_file 67108864 end_live 45129128 oldest_seg_age 1327 zeros_MiB 8 carry stream index_sources 1 vec_changes_h 120.0 vec_change_ticks_h 92.0 vec_max_tick 4 max_carry_record 570056 carry_outside_h 0 vec_ticks_ge4_h 4.00
+buffer parts=2048 4h RESULT S_MiB 8 F 1.2 ticks 57600 window 14400 a_alloc_mean 197756404 a_alloc_max 207128922 b_file_mean 218103808 b_file_max 218103808 live_mean 167111186 live_max 167471162 live_rows_mean 12717743 live_blobs_mean 130707933 files_mean 24.7 files_max 26 app_commits_h 432253998 app_index_h 66420886 app_carry_h 5686 app_copy_h 33216245 app_total_h 531896816 row_rewrites_per_byte 0.000 max_row_copies 1 blob_rewrites_per_byte 1.022 max_blob_copies 2 cleans 759 closed_hot 479 closed_hot_bytes 3985050831 closed_cold 33 closed_cold_bytes 267837848 hot_bytes_h 498680570 end_in_use 193227549 end_b_file 218103808 end_live 166821106 oldest_seg_age 14699 zeros_MiB 8 carry stream index_sources 1 vec_changes_h 128.1 vec_change_ticks_h 89.2 vec_max_tick 5 max_carry_record 546088 carry_outside_h 0 vec_ticks_ge4_h 7.62
+buffer parts=2048 15m RESULT S_MiB 8 F 1.25 ticks 1800 window 900 a_alloc_mean 49933802 a_alloc_max 59081893 b_file_mean 62634940 b_file_max 67108864 live_mean 40658636 live_max 45201008 live_rows_mean 16774172 live_blobs_mean 8858730 files_mean 6.4 files_max 8 app_commits_h 432329952 app_index_h 41807424 app_carry_h 1488576 app_copy_h 39083616 app_total_h 514709568 row_rewrites_per_byte 0.004 max_row_copies 1 blob_rewrites_per_byte 1.203 max_blob_copies 2 cleans 17 closed_hot 14 closed_hot_bytes 116538507 closed_cold 1 closed_cold_bytes 8078216 hot_bytes_h 475625952 end_in_use 51549089 end_b_file 67108864 end_live 43211648 oldest_seg_age 413 zeros_MiB 8 carry stream index_sources 1 vec_changes_h 120.0 vec_change_ticks_h 96.0 vec_max_tick 3 max_carry_record 199952 carry_outside_h 0 vec_ticks_ge4_h 0.00
+buffer parts=2048 4h RESULT S_MiB 8 F 1.25 ticks 57600 window 14400 a_alloc_mean 206325633 a_alloc_max 214885818 b_file_mean 226492416 b_file_max 226492416 live_mean 167135821 live_max 167473138 live_rows_mean 12717743 live_blobs_mean 130707933 files_mean 25.7 files_max 27 app_commits_h 432254062 app_index_h 66422809 app_carry_h 9676 app_copy_h 32768702 app_total_h 531455249 row_rewrites_per_byte 0.000 max_row_copies 1 blob_rewrites_per_byte 1.008 max_blob_copies 2 cleans 760 closed_hot 479 closed_hot_bytes 3985693119 closed_cold 33 closed_cold_bytes 266403944 hot_bytes_h 498686547 end_in_use 203738978 end_b_file 226492416 end_live 166822431 oldest_seg_age 15088 zeros_MiB 8 carry stream index_sources 1 vec_changes_h 128.0 vec_change_ticks_h 88.2 vec_max_tick 5 max_carry_record 128864 carry_outside_h 0 vec_ticks_ge4_h 9.12
