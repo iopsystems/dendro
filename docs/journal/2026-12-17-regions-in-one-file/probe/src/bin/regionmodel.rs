@@ -27,6 +27,8 @@
 //!   are, as `CarryRows` under FORMAT-v6 §3.2 requires (a carry supersedes
 //!   every earlier row of the stream at or below `through_ts`). The default,
 //!   `victim`, restates only the victim's rows, which §3.2 does not allow.
+//!   Its `CarryRows` commits are split between streams, each at most the
+//!   copy batch (one stream's carry is one operation, whatever its size).
 //! - `REGION_INDEX_SOURCES=k`: the `Index`'s fixed part is k times the
 //!   fitted one-source figure, for a file with k sources of the recording's
 //!   metadata (the rows are the same).
@@ -34,7 +36,11 @@
 //! With any option set, the `RESULT` line gains `vec_changes_h` (region
 //! headers written or punched per hour, each a change of the header vector
 //! a reader sees), `vec_change_ticks_h` (ticks per hour with at least one)
-//! and `vec_max_tick` (the most in one tick).
+//! and `vec_max_tick` (the most in one tick), and `max_carry_record`
+//! (the largest `CarryRows` record, in bytes), and `carry_outside_h` (bytes
+//! an hour of rows carried from outside the victim, which the stream-wide
+//! carry adds), and `vec_ticks_ge4_h` (ticks an hour with four or more
+//! header changes, enough to exhaust an open's three restarts).
 //!
 //! What follows is `segmodel.rs`'s own description.
 //!
@@ -176,6 +182,8 @@ struct Model {
     zeros: u64,
     carry_stream: bool,
     index_base: u64,
+    max_carry: u64,
+    carry_outside: u64,
     vec_changes: u64,
     vec_ticks: BTreeMap<i64, u64>,
 }
@@ -218,6 +226,8 @@ impl Model {
             zeros: 0,
             carry_stream: false,
             index_base: INDEX_BASE,
+            max_carry: 0,
+            carry_outside: 0,
             vec_changes: 0,
             vec_ticks: BTreeMap::new(),
         };
@@ -452,11 +462,14 @@ impl Model {
         if recs.iter().any(|&r| !self.recs[r].covered || self.newest_index == Some(r)) {
             self.write_index();
         }
-        // Live rows: one CarryRows commit, an operation per stream.
-        let (mut meta, mut body, mut n) = (8u64, 0u64, 0u32);
-        let mut moved_rows = vec![];
+        // Live rows: one CarryRows commit, an operation per stream. With
+        // REGION_CARRY=stream, several commits of at most the copy batch
+        // each, split between streams (a stream's carry is one operation,
+        // since under §3.2 it must restate all of the stream's rows at or
+        // below its through_ts).
+        let mut batches: Vec<(u64, u64, Vec<(usize, usize)>)> = vec![(8, 0, vec![])];
+        let mut outside = 0u64;
         for (si, q) in self.rows.iter().enumerate() {
-            let mut any = false;
             // Under §3.2 a carry supersedes every row of the stream at or
             // below through_ts: with REGION_CARRY=stream, restate them all.
             // Rows are queued in ts order, carried or not.
@@ -465,21 +478,41 @@ impl Model {
             } else {
                 None
             };
+            let (mut meta, mut body, mut rows) = (0u64, 0u64, vec![]);
             for (k, row) in q.iter().enumerate() {
                 if in_victim(self, row.rec) || through.is_some_and(|t| k <= t) {
-                    if !any {
+                    if !in_victim(self, row.rec) {
+                        outside += row.bytes;
+                    }
+                    if rows.is_empty() {
                         meta += 25 + 5;
-                        any = true;
                     }
                     meta += 32;
                     body += row.bytes;
-                    n += 1;
-                    moved_rows.push((si, k));
+                    rows.push((si, k));
                 }
             }
+            if rows.is_empty() {
+                continue;
+            }
+            let last = batches.last_mut().unwrap();
+            if self.carry_stream && !last.2.is_empty() && last.0 + last.1 + meta + body > self.copy_batch {
+                batches.push((8, 0, vec![]));
+            }
+            let last = batches.last_mut().unwrap();
+            last.0 += meta;
+            last.1 += body;
+            last.2.extend(rows);
         }
-        if n > 0 {
-            let id = self.commit(Kind::CarryRows, record(meta, body), n);
+        if self.measuring {
+            self.carry_outside += outside;
+        }
+        for (meta, body, moved_rows) in batches {
+            if moved_rows.is_empty() {
+                continue;
+            }
+            let id = self.commit(Kind::CarryRows, record(meta, body), moved_rows.len() as u32);
+            self.max_carry = self.max_carry.max(record(meta, body));
             for (si, k) in moved_rows {
                 let row = &mut self.rows[si][k];
                 let old = row.rec;
@@ -726,10 +759,13 @@ fn main() {
     let oldest = m.segs.iter().filter(|s| !s.freed).map(|s| s.born).min().unwrap_or(ticks);
     let extra = if v2 {
         format!(
-            " zeros_MiB {zeros_mib} carry {carry} index_sources {sources} vec_changes_h {:.1} vec_change_ticks_h {:.1} vec_max_tick {}",
+            " zeros_MiB {zeros_mib} carry {carry} index_sources {sources} vec_changes_h {:.1} vec_change_ticks_h {:.1} vec_max_tick {} max_carry_record {} carry_outside_h {:.0} vec_ticks_ge4_h {:.2}",
             m.vec_changes as f64 / hours,
             m.vec_ticks.len() as f64 / hours,
             m.vec_ticks.values().max().copied().unwrap_or(0),
+            m.max_carry,
+            m.carry_outside as f64 / hours,
+            m.vec_ticks.values().filter(|&&n| n >= 4).count() as f64 / hours,
         )
     } else {
         String::new()
