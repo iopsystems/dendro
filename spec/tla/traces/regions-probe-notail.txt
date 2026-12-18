@@ -1,7 +1,8 @@
-reg_faults_plain with FixDropGone's refresh re-read only for the records step 2
-found (not the view's last record): ViewsSound.  The view's last record is a
-failed commit (2); the next header's sync fails; both pages are evicted before
-the probe reads them; the refresh keeps a view the file did not hold during it.
+reg_probe_notail (reg_faults_plain without the tail re-read after the probe):
+ViewsSound.  The view's last record is a failed commit (2); the next header's sync
+fails; both pages are dropped and evicted before the probe reads that position;
+the refresh keeps a view the file held at no instant during it.  (Round 1 kept
+this as regions-refresh-dropped-header.txt, on a model with a partial re-read.)
   1 Initial predicate n=1 [1:1,.,.] durable=[1:1,.,.] w=idle@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
   2 WriteRec("C",0,<<0, 0, 0>>) n=1 [1:1,2,.] durable=[1:1,.,.] w=sync@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
   3 CommitSyncBad  n=1 [1:1,2,.] durable=[1:1,.,.] w=idle@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
@@ -14,9 +15,9 @@ the probe reads them; the refresh keeps a view the file did not hold during it.
  10 OMeta(r1)      n=1 [1:1,2,.] durable=[1:1,.,.] w=idle@0k3 ab rd=o_meta/open rres=(r1 :> "-") rbad=(r1 :> {})
  11 OMeta(r1)      n=1 [1:1,2,.] durable=[1:1,.,.] w=idle@0k3 ab rd=o_s6len/open rres=(r1 :> "-") rbad=(r1 :> {})
  12 OS6Len(r1)     n=1 [1:1,2,.] durable=[1:1,.,.] w=idle@0k3 ab rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {})
- 13 OS6(r1)        n=1 [1:1,2,.] durable=[1:1,.,.] w=idle@0k3 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
- 14 Grow           n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
- 15 StartChange    n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=hsync@0k3 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 13 Grow           n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 14 StartChange    n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=hsync@0k3 ab rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 15 OS6(r1)        n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=hsync@0k3 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
  16 ChangeSyncBad  n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
  17 StartOp(r1)    n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=f_hdr/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
  18 FHdr(r1)       n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=f_fwd/refresh rres=(r1 :> "ok") rbad=(r1 :> {})

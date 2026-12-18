@@ -115,7 +115,8 @@ for the runs):
 - a later head whose `Index` does not check read again after the `Index`
   (`reg_probe_noidxhdr`, 46 states);
 - the view's own header in the probe: no counterexample; dropped;
-- the tail read again after the probe (finding 4; `reg_probe_notail`).
+- the tail read again after the probe (finding 4; `reg_probe_notail`,
+  30 states).
 
 The first three each need the left region's tail punch (§R6.3 step 4)
 to fail, which §R7.3 allows. With a tail punch that does not fail, the
@@ -181,8 +182,8 @@ refresh presents a commit that the file held at no instant of the refresh:
 throughout it, either the header excluded the commit or the commit was
 gone (`reg_faults_plain` with only the first half of the fix below,
 `ViewsSound`; two counterexamples, one with the commit found by step 2,
-one with it the view's last record; the second is
-`traces/regions-refresh-dropped-header.txt`).
+one with it the view's last record; the second is now
+`reg_probe_notail`, 30 states, `traces/regions-probe-notail.txt`).
 
 Fix (`FixDropGone`): a record that no longer checks, in a head region
 whose header did not change, with no record after it that checks, is gone
@@ -325,21 +326,21 @@ reads). The reviewer's runs with one pass on `reg_base`, `reg_clean` and
   in progress.
 - **Own header**: no counterexample on any of the four
   (`reg_clean_punchfail`, `reg_clean` with `PunchFail` and the check off:
-  @@CLEANPF@@). Round 4's reason for it, a region freed and reused after
+  16,672,146 distinct states, pass). Round 4's reason for it, a region freed and reused after
   step 1, has no trace here; every config now runs without it. It costs
   no read (it compares a header the passes already read), so the draft
   may keep it, but not on this model's evidence.
 - **Tail re-read** (`reg_probe_notail`, on `reg_faults_plain`,
-  @@NOTAIL@@): a failed commit and the header that excluded it, both
-  dropped and evicted. Under `ShapeTwoHop` with two passes, the tail
+  `ViewsSound`, 30 states): a failed commit and the header that excluded
+  it, both dropped and evicted (finding 4). Under `ShapeTwoHop` with two passes, the tail
   re-read is not needed (4,995,466 distinct states, pass); with one pass
   and a tail punch that cannot fail, it is (34 states).
 
 The first three need the failed tail punch. With `TailSure` (when a
 change completes, the left region's records after `prev_end` no longer
 check), one pass with neither the length nor the header re-read passes:
-`reg_alt_onepass_shape` (@@ALTSHAPE@@) and `reg_alt_onepass_faults`
-(`reg_faults_plain` with `PunchFail`, @@ALTFAULTS@@).
+`reg_alt_onepass_shape` (2,965,817 distinct states, pass) and `reg_alt_onepass_faults`
+(`reg_faults_plain` with `PunchFail`, 31,309,286 distinct states, pass).
 
 Two equal passes do not mean the headers held still between them, as
 round 1's model comment said: a dropped header page, once evicted, reads
@@ -375,7 +376,7 @@ fails; that, and whether such a write is acceptable, is the owner's call.
 
 - Order: round 3's step 5 presented, then opened again if a later head's
   `Index` checked. `reg_r3_present_first` (`PresentFirst`, on `reg_base`)
-  fails `ViewsSound` (@@R3@@): the view presented is the log of an instant
+  fails `ViewsSound` (33 states): the view presented is the log of an instant
   before the refresh began. Round 4 checks before presenting, as the
   model does.
 - Markers past `prev_end`: round 4 drops them without opening again.
@@ -393,7 +394,8 @@ fails; that, and whether such a write is acceptable, is the owner's call.
 before it keeps any subset of its slots, which is also a partly punched
 region (§R12's "freeing: punch in progress"). `reg_lazy_crash`
 (`reg_crash`) and `reg_lazy_hold_open` (`reg_hold_open`: cleaning, failed
-syncs, two power losses) pass (@@LAZY@@). This supports §R7.3's claim that
+syncs, two power losses) pass (3,492,614 and 1,413,101 distinct states,
+against 2,995,473 and 662,935 with punches durable at once). This supports §R7.3's claim that
 nothing depends on when a punch reaches the disk, at these bounds: an
 undone punch brings back a freed region's header and records, which the
 catalog does not name, whose `seq` is below the base's, and whose records
@@ -416,72 +418,83 @@ one or two more record writes, so `MaxRec` rises by about two.
 
 ## Results
 
-TLC 1.8.0, 16-core machine, `TLC_HEAP=20g`. Bounds are those of
-`spec/tla/README.md`'s base (3 positions, 3 record slots a region, 6
-record writes, 3 header writes, one reader, one operation after the
-first open) with each config's overrides in `spec/tla/tools/gen.py`.
+TLC 1.8.0 on a shared 16-core machine, `TLC_HEAP=24g` (run.sh's default),
+4 workers, one run at a time; the machine's load average from other work
+ranged from about 6 to 60 during these runs, so times are run stats only.
+Bounds are those of `spec/tla/README.md`'s base (3 positions, 3 record
+slots a region, 6 record writes, 3 header writes, one reader, one
+operation after the first open, eight restarts) with each config's
+overrides in `spec/tla/tools/gen.py`. Round 2's model (2026-12-18): every
+fix on, the hold until the `Index` sync, the writer open's punches after
+it completes a change, the tail punch able to fail under `PunchFail`,
+`MarkerDrop` on, the own-header check off. Round 1's numbers are in this
+file's history.
 
-Run to the end on the final model, with every fix on:
+Run to the end:
 
-| config | overrides | result | distinct states | depth | time (workers) |
+| config | overrides | result | distinct states | depth | time |
 |---|---|---|---|---|---|
-| `reg_base` | | pass | 1,089,860 | 94 | 35 s (3) |
-| `reg_base_punchfail` | `PunchFail` | pass | 1,351,952 | 95 | 42 s (3) |
-| `reg_crash` | one crash, one open, `PowerLoss`, `Markers` | pass | 2,934,737 | 98 | 2 min 27 s (3) |
-| `reg_close` | `Closes`, one open, 7 records | pass | 3,515,909 | 99 | 1 min 22 s (3) |
-| `reg_faults` | `SyncFail`, `PageDrop`, `Markers`, synced view | pass | 14,855,779 | 104 | 4 min 3 s (4) |
-| `reg_faults_plain` | as `reg_faults`, plain view | pass | 21,790,915 | 104 | 20 min 57 s (3) |
-| `reg_clean` | `Clean` | pass | 13,364,432 | 97 | 5 min 48 s (3) |
-| `reg_live` | `FairSpec`, `OpsEnd`; 2 positions, 5 records, `SyncFail`, synced view | pass | 825,983 | 80 | 1 min 57 s (3) |
-| `reg_live_nofair` | as `reg_live` without fairness | `OpsEnd` (18-state trace) | 38,705 | 21 | 3 s (3) |
+| `reg_base` | | pass | 1,126,446 | 104 | 39 s |
+| `reg_base_punchfail` | `PunchFail` | pass | 1,394,782 | 104 | 44 s |
+| `reg_crash` | one crash, one open, `PowerLoss`, `Markers` | pass | 2,995,473 | 113 | 1 min 49 s |
+| `reg_lazy_crash` | as `reg_crash`, `PunchLazy` | pass | 3,492,614 | 113 | 2 min 5 s |
+| `reg_close` | `Closes`, one open, 7 records | pass | 3,705,968 | 114 | 1 min 0 s |
+| `reg_faults` | `SyncFail`, `PageDrop`, `Markers`, synced view | pass | 16,586,297 | 124 | 4 min 20 s |
+| `reg_faults_plain` | as `reg_faults`, plain view | pass | 24,242,142 | 125 | 9 min 40 s |
+| `reg_clean` | `Clean` | pass | 13,871,059 | 110 | 5 min 8 s |
+| `reg_clean_punchfail` | `Clean`, `PunchFail` | pass | 16,672,146 | 110 | 7 min 13 s |
+| `reg_hold_torn` | `Clean`, `SyncFail`, `PowerLoss`, one crash, one open, 5 records, 4 headers, no readers | pass | 169,896 | 22 | 21 s |
+| `reg_hold_open` | as `reg_hold_torn`, two crashes, two opens | pass | 662,935 | 24 | 1 min 51 s |
+| `reg_lazy_hold_open` | as `reg_hold_open`, `PunchLazy` | pass | 1,413,101 | 24 | 4 min 8 s |
+| `reg_live` | `FairSpec`, `OpsEnd`; 2 positions, 5 records, `SyncFail`, synced view | pass | 862,796 | 87 | 1 min 37 s |
+| `reg_live_nofair` | as `reg_live` without fairness | `OpsEnd` (19-state trace) | 28,746 | 21 | 3 s |
+| `reg_shape_twohop` | `reg_twohop` (7 records, 4 headers, `SyncFail`, `PunchFail`) under `ShapeTwoHop` | pass | 5,445,272 | 133 | 1 min 53 s |
+| `reg_alt_onepass_shape` | as `reg_shape_twohop`, `TailSure`, one pass, no length or header re-read | pass | 2,965,817 | 130 | 53 s |
+| `reg_alt_onepass_faults` | `reg_faults_plain`, `PunchFail`, `TailSure`, the same probe | pass | 31,309,286 | 124 | 11 min 16 s |
 
-Stopped at the 75-minute limit with no violation (depth, distinct states,
-queued):
+`reg_shape_nononce` and `reg_shape_hdrafterindex`: re-run pending.
 
-| config | overrides | depth | distinct | queued | workers |
-|---|---|---|---|---|---|
-| `reg_crash_faults` | one crash, one open, `PowerLoss`, `SyncFail`, `PageDrop` | 36 | 58,423,251 | 9,409,318 | 4 |
-| `reg_clean_faults` | `Clean`, `SyncFail`, `PunchFail` | 38 | 76,089,432 | 9,525,429 | 3 |
-| `reg_clean_crash` | `Clean`, one crash, one open, `PowerLoss` | 38 | 28,565,091 | 3,318,335 | 3 |
-| `reg_clean_reopen` | `Clean`, 4 slots, 7 records, one crash (kill), one open | 33 | 31,345,940 | 6,455,514 | 3 |
-| `reg_readers` | two readers (one synced), 2 positions, 5 records | 51 | 76,721,151 | 6,360,772 | 3 |
-| `reg_reissue` | `Clean`, `SyncFail`, `PageDrop`, two crashes, two opens, 2 positions, 5 records, 4 headers | 28 | 48,806,728 | 11,189,497 | 3 |
+Stopped at the 75-minute limit with no violation (depth reached, distinct
+states, queued); their "pass" in `expected.txt` is the expectation, not a
+result:
 
-`reg_clean_faults`, `reg_clean_crash`, `reg_clean_reopen` and
-`reg_readers` ran on the model before the refresh's re-read after the probe
-(finding 4's second half). None of them has `PageDrop`, and there the
-re-read never fires without the own-header check firing too (a base slot
-changes only when the region is punched or reused, which changes its
-header), so the state graph is the same: `reg_clean` gives 13,364,432
-distinct states on both models.
+`reg_clean_faults`, `reg_clean_crash`, `reg_clean_reopen`, `reg_readers`,
+`reg_crash_faults`, `reg_reissue`: re-run on round 2's model pending.
 
-As-is and mutation configs (each one switch from a passing config; all
-found within seconds or minutes):
+As-is, probe and mutation configs (each one switch from a passing config):
 
-| config | violated | distinct | depth | time (workers) |
+| config | violated | trace (states) | distinct | time |
 |---|---|---|---|---|
-| `reg_asis_failed_move` | `PunchSafe` | 33,364 | 14 | 2 s (3) |
-| `reg_asis_refresh_lag` | `ViewsSound` | 56,907 | 27 | 3 s (3) |
-| `reg_asis_refresh_excluded` | `ViewsNoExcluded` | 136,258 | 21 | 4 s (3) |
-| `reg_asis_err` | `NoCorrupt` | 7,633 | 15 | 1 s (3) |
-| `reg_asis_drop` | `NoCorrupt` | 43,873 | 18 | 2 s (3) |
-| `reg_asis_prevend` | `NoCorrupt` | 1,002,083 | 29 | 27 s (3) |
-| `reg_mut_noseed` | `NoCorrupt` | 331,188 | 35 | 11 s (3) |
-| `reg_mut_nononce` | `NoCorrupt` | 2,376,493 | 34 | 1 min 47 s (4) |
-| `reg_mut_hdrafterindex` | `NoCorrupt` | 4,494,124 | 38 | 2 min 7 s (4) |
-| `reg_mut_noblobhdr` | `NoCorrupt` | 30,054 | 24 | 1 s (3) |
-| `reg_mut_nometareread` | `NoCorrupt` | 5,624 | 19 | 1 s (3) |
-| `reg_mut_nostep6` | `ViewsSound` | 100,796 | 21 | 4 s (3) |
-| `reg_mut_earlyfree` | `PunchSafe` | 678 | 14 | 0 s (3) |
+| `reg_asis_failed_move` | `PunchSafe` | 14 | 35,119 | 1 s |
+| `reg_asis_hold_hdr` | `WriterReopens` | 19 | 137,444 | 26 s |
+| `reg_asis_open_punch` | `WriterReopens` | 17 | 201,038 | 33 s |
+| `reg_asis_refresh_lag` | `ViewsSound` | 26 | 50,598 | 2 s |
+| `reg_asis_refresh_excluded` | `ViewsNoExcluded` | 19 | 133,046 | 4 s |
+| `reg_asis_err` | `NoCorrupt` | 15 | 7,987 | 0 s |
+| `reg_asis_drop` | `NoCorrupt` | 17 | 47,279 | 1 s |
+| `reg_asis_prevend` | `NoCorrupt` | 29 | 860,415 | 21 s |
+| `reg_probe_onepass` | `ViewsSound` | 42 | 600,606 | 18 s |
+| `reg_probe_nolen2` | `ViewsSound` | 37 | 298,035 | 9 s |
+| `reg_probe_noidxhdr` | `ViewsSound` | 46 | 960,508 | 32 s |
+| `reg_probe_notail` | `ViewsSound` | 30 | 1,570,965 | 39 s |
+| `reg_r3_present_first` | `ViewsSound` | 33 | 214,085 | 9 s |
+| `reg_mut_noseed` | `NoCorrupt` | 35 | 281,077 | 17 s |
+| `reg_mut_nononce` | `NoCorrupt` | 34 | 2,470,130 | 3 min 40 s |
+| `reg_mut_hdrafterindex` | `NoCorrupt` | 38 | 6,173,908 | 4 min 47 s |
+| `reg_mut_noblobhdr` | `NoCorrupt` | 23 | 33,518 | 1 s |
+| `reg_mut_nometareread` | `NoCorrupt` | 18 | 5,391 | 1 s |
+| `reg_mut_nostep6` | `ViewsSound` | 21 | 108,798 | 4 s |
+| `reg_mut_earlyfree` | `PunchSafe` | 14 | 864 | 0 s |
 
-The fixed model under the two mutations' constraints passes to the end:
-`reg_shape_nononce` 21,789,559 distinct states, depth 100, 19 min 56 s;
-`reg_shape_hdrafterindex` 51,478,261, depth 118, 13 min 11 s (5 workers
-each).
+Traces from TLC with several workers can differ between runs in which of
+several equally short behaviours they show; seven of round 1's traces
+changed that way, or by the model's new steps, when regenerated.
 
-Earlier, on the model before the refresh re-read: `reg_asis_drop` on
-`reg_faults` (synced view) passed (17,350,255 distinct states, 11 min
-54 s), which is why it now uses a plain view.
+`reg_base`'s depth: rerun on round 1's model (the review's first item
+only changed the writer's cleaning, which `reg_base` does not use), TLC
+prints "The depth of the complete state graph search is 94", with
+1,089,860 distinct states, as round 1 recorded; the review's 95 was not
+reproduced. Round 2's model gives 104, from the restart limit of eight.
 
 ## Crash table coverage (§R12)
 

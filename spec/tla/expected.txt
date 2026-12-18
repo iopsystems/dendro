@@ -108,7 +108,39 @@ f7_zeros_shape7               NoCorrupt
 # zeros_close (NoPowerIdleView): incomplete at the limit, no violation found;
 # last sampled depth 25, 10,408,749 distinct projected states, 18,785,285 generated,
 # 2,909,143 queued. Its "pass" row above is the expectation, not a result.
-# Regions.tla (reg_*): RESULTS PENDING
+# Regions.tla (reg_*), round 2, 2026-12-18. Bounds: tools/gen.py's RBASE (3
+# positions, 3 record slots a region, 6 record writes, 3 header writes, one
+# reader, one operation after the first open, eight restarts) and each
+# config's overrides. TLC_HEAP=24g, 4 workers, one run at a time on a shared
+# 16-core machine (load average 6 to 60 from other work).
+# Run to the end (distinct states, depth, time):
+# reg_base 1,126,446, 104, 39 s; reg_base_punchfail 1,394,782, 104, 44 s;
+# reg_crash 2,995,473, 113, 1 min 49 s; reg_close 3,705,968, 114, 1 min 0 s;
+# reg_faults 16,586,297, 124, 4 min 20 s; reg_faults_plain 24,242,142, 125,
+# 9 min 40 s; reg_clean 13,871,059, 110, 5 min 8 s; reg_clean_punchfail
+# 16,672,146, 110, 7 min 13 s; reg_hold_torn 169,896, 22, 21 s; reg_hold_open
+# 662,935, 24, 1 min 51 s; reg_lazy_crash 3,492,614, 113, 2 min 5 s;
+# reg_lazy_hold_open 1,413,101, 24, 4 min 8 s; reg_live 862,796, 87,
+# 1 min 37 s; reg_live_nofair 28,746, 21, 3 s; reg_shape_twohop 5,445,272,
+# 133, 1 min 53 s; reg_alt_onepass_shape 2,965,817, 130, 53 s;
+# reg_alt_onepass_faults 31,309,286, 124, 11 min 16 s;
+# reg_shape_nononce, reg_shape_hdrafterindex: re-run pending.
+# Failing as expected (distinct, depth, time): reg_asis_hold_hdr 137,444, 19,
+# 26 s; reg_asis_open_punch 201,038, 17, 33 s; reg_probe_onepass 600,606, 42,
+# 18 s; reg_probe_nolen2 298,035, 37, 9 s; reg_probe_noidxhdr 960,508, 46,
+# 32 s; reg_probe_notail 1,570,965, 31, 39 s; reg_r3_present_first 214,085,
+# 33, 9 s; reg_mut_noseed 281,077, 35, 17 s; reg_mut_nononce 2,470,130, 34,
+# 3 min 40 s; reg_mut_hdrafterindex 6,173,908, 38, 4 min 47 s;
+# reg_mut_noblobhdr 33,518, 25, 1 s; reg_mut_nometareread 5,391, 19, 1 s;
+# reg_mut_nostep6 108,798, 21, 4 s; reg_mut_earlyfree 864, 15, 0 s;
+# reg_asis_refresh_lag 50,598, 27, 2 s; reg_asis_refresh_excluded 133,046,
+# 22, 4 s; reg_asis_err 7,987, 16, 0 s; reg_asis_failed_move 35,119, 14, 1 s;
+# reg_asis_drop 47,279, 19, 1 s; reg_asis_prevend 860,415, 29, 21 s.
+# Traces are in traces/regions-*.txt. reg_mut_nononce, reg_mut_hdrafterindex
+# and reg_probe_onepass, _nolen2 and _noidxhdr search under a state
+# constraint (ShapeNoNonce, ShapeHdrAfterIndex, ShapeTwoHop).
+# reg_clean_faults, reg_clean_crash, reg_clean_reopen, reg_readers,
+# reg_crash_faults, reg_reissue: re-run on round 2's model pending.
 reg_base                      pass
 reg_base_punchfail            pass
 reg_crash                     pass
