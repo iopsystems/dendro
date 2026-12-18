@@ -490,7 +490,10 @@ fn a_blob_in_a_reused_region_is_evicted() {
     });
     assert!(matches!(got, Err(Error::Evicted { .. })), "{got:?}");
     // Refreshed, the segment is gone.
-    assert_eq!(db.read_segment_bytes(i64::from(SOURCE), "s", 1).unwrap(), None);
+    assert_eq!(
+        db.read_segment_bytes(i64::from(SOURCE), "s", 1).unwrap(),
+        None
+    );
 }
 
 /// The writers of this build write only the linear layout, and refuse a

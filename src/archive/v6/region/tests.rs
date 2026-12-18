@@ -41,7 +41,9 @@ fn rows_in_one_region_read_back() {
     let db = Archive::open_bytes(f.bytes().to_vec()).unwrap();
     assert_eq!(
         rows(&db),
-        (1..=3).map(|t: i64| (t, t.to_le_bytes().to_vec())).collect::<Vec<_>>()
+        (1..=3)
+            .map(|t: i64| (t, t.to_le_bytes().to_vec()))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -79,7 +81,10 @@ fn a_header_round_trips() {
         prev: None,
         ..h
     };
-    assert_eq!(RegionHeader::decode_meta(&cold.encode_meta()).unwrap(), cold);
+    assert_eq!(
+        RegionHeader::decode_meta(&cold.encode_meta()).unwrap(),
+        cold
+    );
 }
 
 #[test]
@@ -265,7 +270,9 @@ fn a_record_checks_only_under_its_own_seed() {
     }
     let rec = encode_seeded(Some(seed_crc(5, 77)), 2, 9, 0, b"meta", b"body");
     let len = rec.len() as u64;
-    assert!(read_framed(&Seeded(&rec, seed_crc(5, 77)), 0, len).unwrap().is_some());
+    assert!(read_framed(&Seeded(&rec, seed_crc(5, 77)), 0, len)
+        .unwrap()
+        .is_some());
     for (seq, nonce) in [(6, 77), (5, 78), (1 << 31, 77)] {
         assert!(
             read_framed(&Seeded(&rec, seed_crc(seq, nonce)), 0, len)
@@ -375,7 +382,10 @@ fn a_header_naming_another_position_is_free() {
     let len = f.bytes().len();
     f.bytes_mut().resize(len + S as usize, 0);
     f.bytes_mut()[len..len + HEADER_BLOCK as usize].copy_from_slice(&block);
-    assert_eq!(rows(&Archive::open_bytes(f.bytes().to_vec()).unwrap()).len(), 2);
+    assert_eq!(
+        rows(&Archive::open_bytes(f.bytes().to_vec()).unwrap()).len(),
+        2
+    );
 }
 
 /// A region of another file, copied in whole at a free position of this
@@ -390,7 +400,10 @@ fn a_region_of_another_file_is_free() {
     let mut f = with_rows(2);
     assert_eq!(f.bytes().len(), p1);
     f.bytes_mut().extend_from_slice(&foreign);
-    assert_eq!(rows(&Archive::open_bytes(f.bytes().to_vec()).unwrap()).len(), 2);
+    assert_eq!(
+        rows(&Archive::open_bytes(f.bytes().to_vec()).unwrap()).len(),
+        2
+    );
 }
 
 /// An `Index` that names a live record by a seq and a file offset in a
@@ -402,7 +415,9 @@ fn an_index_naming_a_seq_at_another_position_is_corrupt() {
     let mut f = with_rows(1);
     f.change_region();
     let w = &f.w;
-    let real = Vector::read(&w.bytes, S, &w.header.file_uuid).unwrap().unwrap();
+    let real = Vector::read(&w.bytes, S, &w.header.file_uuid)
+        .unwrap()
+        .unwrap();
     // A vector where seq 1 sits at position 2, not 0.
     let mut fake = real.clone();
     fake.slots.resize(3, None);
@@ -446,7 +461,9 @@ fn an_index_numbered_other_than_first_number_is_corrupt() {
     let mut f = with_rows(1);
     f.change_region();
     let w = &f.w;
-    let v = Vector::read(&w.bytes, S, &w.header.file_uuid).unwrap().unwrap();
+    let v = Vector::read(&w.bytes, S, &w.header.file_uuid)
+        .unwrap()
+        .unwrap();
     let mut h = v.slots[1].unwrap();
     let mut prev = h.prev.unwrap();
     prev.first_number += 1;
@@ -469,7 +486,10 @@ fn a_header_past_the_first_block_is_corrupt() {
     let st = f.define_stream(s, "s");
     f.wal_row(s, st, 1, b"one");
     // The control: the file opens.
-    assert_eq!(rows(&Archive::open_bytes(f.bytes().to_vec()).unwrap()).len(), 1);
+    assert_eq!(
+        rows(&Archive::open_bytes(f.bytes().to_vec()).unwrap()).len(),
+        1
+    );
     let mut header = f.w.header.clone();
     header.created_by = "x".repeat(4096);
     let rec = encode(Kind::Header as u8, 0, 0, &header.encode(), &[]);
@@ -532,7 +552,9 @@ fn verify_finds_a_regions_section_that_contradicts_the_headers() {
     use crate::archive::Depth;
     let mut f = with_rows(1);
     f.change_region();
-    let v = Vector::read(&f.w.bytes, S, &f.w.header.file_uuid).unwrap().unwrap();
+    let v = Vector::read(&f.w.bytes, S, &f.w.header.file_uuid)
+        .unwrap()
+        .unwrap();
     let head = v.slots[1].unwrap();
     f.w.regions_override = Some(RegionsSection {
         regions: vec![
@@ -553,5 +575,8 @@ fn verify_finds_a_regions_section_that_contradicts_the_headers() {
     });
     f.index();
     let quick = problems(&f, Depth::Quick);
-    assert!(quick.iter().any(|p| p.contains("Regions section")), "{quick:?}");
+    assert!(
+        quick.iter().any(|p| p.contains("Regions section")),
+        "{quick:?}"
+    );
 }

@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use super::codec::{FileId, Get, Malformed, Put};
 use super::io::ReadAt;
-use super::record::{encode, read_framed, Kind};
+use super::record::{read_framed, Kind};
 
 /// The first region's offset: the magic, the header record and zeros fill
 /// the first 4,096 bytes (§R2.1).
@@ -119,6 +119,9 @@ pub(crate) struct RegionHeader {
 }
 
 impl RegionHeader {
+    /// The meta, as the test writer writes it; no writer of this build
+    /// writes regions yet.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn encode_meta(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.put_u64(self.seq);
@@ -166,8 +169,9 @@ impl RegionHeader {
     }
 
     /// The header's block: the record, then zeros to [`HEADER_BLOCK`].
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn encode_block(&self) -> Vec<u8> {
-        let mut out = encode(Kind::Region as u8, 0, 0, &self.encode_meta(), &[]);
+        let mut out = super::record::encode(Kind::Region as u8, 0, 0, &self.encode_meta(), &[]);
         assert!(out.len() as u64 <= HEADER_BLOCK);
         out.resize(HEADER_BLOCK as usize, 0);
         out
@@ -335,9 +339,7 @@ impl Space {
             .ok_or_else(|| Malformed(format!("offset {file_offset} is before the regions")))?;
         let position = rel / self.region_bytes;
         match self.region(seq) {
-            Some((p, _)) if u64::from(p) == position => {
-                Ok(addr(seq, rel % self.region_bytes))
-            }
+            Some((p, _)) if u64::from(p) == position => Ok(addr(seq, rel % self.region_bytes)),
             _ => Err(Malformed(format!(
                 "a reference names seq {seq} at offset {file_offset}, and no region at \
                  position {position} holds that seq"
@@ -433,9 +435,7 @@ impl<R: ReadAt + ?Sized> ReadAt for Mapped<'_, R> {
     /// One past the highest region's addresses: reads are bounded by the
     /// region they fall in, not by this.
     fn len_now(&self) -> std::io::Result<u64> {
-        Ok((self.space.high_seq() + 1)
-            .checked_mul(1 << 32)
-            .unwrap_or(u64::MAX))
+        Ok((self.space.high_seq() + 1).saturating_mul(1 << 32))
     }
 
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {

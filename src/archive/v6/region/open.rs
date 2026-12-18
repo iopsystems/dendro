@@ -131,7 +131,10 @@ fn attempt<R: ReadAt + ?Sized>(
         check_headers: false,
     };
     let Some(&newest) = v.newest_head() else {
-        return Err(corrupt(what, "no region header checks: the file has no head region"));
+        return Err(corrupt(
+            what,
+            "no region header checks: the file has no head region",
+        ));
     };
     if space.region(newest.seq).is_none() {
         return Err(corrupt(
@@ -204,7 +207,10 @@ fn attempt<R: ReadAt + ?Sized>(
         _ => (limit, in_progress.is_some()),
     };
     let base_index = addr(base.seq, HEADER_BLOCK);
-    let first_number = base.prev.expect("a head region has prev fields").first_number;
+    let first_number = base
+        .prev
+        .expect("a head region has prev fields")
+        .first_number;
     match read_framed(&m, base_index, limit).map_err(read_err)? {
         Some(f) if f.head.number != first_number => {
             return Err(corrupt(
@@ -217,16 +223,7 @@ fn attempt<R: ReadAt + ?Sized>(
         }
         _ => {}
     }
-    let mut opened = region_log(
-        &m,
-        what,
-        header,
-        base_index,
-        limit,
-        exact,
-        file_len,
-        counts,
-    )?;
+    let mut opened = region_log(&m, what, header, base_index, limit, exact, file_len, counts)?;
     debug_assert_eq!(seq_of(opened.end), base.seq);
     opened.regions = Some(Regions {
         space: Arc::clone(&space),

@@ -6,6 +6,10 @@
 //! not sync, punch or fail: a test makes those states by editing the
 //! image. It is not the writer of region files, which comes later and
 //! keeps its own state; this one keeps only what the tests need.
+//!
+//! Without `test-support`, only the crate's own tests use it, and not all
+//! of it.
+#![cfg_attr(not(feature = "test-support"), allow(dead_code))]
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -325,7 +329,14 @@ impl RegionWriter {
             crate::archive::v6::codec::Put::put_blob(&mut meta, blob);
             body.extend_from_slice(b);
         }
-        let rec = encode_seeded(Some(seed_crc(seq, nonce)), Kind::Blobs as u8, 0, 0, &meta, &body);
+        let rec = encode_seeded(
+            Some(seed_crc(seq, nonce)),
+            Kind::Blobs as u8,
+            0,
+            0,
+            &meta,
+            &body,
+        );
         let at = self.region_start(p) + HEADER_BLOCK;
         self.put(at, &rec);
         if let Some(r) = self.regions.get_mut(&p) {
@@ -351,7 +362,9 @@ impl RegionWriter {
     /// The position a region change takes: the lowest free one, or the
     /// growth position (§R6.3 step 1).
     pub(crate) fn next_position(&self) -> u32 {
-        (0..).find(|p| !self.regions.contains_key(p)).expect("a position")
+        (0..)
+            .find(|p| !self.regions.contains_key(p))
+            .expect("a position")
     }
 
     /// §R6.3 step 2: write the new head region's header, naming the head
@@ -447,17 +460,18 @@ impl RegionFixture {
     /// Commit an `AddSource` and its marker; returns the source id.
     pub fn add_source(&mut self, uuid: &str) -> u32 {
         let source_id = self.w.catalog.next_source_id;
-        self.w.commit(&[Op::AddSource(crate::archive::v6::ops::AddSource {
-            source_id,
-            uuid: uuid.into(),
-            origin: None,
-            labels: Default::default(),
-            metadata: Default::default(),
-            clock_anchor_wall_ns: 0,
-            complete: false,
-            heartbeat: None,
-            heartbeat_interval_ns: None,
-        })]);
+        self.w
+            .commit(&[Op::AddSource(crate::archive::v6::ops::AddSource {
+                source_id,
+                uuid: uuid.into(),
+                origin: None,
+                labels: Default::default(),
+                metadata: Default::default(),
+                clock_anchor_wall_ns: 0,
+                complete: false,
+                heartbeat: None,
+                heartbeat_interval_ns: None,
+            })]);
         source_id
     }
 
@@ -489,7 +503,8 @@ impl RegionFixture {
     /// Commit one WAL row and its marker; returns the commit's file
     /// offset.
     pub fn wal_row(&mut self, source_id: u32, stream_id: u32, ts: i64, row: &[u8]) -> u64 {
-        self.w.commit(&[Self::wal_op(source_id, stream_id, ts, row)])
+        self.w
+            .commit(&[Self::wal_op(source_id, stream_id, ts, row)])
     }
 
     /// Commit one WAL row with no marker after it: a commit whose sync has

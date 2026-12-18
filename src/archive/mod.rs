@@ -82,9 +82,9 @@ pub use convert::test_hooks;
 pub(crate) use convert::to_path as copy_forward_path;
 #[cfg(feature = "archive")]
 pub use store::*;
-#[cfg(feature = "test-support")]
-pub use v6::region::testing::RegionFixture;
 #[cfg(feature = "archive")]
 pub use types::*;
 #[cfg(feature = "archive")]
 pub use v5_header::APPLICATION_ID;
+#[cfg(feature = "test-support")]
+pub use v6::region::testing::RegionFixture;

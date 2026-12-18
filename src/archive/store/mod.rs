@@ -24,9 +24,9 @@ use super::v6::io::{Capped, ReadAt};
 use super::v6::log::{self, Opened};
 use super::v6::ops::{decode_commit, CommitMeta, Op};
 use super::v6::record::{read_framed, Framed, HeaderMeta, Kind, MAGIC, TAIL_LEN};
-use super::v6::sys::{self, Handle, OpenHow};
 use super::v6::region::open::Regions as RegionsOpened;
 use super::v6::region::{self, Mapped, Space};
+use super::v6::sys::{self, Handle, OpenHow};
 use super::v6::writer::LogWriter;
 use super::{SegmentMeta, WalRow};
 use crate::error::{Error, Result};
@@ -633,7 +633,10 @@ fn refresh_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Re
                 .map_err(|e| {
                     corrupt(
                         what,
-                        format!("record {} at log address {:#x}: {e}", f.head.number, f.offset),
+                        format!(
+                            "record {} at log address {:#x}: {e}",
+                            f.head.number, f.offset
+                        ),
                     )
                 })?;
         }

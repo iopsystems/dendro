@@ -75,9 +75,15 @@ pub(super) fn verify_view(
         &mut problems,
     )?;
     let raw = io;
-    let file_len = raw.len_now().map_err(|e| super::super::read_failed(what, e))?;
+    let file_len = raw
+        .len_now()
+        .map_err(|e| super::super::read_failed(what, e))?;
     let vector = region::open::read_vector(raw, what, &view.header)?;
-    let space = Arc::new(Space::new(r.space.region_bytes, view.header.file_uuid, &vector));
+    let space = Arc::new(Space::new(
+        r.space.region_bytes,
+        view.header.file_uuid,
+        &vector,
+    ));
     let m = Mapped {
         inner: raw,
         space: &space,
@@ -108,7 +114,9 @@ fn outside(r: &Regions, end: u64, rf: Ref) -> Option<String> {
     let w = within(rf.offset);
     let stop = w.saturating_add(u64::from(rf.len));
     if r.space.region(seq).is_none() {
-        return Some(format!("names region seq {seq}, which the view does not hold"));
+        return Some(format!(
+            "names region seq {seq}, which the view does not hold"
+        ));
     }
     if w < HEADER_BLOCK || stop > r.space.region_bytes {
         return Some(format!(
@@ -345,8 +353,10 @@ fn cold<R: ReadAt + ?Sized>(
 fn decode_blobs(
     meta: &[u8],
     body_len: u64,
-) -> std::result::Result<Vec<super::super::super::v6::codec::Blob>, super::super::super::v6::codec::Malformed>
-{
+) -> std::result::Result<
+    Vec<super::super::super::v6::codec::Blob>,
+    super::super::super::v6::codec::Malformed,
+> {
     use super::super::super::v6::codec::{Get, Malformed};
     let mut g = Get::new(meta);
     let n = g.count("blobs", 16)?;
@@ -361,4 +371,3 @@ fn decode_blobs(
     g.finish("Blobs")?;
     Ok(out)
 }
-

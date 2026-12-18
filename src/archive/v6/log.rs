@@ -1742,6 +1742,7 @@ fn region_search<'a, R: ReadAt + ?Sized>(
 /// newest, read to the `prev_end` its successor names). An `Index` inside
 /// the log is part of it; the catalog is built from the last one, as a
 /// linear file's from its newest. `file_len` sizes the search budget.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn region_log<R: ReadAt + ?Sized>(
     r: &R,
     what: &str,
@@ -1872,8 +1873,7 @@ pub(crate) fn region_holds_a_record<R: ReadAt + ?Sized>(
     while at < limit {
         let n = (limit - at).min(CHUNK);
         buf.resize(n as usize, 0);
-        r.read_exact_at(&mut buf, at)
-            .map_err(|e| io_err(what, e))?;
+        r.read_exact_at(&mut buf, at).map_err(|e| io_err(what, e))?;
         for i in (0..n as usize).step_by(8) {
             if buf.get(i..i + 4) != Some(&super::record::SYNC.to_le_bytes()[..]) {
                 continue;
