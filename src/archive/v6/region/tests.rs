@@ -207,28 +207,20 @@ fn write_region_fuzz_seeds() {
     }
 }
 
-/// A header with bit 0 set and a `region_bytes` the format does not allow
-/// is damaged.
+/// A file whose header gives a `region_bytes` the format does not allow
+/// is damaged, though its regions are otherwise whole.
 #[test]
 fn a_region_size_out_of_range_is_corrupt() {
-    use crate::archive::v6::record::{encode, HeaderMeta, Kind, MAGIC};
-    for bad in [0, S - 1, S + 1, 3 << 20, 2 << 30] {
-        let header = HeaderMeta {
-            format_version: 6,
-            file_uuid: [3; 16],
-            rebased_from: None,
-            lineage_uuid: [3; 16],
-            generation: 0,
-            created_wall_ns: 0,
-            created_by: String::new(),
-            region_bytes: Some(bad),
-        };
-        let mut b = MAGIC.to_vec();
-        b.extend(encode(Kind::Header as u8, 0, 0, &header.encode(), &[]));
-        b.resize(FIRST_REGION as usize + S as usize, 0);
-        let e = Archive::open_bytes(b).unwrap_err();
+    for bad in [3 << 20, (5 << 20) + 4096] {
+        let mut w = super::testing::RegionWriter::create(bad, [4; 16]);
+        w.change_region(false);
+        let e = Archive::open_bytes(w.bytes).unwrap_err();
         assert!(matches!(e, Error::Corrupt { .. }), "{bad}: {e:?}");
     }
+    // The control: a size the format allows.
+    let mut w = super::testing::RegionWriter::create(5 << 20, [4; 16]);
+    w.change_region(false);
+    Archive::open_bytes(w.bytes).unwrap();
 }
 
 /// Bit 0 set and no `region_bytes` after `created_by`: damage, not a
@@ -386,19 +378,18 @@ fn a_header_naming_another_position_is_free() {
     assert_eq!(rows(&Archive::open_bytes(f.bytes().to_vec()).unwrap()).len(), 2);
 }
 
-/// A region of another file, copied in whole at a free position with a
-/// higher seq, reads as free: its header names the other file.
+/// A region of another file, copied in whole at a free position of this
+/// one, at the same position and with a higher seq, reads as free: its
+/// header names the other file.
 #[test]
 fn a_region_of_another_file_is_free() {
     let mut other = super::testing::RegionWriter::create(S, [0x77; 16]);
     other.change_region(false);
-    other.change_region(false);
-    let p2 = other.region_start(2) as usize;
-    let foreign = other.bytes[p2..p2 + S as usize].to_vec();
+    let p1 = other.region_start(1) as usize;
+    let foreign = other.bytes[p1..p1 + S as usize].to_vec();
     let mut f = with_rows(2);
-    let len = f.bytes().len();
+    assert_eq!(f.bytes().len(), p1);
     f.bytes_mut().extend_from_slice(&foreign);
-    assert_eq!(f.bytes().len(), len + S as usize);
     assert_eq!(rows(&Archive::open_bytes(f.bytes().to_vec()).unwrap()).len(), 2);
 }
 
@@ -466,24 +457,25 @@ fn an_index_numbered_other_than_first_number_is_corrupt() {
     assert!(matches!(e, Error::Corrupt { .. }), "{e:?}");
 }
 
-/// The header record must end inside the file's first 4,096 bytes.
+/// The header record must end inside the file's first 4,096 bytes, even
+/// when the region it runs into is free and a later one is the head.
 #[test]
 fn a_header_past_the_first_block_is_corrupt() {
-    use crate::archive::v6::record::{encode, HeaderMeta, Kind, MAGIC};
-    let header = HeaderMeta {
-        format_version: 6,
-        file_uuid: [3; 16],
-        rebased_from: None,
-        lineage_uuid: [3; 16],
-        generation: 0,
-        created_wall_ns: 0,
-        created_by: "x".repeat(4096),
-        region_bytes: Some(S),
-    };
-    let mut b = MAGIC.to_vec();
-    b.extend(encode(Kind::Header as u8, 0, 0, &header.encode(), &[]));
-    b.resize(FIRST_REGION as usize + S as usize, 0);
-    let e = Archive::open_bytes(b).unwrap_err();
+    use crate::archive::v6::record::{encode, Kind};
+    let mut f = RegionFixture::create(S);
+    f.change_region();
+    f.free(0);
+    let s = f.add_source("src");
+    let st = f.define_stream(s, "s");
+    f.wal_row(s, st, 1, b"one");
+    // The control: the file opens.
+    assert_eq!(rows(&Archive::open_bytes(f.bytes().to_vec()).unwrap()).len(), 1);
+    let mut header = f.w.header.clone();
+    header.created_by = "x".repeat(4096);
+    let rec = encode(Kind::Header as u8, 0, 0, &header.encode(), &[]);
+    let at = crate::archive::v6::record::HEADER_OFFSET as usize;
+    f.bytes_mut()[at..at + rec.len()].copy_from_slice(&rec);
+    let e = Archive::open_bytes(f.bytes().to_vec()).unwrap_err();
     assert!(matches!(e, Error::Corrupt { .. }), "{e:?}");
 }
 
