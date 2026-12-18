@@ -232,6 +232,16 @@ impl<'a> Get<'a> {
         }
         Ok(Ref { offset, len, crc })
     }
+    /// The `len` and `crc` of a `ref` whose offset was read already, as a
+    /// region file's `(seq, offset)` is (FORMAT-v6-regions §R3).
+    pub(crate) fn reference_tail(&mut self, offset: u64, what: &str) -> DecodeResult<Ref> {
+        let len = self.u32(what)?;
+        let crc = self.u32(what)?;
+        if u64::from(len) > MAX_BLOB {
+            return malformed(format!("{what}: ref of {len} bytes exceeds the limit"));
+        }
+        Ok(Ref { offset, len, crc })
+    }
     pub(crate) fn bool(&mut self, what: &str) -> DecodeResult<bool> {
         match self.u8(what)? {
             0 => Ok(false),

@@ -46,6 +46,19 @@ pub(crate) trait ReadAt {
     fn block_size(&self) -> u64 {
         4096
     }
+    /// The region address space this source reads in
+    /// (FORMAT-v6-regions §R3): offsets are log addresses, not file
+    /// offsets. `None` for a source read by file offset.
+    fn space(&self) -> Option<&std::sync::Arc<super::region::Space>> {
+        None
+    }
+    /// The seed of `meta_crc` for a record at `offset` (FORMAT-v6-regions
+    /// §R2.3): the CRC32C of its region's `seq` and `nonce`. `None` for an
+    /// unseeded record.
+    fn crc_seed(&self, offset: u64) -> Option<u32> {
+        let _ = offset;
+        None
+    }
 }
 
 impl ReadAt for [u8] {
@@ -178,6 +191,12 @@ impl ReadAt for Capped<'_> {
     }
     fn block_size(&self) -> u64 {
         self.inner.block_size()
+    }
+    fn space(&self) -> Option<&std::sync::Arc<super::region::Space>> {
+        self.inner.space()
+    }
+    fn crc_seed(&self, offset: u64) -> Option<u32> {
+        self.inner.crc_seed(offset)
     }
 }
 

@@ -520,6 +520,7 @@ impl LogWriter {
             generation: 0,
             created_wall_ns: now_ns(),
             created_by: format!("dendro {}", env!("CARGO_PKG_VERSION")),
+            region_bytes: None,
         };
         let catalog = Catalog::new(file_uuid);
         let mut head = MAGIC.to_vec();
@@ -677,6 +678,7 @@ impl LogWriter {
                 generation,
                 created_wall_ns: faults.wall_ns().unwrap_or_else(now_ns),
                 created_by: format!("dendro {}", env!("CARGO_PKG_VERSION")),
+                region_bytes: None,
             };
             let mut head = MAGIC.to_vec();
             head.extend(encode(Kind::Header as u8, 0, 0, &header.encode(), &[]));

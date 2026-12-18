@@ -2985,6 +2985,7 @@ mod tests {
             generation,
             created_wall_ns: at,
             created_by: "test".into(),
+            region_bytes: None,
         };
         let held = header(1, None, 0, 100);
         // Rebased from the held file, with an earlier clock.
@@ -3023,6 +3024,7 @@ mod tests {
             generation,
             created_wall_ns: 100,
             created_by: "test".into(),
+            region_bytes: None,
         };
         let held = header(1, 2);
         assert!(same_file(&held, &header(1, 2), "f").is_ok());

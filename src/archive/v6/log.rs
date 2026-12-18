@@ -10,12 +10,12 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use super::catalog::{Catalog, LiveRow};
 use super::codec::{FileId, Get, Malformed};
-use super::index::{archive_identity, check_live, decode_index, IndexError, IndexMeta};
+use super::index::{archive_identity, check_live, decode_index_in, IndexError, IndexMeta};
 use super::io::ReadAt;
 use super::ops::{decode_commit, visit_blobs, CommitError, CommitMeta, Op};
 use super::record::{
     align8, read_frame, read_framed, Framed, Head, HeaderMeta, Kind, Layout, END_SYNC,
-    FORMAT_VERSION, HEADER_OFFSET, HEAD_LEN, MAGIC, MUST_UNDERSTAND, TAIL_LEN,
+    FEATURE_REGIONS, FORMAT_VERSION, HEADER_OFFSET, HEAD_LEN, MAGIC, MUST_UNDERSTAND, TAIL_LEN,
 };
 use crate::error::{Error, Result};
 
@@ -169,7 +169,7 @@ pub(crate) fn decode(f: &Framed) -> std::result::Result<(Decoded, bool), DecodeE
             if f.head.body_len != 0 {
                 return Err(malformed(Malformed("an index record has a body".into())));
             }
-            match decode_index(&f.meta) {
+            match decode_index_in(&f.meta, f.space.as_deref()) {
                 Ok(i) => {
                     let skipped = i.catalog.skipped_unknown;
                     Ok((Decoded::Index(Box::new(i)), skipped))
@@ -190,6 +190,19 @@ pub(crate) fn decode(f: &Framed) -> std::result::Result<(Decoded, bool), DecodeE
             let new_file_uuid = g.fileid("new_file_uuid").map_err(malformed)?;
             Ok((Decoded::Superseded { new_file_uuid }, g.remaining() != 0))
         }
+        // Kinds 6 and 7 are not records of a log (FORMAT-v6-regions §R2.2,
+        // §R2.6). A linear file reads them as before this build knew them:
+        // unknown kinds with the high bit clear.
+        Kind::Region | Kind::Blobs if f.space.is_none() => Ok((Decoded::Unknown, true)),
+        Kind::Region | Kind::Blobs => Err(malformed(Malformed(format!(
+            "record {} in a region's log is a {}",
+            f.head.number,
+            if kind == Kind::Region {
+                "region header"
+            } else {
+                "Blobs record"
+            }
+        )))),
     }
 }
 
@@ -223,8 +236,12 @@ pub(crate) struct Opened {
     pub(crate) lost_markers: Vec<u64>,
     /// The file's length as the attempt that found this log read it (§4.2
     /// step 2). A writer keeps the file longer than its log (§10.1), so it
-    /// can be past `end`.
+    /// can be past `end`. In a region file, the log address one past the
+    /// last byte the base region's log may reach.
     pub(crate) len: u64,
+    /// In a region file, the regions the open read (FORMAT-v6-regions
+    /// §R5); `None` in a linear file.
+    pub(crate) regions: Option<super::region::open::Regions>,
 }
 
 fn corrupt(what: &str, detail: impl Into<String>) -> Error {
@@ -371,7 +388,7 @@ pub(crate) fn read_header<R: ReadAt + ?Sized>(
     }
     if let Some(&[lo, hi]) = f.meta.get(2..4) {
         let bits = u16::from_le_bytes([lo, hi]);
-        if bits != 0 {
+        if bits & !FEATURE_REGIONS != 0 {
             return Err(Error::UnsupportedFeature {
                 what: what.to_string(),
                 feature: format!("a non-zero reserved field in the header ({bits:#06x})"),
@@ -380,6 +397,19 @@ pub(crate) fn read_header<R: ReadAt + ?Sized>(
     }
     let (header, extra) =
         HeaderMeta::decode(&f.meta).map_err(|m| corrupt(what, format!("header: {}", m.0)))?;
+    if let Some(n) = header.region_bytes {
+        if !super::region::valid_region_bytes(n) {
+            return Err(corrupt(
+                what,
+                format!("the header's region_bytes {n} is not a whole MiB from 4 MiB to 1 GiB"),
+            ));
+        }
+        // The header and the zeros after it fill the first 4,096 bytes
+        // (FORMAT-v6-regions §R2.1).
+        if f.end() > super::region::FIRST_REGION {
+            return Err(corrupt(what, "the header runs into the first region"));
+        }
+    }
     Ok((f, header, extra))
 }
 
@@ -404,6 +434,11 @@ pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Op
     let mut counts = Counts::default();
     let result = (|| {
         let (header_rec, header, header_extra) = read_header(r, what)?;
+        if header.region_bytes.is_some() {
+            let mut opened = super::region::open::open(r, what, &header, &mut counts)?;
+            opened.header_extra = header_extra;
+            return Ok(opened);
+        }
         let mut seen: Vec<(u64, u64)> = Vec::new();
         let mut prev = None;
         // The record that did not check in the previous attempt, when that
@@ -833,7 +868,9 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
                     }
                     Ok(_) => Anchor::OtherFile,
                     Err(e) => {
-                        if archive_identity(&f.meta) == Some((self.file_uuid, at)) {
+                        if archive_identity(&f.meta, f.space.as_deref())
+                            == Some((self.file_uuid, at))
+                        {
                             self.unreadable.insert(at, e);
                             Anchor::Unreadable
                         } else {
@@ -1557,6 +1594,7 @@ fn build<R: ReadAt + ?Sized>(
         since_index_bytes: since.iter().map(|f| f.layout.record_len).sum(),
         lost_markers,
         len: s.len,
+        regions: None,
     })
 }
 
@@ -1650,6 +1688,164 @@ fn rebuild_live<R: ReadAt + ?Sized>(
         }
     }
     Ok(None)
+}
+
+/// The error of an attempt that did not finish, as an [`Error`]: the
+/// region open (FORMAT-v6-regions §R5) decides whether to restart by its
+/// header vector, not by what the attempt found.
+fn attempt_error(what: &str, a: Attempt) -> Error {
+    match a {
+        Attempt::Failed(e) | Attempt::OverBudget(e) | Attempt::Short(e, _) => e,
+        Attempt::Restart {
+            damaged: Some(d), ..
+        } => damaged_record(what, d.at),
+        Attempt::Restart { last, .. } => corrupt(
+            what,
+            format!("the log does not check up to the record at log address {last:#x}"),
+        ),
+        Attempt::Changed { .. } => corrupt(what, "a record of the log changed during the open"),
+    }
+}
+
+fn region_search<'a, R: ReadAt + ?Sized>(
+    r: &'a R,
+    what: &'a str,
+    file_uuid: FileId,
+    limit: u64,
+    file_len: u64,
+    counts: &'a mut Counts,
+) -> Search<'a, R> {
+    Search {
+        r,
+        what,
+        len: limit,
+        header_end: 0,
+        file_uuid,
+        limit: search_budget(file_len),
+        counts,
+        used: 0,
+        frames: HashMap::new(),
+        anchors: HashMap::new(),
+        unreadable: HashMap::new(),
+        runs: Vec::new(),
+        on_run: HashMap::new(),
+        chunk: (0, Vec::new()),
+    }
+}
+
+/// Read a head region's log and build the catalog (FORMAT-v6-regions
+/// §R2.4, §R5 step 4). `r` reads at log addresses
+/// ([`super::region::Mapped`]); the log starts at the `Index` at
+/// `index_at` and is read forward, each record checking under the region
+/// with consecutive numbers and §2.4's lost-marker rule, up to `limit`.
+/// With `exact`, the log must end at `limit` (a region that is not the
+/// newest, read to the `prev_end` its successor names). An `Index` inside
+/// the log is part of it; the catalog is built from the last one, as a
+/// linear file's from its newest. `file_len` sizes the search budget.
+pub(crate) fn region_log<R: ReadAt + ?Sized>(
+    r: &R,
+    what: &str,
+    header: &HeaderMeta,
+    index_at: u64,
+    limit: u64,
+    exact: bool,
+    file_len: u64,
+    counts: &mut Counts,
+) -> Result<Opened> {
+    let mut s = region_search(r, what, header.file_uuid, limit, file_len, counts);
+    let run = (|| -> std::result::Result<Opened, Attempt> {
+        let first = match s.anchor(index_at)? {
+            Anchor::Index(i) => i,
+            Anchor::Unreadable => {
+                return Err(Attempt::Failed(
+                    s.unreadable
+                        .remove(&index_at)
+                        .expect("kept for an unreadable index"),
+                ))
+            }
+            Anchor::Absent | Anchor::OtherFile => {
+                return Err(Attempt::Failed(corrupt(
+                    what,
+                    format!("the Index at log address {index_at:#x} does not check"),
+                )))
+            }
+        };
+        let mut chain = vec![first];
+        let mut newest = 0;
+        while let Some(next) = s.step(*chain.last().expect("holds the index"))? {
+            if next.kind == Kind::Index as u8 {
+                match s.anchor(next.offset)? {
+                    Anchor::Index(_) => newest = chain.len(),
+                    Anchor::Unreadable => {
+                        return Err(Attempt::Failed(
+                            s.unreadable
+                                .remove(&next.offset)
+                                .expect("kept for an unreadable index"),
+                        ))
+                    }
+                    Anchor::Absent | Anchor::OtherFile => {
+                        return Err(Attempt::Failed(corrupt(
+                            what,
+                            format!(
+                                "record {} at log address {:#x} is an Index of another file",
+                                next.number, next.offset
+                            ),
+                        )))
+                    }
+                }
+            }
+            chain.push(next);
+        }
+        let opened = build(&mut s, header, &chain[newest..])?;
+        if exact && opened.end != limit {
+            return Err(Attempt::Failed(corrupt(
+                what,
+                format!(
+                    "the log of region seq {} ends at log address {:#x}, not at the prev_end                      {limit:#x} its successor names",
+                    super::region::seq_of(index_at),
+                    opened.end
+                ),
+            )));
+        }
+        Ok(opened)
+    })();
+    run.map_err(|a| attempt_error(what, a))
+}
+
+/// Whether any 8-aligned record from `from` up to `limit` checks under its
+/// region (FORMAT-v6-regions §R5 step 3): the search of a head region
+/// whose first `Index` does not check. `r` reads at log addresses.
+pub(crate) fn region_holds_a_record<R: ReadAt + ?Sized>(
+    r: &R,
+    what: &str,
+    file_uuid: FileId,
+    from: u64,
+    limit: u64,
+    file_len: u64,
+    counts: &mut Counts,
+) -> Result<bool> {
+    const CHUNK: u64 = 1 << 20;
+    let mut s = region_search(r, what, file_uuid, limit, file_len, counts);
+    let mut at = from;
+    let mut buf = Vec::new();
+    while at < limit {
+        let n = (limit - at).min(CHUNK);
+        buf.resize(n as usize, 0);
+        r.read_exact_at(&mut buf, at)
+            .map_err(|e| io_err(what, e))?;
+        for i in (0..n as usize).step_by(8) {
+            if buf.get(i..i + 4) != Some(&super::record::SYNC.to_le_bytes()[..]) {
+                continue;
+            }
+            match s.framed(at + i as u64) {
+                Ok(Some(_)) => return Ok(true),
+                Ok(None) => {}
+                Err(a) => return Err(attempt_error(what, a)),
+            }
+        }
+        at += n;
+    }
+    Ok(false)
 }
 
 /// [`may_be_punched`] for the record at `at` that ends at or before
