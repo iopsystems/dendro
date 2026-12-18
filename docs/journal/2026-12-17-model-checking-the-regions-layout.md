@@ -458,8 +458,12 @@ Stopped at the 75-minute limit with no violation (depth reached, distinct
 states, queued); their "pass" in `expected.txt` is the expectation, not a
 result:
 
-`reg_clean_faults`, `reg_clean_crash`, `reg_clean_reopen`, `reg_readers`,
-`reg_crash_faults`, `reg_reissue`: re-run on round 2's model pending.
+| config | overrides | depth | distinct | queued |
+|---|---|---|---|---|
+| `reg_crash_faults` | one crash, one open, `PowerLoss`, `SyncFail`, `PageDrop` | 34 | 38,770,100 | 7,363,987 |
+| `reg_clean_faults` | `Clean`, `SyncFail`, `PunchFail` | 41 | 135,330,570 | 12,204,632 |
+
+`reg_clean_crash`, `reg_clean_reopen`, `reg_readers`, `reg_reissue`: re-run on round 2's model pending.
 
 As-is, probe and mutation configs (each one switch from a passing config):
 

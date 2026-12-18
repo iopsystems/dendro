@@ -140,8 +140,11 @@ f7_zeros_shape7               NoCorrupt
 # Traces are in traces/regions-*.txt. reg_mut_nononce, reg_mut_hdrafterindex
 # and reg_probe_onepass, _nolen2 and _noidxhdr search under a state
 # constraint (ShapeNoNonce, ShapeHdrAfterIndex, ShapeTwoHop).
-# reg_clean_faults, reg_clean_crash, reg_clean_reopen, reg_readers,
-# reg_crash_faults, reg_reissue: re-run on round 2's model pending.
+# Stopped at the 75-minute limit, round 2, no violation (depth, distinct, queued):
+# reg_crash_faults 34, 38,770,100, 7,363,987; reg_clean_faults 41,
+# 135,330,570, 12,204,632
+# reg_clean_crash, reg_clean_reopen, reg_readers, reg_reissue: re-run on round
+# 2's model pending; their "pass" is the expectation, not a result.
 reg_base                      pass
 reg_base_punchfail            pass
 reg_crash                     pass
