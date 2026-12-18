@@ -20,5 +20,5 @@ head again with the MoveBlobs in its log, naming the punched region.
  15 ChangeSyncBad  n=3 [1:1,2,4 | 2:3,.,. | 3:5,.,.] durable=[1:1,2,4 | 2:3,.,. | 3:.,.,.] w=idle@0k4 ab rd=?/? rres=<<>> rbad=<<>>
  16 Free(1)        n=3 [1:1,2,4 | .:.,.,. | 3:5,.,.] durable=[1:1,2,4 | .:.,.,. | 3:.,.,.] w=idle@0k4 ab rd=?/? rres=<<>> rbad=<<>>
  17 StartChange    n=3 [1:1,2,4 | .:.,.,. | 4:5,.,.] durable=[1:1,2,4 | .:.,.,. | 3:.,.,.] w=hsync@0k4 ab rd=?/? rres=<<>> rbad=<<>>
- 18 Power          n=3 [1:1,2,4 | .:.,.,. | .:5,.,.] durable=[1:1,2,4 | .:.,.,. | .:5,.,.] w=down@0k4 ab rd=?/? rres=<<>> rbad=<<>>
- 19 Reopen         n=3 [1:1,2,4 | .:.,.,. | .:5,.,.] durable=[1:1,2,4 | .:.,.,. | .:5,.,.] w=refused@0k4 ab rd=?/? rres=<<>> rbad=<<>>
+ 18 Power          n=3 [1:1,2,4 | .:.,.,. | .:.,.,.] durable=[1:1,2,4 | .:.,.,. | .:.,.,.] w=down@0k4 ab rd=?/? rres=<<>> rbad=<<>>
+ 19 Reopen         n=3 [1:1,2,4 | .:.,.,. | .:.,.,.] durable=[1:1,2,4 | .:.,.,. | .:.,.,.] w=refused@0k4 ab rd=?/? rres=<<>> rbad=<<>>

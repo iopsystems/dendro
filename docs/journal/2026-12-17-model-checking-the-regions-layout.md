@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-17
-updated: 2026-12-17
+updated: 2026-12-18
 ---
 
 # Model checking the regions layout
@@ -15,8 +15,9 @@ failed syncs, dropped pages, failed punches, kills and power losses,
 region reuse and cleaning. The model is `spec/tla/Regions.tla`; what it
 abstracts is in `spec/tla/README.md` ("What `Regions.tla` models"). The
 draft and the journal entry that motivates it ("Regions in one file") are
-in PR #150, open when this entry was written; the model follows the draft
-as it stood there on 2026-12-17.
+in PR #150, open when this entry was written; the model followed the draft
+as it stood there on 2026-12-17, and was checked again against its round 4
+(2026-12-18) in round 2 of this entry (see "Round 2").
 
 The invariants carried over from `V6.tla` are restated for regions:
 `NoCorrupt`, `ViewsSound`, `Durable`, `WriterReopens`, `QuietOpen`,
@@ -49,10 +50,43 @@ its header, which makes the failed `MoveBlobs` durable, then the writer
 frees and punches the first cold region, which that durable commit names.
 
 Fix (`FixFailedHold`): a region named by a failed commit is not freed
-until the writer has left the head region past that commit, that is,
-until the next change's header (whose `prev_end` excludes the failed
-commit) is synced. The same holds for the victim's old copies, which the
-draft already keeps.
+until the region change that excludes that commit has completed, that
+is, until the new head's `Index` sync has returned. The same holds for the
+victim's old copies, which the draft already keeps.
+
+Round 1 of this entry released the hold once the change's header was
+synced. That is unsafe (`reg_asis_hold_hdr`, `HoldToHeader`,
+`WriterReopens`, 19 states,
+`traces/regions-asis-hold-hdr.txt`): the `MoveBlobs` sync fails; the
+change header's sync makes it durable; the `Index` sync fails; the cold
+region is freed and punched; the retried header at the same position is
+torn by a power loss, so the left region is the newest head again with
+the `MoveBlobs` in its log, naming a punched region, and the writer's
+open is refused. Round 4 of the draft holds until the `Index` sync
+(§R7.2), and the model now releases the hold there; `reg_hold_torn`, the
+same bounds with the fix, passes.
+
+A writer open meets the same case (`reg_asis_open_punch`,
+`OpenPunchEarly`, `WriterReopens`, 17 states,
+`traces/regions-asis-open-punch.txt`): the writer is killed after writing
+its change header; the open reads the base to `prev_end`, which excludes
+the `MoveBlobs`, punches the cold region as unnamed, and retries the
+change header, which a power loss tears; the left region is again the
+newest head, with the `MoveBlobs` in its log (the open's own sync made it
+durable). The model's writer open now holds the regions it would punch
+until it has completed the change; `reg_hold_open` passes. Round 4's
+§R6.4 punches after its steps 1 to 3 ("It then runs §7's full sync and
+punches"), which is this rule if "then" means after the change's `Index`
+sync returned; it does not say what the open does when completing the
+change fails.
+
+`PunchSafe` catches neither. It is evaluated at the punch, against the
+durable catalog of that instant, which does not name the cold region; the
+catalog that names it becomes the newest only later, through a torn
+header write. Both configs pass with `WriterReopens` taken out of their
+invariants. A check at the punch cannot see a later write, so the model
+relies on `WriterReopens` for this, which every config with a power loss
+checks with at least one writer open after it.
 
 ### 2. Refresh lags a region change and presents excluded commits (§R8.2, Choice 5)
 
@@ -69,34 +103,34 @@ sync fails, the writer writes and syncs the next region's header with
 `prev_end` before it, a refresh reads forward, finds the failed commit
 and presents it).
 
-With the probe after every forward read, the model found three more
-conditions the refresh needs, each from a counterexample met while the
-fix was built (those traces were not kept):
+With the probe after every forward read, round 1 of this entry added
+more conditions, each from a counterexample met while the fix was built
+and not kept. Round 2 tested each by leaving it out alone (`ProbeOff`)
+and kept a trace for each that a counterexample needs (see "Round 2"
+for the runs):
 
-- one pass over the headers misses a writer that moves twice during it
-  (a header read early shows the old state, one read late the new); the
-  probe reads every header twice, and any difference between the passes
-  opens again;
-- the length must be read again after the first pass, and positions it
-  adds read too (the writer grows the file before it writes the new
-  header);
-- a later head whose `Index` does not check is a change in progress only
-  while its header is the one the probe read: a head whose `Index` fails
-  because the region was freed after the probe is not. The header is read
-  again after the `Index`, and a change opens again.
+- the second header pass (`reg_probe_onepass`, `ViewsSound`, 42 states);
+- the length read again after the first pass, and the positions it adds
+  (`reg_probe_nolen2`, 37 states);
+- a later head whose `Index` does not check read again after the `Index`
+  (`reg_probe_noidxhdr`, 46 states);
+- the view's own header in the probe: no counterexample; dropped;
+- the tail read again after the probe (finding 4; `reg_probe_notail`).
 
-The view's own header, read in the probe, must also be the view's: a
-region freed and reused after step 1 is otherwise taken for the view's
-region.
+The first three each need the left region's tail punch (§R6.3 step 4)
+to fail, which §R7.3 allows. With a tail punch that does not fail, the
+tail re-read reads an excluded commit as gone whatever the headers did,
+and one pass suffices.
 
-Fix (`FixRefreshProbe`): replace step 3 with: after every forward read,
-read the length, every header, the length again (and the headers of
-positions it adds), then every header a second time; open again if the
-passes differ, if the view's own header changed, if a later head names the
-view's region with a `prev_end` before what the view holds, or if a later
-head's `Index` checks or its header changed when read again after the
-`Index`. Choice 5's cost argument changes: two header passes are paid on
-every refresh, not only on one that found nothing.
+Fix (`FixRefreshProbe`): after every forward read, read the length, every
+header, the length again (and the headers of positions it adds), then
+every header a second time; open again if the passes differ, if a later
+head names the view's region with a `prev_end` before a commit the view
+holds (a marker there is dropped), or if a later head's `Index` checks or
+its header changed when read again after the `Index`; then read the tail
+again (finding 4). Round 4 of the draft has adopted this. The cheaper
+alternative, one pass with the writer making sure the left region's tail
+no longer checks, is in "Round 2".
 
 ### 3. Open's `Corrupt` at steps 3 and 4 can be a race (§R5 steps 3–4, "Errors and the header vector")
 
@@ -158,7 +192,9 @@ it is still damage. A refresh, after its probe, reads again the view's last
 record and the records step 2 found (one read, the same tail comparison
 step 2 starts with) and opens again if any is gone: a dropped page once
 evicted does not come back, so a record still there after the probe was
-there throughout, including the instant the probe's two passes agree on.
+there throughout the probe. (Round 1 said "including the instant the
+probe's two passes agree on"; two equal passes are no instant, see
+"Round 2".)
 
 ### 5. `prev_end` after an owed marker that no sync covered (§R2.2, §R6.3, §R6.4 step 1)
 
@@ -239,6 +275,144 @@ while the writer is idle after its fourth record and its other operation
 only at one later point. A constraint only prunes states, so the
 counterexamples are behaviours of `Spec`; the fixed model under the same
 constraints passes (see Results).
+
+## Round 2 (2026-12-18)
+
+A review of round 1 confirmed the model's main results (`reg_base`'s
+count, three traces byte for byte, `gen.py` and `run.sh`) and sent back
+five items. Round 4 of the draft (PR #150) pushed during this round; the
+model was checked against it.
+
+### The hold on a failed `MoveBlobs`
+
+Finding 1 above, corrected: the hold ends at the excluding change's
+`Index` sync, not its header sync, and a writer open holds its punches
+until it has completed a change in progress. `reg_hold_torn` is the
+reviewer's config (`reg_base` with `Clean`, `SyncFail`, `PowerLoss`, one
+crash, one open, 5 records, 4 headers, no readers); `reg_hold_open` the
+same with two crashes and two opens.
+
+### The refresh probe
+
+Each piece was left out alone on `reg_base`, `reg_base_punchfail`,
+`reg_clean` with `PunchFail`, and `reg_twohop` (4 headers, 7 records,
+`SyncFail`, `PunchFail`) under the state constraint `ShapeTwoHop` (an
+open of the first `Index` alone, then one refresh started while a
+change's header is synced and its `Index` not yet written, no blob
+reads). The reviewer's runs with one pass on `reg_base`, `reg_clean` and
+`reg_faults_plain` passed because none of them lets the tail punch fail.
+
+- **Second pass** (`reg_probe_onepass`, `ViewsSound` and
+  `ViewsNoExcluded`, 42 states, `traces/regions-probe-onepass.txt`). A
+  commit in region 0 fails; the next header, at position 1, excludes it
+  and is synced; a refresh starts and reads region 0's header; the change
+  completes and its tail punch fails, so the commit still checks, and the
+  forward read finds it. The writer changes region again (position 2)
+  and frees region 1 before the pass reads position 1; after the pass has
+  read it, the writer changes region back to position 1 and frees region 2
+  before the pass reads position 2. The pass reads 0 at both, sees no
+  later head, and the refresh presents a commit a synced header had
+  excluded before it started. The second pass reads position 1's new
+  header and opens again.
+- **Length again** (`reg_probe_nolen2`, `ViewsSound`, 37 states): the
+  region that replaces the excluding header's is at a position the file
+  grew to after the probe read the length.
+- **A later head's header after its `Index`** (`reg_probe_noidxhdr`,
+  `ViewsSound`, 46 states): both passes read the later head at position 2;
+  once the second pass has read position 1 the writer changes region there,
+  and once it has read position 2 the writer frees region 2, so its
+  `Index`, read after the probe, does not check and it passes for a change
+  in progress.
+- **Own header**: no counterexample on any of the four
+  (`reg_clean_punchfail`, `reg_clean` with `PunchFail` and the check off:
+  @@CLEANPF@@). Round 4's reason for it, a region freed and reused after
+  step 1, has no trace here; every config now runs without it. It costs
+  no read (it compares a header the passes already read), so the draft
+  may keep it, but not on this model's evidence.
+- **Tail re-read** (`reg_probe_notail`, on `reg_faults_plain`,
+  @@NOTAIL@@): a failed commit and the header that excluded it, both
+  dropped and evicted. Under `ShapeTwoHop` with two passes, the tail
+  re-read is not needed (4,995,466 distinct states, pass); with one pass
+  and a tail punch that cannot fail, it is (34 states).
+
+The first three need the failed tail punch. With `TailSure` (when a
+change completes, the left region's records after `prev_end` no longer
+check), one pass with neither the length nor the header re-read passes:
+`reg_alt_onepass_shape` (@@ALTSHAPE@@) and `reg_alt_onepass_faults`
+(`reg_faults_plain` with `PunchFail`, @@ALTFAULTS@@).
+
+Two equal passes do not mean the headers held still between them, as
+round 1's model comment said: a dropped header page, once evicted, reads
+as the durable header again, and a cold region opened, closed and punched
+reads 0, then its header, then 0. Neither breaks the probe: an evicted
+header was never synced, so no completed change is lost with it, and a
+cold header is not a head. What the second pass relies on is narrower: a
+completed change's header leaves its position only when its region is
+freed, which needs a later completed change. In `reg_probe_onepass`'s
+pattern, hiding a completed change from two passes takes four region
+changes during them; that is beyond these bounds and not shown, so two
+passes narrow the window rather than close it. `TailSure` does not depend
+on timing: once the change that excludes a commit completes, the commit
+reads as gone.
+
+So two designs pass at these bounds:
+
+- (a) round 4's probe: two passes, the length between them, the header
+  re-read after a later `Index`, and the tail re-read: two reads per region
+  per refresh;
+- (b) one pass and the tail re-read, if the writer makes sure that, when
+  a change completes, the left region's records after `prev_end` no
+  longer check: it retries a failed tail punch, and if that fails too,
+  overwrites those records' frame headers (a write into the left region,
+  outside its log, which §R6.4 does not otherwise allow after a failure)
+  or stops with the error. One read per region per refresh.
+
+(b) halves Choice 5's cost and has no window; it asks the writer for a
+write that can itself fail. The model cannot say how often a tail punch
+fails; that, and whether such a write is acceptable, is the owner's call.
+
+### The draft's refresh, round 4
+
+- Order: round 3's step 5 presented, then opened again if a later head's
+  `Index` checked. `reg_r3_present_first` (`PresentFirst`, on `reg_base`)
+  fails `ViewsSound` (@@R3@@): the view presented is the log of an instant
+  before the refresh began. Round 4 checks before presenting, as the
+  model does.
+- Markers past `prev_end`: round 4 drops them without opening again.
+  `MarkerDrop` is on in every config; the configs with markers
+  (`reg_faults`, `reg_faults_plain`, `reg_crash`) pass.
+- Every refresh reads every header (round 4); `FixRefreshProbe` is that.
+- Restarts: the model's open had a limit of 3, the draft's §R5 step 6
+  has 8. At 8, `reg_base` has 1,126,446 distinct states (depth 104), at 3
+  1,089,860 (depth 94): opens restart more than three times within these
+  bounds, so 3 hid behaviour. Every config now runs with 8.
+
+### Punches undone by a power loss
+
+`PunchLazy`: a punch reaches the disk at the next sync, and a power loss
+before it keeps any subset of its slots, which is also a partly punched
+region (§R12's "freeing: punch in progress"). `reg_lazy_crash`
+(`reg_crash`) and `reg_lazy_hold_open` (`reg_hold_open`: cleaning, failed
+syncs, two power losses) pass (@@LAZY@@). This supports §R7.3's claim that
+nothing depends on when a punch reaches the disk, at these bounds: an
+undone punch brings back a freed region's header and records, which the
+catalog does not name, whose `seq` is below the base's, and whose records
+check under no later header.
+
+### Index parts
+
+`Regions.tla` can take parts. An `Index` record would name parts, each a
+record in a cold region holding part of the catalog, instead of carrying
+the catalog whole (`cat`): a change or close writes and syncs its parts
+first (a cold-region write like `CopyBlob`), the open reads each part an
+`Index` names as it reads metas, with the same header check and restart,
+and a part's region is live while any `Index` in the base's log names it
+(`FreeCat` and the writer open's keep set). The hold already covers a
+failed `Index`: it names regions outside its own as a `MoveBlobs` does.
+The mutations to add: free a part's region once the newest `Index` no
+longer names it (round 4's §R7.1 says the base's first `Index` still
+needs it), and a part written after its `Index`. Each `Index` would cost
+one or two more record writes, so `MaxRec` rises by about two.
 
 ## Results
 
@@ -323,24 +497,36 @@ the depth it reached):
   `reg_crash_faults`; a `seq` issued again after two writer opens:
   `reg_reissue`, and without the nonce `reg_mut_nononce`;
 - a punch in progress, as a punch that fails whole: `reg_clean_faults`,
-  `reg_base_punchfail`;
+  `reg_base_punchfail`; as a punch a power loss partly undoes:
+  `reg_lazy_crash`, `reg_lazy_hold_open`;
 - `Blobs` synced, `MoveBlobs` not durable; `MoveBlobs` durable, victim not
   punched: `reg_clean_crash`, `reg_clean_reopen`;
+- the `MoveBlobs` sync fails, the change header's sync makes it durable,
+  the `Index` sync fails, the retried header is torn: `reg_hold_torn`
+  (and `reg_asis_hold_hdr` with round 1's hold);
+- the same with a kill after the change header and the writer open's
+  retried header torn: `reg_hold_open` (not a row of round 4's table);
+- the `MoveBlobs` sync fails and the writer is killed before it leaves
+  the region: `reg_clean_crash`, `reg_hold_open`;
 - a sync fails, then a power loss before the next header: `reg_crash_faults`;
 - a sync fails, the writer changes region: `reg_faults`;
 - killed after a failed sync whose pages were dropped: `reg_crash_faults`.
 
 Not expressible in the model: `ENOSPC` while extending or reusing (no
-full volume), and a punch that frees part of a region (a punch frees the
-whole region or nothing).
+full volume), and round 4's rows about `Index` parts (the model has no
+parts; see "Index parts" above).
 
 ## Draft changes
 
+Round 1's five changes (to the draft of 2026-12-17) were:
+
 1. §R7.4 and §R7.2: a region a failed commit names is held until the
-   writer has left the head region past that commit (finding 1).
+   region change that excludes the commit has completed (finding 1; round
+   1 said until its header was synced, which is unsafe).
 2. §R8.2 and Choice 5: after every forward read, two header passes with
-   the length between them, the own header checked, and a later head's
-   header read again after its `Index` (finding 2).
+   the length between them and a later head's header read again after its
+   `Index` (finding 2; round 1 also had the own header checked, which no
+   counterexample needs).
 3. §R5 steps 3 and 4: errors defer to the two-attempt rule of "Errors and
    the header vector", re-reading the headers first (finding 3).
 4. §R8.3 and §R5 step 4: a record that no longer checks with nothing
@@ -350,3 +536,31 @@ whole region or nothing).
    (finding 4).
 5. §R2.2 and §R6.3: `prev_end` is the end of the last record whose sync
    returned; drop §R6.4 step 1's marker rewrite (finding 5).
+
+Round 4 of the draft adopted all five. Against round 4, round 2 of this
+entry finds:
+
+1. §R6.4, writer open: say that the punches wait until a change in
+   progress has completed (its `Index` sync returned), and that if
+   completing it fails, the regions stay held as §R7.2 holds them
+   (`reg_asis_open_punch`). §R12 gains the row: the `MoveBlobs` sync
+   fails, the writer is killed after its change header, and the open's
+   retried header is torn.
+2. §R8.2 and Choice 5: the second pass, the length re-read and the header
+   re-read after a later `Index` are needed only when the left region's
+   tail punch fails. Either keep them (round 4), or have the writer make
+   sure the left region's records after `prev_end` no longer check when a
+   change completes, and probe with one pass (half the reads). The
+   paragraph after step 6 should say which failure each condition needs;
+   "one pass misses a writer that moves twice" holds only with a failed
+   tail punch.
+3. §R8.2 step 4's own-header check: no counterexample; its stated reason
+   (a region freed and reused after step 1) is not shown by the model.
+4. §R8.2 step 5: "at the instant the probe's two passes agree on" is not
+   so: two equal passes are no instant (a dropped header page evicted, or
+   a cold region opened and punched, reads the same at both). The re-read
+   holds because a dropped page once evicted does not come back: a record
+   that still checks after the probe was there throughout the probe.
+5. Round 1's other two findings, §R5 steps 3 and 4 reporting `Corrupt` at
+   once (and step 3 with no head region), and §R8.3 reporting `Corrupt`
+   on a CRC failure under an unchanged header, are resolved in round 4.

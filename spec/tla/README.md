@@ -336,7 +336,7 @@ commit; zeros: a non-zero cell follows it) and the capped open.
 ## What `Regions.tla` models
 
 `Regions.tla` models the regions layout of `docs/FORMAT-v6-regions.md`
-(the draft, in PR #150; "§R" sections are its): the file is divided
+(the draft, in PR #150, checked against its round 4; "§R" sections are its): the file is divided
 into fixed regions, each a header and record slots, and the writer moves the head
 from region to region, reuses and punches free regions, and cleans by
 moving items. Its findings and run results are in
@@ -364,9 +364,10 @@ that a `Blobs` record (`B`) in a cold region holds (`MoveBlobs`).
 copies the writer's dirty slots to `dcells`. With `PageDrop` a failed
 sync may drop dirty pages: they stay visible in `cells` but no later sync
 writes them (`dropped`), and eviction (`Evict`) reverts the cells to
-`dcells`. A punch is durable at once and is never dropped. A power loss
-keeps any subset of the unsynced record slots and tears (zeros) any
-subset of unsynced headers.
+`dcells`. A punch is durable at once and is never dropped; with
+`PunchLazy` it reaches `dcells` only at the next sync, so a power loss
+before it may undo any part of it. A power loss keeps any subset of the
+unsynced record slots and tears (zeros) any subset of unsynced headers.
 
 ### The writer
 
@@ -374,10 +375,14 @@ One writer, each step its own action so readers interleave: write a
 record (commit, marker, `Blobs`), sync it (success or `EIO`), grow the
 file by a region, start a region change at the lowest free position, write
 and sync its header, write and sync the first `Index`, punch the old
-base's tail after `prev_end` (§R6.3), open a cold region and copy blobs
-into it, free a region (punch; may fail with `PunchFail`), close
-(`Index`, `Closed`), be killed, lose power, and reopen (§R6.4, with the
-free set rebuilt from the catalog). The ghost `g` keeps what the writer's
+base's tail after `prev_end` (§R6.3; may fail with `PunchFail`), open a
+cold region and copy blobs into it, free a region (punch; may fail with
+`PunchFail`), close (`Index`, `Closed`), be killed, lose power, and
+reopen (§R6.4, with the free set rebuilt from the catalog). A region a
+failed `MoveBlobs` names is held (`w.held`) until the change that leaves
+the head region has synced its `Index`; a writer open that finds a change
+in progress holds the regions it would punch until it has completed that
+change. The ghost `g` keeps what the writer's
 invariants need: the acknowledged expectation of the catalog, the items a
 failed or in-flight commit makes uncertain, and flags for a refused open,
 a lost acknowledged effect and an unsafe punch.
@@ -390,8 +395,14 @@ A reader's operation is an open (§R5), a refresh (§R8.2) or a blob read
 (step 3, the search reading in one step), reads the log forward a record
 at a time (step 4), checks each item's region against the header vector
 (steps 4 and 5) and reads the length and headers again (step 6). A
-refresh reads its head's header, reads forward, probes every header,
-reads the length again, and presents what it found or reopens. A blob
+refresh reads its head's header, reads forward, then probes (§R8.2
+round 4): the length, every header, the length again and the headers of
+positions it added, every header a second time; it opens again if the
+passes differ, if a later head names its region with a `prev_end` before
+a commit it holds (a marker there is dropped), if a later head's `Index`
+checks or that head's header changed when read after the `Index`, or if
+its last record or one the forward read found no longer checks; otherwise
+it presents. A blob
 read reads the slot, then the region's header again. `Pub` readers keep
 the synced view (§R2.5).
 
@@ -409,7 +420,7 @@ synced view, a prefix of one whose commits were all synced).
 | `ViewsNoExcluded` | the draft's claim for refresh (§R8.2, Choice 5): no operation presents a commit after a durable, visible header has excluded it |
 | `WriterReopens` | a writer's open never refuses the file |
 | `Durable` | after a reopen, the catalog holds every item an acknowledged commit added and did not drop, and none an acknowledged commit dropped (items a failed or in-flight commit touched are exempt) |
-| `PunchSafe` | no region a durable catalog names is punched or reused |
+| `PunchSafe` | no region a durable catalog names is punched or reused; checked at the punch against the durable catalog of that instant, so a catalog that names the region only later (a failed record made the log again by a torn header) is left to `WriterReopens` |
 | `QuietOpen` | an open or refresh during which the file did not change returns a view |
 | `BlobSound` | a blob read returns the item's bytes or `Evicted`, across region reuse |
 | `BlobQuiet` | a blob read of a non-synced view returns `Evicted` only when the item's region header changed since the view's header vector was read |
@@ -420,7 +431,23 @@ synced view, a prefix of one whose commits were all synced).
 Five switches turn on fixes to the draft, each from a finding in the
 journal entry; every `reg_*` config but `reg_asis_*` has all of them on:
 `FixFailedHold`, `FixErrReread`, `FixRefreshProbe`, `FixPrevEnd`,
-`FixDropGone`. Each `reg_asis_*` config turns one off and fails. Each
+`FixDropGone`. Round 4 of the draft has adopted all five. Each
+`reg_asis_*` config turns one off, or restores an older rule
+(`HoldToHeader`: the hold ends at the header sync; `OpenPunchEarly`: a
+writer open punches before it completes a change in progress), and
+fails.
+
+The refresh probe's pieces can be left out one at a time with
+`ProbeOff`: `pass2` (the second header pass), `len2` (the length again),
+`idxhdr` (a later head's header again after its `Index`), `own` (the
+view's own header in the probe), `tail` (the tail re-read after it).
+Every config has `own` off: no counterexample needs it. `reg_probe_*`
+leaves out one other piece and fails. `TailSure` makes the left region's
+tail stop checking whenever a change completes (no failed tail punch);
+`reg_alt_onepass_*` check a single pass under it. `PresentFirst` is round
+3's order of the refresh (present, then open again); `MarkerDrop` (on)
+drops a marker past `prev_end` instead of opening again; `Restarts` is
+the open's restart limit (8, as §R5 step 6). Each
 `reg_mut_*` config removes one guard from the fixed model: `MutNoSeed`,
 `MutNoNonce`, `MutHdrAfterIndex` (the change writes its `Index` before
 its header is synced), `MutNoBlobHdr`, `MutNoMetaReread` (open reads no
@@ -431,14 +458,15 @@ durable). Their traces are in `traces/regions-*.txt`, written by
 `reg_mut_hdrafterindex` lie about 35 steps deep, beyond a breadth-first
 search of the whole space, so those two configs name a state constraint
 (`ShapeNoNonce`, `ShapeHdrAfterIndex`) that lets the reader's operations run
-only at the points the scenario needs. A constraint only prunes states, so
+only at the points the scenario needs; so do the `reg_probe_*` configs on
+the four-header base `reg_twohop` (`ShapeTwoHop`). A constraint only prunes states, so
 what it finds is a behaviour of `Spec`.
 
 ### Region configs
 
 `tools/gen.py` writes them from a base: `NP = 3` positions, `K = 3` record
 slots a region, `MaxRec = 6` record writes, `MaxHdr = 3` header writes,
-one reader, `MaxOps = 1`, no faults, no crashes. `expected.txt` gives
+one reader, `MaxOps = 1`, eight restarts, no faults, no crashes. `expected.txt` gives
 each result and the run's bounds and size.
 
 ### What is abstracted away
@@ -451,11 +479,13 @@ each result and the run's bounds and size.
   modelled apart from `high_seq`.
 - The open's search for a head's `Index` reads in one step; forward reads
   take one record a step.
-- A punch is durable as soon as it returns and frees the whole region or
-  (with `PunchFail`) nothing.
-- `ENOSPC` is not modelled (the last crash-table row), nor the size
-  policy of Choice 6 (when to change region or clean): the writer may
-  change region or clean whenever it is idle.
+- A punch frees the whole region or (with `PunchFail`) nothing. It is
+  durable as soon as it returns, or (with `PunchLazy`) at the next sync,
+  a power loss before which keeps any subset of its slots.
+- `ENOSPC` is not modelled (§R7.6), nor the size and cleaning policy
+  (§R7.4: F, victim choice, when to change region): the writer may change
+  region or clean whenever it is idle.
+- `Index` parts (§R3.1, round 4): an `Index` carries its catalog whole.
 - Torn writes inside a record, and record-shaped bytes inside a blob.
 - Crash-table rows (§R12) covered: a commit's write or sync in progress
   (`reg_crash`, `reg_crash_faults`); a lost marker (`Markers` in
@@ -465,10 +495,16 @@ each result and the run's bounds and size.
   failed `Index` sync (`reg_crash_faults`; a `seq` issued again,
   `reg_reissue` and `reg_mut_nononce`);
   a punch in progress, as a failed punch (`reg_clean_faults`,
-  `reg_base_punchfail`; a partial punch is not modelled); `Blobs` synced,
+  `reg_base_punchfail`) and as a punch a power loss partly undoes
+  (`reg_lazy_crash`, `reg_lazy_hold_open`); `Blobs` synced,
   `MoveBlobs` not durable, and `MoveBlobs` durable, victim not punched
-  (`reg_clean_crash`, `reg_clean_reopen`); a failed sync, then a power
+  (`reg_clean_crash`, `reg_clean_reopen`); the `MoveBlobs` sync fails,
+  the change's header sync makes it durable, the `Index` sync fails and
+  the retried header is torn (`reg_hold_torn`); the same with a kill after
+  the change header and the writer open's retried header torn
+  (`reg_hold_open`); the `MoveBlobs` sync fails and the writer is killed
+  before it leaves the region (`reg_clean_crash`); a failed sync, then a power
   loss (`reg_crash_faults`); a failed sync, then a region change
   (`reg_faults`); killed after a failed sync with dropped pages
-  (`reg_crash_faults`). Not covered: `ENOSPC`, and a punch that frees part
-  of a region.
+  (`reg_crash_faults`). Not covered: `ENOSPC`, and the rows about `Index`
+  parts.

@@ -1,9 +1,10 @@
 reg_probe_noidxhdr (reg_twohop under ShapeTwoHop, no header re-read after a later
-head's Index): ViewsSound.  Both passes read the later head at position 2 the
-same; after the second pass the writer changes region to position 1 and frees
-region 2, so its Index read after the probe does not check (zeros) and the head
-passes for a change in progress.  Its header, read again, is gone.  Region 0's
-tail punch failed.
+head's Index): ViewsSound.  Region 0's tail punch failed, and the excluding header's
+region (1) is freed before the probe.  Both passes read the later head at position 2
+the same.  Once the second pass has read position 1, the writer changes region
+there; once it has read position 2, the writer frees region 2.  The Index read
+after the probe at position 2 does not check (zeros), so the head passes for a
+change in progress; its header, read again, is gone.
   1 Initial predicate n=1 [1:1,.,.] durable=[1:1,.,.] w=idle@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
   2 StartOp(r1)    n=1 [1:1,.,.] durable=[1:1,.,.] w=idle@0k2 rd=o_len/open rres=(r1 :> "-") rbad=(r1 :> {})
   3 OLen(r1)       n=1 [1:1,.,.] durable=[1:1,.,.] w=idle@0k2 rd=o_hdr/open rres=(r1 :> "-") rbad=(r1 :> {})
@@ -44,9 +45,9 @@ tail punch failed.
  38 StartChange    n=3 [1:1,2,. | 4:.,.,. | 3:5,6,.] durable=[1:1,2,. | .:.,.,. | 3:5,.,.] w=hsync@2k3 ab rd=f_probe/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
  39 HSyncOK        n=3 [1:1,2,. | 4:.,.,. | 3:5,6,.] durable=[1:1,2,. | 4:.,.,. | 3:5,6,.] w=idx@2k3 ab rd=f_probe/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
  40 FProbe(r1)     n=3 [1:1,2,. | 4:.,.,. | 3:5,6,.] durable=[1:1,2,. | 4:.,.,. | 3:5,6,.] w=idx@2k3 ab rd=f_len2/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
- 41 FLen2(r1)      n=3 [1:1,2,. | 4:.,.,. | 3:5,6,.] durable=[1:1,2,. | 4:.,.,. | 3:5,6,.] w=idx@2k3 ab rd=f_eval/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
- 42 IdxWrite       n=3 [1:1,2,. | 4:7,.,. | 3:5,6,.] durable=[1:1,2,. | 4:.,.,. | 3:5,6,.] w=isync@2k3 ab rd=f_eval/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
- 43 ISyncOK        n=3 [1:1,2,. | 4:7,.,. | 3:5,.,.] durable=[1:1,2,. | 4:7,.,. | 3:5,.,.] w=idle@1k2 rd=f_eval/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
- 44 Free(2)        n=3 [1:1,2,. | 4:7,.,. | .:.,.,.] durable=[1:1,2,. | 4:7,.,. | .:.,.,.] w=idle@1k2 rd=f_eval/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 41 IdxWrite       n=3 [1:1,2,. | 4:7,.,. | 3:5,6,.] durable=[1:1,2,. | 4:.,.,. | 3:5,6,.] w=isync@2k3 ab rd=f_len2/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 42 ISyncOK        n=3 [1:1,2,. | 4:7,.,. | 3:5,.,.] durable=[1:1,2,. | 4:7,.,. | 3:5,.,.] w=idle@1k2 rd=f_len2/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 43 Free(2)        n=3 [1:1,2,. | 4:7,.,. | .:.,.,.] durable=[1:1,2,. | 4:7,.,. | .:.,.,.] w=idle@1k2 rd=f_len2/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 44 FLen2(r1)      n=3 [1:1,2,. | 4:7,.,. | .:.,.,.] durable=[1:1,2,. | 4:7,.,. | .:.,.,.] w=idle@1k2 rd=f_eval/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
  45 FEval(r1)      n=3 [1:1,2,. | 4:7,.,. | .:.,.,.] durable=[1:1,2,. | 4:7,.,. | .:.,.,.] w=idle@1k2 rd=f_pres/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
  46 FPres(r1)      n=3 [1:1,2,. | 4:7,.,. | .:.,.,.] durable=[1:1,2,. | 4:7,.,. | .:.,.,.] w=idle@1k2 rd=idle/refresh rres=(r1 :> "ok") rbad=(r1 :> {"notlinear", "excluded"})
