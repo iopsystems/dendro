@@ -108,3 +108,60 @@ f7_zeros_shape7               NoCorrupt
 # zeros_close (NoPowerIdleView): incomplete at the limit, no violation found;
 # last sampled depth 25, 10,408,749 distinct projected states, 18,785,285 generated,
 # 2,909,143 queued. Its "pass" row above is the expectation, not a result.
+# Regions.tla (reg_*), 2026-12-17. Bounds: tools/gen.py's RBASE (3 positions,
+# 3 record slots a region, 6 record writes, 3 header writes, one reader, one
+# operation after the first open) and each config's overrides. TLC_HEAP=20g;
+# workers as given; several runs shared the 16-core machine at once.
+# Run to the end on the final model (distinct states, depth, time, workers):
+# reg_base 1,089,860, 94, 35 s, 3; reg_base_punchfail 1,351,952, 95, 42 s, 3;
+# reg_crash 2,934,737, 98, 2 min 27 s, 3; reg_close 3,515,909, 99, 1 min 22 s, 3;
+# reg_faults 14,855,779, 104, 4 min 3 s, 4; reg_faults_plain 21,790,915, 104,
+# 20 min 57 s, 3; reg_clean 13,364,432, 97, 5 min 48 s, 3; reg_live 825,983, 80,
+# 1 min 57 s, 3.
+# Stopped at the 75-minute limit with no violation, on the model before the
+# refresh's re-read after the probe (FEval's `gone`), which changes no state
+# in a config without PageDrop (the own-header check already reopens there;
+# reg_clean gives the same count with and without it); their "pass" is the
+# expectation, not a result (depth, distinct, queued, 3 workers each):
+# reg_clean_faults 38, 76,089,432, 9,525,429; reg_clean_crash 38, 28,565,091,
+# 3,318,335; reg_clean_reopen 33, 31,345,940, 6,455,514; reg_readers 51,
+# 76,721,151, 6,360,772.
+# Stopped at the 75-minute limit with no violation on the final model:
+# reg_crash_faults depth 36, 58,423,251 distinct, 9,409,318 queued, 4 workers;
+# reg_reissue depth 28, 48,806,728 distinct, 11,189,497 queued, 3 workers.
+# The mutation and as-is configs give the property shown; traces are in
+# traces/regions-*.txt. reg_mut_nononce and reg_mut_hdrafterindex search
+# under a state constraint (ShapeNoNonce, ShapeHdrAfterIndex).
+reg_base                      pass
+reg_base_punchfail            pass
+reg_crash                     pass
+reg_close                     pass
+reg_faults                    pass
+reg_faults_plain              pass
+reg_clean                     pass
+reg_live                      pass
+reg_live_nofair               OpsEnd
+reg_clean_faults              pass
+reg_clean_crash               pass
+reg_clean_reopen              pass
+reg_readers                   pass
+reg_crash_faults              pass
+reg_reissue                   pass
+# The fixed model under the two constraints, run to the end with 5 workers:
+# reg_shape_nononce 21,789,559 distinct, depth 100, 19 min 56 s;
+# reg_shape_hdrafterindex 51,478,261, depth 118, 13 min 11 s.
+reg_shape_nononce             pass
+reg_shape_hdrafterindex       pass
+reg_mut_noseed                NoCorrupt
+reg_mut_nononce               NoCorrupt
+reg_mut_hdrafterindex         NoCorrupt
+reg_mut_noblobhdr             NoCorrupt
+reg_mut_nometareread          NoCorrupt
+reg_mut_nostep6               ViewsSound
+reg_mut_earlyfree             PunchSafe
+reg_asis_refresh_lag          ViewsSound
+reg_asis_refresh_excluded     ViewsNoExcluded
+reg_asis_err                  NoCorrupt
+reg_asis_failed_move          PunchSafe
+reg_asis_drop                 NoCorrupt
+reg_asis_prevend              NoCorrupt

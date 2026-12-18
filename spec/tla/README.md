@@ -9,8 +9,8 @@ keeps zeros after the log
 full-volume fallback at close); `"pre-zeros"` is the design before it, at
 ef65025, which is now superseded code. `Rebase.tla` models the rebase
 (§10.6) and its incremental form. `Regions.tla` models the draft regions
-layout of `docs/FORMAT-v6-regions.md` (see "What `Regions.tla` models"
-below).
+layout of `docs/FORMAT-v6-regions.md`, a draft in PR #150 (see "What
+`Regions.tla` models" below).
 
 The model's findings and the run results are in
 `docs/journal/2026-12-09-model-checking-the-v6-protocol.md`.
@@ -336,8 +336,8 @@ commit; zeros: a non-zero cell follows it) and the capped open.
 ## What `Regions.tla` models
 
 `Regions.tla` models the regions layout of `docs/FORMAT-v6-regions.md`
-(the draft; "§R" sections are its): the file is divided into fixed
-regions, each a header and record slots, and the writer moves the head
+(the draft, in PR #150; "§R" sections are its): the file is divided
+into fixed regions, each a header and record slots, and the writer moves the head
 from region to region, reuses and punches free regions, and cleans by
 moving items. Its findings and run results are in
 `docs/journal/2026-12-17-model-checking-the-regions-layout.md`.
@@ -427,7 +427,12 @@ its header is synced), `MutNoBlobHdr`, `MutNoMetaReread` (open reads no
 header after the metas), `MutNoStep6` (open skips step 6 only),
 `MutEarlyFree` (a region is freed before the commit that frees it is
 durable). Their traces are in `traces/regions-*.txt`, written by
-`tools/rtrace.py`.
+`tools/rtrace.py`. The counterexamples of `reg_mut_nononce` and
+`reg_mut_hdrafterindex` lie about 35 steps deep, beyond a breadth-first
+search of the whole space, so those two configs name a state constraint
+(`ShapeNoNonce`, `ShapeHdrAfterIndex`) that lets the reader's operations run
+only at the points the scenario needs. A constraint only prunes states, so
+what it finds is a behaviour of `Spec`.
 
 ### Region configs
 
@@ -457,7 +462,8 @@ each result and the run's bounds and size.
   `reg_crash`, `reg_faults`); growth before the header (`reg_crash`);
   a torn change header (`reg_crash`); header synced, `Index` not
   (`reg_crash`, `reg_clean_crash`); a retried change's header torn after a
-  failed `Index` sync (`reg_crash_faults`; the nonce, `reg_mut_nononce`);
+  failed `Index` sync (`reg_crash_faults`; a `seq` issued again,
+  `reg_reissue` and `reg_mut_nononce`);
   a punch in progress, as a failed punch (`reg_clean_faults`,
   `reg_base_punchfail`; a partial punch is not modelled); `Blobs` synced,
   `MoveBlobs` not durable, and `MoveBlobs` durable, victim not punched

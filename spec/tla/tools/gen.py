@@ -186,12 +186,13 @@ RASIS = {
 # Mutations: each removes one guard from the fixed model.
 RMUT = {
     "reg_mut_noseed": ("reg_base_punchfail", dict(MutNoSeed=T)),
-    "reg_mut_nononce": ("reg_reissue", dict(MutNoNonce=T)),
+    "reg_mut_nononce": ("reg_reissue", dict(MutNoNonce=T), "ShapeNoNonce"),
     # The Index before the header matters to a blob read (§R8.3): a cold region's
-    # Blobs at slot 1, freed with a failed punch and reused as a head whose
-    # Index lands at slot 1 under the old header.  That takes 8 records and 4
-    # headers.
-    "reg_mut_hdrafterindex": ("reg_clean", dict(MutHdrAfterIndex=T, PunchFail=T, MaxRec=8, MaxHdr=4)),
+    # Blobs at slot 1, the region closed by a failed Blobs sync, freed with a
+    # failed punch and reused as a head whose Index lands at slot 1 under the
+    # old header.  That takes 9 records and 4 headers, and a state constraint.
+    "reg_mut_hdrafterindex": ("reg_clean", dict(MutHdrAfterIndex=T, PunchFail=T, SyncFail=T,
+                                                MaxRec=9, MaxHdr=4), "ShapeHdrAfterIndex"),
     "reg_mut_noblobhdr": ("reg_base", dict(MutNoBlobHdr=T)),
     "reg_mut_nometareread": ("reg_base", dict(MutNoMetaReread=T)),
     "reg_mut_earlyfree": ("reg_base", dict(MutEarlyFree=T)),
@@ -221,8 +222,16 @@ def rwrite(name, over, spec="Spec", inv=RINV, constraint=None, properties=None):
 for n, o in RCONFIGS.items():
     rwrite(n, o)
 RASIS["reg_asis_refresh_excluded"] = ("reg_faults", dict(FixRefreshProbe=F, Pub="{}"))
-for n, (base, o) in list(RASIS.items()) + list(RMUT.items()):
-    rwrite(n, dict(RCONFIGS[base], **o), inv=RINV_WEAK if n in RWEAK else RINV)
+for n, (base, o, *c) in list(RASIS.items()) + list(RMUT.items()):
+    rwrite(n, dict(RCONFIGS[base], **o), inv=RINV_WEAK if n in RWEAK else RINV,
+           constraint=c[0] if c else None)
+# The fixed model under the two mutations' constraints: each must pass, so
+# the mutation alone gives the counterexample.
+for n, m in (("reg_shape_nononce", "reg_mut_nononce"),
+             ("reg_shape_hdrafterindex", "reg_mut_hdrafterindex")):
+    base, o, c = RMUT[m]
+    o = {k: v for k, v in o.items() if not k.startswith("Mut")}
+    rwrite(n, dict(RCONFIGS[base], **o), constraint=c)
 for n, o in RLIVE.items():
     rwrite(n, o, spec="FairSpec", properties="OpsEnd")
 rwrite("reg_live_nofair", RLIVE["reg_live"], properties="OpsEnd")

@@ -1103,6 +1103,23 @@ FairSpec == Spec /\ WF_vars(WriterInFlight)
 -----------------------------------------------------------------------------
 (* Invariants. *)
 
+(* Search shaping for two mutation configs whose counterexamples lie     *)
+(* about 35 steps deep, too deep for a breadth-first search of the whole  *)
+(* space.  A state constraint only prunes states, so a counterexample      *)
+(* found under it is a behaviour of Spec.  Each lets a reader's open run    *)
+(* only while the writer is idle after its fourth record, and its other     *)
+(* operation only at one later point.                                       *)
+ShapeOps(nOpen, nOther) ==
+    \A r \in Readers :
+        /\ (rd[r].op = "open" /\ rd[r].pc # "idle") => (w.pc = "idle" /\ nextR = nOpen)
+        /\ (rd[r].op \notin {"open", "-"} /\ rd[r].pc # "idle") => nextR = nOther
+(* reg_mut_hdrafterindex: a blob moved to a cold region, the region closed *)
+(* by a failed Blobs sync, freed with a failed punch, and reused as a head *)
+(* (the 10th record write is that head's Index); region 0 stays in use.    *)
+ShapeHdrAfterIndex == ShapeOps(5, 10) /\ 0 \in w.use
+(* reg_mut_nononce: the read after the second writer open's Index.        *)
+ShapeNoNonce == ShapeOps(5, 6)
+
 TypeOK ==
     /\ nreg \in 1..NP /\ dnreg \in 1..NP
     /\ w.pc \in {"idle", "sync", "hdr", "hsync", "idx", "isync", "csync", "bsync", "xsync",
