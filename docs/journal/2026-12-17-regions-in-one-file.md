@@ -27,6 +27,8 @@ is listed here.
   Choice 5 becomes "read every header on every refresh".
 - **Step 1, writer CPU:** no design change. Its acceptance gains
   allocation and `Catalog::clone` counts per commit ("Plan and estimate").
+  The step merged as #151 while this round was written, with such counts
+  ([A v6 commit copied the whole catalog](2026-12-17-commit-catalog-clone.md)).
 - **Steps 2 and 3, `Regions.tla` and the format primitives and reader.**
   Changes in the draft:
   - §R2.1: the default `region_bytes` is 8 MiB; the `AddSource` limit is
@@ -875,7 +877,10 @@ repository uses today; new test names are given where the step adds them.
      main's count to 0, and the bytes allocated per commit at 4 hours
      fall by at least the catalog's size.
 
-   1 week: the measurement is part of the step.
+   1 week: the measurement is part of the step. Merged as #151, which
+   removed `LogWriter::commit`'s copies and measured allocations per
+   commit against the catalog's size with a counting allocator; the copy
+   in `Transaction::new` remains, as that entry records.
 2. **`Regions.tla` and its mutations.** Acceptance: every invariant holds
    on the small configurations; each mutation above gives a counterexample;
    `spec/tla/run.sh` and `expected.txt` updated. 1.5 weeks. Step 3's
