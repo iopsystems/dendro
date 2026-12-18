@@ -62,6 +62,29 @@
 //!   week). That is right only for a recording that drops nothing, which
 //!   is the only kind it is run on.
 //!
+//! Options added in the fourth round, for the parts' frozen entries. Unset,
+//! they change nothing:
+//!
+//! - `REGION_PART_EDITS=1` (with `REGION_INDEX_PARTS`): a part holds named
+//!   segments, the oldest unfrozen live ones by `last_ts`. A segment of a
+//!   part that retention drops or cleaning moves is an edit: the `Index`
+//!   marks its entry dead in the part's bitmap (entries/8 bytes, written
+//!   from a part's first edit on) and states a moved segment's entry
+//!   inline again, 72 bytes, until a later part takes it. Each part's
+//!   `Index` entry gains 4 bytes (its entry count). A part with every
+//!   entry dead is dropped; a part with half or more dead is rewritten:
+//!   its live entries go back inline, and the next `Index` freezes them
+//!   into new parts (appended again). A dropped or rewritten part's bytes
+//!   stop counting at once, where the draft holds them until the next
+//!   region change, a few minutes at most in these runs.
+//! - `REGION_META_PARTS=1` (with `REGION_INDEX_PARTS`): after segment
+//!   entries, while the `Index` exceeds the cap, a source's metadata (the
+//!   recording's map, keys and values, 8 bytes each of framing) moves into
+//!   a part of its own, one source at a time; the `Index` names it in
+//!   36 bytes. The metadata never changes in the model, so such a part
+//!   stays live. With `REGION_INDEX_SOURCES=k`, k sources' metadata can
+//!   move.
+//!
 //! With any option set, the `RESULT` line gains `vec_changes_h` (region
 //! headers written or punched per hour, each a change of the header vector
 //! a reader sees), `vec_change_ticks_h` (ticks per hour with at least one)
@@ -176,6 +199,16 @@ struct Blob {
     bytes: u64,
     last_ts: i64,
     copies: u32,
+    /// `REGION_PART_EDITS`: the part that holds the segment's entry.
+    part: Option<usize>,
+}
+
+/// `REGION_PART_EDITS`: a part of segment entries.
+struct Part {
+    entries: u64,
+    dead: u64,
+    bytes: u64,
+    gone: bool,
 }
 
 struct Model {
@@ -224,6 +257,16 @@ struct Model {
     parts: u64,
     max_carry: u64,
     carry_outside: u64,
+    part_edits: bool,
+    part_list: Vec<Part>,
+    part_edit_count: u64,
+    part_rewrites: u64,
+    part_deaths: u64,
+    max_index: u64,
+    meta_parts: bool,
+    meta_bytes: u64,
+    meta_sources: u64,
+    meta_frozen: u64,
     vec_changes: u64,
     vec_ticks: BTreeMap<i64, u64>,
 }
@@ -275,6 +318,16 @@ impl Model {
             parts: 0,
             max_carry: 0,
             carry_outside: 0,
+            part_edits: false,
+            part_list: vec![],
+            part_edit_count: 0,
+            part_rewrites: 0,
+            part_deaths: 0,
+            max_index: 0,
+            meta_parts: false,
+            meta_bytes: 0,
+            meta_sources: 0,
+            meta_frozen: 0,
             vec_changes: 0,
             vec_ticks: BTreeMap::new(),
         };
@@ -460,7 +513,58 @@ impl Model {
 
     fn index_bytes(&self) -> u64 {
         let regions = if self.regions_section { 4 + 29 * self.regions_used.len() as u64 + 8 } else { 0 };
-        self.index_base + self.index_per_seg * (self.live_segs() - self.frozen_segs) + PART_REF * self.parts + regions
+        let edits: u64 = self
+            .part_list
+            .iter()
+            .filter(|p| !p.gone)
+            .map(|p| 4 + if p.dead > 0 { p.entries.div_ceil(8) } else { 0 })
+            .sum();
+        // A source's metadata in a part leaves the Index; its part's entry
+        // (a ref and the source id) comes in.
+        self.index_base - self.meta_frozen * self.meta_bytes
+            + self.meta_frozen * (PART_REF + 4)
+            + self.index_per_seg * (self.live_segs() - self.frozen_segs)
+            + PART_REF * self.parts
+            + regions
+            + edits
+    }
+
+    /// `REGION_PART_EDITS`: a segment of a part is dropped or moved.
+    fn part_edit(&mut self, si: usize, k: usize) {
+        let Some(p) = self.blobs[si][k].part.take() else { return };
+        self.frozen_segs -= 1;
+        if self.measuring {
+            self.part_edit_count += 1;
+        }
+        let part = &mut self.part_list[p];
+        part.dead += 1;
+        if part.dead * 2 < part.entries {
+            return;
+        }
+        // Dropped (every entry dead) or rewritten (half dead): its live
+        // entries go back inline, for the next Index to freeze again.
+        part.gone = true;
+        let (bytes, all) = (part.bytes, part.dead == part.entries);
+        self.parts -= 1;
+        self.live_total -= bytes;
+        self.in_use -= bytes;
+        if self.measuring {
+            if all {
+                self.part_deaths += 1;
+            } else {
+                self.part_rewrites += 1;
+            }
+        }
+        if !all {
+            for q in self.blobs.iter_mut() {
+                for b in q.iter_mut() {
+                    if b.part == Some(p) {
+                        b.part = None;
+                        self.frozen_segs -= 1;
+                    }
+                }
+            }
+        }
     }
 
     /// `REGION_INDEX_PARTS`: freeze the oldest entries while the `Index`
@@ -468,8 +572,33 @@ impl Model {
     fn freeze_parts(&mut self) {
         while self.index_cap > 0 && self.index_bytes() > self.index_cap && self.live_segs() - self.frozen_segs >= PART_SEGS {
             let bytes = record(8, PART_SEGS * self.index_per_seg);
+            if self.part_edits {
+                let mut cand: Vec<(i64, usize, usize)> = vec![];
+                for (si, q) in self.blobs.iter().enumerate() {
+                    for (k, b) in q.iter().enumerate() {
+                        if b.part.is_none() {
+                            cand.push((b.last_ts, si, k));
+                        }
+                    }
+                }
+                cand.sort();
+                let p = self.part_list.len();
+                self.part_list.push(Part { entries: PART_SEGS, dead: 0, bytes, gone: false });
+                for &(_, si, k) in &cand[..PART_SEGS as usize] {
+                    self.blobs[si][k].part = Some(p);
+                }
+            }
             self.frozen_segs += PART_SEGS;
             self.parts += 1;
+            self.in_use += bytes;
+            self.live_total += bytes;
+            if self.measuring {
+                *self.appended.entry("index").or_default() += bytes;
+            }
+        }
+        while self.meta_parts && self.index_cap > 0 && self.index_bytes() > self.index_cap && self.meta_frozen < self.meta_sources {
+            let bytes = record(8, self.meta_bytes);
+            self.meta_frozen += 1;
             self.in_use += bytes;
             self.live_total += bytes;
             if self.measuring {
@@ -481,6 +610,9 @@ impl Model {
     fn write_index(&mut self) {
         self.freeze_parts();
         let bytes = self.index_bytes();
+        if self.measuring {
+            self.max_index = self.max_index.max(bytes);
+        }
         let h = self.hot;
         if self.index_change && self.segs[h].written > HEADER && self.segs[h].written + bytes > self.s {
             self.close_seg(h);
@@ -635,6 +767,7 @@ impl Model {
             }
             let id = self.commit(Kind::CopyBlobs, record(meta, body), (j - i) as u32);
             for &(_, si, k) in &moved[i..j] {
+                self.part_edit(si, k);
                 let bl = &mut self.blobs[si][k];
                 let old = bl.rec;
                 bl.rec = id;
@@ -683,6 +816,7 @@ fn main() {
     // The workload's shape, as replay_carry derives it.
     let db0 = Archive::open(std::path::Path::new(&src)).unwrap();
     let md = db0.source_metadata(1).unwrap();
+    let md_bytes: u64 = md.iter().map(|(k, v)| 8 + k.len() as u64 + v.len() as u64).sum::<u64>() + 4;
     let streams = db0.all_streams(1).unwrap();
     let (mut lo, mut hi) = (i64::MAX, i64::MIN);
     let mut raw = vec![];
@@ -743,6 +877,10 @@ fn main() {
     m.overflow_exit = index_log > 0;
     m.index_change = env("REGION_INDEX_CHANGE").is_some_and(|v| v == "1");
     m.index_cap = env("REGION_INDEX_PARTS").map_or(0, |v| v.parse::<u64>().unwrap() * 1024);
+    m.part_edits = env("REGION_PART_EDITS").is_some_and(|v| v == "1");
+    m.meta_parts = env("REGION_META_PARTS").is_some_and(|v| v == "1");
+    m.meta_sources = sources;
+    m.meta_bytes = md_bytes;
     let (mut last_index_app, mut last_total_app) = (0u64, 0u64);
     // Create: header and the first Index.
     m.append(Kind::Index, 4096, 0);
@@ -794,7 +932,7 @@ fn main() {
             let body: u64 = due.iter().map(|&i| info[i].seg).sum();
             let id = m.commit(Kind::Seal, record(meta, body), due.len() as u32);
             for &i in &due {
-                m.blobs[i].push_back(Blob { rec: id, bytes: info[i].seg, last_ts: last_row_ts[i], copies: 0 });
+                m.blobs[i].push_back(Blob { rec: id, bytes: info[i].seg, last_ts: last_row_ts[i], copies: 0, part: None });
                 if m.measuring {
                     m.blob_bytes_born += info[i].seg;
                 }
@@ -815,6 +953,7 @@ fn main() {
                         continue;
                     }
                     while m.blobs[i].front().is_some_and(|b| b.last_ts < cut) {
+                        m.part_edit(i, 0);
                         let b = m.blobs[i].pop_front().unwrap();
                         m.drop_piece(b.rec);
                         dropped += 1;
@@ -873,7 +1012,14 @@ fn main() {
             m.max_carry,
             m.carry_outside as f64 / hours,
             m.vec_ticks.values().filter(|&&n| n >= 4).count() as f64 / hours,
-        )
+        ) + &if m.part_edits || m.meta_parts {
+            format!(
+                " part_edits {} part_rewrites {} part_deaths {} parts_end {} max_index {} meta_bytes {} meta_parts {}",
+                m.part_edit_count, m.part_rewrites, m.part_deaths, m.parts, m.max_index, m.meta_bytes, m.meta_frozen
+            )
+        } else {
+            String::new()
+        }
     } else {
         String::new()
     };
