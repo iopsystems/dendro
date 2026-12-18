@@ -18,7 +18,7 @@ use crate::archive::v6::codec::FileId;
 use crate::archive::v6::index::encode_index_in;
 use crate::archive::v6::ops::{decode_commit, encode_commit, Op};
 use crate::archive::v6::record::{
-    encode, encode_closed, encode_seeded, HeaderMeta, Kind, FORMAT_VERSION, HEADER_OFFSET, MAGIC,
+    encode, encode_closed, encode_seeded, HeaderMeta, Kind, FORMAT_VERSION, MAGIC,
 };
 
 /// A region in use, as the test writer tracks it.
@@ -254,12 +254,6 @@ impl RegionWriter {
         self.record(Kind::Index, &meta, &[])
     }
 
-    /// The bytes a commit of `ops` takes.
-    pub(crate) fn commit_len(ops: &[Op<Vec<u8>>]) -> u64 {
-        let (meta, body) = encode_commit(ops);
-        encode(Kind::Commit as u8, 0, 0, &meta, &body).len() as u64
-    }
-
     /// Write a commit of `ops` without its marker, changing region first
     /// when it does not fit (§R6.2); returns its file offset.
     pub(crate) fn commit_bare(&mut self, ops: &[Op<Vec<u8>>]) -> u64 {
@@ -411,11 +405,6 @@ impl RegionWriter {
         let start = self.region_start(p) as usize;
         let end = start + self.region_bytes as usize;
         self.bytes[start..end].fill(0);
-    }
-
-    /// The file's header record's offset.
-    pub(crate) fn header_offset() -> u64 {
-        HEADER_OFFSET
     }
 }
 

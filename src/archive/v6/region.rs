@@ -35,8 +35,6 @@ pub(crate) const HEADER_BLOCK: u64 = 4096;
 pub(crate) const REGION_UNIT: u64 = 1 << 20;
 pub(crate) const MIN_REGION_BYTES: u64 = 4 << 20;
 pub(crate) const MAX_REGION_BYTES: u64 = 1 << 30;
-/// The default `region_bytes` (§R2.1, choice 2).
-pub(crate) const DEFAULT_REGION_BYTES: u64 = 16 << 20;
 /// The largest `seq` this build reads: a log address holds it in 32 bits.
 /// At one region change per 4 MiB this is 16 PiB of writes.
 pub(crate) const MAX_SEQ: u64 = u32::MAX as u64;
@@ -173,11 +171,6 @@ impl RegionHeader {
         assert!(out.len() as u64 <= HEADER_BLOCK);
         out.resize(HEADER_BLOCK as usize, 0);
         out
-    }
-
-    /// The seed of the region's records.
-    pub(crate) fn seed(&self) -> u32 {
-        seed_crc(self.seq, self.nonce)
     }
 }
 

@@ -1812,6 +1812,47 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
     run.map_err(|a| attempt_error(what, a))
 }
 
+/// The records of a head region's log, read forward from its first
+/// `Index` at `index_at` as [`region_log`] reads them, without building a
+/// catalog: for `verify`, over a region that is not the base, whose
+/// indexes may name items in regions freed since. Every `Commit` must
+/// decode; an `Index` is framed and not decoded. Returns where the log
+/// ends and the lost markers the read stepped over.
+pub(crate) fn region_records<R: ReadAt + ?Sized>(
+    r: &R,
+    what: &str,
+    file_uuid: FileId,
+    index_at: u64,
+    limit: u64,
+    file_len: u64,
+    counts: &mut Counts,
+) -> Result<(u64, Vec<u64>)> {
+    let mut s = region_search(r, what, file_uuid, limit, file_len, counts);
+    let run = (|| -> std::result::Result<(u64, Vec<u64>), Attempt> {
+        let Some(first) = s.frame(index_at)?.filter(|i| i.kind == Kind::Index as u8) else {
+            return Err(Attempt::Failed(corrupt(
+                what,
+                format!("the Index at log address {index_at:#x} does not check"),
+            )));
+        };
+        let mut prev = first;
+        let mut lost = Vec::new();
+        while let Some(next) = s.step(prev)? {
+            if next.offset != prev.end {
+                lost.push(prev.end);
+            }
+            if next.kind == Kind::Commit as u8 {
+                if let Some(f) = s.framed(next.offset)? {
+                    decode_or_fail(what, &f)?;
+                }
+            }
+            prev = next;
+        }
+        Ok((prev.end, lost))
+    })();
+    run.map_err(|a| attempt_error(what, a))
+}
+
 /// Whether any 8-aligned record from `from` up to `limit` checks under its
 /// region (FORMAT-v6-regions §R5 step 3): the search of a head region
 /// whose first `Index` does not check. `r` reads at log addresses.

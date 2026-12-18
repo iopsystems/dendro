@@ -14,8 +14,6 @@ use crate::error::{Error, Result};
 pub(crate) struct Regions {
     /// The regions by `seq`, as the vector read them.
     pub(crate) space: Arc<Space>,
-    /// The header vector the open read, before and after its attempt.
-    pub(crate) vector: Vector,
     /// The base: the head region whose log the catalog is built from.
     pub(crate) base: RegionHeader,
     /// The newest head region when its `Index` did not check: a region
@@ -232,7 +230,6 @@ fn attempt<R: ReadAt + ?Sized>(
     debug_assert_eq!(seq_of(opened.end), base.seq);
     opened.regions = Some(Regions {
         space: Arc::clone(&space),
-        vector: v.clone(),
         base,
         in_progress,
     });

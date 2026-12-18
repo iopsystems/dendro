@@ -38,7 +38,7 @@ for t in "${targets[@]}"; do
             extra=(--features sim)
             ;;
         *)
-            seeds=(seeds/files ../tests/fixtures)
+            seeds=(seeds/files seeds/regions ../tests/fixtures)
             max_len=16384
             ;;
     esac

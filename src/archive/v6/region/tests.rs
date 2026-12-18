@@ -90,3 +90,282 @@ fn a_file_with_no_head_region_is_corrupt() {
     let e = Archive::open_bytes(f.bytes().to_vec()).unwrap_err();
     assert!(matches!(e, Error::Corrupt { .. }), "{e:?}");
 }
+
+// --- The compact region images the fuzz targets take (fuzz/src/lib.rs,
+// `region_pieces`): the tag, a byte for the region count, the file's first
+// 256 bytes, then per region its first 256 bytes and its log from 4,096
+// on, in parts of equal length. ---
+
+const PIECE: usize = 256;
+
+fn used_log(image: &[u8], p: usize) -> usize {
+    let start = FIRST_REGION as usize + p * S as usize + HEADER_BLOCK as usize;
+    let end = (FIRST_REGION as usize + (p + 1) * S as usize).min(image.len());
+    let log = &image[start.min(end)..end];
+    log.iter()
+        .rposition(|&b| b != 0)
+        .map_or(0, |i| (i + 1).next_multiple_of(8))
+}
+
+/// The compact form of a region image of 1 to 4 regions.
+fn compact(image: &[u8]) -> Vec<u8> {
+    let n = (image.len() - FIRST_REGION as usize) / S as usize;
+    assert!((1..=4).contains(&n));
+    let log = (0..n).map(|p| used_log(image, p)).max().unwrap();
+    let mut out = b"RGNS".to_vec();
+    out.push((n - 1) as u8);
+    out.extend_from_slice(&image[..PIECE]);
+    for p in 0..n {
+        let start = FIRST_REGION as usize + p * S as usize;
+        out.extend_from_slice(&image[start..start + PIECE]);
+        let log_at = start + HEADER_BLOCK as usize;
+        out.extend_from_slice(&image[log_at..log_at + log]);
+    }
+    out
+}
+
+/// The image a compact form stands for, as `fuzz/src/lib.rs` expands it.
+fn expand(data: &[u8]) -> Vec<u8> {
+    let rest = data.strip_prefix(b"RGNS").unwrap();
+    let n = usize::from(rest[0] % 4) + 1;
+    let rest = &rest[1..];
+    let mut out = vec![0u8; FIRST_REGION as usize + n * S as usize];
+    out[..PIECE].copy_from_slice(&rest[..PIECE]);
+    let rest = &rest[PIECE..];
+    let part = rest.len() / n;
+    for p in 0..n {
+        let bytes = &rest[p * part..(p + 1) * part];
+        let start = FIRST_REGION as usize + p * S as usize;
+        let (h, log) = bytes.split_at(bytes.len().min(PIECE));
+        out[start..start + h.len()].copy_from_slice(h);
+        let at = start + HEADER_BLOCK as usize;
+        out[at..at + log.len()].copy_from_slice(log);
+    }
+    out
+}
+
+/// Region files for the fuzz targets' seeds, each small enough in compact
+/// form for their 16 KiB input limit.
+fn fuzz_seeds() -> Vec<(&'static str, RegionFixture)> {
+    let mut out = Vec::new();
+    let mut f = with_rows(5);
+    f.close();
+    out.push(("one-region-closed", f));
+    let mut f = with_rows(3);
+    f.change_region();
+    f.wal_row(1, 1, 4, b"four");
+    f.index();
+    f.wal_row(1, 1, 5, b"five");
+    out.push(("two-regions", f));
+    let mut f = with_rows(2);
+    f.segment(1, 1, 1, 4, 1, 4, b"segment");
+    f.begin_change(false);
+    out.push(("change-in-progress", f));
+    let mut f = with_rows(2);
+    f.wal_row_unsynced(1, 1, 3, b"three");
+    let m = f.marker();
+    f.wal_row(1, 1, 4, b"four");
+    f.bytes_mut()[m as usize + 50] ^= 1;
+    f.cold_region(&[b"cold blob"]);
+    out.push(("lost-marker-and-cold", f));
+    let mut f = with_rows(2);
+    f.wal_row_failed(1, 1, 3, b"three");
+    f.change_region();
+    f.wal_row(1, 1, 4, b"four");
+    f.retire_rows(1, 1, 2);
+    f.change_region();
+    out.push(("failed-commit-and-changes", f));
+    out
+}
+
+#[test]
+fn a_compact_region_image_reads_as_the_file() {
+    for (name, f) in fuzz_seeds() {
+        let c = compact(f.bytes());
+        assert!(c.len() <= 16384, "{name}: {} bytes", c.len());
+        let full = Archive::open_bytes(f.bytes().to_vec()).unwrap();
+        let back = Archive::open_bytes(expand(&c)).unwrap();
+        assert_eq!(rows(&full), rows(&back), "{name}");
+        assert_eq!(
+            full.read_sources().unwrap(),
+            back.read_sources().unwrap(),
+            "{name}"
+        );
+    }
+}
+
+/// Write the compact seeds to `fuzz/seeds/regions/`. Run by hand after a
+/// change to the region layout:
+/// `cargo test --lib write_region_fuzz_seeds -- --ignored`.
+#[test]
+#[ignore]
+fn write_region_fuzz_seeds() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/regions");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, f) in fuzz_seeds() {
+        std::fs::write(dir.join(format!("{name}.bin")), compact(f.bytes())).unwrap();
+    }
+}
+
+/// A header with bit 0 set and a `region_bytes` the format does not allow
+/// is damaged.
+#[test]
+fn a_region_size_out_of_range_is_corrupt() {
+    use crate::archive::v6::record::{encode, HeaderMeta, Kind, MAGIC};
+    for bad in [0, S - 1, S + 1, 3 << 20, 2 << 30] {
+        let header = HeaderMeta {
+            format_version: 6,
+            file_uuid: [3; 16],
+            rebased_from: None,
+            lineage_uuid: [3; 16],
+            generation: 0,
+            created_wall_ns: 0,
+            created_by: String::new(),
+            region_bytes: Some(bad),
+        };
+        let mut b = MAGIC.to_vec();
+        b.extend(encode(Kind::Header as u8, 0, 0, &header.encode(), &[]));
+        b.resize(FIRST_REGION as usize + S as usize, 0);
+        let e = Archive::open_bytes(b).unwrap_err();
+        assert!(matches!(e, Error::Corrupt { .. }), "{bad}: {e:?}");
+    }
+}
+
+/// Bit 0 set and no `region_bytes` after `created_by`: damage, not a
+/// feature this build lacks.
+#[test]
+fn bit_0_without_region_bytes_is_corrupt() {
+    use crate::archive::v6::record::{encode, HeaderMeta, Kind, MAGIC};
+    let header = HeaderMeta {
+        format_version: 6,
+        file_uuid: [3; 16],
+        rebased_from: None,
+        lineage_uuid: [3; 16],
+        generation: 0,
+        created_wall_ns: 0,
+        created_by: String::new(),
+        region_bytes: None,
+    };
+    let mut meta = header.encode();
+    meta[2] = 1;
+    let mut b = MAGIC.to_vec();
+    b.extend(encode(Kind::Header as u8, 0, 0, &meta, &[]));
+    let e = Archive::open_bytes(b).unwrap_err();
+    assert!(matches!(e, Error::Corrupt { .. }), "{e:?}");
+}
+
+/// A record written under one region's seed does not check under
+/// another's (§R2.3): two `seq`s, or one `seq` with two nonces.
+#[test]
+fn a_record_checks_only_under_its_own_seed() {
+    use crate::archive::v6::record::{encode_seeded, read_framed};
+    struct Seeded<'a>(&'a [u8], u32);
+    impl ReadAt for Seeded<'_> {
+        fn len_now(&self) -> std::io::Result<u64> {
+            Ok(self.0.len() as u64)
+        }
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+            self.0.read_exact_at(buf, offset)
+        }
+        fn crc_seed(&self, _: u64) -> Option<u32> {
+            Some(self.1)
+        }
+    }
+    let rec = encode_seeded(Some(seed_crc(5, 77)), 2, 9, 0, b"meta", b"body");
+    let len = rec.len() as u64;
+    assert!(read_framed(&Seeded(&rec, seed_crc(5, 77)), 0, len).unwrap().is_some());
+    for (seq, nonce) in [(6, 77), (5, 78), (1 << 31, 77)] {
+        assert!(
+            read_framed(&Seeded(&rec, seed_crc(seq, nonce)), 0, len)
+                .unwrap()
+                .is_none(),
+            "{seq} {nonce}"
+        );
+    }
+    // Unseeded, as a linear file's reader reads it.
+    assert!(read_framed(&rec[..], 0, len).unwrap().is_none());
+}
+
+// --- The synced view (§R2.5). ---
+
+fn synced(path: &std::path::Path) -> Vec<i64> {
+    let db = Archive::open(path).unwrap();
+    db.read_synced(|a| a.live_wal(1, "s"))
+        .unwrap()
+        .into_iter()
+        .map(|r| r.ts)
+        .collect()
+}
+
+fn write(dir: &tempfile::TempDir, f: &RegionFixture) -> std::path::PathBuf {
+    let path = dir.path().join("a.dendro");
+    std::fs::write(&path, f.bytes()).unwrap();
+    path
+}
+
+/// A commit with operations is synced once the record after it checks
+/// under its region and is numbered one more.
+#[test]
+fn a_commit_is_synced_once_its_marker_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = with_rows(2);
+    f.wal_row_unsynced(1, 1, 3, b"3");
+    assert_eq!(synced(&write(&dir, &f)), vec![1, 2]);
+    f.marker();
+    assert_eq!(synced(&write(&dir, &f)), vec![1, 2, 3]);
+}
+
+/// Bytes after the commit that are not its region's next record do not
+/// make it synced: an earlier use's, or anything but zeros.
+#[test]
+fn bytes_after_a_commit_that_do_not_check_leave_it_unsynced() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = with_rows(2);
+    let at = f.wal_row_unsynced(1, 1, 3, b"3");
+    let end = f.log_end();
+    f.bytes_mut()[end as usize..end as usize + 64].fill(0x5a);
+    let _ = at;
+    assert_eq!(synced(&write(&dir, &f)), vec![1, 2]);
+}
+
+/// A commit with no marker after it, at the end of a region the writer
+/// left with `prev_end` after it, is synced: the next head region names
+/// it as part of the log.
+#[test]
+fn a_commit_before_the_prev_end_of_a_left_region_is_synced() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = with_rows(2);
+    f.wal_row_unsynced(1, 1, 3, b"3");
+    // A change in progress: the base is read to its `prev_end`.
+    f.begin_change(false);
+    assert_eq!(synced(&write(&dir, &f)), vec![1, 2, 3]);
+    // A reader that opened before the change, and refreshes after it.
+    let mut g = with_rows(2);
+    g.wal_row_unsynced(1, 1, 3, b"3");
+    let path = write(&dir, &g);
+    let db = Archive::open(&path).unwrap();
+    let ts = |db: &Archive| -> Vec<i64> {
+        db.read_synced(|a| a.live_wal(1, "s"))
+            .unwrap()
+            .into_iter()
+            .map(|r| r.ts)
+            .collect()
+    };
+    assert_eq!(ts(&db), vec![1, 2]);
+    g.change_region();
+    std::fs::write(&path, g.bytes()).unwrap();
+    assert_eq!(ts(&db), vec![1, 2, 3]);
+}
+
+/// A commit whose sync failed, which the writer left the region before,
+/// is in no synced view.
+#[test]
+fn a_failed_commit_the_writer_left_is_not_synced() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = with_rows(2);
+    f.wal_row_failed(1, 1, 3, b"3");
+    assert_eq!(synced(&write(&dir, &f)), vec![1, 2]);
+    f.change_region();
+    f.wal_row(1, 1, 4, b"4");
+    assert_eq!(synced(&write(&dir, &f)), vec![1, 2, 4]);
+}

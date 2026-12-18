@@ -259,6 +259,11 @@ pub(super) fn verify(db: &Archive, depth: Depth) -> Result<Report> {
 fn verify_view(db: &Archive, depth: Depth) -> Result<Report> {
     db.refresh()?;
     let state = db.state.borrow();
+    if let super::State::Reader { io, view } = &*state {
+        if view.regions.is_some() {
+            return regions::verify_view(db, io, view, &state, depth);
+        }
+    }
     // Read only the bytes of the handle's view. A writer in another handle
     // can append after the refresh above (or after a `read_snapshot`'s), and
     // an open of the whole file would then build a newer catalog than the
@@ -340,6 +345,11 @@ fn verify_view(db: &Archive, depth: Depth) -> Result<Report> {
     if depth == Depth::Full {
         scan_records(bytes, end, &mut problems);
     }
+    Ok(report(catalog, problems))
+}
+
+/// The report of a catalog with `problems`.
+fn report(catalog: &Catalog, problems: Vec<Problem>) -> Report {
     let streams = catalog
         .sources
         .values()
@@ -358,11 +368,55 @@ fn verify_view(db: &Archive, depth: Depth) -> Result<Report> {
         .flat_map(|s| s.streams.values())
         .map(|st| st.live.len())
         .sum();
-    Ok(Report {
+    Report {
         sources: catalog.sources.len(),
         streams,
         segments,
         wal_rows,
         problems,
-    })
+    }
 }
+
+/// The blobs and caller rows a read can return, each read through `bytes`
+/// and checked against its CRC.
+fn read_problems<R: ReadAt + ?Sized>(
+    db: &Archive,
+    bytes: &R,
+    last: Option<super::LastRecord>,
+    catalog: &Catalog,
+    problems: &mut Vec<Problem>,
+) -> Result<()> {
+    for (what, r) in live_blobs(catalog) {
+        match read_ref(bytes, r) {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => problems.push(Problem::Corrupt(format!(
+                "{what} at offset {} does not match its CRC",
+                r.offset
+            ))),
+            Err(e) => return Err(super::read_failed(&db.what, e)),
+        }
+    }
+    for (id, s) in &catalog.sources {
+        for (name, n) in &s.caller {
+            for run in &n.runs {
+                match run_rows(bytes, last, &db.what, run) {
+                    Ok(rows) => {
+                        for (ts, r) in rows {
+                            if run.reads(ts) && !matches!(read_ref(bytes, r), Ok(Ok(_))) {
+                                problems.push(Problem::Corrupt(format!(
+                                    "source {id}, caller row {name} at {ts} does not match \
+                                     its CRC"
+                                )));
+                            }
+                        }
+                    }
+                    Err(e @ Error::Evicted { .. }) => return Err(e),
+                    Err(e) => problems.push(Problem::Corrupt(e.to_string())),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+mod regions;

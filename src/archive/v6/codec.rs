@@ -66,7 +66,6 @@ pub(crate) trait Put {
     fn put_fileid(&mut self, v: &FileId);
     fn put_map(&mut self, v: &BTreeMap<String, String>);
     fn put_blob(&mut self, v: Blob);
-    fn put_ref(&mut self, v: Ref);
     fn put_bool(&mut self, v: bool);
 }
 
@@ -111,11 +110,6 @@ impl Put for Vec<u8> {
         }
     }
     fn put_blob(&mut self, v: Blob) {
-        self.put_u64(v.offset);
-        self.put_u32(v.len);
-        self.put_u32(v.crc);
-    }
-    fn put_ref(&mut self, v: Ref) {
         self.put_u64(v.offset);
         self.put_u32(v.len);
         self.put_u32(v.crc);
