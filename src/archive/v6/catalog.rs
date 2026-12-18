@@ -1257,10 +1257,12 @@ mod tests {
             wal(1, &[(7, 10)]),
             // Raises stream 1's floor to 2, retiring rows 1 and 2.
             segment(1, 2, 1, 2),
+            // Indexes segment 1 of the catalog before, then drops it, so
+            // the index's undo must run after the drop's.
             Op::SegmentIndex {
                 source_id: 1,
                 stream_id: 1,
-                seq: 2,
+                seq: 1,
                 index: Some(blob(3)),
             },
             Op::DropSegments {
