@@ -619,7 +619,10 @@ impl Space {
     pub(crate) fn on_commit(&mut self, added: Added, before: PinsBefore, after: &Catalog) {
         let start = self.gone.whole();
         self.add(added);
-        let PinsBefore { touched, pins: mut old } = before;
+        let PinsBefore {
+            touched,
+            pins: mut old,
+        } = before;
         let mut new = Vec::new();
         for t in &touched {
             touched_pins(after, t, &mut new);

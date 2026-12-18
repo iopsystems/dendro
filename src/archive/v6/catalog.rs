@@ -265,11 +265,46 @@ impl Log {
 #[must_use = "a commit that is not kept must be reverted"]
 pub(crate) struct Applied(Vec<Undo>);
 
+#[cfg(test)]
+impl Undo {
+    /// How many kinds of [`Undo`] there are.
+    const KINDS: usize = 23;
+
+    /// This step's kind, `0..KINDS`. Exhaustive, so a new kind is counted.
+    fn kind(&self) -> usize {
+        match self {
+            Undo::NextSourceId(..) => 0,
+            Undo::AddedSource(..) => 1,
+            Undo::DefinedStream(..) => 2,
+            Undo::LiveInserted(..) => 3,
+            Undo::LiveRemoved(..) => 4,
+            Undo::StreamState(..) => 5,
+            Undo::SegmentInserted(..) => 6,
+            Undo::SegmentRemoved(..) => 7,
+            Undo::SegmentIndex(..) => 8,
+            Undo::CallerRun(..) => 9,
+            Undo::Caller(..) => 10,
+            Undo::ClockOffsetInserted(..) => 11,
+            Undo::ClockOffsetsRemoved(..) => 12,
+            Undo::Bound(..) => 13,
+            Undo::MetadataKeys(..) => 14,
+            Undo::Labels(..) => 15,
+            Undo::Metadata(..) => 16,
+            Undo::Origin(..) => 17,
+            Undo::HeartbeatInterval(..) => 18,
+            Undo::Heartbeat(..) => 19,
+            Undo::Complete(..) => 20,
+            Undo::PushedDocument => 21,
+            Undo::SkippedUnknown(..) => 22,
+        }
+    }
+}
+
+#[cfg(test)]
 impl Applied {
-    /// The undo steps' kinds, for a test that every kind is exercised.
-    #[cfg(test)]
-    fn kinds(&self) -> BTreeSet<std::mem::Discriminant<Undo>> {
-        self.0.iter().map(std::mem::discriminant).collect()
+    /// The kinds of the steps, for a test that every kind is exercised.
+    fn kinds(&self) -> BTreeSet<usize> {
+        self.0.iter().map(Undo::kind).collect()
     }
 }
 
@@ -1071,5 +1106,508 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, Error::DuplicateSource { .. }), "{err}");
+    }
+
+    // The writer's rollback (`try_commit`): every error `apply` returns,
+    // after a prefix of operations in the same commit that makes every
+    // kind of change, leaves the catalog equal to the catalog before the
+    // commit, as applying to a clone and dropping it did, with the error
+    // `apply_commit` gives.
+
+    fn add_source(source_id: u32, uuid: &str) -> Op<Blob> {
+        Op::AddSource(AddSource {
+            source_id,
+            uuid: uuid.into(),
+            origin: None,
+            labels: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+            clock_anchor_wall_ns: 0,
+            complete: false,
+            heartbeat: None,
+            heartbeat_interval_ns: None,
+        })
+    }
+
+    fn define(stream_id: u32, name: &str) -> Op<Blob> {
+        Op::DefineStream {
+            source_id: 1,
+            stream_id,
+            name: name.into(),
+        }
+    }
+
+    fn wal(source_id: u32, rows: &[(u32, i64)]) -> Op<Blob> {
+        Op::WalRows {
+            source_id,
+            rows: rows
+                .iter()
+                .map(|&(stream_id, ts)| WalRowOp {
+                    stream_id,
+                    ts,
+                    wall_offset: 0,
+                    row: blob(0),
+                })
+                .collect(),
+        }
+    }
+
+    fn carry(stream_id: u32, through_ts: i64, ts: &[i64]) -> Op<Blob> {
+        Op::CarryRows {
+            source_id: 1,
+            stream_id,
+            through_ts,
+            rows: ts
+                .iter()
+                .map(|&ts| CarryRowOp {
+                    ts,
+                    wall_offset: 0,
+                    row: blob(0),
+                })
+                .collect(),
+        }
+    }
+
+    fn segment(stream_id: u32, seq: u64, first_ts: i64, last_ts: i64) -> Op<Blob> {
+        Op::Segment(SegmentOp {
+            source_id: 1,
+            stream_id,
+            seq,
+            rows: 1,
+            first_ts,
+            last_ts,
+            dropped_leading: 0,
+            data: blob(0),
+            index: None,
+        })
+    }
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|&(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// Source 1 with streams 1 to 6: 1 has segment 1 below live rows 1 to 5,
+    /// 2, 4 and 6 have live rows 1 to 5, 5 has a carry through 50; and
+    /// caller rows, clock offsets, a bound, metadata, labels, a document.
+    fn rich() -> Catalog {
+        let mut c = Catalog::new([0; 16]);
+        let mut ops = vec![add_source(1, "u")];
+        for (id, name) in ["s", "t", "u", "v", "w", "x"].iter().enumerate() {
+            ops.push(define(id as u32 + 1, name));
+        }
+        ops.push(segment(1, 1, -10, -5));
+        ops.extend([
+            Op::CallerRows {
+                source_id: 1,
+                name: "c".into(),
+                rows: vec![(1, blob(0))],
+            },
+            Op::CallerRows {
+                source_id: 1,
+                name: "e".into(),
+                rows: vec![(1, blob(0)), (9, blob(0))],
+            },
+            Op::ClockOffset {
+                source_id: 1,
+                ts: 1,
+                offset_ns: 7,
+            },
+            Op::Bound {
+                source_id: 1,
+                kind: BOUND_STREAM,
+                name: "s".into(),
+                ts: 1,
+            },
+            Op::PatchMetadata {
+                source_id: 1,
+                set: map(&[("a", "1"), ("b", "2")]),
+                remove: vec![],
+            },
+            Op::SetLabels {
+                source_id: 1,
+                labels: map(&[("host", "h")]),
+            },
+            Op::PutDocument(crate::archive::v6::ops::PutDocument {
+                uuid: "d".into(),
+                kind: "k".into(),
+                name: "n".into(),
+                content: None,
+                created_wall_ns: 0,
+                supersedes: None,
+            }),
+        ]);
+        c.apply_commit(100, 140, &ops).unwrap();
+        let rows: Vec<(u32, i64)> = [1, 2, 4, 6]
+            .iter()
+            .flat_map(|&st| (1..=5).map(move |ts| (st, ts)))
+            .collect();
+        c.apply_commit(200, 240, &[wal(1, &rows)]).unwrap();
+        c.apply_commit(300, 340, &[carry(5, 50, &[])]).unwrap();
+        c
+    }
+
+    /// One successful operation of each kind, as a commit at 900 on
+    /// [`rich`], making every kind of [`Undo`].
+    fn prefix() -> Vec<Op<Blob>> {
+        vec![
+            add_source(2, "u2"),
+            define(7, "y"),
+            wal(1, &[(7, 10)]),
+            // Raises stream 1's floor to 2, retiring rows 1 and 2.
+            segment(1, 2, 1, 2),
+            Op::SegmentIndex {
+                source_id: 1,
+                stream_id: 1,
+                seq: 2,
+                index: Some(blob(3)),
+            },
+            Op::DropSegments {
+                source_id: 1,
+                segments: vec![(1, 1)],
+            },
+            // Retires rows 1 and 2 of stream 2, and restates row 1.
+            carry(2, 2, &[1]),
+            // Empties stream 4.
+            Op::ResetStream {
+                source_id: 1,
+                stream_id: 4,
+                floor: Some(3),
+            },
+            Op::RetireRows {
+                source_id: 1,
+                stream_id: 1,
+                through_ts: 3,
+            },
+            Op::CallerRows {
+                source_id: 1,
+                name: "c".into(),
+                rows: vec![(5, blob(0))],
+            },
+            Op::CallerRows {
+                source_id: 1,
+                name: "d".into(),
+                rows: vec![(5, blob(0))],
+            },
+            Op::DropCallerRows {
+                source_id: 1,
+                name: "e".into(),
+                below_ts: 5,
+            },
+            Op::ClockOffset {
+                source_id: 1,
+                ts: 2,
+                offset_ns: 8,
+            },
+            Op::DropClockOffsets {
+                source_id: 1,
+                below_ts: 2,
+            },
+            Op::Bound {
+                source_id: 1,
+                kind: BOUND_STREAM,
+                name: "s".into(),
+                ts: 4,
+            },
+            Op::Bound {
+                source_id: 1,
+                kind: BOUND_CALLER_ROWS,
+                name: "c".into(),
+                ts: 4,
+            },
+            Op::PatchMetadata {
+                source_id: 1,
+                set: map(&[("a", "9"), ("z", "26")]),
+                remove: vec!["b".into(), "absent".into()],
+            },
+            Op::SetLabels {
+                source_id: 1,
+                labels: map(&[("host", "i")]),
+            },
+            Op::SetIdentity {
+                source_id: 1,
+                labels: map(&[("host", "j")]),
+                metadata: map(&[("m", "1")]),
+            },
+            Op::SetOrigin {
+                source_id: 1,
+                origin: "o".into(),
+            },
+            Op::SetHeartbeatInterval {
+                source_id: 1,
+                interval_ns: 5,
+            },
+            Op::Beat {
+                beats: vec![(1, 3)],
+            },
+            Op::SetComplete {
+                source_id: 1,
+                complete: true,
+            },
+            Op::PutDocument(crate::archive::v6::ops::PutDocument {
+                uuid: "d2".into(),
+                kind: "k".into(),
+                name: "n".into(),
+                content: Some(("schema".into(), blob(4))),
+                created_wall_ns: 0,
+                supersedes: Some("d".into()),
+            }),
+            Op::Unknown { code: 200 },
+        ]
+    }
+
+    /// `ops` refused on `base`: `try_commit` gives `apply_commit`'s error
+    /// and leaves `base` as it was, where `apply_commit` would not have.
+    fn assert_refused_and_reverted(name: &str, base: &Catalog, ops: &[Op<Blob>]) {
+        let mut copy = base.clone();
+        let want = copy.apply_commit(900, 940, ops).unwrap_err().to_string();
+        assert_ne!(
+            &copy, base,
+            "{name}: the commit changes nothing before it fails"
+        );
+        let mut c = base.clone();
+        let got = c
+            .try_commit(900, 940, ops)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(got, want, "{name}");
+        assert_eq!(&c, base, "{name}: {got}");
+    }
+
+    #[test]
+    fn a_kept_commit_makes_every_kind_of_change_and_reverts_to_the_catalog_before() {
+        let base = rich();
+        let mut c = base.clone();
+        let applied = c.try_commit(900, 940, &prefix()).unwrap();
+        let mut want = base.clone();
+        want.apply_commit(900, 940, &prefix()).unwrap();
+        assert_eq!(c, want);
+        assert_eq!(applied.kinds(), (0..Undo::KINDS).collect());
+        c.revert(applied);
+        assert_eq!(c, base);
+    }
+
+    #[test]
+    fn every_refused_operation_leaves_the_catalog_as_it_was() {
+        let base = rich();
+        let s9 = |op: fn(u32) -> Op<Blob>| op(9);
+        let failing: Vec<(&str, Op<Blob>)> = vec![
+            ("AddSource with the wrong id", add_source(5, "u5")),
+            ("AddSource of a held uuid", add_source(3, "u")),
+            (
+                "DefineStream of no source",
+                s9(|s| Op::DefineStream {
+                    source_id: s,
+                    stream_id: 1,
+                    name: "q".into(),
+                }),
+            ),
+            ("DefineStream with the wrong id", define(9, "q")),
+            ("DefineStream of a held name", define(8, "s")),
+            ("WalRows of no source", wal(9, &[(1, 100)])),
+            (
+                "WalRows of no stream, after a row",
+                wal(1, &[(1, 100), (99, 100)]),
+            ),
+            ("a second live row", wal(1, &[(1, 101), (1, 101)])),
+            ("CarryRows after a row of its stream", carry(7, 10, &[])),
+            ("CarryRows of no stream", carry(99, 10, &[])),
+            ("CarryRows below the previous carry", carry(5, 10, &[])),
+            (
+                "a carried row above through_ts, after one",
+                carry(6, 5, &[1, 9]),
+            ),
+            ("a carried row at a held ts", carry(6, 5, &[1, 1])),
+            ("Segment of no stream", segment(99, 1, 1, 2)),
+            ("Segment with first_ts above last_ts", segment(3, 1, 2, 1)),
+            ("Segment of a held seq", segment(1, 2, 10, 11)),
+            ("Segment overlapping the previous", segment(1, 3, 2, 20)),
+            ("Segment overlapping the next", segment(1, 1, 0, 1)),
+            (
+                "SegmentIndex of no stream",
+                Op::SegmentIndex {
+                    source_id: 1,
+                    stream_id: 99,
+                    seq: 2,
+                    index: None,
+                },
+            ),
+            (
+                "SegmentIndex of no segment",
+                Op::SegmentIndex {
+                    source_id: 1,
+                    stream_id: 1,
+                    seq: 99,
+                    index: None,
+                },
+            ),
+            (
+                "DropSegments of no segment, after one",
+                Op::DropSegments {
+                    source_id: 1,
+                    segments: vec![(1, 2), (1, 99)],
+                },
+            ),
+            (
+                "DropSegments of no stream",
+                Op::DropSegments {
+                    source_id: 1,
+                    segments: vec![(99, 1)],
+                },
+            ),
+            (
+                "RetireRows of no stream",
+                Op::RetireRows {
+                    source_id: 1,
+                    stream_id: 99,
+                    through_ts: 1,
+                },
+            ),
+            (
+                "CallerRows of no source",
+                s9(|s| Op::CallerRows {
+                    source_id: s,
+                    name: "c".into(),
+                    rows: vec![(1, blob(0))],
+                }),
+            ),
+            (
+                "DropCallerRows of no source",
+                s9(|s| Op::DropCallerRows {
+                    source_id: s,
+                    name: "c".into(),
+                    below_ts: 1,
+                }),
+            ),
+            (
+                "ClockOffset of no source",
+                s9(|s| Op::ClockOffset {
+                    source_id: s,
+                    ts: 1,
+                    offset_ns: 1,
+                }),
+            ),
+            (
+                "DropClockOffsets of no source",
+                s9(|s| Op::DropClockOffsets {
+                    source_id: s,
+                    below_ts: 1,
+                }),
+            ),
+            (
+                "Bound of no source",
+                s9(|s| Op::Bound {
+                    source_id: s,
+                    kind: BOUND_STREAM,
+                    name: "s".into(),
+                    ts: 1,
+                }),
+            ),
+            (
+                "Bound of an unknown kind",
+                Op::Bound {
+                    source_id: 1,
+                    kind: 7,
+                    name: "s".into(),
+                    ts: 1,
+                },
+            ),
+            (
+                "PatchMetadata of no source",
+                s9(|s| Op::PatchMetadata {
+                    source_id: s,
+                    set: BTreeMap::new(),
+                    remove: vec![],
+                }),
+            ),
+            (
+                "SetLabels of no source",
+                s9(|s| Op::SetLabels {
+                    source_id: s,
+                    labels: BTreeMap::new(),
+                }),
+            ),
+            (
+                "SetIdentity of no source",
+                s9(|s| Op::SetIdentity {
+                    source_id: s,
+                    labels: BTreeMap::new(),
+                    metadata: BTreeMap::new(),
+                }),
+            ),
+            (
+                "SetOrigin of no source",
+                s9(|s| Op::SetOrigin {
+                    source_id: s,
+                    origin: "o".into(),
+                }),
+            ),
+            (
+                "SetHeartbeatInterval of no source",
+                s9(|s| Op::SetHeartbeatInterval {
+                    source_id: s,
+                    interval_ns: 1,
+                }),
+            ),
+            (
+                "Beat of no source, after one",
+                Op::Beat {
+                    beats: vec![(1, 99), (9, 1)],
+                },
+            ),
+            (
+                "SetComplete of no source",
+                s9(|s| Op::SetComplete {
+                    source_id: s,
+                    complete: true,
+                }),
+            ),
+            (
+                "ResetStream after a row of its stream",
+                Op::ResetStream {
+                    source_id: 1,
+                    stream_id: 7,
+                    floor: None,
+                },
+            ),
+            (
+                "ResetStream of no stream",
+                Op::ResetStream {
+                    source_id: 1,
+                    stream_id: 99,
+                    floor: None,
+                },
+            ),
+        ];
+        for (name, op) in failing {
+            let mut ops = prefix();
+            ops.push(op.clone());
+            assert_refused_and_reverted(name, &base, &ops);
+        }
+    }
+
+    // The two refusals that need ids at their limit, each after a change.
+    #[test]
+    fn exhausted_ids_leave_the_catalog_as_it_was() {
+        let mut base = rich();
+        base.next_source_id = u32::MAX;
+        let touch = Op::SetComplete {
+            source_id: 1,
+            complete: true,
+        };
+        assert_refused_and_reverted(
+            "source ids exhausted",
+            &base,
+            &[touch.clone(), add_source(u32::MAX, "last")],
+        );
+        let mut base = rich();
+        base.sources
+            .get_mut(&1)
+            .unwrap()
+            .streams
+            .insert(u32::MAX, Stream::new("last".into()));
+        assert_refused_and_reverted("stream ids exhausted", &base, &[touch, define(1, "q")]);
     }
 }
