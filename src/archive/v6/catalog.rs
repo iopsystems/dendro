@@ -1612,4 +1612,163 @@ mod tests {
             .insert(u32::MAX, Stream::new("last".into()));
         assert_refused_and_reverted("stream ids exhausted", &base, &[touch, define(1, "q")]);
     }
+
+    /// One operation over a small space of ids and timestamps, so that a
+    /// commit of a few often touches one key twice, and often fails.
+    fn small_op(code: u8, a: u32, b: u32, t: i64, u: i64) -> Op<Blob> {
+        let name = |n: u32| ["c", "d", "e", "s"][n as usize % 4].to_string();
+        // Source 1 three times in four; 9 does not exist.
+        let src = |n: u32| if n == 0 { 9 } else { 1 };
+        match code {
+            0 => add_source(2 + a / 3, ["u", "u2", "u3"][b as usize % 3]),
+            1 => Op::DefineStream {
+                source_id: src(a),
+                stream_id: 7 + a / 3,
+                name: if b == 1 { "s".into() } else { format!("q{b}") },
+            },
+            2 => wal(src(a), &[(b, t), (b % 4 + 1, u)]),
+            3 => Op::CarryRows {
+                source_id: src(a),
+                stream_id: b,
+                through_ts: t,
+                rows: [u, t]
+                    .iter()
+                    .map(|&ts| CarryRowOp {
+                        ts,
+                        wall_offset: 0,
+                        row: blob(0),
+                    })
+                    .take(a as usize % 3)
+                    .collect(),
+            },
+            4 => segment(b, u64::from(a), t.min(u), t.max(u)),
+            5 => Op::SegmentIndex {
+                source_id: 1,
+                stream_id: b,
+                seq: u64::from(a),
+                index: (t > 3).then(|| blob(5)),
+            },
+            6 => Op::DropSegments {
+                source_id: 1,
+                segments: vec![(b, u64::from(a)), (b % 4 + 1, 1)],
+            },
+            7 => Op::RetireRows {
+                source_id: src(a),
+                stream_id: b,
+                through_ts: t,
+            },
+            8 => Op::CallerRows {
+                source_id: src(a),
+                name: name(b),
+                rows: [t, u]
+                    .iter()
+                    .map(|&ts| (ts, blob(0)))
+                    .take(a as usize % 3)
+                    .collect(),
+            },
+            9 => Op::DropCallerRows {
+                source_id: src(a),
+                name: name(b),
+                below_ts: t,
+            },
+            10 => Op::ClockOffset {
+                source_id: src(a),
+                ts: t,
+                offset_ns: u,
+            },
+            11 => Op::DropClockOffsets {
+                source_id: src(a),
+                below_ts: t,
+            },
+            12 => Op::Bound {
+                source_id: src(a),
+                kind: (b % 3) as u8,
+                name: name(a),
+                ts: t,
+            },
+            13 => Op::PatchMetadata {
+                source_id: src(a),
+                set: map(&[(["a", "b", "z"][b as usize % 3], "x"), ("a", "y")])
+                    .into_iter()
+                    .take(t as usize % 3)
+                    .collect(),
+                remove: ["a", "b", "z"]
+                    .iter()
+                    .map(|k| k.to_string())
+                    .take(u as usize % 4)
+                    .collect(),
+            },
+            14 => Op::SetLabels {
+                source_id: src(a),
+                labels: map(&[("host", "k")]),
+            },
+            15 => Op::SetIdentity {
+                source_id: src(a),
+                labels: map(&[("host", "l")]),
+                metadata: map(&[("m", "2")]),
+            },
+            16 => Op::SetOrigin {
+                source_id: src(a),
+                origin: name(b),
+            },
+            17 => Op::SetHeartbeatInterval {
+                source_id: src(a),
+                interval_ns: t,
+            },
+            18 => Op::Beat {
+                beats: vec![(1, u as u64), (src(a), t as u64)],
+            },
+            19 => Op::SetComplete {
+                source_id: src(a),
+                complete: t > 4,
+            },
+            20 => Op::PutDocument(crate::archive::v6::ops::PutDocument {
+                uuid: name(b),
+                kind: "k".into(),
+                name: "n".into(),
+                content: None,
+                created_wall_ns: t,
+                supersedes: None,
+            }),
+            21 => Op::ResetStream {
+                source_id: src(a),
+                stream_id: b,
+                floor: (t > 2).then_some(u),
+            },
+            _ => Op::Unknown { code: 200 },
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(2000))]
+
+        // Any commit on `rich`: `try_commit` gives what `apply_commit` on a
+        // copy gives, leaves the catalog as it was when it fails, and
+        // reverts to it when it succeeds.
+        #[test]
+        fn try_commit_matches_a_copy_and_reverts(
+            ops in proptest::collection::vec(
+                (0u8..23, 0u32..4, 1u32..8, -2i64..40, -2i64..40),
+                1..10,
+            )
+        ) {
+            let ops: Vec<Op<Blob>> = ops
+                .into_iter()
+                .map(|(code, a, b, t, u)| small_op(code, a, b, t, u))
+                .collect();
+            let base = rich();
+            let mut copy = base.clone();
+            let want = copy.apply_commit(900, 940, &ops).map_err(|e| e.to_string());
+            let mut c = base.clone();
+            match c.try_commit(900, 940, &ops) {
+                Ok(applied) => {
+                    proptest::prop_assert!(want.is_ok(), "{want:?}");
+                    proptest::prop_assert_eq!(&c, &copy);
+                    c.revert(applied);
+                }
+                Err(e) => proptest::prop_assert_eq!(Err(e.to_string()), want),
+            }
+            proptest::prop_assert_eq!(&c, &base);
+        }
+    }
 }

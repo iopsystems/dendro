@@ -152,6 +152,19 @@ In `src/archive/v6/catalog.rs`:
   records all 23 kinds of undo step (an exhaustive match counts them), and
   reverts to the catalog before.
 
+- `try_commit_matches_a_copy_and_reverts`, a property test of 2,000
+  commits of one to nine operations each, drawn from every kind over a
+  few ids, names and timestamps so that one commit often touches a key
+  twice (a metadata key set and then removed, a bound raised twice, a
+  caller-row name added to and then cut). `try_commit` must give
+  `apply_commit`'s result on a copy: on `Err`, the same error and the
+  catalog unchanged; on `Ok`, the copy's catalog, and after `revert`
+  the catalog before. In one sample of 2,000 commits, 393 succeeded (88 of
+  them with four or more operations) and 880 failed after at least one
+  operation had applied. An independent review proposed it, after
+  finding that the directed tests did not exercise most interactions
+  between operations on one key.
+
 In `src/archive/v6/tests.rs`,
 `a_commit_refused_while_a_marker_is_owed_writes_nothing`: with a marker
 owed after a failed marker write, a refused commit writes nothing (not
@@ -169,6 +182,11 @@ Mutations, each run against these tests and seen red:
 | no `revert` after a failed append | the marker test, `a_failed_append_is_not_in_the_log_and_the_next_one_is`, `a_record_that_ends_at_a_length_left_earlier_does_not_release_a_punch` |
 | no check before the owed marker | the marker test |
 | the check before the owed marker not reverted | the marker test |
+| a patch's metadata keys restored oldest first | the property test |
+| a caller-row run undone by removing the name even when it was held | the property test |
+| rows a retain removed put back by replacing the stream's live map | the property test |
+| a raised bound undone by removing it | the property test |
+| `revert` does nothing | the property test |
 
 The first sweep of undo kinds found one gap: with `SegmentIndex`'s step
 not recorded, only the count of kinds failed, since the prefix indexed a
