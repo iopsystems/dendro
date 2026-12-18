@@ -54,6 +54,13 @@ prerelease, but does not publish to crates.io.
   version 7. Every 0.9.0 prerelease already refuses such a file, so none
   misreads one. The error now names the value it found. Files this release
   writes are unchanged.
+- A v6 commit no longer copies the writer's whole in-memory catalog (every
+  source's metadata and every live row) to check it before writing, nor a
+  second time when the previous commit's sync marker was still owed. Since
+  0.9.0-alpha.1 a commit through a transaction made at least two such
+  copies, so its cost grew with the metadata and live rows held rather
+  than with what it changed. One copy remains, made when a transaction
+  starts. Files written and errors returned are unchanged.
 
 ## [0.9.0-alpha.3] - 2026-12-16
 
