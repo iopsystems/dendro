@@ -6,6 +6,67 @@ updated: 2026-12-17
 
 # v6 as fixed regions inside one file
 
+## Changes since round 1
+
+A second fresh-context review rejected round 1's size result and found
+gaps in the protocol. Implementation of plan steps 1 to 3 has started
+from the round-1 draft, so every change to a section those steps build on
+is listed here.
+
+- **The size result and choices 2, 3 and 5.** The model now counts the
+  zeros ahead of the log that the draft's §R7.5 requires, and restates a
+  stream's rows as FORMAT-v6 §3.2 requires. With the zeros, round 1's
+  setting (16 MiB regions, F = 1.25) passes rule 2 by 2.6 MB at 15
+  minutes and 3.1 MB at 4 hours, within C's noise, and fails at F = 1.3.
+  By a robustness rule committed before the new sweep, the
+  recommendation becomes **6 MiB regions and F = 1.15**: 49.3 MB at 15
+  minutes (1.11 times C) and 189.7 MB at 4 hours (1.12 times C). Allowing
+  F to be off by 0.05, the 4-hour margin is 5.6 MB, still inside C's
+  noise. See "Round 2: the result". Choice 5 becomes "read every header
+  on every refresh".
+- **Step 1, writer CPU:** no design change. Its acceptance gains
+  allocation and `Catalog::clone` counts per commit ("Plan and estimate").
+- **Steps 2 and 3, `Regions.tla` and the format primitives and reader.**
+  Changes in the draft:
+  - §R2.1: the default `region_bytes` is 6 MiB; the `AddSource` limit is
+    restated (about 3 sources of the recording's metadata at 6 MiB).
+  - §R2.4, §R2.5, §R6.2 and §R6.3 step 2: no marker is written before a
+    region change. `prev_end` is the end of the last record whose sync
+    returned, and a non-newest head region's log ends exactly there, at a
+    record that checks. Before, a marker missing at `prev_end` read as
+    `Corrupt`.
+  - §R3 and §R8.3: `high_seq` follows the `Regions` list. §R8.3 had put it
+    after `count`.
+  - §R5 step 3: the search of a head region takes only records numbered
+    above the header's `first_number`. That bounds a spurious `Corrupt`
+    below 2^-45 per search, down from about 1 in 2,000.
+  - §R5 step 6: eight restarts, not three, with the rate of header
+    changes that sets it.
+  - §R6.4: a writer open that completes a change rewrites nothing in the
+    base. Its punch follows a full sync, and keeps a cold region that an
+    adopted `MoveBlobs` names.
+  - §R7.2: no region is freed while a failed commit can still be adopted
+    (the failed `MoveBlobs` case).
+  - §R7.3 and §R7.6: APFS's `ENOSPC` after a write into the block before
+    a hole.
+  - §R7.4: `CarryRows` restates every live row of the stream at or below
+    `through_ts`, wherever the row is. §3.2 is unchanged. A failed
+    `MoveBlobs` holds its cold region.
+  - §R7.5: the zeros ahead allocate the head region whole, at 16 MiB or
+    less.
+  - §R8.2: a refresh reads every region header after its forward read,
+    every time.
+  - §R8.3: a `seq` can be issued twice, and the nonce covers it.
+  - §R12: rows for a region change, a failed `MoveBlobs` and the torn
+    retry.
+- **The plan.** Step 5's acceptance is now the 1.25 times C rule,
+  measured on the real writer by replay with the zeros counted. Step 7 is
+  1.5 weeks. The serial sum is 13 weeks.
+- **Corrected in place:**
+  - the claim that C's figure includes zeros "that B does not keep";
+  - the floor in the plateau test's reasoning;
+  - the table of what carries over from the C work.
+
 ## Question
 
 The owner has chosen option B of [segments or the
@@ -72,7 +133,12 @@ allocated mean of 44.5 MB at 15 minutes and 170.1 MB at 4 hours. So
 
 F = 1.1 and F = 2 are reported as sensitivity and decide nothing.
 
-## Result of the gate
+## Result of the gate, round 1
+
+Round 1's model left out the zeros ahead of the log, and it restated only
+a victim's own rows when cleaning. Both are corrected in "Round 2: the
+result" below, which replaces this section's verdict on rule 2. The
+figures here stand as what the round-1 model gives.
 
 Model: [`regionmodel.rs`](2026-12-17-regions-in-one-file/probe/src/bin/regionmodel.rs),
 run by [`grid.sh`](2026-12-17-regions-in-one-file/grid.sh) on the same
@@ -122,14 +188,18 @@ step, and live rows hold the young ones (a third of row bytes carried).
 allocates 1,008.6 MB for 815.0 MB live (1.24 times) at F = 1.25, and
 1,210.7 MB (1.49 times) at F = 1.5. Its length is 1,073.7 and 1,291.8 MB.
 
-So B with free regions punched passes the gate at the target this design
-proposes, at 16 MiB, with a margin of 5% at 4 hours (201.6 against 212.6
-MB). What the model leaves out goes against B (no preallocation, no
-filesystem rounding, no failed syncs; [the earlier
-entry](2026-12-16-segments-versus-rebase.md), "What this does not show"),
-and C's measured figure includes up to 8 MiB of zeros after its log that B
-does not keep. The margin is thin enough that implementation must be
-measured against it again (plan step 9, below).
+So, without the zeros ahead, B passed rule 2 at 16 MiB with a margin of
+5% at 4 hours (201.6 against 212.6 MB). What the model leaves out goes
+against B: no preallocation, no filesystem rounding and no failed syncs
+([the earlier entry](2026-12-16-segments-versus-rebase.md), "What this
+does not show").
+
+**Corrected in round 2.** This paragraph said that C's measured figure
+includes up to 8 MiB of zeros after its log "that B does not keep". B
+keeps them too: the draft's §R7.5 writes zeros ahead of the log in the
+head region, and at 16 MiB they fill the head region within two commits.
+With them counted, the same setting is 53.0 MB at 15 minutes and 209.5 MB
+at 4 hours (below).
 
 The punch is the whole difference from the earlier entry's B: without it,
 the same 16 MiB run at F = 1.25 leaves the file at its length, 234.9 MB at
@@ -176,14 +246,158 @@ points at 8 and 16 MiB and F 1.2 and 1.25 exactly.
   measured). If no pair clears both, the entry says that B passes only
   within C's noise.
 
+## Round 2: the result
+
+The figures are from
+[`model-results-2.txt`](2026-12-17-regions-in-one-file/model-results-2.txt),
+tabulated by `tab2.sh`. Sizes are in MB, as means over the measured half.
+C is 44.5 MB at 15 minutes and 170.1 MB at 4 hours, so the limit, 1.25
+times C, is 55.6 and 212.6 MB. The rows that decide have 8 MiB of zeros
+ahead and the stream-wide carry. Byte counts are by replay; nothing here
+is a timing. Round 1's `grid.sh` output still reproduces byte for byte.
+
+**The headline, restated.** Round 1's setting, 16 MiB at F = 1.25, with
+the zeros counted:
+
+- 15 minutes: 53.0 MB, 1.19 times C. Round 1 said 46.6 MB, 1.05 times.
+- 4 hours: 209.5 MB, 1.23 times C. Round 1 said 201.6 MB.
+
+The margins are 2.6 MB and 3.1 MB. At 15 minutes the zeros add 6.4 MB:
+with three or four regions in use, the head region is a quarter of the
+file, and it is allocated whole.
+
+C's allocated bytes vary by about 2 MB between identical runs at 15
+minutes. So at this setting B passes only within C's noise. At F = 1.3 it
+fails at 4 hours (217.9 MB).
+
+**Rules 1 and 2 at each size.** Allocated mean, 15 minutes / 4 hours, in
+MB:
+
+| size | F = 1.5 (rule 1) | F = 1.25 (rule 2) | rule 2's margin |
+| --- | --- | --- | --- |
+| 4 MiB | 59.8 / 249.9, NO-GO | 51.1 / 208.3, passes | 4.5 / 4.4 |
+| 6 MiB | 59.8 / 247.6, NO-GO | 50.9 / 206.3, passes | 4.8 / 6.4 |
+| 8 MiB | 59.6 / 246.3, NO-GO | 49.9 / 205.4, passes | 5.7 / 7.2 |
+| 10 MiB | 61.1 / 250.5, NO-GO | 49.8 / 208.8, passes | 5.9 / 3.9 |
+| 12 MiB | 60.8 / 251.0, NO-GO | 51.4 / 209.1, passes | 4.2 / 3.5 |
+| 16 MiB | 59.6 / 251.0, NO-GO | 53.0 / 209.5, passes | 2.6 / 3.1 |
+| 24 MiB | 57.5 / 249.9, NO-GO | 56.0 / 223.2, NO-GO | -0.4 / -10.5 |
+| 32 MiB | 59.0 / 246.9, NO-GO | 59.8 / 254.0, NO-GO | -4.1 / -41.4 |
+
+- Rule 1 is NO-GO at every size, at both retentions.
+- Rule 2 passes at 4 to 16 MiB.
+- No size passes rule 2 with a 4-hour margin above 7.6 MB. That figure is
+  C's 15-minute noise, 4.5%, applied to C at 4 hours; C's own 4-hour
+  noise was never measured.
+
+**Worst margin over F ± 0.05.** This is the rule's measure of
+robustness: the smallest margin over F - 0.05, F and F + 0.05, in MB,
+15 minutes / 4 hours:
+
+| size | F = 1.15 | F = 1.2 | F = 1.25 | F = 1.3 |
+| --- | --- | --- | --- | --- |
+| 4 MiB | 5.6 / 6.3 | 4.5 / 4.4 | 3.3 / -4.1 | 1.1 / -12.4 |
+| 6 MiB | **6.3 / 5.6** | 4.8 / 6.4 | 2.1 / -1.9 | 0.0 / -10.4 |
+| 8 MiB | 5.0 / -3.0 | 5.0 / 7.2 | 1.7 / -1.4 | 1.7 / -9.5 |
+| 10 MiB | 4.4 / -3.9 | 4.4 / 3.9 | 4.0 / -4.7 | 3.4 / -12.8 |
+| 12 MiB | 5.7 / -13.6 | 4.2 / 0.8 | 4.2 / -5.2 | 0.3 / -13.4 |
+| 16 MiB | 4.5 / -25.4 | 2.6 / -25.4 | 0.9 / -5.3 | 0.2 / -13.0 |
+
+**The rule recommends 6 MiB and F = 1.15**, with a worst margin of 5.6 MB,
+at 4 hours and F = 1.1. Next come 4 MiB at F = 1.15 (5.6, 0.02 MB behind)
+and 8 MiB at F = 1.2 (5.0).
+
+At the recommended point:
+
+- allocated: 49.3 MB at 15 minutes (1.11 times C) and 189.7 MB at 4 hours
+  (1.12 times C), margins of 6.3 and 22.9 MB;
+- appended: 535.8 and 555.9 MB an hour (0.62 and 0.57 times C), of which
+  `Index` is 59.5 and 89.5 (11% and 16%);
+- copies: 1.16 and 1.05 blob copies per byte sealed, at most 2 of any
+  blob, and at most 1 of any row;
+- regions in use: 8 at 15 minutes, 31 at 4 hours.
+
+4 MiB is not taken despite the near tie, for two reasons:
+
+- its `Index` is a quarter of its appends (150.0 of 615.6 MB an hour at
+  4 hours);
+- it cannot hold the 24-hour recording. At 24 hours the `Index` is about
+  1.9 MB, and a region-start `Index` and a cleaning's `Index` do not fit
+  one 4 MiB region together; the model stops there.
+
+**Does B pass with a margin larger than C's noise?** At the recommended
+point, yes: 6.3 MB at 15 minutes against C's 2 MB, and 22.9 MB at 4 hours
+against 7.6 MB.
+
+The rule also measures what happens if F is off by 0.05. Then the
+15-minute margin stays above C's noise (6.3 MB), but the 4-hour margin
+does not (5.6 MB, at F = 1.1, where the cleaner starts taking young
+regions). No size and F in the sweep clears both.
+
+So B passes rule 2 with room at the chosen point, and only within C's
+noise once its sensitivity to F is counted. That is the review's finding
+for 16 MiB, at a point with more room. Plan step 5 now measures the real
+writer against the rule before steps 6 to 9 build on it.
+
+**Why the result moves in steps.** The file allocates whole regions, plus
+the head region whole once its zeros are written. At 4 hours, 16 MiB runs
+hold 13 to 15 regions, and one region is about 10% of C. Below some F, the
+cleaner takes regions young enough to hold live rows, and copies blobs
+that die soon after. At 16 MiB and F = 1.15 that gives 238.0 MB and 1.49
+blob copies per byte sealed. Smaller regions shrink both steps: at 6 MiB,
+one region is 3.7% of C at 4 hours.
+
+**Sensitivity, deciding nothing:**
+
+- *Without the zeros* (round 1's model): 6 MiB at F = 1.15 is 46.6 /
+  189.4 MB, and 16 MiB at F = 1.25 is 46.6 / 201.6.
+- *2 MiB of zeros ahead instead of 8*, a writer constant: 16 MiB at
+  F = 1.25 is 49.3 / 204.5. At 6 MiB the zeros cost 0.5 MB, since a
+  6 MiB head region is small either way.
+- *The carry.* The stream-wide carry adds no bytes in any one-source run:
+  in this workload, a stream's live rows in a victim are always its
+  oldest live rows. With 8 sources it carries 29 MB an hour of rows from
+  outside the victim (16 MiB, F = 1.25, 4 hours), and the model counts
+  them.
+- *Several sources* (the `Index` k times larger, the same rows; 4-hour
+  allocated mean, MB, F = 1.1 to 1.3):
+
+  | file | 1.1 | 1.15 | 1.2 | 1.25 | 1.3 |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | 2 sources, 6 MiB | 214.8 | 208.5 | 200.9 | 209.2 | 217.8 |
+  | 2 sources, 8 MiB | 218.5 | 215.0 | 201.2 | 210.0 | 217.7 |
+  | 4 sources, 8 MiB | 235.7 | 237.5 | 232.0 | 210.3 | 218.8 |
+  | 4 sources, 16 MiB | 244.0 | 240.5 | 230.6 | 211.8 | 219.3 |
+  | 8 sources, 16 MiB | 253.8 | 249.6 | 249.7 | 245.4 | 221.3 |
+
+  The best F rises with the sources: 1.2 for two, 1.25 for four. Eight
+  sources pass nowhere at 16 MiB. C was not measured with several
+  sources, so the one-source limit is a reference only. F is a writer
+  constant, so a writer can choose it from the `Index`'s share of a
+  region without a format change. That is left open.
+- *The linear recording* (rule 3, 24 hours):
+  - 6 MiB at F = 1.15: 934.9 MB allocated for 815.1 MB live (1.15
+    times), a length of 987.8 MB;
+  - 16 MiB at F = 1.15: 935.3 MB (1.15 times), a length of 973.1 MB.
+
+  Rule 3 passes at every size and F run. At 6 MiB, though, the recording
+  appends 643.1 MB an hour, 179.3 of it `Index`, against 528.3 MB at
+  16 MiB, and a refresh reads 156 region headers against 58. So a linear
+  recording should be created with 16 MiB regions (choice 2).
+- *Header changes* (a region header written or punched, each a change a
+  reader's header vector sees): 179 an hour at 6 MiB, F = 1.15, 4 hours,
+  against 66 at 16 MiB. They come in bursts within one tick (draft §R5
+  step 6).
+
 ## The design, in one page
 
 The format text is [FORMAT-v6-regions.md](../FORMAT-v6-regions.md), a
 draft of the sections of FORMAT-v6 that change. In short:
 
 - **Layout.** The magic and the header record fill the file's first 4 KiB
-  block. After it come regions of `region_bytes` each (16 MiB by default,
-  fixed at create, stored in the header). Every 0.9.0 file sets bit 0 of
+  block. After it come regions of `region_bytes` each (6 MiB by default,
+  16 MiB recommended for linear recordings, fixed at create, stored in
+  the header). Every 0.9.0 file sets bit 0 of
   the header's reserved feature field (FORMAT-v6 §14.6), so every
   0.9.0-alpha build refuses it with `UnsupportedFeature` before reading
   past the header.
@@ -205,15 +419,15 @@ draft of the sections of FORMAT-v6 that change. In short:
   nothing is rebased. A region with nothing live is freed and punched
   whole; a closed region at most half live is cleaned (its live rows
   restated in the head by `CarryRows`, its live blobs copied to a cold
-  region in `last_ts` order) while the regions in use exceed 1.25 times
+  region in `last_ts` order) while the regions in use exceed 1.15 times
   the live bytes. A freed region is reused, lowest position first. The
   file's length never shrinks.
 - **Readers** read every region header at open (one small read per
   region), take the head region with the highest `seq` whose `Index`
   checks, and read forward inside it. A blob read checks the region
   header after the blob. A refresh checks its own region's header, reads
-  forward, and, when it finds nothing new, reads every region header to
-  see whether the writer moved.
+  forward, then reads every region header to see whether the writer
+  moved.
 
 ## Owner's choices
 
@@ -223,10 +437,10 @@ they bear on the text.
 | # | choice | options | recommendation |
 | --- | --- | --- | --- |
 | 1 | one layout for every file, or regions for rolling buffers only | (a) one layout; (b) regions for buffers, linear recordings as today (C) | **(a)**, below |
-| 2 | region size | (a) fixed by the format; (b) per file, in the header, default 16 MiB, 4 MiB to 1 GiB | **(b)**, default 16 MiB: the only size that passed the gate with half C's bytes appended; 4 MiB passes but a fifth of its appends are `Index` records |
-| 3 | cleaning target F | 1.25 (this design's gate); 1.5 (the carry's factor, NO-GO by rule 1) | **1.25**, a writer constant, not a format field |
+| 2 | region size (round 2: revised) | (a) fixed by the format; (b) per file, in the header, 4 MiB to 1 GiB | **(b)**, default **6 MiB**, and 16 MiB for linear recordings and for files of more than three sources. 6 MiB has the largest worst margin over F ± 0.05 in round 2's sweep (6.3 MB at 15 minutes, 5.6 MB at 4 hours); 16 MiB, round 1's pick, passes rule 2 by 2.6 and 3.1 MB with the zeros counted and fails at F = 1.3. 4 MiB ties but cannot hold the 24-hour recording's `Index` pair. A linear recording at 6 MiB appends 22% more than at 16 MiB (its `Index` at each region start) and has 2.7 times the headers for a refresh to read, at the same allocation |
+| 3 | cleaning target F (round 2: revised) | 1.1 to 1.5 swept; 1.5 is NO-GO by rule 1 | **1.15**, a writer constant, not a format field: the rule's pick at 6 MiB. Round 1's 1.25 gives 206.3 MB at 4 hours at 6 MiB (a 6.4 MB margin) and fails at 1.3. Files of two or four sources do better at 1.2 to 1.25, so the constant may later depend on the `Index`'s share of a region |
 | 4 | free regions punched | (a) punched at once; (b) kept allocated for reuse | **(a)**: the gate passes only with (a); on `ENOSPC` the writer stops punching (§R7.6 of the draft) |
-| 5 | how refresh finds the writer's new head region | (a) read every region header when a refresh finds nothing new; (b) a hint record at the end of the old head region; (c) a hint rewritten in the first block | **(a)** for 0.9.0: N small reads only on an idle refresh, 13.4 mean at 4 hours and 16 MiB, at most 63 for the 24-hour recording at F = 1.25; (b) can come later as an optimisation with no format change beyond a new operation |
+| 5 | how a refresh learns that the writer left its region (round 2: revised) | (a) read every region header on every refresh, after the forward read; (b) a hint record at the end of the old head region; (c) a hint rewritten in a block of its own | **(a)**, the only option that answers ring finding B5. Round 1's version, reading the headers only when a refresh found nothing new, left B5 open: a commit whose sync failed, still in the page cache, was presented after the writer had excluded it. (b) is not written when the writer leaves after a failed sync, which is the B5 case. (c) is a layout change, with a block rewritten in place, and would have to be decided before 0.9.0. Cost: one 4 KiB read per region per refresh. That is 32 at 4 hours at 6 MiB (14 at 16 MiB), and 156 for the 24-hour recording at 6 MiB (58 at 16 MiB). This cost is one reason for 16 MiB in linear recordings |
 | 6 | a row carried again and again | (a) no bound (as C); (b) the `Writer` seals a stream whose live rows have been carried twice | **(b)**: bounds a row's rewrites at 2 for `Writer`; `ArchiveMut` has no encoder, and stays unbounded, as in C |
 | 7 | files from 0.9.0-alpha.1 to alpha.3 (C layout) | (a) refused with `UnsupportedFeature`, naming the prerelease layout; (b) converted on open, keeping today's C reader as a copy-forward source, as v5 is | **(a)**: the alphas were never on crates.io as current releases (alpha.1 and alpha.2 were published and are yanked; alpha.3 is a tag only), hindsight makes a new buffer at every start, and (b) keeps the whole C open path, §4.2 and its residual cases, in the tree for one release |
 | 8 | §14.6 | amend as in the draft's §R11 | **amend**: bit 0 is defined, and a 0.9.0 reader refuses a file with bit 0 clear |
@@ -242,9 +456,10 @@ they bear on the text.
   trigger), the zeros-after-the-log rules in `writer.rs`, the rebase
   (`Superseded`, `generation` following, `<path>.dendro-rebase`), the
   length rules of §4.2 step 6 and §12.1. The open, refresh and blob read
-  are rewritten once for regions. About 100 functions in `src/archive`
-  have punch, rebase, zeros, carry or the length rule in their names; most
-  are deleted rather than ported.
+  are rewritten once for regions. About 119 functions in `src/archive`,
+  68 of them unit tests, have punch, rebase, zeros, carry, length,
+  superseded, generation or `release_past` in their names, and so do 43
+  test functions in `tests/`. Most are deleted rather than ported.
 - Spec: FORMAT-v6 §2.4, §4.2, §4.3, §7 (the failed-sync rewrite inside a
   handle), §8.1 (truncation), §9, §10 whole, §11, §12.1, §12.3 to §12.5
   and §14.6 are replaced by the draft. §2.1 (the `ref`), §2.2 (the seed of
@@ -283,7 +498,7 @@ layout before 0.9.0.
 
 ## Cleaning
 
-The rule is the gate's, at F = 1.25 (draft §R7.4):
+The rule is the gate's, at F = 1.15 (draft §R7.4, choice 3):
 
 - A closed region (head or cold) with no live item is freed at once.
 - While the bytes of regions in use exceed F times the live bytes, the
@@ -291,7 +506,16 @@ The rule is the gate's, at F = 1.25 (draft §R7.4):
   oldest on a tie, and only if at most half its bytes are live. If none
   qualifies, it waits for retention to kill more.
 - Cleaning a victim: its live WAL rows are restated in the head by
-  `CarryRows`; its live segment blobs (data and caller index) are copied
+  `CarryRows`, together with every live row of the same streams at or
+  below the newest of them, wherever those rows are. Under FORMAT-v6 §3.2,
+  which is unchanged, a carry supersedes every earlier row of its stream
+  at or below `through_ts` (`catalog.rs`, the `retain` in `CarryRows`'s
+  apply). So a carry that restated only the victim's rows would drop the
+  stream's older live rows in other regions. A later carry of those rows
+  would then be refused, because its `through_ts` is below the previous
+  carry's. Round 1 had this wrong in the draft and in the model. In
+  round 2's sweep the extra rows cost nothing for one-source files, and
+  29 MB an hour for an 8-source file; its live segment blobs (data and caller index) are copied
   verbatim into the open cold region in `last_ts` order, in `Blobs`
   records of at most 4 MiB, then synced, then named by one `MoveBlobs`
   commit in the head; its live caller rows and current document revisions
@@ -304,14 +528,15 @@ The rule is the gate's, at F = 1.25 (draft §R7.4):
   each byte copied frees at least one byte: bytes copied are at most the
   bytes appended (write amplification at most 2, the log-structured file
   system bound for a victim utilisation of one half). Measured: copies
-  are 32.8 MB of 507.2 MB an hour at 4 hours, 16 MiB, F = 1.25 (6.5%).
+  are 34.2 MB of 555.9 MB an hour at 4 hours, 6 MiB, F = 1.15 (6.2%).
 - *Allocated, worst case.* When no region qualifies, every closed region
   is more than half live, so the regions in use hold at most 2 times the
   live bytes plus the open head and cold regions. The bound is 2 times
   live plus 2 regions plus the head's zeros ahead (draft §R7.5), whatever
   F is; F decides where between live and that bound the file settles.
 - *Rewrites of one blob.* Once per cleaning of the region holding it.
-  Observed at most 2 at 16 MiB and F = 1.25 (3 at 64 MiB); no structural
+  Observed at most 2 in round 2's one-source runs, except 3 at 16 MiB
+  and F = 1.1 (3 at 64 MiB in round 1); no structural
   bound below "once per pass of the cleaner". Blobs copied together leave
   retention together, so a cold region usually dies whole.
 - *Rewrites of one row.* Once per cleaning of the region holding it.
@@ -322,12 +547,13 @@ The rule is the gate's, at F = 1.25 (draft §R7.4):
   belongs with the separate question of capping a row's rewrites in C;
   under B, choice 6 settles it for `Writer`.
 
-**Sensitivity of F** (grid, 16 MiB): 1.1 gives 225.7 MB at 4 hours and
-1.49 blob copies per byte born; 1.25 gives 201.6 and 1.01; 1.5 gives 243.2
-and 1.00; 2 gives 326.0 and 0.96. Below 1.25 the cleaner takes regions
-young enough to hold live rows and copies blobs that die soon after. The
-target is a writer constant, so it can be tuned after measurement without
-a format change.
+**Sensitivity of F:** "Round 2: the result" gives it at every size from
+4 to 32 MiB. Each size has a knee: below it the cleaner takes regions
+young enough to hold live rows, and copies blobs that die soon after. The
+knee is at F = 1.1 to 1.15 at 6 MiB, and at 1.15 to 1.2 at 16 MiB. Above
+the knee, allocation rises by about 8 MB at 4 hours for each 0.05 of F.
+The target is a writer constant, so it can be tuned after measurement
+without a format change.
 
 **What replaces `Space`'s per-commit work and the catalog clone.**
 rezolus's check on 0.9.0-alpha.3 (5 alternating runs per arm on
@@ -362,9 +588,11 @@ On v6 its `pages` is the file's length in 4 KiB pages, not allocated
 blocks. Its failure on alpha.3 (4,097 pages, 16 MiB plus 4 KiB, over ticks
 0 to 100; 10,241 over 100 to 400) is the length growing in C. Under B:
 
-- allocated bytes level off at about F times live plus the head region's
-  written part, and never exceed 2 times live plus 2 regions plus the
-  zeros ahead (above);
+- allocated bytes level off at about F times live plus the head region
+  whole: the zeros ahead (draft §R7.5) allocate the head region to its
+  end within two commits, so the floor is about one region, whatever is
+  live. They never exceed 2 times live plus 2 regions (above). Round 1
+  said "plus the head region's written part", which left the zeros out;
 - the length is the highest region ever used. It grows a region at a time
   until the regions in use stop growing, then stays. It levels off, but
   not by tick 100 unless the first 100 ticks fill every region the buffer
@@ -373,8 +601,10 @@ blocks. Its failure on alpha.3 (4,097 pages, 16 MiB plus 4 KiB, over ticks
 So the test as written passes under B only if the buffer's high-water
 mark is reached within its first 100 ticks. At about 80 KiB a tick (24 MiB
 over 300 ticks on alpha.3, inferred from the failure message, not
-measured), a 16 MiB head region fills at about tick 200, so the length
-steps to 2 regions after the warm-up and the test fails as written. This
+measured), a 6 MiB head region fills at about tick 75 (a 16 MiB one at
+about tick 200), and the length goes on stepping up a region at a time
+after tick 100, until the regions in use stop growing. So the test fails
+as written. This
 is the test measuring the wrong quantity, not a leak: it should compare
 allocated bytes, or compare the later cycles with each other (the peak
 over ticks 200 to 300 against 300 to 400). That is a rezolus change; dendro
@@ -410,15 +640,17 @@ head region with the highest `seq`; if its `Index` does not check, search
 it (a change in progress or a damaged `Index`, the ring draft's step 3);
 read its `Index` and the records after it to the end of the region's log;
 read the metas of the live records the `Index` names, in other regions;
-then read every header again. Any header changed: restart (at most three
-times, then `Evicted`). Same headers, same failure: report it.
+then read every header again. Any header changed: restart (at most eight
+times, then `Evicted`; the draft's §R5 step 6 gives the rate of header
+changes behind that limit). Same headers, same failure: report it.
 
 **Refresh** (draft §R8.2): read the view's head region header (reused or
 punched under the view: reopen); read forward from the view's last record
-in that region, as today, comparing the last record's tail; if nothing
-new, read every region header, and if a head region with a higher `seq`
-names the view's region as its previous one, check the view against that
-header's `prev_end` (the ring draft's step 4) and reopen.
+in that region, as today, comparing the last record's tail; then, whatever
+the forward read found, read every region header, and if a head region
+with a higher `seq` names the view's region as its previous one, check the
+view against that header's `prev_end` (the ring draft's step 4) and
+reopen.
 
 **A reader holding a reused region** gets `Evicted` and never wrong rows,
 by two rules: a blob read checks the blob's CRC and then reads its
@@ -454,7 +686,7 @@ draft, each answered for B:
 | 2. A forced seal after a failure or an unclean end | Does not arise: B has no byte cap, so it never reuses a region that holds a live row. A region is reused only once free, and it is free only once the commits that moved or retired its live items are durable. Choice 6's seal is a policy of the `Writer` on a healthy path, and after a failure it simply waits for the next region change. |
 | 3. A `seq` reused after a torn retry header | Answered as the ring draft's round 2 did: `meta_crc` is seeded with `seq` and a fresh `nonce`, chosen at every header write, retries included. |
 | 4. Open reads live-record metas from regions it does not re-check | Open reads every header again after reading the metas, and a meta that does not check sends it to read that region's header first (restart if changed, `Corrupt` if not) (draft §R5 steps 4 and 6). |
-| 5. A refresh presents a commit the durable state excluded | The refresh reads the candidate headers after its forward read, and drops back to `prev_end` when a newer head names its region (draft §R8.2 step 4). |
+| 5. A refresh presents a commit the durable state excluded | Round 1 claimed this was answered, but it was not: the refresh read the headers only when its forward read found nothing new. Suppose a commit's sync fails, its pages stay in the page cache, and the writer leaves the region with `prev_end` before it. A refresh then found the commit, skipped the headers, and presented it. Round 2: every refresh reads every region header after its forward read, and opens again when a newer head's `prev_end` excludes a record it holds (draft §R8.2 steps 3 and 4). A refresh that reads the headers before the writer has synced the excluding header can still present the commit once, as a plain view presents a commit whose sync has not returned; the next refresh opens again. |
 | 6. Intermittent errors and growth on `ENOSPC` | A failed write or sync leaves the head region (`prev_abandoned`), which costs the unwritten rest of the region in retention but not in allocated bytes: the writer punches the left region from its `prev_end` to its end, the zeros ahead included, once the new header is synced (draft §R6.3 step 4). The ring's bound is kept: more than max(2, a quarter of the regions in use) regions left after failures within one window stops the writer. On `ENOSPC`, the writer stops punching freed regions, so that a later reuse does not allocate, and fails commits as dropped ticks until the dropped-tick limit stops it (draft §R7.6). |
 | 7. Wrong claims in the ring draft | Not carried: this design cites none of them. |
 | 8. Operational cost of an orphaned buffer | An orphaned region file holds what it held when killed: F times its live bytes allocated, punched regions free. The ring's orphan was its full cap. Whether hindsight needs per-commit sync at all is the ring draft's Choice 21 and a separate question; B keeps per-commit sync. |
@@ -489,11 +721,11 @@ From the review of the two branches held unmerged (not run here):
 
 | fix | depends on | under B |
 | --- | --- | --- |
-| Race 1: an `Index` written into the zeros under the open's search gives `Corrupt` "a second index" | trigger: zeros after the log; fix: restart the open | The trigger is gone (no search from the end; the head's `Index` is at a fixed place). The fix's form carries: a forward read that meets a later `Index` inside the region reads past it. The branch's fix also needs the restart counted as a changed attempt, as the length branch found in TLA+; under B the header vector decides that. |
-| Race 2: the synced view's capped reopen reports `Corrupt` after a punch under the cap | trigger: punching; fix: map that `Corrupt` to `Evicted` | The fix carries as a rule: a capped (synced) open that fails on a record whose region's header changed is `Evicted`. Region reuse is the new trigger. |
-| Race 3: the equal-error rule keeps a `Corrupt` across a moved length | the length as evidence | Does not carry: the length is not evidence under B. The header vector replaces it (above). |
-| Seed 4557: a file a dead writer left does not open ("no record after the header leads back to an index"), the same on main | untraced; plausibly a length that survived without the create's `Index` | Under B, create writes the header, region 0's header and its `Index`, syncs, then renames (FORMAT-v6 §9). The open does not search from the end, so this message cannot arise, but the class (create durability) must be re-run in the simulation on the region layout before it is called closed. |
-| Length never decreases within a writing handle; the length-return paths | the length as evidence; truncation | Subsumed: no truncation after open, and the length is not evidence. What carries: the simulation's invariant that the length never shrinks, kept as an invariant of B, and the analysis of path (d) (a writer open that truncates), which B answers by never truncating at open either: a writer open of a region file leaves the base region and changes region after an unclean end (draft §R6.4). |
+| Race 1: the forward read frames an `Index` after the newest one and reports `Corrupt` "a second index" | Two triggers. (a) The writer wrote the `Index` into the zeros after the log before moving the length, where the open's backward search had read zeros. (b) After a failed sync, the writer truncated the failed commit and wrote the next record, an `Index`, at the same offset with the same number. The branch's prose names both; its tests and model configurations exercise (a) only. The fix restarts the open: "a record after the index that is itself an `Index` restarts at step 2". It does not read past the later `Index`. | Both triggers are gone under B: there is no backward search, the head's `Index` is at a fixed place, and nothing is truncated inside a handle (§R6.4). What carries is a rule, not the code: a later `Index` inside a region is part of its log, and the forward read takes it (§R2.4). The branch's restart is not counted as an attempt on which the file changed. Its test of a file that does not change needs that: a record naming an index before the newest restarts every time, and must end in `Corrupt` at the limit. The branch that keeps the length found in TLA+ that, with the length kept, the restart must count as a change, or a reader racing three failed `Index` syncs ends in `Corrupt`. Round 1 of this entry said the fix "needs the restart counted as a changed attempt". That conflicts with the first branch's own test: the two branches disagree, and round 1's table did not say so. Under B the header vector settles it: a restart counts as a change only when the vector changed. |
+| Race 2: the synced view's capped reopen reports `Corrupt` after a punch under the cap | Trigger: punching. Fix: map that `Corrupt` to `Evicted`. | The fix carries as a rule: a capped (synced) open that fails on a record whose region's header changed is `Evicted`. Region reuse is the new trigger. |
+| Race 3: the equal-error rule keeps a `Corrupt` ("no record after the header leads back to an index") across two attempts whose length moved | The length as evidence. The branch has directed tests that fail on main before its fix, as its commit message says, among them `no_record_leading_to_an_index_under_two_attempts_on_a_moving_length_restarts`. Round 1 said there were none, following the brief. | The fix does not carry: the length is not evidence under B, and the header vector replaces it (above). The test's case, an error that stands although the file moved, is a mutation for `Regions.tla` (the equal-vector rule with the vector not compared). |
+| Seed 4557: a file a dead writer left does not open ("no record after the header leads back to an index"), the same on main | Not traced: the simulation entry on the branch says "is not traced". Round 1's "plausibly a length that survived without the create's `Index`" is this entry's guess, not a finding. | Under B, create writes the header, region 0's header and its `Index`, syncs, then renames (FORMAT-v6 §9). The open does not search from the end, so this message cannot arise. But the mechanism is unknown, so the class (a dead writer's file and create durability) must be re-run in the simulation on the region layout before it is called closed. |
+| The length never decreases within a writing handle; the paths by which a length returns | The length as evidence, and truncation. In the branch's seed 5761, the 14 shrinks of the length came from two places. Six were writer opens truncating the zeros back to the log. Eight were `release_past` (`src/archive/v6/sys.rs`), which grows the file by a byte and cuts it back, to free preallocated blocks past the end, at every writer open and close. Path (d) is a killed writer followed by a writer open that truncates back to a length a reader read, with a punch in between; the branch leaves it open. | Subsumed. Nothing truncates after open or at open (§R6.4). Nothing is preallocated past the end, since the zeros are written inside the head region, so `release_past` has nothing to do and goes. The length changes only by whole regions added at the end. What carries is the simulation's invariant that the length never shrinks, kept as an invariant of B. Path (d) does not arise: a writer open of a region file leaves the base region after an unclean end (draft §R6.4) and truncates nothing. |
 
 The S3 shipping design (the 2026-12-15 entry) under B:
 
@@ -510,8 +742,10 @@ The S3 shipping design (the 2026-12-15 entry) under B:
   deleted from the bucket once the commit freeing it has shipped. The
   bucket then mirrors the file's regions in use: restoring is placing each
   object at its position.
-- Bytes uploaded for the 24-hour recording: the bytes appended, 526.7 MB
-  an hour at 16 MiB and F = 1.25, about 12.6 GB, and no dense copy is
+- Bytes uploaded for the 24-hour recording: the bytes appended, 528.3 MB
+  an hour at 16 MiB and F = 1.15, about 12.7 GB (at 6 MiB, 643.1 MB an
+  hour, about 15.4 GB, which is one more reason for 16 MiB in linear
+  recordings), and no dense copy is
   needed at close (the bucket is the file). C uploads 22.2 GB with the carry
   on (the earlier entry).
 
@@ -534,7 +768,16 @@ The inventory (from `spec/tla/`, `src/archive/v6/sim/` and `tests/`):
   "a blob read returns the item's bytes or `Evicted`" across reuse.
   Mutations to show each guard can fail: no seed, no nonce, header synced
   after the `Index`, no header re-read after a blob, no header re-read
-  after the metas, freeing before the moving commit is durable.
+  after the metas, freeing before the moving commit is durable. Round 2
+  adds five:
+  - a refresh that skips the header reads when its forward read found a
+    record (ring finding B5);
+  - freeing while a failed commit can still be adopted (the failed
+    `MoveBlobs`);
+  - a `CarryRows` that restates only the victim's rows;
+  - a marker owed at `prev_end` (the trailing gap);
+  - the equal-error rule applied without comparing the header vector
+    (the C branch's race 3).
 - **Simulation** (`src/archive/v6/sim`, about 4,950 lines). `sched.rs`
   survives unchanged. `fs.rs` (1,731) mostly survives: it already models
   4 KiB blocks, holes, punches, three crash modes and sector tears; the
@@ -572,8 +815,19 @@ repository uses today; new test names are given where the step adds them.
 1. **Writer CPU, layout-independent** (no format change). Replace the
    catalog clone in the commit path with validation before mutation, and
    keep `before` only where `on_commit` still needs it.
-   Acceptance: `cargo test` green; a replay of the hindsight workload
-   appends the same bytes as before (the hindsight-carry probe). 3 days.
+   Acceptance:
+   - `cargo test` green;
+   - a replay of the hindsight workload (the hindsight-carry probe)
+     appends the same bytes as before;
+   - a CPU measurement by counts, not timings. The same replay, with a
+     counting global allocator in the probe and a test-only counter on
+     `Catalog::clone`, reports per commit the clones, the allocations
+     and the bytes allocated, at 15 minutes and at 4 hours of retention,
+     for main and for the branch. The clones in the commit path go from
+     main's count to 0, and the bytes allocated per commit at 4 hours
+     fall by at least the catalog's size.
+
+   1 week: the measurement is part of the step.
 2. **`Regions.tla` and its mutations.** Acceptance: every invariant holds
    on the small configurations; each mutation above gives a counterexample;
    `spec/tla/run.sh` and `expected.txt` updated. 1.5 weeks. Step 3's
@@ -596,22 +850,53 @@ repository uses today; new test names are given where the step adds them.
 4. **The writer.** Create, filling a head region, region change, zeros
    ahead inside the head region, a failed write or sync leaving the
    region, writer open; per-region live counters in place of `Space`.
-   Acceptance: `cargo test`; the simulation's harness on regions, oracle
-   checks 1 to 3, 5 and 6 at 0 failures over the seed sweeps the
-   simulation entry uses (`run-seeds.sh`) in every crash mode. 2 weeks.
+   Acceptance:
+   - `cargo test`;
+   - the simulation's harness on regions: oracle checks 1 to 3, 5 and 6
+     at 0 failures over the seed sweeps the simulation entry uses
+     (`run-seeds.sh`), in every crash mode;
+   - step 1's counters: allocations per commit at 4 hours within 10% of
+     those at 15 minutes, now that no per-commit work grows with a
+     stream's live rows.
+
+   2 weeks.
 5. **Cleaning and free regions.** `CarryRows` restating, `Blobs`,
    `MoveBlobs`, `CarryCallerRows`, `CarryDocument`; freeing, punching,
-   reuse; `ENOSPC`; choice 6's seal. Acceptance: `cargo test`; the region
-   model's replay (this entry's `grid.sh`) re-run against the real writer
-   through a probe reproduces the model's 16 MiB, F = 1.25 figures within
-   5%; simulation sweeps at 0 with cleaning on. 1.5 weeks.
+   reuse; `ENOSPC`; choice 6's seal.
+
+   **This step is the size gate on the real writer.** A probe replays the
+   hindsight workload through the real writer: the same input, ticks and
+   retention as `grid2.sh`, at 15 minutes and at 4 hours, at the chosen
+   size and F. Every 60 ticks of row time (300 at 4 hours) it samples the
+   file's allocated bytes, as `st_blocks` times 512 on ext4, on CI's
+   Linux runner or an EC2 host. Byte counts by replay, not timings. The
+   zeros ahead count, because they are allocated.
+
+   Acceptance:
+   - the 1.25 times C rule: an allocated mean of at most 55.6 MB at 15
+     minutes and at most 212.6 MB at 4 hours;
+   - `cargo test`, and the simulation sweeps at 0 with cleaning on.
+
+   Also reported, as a check on the model and not as the gate: the real
+   writer's figures against the model's at the same setting. A writer
+   that reproduced round 1's model within 5% (201.6 times 1.05 is 211.7 MB,
+   before the zeros) could already be over the limit, so model agreement
+   alone cannot pass this step. If the gate fails, the levers are writer
+   constants (F, the zeros ahead) and the default region size, and the
+   result goes to the owner before step 6.
+
+   2 weeks.
 6. **Copies, conversion and the publisher.** `snapshot_into`,
    `copy_sources_into*`, v4/v5 conversion writing regions,
    `ArchivePublisher` on the new synced test; WIRE tests. Acceptance:
    `cargo test`, `tests/convert.rs`, the replication tests. 1 week.
 7. **Removal.** Punch, carry trigger, rebase, `Superseded`, `generation`
    following, the length rules, and their tests; FORMAT-v6.md takes the
-   draft's text. Acceptance: `cargo test`, `cargo clippy`, docs build. 3 days.
+   draft's text. The removal covers about 119 functions in `src/archive`
+   (68 of them unit tests) and 43 test functions in `tests/`. FORMAT-v6.md
+   loses §2.4, §4.2, §10 and most of §12, which the draft replaces.
+   Acceptance: `cargo test`, `cargo clippy`, docs build. 1.5 weeks; round 1
+   said 3 days.
 8. **Crash replay on ext4 and xfs** on SystemsLab, every workload with a
    positive control, by the crash-replay entry's harness
    (`docs/journal/2026-12-09-crash-replay/submit.sh`, its `replayprobe`
@@ -622,16 +907,24 @@ repository uses today; new test names are given where the step adds them.
    the region build against alpha.3 (C) and v5, by the hindsight entry's
    harness (`docs/journal/2026-12-11-hindsight-v5-v6/build.sh`, `run.sh`
    and `run.toml`, results through its `analyze.py`). Acceptance: the 1.25 times C rule of this entry at both
-   retentions, on ext4 and xfs, with the zeros ahead counted. The model's
-   margin at 4 hours is 5%, so this can fail; if it does, the cleaning
-   target and the zeros-ahead piece are the levers, both writer
-   constants. 1 week, then rezolus's check on an alpha.4 tag.
+   retentions, on ext4 and xfs, with the zeros ahead counted. This
+   confirms step 5's gate in the lab. At the recommended setting, the
+   model's 4-hour margin is 22.9 MB, or 5.6 MB with F off by 0.05, so this
+   can fail. 1 week, then rezolus's check on an alpha.4 tag.
 
-Sum: about 11 weeks of serial work (0.6 + 1.5 + 2 + 2 + 1.5 + 1 + 0.6 +
-1 + 1). Step 1 runs beside anything, part of step 3 beside step 2, and
-step 8's SystemsLab runs beside step 9's setup, so **about 10 weeks to
-0.9.0 (range 9 to 12)** from the owner's decisions. The earlier entry's 6 to 10 weeks did not count the
-cleaner's own ops, the per-region accounting, or the removal step.
+Sum: **about 13 weeks of serial work** (1 + 1.5 + 2 + 2 + 2 + 1 + 1.5 + 1
++ 1). Round 1 said 11.2 weeks, and under-counted three steps:
+
+- step 1 had no CPU measurement;
+- step 5 had no size gate on the real writer;
+- step 7 was budgeted at 3 days for deleting about 160 functions and
+  rewriting FORMAT-v6.
+
+Steps 1 to 3 are already running in parallel. The calendar to 0.9.0
+depends on that parallel pace, which is planned separately; this entry
+gives only the serial figure. The earlier entry's 6 to 10 weeks did not
+count the cleaner's own operations, the per-region accounting, or the
+removal step.
 
 **Alpha users' files.** Under choice 7 (a), a 0.9.0 build refuses a file
 written by 0.9.0-alpha.1 to alpha.3 with `UnsupportedFeature`, naming the
@@ -645,7 +938,7 @@ were published and are yanked; alpha.3 is a tag).
 Choice 7 (b) is the alternative if the owner knows of recordings worth
 keeping.
 
-## Review before the handoff
+## Review before the handoff, round 1
 
 A fresh-context review of the draft, the entry and the model, run before
 handing this design to the owner. It reproduced one model run exactly on
@@ -657,7 +950,7 @@ severe first, and what was done:
 | # | finding | answer |
 | --- | --- | --- |
 | 1 | Blocking: the open cold region could be freed and punched while cleaning still writes into it, losing moved blobs | §R7.2 excludes the open cold region; §R7.4 says what a failed `Blobs` or `MoveBlobs` does (cleaning stops, the cold region is closed and later freed) |
-| 2 | Blocking: a writer open that completes a change in progress did not rewrite the base's tail, so an owed marker dropped by a failed header sync could leave a base that never opens after a power loss | §R6.4 step 1 rewrites the base's tail up to `prev_end` and syncs before completing the change |
+| 2 | Blocking: a writer open that completes a change in progress did not rewrite the base's tail, so an owed marker dropped by a failed header sync could leave a base that never opens after a power loss | §R6.4 step 1 rewrote the base's tail up to `prev_end` and synced before completing the change. Round 2 found that incomplete (a live writer's retried header never rewrote it, and a missing marker at `prev_end` read as `Corrupt`) and replaced it: no marker is owed at a region change, and `prev_end` is the end of the last synced record (§R2.4, §R6.3) |
 | 3 | Records larger than a region (documents, large segments, an `Index` with many sources) were unspecified | §R2.1 states the limit, `RecordTooLarge`, the region size a copy or conversion chooses from its largest record, and the `AddSource` limit |
 | 4 | A view's header vector did not hold the nonce of a region created after its open, so a blob read either reported spurious `Evicted` or skipped the nonce | §R8.3: the vector is extended when a reference names a new `seq`; `high_seq` in `Regions`; the nonce covers the remaining reuse |
 | 5 | A static mismatch at open step 5 gave a retryable `Evicted` for damage | §R5 step 5 applies the equal-vector rule and reports `Corrupt` |
@@ -697,11 +990,11 @@ of this repository cannot check it here:
 ## What this does not show
 
 - B is a model, extended from the earlier entry's. Everything that entry
-  says its model leaves out still applies: no preallocation, no zeros
-  ahead of the log, no filesystem rounding, no failed syncs. The zeros
-  ahead inside the head region (up to 8 MiB, as C keeps) would add up to
-  8 MiB to B's allocated figure, which C's measured figure includes; at
-  4 hours that is 201.6 to at most about 210 MB against 212.6. The draft
+  says its model leaves out still applies (no preallocation, no
+  filesystem rounding, no failed syncs), except the zeros ahead of the
+  log, which round 2 counts. Round 1 estimated them as at most 8 MiB, "201.6
+  to at most about 210 MB". Counted, they give 209.5 MB at 16 MiB, and
+  6.4 MB at 15 minutes, which round 1 did not estimate. The draft
   punches each left region's tail (§R6.3 step 4); without that, closed
   head regions would keep about 0.16 MB each of unused tail (the 229
   head regions closed in the 4-hour, 16 MiB, F = 1.25 run held 3,805 MB
@@ -710,8 +1003,15 @@ of this repository cannot check it here:
   moved) nor the 8 bytes of `seq` each reference gains in an `Index`
   (about 43 KB per `Index` at 5,376 segments, 4% of it). The model's
   file header is a 4,096-byte record that dies, where the draft keeps it
-  in the first block, outside every region. Each of these is small; with
-  a 5% margin they are why step 9 measures again.
+  in the first block, outside every region. Each of these is small. With
+  a margin of 5.6 MB once F is allowed to move by 0.05, they are why
+  step 5 measures the real writer.
+- C's noise at 4 hours was never measured. The 7.6 MB used here is the
+  15-minute spread, 4.5%, applied to C's 4-hour figure.
+- Files of several sources are modelled as the one-source workload with
+  a larger `Index`, not as a measured workload. The model does not split
+  a seal batch (draft §R6.2), which is why it cannot run 4 sources at
+  6 MiB.
 - `Blobs`, `MoveBlobs` and the region header's fields are not counted in
   bytes beyond the 4 KiB header block; the `MoveBlobs` commit is about
   70 bytes per blob, against 4 MiB `Blobs` records.
