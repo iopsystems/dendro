@@ -11,6 +11,31 @@
 //!   highest region ever used, whole;
 //! - a copy record is at most 4 MiB or half a region, whichever is less.
 //!
+//! Options added in the design's second round, by environment variable.
+//! Unset, the model is the first round's, byte for byte, so that
+//! `model-results.txt` still reproduces:
+//!
+//! - `REGION_ZEROS_MIB=Z`: the zeros ahead of the log in the head region
+//!   (draft §R7.5). After each commit in the head, when the zeros written
+//!   so far end within Z MiB of the log's end, the next Z MiB (or the rest
+//!   of the region) of zeros is written. They are allocated, so they count
+//!   in the allocated figure, and are punched when the writer leaves the
+//!   region. They do not count in the cleaner's trigger, which compares
+//!   the bytes written into regions in use with F times the live bytes.
+//! - `REGION_CARRY=stream`: cleaning restates every live row of a stream
+//!   at or below the newest of its rows in the victim, wherever those rows
+//!   are, as `CarryRows` under FORMAT-v6 §3.2 requires (a carry supersedes
+//!   every earlier row of the stream at or below `through_ts`). The default,
+//!   `victim`, restates only the victim's rows, which §3.2 does not allow.
+//! - `REGION_INDEX_SOURCES=k`: the `Index`'s fixed part is k times the
+//!   fitted one-source figure, for a file with k sources of the recording's
+//!   metadata (the rows are the same).
+//!
+//! With any option set, the `RESULT` line gains `vec_changes_h` (region
+//! headers written or punched per hour, each a change of the header vector
+//! a reader sees), `vec_change_ticks_h` (ticks per hour with at least one)
+//! and `vec_max_tick` (the most in one tick).
+//!
 //! What follows is `segmodel.rs`'s own description.
 //!
 //! A byte-level model of a segmented v6 log (options A and B of the
@@ -97,6 +122,8 @@ struct LogSeg {
     recs: Vec<usize>,
     born: i64,
     region: usize,
+    /// Where the zeros ahead of the log end (head regions only).
+    zeros_end: u64,
 }
 
 struct Row {
@@ -146,6 +173,11 @@ struct Model {
     closed_hot_bytes: u64,
     closed_cold_bytes: u64,
     hot_bytes_measured: u64,
+    zeros: u64,
+    carry_stream: bool,
+    index_base: u64,
+    vec_changes: u64,
+    vec_ticks: BTreeMap<i64, u64>,
 }
 
 impl Model {
@@ -183,6 +215,11 @@ impl Model {
             closed_hot_bytes: 0,
             closed_cold_bytes: 0,
             hot_bytes_measured: 0,
+            zeros: 0,
+            carry_stream: false,
+            index_base: INDEX_BASE,
+            vec_changes: 0,
+            vec_ticks: BTreeMap::new(),
         };
         m.hot = m.new_seg(false);
         m
@@ -200,6 +237,7 @@ impl Model {
             }
         };
         self.regions_used.insert(region);
+        self.vec_change();
         self.in_use += HEADER;
         self.segs.push(LogSeg {
             cold,
@@ -210,6 +248,7 @@ impl Model {
             recs: vec![],
             born: self.t,
             region,
+            zeros_end: 0,
         });
         self.segs.len() - 1
     }
@@ -241,6 +280,34 @@ impl Model {
         self.in_use -= s.written;
         self.regions_used.remove(&s.region);
         self.regions_free.insert(s.region);
+        self.vec_change();
+    }
+
+    fn vec_change(&mut self) {
+        if self.measuring {
+            self.vec_changes += 1;
+            *self.vec_ticks.entry(self.t).or_default() += 1;
+        }
+    }
+
+    /// The zeros ahead in the head region beyond what is written: the
+    /// allocated figure adds them; closed head regions have had theirs
+    /// punched.
+    fn zeros_ahead(&self) -> u64 {
+        let h = &self.segs[self.hot];
+        h.zeros_end.saturating_sub(h.written)
+    }
+
+    fn write_zeros(&mut self) {
+        if self.zeros == 0 {
+            return;
+        }
+        let (z, s) = (self.zeros, self.s);
+        let h = &mut self.segs[self.hot];
+        h.zeros_end = h.zeros_end.max(h.written);
+        if h.zeros_end - h.written < z {
+            h.zeros_end = (h.zeros_end + z).min(s);
+        }
     }
 
     /// The file's length: every region up to the highest ever used, whole.
@@ -326,7 +393,7 @@ impl Model {
     }
 
     fn write_index(&mut self) {
-        let bytes = INDEX_BASE + INDEX_PER_SEG * self.live_segs();
+        let bytes = self.index_base + INDEX_PER_SEG * self.live_segs();
         let id = self.append(Kind::Index, bytes, 0);
         let old = self.newest_index.replace(id);
         self.since_index = 0;
@@ -348,6 +415,7 @@ impl Model {
     fn commit(&mut self, kind: Kind, bytes: u64, pieces: u32) -> usize {
         let id = self.append(kind, bytes, pieces);
         self.append(Kind::Marker, MARKER, 0);
+        self.write_zeros();
         id
     }
 
@@ -389,8 +457,16 @@ impl Model {
         let mut moved_rows = vec![];
         for (si, q) in self.rows.iter().enumerate() {
             let mut any = false;
+            // Under §3.2 a carry supersedes every row of the stream at or
+            // below through_ts: with REGION_CARRY=stream, restate them all.
+            // Rows are queued in ts order, carried or not.
+            let through = if self.carry_stream {
+                q.iter().rposition(|r| in_victim(self, r.rec))
+            } else {
+                None
+            };
             for (k, row) in q.iter().enumerate() {
-                if in_victim(self, row.rec) {
+                if in_victim(self, row.rec) || through.is_some_and(|t| k <= t) {
                     if !any {
                         meta += 25 + 5;
                         any = true;
@@ -533,7 +609,16 @@ fn main() {
     let n = info.len();
     let _ = &info[0].name;
 
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let zeros_mib: u64 = env("REGION_ZEROS_MIB").map_or(0, |v| v.parse().unwrap());
+    let carry = env("REGION_CARRY").unwrap_or_else(|| "victim".into());
+    assert!(carry == "victim" || carry == "stream", "REGION_CARRY is victim or stream");
+    let sources: u64 = env("REGION_INDEX_SOURCES").map_or(1, |v| v.parse().unwrap());
+    let v2 = zeros_mib > 0 || carry != "victim" || sources != 1;
     let mut m = Model::new(s_mib * MIB, f, n);
+    m.zeros = zeros_mib * MIB;
+    m.carry_stream = carry == "stream";
+    m.index_base = INDEX_BASE * sources;
     // Create: header and the first Index.
     m.append(Kind::Index, 4096, 0);
     m.write_index();
@@ -617,7 +702,7 @@ fn main() {
             }
         }
         if m.measuring && t % sample == 0 {
-            let a = m.in_use;
+            let a = m.in_use + m.zeros_ahead();
             let b = m.b_size();
             let files = m.segs.iter().filter(|s| !s.freed).count() as u64;
             samples += 1;
@@ -639,6 +724,16 @@ fn main() {
     let mean = |s: u64| s as f64 / samples.max(1) as f64;
     // The oldest log segment in use at the end, in ticks.
     let oldest = m.segs.iter().filter(|s| !s.freed).map(|s| s.born).min().unwrap_or(ticks);
+    let extra = if v2 {
+        format!(
+            " zeros_MiB {zeros_mib} carry {carry} index_sources {sources} vec_changes_h {:.1} vec_change_ticks_h {:.1} vec_max_tick {}",
+            m.vec_changes as f64 / hours,
+            m.vec_ticks.len() as f64 / hours,
+            m.vec_ticks.values().max().copied().unwrap_or(0),
+        )
+    } else {
+        String::new()
+    };
     println!(
         "RESULT S_MiB {s_mib} F {f_arg} ticks {ticks} window {window} \
          a_alloc_mean {:.0} a_alloc_max {max_a} b_file_mean {:.0} b_file_max {max_b} \
@@ -647,7 +742,7 @@ fn main() {
          app_commits_h {:.0} app_index_h {:.0} app_carry_h {:.0} app_copy_h {:.0} app_total_h {:.0} \
          row_rewrites_per_byte {:.3} max_row_copies {} blob_rewrites_per_byte {:.3} max_blob_copies {} \
          cleans {} closed_hot {} closed_hot_bytes {} closed_cold {} closed_cold_bytes {} \
-         hot_bytes_h {:.0} end_in_use {} end_b_file {} end_live {} oldest_seg_age {}",
+         hot_bytes_h {:.0} end_in_use {} end_b_file {} end_live {} oldest_seg_age {}{extra}",
         mean(sum_a),
         mean(sum_b),
         mean(sum_live),

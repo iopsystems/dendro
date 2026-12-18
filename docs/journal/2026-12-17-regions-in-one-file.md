@@ -142,6 +142,40 @@ F = 1.1 (sensitivity) is no better than 1.25 at 16 MiB (225.7 MB at
 4 hours, half again the copying), as for A in the earlier entry; F = 2 is
 1.9 times C. Neither decides anything.
 
+## Round 2: the sweep's rule, written before it ran
+
+A second review rejected the gate's result above, because the model left
+out the zeros ahead of the log that the draft's §R7.5 requires, and
+because cleaning restated only the victim's rows, which FORMAT-v6 §3.2
+does not allow (a carry supersedes every earlier row of its stream at or
+below `through_ts`). The model gains both as options (`regionmodel.rs`,
+"Options added in the design's second round"); unset, it is the first
+round's byte for byte. Its sweep is
+[`grid2.sh`](2026-12-17-regions-in-one-file/grid2.sh), tabulated by
+[`tab2.sh`](2026-12-17-regions-in-one-file/tab2.sh). This rule is
+committed with them, before the sweep ran. The reviewer's own sweep at
+8, 16 and 32 MiB, with the zeros and the first round's carry, was seen
+before it was written; the model reproduces that sweep's four 4-hour
+points at 8 and 16 MiB and F 1.2 and 1.25 exactly.
+
+- **What decides:** the rows with 8 MiB of zeros ahead and the stream-wide
+  carry, which are the draft as written. Rows without zeros, with 2 MiB of
+  zeros, or with the victim-only carry are sensitivity.
+- **Rules 1 and 2 stand as written** (1.25 times C, 55.6 MB at 15 minutes
+  and 212.6 MB at 4 hours; rule 1 at F = 1.5, rule 2 at F = 1.25). Each
+  size is reported against both.
+- **Choosing a size and F by robustness:** a pair passes when both
+  retentions are within 1.25 times C. Its *worst margin* is the smallest
+  margin (1.25 times C less the allocated mean, in MB) over F - 0.05, F and
+  F + 0.05 and over both retentions. The recommendation is the pair with
+  the largest worst margin among those appending at most 0.7 times C's
+  bytes at 4 hours.
+- **Noise:** a margin counts as larger than C's noise only if it exceeds
+  2 MB at 15 minutes (C's measured spread between identical runs) and
+  7.6 MB at 4 hours (the same 4.5% of C; C's 4-hour spread was never
+  measured). If no pair clears both, the entry says that B passes only
+  within C's noise.
+
 ## The design, in one page
 
 The format text is [FORMAT-v6-regions.md](../FORMAT-v6-regions.md), a
