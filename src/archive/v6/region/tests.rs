@@ -369,3 +369,197 @@ fn a_failed_commit_the_writer_left_is_not_synced() {
     f.wal_row(1, 1, 4, b"4");
     assert_eq!(synced(&write(&dir, &f)), vec![1, 2, 4]);
 }
+
+// --- Checks of the open, each seen red under a mutation. ---
+
+/// A region header that names another position reads as free: here a
+/// copy of region 0's header at position 1, which would otherwise make
+/// two regions hold seq 1.
+#[test]
+fn a_header_naming_another_position_is_free() {
+    let mut f = with_rows(2);
+    let start = f.region_start(0) as usize;
+    let block = f.bytes()[start..start + HEADER_BLOCK as usize].to_vec();
+    let len = f.bytes().len();
+    f.bytes_mut().resize(len + S as usize, 0);
+    f.bytes_mut()[len..len + HEADER_BLOCK as usize].copy_from_slice(&block);
+    assert_eq!(rows(&Archive::open_bytes(f.bytes().to_vec()).unwrap()).len(), 2);
+}
+
+/// A region of another file, copied in whole at a free position with a
+/// higher seq, reads as free: its header names the other file.
+#[test]
+fn a_region_of_another_file_is_free() {
+    let mut other = super::testing::RegionWriter::create(S, [0x77; 16]);
+    other.change_region(false);
+    other.change_region(false);
+    let p2 = other.region_start(2) as usize;
+    let foreign = other.bytes[p2..p2 + S as usize].to_vec();
+    let mut f = with_rows(2);
+    let len = f.bytes().len();
+    f.bytes_mut().extend_from_slice(&foreign);
+    assert_eq!(f.bytes().len(), len + S as usize);
+    assert_eq!(rows(&Archive::open_bytes(f.bytes().to_vec()).unwrap()).len(), 2);
+}
+
+/// An `Index` that names a live record by a seq and a file offset in a
+/// region that does not hold that seq is damage (§R5 step 5).
+#[test]
+fn an_index_naming_a_seq_at_another_position_is_corrupt() {
+    use crate::archive::v6::index::encode_index_in;
+    use crate::archive::v6::record::{encode_seeded, Kind};
+    let mut f = with_rows(1);
+    f.change_region();
+    let w = &f.w;
+    let real = Vector::read(&w.bytes, S, &w.header.file_uuid).unwrap().unwrap();
+    // A vector where seq 1 sits at position 2, not 0.
+    let mut fake = real.clone();
+    fake.slots.resize(3, None);
+    fake.slots[2] = fake.slots[0].map(|h| RegionHeader { position: 2, ..h });
+    fake.slots[0] = None;
+    let fake = Space::new(S, w.header.file_uuid, &fake);
+    let head = real.slots[1].unwrap();
+    let meta = encode_index_in(
+        &w.catalog,
+        w.catalog.live_records(),
+        addr(head.seq, HEADER_BLOCK),
+        Some((
+            &fake,
+            &RegionsSection {
+                regions: Vec::new(),
+                high_seq: head.seq,
+            },
+        )),
+    );
+    let index_at = w.region_start(1) + HEADER_BLOCK;
+    let rec = encode_seeded(
+        Some(seed_crc(head.seq, head.nonce)),
+        Kind::Index as u8,
+        head.prev.unwrap().first_number,
+        index_at,
+        &meta,
+        &[],
+    );
+    let end = (w.region_start(1) + S) as usize;
+    let at = index_at as usize;
+    f.bytes_mut()[at..end].fill(0);
+    f.bytes_mut()[at..at + rec.len()].copy_from_slice(&rec);
+    let e = Archive::open_bytes(f.bytes().to_vec()).unwrap_err();
+    assert!(matches!(e, Error::Corrupt { .. }), "{e:?}");
+}
+
+/// A head region whose `Index` is numbered other than its header's
+/// `first_number` is damage.
+#[test]
+fn an_index_numbered_other_than_first_number_is_corrupt() {
+    let mut f = with_rows(1);
+    f.change_region();
+    let w = &f.w;
+    let v = Vector::read(&w.bytes, S, &w.header.file_uuid).unwrap().unwrap();
+    let mut h = v.slots[1].unwrap();
+    let mut prev = h.prev.unwrap();
+    prev.first_number += 1;
+    h.prev = Some(prev);
+    let at = w.region_start(1) as usize;
+    f.bytes_mut()[at..at + HEADER_BLOCK as usize].copy_from_slice(&h.encode_block());
+    let e = Archive::open_bytes(f.bytes().to_vec()).unwrap_err();
+    assert!(matches!(e, Error::Corrupt { .. }), "{e:?}");
+}
+
+/// The header record must end inside the file's first 4,096 bytes.
+#[test]
+fn a_header_past_the_first_block_is_corrupt() {
+    use crate::archive::v6::record::{encode, HeaderMeta, Kind, MAGIC};
+    let header = HeaderMeta {
+        format_version: 6,
+        file_uuid: [3; 16],
+        rebased_from: None,
+        lineage_uuid: [3; 16],
+        generation: 0,
+        created_wall_ns: 0,
+        created_by: "x".repeat(4096),
+        region_bytes: Some(S),
+    };
+    let mut b = MAGIC.to_vec();
+    b.extend(encode(Kind::Header as u8, 0, 0, &header.encode(), &[]));
+    b.resize(FIRST_REGION as usize + S as usize, 0);
+    let e = Archive::open_bytes(b).unwrap_err();
+    assert!(matches!(e, Error::Corrupt { .. }), "{e:?}");
+}
+
+// --- `verify` of a region file (§R9). ---
+
+fn problems(f: &RegionFixture, depth: crate::archive::Depth) -> Vec<String> {
+    Archive::open_bytes(f.bytes().to_vec())
+        .unwrap()
+        .verify(depth)
+        .unwrap()
+        .problems
+        .iter()
+        .map(|p| format!("{p:?}"))
+        .collect()
+}
+
+/// A damaged blob in a cold region is found at `Depth::Full` only: no
+/// read returns it.
+#[test]
+fn verify_full_finds_a_damaged_cold_blob() {
+    use crate::archive::Depth;
+    let mut f = with_rows(2);
+    let p = f.cold_region(&[b"a cold blob of some length"]);
+    let at = f.region_start(p) + HEADER_BLOCK;
+    // The body follows the 40-byte head, the meta and its CRC.
+    let body = at as usize + 80;
+    f.bytes_mut()[body] ^= 1;
+    assert!(problems(&f, Depth::Quick).is_empty());
+    let full = problems(&f, Depth::Full);
+    assert!(full.iter().any(|p| p.contains("cold region")), "{full:?}");
+}
+
+/// A damaged record in a head region that is not the base, after the
+/// records any item names, is found at `Depth::Full`: its log does not
+/// reach the `prev_end` its successor names.
+#[test]
+fn verify_full_finds_a_damaged_record_in_an_earlier_head_region() {
+    use crate::archive::Depth;
+    let mut f = with_rows(3);
+    f.retire_rows(1, 1, 3);
+    let marker = f.marker();
+    f.change_region();
+    f.wal_row(1, 1, 4, b"4");
+    f.bytes_mut()[marker as usize + 44] ^= 1;
+    assert!(problems(&f, Depth::Quick).is_empty());
+    let full = problems(&f, Depth::Full);
+    assert!(full.iter().any(|p| p.contains("not at")), "{full:?}");
+}
+
+/// A `Regions` section that lists a region at another position than its
+/// header is reported.
+#[test]
+fn verify_finds_a_regions_section_that_contradicts_the_headers() {
+    use crate::archive::Depth;
+    let mut f = with_rows(1);
+    f.change_region();
+    let v = Vector::read(&f.w.bytes, S, &f.w.header.file_uuid).unwrap().unwrap();
+    let head = v.slots[1].unwrap();
+    f.w.regions_override = Some(RegionsSection {
+        regions: vec![
+            RegionEntry {
+                position: 5,
+                seq: 1,
+                role: Role::Head,
+                end: 0,
+            },
+            RegionEntry {
+                position: 1,
+                seq: head.seq,
+                role: Role::Head,
+                end: 0,
+            },
+        ],
+        high_seq: head.seq,
+    });
+    f.index();
+    let quick = problems(&f, Depth::Quick);
+    assert!(quick.iter().any(|p| p.contains("Regions section")), "{quick:?}");
+}

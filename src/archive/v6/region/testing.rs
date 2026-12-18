@@ -54,6 +54,9 @@ pub(crate) struct RegionWriter {
     /// A region change begun and not finished: the new header's position
     /// and `seq`.
     changing: Option<(u32, u64)>,
+    /// A `Regions` section the next `Index` writes in place of the true
+    /// one, for tests of `verify`.
+    pub(crate) regions_override: Option<RegionsSection>,
     /// The file offset of a commit whose write or sync failed: the head
     /// region's log ends there, and the next change leaves the region
     /// with `prev_abandoned` (§R6.4).
@@ -92,6 +95,7 @@ impl RegionWriter {
             nonce_state: u64::from_le_bytes(file_uuid[..8].try_into().expect("8 bytes")) | 1,
             changing: None,
             failed_at: None,
+            regions_override: None,
         };
         let prev = Prev {
             seq: 0,
@@ -245,11 +249,15 @@ impl RegionWriter {
         let at = self.at;
         self.index_at = at;
         let space = self.space();
+        let section = self
+            .regions_override
+            .take()
+            .unwrap_or_else(|| self.regions_section());
         let meta = encode_index_in(
             &self.catalog,
             self.catalog.live_records(),
             self.head_addr(at),
-            Some((&space, &self.regions_section())),
+            Some((&space, &section)),
         );
         self.record(Kind::Index, &meta, &[])
     }
@@ -419,7 +427,7 @@ impl RegionWriter {
 /// order they are added.
 #[derive(Debug, Clone)]
 pub struct RegionFixture {
-    w: RegionWriter,
+    pub(crate) w: RegionWriter,
 }
 
 impl RegionFixture {

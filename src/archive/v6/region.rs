@@ -433,7 +433,9 @@ impl<R: ReadAt + ?Sized> ReadAt for Mapped<'_, R> {
     /// One past the highest region's addresses: reads are bounded by the
     /// region they fall in, not by this.
     fn len_now(&self) -> std::io::Result<u64> {
-        Ok((self.space.high_seq() + 1) << 32)
+        Ok((self.space.high_seq() + 1)
+            .checked_mul(1 << 32)
+            .unwrap_or(u64::MAX))
     }
 
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {

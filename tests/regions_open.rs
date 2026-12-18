@@ -117,6 +117,32 @@ fn a_segment_in_an_earlier_region_reads_back() {
     assert_eq!(rows(&db), vec![11]);
 }
 
+/// A copy of a region file, by `serialize` and `snapshot_into`, is a file
+/// of the layout this build writes, with the same rows.
+#[test]
+fn a_region_file_copies_to_a_linear_file() {
+    // The segment holds rows older than the live ones, as a seal leaves it.
+    let mut f = with_rows(0);
+    f.segment(SOURCE, STREAM, 1, 10, -10, 0, b"segment bytes");
+    for ts in 1..=2 {
+        f.wal_row(SOURCE, STREAM, ts, &row(ts));
+    }
+    f.change_region();
+    f.wal_row(SOURCE, STREAM, 13, &row(13));
+    let db = open(&f);
+    let copy = Archive::open_bytes(db.serialize().unwrap()).unwrap();
+    assert_eq!(rows(&copy), vec![1, 2, 13]);
+    assert_eq!(
+        copy.read_segment_bytes(i64::from(SOURCE), "s", 1).unwrap(),
+        Some(b"segment bytes".to_vec())
+    );
+    // The copy is not a region file, so a writer opens it.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy.dendro");
+    db.snapshot_into(&path).unwrap();
+    ArchiveMut::open(&path).unwrap();
+}
+
 // --- §R12, row by row. ---
 
 /// A commit's write or sync in progress: the commit whole, torn, or
