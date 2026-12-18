@@ -1,0 +1,24 @@
+reg_asis_hold_hdr (reg_hold_torn with HoldToHeader, round 1's hold: released at the
+change header's sync): WriterReopens.  The MoveBlobs (4) sync fails; the change
+header's sync makes it durable; the Index sync fails; the cold region (1) is freed
+and punched; the retried header is torn by a power loss, so region 0 is the newest
+head again with the MoveBlobs in its log, naming the punched region.
+  1 Initial predicate n=1 [1:1,.,.] durable=[1:1,.,.] w=idle@0k2 rd=?/? rres=<<>> rbad=<<>>
+  2 Grow           n=2 [1:1,.,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k2 rd=?/? rres=<<>> rbad=<<>>
+  3 WriteRec("C",0,<<0, 0, 0>>) n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=sync@0k2 rd=?/? rres=<<>> rbad=<<>>
+  4 CommitSyncOK   n=2 [1:1,2,. | .:.,.,.] durable=[1:1,2,. | .:.,.,.] w=idle@0k3 rd=?/? rres=<<>> rbad=<<>>
+  5 OpenCold       n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | .:.,.,.] w=csync@0k3 rd=?/? rres=<<>> rbad=<<>>
+  6 ColdSyncOK     n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | 2:.,.,.] w=idle@0k3 rd=?/? rres=<<>> rbad=<<>>
+  7 WriterStep     n=2 [1:1,2,. | 2:3,.,.] durable=[1:1,2,. | 2:.,.,.] w=bsync@0k3 rd=?/? rres=<<>> rbad=<<>>
+  8 ColdSyncOK     n=2 [1:1,2,. | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=idle@0k3 rd=?/? rres=<<>> rbad=<<>>
+  9 WriterStep     n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=?/? rres=<<>> rbad=<<>>
+ 10 CommitSyncBad  n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=idle@0k4 ab rd=?/? rres=<<>> rbad=<<>>
+ 11 Grow           n=3 [1:1,2,4 | 2:3,.,. | .:.,.,.] durable=[1:1,2,. | 2:3,.,.] w=idle@0k4 ab rd=?/? rres=<<>> rbad=<<>>
+ 12 StartChange    n=3 [1:1,2,4 | 2:3,.,. | 3:.,.,.] durable=[1:1,2,. | 2:3,.,.] w=hsync@0k4 ab rd=?/? rres=<<>> rbad=<<>>
+ 13 HSyncOK        n=3 [1:1,2,4 | 2:3,.,. | 3:.,.,.] durable=[1:1,2,4 | 2:3,.,. | 3:.,.,.] w=idx@0k4 ab rd=?/? rres=<<>> rbad=<<>>
+ 14 IdxWrite       n=3 [1:1,2,4 | 2:3,.,. | 3:5,.,.] durable=[1:1,2,4 | 2:3,.,. | 3:.,.,.] w=isync@0k4 ab rd=?/? rres=<<>> rbad=<<>>
+ 15 ChangeSyncBad  n=3 [1:1,2,4 | 2:3,.,. | 3:5,.,.] durable=[1:1,2,4 | 2:3,.,. | 3:.,.,.] w=idle@0k4 ab rd=?/? rres=<<>> rbad=<<>>
+ 16 Free(1)        n=3 [1:1,2,4 | .:.,.,. | 3:5,.,.] durable=[1:1,2,4 | .:.,.,. | 3:.,.,.] w=idle@0k4 ab rd=?/? rres=<<>> rbad=<<>>
+ 17 StartChange    n=3 [1:1,2,4 | .:.,.,. | 4:5,.,.] durable=[1:1,2,4 | .:.,.,. | 3:.,.,.] w=hsync@0k4 ab rd=?/? rres=<<>> rbad=<<>>
+ 18 Power          n=3 [1:1,2,4 | .:.,.,. | .:5,.,.] durable=[1:1,2,4 | .:.,.,. | .:5,.,.] w=down@0k4 ab rd=?/? rres=<<>> rbad=<<>>
+ 19 Reopen         n=3 [1:1,2,4 | .:.,.,. | .:5,.,.] durable=[1:1,2,4 | .:.,.,. | .:5,.,.] w=refused@0k4 ab rd=?/? rres=<<>> rbad=<<>>

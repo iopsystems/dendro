@@ -54,8 +54,12 @@ CONSTANTS
                       \* header of a meta that does not check, and step 6)
     MutNoStep6,       \* mutation: open skips step 6 only
     MutEarlyFree,     \* mutation: a region is freed before the commit that frees it is durable
-    FixFailedHold,    \* a region a failed commit names is not freed until the writer has
-                      \* left the head region past that commit
+    FixFailedHold,    \* a region a failed commit names is not freed until the region
+                      \* change that excludes that commit has completed (its Index synced)
+    OpenPunchEarly,   \* round 1's writer open: it punches the unnamed regions before it
+                      \* completes a change in progress (unsafe; reg_asis_open_punch)
+    HoldToHeader,     \* round 1's weaker hold: released once the change's header is
+                      \* synced (unsafe; reg_asis_hold_hdr)
     FixErrReread,     \* an error in open steps 3 to 5 reads the headers again first and
                       \* restarts if they changed
     FixRefreshProbe,  \* a refresh reads every header after every forward read, not only
@@ -495,7 +499,7 @@ HSyncOK ==
     /\ SyncRest
     /\ IF MutHdrAfterIndex
        THEN Switch
-       ELSE /\ w' = [w EXCEPT !.pc = "idx", !.held = {}]
+       ELSE /\ w' = [w EXCEPT !.pc = "idx", !.held = IF HoldToHeader THEN {} ELSE w.held]
             /\ dcells' = SyncedCells
             /\ UNCHANGED <<cells, g>>
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
@@ -693,10 +697,16 @@ Reopen ==
                          ELSE cells[p][k]]]
                 keep == {e[3] : e \in s.cat} \cup {b} \cup (IF s.ip # -1 THEN {s.ip} ELSE {})
                 punch == {p \in 0..(nreg - 1) : p \notin keep /\ cells[p][0] # 0}
+                \* With a change in progress, the punches wait until it completes
+                \* (§R6.4 "It then ..."): a record past prev_end in the base can be
+                \* the log again if the retried header is torn.  They are held, and
+                \* Free takes them after Switch.
+                late == s.ip # -1 /\ ~OpenPunchEarly
+                now == IF late THEN {} ELSE punch
                 last == rec[s.ids[Len(s.ids)]]
                 cont == s.ip = -1 /\ last.kind = "X" IN
-            /\ \E P \in SUBSET punch :
-                 /\ (~PunchFail => P = punch)
+            /\ \E P \in SUBSET now :
+                 /\ (~PunchFail => P = now)
                  /\ cells' = [p \in Pos |-> IF p \in P THEN [k \in Slots |-> 0] ELSE cells[p]]
                  /\ dcells' = [p \in Pos |-> IF p \in P THEN [k \in Slots |-> 0] ELSE d1[p]]
             /\ dnreg' = nreg
@@ -704,9 +714,9 @@ Reopen ==
             /\ synced' = synced \cup ({d1[p][k] : p \in Pos, k \in RecSlots} \ {0})
             /\ w' = [pc |-> "idle", op |-> "-", cur |-> 0, p |-> b, h |-> s.bh, k |-> s.end,
                      good |-> s.end, num |-> last.num, gnum |-> last.num, ab |-> ~cont, cat |-> s.cat,
-                     use |-> keep, n |-> s.ip, nh |-> 0, c |-> -1, ch |-> 0, ck |-> 0,
+                     use |-> keep \cup (IF late THEN punch ELSE {}), n |-> s.ip, nh |-> 0, c |-> -1, ch |-> 0, ck |-> 0,
                      copy |-> {}, high |-> HighSeq(cells, nreg, s.ids), mark |-> FALSE,
-                     held |-> {}]
+                     held |-> IF late THEN punch ELSE {}]
             /\ g' = [g EXCEPT !.durBad = g.durBad \/ ~DurOK(s.cat), !.expect = s.cat,
                               !.unsure = Pending(s), !.opens = g.opens + 1]
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>

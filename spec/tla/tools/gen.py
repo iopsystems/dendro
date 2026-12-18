@@ -147,7 +147,7 @@ write("prezeros_live_nofair", LIVE["prezeros_live"], live="Spec", properties="Op
 RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              MaxCrash=0, MaxOpens=0, PowerLoss=F, SyncFail=F, PageDrop=F, PunchFail=F,
              Clean=F, Markers=F, Closes=F, MutNoSeed=F, MutNoNonce=F, MutHdrAfterIndex=F,
-             MutNoBlobHdr=F, MutNoMetaReread=F, MutNoStep6=F, MutEarlyFree=F, FixFailedHold=T,
+             MutNoBlobHdr=F, MutNoMetaReread=F, MutNoStep6=F, MutEarlyFree=F, FixFailedHold=T, HoldToHeader=F, OpenPunchEarly=F,
              FixErrReread=T, FixRefreshProbe=T,
              FixDropGone=T, FixPrevEnd=T)
 RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet"
@@ -174,11 +174,25 @@ RCONFIGS = {
     "reg_reissue": dict(NP=2, MaxRec=5, MaxHdr=4, MaxCrash=2, MaxOpens=2, Clean=T,
                         SyncFail=T, PageDrop=T),
     "reg_base_punchfail": dict(PunchFail=T),
+    # A failed MoveBlobs, then a change whose header sync makes it durable,
+    # whose Index sync fails, and whose retried header a power loss tears:
+    # the left region is the newest head again with the MoveBlobs in its log
+    # (§R7.2's hold, §R12's row for it).  No readers.
+    "reg_hold_torn": dict(Clean=T, SyncFail=T, PowerLoss=T, MaxCrash=1, MaxOpens=1,
+                          MaxRec=5, MaxHdr=4, Readers="{}"),
+    # The same through a writer open: a kill after the change header, an open
+    # that completes the change, and a power loss tearing its header.
+    "reg_hold_open": dict(Clean=T, SyncFail=T, PowerLoss=T, MaxCrash=2, MaxOpens=2,
+                          MaxRec=5, MaxHdr=4, Readers="{}"),
 }
 # The draft as written: each config turns one fix off.
 RASIS = {
     "reg_asis_refresh_lag": ("reg_base", dict(FixRefreshProbe=F)),
     "reg_asis_failed_move": ("reg_clean_faults", dict(FixFailedHold=F)),
+    # Round 1's hold, released at the change header's sync, not its Index's.
+    "reg_asis_hold_hdr": ("reg_hold_torn", dict(HoldToHeader=T)),
+    # Round 1's writer open, punching before it completes a change in progress.
+    "reg_asis_open_punch": ("reg_hold_open", dict(OpenPunchEarly=T)),
     "reg_asis_err": ("reg_clean", dict(FixErrReread=F)),
     "reg_asis_drop": ("reg_faults_plain", dict(FixDropGone=F)),
     "reg_asis_prevend": ("reg_faults", dict(FixPrevEnd=F)),
