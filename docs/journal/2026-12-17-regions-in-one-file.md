@@ -6,6 +6,34 @@ updated: 2026-12-17
 
 # v6 as fixed regions inside one file
 
+## Changes in round 3
+
+The fresh review of round 2 accepted its size work and protocol fixes,
+and asked for one addition and three text fixes.
+
+- **New: the long-recording `Index` limit** ("Round 3: the long-recording
+  `Index` limit", and choice 11). A region file whose `Index` no longer
+  fits a region can no longer be written. For one source that is about
+  3 days at 8 MiB and about 6.5 days at 16 MiB, with the `Index` over
+  half of every byte written from about 1.5 and 3.3 days. With five
+  sources it is hours. Recommended fix: `Index` parts, named by
+  reference from the `Index`. Choice 1 stays one layout only with it.
+  Choice 2 keeps 8 MiB, and 16 MiB for linear recordings for cost.
+  Round 2's "16 MiB for more than five sources" goes. The model numbers
+  are in `model-results-3.txt`, from `grid3.sh`.
+- **Draft §R10:** shipped objects are keyed by the region's
+  `(seq, nonce)`, since a `seq` can be issued twice.
+- **Draft §R6.4 step 3:** after an unclean end, `prev_end` is the end of
+  the log's last commit or `Index`, never of a marker, as §R2.4 says.
+- **Choice 1's linear figures** are round 2's (1.20 and 1.18 times live),
+  and "Round 2: the result" names the ambiguity of the robustness rule at
+  F = 1.15.
+- **Corrected in place:** round 2's reason that 4 MiB cannot hold the
+  24-hour recording.
+
+The draft has no `Index` parts yet. They are written into it once the
+owner decides choice 11.
+
 ## Changes since round 1
 
 A second fresh-context review rejected round 1's size result and found
@@ -332,8 +360,17 @@ after the rule:
 **The recommendation: 8 MiB and F = 1.2.** On the grid as committed with
 the rule, this pair has the largest worst margin: 5.0 MB at 15 minutes
 and 7.2 MB at 4 hours. Next come 6 MiB at F = 1.2 (4.8) and 4 MiB at
-F = 1.2 (4.4). F = 1.15 could not be ranked on that grid, since its
-lower neighbour, F = 1.1, was not in it.
+F = 1.2 (4.4).
+
+F = 1.15 is where the rule, as committed, is ambiguous: its lower
+neighbour, F = 1.1, was not in the grid. Read as needing both
+neighbours, the rule cannot rank F = 1.15, and its pick is 8 MiB at
+F = 1.2 (5.0 MB). Read as taking the neighbours the grid has, it ranks
+6 MiB at F = 1.15 first (6.3 MB, over F = 1.15 and 1.2), then 4 MiB at
+F = 1.15 (5.6 MB), then 8 MiB at F = 1.15 and at F = 1.2 (5.0 MB each).
+This entry used the first reading. On either reading every contender is
+within 1.3 MB of the others, below C's 2 MB noise at 15 minutes. So the
+rule does not separate them, and the secondary counts below decide.
 
 F = 1.1 was added later, after the one-source runs at 1.15 and above had
 been produced ("What changed after the rule was committed", above). With
@@ -351,10 +388,14 @@ secondary count:
 - a file of two sources passes at the same F (201.2 MB, against 208.5
   at 6 MiB and F = 1.15).
 
-4 MiB is out on its own terms. It cannot hold the 24-hour recording: at
-24 hours the `Index` is about 1.9 MB, and a region-start `Index` and a
-cleaning's `Index` do not fit one 4 MiB region together (the model stops
-there).
+4 MiB is out on its own terms. With the draft's `Index` (72 bytes a
+segment, "Round 3"), the 24-hour recording stops at 23.2 hours, where a
+3.0 MB `Index` and the next commit no longer fit one region. With round
+2's 64-byte `Index` it finishes, but in its last six hours the
+`Index` is 60% of what it appends. (Corrected in round 3. This paragraph
+said the `Index` was about 1.9 MB at 24 hours and that a region-start and
+a cleaning's `Index` did not fit together. It is 2.8 MB, and the pair
+never binds; see "Round 3".)
 
 At the recommended point:
 
@@ -434,6 +475,230 @@ one region is 4.9% of C at 4 hours.
   against 61 at 16 MiB, F = 1.25. They come in bursts within one tick (draft §R5
   step 6).
 
+## Round 3: the long-recording `Index` limit
+
+A region file has a limit that today's layout does not have. A head
+region starts with a full `Index`, no record spans two regions, and
+`region_bytes` is fixed at create. The `Index` grows with every live
+segment, so a file that keeps its segments, a linear recording, reaches
+a point where its `Index` no longer fits a region. After that it cannot
+be written (`RecordTooLarge`). Sources added over time reach the same
+point sooner.
+
+**How the `Index` grows.** The figures are from
+[`grid3.sh`](2026-12-17-regions-in-one-file/grid3.sh)'s output,
+[`model-results-3.txt`](2026-12-17-regions-in-one-file/model-results-3.txt).
+They are byte counts by replay, at F = 1.2 with 8 MiB of zeros ahead and
+the stream-wide carry. The model gains four options for this
+(`regionmodel.rs`, "Options added in the third round"). Unset, they
+change nothing: round 1's `grid.sh` and round 2's `grid2.sh` output
+still reproduce byte for byte.
+
+- The recording seals about 111 streams every 5 minutes: 32,059 live
+  segments a day, all kept.
+- The draft's `Index` is 0.72 MB of source metadata, plus 72 bytes per
+  live segment (the fitted 64, plus the 8 bytes of `seq` that §R3 adds
+  to the segment's data `ref`), plus the `Regions` section. It is 1.88 MB
+  at 12 hours and 3.04 MB at 24 hours, and it grows 2.31 MB a day.
+  Round 2's model, at 64 bytes, gives 2.78 MB at 24 hours and 2.05 MB a
+  day.
+- The round-3 brief estimated 1.9 MB at 24 hours and 1.2 MB a day. 1.9 MB
+  is the `Index` at about 12 hours, and the same figure appeared in round
+  2's text about 4 MiB regions (corrected in place above). The limits
+  below are therefore about half the brief's.
+
+**What binds.** The brief expected a head region to need room for two
+`Index` records: its opening one and a cleaning's. That pair does not
+bind. A cleaning writes an `Index` only for a head region that no later
+`Index` covers (§R7.4 step 1). Every closed head region is covered by
+its successor's opening `Index`, so the case hardly arises. If it does
+and there is no room, the writer can change region, and the new opening
+`Index` covers the victim. In the model, writing a cleaning's `Index`
+that does not fit as the next region's opening one
+(`REGION_INDEX_CHANGE`) changes nothing, to the tick, at either size.
+What binds is one `Index` plus the next commit.
+The model does not split a seal batch, and it groups carries into
+commits of up to 4 MiB, so its largest commit is about 4.2 MB. It stops:
+
+- at 8 MiB, at 2.72 days (a 7.0 MB `Index`, then a 4.2 MB commit);
+- at 16 MiB, at 6.23 days (a 15.1 MB `Index`, then a 4.0 MB commit).
+
+The writer splits commits (§R6.2), so for it the last point is where
+the `Index` alone fills the region: 3.3 days at 8 MiB and 7.0 days at
+16 MiB.
+
+**The cost before that point.** It is in appends, not in space. The
+allocated bytes stay at 1.19 to 1.20 times the live bytes up to the
+stop, since the cleaner holds F. But a region's opening `Index` grows
+while the region does not, so the `Index` takes a growing share of what
+is written. Share of appended bytes, over six hours:
+
+| size | 12 h | 1 day | 2 days | 3 days | 4 days | 6 days |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 MiB | 18% | 32% | 59% | stopped | | |
+| 16 MiB | 11% | 17% | 29% | 42% | 56% | 85% |
+
+At 8 MiB the recording appends 566 MB an hour at 12 hours, 677 at a day
+and 1,136 at two days. Past half a region the `Index` is about half of
+every byte written. That is the point §R2.1 already uses to refuse an
+`AddSource`, so this entry calls it the practical limit.
+
+**The limit in days.** One source is measured; 5 and 20 sources are
+arithmetic from the same constants. Each added source is assumed to be
+like the recording, with 0.72 MB of metadata and 32,059 segments a day.
+The model's own several-source option scales the metadata only, which
+would give longer times.
+
+| sources | size | `Index` over half a region | `Index` alone no longer fits |
+| --- | --- | ---: | ---: |
+| 1 | 8 MiB | 1.5 days | 3.3 days (the model: 2.7) |
+| 1 | 16 MiB | 3.3 days | 7.0 days (the model: 6.2) |
+| 5 | 8 MiB | 1.2 hours | 10 hours |
+| 5 | 16 MiB | 10 hours | 1.1 days |
+| 20 | 8 MiB | refused at create: §R2.1 refuses the 6th source | refused |
+| 20 | 16 MiB | refused at create: §R2.1 refuses the 12th source | refused |
+
+- Rolling buffers are bounded by their retention, not by time. A
+  source's `Index` is 0.72 MB plus 96 KB per hour of retention: 1.1 MB
+  at 4 hours, 3.0 MB at 24 hours. A 24-hour buffer of two sources
+  passes half of an 8 MiB region after about 14 hours.
+- Sources added over time hit §R2.1's refusal. Under round 2's advice
+  ("16 MiB for more than five sources"), a file created at 8 MiB with
+  five sources refuses its sixth. Choosing the region size at create
+  requires knowing the source count in advance.
+- Today's layout has no such limit. Its `Index` grows the same way, but
+  is written on a 16 MiB cadence and may be any size.
+
+**The candidates.**
+
+*(a) An `Index` split across several records, or a cleaning's `Index`
+naming only what changed since the region's first.* Format change: a
+continuation record kind, or a delta section. Neither removes the limit.
+An open builds the whole catalog from the newest head region's log
+(§R5), so every piece must still be in that region, and they fill it at
+the same point. A delta `Index` shrinks only a cleaning's `Index`, and
+that pair never binds. Reader cost: a merge of the pieces at open.
+Effect on the size results: none, and none on the limit. Ruled out in
+this form.
+
+*(a') `Index` parts named by reference: the form of (a) that works.* The
+`Index` keeps its fixed sections and names immutable parts, held in cold
+regions like blobs, for its two large sections.
+
+- **Format change.** An `Index` section `Parts` (code `0x8b`):
+  `u32 count, count × (u8 what, u32 source_id, ref part)`. `what` 0 is a
+  source's metadata, in the `Sources` entry's encoding. `what` 1 is a run
+  of `Segments` entries, in the `Segments` section's encoding. A stream's
+  entries in a part are older than all of its entries in later parts or
+  inline. A part is the body of a `Blobs` record (§R2.6), synced before
+  the `Index` that names it, and never changed. Its `ref` carries the
+  region's `seq`, as a blob's does.
+- **Writer.** Before writing an `Index` that would exceed T = the lesser
+  of a quarter of a region and 2 MiB (a writer constant, not a format
+  field), the writer moves its oldest `Segments` entries into parts of up
+  to 1 MiB, then source metadata, largest first. A part must fit half a
+  region, so `AddSource` is refused only when one source's metadata
+  exceeds that (4 MiB at 8 MiB regions).
+- **Space.** A part is live while the newest durable `Index` names it.
+  Entries of dropped segments are dead. A part with no live entries is
+  left out of the next `Index`. Cleaning copies a live part like a blob,
+  and the next `Index` names the copy. Only an `Index` names parts, so no
+  new operation is needed. The victim is held until that `Index` is
+  durable, as §R7.2 holds a failed `MoveBlobs`'s cold region.
+- **Reader cost.** An open reads the `Index`, then each part it names,
+  checking each by its `ref`: the same catalog bytes as now, plus one
+  read per part. A one-source recording has about 30 parts at 14 days. A
+  refresh keeps parts by `(seq, offset)`, since they never change, and
+  reads only parts it has not seen. So it reads less than without parts,
+  with the `Index` itself at most 2 MiB. A part whose region holds
+  another `seq` is gone, and the refresh opens again, as for a blob.
+- **Effect on the size results.**
+  - One-source buffers at 15 minutes and 4 hours: none. Their `Index`
+    (1.1 MB) is below T, so no part is ever written. `grid3.sh`'s buffer
+    runs are byte for byte the same with parts on and off.
+  - Linear recordings, run 14 days: at 8 MiB, 1.20 times live
+    allocated at the end, the `Index` 15 to 20% of appends (17.9% on
+    average), 564 MB an hour. At 16 MiB, 10 to 12% and 522 MB an hour.
+    Without parts, the same files stop at 2.7 and 6.2 days.
+  - Several-source buffers: their `Index` falls from k times 1.1 MB to
+    at most 2 MiB, so round 2's several-source rows should improve.
+    That is not measured: the model can move `Segments` entries into
+    parts, but not metadata.
+
+  The model's parts are an approximation. Their bytes are counted as
+  appended, allocated and live, but not placed in a region: 2.3 MB a
+  day, a region or two a week. That is right only for a recording that
+  drops nothing, which is the only kind it was run on.
+- **Effect on the plan.** About 2 weeks:
+  - step 2: part liveness and the hold in `Regions.tla`, 0.5;
+  - step 3: the `Parts` section in open, refresh, `verify` and the fuzz
+    targets, 0.5;
+  - step 4: moving entries into parts, 0.5;
+  - step 5: cleaning copies parts, and the gate adds a 4-day linear
+    replay at 8 MiB that stays writable, reopens and verifies, its
+    `Index` never above 2 MiB, 0.5.
+
+  The serial sum becomes about 15 weeks.
+
+*(b) A region size chosen from the expected recording, or one that
+grows.*
+
+- *Chosen at create.* No format change: `region_bytes` is already per
+  file, up to 1 GiB. The cost is an API that takes an expected duration
+  and source count, about 0.5 week. It only moves the limit. A 30-day
+  one-source recording has a 70 MB `Index`, so it needs 256 MiB regions
+  under §R2.1's half-region rule. An open then reads up to 256 MiB of
+  log forward (§R4), and the `Index` share still rises with the
+  recording's length. It does not cover a recording of unknown length,
+  such as `rezolus record` run until stopped, or sources that arrive
+  later. Buffers' size results are unchanged.
+- *Growing.* Regions of several sizes in one file. That changes §R2's
+  position arithmetic, reuse lowest position first, punching, and
+  `Regions.tla`: about 3 weeks or more, and the `Index` share still
+  rises. Ruled out.
+
+*(c) An accepted limit with a clear error.* No format change. The writer
+refuses, with `RecordTooLarge` naming the `Index`, a commit whose
+`Index` would exceed half a region: before the cost above climbs. One
+source stops at 1.5 days at 8 MiB and 3.3 days at 16 MiB, five sources
+at 1.2 and 10 hours. `rezolus record` would have to start a new file
+before then. No reader cost, no effect on the size results, about 0.2
+week. This makes the region layout worse than today's for linear
+recordings longer than a day and a half, and for files of several
+hosts.
+
+**Recommendation: (a'), `Index` parts.** It is the only candidate that
+removes the limit for linear recordings and for sources added over
+time. It leaves the settled buffer results as they are, and it costs
+about 2 weeks. It becomes choice 11.
+
+**Choices 1 and 2 in its light.**
+
+- *Choice 1, one layout:* still recommended, **on condition that choice
+  11 is (a')**. With parts, a region file has no duration limit, and the
+  linear recording's 1.20 times live holds at 14 days. Without parts,
+  one layout would make every linear recording stop between 1.5 and 3.3
+  days at the default size, where today's layout has no limit. Then
+  choice 1 (b), linear recordings as today, or (c) with recordings
+  split across files, would have to be weighed again.
+- *Choice 2, region size:* the default stays **8 MiB**. 16 MiB stays
+  recommended for linear recordings, for cost rather than for a limit.
+  At 14 days, with parts, the `Index` is 11% of appends against 18%, and
+  a refresh reads 807 region headers against 1,629 (3.3 MB against
+  6.7 MB of header reads, under choice 5). The advice "16 MiB for more
+  than five sources" goes, with §R2.1's refusal of the sixth source.
+  Without parts, linear recordings would need a size chosen from the
+  expected length, (b) above, and multi-source files a size chosen from
+  the source count.
+
+**The draft's `Index` and the buffer results** (sensitivity, deciding
+nothing). Round 2's model used 64 bytes a segment and no `Regions`
+section. With the draft's 72 bytes and the section, 8 MiB at F = 1.2 is
+49.9 MB at 15 minutes and 197.8 MB at 4 hours (round 2: 49.9 and 197.4).
+Its worst margin over F ± 0.05 is 4.5 MB and 6.3 MB (round 2: 5.0 and
+7.2). The other sizes were not run again. Plan step 5 measures the real
+writer, which writes the draft's `Index`.
+
 ## The design, in one page
 
 The format text is [FORMAT-v6-regions.md](../FORMAT-v6-regions.md), a
@@ -481,8 +746,8 @@ they bear on the text.
 
 | # | choice | options | recommendation |
 | --- | --- | --- | --- |
-| 1 | one layout for every file, or regions for rolling buffers only | (a) one layout; (b) regions for buffers, linear recordings as today (C) | **(a)**, below |
-| 2 | region size (round 2: revised) | (a) fixed by the format; (b) per file, in the header, 4 MiB to 1 GiB | **(b)**, default **8 MiB**, and 16 MiB for linear recordings and for files of more than five sources. 8 MiB at F = 1.2 has the largest worst margin over F ± 0.05 on the grid as committed (5.0 MB at 15 minutes, 7.2 MB at 4 hours). 6 MiB at F = 1.15 leads by 0.6 MB once F = 1.1 is added, which happened after results were seen. 16 MiB, round 1's pick, passes rule 2 by 2.6 and 3.1 MB with the zeros counted, and fails at F = 1.3. 4 MiB cannot hold the 24-hour recording's pair of `Index` records. A linear recording at 8 MiB appends 10% more than at 16 MiB (its region-start `Index`), and has twice the headers for a refresh to read, at about the same allocation |
+| 1 | one layout for every file, or regions for rolling buffers only (round 3: conditional) | (a) one layout; (b) regions for buffers, linear recordings as today (C) | **(a)**, below, **if choice 11 is (a')**. Without `Index` parts, a region file stops being writable when its `Index` fills a region (about 3 days for one source at 8 MiB), which today's layout does not; then (b) has to be weighed again ("Round 3") |
+| 2 | region size (round 2: revised) | (a) fixed by the format; (b) per file, in the header, 4 MiB to 1 GiB | **(b)**, default **8 MiB**, and 16 MiB for linear recordings: with choice 11's parts this is for cost, not a limit (at 14 days the `Index` is 11% of appends against 18%, and a refresh reads 807 headers against 1,629). Round 2 also advised 16 MiB for files of more than five sources; with parts that advice goes, since metadata moves into parts (round 3). 8 MiB at F = 1.2 has the largest worst margin over F ± 0.05 on the grid as committed (5.0 MB at 15 minutes, 7.2 MB at 4 hours). 6 MiB at F = 1.15 leads by 0.6 MB once F = 1.1 is added, which happened after results were seen. 16 MiB, round 1's pick, passes rule 2 by 2.6 and 3.1 MB with the zeros counted, and fails at F = 1.3. 4 MiB cannot hold the 24-hour recording with the draft's `Index`: it stops at 23.2 hours (round 3 corrects round 2's reason). A linear recording at 8 MiB appends 10% more than at 16 MiB (its region-start `Index`), and has twice the headers for a refresh to read, at about the same allocation |
 | 3 | cleaning target F (round 2: revised) | 1.1 to 1.5 swept; 1.5 is NO-GO by rule 1 | **1.2**, a writer constant, not a format field: the committed rule's pick at 8 MiB. Round 1's 1.25 gives 205.4 MB at 4 hours at 8 MiB (a 7.2 MB margin) and fails at 1.3. Files of four sources do better at 1.25, so the constant may later depend on the `Index`'s share of a region |
 | 4 | free regions punched | (a) punched at once; (b) kept allocated for reuse | **(a)**: the gate passes only with (a); on `ENOSPC` the writer stops punching (§R7.6 of the draft) |
 | 5 | how a refresh learns that the writer left its region (round 2: revised) | (a) read every region header on every refresh, after the forward read; (b) a hint record at the end of the old head region; (c) a hint rewritten in a block of its own | **(a)**, the only option that answers ring finding B5. Round 1's version, reading the headers only when a refresh found nothing new, left B5 open: a commit whose sync failed, still in the page cache, was presented after the writer had excluded it. (b) is not written when the writer leaves after a failed sync, which is the B5 case. (c) is a layout change, with a block rewritten in place, and would have to be decided before 0.9.0. Cost: one 4 KiB read per region per refresh. That is 25 at 4 hours at 8 MiB (14 at 16 MiB), and 121 for the 24-hour recording at 8 MiB (60 at 16 MiB). This cost is one reason for 16 MiB in linear recordings |
@@ -491,6 +756,7 @@ they bear on the text.
 | 8 | §14.6 | amend as in the draft's §R11 | **amend**: bit 0 is defined, and a 0.9.0 reader refuses a file with bit 0 clear |
 | 9 | order of the formal model and the code | (a) TLA+ region model before the writer's region change and the reader's open; (b) after | **(a)**: every protocol finding on the ring draft came from reading the protocol, not from code; the C protocol's model found eight findings after the code existed |
 | 10 | documents | (a) kept forever, carried by cleaning (`CarryDocument`); (b) refused in a region file | **(a)**: linear recordings, which use documents for annotations, are region files under choice 1 (a) |
+| 11 | the long-recording `Index` limit (round 3, new) | (a) an `Index` split into records, or a delta `Index`; (a') `Index` parts in cold regions, named by reference; (b) a region size chosen from the expected recording, or one that grows; (c) an accepted limit with a clear error | **(a')**: the only option that removes the limit for linear recordings (about 3 days at 8 MiB for one source, 10 hours for five) and for sources added over time. Buffer results unchanged (no part below 2 MiB of `Index`). About 2 weeks, so 15 weeks serial. (a) does not remove the limit; (b) only moves it; (c) makes linear recordings worse than today's layout. See "Round 3" |
 
 ### Choice 1: one layout, or regions for rolling buffers only
 
@@ -514,10 +780,15 @@ they bear on the text.
 - Tests: about 50 integration tests in `tests/` assume punching, the carry
   or the rebase (the TLA+ and simulation inventory below); they are
   deleted or rewritten for regions. One verification stack, not two.
-- Linear recordings: the 24-hour file ends at 1.24 times its live bytes
-  allocated (1.32 times its length), against C's apparent 22 times; no
-  rebase at close is needed for any size, which removes the open question
-  of a finished recording over 256 MiB live. Upload by region (below).
+- Linear recordings: the 24-hour file ends at 1.20 times its live bytes
+  allocated at 8 MiB and 1.18 times at 16 MiB (its length 1.25 and 1.26
+  times; round 1 said 1.24 and 1.32 times), against C's apparent 22
+  times. Longer recordings need choice 11's `Index` parts:
+  without them, a one-source recording can no longer be written after
+  about 3 days at 8 MiB and about 6.5 days at 16 MiB ("Round 3"). With
+  them, 14 days at 8 MiB end at 1.20 times. No rebase at close is
+  needed for any size, which removes the open question of a finished
+  recording over 256 MiB live. Upload by region (below).
 
 **Regions for rolling buffers only.** Linear recordings stay C.
 
@@ -969,7 +1240,9 @@ repository uses today; new test names are given where the step adds them.
    can fail. 1 week, then rezolus's check on an alpha.4 tag.
 
 Sum: **about 13 weeks of serial work** (1 + 1.5 + 2 + 2 + 2 + 1 + 1.5 + 1
-+ 1). Round 1 said 11.2 weeks, and under-counted three steps:
++ 1), or **about 15 weeks** with choice 11's `Index` parts (round 3: 0.5
+week each in steps 2 to 5). Round 1 said 11.2 weeks, and under-counted
+three steps:
 
 - step 1 had no CPU measurement;
 - step 5 had no size gate on the real writer;

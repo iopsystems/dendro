@@ -26,3 +26,8 @@ for P in 0 2048; do for F in 1.15 1.2 1.25; do
   echo "buffer parts=$P 15m $(REGION_INDEX_PARTS=$P REGION_INDEX_SEQ=1 $B $R 1800 108000 900 8 $F 60)"
   echo "buffer parts=$P 4h $(REGION_INDEX_PARTS=$P REGION_INDEX_SEQ=1 $B $R 57600 108000 14400 8 $F 300)"
 done; done
+# 4. The 24-hour linear recording at 4 MiB, the round-2 Index and the
+#    draft's: where the model stops, if it does.
+for SEQ in 0 1; do
+  REGION_INDEX_SEQ=$SEQ REGION_INDEX_LOG=21600 $B $R 86400 108000 86400 4 1.2 3600 0 | sed "s/^/four seq=$SEQ /"
+done

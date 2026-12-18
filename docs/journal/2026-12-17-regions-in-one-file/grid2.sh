@@ -13,8 +13,10 @@ for Z in 0 2 8; do for C in victim stream; do
   done
 done; done
 # The linear 24-hour recording (rule 3), the design's options.
-# Not 4 MiB: at 24 hours the Index is about 1.9 MB, and a region-start
-# Index and a cleaning's Index do not fit one 4 MiB region together.
+# Not 4 MiB. Corrected in round 3: this said the Index is about 1.9 MB at
+# 24 hours and a region-start and a cleaning's Index do not fit 4 MiB
+# together. The Index is 2.8 MB (3.0 MB with the draft's seq), and what
+# stops a 4 MiB run is one Index and the next commit (grid3.sh).
 for S in 6 8 12 16; do for F in 1.1 1.15 1.2 1.25 1.3; do
   echo "24h $(REGION_ZEROS_MIB=8 REGION_CARRY=stream $B $R 86400 108000 86400 $S $F 3600 0)"
 done; done

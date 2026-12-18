@@ -99,6 +99,17 @@ its `Index`). So:
 Records spanning regions are left for a later 6.x bit if a caller needs a
 blob above 1 GiB less a header.
 
+**Choice 11 (round 3, open): the `Index` limit.** The `Index` grows 72
+bytes per live segment, and a head region must hold it. A file that keeps
+its segments can therefore no longer be written once its `Index` fills a
+region. For one source like the journal entry's recording, that is
+about 3.3 days at 8 MiB and 7 days at 16 MiB, and with five sources it
+is hours. Past half a region the `Index` is about half of every byte
+written. The entry recommends `Index` parts: immutable `Blobs` bodies in
+cold regions holding older `Segments` entries and source metadata, named
+from a new `Index` section. Until the owner decides, this draft has no
+parts, and the limit stands as `RecordTooLarge`.
+
 ### R2.2 Regions and the region header
 
 A region starts with a region header: a record framed as §2.2, kind
@@ -413,9 +424,11 @@ A writer opening a file reads it as §R5 does, under the lock, then:
    §7's open-time rewrite (the simulation's finding 7 (a)).
 3. If the base's last record is `Closed`, it continues after it in the
    same region. Otherwise the previous writer ended uncleanly, and it
-   changes region with `prev_end` at the end of the log and
-   `prev_abandoned` 1, so no record is ever written after bytes this
-   handle did not write.
+   changes region with `prev_end` at the end of the log's last commit or
+   `Index` and `prev_abandoned` 1, so no record is ever written after
+   bytes this handle did not write. A marker after that record, if the
+   log ends in one, is outside the log, as at any region change (§R2.4,
+   §R6.3 step 2).
 
 It then runs §7's full sync and punches every region that is neither
 named by the catalog, nor the base, nor a change in progress, and whose
@@ -747,9 +760,14 @@ Shipping a recording to object storage while it records (the 2026-12-15
 journal entry's design) becomes per region: a closed head region and a
 closed cold region are shipped once, whole; the newest head region in
 ranges that §R2.5 shows synced, each range an object of its own keyed by
-`(seq, offset range)`; a head region is never uploaded a second time
-whole, its ranges are its objects. Objects are keyed by region `seq`, with
-the position in their metadata, not by file offset. The writer may not
+`(seq, nonce, offset range)`; a head region is never uploaded a second
+time whole, its ranges are its objects. Objects are keyed by the region
+header's `(seq, nonce)`, with the position in their metadata, not by file
+offset. The `seq` alone is not enough, since a `seq` can be issued twice
+(§R8.3): a closed cold region that nothing names yet can be shipped,
+punched at a writer open, and its `seq` given to the next region, which
+is shipped too. The uploader deletes the objects of a region punched at a
+writer open, as it does those of a freed region. The writer may not
 free a region until the uploader has shipped the commit that frees it and
 every commit before it (the punch floor, applied to freeing), and the
 uploader deletes a region's objects once that commit has shipped. §R7.2
