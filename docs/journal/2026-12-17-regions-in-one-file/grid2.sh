@@ -19,11 +19,12 @@ for S in 6 8 12 16; do for F in 1.1 1.15 1.2 1.25 1.3; do
   echo "24h $(REGION_ZEROS_MIB=8 REGION_CARRY=stream $B $R 86400 108000 86400 $S $F 3600 0)"
 done; done
 # Files with several sources: the Index's fixed part k times larger.
-# The Index must fit half a region (draft §R2.1), so 8 sources need
-# 16 MiB or more.
-for KS in "2 8" "2 12" "2 16" "4 8" "4 12" "4 16" "8 16" "2 32" "4 32" "8 32" "2 64" "4 64" "8 64"; do
+# The Index must fit half a region (draft §R2.1): 4 sources need 8 MiB or
+# more (at 6 MiB a 5.5 MB seal commit does not fit beside a 3.2 MB Index),
+# and 8 sources 16 MiB or more.
+for KS in "2 6" "2 8" "2 12" "2 16" "4 8" "4 12" "4 16" "8 16" "2 32" "4 32" "8 32" "2 64" "4 64" "8 64"; do
   set -- $KS
-  for F in 1.15 1.2 1.25; do
+  for F in 1.1 1.15 1.2 1.25 1.3; do
     echo "4h $(REGION_ZEROS_MIB=8 REGION_CARRY=stream REGION_INDEX_SOURCES=$1 $B $R 57600 108000 14400 $2 $F 300)"
   done
 done
