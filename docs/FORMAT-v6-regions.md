@@ -71,7 +71,7 @@ The header and the zeros after it fill the first 4,096 bytes. It is
 written once, at create.
 
 **Choice 2.** `region_bytes` is chosen per file at create, stored here,
-and never changed; the default is 6 MiB. A file's regions are all one
+and never changed; the default is 8 MiB. A file's regions are all one
 size.
 
 **Records larger than a region.** No record spans two regions. A record
@@ -89,8 +89,8 @@ its `Index`). So:
   splits a seal batch and a too-large segment (§R6.2). An `AddSource`
   whose metadata would make the `Index` larger than half a region is
   refused the same way. At about 0.72 MB of metadata per source (the
-  hindsight recording's), a 6 MiB region holds an `Index` for about 3
-  such sources, an 8 MiB region about 4 and a 16 MiB region about 10; a
+  hindsight recording's) and 5,376 segments, an 8 MiB region holds an
+  `Index` for about 5 such sources, and a 16 MiB region about 11; a
   caller with more creates the file with larger regions. The `Index` a
   head region starts with costs a larger share of each region as sources
   are added, and the cleaning target that suits one source is too low for
@@ -144,7 +144,9 @@ taken. The nonce covers a `seq` used twice at one position, which a torn
 header write on a retry can cause (§R12).
 
 Records `number` across regions: the `Index` that opens a head region is
-numbered one more than the base region's last record. `index_offset`
+numbered one more than the last record of the base's log, the one that
+ends at `prev_end` (§R6.3). A marker written after that record lies
+outside the log, and its number is issued again to the `Index`. `index_offset`
 names the newest `Index` in the same region.
 
 ### R2.4 A head region's log and its end
@@ -155,9 +157,9 @@ forward, each checking under the region with consecutive numbers, with
 
 - A head region that is not the newest ends at the `prev_end` of the head
   region whose `prev_seq` names it. `prev_end` is the end of the last
-  record in that region whose sync returned, and the writer writes no
-  marker before it changes region (§R6.3), so the record that ends at
-  `prev_end` is a whole record that checks. The forward read stops there
+  commit (or `Index`) in that region whose sync returned, never of a
+  marker (§R6.3), so the record that ends at `prev_end` is a whole record
+  that checks. The forward read stops there
   exactly. A record that would cross `prev_end`, a span before it that
   does not check, or a log that ends short of it, is damage (`Corrupt`).
   The lost-marker rule needs a record after the span, so it never applies
@@ -188,9 +190,11 @@ where the region was punched, and neither may be read as a marker. The
 rest of §2.4's "Synced records" holds inside a head region: the writer
 writes a marker after each commit's sync returns, and writes nothing but
 the owed marker directly after a commit with operations. The one
-exception is a region change: the writer does not write the owed marker
-in the region it leaves, and the next header's `prev_end`, at the end of
-the commit, stands in for it (the second test above).
+exception is a region change. A marker in the region the writer leaves
+has had no sync of its own (the next commit's sync would have covered
+it), so `prev_end` ends before it, at the end of the commit, and the next
+header stands in for the marker (the second test above). The writer does
+not write a marker that is still owed when it changes region.
 
 ### R2.6 Cold regions and `Blobs`
 
@@ -245,7 +249,7 @@ A head region starts with an `Index` (written at the region change,
 
 It writes none on §4.3's cadence and none after a retention pass. Open
 reads a head region's log from its first `Index` (§R5), so the forward
-read is bounded by the region, not by an `Index` cadence: up to 16 MiB at
+read is bounded by the region, not by an `Index` cadence: up to 8 MiB at
 the default size, and up to `region_bytes` in general, which is a cost of
 choosing large regions. (The model behind the journal entry also wrote an
 `Index` every 16 MiB inside a region; that changes only its 64 MiB runs.)
@@ -309,12 +313,14 @@ choosing large regions. (The model behind the journal entry also wrote an
    cleaning pass may open a cold region, free one or more victims (each a
    punch) and change the head region. An open that overlaps a burst of
    k changes can restart k times. In the journal entry's sweep, at the
-   default 6 MiB and F = 1.15, the largest burst is 6 changes in one tick
-   of commits at 4 hours (7 in the 24-hour recording), and about 12 ticks
-   an hour carry 4 or more, each enough to exhaust three restarts for an
-   open that overlaps it. Eight is more than every burst of a one-source
-   file at 6 MiB or more in the sweep; 4 MiB regions at F = 1.4 reached
-   9, and an 8-source file at 16 MiB, whose cleaner thrashes, reached 16.
+   default 8 MiB and F = 1.2, the largest burst is 5 changes in one tick
+   of commits, at 4 hours and in the 24-hour recording, and about 10
+   ticks an hour carry 4 or more, each enough to exhaust three restarts
+   for an open that overlaps it. Eight is more than every burst of a
+   one-source file at 6 MiB or more in the sweep. Larger bursts come with
+   a cleaner that thrashes, below the knee in F: 9 at 4 MiB and F = 1.4,
+   and 12 to 16 for an 8-source file at 16 MiB below F = 1.3, which also
+   fails the size rule there; at F = 1.3 that file's largest burst is 3.
    An open that still fails returns `Evicted`, which a caller retries.
 
 **Errors and the header vector.** This replaces §4.2's "Errors and the
@@ -357,9 +363,10 @@ in progress from its header write until its `Index` sync returns.
    if none, the growth position (§R7.3).
 2. Write the region header with `seq` one more than the highest in the
    file, a fresh `nonce`, and `prev_*` describing the base: `prev_end` is
-   the end of the last record in the base whose sync returned, so every
-   byte before it is durable before the header is written, and no marker
-   is owed at it (§R2.4). Sync.
+   the end of the last commit (or `Index`) in the base whose sync
+   returned, so every byte before it is durable before the header is
+   written. A marker after that commit is outside the log (§R2.3, §R2.4).
+   Sync.
 3. Write the `Index`, then sync. The new region is the base.
 
 4. Punch the left region from the block after its `prev_end` to its end:
@@ -457,15 +464,18 @@ A region is free when all of these hold:
   the commit that freed the region;
 - when an uploader is attached (§R10), it has shipped the commit that
   freed the region and every commit before it;
-- no failed commit is pending: after a write or sync in the head region
-  fails, the writer frees nothing until the header that leaves that
-  region is synced (§R6.4). A commit whose sync failed can still be on
-  disk, and a writer open adopts it (§R8.2), so until a later head's
-  `prev_end` excludes it, anything it names must stay. The case this
-  guards is a failed `MoveBlobs` (§R7.4): without the hold, the cold
-  region it names is freed and punched at once, and a writer open that
-  adopts the `MoveBlobs` finds the catalog naming blobs in a punched
-  region, which is `Corrupt`.
+- it is not the cold region that a failed `MoveBlobs` names, until the
+  region change that excludes that `MoveBlobs` has completed (the new
+  head's `Index` sync has returned, §R6.3). A commit whose sync failed
+  can still be on disk, and a writer open adopts it (§R8.2). Without the
+  hold, the cold region is freed and punched at once, and a writer open
+  that adopts the `MoveBlobs` finds the catalog naming blobs in a punched
+  region, which is `Corrupt`. The header alone is not enough: if the new
+  head's `Index` sync fails and the retried header at the same position
+  is torn, the left region is again the newest head, its log runs to its
+  first span that does not check, and the `MoveBlobs` is back in it. Only
+  a `MoveBlobs` needs the hold: any other failed commit names only items
+  in the head region it was written to, which is not free.
 
 ### R7.3 Punching and reuse
 
@@ -494,7 +504,7 @@ in use at once.
 
 ### R7.4 Cleaning
 
-**Choice 3: F = 1.15,** a writer constant, not a format field.
+**Choice 3: F = 1.2,** a writer constant, not a format field.
 
 While the bytes of regions in use (each counted from its start to the end
 of what is written in it) exceed F times the live bytes, the writer
@@ -516,8 +526,14 @@ To clean a victim:
    in FORMAT-v6 §10.4. Restating only the victim's rows would drop the
    stream's older live rows held in other regions, and a later carry with
    a lower `through_ts` would be refused. Operations are grouped into
-   commits of at most 4 MiB or half a region, a stream's whole carry in
-   one commit.
+   commits of at most 4 MiB or half a region where streams allow. One
+   stream's carry cannot be split, since a second carry of it would
+   supersede the first's rows, so one stream's operation is a commit of
+   its own when it is larger, up to an empty region's room. A victim
+   holding rows of a stream whose carry does not fit even that is not
+   cleaned: the `Writer` seals the stream instead (as choice 6 does), and
+   `ArchiveMut`, which cannot seal, leaves the region until retention
+   frees it. Such regions are outside the bound of §R7.5.
 3. Copy its live segment blobs (data and caller index), verbatim, into the
    open cold region, in order of `last_ts`, in `Blobs` records of at most
    4 MiB or half a region, whichever is less (one blob alone when larger).
@@ -532,9 +548,10 @@ stops: the victim keeps its live items, the open cold region is closed,
 and the next cleaning opens a new one. When the `Blobs` write or sync
 failed, nothing names the closed cold region, and §R7.2 frees it. When
 the `MoveBlobs` commit's write or sync failed, the commit may still be on
-disk: the writer leaves the head region (§R6.4), and §R7.2 holds every
-free until the header that leaves it, whose `prev_end` excludes the
-`MoveBlobs`, is synced. Only then is the cold region free. A writer killed
+disk: the writer leaves the head region (§R6.4), and §R7.2 holds the cold
+region until that region change has completed, its new `Index` synced,
+with a `prev_end` that excludes the `MoveBlobs`. Only then is the cold
+region free. A writer killed
 before that leaves the cold region in place, and the next writer open
 either adopts the `MoveBlobs` (its catalog names the cold region) or does
 not (nothing names it, and it is punched).
@@ -565,7 +582,7 @@ cleaner leaves is more than half live, so the regions in use hold at most
 2 times the live bytes, plus the head and the open cold region (the head's
 zeros ahead included), plus a header block per region in use. F sets
 where below that bound the file settles: in the model, at the default
-6 MiB and F = 1.15, 1.14 times the live bytes at 4 hours with the zeros
+8 MiB and F = 1.2, 1.18 times the live bytes at 4 hours with the zeros
 counted.
 
 ### R7.6 A full volume
@@ -584,8 +601,12 @@ zeros into a punched region, or reuses one. Then:
   (§R7.3); not punching also stops making such blocks;
 - a failed zeros write does not fail the commit; it is retried by the next
   commit that needs it;
-- the dropped-tick limit (`MAX_CONSECUTIVE_DROPPED_TICKS`) stops the writer
-  if the volume stays full.
+- if the volume stays full, the writer stops with the error at whichever
+  limit it reaches first: the regions left after failures (§R6.4, more
+  than max(2, a quarter of the regions in use) within an hour), or the
+  dropped-tick limit (`MAX_CONSECUTIVE_DROPPED_TICKS`). On APFS, where a
+  region change can succeed and the next commit's sync then fail, the
+  first is usually the one reached.
 
 ### R7.7 `space_stats`
 
@@ -624,9 +645,10 @@ holds the header vector its open or last rebuild read.
 4. If a header that checks has a `seq` above the view's region's and names
    it as `prev_seq`, the writer has left the view's region, whose log ends
    at that header's `prev_end`. If the view, with what step 2 found and
-   what earlier refreshes presented, holds a record past `prev_end`, open
-   again (§R5): those records are commits the writer did not count as
-   durable.
+   what earlier refreshes presented, holds a commit past `prev_end`, open
+   again (§R5): such a commit is one the writer did not count as durable.
+   A marker past `prev_end` is normal at every region change (§R2.5); it
+   carries nothing, and the view drops it without opening again.
 5. Present the records that remain. Then, if a head region with a higher
    `seq` has an `Index` that checks, open again. A higher head whose
    `Index` does not check yet is a change in progress: keep the view.
@@ -780,6 +802,7 @@ What open recovers. "Acknowledged": the commit's sync returned success.
 | freeing: punch in progress | the region partly punched, its header zeros or still the old one | the durable catalog does not name it (§R7.2), so its items are dropped either way |
 | cleaning: `Blobs` written and synced, `MoveBlobs` not durable | a cold region no catalog names | the cold region is free; the blobs' old copies are still live in the victim, which was not freed |
 | cleaning: `MoveBlobs` durable, victim not yet punched | both copies present | the catalog names the new copies; the victim is free and is punched by the next writer's open when it rebuilds the free set |
+| cleaning: the `MoveBlobs` sync fails, its bytes persist; the writer's change of region writes and syncs its header, the `Index` sync fails, and the retried header at the same position is torn by a power loss | the position's header does not check; the left region is the newest head again, the `MoveBlobs` in its log; the cold region still in place, since §R7.2 holds it until the change completes | the open adopts the `MoveBlobs`, as in the next row |
 | cleaning: the `MoveBlobs` sync fails, its bytes persist, the writer is killed before it leaves the region | the `MoveBlobs` as the base's last record; the cold region still in place, since §R7.2 held it | the open adopts the `MoveBlobs`; the catalog names the cold region, whose header holds that `seq` |
 | a sync fails, then a power loss before the next header is synced | the left region, possibly missing bytes after its last synced commit | it is still the newest head; its log ends at the first record that does not check; every acknowledged commit precedes the failed one |
 | a sync fails, the writer changes region | the new header, `prev_end` before the failed record | the left region is read to `prev_end`; the failed record and later bytes are outside the log |
