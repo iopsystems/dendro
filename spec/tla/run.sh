@@ -40,7 +40,7 @@ cfg="$1"
 name="$(basename "$cfg" .cfg)"
 workers="${2:-auto}"
 spec=V6.tla
-case "$name" in rebase*) spec=Rebase.tla ;; esac
+case "$name" in rebase*) spec=Rebase.tla ;; reg_*) spec=Regions.tla ;; esac
 mkdir -p out
 java -XX:+UseParallelGC -Xmx"${TLC_HEAP:-24g}" -cp "$JAR" tlc2.TLC -noGenerateSpecTE -workers "$workers" \
     -config "$name.cfg" -metadir "out/$name.states" "$spec" > "out/$name.log" 2>&1 || true
@@ -48,6 +48,7 @@ rm -rf "out/$name.states"
 grep -E "^Error:|states generated,|^Finished in" "out/$name.log" || true
 echo "result: $(classify "out/$name.log")"
 if grep -q "^Error:" "out/$name.log"; then
-    python3 -I tools/trace.py "out/$name.log" > "out/$name.trace"
+    case "$name" in reg_*) tr=rtrace.py ;; *) tr=trace.py ;; esac
+    python3 -I tools/$tr "out/$name.log" > "out/$name.trace"
     echo "trace: out/$name.trace"
 fi

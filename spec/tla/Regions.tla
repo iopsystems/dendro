@@ -56,8 +56,10 @@ CONSTANTS
                       \* left the head region past that commit
     FixRefreshLimit,  \* a view opened on a change in progress reads no further than
                       \* prev_end
-    FixErrReread      \* an error in open steps 3 to 5 reads the headers again first and
+    FixErrReread,     \* an error in open steps 3 to 5 reads the headers again first and
                       \* restarts if they changed
+    FixRefreshProbe   \* a refresh reads every header after every forward read, not only
+                      \* when it found nothing new
 
 ASSUME Pub \subseteq Readers
 ASSUME K >= 2 /\ NP >= 1
@@ -97,129 +99,159 @@ tabVars == <<rec, nextR, hi, nextH, synced>>
 rVars == <<rd, view, rres, rbad, rbq, rops, rseen, rchg, rmv>>
 vars == <<fileVars, tabVars, w, g, rVars>>
 
-HS(h) == IF h = 0 THEN 0 ELSE hi[h].seq
-HRole(h) == IF h = 0 THEN "-" ELSE hi[h].role
+THS(T, h) == IF h = 0 THEN 0 ELSE T.hi[h].seq
+THRole(T, h) == IF h = 0 THEN "-" ELSE T.hi[h].role
 
 -----------------------------------------------------------------------------
 (* The seeded check (§R2.3). *)
 
-Checks(id, h) ==
+TChecks(T, id, h) ==
     IF MutNoSeed THEN TRUE
-    ELSE IF MutNoNonce THEN rec[id].seq = hi[h].seq
-    ELSE rec[id].h = h
+    ELSE IF MutNoNonce THEN T.rec[id].seq = T.hi[h].seq
+    ELSE T.rec[id].h = h
 
-RecOK(c, p, k, h) == k \in RecSlots /\ h # 0 /\ c[p][k] # 0 /\ Checks(c[p][k], h)
+TRecOK(T, c, p, k, h) == k \in RecSlots /\ h # 0 /\ c[p][k] # 0 /\ TChecks(T, c[p][k], h)
 
 (* §2.4's lost-marker rule needs the span's length: the record the writer *)
 (* wrote at that slot, under this header, numbered n, is a marker.        *)
-MarkerSized(p, k, n, h) ==
-    \E id \in 1..(nextR - 1) : /\ rec[id].p = p /\ rec[id].k = k /\ rec[id].num = n
-                               /\ rec[id].kind = "M" /\ Checks(id, h)
+TMarkerSized(T, p, k, n, h) ==
+    \E id \in 1..(T.nextR - 1) : /\ T.rec[id].p = p /\ T.rec[id].k = k /\ T.rec[id].num = n
+                               /\ T.rec[id].kind = "M" /\ TChecks(T, id, h)
 
 (* One step of a forward read after record `last`, at slot k, limit lim   *)
 (* (the last slot the read may take).                                     *)
-Fwd(c, p, h, k, lim, last) ==
+TFwd(T, c, p, h, k, lim, last) ==
     IF k > lim THEN [t |-> "end", id |-> 0, next |-> k]
-    ELSE IF RecOK(c, p, k, h) /\ rec[c[p][k]].num = rec[last].num + 1
+    ELSE IF TRecOK(T, c, p, k, h) /\ T.rec[c[p][k]].num = T.rec[last].num + 1
     THEN [t |-> "rec", id |-> c[p][k], next |-> k + 1]
-    ELSE IF /\ Markers /\ rec[last].kind \in Ops /\ k + 1 <= lim
-            /\ RecOK(c, p, k + 1, h) /\ rec[c[p][k + 1]].num = rec[last].num + 2
-            /\ MarkerSized(p, k, rec[last].num + 1, h)
+    ELSE IF /\ Markers /\ T.rec[last].kind \in Ops /\ k + 1 <= lim
+            /\ TRecOK(T, c, p, k + 1, h) /\ T.rec[c[p][k + 1]].num = T.rec[last].num + 2
+            /\ TMarkerSized(T, p, k, T.rec[last].num + 1, h)
     THEN [t |-> "rec", id |-> c[p][k + 1], next |-> k + 2]
     ELSE [t |-> "end", id |-> 0, next |-> k]
 
-RECURSIVE Walk(_, _, _, _, _, _)
-Walk(c, p, h, k, lim, ids) ==
-    LET s == Fwd(c, p, h, k, lim, ids[Len(ids)]) IN
-    IF s.t = "rec" THEN Walk(c, p, h, s.next, lim, Append(ids, s.id))
+RECURSIVE TWalk(_, _, _, _, _, _, _)
+TWalk(T, c, p, h, k, lim, ids) ==
+    LET s == TFwd(T, c, p, h, k, lim, ids[Len(ids)]) IN
+    IF s.t = "rec" THEN TWalk(T, c, p, h, s.next, lim, Append(ids, s.id))
     ELSE [ids |-> ids, end |-> k]
 
 -----------------------------------------------------------------------------
 (* Catalogs. *)
 
-Loc(id) == <<rec[id].seq, rec[id].p, rec[id].k>>
+TLoc(T, id) == <<T.rec[id].seq, T.rec[id].p, T.rec[id].k>>
 Without(cat, x) == {e \in cat : e[1] # x}
 Has(cat, x) == \E e \in cat : e[1] = x
 Moved(cat, x, l) == IF Has(cat, x) THEN Without(cat, x) \cup {<<x, l[1], l[2], l[3]>>} ELSE cat
 Items(cat) == {e[1] : e \in cat}
 LocOf(cat, x) == CHOOSE e \in cat : e[1] = x
 
-Apply(cat, id) ==
-    LET r == rec[id] IN
+TApply(T, cat, id) ==
+    LET r == T.rec[id] IN
     CASE r.kind = "I" -> r.cat
       [] r.kind = "C" -> cat \cup {<<id, r.seq, r.p, r.k>>}
       [] r.kind = "K" -> Without(cat, r.x)
-      [] r.kind = "R" -> Moved(cat, r.x, Loc(id))
+      [] r.kind = "R" -> Moved(cat, r.x, TLoc(T, id))
       [] r.kind = "V" -> Moved(cat, r.x, r.to)
       [] OTHER -> cat
 
-RECURSIVE Fold(_, _, _)
-Fold(cat, ids, i) == IF i > Len(ids) THEN cat ELSE Fold(Apply(cat, ids[i]), ids, i + 1)
-CatOf(ids) == Fold({}, ids, 1)
+RECURSIVE TFold(_, _, _, _)
+TFold(T, cat, ids, i) == IF i > Len(ids) THEN cat ELSE TFold(T, TApply(T, cat, ids[i]), ids, i + 1)
+TCatOf(T, ids) == TFold(T, {}, ids, 1)
 
 (* The items a commit touches, for the durability ghost. *)
-Touch(id) == IF rec[id].kind = "C" THEN {id}
-             ELSE IF rec[id].kind \in {"K", "R", "V"} THEN {rec[id].x} ELSE {}
+TTouch(T, id) == IF T.rec[id].kind = "C" THEN {id}
+             ELSE IF T.rec[id].kind \in {"K", "R", "V"} THEN {T.rec[id].x} ELSE {}
 
 (* The bytes at a slot are item x's (a blob's CRC is not seeded, §R2.3). *)
-BlobIs(c, p, k, x) == c[p][k] # 0 /\ rec[c[p][k]].kind \in {"C", "R", "B"}
-                      /\ (IF rec[c[p][k]].kind = "C" THEN c[p][k] ELSE rec[c[p][k]].x) = x
+TBlobIs(T, c, p, k, x) == c[p][k] # 0 /\ T.rec[c[p][k]].kind \in {"C", "R", "B"}
+                      /\ (IF T.rec[c[p][k]].kind = "C" THEN c[p][k] ELSE T.rec[c[p][k]].x) = x
 
 -----------------------------------------------------------------------------
 (* §R5 over a file nothing changes: what an open of the file, frozen at    *)
 (* this instant, returns.  Used for the writer's open (it holds the lock)  *)
 (* and as the reference the readers' views are compared with.             *)
 
-Heads(c, L) == {p \in 0..(L - 1) : HRole(c[p][0]) = "H"}
-Newest(c, L) == CHOOSE p \in Heads(c, L) : \A q \in Heads(c, L) : HS(c[q][0]) <= HS(c[p][0])
-IndexOK(c, p, h) == RecOK(c, p, 1, h) /\ rec[c[p][1]].kind = "I" /\ rec[c[p][1]].num = hi[h].fn
-PrevOf(c, L, h) == {q \in 0..(L - 1) : HRole(c[q][0]) = "H" /\ HS(c[q][0]) = hi[h].ps}
+THeads(T, c, L) == {p \in 0..(L - 1) : THRole(T, c[p][0]) = "H"}
+TNewest(T, c, L) == CHOOSE p \in THeads(T, c, L) : \A q \in THeads(T, c, L) : THS(T, c[q][0]) <= THS(T, c[p][0])
+TIndexOK(T, c, p, h) == TRecOK(T, c, p, 1, h) /\ T.rec[c[p][1]].kind = "I" /\ T.rec[c[p][1]].num = T.hi[h].fn
+TPrevOf(T, c, L, h) == {q \in 0..(L - 1) : THRole(T, c[q][0]) = "H" /\ THS(T, c[q][0]) = T.hi[h].ps}
 
 Bad == [t |-> "corrupt", base |-> 0, bh |-> 0, ids |-> <<>>, end |-> 0, ip |-> -1, cat |-> {}]
 
-StaticCore(c, L) ==
-    IF Heads(c, L) = {} THEN Bad ELSE
-    LET n == Newest(c, L)
+TStaticCore(T, c, L) ==
+    IF THeads(T, c, L) = {} THEN Bad ELSE
+    LET n == TNewest(T, c, L)
         h == c[n][0] IN
-    IF IndexOK(c, n, h)
-    THEN LET wk == Walk(c, n, h, 2, K, <<c[n][1]>>) IN
+    IF TIndexOK(T, c, n, h)
+    THEN LET wk == TWalk(T, c, n, h, 2, K, <<c[n][1]>>) IN
          [t |-> "log", base |-> n, bh |-> h, ids |-> wk.ids, end |-> wk.end, ip |-> -1,
           cat |-> {}]
-    ELSE IF \E k \in 2..K : RecOK(c, n, k, h) THEN Bad
-    ELSE IF PrevOf(c, L, h) = {} THEN Bad
-    ELSE LET q == Min(PrevOf(c, L, h))
+    ELSE IF \E k \in 2..K : TRecOK(T, c, n, k, h) THEN Bad
+    ELSE IF TPrevOf(T, c, L, h) = {} THEN Bad
+    ELSE LET q == Min(TPrevOf(T, c, L, h))
              hq == c[q][0] IN
-         IF ~IndexOK(c, q, hq) THEN Bad
-         ELSE LET wk == Walk(c, q, hq, 2, hi[h].pe - 1, <<c[q][1]>>) IN
-              IF wk.end # hi[h].pe THEN Bad
+         IF ~TIndexOK(T, c, q, hq) THEN Bad
+         ELSE LET wk == TWalk(T, c, q, hq, 2, T.hi[h].pe - 1, <<c[q][1]>>) IN
+              IF wk.end # T.hi[h].pe THEN Bad
               ELSE [t |-> "log", base |-> q, bh |-> hq, ids |-> wk.ids, end |-> wk.end,
                     ip |-> n, cat |-> {}]
 
 (* Steps 4 and 5: every item lies in a region whose header holds its seq;  *)
 (* a record in a head region checks under it.                              *)
-ItemOK(c, L, e) ==
+TItemOK(T, c, L, e) ==
     LET p == e[3] IN
-    /\ p < L /\ c[p][0] # 0 /\ HS(c[p][0]) = e[2]
-    /\ (HRole(c[p][0]) = "H" => RecOK(c, p, e[4], c[p][0]))
+    /\ p < L /\ c[p][0] # 0 /\ THS(T, c[p][0]) = e[2]
+    /\ (THRole(T, c[p][0]) = "H" => TRecOK(T, c, p, e[4], c[p][0]))
 
-StaticOpen(c, L) ==
-    LET s == StaticCore(c, L) IN
+TStaticOpen(T, c, L) ==
+    LET s == TStaticCore(T, c, L) IN
     IF s.t # "log" THEN Bad
-    ELSE LET cat == CatOf(s.ids) IN
-         IF \A e \in cat : ItemOK(c, L, e) THEN [s EXCEPT !.t = "opened", !.cat = cat] ELSE Bad
+    ELSE LET cat == TCatOf(T, s.ids) IN
+         IF \A e \in cat : TItemOK(T, c, L, e) THEN [s EXCEPT !.t = "opened", !.cat = cat] ELSE Bad
 
 (* The next seq (§R8.3): above every header and every Index's high_seq. *)
-HighSeq(c, L, ids) ==
-    MaxOf({HS(c[p][0]) : p \in 0..(L - 1)} \cup {rec[ids[i]].high : i \in 1..Len(ids)} \cup {0})
+THighSeq(T, c, L, ids) ==
+    MaxOf({THS(T, c[p][0]) : p \in 0..(L - 1)} \cup {T.rec[ids[i]].high : i \in 1..Len(ids)} \cup {0})
 
 (* The logs a reader may present: <<catalog, last commit with operations, *)
 (* whole log>> for the log and each of its prefixes.                     *)
-LastOp(ids, j) == LET ks == {i \in 1..j : rec[ids[i]].kind \in Ops} IN
+TLastOp(T, ids, j) == LET ks == {i \in 1..j : T.rec[ids[i]].kind \in Ops} IN
                   IF ks = {} THEN 0 ELSE ids[MaxOf(ks)]
-Entries(s) == IF s.t # "opened" THEN {}
-              ELSE {<<CatOf(SubSeq(s.ids, 1, j)), LastOp(s.ids, j), j = Len(s.ids)>> :
+TEntries(T, s) == IF s.t # "opened" THEN {}
+              ELSE {<<TCatOf(T, SubSeq(s.ids, 1, j)), TLastOp(T, s.ids, j), j = Len(s.ids)>> :
                       j \in 1..Len(s.ids)}
+
+
+(* The tables a reading needs: the record and header tables now, or as a step leaves them. *)
+Tb == [rec |-> rec, hi |-> hi, nextR |-> nextR]
+TbNext == [rec |-> rec', hi |-> hi', nextR |-> nextR']
+
+HS(h) == THS(Tb, h)
+HRole(h) == THRole(Tb, h)
+Checks(id, h) == TChecks(Tb, id, h)
+RecOK(c, p, k, h) == TRecOK(Tb, c, p, k, h)
+MarkerSized(p, k, n, h) == TMarkerSized(Tb, p, k, n, h)
+Fwd(c, p, h, k, lim, last) == TFwd(Tb, c, p, h, k, lim, last)
+Walk(c, p, h, k, lim, ids) == TWalk(Tb, c, p, h, k, lim, ids)
+Loc(id) == TLoc(Tb, id)
+Apply(cat, id) == TApply(Tb, cat, id)
+Fold(cat, ids, i) == TFold(Tb, cat, ids, i)
+CatOf(ids) == TCatOf(Tb, ids)
+Touch(id) == TTouch(Tb, id)
+BlobIs(c, p, k, x) == TBlobIs(Tb, c, p, k, x)
+Heads(c, L) == THeads(Tb, c, L)
+Newest(c, L) == TNewest(Tb, c, L)
+IndexOK(c, p, h) == TIndexOK(Tb, c, p, h)
+PrevOf(c, L, h) == TPrevOf(Tb, c, L, h)
+StaticCore(c, L) == TStaticCore(Tb, c, L)
+ItemOK(c, L, e) == TItemOK(Tb, c, L, e)
+StaticOpen(c, L) == TStaticOpen(Tb, c, L)
+HighSeq(c, L, ids) == THighSeq(Tb, c, L, ids)
+LastOp(ids, j) == TLastOp(Tb, ids, j)
+Entries(s) == TEntries(Tb, s)
 SeenNow == Entries(StaticOpen(cells, nreg))
+SeenNext == TEntries(TbNext, TStaticOpen(TbNext, cells', nreg'))
 DurOpen == StaticOpen(dcells, dnreg)
 
 -----------------------------------------------------------------------------
@@ -236,7 +268,7 @@ Busy(r) == rd[r].pc # "idle"
 
 (* Every change to the file updates these. *)
 Observe ==
-    LET cl == IF \E r \in Readers : Busy(r) THEN SeenNow' ELSE {} IN
+    LET cl == IF \E r \in Readers : Busy(r) THEN SeenNext ELSE {} IN
     /\ rseen' = [r \in Readers |-> IF Busy(r) THEN rseen[r] \cup cl ELSE rseen[r]]
     /\ rchg' = [r \in Readers |-> rchg[r] \/ (Busy(r) /\ (cells' # cells \/ nreg' # nreg))]
     /\ rmv' = [r \in Readers |-> rmv[r] \cup {p \in Pos : cells'[p][0] # cells[p][0]}]
@@ -273,7 +305,7 @@ NoA == [pc |-> "idle", op |-> "-", x |-> 0, L |-> 0, i |-> 0,
         vec |-> [p \in Pos |-> 0], vec2 |-> [p \in Pos |-> 0], L2 |-> 0,
         n |-> 0, base |-> 0, bh |-> 0, lim |-> 0, k |-> 0, ids |-> <<>>, ip |-> -1,
         todo |-> {}, restarts |-> 0, pvec |-> <<0, [p \in Pos |-> 0]>>, perr |-> NoErr,
-        err |-> NoErr, crc |-> FALSE]
+        err |-> NoErr, crc |-> FALSE, ex |-> {}]
 NoView == [ok |-> FALSE, base |-> 0, bh |-> 0, k |-> 0, lim |-> 0, lastId |-> 0,
            cat |-> {}, vec |-> [p \in Pos |-> 0]]
 
@@ -299,7 +331,7 @@ Init ==
     /\ rd = [r \in Readers |-> NoA]
     /\ view = [r \in Readers |-> NoView]
     /\ rres = [r \in Readers |-> "-"]
-    /\ rbad = [r \in Readers |-> "-"]
+    /\ rbad = [r \in Readers |-> {}]
     /\ rbq = [r \in Readers |-> FALSE]
     /\ rops = [r \in Readers |-> MaxOps]
     /\ rseen = [r \in Readers |-> {}]
@@ -655,11 +687,21 @@ VecOf(a) == <<a.L, a.vec>>
 (* A view is sound: it is the file's log (a plain view) or a prefix of it  *)
 (* whose commits are synced (a synced view) at some instant of the        *)
 (* operation (ViewsSound).                                                 *)
-CheckView(r, cat) ==
-    IF r \in Pub
-    THEN IF \E t \in rseen[r] : t[1] = cat /\ (t[2] = 0 \/ t[2] \in synced)
-         THEN rbad[r] ELSE "unsynced"
-    ELSE IF \E t \in rseen[r] : t[1] = cat /\ t[3] THEN rbad[r] ELSE "notlinear"
+CheckView(r, cat, ids) ==
+    rbad[r]
+    \cup (IF r \in Pub
+          THEN IF \E t \in rseen[r] : t[1] = cat /\ (t[2] = 0 \/ t[2] \in synced)
+               THEN {} ELSE {"unsynced"}
+          ELSE IF \E t \in rseen[r] : t[1] = cat /\ t[3] THEN {} ELSE {"notlinear"})
+    \cup (IF \E i \in 1..Len(ids) : ids[i] \in rd[r].ex THEN {"excluded"} ELSE {})
+
+(* Records a later head region's header excludes: past its prev_end in    *)
+(* the region it names (§R8.2 step 4).                                     *)
+Excluded == {cells[d[1]][d[2]] : d \in {d \in Pos \X RecSlots :
+                 /\ HRole(cells[d[1]][0]) = "H"
+                 /\ \E q \in 0..(nreg - 1) : /\ HRole(cells[q][0]) = "H"
+                                           /\ hi[cells[q][0]].ps = HS(cells[d[1]][0])
+                                           /\ d[2] >= hi[cells[q][0]].pe}} \ {0}
 
 Finish(r, res) ==
     /\ rres' = Upd(rres, r, res)
@@ -667,7 +709,8 @@ Finish(r, res) ==
     /\ UNCHANGED <<view, rbad, rbq, rops, rseen, rchg, rmv>>
 
 NewAttempt(a, rs, pv, pe) ==
-    [NoA EXCEPT !.pc = "o_len", !.op = a.op, !.x = a.x, !.restarts = rs, !.pvec = pv, !.perr = pe]
+    [NoA EXCEPT !.pc = "o_len", !.op = a.op, !.x = a.x, !.restarts = rs, !.pvec = pv, !.perr = pe,
+                !.ex = a.ex]
 Reopen0(a) == NewAttempt(a, 0, <<0, [p \in Pos |-> 0]>>, NoErr)
 
 Restart(r, a, key) ==
@@ -702,20 +745,20 @@ OpenDone(r, a) ==
     /\ view' = Upd(view, r, [ok |-> TRUE, base |-> a.base, bh |-> a.bh, k |-> rec[last].k + 1,
                              lim |-> a.lim, lastId |-> last, cat |-> cat, vec |-> a.vec])
     /\ rres' = Upd(rres, r, "ok")
-    /\ rbad' = Upd(rbad, r, CheckView(r, cat))
+    /\ rbad' = Upd(rbad, r, CheckView(r, cat, ids))
     /\ rd' = Upd(rd, r, Idle(a))
-    /\ rmv' = Upd(rmv, r, {})
-    /\ UNCHANGED <<rbq, rops, rseen, rchg>>
+    /\ UNCHANGED <<rbq, rops, rseen, rchg, rmv>>
 
 StartOp(r) ==
     /\ rd[r].pc = "idle"
     /\ \/ /\ ~view[r].ok /\ rres[r] = "-"
-          /\ rd' = Upd(rd, r, [NoA EXCEPT !.pc = "o_len", !.op = "open"])
+          /\ rd' = Upd(rd, r, [NoA EXCEPT !.pc = "o_len", !.op = "open", !.ex = Excluded])
           /\ UNCHANGED rops
        \/ /\ rres[r] # "-" /\ rops[r] > 0
           /\ rops' = Upd(rops, r, rops[r] - 1)
-          /\ \/ rd' = Upd(rd, r, [NoA EXCEPT !.pc = "o_len", !.op = "open"])
-             \/ view[r].ok /\ rd' = Upd(rd, r, [NoA EXCEPT !.pc = "f_hdr", !.op = "refresh"])
+          /\ \/ rd' = Upd(rd, r, [NoA EXCEPT !.pc = "o_len", !.op = "open", !.ex = Excluded])
+             \/ view[r].ok /\ rd' = Upd(rd, r, [NoA EXCEPT !.pc = "f_hdr", !.op = "refresh",
+                                                         !.ex = Excluded])
              \/ view[r].ok /\ \E x \in Items(view[r].cat) :
                   rd' = Upd(rd, r, [NoA EXCEPT !.pc = "b_blob", !.op = "read", !.x = x])
     /\ rseen' = Upd(rseen, r, SeenNow)
@@ -727,7 +770,9 @@ StartOp(r) ==
 OLen(r) ==
     LET a == rd[r] IN
     /\ a.pc = "o_len"
-    /\ Goto(r, [a EXCEPT !.pc = "o_hdr", !.L = nreg, !.i = 0, !.vec = [p \in Pos |-> 0]])
+    /\ rd' = Upd(rd, r, [a EXCEPT !.pc = "o_hdr", !.L = nreg, !.i = 0, !.vec = [p \in Pos |-> 0]])
+    /\ rmv' = Upd(rmv, r, {})
+    /\ UNCHANGED <<view, rres, rbad, rbq, rops, rseen, rchg>>
     /\ RUnch
 
 OHdr(r) ==
@@ -835,6 +880,13 @@ FHdr(r) ==
        ELSE Goto(r, [a EXCEPT !.pc = "f_fwd", !.k = v.k, !.ids = <<v.lastId>>])
     /\ RUnch
 
+(* What step 2 found that the refresh may present: a synced view leaves   *)
+(* out a final commit with operations (§R2.5).                             *)
+NewIds(r, a) ==
+    LET all == SubSeq(a.ids, 2, Len(a.ids)) IN
+    IF r \in Pub /\ Len(all) > 0 /\ rec[all[Len(all)]].kind \in Ops
+    THEN SubSeq(all, 1, Len(all) - 1) ELSE all
+
 (* Step 2: forward from the view's last record, whose slot must still hold *)
 (* it (§12.1's tail comparison).  FixRefreshLimit stops at the view's      *)
 (* limit (prev_end for a view opened on a change in progress).             *)
@@ -848,20 +900,18 @@ FFwd(r) ==
        THEN Goto(r, Reopen0(a))
        ELSE IF s.t = "rec"
        THEN Goto(r, [a EXCEPT !.k = s.next, !.ids = Append(a.ids, s.id)])
+       ELSE IF FixRefreshProbe \/ NewIds(r, a) = <<>>
+       THEN Goto(r, [a EXCEPT !.pc = "f_len"])
        ELSE Goto(r, [a EXCEPT !.pc = "f_pres"])
     /\ RUnch
 
-(* Step 5, first part: present what step 2 found (a synced view leaves out *)
-(* a final commit with operations).  Each location a new record names in a *)
-(* region whose seq the vector lacks has its header read and added         *)
-(* (§R8.3); one that no longer holds that seq reopens.  Nothing found:     *)
-(* step 3.                                                                 *)
+(* Step 5: present what step 2 found.  Each location a new record names   *)
+(* in a region whose seq the vector lacks has its header read and added    *)
+(* (§R8.3); one that no longer holds that seq reopens.                     *)
 FPres(r) ==
     LET a == rd[r]
         v == view[r]
-        all == SubSeq(a.ids, 2, Len(a.ids))
-        new == IF r \in Pub /\ Len(all) > 0 /\ rec[all[Len(all)]].kind \in Ops
-               THEN SubSeq(all, 1, Len(all) - 1) ELSE all
+        new == NewIds(r, a)
         cat == Fold(v.cat, new, 1)
         locs == {<<e[2], e[3]>> : e \in cat}
         miss == {l \in locs : HS(v.vec[l[2]]) # l[1]}
@@ -869,14 +919,17 @@ FPres(r) ==
         vec == [p \in Pos |-> IF \E l \in miss : l[2] = p THEN cells[p][0] ELSE v.vec[p]] IN
     /\ a.pc = "f_pres"
     /\ IF new = <<>>
-       THEN Goto(r, [a EXCEPT !.pc = "f_len"])
+       THEN /\ rres' = Upd(rres, r, "ok")
+            /\ rbad' = Upd(rbad, r, CheckView(r, v.cat, <<>>))
+            /\ rd' = Upd(rd, r, Idle(a))
+            /\ UNCHANGED <<view, rbq, rops, rseen, rchg, rmv>>
        ELSE IF ~ok
        THEN Goto(r, Reopen0(a))
        ELSE LET last == new[Len(new)] IN
             /\ view' = Upd(view, r, [v EXCEPT !.k = rec[last].k + 1, !.lastId = last,
                                               !.cat = cat, !.vec = vec])
             /\ rres' = Upd(rres, r, "ok")
-            /\ rbad' = Upd(rbad, r, CheckView(r, cat))
+            /\ rbad' = Upd(rbad, r, CheckView(r, cat, new))
             /\ rd' = Upd(rd, r, Idle(a))
             /\ UNCHANGED <<rbq, rops, rseen, rchg, rmv>>
     /\ RUnch
@@ -896,22 +949,21 @@ FProbe(r) ==
     /\ RUnch
 
 (* Steps 4 and 5: a later head naming the view's region as prev_seq with  *)
-(* a prev_end before the view's end reopens; so does a later head whose    *)
-(* Index checks.  Otherwise the view stays.                                *)
+(* a prev_end before the end of the view and what step 2 found reopens;   *)
+(* so does a later head whose Index checks.  Otherwise present (FPres).    *)
 FEval(r) ==
     LET a == rd[r]
         v == view[r]
+        new == NewIds(r, a)
+        endk == IF new = <<>> THEN v.k ELSE rec[new[Len(new)]].k + 1
         vs == HS(v.bh)
         later == {p \in 0..(a.L2 - 1) : HRole(a.vec2[p]) = "H" /\ HS(a.vec2[p]) > vs}
-        left == \E p \in later : hi[a.vec2[p]].ps = vs /\ v.k > hi[a.vec2[p]].pe
+        left == \E p \in later : hi[a.vec2[p]].ps = vs /\ endk > hi[a.vec2[p]].pe
         moved == \E p \in later : IndexOK(cells, p, a.vec2[p]) IN
     /\ a.pc = "f_eval"
     /\ IF left \/ moved
        THEN Goto(r, Reopen0(a))
-       ELSE /\ rres' = Upd(rres, r, "ok")
-            /\ rbad' = Upd(rbad, r, CheckView(r, v.cat))
-            /\ rd' = Upd(rd, r, Idle(a))
-            /\ UNCHANGED <<view, rbq, rops, rseen, rchg, rmv>>
+       ELSE Goto(r, [a EXCEPT !.pc = "f_pres"])
     /\ RUnch
 
 (* §R8.3: read the blob, check its CRC, then read its region's header.    *)
@@ -983,7 +1035,12 @@ NoCorrupt == \A r \in Readers : rres[r] # "corrupt"
 
 (* Every view a reader took was the file's log at some instant of the     *)
 (* operation; a synced view, a prefix of it with every commit synced.     *)
-ViewsSound == \A r \in Readers : rbad[r] = "-"
+ViewsSound == \A r \in Readers : rbad[r] = {}
+
+(* The draft's own claim for refresh (§R8.2, Choice 5): once the writer   *)
+(* has written the header that excludes a record, no later operation      *)
+(* presents it.  Weaker than ViewsSound: a refresh may lag a region change.*)
+ViewsNoExcluded == \A r \in Readers : "excluded" \notin rbad[r]
 
 (* A writer can always open the file again, and finds every acknowledged *)
 (* commit's effect.                                                        *)

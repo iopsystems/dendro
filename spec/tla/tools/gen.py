@@ -140,3 +140,30 @@ for n, o in LIVE.items():
 # Check just OpsEnd: without fairness CloseEnds can fail too, and with
 # multiple workers either may be the first reported violation.
 write("prezeros_live_nofair", LIVE["prezeros_live"], live="Spec", properties="OpsEnd")
+
+# ---------------------------------------------------------------------------
+# Regions.tla (the regions layout, docs/FORMAT-v6-regions.md). Configs are
+# named reg_*; run.sh runs them on Regions.tla.
+RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
+             MaxCrash=0, MaxOpens=0, PowerLoss=F, SyncFail=F, PageDrop=F, PunchFail=F,
+             Clean=F, Markers=F, Closes=F, MutNoSeed=F, MutNoNonce=F, MutHdrAfterIndex=F,
+             MutNoBlobHdr=F, MutNoMetaReread=F, MutEarlyFree=F, FixFailedHold=T,
+             FixRefreshLimit=T, FixErrReread=T, FixRefreshProbe=T)
+RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet"
+RCONFIGS = {
+    "reg_smoke": dict(),
+}
+
+def rwrite(name, over, spec="Spec", inv=RINV, constraint=None, properties=None):
+    c = dict(RBASE, **over)
+    lines = ["CONSTANTS"] + [f"    {k} = {v}" for k, v in c.items()]
+    lines += [f"SPECIFICATION {spec}", f"INVARIANTS {inv}"]
+    if properties:
+        lines += [f"PROPERTIES {properties}"]
+    if constraint:
+        lines += [f"CONSTRAINT {constraint}"]
+    lines += ["CHECK_DEADLOCK FALSE", ""]
+    open(f"{name}.cfg", "w").write("\n".join(lines))
+
+for n, o in RCONFIGS.items():
+    rwrite(n, o)
