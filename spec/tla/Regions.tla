@@ -58,8 +58,13 @@ CONSTANTS
                       \* prev_end
     FixErrReread,     \* an error in open steps 3 to 5 reads the headers again first and
                       \* restarts if they changed
-    FixRefreshProbe   \* a refresh reads every header after every forward read, not only
+    FixRefreshProbe,  \* a refresh reads every header after every forward read, not only
                       \* when it found nothing new
+    FixPrevEnd,       \* prev_end is the end of the last record whose sync returned, never
+                      \* after an owed marker that no sync covered
+    FixDropGone       \* a record that no longer checks, with nothing after it, in a head
+                      \* region whose header did not change is gone (a failed commit whose
+                      \* pages were dropped), not damage
 
 ASSUME Pub \subseteq Readers
 ASSUME K >= 2 /\ NP >= 1
@@ -82,7 +87,8 @@ NullRec == [h |-> 0, seq |-> 0, p |-> 0, k |-> 0, num |-> 0, kind |-> "-", x |->
 VARIABLES
     cells, dcells,    \* what a read sees now; what survives a power loss
     nreg, dnreg,      \* the file's length in regions
-    dropped,          \* slots a failed sync dropped: visible, not synced by later syncs
+    dropped,          \* <<position, slot, value>> a failed sync dropped: visible, not synced
+                      \* by later syncs while the slot still holds that value
     rec, nextR, hi, nextH,
     synced,           \* record ids a successful sync made durable
     w,                \* the writer
@@ -283,22 +289,29 @@ NamedDurably(p) == LET d == DurOpen IN
 
 Dirty == {d \in Pos \X Slots : cells[d[1]][d[2]] # dcells[d[1]][d[2]]}
 
+Dropped(p, s) == <<p, s, cells[p][s]>> \in dropped
+
 SyncedCells == [p \in Pos |-> [s \in Slots |->
-                   IF <<p, s>> \in dropped THEN dcells[p][s] ELSE cells[p][s]]]
+                   IF Dropped(p, s) THEN dcells[p][s] ELSE cells[p][s]]]
 
 (* A sync returns: every dirty slot not dropped is durable. *)
-SyncOK ==
-    /\ dcells' = SyncedCells /\ dnreg' = nreg
+SyncRest ==
+    /\ dnreg' = nreg
     /\ synced' = synced \cup ({SyncedCells[p][s] : p \in Pos, s \in RecSlots} \ {0})
-    /\ UNCHANGED dropped
+    /\ dropped' = {d \in dropped : cells[d[1]][d[2]] = d[3]}
+SyncOK == dcells' = SyncedCells /\ SyncRest
 
 (* A sync fails: nothing new is durable; with PageDrop, the dirty slots    *)
-(* may be dropped (clean but never written, §7).                           *)
+(* written since the last sync may be dropped (clean but never written,    *)
+(* §7).  A punch is not a dirty page: it stays visible.                     *)
 SyncBad ==
     /\ SyncFail
     /\ UNCHANGED <<dcells, dnreg, synced>>
     /\ \/ UNCHANGED dropped
-       \/ PageDrop /\ Dirty # {} /\ dropped' = dropped \cup Dirty
+       \/ PageDrop /\ Dirty # {}
+          /\ dropped' = {d \in dropped : cells[d[1]][d[2]] = d[3]}
+                        \cup {<<d[1], d[2], cells[d[1]][d[2]]>> :
+                                 d \in {d \in Dirty : cells[d[1]][d[2]] # 0}}
 
 -----------------------------------------------------------------------------
 NoA == [pc |-> "idle", op |-> "-", x |-> 0, L |-> 0, i |-> 0,
@@ -324,7 +337,7 @@ Init ==
     /\ nextR = 2
     /\ synced = {1}
     /\ w = [pc |-> "idle", op |-> "-", cur |-> 0, p |-> 0, h |-> 1, k |-> 2, good |-> 2,
-            num |-> 1, ab |-> FALSE, cat |-> {}, use |-> {0}, n |-> -1, nh |-> 0,
+            num |-> 1, gnum |-> 1, ab |-> FALSE, cat |-> {}, use |-> {0}, n |-> -1, nh |-> 0,
             c |-> -1, ch |-> 0, ck |-> 0, copy |-> {}, high |-> 1, mark |-> FALSE, held |-> {}]
     /\ g = [expect |-> {}, unsure |-> {}, refused |-> FALSE, durBad |-> FALSE,
             punchBad |-> FALSE, crashes |-> 0, opens |-> 0]
@@ -379,7 +392,9 @@ Marker ==
        /\ rec' = [rec EXCEPT ![id] = NewRec(w.h, w.p, w.k, w.num + 1, "M", 0, NoLoc, {}, 0)]
        /\ nextR' = id + 1
        /\ cells' = [cells EXCEPT ![w.p][w.k] = id]
-       /\ w' = [w EXCEPT !.k = w.k + 1, !.good = w.k + 1, !.num = w.num + 1, !.mark = FALSE]
+       /\ w' = [w EXCEPT !.k = w.k + 1, !.good = IF FixPrevEnd THEN w.good ELSE w.k + 1,
+                         !.num = w.num + 1, !.gnum = IF FixPrevEnd THEN w.gnum ELSE w.num + 1,
+                         !.mark = FALSE]
     /\ UNCHANGED <<dcells, nreg, dnreg, dropped, hi, nextH, synced, g>>
     /\ UnchRd
     /\ Observe
@@ -389,6 +404,7 @@ CommitSyncOK ==
     /\ SyncOK
     /\ LET id == w.cur IN
        /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 1, !.good = w.k + 1, !.num = w.num + 1,
+                         !.gnum = w.num + 1,
                          !.cat = Apply(w.cat, id), !.mark = Markers,
                          !.copy = IF rec[id].kind = "V"
                                   THEN {cp \in w.copy : cp[1] # rec[id].x} ELSE w.copy]
@@ -429,7 +445,7 @@ StartChange ==
     /\ LET p == IF w.n # -1 THEN w.n ELSE Min(FreePos)
            h == nextH
            hd == [p |-> p, seq |-> w.high + 1, role |-> "H", ps |-> hi[w.h].seq, pe |-> w.good,
-                  fn |-> w.num + 1] IN
+                  fn |-> w.gnum + 1] IN
        /\ hi' = [hi EXCEPT ![h] = hd]
        /\ nextH' = h + 1
        /\ g' = [g EXCEPT !.punchBad = g.punchBad \/ NamedDurably(p)]
@@ -464,16 +480,19 @@ Switch ==
     LET old == w.p
         pe == hi[w.nh].pe IN
     /\ cells' = [cells EXCEPT ![old] = [s \in Slots |-> IF s >= pe THEN 0 ELSE cells[old][s]]]
+    /\ dcells' = [SyncedCells EXCEPT ![old] = [s \in Slots |->
+                                                IF s >= pe THEN 0 ELSE SyncedCells[old][s]]]
     /\ w' = [w EXCEPT !.pc = "idle", !.p = w.n, !.h = w.nh, !.k = 2, !.good = 2,
-                      !.num = hi[w.nh].fn, !.ab = FALSE, !.n = -1, !.nh = 0, !.mark = FALSE,
+                      !.num = hi[w.nh].fn, !.gnum = hi[w.nh].fn, !.ab = FALSE, !.n = -1, !.nh = 0, !.mark = FALSE,
                       !.held = {}]
 
 HSyncOK ==
     /\ w.pc = "hsync"
-    /\ SyncOK
+    /\ SyncRest
     /\ IF MutHdrAfterIndex
        THEN Switch
        ELSE /\ w' = [w EXCEPT !.pc = "idx", !.held = {}]
+            /\ dcells' = SyncedCells
             /\ UNCHANGED cells
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH, g>>
     /\ UnchRd
@@ -501,7 +520,7 @@ IdxWrite ==
 
 ISyncOK ==
     /\ w.pc = "isync"
-    /\ SyncOK
+    /\ SyncRest
     /\ Switch
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH, g>>
     /\ UnchRd
@@ -569,9 +588,10 @@ Free(p) ==
     /\ FixFailedHold => p \notin w.held
     /\ w' = [w EXCEPT !.use = w.use \ {p}]
     /\ g' = [g EXCEPT !.punchBad = g.punchBad \/ NamedDurably(p)]
-    /\ \/ cells' = [cells EXCEPT ![p] = [s \in Slots |-> 0]]
-       \/ PunchFail /\ UNCHANGED cells
-    /\ UNCHANGED <<dcells, nreg, dnreg, dropped, tabVars>>
+    /\ \/ /\ cells' = [cells EXCEPT ![p] = [s \in Slots |-> 0]]
+          /\ dcells' = [dcells EXCEPT ![p] = [s \in Slots |-> 0]]
+       \/ PunchFail /\ UNCHANGED <<cells, dcells>>
+    /\ UNCHANGED <<nreg, dnreg, dropped, tabVars>>
     /\ UnchRd
     /\ Observe
 
@@ -593,7 +613,8 @@ Close ==
 CloseSync ==
     /\ w.pc = "xsync"
     /\ \/ /\ SyncOK
-          /\ w' = [w EXCEPT !.pc = "closed", !.k = w.k + 2, !.good = w.k + 2, !.num = w.num + 2]
+          /\ w' = [w EXCEPT !.pc = "closed", !.k = w.k + 2, !.good = w.k + 2, !.num = w.num + 2,
+                            !.gnum = w.num + 2]
        \/ /\ SyncBad
           /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 2, !.ab = TRUE]
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, g, rseen, rchg, rmv>>
@@ -630,7 +651,7 @@ Power ==
 
 (* A dropped page leaves the cache: reads see the durable bytes. *)
 Evict(d) ==
-    /\ d \in dropped
+    /\ d \in dropped /\ cells[d[1]][d[2]] = d[3]
     /\ cells' = [cells EXCEPT ![d[1]][d[2]] = dcells[d[1]][d[2]]]
     /\ dropped' = dropped \ {d}
     /\ UNCHANGED <<dcells, nreg, dnreg, tabVars, w, g>>
@@ -652,7 +673,8 @@ Reopen ==
        ELSE LET b == s.base
                 rew == {<<b, k>> : k \in 1..(s.end - 1)}
                 d1 == [p \in Pos |-> [k \in Slots |->
-                         IF <<p, k>> \in dropped \ rew THEN dcells[p][k] ELSE cells[p][k]]]
+                         IF Dropped(p, k) /\ <<p, k>> \notin rew THEN dcells[p][k]
+                         ELSE cells[p][k]]]
                 keep == {e[3] : e \in s.cat} \cup {b} \cup (IF s.ip # -1 THEN {s.ip} ELSE {})
                 punch == {p \in 0..(nreg - 1) : p \notin keep /\ cells[p][0] # 0}
                 last == rec[s.ids[Len(s.ids)]]
@@ -660,11 +682,12 @@ Reopen ==
             /\ \E P \in SUBSET punch :
                  /\ (~PunchFail => P = punch)
                  /\ cells' = [p \in Pos |-> IF p \in P THEN [k \in Slots |-> 0] ELSE cells[p]]
-            /\ dcells' = d1 /\ dnreg' = nreg
-            /\ dropped' = dropped \ rew
+                 /\ dcells' = [p \in Pos |-> IF p \in P THEN [k \in Slots |-> 0] ELSE d1[p]]
+            /\ dnreg' = nreg
+            /\ dropped' = {d \in dropped : <<d[1], d[2]>> \notin rew /\ cells[d[1]][d[2]] = d[3]}
             /\ synced' = synced \cup ({d1[p][k] : p \in Pos, k \in RecSlots} \ {0})
             /\ w' = [pc |-> "idle", op |-> "-", cur |-> 0, p |-> b, h |-> s.bh, k |-> s.end,
-                     good |-> s.end, num |-> last.num, ab |-> ~cont, cat |-> s.cat,
+                     good |-> s.end, num |-> last.num, gnum |-> last.num, ab |-> ~cont, cat |-> s.cat,
                      use |-> keep, n |-> s.ip, nh |-> 0, c |-> -1, ch |-> 0, ck |-> 0,
                      copy |-> {}, high |-> HighSeq(cells, nreg, s.ids), mark |-> FALSE,
                      held |-> {}]
@@ -699,6 +722,7 @@ CheckView(r, cat, ids) ==
 (* the region it names (§R8.2 step 4).                                     *)
 Excluded == {cells[d[1]][d[2]] : d \in {d \in Pos \X RecSlots :
                  /\ HRole(cells[d[1]][0]) = "H"
+                 /\ cells[d[1]][d[2]] # 0 /\ rec[cells[d[1]][d[2]]].kind \in Ops
                  /\ \E q \in 0..(nreg - 1) : /\ HRole(cells[q][0]) = "H"
                                            /\ hi[cells[q][0]].ps = HS(cells[d[1]][0])
                                            /\ d[2] >= hi[cells[q][0]].pe}} \ {0}
@@ -834,6 +858,10 @@ OLog(r) ==
             ELSE Goto(r, [a EXCEPT !.pc = "o_meta", !.todo = CatOf(a.ids)])
     /\ RUnch
 
+(* A record checks at the slot after k in a head region (a failed commit,  *)
+(* after which the writer writes nothing, has none).                       *)
+Follows(p, k, h) == k < K /\ RecOK(cells, p, k + 1, h)
+
 (* Steps 4 and 5, an item a step: its region's header in the vector holds *)
 (* its seq (else a mismatch); a record in a head region checks, else that  *)
 (* region's header is read again.                                          *)
@@ -850,6 +878,7 @@ OMeta(r) ==
             ELSE IF HRole(a.vec[p]) = "C" \/ RecOK(cells, p, e[4], a.vec[p])
             THEN Goto(r, [a EXCEPT !.todo = a.todo \ {e}])
             ELSE IF cells[p][0] # a.vec[p] THEN Restart(r, a, NoErr)
+            ELSE IF FixDropGone /\ ~Follows(p, e[4], a.vec[p]) THEN Restart(r, a, NoErr)
             ELSE Err(r, a, <<"meta", e[1]>>)
     /\ RUnch
 
@@ -945,12 +974,25 @@ FProbe(r) ==
     LET a == rd[r] IN
     /\ a.pc = "f_probe"
     /\ Goto(r, [a EXCEPT !.vec2[a.i] = cells[a.i][0], !.i = a.i + 1,
-                         !.pc = IF a.i + 1 = a.L2 THEN "f_eval" ELSE "f_probe"])
+                         !.pc = IF a.i + 1 < a.L2 THEN "f_probe"
+                                ELSE IF FixRefreshProbe THEN "f_len2" ELSE "f_eval"])
+    /\ RUnch
+
+(* FixRefreshProbe: the length again after the headers; the headers of the *)
+(* positions it adds are read too (the writer grows the file before it     *)
+(* writes a header there).                                                 *)
+FLen2(r) ==
+    LET a == rd[r] IN
+    /\ a.pc = "f_len2"
+    /\ IF nreg > a.L2
+       THEN Goto(r, [a EXCEPT !.pc = "f_probe", !.L2 = nreg])
+       ELSE Goto(r, [a EXCEPT !.pc = "f_eval"])
     /\ RUnch
 
 (* Steps 4 and 5: a later head naming the view's region as prev_seq with  *)
 (* a prev_end before the end of the view and what step 2 found reopens;   *)
-(* so does a later head whose Index checks.  Otherwise present (FPres).    *)
+(* so does a later head whose Index checks (FixRefreshProbe: or whose     *)
+(* header, read again after its Index, changed).  Otherwise present.       *)
 FEval(r) ==
     LET a == rd[r]
         v == view[r]
@@ -959,7 +1001,8 @@ FEval(r) ==
         vs == HS(v.bh)
         later == {p \in 0..(a.L2 - 1) : HRole(a.vec2[p]) = "H" /\ HS(a.vec2[p]) > vs}
         left == \E p \in later : hi[a.vec2[p]].ps = vs /\ endk > hi[a.vec2[p]].pe
-        moved == \E p \in later : IndexOK(cells, p, a.vec2[p]) IN
+        moved == \E p \in later : \/ IndexOK(cells, p, a.vec2[p])
+                                   \/ (FixRefreshProbe /\ cells[p][0] # a.vec2[p]) IN
     /\ a.pc = "f_eval"
     /\ IF left \/ moved
        THEN Goto(r, Reopen0(a))
@@ -985,10 +1028,12 @@ BHdr(r) ==
         p == e[3]
         vh == view[r].vec[p]
         same == SameHdr(cells[p][0], vh) /\ HS(vh) = e[2]
-        res == IF same THEN (IF a.crc THEN "ok" ELSE "corrupt") ELSE "evicted" IN
+        gone == FixDropGone /\ HRole(vh) = "H" /\ ~Follows(p, e[4], vh)
+        res == IF same THEN (IF a.crc THEN "ok" ELSE IF gone THEN "evicted" ELSE "corrupt")
+               ELSE "evicted" IN
     /\ a.pc = "b_hdr"
     /\ rres' = Upd(rres, r, res)
-    /\ rbq' = Upd(rbq, r, rbq[r] \/ (res = "evicted" /\ p \notin rmv[r]))
+    /\ rbq' = Upd(rbq, r, rbq[r] \/ (res = "evicted" /\ p \notin rmv[r] /\ ~gone))
     /\ rd' = Upd(rd, r, Idle(a))
     /\ UNCHANGED <<view, rbad, rops, rseen, rchg, rmv>>
     /\ RUnch
@@ -996,7 +1041,7 @@ BHdr(r) ==
 ReaderStep(r) ==
     \/ StartOp(r) \/ OLen(r) \/ OHdr(r) \/ OPick(r) \/ OSrch(r) \/ OReIdx(r) \/ OLog(r)
     \/ OMeta(r) \/ OS6Len(r) \/ OS6(r) \/ FHdr(r) \/ FFwd(r) \/ FPres(r) \/ FLen(r)
-    \/ FProbe(r) \/ FEval(r) \/ BBlob(r) \/ BHdr(r)
+    \/ FProbe(r) \/ FLen2(r) \/ FEval(r) \/ BBlob(r) \/ BHdr(r)
 
 -----------------------------------------------------------------------------
 WriterStep ==
@@ -1058,10 +1103,13 @@ QuietOpen == \A r \in Readers :
 (* New: a blob read returns the item's bytes or Evicted, across reuse     *)
 (* (BHdr returns "ok" only when the bytes read were the item's).          *)
 (* BlobQuiet: Evicted only when the item's region's header changed since  *)
-(* the view was taken.                                                     *)
+(* the open read the header vector.  Not for a synced view: it can name   *)
+(* an item that an acknowledged commit it leaves out (one nothing follows  *)
+(* yet) dropped, whose region is already free, and Evicted is then the     *)
+(* answer (§R10: a subscriber behind meets items gone to retention).       *)
 BlobSound == \A r \in Readers :
                 (rd[r].pc = "idle" /\ rd[r].op = "read") => rres[r] \in {"ok", "evicted"}
-BlobQuiet == \A r \in Readers : ~rbq[r]
+BlobQuiet == \A r \in Readers \ Pub : ~rbq[r]
 
 OpsEnd == \A r \in Readers : (rd[r].pc # "idle") ~> (rd[r].pc = "idle")
 

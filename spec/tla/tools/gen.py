@@ -148,10 +148,39 @@ RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              MaxCrash=0, MaxOpens=0, PowerLoss=F, SyncFail=F, PageDrop=F, PunchFail=F,
              Clean=F, Markers=F, Closes=F, MutNoSeed=F, MutNoNonce=F, MutHdrAfterIndex=F,
              MutNoBlobHdr=F, MutNoMetaReread=F, MutEarlyFree=F, FixFailedHold=T,
-             FixRefreshLimit=T, FixErrReread=T, FixRefreshProbe=T)
+             FixRefreshLimit=T, FixErrReread=T, FixRefreshProbe=T,
+             FixDropGone=T, FixPrevEnd=T)
 RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet"
 RCONFIGS = {
-    "reg_smoke": dict(),
+    # The model with the findings' fixes (FixFailedHold, FixRefreshLimit,
+    # FixErrReread, FixRefreshProbe) on.
+    "reg_base": dict(),
+    "reg_faults": dict(SyncFail=T, PageDrop=T, Markers=T, Pub="{r1}"),
+    "reg_clean": dict(Clean=T, MaxRec=7, MaxHdr=4),
+    "reg_clean_faults": dict(Clean=T, MaxRec=7, MaxHdr=4, SyncFail=T, PunchFail=T),
+    "reg_crash": dict(MaxCrash=1, MaxOpens=1, PowerLoss=T, Markers=T),
+    "reg_crash_faults": dict(MaxCrash=1, MaxOpens=1, PowerLoss=T, SyncFail=T, PageDrop=T),
+    "reg_clean_crash": dict(Clean=T, MaxRec=7, MaxHdr=4, MaxCrash=1, MaxOpens=1, PowerLoss=T),
+    "reg_readers": dict(Readers="{r1, r2}", Pub="{r2}", MaxRec=5),
+    "reg_close": dict(Closes=T, MaxOpens=1, MaxRec=7),
+}
+# The draft as written: each config turns one fix off.
+RASIS = {
+    "reg_asis_refresh_lag": ("reg_base", dict(FixRefreshProbe=F)),
+    "reg_asis_failed_move": ("reg_clean_faults", dict(FixFailedHold=F)),
+    "reg_asis_refresh_limit": ("reg_faults", dict(FixRefreshLimit=F)),
+    "reg_asis_err": ("reg_clean", dict(FixErrReread=F)),
+    "reg_asis_drop": ("reg_faults", dict(FixDropGone=F)),
+    "reg_asis_prevend": ("reg_faults", dict(FixPrevEnd=F)),
+}
+# Mutations: each removes one guard from the fixed model.
+RMUT = {
+    "reg_mut_noseed": ("reg_crash_faults", dict(MutNoSeed=T, MaxCrash=2, MaxOpens=2)),
+    "reg_mut_nononce": ("reg_crash_faults", dict(MutNoNonce=T, MaxCrash=2, MaxOpens=2)),
+    "reg_mut_hdrafterindex": ("reg_clean", dict(MutHdrAfterIndex=T, PunchFail=T)),
+    "reg_mut_noblobhdr": ("reg_base", dict(MutNoBlobHdr=T)),
+    "reg_mut_nometareread": ("reg_base", dict(MutNoMetaReread=T)),
+    "reg_mut_earlyfree": ("reg_base", dict(MutEarlyFree=T)),
 }
 
 def rwrite(name, over, spec="Spec", inv=RINV, constraint=None, properties=None):
@@ -167,3 +196,5 @@ def rwrite(name, over, spec="Spec", inv=RINV, constraint=None, properties=None):
 
 for n, o in RCONFIGS.items():
     rwrite(n, o)
+for n, (base, o) in list(RASIS.items()) + list(RMUT.items()):
+    rwrite(n, dict(RCONFIGS[base], **o))
