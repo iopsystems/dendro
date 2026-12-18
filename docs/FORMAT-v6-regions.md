@@ -72,6 +72,27 @@ written once, at create.
 and never changed; the default is 16 MiB. A file's regions are all one
 size.
 
+**Records larger than a region.** No record spans two regions. A record
+must fit an empty region after its header (and, in a head region, after
+its `Index`). So:
+
+- a writer that creates a file for unknown content (`Writer::create`,
+  `ArchiveMut::create`) uses the default or the caller's size;
+- a writer that knows its content first (`snapshot_into`, `serialize`,
+  conversion from v4 or v5, `copy_sources_into` into a new file) chooses
+  `region_bytes` as the larger of 16 MiB and the smallest power of two
+  that holds four times its largest record (blob or `Index`), up to 1 GiB;
+- a commit, document, segment or `Index` that does not fit is refused
+  with `Error::RecordTooLarge`, and the handle is unchanged. The `Writer`
+  splits a seal batch and a too-large segment (§R6.2). An `AddSource`
+  whose metadata would make the `Index` larger than half a region is
+  refused the same way. At about 0.72 MB of metadata per source, a 16 MiB
+  region holds an `Index` for about 11 such sources; a caller with more
+  creates the file with larger regions.
+
+Records spanning regions are left for a later 6.x bit if a caller needs a
+blob above 1 GiB less a header.
+
 ### R2.2 Regions and the region header
 
 A region starts with a region header: a record framed as §2.2, kind
@@ -185,7 +206,7 @@ An `Index` has one more section, `Regions` (code `0x8a`, high bit set),
 listing every region in use in `seq` order:
 
 ```
-u32 count, count × (u32 position, u64 seq, u8 role, u64 end)
+u32 count, count × (u32 position, u64 seq, u8 role, u64 end), u64 high_seq
 ```
 
 `end` is the offset where a head region's log ends (its successor's
@@ -202,14 +223,16 @@ the highest position the file's length holds.
 A head region starts with an `Index` (written at the region change,
 §R6.3). The writer also writes one inside the region:
 
-- every 16 MiB appended since the last (§4.3's bound on the forward read;
-  never reached when `region_bytes` is 16 MiB or less);
 - before a cleaning frees a region whose state operations no later `Index`
   covers (§R7.4);
 - before `Closed` at a clean close (§4.4).
 
-It writes none after a retention pass: no `Index` is needed to free space,
-since nothing is punched below a region.
+It writes none on §4.3's cadence and none after a retention pass. Open
+reads a head region's log from its first `Index` (§R5), so the forward
+read is bounded by the region, not by an `Index` cadence: up to 16 MiB at
+the default size, and up to `region_bytes` in general, which is a cost of
+choosing large regions. (The model behind the journal entry also wrote an
+`Index` every 16 MiB inside a region; that changes only its 64 MiB runs.)
 
 ## R5. Open
 
@@ -239,7 +262,11 @@ since nothing is punched below a region.
 5. Every `(seq, offset)` the resulting catalog names must lie in a region
    whose header holds that `seq`. A mismatch means the writer freed or
    reused a region during the open: a reader restarts at step 2; a writer,
-   which holds the lock and so sees no movement, reports `Corrupt`. Items
+   which holds the lock and so sees no movement, reports `Corrupt`. The
+   equal-vector rule below applies here too: a reader whose two
+   consecutive attempts read the same header vector and meet the same
+   mismatch reports `Corrupt`, since nothing moved (a damaged header, or
+   a plain copy of a live file). Items
    are never dropped for a mismatch: retention is by operations in the log
    (`DropSegments`, `RetireRows`), and the writer frees a region only after
    the commits that removed its items are durable (§R7.2), so a log read
@@ -251,7 +278,8 @@ since nothing is punched below a region.
 
 **Errors and the header vector.** This replaces §4.2's "Errors and the
 length" and step 6. Two consecutive attempts that read the same header
-vector and fail at the same step on the same record report that error: a
+vector and fail at the same step on the same record or item report that
+error, never `Evicted`: a
 damaged header or a damaged live record in a file whose regions did not
 change is damage, not a writer moving. The file's length is not
 evidence: a region's bytes change without it, and a region added at the
@@ -290,9 +318,17 @@ in progress from its header write until its `Index` sync returns.
    file, a fresh `nonce`, and `prev_*` describing the base. Sync.
 3. Write the `Index`, then sync. The new region is the base.
 
+4. Punch the left region from the block after its `prev_end` to its end:
+   the zeros ahead of its log (§R7.5) and any unused tail.
+
 If step 2 or 3 fails, the change is retried at the next commit at the same
 position, from step 2, with the same `prev_*`, `seq` one more again, and a
-fresh `nonce`. No commit is written until the change completes.
+fresh `nonce`. The one exception is `ENOSPC` (§R7.6): the retry may move
+to an unpunched free region, with the same `prev_*`. A header left at the
+first position then names the base as `prev_seq` without being the newest
+head; it is a free region (no catalog item names it), and `verify`
+accepts any number of such headers. No commit is written until the change
+completes.
 
 A cold region is opened the same way with `role` 1 and no `Index`; its
 header is synced before any `Blobs` record is written into it.
@@ -312,8 +348,11 @@ rewrite of unsynced bytes.
 
 A writer opening a file reads it as §R5 does, under the lock, then:
 
-1. If a change is in progress, it completes it at the same position, from
-   step 2 of §R6.3, with the in-progress header's `prev_*`.
+1. If a change is in progress, it first writes again the base region's
+   tail as step 2 does, up to `prev_end`, and syncs: the owed marker
+   written before the header may have had its pages dropped by a failed
+   header sync (§7). Then it completes the change at the same position,
+   from step 2 of §R6.3, with the in-progress header's `prev_*`.
 2. Otherwise it writes again the base region's unsynced tail, from the
    bytes it read and checked (meta and every blob CRC): every record after
    the last commit with operations that a record follows, through the end
@@ -357,12 +396,19 @@ walking the catalog's references into it.
 
 A region is free when all of these hold:
 
-- it is not the base head region, nor the region of a change in progress;
+- it is not the base head region, nor the region of a change in progress,
+  nor the open cold region (the one `Blobs` records are being written to);
 - its live-byte count is 0;
 - the commits that removed its last live items are durable;
 - for a head region, a later head region's `Index` (or a later `Index`
   of the current head) is durable, so that no state operation in it is
-  needed to rebuild the catalog.
+  needed to rebuild the catalog;
+- "durable" here is §7's full sync (`F_FULLFSYNC` on macOS), not the
+  per-commit sync: a punch is a metadata change, and on a platform whose
+  per-commit sync is a barrier it could otherwise reach the disk before
+  the commit that freed the region;
+- when an uploader is attached (§R10), it has shipped the commit that
+  freed the region and every commit before it.
 
 ### R7.3 Punching and reuse
 
@@ -387,7 +433,8 @@ of what is written in it) exceed F times the live bytes, the writer
 cleans one closed region (head or cold, not the base and not the open cold
 region): the one with the fewest live bytes, the lowest `seq` on a tie,
 and only if at most half its bytes are live. If none qualifies, it waits.
-At most one victim is cleaned per commit, after the commit's sync.
+Victims are cleaned after a commit's sync, one after another, until the
+target holds or no closed region qualifies.
 
 To clean a victim:
 
@@ -404,6 +451,11 @@ To clean a victim:
 5. When those commits are synced, the victim's live count is 0; it is
    freed by §R7.2 and punched by §R7.3.
 
+If a `Blobs` write, its sync, or the `MoveBlobs` commit fails, the cleaning
+stops: the victim keeps its live items (nothing named the copies), the
+open cold region is closed, and the next cleaning opens a new one. The
+closed cold region holds nothing the catalog names, so §R7.2 frees it.
+
 **Choice 6.** A `Writer` that is about to carry a stream's live rows for
 the third time seals the stream instead (as `maybe_seal` would at its
 `max_age`), so no row is rewritten more than twice. `ArchiveMut` has no
@@ -418,10 +470,14 @@ record and before its sync. The reason is §10.1's: a sync that allocates
 costs about twice an overwrite. A reused region was punched, so its zeros
 are written afresh. The seeded check, not the zeros, ends the log.
 
+The zeros ahead are punched when the writer leaves the region (§R6.3 step
+4), whether it left it full, after a failure or after an unclean end, and
+at a clean close (§R6.5). So only the head region holds them, up to 8 MiB.
+
 Bound on allocated bytes, whatever F: every closed region in use that the
 cleaner leaves is more than half live, so the regions in use hold at most
-2 times the live bytes, plus the head and the open cold region, plus the
-zeros ahead. F sets where below that bound the file settles (1.19 times
+2 times the live bytes, plus the head and the open cold region (the head's
+zeros ahead included), plus a header block per region in use. F sets where below that bound the file settles (1.19 times
 the live bytes at 4 hours in the model).
 
 ### R7.6 A full volume
@@ -433,7 +489,9 @@ zeros into a punched region, or reuses one. Then:
   dropped tick;
 - the writer stops punching regions it frees from then on, for the life of
   the handle, so that their reuse needs no allocation, and prefers an
-  unpunched free region at its next change;
+  unpunched free region at its next change (§R6.3). On a copy-on-write
+  filesystem (APFS, xfs with reflink) an overwrite allocates too, as §7
+  notes, so this only lowers the chance of a failure there;
 - a failed zeros write does not fail the commit; it is retried by the next
   commit that needs it;
 - the dropped-tick limit (`MAX_CONSECUTIVE_DROPPED_TICKS`) stops the writer
@@ -489,7 +547,11 @@ forward read, once the writer has written the header that excludes a
 commit, no later refresh presents it.
 
 A plain view can present a commit whose sync has not returned, as in a
-linear file (§12.1); the synced view uses §R2.5's test.
+linear file (§12.1); the synced view uses §R2.5's test. As in a linear
+file (§2.4), a commit reported failed can still become durable and reach
+a publisher: a writer killed after its failed sync and before it left the
+region leaves the commit as the base's last record, and the next writer
+open writes it again (§R6.4 step 2) and continues after it.
 
 What §12.1 does that a region file does not: the length rule, the punch
 checks, `Superseded` and `generation` following. A region file is never
@@ -506,6 +568,21 @@ header:
   header vector moved (§12.3's re-check);
 - otherwise (another `seq`, or a header that does not check): `Evicted`,
   whatever the CRC said.
+
+A view's header vector is extended as it reads: when a reference the view
+holds names a `seq` the vector does not have (a cold region or head region
+created after the view's open, met in a `MoveBlobs` or a later `Index`
+that refresh read), the refresh that read the reference reads that
+region's header and adds its `(seq, nonce)` to the vector; if the header
+does not hold that `seq`, the region was already freed or reused, and the
+refresh opens again (§R5). So every blob read compares `seq` and `nonce`.
+
+A `seq` is never issued twice by design: the next `seq` is one more than
+the larger of the highest in the header vector and the highest the newest
+`Index` records (`Regions` holds it as `u64 high_seq` after `count`). A
+header of a cold region opened after that `Index` and punched at a writer
+open can still have its `seq` issued again; the nonce is what makes that
+safe, here and in §R2.3.
 
 The header is read after the blob because the writer makes a region's new
 use visible only after the header that announces it: it frees (punches) a
@@ -545,11 +622,16 @@ The replication stream (§13) is unchanged; the publisher reads through
 Shipping a recording to object storage while it records (the 2026-12-15
 journal entry's design) becomes per region: a closed head region and a
 closed cold region are shipped once, whole; the newest head region in
-ranges that §R2.5 shows synced. Objects are keyed by region `seq`, with
+ranges that §R2.5 shows synced, each range an object of its own keyed by
+`(seq, offset range)`; a head region is never uploaded a second time
+whole, its ranges are its objects. Objects are keyed by region `seq`, with
 the position in their metadata, not by file offset. The writer may not
 free a region until the uploader has shipped the commit that frees it and
 every commit before it (the punch floor, applied to freeing), and the
-uploader deletes a region's object once that commit has shipped. Restoring
+uploader deletes a region's objects once that commit has shipped. §R7.2
+lists that floor among its conditions. A writer open with an uploader
+attached punches nothing at open (§R6.4) until the uploader has caught up
+with the log it found. Restoring
 the file is placing each object at its position.
 
 ## R11. Compatibility, and §14.6
