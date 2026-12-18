@@ -124,7 +124,8 @@ f7_zeros_shape7               NoCorrupt
 # 1 min 37 s; reg_live_nofair 28,746, 21, 3 s; reg_shape_twohop 5,445,272,
 # 133, 1 min 53 s; reg_alt_onepass_shape 2,965,817, 130, 53 s;
 # reg_alt_onepass_faults 31,309,286, 124, 11 min 16 s;
-# reg_shape_nononce, reg_shape_hdrafterindex: re-run pending.
+# reg_shape_nononce 21,871,337, 113, 56 min 30 s; reg_shape_hdrafterindex
+# 67,652,528, 118, 35 min 10 s.
 # Failing as expected (distinct, depth, time): reg_asis_hold_hdr 137,444, 19,
 # 26 s; reg_asis_open_punch 201,038, 17, 33 s; reg_probe_onepass 600,606, 42,
 # 18 s; reg_probe_nolen2 298,035, 37, 9 s; reg_probe_noidxhdr 960,508, 46,

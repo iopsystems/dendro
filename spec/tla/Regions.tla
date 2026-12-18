@@ -1041,10 +1041,10 @@ FProbe(r) ==
 (* a cold region opened, closed and punched goes 0, h, 0.  What the second *)
 (* pass relies on is narrower: a completed change's header is durable, so  *)
 (* it leaves its position only when the region is freed, which needs a    *)
-(* later completed change.  A writer that hides a completed change from     *)
-(* both passes must so change region at least four times during them       *)
-(* (reg_probe_onepass shows two during one pass).  Neither ABA case hides   *)
-(* one: an evicted header was never synced, and a cold header is no head.  *)
+(* later completed change.  In reg_probe_onepass's pattern (two changes  *)
+(* during one pass) hiding a completed change from both passes takes four  *)
+(* changes during them; not shown within the bounds.  Neither ABA case    *)
+(* hides one: an evicted header was never synced; a cold header is no head.*)
 FLen2(r) ==
     LET a == rd[r] IN
     /\ a.pc = "f_len2"

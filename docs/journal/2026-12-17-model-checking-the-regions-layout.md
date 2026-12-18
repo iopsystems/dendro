@@ -451,8 +451,8 @@ Run to the end:
 | `reg_shape_twohop` | `reg_twohop` (7 records, 4 headers, `SyncFail`, `PunchFail`) under `ShapeTwoHop` | pass | 5,445,272 | 133 | 1 min 53 s |
 | `reg_alt_onepass_shape` | as `reg_shape_twohop`, `TailSure`, one pass, no length or header re-read | pass | 2,965,817 | 130 | 53 s |
 | `reg_alt_onepass_faults` | `reg_faults_plain`, `PunchFail`, `TailSure`, the same probe | pass | 31,309,286 | 124 | 11 min 16 s |
-
-`reg_shape_nononce` and `reg_shape_hdrafterindex`: re-run pending.
+| `reg_shape_nononce` | `reg_reissue` under `ShapeNoNonce` | pass | 21,871,337 | 113 | 56 min 30 s |
+| `reg_shape_hdrafterindex` | `reg_clean`, `PunchFail`, `SyncFail`, 9 records, 4 headers, under `ShapeHdrAfterIndex` | pass | 67,652,528 | 118 | 35 min 10 s |
 
 Stopped at the 75-minute limit with no violation (depth reached, distinct
 states, queued); their "pass" in `expected.txt` is the expectation, not a
