@@ -159,7 +159,7 @@ In `src/archive/v6/catalog.rs`:
   caller-row name added to and then cut). `try_commit` must give
   `apply_commit`'s result on a copy: on `Err`, the same error and the
   catalog unchanged; on `Ok`, the copy's catalog, and after `revert`
-  the catalog before. In one sample of 2,000 commits, 393 succeeded (88 of
+  the catalog before. In one sample of 2,000 commits, 413 succeeded (93 of
   them with four or more operations) and 880 failed after at least one
   operation had applied. An independent review proposed it, after
   finding that the directed tests did not exercise most interactions
