@@ -1,0 +1,12 @@
+[package]
+name = "commit-catalog-clone-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Not a workspace member: run from this directory with
+# `cargo run --release --bin commit_cost -- <args>`.
+[workspace]
+
+[dependencies]
+dendro = { path = "../../../.." }
