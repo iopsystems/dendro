@@ -25,6 +25,8 @@ use super::v6::log::{self, Opened};
 use super::v6::ops::{decode_commit, CommitMeta, Op};
 use super::v6::record::{read_framed, Framed, HeaderMeta, Kind, MAGIC, TAIL_LEN};
 use super::v6::sys::{self, Handle, OpenHow};
+use super::v6::region::open::Regions as RegionsOpened;
+use super::v6::region::{self, Mapped, Space};
 use super::v6::writer::LogWriter;
 use super::{SegmentMeta, WalRow};
 use crate::error::{Error, Result};
@@ -259,6 +261,9 @@ struct View {
     /// (FORMAT-v6.md §10.1), so while the length is still this, no record
     /// after the view has been punched (§12.1).
     opened_len: u64,
+    /// In a region file, the regions the view's offsets resolve through
+    /// and the base region it was read from (FORMAT-v6-regions §R8.1).
+    regions: Option<RegionsOpened>,
 }
 
 impl View {
@@ -275,6 +280,7 @@ impl View {
             last_kind: o.last_kind,
             last_tail: o.last_tail,
             opened_len: o.len,
+            regions: o.regions,
         }
     }
 }
@@ -507,6 +513,13 @@ fn read_tail<R: ReadAt + ?Sized>(r: &R, end: u64) -> std::io::Result<[u8; 12]> {
 }
 
 fn read_failed(what: &str, e: std::io::Error) -> Error {
+    // A region read whose region no longer holds the view's `seq` and
+    // `nonce`: the item is gone (FORMAT-v6-regions §R8.3).
+    if region::is_gone(&e) {
+        return Error::Evicted {
+            what: what.to_string(),
+        };
+    }
     Error::Message(format!("failed to read {what}: {e}"))
 }
 
@@ -514,6 +527,57 @@ fn corrupt(what: &str, detail: impl Into<String>) -> Error {
     Error::Corrupt {
         what: what.to_string(),
         detail: detail.into(),
+    }
+}
+
+/// What [`State::bytes`] reads through.
+enum Bytes<'a> {
+    Plain(&'a dyn ReadAt),
+    Regions(Mapped<'a, Io>),
+}
+
+impl ReadAt for Bytes<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        match self {
+            Bytes::Plain(r) => r.len_now(),
+            Bytes::Regions(m) => m.len_now(),
+        }
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        match self {
+            Bytes::Plain(r) => r.read_exact_at(buf, offset),
+            Bytes::Regions(m) => m.read_exact_at(buf, offset),
+        }
+    }
+    fn read_vec_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        match self {
+            Bytes::Plain(r) => r.read_vec_at(offset, len),
+            Bytes::Regions(m) => m.read_vec_at(offset, len),
+        }
+    }
+    fn data_from(&self, offset: u64) -> std::io::Result<u64> {
+        match self {
+            Bytes::Plain(r) => r.data_from(offset),
+            Bytes::Regions(m) => m.data_from(offset),
+        }
+    }
+    fn block_size(&self) -> u64 {
+        match self {
+            Bytes::Plain(r) => r.block_size(),
+            Bytes::Regions(m) => m.block_size(),
+        }
+    }
+    fn space(&self) -> Option<&std::sync::Arc<Space>> {
+        match self {
+            Bytes::Plain(r) => r.space(),
+            Bytes::Regions(m) => m.space(),
+        }
+    }
+    fn crc_seed(&self, offset: u64) -> Option<u32> {
+        match self {
+            Bytes::Plain(r) => r.crc_seed(offset),
+            Bytes::Regions(m) => m.crc_seed(offset),
+        }
     }
 }
 
@@ -540,7 +604,26 @@ impl State {
         }
     }
 
-    fn bytes(&self) -> &dyn ReadAt {
+    /// The source a catalog's offsets are read from: the file, or in a
+    /// region file the log addresses of the view's regions, each read
+    /// followed by a check of its region's header (FORMAT-v6-regions
+    /// §R8.3).
+    fn bytes(&self) -> Bytes<'_> {
+        match self {
+            State::Reader { io, view } => match &view.regions {
+                Some(r) => Bytes::Regions(Mapped {
+                    inner: io,
+                    space: &r.space,
+                    check_headers: true,
+                }),
+                None => Bytes::Plain(io),
+            },
+            State::Writer(w) => Bytes::Plain(w.media()),
+        }
+    }
+
+    /// The file itself, read by file offset.
+    fn raw(&self) -> &dyn ReadAt {
         match self {
             State::Reader { io, .. } => io,
             State::Writer(w) => w.media(),
@@ -1339,7 +1422,7 @@ impl Archive {
     /// truncated away).
     fn read_blob(&self, r: Ref) -> Result<std::result::Result<Vec<u8>, Mismatch>> {
         let state = self.state.borrow();
-        match read_ref(state.bytes(), r) {
+        match read_ref(&state.bytes(), r) {
             Ok(v) => Ok(v),
             Err(e) => Err(read_failed(&self.what, e)),
         }
@@ -1673,7 +1756,7 @@ impl Archive {
         self.refresh()?;
         let state = self.state.borrow();
         state
-            .bytes()
+            .raw()
             .len_now()
             .map_err(|e| read_failed(&self.what, e))
     }
@@ -1944,7 +2027,7 @@ impl Archive {
         let state = self.state.borrow();
         caller_refs(
             state.catalog(),
-            state.bytes(),
+            &state.bytes(),
             state.last_record(),
             &self.what,
             id,
@@ -1981,7 +2064,7 @@ impl Archive {
             let id = source_id_u32(source_id)?;
             caller_refs(
                 &fresh.catalog,
-                state.bytes(),
+                &state.bytes(),
                 Some(fresh.last_record()),
                 &self.what,
                 id,

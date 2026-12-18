@@ -1019,7 +1019,7 @@ impl<'a> Transaction<'a> {
             .and_then(|s| s.live.get(&ts))
             .map(|r| r.row)
             .ok_or_else(|| corrupt(&db.what, format!("live row {ts} of stream {stid} is gone")))?;
-        match read_ref(state.bytes(), r) {
+        match read_ref(&state.bytes(), r) {
             Ok(Ok(b)) => Ok(b),
             Ok(Err(_)) => Err(corrupt(
                 &db.what,
@@ -1675,7 +1675,7 @@ impl<'a> Transaction<'a> {
                 continue;
             }
             let state = db.state.borrow();
-            for (ts, _) in run_rows(state.bytes(), state.last_record(), &db.what, run)? {
+            for (ts, _) in run_rows(&state.bytes(), state.last_record(), &db.what, run)? {
                 if run.reads(ts) {
                     held.push(ts);
                 }

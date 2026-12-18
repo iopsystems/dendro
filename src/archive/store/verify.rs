@@ -263,8 +263,9 @@ fn verify_view(db: &Archive, depth: Depth) -> Result<Report> {
     // can append after the refresh above (or after a `read_snapshot`'s), and
     // an open of the whole file would then build a newer catalog than the
     // one the handle holds.
+    let mapped = state.bytes();
     let capped = Capped {
-        inner: state.bytes(),
+        inner: &mapped,
         end: state.end(),
     };
     let bytes: &dyn ReadAt = &capped;
