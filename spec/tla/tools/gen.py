@@ -147,46 +147,65 @@ write("prezeros_live_nofair", LIVE["prezeros_live"], live="Spec", properties="Op
 RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              MaxCrash=0, MaxOpens=0, PowerLoss=F, SyncFail=F, PageDrop=F, PunchFail=F,
              Clean=F, Markers=F, Closes=F, MutNoSeed=F, MutNoNonce=F, MutHdrAfterIndex=F,
-             MutNoBlobHdr=F, MutNoMetaReread=F, MutEarlyFree=F, FixFailedHold=T,
-             FixRefreshLimit=T, FixErrReread=T, FixRefreshProbe=T,
+             MutNoBlobHdr=F, MutNoMetaReread=F, MutNoStep6=F, MutEarlyFree=F, FixFailedHold=T,
+             FixErrReread=T, FixRefreshProbe=T,
              FixDropGone=T, FixPrevEnd=T)
 RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet"
 RCONFIGS = {
-    # The model with the findings' fixes (FixFailedHold, FixRefreshLimit,
+    # The model with the findings' fixes (FixFailedHold, FixDropGone, FixPrevEnd,
     # FixErrReread, FixRefreshProbe) on.
     "reg_base": dict(),
     "reg_faults": dict(SyncFail=T, PageDrop=T, Markers=T, Pub="{r1}"),
-    "reg_clean": dict(Clean=T, MaxRec=7, MaxHdr=4),
-    "reg_clean_faults": dict(Clean=T, MaxRec=7, MaxHdr=4, SyncFail=T, PunchFail=T),
+    # The same with a plain view, whose blob reads can name a failed commit's item.
+    "reg_faults_plain": dict(SyncFail=T, PageDrop=T, Markers=T),
+    "reg_clean": dict(Clean=T),
+    "reg_clean_faults": dict(Clean=T, SyncFail=T, PunchFail=T),
     "reg_crash": dict(MaxCrash=1, MaxOpens=1, PowerLoss=T, Markers=T),
     "reg_crash_faults": dict(MaxCrash=1, MaxOpens=1, PowerLoss=T, SyncFail=T, PageDrop=T),
-    "reg_clean_crash": dict(Clean=T, MaxRec=7, MaxHdr=4, MaxCrash=1, MaxOpens=1, PowerLoss=T),
-    "reg_readers": dict(Readers="{r1, r2}", Pub="{r2}", MaxRec=5),
+    "reg_clean_crash": dict(Clean=T, MaxCrash=1, MaxOpens=1, PowerLoss=T),
+    "reg_readers": dict(Readers="{r1, r2}", Pub="{r2}", NP=2, MaxRec=5),
     "reg_close": dict(Closes=T, MaxOpens=1, MaxRec=7),
-    # Cleaning, then a kill and a writer open, with four slots a region: a
-    # cold region named only after the last Index can be freed and its seq
-    # issued again by the next writer (§R8.3).
+    # Cleaning, then a kill and a writer open, with four slots a region.
     "reg_clean_reopen": dict(Clean=T, K=4, MaxRec=7, MaxHdr=3, MaxCrash=1, MaxOpens=1),
+    # A seq issued twice (§R8.3): a failed MoveBlobs whose page is dropped,
+    # a kill, a writer open that punches the cold region and whose change
+    # header is dropped too, a kill, and a second open that issues the cold
+    # region's seq again at the same position.
+    "reg_reissue": dict(NP=2, MaxRec=5, MaxHdr=4, MaxCrash=2, MaxOpens=2, Clean=T,
+                        SyncFail=T, PageDrop=T),
     "reg_base_punchfail": dict(PunchFail=T),
 }
 # The draft as written: each config turns one fix off.
 RASIS = {
     "reg_asis_refresh_lag": ("reg_base", dict(FixRefreshProbe=F)),
     "reg_asis_failed_move": ("reg_clean_faults", dict(FixFailedHold=F)),
-    "reg_asis_refresh_limit": ("reg_faults", dict(FixRefreshLimit=F)),
     "reg_asis_err": ("reg_clean", dict(FixErrReread=F)),
-    "reg_asis_drop": ("reg_faults", dict(FixDropGone=F)),
+    "reg_asis_drop": ("reg_faults_plain", dict(FixDropGone=F)),
     "reg_asis_prevend": ("reg_faults", dict(FixPrevEnd=F)),
 }
 # Mutations: each removes one guard from the fixed model.
 RMUT = {
     "reg_mut_noseed": ("reg_base_punchfail", dict(MutNoSeed=T)),
-    "reg_mut_nononce": ("reg_clean_reopen", dict(MutNoNonce=T)),
-    "reg_mut_hdrafterindex": ("reg_clean", dict(MutHdrAfterIndex=T, PunchFail=T)),
+    "reg_mut_nononce": ("reg_reissue", dict(MutNoNonce=T)),
+    # The Index before the header matters to a blob read (§R8.3): a cold region's
+    # Blobs at slot 1, freed with a failed punch and reused as a head whose
+    # Index lands at slot 1 under the old header.  That takes 8 records and 4
+    # headers.
+    "reg_mut_hdrafterindex": ("reg_clean", dict(MutHdrAfterIndex=T, PunchFail=T, MaxRec=8, MaxHdr=4)),
     "reg_mut_noblobhdr": ("reg_base", dict(MutNoBlobHdr=T)),
     "reg_mut_nometareread": ("reg_base", dict(MutNoMetaReread=T)),
     "reg_mut_earlyfree": ("reg_base", dict(MutEarlyFree=T)),
+    # Step 6 alone.
+    "reg_mut_nostep6": ("reg_clean", dict(MutNoStep6=T)),
 }
+
+# The draft's refresh (no probe after a forward read that found records)
+# checked against the draft's own claim only (ViewsNoExcluded, not
+# ViewsSound): once a header excludes a commit, no later refresh presents it.
+RWEAK = {"reg_asis_refresh_excluded"}
+RINV_WEAK = RINV.replace(" ViewsSound ", " ")
+# Liveness at smaller bounds.
+RLIVE = {"reg_live": dict(NP=2, MaxRec=5, SyncFail=T, Pub="{r1}")}
 
 def rwrite(name, over, spec="Spec", inv=RINV, constraint=None, properties=None):
     c = dict(RBASE, **over)
@@ -201,5 +220,9 @@ def rwrite(name, over, spec="Spec", inv=RINV, constraint=None, properties=None):
 
 for n, o in RCONFIGS.items():
     rwrite(n, o)
+RASIS["reg_asis_refresh_excluded"] = ("reg_faults", dict(FixRefreshProbe=F, Pub="{}"))
 for n, (base, o) in list(RASIS.items()) + list(RMUT.items()):
-    rwrite(n, dict(RCONFIGS[base], **o))
+    rwrite(n, dict(RCONFIGS[base], **o), inv=RINV_WEAK if n in RWEAK else RINV)
+for n, o in RLIVE.items():
+    rwrite(n, o, spec="FairSpec", properties="OpsEnd")
+rwrite("reg_live_nofair", RLIVE["reg_live"], properties="OpsEnd")

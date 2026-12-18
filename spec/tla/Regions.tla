@@ -50,12 +50,12 @@ CONSTANTS
     MutNoNonce,       \* mutation: meta_crc is seeded with seq only
     MutHdrAfterIndex, \* mutation: a region change writes the Index before the header
     MutNoBlobHdr,     \* mutation: a blob read does not read the header after the blob
-    MutNoMetaReread,  \* mutation: open skips step 6 (headers read again after the metas)
+    MutNoMetaReread,  \* mutation: open reads no header again after the metas (step 4's
+                      \* header of a meta that does not check, and step 6)
+    MutNoStep6,       \* mutation: open skips step 6 only
     MutEarlyFree,     \* mutation: a region is freed before the commit that frees it is durable
     FixFailedHold,    \* a region a failed commit names is not freed until the writer has
                       \* left the head region past that commit
-    FixRefreshLimit,  \* a view opened on a change in progress reads no further than
-                      \* prev_end
     FixErrReread,     \* an error in open steps 3 to 5 reads the headers again first and
                       \* restarts if they changed
     FixRefreshProbe,  \* a refresh reads every header after every forward read, not only
@@ -319,7 +319,7 @@ NoA == [pc |-> "idle", op |-> "-", x |-> 0, L |-> 0, i |-> 0,
         n |-> 0, base |-> 0, bh |-> 0, lim |-> 0, k |-> 0, ids |-> <<>>, ip |-> -1,
         todo |-> {}, restarts |-> 0, pvec |-> <<0, [p \in Pos |-> 0]>>, perr |-> NoErr,
         err |-> NoErr, crc |-> FALSE, ex |-> {}, pass2 |-> FALSE]
-NoView == [ok |-> FALSE, base |-> 0, bh |-> 0, k |-> 0, lim |-> 0, lastId |-> 0,
+NoView == [ok |-> FALSE, base |-> 0, bh |-> 0, k |-> 0, lastId |-> 0,
            cat |-> {}, vec |-> [p \in Pos |-> 0]]
 
 Init ==
@@ -788,7 +788,7 @@ OpenDone(r, a) ==
         last == ids[Len(ids)]
         cat == CatOf(ids) IN
     /\ view' = Upd(view, r, [ok |-> TRUE, base |-> a.base, bh |-> a.bh, k |-> rec[last].k + 1,
-                             lim |-> a.lim, lastId |-> last, cat |-> cat, vec |-> a.vec])
+                             lastId |-> last, cat |-> cat, vec |-> a.vec])
     /\ rres' = Upd(rres, r, "ok")
     /\ rbad' = Upd(rbad, r, CheckView(r, cat, ids))
     /\ rd' = Upd(rd, r, Idle(a))
@@ -890,7 +890,7 @@ OMeta(r) ==
     LET a == rd[r] IN
     /\ a.pc = "o_meta"
     /\ IF a.todo = {}
-       THEN IF MutNoMetaReread THEN OpenDone(r, a)
+       THEN IF MutNoMetaReread \/ MutNoStep6 THEN OpenDone(r, a)
             ELSE Goto(r, [a EXCEPT !.pc = "o_s6len"])
        ELSE LET e == CHOOSE e \in a.todo : TRUE
                 p == e[3] IN
@@ -898,6 +898,7 @@ OMeta(r) ==
             THEN Err(r, a, <<"mismatch", e[1]>>)
             ELSE IF HRole(a.vec[p]) = "C" \/ RecOK(cells, p, e[4], a.vec[p])
             THEN Goto(r, [a EXCEPT !.todo = a.todo \ {e}])
+            ELSE IF MutNoMetaReread THEN Finish(r, "corrupt")
             ELSE IF cells[p][0] # a.vec[p] THEN Restart(r, a, NoErr)
             ELSE IF FixDropGone /\ ~Follows(p, e[4], a.vec[p]) THEN Restart(r, a, NoErr)
             ELSE Err(r, a, <<"meta", e[1]>>)
@@ -940,13 +941,11 @@ NewIds(r, a) ==
     THEN SubSeq(all, 1, Len(all) - 1) ELSE all
 
 (* Step 2: forward from the view's last record, whose slot must still hold *)
-(* it (§12.1's tail comparison).  FixRefreshLimit stops at the view's      *)
-(* limit (prev_end for a view opened on a change in progress).             *)
+(* it (§12.1's tail comparison).                                           *)
 FFwd(r) ==
     LET a == rd[r]
         v == view[r]
-        lim == IF FixRefreshLimit THEN v.lim ELSE K
-        s == Fwd(cells, v.base, v.bh, a.k, lim, a.ids[Len(a.ids)]) IN
+        s == Fwd(cells, v.base, v.bh, a.k, K, a.ids[Len(a.ids)]) IN
     /\ a.pc = "f_fwd"
     /\ IF cells[v.base][rec[v.lastId].k] # v.lastId
        THEN Goto(r, Reopen0(a))
@@ -1022,7 +1021,11 @@ FLen2(r) ==
 (* a prev_end before the end of the view and what step 2 found reopens;   *)
 (* so does a later head whose Index checks (FixRefreshProbe: or whose     *)
 (* header, read again after its Index, changed), and so does the view's  *)
-(* own region's header changed in the probe.  Otherwise present.           *)
+(* own region's header changed in the probe.  FixDropGone: so does the    *)
+(* view's last record, or one step 2 found, that its slot no longer holds  *)
+(* after the probe (a failed commit's dropped page evicted; the header    *)
+(* that excluded it may have been evicted before the probe read it).      *)
+(* Otherwise present.                                                      *)
 FEval(r) ==
     LET a == rd[r]
         v == view[r]
@@ -1033,9 +1036,10 @@ FEval(r) ==
         left == \E p \in later : hi[a.vec2[p]].ps = vs /\ endk > hi[a.vec2[p]].pe
         moved == \E p \in later : \/ IndexOK(cells, p, a.vec2[p])
                                    \/ (FixRefreshProbe /\ cells[p][0] # a.vec2[p])
-        own == FixRefreshProbe /\ v.base < a.L2 /\ a.vec2[v.base] # v.bh IN
+        own == FixRefreshProbe /\ v.base < a.L2 /\ a.vec2[v.base] # v.bh
+        gone == FixDropGone /\ \E i \in 1..Len(a.ids) : cells[v.base][rec[a.ids[i]].k] # a.ids[i] IN
     /\ a.pc = "f_eval"
-    /\ IF left \/ moved \/ own
+    /\ IF left \/ moved \/ own \/ gone
        THEN Goto(r, Reopen0(a))
        ELSE Goto(r, [a EXCEPT !.pc = "f_pres"])
     /\ RUnch

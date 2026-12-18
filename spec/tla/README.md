@@ -8,7 +8,9 @@ keeps zeros after the log
 (`punch_held`, `written_after`, tail cleanup at close and open, and the
 full-volume fallback at close); `"pre-zeros"` is the design before it, at
 ef65025, which is now superseded code. `Rebase.tla` models the rebase
-(§10.6) and its incremental form.
+(§10.6) and its incremental form. `Regions.tla` models the draft regions
+layout of `docs/FORMAT-v6-regions.md` (see "What `Regions.tla` models"
+below).
 
 The model's findings and the run results are in
 `docs/journal/2026-12-09-model-checking-the-v6-protocol.md`.
@@ -36,16 +38,17 @@ Java 11 or later runs it (checked with OpenJDK 26). From this directory:
 
 `run.sh` runs `java -XX:+UseParallelGC -Xmx24g -cp
 ~/.cache/tla/tla2tools.jar tlc2.TLC -noGenerateSpecTE -workers auto -config
-<cfg> -metadir out/<cfg>.states V6.tla` (or `Rebase.tla` for `rebase*`).
+<cfg> -metadir out/<cfg>.states V6.tla` (or `Rebase.tla` for `rebase*`,
+`Regions.tla` for `reg_*`).
 `-noGenerateSpecTE` stops TLC writing a trace spec module next to the spec
 for each counterexample, and `-metadir` keeps TLC's state files under
 `out/`, which `run.sh` removes after the run. `TLA2TOOLS` sets the jar's
 path and `TLC_HEAP` the heap. TLC's output goes to `out/<cfg>.log`, and a
 one-line summary per state of any counterexample to `out/<cfg>.trace`
-(`tools/trace.py`, for the V6 configs only). `run.sh` prints the result: the violated invariant or
+(`tools/trace.py` for the V6 configs, `tools/rtrace.py` for `reg_*`). `run.sh` prints the result: the violated invariant or
 temporal property, `pass` when TLC finished with no error, or `error` for
 any other TLC error (a false assumption, a parse error) or a run that did
-not finish. `tools/gen.py` writes the V6 configs; edit it, not their
+not finish. `tools/gen.py` writes the V6 and `reg_*` configs; edit it, not their
 `.cfg` files. The `rebase*` configs are written by hand. Run times and
 state counts are in the journal entry.
 
@@ -329,3 +332,137 @@ commit; zeros: a non-zero cell follows it) and the capped open.
   commit can also be durable; the model does not offer it.
 - Bounds: the file holds at most N cells, at most MaxId records are
   written, and so on (the configs).
+
+## What `Regions.tla` models
+
+`Regions.tla` models the regions layout of `docs/FORMAT-v6-regions.md`
+(the draft; "§R" sections are its): the file is divided into fixed
+regions, each a header and record slots, and the writer moves the head
+from region to region, reuses and punches free regions, and cleans by
+moving items. Its findings and run results are in
+`docs/journal/2026-12-17-model-checking-the-regions-layout.md`.
+
+### The file
+
+A region is a header slot (slot 0) and `K` record slots. The header slot
+holds 0 (zeros, torn bytes, anything that does not check) or a header id
+`h`; `hi[h]` is what that header says (`seq`, role, `prev_seq`,
+`prev_end`, `first_number`). A header id is fresh at every header write,
+so it stands for `(seq, nonce)`. A record slot holds 0 or a record id;
+`rec[id]` is the record, including the header id it was written under,
+its seed (§R2.3). The seeded check is "a record checks only under the
+header it was written under" (`Checks`); `MutNoSeed` drops the seed and
+`MutNoNonce` seeds with `seq` only.
+
+Items are blobs or rows, one per commit that adds one, located by
+`<<seq, position, slot>>`. A catalog is a set of `<<item, seq, position,
+slot>>`. Commits with operations: `C` adds an item, `K` drops one
+(retention), `R` restates one in the head (`CarryRows`), `V` names a copy
+that a `Blobs` record (`B`) in a cold region holds (`MoveBlobs`).
+
+`cells` is what a read sees, `dcells` what survives a power loss. A sync
+copies the writer's dirty slots to `dcells`. With `PageDrop` a failed
+sync may drop dirty pages: they stay visible in `cells` but no later sync
+writes them (`dropped`), and eviction (`Evict`) reverts the cells to
+`dcells`. A punch is durable at once and is never dropped. A power loss
+keeps any subset of the unsynced record slots and tears (zeros) any
+subset of unsynced headers.
+
+### The writer
+
+One writer, each step its own action so readers interleave: write a
+record (commit, marker, `Blobs`), sync it (success or `EIO`), grow the
+file by a region, start a region change at the lowest free position, write
+and sync its header, write and sync the first `Index`, punch the old
+base's tail after `prev_end` (§R6.3), open a cold region and copy blobs
+into it, free a region (punch; may fail with `PunchFail`), close
+(`Index`, `Closed`), be killed, lose power, and reopen (§R6.4, with the
+free set rebuilt from the catalog). The ghost `g` keeps what the writer's
+invariants need: the acknowledged expectation of the catalog, the items a
+failed or in-flight commit makes uncertain, and flags for a refused open,
+a lost acknowledged effect and an unsafe punch.
+
+### The readers
+
+A reader's operation is an open (§R5), a refresh (§R8.2) or a blob read
+(§R8.3), each step one action. An open reads the length and each header
+(step 2), picks the head with the highest `seq` and finds its `Index`
+(step 3, the search reading in one step), reads the log forward a record
+at a time (step 4), checks each item's region against the header vector
+(steps 4 and 5) and reads the length and headers again (step 6). A
+refresh reads its head's header, reads forward, probes every header,
+reads the length again, and presents what it found or reopens. A blob
+read reads the slot, then the region's header again. `Pub` readers keep
+the synced view (§R2.5).
+
+The model checks a view against an oracle: the open that a frozen copy of
+the file at that instant would give. `rseen` holds the logs the file had
+during each reader's operation, and a view must be one of them (for a
+synced view, a prefix of one whose commits were all synced).
+
+### Invariants
+
+| name | statement |
+|---|---|
+| `NoCorrupt` | no reader operation returns `Corrupt` (the model has no damage) |
+| `ViewsSound` | every view an open or refresh takes is a log the file had at some instant of the operation; a synced view's last commit was covered by a sync that returned |
+| `ViewsNoExcluded` | the draft's claim for refresh (§R8.2, Choice 5): no operation presents a commit after a durable, visible header has excluded it |
+| `WriterReopens` | a writer's open never refuses the file |
+| `Durable` | after a reopen, the catalog holds every item an acknowledged commit added and did not drop, and none an acknowledged commit dropped (items a failed or in-flight commit touched are exempt) |
+| `PunchSafe` | no region a durable catalog names is punched or reused |
+| `QuietOpen` | an open or refresh during which the file did not change returns a view |
+| `BlobSound` | a blob read returns the item's bytes or `Evicted`, across region reuse |
+| `BlobQuiet` | a blob read of a non-synced view returns `Evicted` only when the item's region header changed since the view's header vector was read |
+| `OpsEnd` | under `FairSpec` (`reg_live`): every reader operation ends |
+
+### Fixes and mutations
+
+Five switches turn on fixes to the draft, each from a finding in the
+journal entry; every `reg_*` config but `reg_asis_*` has all of them on:
+`FixFailedHold`, `FixErrReread`, `FixRefreshProbe`, `FixPrevEnd`,
+`FixDropGone`. Each `reg_asis_*` config turns one off and fails. Each
+`reg_mut_*` config removes one guard from the fixed model: `MutNoSeed`,
+`MutNoNonce`, `MutHdrAfterIndex` (the change writes its `Index` before
+its header is synced), `MutNoBlobHdr`, `MutNoMetaReread` (open reads no
+header after the metas), `MutNoStep6` (open skips step 6 only),
+`MutEarlyFree` (a region is freed before the commit that frees it is
+durable). Their traces are in `traces/regions-*.txt`, written by
+`tools/rtrace.py`.
+
+### Region configs
+
+`tools/gen.py` writes them from a base: `NP = 3` positions, `K = 3` record
+slots a region, `MaxRec = 6` record writes, `MaxHdr = 3` header writes,
+one reader, `MaxOps = 1`, no faults, no crashes. `expected.txt` gives
+each result and the run's bounds and size.
+
+### What is abstracted away
+
+- Bytes, CRCs, offsets and alignment: a record is one slot and a CRC is
+  the record's id; a region holds `K` records. Only headers tear; a record
+  slot after a power loss holds the whole record or what was there before.
+- One stream of items; no segments, sources or documents. An `Index` or
+  commit carries its catalog whole (`cat`); the `Regions` section is not
+  modelled apart from `high_seq`.
+- The open's search for a head's `Index` reads in one step; forward reads
+  take one record a step.
+- A punch is durable as soon as it returns and frees the whole region or
+  (with `PunchFail`) nothing.
+- `ENOSPC` is not modelled (the last crash-table row), nor the size
+  policy of Choice 6 (when to change region or clean): the writer may
+  change region or clean whenever it is idle.
+- Torn writes inside a record, and record-shaped bytes inside a blob.
+- Crash-table rows (§R12) covered: a commit's write or sync in progress
+  (`reg_crash`, `reg_crash_faults`); a lost marker (`Markers` in
+  `reg_crash`, `reg_faults`); growth before the header (`reg_crash`);
+  a torn change header (`reg_crash`); header synced, `Index` not
+  (`reg_crash`, `reg_clean_crash`); a retried change's header torn after a
+  failed `Index` sync (`reg_crash_faults`; the nonce, `reg_mut_nononce`);
+  a punch in progress, as a failed punch (`reg_clean_faults`,
+  `reg_base_punchfail`; a partial punch is not modelled); `Blobs` synced,
+  `MoveBlobs` not durable, and `MoveBlobs` durable, victim not punched
+  (`reg_clean_crash`, `reg_clean_reopen`); a failed sync, then a power
+  loss (`reg_crash_faults`); a failed sync, then a region change
+  (`reg_faults`); killed after a failed sync with dropped pages
+  (`reg_crash_faults`). Not covered: `ENOSPC`, and a punch that frees part
+  of a region.
