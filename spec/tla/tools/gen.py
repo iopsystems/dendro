@@ -163,6 +163,11 @@ RCONFIGS = {
     "reg_clean_crash": dict(Clean=T, MaxRec=7, MaxHdr=4, MaxCrash=1, MaxOpens=1, PowerLoss=T),
     "reg_readers": dict(Readers="{r1, r2}", Pub="{r2}", MaxRec=5),
     "reg_close": dict(Closes=T, MaxOpens=1, MaxRec=7),
+    # Cleaning, then a kill and a writer open, with four slots a region: a
+    # cold region named only after the last Index can be freed and its seq
+    # issued again by the next writer (§R8.3).
+    "reg_clean_reopen": dict(Clean=T, K=4, MaxRec=7, MaxHdr=3, MaxCrash=1, MaxOpens=1),
+    "reg_base_punchfail": dict(PunchFail=T),
 }
 # The draft as written: each config turns one fix off.
 RASIS = {
@@ -175,8 +180,8 @@ RASIS = {
 }
 # Mutations: each removes one guard from the fixed model.
 RMUT = {
-    "reg_mut_noseed": ("reg_crash_faults", dict(MutNoSeed=T, MaxCrash=2, MaxOpens=2)),
-    "reg_mut_nononce": ("reg_crash_faults", dict(MutNoNonce=T, MaxCrash=2, MaxOpens=2)),
+    "reg_mut_noseed": ("reg_base_punchfail", dict(MutNoSeed=T)),
+    "reg_mut_nononce": ("reg_clean_reopen", dict(MutNoNonce=T)),
     "reg_mut_hdrafterindex": ("reg_clean", dict(MutHdrAfterIndex=T, PunchFail=T)),
     "reg_mut_noblobhdr": ("reg_base", dict(MutNoBlobHdr=T)),
     "reg_mut_nometareread": ("reg_base", dict(MutNoMetaReread=T)),

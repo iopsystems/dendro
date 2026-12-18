@@ -318,7 +318,7 @@ NoA == [pc |-> "idle", op |-> "-", x |-> 0, L |-> 0, i |-> 0,
         vec |-> [p \in Pos |-> 0], vec2 |-> [p \in Pos |-> 0], L2 |-> 0,
         n |-> 0, base |-> 0, bh |-> 0, lim |-> 0, k |-> 0, ids |-> <<>>, ip |-> -1,
         todo |-> {}, restarts |-> 0, pvec |-> <<0, [p \in Pos |-> 0]>>, perr |-> NoErr,
-        err |-> NoErr, crc |-> FALSE, ex |-> {}]
+        err |-> NoErr, crc |-> FALSE, ex |-> {}, pass2 |-> FALSE]
 NoView == [ok |-> FALSE, base |-> 0, bh |-> 0, k |-> 0, lim |-> 0, lastId |-> 0,
            cat |-> {}, vec |-> [p \in Pos |-> 0]]
 
@@ -448,7 +448,10 @@ StartChange ==
                   fn |-> w.gnum + 1] IN
        /\ hi' = [hi EXCEPT ![h] = hd]
        /\ nextH' = h + 1
-       /\ g' = [g EXCEPT !.punchBad = g.punchBad \/ NamedDurably(p)]
+       \* A retry at the change's position may overwrite a header whose failed
+       \* Index a later sync made durable: that region holds only that Index,
+       \* whose catalog the retry's Index restates, so it is not counted.
+       /\ g' = [g EXCEPT !.punchBad = g.punchBad \/ (p # w.n /\ NamedDurably(p))]
        /\ IF MutHdrAfterIndex
           THEN /\ nextR <= MaxRec
                /\ rec' = [rec EXCEPT ![nextR] = [h |-> h, seq |-> hd.seq, p |-> p, k |-> 1,
@@ -482,6 +485,7 @@ Switch ==
     /\ cells' = [cells EXCEPT ![old] = [s \in Slots |-> IF s >= pe THEN 0 ELSE cells[old][s]]]
     /\ dcells' = [SyncedCells EXCEPT ![old] = [s \in Slots |->
                                                 IF s >= pe THEN 0 ELSE SyncedCells[old][s]]]
+    /\ g' = [g EXCEPT !.unsure = {}]
     /\ w' = [w EXCEPT !.pc = "idle", !.p = w.n, !.h = w.nh, !.k = 2, !.good = 2,
                       !.num = hi[w.nh].fn, !.gnum = hi[w.nh].fn, !.ab = FALSE, !.n = -1, !.nh = 0, !.mark = FALSE,
                       !.held = {}]
@@ -493,8 +497,8 @@ HSyncOK ==
        THEN Switch
        ELSE /\ w' = [w EXCEPT !.pc = "idx", !.held = {}]
             /\ dcells' = SyncedCells
-            /\ UNCHANGED cells
-    /\ UNCHANGED <<nreg, rec, nextR, hi, nextH, g>>
+            /\ UNCHANGED <<cells, g>>
+    /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
     /\ UnchRd
     /\ Observe
 
@@ -522,7 +526,7 @@ ISyncOK ==
     /\ w.pc = "isync"
     /\ SyncRest
     /\ Switch
-    /\ UNCHANGED <<nreg, rec, nextR, hi, nextH, g>>
+    /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
     /\ UnchRd
     /\ Observe
 
@@ -620,11 +624,14 @@ CloseSync ==
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, g, rseen, rchg, rmv>>
     /\ UnchRd
 
+(* The items of a commit whose sync had not returned: it may survive or not. *)
+InFlight == IF w.pc = "sync" THEN Touch(w.cur) ELSE {}
+
 (* A kill of the writer: the page cache keeps every write. *)
 Kill ==
     /\ Live /\ g.crashes < MaxCrash
     /\ w' = [w EXCEPT !.pc = "down"]
-    /\ g' = [g EXCEPT !.crashes = g.crashes + 1]
+    /\ g' = [g EXCEPT !.crashes = g.crashes + 1, !.unsure = g.unsure \cup InFlight]
     /\ UNCHANGED <<fileVars, tabVars, rVars>>
 
 (* A power loss: each slot written since the last sync keeps its new value *)
@@ -641,7 +648,7 @@ Power ==
          IN /\ cells' = c2 /\ dcells' = c2 /\ nreg' = nl /\ dnreg' = nl
     /\ dropped' = {}
     /\ w' = [w EXCEPT !.pc = "down"]
-    /\ g' = [g EXCEPT !.crashes = g.crashes + 1]
+    /\ g' = [g EXCEPT !.crashes = g.crashes + 1, !.unsure = g.unsure \cup InFlight]
     /\ rd' = [r \in Readers |-> NoA]
     /\ view' = [r \in Readers |-> NoView]
     /\ rseen' = [r \in Readers |-> {}]
@@ -657,6 +664,15 @@ Evict(d) ==
     /\ UNCHANGED <<dcells, nreg, dnreg, tabVars, w, g>>
     /\ UnchRd
     /\ Observe
+
+(* What a writer open that found a change in progress cannot settle: the  *)
+(* records after prev_end in the base, which a power loss before the      *)
+(* change's header is durable can bring back (a failed commit becoming    *)
+(* durable, §R8.2).                                                        *)
+Pending(s) ==
+    IF s.ip = -1 THEN {}
+    ELSE UNION {Touch(cells[s.base][k]) :
+                  k \in {k \in RecSlots : k >= s.end /\ RecOK(cells, s.base, k, s.bh)}}
 
 (* §R6.4, writer open: §R5 under the lock; write again and sync the base's *)
 (* log (the in-progress change's base up to prev_end); continue after      *)
@@ -692,7 +708,7 @@ Reopen ==
                      copy |-> {}, high |-> HighSeq(cells, nreg, s.ids), mark |-> FALSE,
                      held |-> {}]
             /\ g' = [g EXCEPT !.durBad = g.durBad \/ ~DurOK(s.cat), !.expect = s.cat,
-                              !.unsure = {}, !.opens = g.opens + 1]
+                              !.unsure = Pending(s), !.opens = g.opens + 1]
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
     /\ UnchRd
     /\ Observe
@@ -718,12 +734,14 @@ CheckView(r, cat, ids) ==
           ELSE IF \E t \in rseen[r] : t[1] = cat /\ t[3] THEN {} ELSE {"notlinear"})
     \cup (IF \E i \in 1..Len(ids) : ids[i] \in rd[r].ex THEN {"excluded"} ELSE {})
 
-(* Records a later head region's header excludes: past its prev_end in    *)
-(* the region it names (§R8.2 step 4).                                     *)
+(* Commits a later head region's durable header excludes: past its        *)
+(* prev_end in the region it names (§R8.2 step 4).  (A header whose sync   *)
+(* failed can vanish with its dropped page; it excluded nothing.)          *)
 Excluded == {cells[d[1]][d[2]] : d \in {d \in Pos \X RecSlots :
                  /\ HRole(cells[d[1]][0]) = "H"
                  /\ cells[d[1]][d[2]] # 0 /\ rec[cells[d[1]][d[2]]].kind \in Ops
                  /\ \E q \in 0..(nreg - 1) : /\ HRole(cells[q][0]) = "H"
+                                           /\ dcells[q][0] = cells[q][0]
                                            /\ hi[cells[q][0]].ps = HS(cells[d[1]][0])
                                            /\ d[2] >= hi[cells[q][0]].pe}} \ {0}
 
@@ -748,7 +766,10 @@ Goto(r, a) == /\ rd' = Upd(rd, r, a)
 (* An open's error.  As drafted, §R5 steps 3 and 4 report Corrupt at once; *)
 (* a step 5 mismatch restarts unless the attempt before read the same     *)
 (* vector and met the same mismatch.  FixErrReread reads the headers again *)
-(* first and restarts if they moved.                                      *)
+(* first and restarts if they moved; if they did not, it still reports the *)
+(* error only when the attempt before read the same vector and met the     *)
+(* same error: a free region's header (zeros) can come back, free, used    *)
+(* and freed again within one attempt.                                     *)
 Err(r, a, key) ==
     IF FixErrReread
     THEN Goto(r, [a EXCEPT !.pc = "o_s6len", !.err = key])
@@ -895,7 +916,9 @@ OS6(r) ==
     /\ a.pc = "o_s6"
     /\ IF cells[a.i][0] # a.vec[a.i] THEN Restart(r, a, a.err)
        ELSE IF a.i + 1 < a.L THEN Goto(r, [a EXCEPT !.i = a.i + 1])
-       ELSE IF a.err # NoErr THEN Finish(r, "corrupt")
+       ELSE IF a.err # NoErr
+       THEN IF a.pvec = VecOf(a) /\ a.perr = a.err THEN Finish(r, "corrupt")
+            ELSE Restart(r, a, a.err)
        ELSE OpenDone(r, a)
     /\ RUnch
 
@@ -973,26 +996,33 @@ FLen(r) ==
 FProbe(r) ==
     LET a == rd[r] IN
     /\ a.pc = "f_probe"
-    /\ Goto(r, [a EXCEPT !.vec2[a.i] = cells[a.i][0], !.i = a.i + 1,
-                         !.pc = IF a.i + 1 < a.L2 THEN "f_probe"
-                                ELSE IF FixRefreshProbe THEN "f_len2" ELSE "f_eval"])
+    /\ IF a.pass2 /\ cells[a.i][0] # a.vec2[a.i]
+       THEN Goto(r, Reopen0(a))
+       ELSE Goto(r, [a EXCEPT !.vec2[a.i] = cells[a.i][0], !.i = a.i + 1,
+                              !.pc = IF a.i + 1 < a.L2 THEN "f_probe"
+                                     ELSE IF FixRefreshProbe THEN "f_len2" ELSE "f_eval"])
     /\ RUnch
 
-(* FixRefreshProbe: the length again after the headers; the headers of the *)
-(* positions it adds are read too (the writer grows the file before it     *)
-(* writes a header there).                                                 *)
+(* FixRefreshProbe: the length again after the headers, and the headers    *)
+(* of any positions it adds (the writer grows the file before it writes a  *)
+(* header there); then every header a second time, and any difference     *)
+(* reopens.  Two equal passes are the headers at one instant between them; *)
+(* one pass can miss a writer that moves twice while it reads.            *)
 FLen2(r) ==
     LET a == rd[r] IN
     /\ a.pc = "f_len2"
-    /\ IF nreg > a.L2
+    /\ IF nreg > a.L2 /\ ~a.pass2
        THEN Goto(r, [a EXCEPT !.pc = "f_probe", !.L2 = nreg])
+       ELSE IF nreg # a.L2 THEN Goto(r, Reopen0(a))
+       ELSE IF ~a.pass2 THEN Goto(r, [a EXCEPT !.pc = "f_probe", !.i = 0, !.pass2 = TRUE])
        ELSE Goto(r, [a EXCEPT !.pc = "f_eval"])
     /\ RUnch
 
 (* Steps 4 and 5: a later head naming the view's region as prev_seq with  *)
 (* a prev_end before the end of the view and what step 2 found reopens;   *)
 (* so does a later head whose Index checks (FixRefreshProbe: or whose     *)
-(* header, read again after its Index, changed).  Otherwise present.       *)
+(* header, read again after its Index, changed), and so does the view's  *)
+(* own region's header changed in the probe.  Otherwise present.           *)
 FEval(r) ==
     LET a == rd[r]
         v == view[r]
@@ -1002,9 +1032,10 @@ FEval(r) ==
         later == {p \in 0..(a.L2 - 1) : HRole(a.vec2[p]) = "H" /\ HS(a.vec2[p]) > vs}
         left == \E p \in later : hi[a.vec2[p]].ps = vs /\ endk > hi[a.vec2[p]].pe
         moved == \E p \in later : \/ IndexOK(cells, p, a.vec2[p])
-                                   \/ (FixRefreshProbe /\ cells[p][0] # a.vec2[p]) IN
+                                   \/ (FixRefreshProbe /\ cells[p][0] # a.vec2[p])
+        own == FixRefreshProbe /\ v.base < a.L2 /\ a.vec2[v.base] # v.bh IN
     /\ a.pc = "f_eval"
-    /\ IF left \/ moved
+    /\ IF left \/ moved \/ own
        THEN Goto(r, Reopen0(a))
        ELSE Goto(r, [a EXCEPT !.pc = "f_pres"])
     /\ RUnch
