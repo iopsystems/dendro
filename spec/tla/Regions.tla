@@ -66,6 +66,21 @@ CONSTANTS
                       \* when it found nothing new
     FixPrevEnd,       \* prev_end is the end of the last record whose sync returned, never
                       \* after an owed marker that no sync covered
+    ProbeOff,         \* FixRefreshProbe's pieces left out, a subset of {"pass2" (the
+                      \* second header pass), "len2" (the length again after the first
+                      \* pass), "idxhdr" (a later head's header again after its Index),
+                      \* "own" (the view's own header in the probe), "tail" (the view's
+                      \* last record and what step 2 found, again after the probe)}
+    PresentFirst,     \* §R8.2 step 5's order: present, then open again if a later head's
+                      \* Index checks (otherwise: open again without presenting)
+    MarkerDrop,       \* §R8.2 step 4: a marker past a later head's prev_end is dropped,
+                      \* not a reason to open again
+    TailSure,         \* the left region's records after prev_end no longer check once
+                      \* the change completes (the tail punch does not fail, or is
+                      \* retried or replaced by overwriting them)
+    Restarts,         \* open restarts before Evicted (§R5 step 6 has eight)
+    PunchLazy,        \* a punch reaches the disk at the next sync; a power loss before it
+                      \* may undo it, slot by slot
     FixDropGone       \* a record that no longer checks, with nothing after it, in a head
                       \* region whose header did not change is gone (a failed commit whose
                       \* pages were dropped), not damage
@@ -76,7 +91,8 @@ ASSUME K >= 2 /\ NP >= 1
 Pos == 0..NP-1
 Slots == 0..K
 RecSlots == 1..K
-RESTARTS == 3
+RESTARTS == Restarts
+On(piece) == FixRefreshProbe /\ piece \notin ProbeOff
 Ops == {"C", "K", "R", "V"}   \* commits with operations
 NoLoc == <<0, 0, 0>>
 NoErr == <<"-", 0>>
@@ -322,7 +338,8 @@ NoA == [pc |-> "idle", op |-> "-", x |-> 0, L |-> 0, i |-> 0,
         vec |-> [p \in Pos |-> 0], vec2 |-> [p \in Pos |-> 0], L2 |-> 0,
         n |-> 0, base |-> 0, bh |-> 0, lim |-> 0, k |-> 0, ids |-> <<>>, ip |-> -1,
         todo |-> {}, restarts |-> 0, pvec |-> <<0, [p \in Pos |-> 0]>>, perr |-> NoErr,
-        err |-> NoErr, crc |-> FALSE, ex |-> {}, pass2 |-> FALSE]
+        err |-> NoErr, crc |-> FALSE, ex |-> {}, pass2 |-> FALSE, cut |-> 0,
+        after |-> FALSE, lk |-> 0]
 NoView == [ok |-> FALSE, base |-> 0, bh |-> 0, k |-> 0, lastId |-> 0,
            cat |-> {}, vec |-> [p \in Pos |-> 0]]
 
@@ -481,14 +498,19 @@ HdrWrite ==
     /\ UnchRd
     /\ Observe
 
-(* The change completes: the new region is the base; the left region's    *)
-(* tail after its prev_end is punched (§R6.3 step 4).                      *)
+(* The change completes (its Index sync returned): the new region is the  *)
+(* base; the left region's tail after its prev_end is punched (§R6.3 step *)
+(* 4); the hold on regions a failed commit named ends (§R7.2).  Only now: *)
+(* until the Index is durable, a torn retry of the header makes the left  *)
+(* region the newest head again, its failed commits back in its log.      *)
 Switch ==
     LET old == w.p
-        pe == hi[w.nh].pe IN
-    /\ cells' = [cells EXCEPT ![old] = [s \in Slots |-> IF s >= pe THEN 0 ELSE cells[old][s]]]
-    /\ dcells' = [SyncedCells EXCEPT ![old] = [s \in Slots |->
-                                                IF s >= pe THEN 0 ELSE SyncedCells[old][s]]]
+        pe == hi[w.nh].pe
+        cut(c) == [c EXCEPT ![old] = [s \in Slots |-> IF s >= pe THEN 0 ELSE c[old][s]]] IN
+    /\ \/ /\ cells' = cut(cells)
+          /\ dcells' = IF PunchLazy THEN SyncedCells ELSE cut(SyncedCells)
+       \/ /\ PunchFail /\ ~TailSure   \* the tail punch fails (§R7.3: not an error)
+          /\ cells' = cells /\ dcells' = SyncedCells
     /\ g' = [g EXCEPT !.unsure = {}]
     /\ w' = [w EXCEPT !.pc = "idle", !.p = w.n, !.h = w.nh, !.k = 2, !.good = 2,
                       !.num = hi[w.nh].fn, !.gnum = hi[w.nh].fn, !.ab = FALSE, !.n = -1, !.nh = 0, !.mark = FALSE,
@@ -597,7 +619,7 @@ Free(p) ==
     /\ w' = [w EXCEPT !.use = w.use \ {p}]
     /\ g' = [g EXCEPT !.punchBad = g.punchBad \/ NamedDurably(p)]
     /\ \/ /\ cells' = [cells EXCEPT ![p] = [s \in Slots |-> 0]]
-          /\ dcells' = [dcells EXCEPT ![p] = [s \in Slots |-> 0]]
+          /\ dcells' = IF PunchLazy THEN dcells ELSE [dcells EXCEPT ![p] = [s \in Slots |-> 0]]
        \/ PunchFail /\ UNCHANGED <<cells, dcells>>
     /\ UNCHANGED <<nreg, dnreg, dropped, tabVars>>
     /\ UnchRd
@@ -708,7 +730,8 @@ Reopen ==
             /\ \E P \in SUBSET now :
                  /\ (~PunchFail => P = now)
                  /\ cells' = [p \in Pos |-> IF p \in P THEN [k \in Slots |-> 0] ELSE cells[p]]
-                 /\ dcells' = [p \in Pos |-> IF p \in P THEN [k \in Slots |-> 0] ELSE d1[p]]
+                 /\ dcells' = [p \in Pos |-> IF p \in P /\ ~PunchLazy THEN [k \in Slots |-> 0]
+                                            ELSE d1[p]]
             /\ dnreg' = nreg
             /\ dropped' = {d \in dropped : <<d[1], d[2]>> \notin rew /\ cells[d[1]][d[2]] = d[3]}
             /\ synced' = synced \cup ({d1[p][k] : p \in Pos, k \in RecSlots} \ {0})
@@ -944,9 +967,11 @@ FHdr(r) ==
     /\ RUnch
 
 (* What step 2 found that the refresh may present: a synced view leaves   *)
-(* out a final commit with operations (§R2.5).                             *)
+(* out a final commit with operations (§R2.5).  MarkerDrop: markers at or  *)
+(* after a later head's prev_end (a.cut) are dropped.                      *)
 NewIds(r, a) ==
-    LET all == SubSeq(a.ids, 2, Len(a.ids)) IN
+    LET all0 == SubSeq(a.ids, 2, Len(a.ids))
+        all == IF a.cut = 0 THEN all0 ELSE SelectSeq(all0, LAMBDA id : rec[id].k < a.cut) IN
     IF r \in Pub /\ Len(all) > 0 /\ rec[all[Len(all)]].kind \in Ops
     THEN SubSeq(all, 1, Len(all) - 1) ELSE all
 
@@ -968,7 +993,8 @@ FFwd(r) ==
 
 (* Step 5: present what step 2 found.  Each location a new record names   *)
 (* in a region whose seq the vector lacks has its header read and added    *)
-(* (§R8.3); one that no longer holds that seq reopens.                     *)
+(* (§R8.3); one that no longer holds that seq reopens.  PresentFirst: a    *)
+(* later head's Index found by the probe (a.after) opens again after.     *)
 FPres(r) ==
     LET a == rd[r]
         v == view[r]
@@ -977,21 +1003,17 @@ FPres(r) ==
         locs == {<<e[2], e[3]>> : e \in cat}
         miss == {l \in locs : HS(v.vec[l[2]]) # l[1]}
         ok == \A l \in miss : HS(cells[l[2]][0]) = l[1]
-        vec == [p \in Pos |-> IF \E l \in miss : l[2] = p THEN cells[p][0] ELSE v.vec[p]] IN
+        vec == [p \in Pos |-> IF \E l \in miss : l[2] = p THEN cells[p][0] ELSE v.vec[p]]
+        last == IF new = <<>> THEN a.lk ELSE new[Len(new)]
+        next == IF a.after THEN Reopen0(a) ELSE Idle(a) IN
     /\ a.pc = "f_pres"
-    /\ IF new = <<>>
-       THEN /\ rres' = Upd(rres, r, "ok")
-            /\ rbad' = Upd(rbad, r, CheckView(r, v.cat, <<>>))
-            /\ rd' = Upd(rd, r, Idle(a))
-            /\ UNCHANGED <<view, rbq, rops, rseen, rchg, rmv>>
-       ELSE IF ~ok
+    /\ IF new # <<>> /\ ~ok
        THEN Goto(r, Reopen0(a))
-       ELSE LET last == new[Len(new)] IN
-            /\ view' = Upd(view, r, [v EXCEPT !.k = rec[last].k + 1, !.lastId = last,
+       ELSE /\ view' = Upd(view, r, [v EXCEPT !.k = rec[last].k + 1, !.lastId = last,
                                               !.cat = cat, !.vec = vec])
             /\ rres' = Upd(rres, r, "ok")
             /\ rbad' = Upd(rbad, r, CheckView(r, cat, new))
-            /\ rd' = Upd(rd, r, Idle(a))
+            /\ rd' = Upd(rd, r, next)
             /\ UNCHANGED <<rbq, rops, rseen, rchg, rmv>>
     /\ RUnch
 
@@ -1008,50 +1030,63 @@ FProbe(r) ==
     /\ IF a.pass2 /\ cells[a.i][0] # a.vec2[a.i]
        THEN Goto(r, Reopen0(a))
        ELSE Goto(r, [a EXCEPT !.vec2[a.i] = cells[a.i][0], !.i = a.i + 1,
-                              !.pc = IF a.i + 1 < a.L2 THEN "f_probe"
-                                     ELSE IF FixRefreshProbe THEN "f_len2" ELSE "f_eval"])
+                              !.pc = IF a.i + 1 < a.L2 THEN "f_probe" ELSE "f_len2"])
     /\ RUnch
 
-(* FixRefreshProbe: the length again after the headers, and the headers    *)
-(* of any positions it adds (the writer grows the file before it writes a  *)
-(* header there); then every header a second time, and any difference     *)
-(* reopens.  Two equal passes are the headers at one instant between them; *)
-(* one pass can miss a writer that moves twice while it reads.            *)
+(* After a pass.  "len2": the length again, and the headers of positions   *)
+(* it adds (the writer grows the file before it writes a header there).    *)
+(* "pass2": every header a second time; any difference opens again.  Two  *)
+(* equal reads of a position do not mean its header held still between     *)
+(* them: a dropped header page evicted returns to the durable header, and  *)
+(* a cold region opened, closed and punched goes 0, h, 0.  What the second *)
+(* pass relies on is narrower: a completed change's header is durable, so  *)
+(* it leaves its position only when the region is freed, which needs a    *)
+(* later completed change.  A writer that hides a completed change from     *)
+(* both passes must so change region at least four times during them       *)
+(* (reg_probe_onepass shows two during one pass).  Neither ABA case hides   *)
+(* one: an evicted header was never synced, and a cold header is no head.  *)
 FLen2(r) ==
     LET a == rd[r] IN
     /\ a.pc = "f_len2"
-    /\ IF nreg > a.L2 /\ ~a.pass2
+    /\ IF On("len2") /\ nreg > a.L2 /\ ~a.pass2
        THEN Goto(r, [a EXCEPT !.pc = "f_probe", !.L2 = nreg])
-       ELSE IF nreg # a.L2 THEN Goto(r, Reopen0(a))
-       ELSE IF ~a.pass2 THEN Goto(r, [a EXCEPT !.pc = "f_probe", !.i = 0, !.pass2 = TRUE])
+       ELSE IF On("len2") /\ nreg # a.L2 THEN Goto(r, Reopen0(a))
+       ELSE IF On("pass2") /\ ~a.pass2 THEN Goto(r, [a EXCEPT !.pc = "f_probe", !.i = 0, !.pass2 = TRUE])
        ELSE Goto(r, [a EXCEPT !.pc = "f_eval"])
     /\ RUnch
 
-(* Steps 4 and 5: a later head naming the view's region as prev_seq with  *)
-(* a prev_end before the end of the view and what step 2 found reopens;   *)
-(* so does a later head whose Index checks (FixRefreshProbe: or whose     *)
-(* header, read again after its Index, changed), and so does the view's  *)
-(* own region's header changed in the probe.  FixDropGone: so does the    *)
-(* view's last record, or one step 2 found, that its slot no longer holds  *)
-(* after the probe (a failed commit's dropped page evicted; the header    *)
-(* that excluded it may have been evicted before the probe read it).      *)
-(* Otherwise present.                                                      *)
+(* Steps 4 and 5.  A later head naming the view's region as prev_seq with  *)
+(* a prev_end before a record the view holds or step 2 found opens again  *)
+(* (MarkerDrop: unless every such record is a marker, which is dropped).   *)
+(* A later head whose Index checks opens again ("idxhdr": so does one     *)
+(* whose header, read again after its Index, changed); PresentFirst does  *)
+(* this after presenting.  "own": the view's own header in the probe must *)
+(* be the view's.  "tail" (with FixDropGone): the view's last record and  *)
+(* what step 2 found, read again after the probe, must still be there (a  *)
+(* failed commit's dropped page evicted; the header that excluded it may  *)
+(* have been evicted before the probe read it).                            *)
 FEval(r) ==
     LET a == rd[r]
         v == view[r]
-        new == NewIds(r, a)
-        endk == IF new = <<>> THEN v.k ELSE rec[new[Len(new)]].k + 1
         vs == HS(v.bh)
         later == {p \in 0..(a.L2 - 1) : HRole(a.vec2[p]) = "H" /\ HS(a.vec2[p]) > vs}
-        left == \E p \in later : hi[a.vec2[p]].ps = vs /\ endk > hi[a.vec2[p]].pe
+        nexts == {p \in later : hi[a.vec2[p]].ps = vs}
+        cut == IF nexts = {} THEN 0 ELSE Min({hi[a.vec2[p]].pe : p \in nexts})
+        past == {i \in 1..Len(a.ids) : cut # 0 /\ rec[a.ids[i]].k >= cut}
+        left == \E i \in past : ~MarkerDrop \/ rec[a.ids[i]].kind # "M"
         moved == \E p \in later : \/ IndexOK(cells, p, a.vec2[p])
-                                   \/ (FixRefreshProbe /\ cells[p][0] # a.vec2[p])
-        own == FixRefreshProbe /\ v.base < a.L2 /\ a.vec2[v.base] # v.bh
-        gone == FixDropGone /\ \E i \in 1..Len(a.ids) : cells[v.base][rec[a.ids[i]].k] # a.ids[i] IN
+                                   \/ (On("idxhdr") /\ cells[p][0] # a.vec2[p])
+        own == On("own") /\ v.base < a.L2 /\ a.vec2[v.base] # v.bh
+        gone == FixDropGone /\ On("tail")
+                /\ \E i \in 1..Len(a.ids) : cells[v.base][rec[a.ids[i]].k] # a.ids[i]
+        \* The view's last record after its markers are dropped: the record
+        \* before the cut, read now.
+        lk == IF past # {} /\ rec[v.lastId].k >= cut THEN cells[v.base][cut - 1] ELSE v.lastId IN
     /\ a.pc = "f_eval"
-    /\ IF left \/ moved \/ own \/ gone
+    /\ IF left \/ own \/ gone \/ (moved /\ ~PresentFirst) \/ lk = 0
        THEN Goto(r, Reopen0(a))
-       ELSE Goto(r, [a EXCEPT !.pc = "f_pres"])
+       ELSE Goto(r, [a EXCEPT !.pc = "f_pres", !.cut = IF past # {} THEN cut ELSE 0,
+                              !.after = moved, !.lk = lk])
     /\ RUnch
 
 (* §R8.3: read the blob, check its CRC, then read its region's header.    *)
@@ -1129,6 +1164,14 @@ ShapeOps(nOpen, nOther) ==
 ShapeHdrAfterIndex == ShapeOps(5, 10) /\ 0 \in w.use
 (* reg_mut_nononce: the read after the second writer open's Index.        *)
 ShapeNoNonce == ShapeOps(5, 6)
+(* The second header pass (reg_probe_onepass): an open of the Index alone;  *)
+(* one refresh, started while a change's header is synced and its Index   *)
+(* not yet written; no blob reads.                                         *)
+ShapeTwoHop ==
+    \A r \in Readers :
+        /\ (rd[r].op = "open" /\ rd[r].pc # "idle") => (w.pc = "idle" /\ nextR = 2)
+        /\ rd[r].pc = "f_hdr" => (w.pc = "idx" /\ nextR = 3)
+        /\ rd[r].op # "read"
 
 TypeOK ==
     /\ nreg \in 1..NP /\ dnreg \in 1..NP

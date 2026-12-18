@@ -148,8 +148,8 @@ RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              MaxCrash=0, MaxOpens=0, PowerLoss=F, SyncFail=F, PageDrop=F, PunchFail=F,
              Clean=F, Markers=F, Closes=F, MutNoSeed=F, MutNoNonce=F, MutHdrAfterIndex=F,
              MutNoBlobHdr=F, MutNoMetaReread=F, MutNoStep6=F, MutEarlyFree=F, FixFailedHold=T, HoldToHeader=F, OpenPunchEarly=F,
-             FixErrReread=T, FixRefreshProbe=T,
-             FixDropGone=T, FixPrevEnd=T)
+             FixErrReread=T, FixRefreshProbe=T, ProbeOff='{"own"}', PresentFirst=F, MarkerDrop=T,
+             Restarts=8, PunchLazy=F, TailSure=F, FixDropGone=T, FixPrevEnd=T)
 RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet"
 RCONFIGS = {
     # The model with the findings' fixes (FixFailedHold, FixDropGone, FixPrevEnd,
@@ -174,6 +174,9 @@ RCONFIGS = {
     "reg_reissue": dict(NP=2, MaxRec=5, MaxHdr=4, MaxCrash=2, MaxOpens=2, Clean=T,
                         SyncFail=T, PageDrop=T),
     "reg_base_punchfail": dict(PunchFail=T),
+    # Cleaning with failed punches: a view's region freed with a failed punch
+    # and reused, without the own-header check.
+    "reg_clean_punchfail": dict(Clean=T, PunchFail=T),
     # A failed MoveBlobs, then a change whose header sync makes it durable,
     # whose Index sync fails, and whose retried header a power loss tears:
     # the left region is the newest head again with the MoveBlobs in its log
@@ -185,6 +188,10 @@ RCONFIGS = {
     "reg_hold_open": dict(Clean=T, SyncFail=T, PowerLoss=T, MaxCrash=2, MaxOpens=2,
                           MaxRec=5, MaxHdr=4, Readers="{}"),
 }
+# Bases that are only run under a constraint: a writer that changes region
+# three times (four headers), each change after a failed commit.
+RBASEONLY = {"reg_twohop": dict(MaxRec=7, MaxHdr=4, SyncFail=T, PunchFail=T)}
+RALL = dict(RCONFIGS, **RBASEONLY)
 # The draft as written: each config turns one fix off.
 RASIS = {
     "reg_asis_refresh_lag": ("reg_base", dict(FixRefreshProbe=F)),
@@ -212,6 +219,33 @@ RMUT = {
     "reg_mut_earlyfree": ("reg_base", dict(MutEarlyFree=T)),
     # Step 6 alone.
     "reg_mut_nostep6": ("reg_clean", dict(MutNoStep6=T)),
+    # One header pass: a writer that moves twice during the pass and frees
+    # both regions it passed through, with the left region's tail punch failed.
+    "reg_probe_onepass": ("reg_twohop", dict(ProbeOff='{"own", "pass2"}'), "ShapeTwoHop"),
+    # The length again after the first pass, and positions it adds.
+    "reg_probe_nolen2": ("reg_twohop", dict(ProbeOff='{"own", "len2"}'), "ShapeTwoHop"),
+    # A later head's header again after its Index.
+    "reg_probe_noidxhdr": ("reg_twohop", dict(ProbeOff='{"own", "idxhdr"}'), "ShapeTwoHop"),
+    # The tail re-read after the probe (a failed commit and the header that
+    # excluded it both dropped and evicted).
+    "reg_probe_notail": ("reg_faults_plain", dict(ProbeOff='{"own", "tail"}')),
+    # Round 3's order of §R8.2 step 5: present, then open again if a later
+    # head's Index checks.  The view presented is the log of an instant
+    # before the refresh began.
+    "reg_r3_present_first": ("reg_base", dict(PresentFirst=T)),
+}
+# The cheaper probe: one header pass, no length or header re-read, when the
+# writer makes sure a left region's tail no longer checks (TailSure).  Each
+# must pass.
+RPASS_ALT = {
+    "reg_alt_onepass_shape": ("reg_twohop", dict(TailSure=T, ProbeOff='{"own", "pass2", "len2", "idxhdr"}'),
+                              "ShapeTwoHop"),
+    "reg_alt_onepass_faults": ("reg_faults_plain", dict(TailSure=T, PunchFail=T,
+                                                        ProbeOff='{"own", "pass2", "len2", "idxhdr"}')),
+    # Punches that reach the disk only at the next sync: a power loss may undo
+    # any part of one (§R7.3's claim that nothing depends on when they do).
+    "reg_lazy_crash": ("reg_crash", dict(PunchLazy=T)),
+    "reg_lazy_hold_open": ("reg_hold_open", dict(PunchLazy=T)),
 }
 
 # The draft's refresh (no probe after a forward read that found records)
@@ -237,15 +271,18 @@ for n, o in RCONFIGS.items():
     rwrite(n, o)
 RASIS["reg_asis_refresh_excluded"] = ("reg_faults", dict(FixRefreshProbe=F, Pub="{}"))
 for n, (base, o, *c) in list(RASIS.items()) + list(RMUT.items()):
-    rwrite(n, dict(RCONFIGS[base], **o), inv=RINV_WEAK if n in RWEAK else RINV,
+    rwrite(n, dict(RALL[base], **o), inv=RINV_WEAK if n in RWEAK else RINV,
            constraint=c[0] if c else None)
 # The fixed model under the two mutations' constraints: each must pass, so
 # the mutation alone gives the counterexample.
 for n, m in (("reg_shape_nononce", "reg_mut_nononce"),
-             ("reg_shape_hdrafterindex", "reg_mut_hdrafterindex")):
+             ("reg_shape_hdrafterindex", "reg_mut_hdrafterindex"),
+             ("reg_shape_twohop", "reg_probe_onepass")):
     base, o, c = RMUT[m]
-    o = {k: v for k, v in o.items() if not k.startswith("Mut")}
-    rwrite(n, dict(RCONFIGS[base], **o), constraint=c)
+    o = {k: v for k, v in o.items() if not k.startswith("Mut") and k != "ProbeOff"}
+    rwrite(n, dict(RALL[base], **o), constraint=c)
+for n, (base, o, *c) in RPASS_ALT.items():
+    rwrite(n, dict(RALL[base], **o), constraint=c[0] if c else None)
 for n, o in RLIVE.items():
     rwrite(n, o, spec="FairSpec", properties="OpsEnd")
 rwrite("reg_live_nofair", RLIVE["reg_live"], properties="OpsEnd")
