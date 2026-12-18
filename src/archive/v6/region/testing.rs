@@ -54,6 +54,10 @@ pub(crate) struct RegionWriter {
     /// A region change begun and not finished: the new header's position
     /// and `seq`.
     changing: Option<(u32, u64)>,
+    /// The file offset of a commit whose write or sync failed: the head
+    /// region's log ends there, and the next change leaves the region
+    /// with `prev_abandoned` (§R6.4).
+    pub(crate) failed_at: Option<u64>,
 }
 
 impl RegionWriter {
@@ -87,6 +91,7 @@ impl RegionWriter {
             high_seq: 0,
             nonce_state: u64::from_le_bytes(file_uuid[..8].try_into().expect("8 bytes")) | 1,
             changing: None,
+            failed_at: None,
         };
         let prev = Prev {
             seq: 0,
@@ -279,6 +284,54 @@ impl RegionWriter {
         at
     }
 
+    /// Write a commit of `ops` whose write or sync fails: its bytes are in
+    /// the head region and its operations are not in the catalog. The
+    /// writer writes nothing more in the region (§R6.4); the next change
+    /// names the commit's start as `prev_end`.
+    pub(crate) fn commit_failed(&mut self, ops: &[Op<Vec<u8>>]) -> u64 {
+        let (meta, body) = encode_commit(ops);
+        let number = self.number;
+        let at = self.record(Kind::Commit, &meta, &body);
+        // The number is taken again by the next region's `Index`.
+        self.number = number;
+        self.failed_at = Some(at);
+        at
+    }
+
+    /// Forget the region at `p` as freed, leaving its bytes: a punch that
+    /// failed (§R7.3).
+    pub(crate) fn free_unpunched(&mut self, p: u32) {
+        assert_ne!(p, self.head, "the head region is never freed");
+        self.regions.remove(&p).expect("a region in use");
+    }
+
+    /// Open a cold region (§R6.3, last paragraph) and write one `Blobs`
+    /// record holding `blobs` in it (§R2.6). Returns its position.
+    pub(crate) fn cold_region(&mut self, blobs: &[&[u8]]) -> u32 {
+        let p = self.next_position();
+        let seq = self.write_header(p, Role::Cold, None);
+        let nonce = self.regions[&p].nonce;
+        let mut meta = Vec::new();
+        let mut body = Vec::new();
+        crate::archive::v6::codec::Put::put_u32(&mut meta, blobs.len() as u32);
+        for b in blobs {
+            let blob = crate::archive::v6::codec::Blob {
+                offset: body.len() as u64,
+                len: b.len() as u32,
+                crc: crc32c::crc32c(b),
+            };
+            crate::archive::v6::codec::Put::put_blob(&mut meta, blob);
+            body.extend_from_slice(b);
+        }
+        let rec = encode_seeded(Some(seed_crc(seq, nonce)), Kind::Blobs as u8, 0, 0, &meta, &body);
+        let at = self.region_start(p) + HEADER_BLOCK;
+        self.put(at, &rec);
+        if let Some(r) = self.regions.get_mut(&p) {
+            r.end = at + rec.len() as u64;
+        }
+        p
+    }
+
     /// Write a sync marker: a commit with no operations.
     pub(crate) fn marker(&mut self) -> u64 {
         let (meta, body) = encode_commit::<Vec<u8>>(&[]);
@@ -309,8 +362,8 @@ impl RegionWriter {
         };
         let prev = Prev {
             seq: self.head_seq(),
-            end: self.at,
-            abandoned,
+            end: self.failed_at.unwrap_or(self.at),
+            abandoned: abandoned || self.failed_at.is_some(),
             first_number: self.number,
         };
         let seq = self.write_header(p, Role::Head, Some(prev));
@@ -324,7 +377,7 @@ impl RegionWriter {
     pub(crate) fn finish_change(&mut self) {
         let (p, _) = self.changing.take().expect("a change in progress");
         let old = self.head;
-        let end = self.at;
+        let end = self.failed_at.take().unwrap_or(self.at);
         if let Some(r) = self.regions.get_mut(&old) {
             r.end = end;
         }
@@ -493,6 +546,28 @@ impl RegionFixture {
         }])
     }
 
+    /// Commit one WAL row whose write or sync fails (§R6.4): its bytes
+    /// are written, it is not in the catalog, and the next region change
+    /// leaves this region with its log ending before it. Returns its file
+    /// offset.
+    pub fn wal_row_failed(&mut self, source_id: u32, stream_id: u32, ts: i64, row: &[u8]) -> u64 {
+        self.w
+            .commit_failed(&[Self::wal_op(source_id, stream_id, ts, row)])
+    }
+
+    /// Free the region at `position` and leave its bytes: a punch that
+    /// failed (§R7.3).
+    pub fn free_unpunched(&mut self, position: u32) {
+        self.w.free_unpunched(position)
+    }
+
+    /// Open a cold region holding one `Blobs` record of `blobs`, which no
+    /// catalog names (§R12, a cleaning whose `MoveBlobs` is not durable).
+    /// Returns its position.
+    pub fn cold_region(&mut self, blobs: &[&[u8]]) -> u32 {
+        self.w.cold_region(blobs)
+    }
+
     /// Write a sync marker; returns its file offset.
     pub fn marker(&mut self) -> u64 {
         self.w.marker()
@@ -510,6 +585,14 @@ impl RegionFixture {
     /// at the same position with the next `seq` and a fresh nonce.
     pub fn begin_change(&mut self, abandoned: bool) -> u32 {
         self.w.begin_change(abandoned)
+    }
+
+    /// [`begin_change`](Self::begin_change) with `prev_end` at the file
+    /// offset `prev_end`, wherever that lies: a header naming a damaged
+    /// end.
+    pub fn begin_change_ending_at(&mut self, prev_end: u64) -> u32 {
+        self.w.failed_at = Some(prev_end);
+        self.w.begin_change(true)
     }
 
     /// §R6.3 step 3: write the new head region's `Index`.

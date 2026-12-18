@@ -1086,6 +1086,16 @@ impl LogWriter {
             if !sys::is_file_at(&file, path).map_err(io(path, "stat"))? {
                 return Ok(None);
             }
+            // A region file (FORMAT-v6-regions): this build reads it, and its
+            // writers write only the linear layout, so none may append to it.
+            if log::read_header(&file, &what)?.1.region_bytes.is_some() {
+                return Err(Error::UnsupportedFeature {
+                    what,
+                    feature: "the regions layout (header bit 0), which this build reads and \
+                              does not write"
+                        .into(),
+                });
+            }
             let opened = log::open(&file, &what)?;
             if opened.last_kind == Kind::Superseded as u8 {
                 return Ok(None);

@@ -69,11 +69,25 @@ pub(crate) fn open<R: ReadAt + ?Sized>(
     header: &HeaderMeta,
     counts: &mut Counts,
 ) -> Result<Opened> {
+    open_capped(r, what, header, counts, None)
+}
+
+/// [`open`], with the base region's log read no further than the log
+/// address `cap` when the base is the region `cap` lies in: a synced view
+/// that leaves out a last commit opens again cut at its start
+/// (FORMAT-v6-regions §R2.5), and `verify` reads only what its view holds.
+pub(crate) fn open_capped<R: ReadAt + ?Sized>(
+    r: &R,
+    what: &str,
+    header: &HeaderMeta,
+    counts: &mut Counts,
+    cap: Option<u64>,
+) -> Result<Opened> {
     let mut last: Option<(Vector, String)> = None;
     let mut tries = 0;
     loop {
         let v = read_vector(r, what, header)?;
-        let result = attempt(r, what, header, &v, counts);
+        let result = attempt(r, what, header, &v, counts, cap);
         let again = read_vector(r, what, header)?;
         let moved = again != v;
         match result {
@@ -106,6 +120,7 @@ fn attempt<R: ReadAt + ?Sized>(
     header: &HeaderMeta,
     v: &Vector,
     counts: &mut Counts,
+    cap: Option<u64>,
 ) -> Result<Opened> {
     let region_bytes = header.region_bytes.expect("a region file");
     let file_len = r
@@ -184,6 +199,12 @@ fn attempt<R: ReadAt + ?Sized>(
             .map_err(|m| corrupt(what, m.0))?;
         (base, limit, Some(newest))
     };
+    // A cap in the base region cuts its log there; the log must then end
+    // exactly at it, since a reader caps only at a record boundary it read.
+    let (limit, exact) = match cap {
+        Some(c) if seq_of(c) == base.seq && c <= limit => (c, true),
+        _ => (limit, in_progress.is_some()),
+    };
     let base_index = addr(base.seq, HEADER_BLOCK);
     let first_number = base.prev.expect("a head region has prev fields").first_number;
     match read_framed(&m, base_index, limit).map_err(read_err)? {
@@ -204,7 +225,7 @@ fn attempt<R: ReadAt + ?Sized>(
         header,
         base_index,
         limit,
-        in_progress.is_some(),
+        exact,
         file_len,
         counts,
     )?;
