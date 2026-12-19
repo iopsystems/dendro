@@ -142,9 +142,9 @@ f7_zeros_shape7               NoCorrupt
 # constraint (ShapeNoNonce, ShapeHdrAfterIndex, ShapeTwoHop).
 # Stopped at the 75-minute limit, round 2, no violation (depth, distinct, queued):
 # reg_crash_faults 34, 38,770,100, 7,363,987; reg_clean_faults 41,
-# 135,330,570, 12,204,632
-# reg_clean_crash, reg_clean_reopen, reg_readers, reg_reissue: re-run on round
-# 2's model pending; their "pass" is the expectation, not a result.
+# 135,330,570, 12,204,632; reg_clean_crash 42, 39,250,517, 3,293,975
+# reg_clean_reopen, reg_readers, reg_reissue: re-run on round 2's model
+# pending; their "pass" is the expectation, not a result.
 reg_base                      pass
 reg_base_punchfail            pass
 reg_crash                     pass

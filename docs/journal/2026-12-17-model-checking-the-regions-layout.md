@@ -462,8 +462,9 @@ result:
 |---|---|---|---|---|
 | `reg_crash_faults` | one crash, one open, `PowerLoss`, `SyncFail`, `PageDrop` | 34 | 38,770,100 | 7,363,987 |
 | `reg_clean_faults` | `Clean`, `SyncFail`, `PunchFail` | 41 | 135,330,570 | 12,204,632 |
+| `reg_clean_crash` | `Clean`, one crash, one open, `PowerLoss` | 42 | 39,250,517 | 3,293,975 |
 
-`reg_clean_crash`, `reg_clean_reopen`, `reg_readers`, `reg_reissue`: re-run on round 2's model pending.
+`reg_clean_reopen`, `reg_readers`, `reg_reissue`: re-run on round 2's model pending.
 
 As-is, probe and mutation configs (each one switch from a passing config):
 
