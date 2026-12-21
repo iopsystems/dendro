@@ -318,7 +318,7 @@ RTOMB = {
     # writer frees and reuses regions during an open.
     "reg_tomb_step6": (dict(TB, NP=4, MaxOps=0, Clean=T, MaxHdr=6), None),
     # Failed syncs dropping header and tombstone pages, failed punches.
-    "reg_tomb_faults": (dict(TB, SyncFail=T, PageDrop=T, PunchFail=T, MaxHdr=5), None),
+    "reg_tomb_faults": (dict(TB, SyncFail=T, PageDrop=T, PunchFail=T, MaxRec=5, MaxHdr=5), None),
     # Crashes: a writer open frees by tombstone after any change in progress.
     "reg_tomb_crash": (dict(TB, MaxCrash=1, MaxOpens=1, PowerLoss=T, Markers=T, MaxHdr=5), None),
     "reg_tomb_hold_open": (dict(RCONFIGS["reg_hold_open"], **TB, MaxHdr=6), None),
@@ -328,6 +328,9 @@ RTOMB = {
     # header pages: can a seq a reader has seen be issued again?
     "reg_tomb_reissue": (dict(TB, NP=2, MaxRec=5, MaxHdr=4, MaxCrash=1, MaxOpens=1,
                               SyncFail=T, PageDrop=T), None),
+    # The same, the open only while a change is in progress.
+    "reg_tomb_ipdrop": (dict(TB, NP=2, MaxRec=5, MaxHdr=4, MaxCrash=1, MaxOpens=1,
+                             SyncFail=T, PageDrop=T), "ShapeIPAny"),
 }
 # Each fails the invariant expected.txt gives.  The F1 configs check
 # ViewsNoExcluded alone, the draft's claim.
@@ -349,24 +352,24 @@ RTOMB_FAIL = {
     "reg_tomb_mut_punchfirst": (dict(TB, Clean=T, SyncFail=T, PageDrop=T, MaxRec=5, MaxHdr=4,
                                      MutPunchFirst=T), "ShapePF"),
     "reg_tomb_mut_seq": (dict(TB, NP=2, MaxRec=5, MaxHdr=4, MaxCrash=1, MaxOpens=1,
-                              SyncFail=T, PageDrop=T, MutSeqNoTomb=T), None),
+                              SyncFail=T, PageDrop=T, MutSeqNoTomb=T), "ShapeIPAny"),
 }
 RF1WEAK = {"reg_f1_twopass", "reg_f1_onepass", "reg_tomb_f1_nohs"}
 # With header pages dropped the draft claims only ViewsNoExcluded and
-# ViewsCurrent (§R8.2): these check every invariant but ViewsSound, and each
-# has a *_sound twin that checks ViewsSound too.
-RWEAK5 = {"reg_tomb_faults", "reg_tomb_reissue", "reg_tomb_mut_seq"}
+# ViewsCurrent (§R8.2): reg_tomb_reissue checks every invariant but
+# ViewsSound.  The other configs with dropped pages check ViewsSound too.
+RWEAK5 = {"reg_tomb_reissue"}
 # Round 5's claim that a refresh never presents a view older than a head
 # synced before it began (ViewsCurrent) is checked on round 5's probe only:
 # round 4's presents the base's log while a later head's change is in
 # progress, which ViewsSound allows.
 RINV5 = RINV + " ViewsCurrent"
 RINV5_WEAK = RINV5.replace(" ViewsSound ", " ")
-RTOMB_FAIL["reg_tomb_reissue_sound"] = RTOMB["reg_tomb_reissue"]
 # The draft's round 5 as written: the in-progress Index alone, without its
 # header read again.
 RTOMB_FAIL["reg_tomb_asis_iphdr"] = (dict(RTOMB["reg_tomb_crash"][0], FixIPHdr=F), None)
-RTOMB_FAIL["reg_tomb_faults_sound"] = RTOMB["reg_tomb_faults"]
+# The same with a dropped header page: an in-progress header evicted.
+RTOMB_FAIL["reg_tomb_asis_drophdr"] = (dict(RTOMB["reg_tomb_reissue"][0], FixIPHdr=F), None)
 for n, (o, c) in list(RTOMB.items()) + list(RTOMB_FAIL.items()):
     inv = ("TypeOK ViewsNoExcluded" if n in RF1WEAK else RINV5_WEAK if n in RWEAK5
            else RINV5 if o.get("Probe5") == T else RINV)

@@ -262,6 +262,14 @@ THighSeq(T, c, L, ids) ==
     MaxOf({THS(T, c[p][0]) : p \in {q \in 0..(L - 1) : ~(MutSeqNoTomb /\ THRole(T, c[q][0]) = "T")}}
           \cup {T.rec[ids[i]].high : i \in 1..Len(ids)} \cup {0})
 (* The highest head_seq in the vector: a writer open starts from it (§R2.7). *)
+(* Across a crash a seq can be issued again (§R8.3): a header whose sync    *)
+(* failed, whose page was dropped and evicted, is in neither the vector nor *)
+(* any Index's high_seq.  A reader may have taken that header as its view's *)
+(* change in progress, so its h is that seq; the reopened writer's next     *)
+(* head can carry the same seq, and a head_seq equal to h opens nothing.    *)
+(* The in-progress position then no longer holds the view's header (the     *)
+(* page was evicted), which FixIPHdr catches wherever the new head lands;   *)
+(* reg_tomb_reissue checks it within its bounds.                            *)
 THighHead(T, c, L) == MaxOf({IF c[p][0] = 0 THEN 0 ELSE T.hi[c[p][0]].hs : p \in 0..(L - 1)} \cup {0})
 
 (* The logs a reader may present: <<catalog, last commit with operations, *)
@@ -1334,6 +1342,12 @@ ShapePF == \A r \in Readers :
               /\ (rd[r].op = "open" /\ rd[r].pc # "idle") => (w.pc = "sync" /\ rec[w.cur].kind = "V")
               /\ rd[r].op # "refresh"
               /\ (rd[r].op = "read" /\ rd[r].pc # "idle") => nextR = 6
+
+(* An open only while a change is in progress (its header written, synced *)
+(* or not, its Index not synced): the seq question across a writer open.  *)
+ShapeIPAny == \A r \in Readers :
+                 /\ (rd[r].op = "open" /\ rd[r].pc # "idle") => w.n # -1
+                 /\ rd[r].op # "read"
 
 (* reg_r3_present_first_nonempty: a refresh presents only when step 2   *)
 (* found records, so a counterexample presents a non-empty set.            *)

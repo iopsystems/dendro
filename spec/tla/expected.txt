@@ -149,6 +149,14 @@ f7_zeros_shape7               NoCorrupt
 # 135,330,570, 12,204,632; reg_clean_crash 42, 39,250,517, 3,293,975
 # reg_clean_reopen, reg_readers, reg_reissue: re-run on round 2's model
 # pending; their "pass" is the expectation, not a result.
+# Round 3, 2026-12-21: round 2's configs are unchanged by round 3's switches
+# (reg_base: 1,126,446 distinct, depth 104, as before); NoHidden is added to
+# their invariants (reg_crash passes with it: 2,995,473, 113).  Round 3's
+# configs (tools/gen.py's RTOMB and RTOMB_FAIL: tombstones, Probe5, the
+# draft's round-5 hand trace) follow the round-2 rows.  Same machine and
+# settings, 4 workers, several runs at once; load average 50 to 270 from other
+# work, so times are run stats only.  Results (distinct, depth, time):
+@@ROUND3@@
 reg_base                      pass
 reg_base_punchfail            pass
 reg_crash                     pass
@@ -196,3 +204,27 @@ reg_clean_reopen              pass
 reg_readers                   pass
 reg_crash_faults              pass
 reg_reissue                   pass
+# Round 3 (tombstones and the round-5 probe; see the comment above).
+reg_tomb_base                 pass
+reg_tomb_clean                pass
+reg_tomb_f1                   pass
+reg_tomb_lag                  pass
+reg_tomb_nolen2               pass
+reg_tomb_ip                   pass
+reg_tomb_step6                pass
+reg_tomb_crash                pass
+reg_tomb_hold_open            pass
+reg_tomb_clean_drop           pass
+reg_tomb_faults               pass
+reg_tomb_reissue              pass
+reg_tomb_mut_nohs             pass
+reg_f1_twopass                ViewsNoExcluded
+reg_f1_onepass                ViewsNoExcluded
+reg_lag_tailsure              ViewsSound
+reg_tomb_f1_nohs              ViewsNoExcluded
+reg_tomb_lag_nohs             ViewsSound
+reg_tomb_ip_noidx             ViewsSound
+reg_tomb_mut_nostep6          ViewsSound
+reg_tomb_mut_punchfirst       NoCorrupt
+reg_tomb_asis_iphdr           ViewsSound
+reg_tomb_asis_drophdr         ViewsSound

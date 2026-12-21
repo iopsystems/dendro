@@ -503,17 +503,22 @@ the model"); each item, with its config:
    evicted, then the durable value.
 4. **The round-5 probe**: `Probe5`. With no dropped pages,
    `ViewsSound` and `ViewsNoExcluded` hold on every tombstone config
-   below. With dropped header pages, `ViewsSound` fails, as the draft
-   expects: `reg_tomb_reissue_sound` ({reg_tomb_reissue_sound}): a change's header sync fails
-   and its page is dropped; an open finds the change in progress and
-   takes the base to that header's `prev_end`; the page is evicted, and
-   the file's log is again the base with the failed commit after
-   `prev_end` still in the page cache; the refresh keeps the view to
-   `prev_end`. What the draft does claim with dropped pages,
-   `ViewsNoExcluded` and `ViewsCurrent` (no view older than a head whose
-   header was durable when the refresh began), is checked by
-   `reg_tomb_faults` ({reg_tomb_faults}) and `reg_tomb_reissue`
-   ({reg_tomb_reissue}).
+   below. With dropped header pages and the probe as the draft writes it,
+   `ViewsSound` fails, as the draft expects (`reg_tomb_asis_drophdr`,
+   {reg_tomb_asis_drophdr}, `traces/regions-tomb-asis-drophdr.txt`): a
+   change's header sync fails; an open finds the change in progress and
+   takes the base to that header's `prev_end`, leaving out a failed
+   commit still in the page cache; the header's page is evicted, so the
+   file's log is the base with that commit; the refresh reads forward
+   only to `prev_end` and keeps a cut no header in the file makes. With
+   the model's fix to the probe (`FixIPHdr`, below) the refresh opens
+   again there, and no `ViewsSound` violation with dropped pages turned
+   up: `reg_tomb_ipdrop` (opens only while a change is in progress)
+   {reg_tomb_ipdrop}; `reg_tomb_faults` {reg_tomb_faults}. What the
+   draft does claim with dropped pages, `ViewsNoExcluded` and
+   `ViewsCurrent` (no view older than a head whose header was durable
+   when the refresh began), is checked by `reg_tomb_reissue`
+   ({reg_tomb_reissue}) as well.
 5. **The old rule**: the hand trace with punched header blocks fails
    `ViewsNoExcluded` with two passes (`reg_f1_twopass`, {reg_f1_twopass},
    `traces/regions-f1-twopass.txt`) and with one (`reg_f1_onepass`,
@@ -528,8 +533,12 @@ the model"); each item, with its config:
    - no `head_seq`: on the hand trace (`reg_tomb_f1_nohs`,
      {reg_tomb_f1_nohs}, `traces/regions-tomb-f1-nohs.txt`) the pass reads
      the tombstone of the freed head and learns nothing;
-     `reg_tomb_mut_nohs` (cleaning, so a freed head's position can be a
-     cold region): {reg_tomb_mut_nohs};
+     on the lag shape (`reg_tomb_lag_nohs`, {reg_tomb_lag_nohs},
+     `traces/regions-tomb-lag-nohs.txt`) it fails `ViewsSound` as
+     `reg_lag_tailsure` does; `reg_tomb_mut_nohs` (cleaning, so a freed
+     head's position can be a cold region, at `reg_tomb_clean`'s bounds
+     but six header writes) passes, {reg_tomb_mut_nohs}: at those bounds
+     a head header above `h` is always read;
    - the rest punched before the tombstone's sync
      (`reg_tomb_mut_punchfirst`, {reg_tomb_mut_punchfirst}; the same bounds
      without the mutation, `reg_tomb_clean_drop`, {reg_tomb_clean_drop});

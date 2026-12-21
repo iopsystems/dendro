@@ -487,12 +487,16 @@ progress reads forward only to that header's `prev_end`. Mutations:
 `MutNoHeadSeq` (only a head header above `h` opens again),
 `MutPunchFirst` (the rest punched before the tombstone's sync),
 `MutSeqNoTomb` (tombstones do not count toward the next `seq`).
+`FixIPHdr` is the model's fix to the probe: open again too if the
+in-progress position's header is no longer the view's in-progress header.
 
 The round-3 shapes: `ShapeF1` is the journal's round-5 hand trace of the
 draft (four positions, one record a region, heads at positions 0, 1, 2,
 3, 1, 0, one failed commit); `ShapeLag` a writer at 0, 1, 2, 0 with the
 refresh after it has left the view's region; `ShapeIP` an open that finds
-a change in progress.
+a change in progress with its header synced, `ShapeIPAny` one that finds
+it at any point before its `Index` sync; `ShapePF` an open while a
+`MoveBlobs`'s sync is pending and no refresh.
 
 ### Region configs
 
@@ -502,11 +506,13 @@ one reader, `MaxOps = 1`, eight restarts, no faults, no crashes. `expected.txt` 
 each result and the run's bounds and size. The round-3 configs (`reg_tomb_*`,
 `reg_f1_*`, `reg_lag_*`) are in `gen.py`'s `RTOMB` (each passes) and
 `RTOMB_FAIL` (each fails); every tombstone config has `FixIPHdr` on but
-`reg_tomb_asis_iphdr`. The `reg_f1_*` configs and `reg_tomb_f1_nohs`
-check `ViewsNoExcluded` alone, the claim the hand trace breaks; the
-configs with dropped header pages (`reg_tomb_faults`, `reg_tomb_reissue`,
-`reg_tomb_mut_seq`) check every invariant but `ViewsSound`, which the
-draft does not claim there, and their `*_sound` twins check it too.
+`reg_tomb_asis_iphdr` and `reg_tomb_asis_drophdr`. The `reg_f1_*` configs
+and `reg_tomb_f1_nohs` check `ViewsNoExcluded` alone, the claim the hand
+trace breaks. `reg_tomb_reissue` checks every invariant but `ViewsSound`,
+which the draft does not claim with dropped header pages; the other
+configs with dropped pages (`reg_tomb_faults`, `reg_tomb_ipdrop`,
+`reg_tomb_mut_seq`) check it too. The configs with `Probe5` check
+`ViewsCurrent` as well.
 
 ### What is abstracted away
 

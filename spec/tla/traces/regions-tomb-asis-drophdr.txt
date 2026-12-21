@@ -1,0 +1,40 @@
+reg_tomb_asis_drophdr (tombstones and dropped pages, the draft's round-5 probe as
+written, reg_tomb_reissue without FixIPHdr, checking ViewsSound): ViewsSound.  A
+commit's sync fails (record 2 stays in the page cache); the writer grows the file
+and starts a change into position 1, whose header sync fails too.  An open reads
+the header vector and finds header 2 in progress, so the view is region 0's log
+to header 2's prev_end, which leaves out the failed commit.  Header 2's dropped
+page is evicted (WriterStep), so position 1 reads as it was on disk: no header.
+The file's log is region 0's log again, record 2 included.  A refresh reads
+forward only to header 2's prev_end, the pass finds no head_seq above h, and the
+in-progress Index cannot check: the refresh keeps a cut no header in the file
+makes any more.  The draft does not claim ViewsSound with dropped header pages;
+with FixIPHdr (position 1's header is no longer header 2) the refresh opens
+again.
+  1 Initial predicate n=1 [1:1,.,.] durable=[1:1,.,.] w=idle@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  2 WriteRec("C",0,<<0, 0, 0>>) n=1 [1:1,2,.] durable=[1:1,.,.] w=sync@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  3 CommitSyncBad  n=1 [1:1,2,.] durable=[1:1,.,.] w=idle@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  4 Grow           n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  5 StartChange    n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=hsync@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  6 ChangeSyncBad  n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  7 StartOp(r1)    n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=o_len/open rres=(r1 :> "-") rbad=(r1 :> {})
+  8 OLen(r1)       n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=o_hdr/open rres=(r1 :> "-") rbad=(r1 :> {})
+  9 OHdr(r1)       n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=o_hdr/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 10 OHdr(r1)       n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=o_pick/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 11 OPick(r1)      n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=o_srch/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 12 OSrch(r1)      n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=o_log/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 13 OLog(r1)       n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=o_meta/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 14 OMeta(r1)      n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=o_s6len/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 15 OS6Len(r1)     n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 16 OS6(r1)        n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 17 OS6(r1)        n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 18 WriterStep     n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 19 StartOp(r1)    n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=f_hdr/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 20 FHdr(r1)       n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=f_fwd/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 21 FFwd(r1)       n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=f_len/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 22 FLen(r1)       n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=f_probe/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 23 FProbe(r1)     n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=f_probe/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 24 FProbe(r1)     n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=f_len2/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 25 FLen2(r1)      n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=f_eval/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 26 FEval(r1)      n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=f_pres/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 27 FPres(r1)      n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=idle/refresh rres=(r1 :> "ok") rbad=(r1 :> {"notlinear"})
