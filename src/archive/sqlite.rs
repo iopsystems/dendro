@@ -2506,6 +2506,38 @@ impl Archive {
         self.newest_rows_of_with(source_id, true)
     }
 
+    /// The kind-0 `bounds` of the named streams of one source, by the
+    /// table's primary key `(source_id, kind, name)`. A stream with no bound
+    /// is absent; an archive with no `bounds` table has none.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    pub(crate) fn stream_bounds_of<'a>(
+        &self,
+        source_id: i64,
+        streams: impl IntoIterator<Item = &'a String>,
+    ) -> Result<BTreeMap<String, i64>> {
+        use rusqlite::OptionalExtension;
+        let mut out = BTreeMap::new();
+        if !has_table(&self.conn, "bounds")? {
+            return Ok(out);
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT ts FROM bounds WHERE source_id = ?1 AND kind = 0 AND name = ?2")
+            .map_err(Error::sqlite("failed to query stream bounds"))?;
+        for stream in streams {
+            let ts = stmt
+                .query_row(rusqlite::params![source_id, stream], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .optional()
+                .map_err(Error::sqlite("failed to read a stream bound"))?;
+            if let Some(ts) = ts {
+                out.insert(stream.clone(), ts);
+            }
+        }
+        Ok(out)
+    }
+
     /// Each stream's newest row the file holds for one source, sealed or
     /// live, leaving out `bounds`: a replicated copy's own rows, whose bound
     /// the protocol sets (WIRE.md §4.7).
