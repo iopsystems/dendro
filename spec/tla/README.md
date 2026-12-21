@@ -336,7 +336,7 @@ commit; zeros: a non-zero cell follows it) and the capped open.
 ## What `Regions.tla` models
 
 `Regions.tla` models the regions layout of `docs/FORMAT-v6-regions.md`
-(the draft, in PR #150, checked against its round 4; "§R" sections are its): the file is divided
+(the draft, in PR #150, checked against its rounds 4 and 5; "§R" sections are its): the file is divided
 into fixed regions, each a header and record slots, and the writer moves the head
 from region to region, reuses and punches free regions, and cleans by
 moving items. Its findings and run results are in
@@ -347,8 +347,9 @@ moving items. Its findings and run results are in
 A region is a header slot (slot 0) and `K` record slots. The header slot
 holds 0 (zeros, torn bytes, anything that does not check) or a header id
 `h`; `hi[h]` is what that header says (`seq`, role, `prev_seq`,
-`prev_end`, `first_number`). A header id is fresh at every header write,
-so it stands for `(seq, nonce)`. A record slot holds 0 or a record id;
+`prev_end`, `first_number`, `head_seq`). Roles are head, cold and, with
+`Tomb`, tombstone (a free region). A header id is fresh at every header
+write, tombstones included, so it stands for `(seq, nonce)`. A record slot holds 0 or a record id;
 `rec[id]` is the record, including the header id it was written under,
 its seed (§R2.3). The seeded check is "a record checks only under the
 header it was written under" (`Checks`); `MutNoSeed` drops the seed and
@@ -418,6 +419,7 @@ synced view, a prefix of one whose commits were all synced).
 | `NoCorrupt` | no reader operation returns `Corrupt` (the model has no damage) |
 | `ViewsSound` | every view an open or refresh takes is a log the file had at some instant of the operation; a synced view's last commit was covered by a sync that returned |
 | `ViewsNoExcluded` | the draft's claim for refresh (§R8.2, Choice 5): no operation presents a commit after a durable, visible header has excluded it |
+| `ViewsCurrent` | round 5's other claim for refresh (§R8.2), checked on the round-5 probe only: no refresh presents a view older than a head header that was durable and visible when the refresh began (one other than the view's base and its in-progress header, with a higher `seq`) |
 | `WriterReopens` | a writer's open never refuses the file |
 | `Durable` | after a reopen, the catalog holds every item an acknowledged commit added and did not drop, and none an acknowledged commit dropped (items a failed or in-flight commit touched are exempt) |
 | `PunchSafe` | no region a durable catalog names is punched or reused; checked at the punch against the durable catalog of that instant, so a catalog that names the region only later (a failed record made the log again by a torn header) is left to `WriterReopens` |
@@ -464,6 +466,33 @@ search of the whole space, so those two configs name a state constraint
 only at the points the scenario needs; so do the `reg_probe_*` configs on
 the four-header base `reg_twohop` (`ShapeTwoHop`). A constraint only prunes states, so
 what it finds is a behaviour of `Spec`.
+
+### Round 5's design: tombstones
+
+`Tomb` frees a region as the draft's round 5 does (§R2.7, §R7.3): a
+tombstone (a header of role tombstone, with the next `seq` and the
+writer's `head_seq`) over the header slot, then a sync (`TombSync`), then
+a punch of the rest; a failed sync leaves the region unpunched, and the
+header slot is never punched. A writer open frees by tombstone too, after
+any change in progress has completed. Each free is its own batch.
+`head_seq` is in every header: a head header's own `seq`; a cold header's
+or a tombstone's, the highest head `seq` the writer had written; a writer
+open starts from the highest in the vector. `Probe5` is round 5's refresh
+probe (§R8.2): one length read, one pass, open again if a value read has
+`head_seq` above the view's `h` (the in-progress header's `seq` when the
+view's open found a change in progress, else the base's), or if the
+in-progress change's `Index` now checks (`ipidx` in `ProbeOff` leaves this
+out); then the tail re-read. A view whose open found a change in
+progress reads forward only to that header's `prev_end`. Mutations:
+`MutNoHeadSeq` (only a head header above `h` opens again),
+`MutPunchFirst` (the rest punched before the tombstone's sync),
+`MutSeqNoTomb` (tombstones do not count toward the next `seq`).
+
+The round-3 shapes: `ShapeF1` is the journal's round-5 hand trace of the
+draft (four positions, one record a region, heads at positions 0, 1, 2,
+3, 1, 0, one failed commit); `ShapeLag` a writer at 0, 1, 2, 0 with the
+refresh after it has left the view's region; `ShapeIP` an open that finds
+a change in progress.
 
 ### Region configs
 

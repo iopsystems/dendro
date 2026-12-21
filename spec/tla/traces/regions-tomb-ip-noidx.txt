@@ -1,0 +1,38 @@
+reg_tomb_ip_noidx (tombstones, round 5's probe without the in-progress Index
+check, under ShapeIP): ViewsSound.  Commit (2) in region 0 fails; the change into
+position 1 has its header synced, and an open finds it in progress: the view is
+region 0's log to that header's prev_end, with h the header's seq.  The change
+completes (its tail punch removes (2)) and the writer writes (4) in region 1.  A
+refresh: the forward read stops at prev_end; the pass reads position 1's header,
+whose head_seq is h itself, not above it; and the refresh keeps region 0's log,
+which the file had left before the refresh began.  With the check, the Index at
+position 1 checks after the pass and the refresh opens again (reg_tomb_ip passes).
+  1 Initial predicate n=1 [1:1,.,.] durable=[1:1,.,.] w=idle@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  2 WriteRec("C",0,<<0, 0, 0>>) n=1 [1:1,2,.] durable=[1:1,.,.] w=sync@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  3 CommitSyncBad  n=1 [1:1,2,.] durable=[1:1,.,.] w=idle@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  4 Grow           n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  5 StartChange    n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,.,.] w=hsync@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  6 HSyncOK        n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | 2:.,.,.] w=idx@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  7 StartOp(r1)    n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | 2:.,.,.] w=idx@0k3 ab rd=o_len/open rres=(r1 :> "-") rbad=(r1 :> {})
+  8 OLen(r1)       n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | 2:.,.,.] w=idx@0k3 ab rd=o_hdr/open rres=(r1 :> "-") rbad=(r1 :> {})
+  9 OHdr(r1)       n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | 2:.,.,.] w=idx@0k3 ab rd=o_hdr/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 10 OHdr(r1)       n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | 2:.,.,.] w=idx@0k3 ab rd=o_pick/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 11 OPick(r1)      n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | 2:.,.,.] w=idx@0k3 ab rd=o_srch/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 12 OSrch(r1)      n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | 2:.,.,.] w=idx@0k3 ab rd=o_log/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 13 OLog(r1)       n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | 2:.,.,.] w=idx@0k3 ab rd=o_meta/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 14 OMeta(r1)      n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | 2:.,.,.] w=idx@0k3 ab rd=o_s6len/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 15 OS6Len(r1)     n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | 2:.,.,.] w=idx@0k3 ab rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 16 OS6(r1)        n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | 2:.,.,.] w=idx@0k3 ab rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 17 OS6(r1)        n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | 2:.,.,.] w=idx@0k3 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 18 IdxWrite       n=2 [1:1,2,. | 2:3,.,.] durable=[1:1,2,. | 2:.,.,.] w=isync@0k3 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 19 ISyncOK        n=2 [1:1,.,. | 2:3,.,.] durable=[1:1,.,. | 2:3,.,.] w=idle@1k2 rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 20 WriteRec("C",0,<<0, 0, 0>>) n=2 [1:1,.,. | 2:3,4,.] durable=[1:1,.,. | 2:3,.,.] w=sync@1k2 rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 21 StartOp(r1)    n=2 [1:1,.,. | 2:3,4,.] durable=[1:1,.,. | 2:3,.,.] w=sync@1k2 rd=f_hdr/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 22 FHdr(r1)       n=2 [1:1,.,. | 2:3,4,.] durable=[1:1,.,. | 2:3,.,.] w=sync@1k2 rd=f_fwd/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 23 FFwd(r1)       n=2 [1:1,.,. | 2:3,4,.] durable=[1:1,.,. | 2:3,.,.] w=sync@1k2 rd=f_len/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 24 FLen(r1)       n=2 [1:1,.,. | 2:3,4,.] durable=[1:1,.,. | 2:3,.,.] w=sync@1k2 rd=f_probe/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 25 FProbe(r1)     n=2 [1:1,.,. | 2:3,4,.] durable=[1:1,.,. | 2:3,.,.] w=sync@1k2 rd=f_probe/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 26 FProbe(r1)     n=2 [1:1,.,. | 2:3,4,.] durable=[1:1,.,. | 2:3,.,.] w=sync@1k2 rd=f_len2/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 27 FLen2(r1)      n=2 [1:1,.,. | 2:3,4,.] durable=[1:1,.,. | 2:3,.,.] w=sync@1k2 rd=f_eval/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 28 FEval(r1)      n=2 [1:1,.,. | 2:3,4,.] durable=[1:1,.,. | 2:3,.,.] w=sync@1k2 rd=f_pres/refresh rres=(r1 :> "ok") rbad=(r1 :> {})
+ 29 FPres(r1)      n=2 [1:1,.,. | 2:3,4,.] durable=[1:1,.,. | 2:3,.,.] w=sync@1k2 rd=idle/refresh rres=(r1 :> "ok") rbad=(r1 :> {"notlinear"})

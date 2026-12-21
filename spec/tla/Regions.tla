@@ -98,8 +98,11 @@ CONSTANTS
     MutNoHeadSeq,     \* mutation: Probe5 without head_seq: only a head header above h
                       \* opens again (tombstones and cold headers say nothing)
     MutPunchFirst,    \* mutation: Tomb punches the rest before the tombstone's sync
-    MutSeqNoTomb      \* mutation: the next seq ignores tombstones (a tombstone does not
+    MutSeqNoTomb,     \* mutation: the next seq ignores tombstones (a tombstone does not
                       \* advance the counter; an open's next seq leaves them out)
+    FixIPHdr          \* Probe5: with the in-progress change's Index, read its header
+                      \* again; open again if it is no longer the view's in-progress
+                      \* header (the change completed and its region was freed)
 
 ASSUME Pub \subseteq Readers
 ASSUME K >= 2 /\ NP >= 1
@@ -361,7 +364,7 @@ NoA == [pc |-> "idle", op |-> "-", x |-> 0, L |-> 0, i |-> 0,
         n |-> 0, base |-> 0, bh |-> 0, lim |-> 0, k |-> 0, ids |-> <<>>, ip |-> -1,
         todo |-> {}, restarts |-> 0, pvec |-> <<0, [p \in Pos |-> 0]>>, perr |-> NoErr,
         err |-> NoErr, crc |-> FALSE, ex |-> {}, pass2 |-> FALSE, cut |-> 0,
-        after |-> FALSE, lk |-> 0]
+        after |-> FALSE, lk |-> 0, dh |-> {}, ipd |-> FALSE]
 NoView == [ok |-> FALSE, base |-> 0, bh |-> 0, k |-> 0, lastId |-> 0,
            cat |-> {}, vec |-> [p \in Pos |-> 0], hh |-> 0, ip |-> -1, ih |-> 0]
 
@@ -842,6 +845,24 @@ Excluded == {cells[d[1]][d[2]] : d \in {d \in Pos \X RecSlots :
                                            /\ hi[cells[q][0]].ps = HS(cells[d[1]][0])
                                            /\ d[2] >= hi[cells[q][0]].pe}} \ {0}
 
+(* Head headers visible and durable now (synced, so not a dropped page).  *)
+DurHeads == {cells[q][0] : q \in {q \in 0..(nreg - 1) : HRole(cells[q][0]) = "H"
+                                                   /\ dcells[q][0] = cells[q][0]}}
+
+(* The view's in-progress change has completed: its Index checks and is   *)
+(* durable.                                                                 *)
+IPDone(v) == v.ip # -1 /\ IndexOK(cells, v.ip, v.ih) /\ dcells[v.ip][1] = cells[v.ip][1]
+                      /\ dcells[v.ip][0] = v.ih
+
+(* Round 5's weaker claim (§R8.2): a refresh never presents a view older  *)
+(* than a head whose header was synced before it began: a durable head    *)
+(* other than the view's base and its in-progress header, with a seq above *)
+(* the base's, or the in-progress header itself once its change has        *)
+(* completed (durably) before the refresh began ("behind").                *)
+Behind(r, v) == IF \/ \E x \in rd[r].dh : x \notin {v.bh, v.ih} /\ HS(x) > HS(v.bh)
+                   \/ rd[r].ipd
+                THEN {"behind"} ELSE {}
+
 Finish(r, res) ==
     /\ rres' = Upd(rres, r, res)
     /\ rd' = Upd(rd, r, Idle(rd[r]))
@@ -849,7 +870,7 @@ Finish(r, res) ==
 
 NewAttempt(a, rs, pv, pe) ==
     [NoA EXCEPT !.pc = "o_len", !.op = a.op, !.x = a.x, !.restarts = rs, !.pvec = pv, !.perr = pe,
-                !.ex = a.ex]
+                !.ex = a.ex, !.dh = a.dh, !.ipd = a.ipd]
 Reopen0(a) == NewAttempt(a, 0, <<0, [p \in Pos |-> 0]>>, NoErr)
 
 Restart(r, a, key) ==
@@ -902,7 +923,8 @@ StartOp(r) ==
           /\ rops' = Upd(rops, r, rops[r] - 1)
           /\ \/ rd' = Upd(rd, r, [NoA EXCEPT !.pc = "o_len", !.op = "open", !.ex = Excluded])
              \/ view[r].ok /\ rd' = Upd(rd, r, [NoA EXCEPT !.pc = "f_hdr", !.op = "refresh",
-                                                         !.ex = Excluded])
+                                                         !.ex = Excluded, !.dh = DurHeads,
+                                                         !.ipd = IPDone(view[r])])
              \/ view[r].ok /\ \E x \in Items(view[r].cat) :
                   rd' = Upd(rd, r, [NoA EXCEPT !.pc = "b_blob", !.op = "read", !.x = x])
     /\ rseen' = Upd(rseen, r, SeenNow)
@@ -1081,7 +1103,7 @@ FPres(r) ==
        ELSE /\ view' = Upd(view, r, [v EXCEPT !.k = rec[last].k + 1, !.lastId = last,
                                               !.cat = cat, !.vec = vec])
             /\ rres' = Upd(rres, r, "ok")
-            /\ rbad' = Upd(rbad, r, CheckView(r, cat, new))
+            /\ rbad' = Upd(rbad, r, CheckView(r, cat, new) \cup Behind(r, v))
             /\ rd' = Upd(rd, r, next)
             /\ UNCHANGED <<rbq, rops, rseen, rchg, rmv>>
     /\ RUnch
@@ -1167,7 +1189,8 @@ FEval(r) ==
                     /\ a.vec2[p] # 0
                     /\ IF MutNoHeadSeq THEN HRole(a.vec2[p]) = "H" /\ HS(a.vec2[p]) > v.hh
                        ELSE hi[a.vec2[p]].hs > v.hh
-        ipdone == On("ipidx") /\ v.ip # -1 /\ IndexOK(cells, v.ip, v.ih) IN
+        ipdone == On("ipidx") /\ v.ip # -1
+                  /\ (IndexOK(cells, v.ip, v.ih) \/ (FixIPHdr /\ cells[v.ip][0] # v.ih)) IN
     /\ a.pc = "f_eval"
     /\ IF Probe5
        THEN IF above \/ ipdone \/ gone THEN Goto(r, Reopen0(a))
@@ -1323,6 +1346,10 @@ ViewsSound == \A r \in Readers : rbad[r] = {}
 (* has written the header that excludes a record, no later operation      *)
 (* presents it.  Weaker than ViewsSound: a refresh may lag a region change.*)
 ViewsNoExcluded == \A r \in Readers : "excluded" \notin rbad[r]
+
+(* Round 5's other half of that claim: no refresh presents a view older   *)
+(* than a head whose header was synced before the refresh began.          *)
+ViewsCurrent == \A r \in Readers : "behind" \notin rbad[r]
 
 (* A writer can always open the file again, and finds every acknowledged *)
 (* commit's effect.                                                        *)
