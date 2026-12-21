@@ -740,6 +740,19 @@ prerelease, but does not publish to crates.io.
   `ArchiveMut::incremental_vacuum` and `archive::PAGE_SIZE`. Each is a
   SQLite operation or constant a version 6 archive does not have.
 
+## [0.8.5] - 2026-12-21
+
+### Fixed
+
+- A live version 2 replication subscriber was not told about rows that
+  retention (`evict_before`) removed after the connection opened and before
+  the publisher shipped them, when retention removed every segment of the
+  stream the publisher had not shipped. It received later rows with an
+  unreported gap, and a reconnect did not report it either, because the
+  copy's newest row had moved past the gap. The publisher now sends an
+  `Unavailable` for the gap on the next poll. Affects 0.8.0 through 0.8.4;
+  0.7.x has no `Unavailable` frame.
+
 ## [0.8.4] - 2026-12-21
 
 ### Fixed
