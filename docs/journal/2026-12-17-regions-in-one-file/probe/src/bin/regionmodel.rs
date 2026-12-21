@@ -71,12 +71,16 @@
 //!   marks its entry dead in the part's bitmap (entries/8 bytes, written
 //!   from a part's first edit on) and states a moved segment's entry
 //!   inline again, 72 bytes, until a later part takes it. Each part's
-//!   `Index` entry gains 4 bytes (its entry count). A part with every
-//!   entry dead is dropped; a part with half or more dead is rewritten:
-//!   its live entries go back inline, and the next `Index` freezes them
-//!   into new parts (appended again). A dropped or rewritten part's bytes
-//!   stop counting at once, where the draft holds them until the next
-//!   region change, a few minutes at most in these runs.
+//!   `Index` entry gains 4 bytes (its entry count). Fifth round: whether
+//!   a part is dropped or rewritten is decided when an `Index` is
+//!   written, as the draft's §R3.1 says, not at each edit. A part with
+//!   every entry dead is dropped; a part whose dead entries, less those
+//!   that form a prefix of the part by `last_ts` (retention's drops), are
+//!   half or more of its entries is rewritten: its live entries go back
+//!   inline, and the same `Index` freezes them into new parts (appended
+//!   again). A dropped or rewritten part's bytes stop counting at that
+//!   `Index`, where the draft holds them until the next region change, a
+//!   few minutes at most in these runs.
 //! - `REGION_META_PARTS=1` (with `REGION_INDEX_PARTS`): after segment
 //!   entries, while the `Index` exceeds the cap, a source's metadata (the
 //!   recording's map, keys and values, 8 bytes each of framing) moves into
@@ -199,8 +203,9 @@ struct Blob {
     bytes: u64,
     last_ts: i64,
     copies: u32,
-    /// `REGION_PART_EDITS`: the part that holds the segment's entry.
-    part: Option<usize>,
+    /// `REGION_PART_EDITS`: the part that holds the segment's entry, and
+    /// the entry's ordinal in it (parts list entries by `last_ts`).
+    part: Option<(usize, usize)>,
 }
 
 /// `REGION_PART_EDITS`: a part of segment entries.
@@ -209,6 +214,11 @@ struct Part {
     dead: u64,
     bytes: u64,
     gone: bool,
+    /// Which ordinals are dead.
+    dead_at: Vec<bool>,
+    /// The number of leading ordinals that are all dead: the dead prefix
+    /// by `last_ts`, which the rewrite rule does not count.
+    prefix: u64,
 }
 
 struct Model {
@@ -529,38 +539,56 @@ impl Model {
             + edits
     }
 
-    /// `REGION_PART_EDITS`: a segment of a part is dropped or moved.
+    /// `REGION_PART_EDITS`: a segment of a part is dropped or moved. Its
+    /// entry is marked dead; `settle_parts` decides at the next `Index`.
     fn part_edit(&mut self, si: usize, k: usize) {
-        let Some(p) = self.blobs[si][k].part.take() else { return };
+        let Some((p, ord)) = self.blobs[si][k].part.take() else { return };
         self.frozen_segs -= 1;
         if self.measuring {
             self.part_edit_count += 1;
         }
         let part = &mut self.part_list[p];
         part.dead += 1;
-        if part.dead * 2 < part.entries {
-            return;
+        part.dead_at[ord] = true;
+        while part.prefix < part.entries && part.dead_at[part.prefix as usize] {
+            part.prefix += 1;
         }
-        // Dropped (every entry dead) or rewritten (half dead): its live
-        // entries go back inline, for the next Index to freeze again.
-        part.gone = true;
-        let (bytes, all) = (part.bytes, part.dead == part.entries);
-        self.parts -= 1;
-        self.live_total -= bytes;
-        self.in_use -= bytes;
-        if self.measuring {
-            if all {
-                self.part_deaths += 1;
-            } else {
-                self.part_rewrites += 1;
+    }
+
+    /// `REGION_PART_EDITS`, before an `Index` is written: a part whose
+    /// every entry is dead is not named again (dropped); a part whose dead
+    /// entries outside its dead prefix are half or more of its entries is
+    /// rewritten: its live entries go back inline, for this `Index` to
+    /// freeze again.
+    fn settle_parts(&mut self) {
+        for p in 0..self.part_list.len() {
+            let part = &self.part_list[p];
+            if part.gone || part.dead == 0 {
+                continue;
             }
-        }
-        if !all {
-            for q in self.blobs.iter_mut() {
-                for b in q.iter_mut() {
-                    if b.part == Some(p) {
-                        b.part = None;
-                        self.frozen_segs -= 1;
+            let all = part.dead == part.entries;
+            if !all && (part.dead - part.prefix) * 2 < part.entries {
+                continue;
+            }
+            let bytes = part.bytes;
+            self.part_list[p].gone = true;
+            self.parts -= 1;
+            self.live_total -= bytes;
+            self.in_use -= bytes;
+            if self.measuring {
+                if all {
+                    self.part_deaths += 1;
+                } else {
+                    self.part_rewrites += 1;
+                }
+            }
+            if !all {
+                for q in self.blobs.iter_mut() {
+                    for b in q.iter_mut() {
+                        if b.part.is_some_and(|(bp, _)| bp == p) {
+                            b.part = None;
+                            self.frozen_segs -= 1;
+                        }
                     }
                 }
             }
@@ -583,9 +611,16 @@ impl Model {
                 }
                 cand.sort();
                 let p = self.part_list.len();
-                self.part_list.push(Part { entries: PART_SEGS, dead: 0, bytes, gone: false });
-                for &(_, si, k) in &cand[..PART_SEGS as usize] {
-                    self.blobs[si][k].part = Some(p);
+                self.part_list.push(Part {
+                    entries: PART_SEGS,
+                    dead: 0,
+                    bytes,
+                    gone: false,
+                    dead_at: vec![false; PART_SEGS as usize],
+                    prefix: 0,
+                });
+                for (ord, &(_, si, k)) in cand[..PART_SEGS as usize].iter().enumerate() {
+                    self.blobs[si][k].part = Some((p, ord));
                 }
             }
             self.frozen_segs += PART_SEGS;
@@ -608,6 +643,9 @@ impl Model {
     }
 
     fn write_index(&mut self) {
+        if self.part_edits {
+            self.settle_parts();
+        }
         self.freeze_parts();
         let bytes = self.index_bytes();
         if self.measuring {
