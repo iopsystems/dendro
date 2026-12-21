@@ -351,6 +351,9 @@ RTOMB_FAIL = {
     # change completes, the tombstone's page dropped and evicted.
     "reg_tomb_mut_punchfirst": (dict(TB, Clean=T, SyncFail=T, PageDrop=T, MaxRec=5, MaxHdr=4,
                                      MutPunchFirst=T), "ShapePF"),
+    # The next seq ignoring tombstones, across a kill and a writer open.  No
+    # counterexample at the depth reached (stopped by hand); expected.txt
+    # gives pass.
     "reg_tomb_mut_seq": (dict(TB, NP=2, MaxRec=5, MaxHdr=4, MaxCrash=1, MaxOpens=1,
                               SyncFail=T, PageDrop=T, MutSeqNoTomb=T), "ShapeIPAny"),
 }
