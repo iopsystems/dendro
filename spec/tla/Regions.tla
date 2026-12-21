@@ -492,7 +492,7 @@ StartChange ==
     /\ LET p == IF w.n # -1 THEN w.n ELSE Min(FreePos)
            h == nextH
            hd == [p |-> p, seq |-> w.high + 1, role |-> "H", ps |-> hi[w.h].seq, pe |-> w.good,
-                  fn |-> w.gnum + 1, hs |-> w.high + 1] IN
+                  fn |-> w.gnum + 1, hs |-> IF Tomb THEN w.high + 1 ELSE 0] IN
        /\ hi' = [hi EXCEPT ![h] = hd]
        /\ nextH' = h + 1
        \* A retry at the change's position may overwrite a header whose failed
@@ -506,10 +506,10 @@ StartChange ==
                                                  to |-> NoLoc, cat |-> w.cat, high |-> hd.seq]]
                /\ nextR' = nextR + 1
                /\ cells' = [cells EXCEPT ![p][1] = nextR]
-               /\ w' = [w EXCEPT !.pc = "hdr", !.n = p, !.nh = h, !.high = hd.seq, !.hhs = hd.seq,
+               /\ w' = [w EXCEPT !.pc = "hdr", !.n = p, !.nh = h, !.high = hd.seq, !.hhs = IF Tomb THEN hd.seq ELSE 1,
                                  !.use = w.use \cup {p}, !.mark = FALSE]
           ELSE /\ cells' = [cells EXCEPT ![p][0] = h]
-               /\ w' = [w EXCEPT !.pc = "hsync", !.n = p, !.nh = h, !.high = hd.seq, !.hhs = hd.seq,
+               /\ w' = [w EXCEPT !.pc = "hsync", !.n = p, !.nh = h, !.high = hd.seq, !.hhs = IF Tomb THEN hd.seq ELSE 1,
                                  !.use = w.use \cup {p}, !.mark = FALSE]
                /\ UNCHANGED <<rec, nextR>>
     /\ UNCHANGED <<dcells, nreg, dnreg, dropped, synced>>
@@ -589,7 +589,7 @@ OpenCold ==
     /\ LET p == Min(FreePos)
            h == nextH IN
        /\ hi' = [hi EXCEPT ![h] = [p |-> p, seq |-> w.high + 1, role |-> "C", ps |-> 0,
-                                   pe |-> 0, fn |-> 0, hs |-> w.hhs]]
+                                   pe |-> 0, fn |-> 0, hs |-> IF Tomb THEN w.hhs ELSE 0]]
        /\ nextH' = h + 1
        /\ cells' = [cells EXCEPT ![p][0] = h]
        /\ g' = [g EXCEPT !.punchBad = g.punchBad \/ NamedDurably(p)]
@@ -657,7 +657,7 @@ Free(p) ==
                 c1 == [cells EXCEPT ![p][0] = t] IN
             /\ t <= MaxHdr
             /\ hi' = [hi EXCEPT ![t] = [p |-> p, seq |-> w.high + 1, role |-> "T", ps |-> 0,
-                                       pe |-> 0, fn |-> 0, hs |-> w.hhs]]
+                                       pe |-> 0, fn |-> 0, hs |-> IF Tomb THEN w.hhs ELSE 0]]
             /\ nextH' = t + 1
             /\ w' = [w EXCEPT !.use = w.use \ {p}, !.pc = "tsync", !.tp = p,
                               !.high = IF MutSeqNoTomb THEN w.high ELSE w.high + 1]
@@ -806,7 +806,7 @@ Reopen ==
                      good |-> s.end, num |-> last.num, gnum |-> last.num, ab |-> ~cont, cat |-> s.cat,
                      use |-> keep \cup (IF late \/ Tomb THEN punch ELSE {}), n |-> s.ip, nh |-> 0, c |-> -1, ch |-> 0, ck |-> 0,
                      copy |-> {}, high |-> HighSeq(cells, nreg, s.ids), mark |-> FALSE,
-                     held |-> IF late THEN punch ELSE {}, hhs |-> HighHead(cells, nreg), tp |-> -1]
+                     held |-> IF late THEN punch ELSE {}, hhs |-> IF Tomb THEN HighHead(cells, nreg) ELSE 1, tp |-> -1]
             /\ g' = [g EXCEPT !.durBad = g.durBad \/ ~DurOK(s.cat), !.expect = s.cat,
                               !.unsure = Pending(s), !.opens = g.opens + 1]
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
@@ -859,8 +859,9 @@ IPDone(v) == v.ip # -1 /\ IndexOK(cells, v.ip, v.ih) /\ dcells[v.ip][1] = cells[
 (* other than the view's base and its in-progress header, with a seq above *)
 (* the base's, or the in-progress header itself once its change has        *)
 (* completed (durably) before the refresh began ("behind").                *)
-Behind(r, v) == IF \/ \E x \in rd[r].dh : x \notin {v.bh, v.ih} /\ HS(x) > HS(v.bh)
-                   \/ rd[r].ipd
+Behind(r, v) == IF /\ Probe5
+                   /\ \/ \E x \in rd[r].dh : x \notin {v.bh, v.ih} /\ HS(x) > HS(v.bh)
+                      \/ rd[r].ipd
                 THEN {"behind"} ELSE {}
 
 Finish(r, res) ==
@@ -907,8 +908,9 @@ OpenDone(r, a) ==
         cat == CatOf(ids) IN
     /\ view' = Upd(view, r, [ok |-> TRUE, base |-> a.base, bh |-> a.bh, k |-> rec[last].k + 1,
                              lastId |-> last, cat |-> cat, vec |-> a.vec,
-                             hh |-> IF a.ip # -1 THEN HS(a.vec[a.ip]) ELSE HS(a.bh),
-                             ip |-> a.ip, ih |-> IF a.ip # -1 THEN a.vec[a.ip] ELSE 0])
+                             hh |-> IF ~Probe5 THEN 0 ELSE IF a.ip # -1 THEN HS(a.vec[a.ip]) ELSE HS(a.bh),
+                             ip |-> IF Probe5 THEN a.ip ELSE -1,
+                             ih |-> IF Probe5 /\ a.ip # -1 THEN a.vec[a.ip] ELSE 0])
     /\ rres' = Upd(rres, r, "ok")
     /\ rbad' = Upd(rbad, r, CheckView(r, cat, ids))
     /\ rd' = Upd(rd, r, Idle(a))
@@ -923,8 +925,9 @@ StartOp(r) ==
           /\ rops' = Upd(rops, r, rops[r] - 1)
           /\ \/ rd' = Upd(rd, r, [NoA EXCEPT !.pc = "o_len", !.op = "open", !.ex = Excluded])
              \/ view[r].ok /\ rd' = Upd(rd, r, [NoA EXCEPT !.pc = "f_hdr", !.op = "refresh",
-                                                         !.ex = Excluded, !.dh = DurHeads,
-                                                         !.ipd = IPDone(view[r])])
+                                                         !.ex = Excluded,
+                                                         !.dh = IF Probe5 THEN DurHeads ELSE {},
+                                                         !.ipd = Probe5 /\ IPDone(view[r])])
              \/ view[r].ok /\ \E x \in Items(view[r].cat) :
                   rd' = Upd(rd, r, [NoA EXCEPT !.pc = "b_blob", !.op = "read", !.x = x])
     /\ rseen' = Upd(rseen, r, SeenNow)
