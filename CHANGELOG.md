@@ -33,6 +33,8 @@ cannot reach a failed release any other way.
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-21
+
 ### Fixed
 
 - A live version 2 replication subscriber was not told about rows that
