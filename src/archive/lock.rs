@@ -21,8 +21,10 @@
 //! The file sits beside the archive SQLite opened, so on unix a path through
 //! a symlink takes the target's lock; a hard link does not, as SQLite's own
 //! `-wal` does not. It is created on first use and never
-//! removed, not even by a create that fails: removing it would let a writer
-//! that opened the old file and one that created a new one both hold a lock.
+//! removed, not even by a create or open that fails: removing it would let a
+//! writer that opened the old file and one that created a new one both hold a
+//! lock. A refused write open of a file that is not an archive may therefore
+//! leave an empty `-lock` beside it, which is harmless.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
@@ -49,6 +51,18 @@ impl WriterLock {
     /// `path` locates the lock; `named` is the archive as the caller named
     /// it, for the error.
     pub(crate) fn acquire(path: &Path, named: &Path) -> Result<Self> {
+        Self::acquire_inner(path, named, false)
+    }
+
+    /// [`acquire`](Self::acquire) for a write open of an existing archive:
+    /// when the `-lock` does not exist and cannot be created (read-only
+    /// directory or filesystem) the open is refused as
+    /// [`ReadOnly::Media`](crate::error::ReadOnly::Media), as it always was.
+    pub(crate) fn acquire_for_open(path: &Path, named: &Path) -> Result<Self> {
+        Self::acquire_inner(path, named, true)
+    }
+
+    fn acquire_inner(path: &Path, named: &Path, media_refusal: bool) -> Result<Self> {
         let lock = lock_path(path);
         let io =
             |e: std::io::Error| Error::Message(format!("failed to lock {}: {e}", lock.display()));
@@ -66,6 +80,14 @@ impl WriterLock {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && lock.exists() => {
                 File::open(&lock).map_err(io)?
             }
+            // A `-lock` that does not exist and cannot be created, because the
+            // directory or filesystem is read-only. Only the write opens ask
+            // for this (`media_refusal`); `create` reports the I/O error.
+            Err(e) if media_refusal && !lock.exists() && is_read_only_error(&e) => {
+                // Safe to refuse: any writer would have had to create this
+                // file, so none holds it, and nothing is touched.
+                return Err(Error::ReadOnly(crate::error::ReadOnly::Media));
+            }
             Err(e) => return Err(io(e)),
         };
         match file.try_lock() {
@@ -76,4 +98,11 @@ impl WriterLock {
             Err(TryLockError::Error(e)) => Err(io(e)),
         }
     }
+}
+
+/// Whether creating a file failed because the media does not allow it:
+/// permission denied, or a read-only filesystem (`EROFS`).
+fn is_read_only_error(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || e.kind() == std::io::ErrorKind::ReadOnlyFilesystem
 }

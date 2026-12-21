@@ -962,7 +962,13 @@ impl Archive {
         // (a staged dump) take it too, deliberately: they are
         // short-lived, offline and bounded by the dump, so no long-running
         // process holds it.
-        db.apply_connection_pragmas(cache_size_kib)?;
+        if let Err(e) = db.apply_connection_pragmas(cache_size_kib) {
+            // A connection that ends in a refusal never checkpoints on close.
+            let _ = db
+                .conn
+                .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+            return Err(e);
+        }
         Ok(db)
     }
 
@@ -2852,13 +2858,66 @@ impl ArchiveMut {
         }
     }
 
-    /// [`wrap`](Self::wrap) holding the writer lock, taken after the open
-    /// succeeded so that a file the open refuses is never locked. The lock
-    /// is named after the file SQLite opened, a symlink's target, so on unix
-    /// every path through a symlink takes the same lock.
-    fn wrap_locked(db: Archive, path: &Path) -> Result<Self> {
-        let opened = db.conn.path().map(Path::new).unwrap_or(path);
-        let lock = super::lock::WriterLock::acquire(opened, path)?;
+    /// Open an existing archive for writing, holding the writer lock.
+    ///
+    /// The lock is taken BEFORE SQLite opens the file, so a refused open has
+    /// not touched it. After the open it was too late: on unix, closing any
+    /// descriptor on a file releases the process's POSIX locks on it (`sniff`
+    /// does this to a live writer), so a second process's connection could be
+    /// admitted, turn checkpoint-on-close back on, and then be refused by the
+    /// lock here; its drop then checkpointed and unlinked the live writer's
+    /// `-wal`.
+    ///
+    /// The lock is named after the file SQLite opens, a symlink's target, so
+    /// every path through a symlink takes the same lock: the path is resolved
+    /// here with `canonicalize`, which follows the same links SQLite does. A
+    /// path that does not resolve is not locked: the open reports why, and no
+    /// `-lock` file is created beside a file that is not there.
+    fn open_locked(path: &Path, cache_size_kib: i32, exclusive: bool) -> Result<Self> {
+        let lock = match std::fs::canonicalize(path) {
+            Ok(resolved) => {
+                let lock = super::lock::WriterLock::acquire_for_open(&resolved, path)?;
+                Some((lock, resolved))
+            }
+            Err(_) => None,
+        };
+        let db = Archive::open_with_cache(path, cache_size_kib, exclusive)?;
+        // Whatever refuses from here on must not let the connection
+        // checkpoint when it drops: `open_with_cache` turned that back on.
+        let no_ckpt = |db: &Archive| {
+            let _ = db
+                .conn
+                .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+        };
+        let lock = match lock {
+            Some((lock, resolved)) => {
+                // The file SQLite opened must be the one locked: a symlink
+                // retargeted or a file renamed between `canonicalize` and the
+                // open would lock X and write Y, and through the
+                // non-exclusive open admit a second writer on Y.
+                let opened = db.conn.path().and_then(|p| std::fs::canonicalize(p).ok());
+                if opened.as_deref() != Some(resolved.as_path()) {
+                    no_ckpt(&db);
+                    return Err(Error::Message(format!(
+                        "failed to open {}: the file changed while it was being opened",
+                        path.display()
+                    )));
+                }
+                lock
+            }
+            // The path did not resolve, yet SQLite opened it (it appeared
+            // between the two calls). Lock it now, by the file SQLite opened.
+            None => {
+                let opened = db.conn.path().map(Path::new).unwrap_or(path);
+                match super::lock::WriterLock::acquire_for_open(opened, path) {
+                    Ok(lock) => lock,
+                    Err(e) => {
+                        no_ckpt(&db);
+                        return Err(e);
+                    }
+                }
+            }
+        };
         let mut db = Self::wrap(db);
         db._writer_lock = Some(lock);
         Ok(db)
@@ -2874,8 +2933,7 @@ impl ArchiveMut {
     /// deletes it. [`Archive::open`] leaves an unfinished archive's files as
     /// they are.
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Archive::open_with_cache(path, READER_CACHE_SIZE_KIB, true)?;
-        ArchiveMut::wrap_locked(db, path)
+        ArchiveMut::open_locked(path, READER_CACHE_SIZE_KIB, true)
     }
 
     /// Run `f` inside one transaction: it commits when `f` returns `Ok` and
@@ -3623,8 +3681,7 @@ impl ArchiveMut {
     /// is for the writer thread that will own it.
     #[cfg_attr(not(feature = "write"), allow(dead_code))]
     pub(crate) fn open_for_write(path: &Path) -> Result<Self> {
-        let db = Archive::open_with_cache(path, WRITER_CACHE_SIZE_KIB, false)?;
-        ArchiveMut::wrap_locked(db, path)
+        ArchiveMut::open_locked(path, WRITER_CACHE_SIZE_KIB, false)
     }
 
     /// How many transactions this connection has COMMITTED.

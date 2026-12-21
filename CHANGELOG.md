@@ -33,6 +33,27 @@ cannot reach a failed release any other way.
 
 ## [Unreleased]
 
+### Fixed
+
+- Committed rows were lost after a refused `ArchiveMut::open` or `Writer::open`
+  while another process was writing the archive. In 0.8.0 through 0.8.3, the
+  open took SQLite's lock and then the writer lock; when the writer's process
+  had called `sniff` on the file (which drops that process's SQLite lock on
+  unix), the second process was admitted by SQLite, refused by the writer lock
+  as `Error::InUse`, and its connection's close then checkpointed and deleted
+  the writer's `-wal`. Rows the writer committed before that were gone if it
+  was killed afterwards. The GitHub-only prereleases v0.9.0-alpha.1 to alpha.3
+  have the same order. A write open now takes the writer lock before SQLite
+  opens the file, and a connection that ends in a refusal never checkpoints on
+  close, including when the file opened is not the one that was locked. The
+  writer lock is still one per file through symlinks. `sniff` still drops the
+  calling process's SQLite lock on a file it holds a writer on, so do not call
+  it in a process that holds a writer.
+
+### Changed
+
+- A refused write open may now leave an empty `-lock` file beside the file.
+
 ## [0.8.3] - 2026-11-24
 
 ### Added
