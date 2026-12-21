@@ -1000,13 +1000,28 @@ impl SourceCursor {
         let mut streams: BTreeSet<_> = db.all_streams(self.source_id)?.into_iter().collect();
         // Bounds matter only for a stream retention emptied that already
         // has a cursor. Avoid scanning newest rows on the ordinary poll.
-        let newest_rows = if version_2
-            && self.streams.iter().any(|(s, e)| {
-                (e.wal_after.is_some() || e.copy_newest.is_some()) && !streams.contains(s)
-            }) {
-            db.newest_rows_of(self.source_id)?
+        //
+        // This differs from main, which walks newest rows in memory. Here
+        // `newest_rows_of` is a SQL scan of every WAL row of the source, and
+        // the condition below stays true for the life of the connection
+        // (cursors are never removed). A stream missing from `all_streams`
+        // (segments and WAL) can have a newest row only in `bounds`, so look
+        // up just those streams by the table's primary key.
+        let emptied: Vec<&String> = if version_2 {
+            self.streams
+                .iter()
+                .filter(|(s, e)| {
+                    (e.wal_after.is_some() || e.copy_newest.is_some()) && !streams.contains(*s)
+                })
+                .map(|(s, _)| s)
+                .collect()
         } else {
+            Vec::new()
+        };
+        let newest_rows = if emptied.is_empty() {
             BTreeMap::new()
+        } else {
+            db.stream_bounds_of(self.source_id, emptied)?
         };
         // Include streams retention emptied: their bounds can still be
         // ahead of rows shipped to the copy.

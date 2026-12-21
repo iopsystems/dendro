@@ -492,6 +492,7 @@ fn eviction_between_segment_frames_resumes_and_reports_missing_rows() {
         // The resumed connection also continues receiving new live rows.
         origin.rows("s", [10]);
         let frames = publisher.next(&Archive::open(&o).unwrap()).unwrap();
+        assert!(unavailable(&frames).is_empty(), "no repeated Unavailable");
         assert_eq!(shipped_rows(&frames, "s"), vec![10]);
         assert_eq!(pump(frames, &mut sub).rows, 1);
         sub.finish().unwrap();

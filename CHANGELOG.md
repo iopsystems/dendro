@@ -41,9 +41,8 @@ cannot reach a failed release any other way.
   stream the publisher had not shipped. It received later rows with an
   unreported gap, and a reconnect did not report it either, because the
   copy's newest row had moved past the gap. The publisher now sends an
-  `Unavailable` for the gap on the next poll, and a resumed connection does
-  not repeat one it already sent. Affects 0.8.0 through 0.8.4; 0.7.x has no
-  `Unavailable` frame.
+  `Unavailable` for the gap on the next poll. Affects 0.8.0 through 0.8.4;
+  0.7.x has no `Unavailable` frame.
 
 ## [0.8.4] - 2026-12-21
 
