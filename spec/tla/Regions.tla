@@ -8,7 +8,9 @@
 (* A region is a header slot (slot 0) and K record slots.  The header slot *)
 (* holds 0 (zeros, torn, or anything that does not check) or a header id   *)
 (* h; hi[h] holds what that header's bytes say (seq, role, prev_seq,       *)
-(* prev_end, first_number).  A header id is fresh at every header write,   *)
+(* prev_end, first_number, head_seq).  Role "H" is a head, "C" cold, "T" a *)
+(* tombstone (Tomb), which is a free region.  A header id is fresh at      *)
+(* every header write, tombstones included,                                *)
 (* so it stands for (seq, nonce): two writes of one seq differ in h.       *)
 (* A record slot holds 0 or a record id; rec[id] holds the record,         *)
 (* including the header id it was written under (its seed, §R2.3).        *)
@@ -83,9 +85,21 @@ CONSTANTS
     Restarts,         \* open restarts before Evicted (§R5 step 6 has eight)
     PunchLazy,        \* a punch reaches the disk at the next sync; a power loss before it
                       \* may undo it, slot by slot
-    FixDropGone       \* a record that no longer checks, with nothing after it, in a head
+    FixDropGone,      \* a record that no longer checks, with nothing after it, in a head
                       \* region whose header did not change is gone (a failed commit whose
                       \* pages were dropped), not damage
+    Tomb,             \* round 5 (§R2.7, §R7.3): freeing writes a tombstone over the
+                      \* header slot, syncs, then punches the rest; the header slot is
+                      \* never punched.  Otherwise freeing punches the region whole.
+    Probe5,           \* round 5's refresh probe (§R8.2): one length read, one pass, open
+                      \* again on a head_seq above the view's h, or ("ipidx" not in
+                      \* ProbeOff) on the in-progress change's Index now checking; then
+                      \* the tail re-read ("tail")
+    MutNoHeadSeq,     \* mutation: Probe5 without head_seq: only a head header above h
+                      \* opens again (tombstones and cold headers say nothing)
+    MutPunchFirst,    \* mutation: Tomb punches the rest before the tombstone's sync
+    MutSeqNoTomb      \* mutation: the next seq ignores tombstones (a tombstone does not
+                      \* advance the counter; an open's next seq leaves them out)
 
 ASSUME Pub \subseteq Readers
 ASSUME K >= 2 /\ NP >= 1
@@ -95,6 +109,7 @@ Slots == 0..K
 RecSlots == 1..K
 RESTARTS == Restarts
 On(piece) == FixRefreshProbe /\ piece \notin ProbeOff
+              /\ ~(Probe5 /\ piece \in {"pass2", "len2", "idxhdr", "own"})
 Ops == {"C", "K", "R", "V"}   \* commits with operations
 NoLoc == <<0, 0, 0>>
 NoErr == <<"-", 0>>
@@ -102,7 +117,7 @@ NoErr == <<"-", 0>>
 Min(S) == CHOOSE x \in S : \A y \in S : x <= y
 MaxOf(S) == CHOOSE x \in S : \A y \in S : y <= x
 
-NullHdr == [p |-> 0, seq |-> 0, role |-> "-", ps |-> 0, pe |-> 0, fn |-> 0]
+NullHdr == [p |-> 0, seq |-> 0, role |-> "-", ps |-> 0, pe |-> 0, fn |-> 0, hs |-> 0]
 NullRec == [h |-> 0, seq |-> 0, p |-> 0, k |-> 0, num |-> 0, kind |-> "-", x |-> 0,
             to |-> NoLoc, cat |-> {}, high |-> 0]
 
@@ -229,7 +244,7 @@ TStaticCore(T, c, L) ==
 (* a record in a head region checks under it.                              *)
 TItemOK(T, c, L, e) ==
     LET p == e[3] IN
-    /\ p < L /\ c[p][0] # 0 /\ THS(T, c[p][0]) = e[2]
+    /\ p < L /\ c[p][0] # 0 /\ THS(T, c[p][0]) = e[2] /\ THRole(T, c[p][0]) # "T"
     /\ (THRole(T, c[p][0]) = "H" => TRecOK(T, c, p, e[4], c[p][0]))
 
 TStaticOpen(T, c, L) ==
@@ -238,9 +253,13 @@ TStaticOpen(T, c, L) ==
     ELSE LET cat == TCatOf(T, s.ids) IN
          IF \A e \in cat : TItemOK(T, c, L, e) THEN [s EXCEPT !.t = "opened", !.cat = cat] ELSE Bad
 
-(* The next seq (§R8.3): above every header and every Index's high_seq. *)
+(* The next seq (§R8.3): above every header and tombstone in the vector  *)
+(* and every Index's high_seq (MutSeqNoTomb: tombstones left out).        *)
 THighSeq(T, c, L, ids) ==
-    MaxOf({THS(T, c[p][0]) : p \in 0..(L - 1)} \cup {T.rec[ids[i]].high : i \in 1..Len(ids)} \cup {0})
+    MaxOf({THS(T, c[p][0]) : p \in {q \in 0..(L - 1) : ~(MutSeqNoTomb /\ THRole(T, c[q][0]) = "T")}}
+          \cup {T.rec[ids[i]].high : i \in 1..Len(ids)} \cup {0})
+(* The highest head_seq in the vector: a writer open starts from it (§R2.7). *)
+THighHead(T, c, L) == MaxOf({IF c[p][0] = 0 THEN 0 ELSE T.hi[c[p][0]].hs : p \in 0..(L - 1)} \cup {0})
 
 (* The logs a reader may present: <<catalog, last commit with operations, *)
 (* whole log>> for the log and each of its prefixes.                     *)
@@ -276,6 +295,7 @@ StaticCore(c, L) == TStaticCore(Tb, c, L)
 ItemOK(c, L, e) == TItemOK(Tb, c, L, e)
 StaticOpen(c, L) == TStaticOpen(Tb, c, L)
 HighSeq(c, L, ids) == THighSeq(Tb, c, L, ids)
+HighHead(c, L) == THighHead(Tb, c, L)
 LastOp(ids, j) == TLastOp(Tb, ids, j)
 Entries(s) == TEntries(Tb, s)
 SeenNow == Entries(StaticOpen(cells, nreg))
@@ -343,14 +363,14 @@ NoA == [pc |-> "idle", op |-> "-", x |-> 0, L |-> 0, i |-> 0,
         err |-> NoErr, crc |-> FALSE, ex |-> {}, pass2 |-> FALSE, cut |-> 0,
         after |-> FALSE, lk |-> 0]
 NoView == [ok |-> FALSE, base |-> 0, bh |-> 0, k |-> 0, lastId |-> 0,
-           cat |-> {}, vec |-> [p \in Pos |-> 0]]
+           cat |-> {}, vec |-> [p \in Pos |-> 0], hh |-> 0, ip |-> -1, ih |-> 0]
 
 Init ==
     /\ cells = [p \in Pos |-> [s \in Slots |-> IF p = 0 /\ s \in {0, 1} THEN 1 ELSE 0]]
     /\ dcells = cells
     /\ nreg = 1 /\ dnreg = 1 /\ dropped = {}
     /\ hi = [h \in 1..MaxHdr |-> IF h = 1 THEN [p |-> 0, seq |-> 1, role |-> "H", ps |-> 0,
-                                                pe |-> 0, fn |-> 1]
+                                                pe |-> 0, fn |-> 1, hs |-> 1]
                                     ELSE NullHdr]
     /\ nextH = 2
     /\ rec = [id \in 1..MaxRec |-> IF id = 1 THEN [h |-> 1, seq |-> 1, p |-> 0, k |-> 1, num |-> 1,
@@ -361,7 +381,8 @@ Init ==
     /\ synced = {1}
     /\ w = [pc |-> "idle", op |-> "-", cur |-> 0, p |-> 0, h |-> 1, k |-> 2, good |-> 2,
             num |-> 1, gnum |-> 1, ab |-> FALSE, cat |-> {}, use |-> {0}, n |-> -1, nh |-> 0,
-            c |-> -1, ch |-> 0, ck |-> 0, copy |-> {}, high |-> 1, mark |-> FALSE, held |-> {}]
+            c |-> -1, ch |-> 0, ck |-> 0, copy |-> {}, high |-> 1, mark |-> FALSE, held |-> {},
+            hhs |-> 1, tp |-> -1]
     /\ g = [expect |-> {}, unsure |-> {}, refused |-> FALSE, durBad |-> FALSE,
             punchBad |-> FALSE, crashes |-> 0, opens |-> 0]
     /\ rd = [r \in Readers |-> NoA]
@@ -468,7 +489,7 @@ StartChange ==
     /\ LET p == IF w.n # -1 THEN w.n ELSE Min(FreePos)
            h == nextH
            hd == [p |-> p, seq |-> w.high + 1, role |-> "H", ps |-> hi[w.h].seq, pe |-> w.good,
-                  fn |-> w.gnum + 1] IN
+                  fn |-> w.gnum + 1, hs |-> w.high + 1] IN
        /\ hi' = [hi EXCEPT ![h] = hd]
        /\ nextH' = h + 1
        \* A retry at the change's position may overwrite a header whose failed
@@ -482,10 +503,10 @@ StartChange ==
                                                  to |-> NoLoc, cat |-> w.cat, high |-> hd.seq]]
                /\ nextR' = nextR + 1
                /\ cells' = [cells EXCEPT ![p][1] = nextR]
-               /\ w' = [w EXCEPT !.pc = "hdr", !.n = p, !.nh = h, !.high = hd.seq,
+               /\ w' = [w EXCEPT !.pc = "hdr", !.n = p, !.nh = h, !.high = hd.seq, !.hhs = hd.seq,
                                  !.use = w.use \cup {p}, !.mark = FALSE]
           ELSE /\ cells' = [cells EXCEPT ![p][0] = h]
-               /\ w' = [w EXCEPT !.pc = "hsync", !.n = p, !.nh = h, !.high = hd.seq,
+               /\ w' = [w EXCEPT !.pc = "hsync", !.n = p, !.nh = h, !.high = hd.seq, !.hhs = hd.seq,
                                  !.use = w.use \cup {p}, !.mark = FALSE]
                /\ UNCHANGED <<rec, nextR>>
     /\ UNCHANGED <<dcells, nreg, dnreg, dropped, synced>>
@@ -565,7 +586,7 @@ OpenCold ==
     /\ LET p == Min(FreePos)
            h == nextH IN
        /\ hi' = [hi EXCEPT ![h] = [p |-> p, seq |-> w.high + 1, role |-> "C", ps |-> 0,
-                                   pe |-> 0, fn |-> 0]]
+                                   pe |-> 0, fn |-> 0, hs |-> w.hhs]]
        /\ nextH' = h + 1
        /\ cells' = [cells EXCEPT ![p][0] = h]
        /\ g' = [g EXCEPT !.punchBad = g.punchBad \/ NamedDurably(p)]
@@ -611,19 +632,58 @@ CopyBlob(x) ==
 (* in progress or the open cold region and that the catalog of            *)
 (* acknowledged commits does not name; punch it whole (PunchFail: the     *)
 (* punch may fail, leaving it as it was).  MutEarlyFree counts a commit    *)
-(* whose sync has not returned.                                            *)
+(* whose sync has not returned.  Tomb: write a tombstone over the header  *)
+(* slot, with the next seq and head_seq; TombSync syncs and then punches   *)
+(* the rest (a batch of one: each free has its own sync).  The region is  *)
+(* free to the writer from the tombstone's write.                          *)
 FreeCat == IF MutEarlyFree /\ w.pc = "sync" THEN Apply(w.cat, w.cur) ELSE w.cat
+Rest(c, p) == [c EXCEPT ![p] = [s \in Slots |-> IF s = 0 THEN c[p][0] ELSE 0]]
 Free(p) ==
-    /\ w.pc \in {"idle", "sync"}
+    /\ w.pc \in (IF Tomb THEN {"idle"} ELSE {"idle", "sync"})
     /\ p \in w.use /\ p \notin {w.p, w.n, w.c}
     /\ ~\E e \in FreeCat : e[3] = p
     /\ FixFailedHold => p \notin w.held
-    /\ w' = [w EXCEPT !.use = w.use \ {p}]
     /\ g' = [g EXCEPT !.punchBad = g.punchBad \/ NamedDurably(p)]
-    /\ \/ /\ cells' = [cells EXCEPT ![p] = [s \in Slots |-> 0]]
-          /\ dcells' = IF PunchLazy THEN dcells ELSE [dcells EXCEPT ![p] = [s \in Slots |-> 0]]
-       \/ PunchFail /\ UNCHANGED <<cells, dcells>>
-    /\ UNCHANGED <<nreg, dnreg, dropped, tabVars>>
+    /\ IF ~Tomb
+       THEN /\ w' = [w EXCEPT !.use = w.use \ {p}]
+            /\ \/ /\ cells' = [cells EXCEPT ![p] = [s \in Slots |-> 0]]
+                  /\ dcells' = IF PunchLazy THEN dcells ELSE [dcells EXCEPT ![p] = [s \in Slots |-> 0]]
+               \/ PunchFail /\ UNCHANGED <<cells, dcells>>
+            /\ UNCHANGED <<hi, nextH>>
+       ELSE LET t == nextH
+                c1 == [cells EXCEPT ![p][0] = t] IN
+            /\ t <= MaxHdr
+            /\ hi' = [hi EXCEPT ![t] = [p |-> p, seq |-> w.high + 1, role |-> "T", ps |-> 0,
+                                       pe |-> 0, fn |-> 0, hs |-> w.hhs]]
+            /\ nextH' = t + 1
+            /\ w' = [w EXCEPT !.use = w.use \ {p}, !.pc = "tsync", !.tp = p,
+                              !.high = IF MutSeqNoTomb THEN w.high ELSE w.high + 1]
+            /\ IF MutPunchFirst
+               THEN \/ /\ cells' = Rest(c1, p)
+                       /\ dcells' = IF PunchLazy THEN dcells ELSE Rest(dcells, p)
+                    \/ PunchFail /\ cells' = c1 /\ UNCHANGED dcells
+               ELSE cells' = c1 /\ UNCHANGED dcells
+    /\ UNCHANGED <<nreg, dnreg, dropped, rec, nextR, synced>>
+    /\ UnchRd
+    /\ Observe
+
+(* Tomb: the tombstone's sync; if it returns, the rest is punched (unless  *)
+(* MutPunchFirst did it already; PunchFail, PunchLazy as for any punch).   *)
+(* If it fails, the region stays unpunched (§R7.3).                        *)
+TombSync ==
+    /\ w.pc = "tsync"
+    /\ LET p == w.tp IN
+       \/ /\ SyncRest
+          /\ \/ /\ ~MutPunchFirst
+                /\ cells' = Rest(cells, p)
+                /\ dcells' = IF PunchLazy THEN SyncedCells ELSE Rest(SyncedCells, p)
+             \/ /\ MutPunchFirst \/ PunchFail
+                /\ UNCHANGED cells
+                /\ dcells' = SyncedCells
+       \/ /\ SyncBad
+          /\ UNCHANGED cells
+    /\ w' = [w EXCEPT !.pc = "idle", !.tp = -1]
+    /\ UNCHANGED <<nreg, rec, nextR, hi, nextH, g>>
     /\ UnchRd
     /\ Observe
 
@@ -720,13 +780,15 @@ Reopen ==
                          IF Dropped(p, k) /\ <<p, k>> \notin rew THEN dcells[p][k]
                          ELSE cells[p][k]]]
                 keep == {e[3] : e \in s.cat} \cup {b} \cup (IF s.ip # -1 THEN {s.ip} ELSE {})
-                punch == {p \in 0..(nreg - 1) : p \notin keep /\ cells[p][0] # 0}
+                punch == {p \in 0..(nreg - 1) : p \notin keep /\ cells[p][0] # 0
+                                                /\ HRole(cells[p][0]) # "T"}
                 \* With a change in progress, the punches wait until it completes
                 \* (§R6.4 "It then ..."): a record past prev_end in the base can be
                 \* the log again if the retried header is torn.  They are held, and
                 \* Free takes them after Switch.
                 late == s.ip # -1 /\ ~OpenPunchEarly
-                now == IF late THEN {} ELSE punch
+                \* Tomb: the open frees them by tombstone, as Free does, after it.
+                now == IF late \/ Tomb THEN {} ELSE punch
                 last == rec[s.ids[Len(s.ids)]]
                 cont == s.ip = -1 /\ last.kind = "X" IN
             /\ \E P \in SUBSET now :
@@ -739,9 +801,9 @@ Reopen ==
             /\ synced' = synced \cup ({d1[p][k] : p \in Pos, k \in RecSlots} \ {0})
             /\ w' = [pc |-> "idle", op |-> "-", cur |-> 0, p |-> b, h |-> s.bh, k |-> s.end,
                      good |-> s.end, num |-> last.num, gnum |-> last.num, ab |-> ~cont, cat |-> s.cat,
-                     use |-> keep \cup (IF late THEN punch ELSE {}), n |-> s.ip, nh |-> 0, c |-> -1, ch |-> 0, ck |-> 0,
+                     use |-> keep \cup (IF late \/ Tomb THEN punch ELSE {}), n |-> s.ip, nh |-> 0, c |-> -1, ch |-> 0, ck |-> 0,
                      copy |-> {}, high |-> HighSeq(cells, nreg, s.ids), mark |-> FALSE,
-                     held |-> IF late THEN punch ELSE {}]
+                     held |-> IF late THEN punch ELSE {}, hhs |-> HighHead(cells, nreg), tp |-> -1]
             /\ g' = [g EXCEPT !.durBad = g.durBad \/ ~DurOK(s.cat), !.expect = s.cat,
                               !.unsure = Pending(s), !.opens = g.opens + 1]
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
@@ -823,7 +885,9 @@ OpenDone(r, a) ==
         last == ids[Len(ids)]
         cat == CatOf(ids) IN
     /\ view' = Upd(view, r, [ok |-> TRUE, base |-> a.base, bh |-> a.bh, k |-> rec[last].k + 1,
-                             lastId |-> last, cat |-> cat, vec |-> a.vec])
+                             lastId |-> last, cat |-> cat, vec |-> a.vec,
+                             hh |-> IF a.ip # -1 THEN HS(a.vec[a.ip]) ELSE HS(a.bh),
+                             ip |-> a.ip, ih |-> IF a.ip # -1 THEN a.vec[a.ip] ELSE 0])
     /\ rres' = Upd(rres, r, "ok")
     /\ rbad' = Upd(rbad, r, CheckView(r, cat, ids))
     /\ rd' = Upd(rd, r, Idle(a))
@@ -929,7 +993,7 @@ OMeta(r) ==
             ELSE Goto(r, [a EXCEPT !.pc = "o_s6len"])
        ELSE LET e == CHOOSE e \in a.todo : TRUE
                 p == e[3] IN
-            IF p >= a.L \/ a.vec[p] = 0 \/ HS(a.vec[p]) # e[2]
+            IF p >= a.L \/ a.vec[p] = 0 \/ HS(a.vec[p]) # e[2] \/ HRole(a.vec[p]) = "T"
             THEN Err(r, a, <<"mismatch", e[1]>>)
             ELSE IF HRole(a.vec[p]) = "C" \/ RecOK(cells, p, e[4], a.vec[p])
             THEN Goto(r, [a EXCEPT !.todo = a.todo \ {e}])
@@ -982,7 +1046,10 @@ NewIds(r, a) ==
 FFwd(r) ==
     LET a == rd[r]
         v == view[r]
-        s == Fwd(cells, v.base, v.bh, a.k, K, a.ids[Len(a.ids)]) IN
+        \* Probe5, a view whose open found a change in progress: stop at its
+        \* header's prev_end (§R8.2 step 2).
+        lim == IF Probe5 /\ v.ip # -1 THEN hi[v.ih].pe - 1 ELSE K
+        s == Fwd(cells, v.base, v.bh, a.k, lim, a.ids[Len(a.ids)]) IN
     /\ a.pc = "f_fwd"
     /\ IF cells[v.base][rec[v.lastId].k] # v.lastId
        THEN Goto(r, Reopen0(a))
@@ -1003,8 +1070,8 @@ FPres(r) ==
         new == NewIds(r, a)
         cat == Fold(v.cat, new, 1)
         locs == {<<e[2], e[3]>> : e \in cat}
-        miss == {l \in locs : HS(v.vec[l[2]]) # l[1]}
-        ok == \A l \in miss : HS(cells[l[2]][0]) = l[1]
+        miss == {l \in locs : HS(v.vec[l[2]]) # l[1] \/ HRole(v.vec[l[2]]) = "T"}
+        ok == \A l \in miss : HS(cells[l[2]][0]) = l[1] /\ HRole(cells[l[2]][0]) # "T"
         vec == [p \in Pos |-> IF \E l \in miss : l[2] = p THEN cells[p][0] ELSE v.vec[p]]
         last == IF new = <<>> THEN a.lk ELSE new[Len(new)]
         next == IF a.after THEN Reopen0(a) ELSE Idle(a) IN
@@ -1091,9 +1158,22 @@ FEval(r) ==
                 /\ \E i \in 1..Len(a.ids) : cells[v.base][rec[a.ids[i]].k] # a.ids[i]
         \* The view's last record after its markers are dropped: the record
         \* before the cut, read now.
-        lk == IF past # {} /\ rec[v.lastId].k >= cut THEN cells[v.base][cut - 1] ELSE v.lastId IN
+        lk == IF past # {} /\ rec[v.lastId].k >= cut THEN cells[v.base][cut - 1] ELSE v.lastId
+        \* Probe5 (§R8.2 step 4): a header or tombstone with head_seq above
+        \* the view's h (MutNoHeadSeq: a head header with seq above h), or
+        \* ("ipidx") the in-progress change's Index, read after the pass,
+        \* now checks.
+        above == \E p \in 0..(a.L2 - 1) :
+                    /\ a.vec2[p] # 0
+                    /\ IF MutNoHeadSeq THEN HRole(a.vec2[p]) = "H" /\ HS(a.vec2[p]) > v.hh
+                       ELSE hi[a.vec2[p]].hs > v.hh
+        ipdone == On("ipidx") /\ v.ip # -1 /\ IndexOK(cells, v.ip, v.ih) IN
     /\ a.pc = "f_eval"
-    /\ IF left \/ own \/ gone \/ (moved /\ ~PresentFirst) \/ lk = 0
+    /\ IF Probe5
+       THEN IF above \/ ipdone \/ gone THEN Goto(r, Reopen0(a))
+            ELSE Goto(r, [a EXCEPT !.pc = "f_pres", !.cut = 0, !.after = FALSE,
+                                   !.lk = v.lastId])
+       ELSE IF left \/ own \/ gone \/ (moved /\ ~PresentFirst) \/ lk = 0
        THEN Goto(r, Reopen0(a))
        ELSE Goto(r, [a EXCEPT !.pc = "f_pres", !.cut = IF past # {} THEN cut ELSE 0,
                               !.after = moved, !.lk = lk])
@@ -1142,6 +1222,7 @@ WriterStep ==
     \/ Grow \/ StartChange \/ HdrWrite \/ HSyncOK \/ ChangeSyncBad \/ IdxWrite \/ ISyncOK
     \/ OpenCold \/ ColdSyncOK \/ ColdSyncBad
     \/ \E p \in Pos : Free(p)
+    \/ TombSync
     \/ Close \/ CloseSync
     \/ Kill \/ Power \/ Reopen
     \/ \E d \in dropped : Evict(d)
@@ -1151,7 +1232,7 @@ Next == WriterStep \/ \E r \in Readers : ReaderStep(r)
 Spec == Init /\ [][Next]_vars
 
 WriterInFlight == CommitSyncOK \/ CommitSyncBad \/ HdrWrite \/ HSyncOK \/ ChangeSyncBad
-                  \/ IdxWrite \/ ISyncOK \/ ColdSyncOK \/ ColdSyncBad \/ CloseSync
+                  \/ IdxWrite \/ ISyncOK \/ ColdSyncOK \/ ColdSyncBad \/ CloseSync \/ TombSync
 FairSpec == Spec /\ WF_vars(WriterInFlight)
                  /\ \A r \in Readers : WF_vars(ReaderStep(r) /\ rd[r].pc # "idle")
 
@@ -1183,6 +1264,43 @@ ShapeTwoHop ==
         /\ rd[r].pc = "f_hdr" => (w.pc = "idx" /\ nextR = 3)
         /\ rd[r].op # "read"
 
+(* Round 3's shapes.  A reader opens only while the writer is idle in     *)
+(* region pOpen after record nOpen - 1, and starts its refresh only while  *)
+(* the writer is idle in region pRef after record nRef - 1; no blob reads. *)
+ShapeAt(pOpen, nOpen, pRef, nRef) ==
+    \A r \in Readers :
+        /\ (rd[r].op = "open" /\ rd[r].pc # "idle") => (w.pc = "idle" /\ w.p = pOpen /\ nextR = nOpen)
+        /\ rd[r].pc = "f_hdr" => (w.pc = "idle" /\ w.p = pRef /\ nextR = nRef)
+        /\ rd[r].op # "read"
+(* The i-th head header written (tombstones and cold headers not counted). *)
+HeadNo(h) == Cardinality({j \in 1..h : hi[j].role = "H"})
+(* The journal's round-5 hand trace (draft "Round 5: ABA-proof headers"),  *)
+(* with K = 2 (one record a region): heads at positions 0, 1, 2, 3, 1, 0;  *)
+(* records Index, C, Index, C, C (fails: X), Index, K, Index, K, Index.    *)
+(* Only X's sync fails (a retried change repeats a position, which the    *)
+(* head order excludes).  The view is region 2's log; the refresh starts   *)
+(* once the change into position 3 has completed.                          *)
+F1Heads == <<0, 1, 2, 3, 1, 0>>
+F1Kinds == <<"I", "C", "I", "C", "I", "C", "I", "K", "I", "K", "I">>
+ShapeF1 ==
+    /\ \A h \in 1..(nextH - 1) : hi[h].role \in {"H", "T"}
+    /\ \A h \in 1..(nextH - 1) : hi[h].role = "H" =>
+                                       HeadNo(h) <= 6 /\ hi[h].p = F1Heads[HeadNo(h)]
+    /\ \A id \in 1..(nextR - 1) : id <= 11 /\ rec[id].kind = F1Kinds[id]
+    /\ w.ab => nextR \in {7, 8}
+    /\ ShapeAt(2, 6, 3, 8)
+(* The view left behind (TailSure without tombstones): heads at 0, 1, 2,  *)
+(* 0; the view is region 1's log; the refresh starts once the writer has   *)
+(* committed in region 2.                                                   *)
+ShapeLag == /\ \A h \in 1..(nextH - 1) : hi[h].role = "H" =>
+                                           HeadNo(h) <= 4 /\ hi[h].p = <<0, 1, 2, 0>>[HeadNo(h)]
+            /\ ShapeAt(1, 5, 2, 7)
+(* An open that finds a change in progress (its header synced, its Index  *)
+(* not yet written), then refreshes at any time.                           *)
+ShapeIP == \A r \in Readers :
+              /\ (rd[r].op = "open" /\ rd[r].pc # "idle") => w.pc = "idx"
+              /\ rd[r].op # "read"
+
 (* reg_r3_present_first_nonempty: a refresh presents only when step 2   *)
 (* found records, so a counterexample presents a non-empty set.            *)
 ShapeNonEmptyPresent == \A r \in Readers : rd[r].pc = "f_pres" => NewIds(r, rd[r]) # <<>>
@@ -1190,7 +1308,7 @@ ShapeNonEmptyPresent == \A r \in Readers : rd[r].pc = "f_pres" => NewIds(r, rd[r
 TypeOK ==
     /\ nreg \in 1..NP /\ dnreg \in 1..NP
     /\ w.pc \in {"idle", "sync", "hdr", "hsync", "idx", "isync", "csync", "bsync", "xsync",
-                 "down", "refused", "closed"}
+                 "tsync", "down", "refused", "closed"}
     /\ \A r \in Readers : rres[r] \in {"-", "ok", "evicted", "corrupt"}
 
 (* An open, a refresh or a read returns a view, the item's bytes or       *)

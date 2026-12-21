@@ -149,7 +149,8 @@ RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              Clean=F, Markers=F, Closes=F, MutNoSeed=F, MutNoNonce=F, MutHdrAfterIndex=F,
              MutNoBlobHdr=F, MutNoMetaReread=F, MutNoStep6=F, MutEarlyFree=F, FixFailedHold=T, HoldToHeader=F, OpenPunchEarly=F,
              FixErrReread=T, FixRefreshProbe=T, ProbeOff='{"own"}', PresentFirst=F, MarkerDrop=T,
-             Restarts=8, PunchLazy=F, TailSure=F, FixDropGone=T, FixPrevEnd=T)
+             Restarts=8, PunchLazy=F, TailSure=F, FixDropGone=T, FixPrevEnd=T,
+             Tomb=F, Probe5=F, MutNoHeadSeq=F, MutPunchFirst=F, MutSeqNoTomb=F)
 RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet NoHidden"
 RCONFIGS = {
     # The model with the findings' fixes (FixFailedHold, FixDropGone, FixPrevEnd,
@@ -290,3 +291,59 @@ for n, (base, o, *c) in RPASS_ALT.items():
 for n, o in RLIVE.items():
     rwrite(n, o, spec="FairSpec", properties="OpsEnd")
 rwrite("reg_live_nofair", RLIVE["reg_live"], properties="OpsEnd")
+
+# ---------------------------------------------------------------------------
+# Round 3: the draft's round 5, tombstones (Tomb) and the one-pass probe on
+# head_seq (Probe5).  A tombstone takes a header write, so MaxHdr counts them.
+TB = dict(Tomb=T, Probe5=T)
+# Four positions, one record a region (K = 2): the journal's round-5 hand
+# trace under ShapeF1 (six head headers, eleven records, one failed commit
+# whose tail punch fails).
+F1 = dict(NP=4, K=2, MaxRec=11, MaxHdr=6, SyncFail=T, PunchFail=T)
+# The view left behind: heads at 0, 1, 2, 0 under ShapeLag.
+LAG = dict(NP=4, K=2, MaxRec=7, MaxHdr=4, PunchFail=T)
+ONEPASS = '{"own", "pass2", "len2", "idxhdr"}'
+RTOMB = {
+    # Each must pass.
+    "reg_tomb_base": (dict(TB, MaxHdr=5), None),
+    "reg_tomb_clean": (dict(TB, Clean=T, MaxHdr=5), None),
+    "reg_tomb_f1": (dict(F1, **TB, MaxHdr=10), "ShapeF1"),
+    "reg_tomb_lag": (dict(LAG, **TB, MaxHdr=7), "ShapeLag"),
+    # reg_probe_nolen2's pattern: one length read, before the pass.
+    "reg_tomb_nolen2": (dict(RBASEONLY["reg_twohop"], **TB, MaxHdr=6), "ShapeTwoHop"),
+    # An open that finds a change in progress, then two refreshes (§R8.2's
+    # in-progress Index check).
+    "reg_tomb_ip": (dict(TB, MaxOps=2, MaxHdr=5, SyncFail=T), "ShapeIP"),
+    # §R5 step 6 on tombstones: opens only, four positions, cleaning, so the
+    # writer frees and reuses regions during an open.
+    "reg_tomb_step6": (dict(TB, NP=4, MaxOps=0, Clean=T, MaxHdr=6), None),
+    # Failed syncs dropping header and tombstone pages, failed punches.
+    "reg_tomb_faults": (dict(TB, SyncFail=T, PageDrop=T, PunchFail=T, MaxHdr=5), None),
+    # Crashes: a writer open frees by tombstone after any change in progress.
+    "reg_tomb_crash": (dict(TB, MaxCrash=1, MaxOpens=1, PowerLoss=T, Markers=T, MaxHdr=5), None),
+    "reg_tomb_hold_open": (dict(RCONFIGS["reg_hold_open"], **TB, MaxHdr=6), None),
+    # head_seq and high_seq across a kill and a writer open, with dropped
+    # header pages: can a seq a reader has seen be issued again?
+    "reg_tomb_reissue": (dict(TB, NP=2, MaxRec=5, MaxHdr=4, MaxCrash=1, MaxOpens=1,
+                              SyncFail=T, PageDrop=T), None),
+}
+# Each fails the invariant expected.txt gives.  The F1 configs check
+# ViewsNoExcluded alone, the draft's claim.
+RTOMB_FAIL = {
+    "reg_f1_twopass": (dict(F1), "ShapeF1"),
+    "reg_f1_onepass": (dict(F1, ProbeOff='{"own", "pass2"}'), "ShapeF1"),
+    "reg_lag_tailsure": (dict(LAG, TailSure=T, ProbeOff=ONEPASS), "ShapeLag"),
+    # Mutations of the tombstone design.
+    "reg_tomb_ip_noidx": (dict(TB, MaxOps=2, MaxHdr=5, SyncFail=T, ProbeOff='{"own", "ipidx"}'),
+                          "ShapeIP"),
+    "reg_tomb_mut_nostep6": (dict(TB, NP=4, MaxOps=0, Clean=T, MaxHdr=6, MutNoStep6=T), None),
+    "reg_tomb_mut_nohs": (dict(TB, Clean=T, MaxHdr=6, MutNoHeadSeq=T), None),
+    "reg_tomb_mut_punchfirst": (dict(TB, Clean=T, SyncFail=T, PageDrop=T, MaxHdr=5,
+                                     MutPunchFirst=T), None),
+    "reg_tomb_mut_seq": (dict(TB, NP=2, MaxRec=5, MaxHdr=4, MaxCrash=1, MaxOpens=1,
+                              SyncFail=T, PageDrop=T, MutSeqNoTomb=T), None),
+}
+RF1WEAK = {"reg_f1_twopass", "reg_f1_onepass"}
+for n, (o, c) in list(RTOMB.items()) + list(RTOMB_FAIL.items()):
+    rwrite(n, dict(RBASE, **o), inv="TypeOK ViewsNoExcluded" if n in RF1WEAK else RINV,
+           constraint=c)
