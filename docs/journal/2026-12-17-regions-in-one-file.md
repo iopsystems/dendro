@@ -52,7 +52,7 @@ yet reviewed. Details are in "Round 5: ABA-proof headers".
   half-dead rewrite, decided when an `Index` is written), in
   "Several-source buffers with compaction" below, and in `regionmodel`,
   which now decides at `Index` time, as the draft does, not at each edit.
-  **`grid4.sh` was not re-run** (below).
+  `grid4.sh` was re-run in round 5b (below); its output did not change.
 - **F5:** §R7.4: "the failed part is never named; the region is freed by
   §R7.2 when its live count is 0", for a failed `Blobs` and a failed
   part alike.
@@ -98,14 +98,15 @@ yet reviewed. Details are in "Round 5: ABA-proof headers".
   allocated.
 - **For the model.** What the model must add to check tombstones is
   listed under "Round 5", for its next round.
-- **Not done.** The input recording could not be fetched: on 2026-12-21
-  its artifact and its experiment were both reported not found on the
-  SystemsLab instance, and no local copy with the recorded SHA-256 was
-  found. So `grid4.sh` was not re-run after F4's change, and `grid.sh`
-  to `grid3.sh` were not re-run either. Those three set no option the
-  change touches (it runs only under `REGION_PART_EDITS`), and the model
-  builds. `model-results-4.txt` is still round 4's output, from the
-  per-edit rule.
+- **Grids re-run (round 5b).** The input recording was fetched and its
+  SHA-256 checked. `grid4.sh` was re-run on the F4 model (rewrites decided
+  when an `Index` is written, dead prefixes by `last_ts` exempt): its
+  output equals round 4's `model-results-4.txt` byte for byte, so no
+  figure in the entry or the draft changes, and no conclusion changes.
+  The exemption matters only when a part's dead entries form a prefix by
+  `last_ts`, which these runs do not produce. `grid.sh`, `grid2.sh` and
+  `grid3.sh` also reproduce their committed outputs byte for byte. The
+  longest run took about 35 seconds.
 - **Estimate.** Tombstones add 0.25 week to step 2 and 0.25 to step 5:
   about 16.5 weeks serial, not 16.
 
@@ -1250,8 +1251,8 @@ part with a dead entry costs at most `ceil(entries / 8)` bytes of
 bitmap. Dead bytes outside prefixes are still at most about half of the
 part bytes in use. The draft's §R3.1 decides at each `Index`, and
 `regionmodel` now does too (`settle_parts`, called before an `Index` is
-written; round 4's model decided at each edit). Its results are not yet
-re-run (see "Changes in round 5").
+written; round 4's model decided at each edit). Its grid4 results, re-run in
+round 5b, are the same as round 4's.
 
 ### For the model
 
