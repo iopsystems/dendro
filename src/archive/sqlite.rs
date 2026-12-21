@@ -2876,7 +2876,7 @@ impl ArchiveMut {
     fn open_locked(path: &Path, cache_size_kib: i32, exclusive: bool) -> Result<Self> {
         let lock = match std::fs::canonicalize(path) {
             Ok(resolved) => {
-                let lock = super::lock::WriterLock::acquire(&resolved, path)?;
+                let lock = super::lock::WriterLock::acquire_for_open(&resolved, path)?;
                 Some((lock, resolved))
             }
             Err(_) => None,
@@ -2909,7 +2909,7 @@ impl ArchiveMut {
             // between the two calls). Lock it now, by the file SQLite opened.
             None => {
                 let opened = db.conn.path().map(Path::new).unwrap_or(path);
-                match super::lock::WriterLock::acquire(opened, path) {
+                match super::lock::WriterLock::acquire_for_open(opened, path) {
                     Ok(lock) => lock,
                     Err(e) => {
                         no_ckpt(&db);

@@ -35,8 +35,8 @@ cannot reach a failed release any other way.
 
 ### Fixed
 
-- Committed rows were lost after a refused `ArchiveMut::open` while another
-  process was writing the archive. In 0.8.0 through 0.8.3, the open took
+- Committed rows were lost after a refused `ArchiveMut::open` or `Writer::open`
+  while another process was writing the archive. In 0.8.0 through 0.8.3, the open took
   SQLite's lock and then the writer lock; when the writer's process had
   called `sniff` on the file (which drops that process's SQLite lock on
   unix), the second process was admitted by SQLite, refused by the writer
@@ -52,8 +52,7 @@ cannot reach a failed release any other way.
 
 ### Changed
 
-- A refused write open of a file that is not an archive may now leave an
-  empty `-lock` file beside it.
+- A refused write open may now leave an empty `-lock` file beside the file.
 
 ## [0.8.3] - 2026-11-24
 

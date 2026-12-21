@@ -205,3 +205,31 @@ fn a_wal_sidecar_without_shm_is_refused_rather_than_read_short() {
         "the refusal is SQLite's own, not a short read: {err}"
     );
 }
+
+/// An archive with no `-lock` on read-only media: the lock cannot be created,
+/// and the write opens still refuse by name, so a caller that falls back to
+/// `Archive::open` on `ReadOnly::Media` keeps working.
+#[test]
+fn a_lockless_archive_on_read_only_media_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clean.dendro");
+    write_clean(&path);
+    let _ = std::fs::remove_file(sidecar(&path, "-lock"));
+    let Some(_guard) = ReadOnlyDir::new(dir.path()) else {
+        eprintln!("running as root; read-only media cannot be staged");
+        return;
+    };
+    assert!(!sidecar(&path, "-lock").exists());
+
+    let err = ArchiveMut::open(&path).expect_err("refused");
+    assert!(
+        matches!(err, dendro::Error::ReadOnly(dendro::ReadOnly::Media)),
+        "ArchiveMut::open: {err}"
+    );
+    let err = Writer::open(&path, Box::new(Tags)).expect_err("refused");
+    assert!(
+        matches!(err, dendro::Error::ReadOnly(dendro::ReadOnly::Media)),
+        "Writer::open: {err}"
+    );
+    assert!(!sidecar(&path, "-lock").exists());
+}
