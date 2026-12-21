@@ -33,6 +33,8 @@ cannot reach a failed release any other way.
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-21
+
 ### Fixed
 
 - Committed rows were lost after a refused `ArchiveMut::open` or `Writer::open`
