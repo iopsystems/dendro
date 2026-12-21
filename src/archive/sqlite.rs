@@ -2874,39 +2874,14 @@ impl ArchiveMut {
     /// path that does not resolve is not locked: the open reports why, and no
     /// `-lock` file is created beside a file that is not there.
     fn open_locked(path: &Path, cache_size_kib: i32, exclusive: bool) -> Result<Self> {
-        let mut created_lock = None;
         let lock = match std::fs::canonicalize(path) {
             Ok(resolved) => {
-                let lock_file = super::lock::lock_path(&resolved);
-                let existed = lock_file.exists();
                 let lock = super::lock::WriterLock::acquire(&resolved, path)?;
-                if !existed {
-                    created_lock = Some(lock_file);
-                }
                 Some((lock, resolved))
             }
             Err(_) => None,
         };
-        let db = match Archive::open_with_cache(path, cache_size_kib, exclusive) {
-            Ok(db) => db,
-            Err(e) => {
-                // The `-lock` this call created is removed only when the gate
-                // refused the file as not a dendro archive. No dendro writer
-                // can open such a file, so a lock on an inode that is then
-                // unlinked grants nothing: nobody can be, or become, a writer
-                // of it. On any other error (`InUse`, `ReadOnly`, I/O) the
-                // file may be a valid archive another process is opening at
-                // this moment, having opened the very inode we created and
-                // not yet locked it; unlinking would let it lock the
-                // orphan while a third process creates and locks a new file.
-                if matches!(e, Error::NotAnArchive { .. }) {
-                    if let Some(lock_file) = created_lock {
-                        let _ = std::fs::remove_file(lock_file);
-                    }
-                }
-                return Err(e);
-            }
-        };
+        let db = Archive::open_with_cache(path, cache_size_kib, exclusive)?;
         // Whatever refuses from here on must not let the connection
         // checkpoint when it drops: `open_with_cache` turned that back on.
         let no_ckpt = |db: &Archive| {

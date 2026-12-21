@@ -20,13 +20,11 @@
 //!
 //! The file sits beside the archive SQLite opened, so on unix a path through
 //! a symlink takes the target's lock; a hard link does not, as SQLite's own
-//! `-wal` does not. It is created on first use and is not removed, not even
-//! by a create or open that fails: removing it would let a writer that opened
-//! the old file and one that created a new one both hold a lock. The one
-//! exception is a write open the gate refused as not a dendro archive, which
-//! removes a `-lock` that call created: no dendro writer can open such a
-//! file, so a lock on its unlinked inode grants nothing. An open refused for
-//! any other reason (`InUse`, read-only media, an I/O error) leaves it.
+//! `-wal` does not. It is created on first use and never
+//! removed, not even by a create or open that fails: removing it would let a
+//! writer that opened the old file and one that created a new one both hold a
+//! lock. A refused write open of a file that is not an archive may therefore
+//! leave an empty `-lock` beside it, which is harmless.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};

@@ -248,12 +248,14 @@ fn a_refused_write_open_leaves_a_finished_newer_archive_untouched() {
 }
 
 /// A refused write open of a WAL database that was closed cleanly leaves no
-/// sidecar behind, opened directly or through a symlink. The open creates an
+/// `-wal` or `-shm` behind, opened directly or through a symlink. The open creates an
 /// empty `-wal` (and `Writer::open` a `-shm`) beside the file SQLite opens;
 /// with nothing in the `-wal` to fold in, the close checkpoint runs and
-/// removes them.
+/// removes them. A `-lock` may remain: it is never removed, because removing
+/// a fresh one could give two writers the lock (a file that is mid-copy is
+/// refused as not an archive too), so the listing leaves it out.
 #[test]
-fn a_refused_write_open_of_a_cleanly_closed_wal_database_leaves_no_sidecar() {
+fn a_refused_write_open_of_a_cleanly_closed_wal_database_leaves_no_wal_or_shm() {
     let dir = tempfile::tempdir().unwrap();
     let real = dir.path().join("real");
     std::fs::create_dir(&real).unwrap();
@@ -266,6 +268,7 @@ fn a_refused_write_open_of_a_cleanly_closed_wal_database_leaves_no_sidecar() {
         let mut names: Vec<String> = std::fs::read_dir(&real)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.ends_with("-lock"))
             .collect();
         names.sort();
         names

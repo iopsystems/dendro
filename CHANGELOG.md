@@ -50,6 +50,11 @@ cannot reach a failed release any other way.
   symlinks. `sniff` still drops the calling process's SQLite lock on a file
   it holds a writer on, so do not call it in a process that holds a writer.
 
+### Changed
+
+- A refused write open of a file that is not an archive may now leave an
+  empty `-lock` file beside it.
+
 ## [0.8.3] - 2026-11-24
 
 ### Added
