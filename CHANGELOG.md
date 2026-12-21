@@ -35,9 +35,10 @@ cannot reach a failed release any other way.
 
 ### Fixed
 
-- Committed rows were lost after a refused `ArchiveMut::open` or `Writer::open`
-  while another process was writing the archive. In 0.8.0 through 0.8.3, the open took
-  SQLite's lock and then the writer lock; when the writer's process had
+- Committed rows were lost after a refused `ArchiveMut::open` or
+  `Writer::open` while another process was writing the archive. In 0.8.0
+  through 0.8.3, the open took SQLite's lock and then the writer lock; when
+  the writer's process had
   called `sniff` on the file (which drops that process's SQLite lock on
   unix), the second process was admitted by SQLite, refused by the writer
   lock as `Error::InUse`, and its connection's close then checkpointed and

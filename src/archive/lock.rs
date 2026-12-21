@@ -103,9 +103,6 @@ impl WriterLock {
 /// Whether creating a file failed because the media does not allow it:
 /// permission denied, or a read-only filesystem (`EROFS`).
 fn is_read_only_error(e: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    const EROFS: i32 = 30;
     e.kind() == std::io::ErrorKind::PermissionDenied
         || e.kind() == std::io::ErrorKind::ReadOnlyFilesystem
-        || (cfg!(unix) && e.raw_os_error() == Some(EROFS))
 }
