@@ -147,8 +147,15 @@ f7_zeros_shape7               NoCorrupt
 # Stopped at the 75-minute limit, round 2, no violation (depth, distinct, queued):
 # reg_crash_faults 34, 38,770,100, 7,363,987; reg_clean_faults 41,
 # 135,330,570, 12,204,632; reg_clean_crash 42, 39,250,517, 3,293,975
-# reg_clean_reopen, reg_readers, reg_reissue: re-run on round 2's model
-# pending; their "pass" is the expectation, not a result.
+# reg_clean_reopen, reg_readers, reg_reissue: run in round 3 on its final
+# model (they have Tomb and Probe5 off, so round 3 leaves them as round 2
+# had them), 4 workers, one at a time, while other runs shared the machine:
+# reg_readers 51, 69,995,788, 6,190,569 (load average 266 at its start);
+# @@LONG@@
+# Their "pass" is the expectation, not a result.
+# Round 3 re-ran every failing round-2 config with NoHidden among its
+# invariants: each fails the same invariant as before (distinct counts at a
+# violation differ between runs with several workers).
 # Round 3, 2026-12-21: round 2's configs are unchanged by round 3's switches
 # (reg_base: 1,126,446 distinct, depth 104, as before); NoHidden is added to
 # their invariants (reg_crash passes with it: 2,995,473, 113).  Round 3's
@@ -172,9 +179,9 @@ f7_zeros_shape7               NoCorrupt
 # Failing as expected (distinct, depth, time): reg_f1_twopass 153,696, 70,
 # 13 s; reg_f1_onepass 16,119, 56, 2 s; reg_lag_tailsure 5,862, 47, 2 s;
 # reg_tomb_f1_nohs 59,914, 58, 6 s; reg_tomb_lag_nohs 18,438, 48, 2 s;
-# reg_tomb_ip_noidx 22,624, 29, 2 s; reg_tomb_mut_nostep6 121,591, 22, 8 s;
-# reg_tomb_mut_punchfirst 52,492, 34, 10 s; reg_tomb_asis_iphdr 1,733,541,
-# 39, 3 min 25 s; reg_tomb_asis_drophdr 4,874,494, 27, 26 min 45 s.
+# reg_tomb_ip_noidx 22,580, 30, 2 s; reg_tomb_mut_nostep6 121,591, 22, 8 s;
+# reg_tomb_mut_punchfirst 52,492, 34, 10 s; reg_tomb_asis_iphdr 1,753,665,
+# 39, 5 min 22 s; reg_tomb_asis_drophdr 4,874,494, 27, 26 min 45 s.
 # reg_f1_*, reg_lag_*, reg_tomb_f1*, reg_tomb_lag*, reg_tomb_ip*,
 # reg_tomb_nolen2, reg_tomb_clean_drop, reg_tomb_mut_punchfirst and
 # reg_tomb_mut_seq search
@@ -247,8 +254,8 @@ reg_f1_onepass                ViewsNoExcluded
 reg_lag_tailsure              ViewsSound
 reg_tomb_f1_nohs              ViewsNoExcluded
 reg_tomb_lag_nohs             ViewsSound
-reg_tomb_ip_noidx             ViewsSound
+reg_tomb_ip_noidx             ViewsCurrent
 reg_tomb_mut_nostep6          ViewsSound
 reg_tomb_mut_punchfirst       NoCorrupt
-reg_tomb_asis_iphdr           ViewsSound
+reg_tomb_asis_iphdr           ViewsCurrent
 reg_tomb_asis_drophdr         ViewsSound

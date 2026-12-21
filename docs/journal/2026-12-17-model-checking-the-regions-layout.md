@@ -487,7 +487,13 @@ its own sync, the punch); a tombstone is written only while the writer
 is idle between commits; a failed tombstone sync does not make the
 writer leave its head region (as a failed `Blobs` sync does not); and a
 writer open's frees are later steps of the writer, so a crash can fall
-between them.
+between them. Two places where the model is not the draft as written:
+`h` is the in-progress header's `seq` when the open found a change in
+progress, else the base's (draft change 7 below: the draft's other
+definition, the highest `head_seq` in the vector, can differ); and
+`ViewsCurrent` checks heads whose header was durable when the refresh
+began, where the draft claims heads synced before the probe (step 3)
+began, so a head synced during steps 1 and 2 is not checked.
 
 The journal entry of the design lists what the model must check ("For
 the model"); each item, with its config:
@@ -559,7 +565,7 @@ the model"); each item, with its config:
 9. **An open that finds a change in progress**: `reg_tomb_ip` (the open
    runs while a change's header is synced and its `Index` not written,
    then two refreshes) passes (17,441,379 distinct states, depth 136); without the in-progress
-   `Index` check (`reg_tomb_ip_noidx`) it fails `ViewsSound`
+   `Index` check (`reg_tomb_ip_noidx`) it fails `ViewsCurrent`
    (a 28-state trace, `traces/regions-tomb-ip-noidx.txt`): the change
    completes, and its header's `head_seq` is the view's `h` itself.
 10. Index parts: not modelled (round 2's note above stands).
@@ -570,7 +576,7 @@ Other configs on tombstones, each passing: `reg_tomb_base`
 
 **A new finding: the in-progress `Index` check can be defeated.**
 `reg_tomb_asis_iphdr` (`reg_tomb_crash` with the probe as the draft
-writes it) fails `ViewsSound` and `ViewsCurrent` (a 39-state trace,
+writes it) fails `ViewsCurrent` (a 39-state trace,
 `traces/regions-tomb-asis-iphdr.txt`). An open finds a change in
 progress. The change then completes, and the writer (in the trace after a
 kill and a writer open, which must change region; the trace with a live
@@ -597,8 +603,11 @@ alone misses it; `FixIPHdr` does not, since the in-progress position no
 longer holds the view's header (the dropped page was evicted, whether
 or not the new head lands there). `reg_tomb_ipdrop` (a kill, a writer
 open, `SyncFail` and `PageDrop`, the reader's open only while a change
-is in progress) checks `ViewsSound` and `ViewsCurrent` on this case,
-with no violation to depth 37 (stopped); without `FixIPHdr` the evicted header alone already
+is in progress) checks `ViewsSound` and `ViewsCurrent` with this case
+in its bounds, and found no violation to depth 37 (stopped). That is
+the argument's only support: the run was stopped, nothing shows it
+reached a reissued `seq`, and with two positions the new head can only
+land at the in-progress position; without `FixIPHdr` the evicted header alone already
 fails (`reg_tomb_asis_drophdr`, above). A `seq` issued again with
 another nonce matters only where the reader compares `seq` alone, which
 is the `head_seq` condition.
@@ -652,7 +661,17 @@ result:
 | `reg_clean_faults` | `Clean`, `SyncFail`, `PunchFail` | 41 | 135,330,570 | 12,204,632 |
 | `reg_clean_crash` | `Clean`, one crash, one open, `PowerLoss` | 42 | 39,250,517 | 3,293,975 |
 
-`reg_clean_reopen`, `reg_readers`, `reg_reissue`: re-run on round 2's model pending.
+Run in round 3 on its final model (they have `Tomb` and `Probe5` off, so
+round 3's changes leave them as round 2 had them), 4 workers, one at a
+time, while other runs shared the machine:
+
+| config | overrides | depth (4 workers) | distinct | queued |
+|---|---|---|---|---|
+| `reg_readers` | two readers (one plain, one synced view), 2 positions, 5 records | 51 | 69,995,788 | 6,190,569 |
+@@LONG@@
+
+Round 3 also re-ran every failing config above with `NoHidden` among its
+invariants: each fails the same invariant as before.
 
 As-is, probe and mutation configs (each one switch from a passing config):
 
@@ -734,11 +753,19 @@ Failing as expected:
 | `reg_lag_tailsure` | `ViewsSound` | 46 | 5,862 | 47 | 2 s |
 | `reg_tomb_f1_nohs` | `ViewsNoExcluded` | 57 | 59,914 | 58 | 6 s |
 | `reg_tomb_lag_nohs` | `ViewsSound` | 47 | 18,438 | 48 | 2 s |
-| `reg_tomb_ip_noidx` | `ViewsSound` | 28 | 22,624 | 29 | 2 s |
+| `reg_tomb_ip_noidx` | `ViewsCurrent` | 28 | 22,580 | 30 | 2 s |
 | `reg_tomb_mut_nostep6` | `ViewsSound` | 22 | 121,591 | 22 | 8 s |
 | `reg_tomb_mut_punchfirst` | `NoCorrupt` | 34 | 52,492 | 34 | 10 s |
-| `reg_tomb_asis_iphdr` | `ViewsSound` | 39 | 1,733,541 | 39 | 3 min 25 s |
+| `reg_tomb_asis_iphdr` | `ViewsCurrent` | 39 | 1,753,665 | 39 | 5 min 22 s |
 | `reg_tomb_asis_drophdr` | `ViewsSound` | 27 | 4,874,494 | 27 | 26 min 45 s |
+
+`ViewsSound` no longer counts `ViewsCurrent`'s "behind": a review of
+this round found that it did, so `reg_tomb_ip_noidx` and
+`reg_tomb_asis_iphdr` were reported as `ViewsSound` though the view
+each keeps is a log the file had during the refresh. Both were re-run
+after the change; the passing configs are unaffected (the state space is
+the same, and every config that checks `ViewsSound` also checks
+`ViewsCurrent`).
 
 ## Crash table coverage (§R12)
 
@@ -848,11 +875,13 @@ Against round 5 (tombstones), round 3 of this entry finds:
    freed after the pass read it defeats the check
    (`reg_tomb_asis_iphdr`); with it the refresh also opens again when an
    in-progress header's dropped page is evicted (`reg_tomb_asis_drophdr`)
-   and when a reopened writer issues the in-progress header's `seq`
-   again, a case the `head_seq` condition (strictly above `h`) misses.
+   and, by the argument under "`head_seq` and `high_seq` across a writer
+   crash" (not shown by a trace), when a reopened writer issues the
+   in-progress header's `seq` again, a case the `head_seq` condition
+   (strictly above `h`) misses.
 2. §R8.3 and §R8.2: say that a `seq` issued again can make a head's
    `head_seq` equal a view's `h`, and that the check above is what
-   catches it.
+   catches it (argued, not shown).
 3. With that check, no `ViewsSound` violation with dropped header pages
    turned up at the bounds reached (`reg_tomb_ipdrop`, `reg_tomb_faults`).
    The draft claims only `ViewsNoExcluded` there; it may be able to claim
@@ -868,4 +897,17 @@ Against round 5 (tombstones), round 3 of this entry finds:
    order matters).
 6. The own-header check stays unneeded: it is off in every round-3
    config.
+7. §R8.2 defines `h` twice: "the highest `head_seq` in its header
+   vector", and "`v` unless the view's open found a change in progress,
+   then that header's `seq`". They differ when a tombstone carries the
+   `seq` of a head header whose sync failed and whose page was then
+   dropped and evicted: the writer frees a region after the failed
+   header sync (the draft's `head_seq` counts every head header the
+   writer wrote), and an open finds no change in progress but a
+   tombstone with `head_seq` above `v`. With the first definition step 2
+   has no in-progress header to stop at; with the second (the model's)
+   every refresh opens again on that tombstone until the writer writes a
+   newer head. The draft should say which, and whether a tombstone's
+   `head_seq` counts a head header whose sync failed. (Found by reading
+   the model, not by a trace.)
 

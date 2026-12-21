@@ -1,5 +1,6 @@
 reg_tomb_ip_noidx (tombstones, round 5's probe without the in-progress Index
-check, under ShapeIP): ViewsSound, through ViewsCurrent's "behind".  Commit (2) in
+check, under ShapeIP): ViewsCurrent (the view kept is a log the file had during
+the refresh, so ViewsSound holds).  Commit (2) in
 region 0 fails; the change into position 1 has its header synced, and an open
 finds it in progress: the view is region 0's log to that header's prev_end, with
 h the header's seq.  The change then completes (Index 3 synced; the tail punch

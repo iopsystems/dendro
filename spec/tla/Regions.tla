@@ -268,8 +268,10 @@ THighSeq(T, c, L, ids) ==
 (* change in progress, so its h is that seq; the reopened writer's next     *)
 (* head can carry the same seq, and a head_seq equal to h opens nothing.    *)
 (* The in-progress position then no longer holds the view's header (the     *)
-(* page was evicted), which FixIPHdr catches wherever the new head lands;   *)
-(* reg_tomb_reissue checks it within its bounds.                            *)
+(* page was evicted), which FixIPHdr catches wherever the new head lands.  *)
+(* This is argued, not shown: reg_tomb_ipdrop (two positions, so the new   *)
+(* head lands there) found no violation to the depth it reached, and no    *)
+(* config was seen to reach the reissue.                                   *)
 THighHead(T, c, L) == MaxOf({IF c[p][0] = 0 THEN 0 ELSE T.hi[c[p][0]].hs : p \in 0..(L - 1)} \cup {0})
 
 (* The logs a reader may present: <<catalog, last commit with operations, *)
@@ -1310,7 +1312,8 @@ ShapeAt(pOpen, nOpen, pRef, nRef) ==
 HeadNo(h) == Cardinality({j \in 1..h : hi[j].role = "H"})
 (* The journal's round-5 hand trace (draft "Round 5: ABA-proof headers"),  *)
 (* with K = 2 (one record a region): heads at positions 0, 1, 2, 3, 1, 0;  *)
-(* records Index, C, Index, C, C (fails: X), Index, K, Index, K, Index.    *)
+(* records Index, C, Index, C, Index, C (fails: X), Index, K, Index, K,   *)
+(* Index.                                                                  *)
 (* Only X's sync fails (a retried change repeats a position, which the    *)
 (* head order excludes).  The view is region 2's log; the refresh starts   *)
 (* once the change into position 3 has completed.                          *)
@@ -1365,7 +1368,9 @@ NoCorrupt == \A r \in Readers : rres[r] # "corrupt"
 
 (* Every view a reader took was the file's log at some instant of the     *)
 (* operation; a synced view, a prefix of it with every commit synced.     *)
-ViewsSound == \A r \in Readers : rbad[r] = {}
+(* ("behind", from Probe5's refreshes, is ViewsCurrent's, not this one's: *)
+(* a view the file held during the refresh but left before it began.)     *)
+ViewsSound == \A r \in Readers : rbad[r] \ {"behind"} = {}
 
 (* The draft's own claim for refresh (§R8.2, Choice 5): once the writer   *)
 (* has written the header that excludes a record, no later operation      *)
@@ -1373,7 +1378,10 @@ ViewsSound == \A r \in Readers : rbad[r] = {}
 ViewsNoExcluded == \A r \in Readers : "excluded" \notin rbad[r]
 
 (* Round 5's other half of that claim: no refresh presents a view older   *)
-(* than a head whose header was synced before the refresh began.          *)
+(* than a head whose header was synced before the refresh began.  The     *)
+(* draft claims more, heads synced before the probe (step 3) began; the   *)
+(* model takes the durable heads at the refresh's start (StartOp), so a   *)
+(* head synced during steps 1 and 2 is not checked.                       *)
 ViewsCurrent == \A r \in Readers : "behind" \notin rbad[r]
 
 (* A writer can always open the file again, and finds every acknowledged *)
