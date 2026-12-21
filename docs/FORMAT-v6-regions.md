@@ -15,7 +15,13 @@ model's findings; the entry's "Changes in round 4" lists each change.
 Round 5 makes region headers ABA-proof: a freed region's header block
 holds a tombstone with a fresh `seq` (§R2.7), so a position's header
 only ever increases, and the refresh's probe is re-derived on that
-(§R8.2); the entry's "Changes in round 5" lists each change.
+(§R8.2); the entry's "Changes in round 5" lists each change. Round 6
+states that a read of a header block is not assumed atomic against a
+write of it (§R2.8), and makes the open's comparison and the refresh's
+probe safe against a read that returns a mix of two values. It also
+makes the probe find a view whose head or change in progress was
+dropped and its `seq` issued again (§R8.2); the entry's "Changes in
+round 6" lists each change.
 
 Section numbers `§R` are this file's. "§N" alone is FORMAT-v6's.
 
@@ -146,6 +152,13 @@ of its own, so a torn record write cannot damage it, and the region's
 records start block-aligned. The writer never punches that block
 (§R7.3).
 
+A header that checks with a `role` above 2 was written by a later 6.x
+layout. A reader does not take it as free, since that could misread the
+region. It refuses the archive with `UnsupportedFeature`, naming the
+role, at the open (§R5 step 2) or the refresh (§R8.2 step 3) that reads
+it. A writer refuses it as well. This is §14.6's rule for a high-bit
+code, applied to the field.
+
 ### R2.3 The seeded check
 
 Every record inside a region (kinds 2, 3, 4 and 7) is framed as §2.2,
@@ -241,28 +254,131 @@ written under a tombstone, and nothing is seeded by it.
 
 A reader treats a tombstone as a free region, as it treats a header
 that does not check, with two differences. Its `seq` counts toward the
-next `seq` (§R8.3) and toward `high_seq` (§R3). And its `(seq, nonce)`
-is a value in the header vector (§R5 step 2), compared like a header's.
+next `seq` (§R8.3) and toward `high_seq` (§R3). And its `(seq, nonce,
+role, head_seq)` is a value in the header vector (§R5 step 2), compared
+like a header's.
 
-What it buys: **a position's header only ever increases.** Every write
-to a header block, a header of a new use or a tombstone, carries a
+What it buys: **a position's durable header only ever increases.** Every
+write to a header block, a header of a new use or a tombstone, carries a
 `seq` above every one written before it, and nothing else writes or
-punches that block. A position therefore never returns to an earlier
-value, nor to zeros once it has held a header. With the block punched,
-as before round 5, a position went header, zeros, header, zeros, and two
+punches that block. Without a power loss, a position's durable value
+therefore never returns to an earlier one. With the block punched, as
+before round 5, a position went header, zeros, header, zeros, and two
 reads of zeros could bracket a whole use of the region: the ABA case by
 which a writer that moves during a refresh's probe hides from it (the
-journal entry's "Round 5"). What a read returns can still go back when
-an unsynced write's page is dropped after a failed sync; §R8.2 says why
-the probe does not depend on that.
+journal entry's "Round 5").
+
+What a read returns can still go back, in three ways:
+
+- **A dropped page.** An unsynced write's page is dropped after a failed
+  sync and then evicted, and the read returns the durable value again.
+  §R8.2 says why the probe does not depend on it.
+- **A power loss.** A power loss can tear a header or tombstone write.
+  The block then does not check, so the position reads as free after it
+  has held a header. A torn retried header can also let its `seq` be
+  issued again, with a new nonce (§R8.3, §R12). No view outlives a power
+  loss, since the page cache it read from is gone. A view opened after
+  one records the torn block's bytes (§R5 step 2). Round 5 said a
+  position never returns to zeros, or to a block that does not check,
+  once it has held a header. That is false after a power loss, and
+  harmless to live views for these reasons.
+- **A mixed read.** A read that overlaps a write of the block, on a
+  filesystem where the two are not atomic against each other, can
+  return a mix of the two values (§R2.8).
 
 `head_seq` lets one read of a position show that a head region newer
 than a reader's was written, even after that head's own position has
-been freed and reused: every header and tombstone written after a head
-header carries that head's `seq` or a higher one. A writer opening a
-file starts from the highest `head_seq` in the header vector it read
-(§R5 step 2); the newest head region is in that vector, since a head
-region is freed only after a later one exists.
+been freed and reused. Every header and tombstone written after a head
+header whose sync returned carries that head's `seq` or a higher one. A
+writer opening a file starts from the highest `head_seq` in the header
+vector it read (§R5 step 2). The newest head region is in that vector,
+since a head region is freed only after a later one exists, and a
+synced head's position holds it or a later value. A head header whose
+sync failed is not covered. If its page is dropped and evicted before
+the next writer's open reads its position, that writer can issue its
+`seq` again, and write headers whose `head_seq` is below it (§R8.3).
+§R8.2 says how a view that took such a header finds out.
+
+### R2.8 Reading a header block
+
+**Read atomicity is not assumed.** This draft does not assume that a
+read of a header block is atomic against a write of it. Here is how
+each filesystem behaves for the buffered reads and writes the library
+uses:
+
+- **XFS:** a buffered read takes the inode's I/O lock shared, and a
+  buffered write takes it exclusive. A read returns the block as it was
+  before a write or after it, never a mix.
+- **ext4:** a buffered read takes no lock against a buffered write of
+  the same page. It copies the page while the write may be copying into
+  it, so a 4 KiB read can return the start of one value and the rest of
+  another.
+- **APFS:** not documented, so it is treated as ext4.
+
+A reader could find out which filesystem it is on, but the rules below
+cost little and hold on all three. A *mixed read* is a mix of two values
+of one block: the block as it was before a write, and the value the
+write puts there. Three facts bound what a mixed read can do.
+
+- **In a live file, a block that does not check is either recorded or
+  mixed.** Every write to a header block is a whole header or tombstone
+  that checks (§R2.2, §R2.7). A block that does not check otherwise
+  holds bytes from before any such write: zeros, at a position the file
+  holds whose header was never written (growth, §R7.3), or a write torn
+  by a power loss. No view outlives a power loss. The vector of the open
+  or refresh that made the view records the bytes of each block that
+  does not check (§R5 step 2). For a position beyond the vector's length
+  the recorded bytes are zeros, since the file is extended with zeros
+  and never truncated (§R6.4).
+
+  So a read that does not check and differs from the recorded bytes
+  overlapped a write. A mix differs from the block as it was before the
+  write in at least one byte the write changed. When the block before
+  the write was the recorded bytes, the mix therefore differs from them.
+  When a header was written there since, the mix equals the recorded
+  bytes only if the bytes it takes from two headers, each with a nonce
+  chosen afresh, match bytes recorded before either was written: a
+  chance of about 2^-64.
+- **A mix that checks is a chance of 2^-32 per mixed read.** Its
+  `meta_crc` would have to match bytes taken from two writes. The draft
+  accepts it as it accepts a stale frame that checks (§R2.3).
+- **While a header or tombstone write is in progress, the writer writes
+  nothing else to the file.** The writer is one thread (DESIGN.md: "the
+  writer is a single thread") and issues one write at a time. A punch
+  does not touch a header block (§R7.3). So two reads of one block that
+  return the same mix were made during the same write, and nothing else
+  in the file changed between them. Two mixes of different writes are
+  equal only by the chance above.
+
+A header block is written only to a region that is not in use: a new
+use's header, before any record of that use (§R6.3), or a tombstone,
+after the commits that free the region are durable (§R7.3). Reading a
+block mid-write as free is therefore right about the region's use at
+that instant. What a mix loses is the earlier value: its `seq`, and its
+`head_seq` as evidence that the writer has moved. Two places depend on
+that evidence, and each compares a block that does not check with the
+recorded bytes:
+
+- the open's comparison of two header vectors (§R5 step 6);
+- the refresh's probe (§R8.2 step 3), which reads such a block again.
+
+Round 5 took every block that does not check as one value, "does not
+check". So two mixed reads compared equal, and a mixed read lost the
+evidence of a head change (the journal entry's "Round 6").
+
+Every other read of a header takes a mixed read as a header that
+changed or that does not check: §R5 step 4's re-read, §R8.2 step 1 and
+§R8.3. Each then restarts the open, opens again or returns `Evicted`.
+That is conservative, and it is the answer the write gives once it
+completes. A writer's open holds the lock, so no other writer writes
+during its reads, and it reads no mix.
+
+**Records.** A record is written once, at the end of its region's log,
+or written again with the same bytes (§R6.4 step 2). A mixed read of
+one is a mix of it and the bytes before it, which belong to an earlier
+use, are zeros, or are the same bytes. Such a read does not check,
+except by the 2^-32 chance, so the log reads as ending before the
+record, as a read made before the write would.
 
 ## R3. References and the `Regions` section
 
@@ -435,9 +551,14 @@ choosing large regions. (The model behind the journal entry also wrote an
    prerelease; refuse it with `UnsupportedFeature` naming that layout
    (§R11, **Choice 7**). Read `region_bytes`.
 2. Read the file's length, then the region header at every position it
-   holds whole. This is the *header vector*: per position, `(seq, nonce,
-   role, head_seq)` for a header, `(seq, nonce)` for a tombstone (§R2.7),
-   or "does not check".
+   holds whole. This is the *header vector*. Per position it holds
+   `(seq, nonce, role, head_seq)` for a header or a tombstone that checks
+   (`role` 2 for a tombstone, §R2.7). For a block that does not check it
+   holds the block's bytes; a reader may keep a 128-bit hash of them
+   instead. Round 5 recorded "does not check" alone, and `(seq, nonce)`
+   alone for a tombstone, though a writer open and §R8.2 use a
+   tombstone's `head_seq`. A header with a `role` above 2 is refused
+   (§R2.2).
 3. Take the head region with the highest `seq`. If the vector has no
    head region, the attempt fails at this step (a writer may have freed
    the head while the vector was read, or the file is damaged): see
@@ -495,7 +616,8 @@ choosing large regions. (The model behind the journal entry also wrote an
    may since have been freed and reused.
 6. Read the length and every region header again. If the vector
    changed (a value differs, or the length holds another position),
-   restart at step 2. After eight restarts, fail with `Evicted`.
+   restart at step 2. Two blocks that do not check are equal only when
+   their bytes are. After eight restarts, fail with `Evicted`.
 
    **Why an equal vector means nothing moved.** Headers only increase
    (§R2.7). A position read with the same value at step 2 and step 6
@@ -514,6 +636,28 @@ choosing large regions. (The model behind the journal entry also wrote an
    so the open builds the catalog of the base either way; a tombstone
    whose sync failed leaves its region unpunched (§R7.3), so its items,
    which no durable catalog names, are still its old use's bytes.
+
+   **Mixed reads (§R2.8).** A read at step 2 or step 6 can overlap a
+   write of the block. Round 5 compared every block that does not check
+   as one value, "does not check", so two mixed reads at one position
+   compared equal. The same held for a mixed read against a block that
+   was torn or never written. The round-6 review's trace, given for the
+   refresh's probe (the journal entry's "Round 6"), has the same shape
+   here. A head header written and completed at that position between
+   the two reads is missed, and steps 3 to 5 may have read across the
+   change. Blocks that do not check are now compared by their bytes.
+   Two equal values at one position are then one of two things:
+   - a value the block held, as above;
+   - two reads of one mix, made during one write. While that write was
+     in progress the writer wrote nothing else (§R2.8), so the file held
+     still while steps 3 to 5 read it.
+   The open reads such a block as free, which is right while its write
+   is in progress. The write is a new use's header, before any record of
+   the use, or a tombstone, written after the commits that free the
+   region are durable, so the catalog of a log read to its end names
+   nothing in it (step 5). A mixed read at one step and not at the
+   other makes the vectors differ, and the attempt restarts. Two mixes
+   of different writes are equal only by chance (§R2.8).
 
    **The restart limit** is eight, where FORMAT-v6 §4.2 has three, because
    the writer changes the vector in bursts: within one tick of commits a
@@ -945,32 +1089,72 @@ holds the header vector its open or last rebuild read.
 
 ### R8.2 Refresh
 
-A view holds `v`, the `seq` of its head region, and `h`, the highest
-`head_seq` in its header vector. `h` is `v` unless the view's open found
-a change in progress (§R5 step 3): then `h` is that header's `seq`, the
-view's head is the base, and the view holds the base's log only to that
-header's `prev_end`.
+A view holds `v`, the `seq` of its head region, and `h`. If the view's
+open found a change in progress (§R5 step 3), `h` is the in-progress
+header's `seq`. The view's head is then the base, the view holds the
+base's log only to that header's `prev_end`, and it records that
+header's position and `nonce`. Otherwise `h` is `v`.
 
-1. Read the view's head region header. If its `seq` or `nonce` changed, or
-   it does not check, the region was freed or reused under the view: open
-   again (§R5).
+Round 5 defined `h` as the highest `head_seq` in the header vector, and
+said that this was `v` or the in-progress header's `seq`. The two
+differ when a header or tombstone outlives an earlier head header in
+the page cache: the head header's page was dropped and evicted, and the
+later write was not. The higher value then comes from a head header
+that never became durable. A later writer can issue that `seq` again
+(§R8.3), and its heads' `head_seq` would not be above such an `h`. `h`
+is now taken only from the head headers the view holds. A value whose
+`head_seq` is above it then opens the view again (step 4), at each
+refresh, until the writer's next head has a higher `seq`. That is the
+writer's retried change, or, if it died, the change a writer open makes
+at once after an unclean end (§R6.4 step 3).
+
+1. Read the view's head region header. If its `seq` or `nonce` changed,
+   or it does not check, the region was freed or reused under the view:
+   open again (§R5). A mixed read (§R2.8) opens again as well, which is
+   conservative.
 2. Read forward from the view's last record, comparing its tail as §12.1
    does. When `h` is above `v`, stop at the in-progress header's
    `prev_end`, and drop a marker past it (§R2.5). An `Index` met here
    names parts: read those the view has not read (§R3.1), and add their
    regions to the view's header vector as §R8.3 says.
 3. The probe, whatever step 2 found: read the file's length, then the
-   header of every position it holds whole, once each.
+   header of every position it holds whole, once each. A read that does
+   not check, and whose bytes differ from the view's vector at that
+   position, overlapped a write (§R2.8). For a position beyond the
+   vector's length the vector's bytes are zeros. Read such a block
+   again, up to three times, until a read checks or equals the vector's
+   bytes. If none does, open again (§R5). The value the probe takes at a
+   position is its last read. A header with a `role` above 2 is refused
+   (§R2.2).
 4. Open again (§R5) if:
-   - a header or tombstone the probe read has `head_seq` above `h`: the
-     writer has written a head region header since the view's vector was
-     read. This covers a later head whose `Index` checks; a later head
-     that names the view's region and excludes a commit the view holds;
-     and the view's own region freed or reused, since a region is freed
-     only after a later head's change has completed, and its tombstone
-     carries that head's `seq` or a higher one;
-   - `h` is above `v`, and the `Index` of the header whose `seq` is `h`,
-     read after the probe, now checks: the change in progress completed.
+   - a value the probe took has `head_seq` above `h`: the writer has
+     written a head region header since the view's vector was read.
+     This covers a later head whose `Index` checks, and a later head
+     that names the view's region and excludes a commit the view holds.
+     When `h` is `v`, it also covers the view's own region freed or
+     reused. A region is freed only after a later head's change has
+     completed, and its tombstone carries that head's `seq` or a higher
+     one, above `v`. When `h` is above `v`, the base is freed only after
+     the in-progress change completes, and the tombstone's `head_seq`
+     can be `h` itself, which is not above `h`. The next bullet and
+     step 1 then find the base's header changed. Round 5 claimed this
+     bullet alone covered the view's own region freed, which is not so
+     when `h` is above `v`;
+   - a header the view holds is gone. Either the value the probe took at
+     the view's head position, or, when `h` is above `v`, at the
+     in-progress header's position, is not that header (another `seq`
+     or `nonce`, or a block that does not check). Or the probe took, at
+     any position, a header or tombstone with `seq` `v` or `h` and
+     another `nonce`.
+     The header was overwritten by the writer, or dropped and evicted
+     (§R2.7), and its `seq` may have been issued again (§R8.3). Round 5
+     looked for the in-progress header only through its `Index`, at its
+     position, and so missed a `seq` issued again elsewhere ("A `seq`
+     issued again", below). Step 1 reads the view's head before the
+     probe, so this bullet also covers a head that changes after step
+     1;
+   - `h` is above `v`, and the in-progress header's `Index`, read after
+     the probe, now checks: the change in progress completed.
 5. Read again, in one read, the view's last record and every record step
    2 found. If any no longer checks, open again. A failed commit's pages
    can be dropped (§7), and a dropped page, once evicted, does not come
@@ -982,30 +1166,107 @@ header's `prev_end`.
    view's header vector; none has `head_seq` above `h`.
 
 **Why one pass is enough** (proposed, pending a check by the TLA+
-model; the journal entry's "Round 5" lists what the model must add).
-Three facts:
+model; the journal entry's "Round 5" and "Round 6" list what the model
+must add). Three facts:
 
-- A position's durable value only increases (§R2.7): every write to a
-  header block carries a higher `seq`, and nothing punches the block.
-- A read returns the durable value or a higher one. The page cache holds
+- **A position's durable value only increases** (§R2.7). Every write to
+  a header block carries a higher `seq`, and nothing punches the block.
+  A power loss can tear a write, but no view outlives one.
+- **A value the probe takes is the position's durable value at the
+  probe's start, or a value written after that.** The page cache holds
   the block's last write (pending, synced, or dropped after a failed
-  sync) or nothing, and then the read returns the disk's; a write is
-  never below the durable value it can fall back to.
-- Every header and tombstone written after a head header has a
-  `head_seq` of at least that head's `seq`.
+  sync) or nothing, in which case the read returns the disk's. A write
+  is never below the durable value it can fall back to. A read that
+  overlaps a write is taken only if it checks or equals the vector's
+  bytes (step 3, §R2.8). A read that checks is a value the block held,
+  except with probability 2^-32 per mixed read. A read equal to the
+  vector's bytes is the block as the vector read it, except by a chance
+  of about 2^-64 when a header was written there since, because every
+  write since checks.
+- **Every header and tombstone written after a head header whose sync
+  returned has a `head_seq` of at least that head's `seq`.** The writer
+  that wrote the head holds it in memory. A later writer starts from
+  the highest `head_seq` in its open's vector (§R2.7). The synced
+  head's position contributes to that vector at the head's value or a
+  later one, by the first fact. That open holds the lock, so no write
+  overlaps its reads. Round 5 stated this fact for every head header.
+  It does not hold for one whose sync failed: once that header's page
+  is dropped and evicted, the next writer can issue its `seq` again,
+  with headers whose `head_seq` is below it (§R8.3).
 
 So when a head region header with a `seq` above `h` was synced before
-the probe began, the probe's read of its position returns that header
-or a later value, either with `head_seq` above `h`, and the refresh
-opens again. Unlike two equal passes, this does not depend on any
-position holding still while the writer moves. Every change that
-completes synced its header before its `Index`, so:
+the probe began, the probe takes, at its position, that header or a
+later value, either with `head_seq` above `h`, and the refresh opens
+again. If the reads there stay mixed, the refresh opens again anyway.
+Unlike two equal passes, this does not depend on any position holding
+still while the writer moves. Every change that completes synced its
+header before its `Index`, so:
 
 - a refresh never presents a commit that a change whose header was
   synced before the probe began has excluded (ring finding B5; the
   model's `ViewsNoExcluded`);
 - a refresh never presents a view older than the newest head whose
   header was synced before the probe began.
+
+Both hold with mixed reads and with a `seq` issued again, by the two
+paragraphs that follow.
+
+**A read that overlaps a write** (round 6). Round 5 took every read
+that did not check as a free region. On ext4 a read can overlap the
+write it reads (§R2.8). The round-6 review's trace, on round-5 rules,
+uses positions D < B < A, and V, the view's head region:
+
+1. A commit X in V fails its sync and survives. H2 at A names V, is
+   synced, and its change completes before the probe.
+2. The probe reads D, then B, which is free.
+3. The writer writes H3 at B (naming A), cleans A, and writes A's
+   tombstone while the probe reads A. The read is mixed and does not
+   check.
+4. The probe reads V, unchanged.
+
+No value read has `head_seq` above `h`, so step 6 presents X. A change
+synced before the probe began excluded X, against the first claim
+above (`ViewsNoExcluded`). Under step 3, the read of A does not check and
+differs from the vector's bytes there. If the vector held a value that
+checks at A, that is trivial. If A was beyond the vector's length, or
+held a torn block, the bytes differ because the mix carries bytes of
+two fresh nonces. The probe reads A again. The tombstone, or any later
+value, has `head_seq` at least H3's `seq`, above `h`, and the refresh
+opens again.
+
+The review suggested reading again only where the vector held a header
+that checks. That misses A when the vector held zeros or a torn block
+there, and H2 was written since: A was a growth position, or held a
+torn header, when the view's vector was read. Comparing bytes covers
+both cases. Mixed reads elsewhere are conservative (§R2.8).
+
+**A `seq` issued again** (round 6). §R8.3 concedes that a `seq` can be
+issued twice. The round-6 review's path, with no power loss:
+
+1. Header H(s) at P fails its sync. Its page is dropped but still
+   visible.
+2. A reader opens and finds a change in progress, so `h` = s.
+3. The writer dies, and the page is evicted.
+4. The next writer's open does not see `s`, and issues `s` again, with
+   a new nonce, at another position L.
+5. That writer completes the change and commits.
+
+No value has `head_seq` above `h`, and round 5's second bullet looked
+for the `Index` of the header with `seq` `h` at P, where it never
+appears. The view stays stale, which breaks `ViewsSound`.
+
+Under step 4's second bullet the view has recorded H(s)'s position and
+nonce. A probe that begins after L's header is synced takes P's value
+after the eviction: the eviction came before the next writer's open,
+which came before L's header. That value is not H(s), and the refresh
+opens again. A probe that overlaps these steps, reading P before the
+eviction and L after the reissue, finds `s` with another nonce, and
+opens again. The same argument covers any head the view holds whose
+page is dropped. A later writer issues a head `seq` at or below `h` only
+if its open did not see the view's head or in-progress header, so that
+header was evicted before the issue. The probe, which began after the
+issued head was synced, then takes at that position something other
+than the header, and step 4's second bullet opens again.
 
 When no header or tombstone page is dropped, more holds. The writer
 extends the file before it writes a new region's header, so every header
@@ -1166,7 +1427,10 @@ newest `Index` and punched at a writer open also left no trace; the
 writer open now writes a tombstone there, with a higher `seq`.) In
 each, the earlier header and this one differ in their nonces, so a
 record or a vector entry of one never matches the other except with
-probability 2^-64 for the vector and 2^-32 per frame for a record.
+probability 2^-64 for the vector and 2^-32 per frame for a record. A
+view whose head or change in progress is such a header opens again once
+it is gone (§R8.2 step 4, "A `seq` issued again"). The `head_seq` fact
+of §R8.2 is stated for synced head headers for this reason.
 
 The header is read after the blob because the writer makes a region's new
 use visible only after the header that announces it: it frees a region
@@ -1198,13 +1462,18 @@ changed reports `Evicted`, not `Corrupt`.
   head region's log names, since an open reads the first `Index`'s parts
   before it reaches a later one (§R7.1) (each part's CRC, its encoding,
   its `entries` against its body, its `dead` length, no segment stated
-  twice, §R3.1); each tombstone's position and `file_uuid`, and that no
-  `seq` is held by two headers or tombstones with one nonce; at
-  `Depth::Full`, every head region's log to
-  its `end`, every cold region's `Blobs` records, the `prev_seq` chain,
-  and each header's position, `file_uuid` and `head_seq` (its own `seq`
-  for a head header, below it otherwise). Bytes after a region's end
-  are an earlier use's and are not checked.
+  twice, §R3.1); that no `seq` is held by two headers or tombstones
+  with one nonce; and, for every header and tombstone that checks, its
+  position, its `file_uuid`, a `role` of at most 2, and its `head_seq`:
+  equal to its own `seq` for a head header, and below it for a cold
+  header or a tombstone. These header checks run at every depth; they
+  cost one read per region. At `Depth::Full`, it also checks every head
+  region's log to its `end`, every cold region's `Blobs` records and the
+  `prev_seq` chain. Bytes after a region's end are an earlier use's and
+  are not checked. (Round 5 checked a tombstone's position and
+  `file_uuid` only, and a header's `head_seq` only at `Depth::Full`,
+  and the entry's tombstone table said "`head_seq` at most the record's
+  own `seq`". This rule now replaces both.)
 - **`open_bytes`** runs §R5 over the byte slice; the browser reader reads
   region images.
 

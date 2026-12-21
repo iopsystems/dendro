@@ -6,6 +6,93 @@ updated: 2026-12-21
 
 # v6 as fixed regions inside one file
 
+## Changes in round 6
+
+A fresh review of rounds 5 and 5b recorded reject, on one narrow point,
+finding 1. It confirmed the rest: `src/` unchanged, `grid4.sh`
+reproduced byte for byte, the figures (16.5 weeks, 1,629 × 4 KiB =
+6.7 MB, 25 reads), the tombstone design, `head_seq` at a writer open,
+and the one-pass argument on every other schedule it built. Details and
+the traces are in "Round 6: mixed reads and a `seq` issued again".
+
+1. **Blocking: a header read that overlaps the write it reads.** Round 5
+   assumed that a read returns the durable value or a higher one. On
+   ext4 a buffered read takes no lock against a buffered write of the
+   same page, so a 4 KiB read can return a mix of old and new bytes.
+   Round 5 took a mixed read as a free region, and so lost the evidence
+   of a head change (the review's trace, D < B < A and V, is under
+   "Round 6"). §R5 step 6 had the same hole: two mixed reads compared
+   equal as "does not check".
+   - Draft, new §R2.8: read atomicity is stated as a non-assumption,
+     per filesystem: XFS serialises a buffered read against a buffered
+     write; ext4 does not; APFS is not documented and is treated as
+     ext4. §R2.8 also gives the three facts that bound a mixed read.
+   - §R5 step 2: the vector records the bytes of a block that does not
+     check (or a 128-bit hash). Step 6: two such blocks are equal only
+     when their bytes are, with the argument for one mix read twice
+     during one write.
+   - §R8.2 step 3: a read that does not check and differs from the
+     vector's bytes (zeros beyond its length) is read again, up to three
+     times, else the view opens again. The second fact of "Why one
+     pass" is restated for the values the probe takes, and the trace
+     is answered there.
+   - Choice: the review suggested reading again where the vector held a
+     header that checks. That alone misses the trace when the vector
+     held zeros or a torn block at A (a growth position, or a torn
+     header, when the vector was read) and H2 was written since.
+     Comparing bytes covers both cases, and it costs one 4 KiB compare,
+     or a hash, per block that does not check.
+2. **Step 4's second bullet once a `seq` is issued twice.** The view now
+   records the in-progress header's position and nonce. Step 4 opens
+   again when the probe's value at the view's head position or the
+   in-progress header's position is not that header, or when the probe
+   finds the `seq` `v` or `h` with another nonce. The review's path is
+   under "Round 6". The third fact is restated for head headers whose
+   sync returned, with the reason it fails for others. Found while
+   answering this: round 5 also defined `h` as the highest `head_seq` in
+   the vector, which can exceed the head headers' `seq`s when a later
+   write outlives a dropped head header in the page cache. `h` is now
+   `v` or the in-progress header's `seq` (§R8.2), and a value above it
+   opens the view again until the writer's next head.
+3. **§R2.7: "never returns to zeros once it has held a header" was
+   false.** A retried header torn by a power loss reads as "does not
+   check", and its `seq` can return with a new nonce. §R2.7 now lists
+   the three ways a read can go back (a dropped page, a power loss, a
+   mixed read) and why each is harmless to live views.
+4. **§R5 step 2 recorded a tombstone as `(seq, nonce)`.** The vector
+   entry is now `(seq, nonce, role, head_seq)` for a header or a
+   tombstone. §R2.7 says the same.
+5. **§R9 and the tombstone table disagreed.** One rule now, in both: for
+   every header and tombstone that checks, its position, `file_uuid`, a
+   `role` of at most 2, and `head_seq` equal to its own `seq` for a head
+   header and below it for a cold header or a tombstone, at every depth.
+6. **§R8.2 step 4's first bullet** no longer claims the view's own
+   region freed when `h` is above `v`. The base's tombstone can carry
+   `head_seq` = `h`. Step 1 and the second bullet catch it, and the
+   bullet says so.
+7. **F4's evidence.** Every `grid4.sh` run reports `part_rewrites 0
+   part_deaths 0`, and those with several sources have `part_edits 0`.
+   Neither rule fires in them, so their unchanged output says nothing
+   about the prefix exemption. Round 5b's note understated this, and
+   the round-5 bullet now says it plainly. `settle_parts` was checked
+   against §R3.1 by reading. A cheap run that does exercise the rules
+   was added: `grid5.sh` runs buffers of 1 and 3 days, whose `Index`
+   forms parts. It runs each with the exemption and without it
+   (`REGION_PART_NOPREFIX=1`, a new model option that restores round
+   4's rule). With the exemption, every part dies whole (2 or 6 deaths)
+   and none is rewritten, though cleaning edits parts outside their
+   prefix. Without it, 2 to 9 parts are rewritten, and the `Index`
+   bytes appended rise by 5.4% to 9.8%. The file's size changes by at
+   most one region. Output: `model-results-5.txt`. "Round 6" has the
+   table.
+8. **§R2.2: a `role` above 2** is refused with `UnsupportedFeature`, at
+   open or refresh, and by a writer, as §14.6 refuses a high-bit code.
+- **For the model.** Mixed reads and a `seq` issued again are added to
+  "For the model", items 11 and 12. The model's third round is running
+  on them.
+- **Grids.** `grid.sh` to `grid4.sh` reproduce their committed outputs
+  byte for byte with the new option unset.
+
 ## Changes in round 5
 
 A fresh review of round 4 recorded reject. The parts design, the hold
@@ -103,8 +190,11 @@ yet reviewed. Details are in "Round 5: ABA-proof headers".
   when an `Index` is written, dead prefixes by `last_ts` exempt): its
   output equals round 4's `model-results-4.txt` byte for byte, so no
   figure in the entry or the draft changes, and no conclusion changes.
-  The exemption matters only when a part's dead entries form a prefix by
-  `last_ts`, which these runs do not produce. `grid.sh`, `grid2.sh` and
+  That is no evidence for the exemption. Every `grid4.sh` run reports
+  `part_rewrites 0 part_deaths 0`, and the several-source runs have
+  `part_edits 0`. Neither the rewrite rule nor the exemption fires in
+  them, so their output could not change. Round 6's `grid5.sh` runs
+  buffers in which both fire ("Round 6"). `grid.sh`, `grid2.sh` and
   `grid3.sh` also reproduce their committed outputs byte for byte. The
   longest run took about 35 seconds.
 - **Estimate.** Tombstones add 0.25 week to step 2 and 0.25 to step 5:
@@ -1158,12 +1248,15 @@ The draft's §R2.7 specifies them. In short:
 | region change (§R6.3, §R6.4) | unchanged, except that a header left at a first position by an `ENOSPC` retry is freed by tombstone once the retry completes, and a writer open frees by tombstone, after completing any change in progress |
 | cleaning (§R7.4) | a victim is freed by tombstone when its live count reaches 0 |
 | replication, shipping (§R10) | the publisher is unchanged; tombstones are not shipped; a restored position that no object fills reads as zeros, which is free |
-| `verify` (§R9) | each tombstone's position and `file_uuid`; no `seq` held twice with one nonce; `head_seq` at most the record's own `seq` |
+| `verify` (§R9) | for every header and tombstone that checks: its position, `file_uuid`, a `role` of at most 2, and `head_seq` equal to its own `seq` for a head header and below it otherwise; no `seq` held twice with one nonce (round 6: one rule with §R9) |
 
-**Can a position's visible value go backwards?** Yes, in one way: a
-header or tombstone write whose sync fails, whose page the kernel drops
-and later evicts. The read then returns the durable value again, which
-is lower. What makes this harmless:
+**Can a position's visible value go backwards?** Yes. Round 5 named one
+way, given here. Round 6 adds two more: a power loss that tears a
+write, and a read that overlaps a write (draft §R2.7 and §R2.8, and
+"Round 6"). The one way round 5 named is a header or tombstone write
+whose sync fails, whose page the kernel drops and later evicts. The
+read then returns the durable value again, which is lower. What makes
+this harmless:
 
 - the durable value only increases, since every write is higher and the
   block is never punched; and a read never returns less than it, since
@@ -1252,7 +1345,9 @@ bitmap. Dead bytes outside prefixes are still at most about half of the
 part bytes in use. The draft's §R3.1 decides at each `Index`, and
 `regionmodel` now does too (`settle_parts`, called before an `Index` is
 written; round 4's model decided at each edit). Its grid4 results, re-run in
-round 5b, are the same as round 4's.
+round 5b, are the same as round 4's. That shows nothing about the
+exemption, since no `grid4.sh` run rewrites or drops a part. Round 6's
+`grid5.sh` does ("Round 6").
 
 ### For the model
 
@@ -1291,6 +1386,181 @@ next round:
 
 `ENOSPC`'s retry at another position cannot be modelled (the model has
 no full volume); the argument above covers it.
+
+Added in round 6 ("Round 6"):
+
+11. **Mixed reads.** A header-block read that overlaps a write of the
+    block returns a mix that does not check (or, rarely, one that
+    does). Model it as a read action that, during a write of the block,
+    may return a value distinct from both, and carry the draft's rules:
+    the vector records such a block by its bytes, so a mix equals only
+    the same mix; the probe reads again up to three times and then
+    opens again; the open compares by bytes. Check the round-6 trace
+    (D < B < A, V) under round 5's rules (expected to fail
+    `ViewsNoExcluded`) and under round 6's (expected to pass). Run a
+    mutation that reads again only where the vector held a header that
+    checks, with A a growth position when the vector is read (expected
+    to fail). Also check §R5 step 6 with a mix read at both of its
+    reads.
+12. **A `seq` issued again.** `PageDrop` of a head header, then the
+    writer killed, then the next writer's open, which issues the same
+    `seq` with a new nonce at another position. Check the round-6 path
+    under round 5's step 4 (expected to fail `ViewsSound`) and under
+    round 6's (expected to pass). Also check a variant in which a cold
+    header or tombstone written after the dropped head outlives it, the
+    case behind round 6's definition of `h`, and a mutation that takes
+    `h` as the highest `head_seq` in the vector.
+
+## Round 6: mixed reads and a `seq` issued again
+
+No owner decision was needed this round. The draft's §R2.8 and §R8.2
+carry the rules and their arguments; this section keeps the traces and
+the new model runs.
+
+### A read that overlaps the write it reads
+
+Round 5's second fact was: "a read returns the durable value or a
+higher one". It assumed that a read of a header block is atomic against
+a write of it. Here is how each filesystem behaves:
+
+- **XFS:** a buffered read holds the inode's I/O lock shared, and a
+  buffered write holds it exclusive, so the read is atomic.
+- **ext4:** a buffered read takes no lock against a buffered write of
+  the same page, so a 4 KiB read can return a mix of old and new bytes.
+- **APFS:** not documented; it is treated as ext4.
+
+The review's trace, on round-5 rules, uses positions D < B < A, plus V,
+the view's head region:
+
+1. A commit X in V fails its sync and survives. H2 at A names V, is
+   synced, and its change completes before the probe.
+2. The probe reads D, then B, which is free.
+3. The writer writes H3 at B, cleans A, and writes A's tombstone while
+   the probe reads A. The read is mixed and does not check.
+4. The probe reads V, which is unchanged.
+
+No value read has `head_seq` above `h`, so the refresh presents X. A
+change synced before the probe began excluded X, so this breaks
+`ViewsNoExcluded`, the claim §R8.2 makes.
+
+**The answer.** The draft no longer assumes read atomicity.
+
+- In a live file, every write to a header block is a whole header or
+  tombstone that checks. A block that does not check is therefore
+  either bytes the view's vector already recorded (zeros at growth, or
+  a block torn by a power loss before the view existed) or a mixed
+  read.
+- The vector now records such a block by its bytes.
+- The probe reads again any block that does not check and differs from
+  the recorded bytes, up to three times, and otherwise opens again.
+
+In the trace, the read of A differs from whatever the vector held
+there, so the probe reads A again. The tombstone carries H3's `seq` as
+`head_seq`, and the refresh opens again.
+
+The review suggested reading again only where the vector held a header
+that checks. That misses the trace when A was a growth position, or
+held a torn header, when the vector was read, with H2 written since.
+Comparing bytes covers that case too.
+
+§R5 step 6 compared two mixed reads as equal. It now compares by bytes.
+Two equal mixes at one position were read during one write, and while
+a write is in progress the single writer thread writes nothing else,
+so the file held still between them.
+
+### A `seq` issued again
+
+The review's path, with no power loss:
+
+1. Header H(s) at P fails its sync; its page is dropped but still
+   visible.
+2. A reader opens and finds a change in progress, so `h` = s.
+3. The writer dies, and the page is evicted.
+4. The next writer issues `s` again, with a new nonce, at another
+   position L.
+5. That writer completes the change and commits.
+
+No value has `head_seq` above `h`. Round 5 looked for the completed
+change only through "the header whose `seq` is h", at P, which never
+reopens. So the view stays stale, which breaks `ViewsSound`.
+
+The view now records the in-progress header's position and nonce. It
+opens again when the probe's value at that position, or at the view's
+head position, is not the recorded header, or when the probe finds `v`
+or `h` with another nonce. A later writer issues a head `seq` at or
+below `h` only if its open did not see that header. The header was
+then evicted before the issue, and a probe that began after the issued
+head was synced reads its position after the eviction.
+
+While answering this, a second form of the same hazard turned up.
+Round 5 defined `h` as the highest `head_seq` in the vector, and said
+that equals `v` or the in-progress header's `seq`. It does not when a
+cold header or tombstone written after a head header outlives it: the
+head's page is dropped and evicted, and the later write is not. The
+higher `h` then comes from a head that never became durable, and a
+later writer can issue head `seq`s at or below it that no probe value
+shows. `h` is now `v` or the in-progress header's `seq`. The cost is
+that a value with a higher `head_seq` opens the view again at each
+refresh until the writer's next head. That is the writer's retried
+change, or the change a writer open makes at once after an unclean
+end. The case needs a failed header sync, and it is listed for the
+model (item 12).
+
+The third fact of "Why one pass" is restated for head headers whose
+sync returned. A later writer's open, which holds the lock and so reads
+no mix, sees such a head's position at its value or later. Round 5
+stated it for every head header, which a reissued `seq` contradicts.
+
+### Part rewrites that fire (`grid5.sh`)
+
+`grid4.sh` never rewrites or drops a part. Its one-source buffers stay
+below the 2 MiB cap and form no part, and its linear recordings drop
+nothing. A buffer of a day or more holds enough segments for parts
+(14,563 entries each), so retention kills them from their old end, and
+cleaning's moves edit them in the middle.
+
+`grid5.sh` runs one-source buffers of 1 and 3 days. They run for twice
+the window and are measured over the second half, at 8 and 16 MiB and
+F = 1.2, with parts and edits on. Each runs with the draft's exemption
+(`noprefix=0`) and with round 4's rule (`REGION_PART_NOPREFIX=1`, a new
+model option). The output is
+[`model-results-5.txt`](2026-12-17-regions-in-one-file/model-results-5.txt).
+
+| buffer | S | rule | part edits | rewrites | deaths | `Index` MB/h | largest file |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 day | 8 MiB | exempt | 32,335 | 0 | 2 | 102.4 | 1,031.8 MB |
+| 1 day | 8 MiB | round 4 | 17,737 | 2 | 0 | 112.3 | 1,031.8 MB |
+| 1 day | 16 MiB | exempt | 32,394 | 0 | 2 | 59.2 | 1,040.2 MB |
+| 1 day | 16 MiB | round 4 | 17,892 | 2 | 0 | 62.5 | 1,040.2 MB |
+| 3 days | 8 MiB | exempt | 97,584 | 0 | 6 | 103.0 | 2,994.7 MB |
+| 3 days | 8 MiB | round 4 | 60,805 | 8 | 0 | 112.2 | 2,986.3 MB |
+| 3 days | 16 MiB | exempt | 98,099 | 0 | 6 | 59.5 | 2,986.3 MB |
+| 3 days | 16 MiB | round 4 | 72,524 | 9 | 0 | 62.7 | 2,986.3 MB |
+
+What this shows:
+
+- **Under round 4's rule, retention rewrites every part.** Each part is
+  rewritten once it is half dead, and none dies whole. The `Index` bytes
+  appended per hour rise by 9.8% (1 day) and 8.9% (3 days) at 8 MiB,
+  and by 5.7% and 5.4% at 16 MiB.
+- **Under the exemption, no part is rewritten.** Every part dies whole,
+  though cleaning's moves do mark entries dead outside the prefix. Those
+  never reach half a part here.
+- **Part edits are fewer under round 4's rule.** A rewritten part's live
+  entries go back inline. The model freezes them again only while the
+  `Index` is over the cap with a part's worth of unfrozen entries, so
+  for a while their drops are not part edits.
+- **The largest file is the same in three runs and one 8 MiB region
+  larger with the exemption in the fourth** (3 days, 8 MiB). The
+  exemption holds a part's dead prefix until the part dies whole, at
+  most about 1 MB per part. The largest allocated bytes are equal or
+  lower with the exemption: 2,866.8 MB against 2,867.9 MB (3 days,
+  8 MiB) and 2,871.2 MB against 2,874.6 MB (3 days, 16 MiB). The model
+  stops counting a rewritten or dropped part's bytes at once, where the
+  draft holds them until the next region change.
+
+What this does not show: compaction, and buffers of several sources'
+rows, for which plan step 5's replay stays the test.
 
 ## The design, in one page
 
@@ -2018,9 +2288,14 @@ of this repository cannot check it here:
 - Round 5's one-pass probe on tombstones rests on an argument (draft
   §R8.2), not on a model run: the model has not checked tombstones, four
   positions, or dropped header pages ("Round 5", "For the model").
-- Round 5's change to the model's part rewrite (decided at each `Index`,
-  retention's dead prefix exempt) has not been run: the input recording
-  could not be fetched, so `model-results-4.txt` is round 4's output.
+- Round 5's change to the model's part rewrite was run only on one-source
+  buffers of 1 and 3 days (`grid5.sh`). Those runs exercise retention's
+  prefix and cleaning's moves, but not compaction, and not a buffer of
+  several sources' rows; plan step 5's replay is still the test for
+  those. `settle_parts` matches §R3.1 by reading, not by a test.
+- Mixed reads of a header block (draft §R2.8) are argued, not measured.
+  Nothing here shows how often ext4 returns one, nor that APFS does or
+  does not.
 - The model counts no tombstone blocks (one 4 KiB block per free
   position, at most 100 KiB for the 4-hour buffer at 8 MiB).
 - The model's parts are still not placed in regions: their bytes count

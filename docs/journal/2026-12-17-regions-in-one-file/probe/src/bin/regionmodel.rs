@@ -89,6 +89,13 @@
 //!   stays live. With `REGION_INDEX_SOURCES=k`, k sources' metadata can
 //!   move.
 //!
+//! Option added in the sixth round. Unset, it changes nothing:
+//!
+//! - `REGION_PART_NOPREFIX=1` (with `REGION_PART_EDITS`): round 4's rule,
+//!   for comparison. Every dead entry counts toward a part's rewrite,
+//!   including those that form its dead prefix by `last_ts`; the draft's
+//!   §R3.1 (choice 12) exempts the prefix.
+//!
 //! With any option set, the `RESULT` line gains `vec_changes_h` (region
 //! headers written or punched per hour, each a change of the header vector
 //! a reader sees), `vec_change_ticks_h` (ticks per hour with at least one)
@@ -274,6 +281,7 @@ struct Model {
     part_deaths: u64,
     max_index: u64,
     meta_parts: bool,
+    no_prefix: bool,
     meta_bytes: u64,
     meta_sources: u64,
     meta_frozen: u64,
@@ -335,6 +343,7 @@ impl Model {
             part_deaths: 0,
             max_index: 0,
             meta_parts: false,
+            no_prefix: false,
             meta_bytes: 0,
             meta_sources: 0,
             meta_frozen: 0,
@@ -567,7 +576,8 @@ impl Model {
                 continue;
             }
             let all = part.dead == part.entries;
-            if !all && (part.dead - part.prefix) * 2 < part.entries {
+            let prefix = if self.no_prefix { 0 } else { part.prefix };
+            if !all && (part.dead - prefix) * 2 < part.entries {
                 continue;
             }
             let bytes = part.bytes;
@@ -917,6 +927,7 @@ fn main() {
     m.index_cap = env("REGION_INDEX_PARTS").map_or(0, |v| v.parse::<u64>().unwrap() * 1024);
     m.part_edits = env("REGION_PART_EDITS").is_some_and(|v| v == "1");
     m.meta_parts = env("REGION_META_PARTS").is_some_and(|v| v == "1");
+    m.no_prefix = env("REGION_PART_NOPREFIX").is_some_and(|v| v == "1");
     m.meta_sources = sources;
     m.meta_bytes = md_bytes;
     let (mut last_index_app, mut last_total_app) = (0u64, 0u64);
