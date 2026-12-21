@@ -2883,30 +2883,64 @@ impl ArchiveMut {
                 if !existed {
                     created_lock = Some(lock_file);
                 }
-                Some(lock)
+                Some((lock, resolved))
             }
             Err(_) => None,
         };
         let db = match Archive::open_with_cache(path, cache_size_kib, exclusive) {
             Ok(db) => db,
             Err(e) => {
-                // A refused open leaves nothing beside the file, the `-lock`
-                // it created included. Removed while the lock is still held;
-                // only a file this call created, and only for a file the gate
-                // refused, which no writer holds.
-                if let Some(lock_file) = created_lock {
-                    let _ = std::fs::remove_file(lock_file);
+                // The `-lock` this call created is removed only when the gate
+                // refused the file as not a dendro archive. No dendro writer
+                // can open such a file, so a lock on an inode that is then
+                // unlinked grants nothing: nobody can be, or become, a writer
+                // of it. On any other error (`InUse`, `ReadOnly`, I/O) the
+                // file may be a valid archive another process is opening at
+                // this moment, having opened the very inode we created and
+                // not yet locked it; unlinking would let it lock the
+                // orphan while a third process creates and locks a new file.
+                if matches!(e, Error::NotAnArchive { .. }) {
+                    if let Some(lock_file) = created_lock {
+                        let _ = std::fs::remove_file(lock_file);
+                    }
                 }
                 return Err(e);
             }
         };
+        // Whatever refuses from here on must not let the connection
+        // checkpoint when it drops: `open_with_cache` turned that back on.
+        let no_ckpt = |db: &Archive| {
+            let _ = db
+                .conn
+                .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+        };
         let lock = match lock {
-            Some(lock) => lock,
+            Some((lock, resolved)) => {
+                // The file SQLite opened must be the one locked: a symlink
+                // retargeted or a file renamed between `canonicalize` and the
+                // open would lock X and write Y, and through the
+                // non-exclusive open admit a second writer on Y.
+                let opened = db.conn.path().and_then(|p| std::fs::canonicalize(p).ok());
+                if opened.as_deref() != Some(resolved.as_path()) {
+                    no_ckpt(&db);
+                    return Err(Error::Message(format!(
+                        "failed to open {}: the file changed while it was being opened",
+                        path.display()
+                    )));
+                }
+                lock
+            }
             // The path did not resolve, yet SQLite opened it (it appeared
             // between the two calls). Lock it now, by the file SQLite opened.
             None => {
                 let opened = db.conn.path().map(Path::new).unwrap_or(path);
-                super::lock::WriterLock::acquire(opened, path)?
+                match super::lock::WriterLock::acquire(opened, path) {
+                    Ok(lock) => lock,
+                    Err(e) => {
+                        no_ckpt(&db);
+                        return Err(e);
+                    }
+                }
             }
         };
         let mut db = Self::wrap(db);

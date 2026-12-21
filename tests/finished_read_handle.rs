@@ -179,6 +179,28 @@ fn a_write_handle_is_still_refused_while_a_finished_archive_is_read() {
 }
 
 #[test]
+fn a_refused_in_use_open_of_a_valid_archive_leaves_its_lock_file() {
+    // A valid archive with no `-lock` (copied, restored, or made by 0.7):
+    // the refused open creates one, and must not unlink it, or another
+    // opener holding the old inode and a third creating a new file could
+    // both be writers.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    write(&path, true);
+    let lock = dir.path().join("a.dendro-lock");
+    let _ = std::fs::remove_file(&lock);
+    assert!(!lock.exists());
+
+    let reader = Archive::open(&path).unwrap();
+    match ArchiveMut::open(&path) {
+        Err(Error::InUse { .. }) => {}
+        other => panic!("expected InUse, got {:?}", other.map(|_| ())),
+    }
+    assert!(lock.exists(), "the refused open removed the -lock");
+    assert_eq!(rows(&reader), 5);
+}
+
+#[test]
 fn an_archive_with_one_unfinished_source_is_read_read_only() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.dendro");

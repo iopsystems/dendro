@@ -42,11 +42,13 @@ cannot reach a failed release any other way.
   unix), the second process was admitted by SQLite, refused by the writer
   lock as `Error::InUse`, and its connection's close then checkpointed and
   deleted the writer's `-wal`. Rows the writer committed before that were
-  gone if it was killed afterwards. A write open now takes the writer lock before SQLite opens the
-  file, and a connection that ends in a refusal never checkpoints on close.
-  The writer lock is still one per file through symlinks. `sniff` still
-  drops the calling process's SQLite lock on a file it holds a writer on, so
-  do not call it in a process that holds a writer.
+  gone if it was killed afterwards. The GitHub-only prereleases
+  v0.9.0-alpha.1 to alpha.3 have the same order. A write open now takes the
+  writer lock before SQLite opens the file, and a connection that ends in a
+  refusal never checkpoints on close, including when the file opened is not
+  the one that was locked. The writer lock is still one per file through
+  symlinks. `sniff` still drops the calling process's SQLite lock on a file
+  it holds a writer on, so do not call it in a process that holds a writer.
 
 ## [0.8.3] - 2026-11-24
 
