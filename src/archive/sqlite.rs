@@ -2874,11 +2874,32 @@ impl ArchiveMut {
     /// path that does not resolve is not locked: the open reports why, and no
     /// `-lock` file is created beside a file that is not there.
     fn open_locked(path: &Path, cache_size_kib: i32, exclusive: bool) -> Result<Self> {
+        let mut created_lock = None;
         let lock = match std::fs::canonicalize(path) {
-            Ok(resolved) => Some(super::lock::WriterLock::acquire(&resolved, path)?),
+            Ok(resolved) => {
+                let lock_file = super::lock::lock_path(&resolved);
+                let existed = lock_file.exists();
+                let lock = super::lock::WriterLock::acquire(&resolved, path)?;
+                if !existed {
+                    created_lock = Some(lock_file);
+                }
+                Some(lock)
+            }
             Err(_) => None,
         };
-        let db = Archive::open_with_cache(path, cache_size_kib, exclusive)?;
+        let db = match Archive::open_with_cache(path, cache_size_kib, exclusive) {
+            Ok(db) => db,
+            Err(e) => {
+                // A refused open leaves nothing beside the file, the `-lock`
+                // it created included. Removed while the lock is still held;
+                // only a file this call created, and only for a file the gate
+                // refused, which no writer holds.
+                if let Some(lock_file) = created_lock {
+                    let _ = std::fs::remove_file(lock_file);
+                }
+                return Err(e);
+            }
+        };
         let lock = match lock {
             Some(lock) => lock,
             // The path did not resolve, yet SQLite opened it (it appeared
