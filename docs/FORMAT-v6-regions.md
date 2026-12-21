@@ -259,7 +259,10 @@ the probe does not depend on that.
 `head_seq` lets one read of a position show that a head region newer
 than a reader's was written, even after that head's own position has
 been freed and reused: every header and tombstone written after a head
-header carries that head's `seq` or a higher one.
+header carries that head's `seq` or a higher one. A writer opening a
+file starts from the highest `head_seq` in the header vector it read
+(§R5 step 2); the newest head region is in that vector, since a head
+region is freed only after a later one exists.
 
 ## R3. References and the `Regions` section
 
@@ -497,8 +500,9 @@ choosing large regions. (The model behind the journal entry also wrote an
    **Why an equal vector means nothing moved.** Headers only increase
    (§R2.7). A position read with the same value at step 2 and step 6
    held that value throughout: its durable value cannot fall, and a
-   value written in between is higher, and stays visible until synced or
-   overwritten higher. Every position's interval contains the time from
+   value written in between is higher and stays visible, unless its sync
+   fails and its page is dropped and evicted (below). Every position's
+   interval contains the time from
    the end of step 2 to the start of step 6, when steps 3 to 5 read; so
    no region was freed, reused or added while they read. Before round 5,
    when a freed header block was punched, a region freed and reused and
