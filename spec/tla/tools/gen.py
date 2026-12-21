@@ -323,7 +323,7 @@ RTOMB = {
     "reg_tomb_crash": (dict(TB, MaxCrash=1, MaxOpens=1, PowerLoss=T, Markers=T, MaxHdr=5), None),
     "reg_tomb_hold_open": (dict(RCONFIGS["reg_hold_open"], **TB, MaxHdr=6), None),
     # reg_tomb_mut_punchfirst's bounds without the mutation.
-    "reg_tomb_clean_drop": (dict(TB, Clean=T, SyncFail=T, PageDrop=T, MaxRec=5, MaxHdr=4), None),
+    "reg_tomb_clean_drop": (dict(TB, Clean=T, SyncFail=T, PageDrop=T, MaxRec=5, MaxHdr=4), "ShapePF"),
     # head_seq and high_seq across a kill and a writer open, with dropped
     # header pages: can a seq a reader has seen be issued again?
     "reg_tomb_reissue": (dict(TB, NP=2, MaxRec=5, MaxHdr=4, MaxCrash=1, MaxOpens=1,
@@ -342,10 +342,12 @@ RTOMB_FAIL = {
     "reg_tomb_mut_nohs": (dict(TB, Clean=T, MaxHdr=6, MutNoHeadSeq=T), None),
     # The hand trace on tombstones without head_seq: a tombstone says nothing.
     "reg_tomb_f1_nohs": (dict(F1, **TB, MaxHdr=10, MutNoHeadSeq=T), "ShapeF1"),
+    # The view left behind on tombstones without head_seq.
+    "reg_tomb_lag_nohs": (dict(LAG, **TB, MaxHdr=7, MutNoHeadSeq=T), "ShapeLag"),
     # A failed MoveBlobs a plain view took, its cold region freed once the
     # change completes, the tombstone's page dropped and evicted.
     "reg_tomb_mut_punchfirst": (dict(TB, Clean=T, SyncFail=T, PageDrop=T, MaxRec=5, MaxHdr=4,
-                                     MutPunchFirst=T), None),
+                                     MutPunchFirst=T), "ShapePF"),
     "reg_tomb_mut_seq": (dict(TB, NP=2, MaxRec=5, MaxHdr=4, MaxCrash=1, MaxOpens=1,
                               SyncFail=T, PageDrop=T, MutSeqNoTomb=T), None),
 }

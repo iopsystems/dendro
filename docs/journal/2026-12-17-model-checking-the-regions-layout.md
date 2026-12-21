@@ -473,6 +473,121 @@ moved to tombstones (ABA-proof region headers); round 3 models them.
   writes anything else; the model makes the punch part of the change's
   completing step.
 
+### Tombstones (the draft's round 5)
+
+The draft's round 5 makes region headers ABA-proof: freeing a region
+writes a tombstone over its header block (the next `seq`, a fresh nonce,
+`head_seq`), syncs, then punches the rest; every header and tombstone
+carries `head_seq`; and a refresh probes with one pass, opening again on
+a `head_seq` above the view's `h` or on the in-progress change's `Index`
+now checking, then re-reads its tail. The model has it as `Tomb` (the
+writer) and `Probe5` (the refresh); `spec/tla/README.md` says how. Model
+choices the draft leaves open: each free is a batch of one (a tombstone,
+its own sync, the punch); a tombstone is written only while the writer
+is idle between commits; a failed tombstone sync does not make the
+writer leave its head region (as a failed `Blobs` sync does not); and a
+writer open's frees are later steps of the writer, so a crash can fall
+between them.
+
+The journal entry of the design lists what the model must check ("For
+the model"); each item, with its config:
+
+1. **Four positions, six header writes, a commit that survives the
+   change.** `ShapeF1` is the design's hand trace: one record a region,
+   heads at positions 0, 1, 2, 3, 1, 0, one failed commit whose tail
+   punch fails. On tombstones (`reg_tomb_f1`, {reg_tomb_f1}) it passes.
+2. **Tombstones on free**: `Tomb`. A tombstone takes a header write, so
+   these configs count them in `MaxHdr`.
+3. **Dropped header and tombstone pages**: the model's `PageDrop` already
+   drops any dirty page on a failed sync, headers included, visible until
+   evicted, then the durable value.
+4. **The round-5 probe**: `Probe5`. With no dropped pages,
+   `ViewsSound` and `ViewsNoExcluded` hold on every tombstone config
+   below. With dropped header pages, `ViewsSound` fails, as the draft
+   expects: `reg_tomb_reissue_sound` ({reg_tomb_reissue_sound}): a change's header sync fails
+   and its page is dropped; an open finds the change in progress and
+   takes the base to that header's `prev_end`; the page is evicted, and
+   the file's log is again the base with the failed commit after
+   `prev_end` still in the page cache; the refresh keeps the view to
+   `prev_end`. What the draft does claim with dropped pages,
+   `ViewsNoExcluded` and `ViewsCurrent` (no view older than a head whose
+   header was durable when the refresh began), is checked by
+   `reg_tomb_faults` ({reg_tomb_faults}) and `reg_tomb_reissue`
+   ({reg_tomb_reissue}).
+5. **The old rule**: the hand trace with punched header blocks fails
+   `ViewsNoExcluded` with two passes (`reg_f1_twopass`, {reg_f1_twopass},
+   `traces/regions-f1-twopass.txt`) and with one (`reg_f1_onepass`,
+   {reg_f1_onepass}). Each pass falls to one free.
+6. **§R5 step 6 on tombstones**: `reg_tomb_step6` (four positions,
+   cleaning, opens only, so the writer frees and reuses during an open)
+   passes ({reg_tomb_step6}); without step 6 (`reg_tomb_mut_nostep6`) it
+   fails `ViewsSound` ({reg_tomb_mut_nostep6},
+   `traces/regions-tomb-mut-nostep6.txt`): the freed position reads as a
+   tombstone at step 6.
+7. **Mutations**:
+   - no `head_seq`: on the hand trace (`reg_tomb_f1_nohs`,
+     {reg_tomb_f1_nohs}, `traces/regions-tomb-f1-nohs.txt`) the pass reads
+     the tombstone of the freed head and learns nothing;
+     `reg_tomb_mut_nohs` (cleaning, so a freed head's position can be a
+     cold region): {reg_tomb_mut_nohs};
+   - the rest punched before the tombstone's sync
+     (`reg_tomb_mut_punchfirst`, {reg_tomb_mut_punchfirst}; the same bounds
+     without the mutation, `reg_tomb_clean_drop`, {reg_tomb_clean_drop});
+   - the next `seq` ignoring tombstones (`reg_tomb_mut_seq`,
+     {reg_tomb_mut_seq});
+   - `reg_probe_nolen2`'s pattern, one length read before the pass, on
+     tombstones (`reg_tomb_nolen2`, {reg_tomb_nolen2}).
+8. **`TailSure` without tombstones**: `reg_lag_tailsure` fails
+   `ViewsSound` ({reg_lag_tailsure}, `traces/regions-lag-tailsure.txt`), a
+   view left behind as the design said, but at three positions, not four:
+   the writer, already in a later region before the refresh began, moves
+   into a position the pass has read and frees the one the pass has not.
+   It takes four header writes; round 2's `reg_alt_onepass_*` passed with
+   three. The same shape on tombstones (`reg_tomb_lag`) passes
+   ({reg_tomb_lag}).
+9. **An open that finds a change in progress**: `reg_tomb_ip` (the open
+   runs while a change's header is synced and its `Index` not written,
+   then two refreshes) passes ({reg_tomb_ip}); without the in-progress
+   `Index` check (`reg_tomb_ip_noidx`) it fails `ViewsSound`
+   ({reg_tomb_ip_noidx}, `traces/regions-tomb-ip-noidx.txt`): the change
+   completes, and its header's `head_seq` is the view's `h` itself.
+10. Index parts: not modelled (round 2's note above stands).
+
+Other configs on tombstones, each passing: `reg_tomb_base`
+({reg_tomb_base}), `reg_tomb_clean` ({reg_tomb_clean}), `reg_tomb_crash`
+({reg_tomb_crash}), `reg_tomb_hold_open` ({reg_tomb_hold_open}).
+
+**A new finding: the in-progress `Index` check can be defeated.**
+`reg_tomb_asis_iphdr` (`reg_tomb_crash` with the probe as the draft
+writes it) fails `ViewsSound` and `ViewsCurrent` ({reg_tomb_asis_iphdr},
+`traces/regions-tomb-asis-iphdr.txt`). An open finds a change in
+progress. The change then completes, and the writer (here after a kill
+and a writer open; a live writer that fills the region does the same)
+changes into a position the file grows to after the probe's length read,
+and frees the region of the change the view knows as in progress: its
+tombstone is written after the pass read that position, and its punch
+removes the `Index`. Read after the pass, the `Index` does not check, no
+value read has `head_seq` above `h`, and the refresh keeps a view the
+file left before it began. The fix, on in every tombstone config
+(`FixIPHdr`): read that position's header again with the `Index`, and
+open again if it is no longer the in-progress header. With the fix
+`reg_tomb_crash` passes.
+
+**`head_seq` and `high_seq` across a writer crash.** A `seq` can be
+issued again, as §R8.3 says: a header whose sync failed, whose page was
+dropped and evicted, leaves no trace in the vector or in any `Index`'s
+`high_seq`, and the next writer open issues its `seq` again. A reader
+can have taken that header as its view's in-progress change, so `h` is
+that `seq`. A head the reopened writer then writes with the same `seq`
+has `head_seq` equal to `h`, not above it, and the in-progress `Index`
+check looks for the old header's `Index`. So the `head_seq` condition
+alone misses it; `FixIPHdr` does not, since the in-progress position no
+longer holds the view's header (the dropped page was evicted, whether
+or not the new head lands there). `reg_tomb_reissue` checks this
+case's bounds ({reg_tomb_reissue}); a `seq` issued again with another
+nonce matters only where the reader compares `seq` alone, which is the
+`head_seq` condition.
+
 ## Results
 
 TLC 1.8.0 on a shared 16-core machine, `TLC_HEAP=24g` (run.sh's default),

@@ -499,7 +499,14 @@ a change in progress.
 `tools/gen.py` writes them from a base: `NP = 3` positions, `K = 3` record
 slots a region, `MaxRec = 6` record writes, `MaxHdr = 3` header writes,
 one reader, `MaxOps = 1`, eight restarts, no faults, no crashes. `expected.txt` gives
-each result and the run's bounds and size.
+each result and the run's bounds and size. The round-3 configs (`reg_tomb_*`,
+`reg_f1_*`, `reg_lag_*`) are in `gen.py`'s `RTOMB` (each passes) and
+`RTOMB_FAIL` (each fails); every tombstone config has `FixIPHdr` on but
+`reg_tomb_asis_iphdr`. The `reg_f1_*` configs and `reg_tomb_f1_nohs`
+check `ViewsNoExcluded` alone, the claim the hand trace breaks; the
+configs with dropped header pages (`reg_tomb_faults`, `reg_tomb_reissue`,
+`reg_tomb_mut_seq`) check every invariant but `ViewsSound`, which the
+draft does not claim there, and their `*_sound` twins check it too.
 
 ### What is abstracted away
 

@@ -1,0 +1,46 @@
+reg_tomb_mut_punchfirst (tombstones, MutPunchFirst: the rest of a freed region
+punched before the tombstone's sync; cleaning, failed syncs, dropped pages; under
+ShapePF): NoCorrupt.  Item (2) in region 0 is copied into cold region 1 (Blobs 3),
+and the MoveBlobs (4) is written; an open takes it (a plain view: (2) in region 1).
+(4)'s sync fails and the writer leaves region 0; the change into position 2
+completes (its header sync made (4) durable, its tail punch removed it).  Region
+1, held until then, is freed: tombstone 4 is written and the rest punched at
+once; the tombstone's sync fails and drops its page, which is evicted, so
+position 1 reads cold header 2 again, over punched slots.  The view's blob read
+of (2) fails its CRC under an unchanged header, in a cold region: Corrupt.  With
+the punch after the tombstone's sync, a failed sync leaves the region unpunched
+and the read returns the blob (reg_tomb_clean_drop passes).
+  1 Initial predicate n=1 [1:1,.,.] durable=[1:1,.,.] w=idle@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  2 Grow           n=2 [1:1,.,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  3 WriteRec("C",0,<<0, 0, 0>>) n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=sync@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  4 CommitSyncOK   n=2 [1:1,2,. | .:.,.,.] durable=[1:1,2,. | .:.,.,.] w=idle@0k3 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  5 OpenCold       n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | .:.,.,.] w=csync@0k3 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  6 ColdSyncOK     n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | 2:.,.,.] w=idle@0k3 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  7 WriterStep     n=2 [1:1,2,. | 2:3,.,.] durable=[1:1,2,. | 2:.,.,.] w=bsync@0k3 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  8 ColdSyncOK     n=2 [1:1,2,. | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=idle@0k3 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  9 WriterStep     n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+ 10 StartOp(r1)    n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=o_len/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 11 OLen(r1)       n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=o_hdr/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 12 OHdr(r1)       n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=o_hdr/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 13 OHdr(r1)       n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=o_pick/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 14 OPick(r1)      n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=o_log/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 15 OLog(r1)       n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=o_log/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 16 OLog(r1)       n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=o_log/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 17 OLog(r1)       n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=o_meta/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 18 OMeta(r1)      n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=o_meta/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 19 OMeta(r1)      n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=o_s6len/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 20 OS6Len(r1)     n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 21 OS6(r1)        n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 22 OS6(r1)        n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 23 CommitSyncBad  n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=idle@0k4 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 24 Grow           n=3 [1:1,2,4 | 2:3,.,. | .:.,.,.] durable=[1:1,2,. | 2:3,.,.] w=idle@0k4 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 25 StartChange    n=3 [1:1,2,4 | 2:3,.,. | 3:.,.,.] durable=[1:1,2,. | 2:3,.,.] w=hsync@0k4 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 26 HSyncOK        n=3 [1:1,2,4 | 2:3,.,. | 3:.,.,.] durable=[1:1,2,4 | 2:3,.,. | 3:.,.,.] w=idx@0k4 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 27 IdxWrite       n=3 [1:1,2,4 | 2:3,.,. | 3:5,.,.] durable=[1:1,2,4 | 2:3,.,. | 3:.,.,.] w=isync@0k4 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 28 ISyncOK        n=3 [1:1,2,. | 2:3,.,. | 3:5,.,.] durable=[1:1,2,. | 2:3,.,. | 3:5,.,.] w=idle@2k2 rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 29 Free(1)        n=3 [1:1,2,. | 4:.,.,. | 3:5,.,.] durable=[1:1,2,. | 2:.,.,. | 3:5,.,.] w=tsync@2k2 rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 30 TombSync       n=3 [1:1,2,. | 4:.,.,. | 3:5,.,.] durable=[1:1,2,. | 2:.,.,. | 3:5,.,.] w=idle@2k2 rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 31 WriterStep     n=3 [1:1,2,. | 2:.,.,. | 3:5,.,.] durable=[1:1,2,. | 2:.,.,. | 3:5,.,.] w=idle@2k2 rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {})
+ 32 StartOp(r1)    n=3 [1:1,2,. | 2:.,.,. | 3:5,.,.] durable=[1:1,2,. | 2:.,.,. | 3:5,.,.] w=idle@2k2 rd=b_blob/read rres=(r1 :> "ok") rbad=(r1 :> {})
+ 33 BBlob(r1)      n=3 [1:1,2,. | 2:.,.,. | 3:5,.,.] durable=[1:1,2,. | 2:.,.,. | 3:5,.,.] w=idle@2k2 rd=b_hdr/read rres=(r1 :> "ok") rbad=(r1 :> {})
+ 34 BHdr(r1)       n=3 [1:1,2,. | 2:.,.,. | 3:5,.,.] durable=[1:1,2,. | 2:.,.,. | 3:5,.,.] w=idle@2k2 rd=idle/read rres=(r1 :> "corrupt") rbad=(r1 :> {})

@@ -1327,6 +1327,14 @@ ShapeIP == \A r \in Readers :
               /\ (rd[r].op = "open" /\ rd[r].pc # "idle") => w.pc = "idx"
               /\ rd[r].op # "read"
 
+(* reg_tomb_mut_punchfirst and its control: an open while a MoveBlobs's   *)
+(* sync is pending (a plain view takes it), no refresh, and a blob read    *)
+(* after the sixth record write (the next change's Index).                 *)
+ShapePF == \A r \in Readers :
+              /\ (rd[r].op = "open" /\ rd[r].pc # "idle") => (w.pc = "sync" /\ rec[w.cur].kind = "V")
+              /\ rd[r].op # "refresh"
+              /\ (rd[r].op = "read" /\ rd[r].pc # "idle") => nextR = 6
+
 (* reg_r3_present_first_nonempty: a refresh presents only when step 2   *)
 (* found records, so a counterexample presents a non-empty set.            *)
 ShapeNonEmptyPresent == \A r \in Readers : rd[r].pc = "f_pres" => NewIds(r, rd[r]) # <<>>
