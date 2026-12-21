@@ -33,6 +33,21 @@ cannot reach a failed release any other way.
 
 ## [Unreleased]
 
+### Fixed
+
+- Committed rows were lost after a refused `ArchiveMut::open` while another
+  process was writing the archive. In 0.8.0 through 0.8.3, the open took
+  SQLite's lock and then the writer lock; when the writer's process had
+  called `sniff` on the file (which drops that process's SQLite lock on
+  unix), the second process was admitted by SQLite, refused by the writer
+  lock as `Error::InUse`, and its connection's close then checkpointed and
+  deleted the writer's `-wal`. Rows the writer committed before that were
+  gone if it was killed afterwards. A write open now takes the writer lock before SQLite opens the
+  file, and a connection that ends in a refusal never checkpoints on close.
+  The writer lock is still one per file through symlinks. `sniff` still
+  drops the calling process's SQLite lock on a file it holds a writer on, so
+  do not call it in a process that holds a writer.
+
 ## [0.8.3] - 2026-11-24
 
 ### Added
