@@ -150,7 +150,7 @@ RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              MutNoBlobHdr=F, MutNoMetaReread=F, MutNoStep6=F, MutEarlyFree=F, FixFailedHold=T, HoldToHeader=F, OpenPunchEarly=F,
              FixErrReread=T, FixRefreshProbe=T, ProbeOff='{"own"}', PresentFirst=F, MarkerDrop=T,
              Restarts=8, PunchLazy=F, TailSure=F, FixDropGone=T, FixPrevEnd=T)
-RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet"
+RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet NoHidden"
 RCONFIGS = {
     # The model with the findings' fixes (FixFailedHold, FixDropGone, FixPrevEnd,
     # FixErrReread, FixRefreshProbe) on.
@@ -233,6 +233,8 @@ RMUT = {
     # head's Index checks.  The view presented is the log of an instant
     # before the refresh began.
     "reg_r3_present_first": ("reg_base", dict(PresentFirst=T)),
+    # The same, where the refresh presents records step 2 found (not an empty set).
+    "reg_r3_present_first_nonempty": ("reg_base", dict(PresentFirst=T), "ShapeNonEmptyPresent"),
 }
 # The cheaper probe: one header pass, no length or header re-read, when the
 # writer makes sure a left region's tail no longer checks (TailSure).  Each
@@ -246,6 +248,8 @@ RPASS_ALT = {
     # any part of one (§R7.3's claim that nothing depends on when they do).
     "reg_lazy_crash": ("reg_crash", dict(PunchLazy=T)),
     "reg_lazy_hold_open": ("reg_hold_open", dict(PunchLazy=T)),
+    # The hold through a writer open with punches that may fail.
+    "reg_hold_open_punchfail": ("reg_hold_open", dict(PunchFail=T)),
 }
 
 # The draft's refresh (no probe after a forward read that found records)

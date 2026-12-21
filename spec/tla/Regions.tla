@@ -76,8 +76,10 @@ CONSTANTS
     MarkerDrop,       \* §R8.2 step 4: a marker past a later head's prev_end is dropped,
                       \* not a reason to open again
     TailSure,         \* the left region's records after prev_end no longer check once
-                      \* the change completes (the tail punch does not fail, or is
-                      \* retried or replaced by overwriting them)
+                      \* the change completes: the tail punch does not fail.  A writer
+                      \* that retries a failed punch, or overwrites those records, is
+                      \* this only if it does so before it writes anything else (here
+                      \* the punch is part of Switch's step)
     Restarts,         \* open restarts before Evicted (§R5 step 6 has eight)
     PunchLazy,        \* a punch reaches the disk at the next sync; a power loss before it
                       \* may undo it, slot by slot
@@ -1073,6 +1075,14 @@ FEval(r) ==
         nexts == {p \in later : hi[a.vec2[p]].ps = vs}
         cut == IF nexts = {} THEN 0 ELSE Min({hi[a.vec2[p]].pe : p \in nexts})
         past == {i \in 1..Len(a.ids) : cut # 0 /\ rec[a.ids[i]].k >= cut}
+        \* The draft: open again if the view holds a commit past cut.  This
+        \* looks only at the view's last record and what step 2 found: records
+        \* lie in slot order, so a commit of the view past cut is either the
+        \* view's last record or followed by one (a marker or a commit, also
+        \* past cut); and the writer writes a marker only after a commit whose
+        \* sync returned, which prev_end (FixPrevEnd) never falls before.  So a
+        \* commit of the view past cut is the last record, or after it.
+        \* NoHidden checks this.
         left == \E i \in past : ~MarkerDrop \/ rec[a.ids[i]].kind # "M"
         moved == \E p \in later : \/ IndexOK(cells, p, a.vec2[p])
                                    \/ (On("idxhdr") /\ cells[p][0] # a.vec2[p])
@@ -1173,6 +1183,10 @@ ShapeTwoHop ==
         /\ rd[r].pc = "f_hdr" => (w.pc = "idx" /\ nextR = 3)
         /\ rd[r].op # "read"
 
+(* reg_r3_present_first_nonempty: a refresh presents only when step 2   *)
+(* found records, so a counterexample presents a non-empty set.            *)
+ShapeNonEmptyPresent == \A r \in Readers : rd[r].pc = "f_pres" => NewIds(r, rd[r]) # <<>>
+
 TypeOK ==
     /\ nreg \in 1..NP /\ dnreg \in 1..NP
     /\ w.pc \in {"idle", "sync", "hdr", "hsync", "idx", "isync", "csync", "bsync", "xsync",
@@ -1215,6 +1229,16 @@ QuietOpen == \A r \in Readers :
 BlobSound == \A r \in Readers :
                 (rd[r].pc = "idle" /\ rd[r].op = "read") => rres[r] \in {"ok", "evicted"}
 BlobQuiet == \A r \in Readers \ Pub : ~rbq[r]
+
+(* FEval's left (above) reads only the view's last record and what step  *)
+(* 2 found.  When a refresh presents with a cut, no commit with operations *)
+(* under the view's header lies at or past the cut, up to the view's last *)
+(* record: the view holds no commit that a later head excluded.            *)
+NoHidden == \A r \in Readers :
+              (rd[r].pc = "f_pres" /\ rd[r].cut # 0)
+                => ~\E id \in 1..(nextR - 1) :
+                       /\ rec[id].h = view[r].bh /\ rec[id].kind \in Ops
+                       /\ rec[id].k >= rd[r].cut /\ rec[id].k <= rec[view[r].lastId].k
 
 OpsEnd == \A r \in Readers : (rd[r].pc # "idle") ~> (rd[r].pc = "idle")
 

@@ -291,7 +291,8 @@ Finding 1 above, corrected: the hold ends at the excluding change's
 until it has completed a change in progress. `reg_hold_torn` is the
 reviewer's config (`reg_base` with `Clean`, `SyncFail`, `PowerLoss`, one
 crash, one open, 5 records, 4 headers, no readers); `reg_hold_open` the
-same with two crashes and two opens.
+same with two crashes and two opens; `reg_hold_open_punchfail` (round 3)
+that with `PunchFail`, so a held region's later punch may fail too.
 
 ### The refresh probe
 
@@ -356,7 +357,20 @@ passes narrow the window rather than close it. `TailSure` does not depend
 on timing: once the change that excludes a commit completes, the commit
 reads as gone.
 
-So two designs pass at these bounds:
+(Round 3, after the review of round 2.) Two passes are not a design that
+passes; they are one that the bounds of round 2 could not break. The
+review's schedule: region 0's tail punch fails, so a failed commit
+survives the change that excludes it; during one probe the writer
+completes four changes, alternating between positions 1 and 2 and freeing
+the other each time; both passes read 0 at positions 1 and 2, and the
+tail re-read still finds the excluded commit. It needs about 6 header
+writes and 11 record writes. The draft's round 5 gives a schedule of the
+same kind at four positions (one free per pass); round 3 of this entry
+runs it (`reg_f1_twopass`, below) and two passes fail it. So (a) below
+held only at round 2's bounds.
+
+So two designs passed at round 2's bounds, and only (b) has an argument
+beyond them:
 
 - (a) round 4's probe: two passes, the length between them, the header
   re-read after a later `Index`, and the tail re-read: two reads per region
@@ -368,7 +382,9 @@ So two designs pass at these bounds:
   outside its log, which §R6.4 does not otherwise allow after a failure)
   or stops with the error. One read per region per refresh.
 
-(b) halves Choice 5's cost and has no window; it asks the writer for a
+(a) has a window: k passes fall to k frees during the probe (above).
+(b) halves Choice 5's cost and has no window for exclusion (but see round
+3: it leaves a view behind at four positions); it asks the writer for a
 write that can itself fail. The model cannot say how often a tail punch
 fails; that, and whether such a write is acceptable, is the owner's call.
 
@@ -376,16 +392,26 @@ fails; that, and whether such a write is acceptable, is the owner's call.
 
 - Order: round 3's step 5 presented, then opened again if a later head's
   `Index` checked. `reg_r3_present_first` (`PresentFirst`, on `reg_base`)
-  fails `ViewsSound` (33 states): the view presented is the log of an instant
-  before the refresh began. Round 4 checks before presenting, as the
-  model does.
+  fails `ViewsSound` (33 states), but its trace does not show a stale
+  record presented: the refresh's forward read finds nothing, and the
+  model counts presenting an empty set as presenting the view unchanged,
+  which was the log only before the refresh began (`CheckView`'s
+  treatment of an empty present; round 3 corrected this paragraph, which
+  said the trace presented a stale view). Under the state constraint
+  `ShapeNonEmptyPresent` (a refresh presents only when its forward read
+  found records), `reg_r3_present_first_nonempty` fails `ViewsSound` (33
+  states, `traces/regions-r3-present-first-nonempty.txt`): the forward
+  read finds two synced commits in region 0 after the writer has left it
+  for position 1 and committed there, and round 3's order presents them,
+  a log the file held only before the refresh began. Round 4 checks
+  before presenting, as the model does.
 - Markers past `prev_end`: round 4 drops them without opening again.
   `MarkerDrop` is on in every config; the configs with markers
   (`reg_faults`, `reg_faults_plain`, `reg_crash`) pass.
 - Every refresh reads every header (round 4); `FixRefreshProbe` is that.
 - Restarts: the model's open had a limit of 3, the draft's §R5 step 6
   has 8. At 8, `reg_base` has 1,126,446 distinct states (depth 104), at 3
-  1,089,860 (depth 94): opens restart more than three times within these
+  1,089,860 (depth 94 with 1 worker, 95 with 3 or 4): opens restart more than three times within these
   bounds, so 3 hid behaviour. Every config now runs with 8.
 
 ### Punches undone by a power loss
@@ -416,6 +442,37 @@ longer names it (round 4's §R7.1 says the base's first `Index` still
 needs it), and a part written after its `Index`. Each `Index` would cost
 one or two more record writes, so `MaxRec` rises by about two.
 
+## Round 3 (2026-12-21)
+
+A review of round 2 reproduced its configs and accepted the model's
+changes, with fixes to this entry. The draft's round 5 (PR #150) then
+moved to tombstones (ABA-proof region headers); round 3 models them.
+
+### The review's write-up items
+
+- Two passes: the caveat is under "The refresh probe" and in round 2's
+  draft change 2: two passes narrow the window and do not close it.
+- `reg_r3_present_first`: its trace presents an empty set; under "The
+  draft's refresh, round 4", with a new config that presents records.
+- Depth: under "Results"; every depth is now given with its worker count.
+- `FEval`'s `left` looks only at the view's last record and what the
+  forward read found, where the draft says "the view holds a commit past
+  that header's `prev_end`". It is kept, with the argument in a comment:
+  records lie in slot order, so a commit of the view past the cut is the
+  view's last record or is followed by one also past the cut; and a
+  marker follows only a commit whose sync returned, which `prev_end`
+  never falls before. So the only commit of the view that can lie past
+  the cut is its last record. `NoHidden` (in every config) checks it:
+  when a refresh presents after dropping markers past a cut, no commit
+  under the view's header lies at or past the cut up to the view's last
+  record. `reg_crash` passes with it (2,995,473 distinct states, depth
+  113).
+- `reg_hold_open_punchfail`: `reg_hold_open` with `PunchFail`, passes.
+- `TailSure`'s comment: a writer that retries a failed tail punch, or
+  overwrites the records, matches the model only if it does so before it
+  writes anything else; the model makes the punch part of the change's
+  completing step.
+
 ## Results
 
 TLC 1.8.0 on a shared 16-core machine, `TLC_HEAP=24g` (run.sh's default),
@@ -432,7 +489,7 @@ file's history.
 
 Run to the end:
 
-| config | overrides | result | distinct states | depth | time |
+| config | overrides | result | distinct states | depth (4 workers) | time |
 |---|---|---|---|---|---|
 | `reg_base` | | pass | 1,126,446 | 104 | 39 s |
 | `reg_base_punchfail` | `PunchFail` | pass | 1,394,782 | 104 | 44 s |
@@ -446,6 +503,7 @@ Run to the end:
 | `reg_hold_torn` | `Clean`, `SyncFail`, `PowerLoss`, one crash, one open, 5 records, 4 headers, no readers | pass | 169,896 | 22 | 21 s |
 | `reg_hold_open` | as `reg_hold_torn`, two crashes, two opens | pass | 662,935 | 24 | 1 min 51 s |
 | `reg_lazy_hold_open` | as `reg_hold_open`, `PunchLazy` | pass | 1,413,101 | 24 | 4 min 8 s |
+| `reg_hold_open_punchfail` | as `reg_hold_open`, `PunchFail` (round 3) | pass | 1,426,795 | 24 | 3 min 45 s |
 | `reg_live` | `FairSpec`, `OpsEnd`; 2 positions, 5 records, `SyncFail`, synced view | pass | 862,796 | 87 | 1 min 37 s |
 | `reg_live_nofair` | as `reg_live` without fairness | `OpsEnd` (19-state trace) | 28,746 | 21 | 3 s |
 | `reg_shape_twohop` | `reg_twohop` (7 records, 4 headers, `SyncFail`, `PunchFail`) under `ShapeTwoHop` | pass | 5,445,272 | 133 | 1 min 53 s |
@@ -458,7 +516,7 @@ Stopped at the 75-minute limit with no violation (depth reached, distinct
 states, queued); their "pass" in `expected.txt` is the expectation, not a
 result:
 
-| config | overrides | depth | distinct | queued |
+| config | overrides | depth (4 workers) | distinct | queued |
 |---|---|---|---|---|
 | `reg_crash_faults` | one crash, one open, `PowerLoss`, `SyncFail`, `PageDrop` | 34 | 38,770,100 | 7,363,987 |
 | `reg_clean_faults` | `Clean`, `SyncFail`, `PunchFail` | 41 | 135,330,570 | 12,204,632 |
@@ -483,6 +541,7 @@ As-is, probe and mutation configs (each one switch from a passing config):
 | `reg_probe_noidxhdr` | `ViewsSound` | 46 | 960,508 | 32 s |
 | `reg_probe_notail` | `ViewsSound` | 30 | 1,570,965 | 39 s |
 | `reg_r3_present_first` | `ViewsSound` | 33 | 214,085 | 9 s |
+| `reg_r3_present_first_nonempty` (round 3) | `ViewsSound` | 33 | 254,800 | 7 s |
 | `reg_mut_noseed` | `NoCorrupt` | 35 | 281,077 | 17 s |
 | `reg_mut_nononce` | `NoCorrupt` | 34 | 2,470,130 | 3 min 40 s |
 | `reg_mut_hdrafterindex` | `NoCorrupt` | 38 | 6,173,908 | 4 min 47 s |
@@ -495,11 +554,15 @@ Traces from TLC with several workers can differ between runs in which of
 several equally short behaviours they show; seven of round 1's traces
 changed that way, or by the model's new steps, when regenerated.
 
-`reg_base`'s depth: rerun on round 1's model (the review's first item
-only changed the writer's cleaning, which `reg_base` does not use), TLC
-prints "The depth of the complete state graph search is 94", with
-1,089,860 distinct states, as round 1 recorded; the review's 95 was not
-reproduced. Round 2's model gives 104, from the restart limit of eight.
+`reg_base`'s depth (corrected in round 3): the depth TLC prints is not a
+property of the state space alone; with several workers it depends on
+the worker count, and can differ between runs. Round 2's model with
+`Restarts` = 3 (round 1's limit) on `reg_base`, rerun in round 3: depth
+94 with 1 worker, 95 with 3 and 95 with 4, 1,089,860 distinct states
+each time. So the review's 95 was right for its worker count, and round
+2's "not reproduced" was wrong. With `Restarts` = 8, `reg_base` gives
+104 with 1 worker and with 4. Every depth in this entry and in
+`expected.txt` is with 4 workers unless a worker count is given.
 
 ## Crash table coverage (§R12)
 
@@ -571,7 +634,11 @@ entry finds:
    change completes, and probe with one pass (half the reads). The
    paragraph after step 6 should say which failure each condition needs;
    "one pass misses a writer that moves twice" holds only with a failed
-   tail punch.
+   tail punch. Keeping round 4's probe is not an equal alternative: two
+   passes narrow the window and do not close it, since the writer can
+   defeat each pass with one free (the review's schedule above, and
+   `reg_f1_twopass` in round 3). The draft's round 5 moved to tombstones
+   instead, which round 3 of this entry checks.
 3. §R8.2 step 4's own-header check: no counterexample; its stated reason
    (a region freed and reused after step 1) is not shown by the model.
 4. §R8.2 step 5: "at the instant the probe's two passes agree on" is not

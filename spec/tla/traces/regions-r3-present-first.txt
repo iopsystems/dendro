@@ -1,3 +1,13 @@
+reg_r3_present_first (reg_base, PresentFirst): ViewsSound.  The view is region
+0's log through (3).  The writer changes to position 1 (Index 4, synced) and
+writes (5) there.  A refresh then starts; its forward read in region 0 finds
+nothing, the probe sees the later head whose Index checks, and round 3's order
+presents what step 2 found, an empty set, before it opens again.  The model
+counts a present of nothing as presenting the view unchanged, region 0's log,
+which was the log only before the refresh began ("notlinear"): so this trace
+shows CheckView's treatment of an empty present, not a stale record presented.
+regions-r3-present-first-nonempty.txt has round 3's order presenting records
+step 2 found, from a log the writer had already left.
   1 Initial predicate n=1 [1:1,.,.] durable=[1:1,.,.] w=idle@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
   2 WriteRec("C",0,<<0, 0, 0>>) n=1 [1:1,2,.] durable=[1:1,.,.] w=sync@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
   3 StartOp(r1)    n=1 [1:1,2,.] durable=[1:1,.,.] w=sync@0k2 rd=o_len/open rres=(r1 :> "-") rbad=(r1 :> {})

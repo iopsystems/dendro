@@ -424,6 +424,7 @@ synced view, a prefix of one whose commits were all synced).
 | `QuietOpen` | an open or refresh during which the file did not change returns a view |
 | `BlobSound` | a blob read returns the item's bytes or `Evicted`, across region reuse |
 | `BlobQuiet` | a blob read of a non-synced view returns `Evicted` only when the item's region header changed since the view's header vector was read |
+| `NoHidden` | when a refresh presents after dropping markers past a later head's `prev_end`, the view holds no commit with operations at or past that `prev_end`: the refresh's check of only the view's last record and what its forward read found misses none (`FEval`'s comment gives the argument) |
 | `OpsEnd` | under `FairSpec` (`reg_live`): every reader operation ends |
 
 ### Fixes and mutations
@@ -443,7 +444,9 @@ The refresh probe's pieces can be left out one at a time with
 view's own header in the probe), `tail` (the tail re-read after it).
 Every config has `own` off: no counterexample needs it. `reg_probe_*`
 leaves out one other piece and fails. `TailSure` makes the left region's
-tail stop checking whenever a change completes (no failed tail punch);
+tail stop checking whenever a change completes (no failed tail punch; a
+writer that retries a failed punch, or overwrites the records, matches
+this only if it does so before it writes anything else);
 `reg_alt_onepass_*` check a single pass under it. `PresentFirst` is round
 3's order of the refresh (present, then open again); `MarkerDrop` (on)
 drops a marker past `prev_end` instead of opening again; `Restarts` is
