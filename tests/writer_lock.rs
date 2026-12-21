@@ -82,6 +82,31 @@ fn a_symlink_to_an_archive_takes_the_archives_lock() {
     first.join().unwrap();
 }
 
+/// The lock is one per real file: a write open through a symlink and one
+/// through its target contend for it, in either order, and a path that does
+/// not exist is refused without a lock file appearing beside it.
+#[cfg(unix)]
+#[test]
+fn write_opens_through_a_symlink_and_its_target_contend() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real.dendro");
+    let link = dir.path().join("link.dendro");
+    drop(ArchiveMut::create(&real).unwrap());
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let via_target = ArchiveMut::open(&real).unwrap();
+    assert!(in_use(ArchiveMut::open(&link)));
+    drop(via_target);
+
+    let via_link = ArchiveMut::open(&link).unwrap();
+    assert!(in_use(ArchiveMut::open(&real)));
+    drop(via_link);
+
+    let missing = dir.path().join("missing.dendro");
+    assert!(ArchiveMut::open(&missing).is_err());
+    assert!(!dir.path().join("missing.dendro-lock").exists());
+}
+
 /// A create that the lock refuses removes nothing: the lock file another
 /// handle holds is still there, and a second create is still refused.
 #[test]
