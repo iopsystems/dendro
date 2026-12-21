@@ -501,9 +501,9 @@ the model"); each item, with its config:
 3. **Dropped header and tombstone pages**: the model's `PageDrop` already
    drops any dirty page on a failed sync, headers included, visible until
    evicted, then the durable value.
-4. **The round-5 probe**: `Probe5`. With no dropped pages,
-   `ViewsSound` and `ViewsNoExcluded` hold on every tombstone config
-   below. With dropped header pages and the probe as the draft writes it,
+4. **The round-5 probe**: `Probe5`. With no dropped pages and the
+   model's fix to the probe (`FixIPHdr`, below), `ViewsSound` and
+   `ViewsNoExcluded` hold on every tombstone config below. With dropped header pages and the probe as the draft writes it,
    `ViewsSound` fails, as the draft expects (`reg_tomb_asis_drophdr`,
    a 27-state trace, `traces/regions-tomb-asis-drophdr.txt`): a
    change's header sync fails; an open finds the change in progress and
@@ -511,8 +511,7 @@ the model"); each item, with its config:
    commit still in the page cache; the header's page is evicted, so the
    file's log is the base with that commit; the refresh reads forward
    only to `prev_end` and keeps a cut no header in the file makes. With
-   the model's fix to the probe (`FixIPHdr`, below) the refresh opens
-   again there, and no `ViewsSound` violation with dropped pages turned
+   `FixIPHdr` the refresh opens again there, and no `ViewsSound` violation with dropped pages turned
    up: `reg_tomb_ipdrop` (opens only while a change is in progress)
    stopped at depth 37 (6,842,396 distinct states); `reg_tomb_faults` stopped at depth 30, 19,427,632 distinct states. What the
    draft does claim with dropped pages, `ViewsNoExcluded` and
@@ -538,7 +537,7 @@ the model"); each item, with its config:
      `reg_lag_tailsure` does; `reg_tomb_mut_nohs` (cleaning, so a freed
      head's position can be a cold region, at `reg_tomb_clean`'s bounds
      but six header writes) passes, 17,489,119 distinct states, depth 127: at those bounds
-     a head header above `h` is always read;
+     no counterexample needs `head_seq` on a tombstone;
    - the rest punched before the tombstone's sync
      (`reg_tomb_mut_punchfirst`, `NoCorrupt`, a 34-state trace, `traces/regions-tomb-mut-punchfirst.txt`; the same bounds
      without the mutation, `reg_tomb_clean_drop`, passes, 62,152 distinct states);
@@ -548,7 +547,7 @@ the model"); each item, with its config:
      show at these bounds why tombstones must count toward the next
      `seq`;
    - `reg_probe_nolen2`'s pattern, one length read before the pass, on
-     tombstones (`reg_tomb_nolen2`, {reg_tomb_nolen2}).
+     tombstones (`reg_tomb_nolen2`, passes, 40,436,985 distinct states, depth 141).
 8. **`TailSure` without tombstones**: `reg_lag_tailsure` fails
    `ViewsSound` (a 46-state trace, `traces/regions-lag-tailsure.txt`), a
    view left behind as the design said, but at three positions, not four:
@@ -573,8 +572,9 @@ Other configs on tombstones, each passing: `reg_tomb_base`
 `reg_tomb_asis_iphdr` (`reg_tomb_crash` with the probe as the draft
 writes it) fails `ViewsSound` and `ViewsCurrent` (a 39-state trace,
 `traces/regions-tomb-asis-iphdr.txt`). An open finds a change in
-progress. The change then completes, and the writer (here after a kill
-and a writer open; a live writer that fills the region does the same)
+progress. The change then completes, and the writer (in the trace after a
+kill and a writer open, which must change region; the trace with a live
+writer that changes region was not looked for)
 changes into a position the file grows to after the probe's length read,
 and frees the region of the change the view knows as in progress: its
 tombstone is written after the pass read that position, and its punch
@@ -706,7 +706,7 @@ its name says `asis`. Run to the end:
 | `reg_tomb_clean` | `Clean` | pass | 17,484,410 | 127 | 41 min 55 s |
 | `reg_tomb_f1` | 4 positions, 2 slots, 11 records, 10 headers, `SyncFail`, `PunchFail`, `ShapeF1` | pass | 12,828,667 | 162 | 27 min 28 s |
 | `reg_tomb_lag` | 4 positions, 2 slots, 7 records, 7 headers, `PunchFail`, `ShapeLag` | pass | 107,549 | 108 | 6 s |
-| `reg_tomb_nolen2` | `reg_shape_twohop`'s bounds, 6 headers, `ShapeTwoHop` | pass | {nolen2_d} | {nolen2_depth} | {nolen2_t} |
+| `reg_tomb_nolen2` | `reg_shape_twohop`'s bounds, 6 headers, `ShapeTwoHop` | pass | 40,436,985 | 141 | 51 min 44 s |
 | `reg_tomb_ip` | `MaxOps` 2, 5 headers, `SyncFail`, `ShapeIP` | pass | 17,441,379 | 136 | 31 min 0 s |
 | `reg_tomb_step6` | 4 positions, `Clean`, opens only, 6 headers | pass | 4,931,770 | 135 | 14 min 53 s |
 | `reg_tomb_crash` | as `reg_crash` | pass | 5,828,182 | 114 | 7 min 10 s |

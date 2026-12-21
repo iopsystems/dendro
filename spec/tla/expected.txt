@@ -158,7 +158,7 @@ f7_zeros_shape7               NoCorrupt
 # work, so times are run stats only.  Results (distinct, depth, time):
 # reg_tomb_base 1,160,514, 105, 79 s; reg_tomb_clean 17,484,410, 127,
 # 41 min 55 s; reg_tomb_f1 12,828,667, 162, 27 min 28 s; reg_tomb_lag
-# 107,549, 108, 6 s; reg_tomb_nolen2 @@NOLEN2@@; reg_tomb_ip 17,441,379, 136,
+# 107,549, 108, 6 s; reg_tomb_nolen2 40,436,985, 141, 51 min 44 s; reg_tomb_ip 17,441,379, 136,
 # 31 min 0 s; reg_tomb_step6 4,931,770, 135, 14 min 53 s; reg_tomb_crash
 # 5,828,182, 114, 7 min 10 s; reg_tomb_hold_open 9,318,933, 27, 67 min 12 s;
 # reg_tomb_clean_drop 62,152, 60, 6 s; reg_tomb_mut_nohs 17,489,119, 127,
