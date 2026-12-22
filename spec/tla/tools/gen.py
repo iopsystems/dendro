@@ -423,3 +423,11 @@ R6WEAK = {"reg_r6_retry_asis"}
 for n, (o, c) in list(R6.items()) + list(R6_FAIL.items()):
     rwrite(n, dict(RBASE, **o), constraint=c,
            inv="TypeOK ViewsNoExcluded" if n in R6EXCL else RINV5_WEAK if n in R6WEAK else RINV5)
+
+# Round 7's fix for R1 in its own steps (FixIPHdr2, on in TB6): the live
+# writer's bounds of reg_tomb_iphdr_live; the header read before the Index
+# instead (MutIPHdrFirst).
+R7 = {"reg_r7_iphdr_live": (dict(LIVEIP, **TB6), "ShapeIP")}
+R7_FAIL = {"reg_r7_iphdr_first": (dict(LIVEIP, **TB6, MutIPHdrFirst=T), "ShapeIP")}
+for n, (o, c) in list(R7.items()) + list(R7_FAIL.items()):
+    rwrite(n, dict(RBASE, **o), inv=RINV5, constraint=c)
