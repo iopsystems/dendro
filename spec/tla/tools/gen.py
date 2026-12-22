@@ -571,6 +571,11 @@ MV2 = dict(NP=4, K=2, MaxRec=4, MaxHdr=6, MaxOps=0, SyncFail=T, PageDrop=T)
 # both headers that exclude a failed commit).
 rwrite("reg_r6_move2", m(RBASE, MV2, TB6), inv=RINV5_WEAK, constraint="ShapeMove")
 rwrite("reg_r6_move2_sound", m(RBASE, MV2, TB6), inv=RINV5, constraint="ShapeMove")
+# The same with three record writes (an Index, a commit that fails, the
+# completing change's Index), small enough to finish.
+rwrite("reg_r6_move2_r3", m(RBASE, MV2, TB6, MaxRec=3), inv=RINV5_WEAK, constraint="ShapeMove")
+rwrite("reg_r6_move2_r3_reach", m(RBASE, MV2, TB6, MaxRec=3), inv="TypeOK SecondMoveWitness",
+       constraint="ShapeMove")
 rwrite("reg_r6_move2_reach", m(RBASE, MV2, TB6), inv="TypeOK SecondMoveWitness",
        constraint="ShapeMove")
 rwrite("reg_r6_move2_back", m(RBASE, MV2, TB6, MoveBack='"held"'), inv=RINV5_WEAK,

@@ -8,9 +8,9 @@ keeps zeros after the log
 (`punch_held`, `written_after`, tail cleanup at close and open, and the
 full-volume fallback at close); `"pre-zeros"` is the design before it, at
 ef65025, which is now superseded code. `Rebase.tla` models the rebase
-(§10.6) and its incremental form. `Regions.tla` models the draft regions
-layout of `docs/FORMAT-v6-regions.md`, a draft in PR #150 (see "What
-`Regions.tla` models" below).
+(§10.6) and its incremental form. `Regions.tla` models the regions
+layout of `docs/FORMAT-v6-regions.md`, a design merged in PR #150 and not
+yet built (see "What `Regions.tla` models" below).
 
 The model's findings and the run results are in
 `docs/journal/2026-12-09-model-checking-the-v6-protocol.md`.
@@ -336,7 +336,9 @@ commit; zeros: a non-zero cell follows it) and the capped open.
 ## What `Regions.tla` models
 
 `Regions.tla` models the regions layout of `docs/FORMAT-v6-regions.md`
-(the draft, in PR #150, checked against its rounds 4 and 5; "§R" sections are its): the file is divided
+(the design, merged in PR #150; the model followed its drafts, and round
+6 of the model checks the merged text, the draft's round 9; "§R" sections
+are its): the file is divided
 into fixed regions, each a header and record slots, and the writer moves the head
 from region to region, reuses and punches free regions, and cleans by
 moving items. Its findings and run results are in
@@ -560,8 +562,8 @@ value at that position; the refresh drops the bound otherwise (§R8.2
 step 6). `MutHSBNoPos` applies the bound without the position check.
 
 Mutations: `MutReReadHdrOnly`, `MutNoGoneA`, `MutNoGoneB`,
-`MutIPHdrFirst`, `MutRetrySameMem`, `MutHSBNoPos`, `MutOpenReadBack`. The round-4 and
-round-5 configs (`reg_r6_*`, `reg_r7_*`) have `Tomb`, `Probe5`,
+`MutIPHdrFirst`, `MutRetrySameMem`, `MutHSBNoPos`, `MutOpenReadBack` (and round 6's,
+below). The round-4, round-5 and round-6 configs (`reg_r6_*`, `reg_r7_*`) have `Tomb`, `Probe5`,
 `MixedRead`, `Probe6`, `FixIPHdr2`, `RetryIdx` and `RetryMove` on
 (gen.py's `TB6`) unless the name says otherwise. Shapes: `ShapeMix` (the
 round-6 review's hazard), `ShapeReissue` (a `seq` issued again that a
@@ -570,6 +572,50 @@ its h). `ReissueWitness`, `BoundWitness` and `BoundDecidesWitness` are
 reachability checks, expected to fail; each is its shape implies the
 property (`NoReissueSeen`, `NoBound`, `NoBoundDecides`), since TLC checks
 an invariant on states the constraint then prunes.
+
+### Round 6: the merged retry rule and items 17 to 20
+
+The design merged with round 9 of the draft, which adopts the moved
+retry. A header failure's retry takes the lowest free position the
+writer does not hold whose header block is a tombstone or does not
+check, or else growth (§R6.3, §R6.4 step 1). `ChangePos` gives that set
+while the writer holds a position for one of the change's header
+attempts (`w.hp`, a subset of `w.held`: a failed header sync's position,
+and a writer open's in-progress one). A first attempt takes the lowest
+free position, whatever its block holds (§R7.3).
+
+- `MoveBack` ("For the model" item 18): `"held"` is the mutation. Once two
+  attempts' positions are held, a retry may take the earlier one,
+  whatever its block holds. `"gone"` is the experiment: it may do so
+  only once that block reads a tombstone or zeros.
+- `CapN` and `CapStop` (item 19): the writer counts each region it
+  leaves after a failure and each position it comes to hold for a
+  failed header attempt, per handle. Past `CapN` its only step is to
+  stop.
+- `MutFreeHeld` (item 19's mutation) frees a held position before the
+  change completes.
+- `MutOpenUnnamed` (item 17's third mutation) has a writer open take as
+  free every region its catalog does not name, apart from the base and
+  the in-progress position.
+
+Shapes:
+
+- `ShapeMove`: a reader opens while the writer holds a failed attempt's
+  position.
+- `ShapeBack`: a reader opens while the writer holds two.
+- `ShapeReissue3`: a reader opens before the writer open, during a
+  change, and refreshes after it.
+- `ShapeReissue3F`: `ShapeReissue3` with the writer taking no step
+  during the reader's open but a kill, an eviction or growth.
+
+Witnesses, each expected to fail:
+
+- `SecondMoveWitness` (`NoSecondMove`): the retry moved twice.
+- `CapWitness` (`NoCapDone`): the writer stopped at the cap, and a
+  writer open completed the change and freed the held headers.
+- `ReissueThirdWitness` and `ReissueThirdWitnessF` (`NoReissueThird`):
+  a `seq` was issued again, after the view's headers, at neither the
+  view's base nor its in-progress position.
 
 ### Region configs
 
@@ -604,6 +650,17 @@ and `reg_r6_hold_open_r8` are `reg_tomb_hold_open`'s bounds with
 `reg_tomb_hold_open`, they have no readers (`Readers = {}`), so the reader
 invariants hold trivially there: they check the writer's side
 (`WriterReopens`, `Durable`, `PunchSafe`) only.
+
+Round 6's configs are at the end of `gen.py`. `reg_r6_move2` (item 18)
+and `reg_r6_reissue3` (item 20) check the draft's claims, not
+`ViewsSound`. With the moved retry and dropped pages, two failed header
+attempts at two positions can both fall inside an open, and each can be
+read when it is not there (`reg_r6_move2_sound`, `reg_r6_reissue3_sound`);
+the draft does not claim `ViewsSound` with dropped header pages.
+`reg_r6_reissue3f` and `reg_r6_reissue3f_nogoneb` check `ViewsSound` for
+gone check (b) with the writer frozen during the open. The
+`_freeheld` configs and `reg_r6_move2_back` check the draft's claims, so
+TLC names the claim they break, `ViewsNoExcluded`.
 
 ### What is abstracted away
 

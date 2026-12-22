@@ -15,7 +15,8 @@ failed syncs, dropped pages, failed punches, kills and power losses,
 region reuse and cleaning. The model is `spec/tla/Regions.tla`; what it
 abstracts is in `spec/tla/README.md` ("What `Regions.tla` models"). The
 draft and the journal entry that motivates it ("Regions in one file") are
-in PR #150, open when this entry was written; the model followed the draft
+in PR #150, open when this entry was written and merged since (with the
+draft's round 9, which round 6 below checks); the model followed the draft
 as it stood there on 2026-12-17, and was checked again against its round 4
 (2026-12-18) in round 2 of this entry (see "Round 2").
 
@@ -1201,6 +1202,246 @@ item 16), and that no header is written twice with one `seq`
 `RetryMove` keeps it.
 
 
+## Round 6 (2026-12-22)
+
+Round 5's review accepted it with fixes. The design's PR (#150) has
+since merged, with round 9 of the draft: the owner chose the moved retry
+(choice 13), so a failed header write or sync is retried at another
+position (§R6.3, "Held positions", "The cap", "Why another position";
+§R6.4 step 1; §R7.6). This round:
+
+- checks the model's `RetryMove` against the merged text;
+- runs "For the model" items 17 (its third mutation), 18, 19 and 20;
+- fixes round 5's write-up.
+
+Every run has 4 TLC workers. The machine was shared, with load averages
+from about 110 to 350 from other work and its swap nearly full, so times
+are run stats only. For a failing config the number is the length of
+the counterexample trace in states.
+
+### `RetryMove` against the merged draft
+
+The merged §R6.3 takes a header failure's retry position by §R6.4
+step 1's rule. That position is the lowest free position (§R7.2) that
+the writer does not hold and whose header block is a tombstone or does
+not check, or else growth. A live writer applies the rule within its
+free set. A first attempt (§R6.3 step 1) takes the lowest free position
+whatever its block holds. §R7.3 allows that: a region whose tombstone
+failed is free to the writer, and the next use overwrites the old header
+it may show again.
+
+Round 5's model took `Min(FreePos)` for the retry too, with no check of
+the block. Its held positions were in use, so they were never free. The
+model now follows the draft (`ChangePos`):
+
+- while the writer holds a position for one of the change's header
+  attempts, the change's next header goes to the lowest free position
+  whose block reads a tombstone or zeros, or else to growth;
+- `w.hp` records those held positions. They are held at a failed header
+  sync, and at a writer open's in-progress position;
+- the writer open's free set already leaves out every region whose
+  header checks (round 5), so for the open the two rules agree.
+
+The new rule differs from round 5's only when a free position shows a
+head header that checks. That happens after a tombstone's sync failed
+and its page was dropped and evicted, so only configs with `PageDrop`
+can see it. `reg_r6_hsb4` has the same count as in round 5 (130,483,
+depth 219). RECHECK_SENTENCE
+
+Held positions are freed when the change completes: `Switch` empties
+`w.held` and `w.hp`, and `Free` may then tombstone them. Nothing forces
+the free; the cap's witness (below) reaches it. Not modelled:
+
+- §R7.6's preference for an unpunched position under `ENOSPC`;
+- an `Index` failure's move under `ENOSPC`.
+
+`ENOSPC` is outside the model.
+
+### Item 18: a second move
+
+`reg_r6_move2` has four positions, one record a region, four record
+writes, six header writes, failed and dropped syncs, and one reader that
+only opens. Under `ShapeMove` the reader opens only while the writer
+holds a failed attempt's position. Its witness, `SecondMoveWitness`
+(`ShapeMove => NoSecondMove`), fails in 11 states. The commit fills
+region 0. Header 2 at growth position 1 fails its sync, and so does
+header 3 at growth position 2. Header 4 is written at growth position
+3, with the writer holding 1 and 2. So the moved retry moves twice
+within the shape.
+
+MOVE2_RESULT
+
+**`ViewsSound` with two moves.** `reg_r6_move2_sound` is the same
+config checking `ViewsSound`. It fails in 34 states
+(`traces/regions-r6-move2-sound.txt`):
+
+1. Commit 2 fails, and the change into position 1 completes.
+2. Commit 4 fails in region 1.
+3. Header 3 at growth position 2 fails its sync.
+4. A reader opens and reads position 0 (header 1).
+5. The writer frees region 0. The tombstone's sync fails, and its page
+   is dropped.
+6. The reader reads position 1 (header 2, the base).
+7. The moved retry writes header 5 at position 0, over the tombstone,
+   which reads as a tombstone. Its sync fails, and its page is dropped.
+8. Header 3's page is evicted, and the reader reads position 2 as zeros.
+9. Commit 4's page and header 5's page are evicted. Position 0 reads
+   header 1 again, so §R5 step 6's re-read matches the vector.
+10. The open presents commit 4.
+
+At every instant of the open, a header whose sync had failed excluded
+commit 4: header 3, then header 5. Each was read before it was written
+or after it was evicted. Neither was durable, so `ViewsNoExcluded` is
+not violated, and the draft does not claim `ViewsSound` once header
+pages can be dropped (`reg_tomb_reissue`, round 3). But the merged
+§R6.3 says round 9 "gives up nothing there", from `reg_r6_retry`, which
+has no dropped pages. With dropped and evicted header pages, the moved
+retry gives up `ViewsSound` too: not through a mix, but through two
+headers at two positions, each read when it was not there. Round 8's
+same-position retry gives it up through a mix (`reg_r6_retry_sound`).
+Draft change 1 below.
+
+**Item 18's mutation** (`MoveBack` "held"): once the writer holds two
+attempts' positions, a retry may take the earlier one, whatever its
+block holds. With `ViewsSound` (`reg_r6_move2_back_sound`) it fails in
+25 states. Header 2 at 1 fails, then header 3 at 2 fails and its page is
+dropped and evicted. Header 4 is written back over header 2 at 1, and an
+open reads the block mixed at both step 2 and step 6 and presents
+failed commit 2: round 8's concession. Checked for the draft's claims under `ShapeBack`
+(a reader opens only while two attempts' positions are held), it fails
+`ViewsNoExcluded` (`reg_r6_move2_back`, 33 states,
+`traces/regions-r6-move2-back.txt`), as the item expected:
+
+1. Commit 4 fails in region 1.
+2. Header 3 at growth position 2 fails its sync, and its page is not
+   dropped.
+3. Region 0's tombstone is synced, and the sync writes header 3, which
+   is now durable.
+4. The moved retry writes header 5 at position 0. Its sync fails, and
+   its page is dropped and evicted.
+5. The mutation writes header 6 back at position 2, over the durable
+   header 3.
+6. An open reads position 2 mixed at step 2 and at step 6, and presents
+   commit 4.
+
+This is `reg_r6_retry_r8`'s path, one move later.
+
+MOVE2_GONE_RESULT
+
+### Item 19: the cap
+
+`CapN` is a small constant. The writer counts each region it leaves
+after a failed commit or close, and each position it comes to hold for
+a failed header attempt (once, when the position becomes held). The
+count is per handle, and a writer open resets it. Once the count
+exceeds `CapN`, the writer's only step is `CapStop`, which leaves it
+down with its held headers.
+
+`reg_r6_cap` has `CapN` = 1, four positions, three record writes, seven
+header writes, failed syncs, one writer open and one reader that only
+opens. Its witness (`NoCapDone`) fails in 17 states:
+
+1. Commit 2 fails (the count is 1).
+2. Header 2 at growth position 1 fails its sync (the count is 2).
+3. The writer stops.
+4. The writer open finds header 2 in progress and completes the change
+   at growth position 2.
+5. Regions 0 and 1 are tombstoned, so no head header but the base's is
+   left.
+
+With the witness's bounds, the cap passes every invariant
+(`reg_r6_cap`: 9,070,304 distinct states, depth 138).
+
+Item 19's mutation, `MutFreeHeld`, frees a held position before the
+change completes. It fails `ViewsNoExcluded` on `reg_r6_retry`'s bounds
+(`reg_r6_retry_freeheld`, 26 states,
+`traces/regions-r6-retry-freeheld.txt`):
+
+1. Commit 2 fails.
+2. Header 2 at position 1 fails its sync, and so does header 3 at
+   position 2.
+3. Position 2's tombstone is synced, and the sync makes header 2
+   durable.
+4. Position 1's tombstone is written over header 2.
+5. An open reads that block mixed and presents commit 2.
+
+It also fails on the cap's bounds (`reg_r6_cap_freeheld`, 21 states,
+`traces/regions-r6-cap-freeheld.txt`):
+
+1. The writer stops at the cap.
+2. The writer open's sync makes the in-progress header durable.
+3. The open frees the in-progress position before the change completes.
+
+These configs check the draft's claims, not `ViewsSound`. The violation
+is "excluded" either way, and TLC names the first invariant in its list
+that fails.
+
+### Item 20: a reissue at a third position
+
+`reg_r6_reissue3` has three positions, five record writes, six header
+writes, failed and dropped syncs, one kill and one writer open. Under
+`ShapeReissue3`, a reader opens only before the writer open, while a
+change is in progress or a failed attempt's position is held, and
+refreshes only after the writer open. Its witness (`NoReissueThird`)
+asks for a header or tombstone written after the view's headers, with
+the `seq` of the view's base or its `h`, at a position that is neither
+the view's base nor its in-progress position. It fails in 30 states
+(`ReissueThirdWitness`):
+
+1. Commit 2 fails, and the change into position 1 completes.
+2. Commit 4 fails in region 1.
+3. Header 3 at growth position 2 fails its sync, and its page is
+   dropped.
+4. A reader opens and takes the change in progress (`h` = 3, in-progress
+   position 2).
+5. The writer is killed, and header 3's page is evicted.
+6. The writer open does not see header 3. It issues `seq` 3 again, as
+   region 0's tombstone, at a third position.
+
+REISSUE3_RESULT
+
+### Item 17's third mutation
+
+`MutOpenUnnamed`: a writer open takes as free every region its catalog
+does not name, except the base and the in-progress position. That
+includes a cold region held for a failed `MoveBlobs` past `prev_end`.
+On `reg_r6_hold_open`'s bounds (`reg_r6_hold_unnamed`) it fails
+`WriterReopens` (18 states, `traces/regions-r6-hold-unnamed.txt`), as
+the item expected:
+
+1. A `MoveBlobs` that names cold region 1 fails its sync.
+2. The change header at growth position 2 fails its sync.
+3. The writer is killed.
+4. The writer open's catalog stops at that header's `prev_end`, so it
+   does not name region 1. The mutation takes region 1 as free and
+   opens a cold region there, a header of its own. The counterexample
+   uses the cold header rather than the change's: any header written
+   there breaks the cold header that the `MoveBlobs` relies on.
+5. A power loss tears header 3 and keeps the `MoveBlobs`.
+6. The next writer open finds region 0 as the newest head, naming a
+   blob under a header that no longer checks, and refuses the file.
+
+This is the case §R6.4 step 1 describes ("the §R12 row on a writer
+open's torn header"), and `reg_r6_hold_open`, which has the rule,
+passes.
+
+### Part B
+
+1. "Does the design hold?" (round 5) now states the difference between
+   a durable header and one whose own sync returned, and that the owner
+   settled it as durable (choice 13).
+2. `reg_r6_hold_open` and `reg_r6_hold_open_r8` have `Readers = {}`, as
+   `reg_tomb_hold_open` does. Their reader invariants hold trivially,
+   which round 5's section, its table, its "Does the design hold?" and
+   the README now say. They were not re-run with readers.
+3. `Regions.tla`'s comment on which header reads take a mix (at `Rd`)
+   repeated the claim the README corrected in round 5. It now says what
+   the README says.
+
+### Does the design hold?
+
+DESIGN_HOLD
+
 ## Results
 
 TLC 1.8.0 on a shared 16-core machine, `TLC_HEAP=24g` (run.sh's default),
@@ -1576,5 +1817,37 @@ round 5 of this entry finds:
    16). A view drops its bound when the probe takes another value there
    (§R8.2 step 6), as the model now does.
 5. Round 8's `Index` retry writes the same bytes, `high_seq` included;
-   the model's retried `Index` carries the current `high_seq`, so the
-   stale value round 8 argues is harmless is not checked.
+   the model's retried `Index` carries the current `high_seq` by default.
+   `IdxSame` is round 8's form, and the four `_idxsame` configs pass
+   with it, so the stale value round 8 argues is harmless breaks nothing
+   at those bounds (this item said "not checked" before `IdxSame` was
+   run).
+
+Against round 9 (the merged design, which adopts the moved retry),
+round 6 of this entry finds:
+
+1. §R6.3, "Why another position", says round 9 "gives up nothing"
+   where round 8 gave up `ViewsSound`. That holds without dropped pages
+   (`reg_r6_retry`). With dropped and evicted header pages it does not
+   (`reg_r6_move2_sound`, `ViewsSound`, 34 states). Two failed header
+   attempts at two positions can both fall inside an open, each read
+   when it is not there, and the open presents a failed commit that one
+   of them excluded at every instant. Neither header was durable, so
+   `ViewsNoExcluded` holds, and the draft claims `ViewsSound` nowhere
+   once header pages can be dropped. The sentence should say "without
+   dropped pages", or "nothing the draft claims".
+2. The position rule of §R6.3 and §R6.4 step 1 is now the model's
+   (`ChangePos`). The model follows it except under `ENOSPC`, which it
+   does not model.
+3. "For the model" item 18: the retry moves twice
+   (`SecondMoveWitness`). Its mutation fails `ViewsNoExcluded`
+   (`reg_r6_move2_back`, 33 states), by `reg_r6_retry_r8`'s path.
+   MOVE2_DRAFT
+4. Item 19: the cap, as a small constant, passes at its bounds
+   (`reg_r6_cap`), and its witness shows the writer stopping, a writer
+   open completing the change and the held headers tombstoned. Freeing a
+   held position before the change completes fails `ViewsNoExcluded`
+   (`reg_r6_retry_freeheld`, `reg_r6_cap_freeheld`).
+5. Item 20: REISSUE3_DRAFT
+6. Item 17's third mutation fails `WriterReopens`
+   (`reg_r6_hold_unnamed`, 18 states), the case §R6.4 step 1 describes.

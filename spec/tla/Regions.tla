@@ -1,7 +1,7 @@
 ------------------------------ MODULE Regions ------------------------------
 (***************************************************************************)
 (* v6 as fixed regions inside one file (docs/FORMAT-v6-regions.md, the     *)
-(* draft; "§R" sections are its): one writer process and reader processes  *)
+(* design; "§R" sections are its): one writer process and reader processes *)
 (* sharing one file divided into regions, with crashes, failed syncs and   *)
 (* region reuse.                                                           *)
 (*                                                                         *)
