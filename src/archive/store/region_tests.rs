@@ -398,3 +398,63 @@ fn a_capped_open_over_a_reused_region_is_evicted() {
     assert!(hook_ran(&db));
     assert!(matches!(got, Err(Error::Evicted { .. })), "{got:?}");
 }
+
+/// §R5 step 6 and §R2.8: blocks that do not check compare by their
+/// bytes. A free position's block that changes between the open's two
+/// vector reads, from one value that does not check to another, overlapped
+/// a write, and the open restarts.
+#[test]
+fn an_open_restarts_when_a_block_that_does_not_check_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let f = with_rows(2);
+    let mut a = f.bytes().to_vec();
+    let start = a.len();
+    a.resize(start + S as usize, 0x11);
+    let mut b = a.clone();
+    b[start..start + BLOCK].fill(0x22);
+    std::fs::write(&path, &a).unwrap();
+    // The last length read of an open that does not restart is its
+    // second vector's.
+    let at = lens_in_open(&path);
+    let script = Script::default();
+    let p = path.clone();
+    *script.0.borrow_mut() = Some(Hook {
+        when: When::Len { at, before: true },
+        run: Box::new(move || std::fs::write(&p, b).unwrap()),
+    });
+    let io = Io::Scripted(sys::os(File::open(&path).unwrap()), script);
+    let (got, counts) = log::open_counting(&io, "r");
+    got.unwrap();
+    assert_eq!(counts.restarts, 1);
+}
+
+/// §R8.2 step 5: the view's last record and every record step 2 found are
+/// read again after the probe, and a refresh opens again if one no longer
+/// checks. Here step 2 found a commit and the record after it, and the
+/// commit's pages were dropped and evicted during the probe.
+#[test]
+fn a_record_dropped_during_the_probe_is_not_presented() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let mut f = with_rows(2);
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = scripted(&path);
+    assert_eq!(rows(&db).unwrap(), vec![1, 2]);
+    let at = f.log_end() as usize;
+    f.wal_row(SOURCE, STREAM, 3, b"row 3");
+    std::fs::write(&path, f.bytes()).unwrap();
+    let mut dropped = f.bytes().to_vec();
+    dropped[at..at + 48].fill(0);
+    rewrite_at(
+        &db,
+        &path,
+        dropped,
+        When::Len {
+            at: 1,
+            before: false,
+        },
+    );
+    assert_eq!(rows(&db).unwrap(), vec![1, 2]);
+    assert!(hook_ran(&db));
+}
