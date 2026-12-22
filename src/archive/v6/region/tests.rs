@@ -191,6 +191,17 @@ fn fuzz_seeds() -> Vec<(&'static str, RegionFixture)> {
     f.retire_rows(1, 1, 2);
     f.change_region();
     out.push(("failed-commit-and-changes", f));
+    // A tombstone at position 0, a held position, and a change retried at
+    // another position, in progress.
+    let mut f = with_rows(2);
+    f.retire_rows(1, 1, 2);
+    f.change_region();
+    f.wal_row(1, 1, 3, b"three");
+    f.change_region();
+    f.free(0);
+    f.begin_change(true);
+    f.begin_change(true);
+    out.push(("tombstone-and-held", f));
     out
 }
 
