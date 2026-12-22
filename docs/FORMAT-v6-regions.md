@@ -834,17 +834,24 @@ writes, depend on what failed (round 9, the owner's choice 13):
   region the writer has left, so §R6.4's rule against writing again in a
   region after a failure does not apply to it. The model's round 5 (its
   own PR) checks this form, the attempt's `Index` again from memory over
-  whatever the page cache holds (its `IdxSame`): `reg_r6_retry`
-  (18,359,460 distinct states, depth 139), `reg_r6_mixed`, `reg_r6_hsb`
-  and `reg_r6_reissue` pass every invariant with it.
+  whatever the page cache holds (its `IdxSame`): `reg_r6_retry_idxsame`
+  (18,359,460 distinct states, depth 139), `reg_r6_mixed_idxsame`,
+  `reg_r6_hsb_idxsame` and `reg_r6_reissue_idxsame` pass every invariant
+  with it. (The bare `reg_r6_retry` is a different result, 30,963,901
+  states, depth 140.)
 
 **Held positions.** A position that a header attempt of a change left
 behind, at a live writer's retry or at a writer open (§R6.4 step 1), is
 *held* until the change has completed, its `Index` sync returned. The
 writer then frees it as §R7.3 frees any region: a tombstone, with a
 `seq` above the completed head's, its sync, then a punch of the rest.
-Every held position is freed that way, and nothing else writes to it
-meanwhile. Until then it is not free (§R7.2): a later sync may have made
+Within one live handle, every position it holds is freed that way, and
+nothing else in that handle writes to it meanwhile. A writer open holds
+nothing from a dead handle, so it may take a position the dead writer
+held, if its retry header was torn or its page was dropped and evicted
+(its header block is then a tombstone or does not check, §R6.4 step 1).
+This is safe because, after a kill, a block that does not check through
+the page cache cannot later become durable as that header. Until then it is not free (§R7.2): a later sync may have made
 its header durable, and that header names the base as `prev_seq`. At a
 position left by a failed header write or sync, no `Index` was written,
 since the failure stops the attempt before step 3, so no catalog item
@@ -865,11 +872,16 @@ at the same position consumed none. Each position a handle comes to hold
 failure toward §R6.4's limit: when the regions left and the positions
 held, so counted, exceed max(2, a quarter of the regions in use) within
 one hour of commits, the writer stops with the last error. Each failed
-attempt also fails its commit, a dropped tick (§R6.4), and the change
-holds back every commit until it completes, so the dropped-tick limit
+commit is a dropped tick (§R6.4), and the change holds back every commit
+until it completes, so the dropped-tick limit
 (`MAX_CONSECUTIVE_DROPPED_TICKS`, 30 in today's `Writer`) bounds the
-positions one handle holds at once. The writer stops at whichever limit
-it reaches first. The count is per handle. A writer open's in-progress
+positions one handle holds at once. A commit is not one attempt, though:
+today's `Writer` retries a retryable failure (`with_retries`, with
+`RETRY_BACKOFF` of 3 entries; `Error::is_retryable` takes `EIO` and
+`ENOSPC`) before it counts a drop, so one dropped tick can be 4 header
+attempts and 4 held positions, and the bound is 30 × 4, about 120 per
+handle. The quarter limit above stops the writer sooner. The writer stops
+at whichever limit it reaches first. The count is per handle. A writer open's in-progress
 position, left by an earlier handle, is held but not counted, so held
 positions can accumulate across repeated writer opens that each fail to
 complete the change; every one is freed once a change completes. Either limit leaves a
@@ -976,6 +988,18 @@ free region, writing a new header there from step 2 with the same
 `prev_*`. The position it leaves, whose header was synced, is held and
 freed as above, and counts toward the cap. Its `Index`, if its bytes
 persisted, names parts, so §R7.2 holds them until the change completes.
+Three rules choose a position, each for its case. A first
+header (§R6.3 step 1) takes the free region with the lowest position: a
+change starts from the free set and nothing is held yet. A header retry,
+and a writer open completing a change, take the lowest position whose
+header block is a tombstone or does not check, because a block whose
+header checks may be a held header that a later sync made durable. The
+`ENOSPC` move after a failed `Index` takes an unpunched free region,
+because it needs space, and a punched one would have to be allocated
+again. An unpunched free region is mostly one whose tombstone failed
+(§R7.3), and its old header still checks, so the retry rule skips it:
+the `ENOSPC` move is the one case that takes it, and it may, because the
+live writer's free set says the region is free, not held (§R7.2).
 Once the change completes, a header held at a position names the base
 as `prev_seq` without being the newest head, and no catalog item names
 it. No commit is written until the change completes.
@@ -2189,6 +2213,16 @@ has caught up with the log it found. Tombstones are not shipped:
 restoring the file is placing each object at its position, and a
 position no object fills reads as zeros, which is free (§R2.2).
 
+**Held positions and the uploader.** A header whose own sync failed is
+never shown synced (§R2.5), so it is never shipped; a position held after
+such a failure has no objects. A position left by an `ENOSPC` move after
+a failed `Index` had a synced header, so its ranges may have been
+shipped. The uploader deletes them when the held position is freed, and
+the deletion trigger, "the commit that freed the region" above, is the
+completing change's `Index`. A stale held header in a restore has a `seq`
+below the newest head's, so it is harmless: §R5 takes the newest head
+and a reader sees the position as free (§R6.4).
+
 ## R11. Compatibility, and §14.6
 
 **Choice 8.** §14.6's "Reserved header fields" gains, after its second
@@ -2228,7 +2262,7 @@ What open recovers. "Acknowledged": the commit's sync returned success.
 | growth: the file extended, header not yet written | a longer file whose last region's header does not check | the region is free; the next change takes it |
 | region change: header write torn | the new position's header does not check | the base is still the newest head; nothing acknowledged is lost; after a power loss, the next writer takes this position if it is the lowest free. (A live writer whose header write or sync failed, rather than tore, retries at another position and holds this one, §R6.3.) |
 | region change: header synced, `Index` not | a header that checks, old or torn bytes after it | a change in progress (§R5 step 3); the base is read to `prev_end`; a live writer retries from the `Index`, without writing the header (§R6.3); the next writer open completes the change at another position and then frees this one (§R6.4 step 1) |
-| a retried change's header torn, after the first attempt's header write or sync failed | the retry's position, another than the first (§R6.3), holds a header that does not check; the first position holds the first attempt's header if a later sync or flush made it durable, else what it held before | if the first header is on disk it is the newest head, a change in progress with no `Index`: the base is read to `prev_end`, and the next writer open completes the change at a third position and frees the first (§R6.4 step 1). Otherwise the base is the newest head. Either way nothing acknowledged is lost, and the next writer may issue the torn header's `seq` again, with a new `nonce`, at whichever position it takes. The first attempt wrote no `Index`, since a failed header write or sync stops the change before step 3. An `Index` of an earlier use of the retry's position checks under a new header there only with probability 2^-32, and its `number` is at or below that header's `first_number`, so the open's search does not take it (§R5 step 3) |
+| a retried change's header torn, after the first attempt's header write or sync failed | the retry's position, another than the first (§R6.3), holds a header that does not check; the first position holds the first attempt's header if a later sync or flush made it durable, else what it held before | if the first header is on disk it is the newest head, a change in progress with no `Index`: the base is read to `prev_end`, and the next writer open completes the change at another position and frees the first (§R6.4 step 1). Otherwise the base is the newest head. Either way nothing acknowledged is lost, and the next writer may issue the torn header's `seq` again, with a new `nonce`, at whichever position it takes. The first attempt wrote no `Index`, since a failed header write or sync stops the change before step 3. An `Index` of an earlier use of the retry's position checks under a new header there only with probability 2^-32, and its `number` is at or below that header's `first_number`, so the open's search does not take it (§R5 step 3) |
 | a header's own sync fails, a later sync of the file returns and writes its page; the retry at another position is in progress | the first header, durable; the retry's position as it was, or the retry's header whole or torn | an open finds the first header, a change in progress, or the retry's header if it checks, whichever has the higher `seq` that checks; either names the same `prev_*`, so the catalog is the base's to `prev_end`. No header was written over the first, so a read of either block mid-write is a read of a free region's block (§R2.8). Round 8 retried over the first header here, and an open could present a commit it excludes (the model, its own PR: `reg_r6_retry_r8`) |
 | a region change after a commit, its marker written or not | the base's last commit, possibly its marker after it; the new header's `prev_end` at the commit's end | the commit is synced by §R2.5's second test; the base's log ends at the commit (§R2.4); a marker after it, whole, torn or lost, is outside the log; no rewrite is needed |
 | freeing: tombstone written, its sync not returned | the region's first block holds the tombstone, the old header, or a torn mix that does not check; the rest not yet punched, since the punch waits for the tombstone's sync (§R7.3) | the durable catalog does not name the region (§R7.2), so its items are dropped in all three; a writer open frees it again if the old header is back (§R6.4) |
