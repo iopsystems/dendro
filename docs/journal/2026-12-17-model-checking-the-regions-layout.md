@@ -649,7 +649,9 @@ available to this round; its rules are modelled as the task stated them.
 Every depth below is with 4 workers. Configs are in `tools/gen.py`'s
 round-4 block; each has `TB6` on (`Tomb`, `Probe5`, `MixedRead`,
 `Probe6`, `FixIPHdr2`, `FixRetrySame`) unless its name or the text says
-otherwise.
+otherwise. Round 5 replaced `FixRetrySame`, which no writer can build, and
+re-ran these configs ("Round 5", below); the numbers in this section are
+round 4's.
 
 ### The review's write-up items
 
@@ -702,7 +704,10 @@ values go into the view's vector; and the gone checks (a) and (b) below.
    fails); a refresh's forward read finds X; the probe reads the length
    (two positions); the writer grows to position 2, changes into it, and
    writes A's tombstone while the probe reads A. Round 5's probe takes
-   the mix as free (`reg_r6_mixed_asis`, fails `ViewsCurrent`, depth 33;
+   the mix as free (`reg_r6_mixed_asis`, which has `Probe6` off: that
+   also turns off the gone checks (a) and (b) and step 6's update of the
+   view's vector, not only the re-read; `reg_r6_mut_hdronly` isolates
+   the re-read. It fails `ViewsCurrent`, depth 33;
    `reg_r6_mixed_asis_excl`, `ViewsNoExcluded` checked alone, fails it,
    depth 35). The narrower rule, read again only where the vector held a
    header that checks, fails the same way (`reg_r6_mut_hdronly`,
@@ -738,6 +743,10 @@ values go into the view's vector; and the gone checks (a) and (b) below.
    as now; the block then holds an older value, not the change's. The
    writer open's retry at an in-progress position is the same case
    (`RetryHdr` covers both). Every other round-4 config has the fix on.
+   Round 5: `FixRetrySame` read the page cache in the same step as the
+   write, which no writer can do; the buildable form, the header written
+   again from memory, fails (`reg_r6_hsb_mem`), and so does the draft's
+   round-8 rule. See "Round 5".
 3. **§R5 step 6 with mixed reads**: `reg_r6_mixed_step6` (opens only,
    four positions, cleaning, so the writer frees and reuses during an
    open, and a read at either of step 2's and step 6's reads can be
@@ -753,8 +762,14 @@ header's `seq`; the writer is killed, the page evicted, and the next
 writer's open issues the `seq` again, with a new nonce, at position 0
 (the lowest free). The refresh starts once that writer has written its
 head. `reg_r6_reissue_reach` checks `NoReissueSeen` (no head has the
-`seq` of a view's in-progress header with another nonce) and fails it
-(depth 21): the bounds reach a reissued `seq` that a view holds.
+`seq` of a view's in-progress header with another nonce). Round 4
+reported it failing at depth 21; that state lay outside `ShapeReissue`
+(TLC checks an invariant on a state before the constraint prunes it), so
+it did not show the shape reaches the case. Round 5 checks
+`ShapeReissue => NoReissueSeen` (`ReissueWitness`), which fails with a
+29-state trace inside the shape: header 5, issued again with header 4's
+`seq` and a new nonce, at position 0. The bounds reach a reissued `seq`
+that a view holds.
 
 | config | conditions | result | distinct | depth |
 |---|---|---|---|---|
@@ -813,16 +828,18 @@ while the probe takes the same value at that position, a value with
 three positions; the change into a growth position writes a header whose
 sync fails and whose page is dropped; region 0's tombstone then carries
 that header's `seq` as `head_seq`; the reader opens after the page is
-evicted, so its vector holds the tombstone and not the header
-(`reg_r6_hsb_reach` fails `NoBound`, depth 26: an open carries a bound).
-`reg_r6_hsb` passes (no crash, one refresh, 85,193,020 distinct states,
-depth 232); a run with a kill and a writer open, and two refreshes, was
-stopped at depth 55 (21,216,036 distinct, 3,047,360 queued) to give the
-machine to other runs, with no violation. On the live writer's bounds,
-R1's case, the bound changes nothing (`reg_r6_hsb_live`, the same
-454,958 states as `reg_r7_iphdr_live`): without dropped pages no value
-in an open's vector has `head_seq` above its `h`. So the bound does not
-reopen R1's hole at these bounds. Argued: a value with `head_seq` in
+evicted, so its vector holds the tombstone and not the header. Round 4
+reported `reg_r6_hsb_reach` failing `NoBound` at depth 26, on a state
+outside `ShapeHSB`; round 5's `BoundWitness` (`ShapeHSB => NoBound`)
+fails with a 28-state trace inside it: an open carries a bound.
+`reg_r6_hsb` passed (no crash, one refresh, 85,193,020 distinct states,
+depth 232). On the live writer's bounds, R1's case, `reg_r6_hsb_live`
+has the same 454,958 states as `reg_r7_iphdr_live`: without dropped
+pages no value in an open's vector has `head_seq` above its `h`, so no
+view there carries a bound, and the config says nothing about the bound.
+`NoBound` failing shows only that a view carries one, not that the bound
+ever decides a refresh; round 5 adds that check (`BoundDecidesWitness`).
+Argued: a value with `head_seq` in
 (h, bound] can come only from a writer that did not know the bound's
 value, and a writer's next head is above every `seq` it knows, the
 bound's tombstone's `seq` included, which is above the bound.
@@ -1228,5 +1245,6 @@ entry finds:
    if the argument for (a) and round 7's re-read covers that case.
 4. Round 7's re-read: it must follow the `Index` read
    (`reg_r7_iphdr_first` fails); a mixed re-read opens again.
-5. The open's `head_seq` bound (`HSBound`) passes where it applies, and
-   changes nothing on R1's case.
+5. The open's `head_seq` bound (`HSBound`): round 4 showed only that a
+   view carries one; round 5 shows it deciding refreshes, and what it
+   needs (round 5 of this entry, "Draft changes" below).

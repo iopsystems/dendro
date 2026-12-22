@@ -152,7 +152,7 @@ RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              Restarts=8, PunchLazy=F, TailSure=F, FixDropGone=T, FixPrevEnd=T,
              Tomb=F, Probe5=F, MutNoHeadSeq=F, MutPunchFirst=F, MutSeqNoTomb=F, FixIPHdr=F,
              MixedRead=F, Probe6=F, ReReads=3, MutReReadHdrOnly=F, MutNoGoneA=F, MutNoGoneB=F,
-             FixIPHdr2=F, MutIPHdrFirst=F, RetryIdx=F, RetryMove=F, MutRetrySameMem=F, HSBound=F,
+             FixIPHdr2=F, MutIPHdrFirst=F, RetryIdx=F, MutOpenReadBack=F, RetryMove=F, MutRetrySameMem=F, HSBound=F,
              MutHSBNoPos=F)
 RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet NoHidden"
 RCONFIGS = {
@@ -391,10 +391,10 @@ for n, (o, c) in list(RTOMB.items()) + list(RTOMB_FAIL.items()):
 # Round 4: the draft's round 6 (mixed header reads, §R2.8; the probe's
 # byte comparison and the gone checks, §R8.2) and round 7's fix for R1
 # (the in-progress header read again after its Index, in its own step).
-# RetryIdx (round 8's retry rule) replaces round 4's FixRetrySame, with
-# RetryMove, the model's fix for its two failures (reg_r6_retry_r8,
-# reg_r6_orb_drop): a change whose header failed, or that a writer open
-# found in progress, is retried at another position.
+# RetryIdx (round 8's retry rule and writer open) replaces round 4's
+# FixRetrySame, with RetryMove, the model's fix for its failure
+# (reg_r6_retry_r8): a live writer's change whose header failed is retried
+# at another position too.
 TB6 = dict(Tomb=T, Probe5=T, FixIPHdr=F, FixIPHdr2=T, MixedRead=T, Probe6=T, RetryIdx=T,
            RetryMove=T)
 # The round-6 review's hazard under ShapeMix: the view's region V = 0, a
@@ -522,11 +522,11 @@ for n, (o, c, inv) in list(RH.items()) + list(RH_FAIL.items()):
     rwrite(n, m(RBASE, o), inv=inv, constraint=c)
 # Part C: reg_tomb_ipdrop on round 6's and 7's rules.
 rwrite("reg_r6_ipdrop", m(RBASE, RTOMB["reg_tomb_ipdrop"][0], TB6), inv=RINV5, constraint="ShapeIPAny")
-# Round 8's writer open as given (RetryIdx without RetryMove): a change
-# header whose sync failed and whose page was dropped, a kill, and a writer
-# open whose sync and read-back find it unchanged; the change completes on a
-# header that is not durable, and the writer frees the durable base.
-rwrite("reg_r6_orb_drop", m(RBASE, TB6, RetryMove=F, NP=2, K=2, MaxRec=4, MaxHdr=3,
+# The writer open round 8 rejects (MutOpenReadBack): a change header whose
+# sync failed and whose page was dropped, a kill, and a writer open whose
+# sync and read-back find it unchanged; the change completes on a header
+# that is not durable, and the writer frees the durable base.
+rwrite("reg_r6_orb_drop", m(RBASE, TB6, MutOpenReadBack=T, RetryMove=F, NP=2, K=2, MaxRec=4, MaxHdr=3,
                             MaxCrash=1, MaxOpens=1, SyncFail=T, PageDrop=T, Readers="{}"),
        inv=RINV5)
 # Coverage: an unshaped Probe5 config with four positions, one record a

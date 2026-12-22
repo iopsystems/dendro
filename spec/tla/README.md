@@ -509,11 +509,19 @@ window, which the writer's next step (or an eviction) closes; a read of
 that slot in the window may return a mix, written `-h` for the write of
 header `h`, which does not check and equals no other value (so two mixes
 are equal only if they are of the same write). An operation that starts
-in the window may present the log as it was before the write. The reads
-whose outcome a mix can change take it: the open's vector and its step 6,
-the probe, and the in-progress header's re-read; elsewhere a mix reads as
-a header that changed, which the model's atomic read of the new value
-already gives. `Probe6` is round 6's probe (§R8.2): a read that does not
+in the window may present the log as it was before the write. Only four
+reads take a mix: the open's vector and its step 6 (`OHdr`, `OS6`), the
+probe (`FProbe`), and the in-progress header's re-read (`FIpHdr`). Every
+other header read is atomic in the model and returns the new value. That
+gives a mix's answer only where the reader holds a value other than the
+one being written: a mix and the new value then both differ from it. Where
+the reader already holds the new value (its open read the block during
+the write), a mix differs from it and the new value does not, and the
+model does not explore the mix: §R8.2 step 1 (`FHdr`) and §R5 step 4's
+re-read (`OMeta`) would open again or restart, which is conservative, and
+§R8.3's header read after a blob (`BHdr`) would return `Evicted` for a
+position not in `rmv`, which `BlobQuiet` would report (a needless
+`Evicted`, not a wrong read). No config gives these reads mixes. `Probe6` is round 6's probe (§R8.2): a read that does not
 check and whose bytes differ from the view's vector there (zeros past its
 length) is read again, up to `ReReads` (3) times, then the refresh opens
 again; the gone checks (a), the probe's value at the view's head position
@@ -521,18 +529,42 @@ or in-progress position is not that header, and (b), a header or
 tombstone with `seq` v or h and another nonce anywhere; the probe's
 values go into the view's vector. `FixIPHdr2` is round 7's fix for R1 in
 separate steps: the in-progress `Index` after the probe, then that
-position's header again; a mixed re-read opens again. `FixRetrySame`:
-a change's retry at its position whose header is still there writes that
-header's bytes again, not a new header (round 4's finding: a new header
-over the change's own synced header lets an open read it mixed). `HSBound`:
-an open carries the highest `head_seq` its vector held, and the position,
-as a bound used while that position holds the same value. Mutations:
-`MutReReadHdrOnly`, `MutNoGoneA`, `MutNoGoneB`, `MutIPHdrFirst`. The
-round-4 configs (`reg_r6_*`, `reg_r7_*`) have all of these on (gen.py's
-`TB6`) unless the name says otherwise. Shapes: `ShapeMix` (the round-6
-review's hazard), `ShapeReissue` (a `seq` issued again that a view has
-seen), `ShapeHSB` (an open whose vector holds a `head_seq` above its h).
-`NoReissueSeen` and `NoBound` are reachability checks, expected to fail.
+position's header again; a mixed re-read opens again.
+
+`RetryIdx` is the draft's round-8 retry rule: a change whose header's
+sync returned and whose `Index` write or sync failed writes and syncs the
+`Index` again, no header; a change whose header write or sync failed
+writes a new header (`seq` one more, a fresh nonce) at the same position;
+a writer open that finds a change in progress syncs (`Reopen`'s step),
+then reads the header back in a step of its own (`OpenReadBack`) and
+continues from the `Index` if it reads the same, from a new header
+otherwise. Off, every retry writes a new header (the draft's round 7).
+`RetryMove` is the model's fix for the two failures of `RetryIdx` as
+given (round 5 of the journal entry): a change whose header write or sync
+failed, or that a writer open found in progress, is retried at another
+position, never over its own header; the position it leaves is held
+until a change completes, then freed with a tombstone. Round 4's
+`FixRetrySame` (the same bytes again if the header was still in the page
+cache) read the cache in the step that wrote, which no writer can do; it
+is gone. `MutRetrySameMem` is the buildable form of it, the change's last
+header written again from memory over whatever the cache holds.
+
+`HSBound`: an open carries the highest `head_seq` its vector held, and a
+position that holds it, as a bound used while the probe takes the same
+value at that position; the refresh drops the bound otherwise (§R8.2
+step 6). `MutHSBNoPos` applies the bound without the position check.
+
+Mutations: `MutReReadHdrOnly`, `MutNoGoneA`, `MutNoGoneB`,
+`MutIPHdrFirst`, `MutRetrySameMem`, `MutHSBNoPos`. The round-4 and
+round-5 configs (`reg_r6_*`, `reg_r7_*`) have `Tomb`, `Probe5`,
+`MixedRead`, `Probe6`, `FixIPHdr2`, `RetryIdx` and `RetryMove` on
+(gen.py's `TB6`) unless the name says otherwise. Shapes: `ShapeMix` (the
+round-6 review's hazard), `ShapeReissue` (a `seq` issued again that a
+view has seen), `ShapeHSB` (an open whose vector holds a `head_seq` above
+its h). `ReissueWitness`, `BoundWitness` and `BoundDecidesWitness` are
+reachability checks, expected to fail; each is its shape implies the
+property (`NoReissueSeen`, `NoBound`, `NoBoundDecides`), since TLC checks
+an invariant on states the constraint then prunes.
 
 ### Region configs
 

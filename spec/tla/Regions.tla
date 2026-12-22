@@ -123,20 +123,23 @@ CONSTANTS
                       \* Index after the probe, then that position's header again; open
                       \* again if it changed (replaces FixIPHdr)
     MutIPHdrFirst,    \* mutation: FixIPHdr2 with the header read before the Index
-    RetryIdx,         \* a change's retry after its header's sync returned writes and
-                      \* syncs its Index again, no header; after a failed header write
-                      \* or sync, a new header (seq one more, fresh nonce).  A writer
-                      \* open that finds a change in progress syncs, then reads the
-                      \* header back: the same, it continues from the Index; otherwise
-                      \* from a new header.  Off: every retry writes a new header
-    RetryMove,        \* with RetryIdx: a change whose header write or sync failed, or
-                      \* that a writer open found in progress, is retried at another
-                      \* position (the lowest free, or growth), never over its own
-                      \* header; the position it leaves is held until the retried
-                      \* change has completed, then freed (a tombstone).  Without it a
+    RetryIdx,         \* round 8 (§R6.3, §R6.4 step 1): a change's retry after its
+                      \* header's sync returned writes and syncs its Index again, no
+                      \* header; after a failed header write or sync, a new header (seq
+                      \* one more, fresh nonce) at the same position.  A writer open
+                      \* that finds a change in progress completes it at another
+                      \* position (the lowest free, or growth) and holds the in-progress
+                      \* one until a change completes.  Off: every retry writes a new
+                      \* header at the same position (round 7)
+    MutOpenReadBack,  \* mutation of RetryIdx's writer open: sync, read the in-progress
+                      \* header back, and if it is the same continue from the Index at
+                      \* the same position (a dropped page reads back the same)
+    RetryMove,        \* the model's fix, with RetryIdx: a live writer's change whose
+                      \* header write or sync failed is retried at another position too,
+                      \* never over its own header; the position it leaves is held until
+                      \* a change completes, then freed (a tombstone).  Without it a
                       \* header whose sync failed and that a later sync made durable is
-                      \* overwritten (reg_r6_retry_r8), and a writer open's read-back
-                      \* takes a dropped page for a durable one (reg_r6_orb_drop)
+                      \* overwritten (reg_r6_retry_r8)
     MutRetrySameMem,  \* mutation: a retry writes the change's last header again from
                       \* the writer's memory (same seq and nonce), then its Index
     HSBound,          \* an open carries the highest head_seq its vector held, and its
@@ -588,10 +591,9 @@ IdxRetry ==
     /\ UnchRd
     /\ HWNext
 
-(* RetryIdx, §R6.4 step 1 as round 8 gives it: the writer open has synced *)
-(* (Reopen); it now reads the in-progress header back.  The same (seq and *)
-(* nonce): continue from the Index; otherwise from a new header.  (Not    *)
-(* with RetryMove: the open retries the change elsewhere.)                 *)
+(* MutOpenReadBack: the writer open has synced (Reopen); it now reads the  *)
+(* in-progress header back.  The same (seq and nonce): continue from the   *)
+(* Index; otherwise from a new header.                                     *)
 OpenReadBack ==
     /\ w.pc = "orb"
     /\ w' = IF cells[w.n][0] = w.nh THEN [w EXCEPT !.pc = "idx", !.hok = TRUE]
@@ -939,11 +941,11 @@ Reopen ==
             /\ dnreg' = nreg
             /\ dropped' = {d \in dropped : <<d[1], d[2]>> \notin rew /\ cells[d[1]][d[2]] = d[3]}
             /\ synced' = synced \cup ({d1[p][k] : p \in Pos, k \in RecSlots} \ {0})
-            \* RetryIdx: Reopen's step is the sync; the read-back follows (OpenReadBack).
-            \* RetryMove: the change in progress is retried elsewhere; its position
-            \* is held.
-            /\ LET orb == RetryIdx /\ ~RetryMove /\ s.ip # -1
-                   mv == RetryMove /\ s.ip # -1 IN
+            \* RetryIdx: the change in progress is completed elsewhere; its position
+            \* is held.  MutOpenReadBack: Reopen's step is the sync; the read-back
+            \* follows (OpenReadBack).
+            /\ LET orb == RetryIdx /\ MutOpenReadBack /\ s.ip # -1
+                   mv == RetryIdx /\ ~MutOpenReadBack /\ s.ip # -1 IN
                w' = [pc |-> IF orb THEN "orb" ELSE "idle",
                      op |-> "-", cur |-> 0, p |-> b, h |-> s.bh, k |-> s.end,
                      good |-> s.end, num |-> last.num, gnum |-> last.num, ab |-> ~cont, cat |-> s.cat,
