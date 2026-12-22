@@ -529,6 +529,12 @@ rwrite("reg_r6_ipdrop", m(RBASE, RTOMB["reg_tomb_ipdrop"][0], TB6), inv=RINV5, c
 rwrite("reg_r6_orb_drop", m(RBASE, TB6, MutOpenReadBack=T, RetryMove=F, NP=2, K=2, MaxRec=4, MaxHdr=3,
                             MaxCrash=1, MaxOpens=1, SyncFail=T, PageDrop=T, Readers="{}"),
        inv=RINV5)
+# Round 8's "For the model" item 17 on reg_hold_open's bounds (a failed
+# MoveBlobs, kills, writer opens, a power loss; no readers) with PageDrop:
+# round 8's rule (RetryIdx) alone, and with RetryMove.
+HOLD8 = m(RTOMB["reg_tomb_hold_open"][0], TB6, PageDrop=T)
+rwrite("reg_r6_hold_open_r8", m(RBASE, HOLD8, RetryMove=F), inv=RINV5)
+rwrite("reg_r6_hold_open", m(RBASE, HOLD8), inv=RINV5)
 # Coverage: an unshaped Probe5 config with four positions, one record a
 # region, so head_seq is exercised outside the hand-made shapes.
 rwrite("reg_r6_np4", m(RBASE, TB6, NP=4, K=2, MaxRec=5, MaxHdr=6), inv=RINV5)

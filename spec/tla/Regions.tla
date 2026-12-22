@@ -1008,9 +1008,15 @@ Excluded == {cells[d[1]][d[2]] : d \in {d \in Pos \X RecSlots :
                                            /\ hi[cells[q][0]].ps = HS(cells[d[1]][0])
                                            /\ d[2] >= hi[cells[q][0]].pe}} \ {0}
 
-(* Head headers visible and durable now (synced, so not a dropped page).  *)
-DurHeads == {cells[q][0] : q \in {q \in 0..(nreg - 1) : HRole(cells[q][0]) = "H"
-                                                   /\ dcells[q][0] = cells[q][0]}}
+(* Head headers visible and durable now (synced, so not a dropped page),   *)
+(* each with its Index checking or the newest head.  Left out: a change    *)
+(* header that a later head with the same prev_* superseded (RetryIdx's    *)
+(* writer open, RetryMove): its log is the base to the prev_end the later  *)
+(* head names, so a view of that is not behind it.                         *)
+DurHeads == {cells[q][0] : q \in {q \in 0..(nreg - 1) :
+                 /\ HRole(cells[q][0]) = "H" /\ dcells[q][0] = cells[q][0]
+                 /\ \/ IndexOK(cells, q, cells[q][0])
+                    \/ \A p \in Heads(cells, nreg) : HS(cells[p][0]) <= HS(cells[q][0])}}
 
 (* The view's in-progress change has completed: its Index checks and is   *)
 (* durable.                                                                 *)
