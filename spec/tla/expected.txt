@@ -360,7 +360,10 @@ reg_r6_hsb_r8                 pass
 # cap_freeheld 21, reissue3_reach 30, reissue3f_reach 30,
 # reissue3_sound 34, hold_unnamed 18.  reg_r6_move2 was stopped at a
 # 2-hour cap (depth 85, 51,597,366 distinct, 730,889 queued, no
-# violation).  reg_r6_hsb4 re-run with the position rule: 130,483, 219.
+# violation).  Re-run with the position rule: reg_r6_hsb4 130,483, 219
+# (unchanged); reg_r6_reissue 2,404,936, 214 (unchanged); reg_r6_hsb
+# 11,026,446, 226 (16 min; round 5 21,258,464), with hsb_decides 37 and
+# hsb_reach 28.  reg_r6_move2_r3 3,186,820, 142 (6 min).
 reg_r6_move2                  pass stopped
 reg_r6_move2_reach            SecondMoveWitness
 reg_r6_move2_sound            ViewsSound

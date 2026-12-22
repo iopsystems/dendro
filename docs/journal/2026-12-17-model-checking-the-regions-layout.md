@@ -1246,7 +1246,35 @@ The new rule differs from round 5's only when a free position shows a
 head header that checks. That happens after a tombstone's sync failed
 and its page was dropped and evicted, so only configs with `PageDrop`
 can see it. `reg_r6_hsb4` has the same count as in round 5 (130,483,
-depth 219). RECHECK_SENTENCE
+depth 219). `reg_r6_reissue` has the same count too (2,404,936, depth
+214; round 5 gave 213, and at 4 workers the reported depth can differ
+by one).
+
+`reg_r6_hsb` still passes, with about half round 5's states: 11,026,446
+distinct, depth 226, against round 5's 21,258,464. Under `ShapeHSB`, a
+tombstone's page can be dropped and evicted before a header failure's
+retry. Round 5's model then wrote the retry over the old header that
+the evicted page showed again; the rule now skips that position. The
+witnesses still fail inside the smaller space: `BoundDecidesWitness` in
+37 states and `BoundWitness` in 28. So the bound still decides
+refreshes there.
+
+Configs without `PageDrop` cannot reach the difference, and their round-5
+results stand: `reg_r6_retry`, `reg_r6_crash`, `reg_r6_f1`,
+`reg_r6_mixed`, `reg_r6_mixed_step6`, `reg_r6_np4`, `reg_r7_iphdr_live`,
+`reg_r6_hsb_live` and the mutations among them. Configs without
+`RetryMove` do not use the rule (`reg_r6_hsb_r8`, `reg_r6_hold_open_r8`,
+`reg_r6_orb_drop`, `reg_r6_hsb_mem`).
+
+Not re-run with the rule; their `expected.txt` rows are round 5's
+results:
+
+- `reg_r6_hsb_crash` (308,699,328 states in round 5);
+- `reg_r6_hold_open`;
+- `reg_r6_hsb_idxsame` and `reg_r6_reissue_idxsame`;
+- the other reissue configs;
+- `reg_r6_hsb_nopos`;
+- `reg_r6_mut_punchfirst`.
 
 Held positions are freed when the change completes: `Switch` empties
 `w.held` and `w.hp`, and `Free` may then tombstone them. Nothing forces

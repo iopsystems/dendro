@@ -611,6 +611,13 @@ rwrite("reg_r6_reissue3_nogoneb", m(RBASE, RE3, TB6, MutNoGoneB=T), inv=RINV5_WE
        constraint="ShapeReissue3")
 rwrite("reg_r6_reissue3_reach", m(RBASE, RE3, TB6), inv="TypeOK ReissueThirdWitness",
        constraint="ShapeReissue3")
+# The same at five header writes, small enough to finish.
+rwrite("reg_r6_reissue3_h5", m(RBASE, RE3, TB6, MaxHdr=5), inv=RINV5_WEAK,
+       constraint="ShapeReissue3")
+rwrite("reg_r6_reissue3_h5_nogoneb", m(RBASE, RE3, TB6, MaxHdr=5, MutNoGoneB=T), inv=RINV5_WEAK,
+       constraint="ShapeReissue3")
+rwrite("reg_r6_reissue3_h5_reach", m(RBASE, RE3, TB6, MaxHdr=5), inv="TypeOK ReissueThirdWitness",
+       constraint="ShapeReissue3")
 # The open's ViewsSound failure, without (b): reg_r6_move2_sound's path.
 rwrite("reg_r6_reissue3_sound", m(RBASE, RE3, TB6, MutNoGoneB=T), inv=RINV5,
        constraint="ShapeReissue3")
