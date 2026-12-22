@@ -565,11 +565,16 @@ rwrite("reg_r6_np4", m(RBASE, TB6, NP=4, K=2, MaxRec=5, MaxHdr=6), inv=RINV5)
 # its block holds) is the item's mutation; MoveBack "gone" (only once that
 # block reads a tombstone or does not check) its experiment.
 MV2 = dict(NP=4, K=2, MaxRec=4, MaxHdr=6, MaxOps=0, SyncFail=T, PageDrop=T)
-rwrite("reg_r6_move2", m(RBASE, MV2, TB6), inv=RINV5, constraint="ShapeMove")
+# reg_r6_move2 checks the draft's claims (ViewsNoExcluded, ViewsCurrent);
+# reg_r6_move2_sound checks ViewsSound, which two failed header attempts at
+# two positions, each page dropped and evicted, give up (an open misses
+# both headers that exclude a failed commit).
+rwrite("reg_r6_move2", m(RBASE, MV2, TB6), inv=RINV5_WEAK, constraint="ShapeMove")
+rwrite("reg_r6_move2_sound", m(RBASE, MV2, TB6), inv=RINV5, constraint="ShapeMove")
 rwrite("reg_r6_move2_reach", m(RBASE, MV2, TB6), inv="TypeOK SecondMoveWitness",
        constraint="ShapeMove")
 rwrite("reg_r6_move2_back", m(RBASE, MV2, TB6, MoveBack='"held"'), inv=RINV5_WEAK,
-       constraint="ShapeMove")
+       constraint="ShapeBack")
 # The same checking ViewsSound: a mix of the held header, whose sync failed,
 # and the new one (round 8's concession, as in reg_r6_retry_sound).
 rwrite("reg_r6_move2_back_sound", m(RBASE, MV2, TB6, MoveBack='"held"'), inv=RINV5,

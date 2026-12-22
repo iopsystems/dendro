@@ -600,7 +600,10 @@ configs are `reg_r6_retry`, `reg_r6_mixed`, `reg_r6_hsb` and
 `reg_r6_hsb_mem` `MutRetrySameMem`, and `reg_r6_hsb_nopos` `MutHSBNoPos`
 (with `reg_r6_hsb_crash`, the same bounds without it). `reg_r6_hold_open`
 and `reg_r6_hold_open_r8` are `reg_tomb_hold_open`'s bounds with
-`PageDrop` and round 8's rule, with and without `RetryMove`.
+`PageDrop` and round 8's rule, with and without `RetryMove`. Like
+`reg_tomb_hold_open`, they have no readers (`Readers = {}`), so the reader
+invariants hold trivially there: they check the writer's side
+(`WriterReopens`, `Durable`, `PunchSafe`) only.
 
 ### What is abstracted away
 

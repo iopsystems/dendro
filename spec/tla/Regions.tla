@@ -1756,28 +1756,34 @@ NoSecondMove == ~(Cardinality(w.hp) >= 2 /\ w.n # -1 /\ w.n \notin w.hp)
 (* failed header attempt of the change in progress.                        *)
 ShapeMove == \A r \in Readers : (rd[r].op = "open" /\ rd[r].pc # "idle") => w.hp # {}
 SecondMoveWitness == ShapeMove => NoSecondMove
+(* MoveBack "held": a reader opens only while the writer holds two         *)
+(* positions for failed header attempts (before or during the write back   *)
+(* over the first).                                                         *)
+ShapeBack == \A r \in Readers :
+                (rd[r].op = "open" /\ rd[r].pc # "idle") => Cardinality(w.hp) >= 2
 (* Item 19: the writer stopped at the cap, a writer open completed the     *)
 (* change elsewhere, and every region but the base reads a tombstone or    *)
 (* nothing: the held headers were freed.  Expected to fail.               *)
 NoCapDone == ~(/\ g.capped /\ g.opens >= 1 /\ w.pc = "idle" /\ ~NeedChange /\ w.n = -1
                /\ \A p \in (0..(nreg - 1)) \ {w.p} : HRole(cells[p][0]) # "H")
 CapWitness == NoCapDone
-(* Item 20's shape: a reader opens only while a change is in progress or  *)
-(* the writer holds a failed attempt's position, and refreshes only after *)
-(* the writer open.                                                         *)
+(* Item 20's shape: a reader opens only before the writer open, while a  *)
+(* change is in progress or the writer holds a failed attempt's position, *)
+(* and refreshes only after the writer open.                               *)
 ShapeReissue3 == \A r \in Readers :
-                    /\ (rd[r].op = "open" /\ rd[r].pc # "idle") => (w.n # -1 \/ w.hp # {})
+                    /\ (rd[r].op = "open" /\ rd[r].pc # "idle")
+                          => (g.opens = 0 /\ (w.n # -1 \/ w.hp # {}))
                     /\ rd[r].pc = "f_hdr" => g.opens = 1
                     /\ rd[r].op # "read"
-(* Item 20: a header or tombstone issued with the seq of a view's base or  *)
-(* in-progress header (or its h), another nonce, at a position that is      *)
-(* neither the view's base nor its in-progress position, while the view is *)
-(* held: what gone check (b) is for.  Expected to fail.                    *)
+(* Item 20: a header or tombstone written after the view's headers, with  *)
+(* the seq of the view's base or in-progress header (or its h), at a       *)
+(* position that is neither the view's base nor its in-progress position, *)
+(* while the view is held: what gone check (b) is for.  Expected to fail. *)
 NoReissueThird ==
     \A r \in Readers :
         view[r].ok =>
             ~\E h \in 1..(nextH - 1) :
-                /\ hi[h].role \in {"H", "T"} /\ h \notin {view[r].bh, view[r].ih}
+                /\ hi[h].role \in {"H", "T"} /\ h > view[r].bh /\ h > view[r].ih
                 /\ hi[h].seq \in {HS(view[r].bh), view[r].hh}
                 /\ hi[h].p # view[r].base /\ hi[h].p # view[r].ip
 ReissueThirdWitness == ShapeReissue3 => NoReissueThird

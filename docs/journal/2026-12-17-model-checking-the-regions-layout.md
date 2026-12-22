@@ -1042,7 +1042,10 @@ and round 8's rule alone `reg_r6_hsb_r8` passes (68,205,079, 229)
 which keeps `reg_r6_retry_r8`'s path out); `reg_hold_open`'s bounds with
 `PageDrop` pass with `RetryMove` (`reg_r6_hold_open`), and with round
 8's rule alone `reg_r6_hold_open_r8` passes too (43,877,932 distinct
-states, depth 33); its
+states, depth 33). Both have `Readers = {}`, as `reg_tomb_hold_open`
+does, so the reader invariants (`ViewsSound`, `ViewsNoExcluded`,
+`ViewsCurrent`, `QuietOpen`, the blob checks) hold trivially there; they
+check the writer's side only. Its
 mutation "the writer open takes the lowest region its catalog does not
 name, a held cold region included" is not modelled.
 
@@ -1099,8 +1102,8 @@ lands, so a space can grow or shrink.
 | `reg_r6_reissue_r6`, `_a` | pass | 2,403,894 | 213 | 29,178,211 / 214 |
 | `reg_r6_f1` (`ViewsNoExcluded`, `ViewsCurrent`) | pass | 207,398,939 | 194 | 384,423,114 / 197 |
 | `reg_r6_hsb_crash` | pass | 308,699,328 | 232 | new |
-| `reg_r6_hold_open_r8` | pass | 43,877,932 | 33 | new |
-| `reg_r6_hold_open` | pass | 34,095,915 | 33 | new |
+| `reg_r6_hold_open_r8` (no readers) | pass | 43,877,932 | 33 | new |
+| `reg_r6_hold_open` (no readers) | pass | 34,095,915 | 33 | new |
 
 Mutations and as-is configs, each failing as before (trace length in
 states): `reg_r6_retry_asis` `ViewsNoExcluded` 21; `reg_r6_mixed_asis`
@@ -1150,6 +1153,17 @@ stopped them at their caps; the task excluded them), and
 
 ### Does the design hold?
 
+The answer turns on what "synced" means for a header. A header can be
+*durable*, on the disk because some sync that covered its page returned
+(its own, or a later sync of anything in the file), without its *own*
+sync having returned. The writer knows only the second; a reader cannot
+tell either. The model's `ViewsNoExcluded` takes the first: no operation
+presents a commit that a durable header excludes. Read with the second,
+round 8's claim holds in the trace below, and the model's check is
+stronger than the draft's. The owner settled it as the first, durable
+(the draft's choice 13, merged in its round 9), which is the model's
+reading.
+
 **With round 8's rule as written: no.** Its live retry after a failed
 header write or sync writes a new header at the same position, over a
 header that a later sync may have made durable; an open reads that write
@@ -1160,7 +1174,10 @@ of round 4 again, through a door round 8 left open. Round 8's writer
 open (another position) shows no failure at the bounds run, and where no
 header sync fails round 8's rule is the model's: `reg_r6_crash` (kills
 and power losses, no failed syncs) passes, and so do `reg_r6_hsb_r8`,
-whose shape keeps the failing path out, and `reg_r6_hold_open_r8`.
+whose shape keeps the failing path out, and `reg_r6_hold_open_r8`
+(which has no readers, so its reader invariants hold trivially; it
+checks the writer's side: `NoCorrupt` of the writer's opens,
+`WriterReopens`, `Durable`, `PunchSafe`).
 
 **With the model's fix (`RetryMove`, a header failure retried at another
 position too): yes, at every bound run to the end.** With a buildable
@@ -1171,7 +1188,8 @@ bound with its position check hold every invariant checked:
 `reg_r6_mixed_step6`, `reg_r6_hsb` (where the bound decides refreshes),
 `reg_r7_iphdr_live`, `reg_r6_crash`, `reg_r6_np4`, the reissue set, the
 `_idxsame` configs, `reg_r6_hsb4`, `reg_r6_hold_open` (a failed
-`MoveBlobs`, kills, writer opens and a power loss, with `PageDrop`),
+`MoveBlobs`, kills, writer opens and a power loss, with `PageDrop`; no
+readers, so the writer's side only),
 `reg_r6_hsb_crash` (the bound with a kill and a writer open) and the
 design's hand trace (`reg_r6_f1`, 207,398,939 distinct states). Two
 round-4 runs were not re-run (`reg_r6_drophdr`, `reg_r6_ipdrop`), so
