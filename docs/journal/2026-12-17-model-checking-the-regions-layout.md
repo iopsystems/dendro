@@ -1053,9 +1053,10 @@ The review found that the bound was never shown to decide anything:
 `NoBound` failing shows only that a view carries one. Round 5:
 
 - `BoundDecidesWitness` (`ShapeHSB => NoBoundDecides`) fails in
-  `reg_r6_hsb`'s space (37 states): a refresh presents while the bound
-  applies and the probe took a value with `head_seq` above `h` (the
-  tombstone), where without the bound it would open again. So the bound
+  `reg_r6_hsb`'s space (37 states): a refresh with no new records
+  presents while the bound applies and the probe took a value with
+  `head_seq` above `h` (the tombstone), where without the bound it would
+  open again. So the bound
   is load-bearing there, and `reg_r6_hsb` (`RetryIdx` and `RetryMove`,
   six header writes, the review's shape) passes every invariant:
   21,258,464 distinct states, depth 226. That is the config where the

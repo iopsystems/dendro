@@ -1025,10 +1025,13 @@ Excluded == {cells[d[1]][d[2]] : d \in {d \in Pos \X RecSlots :
                                            /\ d[2] >= hi[cells[q][0]].pe}} \ {0}
 
 (* Head headers visible and durable now (synced, so not a dropped page),   *)
-(* each with its Index checking or the newest head.  Left out: a change    *)
-(* header that a later head with the same prev_* superseded (RetryIdx's    *)
-(* writer open, RetryMove): its log is the base to the prev_end the later  *)
-(* head names, so a view of that is not behind it.                         *)
+(* each with its Index checking or the newest head.  Left out: a durable   *)
+(* change header whose Index does not check and that a later head          *)
+(* outranks.  Usually a later head with the same prev_* superseded it      *)
+(* (RetryIdx's writer open, RetryMove), so its log is the base to the      *)
+(* prev_end the later head names; a later free can tombstone that head and *)
+(* leave it with no such head, but its seq is then below a completed head  *)
+(* that checks, which stays in this set.                                   *)
 DurHeads == {cells[q][0] : q \in {q \in 0..(nreg - 1) :
                  /\ HRole(cells[q][0]) = "H" /\ dcells[q][0] = cells[q][0]
                  /\ \/ IndexOK(cells, q, cells[q][0])
@@ -1672,9 +1675,11 @@ ShapeHSB ==
 NoBound == \A r \in Readers : view[r].hbp = -1
 (* The bound decides a refresh: it presents while the bound applies and    *)
 (* the probe took a value with head_seq above h (without the bound it      *)
-(* would open again).  Expected to fail.                                   *)
+(* would open again), with no new records (so FPres presents rather than  *)
+(* reopening on a missing one).  Expected to fail.                         *)
 NoBoundDecides == \A r \in Readers :
                      ~(/\ rd[r].pc = "f_pres" /\ BoundApplies(view[r], rd[r])
+                       /\ NewIds(r, rd[r]) = <<>>
                        /\ \E p \in 0..(rd[r].L2 - 1) : /\ rd[r].vec2[p] > 0
                                                      /\ hi[rd[r].vec2[p]].hs > view[r].hh)
 
