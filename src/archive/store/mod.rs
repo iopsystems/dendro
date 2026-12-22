@@ -2834,6 +2834,9 @@ fn names_superseded(f: &Handle, path: &Path) -> bool {
 }
 
 #[cfg(test)]
+mod region_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

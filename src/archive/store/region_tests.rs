@@ -1,0 +1,400 @@
+//! A reader of a region file racing a writer (FORMAT-v6-regions §R5,
+//! §R8): directed tests in which the file changes between two reads of
+//! one open or refresh, at the read a rule depends on. Each names the rule
+//! it checks; the test fails when the rule is removed or reordered.
+
+use std::fs::File;
+use std::path::Path;
+
+use super::*;
+use crate::archive::v6::region::testing::RegionFixture;
+
+const S: u64 = 4 << 20;
+const SOURCE: u32 = 1;
+const STREAM: u32 = 1;
+
+fn with_rows(n: i64) -> RegionFixture {
+    let mut f = RegionFixture::create(S);
+    assert_eq!(f.add_source("source"), SOURCE);
+    assert_eq!(f.define_stream(SOURCE, "s"), STREAM);
+    for ts in 1..=n {
+        f.wal_row(SOURCE, STREAM, ts, format!("row {ts}").as_bytes());
+    }
+    f
+}
+
+fn rows(db: &Archive) -> Result<Vec<i64>> {
+    Ok(db
+        .live_wal(i64::from(SOURCE), "s")?
+        .into_iter()
+        .map(|r| r.ts)
+        .collect())
+}
+
+/// A reader of the file at `path` whose reads run a hook once armed.
+fn scripted(path: &Path) -> Archive {
+    let what = path.display().to_string();
+    let io = Io::Scripted(sys::os(File::open(path).unwrap()), Script::default());
+    let opened = log::open(&io, &what).unwrap();
+    let view = View::of(opened);
+    Archive::from_state(what, State::Reader { io, view })
+}
+
+fn arm(db: &Archive, when: When, run: Box<dyn FnOnce() + Send>) {
+    let State::Reader {
+        io: Io::Scripted(_, script),
+        ..
+    } = &*db.state.borrow()
+    else {
+        panic!("not a scripted reader");
+    };
+    *script.0.borrow_mut() = Some(Hook { when, run });
+}
+
+/// Arm `db` so that at `when`, `path` comes to hold `image`.
+fn rewrite_at(db: &Archive, path: &Path, image: Vec<u8>, when: When) {
+    let path = path.to_path_buf();
+    arm(
+        db,
+        when,
+        Box::new(move || std::fs::write(&path, image).unwrap()),
+    );
+}
+
+/// Whether the armed hook has run.
+fn hook_ran(db: &Archive) -> bool {
+    let State::Reader {
+        io: Io::Scripted(_, script),
+        ..
+    } = &*db.state.borrow()
+    else {
+        panic!("not a scripted reader");
+    };
+    let ran = script.0.borrow().is_none();
+    ran
+}
+
+/// How many reads of `n` bytes `f` makes through `db`.
+fn reads_of(db: &Archive, n: usize, f: impl FnOnce()) -> u32 {
+    arm(db, When::Read { n, at: u32::MAX }, Box::new(|| {}));
+    f();
+    let State::Reader {
+        io: Io::Scripted(_, script),
+        ..
+    } = &*db.state.borrow()
+    else {
+        panic!("not a scripted reader");
+    };
+    let Some(Hook {
+        when: When::Read { at, .. },
+        ..
+    }) = script.0.borrow_mut().take()
+    else {
+        panic!("the hook ran");
+    };
+    u32::MAX - at
+}
+
+fn regions(db: &Archive) -> RegionsOpened {
+    let State::Reader { view, .. } = &*db.state.borrow() else {
+        panic!("a reader");
+    };
+    view.regions.clone().expect("a region view")
+}
+
+fn streams(db: &Archive) -> usize {
+    db.with(|c| c.sources[&SOURCE].streams.len()).unwrap()
+}
+
+const BLOCK: usize = 4096;
+
+/// How many length reads [`log::open`] makes on the file at `path`.
+fn lens_in_open(path: &Path) -> u32 {
+    let script = Script::default();
+    *script.0.borrow_mut() = Some(Hook {
+        when: When::Len {
+            at: u32::MAX,
+            before: true,
+        },
+        run: Box::new(|| {}),
+    });
+    let io = Io::Scripted(sys::os(File::open(path).unwrap()), script);
+    log::open(&io, "count").unwrap();
+    let Io::Scripted(_, script) = &io else {
+        unreachable!()
+    };
+    let Some(Hook {
+        when: When::Len { at, .. },
+        ..
+    }) = &*script.0.borrow()
+    else {
+        panic!("the hook ran");
+    };
+    u32::MAX - at
+}
+
+/// §R8.2 step 4, third bullet: the in-progress header's `Index` is read
+/// first, then that position's header again, after it. Here the view's
+/// change in progress completed (its `Index` synced and a commit after
+/// it), and between the probe and the `Index` read the writer moved on to
+/// a new head beyond the probe's length and freed the region. The `Index`
+/// then reads punched, and only a header read after it finds the
+/// tombstone. Read before the `Index`, the header is still the view's, and
+/// the refresh would stay on the base without the commit.
+#[test]
+fn the_in_progress_header_is_read_again_after_its_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let mut f = with_rows(2);
+    f.begin_change(false);
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = scripted(&path);
+    assert_eq!(rows(&db).unwrap(), vec![1, 2]);
+    assert!(regions(&db).in_progress.is_some());
+    // The change completes; a commit in the new head region.
+    f.finish_change();
+    f.define_stream(SOURCE, "t");
+    std::fs::write(&path, f.bytes()).unwrap();
+    // The writer grows the file, changes into the new position, and
+    // frees the region of the view's change: a tombstone, a punch.
+    let mut g = f.clone();
+    g.change_region();
+    g.free(1);
+    // The refresh's 40-byte reads: the view's last record, framed again
+    // in step 2, then the head of the in-progress `Index`.
+    rewrite_at(&db, &path, g.bytes().to_vec(), When::Read { n: 40, at: 2 });
+    assert_eq!(streams(&db), 2);
+    assert!(hook_ran(&db));
+}
+
+/// The view's vector holding a value X whose `head_seq` is above `h`: a
+/// head header that failed its sync and was evicted, after a cold header
+/// with its `head_seq` became durable. A bound files a reader's view
+/// with X: the refresh compares with `b` while X stays at its position.
+fn bound_images() -> (RegionFixture, Vec<u8>) {
+    let base = with_rows(2);
+    let mut f = base.clone();
+    let p = f.begin_change(false);
+    f.cold_region(&[b"moved"]);
+    f.set_header_block(p, &[0; BLOCK]);
+    (base, f.bytes().to_vec())
+}
+
+/// §R8.2, "A head that failed, and the bound": while the probe takes X at
+/// the bound's position, the refresh compares with `b` and does not open
+/// again. Without the bound every refresh would open again for as long as
+/// X stays.
+#[test]
+fn a_bound_spares_the_reopen_while_its_value_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let (_, image) = bound_images();
+    std::fs::write(&path, &image).unwrap();
+    let db = scripted(&path);
+    let r = regions(&db);
+    let b = r.bound.expect("a bound");
+    assert_eq!((r.h(), b.b, b.position), (1, 2, 2));
+    // One header read in step 1 and one per position in the probe: no
+    // open's vector reads.
+    let reads = reads_of(&db, BLOCK, || db.refresh().unwrap());
+    assert_eq!(reads, 1 + 3);
+    assert_eq!(rows(&db).unwrap(), vec![1, 2]);
+    assert!(regions(&db).bound.is_some());
+}
+
+/// §R8.2 step 4, first bullet: the bound applies only while the probe
+/// takes, at its position, the value it was recorded with. Here X's page
+/// was evicted too, and a writer that saw neither issued the failed
+/// head's `seq` again, with another nonce, completed the change and
+/// committed. Its `head_seq` is not above `b`, so a bound applied without
+/// the position check would keep the view behind a synced head.
+#[test]
+fn a_bound_applies_only_while_its_value_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let (base, image) = bound_images();
+    std::fs::write(&path, &image).unwrap();
+    let db = scripted(&path);
+    assert!(regions(&db).bound.is_some());
+    let mut g = base.clone();
+    g.reseed(0x1234_5678);
+    assert_eq!(g.begin_change(false), 1);
+    g.finish_change();
+    g.wal_row(SOURCE, STREAM, 3, b"row 3");
+    let mut next = g.bytes().to_vec();
+    next.resize(image.len(), 0);
+    std::fs::write(&path, &next).unwrap();
+    assert_eq!(rows(&db).unwrap(), vec![1, 2, 3]);
+    assert!(regions(&db).bound.is_none());
+}
+
+/// §R8.2 step 4, second bullet, check (a): the value the probe takes at
+/// the view's head position must be the view's head. Here it changes
+/// after step 1 read it, to a value no other condition catches: not a
+/// head, with a `head_seq` of `v` and a `seq` other than `v`. The state
+/// is made for the test: a writer frees the base only after a later head,
+/// whose `seq` the tombstone's `head_seq` would carry. The refresh must
+/// open again, which here finds no head region.
+#[test]
+fn the_view_head_changed_after_step_1_opens_again() {
+    use crate::archive::v6::region::{RegionHeader, Role};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let f = with_rows(2);
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = scripted(&path);
+    let head = regions(&db).base;
+    let other = RegionHeader {
+        seq: head.seq + 5,
+        nonce: head.nonce ^ 1,
+        role: Role::Tombstone,
+        head_seq: head.seq,
+        prev: None,
+        ..head
+    };
+    let mut g = f.bytes().to_vec();
+    let at = f.region_start(0) as usize;
+    g[at..at + BLOCK].copy_from_slice(&other.encode_block());
+    // Step 1's header read is the first 4,096-byte read; the probe's of
+    // position 0 the second.
+    rewrite_at(&db, &path, g, When::Read { n: BLOCK, at: 2 });
+    let got = rows(&db);
+    assert!(hook_ran(&db));
+    assert!(matches!(got, Err(Error::Corrupt { .. })), "{got:?}");
+}
+
+/// §R8.2 step 3 and §R2.8: a probe read that does not check and differs
+/// from the view's vector there overlapped a write, and is read again;
+/// still mixed after three re-reads, the view opens again. The view
+/// opened on one region; the writer then left it after a failed commit
+/// X, changed into position 1 (a growth position, zeros in the view's
+/// vector), and, after the probe's length read, grew the file, changed
+/// into position 2 and freed position 1: its tombstone write is what the
+/// probe reads mixed with the header it replaces. Taking the mix as a free
+/// region, as a rule that reads again only where the vector held a header
+/// would, presents X, which the change into position 1 excluded.
+#[test]
+fn a_mixed_header_read_at_the_probe_is_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let mut f = with_rows(2);
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = scripted(&path);
+    assert_eq!(rows(&db).unwrap(), vec![1, 2]);
+    f.wal_row_failed(SOURCE, STREAM, 3, b"row 3");
+    f.change_region();
+    f.change_region();
+    let header = f.header_block(1);
+    f.free(1);
+    let tombstone = f.header_block(1);
+    let mut mix = tombstone.clone();
+    mix[..60].copy_from_slice(&header[..60]);
+    f.set_header_block(1, &mix);
+    let whole = f.bytes().to_vec();
+    let two = whole[..(f.region_start(2) as usize)].to_vec();
+    std::fs::write(&path, &two).unwrap();
+    rewrite_at(
+        &db,
+        &path,
+        whole,
+        When::Len {
+            at: 1,
+            before: false,
+        },
+    );
+    assert_eq!(rows(&db).unwrap(), vec![1, 2]);
+    assert!(hook_ran(&db));
+}
+
+/// §R8.2 step 4, first bullet, by `head_seq`: a later head whose own
+/// position the probe does not see as a head is still found through the
+/// `head_seq` of a tombstone. The view is on position 0; at the probe's
+/// length read position 1 holds a later head; then the writer grows the
+/// file, changes into position 2, and frees position 1. The probe takes
+/// the tombstone there, whose `head_seq` is the newest head's `seq`.
+/// Comparing only head headers' `seq`s misses the move.
+#[test]
+fn a_tombstones_head_seq_opens_a_view_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let mut f = with_rows(2);
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = scripted(&path);
+    assert_eq!(rows(&db).unwrap(), vec![1, 2]);
+    f.change_region();
+    let two = f.bytes().to_vec();
+    f.change_region();
+    f.free(1);
+    f.wal_row(SOURCE, STREAM, 3, b"row 3");
+    std::fs::write(&path, &two).unwrap();
+    rewrite_at(
+        &db,
+        &path,
+        f.bytes().to_vec(),
+        When::Len {
+            at: 1,
+            before: false,
+        },
+    );
+    assert_eq!(rows(&db).unwrap(), vec![1, 2, 3]);
+    assert!(hook_ran(&db));
+}
+
+/// A later `Index` inside the head region is part of its log (§R2.4): one
+/// appended between the open's reads does not fail the open.
+#[test]
+fn an_index_appended_during_the_open_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let mut f = with_rows(2);
+    std::fs::write(&path, f.bytes()).unwrap();
+    f.index();
+    f.wal_row(SOURCE, STREAM, 3, b"row 3");
+    for at in 1..=3 {
+        std::fs::write(&path, with_rows(2).bytes()).unwrap();
+        let script = Script::default();
+        let image = f.bytes().to_vec();
+        let p = path.clone();
+        *script.0.borrow_mut() = Some(Hook {
+            when: When::Len { at, before: false },
+            run: Box::new(move || std::fs::write(&p, image).unwrap()),
+        });
+        let io = Io::Scripted(sys::os(File::open(&path).unwrap()), script);
+        let opened = log::open(&io, "r").unwrap();
+        let n = opened.catalog.sources[&SOURCE].streams[&STREAM].live.len();
+        assert!(n == 2 || n == 3, "after length read {at}: {n} rows");
+    }
+}
+
+/// A capped (synced) open whose region was reused after the cap was taken
+/// reports `Evicted`, not `Corrupt` and not another region's log (§R8.3).
+/// The synced view's first open finds a last commit with no record after
+/// it, and opens again capped at its start; before that open reads the
+/// header vector, the writer has retired the rows, left the region, freed
+/// it and reused it.
+#[test]
+fn a_capped_open_over_a_reused_region_is_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let mut f = with_rows(2);
+    f.wal_row_unsynced(SOURCE, STREAM, 3, b"row 3");
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = scripted(&path);
+    f.marker();
+    f.retire_rows(SOURCE, STREAM, 3);
+    f.change_region();
+    f.free(0);
+    assert_eq!(f.change_region(), 0);
+    // The capped open's first length read is the one after the synced
+    // open's own.
+    let at = lens_in_open(&path) + 1;
+    rewrite_at(
+        &db,
+        &path,
+        f.bytes().to_vec(),
+        When::Len { at, before: true },
+    );
+    let got = db.read_synced(|a| a.live_wal(i64::from(SOURCE), "s"));
+    assert!(hook_ran(&db));
+    assert!(matches!(got, Err(Error::Evicted { .. })), "{got:?}");
+}

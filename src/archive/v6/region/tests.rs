@@ -594,3 +594,192 @@ fn verify_finds_a_regions_section_that_contradicts_the_headers() {
         "{quick:?}"
     );
 }
+
+/// A header that checks with a `role` above 2 is a later layout's: the
+/// open refuses the archive rather than take the region as free (§R2.2).
+#[test]
+fn a_header_with_a_role_above_2_is_refused() {
+    use crate::archive::v6::codec::Put;
+    use crate::archive::v6::record::{encode, Kind};
+    let mut f = with_rows(1);
+    let mut meta = Vec::new();
+    meta.put_u64(9);
+    meta.put_u64(1);
+    meta.put_u32(1);
+    meta.put_fileid(&f.w.header.file_uuid);
+    meta.put_u8(3);
+    meta.put_u64(1);
+    let mut block = encode(Kind::Region as u8, 0, 0, &meta, &[]);
+    block.resize(HEADER_BLOCK as usize, 0);
+    let at = f.region_start(1) as usize;
+    f.bytes_mut().resize(at + S as usize, 0);
+    f.bytes_mut()[at..at + block.len()].copy_from_slice(&block);
+    let e = Archive::open_bytes(f.bytes().to_vec()).unwrap_err();
+    assert!(matches!(e, Error::UnsupportedFeature { .. }), "{e:?}");
+}
+
+/// §R5 step 3's search of a change in progress takes only a record
+/// numbered above the header's `first_number` and at most `first_number +
+/// region_bytes / 64`: every record of an earlier use of the position is
+/// numbered at or below `first_number`. Here a record that checks under
+/// the new header (as one in 2^32 of an earlier use's would) carries an
+/// earlier number, and the region is still a change in progress.
+#[test]
+fn the_search_of_a_change_in_progress_is_bounded_by_number() {
+    use crate::archive::v6::ops::encode_commit;
+    use crate::archive::v6::record::{encode_seeded, Kind};
+    let base = with_rows(2);
+    let mut f = base.clone();
+    let p = f.begin_change(false);
+    let v = Vector::read(&f.w.bytes, S, &f.w.header.file_uuid)
+        .unwrap()
+        .unwrap();
+    let h = *v.slots[p as usize].header().unwrap();
+    let first = h.prev.unwrap().first_number;
+    let (meta, body) = encode_commit::<Vec<u8>>(&[]);
+    let at = f.region_start(p) + 2 * HEADER_BLOCK;
+    for (number, in_progress) in [(first, true), (first - 3, true), (first + 1, false)] {
+        let mut g = f.clone();
+        let rec = encode_seeded(
+            Some(seed_crc(h.seq, h.nonce)),
+            Kind::Commit as u8,
+            number,
+            at,
+            &meta,
+            &body,
+        );
+        g.w.put(at, &rec);
+        let got = Archive::open_bytes(g.bytes().to_vec());
+        if in_progress {
+            assert_eq!(rows(&got.unwrap()).len(), 2, "number {number}");
+        } else {
+            assert!(
+                matches!(got, Err(Error::Corrupt { .. })),
+                "number {number}: {got:?}"
+            );
+        }
+    }
+}
+
+/// Every record of a head region names the region's newest `Index` by its
+/// file offset (§R2.3). A file whose records after a later `Index` name the
+/// earlier one does not change between attempts, so the open reports
+/// `Corrupt` within its restart limit, and does not loop.
+#[test]
+fn a_record_naming_an_index_before_the_newest_is_corrupt() {
+    let mut f = with_rows(2);
+    let first = f.first_index();
+    f.index();
+    f.name_index(first);
+    f.wal_row(1, 1, 3, b"three");
+    let bytes = f.bytes().to_vec();
+    let (got, counts) = crate::archive::v6::log::open_counting(&bytes[..], "f");
+    assert!(matches!(got, Err(Error::Corrupt { .. })), "{got:?}");
+    assert!(
+        counts.restarts <= open::RESTARTS as u64,
+        "{}",
+        counts.restarts
+    );
+}
+
+/// A capped open checks the header of the cap's region at each attempt:
+/// once the region holds another use, the open is `Evicted` (§R8.3).
+#[test]
+fn a_capped_open_of_a_reused_region_is_evicted() {
+    use crate::archive::v6::log::{open_counting, Counts};
+    let mut f = with_rows(2);
+    let bytes = f.bytes().to_vec();
+    let opened = open_counting(&bytes[..], "f").0.unwrap();
+    let r = opened.regions.unwrap();
+    let cap = open::Cap {
+        at: opened.end,
+        region: r.base,
+    };
+    f.retire_rows(1, 1, 2);
+    f.change_region();
+    f.free(0);
+    assert_eq!(f.change_region(), 0);
+    let header = crate::archive::v6::log::read_header(&f.bytes()[..], "f")
+        .unwrap()
+        .1;
+    let got = open::open_capped(
+        &f.bytes()[..],
+        "f",
+        &header,
+        &mut Counts::default(),
+        Some(&cap),
+    );
+    assert!(matches!(got, Err(Error::Evicted { .. })), "{got:?}");
+    // The same region unchanged: the cap applies.
+    let got = open::open_capped(&bytes[..], "f", &header, &mut Counts::default(), Some(&cap));
+    assert_eq!(got.unwrap().end, opened.end);
+}
+
+/// `verify` checks every header and tombstone at every depth (§R9): a head
+/// header's `head_seq` is its own `seq`, a cold header's or a tombstone's
+/// is below it, and no `seq` is held twice with one nonce.
+#[test]
+fn verify_checks_head_seq_and_repeated_headers() {
+    use crate::archive::Depth;
+    let mut f = with_rows(1);
+    f.change_region();
+    f.cold_region(&[b"blob"]);
+    let v = Vector::read(&f.w.bytes, S, &f.w.header.file_uuid)
+        .unwrap()
+        .unwrap();
+    assert!(problems(&f, Depth::Quick).is_empty());
+    // A head header whose head_seq is not its own seq.
+    let mut g = f.clone();
+    let mut head = *v.slots[1].header().unwrap();
+    head.head_seq -= 1;
+    let at = g.region_start(1) as usize;
+    g.bytes_mut()[at..at + HEADER_BLOCK as usize].copy_from_slice(&head.encode_block());
+    let quick = problems(&g, Depth::Quick);
+    assert!(quick.iter().any(|p| p.contains("head_seq")), "{quick:?}");
+    // A cold header whose head_seq is its own seq.
+    let mut g = f.clone();
+    let mut cold = *v.slots[2].header().unwrap();
+    cold.head_seq = cold.seq;
+    let at = g.region_start(2) as usize;
+    g.bytes_mut()[at..at + HEADER_BLOCK as usize].copy_from_slice(&cold.encode_block());
+    let quick = problems(&g, Depth::Quick);
+    assert!(quick.iter().any(|p| p.contains("head_seq")), "{quick:?}");
+    // A tombstone holding the cold header's seq and nonce at another
+    // position.
+    let mut g = f.clone();
+    let tomb = RegionHeader {
+        role: Role::Tombstone,
+        position: 3,
+        prev: None,
+        ..*v.slots[2].header().unwrap()
+    };
+    let at = g.region_start(3) as usize;
+    g.bytes_mut().resize(at + S as usize, 0);
+    g.bytes_mut()[at..at + HEADER_BLOCK as usize].copy_from_slice(&tomb.encode_block());
+    let quick = problems(&g, Depth::Quick);
+    assert!(quick.iter().any(|p| p.contains("one nonce")), "{quick:?}");
+}
+
+/// The bound (§R8.1): the highest `head_seq` above `h` in the vector,
+/// with the position and `(seq, nonce)` of a value carrying it.
+#[test]
+fn the_bound_is_the_highest_head_seq_above_h() {
+    let mut f = with_rows(1);
+    let p = f.begin_change(false);
+    let x = f.cold_region(&[b"x"]);
+    f.set_header_block(p, &[0; HEADER_BLOCK as usize]);
+    let v = Vector::read(&f.w.bytes, S, &f.w.header.file_uuid)
+        .unwrap()
+        .unwrap();
+    let xh = *v.slots[x as usize].header().unwrap();
+    assert_eq!(
+        open::Bound::of(&v, 1),
+        Some(open::Bound {
+            b: 2,
+            position: x,
+            seq: xh.seq,
+            nonce: xh.nonce
+        })
+    );
+    assert_eq!(open::Bound::of(&v, 2), None);
+}
