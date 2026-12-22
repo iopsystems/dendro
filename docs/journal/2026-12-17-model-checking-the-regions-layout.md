@@ -1041,8 +1041,8 @@ and round 8's rule alone `reg_r6_hsb_r8` passes (68,205,079, 229)
 (`ShapeHSB` lets a reader open only while header 3's block reads zeros,
 which keeps `reg_r6_retry_r8`'s path out); `reg_hold_open`'s bounds with
 `PageDrop` pass with `RetryMove` (`reg_r6_hold_open`), and with round
-8's rule alone `reg_r6_hold_open_r8` was stopped at 36 minutes with no
-violation (depth 22, 17,894,196 distinct states, 6,413,813 queued); its
+8's rule alone `reg_r6_hold_open_r8` passes too (43,877,932 distinct
+states, depth 33); its
 mutation "the writer open takes the lowest region its catalog does not
 name, a held cold region included" is not modelled.
 
@@ -1100,7 +1100,7 @@ lands, so a space can grow or shrink.
 | `reg_r6_reissue_r6`, `_a` | pass | 2,403,894 | 213 | 29,178,211 / 214 |
 | `reg_r6_f1` (`ViewsNoExcluded`, `ViewsCurrent`) | pass | 207,398,939 | 194 | 384,423,114 / 197 |
 | `reg_r6_hsb_crash` | stopped at 60 min, no violation | 63,028,201 (3,628,016 queued) | 71 | new |
-| `reg_r6_hold_open_r8` | stopped at 36 min, no violation | 17,894,196 (6,413,813 queued) | 22 | new |
+| `reg_r6_hold_open_r8` | pass | 43,877,932 | 33 | new |
 | `reg_r6_hold_open` | pass | 34,095,915 | 33 | new |
 
 Mutations and as-is configs, each failing as before (trace length in
@@ -1160,8 +1160,8 @@ tombstones, `head_seq`, the probe or the bound: it is the retry finding
 of round 4 again, through a door round 8 left open. Round 8's writer
 open (another position) shows no failure at the bounds run, and where no
 header sync fails round 8's rule is the model's: `reg_r6_crash` (kills
-and power losses, no failed syncs) passes, and so does `reg_r6_hsb_r8`,
-whose shape keeps the failing path out.
+and power losses, no failed syncs) passes, and so do `reg_r6_hsb_r8`,
+whose shape keeps the failing path out, and `reg_r6_hold_open_r8`.
 
 **With the model's fix (`RetryMove`, a header failure retried at another
 position too): yes, at every bound run to the end.** With a buildable
@@ -1173,9 +1173,9 @@ bound with its position check hold every invariant checked:
 `reg_r7_iphdr_live`, `reg_r6_crash`, `reg_r6_np4`, the reissue set, the
 `_idxsame` configs, `reg_r6_hsb4`, `reg_r6_hold_open` (a failed
 `MoveBlobs`, kills, writer opens and a power loss, with `PageDrop`) and
-the design's hand trace (`reg_r6_f1`, 207,398,939 distinct states). Two
-runs were stopped at caps with no violation (`reg_r6_hsb_crash`,
-`reg_r6_hold_open_r8`), and two round-4 runs were not re-run
+the design's hand trace (`reg_r6_f1`, 207,398,939 distinct states). One
+run was stopped at a cap with no violation (`reg_r6_hsb_crash`), and two
+round-4 runs were not re-run
 (`reg_r6_drophdr`, `reg_r6_ipdrop`), so the dropped-header claims rest
 on bounded, unfinished runs as before. The mutations fail as before.
 

@@ -333,9 +333,9 @@ reg_r6_ipdrop                 pass stopped
 # hsb_decides 37, hsb_nopos 44.  reg_r6_hold_open 34,095,915, 33 (46 min);
 # reg_r6_hsb4 130,483, 219; reg_r6_hsb_r8 68,205,079, 229 (25 min);
 # _idxsame: retry 18,359,460, 139; mixed 67,151, 153; hsb 17,922,373, 226;
-# reissue 1,803,370, 213.  Stopped, no violation: reg_r6_hsb_crash at 60 min (depth 71, 63,028,201
-# distinct, 3,628,016 queued); reg_r6_hold_open_r8 at 36 min (22, 17,894,196,
-# 6,413,813).
+# reissue 1,803,370, 213.  reg_r6_hold_open_r8 43,877,932, 33 (55 min).
+# Stopped, no violation: reg_r6_hsb_crash at 60 min (depth 71, 63,028,201
+# distinct, 3,628,016 queued).
 reg_r6_retry_r8               ViewsNoExcluded
 reg_r6_retry_sound            ViewsSound
 reg_r6_orb_drop               PunchSafe
@@ -343,7 +343,7 @@ reg_r6_hsb_mem                ViewsCurrent
 reg_r6_hsb_decides            BoundDecidesWitness
 reg_r6_hsb_nopos              ViewsCurrent
 reg_r6_hsb_crash              pass stopped
-reg_r6_hold_open_r8           pass stopped
+reg_r6_hold_open_r8           pass
 reg_r6_hold_open              pass
 reg_r6_retry_idxsame          pass
 reg_r6_mixed_idxsame          pass
