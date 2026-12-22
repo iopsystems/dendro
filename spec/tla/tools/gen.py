@@ -597,11 +597,24 @@ rwrite("reg_r6_retry_freeheld", m(RBASE, R6["reg_r6_retry"][0], MutFreeHeld=T), 
 # check (b); the witness (a seq issued again at neither the view's base nor
 # its in-progress position) is expected to fail.
 RE3 = dict(NP=3, K=2, MaxRec=5, MaxHdr=6, MaxCrash=1, MaxOpens=1, SyncFail=T, PageDrop=T)
-rwrite("reg_r6_reissue3", m(RBASE, RE3, TB6), inv=RINV5, constraint="ShapeReissue3")
-rwrite("reg_r6_reissue3_nogoneb", m(RBASE, RE3, TB6, MutNoGoneB=T), inv=RINV5,
+# These check the draft's claims: with three positions, ViewsSound fails on
+# the open by reg_r6_move2_sound's path (two failed header attempts at two
+# positions inside the open), which has nothing to do with (b).
+rwrite("reg_r6_reissue3", m(RBASE, RE3, TB6), inv=RINV5_WEAK, constraint="ShapeReissue3")
+rwrite("reg_r6_reissue3_nogoneb", m(RBASE, RE3, TB6, MutNoGoneB=T), inv=RINV5_WEAK,
        constraint="ShapeReissue3")
 rwrite("reg_r6_reissue3_reach", m(RBASE, RE3, TB6), inv="TypeOK ReissueThirdWitness",
        constraint="ShapeReissue3")
+# The open's ViewsSound failure, without (b): reg_r6_move2_sound's path.
+rwrite("reg_r6_reissue3_sound", m(RBASE, RE3, TB6, MutNoGoneB=T), inv=RINV5,
+       constraint="ShapeReissue3")
+# ViewsSound with and without (b), the writer frozen during the reader's
+# open (ShapeReissue3F), and the witness under that shape.
+rwrite("reg_r6_reissue3f", m(RBASE, RE3, TB6), inv=RINV5, constraint="ShapeReissue3F")
+rwrite("reg_r6_reissue3f_nogoneb", m(RBASE, RE3, TB6, MutNoGoneB=T), inv=RINV5,
+       constraint="ShapeReissue3F")
+rwrite("reg_r6_reissue3f_reach", m(RBASE, RE3, TB6), inv="TypeOK ReissueThirdWitnessF",
+       constraint="ShapeReissue3F")
 # Item 17's third mutation: on reg_r6_hold_open's bounds, a writer open
 # takes the lowest region its catalog does not name, a held cold region
 # included (expected to fail NoCorrupt or WriterReopens).

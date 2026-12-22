@@ -1787,6 +1787,15 @@ NoReissueThird ==
                 /\ hi[h].seq \in {HS(view[r].bh), view[r].hh}
                 /\ hi[h].p # view[r].base /\ hi[h].p # view[r].ip
 ReissueThirdWitness == ShapeReissue3 => NoReissueThird
+(* The same with the writer frozen during the reader's open (no step but a *)
+(* kill, an eviction or growth: any other step leaves "idle"), so that two *)
+(* failed header attempts at two positions cannot both fall inside the     *)
+(* open (reg_r6_move2_sound's path); the refresh's ViewsSound then checks   *)
+(* gone check (b) alone.                                                    *)
+ShapeReissue3F == /\ ShapeReissue3
+                  /\ \A r \in Readers : (rd[r].op = "open" /\ rd[r].pc # "idle")
+                                          => w.pc \in {"idle", "down"}
+ReissueThirdWitnessF == ShapeReissue3F => NoReissueThird
 
 TypeOK ==
     /\ nreg \in 1..NP /\ dnreg \in 1..NP
