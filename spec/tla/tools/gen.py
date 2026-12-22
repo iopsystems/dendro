@@ -431,3 +431,54 @@ R7 = {"reg_r7_iphdr_live": (dict(LIVEIP, **TB6), "ShapeIP")}
 R7_FAIL = {"reg_r7_iphdr_first": (dict(LIVEIP, **TB6, MutIPHdrFirst=T), "ShapeIP")}
 for n, (o, c) in list(R7.items()) + list(R7_FAIL.items()):
     rwrite(n, dict(RBASE, **o), inv=RINV5, constraint=c)
+
+# A seq issued again (§R8.2 step 4's second bullet) under ShapeReissue.
+RE6 = dict(NP=2, K=2, MaxRec=5, MaxHdr=5, MaxCrash=1, MaxOpens=1, SyncFail=T, PageDrop=T)
+R6B = {
+    "reg_r6_reissue": (dict(RE6, **TB6), "ShapeReissue"),
+    # Each gone check left out alone.
+    "reg_r6_reissue_nogonea": (dict(RE6, **TB6, MutNoGoneA=T), "ShapeReissue"),
+    "reg_r6_reissue_nogoneb": (dict(RE6, **TB6, MutNoGoneB=T), "ShapeReissue"),
+    # Both left out: round 7's in-progress header re-read alone.
+    "reg_r6_reissue_ipre": (dict(RE6, **TB6, MutNoGoneA=T, MutNoGoneB=T), "ShapeReissue"),
+}
+R6B_FAIL = {
+    # Both left out and no in-progress header re-read: round 5's step 4.
+    "reg_r6_reissue_asis": (dict(RE6, **dict(TB6, FixIPHdr2=F), MutNoGoneA=T, MutNoGoneB=T), "ShapeReissue"),
+}
+for n, (o, c) in list(R6B.items()) + list(R6B_FAIL.items()):
+    rwrite(n, dict(RBASE, **o), inv=RINV5, constraint=c)
+# The shape reaches a seq issued again that a view has seen (NoReissueSeen fails).
+rwrite("reg_r6_reissue_reach", dict(RBASE, **RE6, **TB6), inv="TypeOK NoReissueSeen",
+       constraint="ShapeReissue")
+
+# HSBound (round 6's minor finding 1): the open's highest head_seq as a
+# bound while its position holds the same value.  Under ShapeHSB the
+# open's vector holds a tombstone whose head_seq is a dropped head's seq.
+def m(*ds, **kw):
+    """Merge dicts left to right, later keys winning."""
+    out = {}
+    for d in ds + (kw,):
+        out.update(d)
+    return out
+HSB = dict(NP=3, K=2, MaxRec=6, MaxHdr=6, MaxCrash=1, MaxOpens=1, MaxOps=2, SyncFail=T, PageDrop=T)
+rwrite("reg_r6_hsb", m(RBASE, HSB, TB6, HSBound=T), inv=RINV5, constraint="ShapeHSB")
+rwrite("reg_r6_hsb_reach", m(RBASE, HSB, TB6, HSBound=T), inv="TypeOK NoBound",
+       constraint="ShapeHSB")
+# The live writer's bounds with the bound (R1's hole: must still pass).
+rwrite("reg_r6_hsb_live", m(RBASE, LIVEIP, TB6, HSBound=T), inv=RINV5, constraint="ShapeIP")
+
+# The headline configs on round 6's and 7's rules (TB6).  Each must pass
+# but the two mutations, which must still fail.
+RH = {
+    "reg_r6_f1": (m(F1, TB6, MaxHdr=10), "ShapeF1", "TypeOK ViewsNoExcluded ViewsCurrent"),
+    "reg_r6_crash": (m(RTOMB["reg_tomb_crash"][0], TB6), None, RINV5),
+    # reg_tomb_asis_drophdr's bounds (dropped header pages, a kill, a writer open).
+    "reg_r6_drophdr": (m(RTOMB_FAIL["reg_tomb_asis_drophdr"][0], TB6), None, RINV5),
+}
+RH_FAIL = {
+    "reg_r6_f1_nohs": (m(F1, TB6, MaxHdr=10, MutNoHeadSeq=T), "ShapeF1", "TypeOK ViewsNoExcluded"),
+    "reg_r6_mut_punchfirst": (m(RTOMB_FAIL["reg_tomb_mut_punchfirst"][0], TB6), "ShapePF", RINV5),
+}
+for n, (o, c, inv) in list(RH.items()) + list(RH_FAIL.items()):
+    rwrite(n, m(RBASE, o), inv=inv, constraint=c)

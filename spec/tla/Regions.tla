@@ -1538,6 +1538,49 @@ ShapeMix == /\ \A h \in 1..(nextH - 1) : h <= 4 /\ <<hi[h].role, hi[h].p>> = Mix
             /\ \A id \in 1..(nextR - 1) : id <= 5 /\ rec[id].kind = <<"I", "C", "I", "C", "I">>[id]
             /\ ShapeAt(0, 2, 1, 4)
 
+(* Round 4.  A seq issued again (draft §R8.2, "A `seq` issued again"),    *)
+(* two positions, one record a region.  Region 0 is left after a failed   *)
+(* commit, region 1 too; region 0 is freed (tombstone) and the change into *)
+(* it writes a header whose sync fails (PageDrop: the page may be dropped).*)
+(* A reader opens only while a change is in progress, so its h can be that *)
+(* header's seq.  A kill, an eviction and a writer open can then issue the *)
+(* seq again, with a new nonce, at position 0.  The refresh starts only    *)
+(* once the next writer has written its head header.  Headers: 0, 1, 0's tombstone, the failed head *)
+(* at 0, the next writer's head at 0; records: Index, a failed commit,     *)
+(* 1's Index, a failed commit, the new head's Index.                       *)
+ReSeq == <<<<"H", 0>>, <<"H", 1>>, <<"T", 0>>, <<"H", 0>>, <<"H", 0>>>>
+ShapeReissue ==
+    /\ \A h \in 1..(nextH - 1) : h <= 5 /\ <<hi[h].role, hi[h].p>> = ReSeq[h]
+    /\ \A id \in 1..(nextR - 1) : id <= 5 /\ rec[id].kind = <<"I", "C", "I", "C", "I">>[id]
+    /\ \A r \in Readers :
+          /\ (rd[r].op = "open" /\ rd[r].pc # "idle") => w.n # -1
+          /\ rd[r].pc = "f_hdr" => g.opens = 1 /\ nextH = 6
+          /\ rd[r].op # "read"
+(* A check that a shape reaches what it is for: no head header has the    *)
+(* seq of a reader's view's in-progress header with another nonce while    *)
+(* that reader holds the view.  Expected to fail: a trace to a seq issued  *)
+(* again that a view has seen.                                              *)
+NoReissueSeen == \A r \in Readers :
+                    view[r].ok /\ view[r].ih > 0 =>
+                       ~\E h \in 1..(nextH - 1) : /\ hi[h].role = "H" /\ h # view[r].ih
+                                                /\ hi[h].seq = HS(view[r].ih)
+
+(* Round 4, HSBound: an open whose vector holds a value with head_seq     *)
+(* above its h.  Three positions, one record a region: regions 0 and 1     *)
+(* left after failed commits; the change into a growth position 2 writes a *)
+(* header whose sync fails (its page may be dropped); region 0 is freed,   *)
+(* its tombstone carrying that header's seq as head_seq.  A reader opens   *)
+(* only after the tombstone and before any later header; then anything.    *)
+HSBSeq == <<<<"H", 0>>, <<"H", 1>>, <<"H", 2>>, <<"T", 0>>>>
+ShapeHSB ==
+    /\ \A h \in 1..(nextH - 1) : h <= 6 /\ (h <= 4 => <<hi[h].role, hi[h].p>> = HSBSeq[h])
+    /\ \A id \in 1..(nextR - 1) : id <= 6 /\ (id <= 4 => rec[id].kind = <<"I", "C", "I", "C">>[id])
+    /\ \A r \in Readers :
+          /\ (rd[r].op = "open" /\ rd[r].pc # "idle") => nextH = 5
+          /\ rd[r].op # "read"
+(* The bound applies: no view carries one.  Expected to fail.              *)
+NoBound == \A r \in Readers : view[r].hbp = -1
+
 TypeOK ==
     /\ nreg \in 1..NP /\ dnreg \in 1..NP
     /\ w.pc \in {"idle", "sync", "hdr", "hsync", "idx", "isync", "csync", "bsync", "xsync",
