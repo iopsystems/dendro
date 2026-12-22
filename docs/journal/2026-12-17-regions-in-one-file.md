@@ -2942,3 +2942,36 @@ of this repository cannot check it here:
   changes there, so no metadata overlay or rewrite is modelled. Files
   of several sources still have one source's rows, and the model has no
   compaction (round 4, "Several-source buffers with compaction").
+
+## Changes after merge
+
+The final fresh review accepted the draft with five wording fixes. None
+changes a rule.
+
+1. §R6.3's dropped-tick bound now counts the `Writer`'s retry
+   (`with_retries`): one dropped tick can be 4 header attempts, so the
+   dropped-tick bound is 30 × 4, about 120 positions per handle, and it
+   covers only the failures `health.dropped` counts (tick, caller-row,
+   clock-offset, floor-read). The quarter limit is the bound in general,
+   and stops the writer sooner with fewer than about 480 regions in use.
+2. "Every held position is freed that way, and nothing else writes to it"
+   is scoped to the live handle. A writer open holds nothing from a dead
+   handle and may take a position whose retry header was torn or whose
+   page was dropped; the draft says why that is safe. The §R12 row says
+   "another position", not "a third".
+3. A sentence in §R6.3 says which of the three position rules each case
+   uses (lowest free, header tombstone or does not check, unpunched
+   free) and why. The first header and the `ENOSPC` move both draw from
+   the live writer's free set and may take an unpunched free region whose
+   old header still checks; only the retry and the writer open use the
+   tombstone-or-does-not-check test.
+4. §R10 says how the uploader treats held positions: a header whose sync
+   failed is never shipped; one left by an `ENOSPC` move after a failed
+   `Index`, or a writer open's in-progress position, may have been; the
+   completing `Index` is the deletion trigger and the existing floor
+   applies (no tombstone of a held position until it has shipped); a
+   stale held header in a restore is below the newest head.
+5. The `IdxSame` figures are cited to `reg_r6_retry_idxsame`,
+   `reg_r6_mixed_idxsame`, `reg_r6_hsb_idxsame` and
+   `reg_r6_reissue_idxsame`; the bare `reg_r6_retry` is 30,963,901
+   states, depth 140.
