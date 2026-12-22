@@ -406,7 +406,7 @@ header's write or sync failed (§R6.3's retry): a change whose header was
 synced is retried from its `Index`, and a writer open completes a change
 in progress at another position (§R6.4 step 1). Round 7 retried from the
 header in both cases, and so wrote over a header that could be synced
-(the journal entry's "Round 8"). Reading a block mid-write as free is
+(the journal entry's "Changes in round 8"). Reading a block mid-write as free is
 therefore right about the region's use at that instant, except over a
 header whose sync failed, where it gives the view a dropped and evicted
 page gives (§R6.3, "What is left"). What a mix loses is the earlier value: its `seq`, and its
@@ -429,7 +429,8 @@ completes. A writer's open holds the lock, so no other writer writes
 during its reads, and it reads no mix.
 
 **Records.** A record is written once, at the end of its region's log,
-or written again with the same bytes (§R6.4 step 2). A mixed read of
+or written again with the same bytes (§R6.4 step 2, and a change's
+`Index` after a failed `Index` sync, §R6.3). A mixed read of
 one is a mix of it and the bytes before it, which belong to an earlier
 use, are zeros, or are the same bytes. Such a read does not check,
 except by the 2^-32 chance, so the log reads as ending before the
@@ -801,14 +802,26 @@ retry starts depends on what failed (round 8):
 
 - **Step 1's parts, or the header's write or sync.** The parts are
   written again if they failed, then the change goes from step 2, with
-  `seq` one more again and a fresh `nonce`. The header block it writes
-  over holds a header whose sync did not return.
+  `seq` one more again and a fresh `nonce`. If the failed attempt wrote
+  a header, the block holds that header, whose sync did not return; if
+  its parts failed, no header was written, and the block holds the free
+  region's earlier value.
 - **The `Index`'s write or sync, after the header's sync returned.** The
   change goes from step 3: the writer writes the `Index` again, the same
   bytes from memory, and syncs. It does **not** write the header block.
-  The bytes are the same because nothing the `Index` is built from has
-  changed: no commit is written while a change is in progress, and
-  step 1's parts were synced before the header.
+  The catalog those bytes hold is still the base's to `prev_end`, since
+  no commit is written while a change is in progress, and the parts they
+  name were synced before the header. The `Regions` section can be stale
+  by then: the writer may have freed a region or opened a cold one while
+  the change waited. That is harmless. Its list is as of its `Index` and
+  is not compared with the header vector (§R5 step 5), and its
+  `high_seq` is then below the highest `seq` written, which only lowers a
+  bound that §R8.3 also takes from the vector. The rewrite covers the
+  whole `Index`, so it dirties every page the `Index` occupies, and the
+  next sync covers them even if the failed sync dropped them, as §R6.4
+  step 2's rewrite does. The region is a change in progress, not a head
+  region the writer has left, so §R6.4's rule against writing again in a
+  region after a failure does not apply to it.
 
 **Why the synced header is not written again.** Round 7 retried every
 failure from step 2, which wrote a new header over the change's own
@@ -830,8 +843,10 @@ The model passes with a different fix, `FixRetrySame`: rewrite the same
 header bytes. In the model the writer checks that the header is still
 there and writes it in one step. A real writer must read the block back,
 or write the bytes from memory, and the header's page can be evicted in
-between when its sync failed. The model's review ran that version and
-found it fails `ViewsCurrent` (depth 41):
+between when its sync failed. The model's reviewer ran that version on a
+scratch copy of the model (`reg_r6_hsb`'s bounds with four header
+writes), and it fails `ViewsCurrent` at depth 41; the run is reported in
+that review, not yet in the model's entry:
 
 1. H3 at position 2 fails its sync.
 2. Region 0 is freed. Its tombstone, with `head_seq` 3, is synced.
@@ -850,21 +865,24 @@ retry from step 3 writes no header. A retry from step 2 writes one only
 over a header whose sync did not return, with a higher `seq`.
 
 **What is left, after a failed header sync.** The retry then writes over
-H(s), which no sync has made durable. A read of the block mid-write can
+H(s), whose sync did not return. A read of the block mid-write can
 return a mix of H(s) and the new header, and a reader takes it as free:
 the base is the newest head, read to its end, perhaps with the failed
-commit X. That is the view a reader gets anyway once H(s)'s page is
-dropped and evicted, which §R8.2 concedes (its paragraph on a dropped
-header page), and
-no stronger:
+commit X. When H(s)'s page was dropped, that is the view a reader gets
+anyway once the page is evicted, which §R8.2 concedes (its paragraph on
+a dropped header page). H(s) may also be on disk despite the failed
+sync, which reports a failure for the file, perhaps on another page;
+then the mix alone gives that view, one in which the reader goes back
+to before H(s). Either way it is a view of a failed commit, as a plain
+view's is (§12.1), and nothing stronger is lost:
 
 - No completed change is lost. H(s)'s change never completed, and no
   record of it or `Index` was written (step 3 follows the header's sync).
 - No commit is presented that a header synced before the read excludes.
   H(s) was not synced, and the new header is the one being written.
 - X was reported failed (§R6.4). A plain view can present a commit whose
-  sync did not return (§12.1), and a power loss at that instant leaves
-  the base as the newest head, with X if its bytes persisted.
+  sync did not return (§12.1), and one reported failed can still become
+  durable (§2.4; §R8.2, near its end).
 - A view that holds H(s) as a change in progress opens again: its
   probe's second bullet, or the third bullet's header re-read, finds the
   block no longer H(s) (§R8.2 step 4). Once the new header is synced its
@@ -879,7 +897,9 @@ and, while it fails, fails as any failed write does (§R6.4: counted as a
 dropped tick). No header is written, so no `seq` is spent and no region
 is used. The file holds a change in progress whose header is synced:
 readers take the base to `prev_end` (§R5 step 3), and a view's `h` stays
-`s`. The writer stops at the dropped-tick limit
+`s`. While a failed `Index` write's bytes are still in the page cache and
+check, a reader takes the change as completed instead; the catalog is the
+same, and the retry writes the same bytes. The writer stops at the dropped-tick limit
 (`MAX_CONSECUTIVE_DROPPED_TICKS`), as on any failing disk. A writer
 killed or stopped meanwhile leaves the change to the next writer open
 (§R6.4 step 1).
@@ -920,10 +940,21 @@ the regions it names outside its own are held until the writer has left
 A writer opening a file reads it as §R5 does, under the lock, then:
 
 1. If a change is in progress, it completes the change at another
-   position: the one §R6.3 step 1 takes (the in-progress position is not
-   free, since its header checks), from §R6.3 step 2, with the
-   in-progress header's `prev_*`, a `seq` above every one in its vector,
-   and a fresh `nonce`. The in-progress header is left where it is, and
+   position, from §R6.3 step 2, with the in-progress header's `prev_*`,
+   the next `seq` (§R8.3), and a fresh `nonce`. The position is the
+   lowest whose header block is a tombstone or does not check, or else
+   the growth position; a region whose header checks is not taken, even
+   if the open's catalog names nothing in it, until the change has
+   completed. The open's catalog runs only to the in-progress header's
+   `prev_end`, so a cold region that a failed `MoveBlobs` after
+   `prev_end` names looks free to it, and §R7.2 must hold it: if the
+   writer open wrote its header there and a power loss then tore that
+   header, before the in-progress header reached the disk, the left
+   region would be the newest head again, its log would hold the
+   `MoveBlobs`, and the cold region's header would no longer check
+   (`Corrupt` at §R5 step 5; the §R12 row on a writer open's torn header).
+   The in-progress position itself is not taken, since its header
+   checks. The in-progress header is left where it is, and
    freed once the change has completed, as after `ENOSPC` (§R6.3).
    Nothing in the base is written again: every byte before `prev_end` was
    synced before the header was written, and no marker is owed at
@@ -962,9 +993,14 @@ A writer opening a file reads it as §R5 does, under the lock, then:
    one more region in use until the in-progress position's tombstone,
    and the allocation of a header block and the `Index`'s blocks, which
    completing at the same position also needed after a punch. Only a
-   writer open after an unclean end during a change pays it. Under
-   `ENOSPC` with no unpunched free region, completing the change fails,
-   and the regions stay held, below, until a later attempt completes it.
+   writer open after an unclean end during a change pays it. On a full
+   volume it can cost more: a writer that took an unpunched region under
+   `ENOSPC` (§R7.6) and died mid-change leaves a change that completing
+   in place could finish with no allocation, while another position may
+   need one. If completing the change fails, the open still returns the
+   writer, as after any failed write; it frees no region (below), and
+   each commit retries the change first, as §R6.3 does, until one
+   completes it.
 2. Otherwise it writes again the base region's unsynced tail, from the
    bytes it read and checked (meta and every blob CRC): every record after
    the last commit with operations that a record follows, through the end
@@ -1063,18 +1099,25 @@ A region is free when all of these hold:
   `Index` (the cold regions that hold its parts), whether a cleaning's, a
   close's or a region change's own; for the last, the change that
   excludes it is the retried change, at the same position or, after
-  `ENOSPC` or at a writer open, at another (§R6.3, §R6.4 step 1), and the hold also covers the first
-  position's region, whose header names the base. A record whose
+  `ENOSPC` or at a writer open, at another (§R6.3, §R6.4 step 1), and
+  the hold also covers the first position's region, whose header names
+  the base. A record whose
   write or sync failed can still become durable: a later sync of
   anything in the file (the next cold region's header, say) or a kill
   before the writer leaves the region makes it so, and a writer open
   adopts it (§R6.4). Without the hold, the region is freed and punched
   at once, and a writer open that adopts the record finds the catalog
-  naming blobs or parts in a punched region, which is `Corrupt`. The new
-  header alone is not enough: if its sync fails and the retried header
-  at the same position is torn (§R6.3), the left region is
-  again the newest head, its log runs to its first span that does not
-  check, and the failed record is back in it. Every other failed commit
+  naming blobs or parts in a punched region, which is `Corrupt`. For a
+  region change's own `Index`, the new header's sync is not enough: the
+  `Index` can persist before its sync returns, and then names its parts
+  under a header that checks (§R12). For a failed `MoveBlobs`, round 7
+  showed the need with a retried header torn over a synced one, which no
+  longer happens (§R6.3): a header whose sync returned stays (short of a
+  power loss before the next full sync on macOS, §7), so the
+  left region is the newest head again only if the new header's sync
+  failed, and then the hold has not ended. The hold could end at the
+  header's sync for that case; it is kept to the `Index`'s, one rule for
+  both kinds. Every other failed commit
   names only items in the head region it was written to, which is not
   free while it is the base.
 
@@ -2031,7 +2074,7 @@ What open recovers. "Acknowledged": the commit's sync returned success.
 | cleaning: `Blobs` written and synced, `MoveBlobs` not durable | a cold region no catalog names | the cold region is free; the blobs' old copies are still live in the victim, which was not freed |
 | cleaning: `MoveBlobs` durable, victim not yet freed | both copies present | the catalog names the new copies; the victim is free and is freed (tombstone, punch) by the next writer's open when it rebuilds the free set |
 | cleaning: the `MoveBlobs` sync fails, its bytes persist; the writer's change of region writes its header, the header's sync fails, and the retried header at the same position is torn by a power loss | the position's header does not check; the left region is the newest head again, the `MoveBlobs` in its log; the cold region still in place, since §R7.2 holds it until the change completes | the open adopts the `MoveBlobs`, as in the next row |
-| cleaning: the `MoveBlobs` sync fails, its bytes persist; the writer is killed after its change header is written and before the `Index`; the writer open's header, completing the change at another position, is torn by a power loss, and the first header did not reach the disk | the new position's header does not check, and the first holds what it held before the change; the left region is the newest head again, the `MoveBlobs` in its log; the cold region still in place, since a writer open frees nothing until the change it completes has completed (§R6.4) | the open adopts the `MoveBlobs`, as in the next row (the model, its own PR: `reg_asis_open_punch` fails without the wait, `reg_hold_open` passes, both with round 7's writer open at the same position) |
+| cleaning: the `MoveBlobs` sync fails, its bytes persist; the writer is killed after its change header is written and before the `Index`; the writer open's header, completing the change at another position, is torn by a power loss, and the first header did not reach the disk | the new position's header does not check, and the first holds what it held before the change; the left region is the newest head again, the `MoveBlobs` in its log; the cold region still in place, since a writer open frees nothing until the change it completes has completed, and writes its new header only where the block is a tombstone or does not check (§R6.4 step 1) | the open adopts the `MoveBlobs`, as in the next row (the model, its own PR: `reg_asis_open_punch` fails without the wait, `reg_hold_open` passes, both with round 7's writer open at the same position; the position rule is round 8's, not yet modelled) |
 | cleaning: the `MoveBlobs` sync fails, its bytes persist, the writer is killed before it leaves the region | the `MoveBlobs` as the base's last record; the cold region still in place, since §R7.2 held it | the open adopts the `MoveBlobs`; the catalog names the cold region, whose header holds that `seq` |
 | a sync fails, then a power loss before the next header is synced | the left region, possibly missing bytes after its last synced commit | it is still the newest head; its log ends at the first record that does not check; every acknowledged commit precedes the failed one |
 | a sync fails, the writer changes region | the new header, `prev_end` before the failed record | the left region is read to `prev_end`; the failed record and later bytes are outside the log |

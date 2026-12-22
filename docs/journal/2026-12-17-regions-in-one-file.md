@@ -32,8 +32,10 @@ fails, a change starts with `prev_end` before it, H(s) syncs and its
 The model's own fix, `FixRetrySame` (write the same header bytes again),
 was not adopted. In the model it checks and writes in one step; a real
 writer reads the block back or writes from memory, and the page can be
-evicted in between. The model's reviewer built that version and it fails
-`ViewsCurrent` at depth 41: H3's sync fails, region 0's tombstone
+evicted in between. The model's reviewer built that version on a
+scratch copy (`reg_r6_hsb`'s bounds, `ShapeHSB`, four header writes), and
+it fails `ViewsCurrent` at depth 41; the run is in that review, not yet
+in the model's entry: H3's sync fails, region 0's tombstone
 (`head_seq` 3) syncs, H3's page is evicted, a reader opens with bound 3,
 the retry writes H3 again with `seq` 3, and the next refresh keeps the
 bound, since 3 is not above it.
@@ -44,14 +46,29 @@ What round 8 writes (draft §R6.3, §R6.4 step 1):
   sync failed, it retries from step 2 with a higher `seq` and a fresh
   nonce, as before. If the header's sync returned and the `Index` failed,
   it retries from step 3: it writes the same `Index` bytes again from
-  memory and syncs, and does not write the header block. The bytes are
-  the same because no commit is written while a change is in progress
-  and step 1's parts were synced before the header.
+  memory and syncs, and does not write the header block. Their catalog
+  is still right, since no commit is written while a change is in
+  progress and step 1's parts were synced before the header. Their
+  `Regions` section can be stale, if the writer freed a region or opened
+  a cold one meanwhile; the draft says why that is harmless (the list is
+  not compared with the vector, and a low `high_seq` only lowers a
+  bound the vector also gives). The rewrite dirties every page of the
+  `Index`, so the next sync covers pages the failed one dropped; §R6.4's
+  rule against writing again after a failure is about a head region the
+  writer left, not a change in progress.
 - **A writer open** does not know whether the in-progress header is
-  durable, so it completes the change at another position: the one
-  §R6.3 step 1 takes, with the in-progress header's `prev_*`, a `seq`
-  above every one in its vector and a fresh nonce. It then frees the
-  in-progress position, as after `ENOSPC`. This departs from the
+  durable, so it completes the change at another position, with the
+  in-progress header's `prev_*`, the next `seq` and a fresh nonce. It
+  then frees the in-progress position, as after `ENOSPC`. The position
+  is the lowest whose header block is a tombstone or does not check, or
+  growth: a region whose header checks is not taken before the change
+  completes. The open's catalog runs only to `prev_end`, so the cold
+  region of a failed `MoveBlobs` after it looks free; writing the new
+  header there, then a power loss tearing it before the in-progress
+  header reached the disk, would make the left region newest again with
+  the `MoveBlobs` naming a region whose header no longer checks
+  (`Corrupt`). The round-8 review found this; the first draft of round 8
+  took "the one §R6.3 step 1 takes". This departs from the
   reviewer's proposal, "sync the file first; if the in-progress header
   still reads the same, continue from step 3". A sync does not write a
   page that was dropped after an earlier failed sync, and on Linux a
@@ -66,15 +83,22 @@ What round 8 writes (draft §R6.3, §R6.4 step 1):
   what the open read is `FixRetrySame`, which fails above. Another
   position costs one more region until the tombstone, and needs the
   same allocation as before (a header block and the `Index`); only a
-  writer open after an unclean end during a change pays it.
+  writer open after an unclean end during a change pays it. On a full
+  volume it can cost more: a change in an unpunched region taken under
+  `ENOSPC` could complete in place with no allocation. If completing
+  fails, the open still returns the writer, frees nothing, and each
+  commit retries the change first.
 - **The risk left** is a retry after a failed header sync, which writes
   over H(s) with a higher `seq`. A mixed read there makes a reader take
-  the base as newest, perhaps with the failed commit X. That is the view
-  a dropped and evicted H(s) gives, which the draft already concedes:
-  H(s) was never durable, its change never completed and wrote no
-  `Index`, X was reported failed, no header synced before the read
-  excludes X, and a view holding H(s) as in progress opens again by
-  step 4's second or third bullet. The model agrees: with `ViewsSound`
+  the base as newest, perhaps with the failed commit X. When H(s)'s page
+  was dropped, that is the view its eviction gives, which the draft
+  already concedes. H(s) may instead be on disk, since a failed sync
+  reports for the whole file; then only the mix gives that view, and the
+  reader goes back to before H(s). Either way: H(s)'s change never
+  completed and wrote no `Index`, X was reported failed (a plain view
+  can present it, §12.1), no header whose sync returned excludes X, and
+  a view holding H(s) as in progress opens again by step 4's second or
+  third bullet. The model agrees: with `ViewsSound`
   checked, the round-7 rule fails earlier (depth 19) on exactly this, and
   its entry calls it the view a dropped and evicted page gives.
 - **If the `Index` sync keeps failing,** each commit retries step 3 and
@@ -99,10 +123,12 @@ What round 8 writes (draft §R6.3, §R6.4 step 1):
   a retried header torn after a failed header sync), §R10's example for
   keying objects by `(seq, nonce)` (now a power loss on macOS, where the
   per-commit sync is a barrier, losing a synced header after its ranges
-  shipped), and four §R12 rows (a synced header with its `Index` not
-  synced; a retried header torn; the two `MoveBlobs` rows; the parts
-  row). The rows keep what they recover; their triggers follow the new
-  rule.
+  shipped), and six §R12 rows (a synced header with its `Index` not
+  synced; a retried header torn; the two `MoveBlobs` rows; the two parts
+  rows). The rows keep what they recover; their triggers follow the new
+  rule. §R7.2's hold is kept to the `Index`'s sync: for a change's own
+  `Index` that names parts it is needed, and for a failed `MoveBlobs`
+  the header's sync would now do, but one rule serves both.
 
 **Smaller items.**
 
@@ -110,7 +136,8 @@ What round 8 writes (draft §R6.3, §R6.4 step 1):
    condition by condition", "The same re-read covers two more cases",
    the dropped-header paragraph, §R8.3). It reaches a reissued `seq` at
    the in-progress position (`reg_r6_reissue_reach`) and covers it with
-   round 7's re-read alone or with gone-check (a) alone
+   round 7's re-read alone (`reg_r6_reissue_ipre`) or with gone-check
+   (a) alone (`reg_r6_reissue_a`), and with all three
    (`reg_r6_reissue`, 29,192,872 distinct states); it checks mixed reads
    with the byte-comparison re-read (`reg_r6_mixed`), §R5 step 6 with
    mixed reads (`reg_r6_mixed_step6`), round 7's re-read in its own steps
@@ -1742,8 +1769,11 @@ stays.
     A writer open that finds a change in progress writes its header at
     another position (the lowest free, or growth), with the in-progress
     header's `prev_*`, and frees the in-progress position after the
-    change completes. Check `reg_r6_retry_asis`'s bounds and
-    `reg_r6_hsb`'s (ShapeHSB, MaxHdr 4) with `FixRetrySame` off and this
+    change completes; it takes no region whose header checks before
+    then. Check `reg_r6_retry_asis`'s bounds, `reg_r6_hsb`'s (`ShapeHSB`,
+    with its own six header writes and with the four the reviewer's
+    scratch run used), and `reg_hold_open`'s (a failed `MoveBlobs`, a
+    kill, a writer open, a power loss), with `FixRetrySame` off and this
     rule on, with `MixedRead`, `SyncFail` and `PageDrop`, and a kill and
     a writer open. Expected: `ViewsNoExcluded` and `ViewsCurrent` hold;
     `ViewsSound` may fail only on a retry over a header whose sync
@@ -1754,6 +1784,9 @@ stays.
     Mutation: the writer open syncs and, if the header reads the same,
     completes from the `Index`, with the header's page dropped (expected
     to fail: acknowledged commits lost once the page is evicted).
+    Mutation: the writer open takes the lowest region its catalog does
+    not name, a held cold region included, on `reg_hold_open`'s bounds
+    (expected to fail `NoCorrupt` or `WriterReopens`).
 
 ## Round 6: mixed reads and a `seq` issued again
 
