@@ -123,12 +123,24 @@ CONSTANTS
                       \* Index after the probe, then that position's header again; open
                       \* again if it changed (replaces FixIPHdr)
     MutIPHdrFirst,    \* mutation: FixIPHdr2 with the header read before the Index
-    FixRetrySame,     \* a change's retry at its position whose header is still there
-                      \* writes that header's bytes again (same seq and nonce), not a
-                      \* new header: a read that overlaps it cannot be mixed
-    HSBound           \* an open carries the highest head_seq its vector held, and its
+    RetryIdx,         \* a change's retry after its header's sync returned writes and
+                      \* syncs its Index again, no header; after a failed header write
+                      \* or sync, a new header (seq one more, fresh nonce).  A writer
+                      \* open that finds a change in progress syncs, then reads the
+                      \* header back: the same, it continues from the Index; otherwise
+                      \* from a new header.  Off: every retry writes a new header
+    FixOpenRewrite,   \* RetryIdx's writer open, when the read-back finds the in-progress
+                      \* header: write those bytes again (a step of its own after the
+                      \* read-back) and sync, then the Index.  Without it a header whose
+                      \* page a failed sync dropped reads back the same from the page
+                      \* cache, the open's sync does not write it, and the change
+                      \* completes on a header that is not durable (reg_r6_orb_drop)
+    MutRetrySameMem,  \* mutation: a retry writes the change's last header again from
+                      \* the writer's memory (same seq and nonce), then its Index
+    HSBound,          \* an open carries the highest head_seq its vector held, and its
                       \* position: while that position holds the same value, a value
                       \* with head_seq up to that bound does not open again
+    MutHSBNoPos       \* mutation: HSBound applied without its position check
 
 ASSUME Pub \subseteq Readers
 ASSUME K >= 2 /\ NP >= 1
@@ -426,7 +438,7 @@ Init ==
     /\ w = [pc |-> "idle", op |-> "-", cur |-> 0, p |-> 0, h |-> 1, k |-> 2, good |-> 2,
             num |-> 1, gnum |-> 1, ab |-> FALSE, cat |-> {}, use |-> {0}, n |-> -1, nh |-> 0,
             c |-> -1, ch |-> 0, ck |-> 0, copy |-> {}, high |-> 1, mark |-> FALSE, held |-> {},
-            hhs |-> 1, tp |-> -1]
+            hhs |-> 1, tp |-> -1, hok |-> FALSE]
     /\ g = [expect |-> {}, unsure |-> {}, refused |-> FALSE, durBad |-> FALSE,
             punchBad |-> FALSE, crashes |-> 0, opens |-> 0]
     /\ rd = [r \in Readers |-> NoA]
@@ -543,25 +555,64 @@ Grow ==
 
 (* §R6.3 step 2: the new head's header, at the change's position or the   *)
 (* lowest free one.  MutHdrAfterIndex writes the Index first.             *)
-(* FixRetrySame: the header at the change's position is the change's own  *)
+(* MutRetrySameMem: the change's last head header written at its position *)
 (* (a head above the base's seq), from the attempt before or the one the   *)
-(* writer's open found in progress.                                         *)
-RetryHdr == IF FixRetrySame /\ ~MutHdrAfterIndex /\ w.n # -1
-              /\ HRole(cells[w.n][0]) = "H" /\ HS(cells[w.n][0]) > HS(w.h)
-            THEN cells[w.n][0] ELSE 0
+(* writer's open found in progress, written again from memory over         *)
+(* whatever the page cache holds there now (an evicted page holds the      *)
+(* durable bytes).                                                         *)
+RetryHdr == IF MutRetrySameMem /\ ~MutHdrAfterIndex /\ w.n # -1
+            THEN LET C == {x \in 1..(nextH - 1) : hi[x].p = w.n /\ hi[x].role = "H"
+                                                 /\ hi[x].seq > HS(w.h)} IN
+                 IF C = {} THEN 0 ELSE MaxOf(C)
+            ELSE 0
 
 StartRetry ==
     /\ w.pc = "idle" /\ NeedChange /\ RetryHdr # 0
+    /\ cells' = [cells EXCEPT ![w.n][0] = RetryHdr]
     \* The same bytes again: the page is dirty again, no longer a dropped one.
     /\ dropped' = dropped \ {<<w.n, 0, RetryHdr>>}
     /\ w' = [w EXCEPT !.pc = "hsync", !.nh = RetryHdr, !.mark = FALSE]
-    /\ UNCHANGED <<cells, dcells, nreg, dnreg, tabVars, g>>
+    /\ UNCHANGED <<dcells, nreg, dnreg, tabVars, g>>
+    /\ UnchRd
+    /\ Observe
+    /\ HWNext
+
+(* RetryIdx: the change's header sync returned and its Index write or sync *)
+(* failed: write and sync the Index again, no header write.               *)
+IdxRetry ==
+    /\ RetryIdx /\ w.pc = "idle" /\ NeedChange /\ w.hok
+    /\ w' = [w EXCEPT !.pc = "idx", !.mark = FALSE]
+    /\ UNCHANGED <<fileVars, tabVars, g, rseen, rchg, rmv>>
+    /\ UnchRd
+    /\ HWNext
+
+(* RetryIdx, §R6.4 step 1: the writer open has synced (Reopen); it now     *)
+(* reads the in-progress header back.  The same (seq and nonce): continue *)
+(* from the Index (FixOpenRewrite: write those bytes again and sync       *)
+(* first); otherwise from a new header.                                    *)
+OpenReadBack ==
+    /\ w.pc = "orb"
+    /\ w' = IF cells[w.n][0] = w.nh
+            THEN [w EXCEPT !.pc = IF FixOpenRewrite THEN "orw" ELSE "idx", !.hok = ~FixOpenRewrite]
+            ELSE [w EXCEPT !.pc = "idle", !.nh = 0]
+    /\ UNCHANGED <<fileVars, tabVars, g, rseen, rchg, rmv>>
+    /\ UnchRd
+    /\ HWNext
+
+(* FixOpenRewrite: the bytes the read-back found, written again from      *)
+(* memory over whatever the page cache holds now, then synced (HSyncOK).  *)
+OpenRewrite ==
+    /\ w.pc = "orw"
+    /\ cells' = [cells EXCEPT ![w.n][0] = w.nh]
+    /\ dropped' = dropped \ {<<w.n, 0, w.nh>>}
+    /\ w' = [w EXCEPT !.pc = "hsync"]
+    /\ UNCHANGED <<dcells, nreg, dnreg, tabVars, g>>
     /\ UnchRd
     /\ Observe
     /\ HWNext
 
 StartChange ==
-    /\ w.pc = "idle" /\ NeedChange /\ nextH <= MaxHdr /\ RetryHdr = 0
+    /\ w.pc = "idle" /\ NeedChange /\ nextH <= MaxHdr /\ RetryHdr = 0 /\ ~w.hok
     /\ w.n # -1 \/ FreePos # {}
     /\ LET p == IF w.n # -1 THEN w.n ELSE Min(FreePos)
            h == nextH
@@ -616,14 +667,15 @@ Switch ==
     /\ g' = [g EXCEPT !.unsure = {}]
     /\ w' = [w EXCEPT !.pc = "idle", !.p = w.n, !.h = w.nh, !.k = 2, !.good = 2,
                       !.num = hi[w.nh].fn, !.gnum = hi[w.nh].fn, !.ab = FALSE, !.n = -1, !.nh = 0, !.mark = FALSE,
-                      !.held = {}]
+                      !.held = {}, !.hok = FALSE]
 
 HSyncOK ==
     /\ w.pc = "hsync"
     /\ SyncRest
     /\ IF MutHdrAfterIndex
        THEN Switch
-       ELSE /\ w' = [w EXCEPT !.pc = "idx", !.held = IF HoldToHeader THEN {} ELSE w.held]
+       ELSE /\ w' = [w EXCEPT !.pc = "idx", !.held = IF HoldToHeader THEN {} ELSE w.held,
+                              !.hok = RetryIdx]
             /\ dcells' = SyncedCells
             /\ UNCHANGED <<cells, g>>
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
@@ -631,11 +683,12 @@ HSyncOK ==
     /\ Observe
     /\ HWNext
 
-(* A failed header or Index sync: retried at the same position (§R6.3). *)
+(* A failed header or Index sync: retried at the same position (§R6.3).  *)
+(* RetryIdx: after the header's sync returned (w.hok), the Index alone.   *)
 ChangeSyncBad ==
     /\ w.pc \in {"hsync", "isync"}
     /\ SyncBad
-    /\ w' = [w EXCEPT !.pc = "idle", !.nh = 0]
+    /\ w' = [w EXCEPT !.pc = "idle", !.nh = IF w.hok THEN w.nh ELSE 0]
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, g, rseen, rchg, rmv>>
     /\ UnchRd
     /\ HWNext
@@ -893,11 +946,15 @@ Reopen ==
             /\ dnreg' = nreg
             /\ dropped' = {d \in dropped : <<d[1], d[2]>> \notin rew /\ cells[d[1]][d[2]] = d[3]}
             /\ synced' = synced \cup ({d1[p][k] : p \in Pos, k \in RecSlots} \ {0})
-            /\ w' = [pc |-> "idle", op |-> "-", cur |-> 0, p |-> b, h |-> s.bh, k |-> s.end,
+            \* RetryIdx: Reopen's step is the sync; the read-back follows (OpenReadBack).
+            /\ w' = [pc |-> IF RetryIdx /\ s.ip # -1 THEN "orb" ELSE "idle",
+                     op |-> "-", cur |-> 0, p |-> b, h |-> s.bh, k |-> s.end,
                      good |-> s.end, num |-> last.num, gnum |-> last.num, ab |-> ~cont, cat |-> s.cat,
-                     use |-> keep \cup (IF late \/ Tomb THEN punch ELSE {}), n |-> s.ip, nh |-> 0, c |-> -1, ch |-> 0, ck |-> 0,
+                     use |-> keep \cup (IF late \/ Tomb THEN punch ELSE {}), n |-> s.ip,
+                     nh |-> IF RetryIdx /\ s.ip # -1 THEN cells[s.ip][0] ELSE 0, c |-> -1, ch |-> 0, ck |-> 0,
                      copy |-> {}, high |-> HighSeq(cells, nreg, s.ids), mark |-> FALSE,
-                     held |-> IF late THEN punch ELSE {}, hhs |-> IF Tomb THEN HighHead(cells, nreg) ELSE 1, tp |-> -1]
+                     held |-> IF late THEN punch ELSE {}, hhs |-> IF Tomb THEN HighHead(cells, nreg) ELSE 1, tp |-> -1,
+                     hok |-> FALSE]
             /\ g' = [g EXCEPT !.durBad = g.durBad \/ ~DurOK(s.cat), !.expect = s.cat,
                               !.unsure = Pending(s), !.opens = g.opens + 1]
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
@@ -1205,6 +1262,10 @@ FFwd(r) ==
        ELSE Goto(r, [a EXCEPT !.pc = "f_pres"])
     /\ RUnch
 
+(* HSBound: the view holds a bound and the probe took, at its position,    *)
+(* the value it was recorded with (MutHSBNoPos: any value).                *)
+BoundApplies(v, a) == HSBound /\ v.hbp # -1 /\ (MutHSBNoPos \/ a.vec2[v.hbp] = v.hbv)
+
 (* Step 5: present what step 2 found.  Each location a new record names   *)
 (* in a region whose seq the vector lacks has its header read and added    *)
 (* (§R8.3); one that no longer holds that seq reopens.  PresentFirst: a    *)
@@ -1222,12 +1283,18 @@ FPres(r) ==
                 ELSE v.vec
         vec == [p \in Pos |-> IF \E l \in miss : l[2] = p THEN cells[p][0] ELSE vec0[p]]
         last == IF new = <<>> THEN a.lk ELSE new[Len(new)]
-        next == IF a.after THEN Reopen0(a) ELSE Idle(a) IN
+        next == IF a.after THEN Reopen0(a) ELSE Idle(a)
+        \* HSBound (§R8.2 step 6): the view keeps its bound while the probe
+        \* took the bound's value at its position, and drops it otherwise.
+        keepb == ~Probe5 \/ BoundApplies(v, a) IN
     /\ a.pc = "f_pres"
     /\ IF new # <<>> /\ ~ok
        THEN Goto(r, Reopen0(a))
        ELSE /\ view' = Upd(view, r, [v EXCEPT !.k = rec[last].k + 1, !.lastId = last,
-                                              !.cat = cat, !.vec = vec])
+                                              !.cat = cat, !.vec = vec,
+                                              !.hb = IF keepb THEN v.hb ELSE 0,
+                                              !.hbp = IF keepb THEN v.hbp ELSE -1,
+                                              !.hbv = IF keepb THEN v.hbv ELSE 0])
             /\ rres' = Upd(rres, r, "ok")
             /\ rbad' = Upd(rbad, r, CheckView(r, cat, new) \cup Behind(r, v))
             /\ rd' = Upd(rd, r, next)
@@ -1349,8 +1416,8 @@ FEval(r) ==
         \* ("ipidx") the in-progress change's Index, read after the pass,
         \* now checks.
         \* HSBound: while the bound's position holds the value the open read
-        \* there, the threshold is the bound.
-        thr == IF HSBound /\ v.hbp # -1 /\ a.vec2[v.hbp] = v.hbv THEN v.hb ELSE v.hh
+        \* there, the threshold is the bound (MutHSBNoPos: whatever it holds).
+        thr == IF BoundApplies(v, a) THEN v.hb ELSE v.hh
         above == \E p \in 0..(a.L2 - 1) :
                     /\ a.vec2[p] > 0
                     /\ IF MutNoHeadSeq THEN HRole(a.vec2[p]) = "H" /\ HS(a.vec2[p]) > thr
@@ -1420,7 +1487,7 @@ WriterStep ==
     \/ \E x \in Items(w.cat) : DropItem(x) \/ CarryItem(x) \/ CopyBlob(x)
     \/ \E cp \in w.copy : MoveItem(cp)
     \/ Marker \/ CommitSyncOK \/ CommitSyncBad
-    \/ Grow \/ StartChange \/ StartRetry \/ HdrWrite \/ HSyncOK \/ ChangeSyncBad \/ IdxWrite \/ ISyncOK
+    \/ Grow \/ StartChange \/ StartRetry \/ IdxRetry \/ OpenReadBack \/ OpenRewrite \/ HdrWrite \/ HSyncOK \/ ChangeSyncBad \/ IdxWrite \/ ISyncOK
     \/ OpenCold \/ ColdSyncOK \/ ColdSyncBad
     \/ \E p \in Pos : Free(p)
     \/ TombSync
@@ -1432,7 +1499,7 @@ Next == WriterStep \/ \E r \in Readers : ReaderStep(r)
 
 Spec == Init /\ [][Next]_vars
 
-WriterInFlight == CommitSyncOK \/ CommitSyncBad \/ HdrWrite \/ HSyncOK \/ ChangeSyncBad
+WriterInFlight == CommitSyncOK \/ CommitSyncBad \/ OpenReadBack \/ HdrWrite \/ HSyncOK \/ ChangeSyncBad
                   \/ IdxWrite \/ ISyncOK \/ ColdSyncOK \/ ColdSyncBad \/ CloseSync \/ TombSync
 FairSpec == Spec /\ WF_vars(WriterInFlight)
                  /\ \A r \in Readers : WF_vars(ReaderStep(r) /\ rd[r].pc # "idle")
@@ -1581,11 +1648,25 @@ ShapeHSB ==
           /\ rd[r].op # "read"
 (* The bound applies: no view carries one.  Expected to fail.              *)
 NoBound == \A r \in Readers : view[r].hbp = -1
+(* The bound decides a refresh: it presents while the bound applies and    *)
+(* the probe took a value with head_seq above h (without the bound it      *)
+(* would open again).  Expected to fail.                                   *)
+NoBoundDecides == \A r \in Readers :
+                     ~(/\ rd[r].pc = "f_pres" /\ BoundApplies(view[r], rd[r])
+                       /\ \E p \in 0..(rd[r].L2 - 1) : /\ rd[r].vec2[p] > 0
+                                                     /\ hi[rd[r].vec2[p]].hs > view[r].hh)
+
+(* The reachability witnesses, each with its shape inside: TLC checks an   *)
+(* invariant on every state it generates, a state the constraint then     *)
+(* prunes included, so a witness must hold outside its shape.              *)
+ReissueWitness == ShapeReissue => NoReissueSeen
+BoundWitness == ShapeHSB => NoBound
+BoundDecidesWitness == ShapeHSB => NoBoundDecides
 
 TypeOK ==
     /\ nreg \in 1..NP /\ dnreg \in 1..NP
     /\ w.pc \in {"idle", "sync", "hdr", "hsync", "idx", "isync", "csync", "bsync", "xsync",
-                 "tsync", "down", "refused", "closed"}
+                 "tsync", "orb", "orw", "down", "refused", "closed"}
     /\ \A r \in Readers : rres[r] \in {"-", "ok", "evicted", "corrupt"}
 
 (* An open, a refresh or a read returns a view, the item's bytes or       *)

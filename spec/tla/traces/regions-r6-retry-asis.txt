@@ -9,8 +9,10 @@ checks, and the log runs to commit 2.  Step 6 reads the same mix (the same
 write), so the vectors agree, and the open presents commit 2, which the durable
 header 2 excludes.  §R2.8's premise, "a header block is written only to a region
 that is not in use", fails here: the retry overwrites the change's own header.
-FixRetrySame (the retry writes the same header bytes again, so no read of it is
-mixed) passes at these bounds (reg_r6_retry).
+Round 4's FixRetrySame (the same bytes again) read the page cache in the step
+that wrote, which no writer can build; round 5 replaces it with RetryIdx (round
+8: after the header's sync returned, only the Index is written and synced again,
+no header), which passes ViewsNoExcluded and ViewsCurrent here (reg_r6_retry).
   1 Initial predicate n=1 [1:1,.] durable=[1:1,.] w=idle@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0) vec2=(0,0,0) view.vec=(0,0,0)
   2 WriteRec("C",0,<<0, 0, 0>>) n=1 [1:1,2] durable=[1:1,.] w=sync@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0) vec2=(0,0,0) view.vec=(0,0,0)
   3 CommitSyncBad  n=1 [1:1,2] durable=[1:1,.] w=idle@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0) vec2=(0,0,0) view.vec=(0,0,0)
