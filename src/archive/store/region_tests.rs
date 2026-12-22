@@ -205,9 +205,11 @@ fn a_bound_spares_the_reopen_while_its_value_stays() {
 /// §R8.2 step 4, first bullet: the bound applies only while the probe
 /// takes, at its position, the value it was recorded with. Here X's page
 /// was evicted too, and a writer that saw neither issued the failed
-/// head's `seq` again, with another nonce, completed the change and
-/// committed. Its `head_seq` is not above `b`, so a bound applied without
-/// the position check would keep the view behind a synced head.
+/// head's `seq` again, with another nonce, completed the change,
+/// committed, and opened a cold region at X's position. Nothing it wrote
+/// has a `head_seq` above `b`, so a bound applied without the position
+/// check would keep the view behind a synced head. (X's position holds a
+/// header that checks, so the probe takes it without reading it again.)
 #[test]
 fn a_bound_applies_only_while_its_value_stays() {
     let dir = tempfile::tempdir().unwrap();
@@ -215,14 +217,15 @@ fn a_bound_applies_only_while_its_value_stays() {
     let (base, image) = bound_images();
     std::fs::write(&path, &image).unwrap();
     let db = scripted(&path);
-    assert!(regions(&db).bound.is_some());
+    let b = regions(&db).bound.expect("a bound");
     let mut g = base.clone();
     g.reseed(0x1234_5678);
     assert_eq!(g.begin_change(false), 1);
     g.finish_change();
     g.wal_row(SOURCE, STREAM, 3, b"row 3");
-    let mut next = g.bytes().to_vec();
-    next.resize(image.len(), 0);
+    assert_eq!(g.cold_region(&[b"other"]), b.position);
+    let next = g.bytes().to_vec();
+    assert_eq!(next.len(), image.len());
     std::fs::write(&path, &next).unwrap();
     assert_eq!(rows(&db).unwrap(), vec![1, 2, 3]);
     assert!(regions(&db).bound.is_none());

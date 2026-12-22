@@ -783,3 +783,42 @@ fn the_bound_is_the_highest_head_seq_above_h() {
     );
     assert_eq!(open::Bound::of(&v, 2), None);
 }
+
+/// The `Regions` section must list the base as the newest head region,
+/// with `end` 0 (§R3).
+#[test]
+fn verify_finds_a_regions_section_without_the_base_as_newest() {
+    use crate::archive::Depth;
+    let mut f = with_rows(1);
+    f.change_region();
+    let v = Vector::read(&f.w.bytes, S, &f.w.header.file_uuid)
+        .unwrap()
+        .unwrap();
+    let old = *v.slots[0].header().unwrap();
+    let head = *v.slots[1].header().unwrap();
+    f.w.regions_override = Some(RegionsSection {
+        regions: vec![
+            RegionEntry {
+                position: 0,
+                seq: old.seq,
+                role: Role::Head,
+                end: 4096 + 4096,
+            },
+            RegionEntry {
+                position: 1,
+                seq: head.seq,
+                role: Role::Head,
+                end: 77,
+            },
+        ],
+        high_seq: head.seq,
+    });
+    f.index();
+    let quick = problems(&f, Depth::Quick);
+    assert!(
+        quick
+            .iter()
+            .any(|p| p.contains("as the newest head region")),
+        "{quick:?}"
+    );
+}

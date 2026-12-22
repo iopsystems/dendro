@@ -51,11 +51,14 @@ prerelease, but does not publish to crates.io.
   bit 0 of its `reserved` field and gives `region_bytes`. `Archive::open`,
   `Archive::open_bytes`, `refresh` and `verify` read such a file, and a
   read of an item in a region the writer freed or reused under the handle
-  returns `Error::Evicted`, never another item's bytes. No writer of this
-  release writes the layout: every writer still writes the layout of the
-  earlier 0.9.0 prereleases, and `ArchiveMut::open` and `Writer::open`
-  refuse a region file with `Error::UnsupportedFeature`. Files of the
-  earlier layout read as before.
+  returns `Error::Evicted`, never another item's bytes. A region header
+  of a later layout (a `role` above 2) and an `Index` that names parts
+  (the `Parts` section) are refused with `Error::UnsupportedFeature`: this
+  release does not read them yet. No writer of this release writes the
+  layout: every writer still writes the layout of the earlier 0.9.0
+  prereleases, and `ArchiveMut::open` and `Writer::open` refuse a region
+  file with `Error::UnsupportedFeature`. Files of the earlier layout read
+  as before.
 - Behind `test-support`: `archive::RegionFixture`, a writer of region files
   in memory for tests of the readers. It is not part of the API and can
   change in any release.
