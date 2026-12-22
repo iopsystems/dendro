@@ -6,6 +6,146 @@ updated: 2026-12-21
 
 # v6 as fixed regions inside one file
 
+## Changes in round 7
+
+A fresh review accepted round 6, with three minor findings. The TLA+
+model of this layout (its own PR) ran its round 3 on the tombstone
+design, and the review of that round accepted it with fixes. It
+**supports the tombstone design**, under atomic header reads: one pass,
+`head_seq` and the in-progress `Index` check each hold where it ran,
+and each has a mutation that fails. It also found one hole in the probe
+as written (R1). The model's figures below are its own, from its entry
+and its review; none were re-run here.
+
+**R1. The in-progress `Index` check could be defeated.** A live writer,
+no crash: an open finds H2 in progress; H2's `Index` syncs and commit C
+is synced in region 1; a refresh starts, and its probe reads the length
+(two positions); the writer grows the file, writes H3 at position 2 and
+completes that change; the probe reads position 1, still H2; the writer
+frees region 1 (tombstone, sync, punch); the refresh reads H2's `Index`,
+punched; it presents region 0's log without C, which was acknowledged
+before the refresh began. That fails the model's `ViewsSound` (depth
+45), and in the crash variant `ViewsCurrent` (`reg_tomb_asis_iphdr`).
+Round 6's rules do not catch it: the probe took, at positions 0 and 1,
+the headers the view holds, and no `seq` `v` or `h` with another nonce;
+H3 lies beyond the one length read, so the byte-comparison re-read never
+reaches it.
+- Draft §R8.2 step 4, third bullet: read the in-progress header's
+  `Index`, then that position's header **again, after** the `Index`;
+  open again if the `Index` checks or the header is no longer the
+  in-progress one. The new paragraph "The in-progress change" gives the
+  trace, the argument (with the `Index` read at t1 and the header at t2,
+  a change completed before the probe began shows as one or the other,
+  because a free syncs its tombstone before it punches), and why the
+  order matters: a header read before the `Index` lets the tombstone
+  and the punch fall between the two reads. The model's fix
+  (`FixIPHdr`) passes `reg_tomb_crash` and the live variant (58,946
+  distinct states, depth 92); its review found the other order still
+  fails.
+- **With §R2.8:** the header read again is compared with a header that
+  checks, by `seq` and `nonce`, not by bytes. A read that does not check
+  is not that header, and opens again at once, with no re-read: a write
+  there is a tombstone or a retried header with a fresh nonce, and its
+  completed value would open again too. A mixed `Index` read does not
+  check, so the header read decides; a read that overlaps the punch
+  comes after the tombstone's sync.
+- **What covers each case:** R1's trace, the third bullet only. The
+  in-progress header dropped and evicted (`reg_tomb_asis_drophdr`):
+  round 6's second bullet when the eviction precedes the probe's read
+  of that position (the model's review found it covers the trace
+  through depth 28), and the third bullet when it falls between that
+  read and the re-read. A `seq` reissued with `head_seq` equal to `h`:
+  the third bullet and round 6's second bullet, by argument only; no
+  model run was seen to reach a reissue.
+- **§R12 and the crash cases:** no row changes. R1 is a refresh's
+  error, and what an open recovers is unchanged; the crash variant's
+  writer open makes the same region change a live writer does. The
+  draft's "Why one pass" now says what the third bullet adds to its
+  `ViewsSound` claim when `h` is above `v`, which round 6 missed.
+
+**R2. Why tombstones count toward the next `seq`** (draft §R2.7, with
+pointers from §R3's `high_seq` and §R6.3 step 2). If a tombstone could
+share a head's `seq`, step 4's second bullet (`v` with another nonce)
+would open every refresh of a view on that head again: reopens, not
+correctness. It also keeps "a position's value only increases" true of
+`seq`s. The model does not show the rule is needed: `MutSeqNoTomb`
+found nothing to depth 33, since its comparisons use the nonce. The
+draft says so.
+
+**R3. `head_seq` against the tombstone's own `seq`.** The model shows a
+tombstone must count in the refresh's comparison (`MutNoHeadSeq` fails
+on the hand trace and the lag shape). It does not show that `head_seq`
+is needed over the tombstone's own `seq`: opening again on any `seq`
+above `h` is equally safe. The draft (§R2.7) now states the claim it
+makes for `head_seq`: fewer reopens, since a cold header or tombstone
+written while the head stays put carries `head_seq` `v`, where its own
+`seq` would open every refresh that overlaps cleaning or retention's
+frees. That is not measured. `head_seq` is kept, as choice 5 decided;
+it buys nothing else for correctness, which is the case for the owner
+below.
+
+**R4. `TailSure` without tombstones** fails at three positions and four
+header writes (`reg_lag_tailsure`), not at four positions as rounds 5
+and 6 said. Corrected in the draft's "`TailSure`, not adopted" and in
+"Round 5: One pass, and `TailSure`" below; the item in "For the model"
+is answered.
+
+**R5. Confirmed.** The model's draft finding 7 (§R8.2 defined `h` twice)
+was resolved in round 6: `h` is `v`, or the in-progress header's `seq`,
+only. The own-header check (the probe's value at the view's head
+position) has no counterexample in the model, which runs with it off.
+The draft keeps it: it costs no read, since the probe reads that
+position anyway, and round 6's argument for a `seq` issued again uses
+it. "The evidence, condition by condition" in §R8.2 says so.
+
+**Round 6's minor findings.**
+
+1. **A file with no writer could make every refresh reopen.** A head
+   header H(s) fails its sync; a cold header or tombstone X with
+   `head_seq` s becomes durable; H's page is evicted; the writer stops.
+   Every view has `h` = `v` below s, and every probe reopens. Adopted
+   the lead's fix (draft §R8.1, §R8.2 step 4's first bullet and step 6,
+   "A head that failed, and the bound"): an open whose vector holds a
+   `head_seq` above `h` records the highest as the bound `b`, with the
+   position and `(seq, nonce)` of one value X that carries it, and the
+   first bullet compares with `b` while the probe takes X there. Why it
+   is safe: H(b) never completed, or the view's `h` would be at least
+   `b`; a writer that read or wrote X issues every later `seq` above
+   `b`; a later writer that did not read X opened after X's page was
+   evicted, so after the probe's read of X, and every head it writes is
+   after the probe began. It does not reopen R1's hole: the third bullet
+   compares the in-progress header by identity and never uses `b`.
+   Cost: at most one reopen, then none while X stays.
+2. **§R2.8's per-filesystem statements** now cite the kernel functions
+   (Linux 6.x): `xfs_file_buffered_read` takes `XFS_IOLOCK_SHARED` and
+   `xfs_file_buffered_write` `XFS_IOLOCK_EXCL`; ext4 reads through
+   `filemap_read`, which copies an up-to-date folio without the inode or
+   folio lock, while `ext4_buffered_write_iter` takes the inode lock and
+   `generic_perform_write` the folio lock. They are marked as read from
+   the kernel source, not measured; APFS's source is not public.
+3. **§R2.8's third fact** now says that `ArchiveMut` gets one write at a
+   time from `&mut self` (its `Transaction` only stages, and is not
+   `Sync`) and one writing handle from the lock.
+
+**For the model.** Items 13 to 16 below are added for its round 4:
+mixed reads with the byte-comparison re-read, step 4's second bullet at
+the head position and the reissued-`seq` half, round 7's re-read with a
+mutation for the wrong order, and the bound.
+
+**Grids.** No rule that affects sizes changed: the re-read and the bound
+are a reader's, and R2 and R3 change reasons, not rules. `regionmodel`
+and the grid scripts are unchanged, so the grids are unaffected and were
+not re-run.
+
+**A case for the owner (R3).** `head_seq` is part of choice 5. The model
+shows that a refresh must count tombstones, not that it must count them
+by `head_seq`: a rule on the tombstone's own `seq` (open again on any
+`seq` above `h`) is as safe by the same argument and would drop a
+field. What `head_seq` buys is fewer reopens while cold regions churn,
+argued and not measured. The draft keeps it; the owner may prefer the
+simpler field set at the cost of those reopens, which step 5's replay
+could count.
+
 ## Changes in round 6
 
 A fresh review of rounds 5 and 5b recorded reject, on one narrow point,
@@ -1300,10 +1440,12 @@ answer to whether tombstones and `TailSure` combine:
   change (`role` 2, `head_seq`), one 4 KiB write, one allocated block and
   a share of a batched full sync per freed region.
 - **`TailSure` alone:** answers exclusion, but not a view left behind:
-  at four positions the writer can move twice during one pass and hide
-  both moves by one free, the trace's pattern, so a refresh reports
-  nothing new after the writer moved on (`reg_asis_refresh_lag`'s
-  violation, by hand). The model passed it at three positions. Cost: no
+  the writer, already in a later region before the refresh began, moves
+  into a position the pass has read and frees the one it has not, so a
+  refresh reports nothing new after the writer moved on. Round 5 said
+  this took four positions, by hand. The model's round 3 found it at
+  three positions and four header writes (`reg_lag_tailsure` fails
+  `ViewsSound`); its round 2 passed with three header writes. Cost: no
   layout change, but a write into a region the writer left after a
   failure, which §R6.4 otherwise forbids, overwriting the frames of
   `prev_end`'s block in place, and a writer that stops if that write
@@ -1410,6 +1552,40 @@ Added in round 6 ("Round 6"):
     header or tombstone written after the dropped head outlives it, the
     case behind round 6's definition of `h`, and a mutation that takes
     `h` as the highest `head_seq` in the vector.
+
+Added in round 7, for the model's round 4 ("Changes in round 7"). Items
+1 to 10 are answered by the model's round 3; 11 and 12 are open and
+folded into 13 and 14.
+
+13. **§R2.8's non-atomic reads.** A header read during a write of the
+    block may return a torn or mixed block (old bytes, new bytes, or a
+    value distinct from both that does not check). Carry the
+    byte-comparison re-read of §R8.2 step 3 (up to three reads, then
+    open again) and §R5 step 6's comparison by bytes. Check the round-6
+    trace (D < B < A, V) and a mix read at both of step 6's reads.
+    Mutation: read again only where the vector held a header that
+    checks, with A a growth position when the vector is read (expected
+    to fail `ViewsNoExcluded`).
+14. **§R8.2 step 4's second bullet, both halves.** (a) The gone-check at
+    the view's head position (the model has only the in-progress half,
+    as `FixIPHdr`). (b) A header or tombstone with `seq` `v` or `h` and
+    another nonce. Check them with a reissued `seq` (item 12's path),
+    and report whether any config needs (a) at the head position.
+15. **Round 7's re-read in its wording:** the in-progress header's
+    `Index` read, then its position's header read again after it, as two
+    reader steps the writer can interleave with; a read of the header
+    that does not check opens again. Expected to pass `reg_tomb_crash`
+    and R1's live variant. Mutation: the header read before the `Index`
+    (expected to fail as `reg_tomb_asis_iphdr` does).
+16. **The bound** (round 6's minor finding 1). A head header's sync
+    fails, a later cold header or tombstone with its `head_seq` becomes
+    durable, the head's page is evicted, and the writer stops (or is
+    killed and reopened). Without the bound, a liveness check like
+    `reg_live`'s should fail (every refresh reopens); with it, `ViewsSound` and
+    `ViewsCurrent` should still hold, including when the bound's value
+    is itself a dropped page evicted during a probe and a later writer
+    reissues `seq`s at or below `b`. Mutation: the bound applied without
+    its position check (expected to fail `ViewsCurrent`).
 
 ## Round 6: mixed reads and a `seq` issued again
 
@@ -1625,7 +1801,7 @@ open.
 | 2 | region size (round 2: revised) | (a) fixed by the format; (b) per file, in the header, 4 MiB to 1 GiB | **Decided 2026-12-18: (b), 8 MiB by default, 16 MiB for linear recordings.** The recommendation was **(b)**, default **8 MiB**, and 16 MiB for linear recordings: with choice 11's parts this is for cost, not a limit (at 14 days the `Index` is 11% of appends against 18%, and a refresh reads 807 headers against 1,629). Round 2 also advised 16 MiB for files of more than five sources; with parts that advice goes, since metadata moves into parts (round 3). 8 MiB at F = 1.2 has the largest worst margin over F ± 0.05 on the grid as committed (5.0 MB at 15 minutes, 7.2 MB at 4 hours). 6 MiB at F = 1.15 leads by 0.6 MB once F = 1.1 is added, which happened after results were seen. 16 MiB, round 1's pick, passes rule 2 by 2.6 and 3.1 MB with the zeros counted, and fails at F = 1.3. 4 MiB cannot hold the 24-hour recording with the draft's `Index`: it stops at 23.2 hours (round 3 corrects round 2's reason). A linear recording at 8 MiB appends 10% more than at 16 MiB (its region-start `Index`), and has twice the headers for a refresh to read, at about the same allocation |
 | 3 | cleaning target F (round 2: revised) | 1.1 to 1.5 swept; 1.5 is NO-GO by rule 1 | **Decided 2026-12-18: 1.2.** The recommendation was **1.2**, a writer constant, not a format field: the committed rule's pick at 8 MiB. Round 1's 1.25 gives 205.4 MB at 4 hours at 8 MiB (a 7.2 MB margin) and fails at 1.3. Files of four sources do better at 1.25, so the constant may later depend on the `Index`'s share of a region |
 | 4 | free regions punched | (a) punched at once; (b) kept allocated for reuse | **(a)**: the gate passes only with (a); on `ENOSPC` the writer stops punching (§R7.6 of the draft). Round 5: all but the header block, which holds a tombstone (choice 5), so a free region keeps 4 KiB allocated |
-| 5 | how a refresh learns that the writer left its region (round 2: revised; round 5: on ABA-proof headers) | (a) read every region header on every refresh, after the forward read; (b) a hint record at the end of the old head region; (c) a hint rewritten in a block of its own | **Decided 2026-12-18: every header, on ABA-proof headers (tombstones).** Freeing a region writes a tombstone with a fresh, higher `seq` over its header block and punches the rest, so a position's header only increases, and every header carries `head_seq` (draft §R2.7). The probe is one pass (draft §R8.2), argued and pending the model: 25 reads at 4 hours at 8 MiB and 1,629 (6.7 MB) for a 14-day recording at 8 MiB. Round 4 had two passes, which the round-4 review showed defeated by the writer freeing a region during each pass ("Round 5"); the model's traces support round 4's extra conditions only under punched headers, with a failed commit that survives the change. A hint record ((b) or (c)) can come later as an optimisation. Probing every N refreshes is not sound ("Round 4"). The recommendation was **(a)**, the only option that answers ring finding B5. Round 1's version, reading the headers only when a refresh found nothing new, left B5 open: a commit whose sync failed, still in the page cache, was presented after the writer had excluded it. (b) is not written when the writer leaves after a failed sync, which is the B5 case. (c) is a layout change, with a block rewritten in place, and would have to be decided before 0.9.0. Cost: one 4 KiB read per region per refresh. That is 25 at 4 hours at 8 MiB (14 at 16 MiB), and 121 for the 24-hour recording at 8 MiB (60 at 16 MiB). This cost is one reason for 16 MiB in linear recordings |
+| 5 | how a refresh learns that the writer left its region (round 2: revised; round 5: on ABA-proof headers) | (a) read every region header on every refresh, after the forward read; (b) a hint record at the end of the old head region; (c) a hint rewritten in a block of its own | **Decided 2026-12-18: every header, on ABA-proof headers (tombstones).** Freeing a region writes a tombstone with a fresh, higher `seq` over its header block and punches the rest, so a position's header only increases, and every header carries `head_seq` (draft §R2.7). The probe is one pass (draft §R8.2), argued; the model's round 3 supports it under atomic header reads, with round 7's re-read of a change in progress after its `Index`, and its round 4 checks round 6's and 7's rules: 25 reads at 4 hours at 8 MiB and 1,629 (6.7 MB) for a 14-day recording at 8 MiB. Round 4 had two passes, which the round-4 review showed defeated by the writer freeing a region during each pass ("Round 5"); the model's traces support round 4's extra conditions only under punched headers, with a failed commit that survives the change. A hint record ((b) or (c)) can come later as an optimisation. Probing every N refreshes is not sound ("Round 4"). The recommendation was **(a)**, the only option that answers ring finding B5. Round 1's version, reading the headers only when a refresh found nothing new, left B5 open: a commit whose sync failed, still in the page cache, was presented after the writer had excluded it. (b) is not written when the writer leaves after a failed sync, which is the B5 case. (c) is a layout change, with a block rewritten in place, and would have to be decided before 0.9.0. Cost: one 4 KiB read per region per refresh. That is 25 at 4 hours at 8 MiB (14 at 16 MiB), and 121 for the 24-hour recording at 8 MiB (60 at 16 MiB). This cost is one reason for 16 MiB in linear recordings |
 | 6 | a row carried again and again | (a) no bound (as C); (b) the `Writer` seals a stream whose live rows have been carried twice | **(b)**: bounds a row's rewrites at 2 for `Writer`; `ArchiveMut` has no encoder, and stays unbounded, as in C |
 | 7 | files from 0.9.0-alpha.1 to alpha.3 (C layout) | (a) refused with `UnsupportedFeature`, naming the prerelease layout; (b) converted on open, keeping today's C reader as a copy-forward source, as v5 is | **(a)**: the alphas were never on crates.io as current releases (alpha.1 and alpha.2 were published and are yanked; alpha.3 is a tag only), hindsight makes a new buffer at every start, and (b) keeps the whole C open path, §4.2 and its residual cases, in the tree for one release |
 | 8 | §14.6 | amend as in the draft's §R11 | **amend**: bit 0 is defined, and a 0.9.0 reader refuses a file with bit 0 clear |
@@ -1850,12 +2026,17 @@ the forward read found, probe: read the file's length and every region
 header once. Reopen if any header or tombstone has a `head_seq` above the
 view's: the writer has written a newer head, which covers a newer head
 whose `Index` checks, one whose `prev_end` excludes a commit the view
-holds, and the view's own region freed. Last, read the new records again,
-and reopen if one no longer checks (a failed commit's dropped pages).
-Round 4 had two passes, a second length read, an own-header check and a
-re-read of a later head's header; two equal passes proved nothing with
-punched header blocks ("Round 5"), and on tombstones one pass is
-enough, pending the model.
+holds, and the view's own region freed. Reopen too if the view's head
+or change in progress is gone, or its `seq` appears with another nonce
+(round 6). If the view's open found a change in progress, read its
+`Index`, then its header again, and reopen if the `Index` checks or the
+header changed (round 7). Last, read the new records again, and reopen
+if one no longer checks (a failed commit's dropped pages). Round 4 had
+two passes, a second length read, an own-header check and a re-read of
+a later head's header; two equal passes proved nothing with punched
+header blocks ("Round 5"), and on tombstones one pass is enough: the
+model's round 3 supports it with atomic header reads, and its round 4
+checks the rest ("Changes in round 7").
 
 **A reader holding a reused region** gets `Evicted` and never wrong rows,
 by two rules: a blob read checks the blob's CRC and then reads its
@@ -1892,7 +2073,7 @@ draft, each answered for B:
 | 2. A forced seal after a failure or an unclean end | Does not arise: B has no byte cap, so it never reuses a region that holds a live row. A region is reused only once free, and it is free only once the commits that moved or retired its live items are durable. Choice 6's seal is a policy of the `Writer` on a healthy path, and after a failure it simply waits for the next region change. |
 | 3. A `seq` reused after a torn retry header | Answered as the ring draft's round 2 did: `meta_crc` is seeded with `seq` and a fresh `nonce`, chosen at every header write, retries included. |
 | 4. Open reads live-record metas from regions it does not re-check | Open reads every header again after reading the metas, and a meta that does not check sends it to read that region's header first (restart if changed, `Corrupt` if not) (draft §R5 steps 4 and 6). Round 4, from the TLA+ model: an unchanged header fails the attempt rather than reporting, and only two attempts on the same vector failing the same way report `Corrupt`; a failed commit's dropped pages restart the open. |
-| 5. A refresh presents a commit the durable state excluded | Round 1 claimed this was answered, but it was not: the refresh read the headers only when its forward read found nothing new. Suppose a commit's sync fails, its pages stay in the page cache, and the writer leaves the region with `prev_end` before it. A refresh then found the commit, skipped the headers, and presented it. Round 2: every refresh reads every region header after its forward read, and opens again when a newer head's `prev_end` excludes a record it holds (draft §R8.2 steps 3 and 4). Round 4: two passes and a tail re-read, after the TLA+ model's findings. Round 5: two passes are defeated by a free during each ("Round 5"); on tombstones one pass sees every head change whose header was synced before the probe, through `head_seq`, and the tail re-read stays (draft §R8.2), pending the model. A refresh that reads the headers before the writer has synced the excluding header can still present the commit once, as a plain view presents a commit whose sync has not returned; the next refresh opens again. |
+| 5. A refresh presents a commit the durable state excluded | Round 1 claimed this was answered, but it was not: the refresh read the headers only when its forward read found nothing new. Suppose a commit's sync fails, its pages stay in the page cache, and the writer leaves the region with `prev_end` before it. A refresh then found the commit, skipped the headers, and presented it. Round 2: every refresh reads every region header after its forward read, and opens again when a newer head's `prev_end` excludes a record it holds (draft §R8.2 steps 3 and 4). Round 4: two passes and a tail re-read, after the TLA+ model's findings. Round 5: two passes are defeated by a free during each ("Round 5"); on tombstones one pass sees every head change whose header was synced before the probe, through `head_seq`, and the tail re-read stays (draft §R8.2). Round 7: a view that knows a change in progress reads its `Index`, then its header again, after the probe; the model's round 3 found the `Index` alone defeated, and supports the rest under atomic header reads. A refresh that reads the headers before the writer has synced the excluding header can still present the commit once, as a plain view presents a commit whose sync has not returned; the next refresh opens again. |
 | 6. Intermittent errors and growth on `ENOSPC` | A failed write or sync leaves the head region (`prev_abandoned`), which costs the unwritten rest of the region in retention but not in allocated bytes: the writer punches the left region from its `prev_end` to its end, the zeros ahead included, once the new header is synced (draft §R6.3 step 4). The ring's bound is kept: more than max(2, a quarter of the regions in use) regions left after failures within one window stops the writer. On `ENOSPC`, the writer stops punching freed regions, so that a later reuse does not allocate, and fails commits as dropped ticks until the abandonment limit or the dropped-tick limit stops it (draft §R7.6). |
 | 7. Wrong claims in the ring draft | Not carried: this design cites none of them. |
 | 8. Operational cost of an orphaned buffer | An orphaned region file holds what it held when killed: F times its live bytes allocated, punched regions free. The ring's orphan was its full cap. Whether hindsight needs per-commit sync at all is the ring draft's Choice 21 and a separate question; B keeps per-commit sync. |
