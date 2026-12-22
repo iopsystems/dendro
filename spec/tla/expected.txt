@@ -324,3 +324,7 @@ reg_r6_hsb_nopos              ViewsCurrent
 reg_r6_hsb_crash              pass
 reg_r6_hold_open_r8           pass
 reg_r6_hold_open              pass
+reg_r6_retry_idxsame          pass
+reg_r6_mixed_idxsame          pass
+reg_r6_hsb_idxsame            pass
+reg_r6_reissue_idxsame        pass

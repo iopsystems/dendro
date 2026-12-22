@@ -152,7 +152,7 @@ RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              Restarts=8, PunchLazy=F, TailSure=F, FixDropGone=T, FixPrevEnd=T,
              Tomb=F, Probe5=F, MutNoHeadSeq=F, MutPunchFirst=F, MutSeqNoTomb=F, FixIPHdr=F,
              MixedRead=F, Probe6=F, ReReads=3, MutReReadHdrOnly=F, MutNoGoneA=F, MutNoGoneB=F,
-             FixIPHdr2=F, MutIPHdrFirst=F, RetryIdx=F, MutOpenReadBack=F, RetryMove=F, MutRetrySameMem=F, HSBound=F,
+             FixIPHdr2=F, MutIPHdrFirst=F, RetryIdx=F, IdxSame=F, MutOpenReadBack=F, RetryMove=F, MutRetrySameMem=F, HSBound=F,
              MutHSBNoPos=F)
 RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet NoHidden"
 RCONFIGS = {
@@ -534,6 +534,16 @@ rwrite("reg_r6_orb_drop", m(RBASE, TB6, MutOpenReadBack=T, RetryMove=F, NP=2, K=
 HOLD8 = m(RTOMB["reg_tomb_hold_open"][0], TB6, PageDrop=T)
 rwrite("reg_r6_hold_open_r8", m(RBASE, HOLD8, RetryMove=F), inv=RINV5)
 rwrite("reg_r6_hold_open", m(RBASE, HOLD8), inv=RINV5)
+# Round 8's Index retry in its own words (IdxSame: the same Index record
+# again from memory, its high_seq possibly stale) on the configs where an
+# Index sync can fail.
+rwrite("reg_r6_retry_idxsame", m(RBASE, R6["reg_r6_retry"][0], IdxSame=T), inv=RINV5)
+rwrite("reg_r6_mixed_idxsame", m(RBASE, R6["reg_r6_mixed"][0], IdxSame=T), inv=RINV5,
+       constraint="ShapeMix")
+rwrite("reg_r6_hsb_idxsame", m(RBASE, HSB, TB6, HSBound=T, IdxSame=T), inv=RINV5,
+       constraint="ShapeHSB")
+rwrite("reg_r6_reissue_idxsame", m(RBASE, RE6, TB6, IdxSame=T), inv=RINV5,
+       constraint="ShapeReissue")
 # Coverage: an unshaped Probe5 config with four positions, one record a
 # region, so head_seq is exercised outside the hand-made shapes.
 rwrite("reg_r6_np4", m(RBASE, TB6, NP=4, K=2, MaxRec=5, MaxHdr=6), inv=RINV5)

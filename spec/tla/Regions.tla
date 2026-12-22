@@ -131,6 +131,10 @@ CONSTANTS
                       \* position (the lowest free, or growth) and holds the in-progress
                       \* one until a change completes.  Off: every retry writes a new
                       \* header at the same position (round 7)
+    IdxSame,          \* RetryIdx's Index retry as round 8 words it: the attempt's Index
+                      \* written again from memory, the same record (its high_seq
+                      \* included, which may be stale); otherwise a new Index record
+                      \* with the writer's current high_seq
     MutOpenReadBack,  \* mutation of RetryIdx's writer open: sync, read the in-progress
                       \* header back, and if it is the same continue from the Index at
                       \* the same position (a dropped page reads back the same)
@@ -583,11 +587,23 @@ StartRetry ==
     /\ HWNext
 
 (* RetryIdx: the change's header sync returned and its Index write or sync *)
-(* failed: write and sync the Index again, no header write.               *)
+(* failed: write and sync the Index again, no header write.  IdxSame: the  *)
+(* attempt's Index record again, from memory, over whatever the page cache *)
+(* holds at slot 1.                                                         *)
+LastIdx == LET C == {id \in 1..(nextR - 1) : /\ rec[id].kind = "I" /\ rec[id].h = w.nh
+                                            /\ rec[id].p = w.n /\ rec[id].k = 1} IN
+           IF C = {} THEN 0 ELSE MaxOf(C)
 IdxRetry ==
     /\ RetryIdx /\ w.pc = "idle" /\ NeedChange /\ w.hok
-    /\ w' = [w EXCEPT !.pc = "idx", !.mark = FALSE]
-    /\ UNCHANGED <<fileVars, tabVars, g, rseen, rchg, rmv>>
+    /\ UNCHANGED <<tabVars, g>>
+    /\ IF IdxSame /\ LastIdx # 0
+       THEN /\ cells' = [cells EXCEPT ![w.n][1] = LastIdx]
+            /\ dropped' = dropped \ {<<w.n, 1, LastIdx>>}
+            /\ w' = [w EXCEPT !.pc = "isync", !.mark = FALSE]
+            /\ UNCHANGED <<dcells, nreg, dnreg>>
+            /\ Observe
+       ELSE /\ w' = [w EXCEPT !.pc = "idx", !.mark = FALSE]
+            /\ UNCHANGED <<fileVars, rseen, rchg, rmv>>
     /\ UnchRd
     /\ HWNext
 

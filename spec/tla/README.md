@@ -531,23 +531,28 @@ values go into the view's vector. `FixIPHdr2` is round 7's fix for R1 in
 separate steps: the in-progress `Index` after the probe, then that
 position's header again; a mixed re-read opens again.
 
-`RetryIdx` is the draft's round-8 retry rule: a change whose header's
-sync returned and whose `Index` write or sync failed writes and syncs the
-`Index` again, no header; a change whose header write or sync failed
-writes a new header (`seq` one more, a fresh nonce) at the same position;
-a writer open that finds a change in progress syncs (`Reopen`'s step),
-then reads the header back in a step of its own (`OpenReadBack`) and
-continues from the `Index` if it reads the same, from a new header
-otherwise. Off, every retry writes a new header (the draft's round 7).
-`RetryMove` is the model's fix for the two failures of `RetryIdx` as
-given (round 5 of the journal entry): a change whose header write or sync
-failed, or that a writer open found in progress, is retried at another
-position, never over its own header; the position it leaves is held
-until a change completes, then freed with a tombstone. Round 4's
-`FixRetrySame` (the same bytes again if the header was still in the page
-cache) read the cache in the step that wrote, which no writer can do; it
-is gone. `MutRetrySameMem` is the buildable form of it, the change's last
-header written again from memory over whatever the cache holds.
+`RetryIdx` is the draft's round-8 retry rule (§R6.3, §R6.4 step 1): a
+change whose header's sync returned and whose `Index` write or sync
+failed writes and syncs the `Index` again, no header (`IdxSame`: the
+same `Index` record again from memory, its `high_seq` included, as round
+8 words it; otherwise a new `Index` record with the writer's current
+`high_seq`); a change whose header write or sync failed writes a new
+header (`seq` one more, a fresh nonce) at the same position; a writer
+open that finds a change in progress completes it at another position
+(the lowest free, or growth) and holds the in-progress position until a
+change completes. Off, every retry writes a new header at the same
+position (the draft's round 7). `MutOpenReadBack` is the writer open
+round 8 rejects: sync (`Reopen`'s step), read the in-progress header back
+in a step of its own (`OpenReadBack`), and continue from the `Index` if
+it reads the same. `RetryMove` is the model's fix for round 8's live
+retry (round 5 of the journal entry): a header failure is retried at
+another position too, never over the change's own header, and the
+position left is held until a change completes, then freed with a
+tombstone. Round 4's `FixRetrySame` (the same bytes again if the header
+was still in the page cache) read the cache in the step that wrote,
+which no writer can do; it is gone. `MutRetrySameMem` is the buildable
+form of it, the change's last header written again from memory over
+whatever the cache holds.
 
 `HSBound`: an open carries the highest `head_seq` its vector held, and a
 position that holds it, as a bound used while the probe takes the same
@@ -555,7 +560,7 @@ value at that position; the refresh drops the bound otherwise (§R8.2
 step 6). `MutHSBNoPos` applies the bound without the position check.
 
 Mutations: `MutReReadHdrOnly`, `MutNoGoneA`, `MutNoGoneB`,
-`MutIPHdrFirst`, `MutRetrySameMem`, `MutHSBNoPos`. The round-4 and
+`MutIPHdrFirst`, `MutRetrySameMem`, `MutHSBNoPos`, `MutOpenReadBack`. The round-4 and
 round-5 configs (`reg_r6_*`, `reg_r7_*`) have `Tomb`, `Probe5`,
 `MixedRead`, `Probe6`, `FixIPHdr2`, `RetryIdx` and `RetryMove` on
 (gen.py's `TB6`) unless the name says otherwise. Shapes: `ShapeMix` (the
@@ -584,6 +589,18 @@ which the draft does not claim with dropped header pages; the other
 configs with dropped pages (`reg_tomb_faults`, `reg_tomb_ipdrop`,
 `reg_tomb_mut_seq`) check it too. The configs with `Probe5` check
 `ViewsCurrent` as well.
+
+Round 5's configs are in `gen.py`'s round-4 block. `reg_r6_retry_r8`
+(round 8's rule without `RetryMove`) and `reg_r6_retry_asis` check the
+draft's claims (`ViewsNoExcluded`, `ViewsCurrent`, not `ViewsSound`);
+`reg_r6_retry_sound` is `reg_r6_retry_r8` with `ViewsSound`, and
+`reg_r6_retry` (with `RetryMove`) checks every invariant. The `_idxsame`
+configs are `reg_r6_retry`, `reg_r6_mixed`, `reg_r6_hsb` and
+`reg_r6_reissue` with `IdxSame`. `reg_r6_orb_drop` has `MutOpenReadBack`,
+`reg_r6_hsb_mem` `MutRetrySameMem`, and `reg_r6_hsb_nopos` `MutHSBNoPos`
+(with `reg_r6_hsb_crash`, the same bounds without it). `reg_r6_hold_open`
+and `reg_r6_hold_open_r8` are `reg_tomb_hold_open`'s bounds with
+`PageDrop` and round 8's rule, with and without `RetryMove`.
 
 ### What is abstracted away
 
