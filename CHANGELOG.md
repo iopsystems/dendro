@@ -71,6 +71,13 @@ prerelease, but does not publish to crates.io.
   misreads one. The error now names the value it found. Files this release
   writes are unchanged. Bit 0 of the `reserved` field now means the region
   layout (above), and only bits 1 to 15 are refused.
+- A v6 commit no longer copies the writer's whole in-memory catalog (every
+  source's metadata and every live row) to check it before writing, nor a
+  second time when the previous commit's sync marker was still owed. Since
+  0.9.0-alpha.1 a commit through a transaction made at least two such
+  copies, so its cost grew with the metadata and live rows held rather
+  than with what it changed. One copy remains, made when a transaction
+  starts. Files written and errors returned are unchanged.
 
 ## [0.9.0-alpha.3] - 2026-12-16
 
@@ -749,6 +756,42 @@ prerelease, but does not publish to crates.io.
   `ArchiveMut::checkpoint_passive`, `ArchiveMut::ensure_heartbeat_columns`,
   `ArchiveMut::incremental_vacuum` and `archive::PAGE_SIZE`. Each is a
   SQLite operation or constant a version 6 archive does not have.
+
+## [0.8.5] - 2026-12-21
+
+### Fixed
+
+- A live version 2 replication subscriber was not told about rows that
+  retention (`evict_before`) removed after the connection opened and before
+  the publisher shipped them, when retention removed every segment of the
+  stream the publisher had not shipped. It received later rows with an
+  unreported gap, and a reconnect did not report it either, because the
+  copy's newest row had moved past the gap. The publisher now sends an
+  `Unavailable` for the gap on the next poll. Affects 0.8.0 through 0.8.4;
+  0.7.x has no `Unavailable` frame.
+
+## [0.8.4] - 2026-12-21
+
+### Fixed
+
+- Committed rows were lost after a refused `ArchiveMut::open` or `Writer::open`
+  while another process was writing the archive. In 0.8.0 through 0.8.3, the
+  open took SQLite's lock and then the writer lock; when the writer's process
+  had called `sniff` on the file (which drops that process's SQLite lock on
+  unix), the second process was admitted by SQLite, refused by the writer lock
+  as `Error::InUse`, and its connection's close then checkpointed and deleted
+  the writer's `-wal`. Rows the writer committed before that were gone if it
+  was killed afterwards. The GitHub-only prereleases v0.9.0-alpha.1 to alpha.3
+  have the same order. A write open now takes the writer lock before SQLite
+  opens the file, and a connection that ends in a refusal never checkpoints on
+  close, including when the file opened is not the one that was locked. The
+  writer lock is still one per file through symlinks. `sniff` still drops the
+  calling process's SQLite lock on a file it holds a writer on, so do not call
+  it in a process that holds a writer.
+
+### Changed
+
+- A refused write open may now leave an empty `-lock` file beside the file.
 
 ## [0.8.3] - 2026-11-24
 

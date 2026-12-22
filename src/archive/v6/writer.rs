@@ -1495,9 +1495,9 @@ impl LogWriter {
         Ok(())
     }
 
-    /// Write one commit (§3): check every operation against the catalog,
-    /// append the record, sync, and only then apply it. A refused
-    /// operation writes nothing. A sync marker owed after the last commit
+    /// Write one commit (§3): apply every operation to the catalog, append
+    /// the record and sync. A refused operation leaves the catalog as it
+    /// was and writes nothing; a failed append reverts the commit. A sync marker owed after the last commit
     /// is written before the record (§2.4). May then append an index
     /// (§4.3).
     pub(crate) fn commit<B: AsRef<[u8]>>(&mut self, ops: &[Op<B>]) -> Result<()> {
@@ -1527,15 +1527,22 @@ impl LogWriter {
             // Checked against the catalog before the owed marker, so a
             // refused operation writes nothing; the offsets the commit
             // records are taken after it.
-            self.catalog.clone().apply_commit(
-                self.end,
-                self.end + layout.body_start,
-                &decoded.ops,
-            )?;
+            let checked =
+                self.catalog
+                    .try_commit(self.end, self.end + layout.body_start, &decoded.ops)?;
+            self.catalog.revert(checked);
             self.write_owed_marker()?;
         }
-        let mut staged = self.catalog.clone();
-        staged.apply_commit(self.end, self.end + layout.body_start, &decoded.ops)?;
+        // What the commit changes the pins of, as they are before it
+        // (§10.3): all `on_commit` reads of the catalog before the commit.
+        let pins_before = self
+            .space
+            .as_ref()
+            .map(|_| space::PinsBefore::of(&decoded.ops, &self.catalog));
+        // Applied in place; refused, it leaves the catalog as it was.
+        let applied =
+            self.catalog
+                .try_commit(self.end, self.end + layout.body_start, &decoded.ops)?;
         let record = encode(
             Kind::Commit as u8,
             self.next_number,
@@ -1544,9 +1551,12 @@ impl LogWriter {
             &body,
         );
         let at = self.end;
-        self.append(&record)?;
-        let before = std::mem::replace(&mut self.catalog, staged);
-        if let Some(sp) = &mut self.space {
+        if let Err(e) = self.append(&record) {
+            self.catalog.revert(applied);
+            return Err(e);
+        }
+        drop(applied);
+        if let (Some(sp), Some(pins_before)) = (&mut self.space, pins_before) {
             sp.on_commit(
                 Added {
                     offset: at,
@@ -1554,12 +1564,10 @@ impl LogWriter {
                     kind: Kind::Commit as u8,
                     keep: space::holds_document(&decoded.ops),
                 },
-                &decoded.ops,
-                &before,
+                pins_before,
                 &self.catalog,
             );
         }
-        drop(before);
         // §10.3: the commit is durable, so the records it killed may go.
         self.punch(false);
         self.marker_due = !decoded.ops.is_empty();

@@ -367,6 +367,61 @@ fn a_failed_append_is_not_in_the_log_and_the_next_one_is() {
     }
 }
 
+// A commit refused while a sync marker is owed (§2.4) is checked before the
+// marker: it writes nothing, not the marker either, and leaves the catalog
+// as it was. The commit after it writes the marker and applies. A commit
+// whose append fails after the marker is reverted.
+#[test]
+fn a_commit_refused_while_a_marker_is_owed_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive_path(&dir);
+    let faults = Faults::none();
+    let mut w = LogWriter::create(&path, faults.clone()).unwrap();
+    w.mark_synced_commits();
+    w.commit(&[
+        add_source(1),
+        Op::DefineStream {
+            source_id: 1,
+            stream_id: 1,
+            name: "cpu".into(),
+        },
+        rows(1, 1, &[1]),
+    ])
+    .unwrap();
+    // Call 1 is the commit's write, 2 its sync, 3 the marker's write.
+    faults.set(Some(Fault::Fail {
+        at: faults.count() + 3,
+    }));
+    w.commit(&[rows(1, 1, &[2])]).unwrap();
+    faults.set(None);
+    let end = w.end();
+    let held = w.catalog().clone();
+    let err = w
+        .commit(&[
+            rows(1, 1, &[3]),
+            Op::SetComplete {
+                source_id: 9,
+                complete: true,
+            },
+        ])
+        .unwrap_err();
+    assert!(err.to_string().contains("source 9 does not exist"), "{err}");
+    assert_eq!(w.end(), end, "the refused commit wrote its marker");
+    assert_eq!(w.catalog(), &held);
+    // The marker's write, then the commit's write fails.
+    faults.set(Some(Fault::Fail {
+        at: faults.count() + 3,
+    }));
+    assert!(w.commit(&[rows(1, 1, &[3])]).is_err());
+    faults.set(None);
+    assert_eq!(w.catalog(), &held);
+    w.commit(&[rows(1, 1, &[3])]).unwrap();
+    assert_eq!(live_ts(w.catalog()), vec![1, 2, 3]);
+    let after = w.catalog().clone();
+    drop(w);
+    assert_eq!(log::open_path(&path).unwrap().catalog, after);
+}
+
 /// An abstract step of the property test, interpreted against the writer's
 /// catalog so every commit it builds is valid.
 #[derive(Debug, Clone)]
