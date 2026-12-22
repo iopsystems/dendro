@@ -18,11 +18,11 @@ use crate::error::{Error, Result};
 
 /// §R9's `verify`: §12.5's checks on the base region's log as far as the
 /// view reaches, every blob a read can return with §R8.3's header check,
-/// and the `Regions` section against the header vector. At `Depth::Full`,
-/// also every other head region's log to its end, every cold region's
-/// `Blobs` records, the `prev_seq` chain, and each header's position and
-/// `file_uuid`. Bytes after a region's end are an earlier use's and are
-/// not checked.
+/// the `Regions` section against the header vector, and every header and
+/// tombstone ([`headers`]). At `Depth::Full`, also every other head
+/// region's log to its end, every cold region's `Blobs` records and the
+/// `prev_seq` chain. Bytes after a region's end are an earlier use's and
+/// are not checked.
 pub(super) fn verify_view(
     db: &Archive,
     io: &Io,
@@ -36,15 +36,18 @@ pub(super) fn verify_view(
     let mut counts = Counts::default();
     // Quick: the log from the base's newest `Index` to the view's end
     // checks and builds the catalog the handle holds.
-    let opened =
-        match region::open::open_capped(io, what, &view.header, &mut counts, Some(view.end)) {
-            Ok(o) => Some(o),
-            Err(e @ (Error::Corrupt { .. } | Error::UnsupportedFeature { .. })) => {
-                problems.push(Problem::Corrupt(e.to_string()));
-                None
-            }
-            Err(e) => return Err(e),
-        };
+    let cap = region::open::Cap {
+        at: view.end,
+        region: r.base,
+    };
+    let opened = match region::open::open_capped(io, what, &view.header, &mut counts, Some(&cap)) {
+        Ok(o) => Some(o),
+        Err(e @ (Error::Corrupt { .. } | Error::UnsupportedFeature { .. })) => {
+            problems.push(Problem::Corrupt(e.to_string()));
+            None
+        }
+        Err(e) => return Err(e),
+    };
     let catalog = &view.catalog;
     if let Some(o) = &opened {
         let space = &o.regions.as_ref().expect("a region open").space;
@@ -92,10 +95,16 @@ pub(super) fn verify_view(
     if let Some(o) = &opened {
         regions_section(&m, o.newest_index, o.end, &vector, &r.base, &mut problems);
     }
+    headers(
+        raw,
+        r.space.region_bytes,
+        &view.header.file_uuid,
+        &vector,
+        &mut problems,
+    )?;
     if depth == Depth::Full {
         full(
             &m,
-            raw,
             what,
             &view.header.file_uuid,
             r,
@@ -183,11 +192,77 @@ fn regions_section<R: ReadAt + ?Sized>(
     }
 }
 
+/// §R9's checks of every header and tombstone, at every depth: each
+/// `Region` record that checks names its own position and this file, has a
+/// `role` of at most 2, and a `head_seq` equal to its own `seq` for a head
+/// header and below it for a cold header or a tombstone; and no `seq` is
+/// held by two headers or tombstones with one nonce.
+fn headers<R: ReadAt + ?Sized>(
+    raw: &R,
+    region_bytes: u64,
+    file_uuid: &[u8; 16],
+    vector: &Vector,
+    problems: &mut Vec<Problem>,
+) -> Result<()> {
+    for p in 0..vector.slots.len() as u32 {
+        let start = region::region_start(p, region_bytes);
+        let Ok(Some(f)) = read_framed(raw, start, start + HEADER_BLOCK) else {
+            continue;
+        };
+        if f.head.kind != Kind::Region as u8 {
+            continue;
+        }
+        let h = match RegionHeader::decode_meta(&f.meta) {
+            Ok(h) => h,
+            Err(region::MetaError::Role(code, ..)) => {
+                problems.push(Problem::Corrupt(format!(
+                    "the region header at position {p} has role {code}"
+                )));
+                continue;
+            }
+            Err(region::MetaError::Malformed(m)) => {
+                problems.push(Problem::Corrupt(format!(
+                    "the region header at position {p} does not decode: {}",
+                    m.0
+                )));
+                continue;
+            }
+        };
+        if h.position != p || &h.file_uuid != file_uuid {
+            problems.push(Problem::Corrupt(format!(
+                "the region header at position {p} names position {} of another or the same \
+                 file",
+                h.position
+            )));
+            continue;
+        }
+        let ok = match h.role {
+            Role::Head => h.head_seq == h.seq,
+            Role::Cold | Role::Tombstone => h.head_seq < h.seq,
+        };
+        if !ok {
+            problems.push(Problem::Corrupt(format!(
+                "the {:?} header at position {p}, seq {}, has head_seq {}",
+                h.role, h.seq, h.head_seq
+            )));
+        }
+    }
+    let mut seen = std::collections::BTreeMap::new();
+    for h in vector.headers() {
+        if let Some(q) = seen.insert((h.seq, h.nonce), h.position) {
+            problems.push(Problem::Corrupt(format!(
+                "the headers at positions {q} and {} hold seq {} with one nonce",
+                h.position, h.seq
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// `Depth::Full`'s checks of every region (§R9).
 #[allow(clippy::too_many_arguments)]
 fn full<R: ReadAt + ?Sized>(
     m: &Mapped<'_, R>,
-    raw: &R,
     what: &str,
     file_uuid: &[u8; 16],
     r: &Regions,
@@ -197,28 +272,6 @@ fn full<R: ReadAt + ?Sized>(
     problems: &mut Vec<Problem>,
 ) -> Result<()> {
     let region_bytes = r.space.region_bytes;
-    // Each header's position and `file_uuid`: a `Region` record that
-    // checks at a free position names another position or file.
-    for (p, slot) in vector.slots.iter().enumerate() {
-        if slot.is_some() {
-            continue;
-        }
-        let p = p as u32;
-        let start = region::region_start(p, region_bytes);
-        if let Ok(Some(f)) = read_framed(raw, start, start + HEADER_BLOCK) {
-            if f.head.kind == Kind::Region as u8 {
-                if let Ok(h) = RegionHeader::decode_meta(&f.meta) {
-                    if h.position != p || &h.file_uuid != file_uuid {
-                        problems.push(Problem::Corrupt(format!(
-                            "the region header at position {p} names position {} of another \
-                             or the same file",
-                            h.position
-                        )));
-                    }
-                }
-            }
-        }
-    }
     // The `prev_seq` chain from the newest head region: each names an
     // earlier head region, or one freed since.
     let mut at = vector.newest_head().copied();
@@ -283,6 +336,7 @@ fn full<R: ReadAt + ?Sized>(
                 }
             }
             Role::Cold => cold(m, h, region_bytes, problems),
+            Role::Tombstone => {}
         }
     }
     Ok(())

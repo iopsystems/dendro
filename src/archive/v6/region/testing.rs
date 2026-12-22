@@ -52,12 +52,21 @@ pub(crate) struct RegionWriter {
     pub(crate) number: u64,
     /// The file offset of the head region's newest `Index`.
     index_at: u64,
-    /// The highest `seq` issued.
+    /// The highest `seq` issued, tombstones included.
     high_seq: u64,
+    /// The highest `seq` of a head header written: every header and
+    /// tombstone carries it as `head_seq` (§R2.2, §R2.7).
+    high_head_seq: u64,
+    /// Positions a failed header attempt left (§R6.3, "Held positions"):
+    /// not free, and not in use, until [`free`](Self::free) frees them.
+    pub(crate) held: BTreeSet<u32>,
     nonce_state: u64,
     /// A region change begun and not finished: the new header's position
     /// and `seq`.
-    changing: Option<(u32, u64)>,
+    changing: Option<(u32, Prev)>,
+    /// The end and number of the last commit with operations written, for
+    /// a change that leaves its marker outside the log (§R2.5).
+    last_commit: Option<(u64, u64)>,
     /// A `Regions` section the next `Index` writes in place of the true
     /// one, for tests of `verify`.
     pub(crate) regions_override: Option<RegionsSection>,
@@ -96,8 +105,11 @@ impl RegionWriter {
             number: 1,
             index_at: 0,
             high_seq: 0,
+            high_head_seq: 0,
+            held: BTreeSet::new(),
             nonce_state: u64::from_le_bytes(file_uuid[..8].try_into().expect("8 bytes")) | 1,
             changing: None,
+            last_commit: None,
             failed_at: None,
             regions_override: None,
         };
@@ -155,22 +167,33 @@ impl RegionWriter {
         self.bytes[at as usize..end].copy_from_slice(data);
     }
 
-    /// Write a region header at `p` with a new `seq` and nonce, and track
-    /// it as in use. Returns its `seq`.
-    fn write_header(&mut self, p: u32, role: Role, prev: Option<Prev>) -> u64 {
+    /// Write a header or tombstone block at `p` with the next `seq`, a
+    /// fresh nonce and the writer's `head_seq`. Returns the header.
+    fn write_block(&mut self, p: u32, role: Role, prev: Option<Prev>) -> RegionHeader {
         self.grow_to(p);
         self.high_seq += 1;
+        if role == Role::Head {
+            self.high_head_seq = self.high_seq;
+        }
         let h = RegionHeader {
             seq: self.high_seq,
             nonce: self.next_nonce(),
             position: p,
             file_uuid: self.header.file_uuid,
             role,
+            head_seq: self.high_head_seq,
             prev,
         };
         let block = h.encode_block();
         let start = self.region_start(p);
         self.put(start, &block);
+        h
+    }
+
+    /// Write a region header at `p` with a new `seq` and nonce, and track
+    /// it as in use. Returns its `seq`.
+    fn write_header(&mut self, p: u32, role: Role, prev: Option<Prev>) -> u64 {
+        let h = self.write_block(p, role, prev);
         self.regions.insert(
             p,
             InUse {
@@ -276,6 +299,9 @@ impl RegionWriter {
         }
         let at = self.at;
         let rec = self.record(Kind::Commit, &meta, &body);
+        if !ops.is_empty() {
+            self.last_commit = Some((self.at, self.number - 1));
+        }
         let a = self.head_addr(rec);
         let body_start = a + crate::archive::v6::record::Layout::of(
             crate::archive::v6::codec::len32(meta.len()),
@@ -304,11 +330,26 @@ impl RegionWriter {
         at
     }
 
-    /// Forget the region at `p` as freed, leaving its bytes: a punch that
-    /// failed (§R7.3).
+    /// Free the region at `p` with a tombstone over its header block,
+    /// leaving the rest: a punch that failed (§R7.3). A held position is
+    /// freed the same way.
     pub(crate) fn free_unpunched(&mut self, p: u32) {
         assert_ne!(p, self.head, "the head region is never freed");
-        self.regions.remove(&p).expect("a region in use");
+        if !self.held.remove(&p) {
+            let r = self.regions.remove(&p).expect("a region in use");
+            let live: BTreeSet<u64> = self.catalog.live_records();
+            assert!(
+                live.iter().all(|&a| super::seq_of(a) != r.seq),
+                "a freed region holds no live record"
+            );
+        }
+        self.write_block(p, Role::Tombstone, None);
+    }
+
+    /// The header block of region `p`, as the image holds it.
+    pub(crate) fn header_block(&self, p: u32) -> Vec<u8> {
+        let start = self.region_start(p) as usize;
+        self.bytes[start..start + HEADER_BLOCK as usize].to_vec()
     }
 
     /// Open a cold region (§R6.3, last paragraph) and write one `Blobs`
@@ -359,42 +400,78 @@ impl RegionWriter {
         at
     }
 
-    /// The position a region change takes: the lowest free one, or the
-    /// growth position (§R6.3 step 1).
+    /// The position a region change takes (§R6.3 step 1, §R6.4 step 1):
+    /// the lowest position the writer neither uses nor holds whose header
+    /// block is a tombstone or does not check, or else the growth position.
     pub(crate) fn next_position(&self) -> u32 {
+        let in_file = super::positions(self.bytes.len() as u64, self.region_bytes);
         (0..)
-            .find(|p| !self.regions.contains_key(p))
+            .find(|&p| {
+                !self.regions.contains_key(&p)
+                    && !self.held.contains(&p)
+                    && (p >= in_file
+                        || super::classify(&self.header_block(p), p, &self.header.file_uuid)
+                            .is_ok_and(|s| s.header().is_none_or(|h| !h.in_use())))
+            })
             .expect("a position")
     }
 
     /// §R6.3 step 2: write the new head region's header, naming the head
     /// region as its base, with its log ending where the writer is now.
-    /// Returns the new region's position.
+    /// Returns the new region's position. Called again before
+    /// [`finish_change`](Self::finish_change), it is the retry after a
+    /// failed header write or sync: the attempt's position is held, and
+    /// the retry's header goes to another, with the next `seq` (§R6.3).
     pub(crate) fn begin_change(&mut self, abandoned: bool) -> u32 {
-        let p = match self.changing {
-            Some((p, _)) => p,
-            None => self.next_position(),
+        let prev = match self.changing.take() {
+            Some((held, prev)) => {
+                self.regions.remove(&held);
+                self.held.insert(held);
+                prev
+            }
+            None => Prev {
+                seq: self.head_seq(),
+                end: self.failed_at.unwrap_or(self.at),
+                abandoned: abandoned || self.failed_at.is_some(),
+                first_number: self.number,
+            },
         };
+        self.begin_change_with(prev)
+    }
+
+    fn begin_change_with(&mut self, prev: Prev) -> u32 {
+        let p = self.next_position();
+        self.write_header(p, Role::Head, Some(prev));
+        self.changing = Some((p, prev));
+        p
+    }
+
+    /// §R6.3 step 2 after a commit whose marker the writer does not write
+    /// at a region change (§R2.5): `prev_end` at the commit's end, and the
+    /// number after it issued again to the new `Index`, a marker written
+    /// after the commit lying outside the log.
+    pub(crate) fn begin_change_after_commit(&mut self) -> u32 {
+        assert!(self.changing.is_none());
+        let (end, number) = self.last_commit.expect("a commit");
         let prev = Prev {
             seq: self.head_seq(),
-            end: self.failed_at.unwrap_or(self.at),
-            abandoned: abandoned || self.failed_at.is_some(),
-            first_number: self.number,
+            end,
+            abandoned: false,
+            first_number: number + 1,
         };
-        let seq = self.write_header(p, Role::Head, Some(prev));
-        self.changing = Some((p, seq));
-        p
+        self.begin_change_with(prev)
     }
 
     /// §R6.3 step 3: write the new head region's `Index`. The old head
     /// region is then left, its log ending at the `prev_end` the new
     /// header names.
     pub(crate) fn finish_change(&mut self) {
-        let (p, _) = self.changing.take().expect("a change in progress");
+        let (p, prev) = self.changing.take().expect("a change in progress");
         let old = self.head;
-        let end = self.failed_at.take().unwrap_or(self.at);
+        self.failed_at = None;
+        self.number = prev.first_number;
         if let Some(r) = self.regions.get_mut(&old) {
-            r.end = end;
+            r.end = prev.end;
         }
         self.head = p;
         self.at = self.region_start(p) + HEADER_BLOCK;
@@ -413,18 +490,13 @@ impl RegionWriter {
         self.record(Kind::Closed, &encode_closed(finished), &[]);
     }
 
-    /// Free the region at `p` and punch it (§R7.2, §R7.3): zeros over the
-    /// whole region, header included. The catalog must name nothing in it.
+    /// Free the region at `p` (§R7.2, §R7.3): a tombstone over its header
+    /// block, then a punch of the rest, zeros. The catalog must name
+    /// nothing in it.
     pub(crate) fn free(&mut self, p: u32) {
-        assert_ne!(p, self.head, "the head region is never freed");
-        let r = self.regions.remove(&p).expect("a region in use");
-        let live: BTreeSet<u64> = self.catalog.live_records();
-        assert!(
-            live.iter().all(|&a| super::seq_of(a) != r.seq),
-            "a freed region holds no live record"
-        );
-        let start = self.region_start(p) as usize;
-        let end = start + self.region_bytes as usize;
+        self.free_unpunched(p);
+        let start = (self.region_start(p) + HEADER_BLOCK) as usize;
+        let end = (self.region_start(p) + self.region_bytes) as usize;
         self.bytes[start..end].fill(0);
     }
 }
@@ -567,8 +639,8 @@ impl RegionFixture {
             .commit_failed(&[Self::wal_op(source_id, stream_id, ts, row)])
     }
 
-    /// Free the region at `position` and leave its bytes: a punch that
-    /// failed (§R7.3).
+    /// Free the region at `position` with a tombstone over its header
+    /// block, and leave the rest: a punch that failed (§R7.3).
     pub fn free_unpunched(&mut self, position: u32) {
         self.w.free_unpunched(position)
     }
@@ -593,10 +665,62 @@ impl RegionFixture {
 
     /// §R6.3 step 2: write the next head region's header, synced in a
     /// real writer, and stop. Returns its position. Called again before
-    /// [`finish_change`](Self::finish_change), it writes a retry's header
-    /// at the same position with the next `seq` and a fresh nonce.
+    /// [`finish_change`](Self::finish_change), it is the retry after a
+    /// failed header write or sync: the first attempt's position is held
+    /// (§R6.3, "Held positions"), and the retry's header goes to another
+    /// position, with the next `seq` and a fresh nonce.
     pub fn begin_change(&mut self, abandoned: bool) -> u32 {
         self.w.begin_change(abandoned)
+    }
+
+    /// §R6.3 step 2 with `prev_end` at the end of the last commit with
+    /// operations, a marker written after it lying outside the log
+    /// (§R2.5). Returns the new region's position.
+    pub fn begin_change_after_commit(&mut self) -> u32 {
+        self.w.begin_change_after_commit()
+    }
+
+    /// Draw later nonces from `seed`: a writer that issues a `seq` again
+    /// issues it with another nonce (§R8.3).
+    pub fn reseed(&mut self, seed: u64) {
+        self.w.nonce_state = seed | 1;
+    }
+
+    /// Make the records written from now on name the `Index` at
+    /// `file_offset` as their region's newest (§R2.3): a stale or damaged
+    /// `index_offset`.
+    pub fn name_index(&mut self, file_offset: u64) {
+        self.w.index_at = file_offset;
+    }
+
+    /// The positions a failed header attempt left and the writer holds.
+    pub fn held_positions(&self) -> Vec<u32> {
+        self.w.held.iter().copied().collect()
+    }
+
+    /// The header block of region `position`, as the image holds it.
+    pub fn header_block(&self, position: u32) -> Vec<u8> {
+        self.w.header_block(position)
+    }
+
+    /// Put `block` back as the header block of region `position`: a
+    /// dropped page evicted, so a read returns an earlier value (§R2.7).
+    pub fn set_header_block(&mut self, position: u32, block: &[u8]) {
+        assert_eq!(block.len() as u64, HEADER_BLOCK);
+        let start = self.w.region_start(position);
+        self.w.put(start, block);
+    }
+
+    /// Tear the header block of region `position`: its second half is
+    /// garbage, so it no longer checks (a power loss during its write).
+    pub fn tear_header(&mut self, position: u32) {
+        let start = self.w.region_start(position) as usize;
+        for (i, b) in self.w.bytes[start + 40..start + HEADER_BLOCK as usize]
+            .iter_mut()
+            .enumerate()
+        {
+            *b ^= 0x5a ^ (i as u8);
+        }
     }
 
     /// [`begin_change`](Self::begin_change) with `prev_end` at the file
@@ -624,7 +748,9 @@ impl RegionFixture {
         self.w.close(true)
     }
 
-    /// Free and punch the region at `position` (§R7.2, §R7.3).
+    /// Free the region at `position` (§R7.2, §R7.3): a tombstone over its
+    /// header block, then a punch of the rest. A held position is freed
+    /// the same way.
     ///
     /// # Panics
     ///

@@ -1771,9 +1771,32 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
                 )))
             }
         };
+        // Every record of a head region names the newest `Index` in the
+        // region by its file offset, an `Index` itself included (§R2.3).
+        let file_of = |a: u64| r.space().and_then(|sp| sp.to_file(a)).map(|(_, o)| o);
+        let names = |i: &Info, index: u64| -> std::result::Result<(), Attempt> {
+            if file_of(index) == Some(i.index_offset) {
+                return Ok(());
+            }
+            Err(Attempt::Failed(corrupt(
+                what,
+                format!(
+                    "record {} at log address {:#x} names the index at file offset {}, not the \
+                     newest index of its region, at log address {index:#x}",
+                    i.number, i.offset, i.index_offset
+                ),
+            )))
+        };
+        names(&first, first.offset)?;
         let mut chain = vec![first];
         let mut newest = 0;
         while let Some(next) = s.step(*chain.last().expect("holds the index"))? {
+            let index = if next.kind == Kind::Index as u8 {
+                next.offset
+            } else {
+                chain[newest].offset
+            };
+            names(&next, index)?;
             if next.kind == Kind::Index as u8 {
                 match s.anchor(next.offset)? {
                     Anchor::Index(_) => newest = chain.len(),
@@ -1855,14 +1878,17 @@ pub(crate) fn region_records<R: ReadAt + ?Sized>(
 }
 
 /// Whether any 8-aligned record from `from` up to `limit` checks under its
-/// region (FORMAT-v6-regions §R5 step 3): the search of a head region
-/// whose first `Index` does not check. `r` reads at log addresses.
+/// region with a `number` in `numbers` (FORMAT-v6-regions §R5 step 3): the
+/// search of a head region whose first `Index` does not check. `r` reads
+/// at log addresses.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn region_holds_a_record<R: ReadAt + ?Sized>(
     r: &R,
     what: &str,
     file_uuid: FileId,
     from: u64,
     limit: u64,
+    numbers: std::ops::RangeInclusive<u64>,
     file_len: u64,
     counts: &mut Counts,
 ) -> Result<bool> {
@@ -1879,8 +1905,8 @@ pub(crate) fn region_holds_a_record<R: ReadAt + ?Sized>(
                 continue;
             }
             match s.framed(at + i as u64) {
-                Ok(Some(_)) => return Ok(true),
-                Ok(None) => {}
+                Ok(Some(f)) if numbers.contains(&f.head.number) => return Ok(true),
+                Ok(_) => {}
                 Err(a) => return Err(attempt_error(what, a)),
             }
         }

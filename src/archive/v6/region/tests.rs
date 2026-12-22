@@ -68,6 +68,7 @@ fn a_header_round_trips() {
         position: 3,
         file_uuid: [1; 16],
         role: Role::Head,
+        head_seq: 7,
         prev: Some(Prev {
             seq: 6,
             end: 12345,
@@ -84,6 +85,16 @@ fn a_header_round_trips() {
     assert_eq!(
         RegionHeader::decode_meta(&cold.encode_meta()).unwrap(),
         cold
+    );
+    let tomb = RegionHeader {
+        role: Role::Tombstone,
+        prev: None,
+        seq: 9,
+        ..h
+    };
+    assert_eq!(
+        RegionHeader::decode_meta(&tomb.encode_meta()).unwrap(),
+        tomb
     );
 }
 
@@ -420,11 +431,14 @@ fn an_index_naming_a_seq_at_another_position_is_corrupt() {
         .unwrap();
     // A vector where seq 1 sits at position 2, not 0.
     let mut fake = real.clone();
-    fake.slots.resize(3, None);
-    fake.slots[2] = fake.slots[0].map(|h| RegionHeader { position: 2, ..h });
-    fake.slots[0] = None;
+    fake.slots.resize(3, Slot::Other(0));
+    fake.slots[2] = Slot::Header(RegionHeader {
+        position: 2,
+        ..*fake.slots[0].header().unwrap()
+    });
+    fake.slots[0] = Slot::Other(0);
     let fake = Space::new(S, w.header.file_uuid, &fake);
-    let head = real.slots[1].unwrap();
+    let head = *real.slots[1].header().unwrap();
     let meta = encode_index_in(
         &w.catalog,
         w.catalog.live_records(),
@@ -464,7 +478,7 @@ fn an_index_numbered_other_than_first_number_is_corrupt() {
     let v = Vector::read(&w.bytes, S, &w.header.file_uuid)
         .unwrap()
         .unwrap();
-    let mut h = v.slots[1].unwrap();
+    let mut h = *v.slots[1].header().unwrap();
     let mut prev = h.prev.unwrap();
     prev.first_number += 1;
     h.prev = Some(prev);
@@ -555,7 +569,7 @@ fn verify_finds_a_regions_section_that_contradicts_the_headers() {
     let v = Vector::read(&f.w.bytes, S, &f.w.header.file_uuid)
         .unwrap()
         .unwrap();
-    let head = v.slots[1].unwrap();
+    let head = *v.slots[1].header().unwrap();
     f.w.regions_override = Some(RegionsSection {
         regions: vec![
             RegionEntry {

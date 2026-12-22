@@ -277,32 +277,124 @@ fn a_change_after_a_failed_commit_excludes_it() {
     assert!(full_problems(&db).is_empty(), "{:?}", full_problems(&db));
 }
 
-/// A retried change's header torn after the first attempt's `Index` sync
-/// failed: the next writer reuses the `seq` with a new nonce, and the old
-/// `Index` does not check under the new header. Here the retry's header
-/// is whole and its `Index` not yet written, over the first attempt's
-/// `Index`: the open must not take that `Index`.
+/// A header's own sync fails, and the change is retried at another
+/// position, holding the first (§R6.3). Whichever of the two headers has
+/// the higher `seq` that checks is a change in progress, and both name the
+/// same `prev_*`, so the base is read to `prev_end` either way: a held
+/// position reads as a change in progress. If neither header reached the
+/// disk, the base is the newest head and is read to its end.
 #[test]
-fn a_first_attempts_index_does_not_check_under_the_retry() {
-    let f = with_rows(2);
-    let mut first = f.clone();
-    let p = first.begin_change(false);
-    first.finish_change();
-    let mut retry = f.clone();
-    retry.begin_change(false);
-    // The retry at the same position: the next seq and a fresh nonce.
-    assert_eq!(retry.begin_change(false), p);
-    let index_at = (retry.region_start(p) + 4096) as usize;
-    let first_index = first.bytes()[index_at..index_at + 4096].to_vec();
-    retry.bytes_mut()[index_at..index_at + 4096].copy_from_slice(&first_index);
-    assert_eq!(rows(&open(&retry)), vec![1, 2]);
-    // The first attempt's own file reads its `Index`.
-    assert_eq!(rows(&open(&first)), vec![1, 2]);
+fn a_retried_header_at_another_position_reads_as_the_same_change() {
+    let mut f = with_rows(2);
+    f.wal_row_failed(SOURCE, STREAM, 3, &row(3));
+    let first = f.begin_change(true);
+    let before_retry = f.clone();
+    let retry = f.begin_change(true);
+    assert_ne!(first, retry);
+    assert_eq!(f.held_positions(), vec![first]);
+    // The retry's header whole, its `Index` not yet written.
+    assert_eq!(rows(&open(&f)), vec![1, 2]);
+    // The retry's header torn by a power loss; the first header durable.
+    let mut torn = f.clone();
+    torn.tear_header(retry);
+    assert_eq!(rows(&open(&torn)), vec![1, 2]);
+    // Neither header on disk: the base is the newest head, and its log
+    // runs to its end, the failed commit included (§R8.2).
+    let mut neither = torn.clone();
+    neither.set_header_block(first, &[0; 4096]);
+    assert_eq!(rows(&open(&neither)), vec![1, 2, 3]);
+    // The first attempt's header alone, as before the retry: the same.
+    assert_eq!(rows(&open(&before_retry)), vec![1, 2]);
 }
 
-/// Freeing: the punch in progress, the region partly punched with its
-/// header zeros or still the old one. The durable catalog does not name
-/// it, so it is not read either way.
+/// A change retried at another position completes, and the writer is
+/// killed before the held position's tombstone: a header naming the base
+/// at the held position, its `seq` below the newest head's. The open takes
+/// the newest head, and the held position is free to a reader.
+#[test]
+fn a_held_position_left_by_a_completed_change_is_free() {
+    let mut f = with_rows(2);
+    let first = f.begin_change(false);
+    f.begin_change(false);
+    f.finish_change();
+    f.wal_row(SOURCE, STREAM, 3, &row(3));
+    let db = open(&f);
+    assert_eq!(rows(&db), vec![1, 2, 3]);
+    assert!(full_problems(&db).is_empty(), "{:?}", full_problems(&db));
+    // The writer frees it as any region: a tombstone, then a punch.
+    f.free(first);
+    let db = open(&f);
+    assert_eq!(rows(&db), vec![1, 2, 3]);
+    assert!(full_problems(&db).is_empty(), "{:?}", full_problems(&db));
+}
+
+/// A region change after a commit, its marker written or not: the new
+/// header's `prev_end` is the commit's end, so the commit is synced by
+/// §R2.5's second test (the synced view's unit tests check that), and a
+/// marker after it lies outside the log.
+#[test]
+fn a_change_after_a_commit_leaves_its_marker_outside_the_log() {
+    for marker in [false, true] {
+        let mut f = with_rows(2);
+        if marker {
+            f.wal_row(SOURCE, STREAM, 3, &row(3));
+        } else {
+            f.wal_row_unsynced(SOURCE, STREAM, 3, &row(3));
+        }
+        f.begin_change_after_commit();
+        f.finish_change();
+        f.wal_row(SOURCE, STREAM, 4, &row(4));
+        let db = open(&f);
+        assert_eq!(rows(&db), vec![1, 2, 3, 4], "marker {marker}");
+        assert!(
+            full_problems(&db).is_empty(),
+            "marker {marker}: {:?}",
+            full_problems(&db)
+        );
+    }
+}
+
+/// Freeing: the tombstone written and its sync not returned. The first
+/// block holds the tombstone, the old header, or a torn mix that does not
+/// check, and the rest is not yet punched, since the punch waits for the
+/// tombstone's sync. The durable catalog does not name the region, so its
+/// items are not read in any of the three.
+#[test]
+fn a_tombstone_not_yet_synced_leaves_the_region_unread() {
+    let mut f = with_rows(0);
+    for ts in 1..=5 {
+        f.wal_row(SOURCE, STREAM, ts, &row(ts));
+    }
+    f.retire_rows(SOURCE, STREAM, 5);
+    f.change_region();
+    f.wal_row(SOURCE, STREAM, 6, &row(6));
+    f.change_region();
+    f.wal_row(SOURCE, STREAM, 7, &row(7));
+    let old = f.header_block(0);
+    f.free_unpunched(0);
+    let tombstone = f.clone();
+    let mut old_header = f.clone();
+    old_header.set_header_block(0, &old);
+    let mut torn = f.clone();
+    torn.tear_header(0);
+    for (name, g) in [
+        ("tombstone", tombstone),
+        ("old header", old_header),
+        ("torn", torn),
+    ] {
+        let db = open(&g);
+        assert_eq!(rows(&db), vec![6, 7], "{name}");
+        assert!(
+            quick_problems(&db).is_empty(),
+            "{name}: {:?}",
+            quick_problems(&db)
+        );
+    }
+}
+
+/// Freeing: the tombstone synced and the punch in progress. The region is
+/// free; its old records, where not punched, fail the seeded check under
+/// any later header.
 #[test]
 fn a_region_partly_punched_is_not_read() {
     let mut f = with_rows(0);
@@ -316,14 +408,47 @@ fn a_region_partly_punched_is_not_read() {
     f.wal_row(SOURCE, STREAM, 7, &row(7));
     f.free_unpunched(0);
     let start = f.region_start(0);
-    // The header still the old one, the records behind it punched.
-    let mut header_kept = f.clone();
-    zero(&mut header_kept, start + 4096, S - 4096);
-    assert_eq!(rows(&open(&header_kept)), vec![6, 7]);
-    // The header punched, the records not yet.
-    let mut header_gone = f.clone();
-    zero(&mut header_gone, start, 4096);
-    assert_eq!(rows(&open(&header_gone)), vec![6, 7]);
+    let mut half = f.clone();
+    zero(&mut half, start + 4096, S / 2);
+    let db = open(&half);
+    assert_eq!(rows(&db), vec![6, 7]);
+    assert!(full_problems(&db).is_empty(), "{:?}", full_problems(&db));
+    // Reused over the unpunched rest: the old records do not check under
+    // the new header.
+    assert_eq!(f.change_region(), 0);
+    f.wal_row(SOURCE, STREAM, 8, &row(8));
+    let db = open(&f);
+    assert_eq!(rows(&db), vec![6, 7, 8]);
+    assert!(full_problems(&db).is_empty(), "{:?}", full_problems(&db));
+}
+
+/// A sync fails and drops the commit's pages after a plain view took the
+/// commit: once evicted, its bytes read as what was there before. The
+/// open's log ends before the commit, a blob read of it in the view is
+/// `Evicted` (§R8.3), and a refresh opens again (§R8.2 step 5).
+#[test]
+fn a_dropped_commit_a_view_took_is_evicted_and_refreshed_away() {
+    let mut f = with_rows(2);
+    let (_dir, path) = on_disk(&f);
+    let db = Archive::open(&path).unwrap();
+    let before = f.clone();
+    f.segment(SOURCE, STREAM, 1, 10, -10, 0, b"segment bytes");
+    rewrite(&path, &f);
+    assert_eq!(
+        db.read_segment_bytes(i64::from(SOURCE), "s", 1).unwrap(),
+        Some(b"segment bytes".to_vec())
+    );
+    // The commit's pages dropped and evicted: zeros, as before it.
+    let got = db.read_snapshot(|db| {
+        rewrite(&path, &before);
+        db.read_segment_bytes(i64::from(SOURCE), "s", 1)
+    });
+    assert!(matches!(got, Err(Error::Evicted { .. })), "{got:?}");
+    assert_eq!(
+        db.read_segment_bytes(i64::from(SOURCE), "s", 1).unwrap(),
+        None
+    );
+    assert_eq!(rows(&db), vec![1, 2]);
 }
 
 /// Cleaning: `Blobs` written and synced, `MoveBlobs` not durable. A cold

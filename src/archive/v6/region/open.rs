@@ -2,9 +2,47 @@
 
 use std::sync::Arc;
 
-use super::{addr, seq_of, Mapped, RegionHeader, Role, Space, Vector, HEADER_BLOCK};
+use super::{addr, seq_of, Mapped, RegionHeader, Role, Slot, Space, Vector, HEADER_BLOCK};
 use crate::archive::v6::io::ReadAt;
-use crate::archive::v6::log::{region_holds_a_record, region_log, Counts, Opened, RESTARTS};
+use crate::archive::v6::log::{region_holds_a_record, region_log, Counts, Opened};
+
+/// How many times an open restarts before it reports `Evicted` (§R5 step
+/// 6): eight, where a linear file's open has three, since a writer changes
+/// the header vector in bursts.
+pub(crate) const RESTARTS: usize = 8;
+
+/// A view's bound (§R8.1, §R8.2 "A head that failed, and the bound"): the
+/// highest `head_seq` above the view's `h` in its vector, `b`, with the
+/// position and `(seq, nonce)` of one value that carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Bound {
+    pub(crate) b: u64,
+    pub(crate) position: u32,
+    pub(crate) seq: u64,
+    pub(crate) nonce: u64,
+}
+
+impl Bound {
+    /// The bound of a vector for a view whose `h` is `h`, if any value
+    /// carries a `head_seq` above it.
+    pub(crate) fn of(v: &Vector, h: u64) -> Option<Bound> {
+        v.headers()
+            .filter(|x| x.head_seq > h)
+            .max_by_key(|x| (x.head_seq, std::cmp::Reverse(x.position)))
+            .map(|x| Bound {
+                b: x.head_seq,
+                position: x.position,
+                seq: x.seq,
+                nonce: x.nonce,
+            })
+    }
+
+    /// Whether `slot` is the value the bound was recorded with.
+    pub(crate) fn holds(&self, slot: Option<&Slot>) -> bool {
+        slot.and_then(Slot::header)
+            .is_some_and(|x| x.seq == self.seq && x.nonce == self.nonce)
+    }
+}
 use crate::archive::v6::record::{read_framed, HeaderMeta, Kind};
 use crate::error::{Error, Result};
 
@@ -20,6 +58,12 @@ pub(crate) struct Regions {
     /// change in progress (§R5 step 3). The base was then read to the
     /// `prev_end` this header names.
     pub(crate) in_progress: Option<RegionHeader>,
+    /// The header vector the open read (§R5 step 2), which a refresh
+    /// compares its probe with (§R8.2 step 3) and replaces (step 6).
+    pub(crate) vector: Vector,
+    /// The view's bound (§R8.1), if its vector holds a value whose
+    /// `head_seq` is above `h`.
+    pub(crate) bound: Option<Bound>,
 }
 
 impl Regions {
@@ -28,6 +72,26 @@ impl Regions {
     pub(crate) fn bounded(&self) -> bool {
         self.in_progress.is_some()
     }
+
+    /// `v`: the `seq` of the view's head region (§R8.2).
+    pub(crate) fn v(&self) -> u64 {
+        self.base.seq
+    }
+
+    /// `h`: the in-progress header's `seq` when the open found a change in
+    /// progress, else `v` (§R8.2).
+    pub(crate) fn h(&self) -> u64 {
+        self.in_progress.map_or(self.base.seq, |h| h.seq)
+    }
+}
+
+/// What a synced view's capped open (§R2.5, §R8.3) holds fixed: the log
+/// address it cuts the log at, and the header of the region that address
+/// lies in as the uncapped open read it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Cap {
+    pub(crate) at: u64,
+    pub(crate) region: RegionHeader,
 }
 
 fn corrupt(what: &str, detail: impl Into<String>) -> Error {
@@ -71,25 +135,49 @@ pub(crate) fn open<R: ReadAt + ?Sized>(
 }
 
 /// [`open`], with the base region's log read no further than the log
-/// address `cap` when the base is the region `cap` lies in: a synced view
+/// address `cap.at` when the base is the region it lies in: a synced view
 /// that leaves out a last commit opens again cut at its start
 /// (FORMAT-v6-regions §R2.5), and `verify` reads only what its view holds.
+/// When that region's header is no longer the one the cap was taken
+/// under, the region was reused, and the open reports `Evicted` (§R8.3:
+/// a capped open that fails on a record whose region's header changed).
 pub(crate) fn open_capped<R: ReadAt + ?Sized>(
     r: &R,
     what: &str,
     header: &HeaderMeta,
     counts: &mut Counts,
-    cap: Option<u64>,
+    cap: Option<&Cap>,
 ) -> Result<Opened> {
     let mut last: Option<(Vector, String)> = None;
     let mut tries = 0;
+    let evicted = || Error::Evicted {
+        what: what.to_string(),
+    };
     loop {
         let v = read_vector(r, what, header)?;
-        let result = attempt(r, what, header, &v, counts, cap);
+        if let Some(c) = cap {
+            let p = c.region.position as usize;
+            if !v
+                .slots
+                .get(p)
+                .and_then(Slot::header)
+                .is_some_and(|h| h.same(&c.region))
+            {
+                return Err(evicted());
+            }
+        }
+        let result = attempt(r, what, header, &v, counts, cap.map(|c| c.at));
         let again = read_vector(r, what, header)?;
+        // §R5 step 6: blocks that do not check compare by their bytes.
         let moved = again != v;
         match result {
-            Ok(o) if !moved => return Ok(o),
+            Ok(mut o) if !moved => {
+                if let Some(regions) = o.regions.as_mut() {
+                    regions.bound = Bound::of(&v, regions.h());
+                    regions.vector = v;
+                }
+                return Ok(o);
+            }
             Err(e) if !moved => {
                 let key = (v, e.to_string());
                 if last.as_ref() == Some(&key) || tries >= RESTARTS {
@@ -100,9 +188,7 @@ pub(crate) fn open_capped<R: ReadAt + ?Sized>(
             _ => {
                 last = None;
                 if tries >= RESTARTS {
-                    return Err(Error::Evicted {
-                        what: what.to_string(),
-                    });
+                    return Err(evicted());
                 }
             }
         }
@@ -154,7 +240,21 @@ fn attempt<R: ReadAt + ?Sized>(
     let (base, limit, in_progress) = if index_checks(&m)? {
         (newest, end, None)
     } else {
-        if region_holds_a_record(&m, what, header.file_uuid, index_at, end, file_len, counts)? {
+        let prev = newest.prev.expect("a head region has prev fields");
+        // Every record of an earlier use of the position is numbered at or
+        // below `first_number` (§R5 step 3).
+        let numbers = prev.first_number.saturating_add(1)
+            ..=prev.first_number.saturating_add(region_bytes / 64);
+        if region_holds_a_record(
+            &m,
+            what,
+            header.file_uuid,
+            index_at,
+            end,
+            numbers,
+            file_len,
+            counts,
+        )? {
             // The writer writes nothing after the `Index` before its sync
             // returns, so a record after it means the `Index` was written
             // since the first read (the next attempt reads it), or is
@@ -175,7 +275,6 @@ fn attempt<R: ReadAt + ?Sized>(
                 },
             ));
         }
-        let prev = newest.prev.expect("a head region has prev fields");
         if prev.seq == 0 {
             return Err(corrupt(
                 what,
@@ -229,6 +328,8 @@ fn attempt<R: ReadAt + ?Sized>(
         space: Arc::clone(&space),
         base,
         in_progress,
+        vector: Vector { slots: Vec::new() },
+        bound: None,
     });
     Ok(opened)
 }

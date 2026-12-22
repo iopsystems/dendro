@@ -77,11 +77,14 @@ pub(crate) fn seed_crc(seq: u64, nonce: u64) -> u32 {
     crc32c::crc32c(&b)
 }
 
-/// A region's role (§R2.2).
+/// A region header's role (§R2.2, §R2.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Role {
     Head = 0,
     Cold = 1,
+    /// A freed region's header block (§R2.7): the region is free, and its
+    /// `seq` and `head_seq` still count.
+    Tombstone = 2,
 }
 
 impl Role {
@@ -89,6 +92,7 @@ impl Role {
         match v {
             0 => Some(Role::Head),
             1 => Some(Role::Cold),
+            2 => Some(Role::Tombstone),
             _ => None,
         }
     }
@@ -106,7 +110,7 @@ pub(crate) struct Prev {
     pub(crate) first_number: u64,
 }
 
-/// A region header's meta (§R2.2).
+/// A region header's or a tombstone's meta (§R2.2, §R2.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct RegionHeader {
     pub(crate) seq: u64,
@@ -114,8 +118,26 @@ pub(crate) struct RegionHeader {
     pub(crate) position: u32,
     pub(crate) file_uuid: FileId,
     pub(crate) role: Role,
+    /// The highest `seq` of any head header the writer had written when it
+    /// wrote this one; a head header's own `seq` (§R2.2).
+    pub(crate) head_seq: u64,
     /// Present exactly for a head region.
     pub(crate) prev: Option<Prev>,
+}
+
+/// Why a region header's meta does not decode.
+#[derive(Debug)]
+pub(crate) enum MetaError {
+    Malformed(Malformed),
+    /// A `role` above 2 (§R2.2): a later 6.x layout's, with its position
+    /// and `file_uuid`.
+    Role(u8, u32, FileId),
+}
+
+impl From<Malformed> for MetaError {
+    fn from(m: Malformed) -> MetaError {
+        MetaError::Malformed(m)
+    }
 }
 
 impl RegionHeader {
@@ -129,6 +151,7 @@ impl RegionHeader {
         out.put_u32(self.position);
         out.put_fileid(&self.file_uuid);
         out.put_u8(self.role as u8);
+        out.put_u64(self.head_seq);
         if let Some(p) = self.prev {
             out.put_u64(p.seq);
             out.put_u64(p.end);
@@ -140,14 +163,15 @@ impl RegionHeader {
 
     /// Decode a region header's meta. The head fields must be present
     /// exactly for a head region, and nothing may follow them.
-    pub(crate) fn decode_meta(meta: &[u8]) -> Result<RegionHeader, Malformed> {
+    pub(crate) fn decode_meta(meta: &[u8]) -> Result<RegionHeader, MetaError> {
         let mut g = Get::new(meta);
         let seq = g.u64("seq")?;
         let nonce = g.u64("nonce")?;
         let position = g.u32("position")?;
         let file_uuid = g.fileid("file_uuid")?;
-        let role = Role::from_u8(g.u8("role")?)
-            .ok_or_else(|| Malformed("a region role other than 0 and 1".into()))?;
+        let code = g.u8("role")?;
+        let role = Role::from_u8(code).ok_or(MetaError::Role(code, position, file_uuid))?;
+        let head_seq = g.u64("head_seq")?;
         let prev = match role {
             Role::Head => Some(Prev {
                 seq: g.u64("prev_seq")?,
@@ -155,7 +179,7 @@ impl RegionHeader {
                 abandoned: g.bool("prev_abandoned")?,
                 first_number: g.u64("first_number")?,
             }),
-            Role::Cold => None,
+            Role::Cold | Role::Tombstone => None,
         };
         g.finish("region header")?;
         Ok(RegionHeader {
@@ -164,6 +188,7 @@ impl RegionHeader {
             position,
             file_uuid,
             role,
+            head_seq,
             prev,
         })
     }
@@ -176,25 +201,73 @@ impl RegionHeader {
         out.resize(HEADER_BLOCK as usize, 0);
         out
     }
+
+    /// Whether this header holds a region in use: a head or cold region,
+    /// not a tombstone.
+    pub(crate) fn in_use(&self) -> bool {
+        self.role != Role::Tombstone
+    }
+
+    /// Whether `other` is this header: the same `seq` and `nonce`.
+    pub(crate) fn same(&self, other: &RegionHeader) -> bool {
+        self.seq == other.seq && self.nonce == other.nonce
+    }
 }
 
 /// Why a region header that checks is refused rather than read as free.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Unsupported(pub(crate) String);
 
-/// The header of the region at `position`, or `None` when the region is
-/// free (§R2.2): the header does not check, is not a `Region` record
-/// numbered 0 with no body, names another file or position, or has a `seq`
-/// of 0. A `seq` past [`MAX_SEQ`] is [`Unsupported`].
-pub(crate) fn read_region_header<R: ReadAt + ?Sized>(
-    r: &R,
+/// A 128-bit hash of a header block that does not check (§R5 step 2): two
+/// such blocks are one value only when their bytes are (§R2.8).
+pub(crate) fn block_hash(block: &[u8]) -> u128 {
+    use std::hash::{Hash, Hasher};
+    let half = |salt: u8| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        salt.hash(&mut h);
+        block.hash(&mut h);
+        h.finish()
+    };
+    (u128::from(half(0)) << 64) | u128::from(half(1))
+}
+
+/// The hash of a block of zeros: what a position beyond a vector's length
+/// holds as far as that vector says (§R2.8), since a file is extended with
+/// zeros and never truncated.
+pub(crate) fn zeros_hash() -> u128 {
+    static ZEROS: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    *ZEROS.get_or_init(|| block_hash(&[0u8; HEADER_BLOCK as usize]))
+}
+
+/// What one read of a header block found (§R5 step 2): a header or
+/// tombstone that checks, or the hash of a block that does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Slot {
+    Header(RegionHeader),
+    /// The block does not check, names another file or position, or has a
+    /// `seq` of 0: the region is free, and the block is compared by its
+    /// bytes (§R2.8).
+    Other(u128),
+}
+
+impl Slot {
+    pub(crate) fn header(&self) -> Option<&RegionHeader> {
+        match self {
+            Slot::Header(h) => Some(h),
+            Slot::Other(_) => None,
+        }
+    }
+}
+
+/// Classify the bytes of the header block of region `position`.
+pub(crate) fn classify(
+    block: &[u8],
     position: u32,
-    region_bytes: u64,
     file_uuid: &FileId,
-) -> std::io::Result<Result<Option<RegionHeader>, Unsupported>> {
-    let start = region_start(position, region_bytes);
-    let Some(f) = read_framed(r, start, start + HEADER_BLOCK)? else {
-        return Ok(Ok(None));
+) -> Result<Slot, Unsupported> {
+    let other = || Ok(Slot::Other(block_hash(block)));
+    let Ok(Some(f)) = read_framed(block, 0, block.len() as u64) else {
+        return other();
     };
     if f.head.kind != Kind::Region as u8
         || f.head.number != 0
@@ -202,58 +275,106 @@ pub(crate) fn read_region_header<R: ReadAt + ?Sized>(
         || f.head.body_len != 0
         || f.head.uses_unknown_feature()
     {
-        return Ok(Ok(None));
+        return other();
     }
-    let Ok(h) = RegionHeader::decode_meta(&f.meta) else {
-        return Ok(Ok(None));
+    let h = match RegionHeader::decode_meta(&f.meta) {
+        Ok(h) => h,
+        Err(MetaError::Role(code, p, id)) if p == position && &id == file_uuid => {
+            return Err(Unsupported(format!(
+                "region {position} has a header of role {code}, a later layout's"
+            )))
+        }
+        Err(_) => return other(),
     };
     if h.position != position || &h.file_uuid != file_uuid || h.seq == 0 {
-        return Ok(Ok(None));
+        return other();
     }
     if h.seq > MAX_SEQ {
-        return Ok(Err(Unsupported(format!(
+        return Err(Unsupported(format!(
             "region {position} has seq {}, past the {MAX_SEQ} this build reads",
             h.seq
-        ))));
+        )));
     }
-    Ok(Ok(Some(h)))
+    Ok(Slot::Header(h))
+}
+
+/// Read the header block of region `position`, in one read, and classify
+/// it.
+pub(crate) fn read_slot<R: ReadAt + ?Sized>(
+    r: &R,
+    position: u32,
+    region_bytes: u64,
+    file_uuid: &FileId,
+) -> std::io::Result<Result<Slot, Unsupported>> {
+    let mut block = vec![0u8; HEADER_BLOCK as usize];
+    r.read_exact_at(&mut block, region_start(position, region_bytes))?;
+    Ok(classify(&block, position, file_uuid))
+}
+
+/// The header of the region at `position`, or `None` when the block does
+/// not hold one for it (§R2.2). A tombstone is returned as a header of
+/// role [`Role::Tombstone`].
+pub(crate) fn read_region_header<R: ReadAt + ?Sized>(
+    r: &R,
+    position: u32,
+    region_bytes: u64,
+    file_uuid: &FileId,
+) -> std::io::Result<Result<Option<RegionHeader>, Unsupported>> {
+    Ok(read_slot(r, position, region_bytes, file_uuid)?.map(|s| s.header().copied()))
+}
+
+/// The number of regions a file of `len` bytes holds whole.
+pub(crate) fn positions(len: u64, region_bytes: u64) -> u32 {
+    u32::try_from(len.saturating_sub(FIRST_REGION) / region_bytes).unwrap_or(u32::MAX)
 }
 
 /// The header vector (§R5 step 2): per position the file's length holds
-/// whole, its header, or `None` for a free region.
+/// whole, its header or tombstone, or the hash of a block that does not
+/// check.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Vector {
-    pub(crate) slots: Vec<Option<RegionHeader>>,
+    pub(crate) slots: Vec<Slot>,
 }
 
 impl Vector {
-    /// Read the header of every region the file's length holds whole.
+    /// Read the length, then the header block of every region it holds
+    /// whole.
     pub(crate) fn read<R: ReadAt + ?Sized>(
         r: &R,
         region_bytes: u64,
         file_uuid: &FileId,
     ) -> std::io::Result<Result<Vector, Unsupported>> {
-        let len = r.len_now()?;
-        let whole = len.saturating_sub(FIRST_REGION) / region_bytes;
-        let n = u32::try_from(whole).unwrap_or(u32::MAX);
+        let n = positions(r.len_now()?, region_bytes);
         let mut slots = Vec::with_capacity(n.min(1 << 16) as usize);
         for p in 0..n {
-            match read_region_header(r, p, region_bytes, file_uuid)? {
-                Ok(h) => slots.push(h),
+            match read_slot(r, p, region_bytes, file_uuid)? {
+                Ok(s) => slots.push(s),
                 Err(u) => return Ok(Err(u)),
             }
         }
         Ok(Ok(Vector { slots }))
     }
 
-    /// The headers that check.
+    /// The headers and tombstones that check.
     pub(crate) fn headers(&self) -> impl Iterator<Item = &RegionHeader> {
-        self.slots.iter().flatten()
+        self.slots.iter().filter_map(Slot::header)
     }
 
-    /// The header holding `seq`, when exactly one does.
+    /// The hash this vector holds for a block at `position` that does not
+    /// check: its recorded bytes, zeros beyond its length (§R2.8), and
+    /// `None` where it holds a header.
+    pub(crate) fn recorded(&self, position: u32) -> Option<u128> {
+        match self.slots.get(position as usize) {
+            Some(Slot::Header(_)) => None,
+            Some(Slot::Other(h)) => Some(*h),
+            None => Some(zeros_hash()),
+        }
+    }
+
+    /// The region in use (head or cold) holding `seq`, when exactly one
+    /// does.
     pub(crate) fn by_seq(&self, seq: u64) -> Option<&RegionHeader> {
-        let mut found = self.headers().filter(|h| h.seq == seq);
+        let mut found = self.headers().filter(|h| h.in_use() && h.seq == seq);
         let first = found.next()?;
         found.next().is_none().then_some(first)
     }
@@ -304,7 +425,7 @@ impl Space {
     pub(crate) fn new(region_bytes: u64, file_uuid: FileId, v: &Vector) -> Space {
         let mut by_seq = BTreeMap::new();
         let mut twice = Vec::new();
-        for h in v.headers() {
+        for h in v.headers().filter(|h| h.in_use()) {
             if by_seq.insert(h.seq, (h.position, h.nonce)).is_some() {
                 twice.push(h.seq);
             }
@@ -425,7 +546,7 @@ impl<R: ReadAt + ?Sized> Mapped<'_, R> {
             self.space.region_bytes,
             &self.space.file_uuid,
         )? {
-            Ok(Some(h)) if h.seq == seq && h.nonce == nonce => Ok(()),
+            Ok(Some(h)) if h.in_use() && h.seq == seq && h.nonce == nonce => Ok(()),
             _ => Err(gone()),
         }
     }
@@ -509,7 +630,10 @@ impl RegionsSection {
             let position = g.u32("position")?;
             let seq = g.u64("seq")?;
             let role = Role::from_u8(g.u8("role")?)
-                .ok_or_else(|| Malformed("a region role other than 0 and 1".into()))?;
+                .filter(|&r| r != Role::Tombstone)
+                .ok_or_else(|| {
+                    Malformed("a Regions entry with a role other than 0 and 1".into())
+                })?;
             let end = g.u64("end")?;
             if regions.last().is_some_and(|l: &RegionEntry| l.seq >= seq) {
                 return Err(Malformed("Regions not in ascending seq".into()));
