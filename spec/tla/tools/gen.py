@@ -150,7 +150,9 @@ RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              MutNoBlobHdr=F, MutNoMetaReread=F, MutNoStep6=F, MutEarlyFree=F, FixFailedHold=T, HoldToHeader=F, OpenPunchEarly=F,
              FixErrReread=T, FixRefreshProbe=T, ProbeOff='{"own"}', PresentFirst=F, MarkerDrop=T,
              Restarts=8, PunchLazy=F, TailSure=F, FixDropGone=T, FixPrevEnd=T,
-             Tomb=F, Probe5=F, MutNoHeadSeq=F, MutPunchFirst=F, MutSeqNoTomb=F, FixIPHdr=F)
+             Tomb=F, Probe5=F, MutNoHeadSeq=F, MutPunchFirst=F, MutSeqNoTomb=F, FixIPHdr=F,
+             MixedRead=F, Probe6=F, ReReads=3, MutReReadHdrOnly=F, MutNoGoneA=F, MutNoGoneB=F,
+             FixIPHdr2=F, MutIPHdrFirst=F, FixRetrySame=F, HSBound=F)
 RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet NoHidden"
 RCONFIGS = {
     # The model with the findings' fixes (FixFailedHold, FixDropGone, FixPrevEnd,
@@ -383,3 +385,41 @@ for n, (o, c) in list(RTOMB.items()) + list(RTOMB_FAIL.items()):
     inv = ("TypeOK ViewsNoExcluded" if n in RF1WEAK else RINV5_WEAK if n in RWEAK5
            else RINV5 if o.get("Probe5") == T else RINV)
     rwrite(n, dict(RBASE, **o), inv=inv, constraint=c)
+
+# ---------------------------------------------------------------------------
+# Round 4: the draft's round 6 (mixed header reads, §R2.8; the probe's
+# byte comparison and the gone checks, §R8.2) and round 7's fix for R1
+# (the in-progress header read again after its Index, in its own step).
+TB6 = dict(Tomb=T, Probe5=T, FixIPHdr=F, FixIPHdr2=T, MixedRead=T, Probe6=T, FixRetrySame=T)
+# The round-6 review's hazard under ShapeMix: the view's region V = 0, a
+# growth position A = 1 past the view's vector, X failed in V and kept by a
+# failed tail punch; the writer's next head lands past the probe's length
+# read, and the probe reads A while A's tombstone is written.
+MIX = dict(NP=3, K=2, MaxRec=5, MaxHdr=4, SyncFail=T, PunchFail=T)
+R6 = {
+    "reg_r6_mixed": (dict(MIX, **TB6), "ShapeMix"),
+    # A change's retry over its own header, opens only (FixRetrySame).
+    "reg_r6_retry": (dict(MIX, **TB6, MaxOps=0, MaxHdr=5), None),
+    "reg_r6_mixed_step6": (dict(TB6, NP=4, MaxOps=0, Clean=T, MaxHdr=6), None),
+}
+R6_FAIL = {
+    # Round 5's probe on mixed reads: any read that does not check is free.
+    "reg_r6_mixed_asis": (dict(MIX, **dict(TB6, Probe6=F)), "ShapeMix"),
+    # The narrower rule: read again only where the vector held a header.
+    "reg_r6_mut_hdronly": (dict(MIX, **TB6, MutReReadHdrOnly=T), "ShapeMix"),
+    # The retry as the draft has it, a new header over the change's own:
+    # an open reads it mixed and takes the base, with a commit that the
+    # change's synced header excludes.
+    "reg_r6_retry_asis": (dict(MIX, **dict(TB6, FixRetrySame=F), MaxOps=0, MaxHdr=5), None),
+}
+# The same two, checking ViewsNoExcluded alone: a commit a synced header
+# excludes, presented.
+R6_FAIL["reg_r6_mixed_asis_excl"] = R6_FAIL["reg_r6_mixed_asis"]
+R6_FAIL["reg_r6_mut_hdronly_excl"] = R6_FAIL["reg_r6_mut_hdronly"]
+R6EXCL = {"reg_r6_mixed_asis_excl", "reg_r6_mut_hdronly_excl"}
+# The retry configs check the draft's claims for an open with header pages
+# that can be mixed: ViewsSound is checked by reg_r6_retry alone.
+R6WEAK = {"reg_r6_retry_asis"}
+for n, (o, c) in list(R6.items()) + list(R6_FAIL.items()):
+    rwrite(n, dict(RBASE, **o), constraint=c,
+           inv="TypeOK ViewsNoExcluded" if n in R6EXCL else RINV5_WEAK if n in R6WEAK else RINV5)

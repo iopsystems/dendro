@@ -100,11 +100,35 @@ CONSTANTS
     MutPunchFirst,    \* mutation: Tomb punches the rest before the tombstone's sync
     MutSeqNoTomb,     \* mutation: the next seq ignores tombstones (a tombstone does not
                       \* advance the counter; an open's next seq leaves them out)
-    FixIPHdr          \* Probe5: with the in-progress change's Index, read its header
+    FixIPHdr,         \* Probe5: with the in-progress change's Index, read its header
                       \* again; open again if it is no longer the view's in-progress
                       \* header (the change completed and its region was freed).  One
                       \* atomic step with the Index read: it stands for the header
                       \* read again after the Index
+    MixedRead,        \* round 6 (§R2.8): a header read that overlaps a write of the
+                      \* block may return a mix, which does not check and equals no
+                      \* other value (-h for the write of header h)
+    Probe6,           \* round 6's probe (§R8.2 steps 3, 4 and 6): a read that does not
+                      \* check and differs from the view's vector is read again, up to
+                      \* ReReads times, then the refresh opens again; the gone checks
+                      \* (a) and (b); the probe's values go into the view's vector
+    ReReads,          \* Probe6: re-reads of a position before opening again (§R8.2: 3)
+    MutReReadHdrOnly, \* mutation: Probe6 re-reads only where the view's vector held a
+                      \* header that checks
+    MutNoGoneA,       \* mutation: Probe6 without (a): the probe's value at the view's
+                      \* head position, or its in-progress position, is not that header
+    MutNoGoneB,       \* mutation: Probe6 without (b): a header or tombstone with seq v
+                      \* or h and another nonce at any position
+    FixIPHdr2,        \* round 7's fix for R1 in separate steps: read the in-progress
+                      \* Index after the probe, then that position's header again; open
+                      \* again if it changed (replaces FixIPHdr)
+    MutIPHdrFirst,    \* mutation: FixIPHdr2 with the header read before the Index
+    FixRetrySame,     \* a change's retry at its position whose header is still there
+                      \* writes that header's bytes again (same seq and nonce), not a
+                      \* new header: a read that overlaps it cannot be mixed
+    HSBound           \* an open carries the highest head_seq its vector held, and its
+                      \* position: while that position holds the same value, a value
+                      \* with head_seq up to that bound does not open again
 
 ASSUME Pub \subseteq Readers
 ASSUME K >= 2 /\ NP >= 1
@@ -140,15 +164,19 @@ VARIABLES
     rres, rbad, rbq, rops,
     rseen,            \* logs the file had during each reader's operation
     rchg,             \* the file changed during the reader's operation
-    rmv               \* positions whose header changed since the reader's view was taken
+    rmv,              \* positions whose header changed since the reader's view was taken
+    hw                \* MixedRead: <<position, header, old value>> of the header write
+                      \* in progress, from its step to the writer's next step; or <<>>
 
 fileVars == <<cells, dcells, nreg, dnreg, dropped>>
 tabVars == <<rec, nextR, hi, nextH, synced>>
 rVars == <<rd, view, rres, rbad, rbq, rops, rseen, rchg, rmv>>
-vars == <<fileVars, tabVars, w, g, rVars>>
+vars == <<fileVars, tabVars, w, g, rVars, hw>>
 
-THS(T, h) == IF h = 0 THEN 0 ELSE T.hi[h].seq
-THRole(T, h) == IF h = 0 THEN "-" ELSE T.hi[h].role
+(* A header slot read as h <= 0 does not check: 0 is zeros or a torn     *)
+(* block, -h a mixed read of the write of header h (MixedRead).            *)
+THS(T, h) == IF h <= 0 THEN 0 ELSE T.hi[h].seq
+THRole(T, h) == IF h <= 0 THEN "-" ELSE T.hi[h].role
 
 -----------------------------------------------------------------------------
 (* The seeded check (§R2.3). *)
@@ -376,9 +404,10 @@ NoA == [pc |-> "idle", op |-> "-", x |-> 0, L |-> 0, i |-> 0,
         n |-> 0, base |-> 0, bh |-> 0, lim |-> 0, k |-> 0, ids |-> <<>>, ip |-> -1,
         todo |-> {}, restarts |-> 0, pvec |-> <<0, [p \in Pos |-> 0]>>, perr |-> NoErr,
         err |-> NoErr, crc |-> FALSE, ex |-> {}, pass2 |-> FALSE, cut |-> 0,
-        after |-> FALSE, lk |-> 0, dh |-> {}, ipd |-> FALSE]
+        after |-> FALSE, lk |-> 0, dh |-> {}, ipd |-> FALSE, rr |-> 0, ipok |-> FALSE]
 NoView == [ok |-> FALSE, base |-> 0, bh |-> 0, k |-> 0, lastId |-> 0,
-           cat |-> {}, vec |-> [p \in Pos |-> 0], hh |-> 0, ip |-> -1, ih |-> 0]
+           cat |-> {}, vec |-> [p \in Pos |-> 0], hh |-> 0, ip |-> -1, ih |-> 0,
+           hb |-> 0, hbp |-> -1, hbv |-> 0]
 
 Init ==
     /\ cells = [p \in Pos |-> [s \in Slots |-> IF p = 0 /\ s \in {0, 1} THEN 1 ELSE 0]]
@@ -409,9 +438,20 @@ Init ==
     /\ rseen = [r \in Readers |-> {}]
     /\ rchg = [r \in Readers |-> FALSE]
     /\ rmv = [r \in Readers |-> {}]
+    /\ hw = <<>>
 
 -----------------------------------------------------------------------------
-(* The writer. *)
+(* The writer.  Every writer step ends with HWNext. *)
+
+(* MixedRead: a writer step that writes a header slot opens the window   *)
+(* in which a read of it may return a mix; any other writer step (and an   *)
+(* eviction) closes it.  A punch, a power loss and an eviction write no    *)
+(* header (their new value is 0 or the durable one).                       *)
+HdrW == {p \in Pos : cells'[p][0] \notin {cells[p][0], 0} /\ cells'[p][0] # dcells'[p][0]}
+HWNext == hw' = IF MixedRead /\ HdrW # {}
+                THEN LET p == CHOOSE p \in HdrW : TRUE IN <<p, cells'[p][0], cells[p][0]>>
+                ELSE <<>>
+
 
 UnchRd == UNCHANGED <<rd, view, rres, rbad, rbq, rops>>
 
@@ -437,6 +477,7 @@ WriteRec(kind, x, to) ==
     /\ UNCHANGED <<dcells, nreg, dnreg, dropped, hi, nextH, synced, g>>
     /\ UnchRd
     /\ Observe
+    /\ HWNext
 
 AddItem == WriteRec("C", 0, NoLoc)
 DropItem(x) == Has(w.cat, x) /\ WriteRec("K", x, NoLoc)
@@ -457,6 +498,7 @@ Marker ==
     /\ UNCHANGED <<dcells, nreg, dnreg, dropped, hi, nextH, synced, g>>
     /\ UnchRd
     /\ Observe
+    /\ HWNext
 
 CommitSyncOK ==
     /\ w.pc = "sync"
@@ -470,6 +512,7 @@ CommitSyncOK ==
        /\ g' = [g EXCEPT !.expect = Apply(g.expect, id), !.unsure = g.unsure \ Touch(id)]
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, rseen, rchg, rmv>>
     /\ UnchRd
+    /\ HWNext
 
 (* §R6.4: the writer does not write or sync in the region again; the next *)
 (* commit changes region first.  A failed MoveBlobs stops the cleaning and *)
@@ -486,6 +529,7 @@ CommitSyncBad ==
        /\ g' = [g EXCEPT !.unsure = g.unsure \cup Touch(id)]
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, rseen, rchg, rmv>>
     /\ UnchRd
+    /\ HWNext
 
 (* §R7.3: extend the file by one region; its header is written later. *)
 Grow ==
@@ -495,11 +539,29 @@ Grow ==
     /\ UNCHANGED <<cells, dcells, dnreg, dropped, tabVars, w, g>>
     /\ UnchRd
     /\ Observe
+    /\ HWNext
 
 (* §R6.3 step 2: the new head's header, at the change's position or the   *)
 (* lowest free one.  MutHdrAfterIndex writes the Index first.             *)
+(* FixRetrySame: the header at the change's position is the change's own  *)
+(* (a head above the base's seq), from the attempt before or the one the   *)
+(* writer's open found in progress.                                         *)
+RetryHdr == IF FixRetrySame /\ ~MutHdrAfterIndex /\ w.n # -1
+              /\ HRole(cells[w.n][0]) = "H" /\ HS(cells[w.n][0]) > HS(w.h)
+            THEN cells[w.n][0] ELSE 0
+
+StartRetry ==
+    /\ w.pc = "idle" /\ NeedChange /\ RetryHdr # 0
+    \* The same bytes again: the page is dirty again, no longer a dropped one.
+    /\ dropped' = dropped \ {<<w.n, 0, RetryHdr>>}
+    /\ w' = [w EXCEPT !.pc = "hsync", !.nh = RetryHdr, !.mark = FALSE]
+    /\ UNCHANGED <<cells, dcells, nreg, dnreg, tabVars, g>>
+    /\ UnchRd
+    /\ Observe
+    /\ HWNext
+
 StartChange ==
-    /\ w.pc = "idle" /\ NeedChange /\ nextH <= MaxHdr
+    /\ w.pc = "idle" /\ NeedChange /\ nextH <= MaxHdr /\ RetryHdr = 0
     /\ w.n # -1 \/ FreePos # {}
     /\ LET p == IF w.n # -1 THEN w.n ELSE Min(FreePos)
            h == nextH
@@ -527,6 +589,7 @@ StartChange ==
     /\ UNCHANGED <<dcells, nreg, dnreg, dropped, synced>>
     /\ UnchRd
     /\ Observe
+    /\ HWNext
 
 HdrWrite ==
     /\ w.pc = "hdr"
@@ -535,6 +598,7 @@ HdrWrite ==
     /\ UNCHANGED <<dcells, nreg, dnreg, dropped, tabVars, g>>
     /\ UnchRd
     /\ Observe
+    /\ HWNext
 
 (* The change completes (its Index sync returned): the new region is the  *)
 (* base; the left region's tail after its prev_end is punched (§R6.3 step *)
@@ -565,6 +629,7 @@ HSyncOK ==
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
     /\ UnchRd
     /\ Observe
+    /\ HWNext
 
 (* A failed header or Index sync: retried at the same position (§R6.3). *)
 ChangeSyncBad ==
@@ -573,6 +638,7 @@ ChangeSyncBad ==
     /\ w' = [w EXCEPT !.pc = "idle", !.nh = 0]
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, g, rseen, rchg, rmv>>
     /\ UnchRd
+    /\ HWNext
 
 IdxWrite ==
     /\ w.pc = "idx" /\ nextR <= MaxRec
@@ -585,6 +651,7 @@ IdxWrite ==
     /\ UNCHANGED <<dcells, nreg, dnreg, dropped, hi, nextH, synced, g>>
     /\ UnchRd
     /\ Observe
+    /\ HWNext
 
 ISyncOK ==
     /\ w.pc = "isync"
@@ -593,6 +660,7 @@ ISyncOK ==
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
     /\ UnchRd
     /\ Observe
+    /\ HWNext
 
 (* §R6.3, last paragraph: a cold region's header is synced before any     *)
 (* Blobs record is written into it.                                        *)
@@ -610,6 +678,7 @@ OpenCold ==
     /\ UNCHANGED <<dcells, nreg, dnreg, dropped, rec, nextR, synced>>
     /\ UnchRd
     /\ Observe
+    /\ HWNext
 
 ColdSyncOK ==
     /\ w.pc \in {"csync", "bsync"}
@@ -620,6 +689,7 @@ ColdSyncOK ==
             ELSE [w EXCEPT !.pc = "idle"]
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, g, rseen, rchg, rmv>>
     /\ UnchRd
+    /\ HWNext
 
 (* §R7.4: a failed Blobs write or sync stops the cleaning; the cold region *)
 (* is closed and, naming nothing, later freed.                             *)
@@ -629,6 +699,7 @@ ColdSyncBad ==
     /\ w' = [w EXCEPT !.pc = "idle", !.c = -1, !.copy = {}]
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, g, rseen, rchg, rmv>>
     /\ UnchRd
+    /\ HWNext
 
 CopyBlob(x) ==
     /\ Clean /\ w.pc = "idle" /\ w.c # -1 /\ w.ck <= K /\ nextR <= MaxRec
@@ -642,6 +713,7 @@ CopyBlob(x) ==
     /\ UNCHANGED <<dcells, nreg, dnreg, dropped, hi, nextH, synced, g>>
     /\ UnchRd
     /\ Observe
+    /\ HWNext
 
 (* §R7.2 and §R7.3: free a region in use that is not the base, the change *)
 (* in progress or the open cold region and that the catalog of            *)
@@ -681,6 +753,7 @@ Free(p) ==
     /\ UNCHANGED <<nreg, dnreg, dropped, rec, nextR, synced>>
     /\ UnchRd
     /\ Observe
+    /\ HWNext
 
 (* Tomb: the tombstone's sync; if it returns, the rest is punched (unless  *)
 (* MutPunchFirst did it already; PunchFail, PunchLazy as for any punch).   *)
@@ -701,6 +774,7 @@ TombSync ==
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH, g>>
     /\ UnchRd
     /\ Observe
+    /\ HWNext
 
 (* §R6.5: a clean close writes an Index and Closed and syncs. *)
 Close ==
@@ -716,6 +790,7 @@ Close ==
     /\ UNCHANGED <<dcells, nreg, dnreg, dropped, hi, nextH, synced, g>>
     /\ UnchRd
     /\ Observe
+    /\ HWNext
 
 CloseSync ==
     /\ w.pc = "xsync"
@@ -726,6 +801,7 @@ CloseSync ==
           /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 2, !.ab = TRUE]
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, g, rseen, rchg, rmv>>
     /\ UnchRd
+    /\ HWNext
 
 (* The items of a commit whose sync had not returned: it may survive or not. *)
 InFlight == IF w.pc = "sync" THEN Touch(w.cur) ELSE {}
@@ -736,6 +812,7 @@ Kill ==
     /\ w' = [w EXCEPT !.pc = "down"]
     /\ g' = [g EXCEPT !.crashes = g.crashes + 1, !.unsure = g.unsure \cup InFlight]
     /\ UNCHANGED <<fileVars, tabVars, rVars>>
+    /\ HWNext
 
 (* A power loss: each slot written since the last sync keeps its new value *)
 (* or its old one; a header slot may also be torn (does not check); an     *)
@@ -758,6 +835,7 @@ Power ==
     /\ rchg' = [r \in Readers |-> FALSE]
     /\ rmv' = [r \in Readers |-> {}]
     /\ UNCHANGED <<tabVars, rres, rbad, rbq, rops>>
+    /\ HWNext
 
 (* A dropped page leaves the cache: reads see the durable bytes. *)
 Evict(d) ==
@@ -767,6 +845,7 @@ Evict(d) ==
     /\ UNCHANGED <<dcells, nreg, dnreg, tabVars, w, g>>
     /\ UnchRd
     /\ Observe
+    /\ HWNext
 
 (* What a writer open that found a change in progress cannot settle: the  *)
 (* records after prev_end in the base, which a power loss before the      *)
@@ -824,14 +903,29 @@ Reopen ==
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
     /\ UnchRd
     /\ Observe
+    /\ HWNext
 
 -----------------------------------------------------------------------------
 (* Readers. *)
 
+(* What a read of position p's header slot can return: what it holds, or *)
+(* (MixedRead) during a write of that block, a mix of the two (-h).  The   *)
+(* model takes the write as done in its step and in progress until the     *)
+(* writer's next step: a read in that window may return the mix, and an    *)
+(* operation that starts in it may present the log as it was before the   *)
+(* write (PreSeen).  Only the reads whose outcome a mix can change take    *)
+(* it: the open's vector (step 2) and its step 6, the probe, and the       *)
+(* in-progress header's re-read.  Elsewhere (§R5 step 4's re-read, §R8.2   *)
+(* step 1, §R8.3) a mix reads as a header that changed, which the model's  *)
+(* atomic read of the new value already gives.                             *)
+Rd(p) == {cells[p][0]} \cup (IF hw # <<>> /\ hw[1] = p THEN {-hw[2]} ELSE {})
+PreSeen == IF hw = <<>> THEN {}
+           ELSE Entries(StaticOpen([cells EXCEPT ![hw[1]][0] = hw[3]], nreg))
+
 (* An idle reader keeps the kind of its last operation, for the invariants. *)
 Idle(a) == [NoA EXCEPT !.op = a.op]
 
-RUnch == UNCHANGED <<fileVars, tabVars, w, g>>
+RUnch == UNCHANGED <<fileVars, tabVars, w, g, hw>>
 Upd(f, r, v) == [f EXCEPT ![r] = v]
 VecOf(a) == <<a.L, a.vec>>
 
@@ -909,6 +1003,13 @@ Err(r, a, key) ==
               ELSE Restart(r, a, key)
          ELSE Finish(r, "corrupt")
 
+(* HSBound: the highest head_seq in the open's vector, if above the view's *)
+(* h, and a position that holds it.                                        *)
+VHS(a, p) == IF a.vec[p] <= 0 THEN 0 ELSE hi[a.vec[p]].hs
+OpenH(a) == IF a.ip # -1 THEN HS(a.vec[a.ip]) ELSE HS(a.bh)
+HBound(a) == LET m == MaxOf({VHS(a, p) : p \in 0..(a.L - 1)}) IN IF m > OpenH(a) THEN m ELSE 0
+HBPos(a) == Min({p \in 0..(a.L - 1) : VHS(a, p) = HBound(a)})
+
 (* The view an open leaves.  A synced view leaves out a final commit with *)
 (* operations that nothing follows (§R2.5); records up to an in-progress  *)
 (* change's prev_end are synced by its second rule.                        *)
@@ -922,7 +1023,10 @@ OpenDone(r, a) ==
                              lastId |-> last, cat |-> cat, vec |-> a.vec,
                              hh |-> IF ~Probe5 THEN 0 ELSE IF a.ip # -1 THEN HS(a.vec[a.ip]) ELSE HS(a.bh),
                              ip |-> IF Probe5 THEN a.ip ELSE -1,
-                             ih |-> IF Probe5 /\ a.ip # -1 THEN a.vec[a.ip] ELSE 0])
+                             ih |-> IF Probe5 /\ a.ip # -1 THEN a.vec[a.ip] ELSE 0,
+                             hb |-> IF HSBound THEN HBound(a) ELSE 0,
+                             hbp |-> IF HSBound /\ HBound(a) > 0 THEN HBPos(a) ELSE -1,
+                             hbv |-> IF HSBound /\ HBound(a) > 0 THEN a.vec[HBPos(a)] ELSE 0])
     /\ rres' = Upd(rres, r, "ok")
     /\ rbad' = Upd(rbad, r, CheckView(r, cat, ids))
     /\ rd' = Upd(rd, r, Idle(a))
@@ -942,8 +1046,10 @@ StartOp(r) ==
                                                          !.ipd = Probe5 /\ IPDone(view[r])])
              \/ view[r].ok /\ \E x \in Items(view[r].cat) :
                   rd' = Upd(rd, r, [NoA EXCEPT !.pc = "b_blob", !.op = "read", !.x = x])
-    /\ rseen' = Upd(rseen, r, SeenNow)
-    /\ rchg' = Upd(rchg, r, FALSE)
+    /\ rseen' = Upd(rseen, r, SeenNow \cup PreSeen)
+    \* An operation that starts while a header write is in progress does not
+    \* run on a file nothing changes (QuietOpen).
+    /\ rchg' = Upd(rchg, r, hw # <<>>)
     /\ UNCHANGED <<view, rres, rbad, rbq, rmv>>
     /\ RUnch
 
@@ -959,8 +1065,9 @@ OLen(r) ==
 OHdr(r) ==
     LET a == rd[r] IN
     /\ a.pc = "o_hdr"
-    /\ Goto(r, [a EXCEPT !.vec[a.i] = cells[a.i][0], !.i = a.i + 1,
-                         !.pc = IF a.i + 1 = a.L THEN "o_pick" ELSE "o_hdr"])
+    /\ \E x \in Rd(a.i) :
+         Goto(r, [a EXCEPT !.vec[a.i] = x, !.i = a.i + 1,
+                           !.pc = IF a.i + 1 = a.L THEN "o_pick" ELSE "o_hdr"])
     /\ RUnch
 
 VHeads(a) == {p \in 0..(a.L - 1) : HRole(a.vec[p]) = "H"}
@@ -1051,7 +1158,8 @@ OS6Len(r) ==
 OS6(r) ==
     LET a == rd[r] IN
     /\ a.pc = "o_s6"
-    /\ IF cells[a.i][0] # a.vec[a.i] THEN Restart(r, a, a.err)
+    /\ \E x \in Rd(a.i) :
+       IF x # a.vec[a.i] THEN Restart(r, a, a.err)
        ELSE IF a.i + 1 < a.L THEN Goto(r, [a EXCEPT !.i = a.i + 1])
        ELSE IF a.err # NoErr
        THEN IF a.pvec = VecOf(a) /\ a.perr = a.err THEN Finish(r, "corrupt")
@@ -1109,7 +1217,10 @@ FPres(r) ==
         locs == {<<e[2], e[3]>> : e \in cat}
         miss == {l \in locs : HS(v.vec[l[2]]) # l[1] \/ HRole(v.vec[l[2]]) = "T"}
         ok == \A l \in miss : HS(cells[l[2]][0]) = l[1] /\ HRole(cells[l[2]][0]) # "T"
-        vec == [p \in Pos |-> IF \E l \in miss : l[2] = p THEN cells[p][0] ELSE v.vec[p]]
+        \* Probe6 (§R8.2 step 6): the probe's values go into the vector.
+        vec0 == IF Probe6 THEN [p \in Pos |-> IF p < a.L2 THEN a.vec2[p] ELSE v.vec[p]]
+                ELSE v.vec
+        vec == [p \in Pos |-> IF \E l \in miss : l[2] = p THEN cells[p][0] ELSE vec0[p]]
         last == IF new = <<>> THEN a.lk ELSE new[Len(new)]
         next == IF a.after THEN Reopen0(a) ELSE Idle(a) IN
     /\ a.pc = "f_pres"
@@ -1130,14 +1241,28 @@ FLen(r) ==
     /\ Goto(r, [a EXCEPT !.pc = "f_probe", !.L2 = nreg, !.i = 0, !.vec2 = [p \in Pos |-> 0]])
     /\ RUnch
 
+(* Probe6 (§R8.2 step 3, §R2.8): a read that does not check and whose     *)
+(* bytes differ from the view's vector there (zeros past its length)       *)
+(* overlapped a write: read again, up to ReReads times, until a read       *)
+(* checks or equals the vector's bytes, else open again.  The value taken  *)
+(* is the last read.  MutReReadHdrOnly: read again only where the vector   *)
+(* held a header that checks; any other read that does not check is free. *)
 FProbe(r) ==
-    LET a == rd[r] IN
+    LET a == rd[r]
+        vv == view[r].vec[a.i] IN
     /\ a.pc = "f_probe"
-    /\ IF a.pass2 /\ cells[a.i][0] # a.vec2[a.i]
+    /\ \E x \in Rd(a.i) :
+       IF a.pass2 /\ x # a.vec2[a.i]
        THEN Goto(r, Reopen0(a))
-       ELSE Goto(r, [a EXCEPT !.vec2[a.i] = cells[a.i][0], !.i = a.i + 1,
+       ELSE IF Probe6 /\ x <= 0 /\ x # vv /\ (MutReReadHdrOnly => vv > 0)
+       THEN IF a.rr < ReReads THEN Goto(r, [a EXCEPT !.rr = a.rr + 1])
+            ELSE Goto(r, Reopen0(a))
+       ELSE Goto(r, [a EXCEPT !.vec2[a.i] = x, !.i = a.i + 1, !.rr = 0,
                               !.pc = IF a.i + 1 < a.L2 THEN "f_probe" ELSE "f_len2"])
     /\ RUnch
+
+(* FixIPHdr2's steps follow the probe (FIpIdx, below). *)
+IPSplit(r) == Probe5 /\ FixIPHdr2 /\ On("ipidx") /\ view[r].ip # -1
 
 (* After a pass.  "len2": the length again, and the headers of positions   *)
 (* it adds (the writer grows the file before it writes a header there).    *)
@@ -1158,7 +1283,30 @@ FLen2(r) ==
        THEN Goto(r, [a EXCEPT !.pc = "f_probe", !.L2 = nreg])
        ELSE IF On("len2") /\ nreg # a.L2 THEN Goto(r, Reopen0(a))
        ELSE IF On("pass2") /\ ~a.pass2 THEN Goto(r, [a EXCEPT !.pc = "f_probe", !.i = 0, !.pass2 = TRUE])
+       ELSE IF IPSplit(r) THEN Goto(r, [a EXCEPT !.pc = IF MutIPHdrFirst THEN "f_iphdr" ELSE "f_ipidx"])
        ELSE Goto(r, [a EXCEPT !.pc = "f_eval"])
+    /\ RUnch
+
+(* FixIPHdr2 (round 7's form of the fix for R1): after the probe, read the *)
+(* in-progress change's Index, then that position's header again; open     *)
+(* again if the header is no longer the view's in-progress header (a mixed *)
+(* read included: it is a header that changed).  MutIPHdrFirst reads the   *)
+(* header first.                                                           *)
+FIpIdx(r) ==
+    LET a == rd[r]
+        v == view[r] IN
+    /\ a.pc = "f_ipidx"
+    /\ Goto(r, [a EXCEPT !.ipok = IndexOK(cells, v.ip, v.ih),
+                         !.pc = IF MutIPHdrFirst THEN "f_eval" ELSE "f_iphdr"])
+    /\ RUnch
+
+FIpHdr(r) ==
+    LET a == rd[r]
+        v == view[r] IN
+    /\ a.pc = "f_iphdr"
+    /\ \E x \in Rd(v.ip) :
+       IF x # v.ih THEN Goto(r, Reopen0(a))
+       ELSE Goto(r, [a EXCEPT !.pc = IF MutIPHdrFirst THEN "f_ipidx" ELSE "f_eval"])
     /\ RUnch
 
 (* Steps 4 and 5.  A later head naming the view's region as prev_seq with  *)
@@ -1200,15 +1348,30 @@ FEval(r) ==
         \* the view's h (MutNoHeadSeq: a head header with seq above h), or
         \* ("ipidx") the in-progress change's Index, read after the pass,
         \* now checks.
+        \* HSBound: while the bound's position holds the value the open read
+        \* there, the threshold is the bound.
+        thr == IF HSBound /\ v.hbp # -1 /\ a.vec2[v.hbp] = v.hbv THEN v.hb ELSE v.hh
         above == \E p \in 0..(a.L2 - 1) :
-                    /\ a.vec2[p] # 0
-                    /\ IF MutNoHeadSeq THEN HRole(a.vec2[p]) = "H" /\ HS(a.vec2[p]) > v.hh
-                       ELSE hi[a.vec2[p]].hs > v.hh
+                    /\ a.vec2[p] > 0
+                    /\ IF MutNoHeadSeq THEN HRole(a.vec2[p]) = "H" /\ HS(a.vec2[p]) > thr
+                       ELSE hi[a.vec2[p]].hs > thr
         ipdone == On("ipidx") /\ v.ip # -1
-                  /\ (IndexOK(cells, v.ip, v.ih) \/ (FixIPHdr /\ cells[v.ip][0] # v.ih)) IN
+                  /\ IF FixIPHdr2 THEN a.ipok
+                     ELSE IndexOK(cells, v.ip, v.ih) \/ (FixIPHdr /\ cells[v.ip][0] # v.ih)
+        \* Probe6, §R8.2 step 4's second bullet, a header the view holds is
+        \* gone: (a) the probe's value at the view's head position, or at its
+        \* in-progress position, is not that header; (b) the probe took, at
+        \* any position, a header or tombstone with seq v or h and another
+        \* nonce (a seq issued again).
+        goneA == Probe6 /\ ~MutNoGoneA
+                 /\ (a.vec2[v.base] # v.bh \/ (v.ip # -1 /\ a.vec2[v.ip] # v.ih))
+        goneB == Probe6 /\ ~MutNoGoneB
+                 /\ \E p \in 0..(a.L2 - 1) : /\ a.vec2[p] > 0
+                                           /\ HS(a.vec2[p]) \in {vs, v.hh}
+                                           /\ a.vec2[p] \notin {v.bh, v.ih} IN
     /\ a.pc = "f_eval"
     /\ IF Probe5
-       THEN IF above \/ ipdone \/ gone THEN Goto(r, Reopen0(a))
+       THEN IF above \/ ipdone \/ gone \/ goneA \/ goneB THEN Goto(r, Reopen0(a))
             ELSE Goto(r, [a EXCEPT !.pc = "f_pres", !.cut = 0, !.after = FALSE,
                                    !.lk = v.lastId])
        ELSE IF left \/ own \/ gone \/ (moved /\ ~PresentFirst) \/ lk = 0
@@ -1249,7 +1412,7 @@ BHdr(r) ==
 ReaderStep(r) ==
     \/ StartOp(r) \/ OLen(r) \/ OHdr(r) \/ OPick(r) \/ OSrch(r) \/ OReIdx(r) \/ OLog(r)
     \/ OMeta(r) \/ OS6Len(r) \/ OS6(r) \/ FHdr(r) \/ FFwd(r) \/ FPres(r) \/ FLen(r)
-    \/ FProbe(r) \/ FLen2(r) \/ FEval(r) \/ BBlob(r) \/ BHdr(r)
+    \/ FProbe(r) \/ FLen2(r) \/ FIpIdx(r) \/ FIpHdr(r) \/ FEval(r) \/ BBlob(r) \/ BHdr(r)
 
 -----------------------------------------------------------------------------
 WriterStep ==
@@ -1257,7 +1420,7 @@ WriterStep ==
     \/ \E x \in Items(w.cat) : DropItem(x) \/ CarryItem(x) \/ CopyBlob(x)
     \/ \E cp \in w.copy : MoveItem(cp)
     \/ Marker \/ CommitSyncOK \/ CommitSyncBad
-    \/ Grow \/ StartChange \/ HdrWrite \/ HSyncOK \/ ChangeSyncBad \/ IdxWrite \/ ISyncOK
+    \/ Grow \/ StartChange \/ StartRetry \/ HdrWrite \/ HSyncOK \/ ChangeSyncBad \/ IdxWrite \/ ISyncOK
     \/ OpenCold \/ ColdSyncOK \/ ColdSyncBad
     \/ \E p \in Pos : Free(p)
     \/ TombSync
@@ -1357,6 +1520,23 @@ ShapeIPAny == \A r \in Readers :
 (* reg_r3_present_first_nonempty: a refresh presents only when step 2   *)
 (* found records, so a counterexample presents a non-empty set.            *)
 ShapeNonEmptyPresent == \A r \in Readers : rd[r].pc = "f_pres" => NewIds(r, rd[r]) # <<>>
+
+(* Round 4.  The hazard of the round-6 review's trace (draft §R8.2, "A    *)
+(* read that overlaps a write"), one record a region.  The review's own    *)
+(* positions (a free B before A, the writer changing into A) cannot occur: *)
+(* §R6.3 takes the lowest free position, and a B freed after A's header    *)
+(* has head_seq at least A's seq.  Here the later head lands past the      *)
+(* probe's length read instead.  The view is region 0's (V); A = 1 grows   *)
+(* after the view's open, so the view's vector has zeros there; X, V's     *)
+(* commit, fails and survives the change into A (failed tail punch).  The  *)
+(* refresh starts once that change has completed; the writer grows to 2,   *)
+(* changes into it, and writes A's tombstone.  Headers: V, A, 2, A's       *)
+(* tombstone; records: Index, X, A's Index, a commit that fills A, 2's   *)
+(* Index.                                                                  *)
+MixSeq == <<<<"H", 0>>, <<"H", 1>>, <<"H", 2>>, <<"T", 1>>>>
+ShapeMix == /\ \A h \in 1..(nextH - 1) : h <= 4 /\ <<hi[h].role, hi[h].p>> = MixSeq[h]
+            /\ \A id \in 1..(nextR - 1) : id <= 5 /\ rec[id].kind = <<"I", "C", "I", "C", "I">>[id]
+            /\ ShapeAt(0, 2, 1, 4)
 
 TypeOK ==
     /\ nreg \in 1..NP /\ dnreg \in 1..NP

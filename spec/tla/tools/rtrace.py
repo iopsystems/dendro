@@ -35,6 +35,22 @@ def field(v, name):
     m = re.search(r"\b%s \|-> (\"[^\"]*\"|-?\d+|TRUE|FALSE)" % name, v or "")
     return m.group(1).strip('"') if m else "?"
 
+def fn(v, name):
+    m = re.search(r"\b%s \|-> (\([^)]*\))" % name, v or "")
+    return re.sub(r"\d+ :> ", "", m.group(1)).replace(" @@ ", ",") if m else "?"
+
+# Round 4's mixed reads: the header write in progress (hw, when the
+# variable exists and is not empty) and the reader's vectors, in which a
+# mixed read is -h.
+def extra(v, rd):
+    out = ""
+    if v.get("hw") not in (None, "<<>>"):
+        out += f" hw={v.get('hw')}"
+    if "hw" in v:
+        out += (f" vec={fn(rd, 'vec')} vec2={fn(rd, 'vec2')}"
+                f" view.vec={fn(v.get('view'), 'vec')}")
+    return out
+
 def main():
     text = open(sys.argv[1]).read()
     for num, head, v in states(text):
@@ -45,6 +61,6 @@ def main():
               f" durable=[{regions(v.get('dcells', ''), v.get('dnreg'))}]"
               f" w={field(w, 'pc')}@{field(w, 'p')}k{field(w, 'k')}"
               f"{' ab' if field(w, 'ab') == 'TRUE' else ''} rd={field(rd, 'pc')}/{field(rd, 'op')}"
-              f" rres={v.get('rres')} rbad={v.get('rbad')}")
+              f" rres={v.get('rres')} rbad={v.get('rbad')}{extra(v, rd)}")
 
 main()
