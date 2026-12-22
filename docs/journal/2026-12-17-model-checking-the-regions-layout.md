@@ -1363,7 +1363,15 @@ failed commit 2: round 8's concession. Checked for the draft's claims under `Sha
 
 This is `reg_r6_retry_r8`'s path, one move later.
 
-MOVE2_GONE_RESULT
+**Item 18's experiment** (`MoveBack` "gone") lets the second retry take
+the first held position only once its block reads a tombstone or zeros.
+That is after the page was dropped and evicted, when the header there
+can no longer become durable. It ran on `reg_r6_move2_r3`'s bounds
+(`reg_r6_move2_gone`, the draft's claims). It was stopped by hand with
+no violation at depth 39: 25,601,557 distinct states, 4,569,466 queued.
+The extra choice multiplies the space well beyond `reg_r6_move2_r3`'s
+3,186,820. Not settled: whether excluding held positions is a need or
+only a simplification stays open.
 
 ### Item 19: the cap
 
