@@ -1513,7 +1513,32 @@ passes.
 
 ### Does the design hold?
 
-DESIGN_HOLD
+**For the draft's claims, yes, at the bounds run.** With the merged
+position rule, every config re-run passes as before, and `reg_r6_hsb`
+passes with half its round-5 state count. The second move
+(`reg_r6_move2_r3`), the cap (`reg_r6_cap`) and HOLD_OPEN_SENTENCE
+pass to the end. Item 20's claims check is in its section above.
+Configs that were stopped found no violation before they were stopped.
+
+Each rule the design adds is needed at these bounds. Without it, the
+model fails as follows:
+
+- returning to a held position fails `ViewsNoExcluded`;
+- freeing a held position before the change completes fails
+  `ViewsNoExcluded`;
+- a writer open that takes every region its catalog does not name fails
+  `WriterReopens`.
+
+One sentence needs a qualifier. With dropped header pages, the moved
+retry gives up `ViewsSound`, which §R6.3 says it keeps. The draft does
+not claim `ViewsSound` there, so no claim breaks. The sentence is
+item 1 of the draft changes below.
+
+Not re-run under the position rule: `reg_r6_hsb_crash`, the `_idxsame`
+configs with dropped pages, the other reissue configs, `reg_r6_hsb_nopos`
+and `mut_punchfirst`. The rule changes only which position a change
+takes when a header attempt is held, and those configs' results came
+from other mechanisms, but they were not checked again.
 
 ## Results
 
