@@ -1073,9 +1073,8 @@ The review found that the bound was never shown to decide anything:
   and syncs it. Without the position check the bound still applies and
   the view stays behind that head; with it, position 0 holds header 1,
   not the tombstone, and the refresh opens again. The same bounds
-  without the mutation (`reg_r6_hsb_crash`) were stopped at a 60-minute
-  cap with no violation: depth 71, 63,028,201 distinct states, 3,628,016
-  queued.
+  without the mutation (`reg_r6_hsb_crash`) pass: 308,699,328 distinct
+  states, depth 232.
 - `reg_r6_hsb_live` is kept and says nothing about the bound (no view
   there carries one); the journal's round-4 "passes where it applies" is
   withdrawn.
@@ -1099,7 +1098,7 @@ lands, so a space can grow or shrink.
 | `reg_r6_reissue`, `_nogonea`, `_nogoneb`, `_ipre` | pass | 2,404,936 | 213 | 29,192,872 / 213-214 |
 | `reg_r6_reissue_r6`, `_a` | pass | 2,403,894 | 213 | 29,178,211 / 214 |
 | `reg_r6_f1` (`ViewsNoExcluded`, `ViewsCurrent`) | pass | 207,398,939 | 194 | 384,423,114 / 197 |
-| `reg_r6_hsb_crash` | stopped at 60 min, no violation | 63,028,201 (3,628,016 queued) | 71 | new |
+| `reg_r6_hsb_crash` | pass | 308,699,328 | 232 | new |
 | `reg_r6_hold_open_r8` | pass | 43,877,932 | 33 | new |
 | `reg_r6_hold_open` | pass | 34,095,915 | 33 | new |
 
@@ -1172,12 +1171,11 @@ bound with its position check hold every invariant checked:
 `reg_r6_mixed_step6`, `reg_r6_hsb` (where the bound decides refreshes),
 `reg_r7_iphdr_live`, `reg_r6_crash`, `reg_r6_np4`, the reissue set, the
 `_idxsame` configs, `reg_r6_hsb4`, `reg_r6_hold_open` (a failed
-`MoveBlobs`, kills, writer opens and a power loss, with `PageDrop`) and
-the design's hand trace (`reg_r6_f1`, 207,398,939 distinct states). One
-run was stopped at a cap with no violation (`reg_r6_hsb_crash`), and two
-round-4 runs were not re-run
-(`reg_r6_drophdr`, `reg_r6_ipdrop`), so the dropped-header claims rest
-on bounded, unfinished runs as before. The mutations fail as before.
+`MoveBlobs`, kills, writer opens and a power loss, with `PageDrop`),
+`reg_r6_hsb_crash` (the bound with a kill and a writer open) and the
+design's hand trace (`reg_r6_f1`, 207,398,939 distinct states). Two
+round-4 runs were not re-run (`reg_r6_drophdr`, `reg_r6_ipdrop`), so
+the dropped-header claims rest on bounded, unfinished runs as before. The mutations fail as before.
 
 What the bound needs, shown: its position check (`reg_r6_hsb_nopos`,
 item 16), and that no header is written twice with one `seq`
