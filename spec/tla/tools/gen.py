@@ -614,7 +614,11 @@ rwrite("reg_r6_reissue3_reach", m(RBASE, RE3, TB6), inv="TypeOK ReissueThirdWitn
 rwrite("reg_r6_reissue3_sound", m(RBASE, RE3, TB6, MutNoGoneB=T), inv=RINV5,
        constraint="ShapeReissue3")
 # ViewsSound with and without (b), the writer frozen during the reader's
-# open (ShapeReissue3F), and the witness under that shape.
+# open (ShapeReissue3F), and the witness under that shape.  Without (b),
+# ViewsSound fails on a refresh with no seq issued again (a header written
+# at a position the probe has passed, and a dropped one evicted before it
+# reaches its position), which (b) cannot see; reg_r6_reissue3f, with (b),
+# is the control.
 rwrite("reg_r6_reissue3f", m(RBASE, RE3, TB6), inv=RINV5, constraint="ShapeReissue3F")
 rwrite("reg_r6_reissue3f_nogoneb", m(RBASE, RE3, TB6, MutNoGoneB=T), inv=RINV5,
        constraint="ShapeReissue3F")
