@@ -24,7 +24,12 @@ dropped and its `seq` issued again (§R8.2); the entry's "Changes in
 round 6" lists each change. Round 7 answers the TLA+ model's round 3:
 the refresh reads a change in progress's header again after its `Index`,
 and a view holds a bound for a head that failed (§R8.1, §R8.2); the
-entry's "Changes in round 7" lists each change.
+entry's "Changes in round 7" lists each change. Round 8 retries a change
+whose header synced from its `Index`, and a writer open completes a
+change in progress at another position. Round 9 retries a failed header
+write or sync at another position too, and holds the position it leaves
+until the change completes (§R6.3, the owner's choice 13); the entry's
+"Changes in round 8" and "Changes in round 9" list each change.
 
 Section numbers `§R` are this file's. "§N" alone is FORMAT-v6's.
 
@@ -400,16 +405,17 @@ write puts there. Three facts bound what a mixed read can do.
 
 A header block is written only to a region that is not in use: a new
 use's header, before any record of that use (§R6.3), or a tombstone,
-after the commits that free the region are durable (§R7.3). A new use's
-header can be written over a header of the same change only when that
-header's write or sync failed (§R6.3's retry): a change whose header was
-synced is retried from its `Index`, and a writer open completes a change
-in progress at another position (§R6.4 step 1). Round 7 retried from the
-header in both cases, and so wrote over a header that could be synced
-(the journal entry's "Changes in round 8"). Reading a block mid-write as free is
-therefore right about the region's use at that instant, except over a
-header whose sync failed, where it gives the view a dropped and evicted
-page gives (§R6.3, "What is left"). What a mix loses is the earlier value: its `seq`, and its
+after the commits that free the region are durable (§R7.3). No header
+is written over a header of its own change (§R6.3's retry): a change
+whose header was synced is retried from its `Index`, a change whose
+header's write or sync failed is retried at another position, holding
+the first, and a writer open completes a change in progress at another
+position (§R6.4 step 1). Round 7 wrote over the change's header in every
+retry, and round 8 still did after a failed header sync. A header whose
+own sync failed can be made durable by a later sync, so both wrote over
+a header that could be on disk (the journal entry's "Changes in round 8"
+and "Changes in round 9"). Reading a block mid-write as free is
+therefore right about the region's use at that instant. What a mix loses is the earlier value: its `seq`, and its
 `head_seq` as evidence that the writer has moved. Two places depend on
 that evidence, and each compares a block that does not check with the
 recorded bytes:
@@ -689,8 +695,10 @@ choosing large regions. (The model behind the journal entry also wrote an
    comparison proved nothing (the journal entry's "Round 5"). The one
    way a value can return is a header or tombstone write whose sync
    failed and whose page the kernel dropped and then evicted. A header
-   whose sync failed belongs to a change that never completes (§R6.3),
-   so the open builds the catalog of the base either way; a tombstone
+   whose sync failed belongs to an attempt that never completes; its
+   change completes, if at all, under a later header at another
+   position (§R6.3), so the open builds the catalog of the base either
+   way; a tombstone
    whose sync failed leaves its region unpunched (§R7.3), so its items,
    which no durable catalog names, are still its old use's bytes.
 
@@ -713,9 +721,8 @@ choosing large regions. (The model behind the journal entry also wrote an
    the use, or a tombstone, written after the commits that free the
    region are durable, so the catalog of a log read to its end names
    nothing in it (step 5). A new use's header is never written over a
-   header of its own change whose sync returned (§R2.8, §R6.3's retry);
-   over one whose sync failed, the mix gives the view that header's
-   dropped and evicted page gives (§R6.3, "What is left"). A mixed read at one step and not at the
+   header of its own change, whether that header's sync returned or
+   failed (§R2.8, §R6.3's retry). A mixed read at one step and not at the
    other makes the vectors differ, and the attempt restarts. Two mixes
    of different writes are equal only by chance (§R2.8).
 
@@ -797,15 +804,18 @@ in progress from its header write until its `Index` sync returns.
    the zeros ahead of its log (§R7.5) and any unused tail.
 
 If step 1's parts, step 2 or step 3 fail, the change is retried at the
-next commit at the same position, with the same `prev_*`. Where the
-retry starts depends on what failed (round 8):
+next commit, with the same `prev_*`. Where the retry starts, and where it
+writes, depend on what failed (round 9, the owner's choice 13):
 
-- **Step 1's parts, or the header's write or sync.** The parts are
-  written again if they failed, then the change goes from step 2, with
-  `seq` one more again and a fresh `nonce`. If the failed attempt wrote
-  a header, the block holds that header, whose sync did not return; if
-  its parts failed, no header was written, and the block holds the free
-  region's earlier value.
+- **Step 1's parts.** No header was written. The parts are written
+  again, and the change goes from step 2.
+- **The header's write or sync.** The change goes from step 2 at
+  **another position**, with `seq` one more again and a fresh `nonce`.
+  The position is taken by §R6.4 step 1's rule: the lowest position the
+  writer does not hold whose header block is a tombstone or does not
+  check, or else the growth position. The position the failed attempt
+  wrote is *held* (below). The writer does not write its header block
+  again until the change has completed.
 - **The `Index`'s write or sync, after the header's sync returned.** The
   change goes from step 3: the writer writes the `Index` again, the same
   bytes from memory, and syncs. It does **not** write the header block.
@@ -821,14 +831,83 @@ retry starts depends on what failed (round 8):
   next sync covers them even if the failed sync dropped them, as §R6.4
   step 2's rewrite does. The region is a change in progress, not a head
   region the writer has left, so §R6.4's rule against writing again in a
-  region after a failure does not apply to it.
+  region after a failure does not apply to it. The model's round 5 (its
+  own PR) checks this form, the attempt's `Index` again from memory over
+  whatever the page cache holds (its `IdxSame`): `reg_r6_retry`
+  (18,359,460 distinct states, depth 139), `reg_r6_mixed`, `reg_r6_hsb`
+  and `reg_r6_reissue` pass every invariant with it.
+
+**Held positions.** A position that a header attempt of a change left
+behind, at a live writer's retry or at a writer open (§R6.4 step 1), is
+*held* until the change has completed, its `Index` sync returned. The
+writer then frees it as §R7.3 frees any region: a tombstone, with a
+`seq` above the completed head's, its sync, then a punch of the rest.
+Every held position is freed that way, and nothing else writes to it
+meanwhile. Until then it is not free (§R7.2): a later sync may have made
+its header durable, and that header names the base as `prev_seq`. No
+`Index` was written under it, since a failed header write or sync stops
+the attempt before step 3, so no catalog item names it. A writer killed
+before the tombstones leaves the headers. `verify` accepts any number of
+them, and a writer open frees them once the change it completes has
+completed (§R6.4).
+
+**The cap.** Each failed header attempt holds a region until the change
+completes, so repeated header failures consume regions; round 8's retry
+at the same position consumed none. A held position counts as a region
+left after a failure toward §R6.4's limit: when the regions left and the
+positions held, together, exceed max(2, a quarter of the regions in use)
+within one hour of commits, the writer stops with the last error. Each
+failed attempt also fails its commit, a dropped tick (§R6.4), so the
+dropped-tick limit (`MAX_CONSECUTIVE_DROPPED_TICKS`) bounds them too. The
+writer stops at whichever limit it reaches first. Either limit leaves a
+stopped writer, as on any failing disk, and the next writer open
+completes the change elsewhere and frees what was held. A held region
+costs its header block, 4 KiB allocated, and, when it came from growth,
+one region of the file's length, all a hole but that block. An `Index`
+failure holds nothing: its retry stays at the position, and spends no
+`seq` and no region.
+
+**Why another position** (round 9). Round 8 retried a failed header
+write or sync at the same position, writing a new header over the
+attempt's header H(s), on the ground that H(s) was not synced. But a
+header whose own sync failed can still reach the disk, through a later
+sync of anything in the file or a cache flush that succeeds later, as
+§R6.4 says of a failed record. On Linux the header's write can complete
+while the cache flush (`REQ_PREFLUSH`) fails, and the next flush that
+succeeds makes it durable. On FreeBSD, on illumos, and on NFS for some
+errors, the page stays dirty after the error, and a later sync writes
+it. And the error a sync reports through Linux's errseq can come from
+another page of the file. (These come from reading the sources, not from
+a measurement.) The writer cannot tell which happened, and a reader
+cannot tell "its own sync returned" from "a later sync covered it". The
+model's round 5 (its own PR) found the failure under round 8's rule
+(`reg_r6_retry_r8`, `ViewsNoExcluded`, a 30-state trace):
+
+1. Header 3's own sync fails.
+2. The writer frees region 0. The tombstone's sync returns, and it
+   writes header 3's page too.
+3. The retry writes header 5 over header 3.
+4. An open reads that block mid-write at §R5 step 2 and at step 6, gets
+   the same mix both times, takes the base as the newest head, and
+   presents commit 4, which header 3, now durable, excludes.
+
+At another position every header write lands on a block that is a
+tombstone or does not check, as §R2.8 requires, so a mix of it is a mix
+of a free region's block, which a reader rightly takes as free. With the
+model's `RetryMove`, which is this rule, `reg_r6_retry` (three
+positions, failed syncs, no dropped pages) passes every invariant,
+`ViewsSound` included: 30,963,901 distinct states, depth 140.
+Round 8 gave up `ViewsSound` here, by the view a dropped and evicted
+page gives, through a mix of H(s) and the new header (`reg_r6_retry_sound`
+fails it, a 19-state trace); round 9 gives up nothing there.
 
 **Why the synced header is not written again.** Round 7 retried every
-failure from step 2, which wrote a new header over the change's own
-header even when that header's sync had returned. §R2.8 rests on a
-header block being written only to a region not in use, and that write
-broke it. The TLA+ model of this layout (its own PR, round 4) found the
-failure (`reg_r6_retry_asis`, `ViewsNoExcluded`, depth 21):
+failure from step 2, at the same position, which wrote a new header over
+the change's own header even when that header's sync had returned.
+§R2.8 rests on a header block being written only to a region not in use,
+and that write broke it. The TLA+ model of this layout (its own PR,
+round 4) found the failure (`reg_r6_retry_asis`, `ViewsNoExcluded`,
+depth 21):
 
 1. A commit X fails, and a change starts with `prev_end` before it.
 2. The header H(s) is synced; its `Index` sync fails.
@@ -839,14 +918,13 @@ failure (`reg_r6_retry_asis`, `ViewsNoExcluded`, depth 21):
 4. The open takes the base as the newest head, reads it to its end, and
    presents X, which the synced H(s) excludes.
 
-The model passes with a different fix, `FixRetrySame`: rewrite the same
-header bytes. In the model the writer checks that the header is still
-there and writes it in one step. A real writer must read the block back,
+The model passed with a different fix, `FixRetrySame`: rewrite the same
+header bytes. In the model the writer checked that the header was still
+there and wrote it in one step. A real writer must read the block back,
 or write the bytes from memory, and the header's page can be evicted in
-between when its sync failed. The model's reviewer ran that version on a
-scratch copy of the model (`reg_r6_hsb`'s bounds with four header
-writes), and it fails `ViewsCurrent` at depth 41; the run is reported in
-that review, not yet in the model's entry:
+between when its sync failed. The model's round 5 builds that form as
+`MutRetrySameMem` (`reg_r6_hsb_mem`, `reg_r6_hsb`'s bounds with four
+header writes), and it fails `ViewsCurrent` in a 41-state trace:
 
 1. H3 at position 2 fails its sync.
 2. Region 0 is freed. Its tombstone, with `head_seq` 3, is synced.
@@ -859,38 +937,12 @@ that review, not yet in the model's entry:
    unchanged, so the bound applies. H3's `head_seq` 3 is not above it,
    and the view stays behind a synced head.
 
-So a header block is never written twice with the same `seq`, and a
-header whose sync returned is never written over by its own change. A
-retry from step 3 writes no header. A retry from step 2 writes one only
-over a header whose sync did not return, with a higher `seq`.
-
-**What is left, after a failed header sync.** The retry then writes over
-H(s), whose sync did not return. A read of the block mid-write can
-return a mix of H(s) and the new header, and a reader takes it as free:
-the base is the newest head, read to its end, perhaps with the failed
-commit X. When H(s)'s page was dropped, that is the view a reader gets
-anyway once the page is evicted, which §R8.2 concedes (its paragraph on
-a dropped header page). H(s) may also be on disk despite the failed
-sync, which reports a failure for the file, perhaps on another page;
-then the mix alone gives that view, one in which the reader goes back
-to before H(s). Either way it is a view of a failed commit, as a plain
-view's is (§12.1), and nothing stronger is lost:
-
-- No completed change is lost. H(s)'s change never completed, and no
-  record of it or `Index` was written (step 3 follows the header's sync).
-- No commit is presented that a header synced before the read excludes.
-  H(s) was not synced, and the new header is the one being written.
-- X was reported failed (§R6.4). A plain view can present a commit whose
-  sync did not return (§12.1), and one reported failed can still become
-  durable (§2.4; §R8.2, near its end).
-- A view that holds H(s) as a change in progress opens again: its
-  probe's second bullet, or the third bullet's header re-read, finds the
-  block no longer H(s) (§R8.2 step 4). Once the new header is synced its
-  `seq` is above `h`, and the first bullet finds it.
-
-The model shows the same: with `ViewsSound` checked, the round-7 retry
-fails earlier (depth 19) on a retry over a header whose sync failed, and
-its entry says that view is the one a dropped and evicted page gives.
+So a header block is never written twice with the same `seq`, and no
+retry writes over a header of its own change. A retry from step 3
+writes no header. A retry from step 2 writes one, with a higher `seq`,
+at a position that is free. Round 8's same-position retry after a
+failed header sync wrote over a header that might be durable; round 9
+moves it (above).
 
 **If the `Index` sync keeps failing.** Each commit retries step 3 first
 and, while it fails, fails as any failed write does (§R6.4: counted as a
@@ -904,18 +956,16 @@ same, and the retry writes the same bytes. The writer stops at the dropped-tick 
 killed or stopped meanwhile leaves the change to the next writer open
 (§R6.4 step 1).
 
-The one exception to the same position is `ENOSPC` (§R7.6): the retry may
-move to an unpunched free region, with the same `prev_*`, writing a new
-header there from step 2. A writer open completes a change in progress
-at another position as well (§R6.4 step 1). A header left at the
-first position then names the base as `prev_seq` without being the newest
-head; no catalog item names it, and once the retried change has completed
-(its `Index` synced) the writer frees it, writing a tombstone there
-(§R7.3). Until then it is held as §R7.2 holds a region a failed record
-names, since its `Index`, if its bytes persisted, names parts. A writer
-killed before the tombstone leaves such a header; `verify` accepts any
-number of them, and a writer open frees them. No commit is written until
-the change completes.
+**`ENOSPC`** (§R7.6). A header failure's retry moves anyway; under
+`ENOSPC` it prefers an unpunched free region among those step 1's rule
+allows. An `Index` failure under `ENOSPC` may move too, to an unpunched
+free region, writing a new header there from step 2 with the same
+`prev_*`. The position it leaves, whose header was synced, is held and
+freed as above, and counts toward the cap. Its `Index`, if its bytes
+persisted, names parts, so §R7.2 holds them until the change completes.
+Once the change completes, a header held at a position names the base
+as `prev_seq` without being the newest head, and no catalog item names
+it. No commit is written until the change completes.
 
 A cold region is opened the same way with `role` 1 and no `Index`; its
 header is synced before any `Blobs` record, blobs or a part, is written
@@ -927,10 +977,14 @@ After a write or sync of a record in the head region fails, the writer
 does not truncate, write again or sync again in that region. It leaves it:
 the failed commit is reported failed (§7, dropped ticks); the next commit
 changes region first, with `prev_end` at the end of the last commit whose
-sync returned and `prev_abandoned` 1. A failed change is retried at the
-same position, so repeated failures do not consume regions. If the writer
-leaves more than max(2, a quarter of the regions in use) regions after
-failures within one hour of commits, it stops with the last error. This
+sync returned and `prev_abandoned` 1. A failed `Index` of a change is
+retried at the same position, so repeated `Index` failures do not
+consume regions; a failed header write or sync is retried at another
+position, and holds the one it leaves until the change completes
+(§R6.3). If the regions the writer leaves after failures and the
+positions it holds for failed header attempts, together, are more than
+max(2, a quarter of the regions in use) within one hour of commits, it
+stops with the last error (§R6.3, "The cap"). This
 replaces, inside a handle, §2.4's truncate of a failed append and §7's
 rewrite of unsynced bytes. A failed record can still become durable (a
 later sync in the file, or a kill before the writer leaves the region), so
@@ -942,8 +996,10 @@ A writer opening a file reads it as §R5 does, under the lock, then:
 1. If a change is in progress, it completes the change at another
    position, from §R6.3 step 2, with the in-progress header's `prev_*`,
    the next `seq` (§R8.3), and a fresh `nonce`. The position is the
-   lowest whose header block is a tombstone or does not check, or else
-   the growth position; a region whose header checks is not taken, even
+   lowest that the writer does not hold (§R6.3) and whose header block
+   is a tombstone or does not check, or else the growth position. A live
+   writer's retry after a failed header write or sync takes its position
+   by the same rule. A region whose header checks is not taken, even
    if the open's catalog names nothing in it, until the change has
    completed. The open's catalog runs only to the in-progress header's
    `prev_end`, so a cold region that a failed `MoveBlobs` after
@@ -954,8 +1010,8 @@ A writer opening a file reads it as §R5 does, under the lock, then:
    `MoveBlobs`, and the cold region's header would no longer check
    (`Corrupt` at §R5 step 5; the §R12 row on a writer open's torn header).
    The in-progress position itself is not taken, since its header
-   checks. The in-progress header is left where it is, and
-   freed once the change has completed, as after `ENOSPC` (§R6.3).
+   checks. The in-progress header is left where it is, held, and
+   freed once the change has completed (§R6.3, "Held positions").
    Nothing in the base is written again: every byte before `prev_end` was
    synced before the header was written, and no marker is owed at
    `prev_end` (§R6.3 step 2). A live writer's retried header (§R6.3)
@@ -981,7 +1037,12 @@ A writer opening a file reads it as §R5 does, under the lock, then:
      syncing it (§7's open-time rewrite). The change would complete and
      take commits under a header that is only in the page cache; when
      its page is evicted, the position reads as its earlier value, the
-     base is the newest head again, and every commit since is gone.
+     base is the newest head again, and every commit since is gone. The
+     model's round 5 (its own PR) shows it: with this open
+     (`MutOpenReadBack`), the header's sync fails and drops its page,
+     the writer is killed, the open's sync and read-back find the header
+     unchanged, the change completes on it, and the writer frees the
+     durable base (`reg_r6_orb_drop`, `PunchSafe`, a 12-state trace).
    - Writing the same bytes again, from what the open read, is the
      model's `FixRetrySame`, and fails `ViewsCurrent` once the page is
      evicted between the read and the write (§R6.3).
@@ -993,14 +1054,13 @@ A writer opening a file reads it as §R5 does, under the lock, then:
    one more region in use until the in-progress position's tombstone,
    and the allocation of a header block and the `Index`'s blocks, which
    completing at the same position also needed after a punch. Only a
-   writer open after an unclean end during a change pays it. On a full
-   volume it can cost more: a writer that took an unpunched region under
-   `ENOSPC` (§R7.6) and died mid-change leaves a change that completing
-   in place could finish with no allocation, while another position may
-   need one. If completing the change fails, the open still returns the
-   writer, as after any failed write; it frees no region (below), and
-   each commit retries the change first, as §R6.3 does, until one
-   completes it.
+   writer open after an unclean end during a change pays it. If
+   completing the change fails, the open still returns the writer, as
+   after any failed write; it frees no region (below), and each commit
+   retries the change first, as §R6.3 does, until one completes it. On a
+   full volume that can leave the file stuck, with no commit possible
+   until space is freed outside it (§R7.6, "A change stuck on a full
+   volume").
 2. Otherwise it writes again the base region's unsynced tail, from the
    bytes it read and checked (meta and every blob CRC): every record after
    the last commit with operations that a record follows, through the end
@@ -1098,10 +1158,9 @@ A region is free when all of these hold:
   of record name such regions: a `MoveBlobs` (its cold region) and an
   `Index` (the cold regions that hold its parts), whether a cleaning's, a
   close's or a region change's own; for the last, the change that
-  excludes it is the retried change, at the same position or, after
-  `ENOSPC` or at a writer open, at another (§R6.3, §R6.4 step 1), and
-  the hold also covers the first position's region, whose header names
-  the base. A record whose
+  excludes it is the retried change, at the same position after a
+  failed `Index`, or at another after a failed header write or sync,
+  after `ENOSPC`, or at a writer open (§R6.3, §R6.4 step 1). A record whose
   write or sync failed can still become durable: a later sync of
   anything in the file (the next cold region's header, say) or a kill
   before the writer leaves the region makes it so, and a writer open
@@ -1112,14 +1171,19 @@ A region is free when all of these hold:
   `Index` can persist before its sync returns, and then names its parts
   under a header that checks (§R12). For a failed `MoveBlobs`, round 7
   showed the need with a retried header torn over a synced one, which no
-  longer happens (§R6.3): a header whose sync returned stays (short of a
-  power loss before the next full sync on macOS, §7), so the
-  left region is the newest head again only if the new header's sync
-  failed, and then the hold has not ended. The hold could end at the
+  longer happens (§R6.3): no retry writes over its change's header, and
+  a header whose sync returned stays (short of a power loss before the
+  next full sync on macOS, §7), so the left region is the newest head
+  again only if no header of the change reached the disk, and then the
+  hold has not ended. The hold could end at the
   header's sync for that case; it is kept to the `Index`'s, one rule for
   both kinds. Every other failed commit
   names only items in the head region it was written to, which is not
-  free while it is the base.
+  free while it is the base;
+- it is not a position held for a change's failed header attempt, or
+  left by a writer open or an `ENOSPC` retry, until that change has
+  completed (§R6.3, "Held positions"): its header names the base, and a
+  later sync may have made it durable even when its own sync failed.
 
 ### R7.3 Freeing, punching and reuse
 
@@ -1288,11 +1352,45 @@ zeros into a punched region, or reuses one. Then:
 - a failed zeros write does not fail the commit; it is retried by the next
   commit that needs it;
 - if the volume stays full, the writer stops with the error at whichever
-  limit it reaches first: the regions left after failures (§R6.4, more
-  than max(2, a quarter of the regions in use) within an hour), or the
-  dropped-tick limit (`MAX_CONSECUTIVE_DROPPED_TICKS`). On APFS, where a
-  region change can succeed and the next commit's sync then fail, the
-  first is usually the one reached.
+  limit it reaches first: the regions left after failures and the
+  positions held for failed header attempts (§R6.3, "The cap"; §R6.4:
+  more than max(2, a quarter of the regions in use) within an hour), or
+  the dropped-tick limit (`MAX_CONSECUTIVE_DROPPED_TICKS`). On APFS,
+  where a region change can succeed and the next commit's sync then
+  fail, the first is usually the one reached. A header retry under
+  `ENOSPC` moves as any header retry does, and the position it leaves is
+  held and counted; it takes an unpunched free region where step 1's
+  rule allows one.
+
+**A change stuck on a full volume.** A writer that took an unpunched
+free region under `ENOSPC` and died during the change leaves a change in
+progress there. A writer open completes it at another position (§R6.4
+step 1), never in place, and on a full volume every other position may
+need an allocation: a punched free region needs blocks for the `Index`,
+growth extends the file, and a region whose tombstone failed still has a
+header that checks, which the open does not take. The open frees no
+region until the change completes, so it cannot make room inside the
+file either. The file then stays stuck:
+
+- **The writer.** The writer open returns a writer whose every commit
+  fails with the `ENOSPC` error while the change cannot complete; it
+  stops at the dropped-tick limit or at the cap, as above. Every later
+  writer open does the same. No commit succeeds until space is freed.
+- **Readers** are not affected. An open takes the base to the
+  in-progress header's `prev_end` (§R5 step 3), which holds every
+  acknowledged commit, and a view refreshes with nothing new.
+- **An operator** sees the writer fail with `ENOSPC` on a volume that is
+  full, as with any full volume; `space_stats` (§R7.7) counts the
+  in-progress and held positions in `regions_in_use`.
+- **Recovery.** Free space on the volume outside the file, or grow the
+  volume. The next commit's retry, or the next writer open, then
+  completes the change, and frees the held positions and any region
+  that the change waited on. Nothing in the file needs repair.
+
+Completing in place would need no allocation here, but round 8 showed
+that a writer open cannot tell whether the in-progress header is durable
+(§R6.4 step 1, "Why not at the same position"), so this draft accepts
+the stuck file on a full volume rather than write over that header.
 
 ### R7.7 `space_stats`
 
@@ -1559,9 +1657,9 @@ headers; on monotone headers it has nothing to add: the model's
 `reg_tomb_nolen2` passes with one length read).
 A dropped header page, once evicted, can hide a head header that was
 visible at the length read. That header's sync failed, so its change
-never completed; the writer retries it at the same position, overwriting
-the dropped page, or after `ENOSPC` at another, and a writer open
-completes it at another (§R6.3, §R6.4 step 1). The refresh may then
+never completed at its position; the writer retries it at another
+position, holding the first, and so does a writer open (§R6.3, §R6.4
+step 1). The refresh may then
 present a commit that the retried change excludes once it completes,
 which is the case of the next paragraph. A dropped tombstone hides only
 a free region, whose freeing followed a head change already synced. The
@@ -1674,14 +1772,20 @@ The same re-read covers two more cases:
   head. The model's round 4 (its own PR) reaches a reissued `seq` that a
   view holds, at the in-progress position (`reg_r6_reissue_reach`), and
   passes with round 7's re-read alone, with the second bullet's
-  position check alone, and with both (`reg_r6_reissue`, 29,192,872
-  distinct states, depth 213); with neither it fails `ViewsSound`
-  (`reg_r6_reissue_asis`, depth 38). The second bullet's other check, a
-  `seq` `v` or `h` with another nonce at any position, never decides a
-  refresh in any of its traces: alone it fails (`reg_r6_reissue_b`,
-  depth 40), and the case it is for, a reissue at another position,
-  needs a move the model does not have (`ENOSPC`'s retry elsewhere). It
-  is kept on argument only.
+  position check alone, and with both (`reg_r6_reissue`); with neither
+  it fails `ViewsSound` (`reg_r6_reissue_asis`, depth 38). Its round 5
+  re-runs the set with the moved retry and finds the same
+  (`reg_r6_reissue`, 2,404,936 distinct states, depth 213). The second
+  bullet's other check, a `seq` `v` or `h` with another nonce at any
+  position, never decides a refresh in any of its traces: alone it
+  fails (`reg_r6_reissue_b`, depth 40). The case it is for, a reissue at
+  another position, now arises without `ENOSPC`: a retry that moves
+  (§R6.3) and is torn, or whose page is dropped and evicted, lets its
+  `seq` be issued again at a third position. The model's reissue
+  configs have two positions, where a moved retry has nowhere to go, so
+  they do not reach it. The check is kept on argument only, and "For
+  the model" in the journal entry asks for a reissue config with three
+  positions or more.
 
 **A head that failed, and the bound** (round 7). The round-6 review
 found a file in which every refresh opens again, indefinitely:
@@ -1718,15 +1822,17 @@ before the probe began whose `seq` is above `h`. Such a head has a
 - A writer that read X at its open, or wrote X, issues every later
   `seq` above X's, which is above `b`, since X was written after H(b)
   under the file's one counter. That holds of every header block the
-  writer writes, including a retry (round 8): a retry after a failed
-  header sync writes a new header with the next `seq`; a retry after a
-  failed `Index` sync writes no header; a writer open completes a change
-  in progress with a new header at another position. No header is ever
+  writer writes, including a retry (rounds 8 and 9): a retry after a
+  failed header write or sync writes a new header with the next `seq`,
+  at another position; a retry after a failed `Index` sync writes no
+  header; a writer open completes a change in progress with a new header
+  at another position. A position a retry leaves is held, and its next
+  write is a tombstone with a higher `seq` still (§R6.3). No header is ever
   written again with a `seq` it carried before, so a head the writer
   writes after reading X is never H(b) itself, with its old `seq`. That
   is what the model's `FixRetrySame`, done as a real writer would do it,
   breaks: it writes H3 again with `seq` 3, equal to the bound
-  (§R6.3, `ViewsCurrent` at depth 41).
+  (§R6.3; `reg_r6_hsb_mem`, `ViewsCurrent`, a 41-state trace).
 - A later writer whose open did not read X opened after X left its
   position.
   X leaves only for a higher value, which also has a `seq` above `b`, or
@@ -1738,8 +1844,10 @@ before the probe began whose `seq` is above `h`. Such a head has a
   bytes, and its position's value only increases (§R2.7): what is
   written over it later is a tombstone or a later use's header, with a
   `head_seq` at least its `seq`. Round 8 made this so for a change's
-  own header too (§R6.3). The probe therefore takes it, or a later
-  value, at its position.
+  own header whose sync returned, and round 9 for one whose own sync
+  failed and which a later sync made durable: no retry writes over
+  either (§R6.3). The probe therefore takes it, or a later value, at its
+  position.
 
 The bound is not used by the third bullet, which compares the
 in-progress header by identity, so it does not reopen the hole above.
@@ -1786,39 +1894,64 @@ with its in-progress fix, with atomic header reads, and supports it:
 The model's round 4 (its own PR) drops the atomic header reads (its
 `MixedRead`: a read during a header write may return a mix of that
 write) and checks round 6's and 7's rules, with its own fix for the
-retry (`FixRetrySame`) on in every config; round 8 replaces that fix
-(§R6.3), and the model's round 5 checks the replacement:
+retry (`FixRetrySame`) on in every config. Its round 5 replaces that fix
+with round 8's `Index` retry (`RetryIdx`) and the moved header retry
+(`RetryMove`), which is this draft's rule since round 9 (§R6.3), and
+re-runs the configs below on them:
 
 - step 3's byte comparison is needed, and the narrower rule fails
   ("A read that overlaps a write", above); with it, `reg_r6_mixed`
-  passes;
+  passes (71,462 distinct states, depth 154);
 - §R5 step 6 with mixed reads at either read, four positions and
   cleaning, passes (`reg_r6_mixed_step6`, 23,899,706 distinct states,
   depth 188);
 - round 7's re-read, in its own steps, passes on the live writer's
   bounds (`reg_r7_iphdr_live`, 454,958 distinct states, depth 170); the
-  header read first fails `ViewsSound` (`reg_r7_iphdr_first`, depth 46);
+  header read first fails `ViewsSound` (`reg_r7_iphdr_first`);
 - a reissued `seq` is reached and covered ("The same re-read covers two
   more cases", above). The second bullet's check (a), the view's own
   headers at their positions, does the work; check (b), a `seq` `v` or
-  `h` with another nonce anywhere, is never decisive and is kept on
+  `h` with another nonce anywhere, is never decisive, and its case needs
+  a third position the reissue configs do not have; it is kept on
   argument only;
-- the bound passes where it applies (`reg_r6_hsb`, 85,193,020 distinct
-  states, depth 232; a run with a kill and two refreshes stopped at
-  depth 55 with no violation), and changes nothing on the live
-  writer's bounds;
-- the headline configs pass on these rules: a crash (`reg_r6_crash`),
-  the hand trace (`reg_r6_f1`, 384,423,114 distinct states), and four
-  positions unshaped (`reg_r6_np4`); the tombstone mutations still fail
-  (`reg_r6_f1_nohs`, `reg_r6_mut_punchfirst`);
-- the retry over the change's own header fails (`reg_r6_retry_asis`),
-  which round 8 answers (§R6.3);
-- with dropped header pages, three runs stopped at their caps with no
-  violation (above).
+- the bound decides refreshes in `reg_r6_hsb`: with the bound removed,
+  a refresh there that presents would open again instead (the model's
+  `BoundDecidesWitness`, a 37-state trace). With it, `reg_r6_hsb` passes
+  every invariant (21,258,464 distinct states, depth 226), and so does
+  the same shape with a kill and a writer open (`reg_r6_hsb_crash`,
+  308,699,328 distinct states, depth 232). Its position check is needed:
+  without it, `reg_r6_hsb_nopos` fails `ViewsCurrent` (a 44-state
+  trace). So is "no header written twice with one `seq`": the retry from
+  memory fails (`reg_r6_hsb_mem`, §R6.3). On the live writer's bounds no
+  view carries a bound (`reg_r6_hsb_live`), so those say nothing about
+  it;
+- the headline configs pass on these rules: a crash (`reg_r6_crash`,
+  69,281,149 distinct states), the hand trace (`reg_r6_f1`, 207,398,939),
+  and four positions unshaped (`reg_r6_np4`, 5,669,464); the tombstone
+  mutations still fail (`reg_r6_f1_nohs`, `reg_r6_mut_punchfirst`);
+- the retry over the change's own header fails, both round 7's after a
+  synced header (`reg_r6_retry_asis`) and round 8's after a failed
+  header sync (`reg_r6_retry_r8`, `ViewsNoExcluded`, a 30-state trace);
+  the moved retry passes every invariant, `ViewsSound` included
+  (`reg_r6_retry`, 30,963,901 distinct states, depth 140). At its three
+  positions the moved retry never moves twice, so a second move is not
+  yet checked;
+- the writer open at another position, with a failed `MoveBlobs`,
+  kills, a power loss and `PageDrop`, passes (`reg_r6_hold_open`,
+  34,095,915 distinct states, depth 33). That config has no readers, so
+  it checks the writer's side (the catalog never names a punched or
+  reused region, and a writer open succeeds), and its reader invariants
+  pass trivially; the same holds of the same bounds under round 8's rule
+  (`reg_r6_hold_open_r8`). The open that syncs
+  and reads its header back fails `PunchSafe` (`reg_r6_orb_drop`, §R6.4
+  step 1);
+- with dropped header pages, three runs of round 4 stopped at their caps
+  with no violation (above); round 5 did not re-run them.
 
-Not yet checked: round 8's retry rule and the writer open's completion
-at another position, and the bound without its position check. The
-journal entry's "For the model" lists them for the model's round 5.
+Not yet checked: a moved retry that moves twice, at four positions or
+more; the cap on held positions; a reissue at a third position, for
+check (b); and the writer open taking a held cold region, as a mutation.
+The journal entry's "For the model" lists them.
 
 **Choice 5 (decided 2026-12-18): every refresh reads every header, on
 ABA-proof headers (tombstones).** One pass: one 4 KiB read per region per
@@ -2011,8 +2144,8 @@ offset. The `seq` alone is not enough, since a `seq` can be issued twice
 before the next full sync can lose a header whose sync returned, after
 its region's ranges were shipped; the next writer issues that `seq`
 again, and that use is shipped too. (Round 7's example, a retried
-header torn over a synced one, no longer arises: §R6.3 does not write
-over a synced header.) The
+header torn over a synced one, no longer arises: §R6.3 writes no
+header over one of its own change.) The
 uploader deletes the objects of a region freed at a writer open, as it
 does those of any freed region. The writer may not free a region until
 the uploader has shipped the record that frees it and every record
@@ -2064,17 +2197,18 @@ What open recovers. "Acknowledged": the commit's sync returned success.
 | a commit's write or sync in progress | the commit whole, torn, or absent | the log to the last record that checks (§R2.4); every acknowledged commit is before it |
 | a marker lost before the next commit | commit, a 64-byte span that does not check, commit | the lost-marker rule reads past the span; bytes of an earlier use or zeros cannot satisfy it, since they do not check under the region |
 | growth: the file extended, header not yet written | a longer file whose last region's header does not check | the region is free; the next change takes it |
-| region change: header write torn | the new position's header does not check | the base is still the newest head; nothing acknowledged is lost; the next writer takes the same position (it is the lowest free) |
+| region change: header write torn | the new position's header does not check | the base is still the newest head; nothing acknowledged is lost; a live writer retries at another position and holds this one (§R6.3); after a power loss, the next writer takes this position if it is the lowest free |
 | region change: header synced, `Index` not | a header that checks, old or torn bytes after it | a change in progress (§R5 step 3); the base is read to `prev_end`; a live writer retries from the `Index`, without writing the header (§R6.3); the next writer open completes the change at another position and then frees this one (§R6.4 step 1) |
-| a retried change's header torn, after the first attempt's header sync failed | the position's header does not check | the next writer issues that `seq` again, with a new `nonce`. Round 8: the first attempt wrote no `Index`, since a failed header sync stops the change before step 3, and a change whose header was synced is not retried from the header (§R6.3). An `Index` of an earlier use of the position checks under the new header only with probability 2^-32, and its `number` is at or below the new header's `first_number`, so the open's search does not take it (§R5 step 3) |
+| a retried change's header torn, after the first attempt's header write or sync failed | the retry's position, another than the first (§R6.3), holds a header that does not check; the first position holds the first attempt's header if a later sync or flush made it durable, else what it held before | if the first header is on disk it is the newest head, a change in progress with no `Index`: the base is read to `prev_end`, and the next writer open completes the change at a third position and frees the first (§R6.4 step 1). Otherwise the base is the newest head. Either way nothing acknowledged is lost, and the next writer may issue the torn header's `seq` again, with a new `nonce`, at whichever position it takes. The first attempt wrote no `Index`, since a failed header write or sync stops the change before step 3. An `Index` of an earlier use of the retry's position checks under a new header there only with probability 2^-32, and its `number` is at or below that header's `first_number`, so the open's search does not take it (§R5 step 3) |
+| a header's own sync fails, a later sync of the file returns and writes its page; the retry at another position is in progress | the first header, durable; the retry's position as it was, or the retry's header whole or torn | an open finds the first header, a change in progress, or the retry's header if it checks, whichever has the higher `seq` that checks; either names the same `prev_*`, so the catalog is the base's to `prev_end`. No header was written over the first, so a read of either block mid-write is a read of a free region's block (§R2.8). Round 8 retried over the first header here, and an open could present a commit it excludes (the model, its own PR: `reg_r6_retry_r8`) |
 | a region change after a commit, its marker written or not | the base's last commit, possibly its marker after it; the new header's `prev_end` at the commit's end | the commit is synced by §R2.5's second test; the base's log ends at the commit (§R2.4); a marker after it, whole, torn or lost, is outside the log; no rewrite is needed |
 | freeing: tombstone written, its sync not returned | the region's first block holds the tombstone, the old header, or a torn mix that does not check; the rest not yet punched, since the punch waits for the tombstone's sync (§R7.3) | the durable catalog does not name the region (§R7.2), so its items are dropped in all three; a writer open frees it again if the old header is back (§R6.4) |
 | freeing: tombstone synced, punch in progress | the tombstone; the rest partly punched | the region is free; its old records, where not punched, fail the seeded check under any later header |
-| a change retried at another position after `ENOSPC` completes; the writer is killed before the first position's tombstone | a header at the first position naming the base, its `seq` below the newest head's | the open takes the newest head; the first position is free, since no catalog item names it, and a writer open frees it (§R6.3, §R6.4) |
+| a change retried at another position (after a failed header write or sync, after `ENOSPC`, or at a writer open) completes; the writer is killed before a held position's tombstone | a header at each held position naming the base, its `seq` below the newest head's | the open takes the newest head; a held position is free to a reader, since no catalog item names it, and a writer open frees it (§R6.3, §R6.4) |
 | cleaning: `Blobs` written and synced, `MoveBlobs` not durable | a cold region no catalog names | the cold region is free; the blobs' old copies are still live in the victim, which was not freed |
 | cleaning: `MoveBlobs` durable, victim not yet freed | both copies present | the catalog names the new copies; the victim is free and is freed (tombstone, punch) by the next writer's open when it rebuilds the free set |
-| cleaning: the `MoveBlobs` sync fails, its bytes persist; the writer's change of region writes its header, the header's sync fails, and the retried header at the same position is torn by a power loss | the position's header does not check; the left region is the newest head again, the `MoveBlobs` in its log; the cold region still in place, since §R7.2 holds it until the change completes | the open adopts the `MoveBlobs`, as in the next row |
-| cleaning: the `MoveBlobs` sync fails, its bytes persist; the writer is killed after its change header is written and before the `Index`; the writer open's header, completing the change at another position, is torn by a power loss, and the first header did not reach the disk | the new position's header does not check, and the first holds what it held before the change; the left region is the newest head again, the `MoveBlobs` in its log; the cold region still in place, since a writer open frees nothing until the change it completes has completed, and writes its new header only where the block is a tombstone or does not check (§R6.4 step 1) | the open adopts the `MoveBlobs`, as in the next row (the model, its own PR: `reg_asis_open_punch` fails without the wait, `reg_hold_open` passes, both with round 7's writer open at the same position; the position rule is round 8's, not yet modelled) |
+| cleaning: the `MoveBlobs` sync fails, its bytes persist; the writer's change of region writes its header, the header's sync fails, the retried header at another position is torn by a power loss, and the first header did not reach the disk | the retry's position's header does not check, and the first position holds what it held before the change; the left region is the newest head again, the `MoveBlobs` in its log; the cold region still in place, since §R7.2 holds it until the change completes, and the retry took a position whose block was a tombstone or did not check, never the held cold region (§R6.4 step 1's rule) | the open adopts the `MoveBlobs`, as in the next row. If the first header did reach the disk, it is the newest head, a change in progress, and the base is read to `prev_end`, without the `MoveBlobs`; the cold region is then named by nothing durable, and freed once the change completes |
+| cleaning: the `MoveBlobs` sync fails, its bytes persist; the writer is killed after its change header is written and before the `Index`; the writer open's header, completing the change at another position, is torn by a power loss, and the first header did not reach the disk | the new position's header does not check, and the first holds what it held before the change; the left region is the newest head again, the `MoveBlobs` in its log; the cold region still in place, since a writer open frees nothing until the change it completes has completed, and writes its new header only where the block is a tombstone or does not check (§R6.4 step 1) | the open adopts the `MoveBlobs`, as in the next row (the model, its own PR: `reg_asis_open_punch` fails without the wait, `reg_hold_open` passes, both with round 7's writer open at the same position; with the open at another position, `reg_r6_hold_open` passes its writer invariants, and has no readers. Taking the held cold region, as a mutation, is not yet modelled) |
 | cleaning: the `MoveBlobs` sync fails, its bytes persist, the writer is killed before it leaves the region | the `MoveBlobs` as the base's last record; the cold region still in place, since §R7.2 held it | the open adopts the `MoveBlobs`; the catalog names the cold region, whose header holds that `seq` |
 | a sync fails, then a power loss before the next header is synced | the left region, possibly missing bytes after its last synced commit | it is still the newest head; its log ends at the first record that does not check; every acknowledged commit precedes the failed one |
 | a sync fails, the writer changes region | the new header, `prev_end` before the failed record | the left region is read to `prev_end`; the failed record and later bytes are outside the log |
