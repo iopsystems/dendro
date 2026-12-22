@@ -149,10 +149,25 @@ CONSTANTS
     HSBound,          \* an open carries the highest head_seq its vector held, and its
                       \* position: while that position holds the same value, a value
                       \* with head_seq up to that bound does not open again
-    MutHSBNoPos       \* mutation: HSBound applied without its position check
+    MutHSBNoPos,      \* mutation: HSBound applied without its position check
+    MoveBack,         \* RetryMove, "For the model" item 18: "none"; "held" (mutation):
+                      \* once two header attempts are held, a retry may take an earlier
+                      \* attempt's held position, whatever its header block holds;
+                      \* "gone" (experiment): only once that block reads a tombstone or
+                      \* does not check (its page dropped and evicted)
+    CapN,             \* item 19 (§R6.3 "The cap"): 0 is off; otherwise the writer stops
+                      \* once the regions it left after a failure and the positions it
+                      \* came to hold for failed header attempts, counted per handle,
+                      \* exceed CapN
+    MutFreeHeld,      \* mutation of item 19: a position held for a failed header attempt
+                      \* may be freed (a tombstone) before the change completes
+    MutOpenUnnamed    \* item 17's third mutation: a writer open takes as free every
+                      \* region its catalog does not name, but the base and the
+                      \* in-progress position, a held cold region included
 
 ASSUME Pub \subseteq Readers
 ASSUME K >= 2 /\ NP >= 1
+ASSUME MoveBack \in {"none", "held", "gone"} /\ CapN \in Nat
 
 Pos == 0..NP-1
 Slots == 0..K
@@ -447,9 +462,9 @@ Init ==
     /\ w = [pc |-> "idle", op |-> "-", cur |-> 0, p |-> 0, h |-> 1, k |-> 2, good |-> 2,
             num |-> 1, gnum |-> 1, ab |-> FALSE, cat |-> {}, use |-> {0}, n |-> -1, nh |-> 0,
             c |-> -1, ch |-> 0, ck |-> 0, copy |-> {}, high |-> 1, mark |-> FALSE, held |-> {},
-            hhs |-> 1, tp |-> -1, hok |-> FALSE]
+            hhs |-> 1, tp |-> -1, hok |-> FALSE, hp |-> {}, fl |-> 0]
     /\ g = [expect |-> {}, unsure |-> {}, refused |-> FALSE, durBad |-> FALSE,
-            punchBad |-> FALSE, crashes |-> 0, opens |-> 0]
+            punchBad |-> FALSE, crashes |-> 0, opens |-> 0, capped |-> FALSE]
     /\ rd = [r \in Readers |-> NoA]
     /\ view = [r \in Readers |-> NoView]
     /\ rres = [r \in Readers |-> "-"]
@@ -479,6 +494,28 @@ UnchRd == UNCHANGED <<rd, view, rres, rbad, rbq, rops>>
 Live == w.pc \notin {"down", "refused", "closed"}
 FreePos == {p \in 0..(nreg - 1) : p \notin w.use}
 NeedChange == w.ab \/ w.k > K
+
+(* RetryMove (§R6.3, "The header's write or sync"; §R6.4 step 1).  w.hp: *)
+(* the positions held for the change's header attempts (a failed header   *)
+(* write or sync, and a writer open's in-progress position), a subset of  *)
+(* w.held.  While the writer holds one, the change's next header goes to  *)
+(* the lowest free position the writer does not hold whose header block   *)
+(* is a tombstone or does not check, else to growth.  The live writer's    *)
+(* free set is its own (FreePos); after a writer open it is the open's,    *)
+(* which already leaves out every region whose header checks.  A first     *)
+(* attempt takes the lowest free position whatever its block holds (§R6.3  *)
+(* step 1, §R7.3: a region whose tombstone failed reads its old header).   *)
+HdrFree(p) == cells[p][0] = 0 \/ HRole(cells[p][0]) = "T"
+HdrMoved == RetryMove /\ w.hp # {}
+ChangePos == IF HdrMoved /\ ~MutOpenUnnamed THEN {p \in FreePos : HdrFree(p)} ELSE FreePos
+(* MoveBack: an earlier held attempt's position (not the latest attempt's). *)
+LastHdrPos == hi[MaxOf({x \in 1..(nextH - 1) : hi[x].role = "H" /\ hi[x].p \in w.hp})].p
+BackPos == IF MoveBack = "none" \/ ~HdrMoved \/ Cardinality(w.hp) < 2 THEN {}
+           ELSE {p \in w.hp \ {LastHdrPos} : MoveBack = "held" \/ HdrFree(p)}
+NewPos == (IF ChangePos = {} THEN {} ELSE {Min(ChangePos)}) \cup BackPos
+(* The cap (§R6.3): one more region left after a failure or position held. *)
+Fl1 == IF CapN > 0 THEN w.fl + 1 ELSE w.fl
+Capped == CapN > 0 /\ w.fl > CapN
 
 NewRec(h, p, k, num, kind, x, to, cat, high) ==
     [h |-> h, seq |-> hi[h].seq, p |-> p, k |-> k, num |-> num, kind |-> kind, x |-> x,
@@ -543,7 +580,7 @@ CommitSyncBad ==
     /\ SyncBad
     /\ LET id == w.cur
            mv == rec[id].kind = "V" IN
-       /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 1, !.ab = TRUE,
+       /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 1, !.ab = TRUE, !.fl = Fl1,
                          !.c = IF mv THEN -1 ELSE w.c,
                          !.copy = IF mv THEN {} ELSE w.copy,
                          !.held = IF mv THEN w.held \cup {rec[id].to[2]} ELSE w.held]
@@ -554,8 +591,9 @@ CommitSyncBad ==
 
 (* §R7.3: extend the file by one region; its header is written later. *)
 Grow ==
-    /\ Live /\ w.pc = "idle" /\ nreg < NP /\ FreePos = {}
-    /\ (NeedChange /\ w.n = -1) \/ (Clean /\ w.c = -1)
+    /\ Live /\ w.pc = "idle" /\ nreg < NP
+    /\ \/ NeedChange /\ w.n = -1 /\ ChangePos = {}
+       \/ Clean /\ w.c = -1 /\ FreePos = {}
     /\ nreg' = nreg + 1
     /\ UNCHANGED <<cells, dcells, dnreg, dropped, tabVars, w, g>>
     /\ UnchRd
@@ -620,9 +658,8 @@ OpenReadBack ==
 
 StartChange ==
     /\ w.pc = "idle" /\ NeedChange /\ nextH <= MaxHdr /\ RetryHdr = 0 /\ ~w.hok
-    /\ w.n # -1 \/ FreePos # {}
-    /\ LET p == IF w.n # -1 THEN w.n ELSE Min(FreePos)
-           h == nextH
+    /\ \E p \in IF w.n # -1 THEN {w.n} ELSE NewPos :
+       LET h == nextH
            hd == [p |-> p, seq |-> w.high + 1, role |-> "H", ps |-> hi[w.h].seq, pe |-> w.good,
                   fn |-> w.gnum + 1, hs |-> IF Tomb THEN w.high + 1 ELSE 0] IN
        /\ hi' = [hi EXCEPT ![h] = hd]
@@ -674,7 +711,7 @@ Switch ==
     /\ g' = [g EXCEPT !.unsure = {}]
     /\ w' = [w EXCEPT !.pc = "idle", !.p = w.n, !.h = w.nh, !.k = 2, !.good = 2,
                       !.num = hi[w.nh].fn, !.gnum = hi[w.nh].fn, !.ab = FALSE, !.n = -1, !.nh = 0, !.mark = FALSE,
-                      !.held = {}, !.hok = FALSE]
+                      !.held = {}, !.hok = FALSE, !.hp = {}]
 
 HSyncOK ==
     /\ w.pc = "hsync"
@@ -693,12 +730,14 @@ HSyncOK ==
 (* A failed header or Index sync: retried at the same position (§R6.3).  *)
 (* RetryIdx: after the header's sync returned (w.hok), the Index alone.   *)
 (* RetryMove: after a failed header sync, the change leaves the position   *)
-(* (still in use, held until a change completes) for another.             *)
+(* (still in use, held until a change completes) for another; CapN counts *)
+(* it once, when it becomes held.                                         *)
 ChangeSyncBad ==
     /\ w.pc \in {"hsync", "isync"}
     /\ SyncBad
     /\ w' = IF RetryMove /\ ~w.hok
-            THEN [w EXCEPT !.pc = "idle", !.nh = 0, !.n = -1, !.held = w.held \cup {w.n}]
+            THEN [w EXCEPT !.pc = "idle", !.nh = 0, !.n = -1, !.held = w.held \cup {w.n},
+                           !.hp = w.hp \cup {w.n}, !.fl = IF w.n \in w.hp THEN w.fl ELSE Fl1]
             ELSE [w EXCEPT !.pc = "idle", !.nh = IF w.hok THEN w.nh ELSE 0]
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, g, rseen, rchg, rmv>>
     /\ UnchRd
@@ -793,7 +832,7 @@ Free(p) ==
     /\ w.pc \in (IF Tomb THEN {"idle"} ELSE {"idle", "sync"})
     /\ p \in w.use /\ p \notin {w.p, w.n, w.c}
     /\ ~\E e \in FreeCat : e[3] = p
-    /\ FixFailedHold => p \notin w.held
+    /\ FixFailedHold => p \notin (IF MutFreeHeld THEN w.held \ w.hp ELSE w.held)
     /\ g' = [g EXCEPT !.punchBad = g.punchBad \/ NamedDurably(p)]
     /\ IF ~Tomb
        THEN /\ w' = [w EXCEPT !.use = w.use \ {p}]
@@ -862,7 +901,7 @@ CloseSync ==
           /\ w' = [w EXCEPT !.pc = "closed", !.k = w.k + 2, !.good = w.k + 2, !.num = w.num + 2,
                             !.gnum = w.num + 2]
        \/ /\ SyncBad
-          /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 2, !.ab = TRUE]
+          /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 2, !.ab = TRUE, !.fl = Fl1]
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, g, rseen, rchg, rmv>>
     /\ UnchRd
     /\ HWNext
@@ -965,12 +1004,14 @@ Reopen ==
                w' = [pc |-> IF orb THEN "orb" ELSE "idle",
                      op |-> "-", cur |-> 0, p |-> b, h |-> s.bh, k |-> s.end,
                      good |-> s.end, num |-> last.num, gnum |-> last.num, ab |-> ~cont, cat |-> s.cat,
-                     use |-> keep \cup (IF late \/ Tomb THEN punch ELSE {}), n |-> IF mv THEN -1 ELSE s.ip,
+                     use |-> keep \cup (IF (late \/ Tomb) /\ ~MutOpenUnnamed THEN punch ELSE {}),
+                     n |-> IF mv THEN -1 ELSE s.ip,
                      nh |-> IF orb THEN cells[s.ip][0] ELSE 0, c |-> -1, ch |-> 0, ck |-> 0,
                      copy |-> {}, high |-> HighSeq(cells, nreg, s.ids), mark |-> FALSE,
-                     held |-> (IF late THEN punch ELSE {}) \cup (IF mv THEN {s.ip} ELSE {}),
+                     held |-> (IF late /\ ~MutOpenUnnamed THEN punch ELSE {})
+                              \cup (IF mv THEN {s.ip} ELSE {}),
                      hhs |-> IF Tomb THEN HighHead(cells, nreg) ELSE 1, tp |-> -1,
-                     hok |-> FALSE]
+                     hok |-> FALSE, hp |-> IF mv THEN {s.ip} ELSE {}, fl |-> 0]
             /\ g' = [g EXCEPT !.durBad = g.durBad \/ ~DurOK(s.cat), !.expect = s.cat,
                               !.unsure = Pending(s), !.opens = g.opens + 1]
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
@@ -986,11 +1027,15 @@ Reopen ==
 (* model takes the write as done in its step and in progress until the     *)
 (* writer's next step: a read in that window may return the mix, and an    *)
 (* operation that starts in it may present the log as it was before the   *)
-(* write (PreSeen).  Only the reads whose outcome a mix can change take    *)
-(* it: the open's vector (step 2) and its step 6, the probe, and the       *)
-(* in-progress header's re-read.  Elsewhere (§R5 step 4's re-read, §R8.2   *)
-(* step 1, §R8.3) a mix reads as a header that changed, which the model's  *)
-(* atomic read of the new value already gives.                             *)
+(* write (PreSeen).  Four reads take a mix: the open's vector (step 2) and *)
+(* its step 6, the probe, and the in-progress header's re-read.  Every     *)
+(* other header read (§R5 step 4's re-read, §R8.2 step 1, §R8.3) is atomic *)
+(* and returns the new value.  That gives a mix's answer only where the    *)
+(* reader holds a value other than the one being written.  Where it holds  *)
+(* the new value already, a mix would differ from it and the new value     *)
+(* does not, so the mix is not explored: §R5 step 4 and §R8.2 step 1 would *)
+(* restart or open again (conservative), and §R8.3 would return Evicted    *)
+(* (a needless Evicted, which BlobQuiet would report).                     *)
 Rd(p) == {cells[p][0]} \cup (IF hw # <<>> /\ hw[1] = p THEN {-hw[2]} ELSE {})
 PreSeen == IF hw = <<>> THEN {}
            ELSE Entries(StaticOpen([cells EXCEPT ![hw[1]][0] = hw[3]], nreg))
@@ -1506,8 +1551,17 @@ ReaderStep(r) ==
     \/ OMeta(r) \/ OS6Len(r) \/ OS6(r) \/ FHdr(r) \/ FFwd(r) \/ FPres(r) \/ FLen(r)
     \/ FProbe(r) \/ FLen2(r) \/ FIpIdx(r) \/ FIpHdr(r) \/ FEval(r) \/ BBlob(r) \/ BHdr(r)
 
+(* The cap reached (§R6.3, "The cap"): the writer stops with the last     *)
+(* error, leaving its held headers to the next writer open.                *)
+CapStop ==
+    /\ Capped /\ Live /\ w.pc = "idle"
+    /\ w' = [w EXCEPT !.pc = "down"]
+    /\ g' = [g EXCEPT !.capped = TRUE]
+    /\ UNCHANGED <<fileVars, tabVars, rVars>>
+    /\ HWNext
+
 -----------------------------------------------------------------------------
-WriterStep ==
+WriterOp ==
     \/ AddItem
     \/ \E x \in Items(w.cat) : DropItem(x) \/ CarryItem(x) \/ CopyBlob(x)
     \/ \E cp \in w.copy : MoveItem(cp)
@@ -1517,6 +1571,10 @@ WriterStep ==
     \/ \E p \in Pos : Free(p)
     \/ TombSync
     \/ Close \/ CloseSync
+
+WriterStep ==
+    \/ CapStop
+    \/ ~(Capped /\ w.pc = "idle") /\ WriterOp
     \/ Kill \/ Power \/ Reopen
     \/ \E d \in dropped : Evict(d)
 
@@ -1689,6 +1747,40 @@ NoBoundDecides == \A r \in Readers :
 ReissueWitness == ShapeReissue => NoReissueSeen
 BoundWitness == ShapeHSB => NoBound
 BoundDecidesWitness == ShapeHSB => NoBoundDecides
+
+(* Round 6.  "For the model" item 18: the moved retry moved twice, two      *)
+(* positions held for the change's failed header attempts and a third      *)
+(* attempt's header written elsewhere.  Expected to fail.                  *)
+NoSecondMove == ~(Cardinality(w.hp) >= 2 /\ w.n # -1 /\ w.n \notin w.hp)
+(* Its shape: a reader opens only while the writer holds a position for a *)
+(* failed header attempt of the change in progress.                        *)
+ShapeMove == \A r \in Readers : (rd[r].op = "open" /\ rd[r].pc # "idle") => w.hp # {}
+SecondMoveWitness == ShapeMove => NoSecondMove
+(* Item 19: the writer stopped at the cap, a writer open completed the     *)
+(* change elsewhere, and every region but the base reads a tombstone or    *)
+(* nothing: the held headers were freed.  Expected to fail.               *)
+NoCapDone == ~(/\ g.capped /\ g.opens >= 1 /\ w.pc = "idle" /\ ~NeedChange /\ w.n = -1
+               /\ \A p \in (0..(nreg - 1)) \ {w.p} : HRole(cells[p][0]) # "H")
+CapWitness == NoCapDone
+(* Item 20's shape: a reader opens only while a change is in progress or  *)
+(* the writer holds a failed attempt's position, and refreshes only after *)
+(* the writer open.                                                         *)
+ShapeReissue3 == \A r \in Readers :
+                    /\ (rd[r].op = "open" /\ rd[r].pc # "idle") => (w.n # -1 \/ w.hp # {})
+                    /\ rd[r].pc = "f_hdr" => g.opens = 1
+                    /\ rd[r].op # "read"
+(* Item 20: a header or tombstone issued with the seq of a view's base or  *)
+(* in-progress header (or its h), another nonce, at a position that is      *)
+(* neither the view's base nor its in-progress position, while the view is *)
+(* held: what gone check (b) is for.  Expected to fail.                    *)
+NoReissueThird ==
+    \A r \in Readers :
+        view[r].ok =>
+            ~\E h \in 1..(nextH - 1) :
+                /\ hi[h].role \in {"H", "T"} /\ h \notin {view[r].bh, view[r].ih}
+                /\ hi[h].seq \in {HS(view[r].bh), view[r].hh}
+                /\ hi[h].p # view[r].base /\ hi[h].p # view[r].ip
+ReissueThirdWitness == ShapeReissue3 => NoReissueThird
 
 TypeOK ==
     /\ nreg \in 1..NP /\ dnreg \in 1..NP

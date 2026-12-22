@@ -153,7 +153,7 @@ RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              Tomb=F, Probe5=F, MutNoHeadSeq=F, MutPunchFirst=F, MutSeqNoTomb=F, FixIPHdr=F,
              MixedRead=F, Probe6=F, ReReads=3, MutReReadHdrOnly=F, MutNoGoneA=F, MutNoGoneB=F,
              FixIPHdr2=F, MutIPHdrFirst=F, RetryIdx=F, IdxSame=F, MutOpenReadBack=F, RetryMove=F, MutRetrySameMem=F, HSBound=F,
-             MutHSBNoPos=F)
+             MutHSBNoPos=F, MoveBack='"none"', CapN=0, MutFreeHeld=F, MutOpenUnnamed=F)
 RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet NoHidden"
 RCONFIGS = {
     # The model with the findings' fixes (FixFailedHold, FixDropGone, FixPrevEnd,
@@ -553,3 +553,51 @@ rwrite("reg_r6_reissue_idxsame", m(RBASE, RE6, TB6, IdxSame=T), inv=RINV5,
 # Coverage: an unshaped Probe5 config with four positions, one record a
 # region, so head_seq is exercised outside the hand-made shapes.
 rwrite("reg_r6_np4", m(RBASE, TB6, NP=4, K=2, MaxRec=5, MaxHdr=6), inv=RINV5)
+
+# ---------------------------------------------------------------------------
+# Round 6: the merged draft's RetryMove (§R6.3, §R6.4 step 1) and "For the
+# model" items 17 to 20.
+# Item 18, a second move: four positions, failed and dropped syncs, one
+# record a region, enough header writes for a change to fail its header
+# twice and move twice; a reader opens only while the writer holds a failed
+# attempt's position (ShapeMove).  The witness is expected to fail;
+# MoveBack "held" (the second retry takes the first held position whatever
+# its block holds) is the item's mutation; MoveBack "gone" (only once that
+# block reads a tombstone or does not check) its experiment.
+MV2 = dict(NP=4, K=2, MaxRec=4, MaxHdr=6, MaxOps=0, SyncFail=T, PageDrop=T)
+rwrite("reg_r6_move2", m(RBASE, MV2, TB6), inv=RINV5, constraint="ShapeMove")
+rwrite("reg_r6_move2_reach", m(RBASE, MV2, TB6), inv="TypeOK SecondMoveWitness",
+       constraint="ShapeMove")
+rwrite("reg_r6_move2_back", m(RBASE, MV2, TB6, MoveBack='"held"'), inv=RINV5_WEAK,
+       constraint="ShapeMove")
+# The same checking ViewsSound: a mix of the held header, whose sync failed,
+# and the new one (round 8's concession, as in reg_r6_retry_sound).
+rwrite("reg_r6_move2_back_sound", m(RBASE, MV2, TB6, MoveBack='"held"'), inv=RINV5,
+       constraint="ShapeMove")
+rwrite("reg_r6_move2_gone", m(RBASE, MV2, TB6, MoveBack='"gone"'), inv=RINV5,
+       constraint="ShapeMove")
+# Item 19, the cap: CapN 1, so two failed header attempts stop the writer;
+# one writer open completes the change at a fourth position and frees the
+# held ones.  Opens only, no dropped pages.  The witness (NoCapDone) is
+# expected to fail.
+CAP = dict(NP=4, K=2, MaxRec=3, MaxHdr=7, MaxOps=0, SyncFail=T, MaxOpens=1, CapN=1)
+rwrite("reg_r6_cap", m(RBASE, CAP, TB6), inv=RINV5)
+rwrite("reg_r6_cap_reach", m(RBASE, CAP, TB6), inv="TypeOK CapWitness")
+# Item 19's mutation (a held position freed before the change completes)
+# on reg_r6_retry's bounds, where round 8's same-position retry fails.
+rwrite("reg_r6_retry_freeheld", m(RBASE, R6["reg_r6_retry"][0], MutFreeHeld=T), inv=RINV5)
+# Item 20, a reissue at a third position: three positions, a kill and a
+# writer open, failed and dropped syncs; a reader opens during a change and
+# refreshes after the writer open (ShapeReissue3).  With and without gone
+# check (b); the witness (a seq issued again at neither the view's base nor
+# its in-progress position) is expected to fail.
+RE3 = dict(NP=3, K=2, MaxRec=5, MaxHdr=6, MaxCrash=1, MaxOpens=1, SyncFail=T, PageDrop=T)
+rwrite("reg_r6_reissue3", m(RBASE, RE3, TB6), inv=RINV5, constraint="ShapeReissue3")
+rwrite("reg_r6_reissue3_nogoneb", m(RBASE, RE3, TB6, MutNoGoneB=T), inv=RINV5,
+       constraint="ShapeReissue3")
+rwrite("reg_r6_reissue3_reach", m(RBASE, RE3, TB6), inv="TypeOK ReissueThirdWitness",
+       constraint="ShapeReissue3")
+# Item 17's third mutation: on reg_r6_hold_open's bounds, a writer open
+# takes the lowest region its catalog does not name, a held cold region
+# included (expected to fail NoCorrupt or WriterReopens).
+rwrite("reg_r6_hold_unnamed", m(RBASE, HOLD8, MutOpenUnnamed=T), inv=RINV5)
