@@ -263,6 +263,39 @@ reg_tomb_mut_nostep6          ViewsSound
 reg_tomb_mut_punchfirst       NoCorrupt
 reg_tomb_asis_iphdr           ViewsCurrent
 reg_tomb_asis_drophdr         ViewsSound
-# Round 4.
+# Round 4 (the draft's round 6 and 7: mixed header reads, the probe's byte
+# comparison and gone checks, the in-progress header re-read in its own
+# step; see the journal's "Round 4").  4 workers; times are run stats only.
+# reg_tomb_iphdr_live 58,946 distinct, depth 92; reg_tomb_asis_iphdr_live
+# depth 45.  reg_r6_mixed 78,957, 155; reg_r6_mixed_asis and
+# reg_r6_mut_hdronly depth 33; their _excl forms 35.  reg_r6_retry
+# 11,581,246, 142; reg_r6_retry_asis depth 21.  reg_r7_iphdr_live
+# 454,958, 170; reg_r7_iphdr_first 46.  reg_r6_reissue, _nogonea, _nogoneb,
+# _ipre 29,192,872, 213-214 (four at a time, 27 min); reg_r6_reissue_r6
+# and _a 29,178,211, 214 (22 min); reg_r6_reissue_b 40; reg_r6_reissue_asis
+# 38; reg_r6_reissue_reach 21.  reg_r6_crash 50,262,891, 249 (22 min).
+# reg_r6_f1_nohs 57; reg_r6_mut_punchfirst 34; reg_r6_hsb_reach 26.
 reg_tomb_iphdr_live           pass
 reg_tomb_asis_iphdr_live      ViewsSound
+reg_r6_mixed                  pass
+reg_r6_retry                  pass
+reg_r6_mixed_asis             ViewsCurrent
+reg_r6_mut_hdronly            ViewsCurrent
+reg_r6_mixed_asis_excl        ViewsNoExcluded
+reg_r6_mut_hdronly_excl       ViewsNoExcluded
+reg_r6_retry_asis             ViewsNoExcluded
+reg_r7_iphdr_live             pass
+reg_r7_iphdr_first            ViewsSound
+reg_r6_reissue                pass
+reg_r6_reissue_nogonea        pass
+reg_r6_reissue_nogoneb        pass
+reg_r6_reissue_ipre           pass
+reg_r6_reissue_r6             pass
+reg_r6_reissue_a              pass
+reg_r6_reissue_b              ViewsSound
+reg_r6_reissue_asis           ViewsSound
+reg_r6_reissue_reach          NoReissueSeen
+reg_r6_crash                  pass
+reg_r6_f1_nohs                ViewsNoExcluded
+reg_r6_mut_punchfirst         NoCorrupt
+reg_r6_hsb_reach              NoBound

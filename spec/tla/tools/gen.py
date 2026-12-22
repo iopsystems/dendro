@@ -465,7 +465,7 @@ def m(*ds, **kw):
     for d in ds + (kw,):
         out.update(d)
     return out
-HSB = dict(NP=3, K=2, MaxRec=6, MaxHdr=6, MaxCrash=1, MaxOpens=1, MaxOps=1, SyncFail=T, PageDrop=T)
+HSB = dict(NP=3, K=2, MaxRec=6, MaxHdr=6, MaxOps=1, SyncFail=T, PageDrop=T)
 rwrite("reg_r6_hsb", m(RBASE, HSB, TB6, HSBound=T), inv=RINV5, constraint="ShapeHSB")
 rwrite("reg_r6_hsb_reach", m(RBASE, HSB, TB6, HSBound=T), inv="TypeOK NoBound",
        constraint="ShapeHSB")
@@ -486,3 +486,8 @@ RH_FAIL = {
 }
 for n, (o, c, inv) in list(RH.items()) + list(RH_FAIL.items()):
     rwrite(n, m(RBASE, o), inv=inv, constraint=c)
+# Part C: reg_tomb_ipdrop on round 6's and 7's rules.
+rwrite("reg_r6_ipdrop", m(RBASE, RTOMB["reg_tomb_ipdrop"][0], TB6), inv=RINV5, constraint="ShapeIPAny")
+# Coverage: an unshaped Probe5 config with four positions, one record a
+# region, so head_seq is exercised outside the hand-made shapes.
+rwrite("reg_r6_np4", m(RBASE, TB6, NP=4, K=2, MaxRec=5, MaxHdr=6), inv=RINV5)
