@@ -738,9 +738,10 @@ values go into the view's vector; and the gone checks (a) and (b) below.
    as now; the block then holds an older value, not the change's. The
    writer open's retry at an in-progress position is the same case
    (`RetryHdr` covers both). Every other round-4 config has the fix on.
-3. **§R5 step 6 with mixed reads** is in every round-4 config with
-   opens; `reg_r6_mixed_step6` (opens only, four positions, cleaning)
-   was not run.
+3. **§R5 step 6 with mixed reads**: `reg_r6_mixed_step6` (opens only,
+   four positions, cleaning, so the writer frees and reuses during an
+   open, and a read at either of step 2's and step 6's reads can be
+   mixed) passes, 23,899,706 distinct states, depth 188.
 
 ### A `seq` issued again (§R8.2 step 4, second bullet)
 
@@ -845,6 +846,20 @@ mutations). Several ran at once; times are run stats only.
 `reg_r6_np4` is the coverage config the review asked for: every passing
 `Probe5` config without a shape had three positions but
 `reg_tomb_step6`.
+
+### Part C: the long runs on the PageDrop claim
+
+Each capped at 75 minutes, 4 workers, one Part C run at a time (other
+runs of this round shared the machine, and so did other work).
+
+- `reg_r6_ipdrop` (round 3's `reg_tomb_ipdrop`, a kill, a writer open,
+  `SyncFail` and `PageDrop`, the open only while a change is in
+  progress, now with round 6's and 7's rules): stopped at the cap, no
+  violation, depth 54, 104,810,197 distinct states, 7,517,056 queued.
+  Load average 7 at its start; other work raised it to about 290 in its
+  last minutes. Round 3's run on the older rules stopped at depth 37.
+- `reg_tomb_faults` (round 3's rules, `SyncFail`, `PageDrop`,
+  `PunchFail`): FAULTSRESULT
 
 
 ## Results
