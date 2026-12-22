@@ -4,7 +4,10 @@
 # Java heap (default 24g). TLC runs with -noGenerateSpecTE (no trace spec
 # files) and -metadir out/<config>.states, which is removed after the run.
 # ./run.sh all [workers] runs every config in expected.txt, one at a time,
-# and compares each result with the one expected.txt gives.
+# and compares each result with the one expected.txt gives.  It skips the
+# rows marked "stopped" in a third column (runs stopped by hand or at a
+# time cap, whose result is the expectation, not a finished run); set
+# RUN_STOPPED=1 to run them too, with no time limit.
 set -e
 cd "$(dirname "$0")"
 # ./run.sh classify <log> prints what a TLC log shows: the violated
@@ -27,7 +30,11 @@ if [ "$1" = classify ]; then
     exit 0
 fi
 if [ "$1" = all ]; then
-    grep -v '^#' expected.txt | while read -r name want; do
+    grep -v '^#' expected.txt | while read -r name want mark; do
+        if [ "$mark" = stopped ] && [ -z "$RUN_STOPPED" ]; then
+            echo "skip $name: stopped (expected $want)"
+            continue
+        fi
         ./run.sh "$name.cfg" "${2:-auto}" > /dev/null
         got=$(classify "out/$name.log")
         [ "$got" = "$want" ] && v=ok || v=UNEXPECTED

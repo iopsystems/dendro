@@ -489,6 +489,9 @@ progress reads forward only to that header's `prev_end`. Mutations:
 `MutSeqNoTomb` (tombstones do not count toward the next `seq`).
 `FixIPHdr` is the model's fix to the probe: open again too if the
 in-progress position's header is no longer the view's in-progress header.
+It reads the `Index` and that header in one atomic step; the rule it
+stands for reads the header again after the `Index` (a read before the
+`Index` fails, round 4's `FixIPHdr2`).
 
 The round-3 shapes: `ShapeF1` is the journal's round-5 hand trace of the
 draft (four positions, one record a region, heads at positions 0, 1, 2,
@@ -499,6 +502,9 @@ it at any point before its `Index` sync; `ShapePF` an open while a
 `MoveBlobs`'s sync is pending and no refresh.
 
 ### Region configs
+
+`expected.txt` marks with `stopped` the configs no run has finished;
+`./run.sh all` skips them unless `RUN_STOPPED=1`.
 
 `tools/gen.py` writes them from a base: `NP = 3` positions, `K = 3` record
 slots a region, `MaxRec = 6` record writes, `MaxHdr = 3` header writes,

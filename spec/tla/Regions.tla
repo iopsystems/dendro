@@ -102,7 +102,9 @@ CONSTANTS
                       \* advance the counter; an open's next seq leaves them out)
     FixIPHdr          \* Probe5: with the in-progress change's Index, read its header
                       \* again; open again if it is no longer the view's in-progress
-                      \* header (the change completed and its region was freed)
+                      \* header (the change completed and its region was freed).  One
+                      \* atomic step with the Index read: it stands for the header
+                      \* read again after the Index
 
 ASSUME Pub \subseteq Readers
 ASSUME K >= 2 /\ NP >= 1

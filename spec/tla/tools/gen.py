@@ -371,6 +371,12 @@ RINV5_WEAK = RINV5.replace(" ViewsSound ", " ")
 # The draft's round 5 as written: the in-progress Index alone, without its
 # header read again.
 RTOMB_FAIL["reg_tomb_asis_iphdr"] = (dict(RTOMB["reg_tomb_crash"][0], FixIPHdr=F), None)
+# The draft's round 5 as written with a live writer (no crash): the
+# in-progress Index alone, seven records.  reg_tomb_iphdr_live is the same
+# with the header read again (must pass).
+LIVEIP = dict(RTOMB["reg_tomb_crash"][0], MaxCrash=0, MaxOpens=0, PowerLoss=F, MaxRec=7)
+RTOMB["reg_tomb_iphdr_live"] = (dict(LIVEIP), "ShapeIP")
+RTOMB_FAIL["reg_tomb_asis_iphdr_live"] = (dict(LIVEIP, FixIPHdr=F), "ShapeIP")
 # The same with a dropped header page: an in-progress header evicted.
 RTOMB_FAIL["reg_tomb_asis_drophdr"] = (dict(RTOMB["reg_tomb_reissue"][0], FixIPHdr=F), None)
 for n, (o, c) in list(RTOMB.items()) + list(RTOMB_FAIL.items()):

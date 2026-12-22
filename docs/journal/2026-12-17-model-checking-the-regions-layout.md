@@ -559,8 +559,14 @@ the model"); each item, with its config:
    view left behind as the design said, but at three positions, not four:
    the writer, already in a later region before the refresh began, moves
    into a position the pass has read and frees the one the pass has not.
-   It takes four header writes; round 2's `reg_alt_onepass_*` passed with
-   three. The same shape on tombstones (`reg_tomb_lag`) passes
+   Round 3 said round 2's `reg_alt_onepass_*` passed because they allowed
+   three header writes where this takes four. That is wrong for
+   `reg_alt_onepass_shape`: it has four (`MaxHdr` = 4, `NP` = 3, from
+   `reg_twohop`). It passed because of `ShapeTwoHop`, which starts the
+   refresh only while a change is in progress (its header synced, its
+   `Index` not yet written), so the writer cannot already be in a later
+   region when the refresh begins, the trace's first move.
+   (`reg_alt_onepass_faults` has three.) The same shape on tombstones (`reg_tomb_lag`) passes
    (107,549 distinct states, depth 108).
 9. **An open that finds a change in progress**: `reg_tomb_ip` (the open
    runs while a change's header is synced and its `Index` not written,
@@ -578,9 +584,7 @@ Other configs on tombstones, each passing: `reg_tomb_base`
 `reg_tomb_asis_iphdr` (`reg_tomb_crash` with the probe as the draft
 writes it) fails `ViewsCurrent` (a 39-state trace,
 `traces/regions-tomb-asis-iphdr.txt`). An open finds a change in
-progress. The change then completes, and the writer (in the trace after a
-kill and a writer open, which must change region; the trace with a live
-writer that changes region was not looked for)
+progress. The change then completes, and the writer
 changes into a position the file grows to after the probe's length read,
 and frees the region of the change the view knows as in progress: its
 tombstone is written after the pass read that position, and its punch
@@ -589,7 +593,27 @@ value read has `head_seq` above `h`, and the refresh keeps a view the
 file left before it began. The fix, on in every tombstone config
 (`FixIPHdr`): read that position's header again with the `Index`, and
 open again if it is no longer the in-progress header. With the fix
-`reg_tomb_crash` passes.
+`reg_tomb_crash` passes. In that trace the writer changes region after a
+kill and a writer open; round 3 said a trace with a live writer "was not
+looked for". The round-3 review found one, and round 4 commits it:
+`reg_tomb_asis_iphdr_live` (no crash, 7 records, `ShapeIP`, the probe as
+the draft writes it) fails `ViewsSound` (a 41-state trace, 11,501
+distinct states, depth 45, `traces/regions-tomb-asis-iphdr-live.txt`).
+The writer completes the change, commits in the new region, grows the
+file after the probe's length read and changes into the new position;
+the pass reads the in-progress position before the writer frees it. The
+refresh keeps region 0's log, which the file left before the refresh
+began: no instant of the refresh had it (`ViewsSound`), not only a view
+behind (`ViewsCurrent`). With `FixIPHdr` the same bounds pass
+(`reg_tomb_iphdr_live`, 58,946 distinct states, depth 92).
+
+The order matters. The model reads the in-progress `Index` and the
+in-progress header in one atomic step (`FEval`), which reads the header
+after the `Index` as much as before it. The rule that works is: read the
+header again, **after** the `Index`. Read before it, a writer that
+completes the change, frees the region and punches the `Index` between
+the two reads defeats it; round 4's `FixIPHdr2` splits the reads into
+steps and checks this (below).
 
 **`head_seq` and `high_seq` across a writer crash.** A `seq` can be
 issued again, as §R8.3 says: a header whose sync failed, whose page was
@@ -759,6 +783,10 @@ Failing as expected:
 | `reg_tomb_mut_punchfirst` | `NoCorrupt` | 34 | 52,492 | 34 | 10 s |
 | `reg_tomb_asis_iphdr` | `ViewsCurrent` | 39 | 1,753,665 | 39 | 5 min 22 s |
 | `reg_tomb_asis_drophdr` | `ViewsSound` | 27 | 4,874,494 | 27 | 26 min 45 s |
+| `reg_tomb_asis_iphdr_live` (round 4) | `ViewsSound` | 41 | 11,501 | 45 | 0 s |
+
+Added in round 4: `reg_tomb_iphdr_live` (no crash, 7 records,
+`ShapeIP`, with `FixIPHdr`) passes, 58,946 distinct states, depth 92.
 
 `ViewsSound` no longer counts `ViewsCurrent`'s "behind": a review of
 this round found that it did, so `reg_tomb_ip_noidx` and
@@ -874,7 +902,9 @@ Against round 5 (tombstones), round 3 of this entry finds:
    position's header with its `Index`, and open again if it is no longer
    the in-progress header. Without it a change that completes and is
    freed after the pass read it defeats the check
-   (`reg_tomb_asis_iphdr`); with it the refresh also opens again when an
+   (`reg_tomb_asis_iphdr`, after a writer crash; `reg_tomb_asis_iphdr_live`,
+   with a live writer, fails `ViewsSound`, added in round 4). The header
+   must be read after the `Index`, not before. With it the refresh also opens again when an
    in-progress header's dropped page is evicted (`reg_tomb_asis_drophdr`)
    and, by the argument under "`head_seq` and `high_seq` across a writer
    crash" (not shown by a trace), when a reopened writer issues the
@@ -889,8 +919,11 @@ Against round 5 (tombstones), round 3 of this entry finds:
    more, but these runs are bounded and two were stopped.
 4. The design's account of `TailSure` without tombstones: the view left
    behind needs three positions and four header writes, not four
-   positions (`reg_lag_tailsure`); round 2's one-pass configs passed with
-   three header writes.
+   positions (`reg_lag_tailsure`). Round 2's one-pass configs did not
+   reach it because of their shape, not their header count:
+   `reg_alt_onepass_shape` has four header writes, but `ShapeTwoHop`
+   starts the refresh only while a change is in progress (corrected in
+   round 4).
 5. What the draft leaves open and the model chose: a free is a batch of
    one; tombstones are written only between commits; a failed tombstone
    sync does not move the writer out of its head region; the punch

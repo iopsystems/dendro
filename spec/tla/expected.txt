@@ -1,4 +1,7 @@
 # config                      result run.sh all expects ("pass" or the violated property)
+# A third column "stopped" marks a config no run has finished (stopped by
+# hand or at a time cap, no violation found): its result is the
+# expectation.  ./run.sh all skips these unless RUN_STOPPED=1 (round 4).
 # Long configs, not run to the end (stopped with states queued, no
 # violation found); their "pass" is the expectation, not a result:
 # prezeros_readers, zeros_readers, prezeros_crash, zeros_crash, zeros_reopen,
@@ -31,20 +34,20 @@
 # record reaches the rule, not the rule's key.
 prezeros_asis                 NoCorrupt
 zeros_asis                    NoCorrupt
-prezeros_readers              pass
-zeros_readers                 pass
+prezeros_readers              pass stopped
+zeros_readers                 pass stopped
 prezeros_faults               pass
 zeros_faults                  pass
-prezeros_crash                pass
-zeros_crash                   pass
+prezeros_crash                pass stopped
+zeros_crash                   pass stopped
 prezeros_crash_markers        pass
 zeros_crash_markers           pass
 prezeros_crash_markers_nofix  WriterReopens
 zeros_crash_markers_nofix     WriterReopens
 zeros_fullvolume              pass
 zeros_fullvolume_faults       NoCorrupt
-zeros_reopen                  pass
-zeros_close                   pass
+zeros_reopen                  pass stopped
+zeros_close                   pass stopped
 zeros_close_fullvolume        pass
 zeros_close_coverage          CloseReopenReadUnreachable
 mut_noclosezero               ClosedHasZeroTail
@@ -53,7 +56,7 @@ mut_nostep6_zeros             ViewsSound
 mut_nopunchheld_fullvolume    NoCorrupt
 mut_nopunchheld_reopen        NoCorrupt
 mut_nonumbercheck_faults      pass
-mut_nonumbercheck_crash       pass
+mut_nonumbercheck_crash       pass stopped
 rebase                        pass
 rebase_live                   pass
 rebase_live_nofair            Finishes
@@ -230,10 +233,10 @@ reg_r3_present_first          ViewsSound
 reg_r3_present_first_nonempty ViewsSound
 reg_clean_faults              pass
 reg_clean_crash               pass
-reg_clean_reopen              pass
-reg_readers                   pass
+reg_clean_reopen              pass stopped
+reg_readers                   pass stopped
 reg_crash_faults              pass
-reg_reissue                   pass
+reg_reissue                   pass stopped
 # Round 3 (tombstones and the round-5 probe; see the comment above).
 reg_tomb_base                 pass
 reg_tomb_clean                pass
@@ -245,11 +248,11 @@ reg_tomb_step6                pass
 reg_tomb_crash                pass
 reg_tomb_hold_open            pass
 reg_tomb_clean_drop           pass
-reg_tomb_faults               pass
-reg_tomb_reissue              pass
+reg_tomb_faults               pass stopped
+reg_tomb_reissue              pass stopped
 reg_tomb_mut_nohs             pass
-reg_tomb_ipdrop               pass
-reg_tomb_mut_seq              pass
+reg_tomb_ipdrop               pass stopped
+reg_tomb_mut_seq              pass stopped
 reg_f1_twopass                ViewsNoExcluded
 reg_f1_onepass                ViewsNoExcluded
 reg_lag_tailsure              ViewsSound
@@ -260,3 +263,6 @@ reg_tomb_mut_nostep6          ViewsSound
 reg_tomb_mut_punchfirst       NoCorrupt
 reg_tomb_asis_iphdr           ViewsCurrent
 reg_tomb_asis_drophdr         ViewsSound
+# Round 4.
+reg_tomb_iphdr_live           pass
+reg_tomb_asis_iphdr_live      ViewsSound
