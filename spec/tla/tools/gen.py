@@ -584,7 +584,8 @@ rwrite("reg_r6_move2_back", m(RBASE, MV2, TB6, MoveBack='"held"'), inv=RINV5_WEA
 # and the new one (round 8's concession, as in reg_r6_retry_sound).
 rwrite("reg_r6_move2_back_sound", m(RBASE, MV2, TB6, MoveBack='"held"'), inv=RINV5,
        constraint="ShapeMove")
-rwrite("reg_r6_move2_gone", m(RBASE, MV2, TB6, MoveBack='"gone"'), inv=RINV5,
+# The experiment on reg_r6_move2_r3's bounds, which run to the end.
+rwrite("reg_r6_move2_gone", m(RBASE, MV2, TB6, MaxRec=3, MoveBack='"gone"'), inv=RINV5_WEAK,
        constraint="ShapeMove")
 # Item 19, the cap: CapN 1, so two failed header attempts stop the writer;
 # one writer open completes the change at a fourth position and frees the

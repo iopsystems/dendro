@@ -375,3 +375,6 @@ reg_r6_reissue3_reach         ReissueThirdWitness
 reg_r6_reissue3f_reach        ReissueThirdWitnessF
 reg_r6_reissue3_sound         ViewsSound
 reg_r6_hold_unnamed           WriterReopens
+reg_r6_move2_r3               pass
+reg_r6_reissue3f_nogoneb      ViewsSound
+reg_r6_reissue3f              ViewsSound

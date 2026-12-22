@@ -1269,7 +1269,16 @@ header 3 at growth position 2. Header 4 is written at growth position
 3, with the writer holding 1 and 2. So the moved retry moves twice
 within the shape.
 
-MOVE2_RESULT
+`reg_r6_move2` checks the draft's claims (`ViewsNoExcluded`,
+`ViewsCurrent`, not `ViewsSound`; see below). It was stopped at the
+2-hour limit of the tool that ran it, with no violation: depth 85,
+51,597,366 distinct states, 730,889 queued. `expected.txt` marks it
+stopped. With three record writes (an `Index`, a commit that fails, and
+the completing change's `Index`), `reg_r6_move2_r3` runs to the end and
+passes: 3,186,820 distinct states, depth 142. Its witness fails in 11
+states too, so the second move is inside it. A held header can still
+become durable there: a later attempt's header sync that returns writes
+the held header's page too, if that page was not dropped.
 
 **`ViewsSound` with two moves.** `reg_r6_move2_sound` is the same
 config checking `ViewsSound`. It fails in 34 states
@@ -1398,7 +1407,35 @@ the view's base nor its in-progress position. It fails in 30 states
 6. The writer open does not see header 3. It issues `seq` 3 again, as
    region 0's tombstone, at a third position.
 
-REISSUE3_RESULT
+The witness also fails under `ShapeReissue3F` (30 states), the same
+shape with the writer frozen during the reader's open: it takes no step
+then but a kill, an eviction or growth.
+
+**Does any trace need (b)?** Round 4 asked this of `ViewsSound` at two
+positions, where `reg_r6_reissue_b` and `_asis` fail it with (a) off.
+At three positions with dropped pages, `ViewsSound` cannot isolate (b):
+
+- **Without the freeze,** the open itself fails `ViewsSound` by
+  `reg_r6_move2_sound`'s path (`reg_r6_reissue3_sound`, 34 states,
+  `traces/regions-r6-reissue3-sound.txt`), before any refresh.
+- **With it,** a refresh fails `ViewsSound` with no `seq` issued again
+  (`reg_r6_reissue3f_nogoneb`, 36 states,
+  `traces/regions-r6-reissue3f-nogoneb.txt`):
+  1. Header 3, a moved retry at position 2, fails its sync and drops
+     its page.
+  2. The writer is killed, and the writer open completes the change at
+     position 1 with header 4.
+  3. The refresh's one-pass probe reads position 1 just before header 4
+     is written, and position 2 just after header 3's page is evicted.
+  4. It presents a failed commit that header 3, then header 4, excluded
+     at every instant of the refresh.
+
+  The probe took only the view's own header, so (b) cannot fire on that
+  trace. With (b) on, `reg_r6_reissue3f` fails with the same 36-state
+  trace.
+
+So the question goes to the draft's claims (`ViewsNoExcluded`,
+`ViewsCurrent`). REISSUE3_CLAIMS
 
 ### Item 17's third mutation
 
@@ -1842,7 +1879,9 @@ round 6 of this entry finds:
 3. "For the model" item 18: the retry moves twice
    (`SecondMoveWitness`). Its mutation fails `ViewsNoExcluded`
    (`reg_r6_move2_back`, 33 states), by `reg_r6_retry_r8`'s path.
-   MOVE2_DRAFT
+   With the moved retry, `reg_r6_move2_r3` passes the draft's claims
+   to the end, and `reg_r6_move2` passed them to depth 85 before it was
+   stopped.
 4. Item 19: the cap, as a small constant, passes at its bounds
    (`reg_r6_cap`), and its witness shows the writer stopping, a writer
    open completing the change and the held headers tombstoned. Freeing a
