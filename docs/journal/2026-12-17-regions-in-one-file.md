@@ -6,6 +6,163 @@ updated: 2026-12-22
 
 # v6 as fixed regions inside one file
 
+## Changes in round 9
+
+A fresh review accepted round 8 with fixes. It held up: the writer open
+at another position, with its errseq argument; the `MoveBlobs` `Corrupt`
+case; the `Index` retry from memory (the model's `IdxSame` passes); the
+`ArchiveMut` not-`Sync` claim; and the §R12 rows. The model of this
+layout ran its round 5 on round 8 (its own PR, journal section "Round
+5"). It found nothing against tombstones, `head_seq`, the probe or the
+bound, and one hole in §R6.3's retry, which the owner answered with
+choice 13. The model's figures below are its own; none were re-run
+here.
+
+**B1 (blocking): a retry after a failed header sync wrote over a header
+that could be durable.** Round 8 retried a failed header write or sync
+at the same position, with a higher `seq`, on the ground that the header
+H(s) was not synced. But the draft itself says that a later sync of
+anything in the file can make a failed record durable (§R6.4, §R7.2),
+and the same holds of a header. On Linux the header's write can
+complete while its cache flush (`REQ_PREFLUSH`) fails, and the next
+flush that succeeds makes it durable; on FreeBSD, illumos, and NFS on
+some errors the page stays dirty after the error; and an errseq error
+can be reported from another page. (From reading the sources, not
+measured.) A reader cannot tell "its own sync returned" from "a later
+sync covered it". The model's `reg_r6_retry_r8` fails
+`ViewsNoExcluded` in a 30-state trace: header 3's own sync fails; a
+later tombstone sync returns and writes header 3's page; the retry
+writes header 5 over header 3; an open reads that block mixed at §R5
+step 2 and step 6 and presents commit 4, which header 3 excludes.
+
+**Owner's choice 13 (decided 2026-12-22): move the retry.** A header
+write or sync failure retries at another position and holds the old one
+until the change completes. Readers never see a commit that a header on
+disk excludes, and the "dropped page" exception for header writes goes.
+The cost is one region held per failed header attempt, with a cap. What
+round 9 writes:
+
+- **§R6.3, the retry.** A failed header write or sync retries from step
+  2 at another position, taken by §R6.4 step 1's rule (the lowest the
+  writer does not hold whose header block is a tombstone or does not
+  check, else growth), with the next `seq` and a fresh nonce. An
+  `Index` failure after the header's sync returned still retries from
+  step 3 at the same position, writing the same `Index` from memory
+  (round 8's rule, which held up). Failed parts are written again, and
+  the change goes from step 2.
+- **§R6.3, "Held positions".** A position a header attempt left behind,
+  at a live retry, at a writer open, or at an `ENOSPC` move after an
+  `Index` failure, is held until the change completes, then tombstoned
+  and freed as §R7.3 frees any region. Every held position is freed that
+  way. No `Index` was written under a failed header, so no catalog item
+  names one. §R7.2 gains a bullet for held positions.
+- **§R6.3, "The cap".** Held positions count with the regions left after
+  failures toward §R6.4's limit, max(2, a quarter of the regions in
+  use) within an hour; each failed attempt is also a dropped tick, so
+  `MAX_CONSECUTIVE_DROPPED_TICKS` bounds them too. At either limit the
+  writer stops with the last error, as on any failing disk, and the
+  next writer open completes the change elsewhere and frees what was
+  held. A held region costs its 4 KiB header block, and one region of
+  the file's length when it came from growth. `Index` failures hold
+  nothing. §R6.4's first paragraph and §R7.6 say the same; round 8's
+  "repeated failures do not consume regions" now holds only for `Index`
+  failures.
+- **"What is left" is gone.** In its place, "Why another position" gives
+  B1's trace and the model's result for the moved retry (`RetryMove`):
+  `reg_r6_retry` passes every invariant, `ViewsSound` included
+  (30,963,901 distinct states, depth 140; three positions, failed syncs,
+  no dropped pages). The `FixRetrySame` discussion stays, as the reason
+  no header is written twice with one `seq`.
+- **§R2.8 and §R5 step 6** drop the exception "except over a header
+  whose sync failed, where it gives the view a dropped and evicted page
+  gives". It was false once a later sync made the header durable. Now
+  no header is written over one of its own change, so every header
+  write lands on a free block, and a mix is right to read as free. §R5
+  step 6's "Why an equal vector" says a failed header's change completes,
+  if at all, under a later header elsewhere.
+- **§R12.** The row on a retried change's torn header now has the retry
+  at another position: the first position holds the first header if a
+  later sync made it durable, and the next writer open completes the
+  change at a third. A new row covers B1's case. The `MoveBlobs` row
+  with the retried header now has it at another position, which never
+  takes the held cold region. The row on a change completed elsewhere
+  covers every held position, not only `ENOSPC`'s. The writer-open row
+  cites `reg_r6_hold_open` for the position rule.
+- **Gone-check (b).** A moved retry that is torn, or whose page is
+  dropped and evicted, lets its `seq` be issued again at a third
+  position, which is the case check (b) is for, now without `ENOSPC`.
+  The model's reissue configs have two positions, where a moved retry
+  has nowhere to go (round 5's reissue set shrank to 2.4 million
+  states for that reason), so they never reach it. Check (b) stays
+  argued only (§R8.2, §R8.3), and "For the model" item 20 asks for a
+  reissue config with three positions or more.
+- **The bound's argument** (§R8.2, "A head that failed, and the bound")
+  still holds, and now says why. Every header write still carries a
+  `seq` above every one its writer knows: the moved retry takes the next
+  `seq`, and a held position's next write is a tombstone with a higher
+  one. No header is written twice with one `seq`. And a head synced
+  before the probe began stays readable, now also when its own sync
+  failed and a later sync covered it, since no retry writes over it.
+  §R8.2's composition paragraph for the in-progress header's re-read
+  says no retry writes at that block; only its tombstone does.
+
+**M2: stale citations.**
+
+- The depth-41 run is in the model's entry now: `reg_r6_hsb_mem`, a
+  41-state trace (§R6.3, §R8.2; corrected in "Changes in round 8" in
+  place).
+- "The bound passes where it applies", with "a run with a kill and two
+  refreshes stopped at depth 55", is withdrawn, as the model's round 5
+  withdrew both. The bound decides refreshes in `reg_r6_hsb`
+  (`BoundDecidesWitness`, a 37-state trace), which passes (21,258,464
+  distinct states, depth 226), and passes with a kill and a writer open
+  in `reg_r6_hsb_crash` (308,699,328 distinct states, depth 232).
+- Item 16 has been run: `reg_r6_hsb_nopos` fails `ViewsCurrent` in a
+  44-state trace, so the position check is needed. Corrected in place
+  in "Changes in round 8" and "For the model".
+- Item 17's prediction, "`ViewsNoExcluded` and `ViewsCurrent` hold",
+  was refuted by `reg_r6_retry_r8`; `reg_r6_retry` passes under the
+  moved retry. Recorded at item 17.
+- The open's "sync, read back, decide" fails `PunchSafe`
+  (`reg_r6_orb_drop`, a 12-state trace); §R6.4 step 1's "Why not at the
+  same position" cites it.
+- §R8.2's evidence list is restated on the model's round 5, with its
+  figures. Two runs are cited for no more than they show:
+  `reg_r6_hold_open` and `reg_r6_hold_open_r8` have no readers, so
+  their reader invariants pass trivially (the draft cites them for the
+  writer's side only); and at `reg_r6_retry`'s three positions the
+  moved retry never moves twice, so a second move is listed as not yet
+  checked.
+
+**M3: a change stuck on a full volume** (§R7.6). A writer that took an
+unpunched region under `ENOSPC` and died during the change leaves a
+change in progress there. A writer open completes it only at another
+position, and on a full volume every other position may need an
+allocation (a punched region's `Index` blocks, growth), while a region
+whose tombstone failed still has a header that checks. The open frees
+nothing until the change completes. So the file stays stuck: every
+commit fails with `ENOSPC`, the writer stops at its limits, and every
+writer open does the same, until space is freed outside the file.
+Readers are unaffected (the base to `prev_end` holds every acknowledged
+commit). An operator sees `ENOSPC` on a full volume. Recovery is to free
+space on the volume or grow it; the next retry or writer open then
+completes the change, and nothing in the file needs repair. Round 8
+said only that this "can cost more"; the draft now says the file stays
+stuck. Completing in place would avoid it, and is not taken, for round
+8's reason (a writer open cannot tell whether the in-progress header is
+durable).
+
+**For the model.** Item 16 is answered. Item 17 is answered but for its
+third mutation, which stays. Items 18 to 20 are added: a second move at
+four positions or more, the cap on held positions, and a reissue at a
+third position for gone-check (b).
+
+**Grids.** No rule that affects sizes changed. Round 9 changes where a
+retry after a failed header write or sync lands, and holds regions while
+it waits; failures do not occur in the replay, so held regions never do
+either. `regionmodel` and the grid scripts are unchanged, and the grids
+were not re-run.
+
 ## Changes in round 8
 
 A fresh review accepted round 7 with fixes. It checked R1 against a
@@ -35,7 +192,8 @@ writer reads the block back or writes from memory, and the page can be
 evicted in between. The model's reviewer built that version on a
 scratch copy (`reg_r6_hsb`'s bounds, `ShapeHSB`, four header writes), and
 it fails `ViewsCurrent` at depth 41; the run is in that review, not yet
-in the model's entry: H3's sync fails, region 0's tombstone
+in the model's entry (round 9: the model's round 5 has it, as
+`reg_r6_hsb_mem`, a 41-state trace): H3's sync fails, region 0's tombstone
 (`head_seq` 3) syncs, H3's page is evicted, a reader opens with bound 3,
 the retry writes H3 again with `seq` 3, and the next refresh keeps the
 bound, since 3 is not above it.
@@ -163,6 +321,9 @@ What round 8 writes (draft §R6.3, §R6.4 step 1):
    point, which stays.
 
 **For the model.** Item 16 has not been run as a mutation; it stays.
+(Round 9: the model's round 5 ran it, `reg_r6_hsb_nopos` fails
+`ViewsCurrent`, so the position check is needed; and "passes where it
+applies" was withdrawn there, see "Changes in round 9".)
 Item 17 is added: round 8's retry rule and the writer open's completion
 at another position, with the same-bytes rewrite from memory as a
 mutation expected to fail `ViewsCurrent`.
@@ -1759,7 +1920,10 @@ folded into 13 and 14.
 Added in round 8, for the model's round 5 ("Changes in round 8"). Items
 13 to 15 are answered by the model's round 4, and the bound in item 16
 passes where it applies; its mutation has not been run, so item 16
-stays.
+stays. (Round 9 corrects this: the model's round 5 withdrew "passes
+where it applies", shows the bound deciding refreshes in `reg_r6_hsb`,
+and ran the mutation, `reg_r6_hsb_nopos`, which fails `ViewsCurrent` in
+a 44-state trace. Item 16 is answered.)
 
 17. **Round 8's retry and the writer open's completion.** A live writer
     whose header's sync returned and whose `Index` write or sync failed
@@ -1777,7 +1941,12 @@ stays.
     rule on, with `MixedRead`, `SyncFail` and `PageDrop`, and a kill and
     a writer open. Expected: `ViewsNoExcluded` and `ViewsCurrent` hold;
     `ViewsSound` may fail only on a retry over a header whose sync
-    failed, by the view a dropped and evicted page gives. Mutation: the
+    failed, by the view a dropped and evicted page gives. (Refuted by the
+    model's round 5: `reg_r6_retry_r8` fails `ViewsNoExcluded` in a
+    30-state trace, through a header whose own sync failed and which a
+    later tombstone sync made durable. With the moved retry,
+    `reg_r6_retry` passes every invariant; see "Changes in round 9".)
+    Mutation: the
     retry writes the same header bytes again from memory, as a separate
     step after the check, so an eviction can fall between (expected to
     fail `ViewsCurrent`, as the model's reviewer found at depth 41).
@@ -1787,6 +1956,44 @@ stays.
     Mutation: the writer open takes the lowest region its catalog does
     not name, a held cold region included, on `reg_hold_open`'s bounds
     (expected to fail `NoCorrupt` or `WriterReopens`).
+
+Added in round 9, for the model's round 6 ("Changes in round 9"). Item
+16 is answered by the model's round 5 (`reg_r6_hsb_nopos` fails, and the
+bound decides refreshes in `reg_r6_hsb`). Of item 17: the retry from
+memory fails (`reg_r6_hsb_mem`); the open that syncs and reads back
+fails `PunchSafe` (`reg_r6_orb_drop`); round 8's live retry fails
+(`reg_r6_retry_r8`), and the moved retry, `RetryMove`, which round 9
+adopts, passes (`reg_r6_retry`). The third mutation, a writer open
+taking a held cold region, is not modelled, and stays. Two of round 5's
+runs show less than their invariants suggest: `reg_r6_hold_open` and
+`reg_r6_hold_open_r8` have no readers, so they check the writer's side
+only; and at three positions the moved retry never moves twice.
+
+18. **A second move.** The moved retry at four positions or more
+    (`NP` ≥ 4), with `SyncFail` and `PageDrop` and enough header writes
+    for a change to fail its header twice, so that the retry moves from
+    a held position to another and the writer holds two. Readers on.
+    Expected: every invariant holds, `ViewsSound` included. Mutation:
+    the second retry takes the first held position, whose block reads a
+    tombstone or does not check after its page was dropped and evicted
+    (expected to pass, since that header cannot become durable once its
+    page is gone; a failure here would mean the writer must exclude held
+    positions by memory, which the draft already does).
+19. **The cap on held positions.** The writer stops once the positions
+    left and held together exceed the limit (in the model, a small
+    constant), leaving its held headers; then a writer open completes
+    the change at another position and frees them. Expected: `NoCorrupt`,
+    `WriterReopens` and `PunchSafe` hold, and the held positions are
+    tombstoned once the change completes. Mutation: a held position
+    freed before the change completes (expected to fail `ViewsNoExcluded`
+    or `NoCorrupt`, by `reg_r6_retry_r8`'s path).
+20. **A reissue at a third position,** for gone-check (b). A reissue
+    config with three positions or more, where a moved retry or a
+    writer open's completion lands at a position other than the dropped
+    header's, and the next writer open issues that header's `seq` again
+    there. Report whether gone-check (b) decides a refresh: with (b)
+    off and (a) and round 7's re-read on, expected to fail `ViewsSound`
+    if (b) is needed.
 
 ## Round 6: mixed reads and a `seq` issued again
 
@@ -1993,8 +2200,8 @@ draft of the sections of FORMAT-v6 that change. In short:
 Each with a recommendation. The FORMAT draft marks the same choices where
 they bear on the text. The owner decided choices 1, 2, 3, 5 and 11 on
 2026-12-18, each as recommended, and after round 4's review made choice
-5 ABA-proof (tombstones) and decided choice 12; the others are still
-open.
+5 ABA-proof (tombstones) and decided choice 12, and on 2026-12-22
+decided choice 13; the others are still open.
 
 | # | choice | options | recommendation |
 | --- | --- | --- | --- |
@@ -2010,6 +2217,7 @@ open.
 | 10 | documents | (a) kept forever, carried by cleaning (`CarryDocument`); (b) refused in a region file | **(a)**: linear recordings, which use documents for annotations, are region files under choice 1 (a) |
 | 11 | the long-recording `Index` limit (round 3, new) | (a) an `Index` split into records, or a delta `Index`; (a') `Index` parts in cold regions, named by reference; (b) a region size chosen from the expected recording, or one that grows; (c) an accepted limit with a clear error | **Decided 2026-12-18: (a')**, written into the draft as §R3.1 with frozen entries stated by a `dead` bitmap and inline restatement ("Round 4"); about 2.75 weeks, so 16 weeks serial with round 4's other changes. The recommendation was **(a')**: the only option that removes the limit for linear recordings (about 3 days at 8 MiB for one source, 10 hours for five) and for sources added over time. Buffer results unchanged (no part below 2 MiB of `Index`). About 2 weeks, so 15 weeks serial. (a) does not remove the limit; (b) only moves it; (c) makes linear recordings worse than today's layout. See "Round 3" |
 | 12 | a part's rewrite under retention (round 5, new) | (a) dead entries that form a prefix of the part by `last_ts` do not count toward the half-dead rewrite; (b) round 4's rule, every dead entry counts | **Decided 2026-12-18: (a)** (draft §R3.1). Under (b), retention, which kills a part from its old end, rewrites every part once it is half dead, copying entries that retention kills next. Under (a) such a part is left until it dies whole; dead bytes outside prefixes stay at about half of the part bytes, and bitmaps are bounded by the number of parts |
+| 13 | where a region change is retried after its header's write or sync fails (round 9, new) | (a) at the same position, with the next `seq` (round 8); (b) at another position, holding the first until the change completes | **Decided 2026-12-22: (b)** (draft §R6.3). A header whose own sync failed can reach the disk through a later sync or cache flush, so (a) can write over a durable header, and a reader that reads the block mid-write can be shown a commit that header excludes (the model's `reg_r6_retry_r8`). Under (b) no header is written over one of its own change, and the "dropped page" exception for header writes goes. The cost: a region held per failed header attempt until the change completes, counted toward the writer's limit on regions left after failures ("Changes in round 9") |
 
 ### Choice 1: one layout, or regions for rolling buffers only
 

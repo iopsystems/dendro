@@ -183,7 +183,8 @@ check under the current one. Two seeds that differ only in a `seq` below
 differ; with differing nonces a stale record checks with probability
 2^-32 per frame examined, and must also carry the next `number` to be
 taken. The nonce covers a `seq` used twice at one position, which a torn
-header write on a retry can cause (§R12).
+header write on a retry can cause: the next writer may issue the torn
+header's `seq` again, at that position or another (§R12).
 
 Records `number` across regions: the `Index` that opens a head region is
 numbered one more than the last record of the base's log, the one that
@@ -1719,8 +1720,9 @@ the `Index` read be at instant t1 and the header read at t2, after t1.
 - **If not,** the log at the probe's start was the base to H2's
   `prev_end`, which is what the view holds. No commit is written while a
   change is in progress (§R6.3), and a later change starts only from a
-  completed base. A change retried at another position after `ENOSPC`,
-  or completed there by a writer open (§R6.4 step 1), has a `seq` above
+  completed base. A change retried at another position, after a failed
+  header write or sync or after `ENOSPC`, or completed there by a writer
+  open (§R6.4 step 1), has a `seq` above
   `h`: if its header was synced before the probe began, the first bullet
   finds it.
 
@@ -1739,11 +1741,12 @@ How it composes with §R2.8:
   view holds, which checks, so by `seq` and `nonce`; its bytes do not
   enter. A read that does not check is not that header, and the refresh
   opens again. Unlike step 3, it is not read again first. A write to
-  that block is a tombstone, after the change completed, or a retried
-  header with a fresh nonce, which follows only a failed write or sync
-  of that header (§R6.3; round 8: a change whose header was synced is
-  retried from its `Index`, and a writer open completes it elsewhere).
-  The answer that write gives once it completes is also "open again". A mix that checks and
+  that block is a tombstone, after the change completed (§R6.3, "Held
+  positions"). No retry writes there (round 9): a change whose header
+  was synced is retried from its `Index`, one whose header's write or
+  sync failed is retried at another position, and a writer open
+  completes it elsewhere. The answer the tombstone gives once its write
+  completes is also "open again". A mix that checks and
   carries H2's `seq` and `nonce` is a chance of 2^-32 (§R2.8).
 - A mixed read of the `Index` does not check, except by the same
   chance (§R2.8, "Records"), so it falls through to the header read. A
