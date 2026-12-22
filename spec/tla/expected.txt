@@ -151,6 +151,7 @@ f7_zeros_shape7               NoCorrupt
 # model (they have Tomb and Probe5 off, so round 3 leaves them as round 2
 # had them), 4 workers, one at a time, while other runs shared the machine:
 # reg_readers 51, 69,995,788, 6,190,569 (load average 266 at its start);
+# reg_clean_reopen 38, 71,886,440, 12,056,185 (load 115 at its start);
 # @@LONG@@
 # Their "pass" is the expectation, not a result.
 # Round 3 re-ran every failing round-2 config with NoHidden among its

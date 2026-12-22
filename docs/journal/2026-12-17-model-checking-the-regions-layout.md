@@ -668,6 +668,7 @@ time, while other runs shared the machine:
 | config | overrides | depth (4 workers) | distinct | queued |
 |---|---|---|---|---|
 | `reg_readers` | two readers (one plain, one synced view), 2 positions, 5 records | 51 | 69,995,788 | 6,190,569 |
+| `reg_clean_reopen` | `Clean`, 4 slots, 7 records, one kill (no power loss), one writer open | 38 | 71,886,440 | 12,056,185 |
 @@LONG@@
 
 Round 3 also re-ran every failing config above with `NoHidden` among its
