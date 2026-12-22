@@ -404,7 +404,7 @@ TB6 = dict(Tomb=T, Probe5=T, FixIPHdr=F, FixIPHdr2=T, MixedRead=T, Probe6=T, Ret
 MIX = dict(NP=3, K=2, MaxRec=5, MaxHdr=4, SyncFail=T, PunchFail=T)
 R6 = {
     "reg_r6_mixed": (dict(MIX, **TB6), "ShapeMix"),
-    # A change's retry, opens only (RetryIdx with RetryMove).
+    # A change's retry, opens only (RetryIdx with RetryMove), every invariant.
     "reg_r6_retry": (dict(MIX, **TB6, MaxOps=0, MaxHdr=5), None),
     "reg_r6_mixed_step6": (dict(TB6, NP=4, MaxOps=0, Clean=T, MaxHdr=6), None),
 }
@@ -431,12 +431,11 @@ R6EXCL = {"reg_r6_mixed_asis_excl", "reg_r6_mut_hdronly_excl"}
 # whose sync failed can be read mixed (round 8 says so), and the view is
 # then the one a dropped and evicted header page gives.
 R6_FAIL["reg_r6_retry_sound"] = R6_FAIL["reg_r6_retry_r8"]
-# With RetryMove no header is written over a change's own: ViewsSound too.
-R6["reg_r6_retry_movesound"] = R6["reg_r6_retry"]
-# The retry configs check the draft's claims for an open with header pages
-# that can be mixed (ViewsNoExcluded, ViewsCurrent); reg_r6_retry_sound
-# checks ViewsSound.
-R6WEAK = {"reg_r6_retry_asis", "reg_r6_retry_r8", "reg_r6_retry"}
+# The retry configs on the draft's rules check its claims for an open with
+# header pages that can be mixed (ViewsNoExcluded, ViewsCurrent);
+# reg_r6_retry_sound checks ViewsSound.  reg_r6_retry (RetryMove: no header
+# is written over a change's own) checks every invariant.
+R6WEAK = {"reg_r6_retry_asis", "reg_r6_retry_r8"}
 for n, (o, c) in list(R6.items()) + list(R6_FAIL.items()):
     rwrite(n, dict(RBASE, **o), constraint=c,
            inv="TypeOK ViewsNoExcluded" if n in R6EXCL else RINV5_WEAK if n in R6WEAK else RINV5)

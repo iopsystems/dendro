@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-17
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 
 # Model checking the regions layout
@@ -882,7 +882,9 @@ The one change: a change's retry must not write a new header over the
 change's own (finding 1 under "Draft changes", round 4). That hazard
 comes from §R6.3's retry and §R2.8's mixed reads, not from tombstones;
 it would exist with punched headers too. Every passing round-4 config
-has the model's fix for it on (`FixRetrySame`).
+has the model's fix for it on (`FixRetrySame`). Round 5 found that fix
+unbuildable and re-ran these configs with a buildable rule; its answer
+is under "Round 5", "Does the design hold?".
 
 ### Part C: the long runs on the PageDrop claim
 
@@ -1229,7 +1231,9 @@ entry finds:
    the same bytes again (same `seq`, same `nonce`), so no read of it is
    mixed (`reg_r6_retry`). The writer open's completion of a change in
    progress is the same case. Other fixes are possible; the draft should
-   pick one and restate §R2.8's premise.
+   pick one and restate §R2.8's premise. (Round 5: that fix reads the
+   page cache in the step that writes, which no writer can do; see
+   round 5's list below.)
 2. §R8.2 "A read that overlaps a write": the review's trace, with a free
    B before A, cannot occur under §R6.3's lowest-free rule (B's
    tombstone would carry `head_seq` above `h`). The hazard is real with
@@ -1248,3 +1252,36 @@ entry finds:
 5. The open's `head_seq` bound (`HSBound`): round 4 showed only that a
    view carries one; round 5 shows it deciding refreshes, and what it
    needs (round 5 of this entry, "Draft changes" below).
+
+Against round 8 (the retry rule and the writer open's other position),
+round 5 of this entry finds:
+
+1. §R6.3, a failed header write or sync: a new header at the same
+   position can overwrite a synced header. A failed sync does not keep
+   the header off the disk; a later sync that returns writes its page if
+   the failed sync did not drop it, and the writer cannot tell which
+   (`reg_r6_retry_r8`, `ViewsNoExcluded`: the tombstone's sync writes the
+   header, and an open reads the retry's write mixed). The bullet "No
+   commit is presented that a header synced before the read excludes.
+   H(s) was not synced" does not hold when a later sync covered H(s). The
+   model's fix (`RetryMove`): retry a header failure at another position,
+   as round 8's writer open does, and hold the position left until a
+   change completes. Then no header but a tombstone is written over a
+   region in use, and §R2.8's premise holds. Cost: one region in use per
+   failed header attempt, until a change completes; "repeated failures do
+   not consume regions" then holds for `Index` failures only.
+2. §R6.4 step 1, the writer open at another position: the model agrees
+   with round 8's reason for rejecting the read-back
+   (`MutOpenReadBack`, `reg_r6_orb_drop`, `PunchSafe`): the open's sync
+   does not write a dropped page, and the read-back reads the cache.
+3. The retry from memory (same `seq`, same nonce) fails as the review
+   found (`reg_r6_hsb_mem`, `ViewsCurrent`, 41 states): round 8's "a header
+   block is never written twice with the same `seq`" is needed by the
+   bound.
+4. §R8.1's bound: it decides refreshes (`BoundDecidesWitness`), and the
+   position check is needed (`reg_r6_hsb_nopos`, `ViewsCurrent`, item
+   16). A view drops its bound when the probe takes another value there
+   (§R8.2 step 6), as the model now does.
+5. Round 8's `Index` retry writes the same bytes, `high_seq` included;
+   the model's retried `Index` carries the current `high_seq`, so the
+   stale value round 8 argues is harmless is not checked.
