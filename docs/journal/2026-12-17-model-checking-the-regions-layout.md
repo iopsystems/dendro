@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-17
-updated: 2026-12-18
+updated: 2026-12-21
 ---
 
 # Model checking the regions layout
@@ -802,6 +802,50 @@ check. With mixed reads, a mixed re-read of the header is a header that
 changed: the refresh opens again (conservative, as §R2.8 says for every
 read outside the probe). `reg_r7_iphdr_live` has `MixedRead` on.
 
+### The open's `head_seq` as a bound (round 6's minor finding 1)
+
+Round 7's text was not available, so the rule is modelled as the task
+gave it (`HSBound`): an open records the highest `head_seq` in its
+vector and a position that holds it, when that is above the view's `h`;
+while the probe takes the same value at that position, a value with
+`head_seq` up to the bound does not open again. `ShapeHSB` makes one:
+three positions; the change into a growth position writes a header whose
+sync fails and whose page is dropped; region 0's tombstone then carries
+that header's `seq` as `head_seq`; the reader opens after the page is
+evicted, so its vector holds the tombstone and not the header
+(`reg_r6_hsb_reach` fails `NoBound`, depth 26: an open carries a bound).
+`reg_r6_hsb` passes (no crash, one refresh, 85,193,020 distinct states,
+depth 232); a run with a kill and a writer open, and two refreshes, was
+stopped at depth 55 (21,216,036 distinct, 3,047,360 queued) to give the
+machine to other runs, with no violation. On the live writer's bounds,
+R1's case, the bound changes nothing (`reg_r6_hsb_live`, the same
+454,958 states as `reg_r7_iphdr_live`): without dropped pages no value
+in an open's vector has `head_seq` above its `h`. So the bound does not
+reopen R1's hole at these bounds. Argued: a value with `head_seq` in
+(h, bound] can come only from a writer that did not know the bound's
+value, and a writer's next head is above every `seq` it knows, the
+bound's tombstone's `seq` included, which is above the bound.
+
+### The headline configs on round 6's and 7's rules
+
+| config | as | result | distinct | depth |
+|---|---|---|---|---|
+| `reg_r6_crash` | `reg_tomb_crash` | pass | 50,262,891 | 249 |
+| `reg_r7_iphdr_live` | the live-writer finding-1 config | pass | 454,958 | 170 |
+| `reg_r6_f1` | `reg_tomb_f1` (`ViewsNoExcluded`, `ViewsCurrent`) | F1RESULT |
+| `reg_r6_drophdr` | `reg_tomb_asis_drophdr`'s bounds | stopped at the 45-minute cap, no violation | 59,321,710 (10,919,685 queued) | 36 |
+| `reg_r6_f1_nohs` | mutation | `ViewsNoExcluded` | 96,427 | 57 |
+| `reg_r6_mut_punchfirst` | mutation | `NoCorrupt` | 106,272 | 34 |
+| `reg_r6_mixed_step6` | `reg_tomb_step6` | pass | 23,899,706 | 188 |
+| `reg_r6_np4` | unshaped, 4 positions, 1 record a region, 6 headers | pass | 5,669,464 | 232 |
+
+Every config has `TB6` on, `FixRetrySame` included; it matters only
+where `SyncFail` is on (`reg_r6_f1`, `reg_r6_drophdr` and the two
+mutations). Several ran at once; times are run stats only.
+`reg_r6_np4` is the coverage config the review asked for: every passing
+`Probe5` config without a shape had three positions but
+`reg_tomb_step6`.
+
 
 ## Results
 
@@ -1112,3 +1156,35 @@ Against round 5 (tombstones), round 3 of this entry finds:
    `head_seq` counts a head header whose sync failed. (Found by reading
    the model, not by a trace.)
 
+Against round 6 (mixed header reads, the byte comparison, the gone
+checks) and round 7's fix for R1 as the task stated it, round 4 of this
+entry finds:
+
+1. §R2.8 and §R6.3: a change's retry writes a new header over the
+   change's own header, which may be synced (its `Index` sync failed).
+   §R2.8's "a header block is written only to a region that is not in
+   use" does not hold for it. An open that reads the block mid-write
+   takes the base as the newest head and presents a commit the synced
+   header excludes (`reg_r6_retry_asis`, `ViewsNoExcluded`). A fix the
+   model passes: a retry whose header is still at the position writes
+   the same bytes again (same `seq`, same `nonce`), so no read of it is
+   mixed (`reg_r6_retry`). The writer open's completion of a change in
+   progress is the same case. Other fixes are possible; the draft should
+   pick one and restate §R2.8's premise.
+2. §R8.2 "A read that overlaps a write": the review's trace, with a free
+   B before A, cannot occur under §R6.3's lowest-free rule (B's
+   tombstone would carry `head_seq` above `h`). The hazard is real with
+   the later head past the probe's length read, and the byte comparison
+   closes it; the narrower rule does not (`reg_r6_mut_hdronly`). The
+   draft's example should use that shape.
+3. §R8.2 step 4, second bullet: (a) does the work. With round 7's
+   re-read, neither (a) nor (b) ever decides a refresh at the bounds
+   run; without it, (a) alone passes and (b) alone fails on an evicted
+   in-progress header. No trace needs (b); the case it is for (the seq
+   issued again at another position) needs `ENOSPC`'s retry elsewhere,
+   which the model lacks. The draft can keep (b) as argued, or drop it
+   if the argument for (a) and round 7's re-read covers that case.
+4. Round 7's re-read: it must follow the `Index` read
+   (`reg_r7_iphdr_first` fails); a mixed re-read opens again.
+5. The open's `head_seq` bound (`HSBound`) passes where it applies, and
+   changes nothing on R1's case.
