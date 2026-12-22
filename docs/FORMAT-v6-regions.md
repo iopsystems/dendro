@@ -1213,10 +1213,10 @@ at once after an unclean end (§R6.4 step 3).
      `Index` first, then that position's header **again, after** the
      `Index`. Open again if the `Index` checks, or if the header read
      after it is not the in-progress header: another `seq` or `nonce`,
-     or a block that does not check. Round 5 read the `Index` alone,
-     which a free of the in-progress region defeats ("The in-progress
-     change", below); reading the header before the `Index` is defeated
-     the same way.
+     or a block that does not check. Rounds 5 and 6 read the `Index`
+     alone, which a free of the in-progress region defeats ("The
+     in-progress change", below); reading the header before the `Index`
+     is defeated the same way.
 5. Read again, in one read, the view's last record and every record step
    2 found. If any no longer checks, open again. A failed commit's pages
    can be dropped (§7), and a dropped page, once evicted, does not come
