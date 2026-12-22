@@ -1570,13 +1570,14 @@ NoReissueSeen == \A r \in Readers :
 (* left after failed commits; the change into a growth position 2 writes a *)
 (* header whose sync fails (its page may be dropped); region 0 is freed,   *)
 (* its tombstone carrying that header's seq as head_seq.  A reader opens   *)
-(* only after the tombstone and before any later header; then anything.    *)
+(* only after the tombstone, before any later header, with that header's   *)
+(* page evicted; then anything.                                            *)
 HSBSeq == <<<<"H", 0>>, <<"H", 1>>, <<"H", 2>>, <<"T", 0>>>>
 ShapeHSB ==
     /\ \A h \in 1..(nextH - 1) : h <= 6 /\ (h <= 4 => <<hi[h].role, hi[h].p>> = HSBSeq[h])
     /\ \A id \in 1..(nextR - 1) : id <= 6 /\ (id <= 4 => rec[id].kind = <<"I", "C", "I", "C">>[id])
     /\ \A r \in Readers :
-          /\ (rd[r].op = "open" /\ rd[r].pc # "idle") => nextH = 5
+          /\ (rd[r].op = "open" /\ rd[r].pc # "idle") => nextH = 5 /\ cells[2][0] = 0
           /\ rd[r].op # "read"
 (* The bound applies: no view carries one.  Expected to fail.              *)
 NoBound == \A r \in Readers : view[r].hbp = -1

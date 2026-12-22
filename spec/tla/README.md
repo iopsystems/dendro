@@ -501,6 +501,39 @@ a change in progress with its header synced, `ShapeIPAny` one that finds
 it at any point before its `Index` sync; `ShapePF` an open while a
 `MoveBlobs`'s sync is pending and no refresh.
 
+### Round 6's and 7's rules: mixed reads
+
+`MixedRead` (draft §R2.8): a header read need not be atomic against a
+write of the block. A writer step that writes a header slot opens a
+window, which the writer's next step (or an eviction) closes; a read of
+that slot in the window may return a mix, written `-h` for the write of
+header `h`, which does not check and equals no other value (so two mixes
+are equal only if they are of the same write). An operation that starts
+in the window may present the log as it was before the write. The reads
+whose outcome a mix can change take it: the open's vector and its step 6,
+the probe, and the in-progress header's re-read; elsewhere a mix reads as
+a header that changed, which the model's atomic read of the new value
+already gives. `Probe6` is round 6's probe (§R8.2): a read that does not
+check and whose bytes differ from the view's vector there (zeros past its
+length) is read again, up to `ReReads` (3) times, then the refresh opens
+again; the gone checks (a), the probe's value at the view's head position
+or in-progress position is not that header, and (b), a header or
+tombstone with `seq` v or h and another nonce anywhere; the probe's
+values go into the view's vector. `FixIPHdr2` is round 7's fix for R1 in
+separate steps: the in-progress `Index` after the probe, then that
+position's header again; a mixed re-read opens again. `FixRetrySame`:
+a change's retry at its position whose header is still there writes that
+header's bytes again, not a new header (round 4's finding: a new header
+over the change's own synced header lets an open read it mixed). `HSBound`:
+an open carries the highest `head_seq` its vector held, and the position,
+as a bound used while that position holds the same value. Mutations:
+`MutReReadHdrOnly`, `MutNoGoneA`, `MutNoGoneB`, `MutIPHdrFirst`. The
+round-4 configs (`reg_r6_*`, `reg_r7_*`) have all of these on (gen.py's
+`TB6`) unless the name says otherwise. Shapes: `ShapeMix` (the round-6
+review's hazard), `ShapeReissue` (a `seq` issued again that a view has
+seen), `ShapeHSB` (an open whose vector holds a `head_seq` above its h).
+`NoReissueSeen` and `NoBound` are reachability checks, expected to fail.
+
 ### Region configs
 
 `expected.txt` marks with `stopped` the configs no run has finished;

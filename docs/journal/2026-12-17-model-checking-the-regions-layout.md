@@ -636,6 +636,173 @@ fails (`reg_tomb_asis_drophdr`, above). A `seq` issued again with
 another nonce matters only where the reader compares `seq` alone, which
 is the `head_seq` condition.
 
+## Round 4 (2026-12-21)
+
+A review of round 3 accepted it with fixes (Part A, below). The draft's
+round 6 (PR #150) then dropped the assumption that a read of a header
+block is atomic against a write of it (§R2.8), and added two rules to
+§R8.2's probe: a byte comparison that reads a block again, and the
+"header the view holds is gone" conditions for a `seq` issued again.
+Round 4 models these and round 7's fix for this entry's finding R1 (the
+in-progress header read again after its `Index`). Round 7's text was not
+available to this round; its rules are modelled as the task stated them.
+Every depth below is with 4 workers. Configs are in `tools/gen.py`'s
+round-4 block; each has `TB6` on (`Tomb`, `Probe5`, `MixedRead`,
+`Probe6`, `FixIPHdr2`, `FixRetrySame`) unless its name or the text says
+otherwise.
+
+### The review's write-up items
+
+1. The in-progress `Index` check falls with a live writer too:
+   `reg_tomb_asis_iphdr_live` fails `ViewsSound` (depth 45) and
+   `reg_tomb_iphdr_live`, with `FixIPHdr`, passes (58,946 distinct
+   states, depth 92); under "Tombstones", below.
+2. `FixIPHdr` reads the `Index` and the header in one step; the rule is
+   to read the header again after the `Index` (item 3 of the next list
+   checks the other order).
+3. The journal index row no longer says the fix closes the dropped-header
+   and repeated-`seq` cases.
+4. `reg_alt_onepass_shape` has four header writes; it passed because of
+   `ShapeTwoHop` (corrected under "Tombstones" item 8 and in "Draft
+   changes").
+5. `expected.txt` marks with `stopped` the configs no run has finished;
+   `./run.sh all` skips them unless `RUN_STOPPED=1`. Marked: the six V6
+   configs the file already listed as stopped and `zeros_close`, and
+   `reg_clean_reopen`, `reg_readers`, `reg_reissue`, `reg_tomb_faults`,
+   `reg_tomb_reissue`, `reg_tomb_ipdrop`, `reg_tomb_mut_seq`.
+
+### Mixed header reads (§R2.8)
+
+`MixedRead` gives a header write a window, from the writer step that
+writes the slot to the writer's next step. A read of that slot in the
+window may return a mix: `-h` for the write of header `h`, which does not
+check and equals no other value, so two mixes compare equal only when
+they are of the same write (one value per write, not per position, so
+the model never takes two writes' mixes as equal). An operation that
+starts in the window may present the log as it was before the write.
+The open's vector and step 6, the probe and the in-progress header's
+re-read take mixes; every other header read in the model already reads
+the new value, the answer §R2.8 gives a mix there.
+
+`Probe6` is round 6's probe: a read that does not check and whose bytes
+differ from the view's vector there (zeros past its length) is read
+again, up to three times, then the refresh opens again; the probe's
+values go into the view's vector; and the gone checks (a) and (b) below.
+
+1. **The round-6 review's trace cannot occur as drawn; its hazard can.**
+   The trace needs a free position B before A when the writer changes
+   into A. §R6.3 takes the lowest free position, so B must be freed after
+   A's header is written, and its tombstone then carries `head_seq` at
+   least A's `seq`, above `h`: the probe's read of B opens again. The
+   same hazard is reached with the writer's next head past the probe's
+   length read instead (`ShapeMix`, three positions, one record a
+   region): the view is region 0's log, opened when the file had one
+   region; a commit X fails and survives the change into position 1 (A,
+   so a growth position when the view's vector was read; the tail punch
+   fails); a refresh's forward read finds X; the probe reads the length
+   (two positions); the writer grows to position 2, changes into it, and
+   writes A's tombstone while the probe reads A. Round 5's probe takes
+   the mix as free (`reg_r6_mixed_asis`, fails `ViewsCurrent`, depth 33;
+   `reg_r6_mixed_asis_excl`, `ViewsNoExcluded` checked alone, fails it,
+   depth 35). The narrower rule, read again only where the vector held a
+   header that checks, fails the same way (`reg_r6_mut_hdronly`,
+   `ViewsCurrent`, depth 33; `reg_r6_mut_hdronly_excl`,
+   `ViewsNoExcluded`, depth 35, `traces/regions-r6-mut-hdronly.txt`):
+   the vector held zeros at A. This confirms the design's claim about
+   the narrower rule for a growth position. The torn-header case (the
+   vector read after a power loss) was not run. Round 6's rule passes
+   (`reg_r6_mixed`, 78,957 distinct states, depth 155).
+2. **A finding: a change's retry overwrites its own header.** §R2.8
+   rests on "a header block is written only to a region that is not in
+   use". A change's retry (§R6.3: "retried ... at the same position",
+   with "`seq` one more again, and a fresh `nonce`") writes a new header
+   over the change's own header, which may be synced: the header's sync
+   returned and the `Index` sync failed. An open that reads the block
+   during that write reads a mix, takes the base as the newest head, and
+   presents the base's log past `prev_end`, with a commit the synced
+   header excludes (`reg_r6_retry_asis`, opens only, `ViewsNoExcluded`,
+   depth 21, `traces/regions-r6-retry-asis.txt`). Step 6 does not help:
+   both reads fall in the same write and return the same mix. With
+   `ViewsSound` checked it fails earlier (depth 19), on a retry over a
+   header whose sync failed; there the same view arises when that
+   header's page is dropped and evicted, which the draft concedes. A fix
+   the model checks, `FixRetrySame`: a retry at the change's position
+   whose header is still there writes that header's bytes again (same
+   `seq` and `nonce`), so a read that overlaps it returns those bytes.
+   `reg_r6_retry` passes with every invariant, `ViewsSound` included
+   (11,581,246 distinct states, depth 142). Rewriting the same bytes
+   breaks round 5's "every write to a header block carries a `seq` above
+   every one written before it" for that block, if a tombstone was
+   written between the attempts; the model found nothing that depends on
+   it. A retry whose header was dropped and evicted writes a new header,
+   as now; the block then holds an older value, not the change's. The
+   writer open's retry at an in-progress position is the same case
+   (`RetryHdr` covers both). Every other round-4 config has the fix on.
+3. **§R5 step 6 with mixed reads** is in every round-4 config with
+   opens; `reg_r6_mixed_step6` (opens only, four positions, cleaning)
+   was not run.
+
+### A `seq` issued again (§R8.2 step 4, second bullet)
+
+`ShapeReissue`: two positions, one record a region. Regions 0 and 1 are
+each left after a failed commit; region 0 is freed (tombstone); the
+change into it writes a header whose sync fails, with `PageDrop`; a
+reader opens only while a change is in progress, so its `h` can be that
+header's `seq`; the writer is killed, the page evicted, and the next
+writer's open issues the `seq` again, with a new nonce, at position 0
+(the lowest free). The refresh starts once that writer has written its
+head. `reg_r6_reissue_reach` checks `NoReissueSeen` (no head has the
+`seq` of a view's in-progress header with another nonce) and fails it
+(depth 21): the bounds reach a reissued `seq` that a view holds.
+
+| config | conditions | result | distinct | depth |
+|---|---|---|---|---|
+| `reg_r6_reissue` | (a), (b), round 7's re-read | pass | 29,192,872 | 213 |
+| `reg_r6_reissue_nogonea` | (b), re-read | pass | 29,192,872 | 214 |
+| `reg_r6_reissue_nogoneb` | (a), re-read | pass | 29,192,872 | 214 |
+| `reg_r6_reissue_ipre` | re-read only | pass | 29,192,872 | 214 |
+| `reg_r6_reissue_r6` | (a), (b) | pass | 29,178,211 | 214 |
+| `reg_r6_reissue_a` | (a) only | pass | 29,178,211 | 214 |
+| `reg_r6_reissue_b` | (b) only | `ViewsSound` | 1,719,614 | 40 |
+| `reg_r6_reissue_asis` | none (round 5) | `ViewsSound` | 1,290,309 | 38 |
+
+(Four runs at a time, then three; times are run stats only: 27 and 22
+minutes.) The identical counts say that, with round 7's re-read, neither
+(a) nor (b) ever decides a refresh here; without it, (a) alone does all
+the work. (b) alone fails on the in-progress header evicted before any
+reissue (round 3's `reg_tomb_asis_drophdr` case), which (a)'s
+in-progress half catches. `reg_r6_reissue_asis` fails after the reissue:
+the probe takes the new head, whose `head_seq` equals `h`, and nothing
+else opens again.
+
+No config here reaches a case that only (b) catches. With two positions
+the reissued head lands at the in-progress position, which (a) sees. At
+another position, under §R6.3's lowest-free rule, the next writer must
+find a free position below the in-progress one that was not free when
+the failed header was written. The ways the model offers to make one, a
+tombstone written after the failed header, consume a `seq` above it (the
+next head's `seq` is then above `h`, and `head_seq` opens again), or
+need further dropped and evicted pages. The draft's own path moves the
+head through `ENOSPC`'s retry at another position, which the model does
+not have. So (b) stays argued, not shown; the repeated-`seq` case itself
+is now reached, at the same position, and covered by (a) and by round
+7's re-read each alone.
+
+### Round 7's fix for R1, in its own steps
+
+`FixIPHdr2` reads the in-progress `Index` after the probe, then that
+position's header, each in its own step, so writer steps can fall
+between. On the live writer's bounds (no crash, 7 records, `ShapeIP`)
+it passes (`reg_r7_iphdr_live`, 454,958 distinct states, depth 170). The
+header read before the `Index` (`MutIPHdrFirst`) fails `ViewsSound`
+(`reg_r7_iphdr_first`, depth 46, `traces/regions-r7-iphdr-first.txt`):
+the header read finds the in-progress header; the change completes, its
+region is freed and its `Index` punched; the `Index` read then does not
+check. With mixed reads, a mixed re-read of the header is a header that
+changed: the refresh opens again (conservative, as §R2.8 says for every
+read outside the probe). `reg_r7_iphdr_live` has `MixedRead` on.
+
+
 ## Results
 
 TLC 1.8.0 on a shared 16-core machine, `TLC_HEAP=24g` (run.sh's default),

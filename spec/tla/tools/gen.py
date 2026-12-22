@@ -441,6 +441,10 @@ R6B = {
     "reg_r6_reissue_nogoneb": (dict(RE6, **TB6, MutNoGoneB=T), "ShapeReissue"),
     # Both left out: round 7's in-progress header re-read alone.
     "reg_r6_reissue_ipre": (dict(RE6, **TB6, MutNoGoneA=T, MutNoGoneB=T), "ShapeReissue"),
+    # Round 6's rules without round 7's re-read: (a) and (b), each alone, both.
+    "reg_r6_reissue_r6": (dict(RE6, **dict(TB6, FixIPHdr2=F)), "ShapeReissue"),
+    "reg_r6_reissue_a": (dict(RE6, **dict(TB6, FixIPHdr2=F), MutNoGoneB=T), "ShapeReissue"),
+    "reg_r6_reissue_b": (dict(RE6, **dict(TB6, FixIPHdr2=F), MutNoGoneA=T), "ShapeReissue"),
 }
 R6B_FAIL = {
     # Both left out and no in-progress header re-read: round 5's step 4.
@@ -461,7 +465,7 @@ def m(*ds, **kw):
     for d in ds + (kw,):
         out.update(d)
     return out
-HSB = dict(NP=3, K=2, MaxRec=6, MaxHdr=6, MaxCrash=1, MaxOpens=1, MaxOps=2, SyncFail=T, PageDrop=T)
+HSB = dict(NP=3, K=2, MaxRec=6, MaxHdr=6, MaxCrash=1, MaxOpens=1, MaxOps=1, SyncFail=T, PageDrop=T)
 rwrite("reg_r6_hsb", m(RBASE, HSB, TB6, HSBound=T), inv=RINV5, constraint="ShapeHSB")
 rwrite("reg_r6_hsb_reach", m(RBASE, HSB, TB6, HSBound=T), inv="TypeOK NoBound",
        constraint="ShapeHSB")
