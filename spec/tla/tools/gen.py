@@ -495,6 +495,12 @@ rwrite("reg_r6_hsb_decides", m(RBASE, HSB, TB6, HSBound=T), inv="TypeOK BoundDec
 rwrite("reg_r6_hsb_mem", m(RBASE, HSB, TB6, HSBound=T, RetryIdx=F, RetryMove=F, MutRetrySameMem=T,
                            MaxHdr=4),
        inv=RINV5, constraint="ShapeHSB")
+# Round 8's item 17 on reg_r6_hsb's bounds: with the four header writes of
+# the review's scratch run (RetryIdx and RetryMove), and with round 8's rule
+# alone (six header writes; the draft's claims, not ViewsSound).
+rwrite("reg_r6_hsb4", m(RBASE, HSB, TB6, HSBound=T, MaxHdr=4), inv=RINV5, constraint="ShapeHSB")
+rwrite("reg_r6_hsb_r8", m(RBASE, HSB, TB6, HSBound=T, RetryMove=F), inv=RINV5_WEAK,
+       constraint="ShapeHSB")
 # For the model, item 16: a kill and a writer open that issues the bound's
 # seq again at another position; the bound with and without its position
 # check (the mutation is expected to fail ViewsCurrent).
