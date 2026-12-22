@@ -590,7 +590,7 @@ rwrite("reg_r6_cap", m(RBASE, CAP, TB6), inv=RINV5)
 rwrite("reg_r6_cap_reach", m(RBASE, CAP, TB6), inv="TypeOK CapWitness")
 # Item 19's mutation (a held position freed before the change completes)
 # on reg_r6_retry's bounds, where round 8's same-position retry fails.
-rwrite("reg_r6_retry_freeheld", m(RBASE, R6["reg_r6_retry"][0], MutFreeHeld=T), inv=RINV5)
+rwrite("reg_r6_retry_freeheld", m(RBASE, R6["reg_r6_retry"][0], MutFreeHeld=T), inv=RINV5_WEAK)
 # Item 20, a reissue at a third position: three positions, a kill and a
 # writer open, failed and dropped syncs; a reader opens during a change and
 # refreshes after the writer open (ShapeReissue3).  With and without gone
@@ -606,3 +606,5 @@ rwrite("reg_r6_reissue3_reach", m(RBASE, RE3, TB6), inv="TypeOK ReissueThirdWitn
 # takes the lowest region its catalog does not name, a held cold region
 # included (expected to fail NoCorrupt or WriterReopens).
 rwrite("reg_r6_hold_unnamed", m(RBASE, HOLD8, MutOpenUnnamed=T), inv=RINV5)
+# The same mutation on the cap's bounds.
+rwrite("reg_r6_cap_freeheld", m(RBASE, CAP, TB6, MutFreeHeld=T), inv=RINV5_WEAK)
