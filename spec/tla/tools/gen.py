@@ -152,7 +152,7 @@ RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              Restarts=8, PunchLazy=F, TailSure=F, FixDropGone=T, FixPrevEnd=T,
              Tomb=F, Probe5=F, MutNoHeadSeq=F, MutPunchFirst=F, MutSeqNoTomb=F, FixIPHdr=F,
              MixedRead=F, Probe6=F, ReReads=3, MutReReadHdrOnly=F, MutNoGoneA=F, MutNoGoneB=F,
-             FixIPHdr2=F, MutIPHdrFirst=F, RetryIdx=F, FixOpenRewrite=F, MutRetrySameMem=F, HSBound=F,
+             FixIPHdr2=F, MutIPHdrFirst=F, RetryIdx=F, RetryMove=F, MutRetrySameMem=F, HSBound=F,
              MutHSBNoPos=F)
 RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet NoHidden"
 RCONFIGS = {
@@ -392,9 +392,11 @@ for n, (o, c) in list(RTOMB.items()) + list(RTOMB_FAIL.items()):
 # byte comparison and the gone checks, §R8.2) and round 7's fix for R1
 # (the in-progress header read again after its Index, in its own step).
 # RetryIdx (round 8's retry rule) replaces round 4's FixRetrySame, with
-# FixOpenRewrite, the model's fix for its writer open (reg_r6_orb_drop).
+# RetryMove, the model's fix for its two failures (reg_r6_retry_r8,
+# reg_r6_orb_drop): a change whose header failed, or that a writer open
+# found in progress, is retried at another position.
 TB6 = dict(Tomb=T, Probe5=T, FixIPHdr=F, FixIPHdr2=T, MixedRead=T, Probe6=T, RetryIdx=T,
-           FixOpenRewrite=T)
+           RetryMove=T)
 # The round-6 review's hazard under ShapeMix: the view's region V = 0, a
 # growth position A = 1 past the view's vector, X failed in V and kept by a
 # failed tail punch; the writer's next head lands past the probe's length
@@ -402,7 +404,7 @@ TB6 = dict(Tomb=T, Probe5=T, FixIPHdr=F, FixIPHdr2=T, MixedRead=T, Probe6=T, Ret
 MIX = dict(NP=3, K=2, MaxRec=5, MaxHdr=4, SyncFail=T, PunchFail=T)
 R6 = {
     "reg_r6_mixed": (dict(MIX, **TB6), "ShapeMix"),
-    # A change's retry, opens only (RetryIdx).
+    # A change's retry, opens only (RetryIdx with RetryMove).
     "reg_r6_retry": (dict(MIX, **TB6, MaxOps=0, MaxHdr=5), None),
     "reg_r6_mixed_step6": (dict(TB6, NP=4, MaxOps=0, Clean=T, MaxHdr=6), None),
 }
@@ -414,21 +416,27 @@ R6_FAIL = {
     # The retry as the draft has it, a new header over the change's own:
     # an open reads it mixed and takes the base, with a commit that the
     # change's synced header excludes.
-    "reg_r6_retry_asis": (dict(MIX, **dict(TB6, RetryIdx=F), MaxOps=0, MaxHdr=5), None),
+    "reg_r6_retry_asis": (dict(MIX, **dict(TB6, RetryIdx=F, RetryMove=F), MaxOps=0, MaxHdr=5), None),
+    # Round 8's rule as given (RetryIdx alone): a header whose sync failed is
+    # made durable by a later sync (a tombstone's), and the retry's new header
+    # over it is read mixed.
+    "reg_r6_retry_r8": (dict(MIX, **dict(TB6, RetryMove=F), MaxOps=0, MaxHdr=5), None),
 }
 # The same two, checking ViewsNoExcluded alone: a commit a synced header
 # excludes, presented.
 R6_FAIL["reg_r6_mixed_asis_excl"] = R6_FAIL["reg_r6_mixed_asis"]
 R6_FAIL["reg_r6_mut_hdronly_excl"] = R6_FAIL["reg_r6_mut_hdronly"]
 R6EXCL = {"reg_r6_mixed_asis_excl", "reg_r6_mut_hdronly_excl"}
-# The same as reg_r6_retry, checking ViewsSound: RetryIdx's new header
-# over a header whose sync failed can be read mixed (round 8 says so), and
-# the view is then the one a dropped and evicted header page gives.
-R6_FAIL["reg_r6_retry_sound"] = R6["reg_r6_retry"]
+# Round 8's rule as given, checking ViewsSound: its new header over a header
+# whose sync failed can be read mixed (round 8 says so), and the view is
+# then the one a dropped and evicted header page gives.
+R6_FAIL["reg_r6_retry_sound"] = R6_FAIL["reg_r6_retry_r8"]
+# With RetryMove no header is written over a change's own: ViewsSound too.
+R6["reg_r6_retry_movesound"] = R6["reg_r6_retry"]
 # The retry configs check the draft's claims for an open with header pages
 # that can be mixed (ViewsNoExcluded, ViewsCurrent); reg_r6_retry_sound
 # checks ViewsSound.
-R6WEAK = {"reg_r6_retry_asis", "reg_r6_retry"}
+R6WEAK = {"reg_r6_retry_asis", "reg_r6_retry_r8", "reg_r6_retry"}
 for n, (o, c) in list(R6.items()) + list(R6_FAIL.items()):
     rwrite(n, dict(RBASE, **o), constraint=c,
            inv="TypeOK ViewsNoExcluded" if n in R6EXCL else RINV5_WEAK if n in R6WEAK else RINV5)
@@ -485,7 +493,8 @@ rwrite("reg_r6_hsb_decides", m(RBASE, HSB, TB6, HSBound=T), inv="TypeOK BoundDec
 # The round-4 review's retry from memory (the change's header written again,
 # same seq and nonce, over whatever the page cache holds) under reg_r6_hsb's
 # bounds with MaxHdr 4: a view's bound hides the rewritten head.
-rwrite("reg_r6_hsb_mem", m(RBASE, HSB, TB6, HSBound=T, RetryIdx=F, MutRetrySameMem=T, MaxHdr=4),
+rwrite("reg_r6_hsb_mem", m(RBASE, HSB, TB6, HSBound=T, RetryIdx=F, RetryMove=F, MutRetrySameMem=T,
+                           MaxHdr=4),
        inv=RINV5, constraint="ShapeHSB")
 # For the model, item 16: a kill and a writer open that issues the bound's
 # seq again at another position; the bound with and without its position
@@ -513,11 +522,11 @@ for n, (o, c, inv) in list(RH.items()) + list(RH_FAIL.items()):
     rwrite(n, m(RBASE, o), inv=inv, constraint=c)
 # Part C: reg_tomb_ipdrop on round 6's and 7's rules.
 rwrite("reg_r6_ipdrop", m(RBASE, RTOMB["reg_tomb_ipdrop"][0], TB6), inv=RINV5, constraint="ShapeIPAny")
-# Round 8's writer open as given (RetryIdx without FixOpenRewrite): a change
+# Round 8's writer open as given (RetryIdx without RetryMove): a change
 # header whose sync failed and whose page was dropped, a kill, and a writer
 # open whose sync and read-back find it unchanged; the change completes on a
 # header that is not durable, and the writer frees the durable base.
-rwrite("reg_r6_orb_drop", m(RBASE, TB6, FixOpenRewrite=F, NP=2, K=2, MaxRec=4, MaxHdr=3,
+rwrite("reg_r6_orb_drop", m(RBASE, TB6, RetryMove=F, NP=2, K=2, MaxRec=4, MaxHdr=3,
                             MaxCrash=1, MaxOpens=1, SyncFail=T, PageDrop=T, Readers="{}"),
        inv=RINV5)
 # Coverage: an unshaped Probe5 config with four positions, one record a

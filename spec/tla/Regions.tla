@@ -129,12 +129,14 @@ CONSTANTS
                       \* open that finds a change in progress syncs, then reads the
                       \* header back: the same, it continues from the Index; otherwise
                       \* from a new header.  Off: every retry writes a new header
-    FixOpenRewrite,   \* RetryIdx's writer open, when the read-back finds the in-progress
-                      \* header: write those bytes again (a step of its own after the
-                      \* read-back) and sync, then the Index.  Without it a header whose
-                      \* page a failed sync dropped reads back the same from the page
-                      \* cache, the open's sync does not write it, and the change
-                      \* completes on a header that is not durable (reg_r6_orb_drop)
+    RetryMove,        \* with RetryIdx: a change whose header write or sync failed, or
+                      \* that a writer open found in progress, is retried at another
+                      \* position (the lowest free, or growth), never over its own
+                      \* header; the position it leaves is held until the retried
+                      \* change has completed, then freed (a tombstone).  Without it a
+                      \* header whose sync failed and that a later sync made durable is
+                      \* overwritten (reg_r6_retry_r8), and a writer open's read-back
+                      \* takes a dropped page for a durable one (reg_r6_orb_drop)
     MutRetrySameMem,  \* mutation: a retry writes the change's last header again from
                       \* the writer's memory (same seq and nonce), then its Index
     HSBound,          \* an open carries the highest head_seq its vector held, and its
@@ -586,29 +588,16 @@ IdxRetry ==
     /\ UnchRd
     /\ HWNext
 
-(* RetryIdx, §R6.4 step 1: the writer open has synced (Reopen); it now     *)
-(* reads the in-progress header back.  The same (seq and nonce): continue *)
-(* from the Index (FixOpenRewrite: write those bytes again and sync       *)
-(* first); otherwise from a new header.                                    *)
+(* RetryIdx, §R6.4 step 1 as round 8 gives it: the writer open has synced *)
+(* (Reopen); it now reads the in-progress header back.  The same (seq and *)
+(* nonce): continue from the Index; otherwise from a new header.  (Not    *)
+(* with RetryMove: the open retries the change elsewhere.)                 *)
 OpenReadBack ==
     /\ w.pc = "orb"
-    /\ w' = IF cells[w.n][0] = w.nh
-            THEN [w EXCEPT !.pc = IF FixOpenRewrite THEN "orw" ELSE "idx", !.hok = ~FixOpenRewrite]
+    /\ w' = IF cells[w.n][0] = w.nh THEN [w EXCEPT !.pc = "idx", !.hok = TRUE]
             ELSE [w EXCEPT !.pc = "idle", !.nh = 0]
     /\ UNCHANGED <<fileVars, tabVars, g, rseen, rchg, rmv>>
     /\ UnchRd
-    /\ HWNext
-
-(* FixOpenRewrite: the bytes the read-back found, written again from      *)
-(* memory over whatever the page cache holds now, then synced (HSyncOK).  *)
-OpenRewrite ==
-    /\ w.pc = "orw"
-    /\ cells' = [cells EXCEPT ![w.n][0] = w.nh]
-    /\ dropped' = dropped \ {<<w.n, 0, w.nh>>}
-    /\ w' = [w EXCEPT !.pc = "hsync"]
-    /\ UNCHANGED <<dcells, nreg, dnreg, tabVars, g>>
-    /\ UnchRd
-    /\ Observe
     /\ HWNext
 
 StartChange ==
@@ -685,10 +674,14 @@ HSyncOK ==
 
 (* A failed header or Index sync: retried at the same position (§R6.3).  *)
 (* RetryIdx: after the header's sync returned (w.hok), the Index alone.   *)
+(* RetryMove: after a failed header sync, the change leaves the position   *)
+(* (still in use, held until a change completes) for another.             *)
 ChangeSyncBad ==
     /\ w.pc \in {"hsync", "isync"}
     /\ SyncBad
-    /\ w' = [w EXCEPT !.pc = "idle", !.nh = IF w.hok THEN w.nh ELSE 0]
+    /\ w' = IF RetryMove /\ ~w.hok
+            THEN [w EXCEPT !.pc = "idle", !.nh = 0, !.n = -1, !.held = w.held \cup {w.n}]
+            ELSE [w EXCEPT !.pc = "idle", !.nh = IF w.hok THEN w.nh ELSE 0]
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, g, rseen, rchg, rmv>>
     /\ UnchRd
     /\ HWNext
@@ -947,13 +940,18 @@ Reopen ==
             /\ dropped' = {d \in dropped : <<d[1], d[2]>> \notin rew /\ cells[d[1]][d[2]] = d[3]}
             /\ synced' = synced \cup ({d1[p][k] : p \in Pos, k \in RecSlots} \ {0})
             \* RetryIdx: Reopen's step is the sync; the read-back follows (OpenReadBack).
-            /\ w' = [pc |-> IF RetryIdx /\ s.ip # -1 THEN "orb" ELSE "idle",
+            \* RetryMove: the change in progress is retried elsewhere; its position
+            \* is held.
+            /\ LET orb == RetryIdx /\ ~RetryMove /\ s.ip # -1
+                   mv == RetryMove /\ s.ip # -1 IN
+               w' = [pc |-> IF orb THEN "orb" ELSE "idle",
                      op |-> "-", cur |-> 0, p |-> b, h |-> s.bh, k |-> s.end,
                      good |-> s.end, num |-> last.num, gnum |-> last.num, ab |-> ~cont, cat |-> s.cat,
-                     use |-> keep \cup (IF late \/ Tomb THEN punch ELSE {}), n |-> s.ip,
-                     nh |-> IF RetryIdx /\ s.ip # -1 THEN cells[s.ip][0] ELSE 0, c |-> -1, ch |-> 0, ck |-> 0,
+                     use |-> keep \cup (IF late \/ Tomb THEN punch ELSE {}), n |-> IF mv THEN -1 ELSE s.ip,
+                     nh |-> IF orb THEN cells[s.ip][0] ELSE 0, c |-> -1, ch |-> 0, ck |-> 0,
                      copy |-> {}, high |-> HighSeq(cells, nreg, s.ids), mark |-> FALSE,
-                     held |-> IF late THEN punch ELSE {}, hhs |-> IF Tomb THEN HighHead(cells, nreg) ELSE 1, tp |-> -1,
+                     held |-> (IF late THEN punch ELSE {}) \cup (IF mv THEN {s.ip} ELSE {}),
+                     hhs |-> IF Tomb THEN HighHead(cells, nreg) ELSE 1, tp |-> -1,
                      hok |-> FALSE]
             /\ g' = [g EXCEPT !.durBad = g.durBad \/ ~DurOK(s.cat), !.expect = s.cat,
                               !.unsure = Pending(s), !.opens = g.opens + 1]
@@ -1487,7 +1485,7 @@ WriterStep ==
     \/ \E x \in Items(w.cat) : DropItem(x) \/ CarryItem(x) \/ CopyBlob(x)
     \/ \E cp \in w.copy : MoveItem(cp)
     \/ Marker \/ CommitSyncOK \/ CommitSyncBad
-    \/ Grow \/ StartChange \/ StartRetry \/ IdxRetry \/ OpenReadBack \/ OpenRewrite \/ HdrWrite \/ HSyncOK \/ ChangeSyncBad \/ IdxWrite \/ ISyncOK
+    \/ Grow \/ StartChange \/ StartRetry \/ IdxRetry \/ OpenReadBack \/ HdrWrite \/ HSyncOK \/ ChangeSyncBad \/ IdxWrite \/ ISyncOK
     \/ OpenCold \/ ColdSyncOK \/ ColdSyncBad
     \/ \E p \in Pos : Free(p)
     \/ TombSync
@@ -1666,7 +1664,7 @@ BoundDecidesWitness == ShapeHSB => NoBoundDecides
 TypeOK ==
     /\ nreg \in 1..NP /\ dnreg \in 1..NP
     /\ w.pc \in {"idle", "sync", "hdr", "hsync", "idx", "isync", "csync", "bsync", "xsync",
-                 "tsync", "orb", "orw", "down", "refused", "closed"}
+                 "tsync", "orb", "down", "refused", "closed"}
     /\ \A r \in Readers : rres[r] \in {"-", "ok", "evicted", "corrupt"}
 
 (* An open, a refresh or a read returns a view, the item's bytes or       *)
