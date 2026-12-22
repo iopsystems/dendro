@@ -2967,9 +2967,10 @@ changes a rule.
    tombstone-or-does-not-check test.
 4. §R10 says how the uploader treats held positions: a header whose sync
    failed is never shipped; one left by an `ENOSPC` move after a failed
-   `Index`, or a writer open's in-progress position, may have been; the completing `Index` is the deletion
-   trigger and the existing floor applies (no tombstone of a held position
-   until it has shipped); a stale held header in a restore is below the newest head.
+   `Index`, or a writer open's in-progress position, may have been; the
+   completing `Index` is the deletion trigger and the existing floor
+   applies (no tombstone of a held position until it has shipped); a
+   stale held header in a restore is below the newest head.
 5. The `IdxSame` figures are cited to `reg_r6_retry_idxsame`,
    `reg_r6_mixed_idxsame`, `reg_r6_hsb_idxsame` and
    `reg_r6_reissue_idxsame`; the bare `reg_r6_retry` is 30,963,901

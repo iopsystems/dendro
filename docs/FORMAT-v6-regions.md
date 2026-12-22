@@ -853,17 +853,16 @@ dead handle, so it may take a position the dead writer held, if its
 retry header was torn or its page was dropped and evicted (its header
 block is then a tombstone or does not check, §R6.4 step 1). This is safe
 because, after a kill, a block that does not check through the page
-cache cannot later become durable as that header. At a
-position left by a failed header write or sync, no `Index` was written,
-since the failure stops the attempt before step 3, so no catalog item
-names it. At a position left after its header synced (an `ENOSPC` move
-after a failed `Index`, below, or a writer open's in-progress position),
-an `Index` may have been written and may persist; it names the base's
-catalog and parts, and §R7.2 holds those parts until the change
-completes. A writer killed
-before the tombstones leaves the headers. `verify` accepts any number of
-them, and a writer open frees them once the change it completes has
-completed (§R6.4).
+cache cannot later become durable as that header. At a position left by
+a failed header write or sync, no `Index` was written, since the failure
+stops the attempt before step 3, so no catalog item names it. At a
+position left after its header synced (an `ENOSPC` move after a failed
+`Index`, below, or a writer open's in-progress position), an `Index` may
+have been written and may persist; it names the base's catalog and
+parts, and §R7.2 holds those parts until the change completes. A writer
+killed before the tombstones leaves the headers. `verify` accepts any
+number of them, and a writer open frees them once the change it
+completes has completed (§R6.4).
 
 **The cap.** Each failed header attempt holds a region until the change
 completes, so repeated header failures consume regions; round 8's retry
@@ -872,10 +871,10 @@ at the same position consumed none. Each position a handle comes to hold
 `Index`) counts once, when it becomes held, as a region left after a
 failure toward §R6.4's limit: when the regions left and the positions
 held, so counted, exceed max(2, a quarter of the regions in use) within
-one hour of commits, the writer stops with the last error. The quarter limit is
-the bound in general. A failed commit is also a dropped tick (§R6.4),
-and the change holds back every commit until it completes, so the
-dropped-tick limit (`MAX_CONSECUTIVE_DROPPED_TICKS`, 30 in today's
+one hour of commits, the writer stops with the last error. The quarter
+limit is the bound in general. A failed commit is also a dropped tick
+(§R6.4), and the change holds back every commit until it completes, so
+the dropped-tick limit (`MAX_CONSECUTIVE_DROPPED_TICKS`, 30 in today's
 `Writer`) bounds the failures it counts: today's `Writer` calls
 `health.dropped` for tick, caller-row, clock-offset and floor-read
 failures. Seal, retention, metadata and identity failures only log a
@@ -887,12 +886,11 @@ attempts and 4 held positions, and the dropped-tick bound is 30 × 4,
 about 120 per handle. The quarter limit stops the writer sooner when
 max(2, regions/4) is below 120, that is, with fewer than about 480
 regions in use. The writer stops at whichever limit it reaches first.
-The count is per handle. A writer open's in-progress
-position, left by an earlier handle, is held but not counted, so held
-positions can accumulate across repeated writer opens that each fail to
-complete the change; every one is freed once a change completes. Either
-limit leaves a
-stopped writer, as on any failing disk, and the next writer open
+The count is per handle. A writer open's in-progress position, left by
+an earlier handle, is held but not counted, so held positions can
+accumulate across repeated writer opens that each fail to complete the
+change; every one is freed once a change completes. Either limit leaves
+a stopped writer, as on any failing disk, and the next writer open
 completes the change elsewhere and frees what was held. A held region
 costs its header block, 4 KiB allocated, and, when it came from growth,
 one region of the file's length, all a hole but that block. An `Index`
@@ -2224,15 +2222,16 @@ restoring the file is placing each object at its position, and a
 position no object fills reads as zeros, which is free (§R2.2).
 
 **Held positions and the uploader.** A header whose own sync failed is
-never shown synced (§R2.5), so it is never shipped; a position held after
-such a failure has no objects. A position left by an `ENOSPC` move after
-a failed `Index`, or a writer open's in-progress position, had a synced
-header, so its ranges may have been shipped. The uploader deletes them
-when the held position is freed, and the record that frees it is the
-completing change's `Index`. The existing floor applies: the writer may
-not tombstone a held position until that `Index` has shipped. A stale held header in a restore has a `seq`
-below the newest head's, so it is harmless: §R5 takes the newest head
-and a reader sees the position as free (§R6.4).
+never shown synced (§R2.5), so it is never shipped; a position held
+after such a failure has no objects. A position left by an `ENOSPC` move
+after a failed `Index`, or a writer open's in-progress position, had a
+synced header, so its ranges may have been shipped. The uploader deletes
+them when the held position is freed, and the record that frees it is
+the completing change's `Index`. The existing floor applies: the writer
+may not tombstone a held position until that `Index` has shipped. A
+stale held header in a restore has a `seq` below the newest head's, so
+it is harmless: §R5 takes the newest head and a reader sees the position
+as free (§R6.4).
 
 ## R11. Compatibility, and §14.6
 
