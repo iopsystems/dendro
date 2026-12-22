@@ -277,6 +277,7 @@ reg_tomb_asis_drophdr         ViewsSound
 # reg_r6_f1_nohs 57; reg_r6_mut_punchfirst 34; reg_r6_hsb_reach 26.
 # reg_r6_hsb 85,193,020, 232 (35 min); reg_r6_hsb_live 454,958, 170;
 # reg_r6_mixed_step6 23,899,706, 188 (9 min); reg_r6_np4 5,669,464, 232.
+# reg_r6_f1 384,423,114, 197 (3 h 10 min, beside other runs).
 # Stopped, no violation (depth, distinct, queued): reg_r6_drophdr at a
 # 45-minute cap, 36, 59,321,710, 10,919,685; reg_r6_ipdrop (Part C) at
 # the 75-minute cap, 54, 104,810,197, 7,517,056 (load average 7 at its
@@ -302,6 +303,7 @@ reg_r6_reissue_b              ViewsSound
 reg_r6_reissue_asis           ViewsSound
 reg_r6_reissue_reach          NoReissueSeen
 reg_r6_crash                  pass
+reg_r6_f1                     pass
 reg_r6_f1_nohs                ViewsNoExcluded
 reg_r6_mut_punchfirst         NoCorrupt
 reg_r6_hsb_reach              NoBound

@@ -833,7 +833,7 @@ bound's tombstone's `seq` included, which is above the bound.
 |---|---|---|---|---|
 | `reg_r6_crash` | `reg_tomb_crash` | pass | 50,262,891 | 249 |
 | `reg_r7_iphdr_live` | the live-writer finding-1 config | pass | 454,958 | 170 |
-| `reg_r6_f1` | `reg_tomb_f1` (`ViewsNoExcluded`, `ViewsCurrent`) | F1RESULT |
+| `reg_r6_f1` | `reg_tomb_f1` (`ViewsNoExcluded`, `ViewsCurrent`) | pass | 384,423,114 | 197 |
 | `reg_r6_drophdr` | `reg_tomb_asis_drophdr`'s bounds | stopped at the 45-minute cap, no violation | 59,321,710 (10,919,685 queued) | 36 |
 | `reg_r6_f1_nohs` | mutation | `ViewsNoExcluded` | 96,427 | 57 |
 | `reg_r6_mut_punchfirst` | mutation | `NoCorrupt` | 106,272 | 34 |
@@ -846,6 +846,26 @@ mutations). Several ran at once; times are run stats only.
 `reg_r6_np4` is the coverage config the review asked for: every passing
 `Probe5` config without a shape had three positions but
 `reg_tomb_step6`.
+
+### Does the tombstone design hold?
+
+Yes, at every bound run, with non-atomic header reads and round 6's and
+7's rules, given one change outside the tombstone design. No config
+with tombstones, `head_seq`, the one-pass probe with its byte
+comparison, gone check (a) and round 7's re-read fails any invariant:
+`reg_r6_crash`, `reg_r7_iphdr_live`, `reg_r6_mixed`, `reg_r6_mixed_step6`,
+`reg_r6_np4`, the reissue configs and `reg_r6_hsb` pass, and so does
+the design's hand trace (`reg_r6_f1`, 384,423,114 distinct states); the
+dropped-header configs (`reg_r6_drophdr`, `reg_r6_ipdrop`) were stopped
+at their caps with no violation. The tombstone mutations still fail
+(`reg_r6_f1_nohs`, `reg_r6_mut_punchfirst`). Nothing here refutes the
+owner's choice 5.
+
+The one change: a change's retry must not write a new header over the
+change's own (finding 1 under "Draft changes", round 4). That hazard
+comes from §R6.3's retry and §R2.8's mixed reads, not from tombstones;
+it would exist with punched headers too. Every passing round-4 config
+has the model's fix for it on (`FixRetrySame`).
 
 ### Part C: the long runs on the PageDrop claim
 
