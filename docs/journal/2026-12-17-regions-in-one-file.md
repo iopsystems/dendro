@@ -157,6 +157,49 @@ third mutation, which stays. Items 18 to 20 are added: a second move at
 four positions or more, the cap on held positions, and a reissue at a
 third position for gone-check (b).
 
+**The round-9 review** (a fresh adversarial review of the two round-9
+commits) found nothing blocking: it built traces for repeated header
+failures, a held header dropped and evicted, B1's late sync, a writer
+open after a kill with held positions, an `ENOSPC` move after an `Index`
+failure and a power loss at each step, and checked every model figure.
+Its fixes, applied:
+
+1. "Held positions" said no `Index` was written under a held position;
+   that holds only for a failed header attempt. A position left after
+   its header synced (an `ENOSPC` move, a writer open's in-progress
+   position) may have an `Index`, whose parts §R7.2 holds.
+2. The cap is stated once: each position a handle comes to hold counts
+   once, when it becomes held; the dropped-tick limit (30 in today's
+   `Writer`) bounds the positions one handle holds at once; the count is
+   per handle, and a writer open's in-progress position is held but not
+   counted, so held positions can accumulate across failing writer
+   opens. §R6.4 and §R7.6 now say "positions held".
+3. `ENOSPC`'s preference for an unpunched position is stated in §R6.4
+   step 1's rule, and §R8.2's "§R6.3 takes the lowest free position"
+   notes it.
+4. A live writer's retry takes its position among its free set (§R7.2)
+   as well as by the header blocks, so the open cold region, whose
+   header page may have been dropped and evicted, is never taken.
+5. M3: the claim about `space_stats` is withdrawn (what it reports for
+   held positions is not defined); "a region whose tombstone failed"
+   *may* still have a header that checks; recovery by the next commit's
+   retry needs a writer that has not stopped; and each stuck writer open
+   takes and holds one more region.
+6. §R12's torn-header row no longer says a live writer retries after a
+   tear; that follows a failed write or sync.
+7. §R8.2's "no run has finished" with dropped pages is qualified: the
+   model's round 5 finished `PageDrop` runs only under `ShapeHSB`, at
+   two positions, or with no readers.
+8. Failing configs are cited by trace length in states, as the model
+   reports them (`reg_r6_retry_asis` 21, `reg_r6_reissue_asis` 38,
+   `reg_r6_reissue_b` 40), not "depth".
+9. Item 18's mutation is now one expected to fail (the second retry
+   over a held header made durable); the one expected to pass is kept
+   as an experiment.
+
+Not covered by that review: how §R10's uploader ships and deletes the
+objects of a held position's header.
+
 **Grids.** No rule that affects sizes changed. Round 9 changes where a
 retry after a failed header write or sync lands, and holds regions while
 it waits; failures do not occur in the replay, so held regions never do
@@ -1974,11 +2017,14 @@ only; and at three positions the moved retry never moves twice.
     for a change to fail its header twice, so that the retry moves from
     a held position to another and the writer holds two. Readers on.
     Expected: every invariant holds, `ViewsSound` included. Mutation:
-    the second retry takes the first held position, whose block reads a
-    tombstone or does not check after its page was dropped and evicted
+    the second retry takes the first held position while its header
+    checks, durable by a later sync (expected to fail `ViewsNoExcluded`,
+    by `reg_r6_retry_r8`'s path). Experiment, not a mutation: the second
+    retry may take the first held position once its block reads a
+    tombstone or does not check, after its page was dropped and evicted
     (expected to pass, since that header cannot become durable once its
-    page is gone; a failure here would mean the writer must exclude held
-    positions by memory, which the draft already does).
+    page is gone; if it passes, excluding held positions by memory is a
+    simplification, not a need).
 19. **The cap on held positions.** The writer stops once the positions
     left and held together exceed the limit (in the model, a small
     constant), leaving its held headers; then a writer open completes
