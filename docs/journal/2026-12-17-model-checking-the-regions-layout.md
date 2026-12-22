@@ -879,7 +879,14 @@ runs of this round shared the machine, and so did other work).
   Load average 7 at its start; other work raised it to about 290 in its
   last minutes. Round 3's run on the older rules stopped at depth 37.
 - `reg_tomb_faults` (round 3's rules, `SyncFail`, `PageDrop`,
-  `PunchFail`): FAULTSRESULT
+  `PunchFail`): stopped at the cap, no violation, depth 38,
+  124,119,439 distinct states, 17,984,617 queued. Load average 261 at
+  its start, from other work, falling to about 20 by its end; round 3's
+  run stopped at depth 30.
+
+Neither run finished, so the draft still cannot claim `ViewsSound` with
+dropped header pages on these runs alone: no violation to depth 54 and
+38.
 
 
 ## Results

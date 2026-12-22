@@ -282,6 +282,8 @@ reg_tomb_asis_drophdr         ViewsSound
 # 45-minute cap, 36, 59,321,710, 10,919,685; reg_r6_ipdrop (Part C) at
 # the 75-minute cap, 54, 104,810,197, 7,517,056 (load average 7 at its
 # start, about 290 from other work in its last minutes).
+# reg_tomb_faults (Part C, round 3's rules) at the 75-minute cap: 38,
+# 124,119,439, 17,984,617 (load average 261 at its start).
 reg_tomb_iphdr_live           pass
 reg_tomb_asis_iphdr_live      ViewsSound
 reg_r6_mixed                  pass
