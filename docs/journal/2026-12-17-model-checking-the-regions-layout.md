@@ -669,7 +669,7 @@ time, while other runs shared the machine:
 |---|---|---|---|---|
 | `reg_readers` | two readers (one plain, one synced view), 2 positions, 5 records | 51 | 69,995,788 | 6,190,569 |
 | `reg_clean_reopen` | `Clean`, 4 slots, 7 records, one kill (no power loss), one writer open | 38 | 71,886,440 | 12,056,185 |
-@@LONG@@
+| `reg_reissue` | 2 positions, 5 records, 4 headers, two kills, two writer opens, `Clean`, `SyncFail`, `PageDrop` | 30 | 66,721,907 | 14,913,251 |
 
 Round 3 also re-ran every failing config above with `NoHidden` among its
 invariants: each fails the same invariant as before.
