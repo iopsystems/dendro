@@ -827,3 +827,98 @@ fn verify_finds_a_regions_section_without_the_base_as_newest() {
         "{quick:?}"
     );
 }
+
+/// A `Parts` section (0x8b, required) is not read by this build: the open
+/// reports `UnsupportedFeature`.
+#[test]
+fn a_parts_section_is_an_unsupported_feature() {
+    let mut f = with_rows(1);
+    f.w.extra_section = Some(0x8b);
+    f.index();
+    let e = Archive::open_bytes(f.bytes().to_vec()).unwrap_err();
+    assert!(matches!(e, Error::UnsupportedFeature { .. }), "{e:?}");
+}
+
+/// Reads of `images[n]`, where `n` counts the header-vector reads made so
+/// far: the file holds the same headers throughout and another record
+/// content, which a writer changing a log's tail does without moving the
+/// vector.
+struct Cycling {
+    images: Vec<Vec<u8>>,
+    at: u64,
+    vectors: std::cell::Cell<usize>,
+    log: std::cell::RefCell<Vec<(u64, usize)>>,
+}
+
+impl crate::archive::v6::io::ReadAt for Cycling {
+    fn len_now(&self) -> std::io::Result<u64> {
+        Ok(self.images[0].len() as u64)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        if offset == self.at && buf.len() == HEADER_BLOCK as usize {
+            self.vectors.set(self.vectors.get() + 1);
+        }
+        self.log.borrow_mut().push((offset, buf.len()));
+        let n = (self.vectors.get().saturating_sub(1) / 2).min(self.images.len() - 1);
+        self.images[n].as_slice().read_exact_at(buf, offset)
+    }
+}
+
+/// An image whose records after a later `Index` name `named` as their
+/// region's newest (the true one when `None`); every image has the same
+/// headers.
+fn naming(named: Option<u64>) -> Vec<u8> {
+    let mut f = with_rows(2);
+    let first = f.first_index();
+    f.index();
+    if let Some(n) = named {
+        f.name_index(n);
+    }
+    let _ = first;
+    f.wal_row(1, 1, 3, b"three");
+    f.bytes().to_vec()
+}
+
+fn open_cycling(
+    images: Vec<Vec<u8>>,
+) -> (
+    crate::error::Result<crate::archive::v6::log::Opened>,
+    crate::archive::v6::log::Counts,
+) {
+    let c = Cycling {
+        images,
+        at: region_start(0, S),
+        vectors: Default::default(),
+        log: Default::default(),
+    };
+    let header = crate::archive::v6::log::read_header(&c, "f").unwrap().1;
+    c.vectors.set(0);
+    let mut counts = crate::archive::v6::log::Counts::default();
+    let got = open::open(&c, "f", &header, &mut counts);
+    (got, counts)
+}
+
+/// "Errors and the header vector": an attempt that fails reports nothing
+/// on its own. The first attempt reads records that do not agree, the
+/// vector is the same at both reads, and the second attempt reads them
+/// whole: the open succeeds. An open that reported the first attempt's
+/// error would fail here.
+#[test]
+fn an_error_on_one_attempt_alone_is_not_reported() {
+    let first = with_rows(2).first_index();
+    let (got, counts) = open_cycling(vec![naming(Some(first + 1)), naming(None)]);
+    got.unwrap();
+    assert_eq!(counts.restarts, 1);
+}
+
+/// §R5 step 6: after [`open::RESTARTS`] restarts the result is `Evicted`,
+/// not the last attempt's error. Here every attempt fails with an error
+/// that differs from the one before, on an unchanged vector.
+#[test]
+fn restarts_that_never_agree_end_in_evicted() {
+    let first = with_rows(2).first_index();
+    let images = (0..20).map(|k| naming(Some(first + 1 + k))).collect();
+    let (got, counts) = open_cycling(images);
+    assert!(matches!(got, Err(Error::Evicted { .. })), "{got:?}");
+    assert_eq!(counts.restarts, open::RESTARTS as u64);
+}

@@ -70,6 +70,8 @@ pub(crate) struct RegionWriter {
     /// A `Regions` section the next `Index` writes in place of the true
     /// one, for tests of `verify`.
     pub(crate) regions_override: Option<RegionsSection>,
+    /// A section of this type, empty, added to the next `Index`.
+    pub(crate) extra_section: Option<u16>,
     /// The file offset of a commit whose write or sync failed: the head
     /// region's log ends there, and the next change leaves the region
     /// with `prev_abandoned` (§R6.4).
@@ -112,6 +114,7 @@ impl RegionWriter {
             last_commit: None,
             failed_at: None,
             regions_override: None,
+            extra_section: None,
         };
         let prev = Prev {
             seq: 0,
@@ -280,12 +283,18 @@ impl RegionWriter {
             .regions_override
             .take()
             .unwrap_or_else(|| self.regions_section());
-        let meta = encode_index_in(
+        let mut meta = encode_index_in(
             &self.catalog,
             self.catalog.live_records(),
             self.head_addr(at),
             Some((&space, &section)),
         );
+        if let Some(kind) = self.extra_section.take() {
+            let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
+            meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
+            meta.extend_from_slice(&kind.to_le_bytes());
+            meta.extend_from_slice(&0u32.to_le_bytes());
+        }
         self.record(Kind::Index, &meta, &[])
     }
 
@@ -508,7 +517,7 @@ impl RegionWriter {
 /// steps; a test makes the states a sync failure, a kill or a power loss
 /// leaves (§R12) by editing [`bytes_mut`](Self::bytes_mut).
 ///
-/// Sources are numbered from 0 and streams within a source from 0, in the
+/// Sources are numbered from 1 and streams within a source from 1, in the
 /// order they are added.
 #[derive(Debug, Clone)]
 pub struct RegionFixture {

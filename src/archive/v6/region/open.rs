@@ -180,8 +180,11 @@ pub(crate) fn open_capped<R: ReadAt + ?Sized>(
             }
             Err(e) if !moved => {
                 let key = (v, e.to_string());
-                if last.as_ref() == Some(&key) || tries >= RESTARTS {
+                if last.as_ref() == Some(&key) {
                     return Err(e);
+                }
+                if tries >= RESTARTS {
+                    return Err(evicted());
                 }
                 last = Some(key);
             }

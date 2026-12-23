@@ -1825,7 +1825,8 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
             return Err(Attempt::Failed(corrupt(
                 what,
                 format!(
-                    "the log of region seq {} ends at log address {:#x}, not at the prev_end                      {limit:#x} its successor names",
+                    "the log of region seq {} ends at log address {:#x}, not at the prev_end \
+                     {limit:#x} its successor names",
                     super::region::seq_of(index_at),
                     opened.end
                 ),
