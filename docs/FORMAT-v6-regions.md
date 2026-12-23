@@ -1966,8 +1966,10 @@ retry (`FixRetrySame`) on in every config. Its round 5 replaces that fix
 with round 8's `Index` retry (`RetryIdx`) and the moved header retry
 (`RetryMove`), which is this draft's rule since round 9 (§R6.3), and
 re-runs the configs below on them. Its round 6 follows the draft's
-position rule and re-runs `reg_r6_hsb` and `reg_r6_hold_open` on it;
-the other figures below with `PageDrop` are round 5's:
+position rule, re-runs `reg_r6_hsb` and `reg_r6_hold_open` on it, and
+adds the second-move runs (`reg_r6_move2_r3`, `reg_r6_move2`); the
+list's other figures with `PageDrop` are round 5's, except the last
+bullet's, which are round 4's:
 
 - step 3's byte comparison is needed, and the narrower rule fails
   ("A read that overlaps a write", above); with it, `reg_r6_mixed`
