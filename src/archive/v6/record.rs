@@ -33,6 +33,11 @@ pub(crate) enum Kind {
     Index = 3,
     Closed = 4,
     Superseded = 5,
+    /// A region header (FORMAT-v6-regions §R2.2): only at a region's start,
+    /// never part of the log.
+    Region = 6,
+    /// Segment blobs a cleaning moved into a cold region (§R2.6).
+    Blobs = 7,
 }
 
 impl Kind {
@@ -43,6 +48,8 @@ impl Kind {
             3 => Kind::Index,
             4 => Kind::Closed,
             5 => Kind::Superseded,
+            6 => Kind::Region,
+            7 => Kind::Blobs,
             _ => return None,
         })
     }
@@ -148,6 +155,20 @@ pub(crate) fn encode(
     meta: &[u8],
     body: &[u8],
 ) -> Vec<u8> {
+    encode_seeded(None, kind, number, index_offset, meta, body)
+}
+
+/// [`encode`], with `meta_crc` seeded by `seed` when given: the CRC32C of
+/// the region's `seq` and `nonce` (FORMAT-v6-regions §R2.3), so the CRC
+/// is that of the 16 seed bytes, the head and the meta.
+pub(crate) fn encode_seeded(
+    seed: Option<u32>,
+    kind: u8,
+    number: u64,
+    index_offset: u64,
+    meta: &[u8],
+    body: &[u8],
+) -> Vec<u8> {
     let meta_len = u32::try_from(meta.len()).expect("a meta fits in u32");
     assert!(
         meta_len <= MAX_META,
@@ -168,7 +189,10 @@ pub(crate) fn encode(
     let mut out = Vec::with_capacity(layout.record_len as usize);
     out.extend_from_slice(&head.encode());
     out.extend_from_slice(meta);
-    let meta_crc = crc32c::crc32c(&out);
+    let meta_crc = match seed {
+        Some(seed) => crc32c::crc32c_append(seed, &out),
+        None => crc32c::crc32c(&out),
+    };
     out.put_u32(meta_crc);
     out.resize(layout.body_start as usize, 0);
     out.extend_from_slice(body);
@@ -190,6 +214,10 @@ pub(crate) struct Framed {
     pub(crate) meta: Vec<u8>,
     /// The `meta_crc` the framing checked.
     pub(crate) meta_crc: u32,
+    /// The region address space the record was read through
+    /// ([`ReadAt::space`]); `None` in a linear file. An `Index` read
+    /// through one holds `(seq, offset)` references (FORMAT-v6-regions §R3).
+    pub(crate) space: Option<std::sync::Arc<super::region::Space>>,
 }
 
 impl Framed {
@@ -278,7 +306,10 @@ pub(crate) fn read_frame<R: ReadAt + ?Sized>(
         offset,
         head,
         layout,
-        head_crc: crc32c::crc32c(&head_bytes),
+        head_crc: match r.crc_seed(offset) {
+            Some(seed) => crc32c::crc32c_append(seed, &head_bytes),
+            None => crc32c::crc32c(&head_bytes),
+        },
         stored_crc: tail_crc,
     }))
 }
@@ -303,6 +334,7 @@ impl Frame {
             layout: self.layout,
             meta,
             meta_crc: self.stored_crc,
+            space: r.space().cloned(),
         }))
     }
 }
@@ -335,19 +367,34 @@ pub(crate) struct HeaderMeta {
     pub(crate) generation: u64,
     pub(crate) created_wall_ns: i64,
     pub(crate) created_by: String,
+    /// `region_bytes` (FORMAT-v6-regions §R2.1): present exactly when bit
+    /// 0 of the meta's `reserved` field is set, and the file is divided
+    /// into regions of this size. `None` in a linear file.
+    pub(crate) region_bytes: Option<u64>,
 }
+
+/// Bit 0 of the header meta's `reserved` field (file bytes 50 and 51,
+/// §14.6): "regions" (FORMAT-v6-regions §R2.1, §R11).
+pub(crate) const FEATURE_REGIONS: u16 = 1;
 
 impl HeaderMeta {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.put_u16(self.format_version);
-        out.put_u16(0);
+        out.put_u16(if self.region_bytes.is_some() {
+            FEATURE_REGIONS
+        } else {
+            0
+        });
         out.put_fileid(&self.file_uuid);
         put_opt(&mut out, self.rebased_from.as_ref(), |o, v| o.put_fileid(v));
         out.put_fileid(&self.lineage_uuid);
         out.put_u64(self.generation);
         out.put_i64(self.created_wall_ns);
         out.put_str(&self.created_by);
+        if let Some(n) = self.region_bytes {
+            out.put_u64(n);
+        }
         out
     }
 
@@ -358,8 +405,8 @@ impl HeaderMeta {
         let mut g = Get::new(meta);
         let format_version = g.u16("format_version")?;
         let reserved = g.u16("header reserved")?;
-        if reserved != 0 {
-            return Err(Malformed("header reserved field is not zero".into()));
+        if reserved & !FEATURE_REGIONS != 0 {
+            return Err(Malformed("header reserved field has an unknown bit".into()));
         }
         let file_uuid = g.fileid("file_uuid")?;
         let rebased_from = g.opt("rebased_from", |g| g.fileid("rebased_from"))?;
@@ -367,6 +414,11 @@ impl HeaderMeta {
         let generation = g.u64("generation")?;
         let created_wall_ns = g.i64("created_wall_ns")?;
         let created_by = g.string("created_by")?;
+        let region_bytes = if reserved & FEATURE_REGIONS != 0 {
+            Some(g.u64("region_bytes")?)
+        } else {
+            None
+        };
         Ok((
             HeaderMeta {
                 format_version,
@@ -376,6 +428,7 @@ impl HeaderMeta {
                 generation,
                 created_wall_ns,
                 created_by,
+                region_bytes,
             },
             g.remaining() != 0,
         ))
@@ -463,6 +516,7 @@ mod tests {
             generation: 0,
             created_wall_ns: 0,
             created_by: "dendro test".into(),
+            region_bytes: None,
         };
         let mut file = MAGIC.to_vec();
         file.extend(encode(Kind::Header as u8, 0, 0, &header.encode(), &[]));
@@ -480,6 +534,7 @@ mod tests {
             generation in any::<u64>(),
             created_wall_ns in any::<i64>(),
             created_by in ".{0,40}",
+            region_bytes in proptest::option::of(any::<u64>()),
         ) {
             let header = HeaderMeta {
                 format_version: FORMAT_VERSION,
@@ -489,6 +544,7 @@ mod tests {
                 generation,
                 created_wall_ns,
                 created_by,
+                region_bytes,
             };
             let (back, trailing) = HeaderMeta::decode(&header.encode()).unwrap();
             prop_assert_eq!(back, header);
@@ -508,6 +564,7 @@ mod tests {
             generation: 0x0102_0304_0506_0708,
             created_wall_ns: 0,
             created_by: String::new(),
+            region_bytes: None,
         };
         let meta = header.encode();
         // u16 format_version, u16 reserved, fileid file_uuid, opt<fileid>

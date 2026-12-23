@@ -44,6 +44,25 @@ prerelease, but does not publish to crates.io.
 
 ## [Unreleased]
 
+### Added
+
+- Readers open version 6 files laid out in fixed regions, the layout 0.9.0
+  will write (FORMAT-v6-regions, still a draft): a file whose header sets
+  bit 0 of its `reserved` field and gives `region_bytes`. `Archive::open`,
+  `Archive::open_bytes`, `refresh` and `verify` read such a file, and a
+  read of an item in a region the writer freed or reused under the handle
+  returns `Error::Evicted`, never another item's bytes. A region header
+  of a later layout (a `role` above 2) and an `Index` that names parts
+  (the `Parts` section) are refused with `Error::UnsupportedFeature`: this
+  release does not read them yet. No writer of this release writes the
+  layout: every writer still writes the layout of the earlier 0.9.0
+  prereleases, and `ArchiveMut::open` and `Writer::open` refuse a region
+  file with `Error::UnsupportedFeature`. Files of the earlier layout read
+  as before.
+- Behind `test-support`: `archive::RegionFixture`, a writer of region files
+  in memory for tests of the readers. It is not part of the API and can
+  change in any release.
+
 ### Changed
 
 - FORMAT-v6.md §14.6 now states the rule for the four reserved fields of a
@@ -53,7 +72,8 @@ prerelease, but does not publish to crates.io.
   only, to lay out everything after the header differently, without a
   version 7. Every 0.9.0 prerelease already refuses such a file, so none
   misreads one. The error now names the value it found. Files this release
-  writes are unchanged.
+  writes are unchanged. Bit 0 of the `reserved` field now means the region
+  layout (above), and only bits 1 to 15 are refused.
 - A v6 commit no longer copies the writer's whole in-memory catalog (every
   source's metadata and every live row) to check it before writing, nor a
   second time when the previous commit's sync marker was still owed. Since

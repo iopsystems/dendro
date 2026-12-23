@@ -125,12 +125,77 @@ pub fn scratch() -> &'static std::path::Path {
         .path()
 }
 
+/// The tag of a compact region image (see [`region_pieces`]).
+pub const REGION_TAG: &[u8; 4] = b"RGNS";
+/// The region size of a compact region image: the smallest the format
+/// allows (FORMAT-v6-regions §R2.1).
+pub const REGION_BYTES: u64 = 4 << 20;
+/// The bytes of a region's header, and of the file's, a compact image
+/// carries.
+const HEADER_PIECE: usize = 256;
+
+/// A region file is at least 4 MiB and 4 KiB long, too long for a fuzzer
+/// to mutate, so the byte targets also take it in a compact form: the
+/// tag, a byte `n` (giving `n % 4 + 1` regions of [`REGION_BYTES`]), the
+/// file's first 256 bytes (the magic and the header), then the rest split
+/// into that many equal parts. Part `p` holds region `p`'s first 256 bytes
+/// (its header) and then its bytes from 4,096 on (its log). Every other
+/// byte is zero. Returns the file's length and the pieces at their file
+/// offsets, or `None` for input without the tag, which is the file itself.
+pub fn region_pieces(data: &[u8]) -> Option<(u64, Vec<(u64, &[u8])>)> {
+    let rest = data.strip_prefix(&REGION_TAG[..])?;
+    let (&n, rest) = rest.split_first()?;
+    let n = usize::from(n % 4) + 1;
+    let file = &rest[..rest.len().min(HEADER_PIECE)];
+    let rest = &rest[file.len()..];
+    let len = 4096 + n as u64 * REGION_BYTES;
+    let mut pieces = vec![(0, file)];
+    let part = rest.len() / n;
+    for p in 0..n {
+        let bytes = &rest[p * part..(p + 1) * part];
+        let start = 4096 + p as u64 * REGION_BYTES;
+        let (header, log) = bytes.split_at(bytes.len().min(HEADER_PIECE));
+        let log = &log[..log.len().min(REGION_BYTES as usize - 4096)];
+        pieces.push((start, header));
+        pieces.push((start + 4096, log));
+    }
+    Some((len, pieces))
+}
+
+/// The file `data` stands for: a compact region image expanded
+/// ([`region_pieces`]), or `data` itself.
+pub fn image(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let Some((len, pieces)) = region_pieces(data) else {
+        return std::borrow::Cow::Borrowed(data);
+    };
+    let mut out = vec![0u8; len as usize];
+    for (at, b) in pieces {
+        out[at as usize..at as usize + b.len()].copy_from_slice(b);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Write the file `data` stands for at `path`, sparse where it is zeros.
+pub fn write_image(path: &std::path::Path, data: &[u8]) {
+    use std::io::{Seek, SeekFrom, Write};
+    let _ = std::fs::remove_file(path);
+    let Some((len, pieces)) = region_pieces(data) else {
+        std::fs::write(path, data).expect("write input");
+        return;
+    };
+    let mut f = std::fs::File::create(path).expect("create input");
+    f.set_len(len).expect("size input");
+    for (at, b) in pieces {
+        f.seek(SeekFrom::Start(at)).expect("seek");
+        f.write_all(b).expect("write input");
+    }
+}
+
 /// Write `bytes` to a fresh path in [`scratch`] and open it with
 /// `Archive::open`. The dump, when the open succeeded.
 pub fn exercise_path(bytes: &[u8]) -> Option<Dump> {
     let path = scratch().join("in.dendro");
-    let _ = std::fs::remove_file(&path);
-    std::fs::write(&path, bytes).expect("write input");
+    write_image(&path, bytes);
     let db = ok(Archive::open(&path))?;
     let d = read_all(&db);
     verify_all(&db);

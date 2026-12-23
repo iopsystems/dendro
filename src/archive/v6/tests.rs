@@ -973,7 +973,9 @@ fn a_segment_at_seq_u64_max_round_trips() {
 }
 
 // §2.2: a non-zero reserved field is a feature this build does not
-// implement, refused by name rather than read or reported as damage.
+// implement, refused by name rather than read or reported as damage. Bit
+// 0 is the regions layout (FORMAT-v6-regions §R2.1), which this build
+// reads; bit 1 is the lowest it refuses.
 #[test]
 fn a_header_with_a_non_zero_reserved_field_is_an_unsupported_feature() {
     let dir = tempfile::tempdir().unwrap();
@@ -982,7 +984,7 @@ fn a_header_with_a_non_zero_reserved_field_is_an_unsupported_feature() {
     let mut bytes = std::fs::read(&path).unwrap();
     let header = records(&bytes)[0].clone();
     let mut meta = header.meta.clone();
-    meta[2] = 1;
+    meta[2] = 2;
     let rebuilt = encode(Kind::Header as u8, 0, 0, &meta, &[]);
     assert_eq!(rebuilt.len() as u64, header.layout.record_len);
     bytes[HEADER_OFFSET as usize..header.end() as usize].copy_from_slice(&rebuilt);

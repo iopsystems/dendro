@@ -66,7 +66,6 @@ pub(crate) trait Put {
     fn put_fileid(&mut self, v: &FileId);
     fn put_map(&mut self, v: &BTreeMap<String, String>);
     fn put_blob(&mut self, v: Blob);
-    fn put_ref(&mut self, v: Ref);
     fn put_bool(&mut self, v: bool);
 }
 
@@ -111,11 +110,6 @@ impl Put for Vec<u8> {
         }
     }
     fn put_blob(&mut self, v: Blob) {
-        self.put_u64(v.offset);
-        self.put_u32(v.len);
-        self.put_u32(v.crc);
-    }
-    fn put_ref(&mut self, v: Ref) {
         self.put_u64(v.offset);
         self.put_u32(v.len);
         self.put_u32(v.crc);
@@ -225,6 +219,16 @@ impl<'a> Get<'a> {
     }
     pub(crate) fn reference(&mut self, what: &str) -> DecodeResult<Ref> {
         let offset = self.u64(what)?;
+        let len = self.u32(what)?;
+        let crc = self.u32(what)?;
+        if u64::from(len) > MAX_BLOB {
+            return malformed(format!("{what}: ref of {len} bytes exceeds the limit"));
+        }
+        Ok(Ref { offset, len, crc })
+    }
+    /// The `len` and `crc` of a `ref` whose offset was read already, as a
+    /// region file's `(seq, offset)` is (FORMAT-v6-regions §R3).
+    pub(crate) fn reference_tail(&mut self, offset: u64, what: &str) -> DecodeResult<Ref> {
         let len = self.u32(what)?;
         let crc = self.u32(what)?;
         if u64::from(len) > MAX_BLOB {

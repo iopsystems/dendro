@@ -9,8 +9,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::catalog::{CallerName, CallerRun, Catalog, Document, Segment, Source, Stream};
-use super::codec::{len32, put_opt, DecodeResult, FileId, Get, Malformed, Put};
+use super::codec::{len32, put_opt, DecodeResult, FileId, Get, Malformed, Put, Ref};
 use super::record::MUST_UNDERSTAND;
+use super::region::{RegionsSection, Space, REGIONS_SECTION};
 
 const ARCHIVE: u16 = 1;
 const SOURCES: u16 = 2;
@@ -32,9 +33,13 @@ pub(crate) struct IndexMeta {
     /// `Streams.live` per `(source_id, stream_id)`, for streams that have
     /// live rows.
     pub(crate) live: BTreeMap<(u32, u32), (u64, i64, i64)>,
-    /// The file offset this index was written at (`Archive.index_offset`).
-    /// Open refuses an index read anywhere else as another file's (§4.2).
+    /// The file offset this index was written at (`Archive.index_offset`),
+    /// a log address in a region file. Open refuses an index read anywhere
+    /// else as another file's (§4.2).
     pub(crate) offset: u64,
+    /// The `Regions` section (FORMAT-v6-regions §R3), present exactly in
+    /// a region file.
+    pub(crate) regions: Option<RegionsSection>,
 }
 
 /// Why an index meta does not decode.
@@ -67,14 +72,81 @@ pub(crate) fn encode_index(catalog: &Catalog, offset: u64) -> Vec<u8> {
 /// of the records holding a live row ("may be live"); tests use one to check
 /// that open applies each stream's floor, reset and carry to what is listed.
 pub(crate) fn encode_index_listing(catalog: &Catalog, live: BTreeSet<u64>, offset: u64) -> Vec<u8> {
+    encode_index_in(catalog, live, offset, None)
+}
+
+/// How an index writes the record offsets and `ref`s of its catalog: as
+/// file offsets in a linear file, and in a region file as `(seq, offset)`
+/// (FORMAT-v6-regions §R3), converted from log addresses through the
+/// regions of a [`Space`].
+#[derive(Clone, Copy)]
+struct Addrs<'a>(Option<&'a Space>);
+
+impl Addrs<'_> {
+    fn put(&self, out: &mut Vec<u8>, a: u64) {
+        match self.0 {
+            None => out.put_u64(a),
+            Some(space) => {
+                let (seq, off) = space
+                    .to_file(a)
+                    .expect("an index names only items of regions in use");
+                out.put_u64(seq);
+                out.put_u64(off);
+            }
+        }
+    }
+    fn put_ref(&self, out: &mut Vec<u8>, r: Ref) {
+        self.put(out, r.offset);
+        out.put_u32(r.len);
+        out.put_u32(r.crc);
+    }
+    fn get(&self, g: &mut Get<'_>, what: &str) -> DecodeResult<u64> {
+        match self.0 {
+            None => g.u64(what),
+            Some(space) => {
+                let seq = g.u64(what)?;
+                let off = g.u64(what)?;
+                space.to_addr(seq, off)
+            }
+        }
+    }
+    fn get_ref(&self, g: &mut Get<'_>, what: &str) -> DecodeResult<Ref> {
+        match self.0 {
+            None => g.reference(what),
+            Some(_) => {
+                let offset = self.get(g, what)?;
+                let r = g.reference_tail(offset, what)?;
+                Ok(r)
+            }
+        }
+    }
+    /// The bytes one address takes.
+    fn width(&self) -> usize {
+        if self.0.is_some() {
+            16
+        } else {
+            8
+        }
+    }
+}
+
+/// Encode an index in a region file (`space` and `regions` given), or in a
+/// linear file.
+pub(crate) fn encode_index_in(
+    catalog: &Catalog,
+    live: BTreeSet<u64>,
+    offset: u64,
+    regions: Option<(&Space, &RegionsSection)>,
+) -> Vec<u8> {
+    let a = Addrs(regions.map(|(s, _)| s));
     let mut out = Vec::new();
-    out.put_u32(9);
+    out.put_u32(if regions.is_some() { 10 } else { 9 });
 
     let mut f = Vec::new();
     f.put_fileid(&catalog.file_uuid);
     f.put_u32(catalog.next_source_id);
     f.put_u64(catalog.documents.len() as u64);
-    f.put_u64(offset);
+    a.put(&mut f, offset);
     section(&mut out, ARCHIVE, f);
 
     let mut f = Vec::new();
@@ -101,9 +173,9 @@ pub(crate) fn encode_index_listing(catalog: &Catalog, live: BTreeSet<u64>, offse
             f.put_u32(stream_id);
             f.put_str(&st.name);
             put_opt(&mut f, st.wal_floor, |o, v| o.put_i64(v));
-            put_opt(&mut f, st.rows_from, |o, v| o.put_u64(v));
+            put_opt(&mut f, st.rows_from, |o, v| a.put(o, v));
             put_opt(&mut f, st.carry, |o, (at, through)| {
-                o.put_u64(at);
+                a.put(o, at);
                 o.put_i64(through);
             });
             put_opt(&mut f, st.live_summary(), |o, (n, first, last)| {
@@ -133,8 +205,8 @@ pub(crate) fn encode_index_listing(catalog: &Catalog, live: BTreeSet<u64>, offse
             f.put_i64(seg.first_ts);
             f.put_i64(seg.last_ts);
             f.put_u64(seg.dropped_leading);
-            f.put_ref(seg.data);
-            put_opt(&mut f, seg.index, |o, v| o.put_ref(v));
+            a.put_ref(&mut f, seg.data);
+            put_opt(&mut f, seg.index, |o, v| a.put_ref(o, v));
         }
     }
     section(&mut out, SEGMENTS, f);
@@ -142,7 +214,7 @@ pub(crate) fn encode_index_listing(catalog: &Catalog, live: BTreeSet<u64>, offse
     let mut f = Vec::new();
     f.put_u32(len32(live.len()));
     for off in live {
-        f.put_u64(off);
+        a.put(&mut f, off);
     }
     section(&mut out, LIVE_RECORDS, f);
 
@@ -158,7 +230,7 @@ pub(crate) fn encode_index_listing(catalog: &Catalog, live: BTreeSet<u64>, offse
         f.put_str(name);
         f.put_u32(len32(c.runs.len()));
         for r in &c.runs {
-            f.put_u64(r.record);
+            a.put(&mut f, r.record);
             f.put_u32(r.op_index);
             f.put_i64(r.first_ts);
             f.put_i64(r.last_ts);
@@ -201,13 +273,17 @@ pub(crate) fn encode_index_listing(catalog: &Catalog, live: BTreeSet<u64>, offse
             Some((schema, body)) => {
                 f.put_u8(1);
                 f.put_str(schema);
-                f.put_ref(*body);
+                a.put_ref(&mut f, *body);
             }
         }
         f.put_i64(d.created_wall_ns);
         put_opt(&mut f, d.supersedes.as_deref(), |o, v| o.put_str(v));
     }
     section(&mut out, DOCUMENTS, f);
+
+    if let Some((_, r)) = regions {
+        section(&mut out, REGIONS_SECTION, r.encode());
+    }
 
     out
 }
@@ -224,7 +300,8 @@ fn missing(what: &str) -> Malformed {
 /// the section itself, does not decode. Open uses it to tell this file's
 /// index whose meta does not decode from bytes that only look like one
 /// (§4.2 step 3).
-pub(crate) fn archive_identity(meta: &[u8]) -> Option<(FileId, u64)> {
+pub(crate) fn archive_identity(meta: &[u8], space: Option<&Space>) -> Option<(FileId, u64)> {
+    let a = Addrs(space);
     let mut g = Get::new(meta);
     let n = g.u32("section_count").ok()?;
     for _ in 0..n {
@@ -235,14 +312,25 @@ pub(crate) fn archive_identity(meta: &[u8]) -> Option<(FileId, u64)> {
             let file_uuid = f.fileid("file_uuid").ok()?;
             f.u32("next_source_id").ok()?;
             f.u64("document_revisions").ok()?;
-            return Some((file_uuid, f.u64("index_offset").ok()?));
+            return Some((file_uuid, a.get(&mut f, "index_offset").ok()?));
         }
     }
     None
 }
 
-/// Decode an index meta.
+/// Decode an index meta of a linear file.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
+    decode_index_in(meta, None)
+}
+
+/// Decode an index meta, of a region file when `space` is given: its
+/// offsets are `(seq, offset)` pairs, each of which must name a region of
+/// `space` (FORMAT-v6-regions §R3, §R5 step 5), and it must hold a
+/// `Regions` section, which a linear file's must not.
+pub(crate) fn decode_index_in(meta: &[u8], space: Option<&Space>) -> Result<IndexMeta, IndexError> {
+    let a = Addrs(space);
+    let mut regions = None;
     let mut g = Get::new(meta);
     let n = g.count("section_count", 6)?;
     let mut catalog: Option<Catalog> = None;
@@ -268,7 +356,7 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
                 let mut c = Catalog::new(f.fileid("file_uuid")?);
                 c.next_source_id = f.u32("next_source_id")?;
                 documents_expected = f.u64("document_revisions")?;
-                offset = f.u64("index_offset")?;
+                offset = a.get(&mut f, "index_offset")?;
                 catalog = Some(c);
             }
             SOURCES => {
@@ -309,8 +397,8 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
                         let st = Stream {
                             name: f.string("name")?,
                             wal_floor: f.opt("wal_floor", |f| f.i64("wal_floor"))?,
-                            rows_from: f.opt("rows_from", |f| f.u64("rows_from"))?,
-                            carry: f.opt("carry", |f| Ok((f.u64("carry")?, f.i64("carry")?)))?,
+                            rows_from: f.opt("rows_from", |f| a.get(f, "rows_from"))?,
+                            carry: f.opt("carry", |f| Ok((a.get(f, "carry")?, f.i64("carry")?)))?,
                             segments: BTreeMap::new(),
                             live: BTreeMap::new(),
                         };
@@ -337,7 +425,7 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
                         .get_mut(&id)
                         .and_then(|s| s.streams.get_mut(&stream_id))
                         .ok_or_else(|| missing("Segments"))?;
-                    let m = f.count("segments", 57)?;
+                    let m = f.count("segments", 49 + a.width())?;
                     for _ in 0..m {
                         let seq = f.u64("seq")?;
                         let seg = Segment {
@@ -345,8 +433,8 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
                             first_ts: f.i64("first_ts")?,
                             last_ts: f.i64("last_ts")?,
                             dropped_leading: f.u64("dropped_leading")?,
-                            data: f.reference("data")?,
-                            index: f.opt("index", |f| f.reference("index"))?,
+                            data: a.get_ref(&mut f, "data")?,
+                            index: f.opt("index", |f| a.get_ref(f, "index"))?,
                         };
                         if st.segments.insert(seq, seg).is_some() {
                             return Err(Malformed(format!("segment {seq} repeated")).into());
@@ -355,9 +443,9 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
                 }
             }
             LIVE_RECORDS => {
-                let n = f.count("live records", 8)?;
+                let n = f.count("live records", a.width())?;
                 for _ in 0..n {
-                    live_records.insert(f.u64("record offset")?);
+                    live_records.insert(a.get(&mut f, "record offset")?);
                 }
             }
             CALLER_RUNS => {
@@ -366,7 +454,7 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
                 for _ in 0..n {
                     let id = f.u32("source_id")?;
                     let name = f.string("name")?;
-                    let m = f.count("runs", 33)?;
+                    let m = f.count("runs", 25 + a.width())?;
                     if m == 0 {
                         return Err(
                             Malformed(format!("caller-row name {name:?} has no runs")).into()
@@ -375,7 +463,7 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
                     let mut runs = Vec::with_capacity(m);
                     for _ in 0..m {
                         runs.push(CallerRun {
-                            record: f.u64("record_offset")?,
+                            record: a.get(&mut f, "record_offset")?,
                             op_index: f.u32("op_index")?,
                             first_ts: f.i64("first_ts")?,
                             last_ts: f.i64("last_ts")?,
@@ -427,7 +515,7 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
                         kind: f.string("kind")?,
                         name: f.string("name")?,
                         content: if f.present("content")? {
-                            Some((f.string("schema")?, f.reference("body")?))
+                            Some((f.string("schema")?, a.get_ref(&mut f, "body")?))
                         } else {
                             None
                         },
@@ -435,6 +523,12 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
                         supersedes: f.opt("supersedes", |f| f.string("supersedes"))?,
                     });
                 }
+            }
+            REGIONS_SECTION if space.is_some() => {
+                if regions.is_some() {
+                    return Err(Malformed("the Regions section appears twice".into()).into());
+                }
+                regions = Some(RegionsSection::decode(&mut f)?);
             }
             _ if (code as u8) & MUST_UNDERSTAND != 0 => {
                 return Err(IndexError::MustUnderstand(code));
@@ -462,12 +556,16 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
         ))
         .into());
     }
+    if space.is_some() && regions.is_none() {
+        return Err(Malformed("a region file's index has no Regions section".into()).into());
+    }
     catalog.skipped_unknown = skipped;
     Ok(IndexMeta {
         catalog,
         live_records,
         live,
         offset,
+        regions,
     })
 }
 

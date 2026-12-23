@@ -39,12 +39,26 @@ turns it on, and the `sim` binary requires that feature.
 
 | target | input | what it checks |
 | --- | --- | --- |
-| `open_bytes` | arbitrary bytes | `Archive::open_bytes`, then a read of every source, stream, segment and its index, live row, caller row and document the catalog lists |
+| `open_bytes` | arbitrary bytes, or a compact region file | `Archive::open_bytes`, then a read of every source, stream, segment and its index, live row, caller row and document the catalog lists |
 | `open_path` | arbitrary bytes | the same through `Archive::open` of a file holding the bytes |
 | `verify` | arbitrary bytes | `verify` at `Depth::Quick` and `Depth::Full` after `open_bytes` |
 | `mutate` | seed number, flags, mutations | a valid file a small writer session built, mutated, then the three above; `open_bytes` and `open` must read the same; an unmutated file must read back what its writer's view held, and, for a session with no eviction, prune or segment, exactly the live and caller rows it inserted |
 | `writer_open` | seed number, flags, mutations | `ArchiveMut::open` of a mutated file in a temporary directory: a refusal leaves the file's bytes unchanged; an open, once dropped, leaves every item `Archive::open` read before it as it was |
 | `sim` | choices | the deterministic simulation of the v6 log's file I/O (`src/archive/v6/sim/`), one writer and readers with crashes and faults, every choice read from the input instead of a seed; see below |
+
+## Region files
+
+A file in fixed regions (docs/FORMAT-v6-regions.md) is at least 4 MiB and
+4 KiB long, past what a fuzzer mutates. So `open_bytes`, `open_path` and
+`verify` also take one in a compact form: input that starts with the tag
+`RGNS` is expanded by `region_pieces` (`fuzz/src/lib.rs`) into a file of
+one to four 4 MiB regions, holding the file's first 256 bytes, each
+region's first 256 bytes (its header) and each region's log from 4,096
+bytes in; every other byte is zero. Input without the tag is the file
+itself. The seeds in `seeds/regions/` are written by
+`cargo test --lib write_region_fuzz_seeds -- --ignored` from the test
+writer of region files, and `a_compact_region_image_reads_as_the_file`
+checks that each reads as the file it stands for.
 
 ## The mutation targets' input
 

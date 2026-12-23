@@ -86,3 +86,5 @@ pub use store::*;
 pub use types::*;
 #[cfg(feature = "archive")]
 pub use v5_header::APPLICATION_ID;
+#[cfg(feature = "test-support")]
+pub use v6::region::testing::RegionFixture;

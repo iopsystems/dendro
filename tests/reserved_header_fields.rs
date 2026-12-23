@@ -4,6 +4,10 @@
 //! feature bit is refused rather than misread. A writer refuses it the
 //! same way, and a refresh does not move to it.
 //!
+//! Bit 0 of the meta's `reserved` field is "regions" (FORMAT-v6-regions
+//! §R2.1, §R11), which this build reads, so the meta field's lowest
+//! value here is bit 1; `tests/regions_open.rs` covers bit 0.
+//!
 //! Mutations seen red: dropping the meta `reserved` check in
 //! `log::read_header` fails the two open tests; dropping it there and in
 //! `HeaderMeta::decode` also fails the refresh test's meta case, which
@@ -77,6 +81,16 @@ fn set(b: &mut [u8], at: usize, width: usize, value: u32) {
     b[end - 8..end - 4].copy_from_slice(&crc.to_le_bytes());
 }
 
+/// The lowest value of a field that this build refuses: 1, except in the
+/// meta's `reserved` field, whose bit 0 is the regions layout.
+fn lowest(at: usize) -> u32 {
+    if at == 50 {
+        2
+    } else {
+        1
+    }
+}
+
 fn is_unsupported_feature<T>(r: Result<T, Error>) -> bool {
     matches!(r, Err(Error::UnsupportedFeature { .. }))
 }
@@ -100,7 +114,7 @@ fn a_non_zero_reserved_header_field_is_refused_by_every_open() {
             (1u32 << (8 * width)) - 1
         };
         let top = 1u32 << (8 * width - 1);
-        for value in [1, top, max] {
+        for value in [lowest(at), top, max] {
             let mut b = clean.clone();
             set(&mut b, at, width, value);
             std::fs::write(&path, &b).unwrap();
@@ -146,7 +160,7 @@ fn a_reserved_bit_is_refused_before_anything_after_the_header_is_read() {
     assert!(!is_unsupported_feature(Archive::open(&path)), "control");
     for (name, at, width) in FIELDS {
         let mut b = b.clone();
-        set(&mut b, at, width, 1);
+        set(&mut b, at, width, lowest(at));
         std::fs::write(&path, &b).unwrap();
         assert!(is_unsupported_feature(Archive::open(&path)), "{name}");
         assert!(is_unsupported_feature(ArchiveMut::open(&path)), "{name}");
@@ -172,7 +186,7 @@ fn a_refresh_does_not_move_to_a_successor_with_a_reserved_field_set() {
         drop(db);
         if let Some((_, at, width)) = field {
             let mut b = std::fs::read(&path).unwrap();
-            set(&mut b, at, width, 1);
+            set(&mut b, at, width, lowest(at));
             std::fs::write(&path, &b).unwrap();
         }
         reader.refresh().unwrap();

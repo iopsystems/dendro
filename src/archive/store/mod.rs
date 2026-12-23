@@ -19,11 +19,14 @@ use std::path::Path;
 
 use super::types::*;
 use super::v6::catalog::{CallerRun, Catalog, Source, Stream};
+use super::v6::codec::FileId;
 use super::v6::codec::Ref;
 use super::v6::io::{Capped, ReadAt};
 use super::v6::log::{self, Opened};
 use super::v6::ops::{decode_commit, CommitMeta, Op};
 use super::v6::record::{read_framed, Framed, HeaderMeta, Kind, MAGIC, TAIL_LEN};
+use super::v6::region::open::Regions as RegionsOpened;
+use super::v6::region::{self, Mapped, Space};
 use super::v6::sys::{self, Handle, OpenHow};
 use super::v6::writer::LogWriter;
 use super::{SegmentMeta, WalRow};
@@ -259,6 +262,9 @@ struct View {
     /// (FORMAT-v6.md §10.1), so while the length is still this, no record
     /// after the view has been punched (§12.1).
     opened_len: u64,
+    /// In a region file, the regions the view's offsets resolve through
+    /// and the base region it was read from (FORMAT-v6-regions §R8.1).
+    regions: Option<RegionsOpened>,
 }
 
 impl View {
@@ -275,6 +281,7 @@ impl View {
             last_kind: o.last_kind,
             last_tail: o.last_tail,
             opened_len: o.len,
+            regions: o.regions,
         }
     }
 }
@@ -303,6 +310,9 @@ pub(super) struct LastRecord {
 /// longer at its offset, open the file again from its newest index. With
 /// `synced`, only records a writer's sync has covered.
 fn refresh_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()> {
+    if view.regions.is_some() {
+        return refresh_region_view(io, view, what, synced);
+    }
     let len = io.len_now().map_err(|e| read_failed(what, e))?;
     // A writer whose append failed truncates and writes its next record
     // at the same offset and number (§2.4), so an unchanged length does
@@ -369,6 +379,9 @@ fn is_successor(held: &HeaderMeta, h: &HeaderMeta) -> bool {
 /// failed (§2.4).
 fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
     let opened = log::open(io, what)?;
+    if opened.regions.is_some() {
+        return open_region_view(io, opened, what, synced);
+    }
     if !synced || opened.last_kind != Kind::Commit as u8 {
         return Ok(View::of(opened));
     }
@@ -395,6 +408,455 @@ fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
     let mut view = View::of(log::open(&cut, what)?);
     view.opened_len = opened.len;
     Ok(view)
+}
+
+/// Open again a reader's view of a region file, which must be the same
+/// file.
+fn reopen_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()> {
+    let fresh = open_view(io, what, synced)?;
+    same_file(&view.header, &fresh.header, what)?;
+    *view = fresh;
+    Ok(())
+}
+
+/// The log address where the log of the view's head region ends, as the
+/// newest head region in `vector` that names it as its base says
+/// (FORMAT-v6-regions §R2.5). `None` while no head region names it. A
+/// `prev_end` that does not lie in the base gives `Some(0)`, which
+/// excludes every record.
+fn successor_end(r: &RegionsOpened, vector: &region::Vector) -> Option<u64> {
+    let successor = vector
+        .headers()
+        .filter(|h| {
+            h.role == region::Role::Head
+                && h.seq > r.base.seq
+                && h.prev.is_some_and(|p| p.seq == r.base.seq)
+        })
+        .max_by_key(|h| h.seq)?;
+    let p = successor.prev.expect("a head region");
+    Some(r.space.end_to_addr(r.base.seq, p.end).unwrap_or(0))
+}
+
+/// Whether a synced view of a region file leaves out the commit framed as
+/// `f` with meta `c`, the last record it would take (FORMAT-v6-regions
+/// §R2.5). A commit with operations is synced when the record after it,
+/// read after it was framed, checks under its region and is numbered one
+/// more (its marker, or the next commit), or when its region is not the
+/// newest head and it ends at or before the `prev_end` the next head
+/// region names, in `vector`. The 4 bytes after it say nothing: a reused
+/// region holds an earlier use's bytes there, or zeros where it was
+/// punched. A view read to a change in progress's `prev_end` holds only
+/// synced commits.
+fn region_held_back(
+    io: &Io,
+    r: &RegionsOpened,
+    vector: &region::Vector,
+    f: &Framed,
+    c: &CommitMeta,
+    what: &str,
+) -> Result<bool> {
+    if c.ops.is_empty() || matches!(io, Io::Bytes(_)) || r.bounded() {
+        return Ok(false);
+    }
+    let m = Mapped {
+        inner: io,
+        space: &r.space,
+        check_headers: false,
+    };
+    let limit = region::addr(r.base.seq, r.space.region_bytes);
+    let next = match read_framed(&m, f.end(), limit) {
+        Ok(n) => n,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
+        Err(e) => return Err(read_failed(what, e)),
+    };
+    if next.is_some_and(|n| f.head.number.checked_add(1) == Some(n.head.number)) {
+        return Ok(false);
+    }
+    Ok(!successor_end(r, vector).is_some_and(|end| f.end() <= end))
+}
+
+/// [`open_view`] of a region file, from its open: with `synced`, a last
+/// commit that [`region_held_back`] leaves out is left out by opening again
+/// with the log cut at its start, under that region's header as this open
+/// read it (§R8.3: a reused region makes the capped open `Evicted`). When
+/// the writer has moved to another head region meanwhile, the capped open
+/// reads that region's log, and its last commit is tested again.
+fn open_region_view(io: &Io, opened: Opened, what: &str, synced: bool) -> Result<View> {
+    let mut view = View::of(opened);
+    for _ in 0..=region::open::RESTARTS {
+        if !synced || view.last_kind != Kind::Commit as u8 {
+            return Ok(view);
+        }
+        let r = view.regions.as_ref().expect("a region view");
+        let m = Mapped {
+            inner: io,
+            space: &r.space,
+            check_headers: false,
+        };
+        let framed = match log::commit_ending_at(&m, view.end) {
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
+            r => r.map_err(|e| read_failed(what, e))?,
+        };
+        let held = match framed {
+            Some((f, c)) if f.tail() == view.last_tail => {
+                region_held_back(io, r, &r.vector, &f, &c, what)?
+            }
+            _ => true,
+        };
+        if !held {
+            return Ok(view);
+        }
+        let record_len = u64::from_le_bytes(view.last_tail[..8].try_into().expect("8 bytes"));
+        let cap = region::open::Cap {
+            at: view.end - record_len,
+            region: r.base,
+        };
+        let mut counts = log::Counts::default();
+        let opened = region::open::open_capped(io, what, &view.header, &mut counts, Some(&cap))?;
+        let capped = opened
+            .regions
+            .as_ref()
+            .is_some_and(|o| o.base.same(&cap.region));
+        view = View::of(opened);
+        if capped {
+            return Ok(view);
+        }
+    }
+    Err(Error::Evicted {
+        what: what.to_string(),
+    })
+}
+
+/// How many times the refresh's probe reads again a header block that
+/// does not check and differs from the view's vector (FORMAT-v6-regions
+/// §R8.2 step 3).
+const PROBE_RE_READS: usize = 3;
+
+/// The refresh's probe (FORMAT-v6-regions §R8.2 step 3): the file's
+/// length, then the header block of every position it holds whole, once
+/// each. A block that does not check and differs from the view's vector
+/// there overlapped a write (§R2.8), and is read again, up to
+/// [`PROBE_RE_READS`] times, until a read checks or equals the vector's
+/// bytes. `None` when none does: the view is opened again.
+fn probe(
+    io: &Io,
+    r: &RegionsOpened,
+    file_uuid: &FileId,
+    what: &str,
+) -> Result<Option<region::Vector>> {
+    let region_bytes = r.space.region_bytes;
+    let len = io.len_now().map_err(|e| read_failed(what, e))?;
+    let n = region::positions(len, region_bytes);
+    let mut slots = Vec::with_capacity(n.min(1 << 16) as usize);
+    for p in 0..n {
+        let mut reads = 0;
+        let slot = loop {
+            let s = match region::read_slot(io, p, region_bytes, file_uuid) {
+                Ok(Ok(s)) => s,
+                Ok(Err(u)) => {
+                    return Err(Error::UnsupportedFeature {
+                        what: what.to_string(),
+                        feature: u.0,
+                    })
+                }
+                Err(e) => return Err(read_failed(what, e)),
+            };
+            match s {
+                region::Slot::Other(h) if Some(h) != r.vector.recorded(p) => {
+                    if reads == PROBE_RE_READS {
+                        return Ok(None);
+                    }
+                    reads += 1;
+                }
+                s => break s,
+            }
+        };
+        slots.push(slot);
+    }
+    Ok(Some(region::Vector { slots }))
+}
+
+/// Whether the probe's vector `pv` shows the writer has moved past the
+/// view (FORMAT-v6-regions §R8.2 step 4, its first two bullets):
+///
+/// - a value with `head_seq` above `h`, or above the bound `b` while the
+///   probe took, at the bound's position, the value the bound was recorded
+///   with;
+/// - a header the view holds is gone: (a) the value at the view's head
+///   position, or at its in-progress header's, is not that header; (b) a
+///   header or tombstone with `seq` `v` or `h` and another nonce, at any
+///   position.
+fn probe_moved(r: &RegionsOpened, pv: &region::Vector) -> bool {
+    let thr = match r.bound {
+        Some(b) if b.holds(pv.slots.get(b.position as usize)) => b.b,
+        _ => r.h(),
+    };
+    if pv.headers().any(|x| x.head_seq > thr) {
+        return true;
+    }
+    let holds = |h: &region::RegionHeader| {
+        pv.slots
+            .get(h.position as usize)
+            .and_then(region::Slot::header)
+            .is_some_and(|x| x.same(h))
+    };
+    if !holds(&r.base) || r.in_progress.is_some_and(|ip| !holds(&ip)) {
+        return true;
+    }
+    let ours =
+        |x: &region::RegionHeader| x.same(&r.base) || r.in_progress.is_some_and(|ip| x.same(&ip));
+    pv.headers()
+        .any(|x| (x.seq == r.v() || x.seq == r.h()) && !ours(x))
+}
+
+/// §R8.2 step 4's third bullet: whether the change in progress the view
+/// found has completed or its header is gone. Its `Index` is read first,
+/// then that position's header **again, after** it: a free of the region
+/// writes and syncs its tombstone before it punches the `Index`, so a
+/// header read after an `Index` read that did not check finds the
+/// tombstone if the change had completed. Reading the header first is
+/// defeated by a free between the two reads.
+fn in_progress_moved(io: &Io, r: &RegionsOpened, file_uuid: &FileId, what: &str) -> Result<bool> {
+    let Some(ip) = r.in_progress else {
+        return Ok(false);
+    };
+    let region_bytes = r.space.region_bytes;
+    let m = Mapped {
+        inner: io,
+        space: &r.space,
+        check_headers: false,
+    };
+    let index_at = region::addr(ip.seq, region::HEADER_BLOCK);
+    let checks = match read_framed(&m, index_at, region::addr(ip.seq, region_bytes)) {
+        Ok(f) => f.is_some_and(|f| f.head.kind == Kind::Index as u8),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+        Err(e) => return Err(read_failed(what, e)),
+    };
+    if checks {
+        return Ok(true);
+    }
+    let now = region::read_region_header(io, ip.position, region_bytes, file_uuid)
+        .map_err(|e| read_failed(what, e))?;
+    Ok(!matches!(now, Ok(Some(h)) if h.same(&ip)))
+}
+
+/// A source over one buffer read at log addresses from `at`, under one
+/// region's seed: §R8.2 step 5's single re-read.
+struct Window<'a> {
+    at: u64,
+    bytes: &'a [u8],
+    seed: u32,
+}
+
+impl ReadAt for Window<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        Ok(self.at + self.bytes.len() as u64)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        let from = offset
+            .checked_sub(self.at)
+            .and_then(|o| usize::try_from(o).ok())
+            .filter(|&o| o + buf.len() <= self.bytes.len())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+        buf.copy_from_slice(&self.bytes[from..from + buf.len()]);
+        Ok(())
+    }
+    fn crc_seed(&self, _: u64) -> Option<u32> {
+        Some(self.seed)
+    }
+}
+
+/// §R8.2 step 5: read again, in one read, the view's last record and every
+/// record step 2 found (`found`, each with the tail it was framed with);
+/// whether each still checks with that tail.
+fn tail_still_checks(
+    io: &Io,
+    r: &RegionsOpened,
+    view: &View,
+    found: &[(u64, u64, [u8; 12])],
+    what: &str,
+) -> Result<bool> {
+    let record_len = u64::from_le_bytes(view.last_tail[..8].try_into().expect("8 bytes"));
+    let Some(start) = view.end.checked_sub(record_len) else {
+        return Ok(false);
+    };
+    let end = found.last().map_or(view.end, |&(_, e, _)| e);
+    let m = Mapped {
+        inner: io,
+        space: &r.space,
+        check_headers: false,
+    };
+    let bytes = match m.read_vec_at(start, (end - start) as usize) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(e) => return Err(read_failed(what, e)),
+    };
+    let w = Window {
+        at: start,
+        bytes: &bytes,
+        seed: region::seed_crc(r.base.seq, r.base.nonce),
+    };
+    let records = std::iter::once((start, view.end, view.last_tail)).chain(found.iter().copied());
+    for (at, until, tail) in records {
+        match read_framed(&w, at, until) {
+            Ok(Some(f)) if f.end() == until && f.tail() == tail => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(read_failed(what, e)),
+        }
+    }
+    Ok(true)
+}
+
+/// Bring a reader's view of a region file forward (FORMAT-v6-regions
+/// §R8.2):
+///
+/// 1. the view's head region must still hold its `seq` and `nonce`, or it
+///    was freed or reused under the view, and the view is opened again;
+/// 2. read forward from the view's last record, which must still be there,
+///    stopping at a change in progress's `prev_end` when the view has one;
+/// 3. the probe ([`probe`]);
+/// 4. open again if the probe shows the writer has moved past the view
+///    ([`probe_moved`]), or the change in progress has completed or its
+///    header is gone ([`in_progress_moved`]);
+/// 5. read the view's last record and what step 2 found again
+///    ([`tail_still_checks`]);
+/// 6. present what step 2 found, take the probe's values as the view's
+///    vector, and keep the bound only while the probe took its value.
+///
+/// With `synced`, a last commit [`region_held_back`] leaves out is left out.
+fn refresh_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()> {
+    let r = view.regions.as_ref().expect("a region view");
+    let region_bytes = r.space.region_bytes;
+    let file_uuid = view.header.file_uuid;
+    let base = r.base;
+    // Step 1.
+    let now = region::read_region_header(io, base.position, region_bytes, &file_uuid)
+        .map_err(|e| read_failed(what, e))?;
+    if !matches!(now, Ok(Some(h)) if h.same(&base)) {
+        return reopen_region_view(io, view, what, synced);
+    }
+    let space = std::sync::Arc::clone(&r.space);
+    let m = Mapped {
+        inner: io,
+        space: &space,
+        check_headers: false,
+    };
+    // Step 2. A view read to a `prev_end` takes nothing after it.
+    let limit = if r.bounded() {
+        view.end
+    } else {
+        region::addr(base.seq, region_bytes)
+    };
+    let eof = |e: &std::io::Error| e.kind() == std::io::ErrorKind::UnexpectedEof;
+    if !read_tail(&m, view.end).is_ok_and(|t| t == view.last_tail) {
+        return reopen_region_view(io, view, what, synced);
+    }
+    let mut at = view.end;
+    let mut number = view.last_number;
+    let mut frames: Vec<Framed> = Vec::new();
+    loop {
+        let f = match read_framed(&m, at, limit) {
+            Ok(Some(f)) if number.checked_add(1) == Some(f.head.number) => f,
+            Ok(Some(_)) => return reopen_region_view(io, view, what, synced),
+            Ok(None) => match after_lost_marker(&m, view, frames.last(), at, limit) {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(e) if eof(&e) => break,
+                Err(e) => return Err(read_failed(what, e)),
+            },
+            Err(e) if eof(&e) => break,
+            Err(e) => return Err(read_failed(what, e)),
+        };
+        number = f.head.number;
+        at = f.end();
+        frames.push(f);
+    }
+    // Step 3.
+    let Some(pv) = probe(io, r, &file_uuid, what)? else {
+        return reopen_region_view(io, view, what, synced);
+    };
+    // Step 4.
+    if probe_moved(r, &pv) || in_progress_moved(io, r, &file_uuid, what)? {
+        return reopen_region_view(io, view, what, synced);
+    }
+    // Step 5.
+    let found: Vec<(u64, u64, [u8; 12])> = frames
+        .iter()
+        .map(|f| (f.offset, f.end(), f.tail()))
+        .collect();
+    if !tail_still_checks(io, r, view, &found, what)? {
+        return reopen_region_view(io, view, what, synced);
+    }
+    // An `Index` found here names items by `(seq, offset)`; one that names
+    // a region the view's vector does not hold fails to decode, and the
+    // view is opened again (§R8.3 extends the vector instead; nothing a
+    // writer of this build writes needs it before `MoveBlobs`).
+    let mut decoded = Vec::with_capacity(frames.len());
+    for f in &frames {
+        match log::decode(f) {
+            Ok((d, _)) => decoded.push(d),
+            Err(_) => return reopen_region_view(io, view, what, synced),
+        }
+    }
+    // §R2.4: the newest head region's final record's blobs are checked
+    // before it is used; a failure is the end of the log.
+    if let Some(log::Decoded::Commit(c)) = decoded.last() {
+        let f = frames.last().expect("one per decoded");
+        let mut ok = true;
+        for op in &c.ops {
+            super::v6::ops::visit_blobs(op, |b| {
+                if ok {
+                    ok = read_ref(&m, b.at(f.body_start())).is_ok_and(|r| r.is_ok());
+                }
+            });
+        }
+        if !ok {
+            frames.pop();
+            decoded.pop();
+        }
+    }
+    if synced {
+        if let (Some(f), Some(log::Decoded::Commit(c))) = (frames.last(), decoded.last()) {
+            if region_held_back(io, r, &pv, f, c, what)? {
+                frames.pop();
+                decoded.pop();
+            }
+        }
+    }
+    let mut catalog = view.catalog.clone();
+    for (f, d) in frames.iter().zip(&decoded) {
+        if let log::Decoded::Commit(c) = d {
+            catalog
+                .apply_commit(f.offset, f.body_start(), &c.ops)
+                .map_err(|e| {
+                    corrupt(
+                        what,
+                        format!(
+                            "record {} at log address {:#x}: {e}",
+                            f.head.number, f.offset
+                        ),
+                    )
+                })?;
+        }
+    }
+    // Step 6.
+    let keep_bound = r
+        .bound
+        .is_some_and(|b| b.holds(pv.slots.get(b.position as usize)));
+    let r = view.regions.as_mut().expect("a region view");
+    r.vector = pv;
+    if !keep_bound {
+        r.bound = None;
+    }
+    if let Some(f) = frames.last() {
+        view.catalog = catalog;
+        view.end = f.end();
+        view.last_number = f.head.number;
+        view.last_kind = f.head.kind;
+        view.last_tail = f.tail();
+    }
+    Ok(())
 }
 
 /// Whether a synced view leaves out the commit framed as `f`, with meta
@@ -436,8 +898,8 @@ fn held_back(io: &Io, f: &Framed, c: &CommitMeta) -> std::io::Result<bool> {
 /// lost sync marker"), where nothing checks: `prev` is the record before
 /// `at`, or, when `None`, the view's last record, read again and matched
 /// by its tail. `None` when the bytes at `at` are not a lost marker.
-fn after_lost_marker(
-    io: &Io,
+fn after_lost_marker<R: ReadAt + ?Sized>(
+    io: &R,
     view: &View,
     prev: Option<&Framed>,
     at: u64,
@@ -507,6 +969,13 @@ fn read_tail<R: ReadAt + ?Sized>(r: &R, end: u64) -> std::io::Result<[u8; 12]> {
 }
 
 fn read_failed(what: &str, e: std::io::Error) -> Error {
+    // A region read whose region no longer holds the view's `seq` and
+    // `nonce`: the item is gone (FORMAT-v6-regions §R8.3).
+    if region::is_gone(&e) {
+        return Error::Evicted {
+            what: what.to_string(),
+        };
+    }
     Error::Message(format!("failed to read {what}: {e}"))
 }
 
@@ -514,6 +983,57 @@ fn corrupt(what: &str, detail: impl Into<String>) -> Error {
     Error::Corrupt {
         what: what.to_string(),
         detail: detail.into(),
+    }
+}
+
+/// What [`State::bytes`] reads through.
+enum Bytes<'a> {
+    Plain(&'a dyn ReadAt),
+    Regions(Mapped<'a, Io>),
+}
+
+impl ReadAt for Bytes<'_> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        match self {
+            Bytes::Plain(r) => r.len_now(),
+            Bytes::Regions(m) => m.len_now(),
+        }
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        match self {
+            Bytes::Plain(r) => r.read_exact_at(buf, offset),
+            Bytes::Regions(m) => m.read_exact_at(buf, offset),
+        }
+    }
+    fn read_vec_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        match self {
+            Bytes::Plain(r) => r.read_vec_at(offset, len),
+            Bytes::Regions(m) => m.read_vec_at(offset, len),
+        }
+    }
+    fn data_from(&self, offset: u64) -> std::io::Result<u64> {
+        match self {
+            Bytes::Plain(r) => r.data_from(offset),
+            Bytes::Regions(m) => m.data_from(offset),
+        }
+    }
+    fn block_size(&self) -> u64 {
+        match self {
+            Bytes::Plain(r) => r.block_size(),
+            Bytes::Regions(m) => m.block_size(),
+        }
+    }
+    fn space(&self) -> Option<&std::sync::Arc<Space>> {
+        match self {
+            Bytes::Plain(r) => r.space(),
+            Bytes::Regions(m) => m.space(),
+        }
+    }
+    fn crc_seed(&self, offset: u64) -> Option<u32> {
+        match self {
+            Bytes::Plain(r) => r.crc_seed(offset),
+            Bytes::Regions(m) => m.crc_seed(offset),
+        }
     }
 }
 
@@ -540,7 +1060,26 @@ impl State {
         }
     }
 
-    fn bytes(&self) -> &dyn ReadAt {
+    /// The source a catalog's offsets are read from: the file, or in a
+    /// region file the log addresses of the view's regions, each read
+    /// followed by a check of its region's header (FORMAT-v6-regions
+    /// §R8.3).
+    fn bytes(&self) -> Bytes<'_> {
+        match self {
+            State::Reader { io, view } => match &view.regions {
+                Some(r) => Bytes::Regions(Mapped {
+                    inner: io,
+                    space: &r.space,
+                    check_headers: true,
+                }),
+                None => Bytes::Plain(io),
+            },
+            State::Writer(w) => Bytes::Plain(w.media()),
+        }
+    }
+
+    /// The file itself, read by file offset.
+    fn raw(&self) -> &dyn ReadAt {
         match self {
             State::Reader { io, .. } => io,
             State::Writer(w) => w.media(),
@@ -1339,7 +1878,7 @@ impl Archive {
     /// truncated away).
     fn read_blob(&self, r: Ref) -> Result<std::result::Result<Vec<u8>, Mismatch>> {
         let state = self.state.borrow();
-        match read_ref(state.bytes(), r) {
+        match read_ref(&state.bytes(), r) {
             Ok(v) => Ok(v),
             Err(e) => Err(read_failed(&self.what, e)),
         }
@@ -1673,7 +2212,7 @@ impl Archive {
         self.refresh()?;
         let state = self.state.borrow();
         state
-            .bytes()
+            .raw()
             .len_now()
             .map_err(|e| read_failed(&self.what, e))
     }
@@ -1944,7 +2483,7 @@ impl Archive {
         let state = self.state.borrow();
         caller_refs(
             state.catalog(),
-            state.bytes(),
+            &state.bytes(),
             state.last_record(),
             &self.what,
             id,
@@ -1981,7 +2520,7 @@ impl Archive {
             let id = source_id_u32(source_id)?;
             caller_refs(
                 &fresh.catalog,
-                state.bytes(),
+                &state.bytes(),
                 Some(fresh.last_record()),
                 &self.what,
                 id,
@@ -2293,6 +2832,9 @@ pub(crate) fn wall_now_ms_ns() -> i64 {
 fn names_superseded(f: &Handle, path: &Path) -> bool {
     cfg!(unix) && sys::is_file_at(f, path).is_ok_and(|same| same)
 }
+
+#[cfg(test)]
+mod region_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2985,6 +3527,7 @@ mod tests {
             generation,
             created_wall_ns: at,
             created_by: "test".into(),
+            region_bytes: None,
         };
         let held = header(1, None, 0, 100);
         // Rebased from the held file, with an earlier clock.
@@ -3023,6 +3566,7 @@ mod tests {
             generation,
             created_wall_ns: 100,
             created_by: "test".into(),
+            region_bytes: None,
         };
         let held = header(1, 2);
         assert!(same_file(&held, &header(1, 2), "f").is_ok());
