@@ -352,7 +352,7 @@ reg_r6_hsb4                   pass
 reg_r6_hsb_r8                 pass
 # Round 6 (the merged draft's moved retry, its position rule, and "For the
 # model" items 17 to 20; see the journal's "Round 6").  4 workers; the
-# machine was shared (load averages about 85 to 350, swap nearly full),
+# machine was shared (load averages about 14 to 76),
 # times are run stats only.  Passing configs (distinct, depth):
 # reg_r6_cap 9,070,304, 138 (6 min).  Failing configs, trace length in
 # states: move2_reach 11, move2_r3_reach 11, move2_sound 34,

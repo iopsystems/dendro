@@ -611,7 +611,8 @@ rwrite("reg_r6_reissue3_nogoneb", m(RBASE, RE3, TB6, MutNoGoneB=T), inv=RINV5_WE
        constraint="ShapeReissue3")
 rwrite("reg_r6_reissue3_reach", m(RBASE, RE3, TB6), inv="TypeOK ReissueThirdWitness",
        constraint="ShapeReissue3")
-# The same at five header writes, small enough to finish.
+# The same at five header writes; both h5 runs were stopped at the 90-minute
+# cap at depth 49.
 rwrite("reg_r6_reissue3_h5", m(RBASE, RE3, TB6, MaxHdr=5), inv=RINV5_WEAK,
        constraint="ShapeReissue3")
 rwrite("reg_r6_reissue3_h5_nogoneb", m(RBASE, RE3, TB6, MaxHdr=5, MutNoGoneB=T), inv=RINV5_WEAK,
@@ -636,5 +637,5 @@ rwrite("reg_r6_reissue3f_reach", m(RBASE, RE3, TB6), inv="TypeOK ReissueThirdWit
 # takes the lowest region its catalog does not name, a held cold region
 # included (expected to fail NoCorrupt or WriterReopens).
 rwrite("reg_r6_hold_unnamed", m(RBASE, HOLD8, MutOpenUnnamed=T), inv=RINV5)
-# The same mutation on the cap's bounds.
+# Item 19's mutation (`MutFreeHeld`) on the cap's bounds.
 rwrite("reg_r6_cap_freeheld", m(RBASE, CAP, TB6, MutFreeHeld=T), inv=RINV5_WEAK)
