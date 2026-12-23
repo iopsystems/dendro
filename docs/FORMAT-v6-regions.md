@@ -1712,29 +1712,28 @@ read, with no change beyond `h` in progress. When `h` is above `v`, step
 the probe began ("The in-progress change", below; round 6 missed this).
 The view's log then held every record the view presents (step 5): the
 view is the log at that instant, the model's `ViewsSound`. With a bound,
-"above `h`" reads "above `b`" ("A head that failed, and the bound"). That is why the length is read once, before
-the pass, where round 4 read it again after its first pass (the model's
-`reg_probe_nolen2` needs the second read under two passes on punched
-headers; on monotone headers it has nothing to add: the model's
-`reg_tomb_nolen2` passes with one length read).
-A dropped header page, once evicted, can hide a head header that was
-visible at the length read. That header's sync failed, so its change
+"above `h`" reads "above `b`" ("A head that failed, and the bound").
+That is why the length is read once, before the pass, where round 4 read
+it again after its first pass (the model's `reg_probe_nolen2` needs the
+second read under two passes on punched headers; on monotone headers it
+has nothing to add: the model's `reg_tomb_nolen2` passes with one length
+read). A dropped header page, once evicted, can hide a head header that
+was visible at the length read. That header's sync failed, so its change
 never completed at its position; the writer retries it at another
 position, holding the first, and so does a writer open (§R6.3, §R6.4
-step 1). The refresh may then
-present a commit that the retried change excludes once it completes,
-which is the case of the next paragraph. A dropped tombstone hides only
-a free region, whose freeing followed a head change already synced. The
-model (its own PR) reasons the same way about a dropped header, "an
-evicted header was never synced, so no completed change is lost with
-it". With dropped header and tombstone pages, no unshaped run has
-finished: the model's round 5 finished runs with `PageDrop` only under
-`ShapeHSB` (`reg_r6_hsb`, `reg_r6_hsb_crash`), at two positions (the
-reissue set), or with no readers (`reg_r6_hold_open`). Round 6 adds
-`reg_r6_move2_r3`, which finished with dropped pages under
-`ShapeMove`. Its
-round 4, on round 6's and 7's rules with mixed reads, stopped three runs
-at their time caps with no violation: `reg_r6_drophdr` at depth 36,
+step 1). The refresh may then present a commit that the retried change
+excludes once it completes, which is the case of the next paragraph. A
+dropped tombstone hides only a free region, whose freeing followed a
+head change already synced. The model (its own PR) reasons the same way
+about a dropped header, "an evicted header was never synced, so no
+completed change is lost with it". With dropped header and tombstone
+pages, no unshaped run has finished: the model's round 5 finished runs
+with `PageDrop` only under `ShapeHSB` (`reg_r6_hsb`,
+`reg_r6_hsb_crash`), at two positions (the reissue set), or with no
+readers (`reg_r6_hold_open`). Round 6 adds `reg_r6_move2_r3`, which
+finished with dropped pages under `ShapeMove`. The model's round 4, on
+round 6's and 7's rules with mixed reads, stopped three runs at their
+time caps with no violation: `reg_r6_drophdr` at depth 36,
 `reg_r6_ipdrop` (a kill, a writer open, failed syncs and dropped pages)
 at depth 54, and `reg_tomb_faults` (round 3's rules, with failed punches
 as well) at depth 38. Round 3 stopped the last two at depths 37 and 30.
@@ -1967,7 +1966,8 @@ retry (`FixRetrySame`) on in every config. Its round 5 replaces that fix
 with round 8's `Index` retry (`RetryIdx`) and the moved header retry
 (`RetryMove`), which is this draft's rule since round 9 (§R6.3), and
 re-runs the configs below on them. Its round 6 follows the draft's
-position rule and re-runs the configs with `PageDrop`:
+position rule and re-runs `reg_r6_hsb` and `reg_r6_hold_open` on it;
+the other figures below with `PageDrop` are round 5's:
 
 - step 3's byte comparison is needed, and the narrower rule fails
   ("A read that overlaps a write", above); with it, `reg_r6_mixed`
