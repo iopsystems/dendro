@@ -1045,11 +1045,11 @@ which keeps `reg_r6_retry_r8`'s path out); `reg_hold_open`'s bounds with
 8's rule alone `reg_r6_hold_open_r8` passes too (43,877,932 distinct
 states, depth 33). Both have `Readers = {}`, as `reg_tomb_hold_open`
 does, so the reader invariants (`ViewsSound`, `ViewsNoExcluded`,
-`ViewsCurrent`, `QuietOpen`, `NoCorrupt`, `NoHidden`, the blob checks) hold trivially there; they
-check the writer's side only. Item 17's third mutation (the writer open
-takes the lowest region its catalog does not name, a held cold region
-included) was not modelled in round 5; round 6 adds it
-(`reg_r6_hold_unnamed`).
+`ViewsCurrent`, `QuietOpen`, `NoCorrupt`, `NoHidden`, the blob checks)
+hold trivially there; they check the writer's side only. Item 17's
+third mutation (the writer open takes the lowest region its catalog does
+not name, a held cold region included) was not modelled in round 5;
+round 6 adds it (`reg_r6_hold_unnamed`).
 
 ### The bound
 
@@ -1178,8 +1178,7 @@ header sync fails round 8's rule is the model's: `reg_r6_crash` (kills
 and power losses, no failed syncs) passes, and so do `reg_r6_hsb_r8`,
 whose shape keeps the failing path out, and `reg_r6_hold_open_r8`
 (which has no readers, so its reader invariants hold trivially; it
-checks the writer's side:
-`WriterReopens`, `Durable`, `PunchSafe`).
+checks the writer's side: `WriterReopens`, `Durable`, `PunchSafe`).
 
 **With the model's fix (`RetryMove`, a header failure retried at another
 position too): yes, at every bound run to the end.** With a buildable
@@ -1216,9 +1215,9 @@ position (§R6.3, "Held positions", "The cap", "Why another position";
 - fixes round 5's write-up.
 
 Every run has 4 TLC workers. The machine was shared, with load averages
-from about 14 to 76 from other work, so times
-are run stats only. For a failing config the number is the length of
-the counterexample trace in states.
+from about 14 to 350 from other work and its swap nearly full at times,
+so times are run stats only. For a failing config the number is the
+length of the counterexample trace in states.
 
 ### `RetryMove` against the merged draft
 
@@ -1560,11 +1559,10 @@ model fails as follows:
   `WriterReopens`.
 
 One sentence needs a qualifier. With dropped header pages, the moved
-retry gives up `ViewsSound`, which §R6.3's "gives up nothing there" can be
-read to include; the draft disclaims `ViewsSound` with dropped header pages
-(§R8.2). The draft does
-not claim `ViewsSound` there, so no claim breaks. The sentence is
-item 1 of the draft changes below.
+retry gives up `ViewsSound`, which §R6.3's "gives up nothing there" can
+be read to include. The draft disclaims `ViewsSound` with dropped header
+pages (§R8.2), so no claim breaks. The sentence is item 1 of the draft
+changes below.
 
 Not re-run under the position rule: `reg_r6_hsb_crash`, the `_idxsame`
 configs with dropped pages, the other reissue configs, `reg_r6_hsb_nopos`
