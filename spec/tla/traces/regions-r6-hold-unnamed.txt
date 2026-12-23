@@ -1,0 +1,33 @@
+reg_r6_hold_unnamed (round 6, "For the model" item 17's third mutation,
+MutOpenUnnamed: a writer open takes as free every region its catalog does not
+name, but the base and the in-progress position; reg_r6_hold_open's bounds, no
+readers): WriterReopens.  Commit 2 is synced in region 0; cold region 1 is
+opened (header 2) and blob 3 copied into it and synced; the MoveBlobs (4) that
+names it fails its sync.  The change into growth position 2 writes header 3,
+whose sync fails.  The writer is killed.  The writer open finds the change in
+progress; its catalog runs to header 3's prev_end, before the MoveBlobs, so it
+does not name region 1, and the mutation takes region 1 as free: it opens a
+cold region there (header 4).  A power loss tears header 3 and keeps the
+MoveBlobs; region 0 is the newest head again, its log names blob 3 in region 1
+under header 2, which no longer checks, and the next writer open refuses the
+file.  §R6.4 step 1's rule (a region whose header checks is not taken until the
+change has completed) is what reg_r6_hold_open has.
+
+  1 Initial predicate n=1 [1:1,.,.] durable=[1:1,.,.] w=idle@0k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  2 WriterStep     n=2 [1:1,.,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  3 WriterStep     n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=sync@0k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  4 WriterStep     n=2 [1:1,2,. | .:.,.,.] durable=[1:1,2,. | .:.,.,.] w=idle@0k3 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  5 WriterStep     n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | .:.,.,.] w=csync@0k3 rd=?/? rres=<<>> rbad=<<>> hw=<<1, 2, 0>> vec=? vec2=? view.vec=?
+  6 WriterStep     n=2 [1:1,2,. | 2:.,.,.] durable=[1:1,2,. | 2:.,.,.] w=idle@0k3 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  7 WriterStep     n=2 [1:1,2,. | 2:3,.,.] durable=[1:1,2,. | 2:.,.,.] w=bsync@0k3 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  8 WriterStep     n=2 [1:1,2,. | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=idle@0k3 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  9 WriterStep     n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=sync@0k3 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 10 WriterStep     n=2 [1:1,2,4 | 2:3,.,.] durable=[1:1,2,. | 2:3,.,.] w=idle@0k4 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 11 WriterStep     n=3 [1:1,2,4 | 2:3,.,. | .:.,.,.] durable=[1:1,2,. | 2:3,.,.] w=idle@0k4 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 12 WriterStep     n=3 [1:1,2,4 | 2:3,.,. | 3:.,.,.] durable=[1:1,2,. | 2:3,.,.] w=hsync@0k4 ab rd=?/? rres=<<>> rbad=<<>> hw=<<2, 3, 0>> vec=? vec2=? view.vec=?
+ 13 WriterStep     n=3 [1:1,2,4 | 2:3,.,. | 3:.,.,.] durable=[1:1,2,. | 2:3,.,.] w=idle@0k4 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 14 Kill           n=3 [1:1,2,4 | 2:3,.,. | 3:.,.,.] durable=[1:1,2,. | 2:3,.,.] w=down@0k4 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 15 Reopen         n=3 [1:1,2,4 | 2:3,.,. | 3:.,.,.] durable=[1:1,2,. | 2:3,.,. | .:.,.,.] w=idle@0k3 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 16 WriterStep     n=3 [1:1,2,4 | 4:3,.,. | 3:.,.,.] durable=[1:1,2,. | 2:3,.,. | .:.,.,.] w=csync@0k3 ab rd=?/? rres=<<>> rbad=<<>> hw=<<1, 4, 2>> vec=? vec2=? view.vec=?
+ 17 Power          n=3 [1:1,2,4 | 4:3,.,. | .:.,.,.] durable=[1:1,2,4 | 4:3,.,. | .:.,.,.] w=down@0k3 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 18 Reopen         n=3 [1:1,2,4 | 4:3,.,. | .:.,.,.] durable=[1:1,2,4 | 4:3,.,. | .:.,.,.] w=refused@0k3 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?

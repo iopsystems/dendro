@@ -1,0 +1,27 @@
+reg_r6_orb_drop (round 5, MutOpenReadBack: the writer open that syncs, reads the
+in-progress header back and continues from the Index, which round 8 rejects; two
+positions, a kill, a writer open, SyncFail and PageDrop, no readers): PunchSafe.
+Commit 2 fails in region 0; the change into position 1 writes header 2, whose
+sync fails and drops its page (still visible, never written). The writer is
+killed. The writer open (Reopen) reads header 2 as a change in progress and
+syncs; the sync does not write a dropped page, so position 1's durable header is
+still zeros. The read-back (OpenReadBack) reads header 2 from the page cache,
+the same seq and nonce, so the open continues from §R6.3 step 3: Index 3,
+synced. The change completes on a header that is not durable, and the writer
+frees region 0 (tombstone 3), which the durable log's base is (PunchSafe). Once
+the tombstone is synced the durable file has no head region at all. A read-back
+through the page cache cannot tell a durable header from a dropped page that has
+not been evicted. Round 8's writer open (RetryIdx) completes the change at
+another position and holds this one, so it never relies on the read-back.
+  1 Initial predicate n=1 [1:1,.] durable=[1:1,.] w=idle@0k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  2 WriteRec("C",0,<<0, 0, 0>>) n=1 [1:1,2] durable=[1:1,.] w=sync@0k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  3 CommitSyncBad  n=1 [1:1,2] durable=[1:1,.] w=idle@0k3 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  4 Grow           n=2 [1:1,2 | .:.,.] durable=[1:1,.] w=idle@0k3 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  5 StartChange    n=2 [1:1,2 | 2:.,.] durable=[1:1,.] w=hsync@0k3 ab rd=?/? rres=<<>> rbad=<<>> hw=<<1, 2, 0>> vec=? vec2=? view.vec=?
+  6 ChangeSyncBad  n=2 [1:1,2 | 2:.,.] durable=[1:1,.] w=idle@0k3 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  7 Kill           n=2 [1:1,2 | 2:.,.] durable=[1:1,.] w=down@0k3 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  8 Reopen         n=2 [1:1,2 | 2:.,.] durable=[1:1,. | .:.,.] w=orb@0k2 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  9 OpenReadBack   n=2 [1:1,2 | 2:.,.] durable=[1:1,. | .:.,.] w=idx@0k2 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 10 IdxWrite       n=2 [1:1,2 | 2:3,.] durable=[1:1,. | .:.,.] w=isync@0k2 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 11 ISyncOK        n=2 [1:1,. | 2:3,.] durable=[1:1,. | .:3,.] w=idle@1k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 12 Free(0)        n=2 [3:1,. | 2:3,.] durable=[1:1,. | .:3,.] w=tsync@1k2 rd=?/? rres=<<>> rbad=<<>> hw=<<0, 3, 1>> vec=? vec2=? view.vec=?

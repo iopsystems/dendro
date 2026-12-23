@@ -1,0 +1,31 @@
+reg_tomb_mut_nostep6 (tombstones, four positions, cleaning, opens only, MutNoStep6:
+the open skips §R5 step 6): ViewsSound.  Region 0 holds commits (2) and (3).  An
+open reads the length (one region) before the writer grows the file and changes
+into position 1, then reads position 0's header and takes its Index (1).  The
+writer commits (5) and (6) in region 1, dropping (2) and (3), and frees region 0
+(tombstone 3, then the rest punched).  The open's log read finds nothing after
+the Index, and the open returns region 0's Index alone, with an empty catalog: a
+log the file never held during the open.  Step 6 reads position 0 again, finds tombstone 3 in place of
+header 1, and restarts (reg_tomb_step6 passes).
+  1 Initial predicate n=1 [1:1,.,.] durable=[1:1,.,.] w=idle@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  2 WriteRec("C",0,<<0, 0, 0>>) n=1 [1:1,2,.] durable=[1:1,.,.] w=sync@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  3 CommitSyncOK   n=1 [1:1,2,.] durable=[1:1,2,.] w=idle@0k3 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  4 WriteRec("C",0,<<0, 0, 0>>) n=1 [1:1,2,3] durable=[1:1,2,.] w=sync@0k3 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  5 CommitSyncOK   n=1 [1:1,2,3] durable=[1:1,2,3] w=idle@0k4 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {})
+  6 StartOp(r1)    n=1 [1:1,2,3] durable=[1:1,2,3] w=idle@0k4 rd=o_len/open rres=(r1 :> "-") rbad=(r1 :> {})
+  7 OLen(r1)       n=1 [1:1,2,3] durable=[1:1,2,3] w=idle@0k4 rd=o_hdr/open rres=(r1 :> "-") rbad=(r1 :> {})
+  8 OHdr(r1)       n=1 [1:1,2,3] durable=[1:1,2,3] w=idle@0k4 rd=o_pick/open rres=(r1 :> "-") rbad=(r1 :> {})
+  9 Grow           n=2 [1:1,2,3 | .:.,.,.] durable=[1:1,2,3] w=idle@0k4 rd=o_pick/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 10 StartChange    n=2 [1:1,2,3 | 2:.,.,.] durable=[1:1,2,3] w=hsync@0k4 rd=o_pick/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 11 HSyncOK        n=2 [1:1,2,3 | 2:.,.,.] durable=[1:1,2,3 | 2:.,.,.] w=idx@0k4 rd=o_pick/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 12 IdxWrite       n=2 [1:1,2,3 | 2:4,.,.] durable=[1:1,2,3 | 2:.,.,.] w=isync@0k4 rd=o_pick/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 13 ISyncOK        n=2 [1:1,2,3 | 2:4,.,.] durable=[1:1,2,3 | 2:4,.,.] w=idle@1k2 rd=o_pick/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 14 WriterStep     n=2 [1:1,2,3 | 2:4,5,.] durable=[1:1,2,3 | 2:4,.,.] w=sync@1k2 rd=o_pick/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 15 CommitSyncOK   n=2 [1:1,2,3 | 2:4,5,.] durable=[1:1,2,3 | 2:4,5,.] w=idle@1k3 rd=o_pick/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 16 WriterStep     n=2 [1:1,2,3 | 2:4,5,6] durable=[1:1,2,3 | 2:4,5,.] w=sync@1k3 rd=o_pick/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 17 OPick(r1)      n=2 [1:1,2,3 | 2:4,5,6] durable=[1:1,2,3 | 2:4,5,.] w=sync@1k3 rd=o_log/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 18 CommitSyncOK   n=2 [1:1,2,3 | 2:4,5,6] durable=[1:1,2,3 | 2:4,5,6] w=idle@1k4 rd=o_log/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 19 Free(0)        n=2 [3:1,2,3 | 2:4,5,6] durable=[1:1,2,3 | 2:4,5,6] w=tsync@1k4 rd=o_log/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 20 TombSync       n=2 [3:.,.,. | 2:4,5,6] durable=[3:.,.,. | 2:4,5,6] w=idle@1k4 rd=o_log/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 21 OLog(r1)       n=2 [3:.,.,. | 2:4,5,6] durable=[3:.,.,. | 2:4,5,6] w=idle@1k4 rd=o_meta/open rres=(r1 :> "-") rbad=(r1 :> {})
+ 22 OMeta(r1)      n=2 [3:.,.,. | 2:4,5,6] durable=[3:.,.,. | 2:4,5,6] w=idle@1k4 rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {"notlinear"})

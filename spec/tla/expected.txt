@@ -1,4 +1,7 @@
 # config                      result run.sh all expects ("pass" or the violated property)
+# A third column "stopped" marks a config no run has finished (stopped by
+# hand or at a time cap, no violation found): its result is the
+# expectation.  ./run.sh all skips these unless RUN_STOPPED=1 (round 4).
 # Long configs, not run to the end (stopped with states queued, no
 # violation found); their "pass" is the expectation, not a result:
 # prezeros_readers, zeros_readers, prezeros_crash, zeros_crash, zeros_reopen,
@@ -31,20 +34,20 @@
 # record reaches the rule, not the rule's key.
 prezeros_asis                 NoCorrupt
 zeros_asis                    NoCorrupt
-prezeros_readers              pass
-zeros_readers                 pass
+prezeros_readers              pass stopped
+zeros_readers                 pass stopped
 prezeros_faults               pass
 zeros_faults                  pass
-prezeros_crash                pass
-zeros_crash                   pass
+prezeros_crash                pass stopped
+zeros_crash                   pass stopped
 prezeros_crash_markers        pass
 zeros_crash_markers           pass
 prezeros_crash_markers_nofix  WriterReopens
 zeros_crash_markers_nofix     WriterReopens
 zeros_fullvolume              pass
 zeros_fullvolume_faults       NoCorrupt
-zeros_reopen                  pass
-zeros_close                   pass
+zeros_reopen                  pass stopped
+zeros_close                   pass stopped
 zeros_close_fullvolume        pass
 zeros_close_coverage          CloseReopenReadUnreachable
 mut_noclosezero               ClosedHasZeroTail
@@ -53,7 +56,7 @@ mut_nostep6_zeros             ViewsSound
 mut_nopunchheld_fullvolume    NoCorrupt
 mut_nopunchheld_reopen        NoCorrupt
 mut_nonumbercheck_faults      pass
-mut_nonumbercheck_crash       pass
+mut_nonumbercheck_crash       pass stopped
 rebase                        pass
 rebase_live                   pass
 rebase_live_nofair            Finishes
@@ -108,3 +111,289 @@ f7_zeros_shape7               NoCorrupt
 # zeros_close (NoPowerIdleView): incomplete at the limit, no violation found;
 # last sampled depth 25, 10,408,749 distinct projected states, 18,785,285 generated,
 # 2,909,143 queued. Its "pass" row above is the expectation, not a result.
+# Regions.tla (reg_*), round 2, 2026-12-18. Bounds: tools/gen.py's RBASE (3
+# positions, 3 record slots a region, 6 record writes, 3 header writes, one
+# reader, one operation after the first open, eight restarts) and each
+# config's overrides. TLC_HEAP=24g, 4 workers, one run at a time on a shared
+# 16-core machine (load average 6 to 60 from other work).
+# Every depth below is with 4 workers: TLC's depth depends on the worker
+# count (reg_base with Restarts = 3: 94 with 1 worker, 95 with 3 or 4).
+# Run to the end (distinct states, depth, time):
+# reg_base 1,126,446, 104 (also 104 with 1 worker), 39 s; reg_base_punchfail 1,394,782, 104, 44 s;
+# reg_crash 2,995,473, 113, 1 min 49 s; reg_close 3,705,968, 114, 1 min 0 s;
+# reg_faults 16,586,297, 124, 4 min 20 s; reg_faults_plain 24,242,142, 125,
+# 9 min 40 s; reg_clean 13,871,059, 110, 5 min 8 s; reg_clean_punchfail
+# 16,672,146, 110, 7 min 13 s; reg_hold_torn 169,896, 22, 21 s; reg_hold_open
+# 662,935, 24, 1 min 51 s; reg_lazy_crash 3,492,614, 113, 2 min 5 s;
+# reg_lazy_hold_open 1,413,101, 24, 4 min 8 s; reg_hold_open_punchfail
+# (round 3) 1,426,795, 24, 3 min 45 s; reg_live 862,796, 87,
+# 1 min 37 s; reg_live_nofair 28,746, 21, 3 s; reg_shape_twohop 5,445,272,
+# 133, 1 min 53 s; reg_alt_onepass_shape 2,965,817, 130, 53 s;
+# reg_alt_onepass_faults 31,309,286, 124, 11 min 16 s;
+# reg_shape_nononce 21,871,337, 113, 56 min 30 s; reg_shape_hdrafterindex
+# 67,652,528, 118, 35 min 10 s.
+# Failing as expected (distinct, depth, time): reg_asis_hold_hdr 137,444, 19,
+# 26 s; reg_asis_open_punch 201,038, 17, 33 s; reg_probe_onepass 600,606, 42,
+# 18 s; reg_probe_nolen2 298,035, 37, 9 s; reg_probe_noidxhdr 960,508, 46,
+# 32 s; reg_probe_notail 1,570,965, 31, 39 s; reg_r3_present_first 214,085,
+# 33, 9 s; reg_r3_present_first_nonempty (round 3) 254,800, 33, 7 s;
+# reg_mut_noseed 281,077, 35, 17 s; reg_mut_nononce 2,470,130, 34,
+# 3 min 40 s; reg_mut_hdrafterindex 6,173,908, 38, 4 min 47 s;
+# reg_mut_noblobhdr 33,518, 25, 1 s; reg_mut_nometareread 5,391, 19, 1 s;
+# reg_mut_nostep6 108,798, 21, 4 s; reg_mut_earlyfree 864, 15, 0 s;
+# reg_asis_refresh_lag 50,598, 27, 2 s; reg_asis_refresh_excluded 133,046,
+# 22, 4 s; reg_asis_err 7,987, 16, 0 s; reg_asis_failed_move 35,119, 14, 1 s;
+# reg_asis_drop 47,279, 19, 1 s; reg_asis_prevend 860,415, 29, 21 s.
+# Traces are in traces/regions-*.txt. reg_mut_nononce, reg_mut_hdrafterindex
+# and reg_probe_onepass, _nolen2 and _noidxhdr search under a state
+# constraint (ShapeNoNonce, ShapeHdrAfterIndex, ShapeTwoHop).
+# Stopped at the 75-minute limit, round 2, no violation (depth, distinct, queued):
+# reg_crash_faults 34, 38,770,100, 7,363,987; reg_clean_faults 41,
+# 135,330,570, 12,204,632; reg_clean_crash 42, 39,250,517, 3,293,975
+# reg_clean_reopen, reg_readers, reg_reissue: run in round 3 on its final
+# model (they have Tomb and Probe5 off, so round 3 leaves them as round 2
+# had them), 4 workers, one at a time, while other runs shared the machine:
+# reg_readers 51, 69,995,788, 6,190,569 (load average 266 at its start);
+# reg_clean_reopen 38, 71,886,440, 12,056,185 (load 115 at its start);
+# reg_reissue 30, 66,721,907, 14,913,251 (load 11 at its start).
+# Their "pass" is the expectation, not a result.
+# Round 3 re-ran every failing round-2 config with NoHidden among its
+# invariants: each fails the same invariant as before (distinct counts at a
+# violation differ between runs with several workers).
+# Round 3, 2026-12-21: round 2's configs are unchanged by round 3's switches
+# (reg_base: 1,126,446 distinct, depth 104, as before); NoHidden is added to
+# their invariants (reg_crash passes with it: 2,995,473, 113).  Round 3's
+# configs (tools/gen.py's RTOMB and RTOMB_FAIL: tombstones, Probe5, the
+# draft's round-5 hand trace) follow the round-2 rows.  Same machine and
+# settings, 4 workers, several runs at once; load average 50 to 270 from other
+# work, so times are run stats only.  Results (distinct, depth, time):
+# reg_tomb_base 1,160,514, 105, 79 s; reg_tomb_clean 17,484,410, 127,
+# 41 min 55 s; reg_tomb_f1 12,828,667, 162, 27 min 28 s; reg_tomb_lag
+# 107,549, 108, 6 s; reg_tomb_nolen2 40,436,985, 141, 51 min 44 s; reg_tomb_ip 17,441,379, 136,
+# 31 min 0 s; reg_tomb_step6 4,931,770, 135, 14 min 53 s; reg_tomb_crash
+# 5,828,182, 114, 7 min 10 s; reg_tomb_hold_open 9,318,933, 27, 67 min 12 s;
+# reg_tomb_clean_drop 62,152, 60, 6 s; reg_tomb_mut_nohs 17,489,119, 127,
+# 16 min 11 s.
+# Stopped by hand, no violation (depth, distinct, queued, time):
+# reg_tomb_faults 30, 19,427,632, 4,323,814, about 58 min; reg_tomb_reissue
+# 32, 17,329,262, 3,288,208, 70 min; reg_tomb_ipdrop 37, 6,842,396, 907,401,
+# 43 min; reg_tomb_mut_seq 33, 3,330,820, 673,340, 27 min.  Their "pass" is
+# the expectation; reg_tomb_mut_seq is a mutation with no counterexample
+# found.
+# Failing as expected (distinct, depth, time): reg_f1_twopass 153,696, 70,
+# 13 s; reg_f1_onepass 16,119, 56, 2 s; reg_lag_tailsure 5,862, 47, 2 s;
+# reg_tomb_f1_nohs 59,914, 58, 6 s; reg_tomb_lag_nohs 18,438, 48, 2 s;
+# reg_tomb_ip_noidx 22,580, 30, 2 s; reg_tomb_mut_nostep6 121,591, 22, 8 s;
+# reg_tomb_mut_punchfirst 52,492, 34, 10 s; reg_tomb_asis_iphdr 1,753,665,
+# 39, 5 min 22 s; reg_tomb_asis_drophdr 4,874,494, 27, 26 min 45 s.
+# reg_f1_*, reg_lag_*, reg_tomb_f1*, reg_tomb_lag*, reg_tomb_ip*,
+# reg_tomb_nolen2, reg_tomb_clean_drop, reg_tomb_mut_punchfirst and
+# reg_tomb_mut_seq search
+# under a state constraint (gen.py gives which).
+reg_base                      pass
+reg_base_punchfail            pass
+reg_crash                     pass
+reg_close                     pass
+reg_faults                    pass
+reg_faults_plain              pass
+reg_clean                     pass
+reg_clean_punchfail           pass
+reg_hold_torn                 pass
+reg_hold_open                 pass
+reg_lazy_crash                pass
+reg_lazy_hold_open            pass
+reg_hold_open_punchfail       pass
+reg_live                      pass
+reg_live_nofair               OpsEnd
+reg_shape_nononce             pass
+reg_shape_hdrafterindex       pass
+reg_shape_twohop              pass
+reg_alt_onepass_shape         pass
+reg_alt_onepass_faults        pass
+reg_mut_noseed                NoCorrupt
+reg_mut_nononce               NoCorrupt
+reg_mut_hdrafterindex         NoCorrupt
+reg_mut_noblobhdr             NoCorrupt
+reg_mut_nometareread          NoCorrupt
+reg_mut_nostep6               ViewsSound
+reg_mut_earlyfree             PunchSafe
+reg_asis_refresh_lag          ViewsSound
+reg_asis_refresh_excluded     ViewsNoExcluded
+reg_asis_err                  NoCorrupt
+reg_asis_failed_move          PunchSafe
+reg_asis_hold_hdr             WriterReopens
+reg_asis_open_punch           WriterReopens
+reg_asis_drop                 NoCorrupt
+reg_asis_prevend              NoCorrupt
+reg_probe_onepass             ViewsSound
+reg_probe_nolen2              ViewsSound
+reg_probe_noidxhdr            ViewsSound
+reg_probe_notail              ViewsSound
+reg_r3_present_first          ViewsSound
+reg_r3_present_first_nonempty ViewsSound
+reg_clean_faults              pass
+reg_clean_crash               pass
+reg_clean_reopen              pass stopped
+reg_readers                   pass stopped
+reg_crash_faults              pass
+reg_reissue                   pass stopped
+# Round 3 (tombstones and the round-5 probe; see the comment above).
+reg_tomb_base                 pass
+reg_tomb_clean                pass
+reg_tomb_f1                   pass
+reg_tomb_lag                  pass
+reg_tomb_nolen2               pass
+reg_tomb_ip                   pass
+reg_tomb_step6                pass
+reg_tomb_crash                pass
+reg_tomb_hold_open            pass
+reg_tomb_clean_drop           pass
+reg_tomb_faults               pass stopped
+reg_tomb_reissue              pass stopped
+reg_tomb_mut_nohs             pass
+reg_tomb_ipdrop               pass stopped
+reg_tomb_mut_seq              pass stopped
+reg_f1_twopass                ViewsNoExcluded
+reg_f1_onepass                ViewsNoExcluded
+reg_lag_tailsure              ViewsSound
+reg_tomb_f1_nohs              ViewsNoExcluded
+reg_tomb_lag_nohs             ViewsSound
+reg_tomb_ip_noidx             ViewsCurrent
+reg_tomb_mut_nostep6          ViewsSound
+reg_tomb_mut_punchfirst       NoCorrupt
+reg_tomb_asis_iphdr           ViewsCurrent
+reg_tomb_asis_drophdr         ViewsSound
+# Round 4 (the draft's round 6 and 7: mixed header reads, the probe's byte
+# comparison and gone checks, the in-progress header re-read in its own
+# step; see the journal's "Round 4").  4 workers; times are run stats only.
+# reg_tomb_iphdr_live 58,946 distinct, depth 92; reg_tomb_asis_iphdr_live
+# depth 45.  reg_r6_mixed 78,957, 155; reg_r6_mixed_asis and
+# reg_r6_mut_hdronly depth 33; their _excl forms 35.  reg_r6_retry
+# 11,581,246, 142; reg_r6_retry_asis depth 21.  reg_r7_iphdr_live
+# 454,958, 170; reg_r7_iphdr_first 46.  reg_r6_reissue, _nogonea, _nogoneb,
+# _ipre 29,192,872, 213-214 (four at a time, 27 min); reg_r6_reissue_r6
+# and _a 29,178,211, 214 (22 min); reg_r6_reissue_b 40; reg_r6_reissue_asis
+# 38; reg_r6_reissue_reach 21.  reg_r6_crash 50,262,891, 249 (22 min).
+# reg_r6_f1_nohs 57; reg_r6_mut_punchfirst 34; reg_r6_hsb_reach 26.
+# reg_r6_hsb 85,193,020, 232 (35 min); reg_r6_hsb_live 454,958, 170;
+# reg_r6_mixed_step6 23,899,706, 188 (9 min); reg_r6_np4 5,669,464, 232.
+# reg_r6_f1 384,423,114, 197 (3 h 10 min, beside other runs).
+# Stopped, no violation (depth, distinct, queued): reg_r6_drophdr at a
+# 45-minute cap, 36, 59,321,710, 10,919,685; reg_r6_ipdrop (Part C) at
+# the 75-minute cap, 54, 104,810,197, 7,517,056 (load average 7 at its
+# start, about 290 from other work in its last minutes).
+# reg_tomb_faults (Part C, round 3's rules) at the 75-minute cap: 38,
+# 124,119,439, 17,984,617 (load average 261 at its start).
+reg_tomb_iphdr_live           pass
+reg_tomb_asis_iphdr_live      ViewsSound
+reg_r6_mixed                  pass
+reg_r6_retry                  pass
+reg_r6_mixed_asis             ViewsCurrent
+reg_r6_mut_hdronly            ViewsCurrent
+reg_r6_mixed_asis_excl        ViewsNoExcluded
+reg_r6_mut_hdronly_excl       ViewsNoExcluded
+reg_r6_retry_asis             ViewsNoExcluded
+reg_r7_iphdr_live             pass
+reg_r7_iphdr_first            ViewsSound
+reg_r6_reissue                pass
+reg_r6_reissue_nogonea        pass
+reg_r6_reissue_nogoneb        pass
+reg_r6_reissue_ipre           pass
+reg_r6_reissue_r6             pass
+reg_r6_reissue_a              pass
+reg_r6_reissue_b              ViewsSound
+reg_r6_reissue_asis           ViewsSound
+reg_r6_reissue_reach          ReissueWitness
+reg_r6_crash                  pass
+reg_r6_f1                     pass
+reg_r6_f1_nohs                ViewsNoExcluded
+reg_r6_mut_punchfirst         NoCorrupt
+reg_r6_hsb_reach              BoundWitness
+reg_r6_hsb                    pass
+reg_r6_hsb_live               pass
+reg_r6_mixed_step6            pass
+reg_r6_np4                    pass
+reg_r6_drophdr                pass stopped
+reg_r6_ipdrop                 pass stopped
+# Round 5 (the draft's round 8 retry rule, RetryIdx, with the model's fix
+# RetryMove; see the journal's "Round 5").  4 workers; the machine was
+# shared (load averages about 5 to 340 from other work), times are run
+# stats only.  The round-4 rows above were re-run with RetryIdx and
+# RetryMove (distinct, depth): reg_r6_retry 30,963,901, 140 (every
+# invariant); reg_r6_mixed 71,462, 154; reg_r6_mixed_step6 23,899,706,
+# 188; reg_r6_hsb 21,258,464, 226 (15 min); reg_r7_iphdr_live and
+# reg_r6_hsb_live 454,958, 170; reg_r6_crash 69,281,149, 249 (57 min);
+# reg_r6_np4 5,669,464, 232; reg_r6_reissue, _nogonea, _nogoneb, _ipre
+# 2,404,936, 213; _r6 and _a 2,403,894, 213; reg_r6_f1 207,398,939, 194
+# (1 h 57 min).  Failing configs, trace length in states: retry_asis 21,
+# mixed_asis 33 (_excl 34), mut_hdronly 33 (_excl 34), r7_iphdr_first 43,
+# reissue_b 40, reissue_asis 38, reissue_reach 29, f1_nohs 57,
+# mut_punchfirst 34, hsb_reach 28.  reg_r6_drophdr and reg_r6_ipdrop were
+# not re-run.  New: retry_r8 30, retry_sound 19, orb_drop 12, hsb_mem 41,
+# hsb_decides 37, hsb_nopos 44.  reg_r6_hold_open 34,095,915, 33 (46 min);
+# reg_r6_hsb4 130,483, 219; reg_r6_hsb_r8 68,205,079, 229 (25 min);
+# _idxsame: retry 18,359,460, 139; mixed 67,151, 153; hsb 17,922,373, 226;
+# reissue 1,803,370, 213.  reg_r6_hold_open_r8 43,877,932, 33 (55 min);
+# reg_r6_hsb_crash 308,699,328, 232 (2 h 25 min).
+reg_r6_retry_r8               ViewsNoExcluded
+reg_r6_retry_sound            ViewsSound
+reg_r6_orb_drop               PunchSafe
+reg_r6_hsb_mem                ViewsCurrent
+reg_r6_hsb_decides            BoundDecidesWitness
+reg_r6_hsb_nopos              ViewsCurrent
+reg_r6_hsb_crash              pass
+reg_r6_hold_open_r8           pass
+reg_r6_hold_open              pass
+reg_r6_retry_idxsame          pass
+reg_r6_mixed_idxsame          pass
+reg_r6_hsb_idxsame            pass
+reg_r6_reissue_idxsame        pass
+reg_r6_hsb4                   pass
+reg_r6_hsb_r8                 pass
+# Round 6 (the merged draft's moved retry, its position rule, and "For
+# the model" items 17 to 20; see the journal's "Round 6").  4 workers;
+# the machine was shared (load averages about 14 to 350, swap nearly
+# full at times), so times are run stats only.  Passing configs
+# (distinct, depth): reg_r6_cap 9,070,304, 138 (6 min).  Failing
+# configs, trace length in states: move2_reach 11, move2_r3_reach 11,
+# move2_sound 34, move2_back 33, move2_back_sound 25, cap_reach 17,
+# retry_freeheld 26, cap_freeheld 21, reissue3_reach 30, reissue3f_reach
+# 30, reissue3_sound 34, hold_unnamed 18.  reg_r6_move2 was stopped at a
+# 2-hour cap (depth 85, 51,597,366 distinct, 730,889 queued, no
+# violation).  Re-run with the position rule: reg_r6_hsb4 130,483, 219
+# (unchanged); reg_r6_reissue 2,404,936, 214 (unchanged); reg_r6_hsb
+# 11,026,446, 226 (16 min; round 5 21,258,464), with hsb_decides 37 and
+# hsb_reach 28.  reg_r6_move2_r3 3,186,820, 142 (6 min).  Stopped by
+# hand to make room for the five-header forms, no violation (depth,
+# distinct, queued): reg_r6_reissue3 34, 7,182,746, 1,988,538;
+# reg_r6_reissue3_nogoneb 36, 14,717,957, 4,386,443.  reissue3f and
+# reissue3f_nogoneb fail ViewsSound with the same 36-state trace;
+# reissue3_h5_reach 30.  Run beside each other at 4 workers, each capped
+# at 90 minutes: reg_r6_hold_open re-run with the position rule passes,
+# 34,122,035 distinct, depth 33 (round 5 34,095,915; no readers);
+# stopped, no violation (depth, distinct, queued): reg_r6_reissue3_h5
+# 49, 127,985,068, 16,213,536; reg_r6_reissue3_h5_nogoneb 49,
+# 128,465,850, 16,259,492.
+reg_r6_move2                  pass stopped
+reg_r6_move2_reach            SecondMoveWitness
+reg_r6_move2_sound            ViewsSound
+reg_r6_move2_back             ViewsNoExcluded
+reg_r6_move2_back_sound       ViewsSound
+reg_r6_move2_r3_reach         SecondMoveWitness
+reg_r6_cap                    pass
+reg_r6_cap_reach              CapWitness
+reg_r6_retry_freeheld         ViewsNoExcluded
+reg_r6_cap_freeheld           ViewsNoExcluded
+reg_r6_reissue3_reach         ReissueThirdWitness
+reg_r6_reissue3f_reach        ReissueThirdWitnessF
+reg_r6_reissue3_sound         ViewsSound
+reg_r6_hold_unnamed           WriterReopens
+reg_r6_move2_r3               pass
+reg_r6_reissue3f_nogoneb      ViewsSound
+reg_r6_reissue3f              ViewsSound
+reg_r6_reissue3               pass stopped
+reg_r6_reissue3_nogoneb       pass stopped
+reg_r6_reissue3_h5_reach      ReissueThirdWitness
+reg_r6_reissue3_h5            pass stopped
+reg_r6_reissue3_h5_nogoneb    pass stopped
+reg_r6_move2_gone             pass stopped

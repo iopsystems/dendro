@@ -1,0 +1,46 @@
+reg_r6_move2_back (round 6, "For the model" item 18's mutation, MoveBack
+"held": once two header attempts are held, a retry may take the earlier one's
+position whatever its block holds; ShapeBack): ViewsNoExcluded, on an open.
+Commit 2 fails in region 0; the change into position 1 completes.  Commit 4
+fails in region 1.  Header 3 at growth position 2 fails its sync; its page is
+not dropped.  Region 0 is freed: tombstone 4, whose sync returns and writes
+header 3, now durable.  The moved retry writes header 5 at position 0 (a
+tombstone); its sync fails, its page is dropped and evicted.  A reader opens;
+the mutation writes header 6 back at position 2, over the durable header 3.
+The open reads position 2 mixed at step 2 and at step 6, takes region 1 as the
+newest head, and presents commit 4, which header 3 excludes: round 8's
+same-position path (reg_r6_retry_r8), one move later.
+
+  1 Initial predicate n=1 [1:1,.] durable=[1:1,.] w=idle@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  2 WriterStep     n=1 [1:1,2] durable=[1:1,.] w=sync@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  3 WriterStep     n=1 [1:1,2] durable=[1:1,.] w=idle@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  4 WriterStep     n=2 [1:1,2 | .:.,.] durable=[1:1,.] w=idle@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  5 WriterStep     n=2 [1:1,2 | 2:.,.] durable=[1:1,.] w=hsync@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<1, 2, 0>> vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  6 WriterStep     n=2 [1:1,2 | 2:.,.] durable=[1:1,2 | 2:.,.] w=idx@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  7 WriterStep     n=2 [1:1,2 | 2:3,.] durable=[1:1,2 | 2:.,.] w=isync@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  8 WriterStep     n=2 [1:1,. | 2:3,.] durable=[1:1,. | 2:3,.] w=idle@1k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  9 WriterStep     n=2 [1:1,. | 2:3,4] durable=[1:1,. | 2:3,.] w=sync@1k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 10 WriterStep     n=2 [1:1,. | 2:3,4] durable=[1:1,. | 2:3,.] w=idle@1k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 11 WriterStep     n=3 [1:1,. | 2:3,4 | .:.,.] durable=[1:1,. | 2:3,.] w=idle@1k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 12 WriterStep     n=3 [1:1,. | 2:3,4 | 3:.,.] durable=[1:1,. | 2:3,.] w=hsync@1k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<2, 3, 0>> vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 13 WriterStep     n=3 [1:1,. | 2:3,4 | 3:.,.] durable=[1:1,. | 2:3,.] w=idle@1k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 14 WriterStep     n=3 [4:1,. | 2:3,4 | 3:.,.] durable=[1:1,. | 2:3,.] w=tsync@1k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<0, 4, 1>> vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 15 WriterStep     n=3 [4:.,. | 2:3,4 | 3:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=idle@1k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 16 WriterStep     n=3 [5:.,. | 2:3,4 | 3:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=hsync@1k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<0, 5, 4>> vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 17 WriterStep     n=3 [5:.,. | 2:3,4 | 3:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=idle@1k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 18 WriterStep     n=3 [4:.,. | 2:3,4 | 3:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=idle@1k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 19 StartOp(r1)    n=3 [4:.,. | 2:3,4 | 3:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=idle@1k3 ab rd=o_len/open rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 20 WriterStep     n=3 [4:.,. | 2:3,4 | 6:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=hsync@1k3 ab rd=o_len/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<2, 6, 3>> vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 21 OLen(r1)       n=3 [4:.,. | 2:3,4 | 6:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=hsync@1k3 ab rd=o_hdr/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<2, 6, 3>> vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 22 OHdr(r1)       n=3 [4:.,. | 2:3,4 | 6:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=hsync@1k3 ab rd=o_hdr/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<2, 6, 3>> vec=(4,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 23 OHdr(r1)       n=3 [4:.,. | 2:3,4 | 6:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=hsync@1k3 ab rd=o_hdr/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<2, 6, 3>> vec=(4,2,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 24 OHdr(r1)       n=3 [4:.,. | 2:3,4 | 6:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=hsync@1k3 ab rd=o_pick/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<2, 6, 3>> vec=(4,2,-6,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 25 OPick(r1)      n=3 [4:.,. | 2:3,4 | 6:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=hsync@1k3 ab rd=o_log/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<2, 6, 3>> vec=(4,2,-6,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 26 OLog(r1)       n=3 [4:.,. | 2:3,4 | 6:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=hsync@1k3 ab rd=o_log/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<2, 6, 3>> vec=(4,2,-6,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 27 OLog(r1)       n=3 [4:.,. | 2:3,4 | 6:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=hsync@1k3 ab rd=o_meta/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<2, 6, 3>> vec=(4,2,-6,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 28 OMeta(r1)      n=3 [4:.,. | 2:3,4 | 6:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=hsync@1k3 ab rd=o_meta/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<2, 6, 3>> vec=(4,2,-6,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 29 OMeta(r1)      n=3 [4:.,. | 2:3,4 | 6:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=hsync@1k3 ab rd=o_s6len/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<2, 6, 3>> vec=(4,2,-6,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 30 OS6Len(r1)     n=3 [4:.,. | 2:3,4 | 6:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=hsync@1k3 ab rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<2, 6, 3>> vec=(4,2,-6,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 31 OS6(r1)        n=3 [4:.,. | 2:3,4 | 6:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=hsync@1k3 ab rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<2, 6, 3>> vec=(4,2,-6,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 32 OS6(r1)        n=3 [4:.,. | 2:3,4 | 6:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=hsync@1k3 ab rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<2, 6, 3>> vec=(4,2,-6,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 33 OS6(r1)        n=3 [4:.,. | 2:3,4 | 6:.,.] durable=[4:.,. | 2:3,. | 3:.,.] w=hsync@1k3 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {"notlinear", "excluded"}) hw=<<2, 6, 3>> vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(4,2,-6,0)

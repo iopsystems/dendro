@@ -191,7 +191,11 @@ struct Uploader {
 
 impl Uploader {
     fn new(path: &Path) -> Uploader {
-        let reader = Archive::open(path).unwrap();
+        Uploader::from_reader(&Archive::open(path).unwrap(), path)
+    }
+
+    /// The uploader for the file `reader` opened at `path`.
+    fn from_reader(reader: &Archive, path: &Path) -> Uploader {
         let prefix = chunk_prefix(reader.lineage_uuid(), generation(path), reader.file_uuid());
         Uploader {
             file: fs::File::open(path).unwrap(),
@@ -510,11 +514,18 @@ fn every_chunk_boundary_opens_across_a_kill() {
 
     // The file exists once the writer's create has renamed it into place
     // (§9); the uploader starts then, as it would beside a new recording.
-    while Archive::open(&path).is_err() {
-        alive(&mut child, "before its file opened");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let mut up = Uploader::new(&path);
+    // An open while the writer appends can be `Evicted` (§4.2,
+    // "Restarts"), so the uploader starts from the first open that succeeds
+    // rather than opening again.
+    let mut up = loop {
+        match Archive::open(&path) {
+            Ok(reader) => break Uploader::from_reader(&reader, &path),
+            Err(_) => {
+                alive(&mut child, "before its file opened");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    };
     let mut seen = 0i64;
     let mut during = 0;
     while !ready.load(Ordering::SeqCst) {

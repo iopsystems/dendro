@@ -929,7 +929,13 @@ positions, failed syncs, no dropped pages) passes every invariant,
 `ViewsSound` included: 30,963,901 distinct states, depth 140.
 Round 8 gave up `ViewsSound` here, by the view a dropped and evicted
 page gives, through a mix of H(s) and the new header (`reg_r6_retry_sound`
-fails it, a 19-state trace); round 9 gives up nothing there.
+fails it, a 19-state trace); round 9 gives up nothing there without
+dropped pages. With dropped and evicted header pages, two failed header
+attempts at two positions can both fall inside an open, and that open
+gives up `ViewsSound` (`reg_r6_move2_sound`, a 34-state trace). The
+draft does not claim `ViewsSound` there (§R8.2); no run found a
+violation of `ViewsNoExcluded` or `ViewsCurrent` (`reg_r6_move2`,
+stopped at depth 85).
 
 **Why the synced header is not written again.** Round 7 retried every
 failure from step 2, at the same position, which wrote a new header over
@@ -1706,27 +1712,28 @@ read, with no change beyond `h` in progress. When `h` is above `v`, step
 the probe began ("The in-progress change", below; round 6 missed this).
 The view's log then held every record the view presents (step 5): the
 view is the log at that instant, the model's `ViewsSound`. With a bound,
-"above `h`" reads "above `b`" ("A head that failed, and the bound"). That is why the length is read once, before
-the pass, where round 4 read it again after its first pass (the model's
-`reg_probe_nolen2` needs the second read under two passes on punched
-headers; on monotone headers it has nothing to add: the model's
-`reg_tomb_nolen2` passes with one length read).
-A dropped header page, once evicted, can hide a head header that was
-visible at the length read. That header's sync failed, so its change
+"above `h`" reads "above `b`" ("A head that failed, and the bound").
+That is why the length is read once, before the pass, where round 4 read
+it again after its first pass (the model's `reg_probe_nolen2` needs the
+second read under two passes on punched headers; on monotone headers it
+has nothing to add: the model's `reg_tomb_nolen2` passes with one length
+read). A dropped header page, once evicted, can hide a head header that
+was visible at the length read. That header's sync failed, so its change
 never completed at its position; the writer retries it at another
 position, holding the first, and so does a writer open (§R6.3, §R6.4
-step 1). The refresh may then
-present a commit that the retried change excludes once it completes,
-which is the case of the next paragraph. A dropped tombstone hides only
-a free region, whose freeing followed a head change already synced. The
-model (its own PR) reasons the same way about a dropped header, "an
-evicted header was never synced, so no completed change is lost with
-it". With dropped header and tombstone pages, no unshaped run has
-finished: the model's round 5 finished runs with `PageDrop` only under
-`ShapeHSB` (`reg_r6_hsb`, `reg_r6_hsb_crash`), at two positions (the
-reissue set), or with no readers (`reg_r6_hold_open`). Its
-round 4, on round 6's and 7's rules with mixed reads, stopped three runs
-at their time caps with no violation: `reg_r6_drophdr` at depth 36,
+step 1). The refresh may then present a commit that the retried change
+excludes once it completes, which is the case of the next paragraph. A
+dropped tombstone hides only a free region, whose freeing followed a
+head change already synced. The model (its own PR) reasons the same way
+about a dropped header, "an evicted header was never synced, so no
+completed change is lost with it". With dropped header and tombstone
+pages, no unshaped run has finished: the model's round 5 finished runs
+with `PageDrop` only under `ShapeHSB` (`reg_r6_hsb`,
+`reg_r6_hsb_crash`), at two positions (the reissue set), or with no
+readers (`reg_r6_hold_open`). Round 6 adds `reg_r6_move2_r3`, which
+finished with dropped pages under `ShapeMove`. The model's round 4, on
+round 6's and 7's rules with mixed reads, stopped three runs at their
+time caps with no violation: `reg_r6_drophdr` at depth 36,
 `reg_r6_ipdrop` (a kill, a writer open, failed syncs and dropped pages)
 at depth 54, and `reg_tomb_faults` (round 3's rules, with failed punches
 as well) at depth 38. Round 3 stopped the last two at depths 37 and 30.
@@ -1958,7 +1965,11 @@ write) and checks round 6's and 7's rules, with its own fix for the
 retry (`FixRetrySame`) on in every config. Its round 5 replaces that fix
 with round 8's `Index` retry (`RetryIdx`) and the moved header retry
 (`RetryMove`), which is this draft's rule since round 9 (§R6.3), and
-re-runs the configs below on them:
+re-runs the configs below on them. Its round 6 follows the draft's
+position rule, re-runs `reg_r6_hsb` and `reg_r6_hold_open` on it, and
+adds the second-move runs (`reg_r6_move2_r3`, `reg_r6_move2`); the
+list's other figures with `PageDrop` are round 5's, except the last
+bullet's, which are round 4's:
 
 - step 3's byte comparison is needed, and the narrower rule fails
   ("A read that overlaps a write", above); with it, `reg_r6_mixed`
@@ -1978,7 +1989,7 @@ re-runs the configs below on them:
 - the bound decides refreshes in `reg_r6_hsb`: with the bound removed,
   a refresh there that presents would open again instead (the model's
   `BoundDecidesWitness`, a 37-state trace). With it, `reg_r6_hsb` passes
-  every invariant (21,258,464 distinct states, depth 226), and so does
+  every invariant (11,026,446 distinct states, depth 226), and so does
   the same shape with a kill and a writer open (`reg_r6_hsb_crash`,
   308,699,328 distinct states, depth 232). Its position check is needed:
   without it, `reg_r6_hsb_nopos` fails `ViewsCurrent` (a 44-state
@@ -1993,13 +2004,14 @@ re-runs the configs below on them:
 - the retry over the change's own header fails, both round 7's after a
   synced header (`reg_r6_retry_asis`) and round 8's after a failed
   header sync (`reg_r6_retry_r8`, `ViewsNoExcluded`, a 30-state trace);
-  the moved retry passes every invariant, `ViewsSound` included
-  (`reg_r6_retry`, 30,963,901 distinct states, depth 140). At its three
-  positions the moved retry never moves twice, so a second move is not
-  yet checked;
+  the moved retry, without dropped pages, passes every invariant,
+  `ViewsSound` included (`reg_r6_retry`, 30,963,901 distinct states,
+  depth 140). A second move: `reg_r6_move2_r3` passes the draft's
+  claims to the end, and `reg_r6_move2` passed them to depth 85 before
+  it was stopped;
 - the writer open at another position, with a failed `MoveBlobs`,
   kills, a power loss and `PageDrop`, passes (`reg_r6_hold_open`,
-  34,095,915 distinct states, depth 33). That config has no readers, so
+  34,122,035 distinct states, depth 33). That config has no readers, so
   it checks the writer's side (the catalog never names a punched or
   reused region, and a writer open succeeds), and its reader invariants
   pass trivially; the same holds of the same bounds under round 8's rule
@@ -2009,10 +2021,20 @@ re-runs the configs below on them:
 - with dropped header pages, three runs of round 4 stopped at their caps
   with no violation (above); round 5 did not re-run them.
 
-Not yet checked: a moved retry that moves twice, at four positions or
-more; the cap on held positions; a reissue at a third position, for
-check (b); and the writer open taking a held cold region, as a mutation.
-The journal entry's "For the model" lists them.
+Also checked:
+
+- the second move, as above;
+- the cap on held positions: `reg_r6_cap` passes, and freeing a held
+  position early fails `ViewsNoExcluded` (`reg_r6_retry_freeheld`,
+  `reg_r6_cap_freeheld`);
+- a reissue at a third position: reached; both runs
+  (`reg_r6_reissue3_h5` and `_nogoneb`) were stopped at a 90-minute cap
+  at depth 49 with no violation of the draft's claims, with or without
+  gone check (b). Whether (b) is needed is still not shown either way,
+  so (b) stays, as argued;
+- the writer open taking a held cold region, as a mutation (the design
+  journal's "For the model" item 17): it fails `WriterReopens`
+  (`reg_r6_hold_unnamed`).
 
 **Choice 5 (decided 2026-12-18): every refresh reads every header, on
 ABA-proof headers (tombstones).** One pass: one 4 KiB read per region per
