@@ -1,0 +1,55 @@
+reg_r6_reissue_asis (round 4, ShapeReissue, round 5's step 4: neither gone check
+(a) nor (b), no in-progress header re-read): ViewsSound, after a seq issued
+again.  Regions 0 and 1 are each left after a failed commit (2 and 4); region 0
+is freed (tombstone 3, seq 3, synced).  The change into position 0 writes header
+4 (seq 4), whose sync fails; its page is dropped, still visible.  An open finds
+the change in progress: the view is region 1's log to header 4's prev_end (its
+Index, not commit 4), with h = 4.  The page is evicted (position 0 reads
+tombstone 3 again) and the writer is killed.  The next writer's open sees
+tombstone 3 and region 1, whose log runs to commit 4; its next seq is 4, and it
+writes header 5, seq 4 with another nonce, at position 0, the lowest free.  A
+refresh: header 5's head_seq is 4, not above h; the in-progress Index (under
+header 4) does not check; nothing opens again, and the refresh keeps a log
+without commit 4, which the file did not have at any instant of the refresh.
+Gone check (a) sees position 0 not holding header 4, (b) sees seq 4 with another
+nonce, and round 7's re-read sees position 0 changed; each alone passes these
+bounds but (b), which misses the eviction before the reissue
+(reg_r6_reissue_b).
+  1 Initial predicate n=1 [1:1,.] durable=[1:1,.] w=idle@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(0,0)
+  2 WriteRec("C",0,<<0, 0, 0>>) n=1 [1:1,2] durable=[1:1,.] w=sync@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(0,0)
+  3 CommitSyncBad  n=1 [1:1,2] durable=[1:1,.] w=idle@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(0,0)
+  4 Grow           n=2 [1:1,2 | .:.,.] durable=[1:1,.] w=idle@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(0,0)
+  5 StartChange    n=2 [1:1,2 | 2:.,.] durable=[1:1,.] w=hsync@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<1, 2, 0>> vec=(0,0) vec2=(0,0) view.vec=(0,0)
+  6 HSyncOK        n=2 [1:1,2 | 2:.,.] durable=[1:1,2 | 2:.,.] w=idx@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(0,0)
+  7 IdxWrite       n=2 [1:1,2 | 2:3,.] durable=[1:1,2 | 2:.,.] w=isync@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(0,0)
+  8 ISyncOK        n=2 [1:1,. | 2:3,.] durable=[1:1,. | 2:3,.] w=idle@1k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(0,0)
+  9 Free(0)        n=2 [3:1,. | 2:3,.] durable=[1:1,. | 2:3,.] w=tsync@1k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<0, 3, 1>> vec=(0,0) vec2=(0,0) view.vec=(0,0)
+ 10 TombSync       n=2 [3:.,. | 2:3,.] durable=[3:.,. | 2:3,.] w=idle@1k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(0,0)
+ 11 WriteRec("C",0,<<0, 0, 0>>) n=2 [3:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=sync@1k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(0,0)
+ 12 CommitSyncBad  n=2 [3:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=idle@1k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(0,0)
+ 13 StartChange    n=2 [4:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=hsync@1k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<0, 4, 3>> vec=(0,0) vec2=(0,0) view.vec=(0,0)
+ 14 ChangeSyncBad  n=2 [4:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=idle@1k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(0,0)
+ 15 StartOp(r1)    n=2 [4:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=idle@1k3 ab rd=o_len/open rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(0,0)
+ 16 OLen(r1)       n=2 [4:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=idle@1k3 ab rd=o_hdr/open rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(0,0)
+ 17 OHdr(r1)       n=2 [4:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=idle@1k3 ab rd=o_hdr/open rres=(r1 :> "-") rbad=(r1 :> {}) vec=(4,0) vec2=(0,0) view.vec=(0,0)
+ 18 OHdr(r1)       n=2 [4:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=idle@1k3 ab rd=o_pick/open rres=(r1 :> "-") rbad=(r1 :> {}) vec=(4,2) vec2=(0,0) view.vec=(0,0)
+ 19 OPick(r1)      n=2 [4:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=idle@1k3 ab rd=o_srch/open rres=(r1 :> "-") rbad=(r1 :> {}) vec=(4,2) vec2=(0,0) view.vec=(0,0)
+ 20 OSrch(r1)      n=2 [4:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=idle@1k3 ab rd=o_log/open rres=(r1 :> "-") rbad=(r1 :> {}) vec=(4,2) vec2=(0,0) view.vec=(0,0)
+ 21 OLog(r1)       n=2 [4:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=idle@1k3 ab rd=o_meta/open rres=(r1 :> "-") rbad=(r1 :> {}) vec=(4,2) vec2=(0,0) view.vec=(0,0)
+ 22 OMeta(r1)      n=2 [4:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=idle@1k3 ab rd=o_s6len/open rres=(r1 :> "-") rbad=(r1 :> {}) vec=(4,2) vec2=(0,0) view.vec=(0,0)
+ 23 OS6Len(r1)     n=2 [4:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=idle@1k3 ab rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {}) vec=(4,2) vec2=(0,0) view.vec=(0,0)
+ 24 OS6(r1)        n=2 [4:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=idle@1k3 ab rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {}) vec=(4,2) vec2=(0,0) view.vec=(0,0)
+ 25 OS6(r1)        n=2 [4:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=idle@1k3 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(4,2)
+ 26 WriterStep     n=2 [3:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=idle@1k3 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(4,2)
+ 27 Kill           n=2 [3:.,. | 2:3,4] durable=[3:.,. | 2:3,.] w=down@1k3 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(4,2)
+ 28 Reopen         n=2 [3:.,. | 2:3,4] durable=[3:.,. | 2:3,4] w=idle@1k3 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {}) vec=(0,0) vec2=(0,0) view.vec=(4,2)
+ 29 StartChange    n=2 [5:.,. | 2:3,4] durable=[3:.,. | 2:3,4] w=hsync@1k3 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {}) hw=<<0, 5, 3>> vec=(0,0) vec2=(0,0) view.vec=(4,2)
+ 30 StartOp(r1)    n=2 [5:.,. | 2:3,4] durable=[3:.,. | 2:3,4] w=hsync@1k3 ab rd=f_hdr/refresh rres=(r1 :> "ok") rbad=(r1 :> {}) hw=<<0, 5, 3>> vec=(0,0) vec2=(0,0) view.vec=(4,2)
+ 31 FHdr(r1)       n=2 [5:.,. | 2:3,4] durable=[3:.,. | 2:3,4] w=hsync@1k3 ab rd=f_fwd/refresh rres=(r1 :> "ok") rbad=(r1 :> {}) hw=<<0, 5, 3>> vec=(0,0) vec2=(0,0) view.vec=(4,2)
+ 32 FFwd(r1)       n=2 [5:.,. | 2:3,4] durable=[3:.,. | 2:3,4] w=hsync@1k3 ab rd=f_len/refresh rres=(r1 :> "ok") rbad=(r1 :> {}) hw=<<0, 5, 3>> vec=(0,0) vec2=(0,0) view.vec=(4,2)
+ 33 FLen(r1)       n=2 [5:.,. | 2:3,4] durable=[3:.,. | 2:3,4] w=hsync@1k3 ab rd=f_probe/refresh rres=(r1 :> "ok") rbad=(r1 :> {}) hw=<<0, 5, 3>> vec=(0,0) vec2=(0,0) view.vec=(4,2)
+ 34 FProbe(r1)     n=2 [5:.,. | 2:3,4] durable=[3:.,. | 2:3,4] w=hsync@1k3 ab rd=f_probe/refresh rres=(r1 :> "ok") rbad=(r1 :> {}) hw=<<0, 5, 3>> vec=(0,0) vec2=(5,0) view.vec=(4,2)
+ 35 FProbe(r1)     n=2 [5:.,. | 2:3,4] durable=[3:.,. | 2:3,4] w=hsync@1k3 ab rd=f_len2/refresh rres=(r1 :> "ok") rbad=(r1 :> {}) hw=<<0, 5, 3>> vec=(0,0) vec2=(5,2) view.vec=(4,2)
+ 36 FLen2(r1)      n=2 [5:.,. | 2:3,4] durable=[3:.,. | 2:3,4] w=hsync@1k3 ab rd=f_eval/refresh rres=(r1 :> "ok") rbad=(r1 :> {}) hw=<<0, 5, 3>> vec=(0,0) vec2=(5,2) view.vec=(4,2)
+ 37 FEval(r1)      n=2 [5:.,. | 2:3,4] durable=[3:.,. | 2:3,4] w=hsync@1k3 ab rd=f_pres/refresh rres=(r1 :> "ok") rbad=(r1 :> {}) hw=<<0, 5, 3>> vec=(0,0) vec2=(5,2) view.vec=(4,2)
+ 38 FPres(r1)      n=2 [5:.,. | 2:3,4] durable=[3:.,. | 2:3,4] w=hsync@1k3 ab rd=idle/refresh rres=(r1 :> "ok") rbad=(r1 :> {"notlinear"}) hw=<<0, 5, 3>> vec=(0,0) vec2=(0,0) view.vec=(5,2)

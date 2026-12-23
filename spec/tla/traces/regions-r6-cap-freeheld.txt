@@ -1,0 +1,30 @@
+reg_r6_cap_freeheld (round 6, item 19's mutation on the cap's bounds, CapN 1):
+ViewsNoExcluded, on an open.  Commit 2 fails in region 0 (the count is 1).
+Header 2 at growth position 1 fails its sync (the count is 2), and the writer
+stops at the cap.  The writer open's sync writes header 2, now durable; the
+open finds the change in progress and holds position 1.  The mutation frees
+position 1 before the change completes: tombstone 3 over the durable header 2.
+An open reads position 1 mixed at step 2 and at step 6 and presents commit 2,
+which header 2 excludes.
+
+  1 Initial predicate n=1 [1:1,.] durable=[1:1,.] w=idle@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  2 WriterStep     n=1 [1:1,2] durable=[1:1,.] w=sync@0k2 rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  3 WriterStep     n=1 [1:1,2] durable=[1:1,.] w=idle@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  4 WriterStep     n=2 [1:1,2 | .:.,.] durable=[1:1,.] w=idle@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  5 WriterStep     n=2 [1:1,2 | 2:.,.] durable=[1:1,.] w=hsync@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<1, 2, 0>> vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  6 WriterStep     n=2 [1:1,2 | 2:.,.] durable=[1:1,.] w=idle@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  7 CapStop        n=2 [1:1,2 | 2:.,.] durable=[1:1,.] w=down@0k3 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  8 Reopen         n=2 [1:1,2 | 2:.,.] durable=[1:1,2 | 2:.,.] w=idle@0k2 ab rd=idle/- rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+  9 StartOp(r1)    n=2 [1:1,2 | 2:.,.] durable=[1:1,2 | 2:.,.] w=idle@0k2 ab rd=o_len/open rres=(r1 :> "-") rbad=(r1 :> {}) vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 10 WriterStep     n=2 [1:1,2 | 3:.,.] durable=[1:1,2 | 2:.,.] w=tsync@0k2 ab rd=o_len/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<1, 3, 2>> vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 11 OLen(r1)       n=2 [1:1,2 | 3:.,.] durable=[1:1,2 | 2:.,.] w=tsync@0k2 ab rd=o_hdr/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<1, 3, 2>> vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 12 OHdr(r1)       n=2 [1:1,2 | 3:.,.] durable=[1:1,2 | 2:.,.] w=tsync@0k2 ab rd=o_hdr/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<1, 3, 2>> vec=(1,0,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 13 OHdr(r1)       n=2 [1:1,2 | 3:.,.] durable=[1:1,2 | 2:.,.] w=tsync@0k2 ab rd=o_pick/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<1, 3, 2>> vec=(1,-3,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 14 OPick(r1)      n=2 [1:1,2 | 3:.,.] durable=[1:1,2 | 2:.,.] w=tsync@0k2 ab rd=o_log/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<1, 3, 2>> vec=(1,-3,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 15 OLog(r1)       n=2 [1:1,2 | 3:.,.] durable=[1:1,2 | 2:.,.] w=tsync@0k2 ab rd=o_log/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<1, 3, 2>> vec=(1,-3,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 16 OLog(r1)       n=2 [1:1,2 | 3:.,.] durable=[1:1,2 | 2:.,.] w=tsync@0k2 ab rd=o_meta/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<1, 3, 2>> vec=(1,-3,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 17 OMeta(r1)      n=2 [1:1,2 | 3:.,.] durable=[1:1,2 | 2:.,.] w=tsync@0k2 ab rd=o_meta/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<1, 3, 2>> vec=(1,-3,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 18 OMeta(r1)      n=2 [1:1,2 | 3:.,.] durable=[1:1,2 | 2:.,.] w=tsync@0k2 ab rd=o_s6len/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<1, 3, 2>> vec=(1,-3,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 19 OS6Len(r1)     n=2 [1:1,2 | 3:.,.] durable=[1:1,2 | 2:.,.] w=tsync@0k2 ab rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<1, 3, 2>> vec=(1,-3,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 20 OS6(r1)        n=2 [1:1,2 | 3:.,.] durable=[1:1,2 | 2:.,.] w=tsync@0k2 ab rd=o_s6/open rres=(r1 :> "-") rbad=(r1 :> {}) hw=<<1, 3, 2>> vec=(1,-3,0,0) vec2=(0,0,0,0) view.vec=(0,0,0,0)
+ 21 OS6(r1)        n=2 [1:1,2 | 3:.,.] durable=[1:1,2 | 2:.,.] w=tsync@0k2 ab rd=idle/open rres=(r1 :> "ok") rbad=(r1 :> {"excluded"}) hw=<<1, 3, 2>> vec=(0,0,0,0) vec2=(0,0,0,0) view.vec=(1,-3,0,0)
