@@ -933,8 +933,9 @@ fails it, a 19-state trace); round 9 gives up nothing there without
 dropped pages. With dropped and evicted header pages, two failed header
 attempts at two positions can both fall inside an open, and that open
 gives up `ViewsSound` (`reg_r6_move2_sound`, a 34-state trace). The
-draft does not claim `ViewsSound` there (§R8.2); `ViewsNoExcluded` and
-`ViewsCurrent` still hold.
+draft does not claim `ViewsSound` there (§R8.2); no run found a
+violation of `ViewsNoExcluded` or `ViewsCurrent` (`reg_r6_move2`,
+stopped at depth 85).
 
 **Why the synced header is not written again.** Round 7 retried every
 failure from step 2, at the same position, which wrote a new header over
@@ -1729,7 +1730,9 @@ evicted header was never synced, so no completed change is lost with
 it". With dropped header and tombstone pages, no unshaped run has
 finished: the model's round 5 finished runs with `PageDrop` only under
 `ShapeHSB` (`reg_r6_hsb`, `reg_r6_hsb_crash`), at two positions (the
-reissue set), or with no readers (`reg_r6_hold_open`). Its
+reissue set), or with no readers (`reg_r6_hold_open`). Round 6 adds
+`reg_r6_move2_r3`, which finished with dropped pages under
+`ShapeMove`. Its
 round 4, on round 6's and 7's rules with mixed reads, stopped three runs
 at their time caps with no violation: `reg_r6_drophdr` at depth 36,
 `reg_r6_ipdrop` (a kill, a writer open, failed syncs and dropped pages)
@@ -1963,7 +1966,8 @@ write) and checks round 6's and 7's rules, with its own fix for the
 retry (`FixRetrySame`) on in every config. Its round 5 replaces that fix
 with round 8's `Index` retry (`RetryIdx`) and the moved header retry
 (`RetryMove`), which is this draft's rule since round 9 (§R6.3), and
-re-runs the configs below on them:
+re-runs the configs below on them. Its round 6 follows the draft's
+position rule and re-runs the configs with `PageDrop`:
 
 - step 3's byte comparison is needed, and the narrower rule fails
   ("A read that overlaps a write", above); with it, `reg_r6_mixed`
@@ -1983,7 +1987,7 @@ re-runs the configs below on them:
 - the bound decides refreshes in `reg_r6_hsb`: with the bound removed,
   a refresh there that presents would open again instead (the model's
   `BoundDecidesWitness`, a 37-state trace). With it, `reg_r6_hsb` passes
-  every invariant (21,258,464 distinct states, depth 226), and so does
+  every invariant (11,026,446 distinct states, depth 226), and so does
   the same shape with a kill and a writer open (`reg_r6_hsb_crash`,
   308,699,328 distinct states, depth 232). Its position check is needed:
   without it, `reg_r6_hsb_nopos` fails `ViewsCurrent` (a 44-state
@@ -2015,17 +2019,20 @@ re-runs the configs below on them:
 - with dropped header pages, three runs of round 4 stopped at their caps
   with no violation (above); round 5 did not re-run them.
 
-The four items the draft listed as not yet checked are now checked:
+Also checked:
 
 - the second move, as above;
 - the cap on held positions: `reg_r6_cap` passes, and freeing a held
   position early fails `ViewsNoExcluded` (`reg_r6_retry_freeheld`,
   `reg_r6_cap_freeheld`);
-- a reissue at a third position: reached, with no violation of the
-  claims to depth 49, with or without gone check (b). Whether (b) is
-  needed is still not shown either way, so (b) stays, as argued;
-- the writer open taking a held cold region, as item 17's third
-  mutation: it fails `WriterReopens` (`reg_r6_hold_unnamed`).
+- a reissue at a third position: reached; both runs
+  (`reg_r6_reissue3_h5` and `_nogoneb`) were stopped at a 90-minute cap
+  at depth 49 with no violation of the draft's claims, with or without
+  gone check (b). Whether (b) is needed is still not shown either way,
+  so (b) stays, as argued;
+- the writer open taking a held cold region, as a mutation (the design
+  journal's "For the model" item 17): it fails `WriterReopens`
+  (`reg_r6_hold_unnamed`).
 
 **Choice 5 (decided 2026-12-18): every refresh reads every header, on
 ABA-proof headers (tombstones).** One pass: one 4 KiB read per region per
