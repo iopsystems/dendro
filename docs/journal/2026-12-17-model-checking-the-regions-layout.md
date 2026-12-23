@@ -1270,7 +1270,6 @@ Not re-run with the rule; their `expected.txt` rows are round 5's
 results:
 
 - `reg_r6_hsb_crash` (308,699,328 states in round 5);
-- `reg_r6_hold_open`;
 - `reg_r6_hsb_idxsame` and `reg_r6_reissue_idxsame`;
 - the other reissue configs;
 - `reg_r6_hsb_nopos`;
@@ -1471,7 +1470,35 @@ At three positions with dropped pages, `ViewsSound` cannot isolate (b):
   trace.
 
 So the question goes to the draft's claims (`ViewsNoExcluded`,
-`ViewsCurrent`). REISSUE3_CLAIMS
+`ViewsCurrent`). `reg_r6_reissue3` and
+`reg_r6_reissue3_nogoneb` (six header writes) were stopped at depths 34
+and 36 with no violation, to make room for five header writes. At
+`MaxHdr` = 5 the witness still fails (`reg_r6_reissue3_h5_reach`, 30
+states). `reg_r6_reissue3_h5` checks the draft's claims and the other
+invariants but `ViewsSound` there, with (b) on, and
+`reg_r6_reissue3_h5_nogoneb` does the same with (b) off. Both ran at 4
+workers, beside each other and `reg_r6_hold_open`, and both were
+stopped at a 90-minute cap with no violation:
+
+| config | gone check (b) | depth | distinct states | queued |
+|---|---|---|---|---|
+| `reg_r6_reissue3_h5` | on | 49 | 127,985,068 | 16,213,536 |
+| `reg_r6_reissue3_h5_nogoneb` | off | 49 | 128,465,850 | 16,259,492 |
+
+At `MaxHdr` = 5, neither run found a violation of the draft's claims to
+depth 49, with or without (b).
+
+The `ViewsSound` traces above fail only `ViewsSound`. TLC reports the
+first invariant a trace breaks, so each trace was checked against a run
+of the draft's claims alone:
+
+- `reg_r6_reissue3_sound` (34 states, five header writes) and
+  `reg_r6_reissue3f_nogoneb` (36 states, four header writes;
+  `ShapeReissue3F` implies `ShapeReissue3`) lie within
+  `reg_r6_reissue3_h5_nogoneb`'s bounds, which found no violation of
+  `ViewsNoExcluded` or `ViewsCurrent` to depth 49;
+- `reg_r6_move2_sound` (34 states) lies within `reg_r6_move2`'s, which
+  found none to depth 85.
 
 ### Item 17's third mutation
 
@@ -1516,8 +1543,10 @@ passes.
 **For the draft's claims, yes, at the bounds run.** With the merged
 position rule, every config re-run passes as before, and `reg_r6_hsb`
 passes with half its round-5 state count. The second move
-(`reg_r6_move2_r3`), the cap (`reg_r6_cap`) and HOLD_OPEN_SENTENCE
-pass to the end. Item 20's claims check is in its section above.
+(`reg_r6_move2_r3`), the cap (`reg_r6_cap`) and `reg_r6_hold_open`
+pass to the end. `reg_r6_hold_open`, re-run with the rule, gives
+34,122,035 distinct states, depth 33 (round 5: 34,095,915). It has no
+readers, so it checks the writer's side only. Item 20's claims check is in its section above.
 Configs that were stopped found no violation before they were stopped.
 
 Each rule the design adds is needed at these bounds. Without it, the
@@ -1948,6 +1977,11 @@ round 6 of this entry finds:
    open completing the change and the held headers tombstoned. Freeing a
    held position before the change completes fails `ViewsNoExcluded`
    (`reg_r6_retry_freeheld`, `reg_r6_cap_freeheld`).
-5. Item 20: REISSUE3_DRAFT
+5. Item 20: a reissue at a third position is reached
+   (`ReissueThirdWitness`). At `MaxHdr` = 5, neither run found a
+   violation of the draft's claims to depth 49, with or without gone
+   check (b) (`reg_r6_reissue3_h5`, `reg_r6_reissue3_h5_nogoneb`, both
+   stopped at a cap). At three positions with dropped pages
+   `ViewsSound` fails without a reissue, so it cannot isolate (b).
 6. Item 17's third mutation fails `WriterReopens`
    (`reg_r6_hold_unnamed`, 18 states), the case §R6.4 step 1 describes.

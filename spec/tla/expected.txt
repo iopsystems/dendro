@@ -368,7 +368,12 @@ reg_r6_hsb_r8                 pass
 # distinct, queued): reg_r6_reissue3 34, 7,182,746, 1,988,538;
 # reg_r6_reissue3_nogoneb 36, 14,717,957, 4,386,443.  reissue3f and
 # reissue3f_nogoneb fail ViewsSound with the same 36-state trace;
-# reissue3_h5_reach 30.
+# reissue3_h5_reach 30.  Run beside each other at 4 workers, each capped
+# at 90 minutes: reg_r6_hold_open re-run with the position rule
+# passes, 34,122,035 distinct, depth 33 (round 5 34,095,915; no readers);
+# stopped, no violation (depth, distinct, queued): reg_r6_reissue3_h5 49,
+# 127,985,068, 16,213,536; reg_r6_reissue3_h5_nogoneb 49, 128,465,850,
+# 16,259,492.
 reg_r6_move2                  pass stopped
 reg_r6_move2_reach            SecondMoveWitness
 reg_r6_move2_sound            ViewsSound
@@ -389,4 +394,6 @@ reg_r6_reissue3f              ViewsSound
 reg_r6_reissue3               pass stopped
 reg_r6_reissue3_nogoneb       pass stopped
 reg_r6_reissue3_h5_reach      ReissueThirdWitness
+reg_r6_reissue3_h5            pass stopped
+reg_r6_reissue3_h5_nogoneb    pass stopped
 reg_r6_move2_gone             pass stopped
