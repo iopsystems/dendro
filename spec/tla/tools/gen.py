@@ -635,7 +635,8 @@ rwrite("reg_r6_reissue3f_reach", m(RBASE, RE3, TB6), inv="TypeOK ReissueThirdWit
        constraint="ShapeReissue3F")
 # Item 17's third mutation: on reg_r6_hold_open's bounds, a writer open
 # takes the lowest region its catalog does not name, a held cold region
-# included (expected to fail NoCorrupt or WriterReopens).
+# included (fails WriterReopens; with no readers, the reader invariants
+# hold trivially).
 rwrite("reg_r6_hold_unnamed", m(RBASE, HOLD8, MutOpenUnnamed=T), inv=RINV5)
 # Item 19's mutation (`MutFreeHeld`) on the cap's bounds.
 rwrite("reg_r6_cap_freeheld", m(RBASE, CAP, TB6, MutFreeHeld=T), inv=RINV5_WEAK)

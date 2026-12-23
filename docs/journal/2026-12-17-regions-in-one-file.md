@@ -2975,3 +2975,17 @@ changes a rule.
    `reg_r6_mixed_idxsame`, `reg_r6_hsb_idxsame` and
    `reg_r6_reissue_idxsame`; the bare `reg_r6_retry` is 30,963,901
    states, depth 140.
+
+After the model's round 6 (its own PR) the draft's "not yet checked"
+text was brought up to date. No rule changes.
+
+6. §R6.3 says the moved retry gives up nothing "without dropped pages".
+   With dropped and evicted header pages, an open can give up
+   `ViewsSound` (`reg_r6_move2_sound`, 34 states); the draft does not
+   claim it there, and `ViewsNoExcluded` and `ViewsCurrent` hold.
+7. The four items listed as not yet checked are checked: the second
+   move (`reg_r6_move2_r3` passes, `reg_r6_move2` to depth 85), the cap
+   (`reg_r6_cap` passes; freeing a held position early fails
+   `ViewsNoExcluded`), a reissue at a third position (no violation of
+   the claims to depth 49; whether check (b) is needed is still not
+   shown), and item 17's third mutation (fails `WriterReopens`).

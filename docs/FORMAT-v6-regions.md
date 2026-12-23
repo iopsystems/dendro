@@ -929,7 +929,12 @@ positions, failed syncs, no dropped pages) passes every invariant,
 `ViewsSound` included: 30,963,901 distinct states, depth 140.
 Round 8 gave up `ViewsSound` here, by the view a dropped and evicted
 page gives, through a mix of H(s) and the new header (`reg_r6_retry_sound`
-fails it, a 19-state trace); round 9 gives up nothing there.
+fails it, a 19-state trace); round 9 gives up nothing there without
+dropped pages. With dropped and evicted header pages, two failed header
+attempts at two positions can both fall inside an open, and that open
+gives up `ViewsSound` (`reg_r6_move2_sound`, a 34-state trace). The
+draft does not claim `ViewsSound` there (§R8.2); `ViewsNoExcluded` and
+`ViewsCurrent` still hold.
 
 **Why the synced header is not written again.** Round 7 retried every
 failure from step 2, at the same position, which wrote a new header over
@@ -1993,13 +1998,14 @@ re-runs the configs below on them:
 - the retry over the change's own header fails, both round 7's after a
   synced header (`reg_r6_retry_asis`) and round 8's after a failed
   header sync (`reg_r6_retry_r8`, `ViewsNoExcluded`, a 30-state trace);
-  the moved retry passes every invariant, `ViewsSound` included
-  (`reg_r6_retry`, 30,963,901 distinct states, depth 140). At its three
-  positions the moved retry never moves twice, so a second move is not
-  yet checked;
+  the moved retry, without dropped pages, passes every invariant,
+  `ViewsSound` included (`reg_r6_retry`, 30,963,901 distinct states,
+  depth 140). A second move: `reg_r6_move2_r3` passes the draft's
+  claims to the end, and `reg_r6_move2` passed them to depth 85 before
+  it was stopped;
 - the writer open at another position, with a failed `MoveBlobs`,
   kills, a power loss and `PageDrop`, passes (`reg_r6_hold_open`,
-  34,095,915 distinct states, depth 33). That config has no readers, so
+  34,122,035 distinct states, depth 33). That config has no readers, so
   it checks the writer's side (the catalog never names a punched or
   reused region, and a writer open succeeds), and its reader invariants
   pass trivially; the same holds of the same bounds under round 8's rule
@@ -2009,10 +2015,17 @@ re-runs the configs below on them:
 - with dropped header pages, three runs of round 4 stopped at their caps
   with no violation (above); round 5 did not re-run them.
 
-Not yet checked: a moved retry that moves twice, at four positions or
-more; the cap on held positions; a reissue at a third position, for
-check (b); and the writer open taking a held cold region, as a mutation.
-The journal entry's "For the model" lists them.
+The four items the draft listed as not yet checked are now checked:
+
+- the second move, as above;
+- the cap on held positions: `reg_r6_cap` passes, and freeing a held
+  position early fails `ViewsNoExcluded` (`reg_r6_retry_freeheld`,
+  `reg_r6_cap_freeheld`);
+- a reissue at a third position: reached, with no violation of the
+  claims to depth 49, with or without gone check (b). Whether (b) is
+  needed is still not shown either way, so (b) stays, as argued;
+- the writer open taking a held cold region, as item 17's third
+  mutation: it fails `WriterReopens` (`reg_r6_hold_unnamed`).
 
 **Choice 5 (decided 2026-12-18): every refresh reads every header, on
 ABA-proof headers (tombstones).** One pass: one 4 KiB read per region per
