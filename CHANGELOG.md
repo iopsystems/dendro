@@ -69,12 +69,20 @@ prerelease, but does not publish to crates.io.
   and a region writer a linear file, with `Error::UnsupportedFeature`.
   This writer writes each `Index` whole (no parts), does not clean, and
   frees a region only at a writer open or after a failed header; the
-  background `Writer` has no layout option yet.
+  background `Writer` has no layout option yet. Without parts, an `Index`
+  larger than an empty region is refused: from then on commits that fit
+  the rest of the head region are written, and every commit that needs a
+  region change, and close, return an error until the catalog is smaller;
+  the file stays readable. A commit larger than an empty region less the
+  `Index` it would follow is refused with nothing written. A region writer
+  refuses `ArchiveMut::rebase` and a v4 or v5 file with
+  `Error::UnsupportedFeature`.
 - `SpaceStats::regions` (`RegionSpaceStats`): for a region file, the
   region size, regions in the file and in use, live and in-use bytes,
   regions left after a failure, failed punches, and held positions.
-  `SpaceStats::live_bytes` on a region file is the writer's live count.
-  Unstable, like the layout.
+  On a region file `SpaceStats::live_bytes` is the writer's live count,
+  `log_bytes` the file offset where the head region's log ends, and
+  `block_size` the filesystem block. Unstable, like the layout.
 - Behind `test-support`: `archive::RegionFixture`, a writer of region files
   in memory for tests of the readers. It is not part of the API and can
   change in any release.

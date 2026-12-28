@@ -453,7 +453,10 @@ pub struct SpaceStats {
     /// zeros after the log (FORMAT-v6.md §10.1), and a close removes them.
     pub apparent_bytes: u64,
     /// Where the log ends: the bytes of every record, live, dead or
-    /// punched, from the start of the file.
+    /// punched, from the start of the file. On a file in the regions
+    /// layout, the file offset where the head region's log ends; the
+    /// regions before it may be in use, free or punched, so it is not a
+    /// count of record bytes there (see [`regions`](Self::regions)).
     pub log_bytes: u64,
     /// Bytes allocated to the file (`st_blocks` × 512), preallocation
     /// included; `None` where the platform does not report it, and for an
@@ -483,7 +486,7 @@ pub struct SpaceStats {
     /// Zero when the most recent record is an index whose punch has run;
     /// otherwise how much the most recent record raised `punchable_bytes`.
     pub last_commit_punchable_increase: u64,
-    /// The filesystem block a punch rounds to.
+    /// The filesystem block a punch rounds to, in both layouts.
     pub block_size: u64,
     /// Preallocations the filesystem refused as unsupported, on this
     /// handle. The writer then appends without preallocating.
@@ -507,6 +510,13 @@ pub struct SpaceStats {
     pub last_rebase_skipped: Option<String>,
     /// For a file in the region layout (FORMAT-v6-regions §R7.7), the
     /// writer's region figures; `None` for a file in the linear layout.
+    /// On a region file `apparent_bytes`, `allocated_bytes`, `log_bytes`
+    /// and `block_size` are as documented above, `live_bytes` is
+    /// [`RegionSpaceStats::live_bytes`], and the fields of the linear
+    /// layout's record table (`wal_record_bytes`, `oldest_wal_record_ts`,
+    /// `awaiting_index_bytes`, `dead_bytes`, `punched_bytes`,
+    /// `punchable_bytes`, `last_commit_punchable_increase`) and the rebase
+    /// and preallocation counts are 0 or `None`.
     /// Unstable until the region layout is the only one: its fields can
     /// change in any release.
     pub regions: Option<RegionSpaceStats>,

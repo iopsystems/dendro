@@ -3051,7 +3051,8 @@ The code is `src/archive/v6/writer/regions.rs`; `LogWriter` in
 An `Index` that does not fit in an empty region is refused with
 `Error::Message` ("this build writes no Index parts"), as is a commit that
 does not fit; `Error::RecordTooLarge`, which §R6.2 names, does not exist
-yet. The reader still refuses a `Parts` section.
+yet. The reader still refuses a `Parts` section. What the writer does on
+every attempt after the first refusal is in "Fixes after review" below.
 
 ### Not built in this step
 
@@ -3124,12 +3125,16 @@ also run alone in all nine configurations: it passes in each. Of the
 random runs, 3,157 of 10,000 per mode had a power loss, and in a sample
 of seeds 0..99 (random, in-order, adversarial) every run changed region,
 47 killed a writer and opened the file it left (the dead-writer check),
-and 97 freed a region. Every run starts with a create, so the
-create-durability case (a kill or power loss during create, then a
-writer open) is in each.
+and 97 freed a region. (Corrected after review: an earlier version said
+every run covers the create-durability case because every run starts
+with a create. That is false: the case needs a kill or power loss before
+the first writer operation, and the review counted 6 such runs in seeds
+0..99. I did not recount them.)
 
 Positive controls, the same binary with a mutation set: `PrevEndPastMarker`
-fails 12 of 1,000 seeds (random, in-order, adversarial, 0..1000), with
+fails 10 of 1,000 seeds (184, 282, 293, 383, 417, 507, 617, 649, 673,
+823; random, in-order, adversarial, 0..1000; an earlier version said 12,
+counting two harness lines for some seeds), with
 `verify` reporting that a region's log does not end at its successor's
 `prev_end`. `StayAfterFailure` fails 0 of 200 in-order and 0 of 1,000
 out-of-order seeds: the simulation does not catch a writer that goes on
@@ -3215,8 +3220,9 @@ done; done
 
 ### Specification
 
-No rule in `FORMAT-v6-regions.md` was changed. Points found ambiguous or
-incomplete while building the writer:
+Two sentences were added to §R6.4 after review (see "Fixes after
+review"); no other rule in `FORMAT-v6-regions.md` was changed. Points
+found ambiguous or incomplete while building the writer:
 
 - §R5 step 5 checks the references of the final catalog, but step 4
   decodes every `Index` in the base's log, and a reader that resolves
@@ -3224,14 +3230,17 @@ incomplete while building the writer:
   after that `Index`. §R7.2 says the writer frees a region only after the
   commits that removed its items are durable, which does not stop an
   earlier `Index` in the same base log from naming it. This writer keeps
-  such regions until the base changes. Either the spec should say that a
-  region named by any `Index` in the base's log is not freed, or that an
-  open checks only the final catalog (a reader change). No model
+  such regions until the base changes. §R6.4 now says so: a writer open
+  frees no region an `Index` in the base's log names. No model
   configuration covers this: `Regions.tla` does not model the catalog
   inside an `Index`.
-- §R6.1 says create follows §9 and renames; it does not say that a writer
+- §R6.1 says create follows §9 and renames; it did not say that a writer
   open of a file whose create may not have synced its directory must sync
-  it. This writer does, always.
+  it. This writer does, always, and §R6.4 now says so. No model
+  configuration covers it: `Regions.tla` has no directory. Whether the
+  open should sync the directory of the symlink-resolved path, rather than
+  of the path given, is not decided; the writer syncs the directory of the
+  path given.
 - §R6.2 names `Error::RecordTooLarge`; the crate has no such variant, and
   this writer returns `Error::Message`.
 - After `Closed`, the writer continues in the same region and takes
