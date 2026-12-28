@@ -12,11 +12,11 @@
 //! a caller that matches must keep a `_` arm.
 
 use std::fmt;
+use std::path::PathBuf;
 
 /// The start of an [`Error::UnsupportedFeature`] `feature` about a file's
 /// layout: what follows it is the whole explanation, remedy included.
 pub(crate) const LAYOUT: &str = "layout: ";
-use std::path::PathBuf;
 
 /// This crate's result type.
 pub type Result<T> = std::result::Result<T, Error>;

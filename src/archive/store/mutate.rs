@@ -170,7 +170,8 @@ impl ArchiveMut {
     /// [`Layout`]. A file of the other layout is refused with
     /// [`Error::UnsupportedFeature`]. A v4 or v5 file is converted only for
     /// [`Layout::Linear`]; [`Layout::Regions`] refuses it with
-    /// [`Error::UnsupportedFeature`], writing nothing.
+    /// [`Error::UnsupportedFeature`], writing nothing (without `read-v5`,
+    /// with [`Error::ReadV5Disabled`]).
     pub fn open_with_layout(path: &Path, layout: Layout) -> Result<Self> {
         Self::open_with_as(path, Faults::none(), layout)
     }

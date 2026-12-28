@@ -523,8 +523,9 @@ fn big_meta(n: &str, bytes: usize) -> SourceMeta {
 }
 
 /// §R6.2: a commit that fits an empty region less the last `Index`, but
-/// not the region a change opens with a larger `Index`, is refused with
-/// nothing written, and a retry does not change region again.
+/// not the region a change opens with a larger `Index`, is refused after
+/// that change and is not written, and a retry does not change region
+/// again.
 #[test]
 fn a_commit_that_does_not_fit_after_the_change_index_is_refused() {
     let (_d, path) = tmp("a.dendro");

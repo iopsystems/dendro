@@ -13,9 +13,9 @@
 //! `Index` stays whole. A region change whose `Index` does not fit an
 //! empty region is refused before its header is written, on every
 //! attempt: commits that fit the head region are still written, and once
-//! one does not, every commit and the close's `Index` are refused until
-//! the catalog is smaller. The file stays readable, ending where the last
-//! record that fit ends.
+//! one does not, every commit and the close's `Index` are refused, in this
+//! handle and after a writer open. The file stays readable, ending where
+//! the last record that fit ends.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -1146,8 +1146,7 @@ impl LogWriter {
     /// §R6.3 steps 2 and 3 at position `p`. The `Index` is encoded first:
     /// one that does not fit an empty region is refused before the header
     /// is written, so the refusal takes no position and changes nothing,
-    /// and every later attempt is refused the same way until the catalog
-    /// is smaller.
+    /// and every later attempt is refused the same way.
     fn change_at(&mut self, p: u32, prev: Prev) -> Result<()> {
         let region_bytes = self.rg().region_bytes;
         let start = self.rg().start(p);
