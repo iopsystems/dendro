@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::archive::v6::region::{self, Role, Slot, Vector, HEADER_BLOCK};
 use crate::archive::v6::writer::Mutation;
+use crate::archive::v6::fault::{Fault, Faults};
 use crate::archive::{Depth, Layout, SegmentMeta, SourceMeta, WalRow};
 
 const S: u64 = 4 << 20;
@@ -151,4 +152,260 @@ fn segments_and_eviction_keep_the_live_counters_equal_to_a_rebuild() {
     drop(db);
     let db = ArchiveMut::open_with_layout(&path, layout()).unwrap();
     with_writer(&db, |w| assert_eq!(*w.region_live(), w.region_live_rebuilt()));
+}
+
+/// A writer on a new region file whose calls pass through the returned
+/// faults, with one source and `n` rows of 1 KiB.
+fn faulty(path: &Path, n: i64) -> (ArchiveMut, Faults, i64) {
+    let faults = Faults::none();
+    let mut db = ArchiveMut::create_with_layout_faults(path, layout(), faults.clone()).unwrap();
+    let id = db.insert_source(&meta("a")).unwrap();
+    for ts in 1..=n {
+        db.insert_wal_rows(id, &[row(ts, 1024)]).unwrap();
+    }
+    (db, faults, id)
+}
+
+/// Fail the `k`th counted call from now (1 is the next).
+fn fail_in(faults: &Faults, k: u64) {
+    faults.set(Some(Fault::Fail {
+        at: faults.count() + k,
+    }));
+}
+
+fn header_at(path: &Path, p: u32) -> Option<region::RegionHeader> {
+    vector(path).slots.get(p as usize).and_then(Slot::header).copied()
+}
+
+/// "A kill": the file as the page cache holds it, copied to `to` while
+/// the writer still runs.
+fn killed_copy(path: &Path, to: &Path) {
+    std::fs::copy(path, to).unwrap();
+}
+
+/// §R6.4 and the §R12 rows "a sync fails, the writer changes region" and
+/// "a sync fails, then a power loss before the next header is synced": the
+/// writer leaves the region after a failed commit sync, writes nothing
+/// more in it, and the next head names the last acknowledged commit's end
+/// with `prev_abandoned`.
+#[test]
+fn a_failed_commit_sync_leaves_the_region() {
+    let (_d, path) = tmp("a.dendro");
+    let (mut db, faults, id) = faulty(&path, 5);
+    let (p0, seq0) = with_writer(&db, |w| w.head_region());
+    let failed_at = with_writer(&db, |w| w.end_file_for_test());
+    // The commit's write, then its sync.
+    fail_in(&faults, 2);
+    assert!(db.insert_wal_rows(id, &[row(6, 1024)]).is_err());
+    let before = std::fs::read(&path).unwrap();
+    // A power loss now: the failed commit is not acknowledged, and the log
+    // that a reader takes ends where the bytes stop checking.
+    db.insert_wal_rows(id, &[row(7, 1024)]).unwrap();
+    let (p1, seq1) = with_writer(&db, |w| w.head_region());
+    assert!(seq1 > seq0 && p1 != p0, "the writer left region {p0}");
+    let h = header_at(&path, p1).unwrap();
+    let prev = h.prev.unwrap();
+    assert_eq!(prev.seq, seq0);
+    assert!(prev.abandoned);
+    assert!(prev.end <= failed_at, "prev_end {} is before the failed commit at {failed_at}", prev.end);
+    // Nothing was written again in the left region: the failed commit's
+    // bytes are as it wrote them.
+    let after = std::fs::read(&path).unwrap();
+    let at = failed_at as usize;
+    assert_eq!(after[at..at + 1024], before[at..at + 1024]);
+    drop(db);
+    check(&path, id, &[1, 2, 3, 4, 5, 7]);
+}
+
+/// §R6.3: a failed header write's retry goes to another position, holds
+/// the first, and frees it with a tombstone once the change completes.
+#[test]
+fn a_failed_header_write_retries_at_another_position_and_frees_the_first() {
+    for k in [1u64, 2] {
+        let (_d, path) = tmp("a.dendro");
+        let (mut db, faults, id) = faulty(&path, 3);
+        with_writer(&db, |w| w.force_region_change());
+        // The header's write (1) or its sync (2).
+        fail_in(&faults, k);
+        assert!(db.insert_wal_rows(id, &[row(4, 1024)]).is_err());
+        let held = with_writer(&db, |w| w.held_positions());
+        assert_eq!(held.len(), 1, "k {k}");
+        let first = held[0];
+        if k == 2 {
+            // The header whose sync failed may be on disk: it stays until
+            // the change completes.
+            assert!(header_at(&path, first).is_some_and(|h| h.role == Role::Head));
+        }
+        db.insert_wal_rows(id, &[row(5, 1024)]).unwrap();
+        let (p, seq) = with_writer(&db, |w| w.head_region());
+        assert_ne!(p, first, "k {k}: the retry wrote over the held position");
+        assert!(with_writer(&db, |w| w.held_positions()).is_empty());
+        let t = header_at(&path, first).expect("a tombstone");
+        assert_eq!(t.role, Role::Tombstone);
+        assert!(t.seq > seq, "the tombstone's seq is above the completed head's");
+        drop(db);
+        check(&path, id, &[1, 2, 3, 5]);
+    }
+}
+
+/// §R6.3: after the header's sync returned, a failed `Index` is retried
+/// at the same position from memory, with no new header.
+#[test]
+fn a_failed_change_index_is_written_again_at_the_same_position() {
+    for k in [3u64, 4] {
+        let (_d, path) = tmp("a.dendro");
+        let (mut db, faults, id) = faulty(&path, 3);
+        with_writer(&db, |w| w.force_region_change());
+        // Header write, header sync, then the Index's write (3) or sync (4).
+        fail_in(&faults, k);
+        assert!(db.insert_wal_rows(id, &[row(4, 1024)]).is_err());
+        let v = vector(&path);
+        let attempt = v.newest_head().copied().unwrap();
+        assert!(with_writer(&db, |w| w.held_positions()).is_empty());
+        db.insert_wal_rows(id, &[row(5, 1024)]).unwrap();
+        let (p, seq) = with_writer(&db, |w| w.head_region());
+        assert_eq!((p, seq), (attempt.position, attempt.seq), "k {k}");
+        assert_eq!(header_at(&path, p).unwrap().nonce, attempt.nonce);
+        drop(db);
+        check(&path, id, &[1, 2, 3, 5]);
+    }
+}
+
+/// §R6.3, "The cap": each held position counts, and the writer stops
+/// once more than max(2, a quarter of the regions in use) are counted.
+#[test]
+fn repeated_header_failures_stop_the_writer_at_the_cap() {
+    let (_d, path) = tmp("a.dendro");
+    let (mut db, faults, id) = faulty(&path, 3);
+    with_writer(&db, |w| w.force_region_change());
+    for ts in 4..=6 {
+        fail_in(&faults, 1);
+        assert!(db.insert_wal_rows(id, &[row(ts, 1024)]).is_err());
+    }
+    faults.set(None);
+    let e = db.insert_wal_rows(id, &[row(7, 1024)]).unwrap_err();
+    assert!(e.to_string().contains("the cap"), "{e}");
+    assert_eq!(with_writer(&db, |w| w.held_positions()).len(), 3);
+    drop(db);
+    // The next writer open completes nothing (no change is in progress:
+    // no header synced) and frees nothing it does not hold.
+    check(&path, id, &[1, 2, 3]);
+    let mut db = ArchiveMut::open_with_layout(&path, layout()).unwrap();
+    db.insert_wal_rows(id, &[row(8, 1024)]).unwrap();
+    drop(db);
+    check(&path, id, &[1, 2, 3, 8]);
+}
+
+/// §R6.4 step 3 and the §R12 row "a region change after a commit, its
+/// marker written or not": a writer open after an unclean end changes
+/// region with `prev_end` at the end of the last commit, the marker after
+/// it outside the log, and `prev_abandoned` set.
+#[test]
+fn a_writer_open_after_a_kill_changes_region_from_the_last_commit() {
+    let (_d, path) = tmp("a.dendro");
+    let (db, _faults, id) = faulty(&path, 4);
+    let (p0, seq0) = with_writer(&db, |w| w.head_region());
+    let commit_end = with_writer(&db, |w| w.synced_end_for_test());
+    let log_end = with_writer(&db, |w| w.end_file_for_test());
+    assert_eq!(log_end, commit_end + log::MARKER_LEN, "a marker follows the commit");
+    let copy = path.with_extension("killed");
+    killed_copy(&path, &copy);
+    drop(db);
+    let mut w = ArchiveMut::open_with_layout(&copy, layout()).unwrap();
+    let (p1, seq1) = with_writer(&w, |w| w.head_region());
+    assert!(seq1 > seq0 && p1 != p0);
+    let prev = header_at(&copy, p1).unwrap().prev.unwrap();
+    assert_eq!((prev.seq, prev.end, prev.abandoned), (seq0, commit_end, true));
+    w.insert_wal_rows(id, &[row(5, 1024)]).unwrap();
+    drop(w);
+    check(&copy, id, &[1, 2, 3, 4, 5]);
+}
+
+/// §R6.4 step 1 and the §R12 row "region change: header synced, `Index`
+/// not": a writer open completes the change at another position, holds
+/// the in-progress position, and frees it once the change completes.
+#[test]
+fn a_writer_open_completes_a_change_in_progress_elsewhere() {
+    let (_d, path) = tmp("a.dendro");
+    let (mut db, faults, id) = faulty(&path, 3);
+    with_writer(&db, |w| w.force_region_change());
+    // The `Index`'s write fails: its header is synced, nothing follows.
+    fail_in(&faults, 3);
+    assert!(db.insert_wal_rows(id, &[row(4, 1024)]).is_err());
+    let in_progress = vector(&path).newest_head().copied().unwrap();
+    let copy = path.with_extension("killed");
+    killed_copy(&path, &copy);
+    drop(db);
+    // A reader takes the base to `prev_end`.
+    check(&copy, id, &[1, 2, 3]);
+    let mut w = ArchiveMut::open_with_layout(&copy, layout()).unwrap();
+    let (p, seq) = with_writer(&w, |w| w.head_region());
+    assert_ne!(p, in_progress.position, "completed over the in-progress header");
+    assert!(seq > in_progress.seq);
+    assert_eq!(
+        header_at(&copy, p).unwrap().prev.unwrap(),
+        in_progress.prev.unwrap(),
+        "the in-progress header's prev_*"
+    );
+    let t = header_at(&copy, in_progress.position).unwrap();
+    assert_eq!(t.role, Role::Tombstone, "the in-progress position is freed");
+    w.insert_wal_rows(id, &[row(5, 1024)]).unwrap();
+    drop(w);
+    check(&copy, id, &[1, 2, 3, 5]);
+}
+
+/// The §R12 row "region change: the `Index` fails its sync, after the
+/// header's sync returned": when its bytes persist and check, the change
+/// completed, and a writer open takes the new region as the base.
+#[test]
+fn a_change_index_whose_sync_failed_and_whose_bytes_persist_is_the_base() {
+    let (_d, path) = tmp("a.dendro");
+    let (mut db, faults, id) = faulty(&path, 3);
+    with_writer(&db, |w| w.force_region_change());
+    fail_in(&faults, 4);
+    assert!(db.insert_wal_rows(id, &[row(4, 1024)]).is_err());
+    let attempt = vector(&path).newest_head().copied().unwrap();
+    let copy = path.with_extension("killed");
+    killed_copy(&path, &copy);
+    drop(db);
+    check(&copy, id, &[1, 2, 3]);
+    let w = ArchiveMut::open_with_layout(&copy, layout()).unwrap();
+    let (p, seq) = with_writer(&w, |w| w.head_region());
+    // The unclean end makes a change of its own, from the attempt's region.
+    assert!(seq > attempt.seq);
+    assert_eq!(header_at(&copy, p).unwrap().prev.unwrap().seq, attempt.seq);
+    drop(w);
+    check(&copy, id, &[1, 2, 3]);
+}
+
+/// §R7.5: the zeros ahead of the log are written inside the head region,
+/// [`ZEROS_AHEAD`] at a time, and never past it.
+#[test]
+fn zeros_ahead_stay_inside_the_head_region() {
+    let (_d, path) = tmp("a.dendro");
+    let mut db = ArchiveMut::create_with_layout(
+        &path,
+        Layout::Regions {
+            region_bytes: 32 << 20,
+        },
+    )
+    .unwrap();
+    // A new file holds region 0 whole, and a reader opens it.
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        region::FIRST_REGION + (32 << 20)
+    );
+    assert!(Archive::open(&path).unwrap().read_sources().unwrap().is_empty());
+    let id = db.insert_source(&meta("a")).unwrap();
+    let start = region::FIRST_REGION + HEADER_BLOCK;
+    let z0 = with_writer(&db, |w| w.zeros_to());
+    assert!(z0 <= start + (8 << 20) + 4096);
+    for ts in 1..=100 {
+        db.insert_wal_rows(id, &[row(ts, 64 << 10)]).unwrap();
+        let (z, end) = with_writer(&db, |w| (w.zeros_to(), w.end_file_for_test()));
+        assert!(z >= end, "zeros reach the log's end");
+        assert!(z <= region::FIRST_REGION + (32 << 20), "inside the region");
+    }
+    let len = std::fs::metadata(&path).unwrap().len();
+    assert_eq!(len, region::FIRST_REGION + (32 << 20), "no growth past the region");
 }

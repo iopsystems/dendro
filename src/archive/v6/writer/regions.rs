@@ -267,12 +267,37 @@ pub(crate) enum Mutation {
     /// A failed `Index` retries from the header (a new header at another
     /// position) instead of writing the same `Index` again.
     IndexRetryWritesHeader,
-    /// Free held positions before the change completes.
-    FreeHeldEarly,
+    /// No cap: the writer never stops after repeated failures.
+    NoCap,
     /// A writer open completes a change in progress at its own position.
     OpenSamePosition,
     /// `prev_end` past the owed marker.
     PrevEndPastMarker,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Mutation {
+    /// The mutation `DENDRO_REGION_MUTATION` names (its variant's name), so
+    /// a whole test run or simulation sweep can run under one.
+    fn from_env() -> Mutation {
+        let all = [
+            Mutation::RetrySamePosition,
+            Mutation::RetryTakesChecking,
+            Mutation::FirstHeaderGrows,
+            Mutation::IgnoreUnpunched,
+            Mutation::StayAfterFailure,
+            Mutation::IndexRetryWritesHeader,
+            Mutation::NoCap,
+            Mutation::OpenSamePosition,
+            Mutation::PrevEndPastMarker,
+        ];
+        let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
+            return Mutation::None;
+        };
+        all.into_iter()
+            .find(|m| format!("{m:?}") == name)
+            .unwrap_or_else(|| panic!("no region mutation {name}"))
+    }
 }
 
 /// Where a change takes its position (§R6.3, the three rules).
@@ -360,7 +385,7 @@ impl Regions {
             }
         }
         let limit = (self.in_use.len() / 4).max(2);
-        self.counted.len() > limit
+        self.counted.len() > limit && !self.mutated(Mutation::NoCap)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -384,7 +409,7 @@ enum Mutation {
     IgnoreUnpunched,
     StayAfterFailure,
     IndexRetryWritesHeader,
-    FreeHeldEarly,
+    NoCap,
     OpenSamePosition,
     PrevEndPastMarker,
 }
@@ -450,6 +475,48 @@ impl LogWriter {
     pub(crate) fn head_region(&self) -> (u32, u64) {
         let r = self.rg();
         (r.head, r.head_in_use().seq)
+    }
+
+    /// Owe a region change before the next record, as when the next record
+    /// does not fit.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn force_region_change(&mut self) {
+        let r = self.rg_mut();
+        if r.pending.is_none() {
+            r.pending = Some(Pending::Leave { abandoned: false });
+        }
+    }
+
+    /// Act as after a write that failed with `ENOSPC` (§R7.6).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_enospc(&mut self) {
+        self.rg_mut().enospc = true;
+    }
+
+    /// The free positions this handle knows of, and whether each was
+    /// punched.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn free_positions_known(&self) -> Vec<(u32, bool)> {
+        self.rg().free.iter().map(|(&p, &b)| (p, b)).collect()
+    }
+
+    /// The file offset where the log ends.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn end_file_for_test(&self) -> u64 {
+        self.end_file()
+    }
+
+    /// The file offset where the last commit or `Index` whose sync
+    /// returned ends.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn synced_end_for_test(&self) -> u64 {
+        self.rg().synced_end
+    }
+
+    /// The file offset up to which zeros are written ahead of the log.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn zeros_to(&self) -> u64 {
+        self.rg().zeros_to
     }
 
     /// Whether a region change is owed before the next record.
@@ -585,7 +652,7 @@ impl LogWriter {
             regions_abandoned: 0,
             punch_failed: 0,
             #[cfg(any(test, feature = "test-support"))]
-            mutation: Mutation::None,
+            mutation: Mutation::from_env(),
         };
         rg.rebuild_space();
         let index = rg.encode_index(&catalog, 1, FIRST_REGION + HEADER_BLOCK);
@@ -1435,7 +1502,7 @@ impl LogWriter {
             regions_abandoned: 0,
             punch_failed: 0,
             #[cfg(any(test, feature = "test-support"))]
-            mutation: Mutation::None,
+            mutation: Mutation::from_env(),
         };
         rg.index_file = rg.start(base.position) + within(w.newest_index);
         rg.zeros_to = rg.start(base.position) + within(w.end);

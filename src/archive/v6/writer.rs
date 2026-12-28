@@ -506,6 +506,11 @@ impl LogWriter {
             sys::write_at(&file, &faults, &image, 0)
                 .map_err(io(tmp, "write"))
                 .map_err(early)?;
+            // The length holds region 0 whole, so a reader's header vector
+            // holds it (FORMAT-v6-regions §R2: whole regions plus 4,096).
+            sys::grow_to(&file, &faults, super::region::FIRST_REGION + region_bytes)
+                .map_err(io(tmp, "extend"))
+                .map_err(early)?;
             sys::sync(&file, &faults, Durability::Full)
                 .map_err(io(tmp, "sync"))
                 .map_err(early)?;

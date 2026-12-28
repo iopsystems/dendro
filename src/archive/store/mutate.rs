@@ -142,6 +142,32 @@ impl ArchiveMut {
         )?))
     }
 
+    /// [`create_with_layout`](Self::create_with_layout) with the writer's
+    /// filesystem calls passing through `faults`.
+    #[cfg(test)]
+    pub(crate) fn create_with_layout_faults(
+        path: &Path,
+        layout: Layout,
+        faults: Faults,
+    ) -> Result<Self> {
+        Ok(Self::wrap(LogWriter::create_as(
+            path,
+            faults,
+            layout_choice(layout),
+        )?))
+    }
+
+    /// [`open_with_layout`](Self::open_with_layout) with the writer's
+    /// filesystem calls passing through `faults`.
+    #[cfg(test)]
+    pub(crate) fn open_with_layout_faults(
+        path: &Path,
+        layout: Layout,
+        faults: Faults,
+    ) -> Result<Self> {
+        Self::open_with_as(path, faults, layout)
+    }
+
     /// [`open`](Self::open) for a writer of `layout`. **Unstable**: see
     /// [`Layout`]. A file of the other layout is refused with
     /// [`Error::UnsupportedFeature`]; a v4 or v5 file is converted only for
