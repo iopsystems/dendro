@@ -3333,6 +3333,31 @@ twice, once among the seed lines and once under "failures:"; counting
 `FAILED` lines therefore doubles the failures, which is how the
 `PrevEndPastMarker` count above was first given as 12.
 
+The sweep again, on the final code: the test binary built once and
+copied (`SIM_BIN`), `SIM_LAYOUT=regions`, `strict` on, 4 MiB regions,
+three shards per configuration on a shared, loaded machine.
+
+| Run | Seeds | Failed |
+| --- | --- | --- |
+| random, in-order, adversarial | 0..10000 | 0 |
+| random, in-order, ext4 | 0..10000 | 0 |
+| random, in-order, xfs | 0..10000 | 0 |
+| punch, in-order, adversarial | 0..5000 | 0 |
+| punch, in-order, ext4 | 0..5000 | 0 |
+| punch, in-order, xfs | 0..5000 | 0 |
+| random, out of order, adversarial | 0..3000 | 0 |
+| random, out of order, ext4 | 0..3000 | 0 |
+| random, out of order, xfs | 0..3000 | 0 |
+
+54,000 seeds, each with one seed line naming `layout=regions`, no
+failure of any oracle check, and `shrinks: 0` in every line. Seed 4557,
+run alone in all nine configurations, passes in each. The positive
+control, `PrevEndPastMarker` on random, in-order, adversarial seeds
+0..1000, fails 9 seeds (188, 293, 310, 383, 417, 507, 512, 544, 649), each
+with `verify` reporting that a region's log does not end at its
+successor's `prev_end` (invariant 5); the set differs from the earlier
+run's because the writer's calls changed.
+
 Specification changes, both in §R6.4 and both writer rules this step's
 code already followed: a writer open syncs the file's directory before it
 reports any commit durable; and the regions a writer open frees exclude
