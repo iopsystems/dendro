@@ -3529,12 +3529,13 @@ mod tests {
         assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
     }
 
-    /// A writer's open of a rebased file syncs the directory (FORMAT-v6.md
-    /// §10.6), in case the rebasing writer's own directory sync failed
-    /// before it was killed. The open of a file never rebased does not.
+    /// A writer's open syncs the directory (FORMAT-v6.md §8.1), of a file
+    /// never rebased, in case its create's directory sync failed or never
+    /// ran (§9), and of a rebased file, in case the rebasing writer's did
+    /// (§10.6).
     #[cfg(unix)]
     #[test]
-    fn a_writer_open_of_a_rebased_file_syncs_the_directory() {
+    fn a_writer_open_syncs_the_directory_of_a_created_and_of_a_rebased_file() {
         use super::super::v6::fault::{FaultPoint, Faults};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("d.dendro");
@@ -3546,7 +3547,7 @@ mod tests {
             drop(ArchiveMut::open_with(path, faults.clone()).unwrap());
             faults.calls()
         };
-        assert!(!opened(&path).contains(&FaultPoint::SyncDir));
+        assert!(opened(&path).contains(&FaultPoint::SyncDir));
         let mut db = ArchiveMut::open(&path).unwrap();
         db.insert_wal_rows(
             id,

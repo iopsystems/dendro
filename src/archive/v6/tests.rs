@@ -352,9 +352,13 @@ fn a_failed_append_is_not_in_the_log_and_the_next_one_is() {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
     LogWriter::create(&path, Faults::none()).unwrap();
-    // Open: two counted calls, its rewrite of the last record and its
-    // sync. The first commit's write, then its sync.
-    for fault in [Fault::Fail { at: 3 }, Fault::Fail { at: 4 }] {
+    // Open: its rewrite of the last record, its sync and, on unix, its
+    // directory sync (§8.1). Then the first commit's write and its sync.
+    let open_calls = if cfg!(unix) { 3 } else { 2 };
+    for fault in [
+        Fault::Fail { at: open_calls + 1 },
+        Fault::Fail { at: open_calls + 2 },
+    ] {
         let mut w = LogWriter::open(&path, Faults::new(fault)).unwrap();
         let before = w.catalog().clone();
         let next = before.next_source_id;
@@ -867,11 +871,19 @@ fn a_commit_whose_sync_failed_is_not_in_the_file_after_the_handle_drops() {
     let dir = tempfile::tempdir().unwrap();
     let path = archive_path(&dir);
     LogWriter::create(&path, Faults::none()).unwrap();
-    // The open's rewrite of the last record and its sync, then the
-    // commit's write and its sync.
-    let mut w = LogWriter::open(&path, Faults::new(Fault::Fail { at: 4 })).unwrap();
+    // The open's rewrite of the last record, its sync and, on unix, its
+    // directory sync (§8.1), then the commit's write and its sync.
+    let open_calls = if cfg!(unix) { 3 } else { 2 };
+    let faults = Faults::new(Fault::Fail { at: open_calls + 2 });
+    let mut w = LogWriter::open(&path, faults.clone()).unwrap();
     let err = w.commit(&[add_source(1)]).unwrap_err();
     assert!(err.to_string().contains("injected"), "{err}");
+    assert_eq!(
+        faults.calls()[open_calls as usize + 1],
+        FaultPoint::Sync,
+        "the fault is the commit's sync: {:?}",
+        faults.calls()
+    );
     drop(w);
     assert!(log::open_path(&path).unwrap().catalog.sources.is_empty());
     let mut w = LogWriter::open(&path, Faults::none()).unwrap();
