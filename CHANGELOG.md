@@ -54,11 +54,27 @@ prerelease, but does not publish to crates.io.
   returns `Error::Evicted`, never another item's bytes. A region header
   of a later layout (a `role` above 2) and an `Index` that names parts
   (the `Parts` section) are refused with `Error::UnsupportedFeature`: this
-  release does not read them yet. No writer of this release writes the
-  layout: every writer still writes the layout of the earlier 0.9.0
-  prereleases, and `ArchiveMut::open` and `Writer::open` refuse a region
-  file with `Error::UnsupportedFeature`. Files of the earlier layout read
-  as before.
+  release does not read them yet. By default every writer still writes
+  the layout of the earlier 0.9.0 prereleases, and `ArchiveMut::open` and
+  `Writer::open` refuse a region file with `Error::UnsupportedFeature`.
+  Files of the earlier layout read as before.
+- `ArchiveMut::create_with_layout` and `ArchiveMut::open_with_layout`
+  with `archive::Layout::Regions { region_bytes }` (or `Layout::regions()`,
+  8 MiB regions) write the region layout: create, filling a region with
+  the zeros ahead inside it, region changes with retries at another
+  position after a failed header, leaving a region after a failed write or
+  sync, the writer open after a clean or unclean end, and close. Unstable
+  until the region layout becomes the only one; the default,
+  `Layout::Linear`, is unchanged. A linear writer refuses a region file
+  and a region writer a linear file, with `Error::UnsupportedFeature`.
+  This writer writes each `Index` whole (no parts), does not clean, and
+  frees a region only at a writer open or after a failed header; the
+  background `Writer` has no layout option yet.
+- `SpaceStats::regions` (`RegionSpaceStats`): for a region file, the
+  region size, regions in the file and in use, live and in-use bytes,
+  regions left after a failure, failed punches, and held positions.
+  `SpaceStats::live_bytes` on a region file is the writer's live count.
+  Unstable, like the layout.
 - Behind `test-support`: `archive::RegionFixture`, a writer of region files
   in memory for tests of the readers. It is not part of the API and can
   change in any release.
