@@ -1,0 +1,1609 @@
+//! The writer of region files (FORMAT-v6-regions §R6, §R7.1 to §R7.3,
+//! §R7.5, §R7.7): create, filling a head region with zeros kept ahead of
+//! its log, region change with its retries and held positions, leaving a
+//! region after a failed write or sync, writer open, close, and the live
+//! bytes of each region in use.
+//!
+//! A [`LogWriter`] whose `regions` is set writes a region file. Its
+//! `end`, `newest_index` and the catalog's offsets are log addresses
+//! (`region::addr`); this module turns them into file offsets.
+//!
+//! Not here (later steps): cleaning, freeing a region whose live count
+//! falls to 0 while the writer runs, `Index` parts, copies and
+//! conversion. Without parts an `Index` stays whole; one that does not fit
+//! an empty region fails its region change.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::{check_meta, io, monotonic_now, random_bytes, LogWriter, Media, DURABLE_INTERVAL};
+use crate::archive::v6::catalog::{Applied, Catalog};
+use crate::archive::v6::codec::FileId;
+use crate::archive::v6::fault::Faults;
+use crate::archive::v6::index::{decode_index_in, encode_index_in};
+use crate::archive::v6::io::ReadAt;
+use crate::archive::v6::log::{self, Opened, MARKER_LEN};
+use crate::archive::v6::ops::{decode_commit, encode_commit, Op};
+use crate::archive::v6::record::{
+    encode, encode_closed, encode_seeded, read_framed, Framed, HeaderMeta, Kind, Layout,
+};
+use crate::archive::v6::region::{
+    self, addr, region_start, seed_crc, seq_of, within, Mapped, Prev, RegionEntry,
+    RegionHeader, RegionsSection, Role, Slot, Space, FIRST_REGION, HEADER_BLOCK,
+};
+use crate::archive::v6::space;
+use crate::archive::v6::sys::{self, Durability, Handle, SpaceCall};
+use crate::error::{Error, Result};
+
+/// The zeros a head region keeps ahead of its log (§R7.5): a commit that
+/// ends within this of the zeros written so far writes this many more, or
+/// the rest of the region.
+pub(crate) const ZEROS_AHEAD: u64 = 8 << 20;
+
+/// The window over which §R6.3's cap counts regions left after failures
+/// and positions held ("within one hour of commits").
+const CAP_WINDOW: Duration = Duration::from_secs(3600);
+
+/// A region in use, as the writer tracks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InUse {
+    seq: u64,
+    nonce: u64,
+    role: Role,
+}
+
+/// A region change the writer owes before its next record (§R6.3, §R6.4).
+#[derive(Debug, Clone)]
+enum Pending {
+    /// Leave the head region: after a failed write or sync in it
+    /// (`abandoned`), or after an unclean end found at open. Nothing of the
+    /// change is written yet; its `prev_*` come from the last record whose
+    /// sync returned.
+    Leave { abandoned: bool },
+    /// A header attempt's write or sync failed, or a writer open found a
+    /// change in progress: the change goes from §R6.3 step 2 at another
+    /// position, with these `prev_*`.
+    Header { prev: Prev },
+    /// The header's sync returned and the `Index`'s write or sync failed:
+    /// the change goes from step 3, writing these bytes again at the same
+    /// place and writing no header.
+    Index {
+        position: u32,
+        header: RegionHeader,
+        record: Vec<u8>,
+    },
+}
+
+/// One record the live counters hold (§R7.1).
+#[derive(Debug, Clone, Copy)]
+struct Rec {
+    len: u64,
+    pins: u32,
+    /// A document revision's record, kept forever, as §10.2 keeps it.
+    keep: bool,
+}
+
+/// The live-byte count of each region in use (§R7.1), kept by commit: a
+/// record that holds something live adds its bytes to its region, and an
+/// operation that removes its last live item subtracts them. Replaces the
+/// linear layout's record table (`space::Space`) on a region file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Live {
+    /// Records holding something live, by log address.
+    records: BTreeMap<u64, (u64, u32, bool)>,
+    /// Live bytes by region `seq`.
+    by_seq: BTreeMap<u64, u64>,
+    total: u64,
+}
+
+impl Live {
+    fn insert(&mut self, at: u64, len: u64, keep: bool) {
+        if self.records.insert(at, (len, 0, keep)).is_none() {
+            *self.by_seq.entry(seq_of(at)).or_default() += len;
+            self.total += len;
+        }
+    }
+
+    /// The record holding the address `a`.
+    fn holder(&self, a: u64) -> Option<u64> {
+        let (&o, &(len, _, _)) = self.records.range(..=a).next_back()?;
+        (a < o + len).then_some(o)
+    }
+
+    fn pin(&mut self, a: u64, d: i32) -> Option<u64> {
+        let at = self.holder(a)?;
+        let r = self.records.get_mut(&at).expect("the holder is held");
+        r.1 = r.1.saturating_add_signed(d);
+        Some(at)
+    }
+
+    fn settle(&mut self, at: u64) {
+        if let Some(&(len, pins, keep)) = self.records.get(&at) {
+            if pins == 0 && !keep {
+                self.records.remove(&at);
+                let s = seq_of(at);
+                let n = self.by_seq.get_mut(&s).expect("a region with a live record");
+                *n -= len;
+                if *n == 0 {
+                    self.by_seq.remove(&s);
+                }
+                self.total -= len;
+            }
+        }
+    }
+
+    /// Account for a commit at `at` of `len` bytes whose pin changes are
+    /// `changes`.
+    fn on_commit(&mut self, at: u64, len: u64, keep: bool, changes: &[(u64, i32)]) {
+        self.insert(at, len, keep);
+        // Additions first, so a pin moved within the record never drops it.
+        for &(a, d) in changes.iter().filter(|c| c.1 > 0) {
+            self.pin(a, d);
+        }
+        let mut touched = Vec::with_capacity(changes.len() + 1);
+        for &(a, d) in changes.iter().filter(|c| c.1 < 0) {
+            touched.extend(self.pin(a, d));
+        }
+        touched.push(at);
+        for t in touched {
+            self.settle(t);
+        }
+    }
+
+    /// The live bytes of the region with this `seq`.
+    pub(crate) fn of(&self, seq: u64) -> u64 {
+        self.by_seq.get(&seq).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// The counters of `catalog`, whose records' bounds are `frames` (by
+    /// log address, `(start, len)`), built from every pin it holds: what a
+    /// writer open starts from, and what a test compares the counters a
+    /// writer kept with.
+    pub(crate) fn of_catalog(catalog: &Catalog, frames: &BTreeMap<u64, u64>) -> Live {
+        let mut live = Live::default();
+        let holder = |a: u64| -> Option<(u64, u64)> {
+            let (&o, &len) = frames.range(..=a).next_back()?;
+            (a < o + len).then_some((o, len))
+        };
+        for (a, _) in space::all_pins(catalog) {
+            if let Some((o, len)) = holder(a) {
+                live.insert(o, len, false);
+                live.pin(o, 1);
+            }
+        }
+        for d in &catalog.documents {
+            if let Some((_, r)) = &d.content {
+                if let Some((o, len)) = holder(r.offset) {
+                    live.insert(o, len, true);
+                    if let Some(x) = live.records.get_mut(&o) {
+                        x.2 = true;
+                    }
+                }
+            }
+        }
+        live
+    }
+}
+
+/// What a region file's writer keeps besides the linear writer's fields.
+#[derive(Debug)]
+pub(crate) struct Regions {
+    region_bytes: u64,
+    file_uuid: FileId,
+    /// Regions in use by position: the head, left head regions, and a
+    /// change in progress's new region once its header synced.
+    in_use: BTreeMap<u32, InUse>,
+    /// Where each left head region's log ends (file offset), by `seq`.
+    ends: BTreeMap<u64, u64>,
+    /// The head region's position: the base (§R6.3).
+    head: u32,
+    /// The file offset of the head region's newest `Index`.
+    index_file: u64,
+    /// The file offset up to which zeros have been written ahead of the
+    /// log in the head region (§R7.5).
+    zeros_to: u64,
+    /// The highest `seq` written in a header or tombstone, and of a head
+    /// header (§R2.2, §R8.3).
+    high_seq: u64,
+    high_head_seq: u64,
+    /// Positions a change's header attempts left (§R6.3, "Held
+    /// positions"): neither free nor in use until the change completes.
+    held: BTreeSet<u32>,
+    /// Free regions this handle knows of, and whether each was punched.
+    free: BTreeMap<u32, bool>,
+    /// The file offset where the last commit or `Index` of the head region
+    /// whose sync returned ends, and its number: a change's `prev_end`,
+    /// and one less than its `first_number` (§R6.3 step 2).
+    synced_end: u64,
+    synced_number: u64,
+    pending: Option<Pending>,
+    /// Regions to free once the pending change completes (§R6.4: a writer
+    /// open's frees wait for the change it completes).
+    deferred_frees: Vec<u32>,
+    space: Arc<Space>,
+    live: Live,
+    /// When each region left after a failure and each position held was
+    /// counted, for the cap (§R6.3).
+    counted: VecDeque<Option<Instant>>,
+    /// The writer stopped at the cap, with the last error (§R6.3).
+    stopped: Option<String>,
+    /// A write failed with `ENOSPC`: punch nothing more, and prefer
+    /// unpunched positions (§R7.6).
+    enospc: bool,
+    /// Punches waiting for the next full sync (§R7.3: every punch follows
+    /// the full sync of what was written before it).
+    punches: Vec<(u64, u64)>,
+    /// The bytes of a written `Index` record's encoding, last measured: a
+    /// commit larger than an empty region less this is refused (§R6.2).
+    last_index_len: u64,
+    regions_abandoned: u64,
+    punch_failed: u64,
+    #[cfg(any(test, feature = "test-support"))]
+    mutation: Mutation,
+}
+
+/// A rule broken on purpose, for tests that must fail when the rule is
+/// broken (§R6.3's position rules, §R6.4's leaving).
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Mutation {
+    #[default]
+    None,
+    /// A header retry writes at the position it failed at.
+    RetrySamePosition,
+    /// A header retry takes a free position whose header checks.
+    RetryTakesChecking,
+    /// A first header takes the growth position over a free region.
+    FirstHeaderGrows,
+    /// Under `ENOSPC`, prefer a punched position.
+    IgnoreUnpunched,
+    /// After a failed commit, go on writing in the same region.
+    StayAfterFailure,
+    /// A failed `Index` retries from the header (a new header at another
+    /// position) instead of writing the same `Index` again.
+    IndexRetryWritesHeader,
+    /// Free held positions before the change completes.
+    FreeHeldEarly,
+    /// A writer open completes a change in progress at its own position.
+    OpenSamePosition,
+    /// `prev_end` past the owed marker.
+    PrevEndPastMarker,
+}
+
+/// Where a change takes its position (§R6.3, the three rules).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    /// A first header: the lowest free region.
+    LowestFree,
+    /// A header retry or a writer open: the lowest free position, not
+    /// held, whose header block is a tombstone or does not check.
+    NotChecking,
+}
+
+fn corrupt(what: &str, detail: impl Into<String>) -> Error {
+    Error::Corrupt {
+        what: what.to_string(),
+        detail: detail.into(),
+    }
+}
+
+impl Regions {
+    fn start(&self, p: u32) -> u64 {
+        region_start(p, self.region_bytes)
+    }
+
+    fn head_in_use(&self) -> InUse {
+        self.in_use[&self.head]
+    }
+
+    fn seed(&self) -> u32 {
+        let h = self.head_in_use();
+        seed_crc(h.seq, h.nonce)
+    }
+
+    /// The log address of a file offset in the head region.
+    fn head_addr(&self, file: u64) -> u64 {
+        addr(self.head_in_use().seq, file - self.start(self.head))
+    }
+
+    fn head_end(&self) -> u64 {
+        self.start(self.head) + self.region_bytes
+    }
+
+    fn rebuild_space(&mut self) {
+        self.space = Arc::new(Space::from_regions(
+            self.region_bytes,
+            self.file_uuid,
+            self.in_use.iter().map(|(&p, r)| (r.seq, p, r.nonce)),
+        ));
+    }
+
+    fn regions_section(&self) -> RegionsSection {
+        let mut regions: Vec<RegionEntry> = self
+            .in_use
+            .iter()
+            .map(|(&position, r)| RegionEntry {
+                position,
+                seq: r.seq,
+                role: r.role,
+                end: if position == self.head {
+                    0
+                } else {
+                    self.ends.get(&r.seq).copied().unwrap_or(0)
+                },
+            })
+            .collect();
+        regions.sort_by_key(|e| e.seq);
+        RegionsSection {
+            regions,
+            high_seq: self.high_seq,
+        }
+    }
+
+    /// Count a region left after a failure or a position held toward the
+    /// cap (§R6.3, "The cap"); whether the writer must stop.
+    fn count_failure(&mut self) -> bool {
+        let now = monotonic_now();
+        self.counted.push_back(now);
+        if let Some(n) = now {
+            while self
+                .counted
+                .front()
+                .is_some_and(|t| t.is_some_and(|t| n.duration_since(t) > CAP_WINDOW))
+            {
+                self.counted.pop_front();
+            }
+        }
+        let limit = (self.in_use.len() / 4).max(2);
+        self.counted.len() > limit
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn mutated(&self, m: Mutation) -> bool {
+        self.mutation == m
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn mutated(&self, _m: Mutation) -> bool {
+        false
+    }
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum Mutation {
+    RetrySamePosition,
+    RetryTakesChecking,
+    FirstHeaderGrows,
+    IgnoreUnpunched,
+    StayAfterFailure,
+    IndexRetryWritesHeader,
+    FreeHeldEarly,
+    OpenSamePosition,
+    PrevEndPastMarker,
+}
+
+/// A fresh nonce (§R2.2): random, chosen at every header write.
+fn nonce() -> Result<u64> {
+    Ok(u64::from_le_bytes(random_bytes::<8>()?))
+}
+
+fn is_enospc(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::StorageFull
+}
+
+/// The space-accounting figures of a region file (§R7.7).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RegionStats {
+    pub(crate) region_bytes: u64,
+    pub(crate) regions_in_file: u64,
+    pub(crate) regions_in_use: u64,
+    pub(crate) live_bytes: u64,
+    pub(crate) in_use_bytes: u64,
+    pub(crate) regions_abandoned: u64,
+    pub(crate) punch_failed: u64,
+    pub(crate) held_positions: u64,
+}
+
+impl LogWriter {
+    fn rg(&self) -> &Regions {
+        self.regions.as_deref().expect("a region file's writer")
+    }
+
+    fn rg_mut(&mut self) -> &mut Regions {
+        self.regions.as_deref_mut().expect("a region file's writer")
+    }
+
+    fn file(&self) -> &Handle {
+        match &self.media {
+            Media::File(f) => f,
+            Media::Memory(_) => unreachable!("a region file is on a file"),
+        }
+    }
+
+    /// The regions of a region file's writer, through which its catalog's
+    /// log addresses are read.
+    pub(crate) fn region_space(&self) -> Option<&Arc<Space>> {
+        self.regions.as_deref().map(|r| &r.space)
+    }
+
+    /// Break a rule on purpose, for a test that must then fail.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_region_mutation(&mut self, m: Mutation) {
+        self.rg_mut().mutation = m;
+    }
+
+    /// The positions this handle holds (§R6.3).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn held_positions(&self) -> Vec<u32> {
+        self.rg().held.iter().copied().collect()
+    }
+
+    /// The head region's position and `seq`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn head_region(&self) -> (u32, u64) {
+        let r = self.rg();
+        (r.head, r.head_in_use().seq)
+    }
+
+    /// Whether a region change is owed before the next record.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn change_owed(&self) -> bool {
+        self.rg().pending.is_some()
+    }
+
+    /// The live counters this handle kept (§R7.1).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn region_live(&self) -> &Live {
+        &self.rg().live
+    }
+
+    /// The live counters rebuilt from the catalog and the records in the
+    /// file, to compare with [`region_live`](Self::region_live).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn region_live_rebuilt(&self) -> Live {
+        let frames = self.region_frames(&self.live_seqs());
+        Live::of_catalog(&self.catalog, &frames)
+    }
+
+    /// The §R7.7 figures of a region file's writer.
+    pub(crate) fn region_stats(&self) -> Option<RegionStats> {
+        let r = self.regions.as_deref()?;
+        let len = self.media.len_now().unwrap_or(0);
+        let in_use_bytes = r
+            .in_use
+            .iter()
+            .map(|(&p, u)| {
+                if p == r.head {
+                    self.end_file() - r.start(p)
+                } else {
+                    r.ends.get(&u.seq).map_or(HEADER_BLOCK, |e| e - r.start(p))
+                }
+            })
+            .sum();
+        Some(RegionStats {
+            region_bytes: r.region_bytes,
+            regions_in_file: u64::from(region::positions(len, r.region_bytes)),
+            regions_in_use: r.in_use.len() as u64,
+            live_bytes: r.live.total(),
+            in_use_bytes,
+            regions_abandoned: r.regions_abandoned,
+            punch_failed: r.punch_failed,
+            held_positions: r.held.len() as u64,
+        })
+    }
+
+    /// The file offset of the end of the log.
+    fn end_file(&self) -> u64 {
+        let r = self.rg();
+        r.start(r.head) + within(self.end)
+    }
+
+    // ---- create (§R6.1) ----
+
+    /// The records of a new region file: the magic, the header with
+    /// `region_bytes`, zeros to 4,096, region 0's header (`seq` 1, head)
+    /// and its `Index`, as one image of `FIRST_REGION + HEADER_BLOCK +
+    /// index` bytes.
+    pub(super) fn first_region_records(
+        region_bytes: u64,
+    ) -> Result<(HeaderMeta, Catalog, Regions, Vec<u8>)> {
+        if !region::valid_region_bytes(region_bytes) {
+            return Err(Error::Message(format!(
+                "region_bytes {region_bytes} is not a whole MiB from 4 MiB to 1 GiB"
+            )));
+        }
+        let file_uuid: FileId = random_bytes()?;
+        let header = HeaderMeta {
+            format_version: crate::archive::v6::record::FORMAT_VERSION,
+            file_uuid,
+            rebased_from: None,
+            lineage_uuid: random_bytes()?,
+            generation: 0,
+            created_wall_ns: super::now_ns(),
+            created_by: format!("dendro {}", env!("CARGO_PKG_VERSION")),
+            region_bytes: Some(region_bytes),
+        };
+        let catalog = Catalog::new(file_uuid);
+        let mut image = crate::archive::v6::record::MAGIC.to_vec();
+        image.extend(encode(Kind::Header as u8, 0, 0, &header.encode(), &[]));
+        if image.len() as u64 > FIRST_REGION {
+            return Err(Error::Message("the header runs into the first region".into()));
+        }
+        image.resize(FIRST_REGION as usize, 0);
+        let h = RegionHeader {
+            seq: 1,
+            nonce: nonce()?,
+            position: 0,
+            file_uuid,
+            role: Role::Head,
+            head_seq: 1,
+            prev: Some(Prev {
+                seq: 0,
+                end: 0,
+                abandoned: false,
+                first_number: 1,
+            }),
+        };
+        image.extend(h.encode_block());
+        let mut rg = Regions {
+            region_bytes,
+            file_uuid,
+            in_use: BTreeMap::from([(
+                0,
+                InUse {
+                    seq: 1,
+                    nonce: h.nonce,
+                    role: Role::Head,
+                },
+            )]),
+            ends: BTreeMap::new(),
+            head: 0,
+            index_file: FIRST_REGION + HEADER_BLOCK,
+            zeros_to: 0,
+            high_seq: 1,
+            high_head_seq: 1,
+            held: BTreeSet::new(),
+            free: BTreeMap::new(),
+            synced_end: 0,
+            synced_number: 1,
+            pending: None,
+            deferred_frees: Vec::new(),
+            space: Arc::new(Space::from_regions(region_bytes, file_uuid, [])),
+            live: Live::default(),
+            counted: VecDeque::new(),
+            stopped: None,
+            enospc: false,
+            punches: Vec::new(),
+            last_index_len: 0,
+            regions_abandoned: 0,
+            punch_failed: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            mutation: Mutation::None,
+        };
+        rg.rebuild_space();
+        let index = rg.encode_index(&catalog, 1, FIRST_REGION + HEADER_BLOCK);
+        rg.synced_end = FIRST_REGION + HEADER_BLOCK + index.len() as u64;
+        rg.zeros_to = rg.synced_end;
+        rg.last_index_len = index.len() as u64;
+        image.extend(index);
+        Ok((header, catalog, rg, image))
+    }
+
+    /// The writer of a region file just created whose image `image` was
+    /// written and synced.
+    pub(super) fn fresh_regions(
+        media: Media,
+        path: &std::path::Path,
+        faults: Faults,
+        header: HeaderMeta,
+        catalog: Catalog,
+        rg: Regions,
+        image_len: u64,
+    ) -> LogWriter {
+        let index_at = FIRST_REGION + HEADER_BLOCK;
+        let mut w = Self::fresh(
+            media,
+            path,
+            faults,
+            header,
+            catalog,
+            index_at,
+            image_len - index_at,
+        );
+        w.end = addr(1, image_len - FIRST_REGION);
+        w.newest_index = addr(1, HEADER_BLOCK);
+        w.index_ends_log = Some(w.end);
+        w.regions = Some(Box::new(rg));
+        w
+    }
+
+    // ---- records in the head region ----
+
+    /// The `Index` record of `catalog` written at file offset `at` with
+    /// `number`, in the head region, its `Regions` section as of now.
+    fn encode_index_record(&self, number: u64, at: u64) -> Vec<u8> {
+        self.rg().encode_index(&self.catalog, number, at)
+    }
+
+    /// Write `record` at the end of the head region's log, then the zeros
+    /// ahead (§R7.5), then sync. Returns the error of the write or the
+    /// sync; a failure of the zeros alone is not one.
+    fn head_write(&mut self, record: &[u8], how: Durability) -> std::io::Result<()> {
+        let at = self.end_file();
+        sys::write_at(self.file(), &self.faults, record, at)?;
+        self.zeros_ahead(at + record.len() as u64);
+        sys::sync(self.file(), &self.faults, how)
+    }
+
+    /// §R7.5: when the log ends within [`ZEROS_AHEAD`] of the zeros written
+    /// so far, write the next [`ZEROS_AHEAD`] of zeros, or the rest of the
+    /// region, after `end`. A failure does not fail the record; the next
+    /// record that needs them tries again.
+    fn zeros_ahead(&mut self, end: u64) {
+        let r = self.rg();
+        let region_end = r.head_end();
+        if r.zeros_to.saturating_sub(end) >= ZEROS_AHEAD || r.zeros_to >= region_end {
+            return;
+        }
+        let from = r.zeros_to.max(end);
+        let to = (from + ZEROS_AHEAD).min(region_end);
+        if from >= to {
+            return;
+        }
+        match sys::write_zeros(self.file(), &self.faults, from, to) {
+            Ok(()) => self.rg_mut().zeros_to = to,
+            Err(e) => {
+                if is_enospc(&e) {
+                    self.rg_mut().enospc = true;
+                }
+            }
+        }
+    }
+
+    /// The writer leaves the head region after a failed write or sync in
+    /// it (§R6.4): the next record changes region first.
+    fn leave_after_failure(&mut self, e: &std::io::Error) {
+        let r = self.rg_mut();
+        if is_enospc(e) {
+            r.enospc = true;
+        }
+        if r.mutated(Mutation::StayAfterFailure) {
+            return;
+        }
+        if r.pending.is_none() {
+            r.pending = Some(Pending::Leave { abandoned: true });
+            r.regions_abandoned += 1;
+            if r.count_failure() {
+                r.stopped = Some(e.to_string());
+            }
+        }
+        self.marker_due = false;
+    }
+
+    fn stopped_error(&self) -> Option<Error> {
+        self.rg().stopped.as_ref().map(|e| {
+            Error::Message(format!(
+                "{}: the writer stopped after repeated failed writes (FORMAT-v6-regions \
+                 §R6.3, the cap): {e}",
+                self.path.display()
+            ))
+        })
+    }
+
+    /// Write the marker owed after the last commit (§R2.5): no sync. A
+    /// failure leaves the region.
+    fn region_write_marker(&mut self) -> Result<()> {
+        let (meta, body) = encode_commit::<Vec<u8>>(&[]);
+        let record = encode_seeded(
+            Some(self.rg().seed()),
+            Kind::Commit as u8,
+            self.next_number,
+            self.rg().index_file,
+            &meta,
+            &body,
+        );
+        let at = self.end_file();
+        if let Err(e) = sys::write_at(self.file(), &self.faults, &record, at) {
+            self.leave_after_failure(&e);
+            return Err(io(&self.path, "append to")(e));
+        }
+        self.unsynced = true;
+        self.end += record.len() as u64;
+        self.next_number += 1;
+        self.marker_due = false;
+        Ok(())
+    }
+
+    /// One commit in a region file (§R6.2).
+    pub(super) fn region_commit<B: AsRef<[u8]>>(&mut self, ops: &[Op<B>]) -> Result<()> {
+        if let Some(e) = self.stopped_error() {
+            return Err(e);
+        }
+        let (meta, body) = encode_commit(ops);
+        check_meta(&meta)?;
+        let decoded = decode_commit(&meta, body.len() as u64).map_err(|e| {
+            Error::Message(format!(
+                "a commit this build encoded does not decode: {e:?}"
+            ))
+        })?;
+        let layout = Layout::of(
+            u32::try_from(meta.len())
+                .map_err(|_| Error::Message("commit meta too large".into()))?,
+            body.len() as u64,
+        )
+        .ok_or_else(|| Error::Message("commit too large".into()))?;
+        let len = layout.record_len;
+        let room_empty = {
+            let r = self.rg();
+            r.region_bytes - HEADER_BLOCK - r.last_index_len
+        };
+        if len + MARKER_LEN > room_empty {
+            return Err(Error::Message(format!(
+                "{}: a commit of {len} bytes does not fit an empty region of {} bytes \
+                 (FORMAT-v6-regions §R6.2)",
+                self.path.display(),
+                self.rg().region_bytes
+            )));
+        }
+        // Checked before anything is written, so a refused operation writes
+        // nothing; the offsets are taken again after any change.
+        let checked = self
+            .catalog
+            .try_commit(self.end, self.end + layout.body_start, &decoded.ops)?;
+        self.catalog.revert(checked);
+        let fits = |w: &LogWriter| w.end_file() + len + MARKER_LEN <= w.rg().head_end();
+        if self.rg().pending.is_none() && self.sync_markers && self.marker_due && fits(self) {
+            // A failure leaves the region; the change below takes the
+            // commit elsewhere.
+            let _ = self.region_write_marker();
+        }
+        if self.rg().pending.is_some() || !fits(self) {
+            self.region_change()?;
+        }
+        let how = if self
+            .last_full_sync
+            .is_none_or(|t| t.elapsed() >= DURABLE_INTERVAL)
+        {
+            Durability::Full
+        } else {
+            Durability::Commit
+        };
+        let applied =
+            self.catalog
+                .try_commit(self.end, self.end + layout.body_start, &decoded.ops)?;
+        let record = encode_seeded(
+            Some(self.rg().seed()),
+            Kind::Commit as u8,
+            self.next_number,
+            self.rg().index_file,
+            &meta,
+            &body,
+        );
+        debug_assert_eq!(record.len() as u64, len);
+        let at = self.end;
+        if let Err(e) = self.head_write(&record, how) {
+            self.catalog.revert(applied);
+            self.leave_after_failure(&e);
+            return Err(io(&self.path, "append to")(e));
+        }
+        self.after_full_sync_if(how);
+        self.live_on_commit(at, len, &applied, space::holds_document(&decoded.ops));
+        drop(applied);
+        self.end += len;
+        let end_file = self.end_file();
+        let number = self.next_number;
+        let r = self.rg_mut();
+        r.synced_end = end_file;
+        r.synced_number = number;
+        self.next_number += 1;
+        self.marker_due = !decoded.ops.is_empty();
+        self.index_ends_log = None;
+        if self.sync_markers && self.marker_due {
+            let _ = self.region_write_marker();
+        }
+        self.stats_if_due();
+        Ok(())
+    }
+
+    fn live_on_commit(&mut self, at: u64, len: u64, applied: &Applied, keep: bool) {
+        let mut changes = Vec::new();
+        applied.pin_changes(at, &self.catalog, &mut changes);
+        let r = self.regions.as_deref_mut().expect("a region file");
+        r.live.on_commit(at, len, keep, &changes);
+    }
+
+    /// After a sync of `how` returned: a full sync makes the punches that
+    /// wait for it safe (§R7.3).
+    fn after_full_sync_if(&mut self, how: Durability) {
+        if how == Durability::Full {
+            self.last_full_sync = monotonic_now();
+            self.unsynced = false;
+            self.run_punches();
+        } else {
+            self.unsynced = true;
+        }
+    }
+
+    fn run_punches(&mut self) {
+        let punches = std::mem::take(&mut self.rg_mut().punches);
+        if self.rg().enospc {
+            return;
+        }
+        let block = sys::block_size(self.file());
+        for (lo, hi) in punches {
+            let lo = lo.div_ceil(block) * block;
+            let hi = hi / block * block;
+            if hi <= lo {
+                continue;
+            }
+            if sys::punch(self.file(), &self.faults, lo, hi - lo) != SpaceCall::Done {
+                self.rg_mut().punch_failed += 1;
+            }
+        }
+    }
+
+    fn full_sync(&mut self) -> std::io::Result<()> {
+        sys::sync(self.file(), &self.faults, Durability::Full)?;
+        self.after_full_sync_if(Durability::Full);
+        Ok(())
+    }
+
+    // ---- region change (§R6.3) ----
+
+    /// The `prev_*` of a change that has written nothing yet.
+    fn fresh_prev(&self, abandoned: bool) -> Prev {
+        let r = self.rg();
+        let mut end = r.synced_end;
+        if r.mutated(Mutation::PrevEndPastMarker) {
+            end = self.end_file();
+        }
+        Prev {
+            seq: r.head_in_use().seq,
+            end,
+            abandoned,
+            first_number: r.synced_number + 1,
+        }
+    }
+
+    /// The header block of position `p` as it reads now; `None` past the
+    /// file's end.
+    fn read_slot(&self, p: u32) -> Option<Slot> {
+        let r = self.rg();
+        match region::read_slot(self.file(), p, r.region_bytes, &r.file_uuid) {
+            Ok(Ok(s)) => Some(s),
+            // A role a later layout wrote is not taken.
+            Ok(Err(_)) => Some(Slot::Header(RegionHeader {
+                seq: u64::MAX,
+                nonce: 0,
+                position: p,
+                file_uuid: r.file_uuid,
+                role: Role::Head,
+                head_seq: 0,
+                prev: None,
+            })),
+            Err(_) => None,
+        }
+    }
+
+    /// The position a change's header goes to (§R6.3, §R6.4 step 1).
+    fn take_position(&self, rule: Rule) -> u32 {
+        let r = self.rg();
+        let len = self.media.len_now().unwrap_or(0);
+        let growth = region::positions(len, r.region_bytes)
+            .max(r.in_use.keys().chain(r.held.iter()).map(|&p| p + 1).max().unwrap_or(0));
+        let prefer_unpunched = r.enospc && !r.mutated(Mutation::IgnoreUnpunched);
+        let allowed = |p: u32| -> bool {
+            match rule {
+                Rule::LowestFree => true,
+                Rule::NotChecking => {
+                    r.mutated(Mutation::RetryTakesChecking)
+                        || self
+                            .read_slot(p)
+                            .is_some_and(|s| s.header().is_none_or(|h| !h.in_use()))
+                }
+            }
+        };
+        if rule == Rule::LowestFree && r.mutated(Mutation::FirstHeaderGrows) {
+            return growth;
+        }
+        let candidates: Vec<(u32, bool)> = r
+            .free
+            .iter()
+            .filter(|(p, _)| !r.held.contains(p) && !r.in_use.contains_key(p))
+            .filter(|(p, _)| allowed(**p))
+            .map(|(&p, &punched)| (p, punched))
+            .collect();
+        if prefer_unpunched {
+            if let Some(&(p, _)) = candidates.iter().find(|c| !c.1) {
+                return p;
+            }
+        }
+        candidates.first().map_or(growth, |c| c.0)
+    }
+
+    /// Make the pending region change, or a fresh one when none is
+    /// pending (§R6.3). On error the change stays pending, and the next
+    /// record retries it.
+    pub(super) fn region_change(&mut self) -> Result<()> {
+        if let Some(e) = self.stopped_error() {
+            return Err(e);
+        }
+        let pending = self.rg().pending.clone();
+        let (prev, rule) = match pending {
+            Some(Pending::Index {
+                position,
+                header,
+                record,
+            }) if !self.rg().mutated(Mutation::IndexRetryWritesHeader) => {
+                return self.retry_index(position, header, record);
+            }
+            Some(Pending::Index { position, header, .. }) => {
+                // The mutation: give up the synced header and move.
+                let r = self.rg_mut();
+                r.in_use.remove(&position);
+                r.held.insert(position);
+                r.rebuild_space();
+                (header.prev.expect("a head header"), Rule::NotChecking)
+            }
+            Some(Pending::Header { prev }) => (prev, Rule::NotChecking),
+            Some(Pending::Leave { abandoned }) => (self.fresh_prev(abandoned), Rule::LowestFree),
+            None => (self.fresh_prev(false), Rule::LowestFree),
+        };
+        let p = if rule == Rule::NotChecking && self.rg().mutated(Mutation::RetrySamePosition) {
+            self.rg().held.iter().next_back().copied().unwrap_or_else(|| self.take_position(rule))
+        } else {
+            self.take_position(rule)
+        };
+        self.change_at(p, prev)
+    }
+
+    /// §R6.3 steps 2 and 3 at position `p`.
+    fn change_at(&mut self, p: u32, prev: Prev) -> Result<()> {
+        let region_bytes = self.rg().region_bytes;
+        let start = self.rg().start(p);
+        // Growth: the file's length holds the region whole before its
+        // header is written, so a reader's vector holds the position.
+        let len = self.media.len_now().map_err(io(&self.path, "stat"))?;
+        if len < start + region_bytes {
+            if let Err(e) = sys::grow_to(self.file(), &self.faults, start + region_bytes) {
+                if is_enospc(&e) {
+                    self.rg_mut().enospc = true;
+                }
+                // Nothing of the change is written; it is retried as it
+                // was.
+                let r = self.rg_mut();
+                if r.pending.is_none() {
+                    r.pending = Some(Pending::Leave {
+                        abandoned: prev.abandoned,
+                    });
+                }
+                return Err(io(&self.path, "extend")(e));
+            }
+        }
+        let n = nonce()?;
+        let r = self.rg_mut();
+        r.high_seq += 1;
+        r.high_head_seq = r.high_seq;
+        let h = RegionHeader {
+            seq: r.high_seq,
+            nonce: n,
+            position: p,
+            file_uuid: r.file_uuid,
+            role: Role::Head,
+            head_seq: r.high_seq,
+            prev: Some(prev),
+        };
+        r.free.remove(&p);
+        let written = sys::write_at(self.file(), &self.faults, &h.encode_block(), start)
+            .and_then(|()| sys::sync(self.file(), &self.faults, Durability::Commit));
+        if let Err(e) = written {
+            // §R6.3: the position is held until the change completes, and
+            // the retry goes elsewhere.
+            let r = self.rg_mut();
+            if is_enospc(&e) {
+                r.enospc = true;
+            }
+            r.held.insert(p);
+            r.pending = Some(Pending::Header { prev });
+            if r.count_failure() {
+                r.stopped = Some(e.to_string());
+            }
+            return Err(io(&self.path, "write a region header in")(e));
+        }
+        // The new region is in use from its header's sync: its `Index`
+        // resolves through it.
+        let r = self.rg_mut();
+        r.in_use.insert(
+            p,
+            InUse {
+                seq: h.seq,
+                nonce: h.nonce,
+                role: Role::Head,
+            },
+        );
+        r.ends.insert(prev.seq, prev.end);
+        r.rebuild_space();
+        let index_at = start + HEADER_BLOCK;
+        let record = {
+            let seed = seed_crc(h.seq, h.nonce);
+            let meta = self.rg().encode_index_meta(&self.catalog, addr(h.seq, HEADER_BLOCK));
+            encode_seeded(
+                Some(seed),
+                Kind::Index as u8,
+                prev.first_number,
+                index_at,
+                &meta,
+                &[],
+            )
+        };
+        if record.len() as u64 + MARKER_LEN > region_bytes - HEADER_BLOCK {
+            // No parts in this build: an `Index` that does not fit an empty
+            // region cannot be written (§R2.1).
+            let r = self.rg_mut();
+            r.pending = Some(Pending::Index {
+                position: p,
+                header: h,
+                record,
+            });
+            return Err(Error::Message(format!(
+                "{}: the Index does not fit an empty region of {region_bytes} bytes, and this \
+                 build writes no Index parts (FORMAT-v6-regions §R3.1)",
+                self.path.display()
+            )));
+        }
+        self.write_change_index(p, h, record)
+    }
+
+    /// §R6.3 step 3, or its retry: write the change's `Index` and sync.
+    fn write_change_index(&mut self, p: u32, h: RegionHeader, record: Vec<u8>) -> Result<()> {
+        let index_at = self.rg().start(p) + HEADER_BLOCK;
+        let written = sys::write_at(self.file(), &self.faults, &record, index_at).and_then(|()| {
+            // Zeros ahead in the new region (§R7.5), before the sync.
+            let r = self.rg();
+            let end = index_at + record.len() as u64;
+            let to = (end + ZEROS_AHEAD).min(r.start(p) + r.region_bytes);
+            let _ = sys::write_zeros(self.file(), &self.faults, end, to);
+            sys::sync(self.file(), &self.faults, Durability::Commit)
+        });
+        if let Err(e) = written {
+            let r = self.rg_mut();
+            if is_enospc(&e) {
+                r.enospc = true;
+            }
+            r.pending = Some(Pending::Index {
+                position: p,
+                header: h,
+                record,
+            });
+            return Err(io(&self.path, "write a region's Index in")(e));
+        }
+        self.complete_change(p, h, record.len() as u64);
+        Ok(())
+    }
+
+    fn retry_index(&mut self, p: u32, h: RegionHeader, record: Vec<u8>) -> Result<()> {
+        self.write_change_index(p, h, record)
+    }
+
+    /// The change's `Index` sync returned: the new region is the base
+    /// (§R6.3 step 3); then step 4's punch of the left region, and the
+    /// frees of the positions the change held.
+    fn complete_change(&mut self, p: u32, h: RegionHeader, index_len: u64) {
+        let prev = h.prev.expect("a head header");
+        let old = self.rg().head;
+        let index_at = self.rg().start(p) + HEADER_BLOCK;
+        let region_end_old = self.rg().start(old) + self.rg().region_bytes;
+        {
+            let r = self.rg_mut();
+            r.head = p;
+            r.index_file = index_at;
+            r.zeros_to = (index_at + index_len + ZEROS_AHEAD).min(r.start(p) + r.region_bytes);
+            r.synced_end = index_at + index_len;
+            r.synced_number = prev.first_number;
+            r.pending = None;
+            r.last_index_len = index_len;
+            // Step 4: the zeros ahead of the left region's log and its
+            // unused tail, after the next full sync. The left region may be
+            // the base that a writer open's change completes from, at
+            // another position than the old head.
+            if old != p && r.in_use.get(&old).is_some_and(|u| u.seq == prev.seq) {
+                r.punches.push((prev.end, region_end_old));
+            }
+        }
+        self.end = addr(h.seq, HEADER_BLOCK + index_len);
+        self.newest_index = addr(h.seq, HEADER_BLOCK);
+        self.next_number = prev.first_number + 1;
+        self.marker_due = false;
+        self.index_ends_log = Some(self.end);
+        self.closed_at_open = None;
+        self.free_held();
+    }
+
+    /// Free every position the completed change held, and the regions a
+    /// writer open deferred (§R6.3, "Held positions"; §R6.4): a tombstone
+    /// for each, a full sync, then a punch of all but its first block
+    /// (§R7.3).
+    fn free_held(&mut self) {
+        let mut to_free: Vec<u32> = std::mem::take(&mut self.rg_mut().held).into_iter().collect();
+        to_free.extend(std::mem::take(&mut self.rg_mut().deferred_frees));
+        to_free.sort_unstable();
+        to_free.dedup();
+        if to_free.is_empty() {
+            return;
+        }
+        self.free_positions(&to_free);
+    }
+
+    /// Free `positions` (§R7.3): a tombstone over each header block, one
+    /// full sync, then a punch of each region's rest. A region whose
+    /// tombstone's write or sync failed is free and not punched.
+    fn free_positions(&mut self, positions: &[u32]) {
+        let mut written = Vec::new();
+        for &p in positions {
+            let Ok(n) = nonce() else { continue };
+            let r = self.rg_mut();
+            r.high_seq += 1;
+            let t = RegionHeader {
+                seq: r.high_seq,
+                nonce: n,
+                position: p,
+                file_uuid: r.file_uuid,
+                role: Role::Tombstone,
+                head_seq: r.high_head_seq,
+                prev: None,
+            };
+            r.in_use.remove(&p);
+            r.held.remove(&p);
+            r.free.insert(p, false);
+            let start = r.start(p);
+            match sys::write_at(self.file(), &self.faults, &t.encode_block(), start) {
+                Ok(()) => written.push(p),
+                Err(e) => {
+                    if is_enospc(&e) {
+                        self.rg_mut().enospc = true;
+                    }
+                }
+            }
+        }
+        self.rg_mut().rebuild_space();
+        if written.is_empty() {
+            return;
+        }
+        let rb = self.rg().region_bytes;
+        let starts: Vec<u64> = written.iter().map(|&p| self.rg().start(p)).collect();
+        for s in &starts {
+            self.rg_mut().punches.push((s + HEADER_BLOCK, s + rb));
+        }
+        if self.full_sync().is_ok() {
+            for p in written {
+                if !self.rg().enospc {
+                    self.rg_mut().free.insert(p, true);
+                }
+            }
+        } else {
+            // The punch waits for a sync that returns.
+            let r = self.rg_mut();
+            r.punches.retain(|(lo, _)| !starts.iter().any(|s| s + HEADER_BLOCK == *lo));
+        }
+    }
+
+    // ---- sync and close ----
+
+    /// [`LogWriter::sync_if_due`] in a region file.
+    pub(super) fn region_sync_if_due(&mut self) -> Result<()> {
+        if self.sync_markers && self.marker_due && self.rg().pending.is_none() {
+            let _ = self.region_write_marker();
+        }
+        if self.unsynced
+            && self
+                .last_full_sync
+                .is_none_or(|t| t.elapsed() >= DURABLE_INTERVAL)
+        {
+            if let Err(e) = self.full_sync() {
+                // A failed sync may have dropped pages of the head region:
+                // leave it (§R6.4).
+                self.leave_after_failure(&e);
+                return Err(io(&self.path, "sync")(e));
+            }
+        }
+        self.stats_if_due();
+        Ok(())
+    }
+
+    /// [`LogWriter::settle`] in a region file: a change owed after a
+    /// failure is made now, so an empty commit does not report success
+    /// while the failed record could still be in the log.
+    pub(super) fn region_settle(&mut self) -> Result<()> {
+        if self.rg().pending.is_some() {
+            return self.region_change();
+        }
+        Ok(())
+    }
+
+    /// An `Index` inside the head region (§R4): before `Closed`, and on
+    /// request. A change owed is made instead, its `Index` standing for
+    /// this one.
+    pub(super) fn region_write_index(&mut self) -> Result<()> {
+        if self.rg().pending.is_some() {
+            return self.region_change();
+        }
+        let number = self.next_number;
+        let at = self.end_file();
+        // Measured with the owed marker before it.
+        let marker = if self.sync_markers && self.marker_due {
+            MARKER_LEN
+        } else {
+            0
+        };
+        let record = self.encode_index_record(number + u64::from(marker > 0), at + marker);
+        if at + marker + record.len() as u64 + MARKER_LEN > self.rg().head_end() {
+            return self.region_change();
+        }
+        if marker > 0 && self.region_write_marker().is_err() {
+            return self.region_change();
+        }
+        debug_assert_eq!(self.end_file(), at + marker);
+        let at = self.end_file();
+        if let Err(e) = self.head_write(&record, Durability::Commit) {
+            self.leave_after_failure(&e);
+            return Err(io(&self.path, "append to")(e));
+        }
+        let len = record.len() as u64;
+        self.newest_index = self.end;
+        self.end += len;
+        self.next_number += 1;
+        let r = self.rg_mut();
+        r.index_file = at;
+        r.synced_end = at + len;
+        r.synced_number = number + u64::from(marker > 0);
+        r.last_index_len = len;
+        self.index_ends_log = Some(self.end);
+        Ok(())
+    }
+
+    /// A clean close (§R6.5): the owed marker, an `Index` and `Closed` in
+    /// the head region, changing region first if they do not fit, then
+    /// §7's full sync, then a punch of the zeros ahead of the log.
+    pub(super) fn region_close(&mut self) -> Result<()> {
+        if self.closed_at_open != Some(self.end) {
+            if self.index_ends_log != Some(self.end) {
+                self.region_write_index()?;
+            }
+            let finished = self.catalog.sources.values().all(|s| s.complete);
+            let meta = encode_closed(finished);
+            let probe = encode(Kind::Closed as u8, 0, 0, &meta, &[]);
+            if self.end_file() + probe.len() as u64 > self.rg().head_end() {
+                self.region_change()?;
+            }
+            let record = encode_seeded(
+                Some(self.rg().seed()),
+                Kind::Closed as u8,
+                self.next_number,
+                self.rg().index_file,
+                &meta,
+                &[],
+            );
+            if let Err(e) = self.head_write(&record, Durability::Full) {
+                self.leave_after_failure(&e);
+                return Err(io(&self.path, "append to")(e));
+            }
+            self.end += record.len() as u64;
+            self.next_number += 1;
+        } else {
+            self.full_sync().map_err(io(&self.path, "sync"))?;
+        }
+        self.after_full_sync_if(Durability::Full);
+        // The zeros ahead of the log (§R7.5), after the sync.
+        let lo = self.end_file();
+        let hi = self.rg().head_end();
+        self.rg_mut().punches.push((lo, hi));
+        self.run_punches();
+        Ok(())
+    }
+
+    // ---- writer open (§R6.4) ----
+
+    /// The seqs of the regions the catalog names an item in.
+    fn live_seqs(&self) -> BTreeSet<u64> {
+        let mut seqs: BTreeSet<u64> = space::all_pins(&self.catalog)
+            .into_iter()
+            .map(|(a, _)| seq_of(a))
+            .collect();
+        for d in &self.catalog.documents {
+            if let Some((_, r)) = &d.content {
+                seqs.insert(seq_of(r.offset));
+            }
+        }
+        seqs
+    }
+
+    /// The records of the regions `seqs`, by log address, read forward from
+    /// each region's first record, stepping over a lost marker (§R2.4).
+    fn region_frames(&self, seqs: &BTreeSet<u64>) -> BTreeMap<u64, u64> {
+        let r = self.rg();
+        let m = Mapped {
+            inner: &self.media,
+            space: &r.space,
+            check_headers: false,
+        };
+        let mut out = BTreeMap::new();
+        for &seq in seqs {
+            let end = addr(seq, r.region_bytes);
+            let mut at = addr(seq, HEADER_BLOCK);
+            let mut skipped = false;
+            while at < end {
+                match read_framed(&m, at, end) {
+                    Ok(Some(f)) => {
+                        out.insert(f.offset, f.end() - f.offset);
+                        at = f.end();
+                        skipped = false;
+                    }
+                    _ if !skipped => {
+                        at += MARKER_LEN;
+                        skipped = true;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        out
+    }
+
+    /// Open a region file for writing once its lock is held (§R6.4).
+    pub(super) fn adopt_regions(
+        media: Media,
+        path: &std::path::Path,
+        faults: Faults,
+        opened: Opened,
+    ) -> Result<LogWriter> {
+        let what = path.display().to_string();
+        let o_regions = opened.regions.clone().expect("a region file");
+        let region_bytes = opened.header.region_bytes.expect("a region file");
+        let file_uuid = opened.header.file_uuid;
+        let last_kind = opened.last_kind;
+        let last_number = opened.last_number;
+        let mut w = Self::from_opened(media, path, faults, opened);
+        let v = &o_regions.vector;
+        // §R8.3: the next `seq` is one more than the highest in the vector,
+        // tombstones included, and the newest `Index`'s `high_seq`.
+        let mut high_seq = v.headers().map(|h| h.seq).max().unwrap_or(0);
+        let high_head_seq = v.headers().map(|h| h.head_seq).max().unwrap_or(0);
+        {
+            let m = Mapped {
+                inner: &w.media,
+                space: &o_regions.space,
+                check_headers: false,
+            };
+            if let Ok(Some(f)) = read_framed(&m, w.newest_index, w.newest_index + region_bytes) {
+                if let Ok(i) = decode_index_in(&f.meta, Some(&o_regions.space)) {
+                    if let Some(s) = i.regions {
+                        high_seq = high_seq.max(s.high_seq);
+                    }
+                }
+            }
+        }
+        let base = o_regions.base;
+        let mut in_use = BTreeMap::new();
+        let mut ends = BTreeMap::new();
+        for h in v.headers() {
+            if h.in_use() {
+                in_use.insert(
+                    h.position,
+                    InUse {
+                        seq: h.seq,
+                        nonce: h.nonce,
+                        role: h.role,
+                    },
+                );
+            }
+            if let Some(p) = h.prev {
+                if p.seq != 0 {
+                    ends.entry(p.seq).or_insert(p.end);
+                }
+            }
+        }
+        let mut rg = Regions {
+            region_bytes,
+            file_uuid,
+            in_use,
+            ends,
+            head: base.position,
+            index_file: 0,
+            zeros_to: 0,
+            high_seq,
+            high_head_seq,
+            held: BTreeSet::new(),
+            free: BTreeMap::new(),
+            synced_end: 0,
+            synced_number: 0,
+            pending: None,
+            deferred_frees: Vec::new(),
+            space: Arc::clone(&o_regions.space),
+            live: Live::default(),
+            counted: VecDeque::new(),
+            stopped: None,
+            enospc: false,
+            punches: Vec::new(),
+            last_index_len: 0,
+            regions_abandoned: 0,
+            punch_failed: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            mutation: Mutation::None,
+        };
+        rg.index_file = rg.start(base.position) + within(w.newest_index);
+        rg.zeros_to = rg.start(base.position) + within(w.end);
+        rg.rebuild_space();
+        w.regions = Some(Box::new(rg));
+        // The base's last commit with operations or `Index`, where a change
+        // from it would end its log (§R6.4 step 3).
+        let (last_end, last_num, from) = w.last_synced_point(&what, last_kind, last_number)?;
+        {
+            let end_file = w.end_file();
+            let r = w.rg_mut();
+            r.synced_end = r.start(r.head) + within(last_end);
+            r.synced_number = last_num;
+            let _ = end_file;
+        }
+        // The positions the file holds that are free.
+        let positions = region::positions(w.media.len_now().map_err(io(path, "stat"))?, region_bytes);
+        if let Some(ip) = o_regions.in_progress {
+            // §R6.4 step 1: complete the change at another position; the
+            // in-progress position is held, not counted.
+            let r = w.rg_mut();
+            r.in_use.remove(&ip.position);
+            r.held.insert(ip.position);
+            r.rebuild_space();
+            r.pending = Some(Pending::Header {
+                prev: ip.prev.expect("a head header"),
+            });
+        } else {
+            // §R6.4 step 2: write the base's unsynced tail again, then sync.
+            w.rewrite_tail(from).map_err(io(path, "rewrite the tail of"))?;
+            if last_kind == Kind::Closed as u8 {
+                // Step 3: continue after `Closed` in the same region.
+                let end_file = w.end_file();
+                let r = w.rg_mut();
+                r.synced_end = end_file;
+                r.synced_number = last_number;
+                w.closed_at_open = Some(w.end);
+            } else {
+                // An unclean end: change region with `prev_abandoned`.
+                w.rg_mut().pending = Some(Pending::Leave { abandoned: true });
+            }
+        }
+        // The regions to free: in use by a header that checks, neither
+        // named by the catalog nor the base (§R6.4).
+        let named = w.live_seqs();
+        let orphans: Vec<u32> = w
+            .rg()
+            .in_use
+            .iter()
+            .filter(|(&p, u)| p != base.position && !named.contains(&u.seq))
+            .map(|(&p, _)| p)
+            .collect();
+        {
+            let r = w.rg_mut();
+            for p in 0..positions {
+                if !r.in_use.contains_key(&p) && !r.held.contains(&p) {
+                    r.free.insert(p, true);
+                }
+            }
+        }
+        // Live counters, from the catalog and the records of the regions it
+        // names.
+        let frames = w.region_frames(&named);
+        w.rg_mut().live = Live::of_catalog(&w.catalog, &frames);
+        if w.rg().pending.is_some() {
+            if o_regions.in_progress.is_some() {
+                w.rg_mut().deferred_frees = orphans;
+                // §R6.4 step 1: if completing fails, the open still returns
+                // the writer, and each commit retries.
+                let p = if w.rg().mutated(Mutation::OpenSamePosition) {
+                    o_regions.in_progress.expect("in progress").position
+                } else {
+                    w.take_position(Rule::NotChecking)
+                };
+                let prev = o_regions
+                    .in_progress
+                    .and_then(|h| h.prev)
+                    .expect("a head header");
+                if w.rg().mutated(Mutation::OpenSamePosition) {
+                    w.rg_mut().held.remove(&p);
+                }
+                let _ = w.change_at(p, prev);
+            } else {
+                let _ = w.region_change();
+                if w.rg().pending.is_none() {
+                    // The change completed: free what is left over.
+                    let _ = w.full_sync();
+                    w.free_positions(&orphans);
+                } else {
+                    w.rg_mut().deferred_frees = orphans;
+                }
+            }
+        } else {
+            let _ = w.full_sync();
+            w.free_positions(&orphans);
+        }
+        Ok(w)
+    }
+
+    /// The end and number of the base's last commit with operations,
+    /// `Index` or `Closed`, and where the bytes to write again at open
+    /// start (§R6.4 steps 2 and 3).
+    fn last_synced_point(
+        &self,
+        what: &str,
+        last_kind: u8,
+        last_number: u64,
+    ) -> Result<(u64, u64, u64)> {
+        let r = self.rg();
+        let m = Mapped {
+            inner: &self.media,
+            space: &r.space,
+            check_headers: false,
+        };
+        let read = |e: std::io::Error| Error::Message(format!("failed to read {what}: {e}"));
+        let ending = |end: u64| -> Result<Option<Framed>> {
+            log::record_ending_at(&m, end).map_err(read)
+        };
+        let mut end = self.end;
+        let mut number = last_number;
+        let _ = last_kind;
+        loop {
+            let Some(f) = ending(end)? else {
+                return Err(corrupt(
+                    what,
+                    format!("the record ending at log address {end:#x} does not check"),
+                ));
+            };
+            let marker = f.head.kind == Kind::Commit as u8
+                && matches!(log::decode(&f), Ok((log::Decoded::Commit(c), _)) if c.ops.is_empty());
+            if !marker {
+                return Ok((end, number, f.offset));
+            }
+            end = f.offset;
+            number -= 1;
+        }
+    }
+
+    /// §R6.4 step 2: write the base's tail from `from` to the end of the
+    /// log again, as it reads, then sync.
+    fn rewrite_tail(&mut self, from: u64) -> std::io::Result<()> {
+        let r = self.rg();
+        let lo = r.start(r.head) + within(from);
+        let hi = self.end_file();
+        let mut buf = vec![0u8; (hi - lo) as usize];
+        self.media.read_exact_at(&mut buf, lo)?;
+        sys::write_at(self.file(), &self.faults, &buf, lo)?;
+        sys::sync(self.file(), &self.faults, Durability::Commit)
+    }
+}
+
+impl Regions {
+    /// The meta of an `Index` of `catalog` at log address `at`.
+    fn encode_index_meta(&self, catalog: &Catalog, at: u64) -> Vec<u8> {
+        let section = self.regions_section();
+        encode_index_in(
+            catalog,
+            catalog.live_records(),
+            at,
+            Some((&self.space, &section)),
+        )
+    }
+
+    /// An `Index` record of `catalog` with `number` at file offset `at` in
+    /// the head region.
+    fn encode_index(&self, catalog: &Catalog, number: u64, at: u64) -> Vec<u8> {
+        let meta = self.encode_index_meta(catalog, self.head_addr(at));
+        encode_seeded(Some(self.seed()), Kind::Index as u8, number, at, &meta, &[])
+    }
+}
+

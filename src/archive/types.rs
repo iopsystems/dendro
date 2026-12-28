@@ -669,3 +669,35 @@ pub struct CopiedDocuments {
     /// one.
     pub forked: Vec<Fork>,
 }
+
+/// The on-disk layout a writer writes (FORMAT-v6-regions).
+///
+/// **Unstable.** The regions layout is being built in steps behind this
+/// option, and its files may not be readable by a later build until the
+/// regions layout becomes the only one; the option is then removed. The
+/// default is [`Layout::Linear`], the layout every release so far writes.
+/// A writer opened with one layout refuses a file of the other with
+/// [`Error::UnsupportedFeature`](crate::Error::UnsupportedFeature).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Layout {
+    /// One append-only log (FORMAT-v6.md).
+    #[default]
+    Linear,
+    /// Fixed regions of `region_bytes` inside one file (FORMAT-v6-regions):
+    /// a whole MiB from 4 MiB to 1 GiB.
+    Regions {
+        /// The size of every region of the file.
+        region_bytes: u64,
+    },
+}
+
+impl Layout {
+    /// The regions layout with its default size, 8 MiB (FORMAT-v6-regions
+    /// §R2.1, choice 2).
+    pub const fn regions() -> Layout {
+        Layout::Regions {
+            region_bytes: 8 << 20,
+        }
+    }
+}

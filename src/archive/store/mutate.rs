@@ -93,6 +93,14 @@ impl Drop for ArchiveMut {
     }
 }
 
+fn layout_choice(layout: Layout) -> super::super::v6::writer::LayoutChoice {
+    use super::super::v6::writer::LayoutChoice;
+    match layout {
+        Layout::Linear => LayoutChoice::Linear,
+        Layout::Regions { region_bytes } => LayoutChoice::Regions(region_bytes),
+    }
+}
+
 fn no_source(source_id: i64) -> Error {
     Error::Message(format!("no source with id {source_id}"))
 }
@@ -121,6 +129,25 @@ impl ArchiveMut {
 
     pub(crate) fn create_with(path: &Path, faults: Faults) -> Result<Self> {
         Ok(Self::wrap(LogWriter::create(path, faults)?))
+    }
+
+    /// [`create`](Self::create) in `layout`. **Unstable**: see [`Layout`].
+    /// The regions layout (FORMAT-v6-regions §R6.1) writes the header,
+    /// region 0's header and its `Index`, syncs and renames.
+    pub fn create_with_layout(path: &Path, layout: Layout) -> Result<Self> {
+        Ok(Self::wrap(LogWriter::create_as(
+            path,
+            Faults::none(),
+            layout_choice(layout),
+        )?))
+    }
+
+    /// [`open`](Self::open) for a writer of `layout`. **Unstable**: see
+    /// [`Layout`]. A file of the other layout is refused with
+    /// [`Error::UnsupportedFeature`]; a v4 or v5 file is converted only for
+    /// [`Layout::Linear`].
+    pub fn open_with_layout(path: &Path, layout: Layout) -> Result<Self> {
+        Self::open_with_as(path, Faults::none(), layout)
     }
 
     /// Create an archive that lives only in memory (FORMAT-v6.md §11.2): a
@@ -163,9 +190,13 @@ impl ArchiveMut {
     }
 
     pub(crate) fn open_with(path: &Path, faults: Faults) -> Result<Self> {
+        Self::open_with_as(path, faults, Layout::Linear)
+    }
+
+    fn open_with_as(path: &Path, faults: Faults, layout: Layout) -> Result<Self> {
         let format = format_of(sniff(path)?)?;
         #[cfg(feature = "read-v5")]
-        if let super::Format::Older(v) = format {
+        if let (super::Format::Older(v), Layout::Linear) = (format, layout) {
             super::super::convert::hooks::reach(
                 super::super::convert::hooks::Point::AfterSniff,
                 path,
@@ -182,7 +213,7 @@ impl ArchiveMut {
         );
         let writer = {
             let counted = super::super::registry::enter(path)?;
-            LogWriter::open_counted(path, faults, &counted)
+            LogWriter::open_counted(path, faults, &counted, layout_choice(layout))
         }
         .map_err(|e| match e {
             // The file or the filesystem refuses writes: a reader opens it.

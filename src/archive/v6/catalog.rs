@@ -300,6 +300,161 @@ impl Undo {
     }
 }
 
+/// What a segment held before a commit, as its first undo step says.
+enum SegmentBefore {
+    Absent,
+    Was(Ref, Option<Ref>),
+    IndexWas(Option<Ref>),
+}
+
+impl Applied {
+    /// The content pins a commit written at `record` added and removed, as
+    /// `(address, +1 or -1)`, `after` being the catalog with the commit
+    /// applied (FORMAT-v6-regions §R7.1). An address lies inside the record
+    /// that holds the item: a row's record, a segment's blob, a caller run's
+    /// record, a reset's record. The pins are those of
+    /// `space::all_pins`; the work is in proportion to what the commit
+    /// changed, not to the catalog, since it reads only the undo steps and
+    /// the items they name.
+    pub(crate) fn pin_changes(&self, record: u64, after: &Catalog, out: &mut Vec<(u64, i32)>) {
+        let stream = |s: u32, t: u32| after.sources.get(&s).and_then(|x| x.streams.get(&t));
+        let mut inserted: BTreeSet<(u32, u32, i64)> = BTreeSet::new();
+        let mut resets: BTreeMap<(u32, u32), Option<u64>> = BTreeMap::new();
+        let mut segments: BTreeMap<(u32, u32, u64), SegmentBefore> = BTreeMap::new();
+        let mut removed_data: BTreeMap<(u32, u32, u64), Ref> = BTreeMap::new();
+        let mut pushed: BTreeMap<(u32, &str), u32> = BTreeMap::new();
+        let mut dropped: BTreeMap<(u32, &str), &CallerName> = BTreeMap::new();
+        for u in &self.0 {
+            match u {
+                Undo::LiveInserted(s, t, ts) => {
+                    inserted.insert((*s, *t, *ts));
+                }
+                Undo::LiveRemoved(_, _, rows) => {
+                    // A row this record inserted and removed again never
+                    // counted.
+                    out.extend(
+                        rows.values()
+                            .filter(|r| r.record != record)
+                            .map(|r| (r.record, -1)),
+                    );
+                }
+                Undo::StreamState(s, t, _, rows_from, _) => {
+                    resets.entry((*s, *t)).or_insert(*rows_from);
+                }
+                Undo::SegmentInserted(s, t, q) => {
+                    segments
+                        .entry((*s, *t, *q))
+                        .or_insert(SegmentBefore::Absent);
+                }
+                Undo::SegmentRemoved(s, t, q, seg) => {
+                    segments
+                        .entry((*s, *t, *q))
+                        .or_insert(SegmentBefore::Was(seg.data, seg.index));
+                    removed_data.insert((*s, *t, *q), seg.data);
+                }
+                Undo::SegmentIndex(s, t, q, old) => {
+                    segments
+                        .entry((*s, *t, *q))
+                        .or_insert(SegmentBefore::IndexWas(*old));
+                }
+                Undo::CallerRun(s, name, _) => {
+                    *pushed.entry((*s, name.as_str())).or_default() += 1;
+                }
+                Undo::Caller(s, name, old) => {
+                    dropped.entry((*s, name.as_str())).or_insert(old);
+                }
+                _ => {}
+            }
+        }
+        for (s, t, ts) in inserted {
+            if stream(s, t)
+                .and_then(|st| st.live.get(&ts))
+                .is_some_and(|r| r.record == record)
+            {
+                out.push((record, 1));
+            }
+        }
+        for ((s, t), old) in resets {
+            let new = stream(s, t).and_then(|st| st.rows_from);
+            if old != new {
+                out.extend(old.map(|o| (o, -1)));
+                out.extend(new.map(|n| (n, 1)));
+            }
+        }
+        fn blobs(data: Option<Ref>, index: Option<Ref>) -> Vec<u64> {
+            data.into_iter().chain(index).map(|r| r.offset).collect()
+        }
+        for (key, before) in segments {
+            let now = stream(key.0, key.1).and_then(|st| st.segments.get(&key.2));
+            let b = match before {
+                SegmentBefore::Absent => Vec::new(),
+                SegmentBefore::Was(d, i) => blobs(Some(d), i),
+                SegmentBefore::IndexWas(old) => blobs(
+                    now.map(|n| n.data).or_else(|| removed_data.get(&key).copied()),
+                    old,
+                ),
+            };
+            let a = now.map_or_else(Vec::new, |n| blobs(Some(n.data), n.index));
+            diff(&b, &a, out);
+        }
+        for ((s, name), n) in &pushed {
+            if !dropped.contains_key(&(*s, *name)) {
+                out.extend((0..*n).map(|_| (record, 1)));
+            }
+        }
+        for ((s, name), old) in dropped {
+            let runs = |c: &CallerName, skip: bool| -> Vec<u64> {
+                let mut v: Vec<u64> = c
+                    .runs
+                    .iter()
+                    .filter(|r| !skip || r.record != record)
+                    .map(|r| r.record)
+                    .collect();
+                v.sort_unstable();
+                v
+            };
+            let b = runs(old, true);
+            let a = after
+                .sources
+                .get(&s)
+                .and_then(|x| x.caller.get(name))
+                .map_or_else(Vec::new, |c| runs(c, false));
+            diff(&b, &a, out);
+        }
+
+        /// `-1` for each address in `b` and not in `a`, `+1` for each in
+        /// `a` and not in `b`, as multisets.
+        fn diff(b: &[u64], a: &[u64], out: &mut Vec<(u64, i32)>) {
+            let mut b = b.to_vec();
+            let mut a = a.to_vec();
+            b.sort_unstable();
+            a.sort_unstable();
+            let (mut i, mut j) = (0, 0);
+            while i < b.len() || j < a.len() {
+                match (b.get(i), a.get(j)) {
+                    (Some(x), Some(y)) if x == y => {
+                        i += 1;
+                        j += 1;
+                    }
+                    (Some(x), Some(y)) if x < y => {
+                        out.push((*x, -1));
+                        i += 1;
+                    }
+                    (Some(x), None) => {
+                        out.push((*x, -1));
+                        i += 1;
+                    }
+                    (_, Some(y)) => {
+                        out.push((*y, 1));
+                        j += 1;
+                    }
+                    (None, None) => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 impl Applied {
     /// The kinds of the steps, for a test that every kind is exercised.
