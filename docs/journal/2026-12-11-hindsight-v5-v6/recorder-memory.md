@@ -174,6 +174,140 @@ downloaded copy of the binaries tarball (94 MB). Round 2 moved both off.
   no hindsight stream reconnected afterwards. The agent probably hung or
   was killed. Nothing here shows which.
 
+## metriken-storage 0.15.3: the writer forgets retired series
+
+metriken-storage 0.15.3 (iopsystems/metriken#485) makes a writer with
+retention forget long-table occupants whose rows retention has dropped.
+This check asks whether, with every hindsight binary rebuilt against it,
+each 15-minute process's RssAnon stops growing once its window has filled.
+Context 01a2bdb7-008c-7093-523d-72a2c571e684 on the iop-aws instance. The
+prediction was filed in its description before the first submission:
+
+- expected: each 15-minute process has an RssAnon slope under 10 MB/h from
+  1200 s to the end of the run;
+- refuted if any 15-minute process grows more than 30 MB/h over that
+  interval; 10 to 30 MB/h is partial.
+
+The 4-hour processes are the control. Their window does not fill in 85
+minutes, so retention drops nothing and they are expected to keep growing.
+
+### Method
+
+- Build 01a2bdbb-67b1-7119-6301-7d87f0eef73c: harness source 7b1656c,
+  rezolus 34b1e426, rustc 1.101.0, `METRIKEN_STORAGE=0.15.3`
+  (`cargo update -p metriken-storage --precise 0.15.3` in every rezolus
+  build). Its log has `RESULT crit=metriken_storage_check want=0.15.3
+  ok=true`, and `bin/metriken-storage-{v5,v6main,v6carry,v6cc}.txt` in its
+  artifact all read `metriken-storage 0.15.3`.
+- Run 01a2bdd1-b730-712d-6a93-1b1ac703a48c: one c7i.xlarge, PLAN
+  "4h:ext4 15m:xfs", set 1, `RUN_S=5100`, `QUERY_S=60`, `AGENT_PORT=4251`,
+  `SERIES="cgroup_syscall task_cpu_usage"`. Its binaries are the context
+  artifact h-bins-ms0153.tgz. That file and the build's artifact have the
+  same sha256, a2f0a999895a43aaa5d54d7ff9243c5b6d4f4808a2cd8ad3f75dc10522fa1319.
+  The run's own output does not name the metriken-storage version.
+- Slopes: `memslope.py run.log probe.log` on the run's out-set1.tgz, a
+  least-squares fit of RssAnon (1 MB = 10⁶ B) against time over the
+  `crit=proc` samples, one per process every 60 s.
+- Positive control, not rerun: round 2 above, 01a2817a-b7fe-71c9-3a53-22c30bc1b619.
+  It differs from this run in more than metriken-storage. It locked
+  metriken-storage 0.15.1 (`src/writer.rs` is the same in 0.15.1 and
+  0.15.2), was built with rustc 1.100.1 from harness source e01711f, and
+  recorded 3360 s, so its fit window was 1200–3360 s (36 samples) against
+  1200–5100 s (66 samples) here.
+
+### Measured
+
+The run ended in `success` with status 0, `crit=agentcheck ok=true
+healthy=32`, no `crit=abort` and no `crit=early_exit` line, and ten `crit=dump
+ok=true`. Every process has `n=66` and `span_s=3900` in the fit.
+
+Per-process RssAnon slope, 1200 s to the end of the run (`memslope.py
+run.log`), in MB/h. The round-2 column is the same method on
+01a2817a's out-set1.tgz over 1200–3360 s. The middle column is this run
+cut to the round-2 window (`memslope.py --to=3360 run.log`):
+
+| process | 0.15.3, 1200–5100 s | 0.15.3, 1200–3360 s | round 2 (0.15.1), 1200–3360 s |
+| --- | --- | --- | --- |
+| v5a-15m | 11.9 | 7.2 | 129.1 |
+| v5b-15m | 13.4 | 17.2 | 86.5 |
+| v6carry-15m | 11.8 | 50.7 | 81.8 |
+| v6cc-15m | 48.1 | 63.7 | 103.9 |
+| v6main-15m | 46.9 | 49.3 | 56.3 |
+| v5a-4h | 72.5 | 106.7 | 87.5 |
+| v5b-4h | 66.7 | 84.0 | 67.5 |
+| v6carry-4h | 60.8 | 90.2 | 86.8 |
+| v6cc-4h | 57.6 | 75.2 | 87.8 |
+| v6main-4h | 40.4 | 88.8 | 70.0 |
+
+- The prediction is refuted. Two 15-minute processes, v6cc-15m and
+  v6main-15m, grew more than 30 MB/h. v5a-15m, v5b-15m and v6carry-15m
+  are in the partial band, 11.8–13.4 MB/h.
+- RssAnon is not smooth. Over 1200–4600 s the 15-minute processes ranged
+  (min to max): v5a-15m 146.6–171.1 MB, v5b-15m 144.2–177.5, v6carry-15m
+  104.2–150.4, v6cc-15m 112.3–161.0, v6main-15m 106.6–156.6. The largest
+  change between adjacent samples after 1200 s is 15–44 MB in each
+  15-minute process and 17–53 MB in each 4-hour process. Over 2640–4600 s
+  v6cc-15m stayed within 148.1–161.0 MB, while v6carry-15m and v6main-15m
+  still dropped to about 107 MB.
+- From 4800 s to 5100 s every 15-minute process rose 7–20 MB (v5a-15m
+  162.7 to 179.3 MB, v5b-15m 161.0 to 180.7, v6carry-15m 159.5 to 166.9,
+  v6cc-15m 176.4 to 183.7, v6main-15m 156.6 to 169.5). Over the same
+  interval the 4-hour processes changed by −1.1 to +11.3 MB.
+- The slope of a 15-minute process depends on the window: from 2700 s
+  (`--from=2700`) the five are 16.0–45.0 MB/h, and over 1200–4700 s
+  (`--to=4700`) v6carry-15m is −3.8 MB/h while v6cc-15m and v6main-15m are
+  42.4 and 45.0 MB/h. Only the 1200 s-to-end fit was filed.
+- RssFile is flat in every process (slope 0.0 MB/h).
+- The 4-hour control kept growing, 40.4–72.5 MB/h.
+- MemAvailable (`probe.log`, every 300 s): 7.199 GB at 0 s, 5.223 GB at
+  1200 s, 4.613 GB at 5100 s, a fall of 0.61 GB over 3900 s (about
+  0.56 GB/h). AnonPages rose from 1.894 to 2.478 GB over the same span.
+  Round 2 fell about 0.87 GB/h from 1800 to 3300 s, but that figure is from
+  SystemsLab's `memory_available`, a different source.
+- Series churn, from `gate2query series` on the dumps (`series.txt`). The
+  4-hour dumps cover the whole recording:
+
+  | dump | cgroup_syscall label sets | task_cpu_usage label sets | span_s | per hour |
+  | --- | --- | --- | --- | --- |
+  | v5a-4h | 434,741 | 411,191 | 5110 | 596,000 |
+  | v6cc-4h | 434,571 | 411,031 | 5108 | 596,000 |
+  | v5a-15m | 91,069 | 75,722 | 1195 | — |
+  | v6cc-15m | 91,834 | 76,456 | 1051 | — |
+
+  `cgroup_syscall` has 17 `op` values per cgroup: 25,573 distinct `__uid__`
+  in v5a-4h, 5,357 in v5a-15m. The count on each archive had return code 0. The loop's
+  glob also matched each dump directory's `snap.dendro`, which is not an
+  archive, and those four calls panicked with return code 101. They are not
+  counts. The control run 01a2808f-79f0-719e-dcd6-daef38ef1c31 had about
+  590,000 new series an hour in the same two metrics. That figure came from
+  SystemsLab's recording, not from a dump.
+- Host time: 1.91 instance-hours for the build and the run together
+  (`systemslab context cost`).
+
+### Inferred, not measured
+
+- The 4-hour processes give a noise floor for the round-2 comparison,
+  because the fix predicts no change in them. Over the same 1200–3360 s
+  window they differ from round 2 by −12.6 to +19.2 MB/h. The 15-minute
+  differences over that window are −122 (v5a), −69 (v5b), −40 (v6cc), −31
+  (v6carry) and −7 MB/h (v6main). Only v6main's is within the floor. Each
+  side is one run.
+- The fix removed most of the growth in v5a-15m, v5b-15m and v6carry-15m.
+  v6cc-15m and v6main-15m still grow about 47–48 MB/h. The arms run the
+  same metriken-storage, and their dependencies differ only in dendro and
+  crc32c. Whatever still grows is therefore in something v6cc and v6main
+  share and v6carry does not, or comes from timing rather than code. One run
+  cannot tell these apart, and no heap profile was taken.
+- The swings of up to 44 MB between samples look like the
+  allocator returning freed memory and taking it again. This is not shown.
+  With swings that size, a 65-minute least-squares slope has an uncertainty
+  of several MB/h per process.
+- Churn was comparable to the earlier control (596,000 against about
+  590,000 label sets an hour in the two metrics), so the 0.15.3 processes
+  saw as many new series as the 0.15.1 ones.
+- The rise in every 15-minute process over the last 5 minutes is not
+  explained. The dumps start at 5100 s, after the last sample.
+
 ## For the next long run
 
 - Keep `AGENT_PORT=4251` (run.toml's default) for any run longer than about
@@ -190,6 +324,8 @@ downloaded copy of the binaries tarball (94 MB). Round 2 moved both off.
   is rezolus planning the budget before it checks `enabled`; run.sh checks
   only the harness's agent's log.
 - The hindsight processes' memory still grows with every new series the
-  agent sends, about 1 GB/h for the ten of them under this loadgen. The
+  agent sends. Under this loadgen that was about 1 GB/h for the ten of them
+  on metriken-storage 0.15.1, and MemAvailable fell about 0.56 GB/h on
+  0.15.3 (01a2bdd1-b730-712d-6a93-1b1ac703a48c). The
   `MIN_AVAIL_KB` abort makes a host that runs short stop recording, dump,
   and upload instead of being cut off.

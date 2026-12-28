@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Per-process anonymous-memory slope: memslope.py [--from=S] <run.log> [probe.log]
+"""Per-process anonymous-memory slope: memslope.py [--from=S] [--to=E] <run.log> [probe.log]
 
 From run.sh's crit=t0 and crit=proc lines (one per arm every 60 s), for each
 arm: the least-squares slope of RssAnon against time over the samples taken
-at or after S seconds from t0 (default 1200, 20 minutes), in MB/h with
+at or after S seconds from t0 (default 1200, 20 minutes) and at or before E
+seconds (default: no limit), in MB/h with
 1 MB = 10^6 bytes (RssAnon is kB of 1024 bytes); the sample count and span;
 RssAnon at the first and last kept samples and their difference over the
 span; and the same slope for RssFile. With probe.log (memprobe.sh), also
@@ -31,9 +32,15 @@ def slope(pts):
 
 def main():
     args = sys.argv[1:]
-    frm = 1200
-    if args and args[0].startswith("--from="):
-        frm = int(args.pop(0).split("=", 1)[1])
+    frm, to = 1200, float("inf")
+    while args and args[0].startswith("--"):
+        k, v = args.pop(0).split("=", 1)
+        if k == "--from":
+            frm = int(v)
+        elif k == "--to":
+            to = int(v)
+        else:
+            sys.exit(f"unknown option {k}")
     run = args[0]
     t0 = None
     anon, filec = {}, {}
@@ -47,11 +54,11 @@ def main():
             s = int(d["wall_ms"]) / 1000 - t0
             anon.setdefault(d["arm"], []).append((s, int(d["anon_kb"]) * 1024 / 1e6))
             filec.setdefault(d["arm"], []).append((s, int(d["file_kb"]) * 1024 / 1e6))
-    print(f"t0={t0} from_s={frm}")
+    print(f"t0={t0} from_s={frm} to_s={to}")
     print("arm           n  span_s  anon_first_MB  anon_last_MB  delta_MB  anon_slope_MB/h  file_slope_MB/h")
     for arm in sorted(anon, key=lambda a: (a.split("-")[-1], a)):
-        a = [p for p in anon[arm] if p[0] >= frm]
-        f = [p for p in filec[arm] if p[0] >= frm]
+        a = [p for p in anon[arm] if frm <= p[0] <= to]
+        f = [p for p in filec[arm] if frm <= p[0] <= to]
         if not a:
             print(f"{arm:12s} no samples after {frm}")
             continue

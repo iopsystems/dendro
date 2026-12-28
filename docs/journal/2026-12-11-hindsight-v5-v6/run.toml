@@ -75,7 +75,7 @@ wait $RUN
 touch /tmp/job/probe.stop
 wait $PROBE
 if [ -n "{SERIES}" ]; then
-  for d in /mnt/t-*/dump-v5a-*/*.dendro /mnt/t-*/dump-v6cc-*/*.dendro; do
+  for d in /mnt/t-*/dump-v5a-*/snap-*.dendro /mnt/t-*/dump-v6cc-*/snap-*.dendro; do
     [ -e "$d" ] || continue
     arm=$(basename "$(dirname "$d")"); arm=${arm#dump-}
     case $arm in v5*) q=gate2query-v5;; *) q=gate2query-v6;; esac
