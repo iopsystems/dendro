@@ -3246,3 +3246,96 @@ found ambiguous or incomplete while building the writer:
 - After `Closed`, the writer continues in the same region and takes
   `Closed`'s end as the synced point for the next change's `prev_end`.
   §R6.5 implies this but does not say it.
+
+### Fixes after review
+
+A review of the step 4 writer found the cases below. Each fix has a
+directed test in `src/archive/store/region_writer_tests.rs` (one in
+`src/archive/convert/tests.rs`), seen red on the code before the fix or
+under the mutation named.
+
+| test | what it checks | red on |
+| --- | --- | --- |
+| `a_commit_that_does_not_fit_after_the_change_index_is_refused` | §R6.2: a commit checked against the head region again after a change, whose `Index` is of the catalog as of now; a retry when the head holds only its opening `Index` is refused with no further change | the code before the fix (the commit returned `Ok` and ended 529,048 bytes past its region) |
+| `an_index_that_does_not_fit_an_empty_region_consumes_no_region` | §R6.3 without parts: the `Index` is encoded before the header; one that does not fit is refused with nothing written, on every attempt | the size check removed (the debug assertion in `head_write` fires: a record past the head region's end) |
+| `a_record_pinned_twice_keeps_both_pins_after_a_reopen` | §R7.1: a record the catalog pins twice keeps both pins in the counters a writer open builds | the code before the fix (`Live::insert` reset the pins) |
+| `a_region_writer_refuses_a_rebase` | a rebase of a region file is refused | the code before the fix (it wrote a linear file) |
+| `space_stats_of_a_region_file_report_file_quantities` | `log_bytes` is a file offset, `block_size` is not 0 | the code before the fix |
+| `close_with_a_change_owed_writes_nothing_in_the_left_region` | §R6.4: close changes region first when a change is owed | the code before the fix; also `StayAfterFailure` |
+| `the_regions_section_records_where_each_left_region_ends` | §R3: `end` of a left head region is its successor's `prev_end`, at a change and after a writer open | the code before the fix (`end` 0) |
+| `zeros_ahead_stop_at_the_end_of_a_small_head_region` | §R7.5 at 4 MiB regions, where "the rest of the region" binds | the clamp and the early return removed from `zeros_ahead` (the 32 MiB test, `zeros_ahead_stay_inside_the_head_region`, stays green under that mutation) |
+| `zeros_that_fail_at_a_change_are_written_by_the_next_commit` | §R7.5: zeros that fail at a change are not counted as written | the old `zeros_to` expression |
+| `layout_refusals_name_the_layout_to_open_with` | the layout refusals say which `Layout` to open with, not "a newer dendro reads it" | the code before the fix |
+| `a_regions_writer_refuses_a_v5_file_and_leaves_it` | a v5 file with `Layout::Regions` is `UnsupportedFeature`, not `NotAnArchive` | the code before the fix |
+| `a_writer_open_steps_over_a_lost_marker_before_an_empty_commit` | §R2.4, §R6.4 step 3: the walk back to the last commit with operations steps over one lost marker | the code before the fix (`Corrupt` on a file a reader opens); also `PrevEndPastMarker` |
+| `a_writer_open_does_not_write_back_a_tail_that_changed_since_it_was_checked` | §R6.4 step 2: the tail is written again only if it still frames and checks, blobs included | the check removed |
+
+The step 4 mutations, run again on the final code
+(`DENDRO_REGION_MUTATION=<name>` on the test binary, filtered to
+`region_writer_tests`; with no mutation all 26 pass):
+
+| mutation | tests that fail |
+| --- | --- |
+| `RetrySamePosition` | `a_failed_header_write_retries_at_another_position_and_frees_the_first`, `a_header_retry_skips_a_free_region_whose_header_checks`, `repeated_header_failures_stop_the_writer_at_the_cap` |
+| `RetryTakesChecking` | `a_header_retry_skips_a_free_region_whose_header_checks` |
+| `FirstHeaderGrows` | `a_first_header_takes_the_lowest_free_region`, `a_header_retry_skips_a_free_region_whose_header_checks`, `under_enospc_a_first_header_prefers_an_unpunched_region` |
+| `IgnoreUnpunched` | `under_enospc_a_first_header_prefers_an_unpunched_region` |
+| `StayAfterFailure` | `a_failed_commit_sync_leaves_the_region`, `close_with_a_change_owed_writes_nothing_in_the_left_region` |
+| `IndexRetryWritesHeader` | `a_failed_change_index_is_written_again_at_the_same_position` |
+| `NoCap` | `repeated_header_failures_stop_the_writer_at_the_cap` |
+| `OpenSamePosition` | `a_writer_open_completes_a_change_in_progress_elsewhere` |
+| `PrevEndPastMarker` | `a_writer_open_after_a_kill_changes_region_from_the_last_commit`, `a_writer_open_steps_over_a_lost_marker_before_an_empty_commit` |
+
+Limits the fixes set, without parts. An `Index` grows more slowly than
+the log for every operation measured (per byte of log, 0.90 for sources
+with 1 KiB of metadata, 0.63 for rows on new streams, 0.93 for 100 such
+rows in one commit, 0.33 for empty segments), so the catalog fills a
+region only up to a commit's size short of it, and the `Index` passes an
+empty region only through the `Regions` section's entry per region in
+use, which region changes add without log. Once a commit does not fit
+the region after the `Index` its change would write, every commit of that
+size is refused at once; smaller ones are written. Once the `Index` does
+not fit an empty region, commits that fit the rest of the head region are
+written, and every commit that needs a change, and close, are refused
+with "the Index of N bytes does not fit an empty region"; nothing is
+written for them, no position is taken, and the file reads to its last
+record. A writer open of such a file returns a writer whose commits are
+refused the same way. The commit refusal's text gave the path twice
+(`commit_ops` adds it to an `Error::Message`); neither message includes it
+now.
+
+Two more writer-open fixes came from the review's plausible items. The
+walk back from the end of the log to the last commit with operations
+(`last_synced_point`) did not step over a lost marker, so a lost marker
+followed by an empty commit made the writer open return `Corrupt` on a
+file a reader opens. No `ArchiveMut` call writes an empty commit (it is a
+settle there), so only a caller of `LogWriter::commit` with no operations
+reaches it. And the rewrite of the base's tail read the bytes from the
+file a second time and wrote them without checking them; it now writes
+them only if they still frame and check, so a page evicted after a failed
+writeback between the open's read and the rewrite fails the open instead
+of leaving a change whose `prev_end` names bytes the disk does not hold.
+
+`run-seeds.sh` now names the layout on each seed line, sends the build's
+diagnostics to stderr, exits 3 when the seed lines are not one per seed,
+and takes `SIM_BIN` to run a copied binary. The review saw a shared
+target directory between two worktrees give a stale binary that ignored
+`SIM_LAYOUT` and reported every seed ok: cargo names the test binary by a
+hash of its metadata, not its source, so both checkouts wrote
+`dendro-f5eb397adb83f197` in one place. The linear comparison was redone
+with separate target directories: main at 9d54918 built in its own
+worktree and target directory, the two binaries compared (they differ),
+and random, in-order, adversarial seeds 0..1000 run on each. With the
+elapsed time and the layout tag removed, the 1,000 seed lines are
+identical, the 43 violation lines are identical, and the same five seeds
+fail on both (103, 249, 631, 770, 914). The run prints each failing seed
+twice, once among the seed lines and once under "failures:"; counting
+`FAILED` lines therefore doubles the failures, which is how the
+`PrevEndPastMarker` count above was first given as 12.
+
+Specification changes, both in §R6.4 and both writer rules this step's
+code already followed: a writer open syncs the file's directory before it
+reports any commit durable; and the regions a writer open frees exclude
+those an `Index` in the base's log names (a part, or any reference it
+holds), not only the parts it names. No model configuration covers
+either.
