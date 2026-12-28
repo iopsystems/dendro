@@ -7,7 +7,16 @@ at or after S seconds from t0 (default 1200, 20 minutes) and at or before E
 seconds (default: no limit), in MB/h with
 1 MB = 10^6 bytes (RssAnon is kB of 1024 bytes); the sample count and span;
 RssAnon at the first and last kept samples and their difference over the
-span; and the same slope for RssFile. With probe.log (memprobe.sh), also
+span; and the same slope for RssFile.
+
+For RssAnon it also prints a standard error of the slope that allows for
+autocorrelated residuals: the ordinary least-squares standard error,
+sqrt(SSE / (n - 2) / Sxx), multiplied by sqrt((1 + r) / (1 - r)), where r is
+the lag-1 autocorrelation of the fit's residuals (taken as 0 when negative).
+This is the AR(1) correction for a slope against a time trend; it assumes the
+residuals are AR(1). Also an approximate 95% interval, slope +- 2 SE, and the
+slope of each half of the kept samples (the first n // 2 and the rest),
+with the time of the first sample of the second half. With probe.log (memprobe.sh), also
 MemAvailable and AnonPages at each probe sample, against the probe's own
 clock (it starts a few seconds before t0). Text only.
 """
@@ -28,6 +37,23 @@ def slope(pts):
     sxx = sum((t - mx) ** 2 for t, _ in pts)
     sxy = sum((t - mx) * (v - my) for t, v in pts)
     return sxy / sxx
+
+
+def slope_se(pts):
+    """Slope and its AR(1)-corrected standard error (per second), and r."""
+    n = len(pts)
+    if n < 4:
+        return float("nan"), float("nan"), float("nan")
+    b = slope(pts)
+    mx = sum(t for t, _ in pts) / n
+    my = sum(v for _, v in pts) / n
+    sxx = sum((t - mx) ** 2 for t, _ in pts)
+    res = [v - (my + b * (t - mx)) for t, v in pts]
+    sse = sum(e * e for e in res)
+    se = (sse / (n - 2) / sxx) ** 0.5
+    r = sum(res[i] * res[i - 1] for i in range(1, n)) / sse if sse > 0 else 0.0
+    rc = max(r, 0.0)
+    return b, se * ((1 + rc) / (1 - rc)) ** 0.5, r
 
 
 def main():
@@ -65,6 +91,15 @@ def main():
         span = a[-1][0] - a[0][0]
         print(f"{arm:12s} {len(a):3d} {span:7.0f} {a[0][1]:14.1f} {a[-1][1]:13.1f} {a[-1][1]-a[0][1]:9.1f}"
               f" {slope(a)*3600:16.1f} {slope(f)*3600:16.1f}")
+    print("arm           anon_slope_MB/h  se_MB/h  r1     ci95_lo  ci95_hi  half1_MB/h  half2_MB/h  half2_from_s")
+    for arm in sorted(anon, key=lambda a: (a.split("-")[-1], a)):
+        a = [p for p in anon[arm] if frm <= p[0] <= to]
+        if len(a) < 8:
+            continue
+        b, se, r = slope_se(a)
+        h = len(a) // 2
+        print(f"{arm:12s} {b*3600:16.1f} {se*3600:8.1f} {r:5.2f} {(b-2*se)*3600:9.1f} {(b+2*se)*3600:8.1f}"
+              f" {slope(a[:h])*3600:11.1f} {slope(a[h:])*3600:11.1f} {a[h][0]:13.0f}")
     if len(args) > 1:
         print("probe at_s  MemAvailable_GB  AnonPages_GB  Shmem_MB")
         for line in open(args[1], errors="replace"):
