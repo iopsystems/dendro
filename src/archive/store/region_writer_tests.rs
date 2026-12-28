@@ -409,3 +409,78 @@ fn zeros_ahead_stay_inside_the_head_region() {
     let len = std::fs::metadata(&path).unwrap().len();
     assert_eq!(len, region::FIRST_REGION + (32 << 20), "no growth past the region");
 }
+
+/// A writer whose regions 0 to `n - 1` hold nothing live: one source, then
+/// `n - 1` region changes, the head at position `n - 1`.
+fn empty_regions(path: &Path, n: u32) -> (ArchiveMut, Faults, i64) {
+    let faults = Faults::none();
+    let mut db = ArchiveMut::create_with_layout_faults(path, layout(), faults.clone()).unwrap();
+    let id = db.insert_source(&meta("a")).unwrap();
+    for _ in 1..n {
+        with_writer(&db, |w| w.force_region_change());
+        db.settle_for_test().unwrap();
+    }
+    assert_eq!(with_writer(&db, |w| w.head_region()).0, n - 1);
+    (db, faults, id)
+}
+
+/// §R6.3 step 1: a first header takes the free region with the lowest
+/// position, not the growth position.
+#[test]
+fn a_first_header_takes_the_lowest_free_region() {
+    let (_d, path) = tmp("a.dendro");
+    let (mut db, _faults, id) = empty_regions(&path, 3);
+    with_writer(&db, |w| w.free_for_test(&[0, 1]));
+    with_writer(&db, |w| w.force_region_change());
+    db.insert_wal_rows(id, &[row(1, 1024)]).unwrap();
+    assert_eq!(with_writer(&db, |w| w.head_region()).0, 0);
+    let len = std::fs::metadata(&path).unwrap().len();
+    assert_eq!(len, region::FIRST_REGION + 3 * S, "no growth");
+    drop(db);
+    check(&path, id, &[1]);
+}
+
+/// §R6.3, a header retry: the lowest free position whose header block is
+/// a tombstone or does not check. A free region whose old header checks
+/// may be a held header a later sync made durable, and is skipped.
+#[test]
+fn a_header_retry_skips_a_free_region_whose_header_checks() {
+    let (_d, path) = tmp("a.dendro");
+    let (mut db, faults, id) = empty_regions(&path, 4);
+    // Position 0 free with a tombstone; 1 free with its old head header.
+    with_writer(&db, |w| w.free_for_test(&[0]));
+    with_writer(&db, |w| w.mark_free_unpunched_for_test(1));
+    assert!(header_at(&path, 1).is_some_and(|h| h.role == Role::Head));
+    with_writer(&db, |w| w.force_region_change());
+    // The first header goes to 0, the lowest free; its write fails.
+    fail_in(&faults, 1);
+    assert!(db.insert_wal_rows(id, &[row(1, 1024)]).is_err());
+    assert_eq!(with_writer(&db, |w| w.held_positions()), vec![0]);
+    db.insert_wal_rows(id, &[row(2, 1024)]).unwrap();
+    let p = with_writer(&db, |w| w.head_region()).0;
+    assert_eq!(p, 4, "the retry skipped position 1, whose header checks");
+    drop(db);
+    check(&path, id, &[2]);
+}
+
+/// §R6.3 and §R7.6: under `ENOSPC` a first header prefers an unpunched
+/// free region, which needs no allocation.
+#[test]
+fn under_enospc_a_first_header_prefers_an_unpunched_region() {
+    let (_d, path) = tmp("a.dendro");
+    let (mut db, _faults, id) = empty_regions(&path, 3);
+    with_writer(&db, |w| w.free_for_test(&[0]));
+    with_writer(&db, |w| w.mark_free_unpunched_for_test(1));
+    assert_eq!(
+        with_writer(&db, |w| w.free_positions_known()),
+        vec![(0, true), (1, false)]
+    );
+    with_writer(&db, |w| {
+        w.set_enospc();
+        w.force_region_change();
+    });
+    db.insert_wal_rows(id, &[row(1, 1024)]).unwrap();
+    assert_eq!(with_writer(&db, |w| w.head_region()).0, 1);
+    drop(db);
+    check(&path, id, &[1]);
+}

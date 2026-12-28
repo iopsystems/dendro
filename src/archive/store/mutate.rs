@@ -168,6 +168,15 @@ impl ArchiveMut {
         Self::open_with_as(path, faults, layout)
     }
 
+    /// The writer's `settle`: a region change owed is made now.
+    #[cfg(test)]
+    pub(crate) fn settle_for_test(&mut self) -> Result<()> {
+        match &mut *self.db.state.borrow_mut() {
+            State::Writer(w) => w.settle(),
+            State::Reader { .. } => unreachable!(),
+        }
+    }
+
     /// [`open`](Self::open) for a writer of `layout`. **Unstable**: see
     /// [`Layout`]. A file of the other layout is refused with
     /// [`Error::UnsupportedFeature`]; a v4 or v5 file is converted only for

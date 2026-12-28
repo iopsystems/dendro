@@ -487,6 +487,27 @@ impl LogWriter {
         }
     }
 
+    /// Free the regions at `positions` as §R7.3 does (a tombstone, a full
+    /// sync, a punch), standing in for the freeing of a later step. The
+    /// catalog must name nothing in them.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn free_for_test(&mut self, positions: &[u32]) {
+        assert!(!positions.contains(&self.rg().head));
+        self.free_positions(positions);
+    }
+
+    /// Take the region at `p` as free and unpunched without writing its
+    /// header block: a free region whose tombstone failed, its old header
+    /// still checking (§R7.3).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn mark_free_unpunched_for_test(&mut self, p: u32) {
+        let r = self.rg_mut();
+        assert_ne!(p, r.head);
+        r.in_use.remove(&p);
+        r.free.insert(p, false);
+        r.rebuild_space();
+    }
+
     /// Act as after a write that failed with `ENOSPC` (§R7.6).
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_enospc(&mut self) {
@@ -1214,6 +1235,10 @@ impl LogWriter {
     fn free_positions(&mut self, positions: &[u32]) {
         let mut written = Vec::new();
         for &p in positions {
+            if p == self.rg().head {
+                debug_assert!(false, "the head region is never freed");
+                continue;
+            }
             let Ok(n) = nonce() else { continue };
             let r = self.rg_mut();
             r.high_seq += 1;
