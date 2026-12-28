@@ -805,8 +805,7 @@ fn the_next_writer_opens_a_closed_log_with_trailing_zeros() {
 /// second time for its `Regions` section, which holds the `end` of each
 /// left head region whose successor has since been freed. When that read
 /// fails, the open fails; it does not go on without the section and write
-/// an `Index` that gives the region no `end`. Found by the simulation's
-/// invariant 7 (seed 63, punch, in order, adversarial).
+/// an `Index` that gives the region no `end`.
 #[test]
 fn a_writer_open_whose_read_of_the_newest_index_fails_returns_the_error() {
     use crate::archive::Layout;
@@ -848,8 +847,8 @@ fn a_writer_open_whose_read_of_the_newest_index_fails_returns_the_error() {
     let opened = ArchiveMut::open_with_layout(&path, layout);
     assert_eq!(fs.hooks_pending(), 0, "the read failed");
     if let Ok(mut w) = opened {
-        // The code before the fix: the open went on, and the next `Index`
-        // (here the close's) gave seq 1 no `end`.
+        // An open that goes on without the section: the next `Index`
+        // (here the close's) gives seq 1 no `end`.
         w.insert_wal_rows(id, &[row(1002)]).unwrap();
         drop(w);
         let w = ArchiveMut::open_with_layout(&path, layout).unwrap();

@@ -183,7 +183,10 @@ impl ArchiveMut {
     /// [`Error::UnsupportedFeature`]. A v4 or v5 file is converted only for
     /// [`Layout::Linear`]; [`Layout::Regions`] refuses it with
     /// [`Error::UnsupportedFeature`], writing nothing (without `read-v5`,
-    /// with [`Error::ReadV5Disabled`]).
+    /// with [`Error::ReadV5Disabled`]). For [`Layout::Regions`], a failed
+    /// read of the newest `Index` during the open fails the open with
+    /// [`Error::Io`]; nothing is written to the file and the lock is
+    /// released.
     pub fn open_with_layout(path: &Path, layout: Layout) -> Result<Self> {
         Self::open_with_as(path, Faults::none(), layout)
     }

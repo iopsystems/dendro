@@ -28,7 +28,9 @@
 //!    the newest `Index` gives each left head region its successor's
 //!    `prev_end` as its `end`, and each one the catalog names the same
 //!    `end` as every earlier `Index` checked since the last power loss
-//!    (FORMAT-v6-regions §R7.1, §R3).
+//!    (FORMAT-v6-regions §R7.1, §R3). A writer open builds its counters
+//!    from the catalog, so the counter comparison can differ only before
+//!    a close.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -876,8 +878,8 @@ fn writer_op(env: &Env, st: &mut WriterState, op: WOp) {
                 row: row.clone(),
             }];
             // On a region file, every fourth tick writes two rows in one
-            // commit, so that a record holds two pins (invariant 7). The
-            // linear layout's ticks stay as they were, and so do its runs.
+            // commit, so that a record holds two pins (invariant 7). A
+            // linear file's tick writes one row.
             if env.cfg.layout != Layout::Linear && ts % 4 == 0 {
                 st.next_ts += 1;
                 rows.push(WalRow {

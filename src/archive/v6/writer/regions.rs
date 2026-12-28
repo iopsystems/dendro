@@ -971,8 +971,8 @@ impl LogWriter {
         let len = layout.record_len;
         let too_large = |w: &LogWriter| {
             Error::Message(format!(
-                "a commit of {len} bytes does not fit a region of {} bytes after its \
-                 opening Index of {} bytes (FORMAT-v6-regions §R6.2)",
+                "a commit of {len} bytes does not fit a region of {} bytes less the \
+                 last Index of {} bytes (FORMAT-v6-regions §R6.2)",
                 w.rg().region_bytes,
                 w.rg().last_index_len
             ))
@@ -981,8 +981,8 @@ impl LogWriter {
             let r = self.rg();
             (r.region_bytes - HEADER_BLOCK).checked_sub(r.last_index_len)
         };
-        // `last_index_len` is the newest `Index` the writer wrote or a
-        // writer open read. When the head region holds only the `Index` a
+        // `last_index_len` is the length of the newest `Index` the writer
+        // wrote or a writer open read. When the head region holds only the `Index` a
         // change opened it with, this is the same test as `fits` below, so
         // a retry there is refused here with no further change.
         if room_empty.is_none_or(|room| len + MARKER_LEN > room) {

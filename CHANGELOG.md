@@ -74,11 +74,12 @@ prerelease, but does not publish to crates.io.
   needs a region change after that is refused with nothing written, and
   so are every later commit and close, in this handle and after a writer
   open. The file stays readable. A commit larger than an empty region
-  less the `Index` it would follow is refused and is not written, also in
-  the first commits after a writer open of a cleanly closed file; when
+  less the last `Index` written, or read at a writer open, is refused and
+  is not written, including in the first commits after a writer open of a
+  cleanly closed file; when
   the catalog grew since the last `Index`, a region change is made first.
-  A writer open whose read of the newest `Index` fails returns the error
-  rather than writing a later `Index` without the ends of left regions.
+  A writer open returns the error when its read of the newest `Index`
+  fails.
   A region writer refuses `ArchiveMut::rebase`, and refuses a v4 or v5
   file, with `Error::UnsupportedFeature` (`Error::ReadV5Disabled` for a
   v4 or v5 file without the `read-v5` feature).

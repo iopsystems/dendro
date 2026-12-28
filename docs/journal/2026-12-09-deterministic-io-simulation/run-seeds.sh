@@ -2,10 +2,10 @@
 # Run simulation seeds in parallel: run-seeds.sh <mode> <first> <count> [jobs]
 # <mode> is adversarial, ext4 or xfs. Prints one line per seed, ending in
 # the layout it ran (SIM_LAYOUT, linear by default); a failing seed prints
-# its violations. Exits 1 when any seed failed, and 3 when the seed lines
-# tagged with the layout asked for are not one per seed (a build that
-# failed, or a stale binary that does not run the seeds or ignores
-# SIM_LAYOUT).
+# its violations. Exits 3 when the seed lines tagged with the layout asked
+# for are not one per seed (a build that failed, or a stale binary that
+# does not run the seeds or ignores SIM_LAYOUT), whether or not a seed
+# failed; otherwise 1 when any seed failed.
 set -euo pipefail
 mode=$1 first=$2 count=$3 jobs=${4:-8}
 cd "$(git rev-parse --show-toplevel)"
