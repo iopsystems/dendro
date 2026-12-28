@@ -450,7 +450,11 @@ impl LogWriter {
     /// layout (FORMAT-v6-regions §R6.1) the magic, the header with bit 0 and
     /// `region_bytes`, zeros to 4,096, region 0's header and its `Index`,
     /// synced under the temporary name and renamed.
-    pub(crate) fn create_as(path: &Path, faults: Faults, layout: LayoutChoice) -> Result<LogWriter> {
+    pub(crate) fn create_as(
+        path: &Path,
+        faults: Faults,
+        layout: LayoutChoice,
+    ) -> Result<LogWriter> {
         if let LayoutChoice::Regions(n) = layout {
             if !super::region::valid_region_bytes(n) {
                 return Err(Error::Message(format!(
@@ -895,7 +899,10 @@ impl LogWriter {
     /// reaches the device, and the drive's cache is left to the full sync
     /// before the rename. The copy stays unsynced for every other purpose.
     pub(crate) fn write_back(&mut self) -> Result<()> {
-        debug_assert!(self.regions.is_none(), "a copy is written in the linear layout");
+        debug_assert!(
+            self.regions.is_none(),
+            "a copy is written in the linear layout"
+        );
         let path = self.path.clone();
         self.sync_log(Durability::Commit).map_err(io(&path, "sync"))
     }

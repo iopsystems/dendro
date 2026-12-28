@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::*;
+use crate::archive::v6::fault::{Fault, Faults};
 use crate::archive::v6::region::{self, Role, Slot, Vector, HEADER_BLOCK};
 use crate::archive::v6::writer::Mutation;
-use crate::archive::v6::fault::{Fault, Faults};
 use crate::archive::{Depth, Layout, SegmentMeta, SourceMeta, WalRow};
 
 const S: u64 = 4 << 20;
@@ -62,13 +62,9 @@ fn with_writer<T>(db: &ArchiveMut, f: impl FnOnce(&mut LogWriter) -> T) -> T {
 fn vector(path: &Path) -> Vector {
     let bytes = std::fs::read(path).unwrap();
     let (_, header, _) = log::read_header(&bytes[..], "t").unwrap();
-    Vector::read(
-        &bytes[..],
-        header.region_bytes.unwrap(),
-        &header.file_uuid,
-    )
-    .unwrap()
-    .unwrap()
+    Vector::read(&bytes[..], header.region_bytes.unwrap(), &header.file_uuid)
+        .unwrap()
+        .unwrap()
 }
 
 /// Every check a test makes of a file it leaves: it opens, its rows are
@@ -146,12 +142,18 @@ fn segments_and_eviction_keep_the_live_counters_equal_to_a_rebuild() {
             db.evict_before(id, (seq as i64 - 3) * 1000).unwrap();
         }
         with_writer(&db, |w| {
-            assert_eq!(*w.region_live(), w.region_live_rebuilt(), "after segment {seq}");
+            assert_eq!(
+                *w.region_live(),
+                w.region_live_rebuilt(),
+                "after segment {seq}"
+            );
         });
     }
     drop(db);
     let db = ArchiveMut::open_with_layout(&path, layout()).unwrap();
-    with_writer(&db, |w| assert_eq!(*w.region_live(), w.region_live_rebuilt()));
+    with_writer(&db, |w| {
+        assert_eq!(*w.region_live(), w.region_live_rebuilt())
+    });
 }
 
 /// A writer on a new region file whose calls pass through the returned
@@ -174,7 +176,11 @@ fn fail_in(faults: &Faults, k: u64) {
 }
 
 fn header_at(path: &Path, p: u32) -> Option<region::RegionHeader> {
-    vector(path).slots.get(p as usize).and_then(Slot::header).copied()
+    vector(path)
+        .slots
+        .get(p as usize)
+        .and_then(Slot::header)
+        .copied()
 }
 
 /// "A kill": the file as the page cache holds it, copied to `to` while
@@ -207,7 +213,11 @@ fn a_failed_commit_sync_leaves_the_region() {
     let prev = h.prev.unwrap();
     assert_eq!(prev.seq, seq0);
     assert!(prev.abandoned);
-    assert!(prev.end <= failed_at, "prev_end {} is before the failed commit at {failed_at}", prev.end);
+    assert!(
+        prev.end <= failed_at,
+        "prev_end {} is before the failed commit at {failed_at}",
+        prev.end
+    );
     // Nothing was written again in the left region: the failed commit's
     // bytes are as it wrote them.
     let after = std::fs::read(&path).unwrap();
@@ -242,7 +252,10 @@ fn a_failed_header_write_retries_at_another_position_and_frees_the_first() {
         assert!(with_writer(&db, |w| w.held_positions()).is_empty());
         let t = header_at(&path, first).expect("a tombstone");
         assert_eq!(t.role, Role::Tombstone);
-        assert!(t.seq > seq, "the tombstone's seq is above the completed head's");
+        assert!(
+            t.seq > seq,
+            "the tombstone's seq is above the completed head's"
+        );
         drop(db);
         check(&path, id, &[1, 2, 3, 5]);
     }
@@ -307,7 +320,11 @@ fn a_writer_open_after_a_kill_changes_region_from_the_last_commit() {
     let (p0, seq0) = with_writer(&db, |w| w.head_region());
     let commit_end = with_writer(&db, |w| w.synced_end_for_test());
     let log_end = with_writer(&db, |w| w.end_file_for_test());
-    assert_eq!(log_end, commit_end + log::MARKER_LEN, "a marker follows the commit");
+    assert_eq!(
+        log_end,
+        commit_end + log::MARKER_LEN,
+        "a marker follows the commit"
+    );
     let copy = path.with_extension("killed");
     killed_copy(&path, &copy);
     drop(db);
@@ -315,7 +332,10 @@ fn a_writer_open_after_a_kill_changes_region_from_the_last_commit() {
     let (p1, seq1) = with_writer(&w, |w| w.head_region());
     assert!(seq1 > seq0 && p1 != p0);
     let prev = header_at(&copy, p1).unwrap().prev.unwrap();
-    assert_eq!((prev.seq, prev.end, prev.abandoned), (seq0, commit_end, true));
+    assert_eq!(
+        (prev.seq, prev.end, prev.abandoned),
+        (seq0, commit_end, true)
+    );
     w.insert_wal_rows(id, &[row(5, 1024)]).unwrap();
     drop(w);
     check(&copy, id, &[1, 2, 3, 4, 5]);
@@ -340,7 +360,10 @@ fn a_writer_open_completes_a_change_in_progress_elsewhere() {
     check(&copy, id, &[1, 2, 3]);
     let mut w = ArchiveMut::open_with_layout(&copy, layout()).unwrap();
     let (p, seq) = with_writer(&w, |w| w.head_region());
-    assert_ne!(p, in_progress.position, "completed over the in-progress header");
+    assert_ne!(
+        p, in_progress.position,
+        "completed over the in-progress header"
+    );
     assert!(seq > in_progress.seq);
     assert_eq!(
         header_at(&copy, p).unwrap().prev.unwrap(),
@@ -395,7 +418,11 @@ fn zeros_ahead_stay_inside_the_head_region() {
         std::fs::metadata(&path).unwrap().len(),
         region::FIRST_REGION + (32 << 20)
     );
-    assert!(Archive::open(&path).unwrap().read_sources().unwrap().is_empty());
+    assert!(Archive::open(&path)
+        .unwrap()
+        .read_sources()
+        .unwrap()
+        .is_empty());
     let id = db.insert_source(&meta("a")).unwrap();
     let start = region::FIRST_REGION + HEADER_BLOCK;
     let z0 = with_writer(&db, |w| w.zeros_to());
@@ -407,7 +434,11 @@ fn zeros_ahead_stay_inside_the_head_region() {
         assert!(z <= region::FIRST_REGION + (32 << 20), "inside the region");
     }
     let len = std::fs::metadata(&path).unwrap().len();
-    assert_eq!(len, region::FIRST_REGION + (32 << 20), "no growth past the region");
+    assert_eq!(
+        len,
+        region::FIRST_REGION + (32 << 20),
+        "no growth past the region"
+    );
 }
 
 /// A writer whose regions 0 to `n - 1` hold nothing live: one source, then

@@ -390,7 +390,8 @@ impl Applied {
                 SegmentBefore::Absent => Vec::new(),
                 SegmentBefore::Was(d, i) => blobs(Some(d), i),
                 SegmentBefore::IndexWas(old) => blobs(
-                    now.map(|n| n.data).or_else(|| removed_data.get(&key).copied()),
+                    now.map(|n| n.data)
+                        .or_else(|| removed_data.get(&key).copied()),
                     old,
                 ),
             };

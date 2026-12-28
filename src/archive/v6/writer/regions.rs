@@ -29,8 +29,8 @@ use crate::archive::v6::record::{
     encode, encode_closed, encode_seeded, read_framed, Framed, HeaderMeta, Kind, Layout,
 };
 use crate::archive::v6::region::{
-    self, addr, region_start, seed_crc, seq_of, within, Mapped, Prev, RegionEntry,
-    RegionHeader, RegionsSection, Role, Slot, Space, FIRST_REGION, HEADER_BLOCK,
+    self, addr, region_start, seed_crc, seq_of, within, Mapped, Prev, RegionEntry, RegionHeader,
+    RegionsSection, Role, Slot, Space, FIRST_REGION, HEADER_BLOCK,
 };
 use crate::archive::v6::space;
 use crate::archive::v6::sys::{self, Durability, Handle, SpaceCall};
@@ -123,7 +123,10 @@ impl Live {
             if pins == 0 && !keep {
                 self.records.remove(&at);
                 let s = seq_of(at);
-                let n = self.by_seq.get_mut(&s).expect("a region with a live record");
+                let n = self
+                    .by_seq
+                    .get_mut(&s)
+                    .expect("a region with a live record");
                 *n -= len;
                 if *n == 0 {
                     self.by_seq.remove(&s);
@@ -564,7 +567,9 @@ impl LogWriter {
     /// file, to compare with [`region_live`](Self::region_live).
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn region_live_rebuilt(&self) -> Live {
-        let frames = self.region_frames(&self.live_seqs());
+        let frames = self
+            .region_frames(&self.live_seqs())
+            .expect("the regions read");
         Live::of_catalog(&self.catalog, &frames)
     }
 
@@ -630,7 +635,9 @@ impl LogWriter {
         let mut image = crate::archive::v6::record::MAGIC.to_vec();
         image.extend(encode(Kind::Header as u8, 0, 0, &header.encode(), &[]));
         if image.len() as u64 > FIRST_REGION {
-            return Err(Error::Message("the header runs into the first region".into()));
+            return Err(Error::Message(
+                "the header runs into the first region".into(),
+            ));
         }
         image.resize(FIRST_REGION as usize, 0);
         let h = RegionHeader {
@@ -850,9 +857,9 @@ impl LogWriter {
         }
         // Checked before anything is written, so a refused operation writes
         // nothing; the offsets are taken again after any change.
-        let checked = self
-            .catalog
-            .try_commit(self.end, self.end + layout.body_start, &decoded.ops)?;
+        let checked =
+            self.catalog
+                .try_commit(self.end, self.end + layout.body_start, &decoded.ops)?;
         self.catalog.revert(checked);
         let fits = |w: &LogWriter| w.end_file() + len + MARKER_LEN <= w.rg().head_end();
         if self.rg().pending.is_none() && self.sync_markers && self.marker_due && fits(self) {
@@ -994,8 +1001,14 @@ impl LogWriter {
     fn take_position(&self, rule: Rule) -> u32 {
         let r = self.rg();
         let len = self.media.len_now().unwrap_or(0);
-        let growth = region::positions(len, r.region_bytes)
-            .max(r.in_use.keys().chain(r.held.iter()).map(|&p| p + 1).max().unwrap_or(0));
+        let growth = region::positions(len, r.region_bytes).max(
+            r.in_use
+                .keys()
+                .chain(r.held.iter())
+                .map(|&p| p + 1)
+                .max()
+                .unwrap_or(0),
+        );
         let prefer_unpunched = r.enospc && !r.mutated(Mutation::IgnoreUnpunched);
         let allowed = |p: u32| -> bool {
             match rule {
@@ -1042,7 +1055,9 @@ impl LogWriter {
             }) if !self.rg().mutated(Mutation::IndexRetryWritesHeader) => {
                 return self.retry_index(position, header, record);
             }
-            Some(Pending::Index { position, header, .. }) => {
+            Some(Pending::Index {
+                position, header, ..
+            }) => {
                 // The mutation: give up the synced header and move.
                 let r = self.rg_mut();
                 r.in_use.remove(&position);
@@ -1055,7 +1070,12 @@ impl LogWriter {
             None => (self.fresh_prev(false), Rule::LowestFree),
         };
         let p = if rule == Rule::NotChecking && self.rg().mutated(Mutation::RetrySamePosition) {
-            self.rg().held.iter().next_back().copied().unwrap_or_else(|| self.take_position(rule))
+            self.rg()
+                .held
+                .iter()
+                .next_back()
+                .copied()
+                .unwrap_or_else(|| self.take_position(rule))
         } else {
             self.take_position(rule)
         };
@@ -1132,7 +1152,9 @@ impl LogWriter {
         let index_at = start + HEADER_BLOCK;
         let record = {
             let seed = seed_crc(h.seq, h.nonce);
-            let meta = self.rg().encode_index_meta(&self.catalog, addr(h.seq, HEADER_BLOCK));
+            let meta = self
+                .rg()
+                .encode_index_meta(&self.catalog, addr(h.seq, HEADER_BLOCK));
             encode_seeded(
                 Some(seed),
                 Kind::Index as u8,
@@ -1231,7 +1253,9 @@ impl LogWriter {
     /// for each, a full sync, then a punch of all but its first block
     /// (§R7.3).
     fn free_held(&mut self) {
-        let mut to_free: Vec<u32> = std::mem::take(&mut self.rg_mut().held).into_iter().collect();
+        let mut to_free: Vec<u32> = std::mem::take(&mut self.rg_mut().held)
+            .into_iter()
+            .collect();
         to_free.extend(std::mem::take(&mut self.rg_mut().deferred_frees));
         to_free.sort_unstable();
         to_free.dedup();
@@ -1301,7 +1325,8 @@ impl LogWriter {
         } else {
             // The punch waits for a sync that returns.
             let r = self.rg_mut();
-            r.punches.retain(|(lo, _)| !starts.iter().any(|s| s + HEADER_BLOCK == *lo));
+            r.punches
+                .retain(|(lo, _)| !starts.iter().any(|s| s + HEADER_BLOCK == *lo));
         }
     }
 
@@ -1423,16 +1448,7 @@ impl LogWriter {
 
     /// The seqs of the regions the catalog names an item in.
     fn live_seqs(&self) -> BTreeSet<u64> {
-        let mut seqs: BTreeSet<u64> = space::all_pins(&self.catalog)
-            .into_iter()
-            .map(|(a, _)| seq_of(a))
-            .collect();
-        for d in &self.catalog.documents {
-            if let Some((_, r)) = &d.content {
-                seqs.insert(seq_of(r.offset));
-            }
-        }
-        seqs
+        catalog_seqs(&self.catalog)
     }
 
     /// The seqs of the regions an `Index` in the base region's log names an
@@ -1441,7 +1457,11 @@ impl LogWriter {
     /// this build resolves each of their references through the header
     /// vector, so none of those regions may be freed while the base is the
     /// base, even when the catalog no longer names anything in them.
-    fn index_seqs(&self) -> BTreeSet<u64> {
+    ///
+    /// A read that fails, or an `Index` that does not decode, is an error:
+    /// the caller then frees nothing rather than a region such an `Index`
+    /// might name.
+    fn index_seqs(&self) -> std::io::Result<BTreeSet<u64>> {
         let r = self.rg();
         let base = r.head_in_use().seq;
         let m = Mapped {
@@ -1450,30 +1470,29 @@ impl LogWriter {
             check_headers: false,
         };
         let mut seqs = BTreeSet::new();
-        for (&at, _) in &self.region_frames(&BTreeSet::from([base])) {
-            let Ok(Some(f)) = read_framed(&m, at, addr(base, r.region_bytes)) else {
-                continue;
+        for (&at, _) in &self.region_frames(&BTreeSet::from([base]))? {
+            let Some(f) = read_framed(&m, at, addr(base, r.region_bytes))? else {
+                return Err(std::io::Error::other(format!(
+                    "the record at {at:#x} no longer checks"
+                )));
             };
             if f.head.kind != Kind::Index as u8 {
                 continue;
             }
-            let Ok(i) = decode_index_in(&f.meta, Some(&r.space)) else {
-                continue;
-            };
-            seqs.extend(space::all_pins(&i.catalog).into_iter().map(|(a, _)| seq_of(a)));
+            let i = decode_index_in(&f.meta, Some(&r.space)).map_err(|e| {
+                std::io::Error::other(format!("the index at {at:#x} does not decode: {e:?}"))
+            })?;
+            seqs.extend(catalog_seqs(&i.catalog));
             seqs.extend(i.live_records.iter().map(|&a| seq_of(a)));
-            for d in &i.catalog.documents {
-                if let Some((_, r)) = &d.content {
-                    seqs.insert(seq_of(r.offset));
-                }
-            }
         }
-        seqs
+        Ok(seqs)
     }
 
     /// The records of the regions `seqs`, by log address, read forward from
-    /// each region's first record, stepping over a lost marker (§R2.4).
-    fn region_frames(&self, seqs: &BTreeSet<u64>) -> BTreeMap<u64, u64> {
+    /// each region's first record, stepping over a lost marker (§R2.4). A
+    /// read that fails is an error, so a caller never takes a log cut short
+    /// by an I/O error for the whole log.
+    fn region_frames(&self, seqs: &BTreeSet<u64>) -> std::io::Result<BTreeMap<u64, u64>> {
         let r = self.rg();
         let m = Mapped {
             inner: &self.media,
@@ -1492,6 +1511,7 @@ impl LogWriter {
                         at = f.end();
                         skipped = false;
                     }
+                    Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => return Err(e),
                     _ if !skipped => {
                         at += MARKER_LEN;
                         skipped = true;
@@ -1500,7 +1520,7 @@ impl LogWriter {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Open a region file for writing once its lock is held (§R6.4).
@@ -1611,7 +1631,8 @@ impl LogWriter {
             let _ = end_file;
         }
         // The positions the file holds that are free.
-        let positions = region::positions(w.media.len_now().map_err(io(path, "stat"))?, region_bytes);
+        let positions =
+            region::positions(w.media.len_now().map_err(io(path, "stat"))?, region_bytes);
         if let Some(ip) = o_regions.in_progress {
             // §R6.4 step 1: complete the change at another position; the
             // in-progress position is held, not counted.
@@ -1624,7 +1645,8 @@ impl LogWriter {
             });
         } else {
             // §R6.4 step 2: write the base's unsynced tail again, then sync.
-            w.rewrite_tail(from).map_err(io(path, "rewrite the tail of"))?;
+            w.rewrite_tail(from)
+                .map_err(io(path, "rewrite the tail of"))?;
             if last_kind == Kind::Closed as u8 {
                 // Step 3: continue after `Closed` in the same region.
                 let end_file = w.end_file();
@@ -1640,7 +1662,13 @@ impl LogWriter {
         // The regions to free: in use by a header that checks, neither
         // named by the catalog nor the base (§R6.4).
         let named = w.live_seqs();
-        let kept: BTreeSet<u64> = named.union(&w.index_seqs()).copied().collect();
+        let kept: BTreeSet<u64> = match w.index_seqs() {
+            Ok(s) => named.union(&s).copied().collect(),
+            Err(e) => {
+                trace(|| format!("open: frees nothing: {e}"));
+                w.rg().in_use.values().map(|u| u.seq).collect()
+            }
+        };
         let orphans: Vec<u32> = w
             .rg()
             .in_use
@@ -1658,7 +1686,9 @@ impl LogWriter {
         }
         // Live counters, from the catalog and the records of the regions it
         // names.
-        let frames = w.region_frames(&named);
+        let frames = w
+            .region_frames(&named)
+            .map_err(io(path, "read the regions of"))?;
         w.rg_mut().live = Live::of_catalog(&w.catalog, &frames);
         if w.rg().pending.is_some() {
             if o_regions.in_progress.is_some() {
@@ -1711,9 +1741,8 @@ impl LogWriter {
             check_headers: false,
         };
         let read = |e: std::io::Error| Error::Message(format!("failed to read {what}: {e}"));
-        let ending = |end: u64| -> Result<Option<Framed>> {
-            log::record_ending_at(&m, end).map_err(read)
-        };
+        let ending =
+            |end: u64| -> Result<Option<Framed>> { log::record_ending_at(&m, end).map_err(read) };
         let mut end = self.end;
         let mut number = last_number;
         let _ = last_kind;
@@ -1767,3 +1796,25 @@ impl Regions {
     }
 }
 
+/// The seqs of the regions a catalog names an item in: every pin, each
+/// stream's carry record, and each document's content. An `Index` of the
+/// catalog encodes each of these as a reference (§R3).
+fn catalog_seqs(c: &Catalog) -> BTreeSet<u64> {
+    let mut seqs: BTreeSet<u64> = space::all_pins(c)
+        .into_iter()
+        .map(|(a, _)| seq_of(a))
+        .collect();
+    for s in c.sources.values() {
+        for st in s.streams.values() {
+            if let Some((at, _)) = st.carry {
+                seqs.insert(seq_of(at));
+            }
+        }
+    }
+    for d in &c.documents {
+        if let Some((_, r)) = &d.content {
+            seqs.insert(seq_of(r.offset));
+        }
+    }
+    seqs
+}
