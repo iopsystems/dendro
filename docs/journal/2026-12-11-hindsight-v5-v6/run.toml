@@ -17,7 +17,16 @@
 # lines also on stdout. SERIES, when not empty, is a list of metric names:
 # after run.sh, `gate2query series` counts each one's label sets and the
 # distinct values of each label key in the v5a and v6cc dumps (series.txt),
-# the series identity churn the hindsight writers saw.
+# the series identity churn the hindsight writers saw (every dump's when
+# ARMS is set). BINS2 is always fetched (by default the same file as BINS);
+# when BINS2_TAG is not empty, BINS2 is a second build's binaries: its
+# rezolus-<arm> are installed beside the first build's as
+# rezolus-<arm>-{BINS2_TAG}, and its COMMITS and metriken-storage-<arm>.txt
+# are printed with the first build's, so the run's log names the version
+# each binary locked. The agent, gate2bench and gate2query come from BINS.
+# ARMS, when not empty, is run.sh's H_ARMS ("<name>=<binary> ..."). HEAP=1
+# samples glibc's malloc_stats() in each hindsight process through gdb every
+# 600 s (run.sh's H_HEAP).
 name = "dendro-hindsight-v5-v6-set{SET}-port{AGENT_PORT}"
 
 [params]
@@ -32,6 +41,10 @@ PROBE_IV = "300"
 AGENT_HEALTHY = "32"
 MIN_AVAIL_KB = "500000"
 SERIES = ""
+BINS2 = "h-bins.tgz"
+BINS2_TAG = ""
+ARMS = ""
+HEAP = "0"
 
 [[jobs]]
 name = "run"
@@ -50,6 +63,12 @@ name = "{BINS}"
 path = "bins.tgz"
 
 [[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the second build's binaries"
+name = "{BINS2}"
+path = "bins2.tgz"
+
+[[jobs.steps]]
 uses = "systemslab/shell"
 label = "run {PLAN}, set {SET}"
 run = '''
@@ -61,21 +80,35 @@ tar --warning=no-unknown-keyword -xzf src.tgz -C /tmp/job/src || { echo UNTAR FA
 mkdir -p /var/tmp/job
 tar -xzf bins.tgz -C /var/tmp/job || { echo UNTAR BINS FAILED; exit 0; }
 rm -f bins.tgz
-for i in 1 2 3 4 5 6; do command -v mkfs.xfs >/dev/null && command -v curl >/dev/null && [ -x /usr/bin/time ] && break; apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq xfsprogs curl libelf1 time >/dev/null 2>&1 || sleep 20; done
+[ -n "{BINS2_TAG}" ] || rm -f bins2.tgz
+for f in /var/tmp/job/bin/metriken-storage-*.txt; do [ -e "$f" ] && echo "RESULT crit=binset set=bins file=$(basename $f) $(tr ' ' = < $f)"; done
+if [ -n "{BINS2_TAG}" ]; then
+  mkdir -p /var/tmp/job/b2
+  tar -xzf bins2.tgz -C /var/tmp/job/b2 || { echo UNTAR BINS2 FAILED; exit 0; }
+  rm -f bins2.tgz
+  for f in /var/tmp/job/b2/bin/rezolus-*; do install -m 0755 "$f" "/var/tmp/job/bin/$(basename $f)-{BINS2_TAG}"; done
+  for f in /var/tmp/job/b2/bin/metriken-storage-*.txt; do echo "RESULT crit=binset set={BINS2_TAG} file=$(basename $f) $(tr ' ' = < $f)"; done
+  sed 's/^/{BINS2_TAG} /' /var/tmp/job/b2/bin/COMMITS > /var/tmp/job/b2/COMMITS.tagged
+fi
+for f in /var/tmp/job/bin/rezolus-*; do echo "RESULT crit=binsha file=$(basename $f) sha256=$(sha256sum $f | cut -c1-64)"; done
+for i in 1 2 3 4 5 6; do command -v mkfs.xfs >/dev/null && command -v curl >/dev/null && [ -x /usr/bin/time ] && command -v gdb >/dev/null && break; apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq xfsprogs curl libelf1 time gdb >/dev/null 2>&1 || sleep 20; done
 [ -x /usr/bin/time ] || { echo NO /usr/bin/time; exit 0; }
-cat /var/tmp/job/bin/COMMITS | tee /tmp/job/out/commit.txt
+[ "{HEAP}" != 1 ] || command -v gdb >/dev/null || { echo NO gdb; exit 0; }
+cat /var/tmp/job/bin/COMMITS /var/tmp/job/b2/COMMITS.tagged 2>/dev/null | tee /tmp/job/out/commit.txt
 H=/tmp/job/src/docs/journal/2026-12-11-hindsight-v5-v6
 bash $H/memprobe.sh {PROBE_IV} /tmp/job/probe.stop 4241 {AGENT_PORT} > /tmp/job/out/probe.log 2>&1 &
 PROBE=$!
 tail -n +1 -f /tmp/job/out/probe.log --pid=$PROBE | grep --line-buffered -E '^RESULT crit=(mem|rss|openfd|probe0|shmrss)|^RESULT crit=tmpfs .*mnt=/tmp ' &
-H_PLAN="{PLAN}" H_RUN_S={RUN_S} H_QUERY_S={QUERY_S} H_AGENT_PORT={AGENT_PORT} H_AGENT_HEALTHY={AGENT_HEALTHY} H_MIN_AVAIL_KB={MIN_AVAIL_KB} bash $H/run.sh {SET} /var/tmp/job/bin /tmp/job/out > /tmp/job/out/run.log 2>&1 &
+[ -n "{ARMS}" ] && export H_ARMS="{ARMS}"
+H_HEAP={HEAP} H_PLAN="{PLAN}" H_RUN_S={RUN_S} H_QUERY_S={QUERY_S} H_AGENT_PORT={AGENT_PORT} H_AGENT_HEALTHY={AGENT_HEALTHY} H_MIN_AVAIL_KB={MIN_AVAIL_KB} bash $H/run.sh {SET} /var/tmp/job/bin /tmp/job/out > /tmp/job/out/run.log 2>&1 &
 RUN=$!
-tail -n +1 -f /tmp/job/out/run.log --pid=$RUN | grep --line-buffered -E '^(RESULT crit=(sysagent|agentcheck|abort|image|nospace|fs|host|t0|start|early_exit|space|df|live_cost|dump|dumpspace|oom|qfail|qskip|time)|[0-9]{4}-|MOUNT|AGENT|IMAGE)'
+tail -n +1 -f /tmp/job/out/run.log --pid=$RUN | grep --line-buffered -E '^(RESULT crit=(bin|heap|churn|sysagent|agentcheck|abort|image|nospace|fs|host|t0|start|early_exit|space|df|live_cost|dump|dumpspace|oom|qfail|qskip|time)|[0-9]{4}-|MOUNT|AGENT|IMAGE)'
 wait $RUN
 touch /tmp/job/probe.stop
 wait $PROBE
 if [ -n "{SERIES}" ]; then
-  for d in /mnt/t-*/dump-v5a-*/snap-*.dendro /mnt/t-*/dump-v6cc-*/snap-*.dendro; do
+  if [ -n "{ARMS}" ]; then DG="/mnt/t-*/dump-*/snap-*.dendro"; else DG="/mnt/t-*/dump-v5a-*/snap-*.dendro /mnt/t-*/dump-v6cc-*/snap-*.dendro"; fi
+  for d in $DG; do
     [ -e "$d" ] || continue
     arm=$(basename "$(dirname "$d")"); arm=${arm#dump-}
     case $arm in v5*) q=gate2query-v5;; *) q=gate2query-v6;; esac
