@@ -562,6 +562,33 @@ fn a_commit_that_does_not_fit_after_the_change_index_is_refused() {
     check(&path, id, &want);
 }
 
+/// §R6.2 after a writer open that continues after `Closed`: the open
+/// measures the newest `Index`, so a commit that fits an empty region but
+/// not an empty region less that `Index` is refused before anything is
+/// written, as it is in the writer that created the file.
+#[test]
+fn after_a_writer_open_a_commit_that_does_not_fit_with_the_index_writes_nothing() {
+    let (_d, path) = tmp("a.dendro");
+    let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
+    let id = db.insert_source(&meta("a")).unwrap();
+    db.insert_source(&big_meta("b", 1 << 20)).unwrap();
+    drop(db);
+    let mut db = ArchiveMut::open_with_layout(&path, layout()).unwrap();
+    let len = std::fs::metadata(&path).unwrap().len();
+    let v = vector(&path);
+    let head = with_writer(&db, |w| w.head_region());
+    // Fits `S - HEADER_BLOCK`, not `S - HEADER_BLOCK - 1 MiB`.
+    let e = db.insert_wal_rows(id, &[row(1, 3584 << 10)]).unwrap_err();
+    assert!(e.to_string().contains("does not fit"), "{e}");
+    assert!(!e.to_string().contains("Index of 0 bytes"), "{e}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+    assert_eq!(vector(&path), v);
+    assert_eq!(with_writer(&db, |w| w.head_region()), head);
+    db.insert_wal_rows(id, &[row(2, 1024)]).unwrap();
+    drop(db);
+    check(&path, id, &[2]);
+}
+
 /// §R6.3 without `Index` parts: once the catalog's `Index` does not fit an
 /// empty region, a region change is refused before its header is written,
 /// on every attempt, and the file stays readable. Every operation adds

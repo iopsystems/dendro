@@ -589,6 +589,94 @@ impl LogWriter {
         Live::of_catalog(&self.catalog, &frames)
     }
 
+    /// The simulation's checks of a region writer's state (§R7.1, §R3),
+    /// with every read through the writer's own file: the live counters
+    /// this handle kept against a rebuild from the catalog and the records
+    /// in the file, and the `end` the newest `Index` records for each left
+    /// head region against its successor's `prev_end` in the header
+    /// vector. Returns the `seq` and `end` of each left head region the
+    /// catalog names, as that `Index` records them, for the caller to
+    /// compare across `Index`es; nothing for a linear file. A region the
+    /// catalog does not name is left out: once its freeing fails and its
+    /// successor's header is freed, nothing in the file gives its `end`,
+    /// and no reader reads it. The caller makes the reads quiet, so
+    /// that they take no scheduling point or fault.
+    #[cfg(all(any(test, feature = "test-support"), feature = "write"))]
+    pub(crate) fn region_check_for_sim(&self) -> std::result::Result<Vec<(u64, u64)>, String> {
+        let Some(r) = self.regions.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let frames = self
+            .region_frames(&self.live_seqs())
+            .map_err(|e| format!("the regions do not read: {e}"))?;
+        let rebuilt = Live::of_catalog(&self.catalog, &frames);
+        if r.live != rebuilt {
+            // The first record whose (length, pins, kept) differ, if any.
+            let first = r
+                .live
+                .records
+                .iter()
+                .map(|(&a, &v)| (a, Some(v), rebuilt.records.get(&a).copied()))
+                .chain(
+                    rebuilt
+                        .records
+                        .iter()
+                        .filter(|(a, _)| !r.live.records.contains_key(a))
+                        .map(|(&a, &v)| (a, None, Some(v))),
+                )
+                .find(|(_, k, b)| k != b);
+            return Err(format!(
+                "the live counters kept ({} bytes, by seq {:?}) differ from a rebuild \
+                 from the catalog ({} bytes, by seq {:?}); first record (at, kept, \
+                 rebuilt) as (length, pins, kept): {first:?}",
+                r.live.total, r.live.by_seq, rebuilt.total, rebuilt.by_seq
+            ));
+        }
+        let m = Mapped {
+            inner: &self.media,
+            space: &r.space,
+            check_headers: false,
+        };
+        let head_seq = seq_of(self.newest_index);
+        let end = addr(head_seq, r.region_bytes);
+        let f = read_framed(&m, self.newest_index, end)
+            .map_err(|e| format!("the newest Index does not read: {e}"))?
+            .ok_or("the newest Index does not check")?;
+        let section = decode_index_in(&f.meta, Some(&r.space))
+            .map_err(|e| format!("the newest Index does not decode: {e:?}"))?
+            .regions
+            .ok_or("the newest Index has no Regions section")?;
+        let v = region::Vector::read(&self.media, r.region_bytes, &r.file_uuid)
+            .map_err(|e| format!("the header vector does not read: {e}"))?
+            .map_err(|e| format!("the header vector is not supported: {e:?}"))?;
+        let named = self.live_seqs();
+        let mut out = Vec::new();
+        for e in section.regions.iter().filter(|e| e.role == Role::Head) {
+            if e.seq == head_seq {
+                if e.end != 0 {
+                    return Err(format!(
+                        "the Regions section gives the head region seq {} the end {:#x}",
+                        e.seq, e.end
+                    ));
+                }
+                continue;
+            }
+            if named.contains(&e.seq) {
+                out.push((e.seq, e.end));
+            }
+            for h in v.headers() {
+                if let Some(p) = h.prev.filter(|p| p.seq == e.seq && p.end != e.end) {
+                    return Err(format!(
+                        "the Regions section gives left head region seq {} the end {:#x}; \
+                         the header of seq {} gives prev_end {:#x}",
+                        e.seq, e.end, h.seq, p.end
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The §R7.7 figures of a region file's writer.
     pub(crate) fn region_stats(&self) -> Option<RegionStats> {
         let r = self.regions.as_deref()?;
@@ -808,13 +896,6 @@ impl LogWriter {
         }
     }
 
-    /// Whether the head region's log is only the `Index` its region change
-    /// wrote after its header.
-    fn at_opening_index(&self) -> bool {
-        let seq = self.rg().head_in_use().seq;
-        self.index_ends_log == Some(self.end) && self.newest_index == addr(seq, HEADER_BLOCK)
-    }
-
     /// The writer leaves the head region after a failed write or sync in
     /// it (§R6.4): the next record changes region first.
     fn leave_after_failure(&mut self, e: &std::io::Error) {
@@ -890,8 +971,8 @@ impl LogWriter {
         let len = layout.record_len;
         let too_large = |w: &LogWriter| {
             Error::Message(format!(
-                "a commit of {len} bytes does not fit a region of {} bytes after its \
-                 opening Index of {} bytes (FORMAT-v6-regions §R6.2)",
+                "a commit of {len} bytes does not fit a region of {} bytes less the \
+                 last Index of {} bytes (FORMAT-v6-regions §R6.2)",
                 w.rg().region_bytes,
                 w.rg().last_index_len
             ))
@@ -900,6 +981,10 @@ impl LogWriter {
             let r = self.rg();
             (r.region_bytes - HEADER_BLOCK).checked_sub(r.last_index_len)
         };
+        // `last_index_len` is the length of the newest `Index` the writer
+        // wrote or a writer open read. When the head region holds only the `Index` a
+        // change opened it with, this is the same test as `fits` below, so
+        // a retry there is refused here with no further change.
         if room_empty.is_none_or(|room| len + MARKER_LEN > room) {
             return Err(too_large(self));
         }
@@ -910,13 +995,6 @@ impl LogWriter {
                 .try_commit(self.end, self.end + layout.body_start, &decoded.ops)?;
         self.catalog.revert(checked);
         let fits = |w: &LogWriter| w.end_file() + len + MARKER_LEN <= w.rg().head_end();
-        if self.rg().pending.is_none() && !fits(self) && self.at_opening_index() {
-            // The head region holds only the `Index` a change opened it
-            // with, the catalog's as of now: another change would open
-            // with the same `Index`, and the commit would not fit there
-            // either.
-            return Err(too_large(self));
-        }
         if self.rg().pending.is_none() && self.sync_markers && self.marker_due && fits(self) {
             // A failure leaves the region; the change below takes the
             // commit elsewhere.
@@ -1659,27 +1737,34 @@ impl LogWriter {
         // The newest `Index`'s `end` of each left head region: its
         // successor's `prev_end`, kept when the successor has since been
         // freed and its header no longer says it (§R3).
-        let mut section_ends = Vec::new();
-        {
+        // The newest `Index` is read again here for its `Regions` section,
+        // and a failure fails the open: without the section, the open
+        // would lose the `end` of each left head region whose successor
+        // has been freed, and the section's `high_seq`.
+        let (section_ends, last_index_len) = {
             let m = Mapped {
                 inner: &w.media,
                 space: &o_regions.space,
                 check_headers: false,
             };
-            if let Ok(Some(f)) = read_framed(&m, w.newest_index, w.newest_index + region_bytes) {
-                if let Ok(i) = decode_index_in(&f.meta, Some(&o_regions.space)) {
-                    if let Some(s) = i.regions {
-                        high_seq = high_seq.max(s.high_seq);
-                        section_ends.extend(
-                            s.regions
-                                .iter()
-                                .filter(|e| e.role == Role::Head && e.end != 0)
-                                .map(|e| (e.seq, e.end)),
-                        );
-                    }
-                }
-            }
-        }
+            let f = read_framed(&m, w.newest_index, w.newest_index + region_bytes)
+                .map_err(io(path, "read the newest Index of"))?
+                .ok_or_else(|| corrupt(&what, "the newest Index does not check"))?;
+            let s = decode_index_in(&f.meta, Some(&o_regions.space))
+                .map_err(|e| corrupt(&what, format!("the newest Index: {e:?}")))?
+                .regions
+                .ok_or_else(|| corrupt(&what, "the newest Index has no Regions section"))?;
+            high_seq = high_seq.max(s.high_seq);
+            let ends: Vec<(u64, u64)> = s
+                .regions
+                .iter()
+                .filter(|e| e.role == Role::Head && e.end != 0)
+                .map(|e| (e.seq, e.end))
+                .collect();
+            // The record's length: §R6.2's refusal of a commit larger than
+            // an empty region less it.
+            (ends, f.layout.record_len)
+        };
         let base = o_regions.base;
         trace(|| {
             format!(
@@ -1731,7 +1816,7 @@ impl LogWriter {
             stopped: None,
             enospc: false,
             punches: Vec::new(),
-            last_index_len: 0,
+            last_index_len,
             regions_abandoned: 0,
             punch_failed: 0,
             #[cfg(any(test, feature = "test-support"))]
