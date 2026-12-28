@@ -233,6 +233,10 @@ fn seeds_from_env() {
             other => panic!("SIM_LAYOUT {other}: linear or regions"),
         };
     }
+    let layout = match cfg.layout {
+        Layout::Regions { .. } => "regions",
+        _ => "linear",
+    };
     let mut failed = Vec::new();
     for seed in from..from + n {
         let t = std::time::Instant::now();
@@ -241,7 +245,7 @@ fn seeds_from_env() {
                 eprintln!("seed {seed} notes {:#?}", r.notes)
             }
             Ok(r) => eprintln!(
-                "seed {seed} ok {:?} steps={} acked={} crashes={} fs={:?} reads={:?}",
+                "seed {seed} ok {:?} steps={} acked={} crashes={} fs={:?} reads={:?} layout={layout}",
                 t.elapsed(),
                 r.steps,
                 r.commits_acked,
@@ -257,7 +261,7 @@ fn seeds_from_env() {
                 )
             ),
             Err(f) => {
-                eprintln!("seed {seed} FAILED {mode:?}:\n{f}");
+                eprintln!("seed {seed} FAILED {mode:?} layout={layout}:\n{f}");
                 failed.push(seed);
             }
         }
