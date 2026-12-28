@@ -800,3 +800,61 @@ fn the_next_writer_opens_a_closed_log_with_trailing_zeros() {
         assert_eq!(live(&Archive::open(&path).unwrap(), id), vec![1, 2, 3]);
     }
 }
+
+/// FORMAT-v6.md §8.1 and §9: a writer's open syncs the directory, so a
+/// create whose directory sync failed (`crash` false) or was killed
+/// (`crash` true) does not lose the file, and the commits acknowledged in
+/// it, at the next power loss.
+///
+/// The create renames its temporary file to the path and its directory
+/// sync fails, so the rename is not durable. A second create of the path
+/// returns `AlreadyExists`; a writer then opens the file and commits row 1,
+/// acknowledged. The power fails, keeping no directory operation that was
+/// not synced (the adversarial mode keeps a file's synced bytes but not a
+/// rename whose directory sync never ran). The file must open and hold
+/// row 1. Before the open synced the directory of a file that was not
+/// rebased, the path did not exist (simulation seeds 249 and 770, random
+/// profile, adversarial, in order).
+fn a_create_whose_directory_sync_failed(crash: bool) {
+    use crate::archive::v6::fault::FaultPoint;
+    use crate::error::Error;
+
+    let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    // The create's counted calls: two writes, a sync, the rename, the
+    // directory sync.
+    let at = 5;
+    let faults = Faults::new(if crash {
+        Fault::Crash { at, short: None }
+    } else {
+        Fault::Fail { at }
+    });
+    let r = ArchiveMut::create_with(&path, faults.clone());
+    assert!(r.is_err(), "the create's directory sync failed");
+    drop(r);
+    assert_eq!(faults.calls().last(), Some(&FaultPoint::SyncDir));
+    assert!(fs.len_of("a.dendro").is_some(), "the rename happened");
+    match ArchiveMut::create(&path) {
+        Err(Error::AlreadyExists(_)) => {}
+        r => panic!("a second create: {:?}", r.map(|_| ())),
+    }
+    let mut w = ArchiveMut::open(&path).unwrap();
+    let id = w.insert_source(&source()).unwrap();
+    w.insert_wal_rows(id, &[row(1)]).unwrap();
+    drop(w);
+    fs.crash(&mut |_| 0);
+    let db = Archive::open(&path).unwrap_or_else(|e| {
+        panic!("the file a writer acknowledged commits in is gone after a power loss: {e}")
+    });
+    assert_eq!(live(&db, id), vec![1], "row 1 was acknowledged");
+}
+
+#[test]
+fn a_writers_open_makes_a_create_whose_directory_sync_failed_durable() {
+    a_create_whose_directory_sync_failed(false);
+}
+
+#[test]
+fn a_writers_open_makes_a_create_killed_at_its_directory_sync_durable() {
+    a_create_whose_directory_sync_failed(true);
+}
