@@ -578,9 +578,7 @@ fn after_a_writer_open_a_commit_that_does_not_fit_with_the_index_writes_nothing(
     let v = vector(&path);
     let head = with_writer(&db, |w| w.head_region());
     // Fits `S - HEADER_BLOCK`, not `S - HEADER_BLOCK - 1 MiB`.
-    let e = db
-        .insert_wal_rows(id, &[row(1, 3584 << 10)])
-        .unwrap_err();
+    let e = db.insert_wal_rows(id, &[row(1, 3584 << 10)]).unwrap_err();
     assert!(e.to_string().contains("does not fit"), "{e}");
     assert!(!e.to_string().contains("Index of 0 bytes"), "{e}");
     assert_eq!(std::fs::metadata(&path).unwrap().len(), len);

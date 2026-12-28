@@ -166,6 +166,18 @@ impl ArchiveMut {
         }
     }
 
+    /// The simulation's checks of a region writer's state
+    /// (`LogWriter::region_check_for_sim`): each left head region's `seq`
+    /// and `end` as the newest `Index` records them; nothing for a linear
+    /// file.
+    #[cfg(all(any(test, feature = "test-support"), feature = "write"))]
+    pub(crate) fn region_check_for_sim(&self) -> std::result::Result<Vec<(u64, u64)>, String> {
+        match &*self.db.state.borrow() {
+            State::Writer(w) => w.region_check_for_sim(),
+            State::Reader { .. } => unreachable!(),
+        }
+    }
+
     /// [`open`](Self::open) for a writer of `layout`. **Unstable**: see
     /// [`Layout`]. A file of the other layout is refused with
     /// [`Error::UnsupportedFeature`]. A v4 or v5 file is converted only for

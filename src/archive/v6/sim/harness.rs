@@ -22,7 +22,13 @@
 //!    the regions layout (FORMAT-v6-regions), which never truncates, no
 //!    call shrinks the file;
 //! 5. `verify` passes on every image a writer left and every crash image;
-//! 6. no task panics and the run ends within its step budget.
+//! 6. no task panics and the run ends within its step budget;
+//! 7. on a region file, after each writer open and before each close, the
+//!    live counters the writer kept equal a rebuild from its catalog, and
+//!    the newest `Index` gives each left head region its successor's
+//!    `prev_end` as its `end`, and each one the catalog names the same
+//!    `end` as every earlier `Index` checked since the last power loss
+//!    (FORMAT-v6-regions §R7.1, §R3).
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -171,6 +177,14 @@ pub struct Report {
     pub commits_failed: u64,
     pub writer_opens: u64,
     pub crashes: u32,
+    /// Times invariant 7 was checked (region files only).
+    pub region_checks: u64,
+    /// Times a reader opened the file a writer killed (or ended by a power
+    /// loss) left.
+    pub dead_writer_opens: u64,
+    /// A kill or power loss came before the writer's first operation:
+    /// during the create, or the settle after it.
+    pub create_interrupted: bool,
     pub notes: Vec<String>,
 }
 
@@ -304,6 +318,10 @@ struct Oracle {
     /// may remove it again.
     create_sure: bool,
     writer_done: bool,
+    /// Invariant 7: the `end` an `Index` first gave each left head region,
+    /// by `seq`, since the power loss counted in `region_ends_crashes`.
+    region_ends: BTreeMap<u64, u64>,
+    region_ends_crashes: u32,
     violations: Vec<String>,
     report: Report,
 }
@@ -324,6 +342,8 @@ impl Oracle {
             created: false,
             create_sure: false,
             writer_done: false,
+            region_ends: BTreeMap::new(),
+            region_ends_crashes: 0,
             violations: Vec::new(),
             report: Report::default(),
         }
@@ -639,6 +659,9 @@ fn writer_task(env: &Env) {
         if env.sched.aborted().is_some() {
             break;
         }
+        if i == 0 && env.sched.crashes() + env.sched.kills() > 0 {
+            env.oracle().report.create_interrupted = true;
+        }
         if st.w.is_none() || env.pid_dead() {
             recover(env, &mut st, me);
             if st.w.is_none() {
@@ -846,19 +869,33 @@ fn writer_op(env: &Env, st: &mut WriterState, op: WOp) {
             st.next_ts += 1;
             let n = 16 + shape(env, 2000);
             let row = rand_bytes(n);
-            let rows = vec![WalRow {
+            let mut rows = vec![WalRow {
                 stream: ROWS.into(),
                 ts,
                 wall_offset: 0,
                 row: row.clone(),
             }];
+            // On a region file, every fourth tick writes two rows in one
+            // commit, so that a record holds two pins (invariant 7). The
+            // linear layout's ticks stay as they were, and so do its runs.
+            if env.cfg.layout != Layout::Linear && ts % 4 == 0 {
+                st.next_ts += 1;
+                rows.push(WalRow {
+                    stream: ROWS.into(),
+                    ts: ts + 1,
+                    wall_offset: 0,
+                    row: rand_bytes(n),
+                });
+            }
+            let model_rows: Vec<(i64, Vec<u8>)> =
+                rows.iter().map(|r| (r.ts, r.row.clone())).collect();
             commit(
                 env,
                 st,
                 "a tick",
                 |m| {
                     if let Some(s) = m.sources.get_mut(&label) {
-                        s.rows.insert(ts, row);
+                        s.rows.extend(model_rows);
                     }
                 },
                 |w| w.insert_wal_rows(id, &rows),
@@ -969,6 +1006,7 @@ fn pick_source(env: &Env, st: &WriterState) -> Option<(String, i64)> {
 /// no fault reached it.
 fn close_and_check(env: &Env, st: &mut WriterState, what: &str) {
     let Some(w) = st.w.take() else { return };
+    check_region_state(env, &w, &format!("before {what}"));
     sched::take_hit();
     drop(w);
     let hit = sched::take_hit() || env.pid_dead();
@@ -995,6 +1033,49 @@ fn close_and_check(env: &Env, st: &mut WriterState, what: &str) {
         }
     });
     verify_image(env, what);
+}
+
+/// Invariant 7, on a region file: the live counters the writer kept equal
+/// a rebuild from its catalog; the newest `Index` records each left head
+/// region's end as its successor's `prev_end`, and each one the catalog
+/// names as the `end` an earlier `Index` gave it, which also covers a left
+/// region whose successor has been freed (§R7.1, §R3). The
+/// reads are quiet, so the check takes no scheduling point and draws no
+/// fault: a run's schedule is the same with the check as without it.
+fn check_region_state(env: &Env, w: &ArchiveMut, what: &str) {
+    // A dead process's handle fails every call.
+    if env.cfg.layout == Layout::Linear || env.pid_dead() {
+        return;
+    }
+    let checked = sched::quiet(|| w.region_check_for_sim());
+    let crashes = env.sched.crashes();
+    let mut o = env.oracle();
+    o.report.region_checks += 1;
+    let ends = match checked {
+        Ok(ends) => ends,
+        Err(e) => {
+            o.violation(format!("invariant 7: the region writer {what}: {e}"));
+            return;
+        }
+    };
+    // A power loss can take back a change whose `Index` gave a region its
+    // `end`; the region may then be left again at another end.
+    if o.region_ends_crashes != crashes {
+        o.region_ends.clear();
+        o.region_ends_crashes = crashes;
+    }
+    for (seq, end) in ends {
+        match o.region_ends.get(&seq).copied() {
+            Some(was) if was != end => o.violation(format!(
+                "invariant 7: the region writer {what}: the newest Index gives left head \
+                 region seq {seq} the end {end:#x}; an earlier one gave {was:#x}"
+            )),
+            None if end != 0 => {
+                o.region_ends.insert(seq, end);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Invariant 5: `verify` of the file at the path, without faults, finds
@@ -1027,6 +1108,8 @@ fn verify_image(env: &Env, what: &str) {
 /// The writer's process died, or the writer closed: check the files and
 /// open the path again.
 fn recover(env: &Env, st: &mut WriterState, me: usize) {
+    // A kill or power loss ended the writer's process, not a clean close.
+    let killed = env.pid_dead();
     // The dead handle's calls fail at once.
     drop(st.w.take());
     env.sched.respawn(me);
@@ -1046,6 +1129,9 @@ fn recover(env: &Env, st: &mut WriterState, me: usize) {
         }
     }
     // What a reader finds in the files the process left.
+    if killed {
+        env.oracle().report.dead_writer_opens += 1;
+    }
     let found = sched::quiet(|| Archive::open(&env.path).and_then(|db| observe(&db)));
     match found {
         Ok(m) => {
@@ -1073,6 +1159,7 @@ fn recover(env: &Env, st: &mut WriterState, me: usize) {
                 env.sched.respawn(me);
             }
             Ok(w) => {
+                check_region_state(env, &w, "after a writer open");
                 st.w = Some(w);
                 env.oracle().report.writer_opens += 1;
                 settle(env, st);

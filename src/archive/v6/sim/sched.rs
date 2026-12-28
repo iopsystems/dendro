@@ -240,6 +240,8 @@ struct S {
     trace: u64,
     preemptions: u32,
     crashes: u32,
+    /// Kills of the writer's process, power losses apart.
+    kills: u32,
     next_pid: u64,
     abort: Option<String>,
     len_returns: u64,
@@ -431,6 +433,7 @@ impl Sched {
                 trace: 0xcbf2_9ce4_8422_2325,
                 preemptions: 0,
                 crashes: 0,
+                kills: 0,
                 next_pid: 1,
                 abort: None,
                 len_returns: 0,
@@ -491,6 +494,10 @@ impl Sched {
         self.lock().crashes
     }
 
+    pub(crate) fn kills(&self) -> u32 {
+        self.lock().kills
+    }
+
     fn point(self: &Arc<Self>, me: usize, call: Call) -> Fault {
         if KILL_AFTER.with(|k| k.replace(false)) {
             let pid = self.lock().tasks[me].pid;
@@ -534,6 +541,7 @@ impl Sched {
             let p = st.rates.kill;
             if st.chooser.chance(p) {
                 st.trace = mix(st.trace, 0x4b11);
+                st.kills += 1;
                 trace_locked(|| format!("KILL at {call:?}"));
                 if call == Call::Write && st.chooser.chance(0.5) {
                     let frac = st.chooser.choose(256) as u8;

@@ -800,3 +800,70 @@ fn the_next_writer_opens_a_closed_log_with_trailing_zeros() {
         assert_eq!(live(&Archive::open(&path).unwrap(), id), vec![1, 2, 3]);
     }
 }
+
+/// FORMAT-v6-regions §R3, §R6.4: a writer open reads the newest `Index` a
+/// second time for its `Regions` section, which holds the `end` of each
+/// left head region whose successor has since been freed. When that read
+/// fails, the open fails; it does not go on without the section and write
+/// an `Index` that gives the region no `end`. Found by the simulation's
+/// invariant 7 (seed 63, punch, in order, adversarial).
+#[test]
+fn a_writer_open_whose_read_of_the_newest_index_fails_returns_the_error() {
+    use crate::archive::Layout;
+    let layout = Layout::Regions {
+        region_bytes: 4 << 20,
+    };
+    let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    let mut w = ArchiveMut::create_with_layout(&path, layout).unwrap();
+    let id = w.insert_source(&source()).unwrap();
+    // Region seq 1 keeps a live row; seq 2 holds only segment 2, which is
+    // evicted; seq 4 is the base, so that no `Index` in its log names seq 2.
+    w.insert_wal_rows(id, &[row(1000)]).unwrap();
+    for seq in 1..=4 {
+        w.insert_segment(id, "s", seq, &seg_meta(seq), &seg_bytes(seq, 3 << 20))
+            .unwrap();
+        if seq == 3 {
+            w.evict_before(id, 3).unwrap();
+        }
+    }
+    drop(w);
+    // This open frees seq 2; seq 1's `end` is then only in the `Regions`
+    // section of each `Index` written after it.
+    let mut w = ArchiveMut::open_with_layout(&path, layout).unwrap();
+    w.insert_wal_rows(id, &[row(1001)]).unwrap();
+    drop(w);
+    let w = ArchiveMut::open_with_layout(&path, layout).unwrap();
+    let ends = w.region_check_for_sim().unwrap();
+    drop(w);
+    let end_of_1 = |ends: &[(u64, u64)]| ends.iter().find(|e| e.0 == 1).map(|e| e.1);
+    let end1 = end_of_1(&ends);
+    assert!(end1.is_some_and(|e| e != 0), "{ends:?}");
+
+    // The read after the open's directory sync is the second read of the
+    // newest `Index`.
+    let synced = fs.stats().dir_syncs;
+    let fs2 = fs.clone();
+    fs.fail_read(Who::Writer, move |_, _| fs2.stats().dir_syncs > synced);
+    let opened = ArchiveMut::open_with_layout(&path, layout);
+    assert_eq!(fs.hooks_pending(), 0, "the read failed");
+    if let Ok(mut w) = opened {
+        // The code before the fix: the open went on, and the next `Index`
+        // (here the close's) gave seq 1 no `end`.
+        w.insert_wal_rows(id, &[row(1002)]).unwrap();
+        drop(w);
+        let w = ArchiveMut::open_with_layout(&path, layout).unwrap();
+        panic!(
+            "the open went on after the failed read: {:?}",
+            w.region_check_for_sim()
+        );
+    }
+    let mut w = ArchiveMut::open_with_layout(&path, layout).unwrap();
+    w.insert_wal_rows(id, &[row(1002)]).unwrap();
+    drop(w);
+    let w = ArchiveMut::open_with_layout(&path, layout).unwrap();
+    assert_eq!(end_of_1(&w.region_check_for_sim().unwrap()), end1);
+    drop(w);
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(live(&db, id), vec![1000, 1001, 1002]);
+}
