@@ -102,7 +102,7 @@ tail -n +1 -f /tmp/job/out/probe.log --pid=$PROBE | grep --line-buffered -E '^RE
 [ -n "{ARMS}" ] && export H_ARMS="{ARMS}"
 H_HEAP={HEAP} H_PLAN="{PLAN}" H_RUN_S={RUN_S} H_QUERY_S={QUERY_S} H_AGENT_PORT={AGENT_PORT} H_AGENT_HEALTHY={AGENT_HEALTHY} H_MIN_AVAIL_KB={MIN_AVAIL_KB} bash $H/run.sh {SET} /var/tmp/job/bin /tmp/job/out > /tmp/job/out/run.log 2>&1 &
 RUN=$!
-tail -n +1 -f /tmp/job/out/run.log --pid=$RUN | grep --line-buffered -E '^(RESULT crit=(bin|heap|churn|sysagent|agentcheck|abort|image|nospace|fs|host|t0|start|early_exit|space|df|live_cost|dump|dumpspace|oom|qfail|qskip|time)|[0-9]{4}-|MOUNT|AGENT|IMAGE)'
+tail -n +1 -f /tmp/job/out/run.log --pid=$RUN | grep --line-buffered -E '^(RESULT crit=(bin|heap|smaps|churn|sysagent|agentcheck|abort|image|nospace|fs|host|t0|start|early_exit|space|df|live_cost|dump|dumpspace|oom|qfail|qskip|time)|[0-9]{4}-|MOUNT|AGENT|IMAGE|DMESG)'
 wait $RUN
 touch /tmp/job/probe.stop
 wait $PROBE

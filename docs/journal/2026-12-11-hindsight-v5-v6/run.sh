@@ -202,6 +202,10 @@ size_sample() {
   done
 }
 
+# H_HEAP=1 is not safe to use: in run 01a2be89-f28c-7122-8b85-0f0f139174d6
+# every hindsight process exited with status 135 (SIGBUS) at the first
+# sample, gdb exited 1, and the cause is not known. The same call worked on
+# a 30-second-old process in the build's check.
 # H_HEAP=1: every 600 s, glibc's malloc_stats() in each hindsight process,
 # called through gdb (rezolus links no allocator of its own, so this is
 # glibc malloc's own count): "system bytes" is what malloc holds from the
@@ -263,6 +267,7 @@ while [ $(date +%s) -lt $(( T0 + RUN_S )) ]; do
       wait ${PID[$arm]}; rc=$?
       echo "RESULT crit=early_exit arm=$arm exit=$rc at_s=$(( $(date +%s) - T0 ))"
       tail -5 "$OUT/hs-$arm.log"
+      dmesg 2>/dev/null | tail -5 | sed "s/^/DMESG $arm /"
       PID[$arm]=""
     fi
   done
