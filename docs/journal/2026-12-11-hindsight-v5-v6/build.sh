@@ -18,6 +18,10 @@
 # v6-head.patch is gate2/v6.patch carried to the current tree, without the
 # three diagnostic switches nothing here sets, plus a per-kind count of the
 # records each process appends, written on the space-stats line.
+# H_METRIKEN_STORAGE=<version>, when set, pins metriken-storage to that
+# release in every rezolus build (2026-12-28: 0.15.3, the writer that forgets
+# retention-dropped long-table occupants); metriken-storage-<arm>.txt names
+# the version each build locked.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 g2=$here/../2026-11-18-single-file-log-container/gate2
@@ -74,7 +78,13 @@ for v in v5 v6main v6carry v6cc; do
   cp "$rz/Cargo.toml" "$rz/Cargo.toml.hbak"
   printf '\n[patch.crates-io]\ndendro = { path = "%s" }\n' "$w/$v" >> "$rz/Cargo.toml"
   # rezolus on its own, so gate2query's features cannot reach it.
-  (cd "$rz" && cargo update -q -p dendro && cargo build -q --release -p rezolus)
+  (cd "$rz" && cargo update -q -p dendro)
+  # H_METRIKEN_STORAGE set: every rezolus build and gate2query take that
+  # metriken-storage release (cargo update --precise).
+  if [ -n "${H_METRIKEN_STORAGE:-}" ]; then
+    (cd "$rz" && cargo update -q -p metriken-storage --precise "$H_METRIKEN_STORAGE")
+  fi
+  (cd "$rz" && cargo build -q --release -p rezolus)
   install -m 0755 "${CARGO_TARGET_DIR:-$rz/target}/release/rezolus" "$out/rezolus-$v"
   case $v in v5) q=gate2query-v5;; v6cc) q=gate2query-v6;; *) q=;; esac
   if [ -n "$q" ]; then
@@ -82,6 +92,8 @@ for v in v5 v6main v6carry v6cc; do
     install -m 0755 "${CARGO_TARGET_DIR:-$rz/target}/release/gate2query" "$out/$q"
   fi
   (cd "$rz" && cargo tree -q -i dendro --depth 0 | head -1) | tee "$out/dendro-$v.txt"
+  # The metriken-storage the build locked, from Cargo.lock as it built.
+  awk '/^name = "metriken-storage"$/ {getline; print "metriken-storage " $3}' "$rz/Cargo.lock" | tr -d '"' | tee "$out/metriken-storage-$v.txt"
   (cd "$rz" && cargo tree -q -p rezolus -e normal --prefix none | sed 's/ (\*)$//; s/ (proc-macro)$//' | sort -u) > "$out/deps-$v.txt"
   mv "$rz/Cargo.toml.hbak" "$rz/Cargo.toml"
   git -C "$rz" checkout -q Cargo.lock 2>/dev/null || true
