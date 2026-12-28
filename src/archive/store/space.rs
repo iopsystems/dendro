@@ -247,7 +247,10 @@ impl ArchiveMut {
     /// one hard link: the other names would stay on the replaced file. Both
     /// are checked before the copy and again just before the rename.
     ///
-    /// An archive in memory has no file to rebase; this returns an error.
+    /// An archive in memory has no file to rebase, and a file in the
+    /// regions layout ([`Layout::Regions`](crate::archive::Layout::Regions))
+    /// is not rebased; both return an error, the second
+    /// [`Error::UnsupportedFeature`].
     pub fn rebase(&mut self) -> Result<()> {
         self.rebase_with(false, None).map(|_| ())
     }
@@ -284,6 +287,17 @@ impl ArchiveMut {
                 return Err(Error::Message(
                     "an archive in memory has no file to rebase".into(),
                 ));
+            }
+            if w.region_space().is_some() {
+                // A rebase writes the linear layout (FORMAT-v6.md §10.6);
+                // a region file frees space by cleaning (FORMAT-v6-regions
+                // §R7.4).
+                return Err(Error::UnsupportedFeature {
+                    what: w.path().display().to_string(),
+                    feature: "layout: the file is in the regions layout, and a rebase writes \
+                              the linear layout; a region file is not rebased"
+                        .into(),
+                });
             }
             (
                 w.path().to_path_buf(),
@@ -555,8 +569,9 @@ impl ArchiveMut {
             unreachable!("an ArchiveMut holds a writer");
         };
         let (apparent, allocated, st) = w.space_report()?;
+        let region_live = w.region_stats().map(|r| r.live_bytes);
         let st = st.unwrap_or_else(|| super::super::v6::space::Stats {
-            live_bytes: apparent,
+            live_bytes: region_live.unwrap_or(apparent),
             wal_record_bytes: 0,
             oldest_wal_record_ts: None,
             awaiting_index_bytes: 0,
@@ -569,7 +584,7 @@ impl ArchiveMut {
         });
         Ok(SpaceStats {
             apparent_bytes: apparent,
-            log_bytes: w.end(),
+            log_bytes: w.log_end_file(),
             allocated_bytes: allocated,
             live_bytes: st.live_bytes,
             wal_record_bytes: st.wal_record_bytes,
@@ -579,12 +594,26 @@ impl ArchiveMut {
             punched_bytes: st.punched_bytes,
             punchable_bytes: st.punchable_bytes,
             last_commit_punchable_increase: st.last_commit_punchable_increase,
-            block_size: st.block,
+            block_size: if w.region_space().is_some() {
+                w.region_block_size()
+            } else {
+                st.block
+            },
             preallocations_refused: st.counts.preallocations_refused,
             punches_refused: st.counts.punches_refused,
             rebases: st.counts.rebases,
             rebases_skipped: st.counts.rebases_skipped,
             last_rebase_skipped: st.counts.last_rebase_skipped,
+            regions: w.region_stats().map(|r| crate::archive::RegionSpaceStats {
+                region_bytes: r.region_bytes,
+                regions_in_file: r.regions_in_file,
+                regions_in_use: r.regions_in_use,
+                live_bytes: r.live_bytes,
+                in_use_bytes: r.in_use_bytes,
+                regions_abandoned: r.regions_abandoned,
+                punch_failed: r.punch_failed,
+                held_positions: r.held_positions,
+            }),
         })
     }
 }

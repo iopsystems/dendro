@@ -990,6 +990,8 @@ fn corrupt(what: &str, detail: impl Into<String>) -> Error {
 enum Bytes<'a> {
     Plain(&'a dyn ReadAt),
     Regions(Mapped<'a, Io>),
+    /// A region file's writer: its own regions, which nothing else moves.
+    Writer(Mapped<'a, super::v6::writer::Media>),
 }
 
 impl ReadAt for Bytes<'_> {
@@ -997,42 +999,49 @@ impl ReadAt for Bytes<'_> {
         match self {
             Bytes::Plain(r) => r.len_now(),
             Bytes::Regions(m) => m.len_now(),
+            Bytes::Writer(m) => m.len_now(),
         }
     }
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
         match self {
             Bytes::Plain(r) => r.read_exact_at(buf, offset),
             Bytes::Regions(m) => m.read_exact_at(buf, offset),
+            Bytes::Writer(m) => m.read_exact_at(buf, offset),
         }
     }
     fn read_vec_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
         match self {
             Bytes::Plain(r) => r.read_vec_at(offset, len),
             Bytes::Regions(m) => m.read_vec_at(offset, len),
+            Bytes::Writer(m) => m.read_vec_at(offset, len),
         }
     }
     fn data_from(&self, offset: u64) -> std::io::Result<u64> {
         match self {
             Bytes::Plain(r) => r.data_from(offset),
             Bytes::Regions(m) => m.data_from(offset),
+            Bytes::Writer(m) => m.data_from(offset),
         }
     }
     fn block_size(&self) -> u64 {
         match self {
             Bytes::Plain(r) => r.block_size(),
             Bytes::Regions(m) => m.block_size(),
+            Bytes::Writer(m) => m.block_size(),
         }
     }
     fn space(&self) -> Option<&std::sync::Arc<Space>> {
         match self {
             Bytes::Plain(r) => r.space(),
             Bytes::Regions(m) => m.space(),
+            Bytes::Writer(m) => m.space(),
         }
     }
     fn crc_seed(&self, offset: u64) -> Option<u32> {
         match self {
             Bytes::Plain(r) => r.crc_seed(offset),
             Bytes::Regions(m) => m.crc_seed(offset),
+            Bytes::Writer(m) => m.crc_seed(offset),
         }
     }
 }
@@ -1074,7 +1083,14 @@ impl State {
                 }),
                 None => Bytes::Plain(io),
             },
-            State::Writer(w) => Bytes::Plain(w.media()),
+            State::Writer(w) => match w.region_space() {
+                Some(space) => Bytes::Writer(Mapped {
+                    inner: w.media(),
+                    space,
+                    check_headers: false,
+                }),
+                None => Bytes::Plain(w.media()),
+            },
         }
     }
 
@@ -2835,6 +2851,8 @@ fn names_superseded(f: &Handle, path: &Path) -> bool {
 
 #[cfg(test)]
 mod region_tests;
+#[cfg(test)]
+mod region_writer_tests;
 
 #[cfg(test)]
 mod tests {

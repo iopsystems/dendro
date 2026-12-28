@@ -54,11 +54,37 @@ prerelease, but does not publish to crates.io.
   returns `Error::Evicted`, never another item's bytes. A region header
   of a later layout (a `role` above 2) and an `Index` that names parts
   (the `Parts` section) are refused with `Error::UnsupportedFeature`: this
-  release does not read them yet. No writer of this release writes the
-  layout: every writer still writes the layout of the earlier 0.9.0
-  prereleases, and `ArchiveMut::open` and `Writer::open` refuse a region
-  file with `Error::UnsupportedFeature`. Files of the earlier layout read
-  as before.
+  release does not read them yet. By default every writer still writes
+  the layout of the earlier 0.9.0 prereleases, and `ArchiveMut::open` and
+  `Writer::open` refuse a region file with `Error::UnsupportedFeature`.
+  Files of the earlier layout read as before.
+- `ArchiveMut::create_with_layout` and `ArchiveMut::open_with_layout`
+  with `archive::Layout::Regions { region_bytes }` (or `Layout::regions()`,
+  8 MiB regions) write the region layout: create, filling a region with
+  the zeros ahead inside it, region changes with retries at another
+  position after a failed header, leaving a region after a failed write or
+  sync, the writer open after a clean or unclean end, and close. Unstable
+  until the region layout becomes the only one; the default,
+  `Layout::Linear`, is unchanged. A linear writer refuses a region file
+  and a region writer a linear file, with `Error::UnsupportedFeature`.
+  This writer writes each `Index` whole (no parts), does not clean, and
+  frees a region only at a writer open or after a failed header; the
+  background `Writer` has no layout option yet. Without parts, an `Index`
+  larger than an empty region cannot be written: the first commit that
+  needs a region change after that is refused with nothing written, and
+  so are every later commit and close, in this handle and after a writer
+  open. The file stays readable. A commit larger than an empty region
+  less the `Index` it would follow is refused and is not written; when
+  the catalog grew since the last `Index`, a region change is made first.
+  A region writer refuses `ArchiveMut::rebase`, and refuses a v4 or v5
+  file, with `Error::UnsupportedFeature` (`Error::ReadV5Disabled` for a
+  v4 or v5 file without the `read-v5` feature).
+- `SpaceStats::regions` (`RegionSpaceStats`): for a region file, the
+  region size, regions in the file and in use, live and in-use bytes,
+  regions left after a failure, failed punches, and held positions.
+  On a region file `SpaceStats::live_bytes` is the writer's live count,
+  `log_bytes` the file offset where the head region's log ends, and
+  `block_size` the filesystem block. Unstable, like the layout.
 - Behind `test-support`: `archive::RegionFixture`, a writer of region files
   in memory for tests of the readers. It is not part of the API and can
   change in any release.

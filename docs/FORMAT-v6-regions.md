@@ -1042,7 +1042,10 @@ later sync in the file, or a kill before the writer leaves the region), so
 the regions it names outside its own are held until the writer has left
 (§R7.2).
 
-A writer opening a file reads it as §R5 does, under the lock, then:
+A writer opening a file reads it as §R5 does, under the lock, syncs the
+file's directory before it reports any commit durable (a create killed
+between its rename and its directory sync leaves a name that a power loss
+can remove, FORMAT-v6 §9), then:
 
 1. If a change is in progress, it completes the change at another
    position, from §R6.3 step 2, with the in-progress header's `prev_*`,
@@ -1131,7 +1134,8 @@ A writer opening a file reads it as §R5 does, under the lock, then:
 
 It then runs §7's full sync and frees (§R7.3: a tombstone, a full sync,
 then a punch of the rest) every region that is neither named by the
-catalog, nor holding a part that an `Index` in the base's log names, nor
+catalog, nor named by an `Index` in the base's log (a part it names, or
+any reference it holds: §R5 step 4 decodes each of them), nor
 the base, and whose header checks and is not a tombstone: a writer
 killed between freeing a region and writing its tombstone leaves such
 regions, and so does one killed after writing parts and before the

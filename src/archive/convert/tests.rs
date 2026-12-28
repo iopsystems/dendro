@@ -640,3 +640,17 @@ fn step_3_removes_unlocked_stale_copies_and_keeps_a_locked_one() {
     assert!(fifo.exists(), "the FIFO was removed");
     drop(lock);
 }
+
+/// A writer opened with the regions layout does not convert a v5 file: it
+/// refuses it as a layout it does not write, and leaves it as it was.
+#[test]
+fn a_regions_writer_refuses_a_v5_file_and_leaves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.dendro");
+    v5_file(&path);
+    let before = std::fs::read(&path).unwrap();
+    let e = ArchiveMut::open_with_layout(&path, crate::archive::Layout::regions()).unwrap_err();
+    assert!(matches!(e, Error::UnsupportedFeature { .. }), "{e:?}");
+    assert!(e.to_string().contains("Layout::Linear"), "{e}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}

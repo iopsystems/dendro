@@ -13,9 +13,9 @@
 //! catalog build and the reads of the linear layout (`log`) run unchanged
 //! over a region.
 //!
-//! Only reading is implemented here, with a writer for tests
-//! ([`testing`]). The writer of region files comes later; until then every
-//! writer of this build writes the linear layout.
+//! Reading is implemented here, with a writer for tests ([`testing`]) that
+//! builds shapes the production writer never writes. The production writer
+//! is `super::writer`'s, under the regions layout option.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -141,9 +141,7 @@ impl From<Malformed> for MetaError {
 }
 
 impl RegionHeader {
-    /// The meta, as the test writer writes it; no writer of this build
-    /// writes regions yet.
-    #[cfg(any(test, feature = "test-support"))]
+    /// The meta (§R2.2, §R2.7).
     pub(crate) fn encode_meta(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.put_u64(self.seq);
@@ -194,7 +192,6 @@ impl RegionHeader {
     }
 
     /// The header's block: the record, then zeros to [`HEADER_BLOCK`].
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn encode_block(&self) -> Vec<u8> {
         let mut out = super::record::encode(Kind::Region as u8, 0, 0, &self.encode_meta(), &[]);
         assert!(out.len() as u64 <= HEADER_BLOCK);
@@ -437,6 +434,20 @@ impl Space {
             region_bytes,
             file_uuid,
             by_seq,
+        }
+    }
+
+    /// The space of a writer's regions in use, given as `(seq, position,
+    /// nonce)`.
+    pub(crate) fn from_regions(
+        region_bytes: u64,
+        file_uuid: FileId,
+        regions: impl IntoIterator<Item = (u64, u32, u64)>,
+    ) -> Space {
+        Space {
+            region_bytes,
+            file_uuid,
+            by_seq: regions.into_iter().map(|(s, p, n)| (s, (p, n))).collect(),
         }
     }
 

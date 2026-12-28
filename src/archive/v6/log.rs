@@ -63,7 +63,10 @@ pub(crate) enum DecodeError {
 
 /// The record that ends at `end`, when it frames and its meta checks.
 /// `None` for a record that does not check.
-fn record_ending_at<R: ReadAt + ?Sized>(r: &R, end: u64) -> std::io::Result<Option<Framed>> {
+pub(crate) fn record_ending_at<R: ReadAt + ?Sized>(
+    r: &R,
+    end: u64,
+) -> std::io::Result<Option<Framed>> {
     if end < HEADER_OFFSET + TAIL_LEN {
         return Ok(None);
     }
