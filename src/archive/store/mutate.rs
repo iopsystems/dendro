@@ -157,17 +157,6 @@ impl ArchiveMut {
         )?))
     }
 
-    /// [`open_with_layout`](Self::open_with_layout) with the writer's
-    /// filesystem calls passing through `faults`.
-    #[cfg(test)]
-    pub(crate) fn open_with_layout_faults(
-        path: &Path,
-        layout: Layout,
-        faults: Faults,
-    ) -> Result<Self> {
-        Self::open_with_as(path, faults, layout)
-    }
-
     /// The writer's `settle`: a region change owed is made now.
     #[cfg(test)]
     pub(crate) fn settle_for_test(&mut self) -> Result<()> {

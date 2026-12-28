@@ -22,9 +22,6 @@ use super::sys::{self, Durability, Handle, OpenHow, SpaceCall};
 use crate::error::{Error, Result};
 
 mod regions;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use regions::Mutation;
-pub(crate) use regions::RegionStats;
 
 /// The on-disk layout a writer writes (FORMAT-v6-regions). Unstable until
 /// the regions layout becomes the only one.
@@ -1095,15 +1092,6 @@ impl LogWriter {
         })
     }
 
-    /// [`open`](Self::open) for a writer of `layout`; a file of the other
-    /// layout is refused.
-    #[cfg(test)]
-    pub(crate) fn open_as(path: &Path, faults: Faults, layout: LayoutChoice) -> Result<LogWriter> {
-        Self::open_by(path, faults, layout, || {
-            open_rw(path).map_err(io(path, "open"))
-        })
-    }
-
     /// Open the archive at `path` for writing, as `open` does, with a
     /// descriptor counted by `counted`, the
     /// registry's count of an open of `path` (FORMAT-v6.md §14.3, "In the
@@ -1169,6 +1157,7 @@ impl LogWriter {
     /// held: `None` when `file` is no longer the file at `path` or is
     /// superseded. An in-place conversion (FORMAT-v6.md §14.3 step 8)
     /// continues here with the lock it took on its copy.
+    #[cfg(feature = "read-v5")]
     pub(crate) fn adopt_locked(
         file: Handle,
         path: &Path,
@@ -1177,7 +1166,7 @@ impl LogWriter {
         Self::adopt_locked_as(file, path, faults, LayoutChoice::Linear)
     }
 
-    /// [`adopt_locked`](Self::adopt_locked) for a writer of `layout`. A
+    /// The rest of [`open`](Self::open) for a writer of `layout`. A
     /// linear writer refuses a region file and a region writer a linear
     /// file, each with [`Error::UnsupportedFeature`].
     pub(crate) fn adopt_locked_as(

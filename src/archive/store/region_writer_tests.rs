@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::archive::v6::fault::{Fault, Faults};
 use crate::archive::v6::region::{self, Role, Slot, Vector, HEADER_BLOCK};
-use crate::archive::v6::writer::Mutation;
 use crate::archive::{Depth, Layout, SegmentMeta, SourceMeta, WalRow};
 
 const S: u64 = 4 << 20;

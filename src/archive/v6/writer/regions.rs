@@ -75,15 +75,6 @@ enum Pending {
     },
 }
 
-/// One record the live counters hold (§R7.1).
-#[derive(Debug, Clone, Copy)]
-struct Rec {
-    len: u64,
-    pins: u32,
-    /// A document revision's record, kept forever, as §10.2 keeps it.
-    keep: bool,
-}
-
 /// The live-byte count of each region in use (§R7.1), kept by commit: a
 /// record that holds something live adds its bytes to its region, and an
 /// operation that removes its last live item subtracts them. Replaces the
@@ -152,11 +143,6 @@ impl Live {
         for t in touched {
             self.settle(t);
         }
-    }
-
-    /// The live bytes of the region with this `seq`.
-    pub(crate) fn of(&self, seq: u64) -> u64 {
-        self.by_seq.get(&seq).copied().unwrap_or(0)
     }
 
     pub(crate) fn total(&self) -> u64 {
@@ -469,20 +455,14 @@ impl LogWriter {
         self.regions.as_deref().map(|r| &r.space)
     }
 
-    /// Break a rule on purpose, for a test that must then fail.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_region_mutation(&mut self, m: Mutation) {
-        self.rg_mut().mutation = m;
-    }
-
     /// The positions this handle holds (§R6.3).
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn held_positions(&self) -> Vec<u32> {
         self.rg().held.iter().copied().collect()
     }
 
     /// The head region's position and `seq`.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn head_region(&self) -> (u32, u64) {
         let r = self.rg();
         (r.head, r.head_in_use().seq)
@@ -490,7 +470,7 @@ impl LogWriter {
 
     /// Owe a region change before the next record, as when the next record
     /// does not fit.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn force_region_change(&mut self) {
         let r = self.rg_mut();
         if r.pending.is_none() {
@@ -501,7 +481,7 @@ impl LogWriter {
     /// Free the regions at `positions` as §R7.3 does (a tombstone, a full
     /// sync, a punch), standing in for the freeing of a later step. The
     /// catalog must name nothing in them.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn free_for_test(&mut self, positions: &[u32]) {
         assert!(!positions.contains(&self.rg().head));
         self.free_positions(positions);
@@ -510,7 +490,7 @@ impl LogWriter {
     /// Take the region at `p` as free and unpunched without writing its
     /// header block: a free region whose tombstone failed, its old header
     /// still checking (§R7.3).
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn mark_free_unpunched_for_test(&mut self, p: u32) {
         let r = self.rg_mut();
         assert_ne!(p, r.head);
@@ -520,52 +500,46 @@ impl LogWriter {
     }
 
     /// Act as after a write that failed with `ENOSPC` (§R7.6).
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn set_enospc(&mut self) {
         self.rg_mut().enospc = true;
     }
 
     /// The free positions this handle knows of, and whether each was
     /// punched.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn free_positions_known(&self) -> Vec<(u32, bool)> {
         self.rg().free.iter().map(|(&p, &b)| (p, b)).collect()
     }
 
     /// The file offset where the log ends.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn end_file_for_test(&self) -> u64 {
         self.end_file()
     }
 
     /// The file offset where the last commit or `Index` whose sync
     /// returned ends.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn synced_end_for_test(&self) -> u64 {
         self.rg().synced_end
     }
 
     /// The file offset up to which zeros are written ahead of the log.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn zeros_to(&self) -> u64 {
         self.rg().zeros_to
     }
 
-    /// Whether a region change is owed before the next record.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn change_owed(&self) -> bool {
-        self.rg().pending.is_some()
-    }
-
     /// The live counters this handle kept (§R7.1).
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn region_live(&self) -> &Live {
         &self.rg().live
     }
 
     /// The live counters rebuilt from the catalog and the records in the
     /// file, to compare with [`region_live`](Self::region_live).
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn region_live_rebuilt(&self) -> Live {
         let frames = self
             .region_frames(&self.live_seqs())
@@ -1470,7 +1444,7 @@ impl LogWriter {
             check_headers: false,
         };
         let mut seqs = BTreeSet::new();
-        for (&at, _) in &self.region_frames(&BTreeSet::from([base]))? {
+        for &at in self.region_frames(&BTreeSet::from([base]))?.keys() {
             let Some(f) = read_framed(&m, at, addr(base, r.region_bytes))? else {
                 return Err(std::io::Error::other(format!(
                     "the record at {at:#x} no longer checks"
@@ -1691,19 +1665,16 @@ impl LogWriter {
             .map_err(io(path, "read the regions of"))?;
         w.rg_mut().live = Live::of_catalog(&w.catalog, &frames);
         if w.rg().pending.is_some() {
-            if o_regions.in_progress.is_some() {
+            if let Some(ip) = o_regions.in_progress {
                 w.rg_mut().deferred_frees = orphans;
                 // §R6.4 step 1: if completing fails, the open still returns
                 // the writer, and each commit retries.
                 let p = if w.rg().mutated(Mutation::OpenSamePosition) {
-                    o_regions.in_progress.expect("in progress").position
+                    ip.position
                 } else {
                     w.take_position(Rule::NotChecking)
                 };
-                let prev = o_regions
-                    .in_progress
-                    .and_then(|h| h.prev)
-                    .expect("a head header");
+                let prev = ip.prev.expect("a head header");
                 if w.rg().mutated(Mutation::OpenSamePosition) {
                     w.rg_mut().held.remove(&p);
                 }

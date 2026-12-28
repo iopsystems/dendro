@@ -505,6 +505,36 @@ pub struct SpaceStats {
     pub rebases_skipped: u64,
     /// Why the last skipped rebase did not finish.
     pub last_rebase_skipped: Option<String>,
+    /// For a file in the region layout (FORMAT-v6-regions §R7.7), the
+    /// writer's region figures; `None` for a file in the linear layout.
+    /// Unstable until the region layout is the only one: its fields can
+    /// change in any release.
+    pub regions: Option<RegionSpaceStats>,
+}
+
+/// A region file's space figures (FORMAT-v6-regions §R7.7), from
+/// [`SpaceStats::regions`]. Unstable until the region layout is the only
+/// one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RegionSpaceStats {
+    /// The size of every region.
+    pub region_bytes: u64,
+    /// Region positions the file's length holds.
+    pub regions_in_file: u64,
+    /// Regions whose header is a head or tail the writer has not freed.
+    pub regions_in_use: u64,
+    /// Bytes of the records the catalog names an item in, from the
+    /// writer's per-region live counters (§R7.1).
+    pub live_bytes: u64,
+    /// Bytes from the start of each region in use to the end of its log.
+    pub in_use_bytes: u64,
+    /// Regions this handle left after a failed write or sync (§R6.4).
+    pub regions_abandoned: u64,
+    /// Punches of a left region's zeros that failed, on this handle.
+    pub punch_failed: u64,
+    /// Positions held after a failed header write (§R6.3), not yet freed.
+    pub held_positions: u64,
 }
 
 /// The archive file's size in pages. See [`Archive::page_stats`].

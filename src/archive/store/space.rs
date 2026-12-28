@@ -555,8 +555,9 @@ impl ArchiveMut {
             unreachable!("an ArchiveMut holds a writer");
         };
         let (apparent, allocated, st) = w.space_report()?;
+        let region_live = w.region_stats().map(|r| r.live_bytes);
         let st = st.unwrap_or_else(|| super::super::v6::space::Stats {
-            live_bytes: apparent,
+            live_bytes: region_live.unwrap_or(apparent),
             wal_record_bytes: 0,
             oldest_wal_record_ts: None,
             awaiting_index_bytes: 0,
@@ -585,6 +586,16 @@ impl ArchiveMut {
             rebases: st.counts.rebases,
             rebases_skipped: st.counts.rebases_skipped,
             last_rebase_skipped: st.counts.last_rebase_skipped,
+            regions: w.region_stats().map(|r| crate::archive::RegionSpaceStats {
+                region_bytes: r.region_bytes,
+                regions_in_file: r.regions_in_file,
+                regions_in_use: r.regions_in_use,
+                live_bytes: r.live_bytes,
+                in_use_bytes: r.in_use_bytes,
+                regions_abandoned: r.regions_abandoned,
+                punch_failed: r.punch_failed,
+                held_positions: r.held_positions,
+            }),
         })
     }
 }
