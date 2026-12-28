@@ -4,6 +4,7 @@
 use super::fs::CrashMode;
 use super::harness::{exhaustive, replay, run_fuzz, run_seed, Config, ROp, WOp};
 use super::sched::Rates;
+use crate::archive::Layout;
 
 /// The bounded run's workload: smaller than the long run's, so a debug
 /// build gets through it in seconds. Crash images keep each file's
@@ -43,6 +44,30 @@ fn bounded_seeds_ext4_ordered() {
 #[test]
 fn bounded_seeds_xfs() {
     seeds(&small(CrashMode::Xfs), 0..BOUNDED);
+}
+
+/// [`small`] on the regions layout (FORMAT-v6-regions), at 4 MiB.
+fn small_regions(mode: CrashMode) -> Config {
+    let mut cfg = small(mode);
+    cfg.layout = Layout::Regions {
+        region_bytes: 4 << 20,
+    };
+    cfg
+}
+
+#[test]
+fn bounded_seeds_regions_adversarial() {
+    seeds(&small_regions(CrashMode::Adversarial), 0..BOUNDED);
+}
+
+#[test]
+fn bounded_seeds_regions_ext4_ordered() {
+    seeds(&small_regions(CrashMode::Ext4Ordered), 0..BOUNDED);
+}
+
+#[test]
+fn bounded_seeds_regions_xfs() {
+    seeds(&small_regions(CrashMode::Xfs), 0..BOUNDED);
 }
 
 /// Seeds per mode in `cargo test`.
@@ -199,6 +224,15 @@ fn seeds_from_env() {
     cfg.in_order = std::env::var_os("SIM_IN_ORDER").is_some();
     cfg.strict_stale = std::env::var_os("SIM_STRICT_STALE").is_some();
     cfg.strict = std::env::var_os("SIM_LAX").is_none();
+    if let Ok(v) = std::env::var("SIM_LAYOUT") {
+        cfg.layout = match v.as_str() {
+            "regions" => Layout::Regions {
+                region_bytes: 4 << 20,
+            },
+            "linear" => Layout::Linear,
+            other => panic!("SIM_LAYOUT {other}: linear or regions"),
+        };
+    }
     let mut failed = Vec::new();
     for seed in from..from + n {
         let t = std::time::Instant::now();

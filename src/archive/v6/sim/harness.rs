@@ -18,7 +18,9 @@
 //!    every acknowledged commit;
 //! 3. every state a reader read through a synced view is an ancestor of the
 //!    state recovered after the next power loss or writer open;
-//! 4. after a close with no fault, the file's length is its log's end;
+//! 4. after a close with no fault, the file's length is its log's end; in
+//!    the regions layout (FORMAT-v6-regions), which never truncates, no
+//!    call shrinks the file;
 //! 5. `verify` passes on every image a writer left and every crash image;
 //! 6. no task panics and the run ends within its step budget.
 
@@ -30,7 +32,9 @@ use std::time::Duration;
 
 use super::fs::{CrashMode, FsStats, FullVolume, SimFs};
 use super::sched::{self, Bytes, Chooser, Rates, Replay, Sched, Seeded};
-use crate::archive::{Archive, ArchiveMut, Depth, Problem, SegmentMeta, SourceMeta, WalRow};
+use crate::archive::{
+    Archive, ArchiveMut, Depth, Layout, Problem, SegmentMeta, SourceMeta, WalRow,
+};
 use crate::error::Error;
 
 /// A writer operation, for a fixed workload.
@@ -105,6 +109,9 @@ pub struct Config {
     /// reader read before a punch since the handle opened. Such reads are
     /// counted in `ReadStats::stale` either way.
     pub strict_stale: bool,
+    /// The layout the writer creates and opens the file in. The regions
+    /// layout has no rebase, so its runs skip [`WOp::Rebase`].
+    pub layout: Layout,
 }
 
 impl Config {
@@ -148,6 +155,7 @@ impl Config {
             in_order: false,
             strict: true,
             strict_stale: false,
+            layout: Layout::Linear,
         }
     }
 }
@@ -505,6 +513,12 @@ pub fn run(cfg: &Config, chooser: Box<dyn Chooser>, rng_seed: u64) -> Result<Rep
     report.steps = sched.steps();
     report.fs = fs.stats();
     report.crashes = sched.crashes();
+    if env.cfg.layout != Layout::Linear && report.fs.shrinks > 0 {
+        o.violation(format!(
+            "invariant 4: a region file was shrunk {} times",
+            report.fs.shrinks
+        ));
+    }
     if o.violations.is_empty() {
         Ok(report)
     } else {
@@ -689,7 +703,7 @@ fn create(env: &Env, st: &mut WriterState) {
             let me = sched::task().expect("a task");
             env.sched.respawn(me);
         }
-        match ArchiveMut::create(&env.path) {
+        match ArchiveMut::create_with_layout(&env.path, env.cfg.layout) {
             Ok(w) => {
                 let mut o = env.oracle();
                 o.created = true;
@@ -900,6 +914,7 @@ fn writer_op(env: &Env, st: &mut WriterState, op: WOp) {
                 |w| w.evict_before(id, cutoff),
             );
         }
+        WOp::Rebase if env.cfg.layout != Layout::Linear => {}
         WOp::Rebase => {
             let w = st.w.as_mut().expect("a writer");
             let _ = w.rebase();
@@ -967,8 +982,9 @@ fn close_and_check(env: &Env, st: &mut WriterState, what: &str) {
             crate::archive::v6::sys::open(&env.path, crate::archive::v6::sys::OpenHow::Read)
                 .map_err(|e| e.to_string())
                 .and_then(|h| super::super::log::open(&h, "sim").map_err(|e| e.to_string()));
+        let linear = env.cfg.layout == Layout::Linear;
         match (len, opened) {
-            (Some(len), Ok(o)) if o.end != len => env.oracle().violation(format!(
+            (Some(len), Ok(o)) if linear && o.end != len => env.oracle().violation(format!(
                 "invariant 4: after {what} the file is {len} bytes and its log ends at {}",
                 o.end
             )),
@@ -1050,7 +1066,7 @@ fn recover(env: &Env, st: &mut WriterState, me: usize) {
         if env.pid_dead() {
             env.sched.respawn(me);
         }
-        match ArchiveMut::open(&env.path) {
+        match ArchiveMut::open_with_layout(&env.path, env.cfg.layout) {
             Ok(w) if env.pid_dead() => {
                 // Killed in a best-effort call at the end of the open.
                 drop(w);

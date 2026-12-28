@@ -414,6 +414,14 @@ enum Mutation {
     PrevEndPastMarker,
 }
 
+/// One line of the simulation's trace (`SIM_TRACE`).
+fn trace(f: impl FnOnce() -> String) {
+    #[cfg(any(test, feature = "test-support"))]
+    crate::archive::v6::sim::sched::trace(|| format!("REGIONS {}", f()));
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = f;
+}
+
 /// A fresh nonce (§R2.2): random, chosen at every header write.
 fn nonce() -> Result<u64> {
     Ok(u64::from_le_bytes(random_bytes::<8>()?))
@@ -876,7 +884,9 @@ impl LogWriter {
         );
         debug_assert_eq!(record.len() as u64, len);
         let at = self.end;
-        if let Err(e) = self.head_write(&record, how) {
+        let wrote = self.head_write(&record, how);
+        trace(|| format!("commit at {at:#x} ({} ops): {wrote:?}", decoded.ops.len()));
+        if let Err(e) = wrote {
             self.catalog.revert(applied);
             self.leave_after_failure(&e);
             return Err(io(&self.path, "append to")(e));
@@ -1091,6 +1101,7 @@ impl LogWriter {
         r.free.remove(&p);
         let written = sys::write_at(self.file(), &self.faults, &h.encode_block(), start)
             .and_then(|()| sys::sync(self.file(), &self.faults, Durability::Commit));
+        trace(|| format!("header p{p} seq {} prev {prev:?}: {written:?}", h.seq));
         if let Err(e) = written {
             // §R6.3: the position is held until the change completes, and
             // the retry goes elsewhere.
@@ -1160,6 +1171,7 @@ impl LogWriter {
             let _ = sys::write_zeros(self.file(), &self.faults, end, to);
             sys::sync(self.file(), &self.faults, Durability::Commit)
         });
+        trace(|| format!("index p{p} seq {}: {written:?}", h.seq));
         if let Err(e) = written {
             let r = self.rg_mut();
             if is_enospc(&e) {
@@ -1233,6 +1245,13 @@ impl LogWriter {
     /// full sync, then a punch of each region's rest. A region whose
     /// tombstone's write or sync failed is free and not punched.
     fn free_positions(&mut self, positions: &[u32]) {
+        trace(|| {
+            format!(
+                "free {positions:?}; in use {:?}; named {:?}",
+                self.rg().in_use,
+                self.live_seqs()
+            )
+        });
         let mut written = Vec::new();
         for &p in positions {
             if p == self.rg().head {
@@ -1416,6 +1435,42 @@ impl LogWriter {
         seqs
     }
 
+    /// The seqs of the regions an `Index` in the base region's log names an
+    /// item in. An open decodes the base's first `Index`, and every later
+    /// one, before it applies the commits after them, and the reader of
+    /// this build resolves each of their references through the header
+    /// vector, so none of those regions may be freed while the base is the
+    /// base, even when the catalog no longer names anything in them.
+    fn index_seqs(&self) -> BTreeSet<u64> {
+        let r = self.rg();
+        let base = r.head_in_use().seq;
+        let m = Mapped {
+            inner: &self.media,
+            space: &r.space,
+            check_headers: false,
+        };
+        let mut seqs = BTreeSet::new();
+        for (&at, _) in &self.region_frames(&BTreeSet::from([base])) {
+            let Ok(Some(f)) = read_framed(&m, at, addr(base, r.region_bytes)) else {
+                continue;
+            };
+            if f.head.kind != Kind::Index as u8 {
+                continue;
+            }
+            let Ok(i) = decode_index_in(&f.meta, Some(&r.space)) else {
+                continue;
+            };
+            seqs.extend(space::all_pins(&i.catalog).into_iter().map(|(a, _)| seq_of(a)));
+            seqs.extend(i.live_records.iter().map(|&a| seq_of(a)));
+            for d in &i.catalog.documents {
+                if let Some((_, r)) = &d.content {
+                    seqs.insert(seq_of(r.offset));
+                }
+            }
+        }
+        seqs
+    }
+
     /// The records of the regions `seqs`, by log address, read forward from
     /// each region's first record, stepping over a lost marker (§R2.4).
     fn region_frames(&self, seqs: &BTreeSet<u64>) -> BTreeMap<u64, u64> {
@@ -1456,6 +1511,12 @@ impl LogWriter {
         opened: Opened,
     ) -> Result<LogWriter> {
         let what = path.display().to_string();
+        // A create killed between its rename and its directory sync leaves
+        // a file whose name a power loss can take back (FORMAT-v6 §9). Sync
+        // the directory before this writer reports any commit durable.
+        // Windows does not sync directories (§7).
+        #[cfg(unix)]
+        sys::sync_dir(path, &faults).map_err(io(path, "sync the directory of"))?;
         let o_regions = opened.regions.clone().expect("a region file");
         let region_bytes = opened.header.region_bytes.expect("a region file");
         let file_uuid = opened.header.file_uuid;
@@ -1482,6 +1543,12 @@ impl LogWriter {
             }
         }
         let base = o_regions.base;
+        trace(|| {
+            format!(
+                "open: base {base:?} in progress {:?} vector {:?}",
+                o_regions.in_progress, o_regions.vector
+            )
+        });
         let mut in_use = BTreeMap::new();
         let mut ends = BTreeMap::new();
         for h in v.headers() {
@@ -1573,11 +1640,12 @@ impl LogWriter {
         // The regions to free: in use by a header that checks, neither
         // named by the catalog nor the base (§R6.4).
         let named = w.live_seqs();
+        let kept: BTreeSet<u64> = named.union(&w.index_seqs()).copied().collect();
         let orphans: Vec<u32> = w
             .rg()
             .in_use
             .iter()
-            .filter(|(&p, u)| p != base.position && !named.contains(&u.seq))
+            .filter(|(&p, u)| p != base.position && !kept.contains(&u.seq))
             .map(|(&p, _)| p)
             .collect();
         {
