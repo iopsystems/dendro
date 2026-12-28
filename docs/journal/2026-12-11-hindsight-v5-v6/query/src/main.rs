@@ -190,6 +190,31 @@ fn main() {
             let ms = t.elapsed().as_secs_f64() * 1e3;
             println!("RESULT crit=Q2 set={set} trial={trial} pos={pos} arm={arm} ms={ms:.3} ok={}", r.is_ok());
         }
+        "series" => {
+            // The series identity churn: per metric, the label sets the
+            // archive lists for each kind, the distinct values of each label
+            // key, and the time range they cover.
+            let tag = &a[3];
+            let data = open(path);
+            let (start, end) = range(data.as_ref());
+            for m in &a[4..] {
+                let c = data.counter_labels(m).len();
+                let g = data.gauge_labels(m).len();
+                let h = data.histogram_labels(m).len();
+                let gh = data.gauge_histogram_labels(m).len();
+                let keys: Vec<String> = data
+                    .label_values_by_key(m)
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{}", v.len()))
+                    .collect();
+                println!(
+                    "RESULT crit=series tag={tag} metric={m} counter={c} gauge={g} histogram={h} gauge_histogram={gh} total={} start_s={start:.0} end_s={end:.0} span_s={:.0} distinct={}",
+                    c + g + h + gh,
+                    end - start,
+                    keys.join(",")
+                );
+            }
+        }
         _ => panic!("unknown command"),
     }
 }
