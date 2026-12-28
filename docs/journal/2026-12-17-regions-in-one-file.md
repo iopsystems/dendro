@@ -3512,3 +3512,10 @@ does not end where its successor's `prev_end` says; invariant 7 reports
 none of them: by reading the code, the writer records a left region's
 `end` from the `prev_end` it writes in the successor's header, so
 `PrevEndPastMarker` moves both together.
+
+The linear layout in the simulation is unchanged by this section: random,
+in-order, adversarial seeds 0..1000 on a binary of main at c47bd32 (built
+from an export of that commit with its own target directory) and on this
+section's binary give 1,048 identical seed and violation lines once the
+elapsed time and the three new fields are removed, and the same five
+seeds fail on both (103, 249, 631, 770, 914, as before).
