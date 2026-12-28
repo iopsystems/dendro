@@ -522,7 +522,8 @@ pub struct RegionSpaceStats {
     pub region_bytes: u64,
     /// Region positions the file's length holds.
     pub regions_in_file: u64,
-    /// Regions whose header is a head or tail the writer has not freed.
+    /// Regions whose header is a head or cold region the writer has not
+    /// freed.
     pub regions_in_use: u64,
     /// Bytes of the records the catalog names an item in, from the
     /// writer's per-region live counters (§R7.1).
@@ -531,9 +532,11 @@ pub struct RegionSpaceStats {
     pub in_use_bytes: u64,
     /// Regions this handle left after a failed write or sync (§R6.4).
     pub regions_abandoned: u64,
-    /// Punches of a left region's zeros that failed, on this handle.
+    /// Punches that failed, on this handle: of a left region's zeros and
+    /// unused tail, of a freed region, and of the zeros ahead at close.
     pub punch_failed: u64,
-    /// Positions held after a failed header write (§R6.3), not yet freed.
+    /// Positions held and not yet freed (§R6.3): after a header's write or
+    /// sync failed, and a writer open's position of a change in progress.
     pub held_positions: u64,
 }
 
@@ -702,10 +705,12 @@ pub struct CopiedDocuments {
 
 /// The on-disk layout a writer writes (FORMAT-v6-regions).
 ///
-/// **Unstable.** The regions layout is being built in steps behind this
-/// option, and its files may not be readable by a later build until the
-/// regions layout becomes the only one; the option is then removed. The
-/// default is [`Layout::Linear`], the layout every release so far writes.
+/// **Unstable.** A file in the regions layout may not be readable by a
+/// later build until the regions layout becomes the only one; the option
+/// is then removed. The default is [`Layout::Linear`]. A region writer
+/// does not clean, free regions while it runs, or write `Index` parts:
+/// an `Index` larger than an empty region is refused, and the writer then
+/// takes no commit that needs a region change.
 /// A writer opened with one layout refuses a file of the other with
 /// [`Error::UnsupportedFeature`](crate::Error::UnsupportedFeature).
 #[non_exhaustive]

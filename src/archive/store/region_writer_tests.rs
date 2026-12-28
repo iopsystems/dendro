@@ -1,7 +1,8 @@
 //! The writer of region files (FORMAT-v6-regions §R6, §R7.1): directed
 //! tests through `ArchiveMut` with the regions layout option. Each test
-//! that checks a rule names it, and the handoff of the step that added it
-//! lists the mutation it was seen to fail under.
+//! that checks a rule names it; the table of mutations each was seen to
+//! fail under is in the step 4 section of
+//! `docs/journal/2026-12-17-regions-in-one-file.md`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -531,7 +532,9 @@ fn a_commit_that_does_not_fit_after_the_change_index_is_refused() {
     let id = db.insert_source(&meta("a")).unwrap();
     db.insert_source(&big_meta("b", 1 << 20)).unwrap();
     let big = row(1, 3584 << 10);
-    let e = db.insert_wal_rows(id, &[big.clone()]).unwrap_err();
+    let e = db
+        .insert_wal_rows(id, std::slice::from_ref(&big))
+        .unwrap_err();
     assert!(e.to_string().contains("does not fit"), "{e}");
     let head = with_writer(&db, |w| w.head_region());
     let len = std::fs::metadata(&path).unwrap().len();
@@ -816,4 +819,85 @@ fn layout_refusals_name_the_layout_to_open_with() {
         .to_string();
     assert!(e.contains("does not fit"), "{e}");
     assert!(e.matches(&path_text).count() <= 1, "{e}");
+}
+
+/// §R2.4 and §R6.4 step 3: a lost marker followed by an empty commit. A
+/// reader steps over the marker; a writer open does too, and changes
+/// region from the commit before it.
+#[test]
+fn a_writer_open_steps_over_a_lost_marker_before_an_empty_commit() {
+    let (_d, path) = tmp("a.dendro");
+    let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
+    let id = db.insert_source(&meta("a")).unwrap();
+    db.insert_wal_rows(id, &[row(1, 1024)]).unwrap();
+    let commit_end = with_writer(&db, |w| w.synced_end_for_test());
+    let marker_end = with_writer(&db, |w| w.end_file_for_test());
+    assert_eq!(marker_end, commit_end + log::MARKER_LEN);
+    // An empty commit after the marker. No `ArchiveMut` call writes one
+    // (an empty commit is a settle there); the log layer takes it.
+    with_writer(&db, |w| w.commit::<&[u8]>(&[])).unwrap();
+    assert!(with_writer(&db, |w| w.end_file_for_test()) > marker_end);
+    let copy = path.with_extension("killed");
+    killed_copy(&path, &copy);
+    drop(db);
+    // The marker did not reach the disk.
+    let mut bytes = std::fs::read(&copy).unwrap();
+    bytes[commit_end as usize..marker_end as usize].fill(0);
+    std::fs::write(&copy, &bytes).unwrap();
+    // `verify` reports the lost marker; a reader reads past it.
+    assert_eq!(rows_of(&Archive::open(&copy).unwrap(), id), [1]);
+    let (p0, seq0) = {
+        let v = vector(&copy);
+        let h = v.newest_head().copied().unwrap();
+        (h.position, h.seq)
+    };
+    let mut w = ArchiveMut::open_with_layout(&copy, layout()).unwrap();
+    let (p1, seq1) = with_writer(&w, |w| w.head_region());
+    assert!(seq1 > seq0 && p1 != p0);
+    let prev = header_at(&copy, p1).unwrap().prev.unwrap();
+    assert_eq!((prev.seq, prev.end), (seq0, commit_end));
+    w.insert_wal_rows(id, &[row(2, 1024)]).unwrap();
+    drop(w);
+    check(&copy, id, &[1, 2]);
+}
+
+/// §R6.4 step 2 writes again the bytes the open checked. When the tail
+/// reads differently by then (a page evicted after a failed writeback
+/// reads as the disk holds it), the open fails and writes nothing; a
+/// later open reads the log the disk holds.
+#[test]
+fn a_writer_open_does_not_write_back_a_tail_that_changed_since_it_was_checked() {
+    use crate::archive::v6::writer::regions::BEFORE_REWRITE;
+    let (_d, path) = tmp("a.dendro");
+    let (db, _faults, id) = faulty(&path, 4);
+    let commit_end = with_writer(&db, |w| w.synced_end_for_test());
+    let log_end = with_writer(&db, |w| w.end_file_for_test()) as usize;
+    let copy = path.with_extension("killed");
+    killed_copy(&path, &copy);
+    drop(db);
+    // The last commit's last page and the marker after it, as zeros.
+    let at = commit_end as usize - 100;
+    BEFORE_REWRITE.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |p: &Path| {
+            let mut bytes = std::fs::read(p).unwrap();
+            bytes[at..log_end].fill(0);
+            std::fs::write(p, &bytes).unwrap();
+        }))
+    });
+    let opened = ArchiveMut::open_with_layout(&copy, layout());
+    BEFORE_REWRITE.with(|h| *h.borrow_mut() = None);
+    let e = opened.expect_err("the open fails");
+    assert!(e.to_string().contains("reads differently"), "{e}");
+    let after = std::fs::read(&copy).unwrap();
+    assert!(
+        after[at..log_end].iter().all(|&b| b == 0),
+        "nothing written back"
+    );
+    // The last commit is torn on disk: a reader and a writer take the log
+    // to the commit before it.
+    assert_eq!(rows_of(&Archive::open(&copy).unwrap(), id), [1, 2, 3]);
+    let mut w = ArchiveMut::open_with_layout(&copy, layout()).unwrap();
+    w.insert_wal_rows(id, &[row(5, 1024)]).unwrap();
+    drop(w);
+    check(&copy, id, &[1, 2, 3, 5]);
 }

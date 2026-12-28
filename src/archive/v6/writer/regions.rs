@@ -8,10 +8,14 @@
 //! `end`, `newest_index` and the catalog's offsets are log addresses
 //! (`region::addr`); this module turns them into file offsets.
 //!
-//! Not here (later steps): cleaning, freeing a region whose live count
-//! falls to 0 while the writer runs, `Index` parts, copies and
-//! conversion. Without parts an `Index` stays whole; one that does not fit
-//! an empty region fails its region change.
+//! Absent: cleaning, freeing a region whose live count falls to 0 while
+//! the writer runs, `Index` parts, copies and conversion. Without parts an
+//! `Index` stays whole. A region change whose `Index` does not fit an
+//! empty region is refused before its header is written, on every
+//! attempt: commits that fit the head region are still written, and once
+//! one does not, every commit and the close's `Index` are refused until
+//! the catalog is smaller. The file stays readable, ending where the last
+//! record that fit ends.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -206,7 +210,8 @@ pub(crate) struct Regions {
     /// Positions a change's header attempts left (§R6.3, "Held
     /// positions"): neither free nor in use until the change completes.
     held: BTreeSet<u32>,
-    /// Free regions this handle knows of, and whether each was punched.
+    /// Free regions: the free positions a writer open found, and those
+    /// this handle freed since; whether each was punched.
     free: BTreeMap<u32, bool>,
     /// The file offset where the last commit or `Index` of the head region
     /// whose sync returned ends, and its number: a change's `prev_end`,
@@ -409,6 +414,19 @@ enum Mutation {
     PrevEndPastMarker,
 }
 
+/// A test's change to a file before a writer open reads its tail again.
+#[cfg(test)]
+pub(crate) type BeforeRewrite = Option<Box<dyn FnMut(&std::path::Path)>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Run by a writer open on this thread just before it reads the base's
+    /// tail again (§R6.4 step 2), with the file's path: a test changes the
+    /// file there as an evicted page would.
+    pub(crate) static BEFORE_REWRITE: std::cell::RefCell<BeforeRewrite> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// One line of the simulation's trace (`SIM_TRACE`).
 fn trace(f: impl FnOnce() -> String) {
     #[cfg(any(test, feature = "test-support"))]
@@ -485,8 +503,8 @@ impl LogWriter {
     }
 
     /// Free the regions at `positions` as §R7.3 does (a tombstone, a full
-    /// sync, a punch), standing in for the freeing of a later step. The
-    /// catalog must name nothing in them.
+    /// sync, a punch); the writer itself frees regions only at open and
+    /// after a change. The catalog must name nothing in them.
     #[cfg(test)]
     pub(crate) fn free_for_test(&mut self, positions: &[u32]) {
         assert!(!positions.contains(&self.rg().head));
@@ -511,8 +529,7 @@ impl LogWriter {
         self.rg_mut().enospc = true;
     }
 
-    /// The free positions this handle knows of, and whether each was
-    /// punched.
+    /// The free positions, and whether each was punched.
     #[cfg(test)]
     pub(crate) fn free_positions_known(&self) -> Vec<(u32, bool)> {
         self.rg().free.iter().map(|(&p, &b)| (p, b)).collect()
@@ -554,13 +571,6 @@ impl LogWriter {
             .expect("the newest Index decodes")
             .regions
             .expect("a Regions section")
-    }
-
-    /// The bytes an `Index` of the catalog as of now takes.
-    #[cfg(test)]
-    pub(crate) fn index_len_now_for_test(&self) -> u64 {
-        self.encode_index_record(self.next_number, self.end_file())
-            .len() as u64
     }
 
     /// The live counters this handle kept (§R7.1).
@@ -1108,7 +1118,8 @@ impl LogWriter {
             Some(Pending::Index {
                 position, header, ..
             }) => {
-                // The mutation: give up the synced header and move.
+                // The mutation: the position whose header synced is
+                // held, and the change moves to another.
                 let r = self.rg_mut();
                 r.in_use.remove(&position);
                 r.held.insert(position);
@@ -1457,8 +1468,8 @@ impl LogWriter {
     }
 
     /// An `Index` inside the head region (§R4): before `Closed`, and on
-    /// request. A change owed is made instead, its `Index` standing for
-    /// this one.
+    /// request. When a change is owed, the change is made instead, and its
+    /// `Index` is the one written.
     pub(super) fn region_write_index(&mut self) -> Result<()> {
         if self.rg().pending.is_some() {
             return self.region_change();
@@ -1630,7 +1641,7 @@ impl LogWriter {
     ) -> Result<LogWriter> {
         let what = path.display().to_string();
         // A create killed between its rename and its directory sync leaves
-        // a file whose name a power loss can take back (FORMAT-v6 §9). Sync
+        // a file whose name a power loss can remove (FORMAT-v6 §9). Sync
         // the directory before this writer reports any commit durable.
         // Windows does not sync directories (§7).
         #[cfg(unix)]
@@ -1756,6 +1767,12 @@ impl LogWriter {
             });
         } else {
             // §R6.4 step 2: write the base's unsynced tail again, then sync.
+            #[cfg(test)]
+            BEFORE_REWRITE.with(|h| {
+                if let Some(h) = h.borrow_mut().as_mut() {
+                    h(path)
+                }
+            });
             w.rewrite_tail(from)
                 .map_err(io(path, "rewrite the tail of"))?;
             if last_kind == Kind::Closed as u8 {
@@ -1854,13 +1871,24 @@ impl LogWriter {
         let mut end = self.end;
         let mut number = last_number;
         let _ = last_kind;
+        // The log the open read steps over a lost marker before a record
+        // that checks (§R2.4); so does this walk back, once per record.
+        let mut skipped = false;
         loop {
             let Some(f) = ending(end)? else {
+                let first = addr(seq_of(end), HEADER_BLOCK);
+                if !skipped && end >= first + MARKER_LEN {
+                    end -= MARKER_LEN;
+                    number -= 1;
+                    skipped = true;
+                    continue;
+                }
                 return Err(corrupt(
                     what,
                     format!("the record ending at log address {end:#x} does not check"),
                 ));
             };
+            skipped = false;
             let marker = f.head.kind == Kind::Commit as u8
                 && matches!(log::decode(&f), Ok((log::Decoded::Commit(c), _)) if c.ops.is_empty());
             if !marker {
@@ -1872,15 +1900,96 @@ impl LogWriter {
     }
 
     /// §R6.4 step 2: write the base's tail from `from` to the end of the
-    /// log again, as it reads, then sync.
+    /// log again, then sync. The bytes are read again and written only if
+    /// they are still the records the open checked: each frames, its meta
+    /// checks, and so does every blob of a commit, stepping over a lost
+    /// marker as the open does. A page evicted after a failed writeback
+    /// reads as what the disk holds; then the open fails with nothing
+    /// written, and a later open reads the log the disk holds.
     fn rewrite_tail(&mut self, from: u64) -> std::io::Result<()> {
         let r = self.rg();
         let lo = r.start(r.head) + within(from);
         let hi = self.end_file();
         let mut buf = vec![0u8; (hi - lo) as usize];
         self.media.read_exact_at(&mut buf, lo)?;
+        let read_again = Overlay {
+            inner: &self.media,
+            at: lo,
+            buf: &buf,
+        };
+        let m = Mapped {
+            inner: &read_again,
+            space: &r.space,
+            check_headers: false,
+        };
+        let changed = |at: u64| {
+            std::io::Error::other(format!(
+                "the log's tail at log address {at:#x} reads differently than when the open \
+                 checked it"
+            ))
+        };
+        let region_end = addr(seq_of(from), r.region_bytes);
+        let mut at = from;
+        let mut skipped = false;
+        while at < self.end {
+            let Some(f) = read_framed(&m, at, region_end)? else {
+                if skipped || at + MARKER_LEN > self.end {
+                    return Err(changed(at));
+                }
+                at += MARKER_LEN;
+                skipped = true;
+                continue;
+            };
+            if let Ok((log::Decoded::Commit(c), _)) = log::decode(&f) {
+                let mut blobs = Vec::new();
+                for op in &c.ops {
+                    crate::archive::v6::ops::visit_blobs(op, |b| blobs.push(b));
+                }
+                for b in blobs {
+                    let bytes = m.read_vec_at(f.body_start() + b.offset, b.len as usize)?;
+                    if crc32c::crc32c(&bytes) != b.crc {
+                        return Err(changed(at));
+                    }
+                }
+            }
+            at = f.end();
+            skipped = false;
+        }
+        if at != self.end {
+            return Err(changed(at));
+        }
         sys::write_at(self.file(), &self.faults, &buf, lo)?;
         sys::sync(self.file(), &self.faults, Durability::Commit)
+    }
+}
+
+/// `inner` with `buf` in place of its bytes from file offset `at`: the
+/// bytes a writer open read again, as a reader of records reads them.
+struct Overlay<'a, R: ReadAt + ?Sized> {
+    inner: &'a R,
+    at: u64,
+    buf: &'a [u8],
+}
+
+impl<R: ReadAt + ?Sized> ReadAt for Overlay<'_, R> {
+    fn len_now(&self) -> std::io::Result<u64> {
+        self.inner.len_now()
+    }
+
+    fn read_exact_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<()> {
+        let end = offset + out.len() as u64;
+        let buf_end = self.at + self.buf.len() as u64;
+        if offset < self.at || end > buf_end {
+            self.inner.read_exact_at(out, offset)?;
+        }
+        let lo = offset.max(self.at);
+        let hi = end.min(buf_end);
+        if lo < hi {
+            let (o, b) = ((lo - offset) as usize, (lo - self.at) as usize);
+            let n = (hi - lo) as usize;
+            out[o..o + n].copy_from_slice(&self.buf[b..b + n]);
+        }
+        Ok(())
     }
 }
 

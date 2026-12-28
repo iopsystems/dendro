@@ -21,7 +21,7 @@ use super::space::{self, Added, Space};
 use super::sys::{self, Durability, Handle, OpenHow, SpaceCall};
 use crate::error::{Error, Result};
 
-mod regions;
+pub(crate) mod regions;
 
 /// The on-disk layout a writer writes (FORMAT-v6-regions). Unstable until
 /// the regions layout becomes the only one.
