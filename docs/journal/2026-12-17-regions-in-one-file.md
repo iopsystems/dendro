@@ -3098,8 +3098,10 @@ the file (`FsStats::shrinks` is 0 at the end of every run). `bounded_seeds_regio
 ext4_ordered,xfs}` run eight seeds each in `cargo test`.
 
 The long run, with the library code of the commit that made the open
-free nothing after a failed read (the commit after it changes only
-`space_stats` reporting and test-only items), `strict` on, 4 MiB regions,
+free nothing after a failed read (the commits after it change only
+`space_stats` reporting and test-only items; a build of the final code
+gives the same line for each of seeds 0..300, random, in-order,
+adversarial), `strict` on, 4 MiB regions,
 one shared 16-core machine, four shards per configuration, the nine
 configurations one after another. Each failure class named below was
 fixed before this run; the counts are of this run only.
