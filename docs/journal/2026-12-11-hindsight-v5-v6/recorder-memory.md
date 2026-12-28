@@ -174,6 +174,201 @@ downloaded copy of the binaries tarball (94 MB). Round 2 moved both off.
   no hindsight stream reconnected afterwards. The agent probably hung or
   was killed. Nothing here shows which.
 
+## metriken-storage 0.15.3: the writer forgets retired series
+
+metriken-storage 0.15.3 (iopsystems/metriken#485) makes a writer with
+retention forget long-table occupants whose rows retention has dropped.
+This check asks whether, with every hindsight binary rebuilt against it,
+each 15-minute process's RssAnon stops growing once its window has filled.
+Context 01a2bdb7-008c-7093-523d-72a2c571e684 on the iop-aws instance. The
+prediction was filed in its description before the first submission:
+
+- expected: each 15-minute process has an RssAnon slope under 10 MB/h from
+  1200 s to the end of the run;
+- refuted if any 15-minute process grows more than 30 MB/h over that
+  interval; 10 to 30 MB/h is partial.
+
+The 4-hour processes are the control. Their window does not fill in 85
+minutes, so retention drops nothing and they are expected to keep growing.
+
+### Method
+
+- Build 01a2bdbb-67b1-7119-6301-7d87f0eef73c: harness source 7b1656c,
+  rezolus 34b1e426, rustc 1.101.0, `METRIKEN_STORAGE=0.15.3`
+  (`cargo update -p metriken-storage --precise 0.15.3` in every rezolus
+  build). Its log has `RESULT crit=metriken_storage_check want=0.15.3
+  ok=true`, and `bin/metriken-storage-{v5,v6main,v6carry,v6cc}.txt` in its
+  artifact all read `metriken-storage 0.15.3`.
+- Run 01a2bdd1-b730-712d-6a93-1b1ac703a48c: one c7i.xlarge, PLAN
+  "4h:ext4 15m:xfs", set 1, `RUN_S=5100`, `QUERY_S=60`, `AGENT_PORT=4251`,
+  `SERIES="cgroup_syscall task_cpu_usage"`. Its binaries are the context
+  artifact h-bins-ms0153.tgz. That file and the build's artifact have the
+  same sha256, a2f0a999895a43aaa5d54d7ff9243c5b6d4f4808a2cd8ad3f75dc10522fa1319.
+  The run's own output does not name the metriken-storage version.
+- Slopes: `memslope.py run.log probe.log` on the run's out-set1.tgz, a
+  least-squares fit of RssAnon (1 MB = 10⁶ B) against time over the
+  `crit=proc` samples, one per process every 60 s. The script also prints
+  a standard error of each slope corrected for lag-1 autocorrelation of the
+  residuals (AR(1)), an approximate 95% interval of slope ± 2 SE, and the
+  slope of each half of the kept samples. On synthetic series with a
+  planted 20 MB/h slope, 66 samples and AR(1) noise of 5 MB, the interval
+  covered the planted slope in 95% of 400 series at φ = 0, 91% at φ = 0.5
+  and 88% at φ = 0.7; the SE therefore understates the spread by up to
+  about 15% at the autocorrelations seen here (r1 up to 0.71). Without the
+  correction the coverage was 73% and 59% at φ = 0.5 and 0.7. With 37
+  samples the corrected interval covers less, about 84% at φ = 0.7; no SE
+  from a 37-sample fit is quoted here.
+- Positive control, not rerun: round 2 above, 01a2817a-b7fe-71c9-3a53-22c30bc1b619.
+  It differs from this run in more than metriken-storage. It locked
+  metriken-storage 0.15.1 (`src/writer.rs` is the same in 0.15.1 and
+  0.15.2). Its binaries were built with rustc 1.100.1 from harness source
+  2b50b07 (its `commit.txt`: `src 2b50b0752c66…`); its run scripts came
+  from the source tarball dendro-src-e01711f.tgz. It recorded 3360 s, so
+  its fit window was 1200–3360 s, 37 samples, against 1200–5100 s, 66
+  samples, here. Its same-method slopes are 56 to 129 MB/h per 15-minute
+  process.
+
+### Measured
+
+The run ended in `success` with status 0, `crit=agentcheck ok=true
+healthy=32`, no `crit=abort` and no `crit=early_exit` line, and ten `crit=dump
+ok=true`. Every process has `n=66` and `span_s=3900` in the fit.
+
+Per-process RssAnon slope, 1200 s to the end of the run (`memslope.py
+run.log`), in MB/h, with the AR(1)-corrected standard error, the
+approximate 95% interval and the slope of each half (the second half
+starts at 3181 s):
+
+| process | slope | SE | 95% interval | first half | second half |
+| --- | --- | --- | --- | --- | --- |
+| v5a-15m | 11.9 | 2.8 | 6.2 to 17.5 | 3.6 | 18.8 |
+| v5b-15m | 13.4 | 3.1 | 7.3 to 19.5 | 17.4 | 25.0 |
+| v6carry-15m | 11.8 | 17.2 | −22.6 to 46.2 | 52.6 | 37.9 |
+| v6cc-15m | 48.1 | 6.9 | 34.3 to 62.0 | 66.2 | 49.2 |
+| v6main-15m | 46.9 | 5.9 | 35.0 to 58.7 | 42.4 | 37.1 |
+| v5a-4h | 72.5 | 9.4 | 53.7 to 91.4 | 103.8 | 12.5 |
+| v5b-4h | 66.7 | 6.3 | 54.2 to 79.2 | 79.5 | 23.2 |
+| v6carry-4h | 60.8 | 8.2 | 44.5 to 77.2 | 97.3 | 75.3 |
+| v6cc-4h | 57.6 | 6.6 | 44.5 to 70.7 | 67.8 | 17.7 |
+| v6main-4h | 40.4 | 10.8 | 18.7 to 62.1 | 97.0 | 29.7 |
+
+Against round 2 on matching windows: both fits have 37 samples over
+2160 s from 1200 s (`memslope.py run.log` on 01a2817a's out-set1.tgz;
+`memslope.py --to=3400 run.log` on this run), in MB/h:
+
+| process | 0.15.3, 1200–3400 s | round 2 (0.15.1) | difference |
+| --- | --- | --- | --- |
+| v5a-15m | 7.6 | 129.1 | −121.5 |
+| v5b-15m | 16.4 | 86.5 | −70.1 |
+| v6carry-15m | 49.9 | 81.8 | −31.9 |
+| v6cc-15m | 62.6 | 103.9 | −41.3 |
+| v6main-15m | 50.5 | 56.3 | −5.8 |
+| v5a-4h | 107.8 | 87.5 | +20.3 |
+| v5b-4h | 85.8 | 67.5 | +18.3 |
+| v6carry-4h | 82.9 | 86.8 | −3.9 |
+| v6cc-4h | 75.5 | 87.8 | −12.3 |
+| v6main-4h | 86.2 | 70.0 | +16.2 |
+
+- The prediction is refuted. Two 15-minute processes, v6cc-15m and
+  v6main-15m, grew more than 30 MB/h. v5a-15m, v5b-15m and v6carry-15m
+  are in the partial band, 11.8–13.4 MB/h.
+- RssAnon is not smooth. Over 1200–4600 s the 15-minute processes ranged
+  (min to max): v5a-15m 146.6–171.1 MB, v5b-15m 144.2–177.5, v6carry-15m
+  104.2–150.4, v6cc-15m 112.3–161.0, v6main-15m 106.6–156.6. The largest
+  change between adjacent samples after 1200 s is 15–44 MB in each
+  15-minute process and 17–53 MB in each 4-hour process. Over 2640–4600 s
+  v6cc-15m stayed within 148.1–161.0 MB, while v6carry-15m and v6main-15m
+  still dropped to about 107 MB.
+- v6carry-15m sat at about 150 MB and was below 125 MB (down to about
+  107 MB) in four stretches after 2900 s: 2940–3000, 3600–3720, 3840–4200
+  and 4440–4560 s. The fit follows the drops, and its standard error is
+  17.2 MB/h. Outside the drops its level matches v6cc-15m's and
+  v6main-15m's: medians of 150, 152 and 150 MB over 3000–3400 s, and 167,
+  184 and 170 MB at the last sample.
+- From 4800 s to 5100 s every 15-minute process rose 7–20 MB (v5a-15m
+  162.7 to 179.3 MB, v5b-15m 161.0 to 180.7, v6carry-15m 159.5 to 166.9,
+  v6cc-15m 176.4 to 183.7, v6main-15m 156.6 to 169.5). Over the same
+  interval the 4-hour processes changed by −1.1 to +11.3 MB.
+- The slope of a 15-minute process depends on the window: from 2700 s
+  (`--from=2700`) the five are 16.0–45.0 MB/h, and over 1200–4700 s
+  (`--to=4700`) v6carry-15m is −3.8 MB/h while v6cc-15m and v6main-15m are
+  42.4 and 45.0 MB/h. Only the 1200 s-to-end fit was filed.
+- RssFile is flat in every process (slope 0.0 MB/h).
+- The 4-hour control grew 40.4–72.5 MB/h over 1200 s to the end, but it
+  slowed. Over 1200–3400 s (`--to=3400`) the 4-hour processes grew
+  75.5–107.8 MB/h. From 3120 s to the end (`--from=3120`) they grew 12.2,
+  23.0, 66.1, 19.2 and 27.0 MB/h (v5a, v5b, v6carry, v6cc, v6main), and
+  the 15-minute processes grew 17.9, 24.0, 31.9, 47.4 and 36.2 MB/h over
+  the same samples.
+- MemAvailable (`probe.log`, every 300 s): 7.199 GB at 0 s, 5.223 GB at
+  1200 s, 4.613 GB at 5100 s, a fall of 0.61 GB over 3900 s (about
+  0.56 GB/h). AnonPages rose from 1.894 to 2.478 GB over the same span.
+  Round 2 fell about 0.87 GB/h from 1800 to 3300 s, but that figure is from
+  SystemsLab's `memory_available`, a different source.
+- Series churn, from `gate2query series` on the dumps (`series.txt`). The
+  4-hour dumps cover the whole recording:
+
+  | dump | cgroup_syscall label sets | task_cpu_usage label sets | span_s | per hour |
+  | --- | --- | --- | --- | --- |
+  | v5a-4h | 434,741 | 411,191 | 5110 | 596,000 |
+  | v6cc-4h | 434,571 | 411,031 | 5108 | 596,000 |
+  | v5a-15m | 91,069 | 75,722 | 1195 | — |
+  | v6cc-15m | 91,834 | 76,456 | 1051 | — |
+
+  `cgroup_syscall` has 17 `op` values per cgroup: 25,573 distinct `__uid__`
+  in v5a-4h, 5,357 in v5a-15m. The count on each archive had return code 0. The loop's
+  glob also matched each dump directory's `snap.dendro`, which is not an
+  archive, and those four calls panicked with return code 101. They are not
+  counts. `run.toml` now globs `snap-*.dendro`. The control run 01a2808f-79f0-719e-dcd6-daef38ef1c31 had about
+  590,000 new series an hour in the same two metrics. That figure came from
+  SystemsLab's recording, not from a dump. The dumps give churn over the
+  whole run only, not per interval.
+- Host time: 1.91 instance-hours for the build and the run together
+  (`systemslab context cost`).
+
+### Inferred, not measured
+
+- Noise floor for the comparison with round 2: v5a and v5b run one binary,
+  and in round 2 their 15-minute slopes differ by 42.6 MB/h (129.1 against
+  86.5). Taking that as the floor, the drops of v5a-15m and v5b-15m
+  (−121.5 and −70.1 MB/h) are outside it. The drops of v6cc-15m,
+  v6carry-15m and v6main-15m (−41.3, −31.9 and −5.8 MB/h) are within it
+  and are indeterminate. The 4-hour differences (−12.3 to +20.3 MB/h) are
+  within it too, as the fix predicts. Each side is one run, and the floor
+  is one pair from one run.
+- Within this run, v5a-15m and v5b-15m, which run the same binary, agree
+  at 11.9 and 13.4 MB/h (standard errors about 3). v6cc-15m and v6main-15m
+  are 48.1 and 46.9 (standard errors 6 to 7). v6carry-15m is 11.8 with a
+  standard error of 17.2 and a 95% interval of −22.6 to +46.2: its RssAnon
+  dropped from about 150 to about 107 MB in four stretches after 2900 s,
+  and the fit follows the drops. Outside the drops its level matches
+  v6cc's and v6main's.
+  This run does not show v6carry differing from the other v6 arms.
+- The 4-hour control separates from the 15-minute processes only over the
+  first part of the window. Over 1200–3400 s the v5 15-minute processes
+  (7.6 and 16.4 MB/h) are well below every 4-hour process (75.5–107.8).
+  From 3120 s on, the 4-hour processes grew 12.2–66.1 MB/h and four of
+  them no faster than the 15-minute process of the same arm. The filed
+  description says a flat control would mean the growth had another cause
+  or the workload did not churn identities. The second half of the run
+  therefore carries no evidence for the fix: the run cannot tell whether
+  churn fell after 3120 s, because churn was counted only over the whole
+  run, or whether 4-hour growth slows for another reason. The contrast
+  between lookbacks, and with it the in-run evidence for the fix, comes
+  from 1200–3400 s, up to 57 minutes into the recording.
+- Conclusion the evidence supports: the fix's effect is shown for the two
+  v5 15-minute processes, by a drop against round 2 well outside the
+  floor and small standard errors in this run. For the three v6 arms this
+  run does not show an effect distinguishable from noise, and v6cc-15m and
+  v6main-15m exceed the filed refutation line. The difference between v5
+  and v6 rests on one run.
+- The drops of 30 to 45 MB in RssAnon, and the rise in every 15-minute
+  process and in AnonPages after about 4700 s, are not explained. Nothing
+  in the run identifies the cause; the dumps start at 5100 s, after the
+  last sample.
+- Churn was comparable to the earlier control over the whole run (596,000
+  against about 590,000 label sets an hour in the two metrics).
+
 ## For the next long run
 
 - Keep `AGENT_PORT=4251` (run.toml's default) for any run longer than about
@@ -190,6 +385,8 @@ downloaded copy of the binaries tarball (94 MB). Round 2 moved both off.
   is rezolus planning the budget before it checks `enabled`; run.sh checks
   only the harness's agent's log.
 - The hindsight processes' memory still grows with every new series the
-  agent sends, about 1 GB/h for the ten of them under this loadgen. The
+  agent sends. Under this loadgen that was about 1 GB/h for the ten of them
+  on metriken-storage 0.15.1, and MemAvailable fell about 0.56 GB/h on
+  0.15.3 (01a2bdd1-b730-712d-6a93-1b1ac703a48c). The
   `MIN_AVAIL_KB` abort makes a host that runs short stop recording, dump,
   and upload instead of being cut off.
