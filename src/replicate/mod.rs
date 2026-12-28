@@ -8,7 +8,7 @@
 //!
 //! # Why this lives in dendro
 //!
-//! [`rewrite`] already copies an archive into another one, and
+//! [`rewrite`](crate::rewrite) already copies an archive into another one, and
 //! the fixed set of per-source tables it carries — `sources`, `segments`,
 //! `wal`, `clock_offsets`, `caller_rows` — is this crate's own statement of
 //! what a source is. Replication is that same copy with the clock running, so
