@@ -377,38 +377,67 @@ fn is_successor(held: &HeaderMeta, h: &HeaderMeta) -> bool {
 /// file cut at that record's start. So is a last record that is no longer
 /// the one the open read, which a writer rewrites only after its append
 /// failed (§2.4).
+///
+/// The cut open reads through [`Capped`], whose length cannot change, so
+/// it cannot see the length change that tells a record punched under an
+/// open from a damaged one (§10.1, §4.2 "Restarts"). A writer that wrote
+/// an index past the cut and punched what the cut view's index names
+/// meanwhile makes it report `Corrupt`. When the file's length moved
+/// during the cut open, the whole open is done again, up to
+/// [`CUT_REOPENS`] times; the cut open's `Corrupt` is returned only when
+/// the length did not move, or after the last attempt, so damage is still
+/// never reported as retryable (§12.3).
 fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
-    let opened = log::open(io, what)?;
-    if opened.regions.is_some() {
-        return open_region_view(io, opened, what, synced);
-    }
-    if !synced || opened.last_kind != Kind::Commit as u8 {
-        return Ok(View::of(opened));
-    }
-    // A read past the end of the file means the writer truncated the
-    // commit after its sync failed (§2.4): it is held back.
-    let framed = match log::commit_ending_at(io, opened.end) {
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
-        r => r.map_err(|e| read_failed(what, e))?,
-    };
-    let keep = match framed {
-        Some((f, c)) if f.tail() == opened.last_tail => {
-            !held_back(io, &f, &c).map_err(|e| read_failed(what, e))?
+    let mut attempt = 0;
+    loop {
+        let opened = log::open(io, what)?;
+        if opened.regions.is_some() {
+            return open_region_view(io, opened, what, synced);
         }
-        _ => false,
-    };
-    if keep {
-        return Ok(View::of(opened));
+        if !synced || opened.last_kind != Kind::Commit as u8 {
+            return Ok(View::of(opened));
+        }
+        // A read past the end of the file means the writer truncated the
+        // commit after its sync failed (§2.4): it is held back.
+        let framed = match log::commit_ending_at(io, opened.end) {
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
+            r => r.map_err(|e| read_failed(what, e))?,
+        };
+        let keep = match framed {
+            Some((f, c)) if f.tail() == opened.last_tail => {
+                !held_back(io, &f, &c).map_err(|e| read_failed(what, e))?
+            }
+            _ => false,
+        };
+        if keep {
+            return Ok(View::of(opened));
+        }
+        let record_len = u64::from_le_bytes(opened.last_tail[..8].try_into().expect("8 bytes"));
+        let cut = Capped {
+            inner: io,
+            end: opened.end - record_len,
+        };
+        match log::open(&cut, what) {
+            Ok(o) => {
+                let mut view = View::of(o);
+                view.opened_len = opened.len;
+                return Ok(view);
+            }
+            Err(e @ Error::Corrupt { .. }) if attempt < CUT_REOPENS => {
+                let len = io.len_now().map_err(|e| read_failed(what, e))?;
+                if len == opened.len {
+                    return Err(e);
+                }
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let record_len = u64::from_le_bytes(opened.last_tail[..8].try_into().expect("8 bytes"));
-    let cut = Capped {
-        inner: io,
-        end: opened.end - record_len,
-    };
-    let mut view = View::of(log::open(&cut, what)?);
-    view.opened_len = opened.len;
-    Ok(view)
 }
+
+/// How many times [`open_view`] opens the file again after its cut open
+/// reported `Corrupt` while the file's length moved.
+const CUT_REOPENS: usize = 3;
 
 /// Open again a reader's view of a region file, which must be the same
 /// file.

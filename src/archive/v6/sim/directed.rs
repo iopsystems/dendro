@@ -858,3 +858,100 @@ fn a_writers_open_makes_a_create_whose_directory_sync_failed_durable() {
 fn a_writers_open_makes_a_create_killed_at_its_directory_sync_durable() {
     a_create_whose_directory_sync_failed(true);
 }
+
+/// FORMAT-v6.md §12.1 and §12.3: a synced read whose open is cut at an
+/// unsynced commit (`open_view` over `Capped`) does not report damage when
+/// the writer punches the cut view's records during that open.
+///
+/// The writer commits four segments one after another, then a row commit
+/// `C`.
+/// Before `C`'s sync a reader's first synced read opens the file: `C` is
+/// the last record and no marker follows it, so the read opens the file
+/// again cut at `C`'s start. That second open is paused at its first read;
+/// meanwhile the writer finishes `C`, evicts the first three segments and
+/// reclaims, which writes an index past the cut and punches the evicted
+/// records. The cut open cannot see the length change that marks a record
+/// as punched (§10.1), so it read the punched records its newest index
+/// names as damage and returned `Corrupt` (the simulation's finding 4:
+/// random profile, adversarial, in order, seeds 103, 631 and 914). The read
+/// must succeed with a view that holds `C`'s row or leaves it out.
+#[test]
+fn a_synced_read_cut_at_an_unsynced_commit_survives_a_punch_during_its_open() {
+    use crate::archive::v6::sim::fs::SimCall;
+    use std::sync::Barrier;
+
+    let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    let mut w = ArchiveMut::create(&path).unwrap();
+    let id = w.insert_source(&source()).unwrap();
+    for seq in 1..=4u64 {
+        w.insert_segment(id, "s", seq, &seg_meta(seq), &seg_bytes(seq, 256 << 10))
+            .unwrap();
+    }
+    let db = Archive::open(&path).unwrap();
+
+    // `go`: the writer is about to sync `C`; `cut`: the reader's cut open
+    // has begun; `done`: the writer has punched.
+    let go = Arc::new(Barrier::new(2));
+    let cut = Arc::new(Barrier::new(2));
+    let done = Arc::new(Barrier::new(2));
+    {
+        let fs2 = fs.clone();
+        let (go, cut, done) = (go.clone(), cut.clone(), done.clone());
+        let cut2 = cut.clone();
+        fs.before_call(
+            |who, call| who == Who::Writer && call == SimCall::Sync,
+            move || {
+                // The second read of the magic in the reader's synced read
+                // is the cut open's first read.
+                let mut magic = 0;
+                fs2.before_call(
+                    move |who, call| {
+                        if who == Who::Reader && matches!(call, SimCall::Read { off: 0, .. }) {
+                            magic += 1;
+                        }
+                        magic == 2
+                    },
+                    move || {
+                        cut2.wait();
+                        done.wait();
+                    },
+                );
+                go.wait();
+                cut.wait();
+            },
+        );
+    }
+    std::thread::scope(|s| {
+        let go = &go;
+        let reader = s.spawn(move || {
+            go.wait();
+            db.read_synced(|r| {
+                Ok((
+                    live(r, id),
+                    r.read_segment_meta(id, "s")?
+                        .iter()
+                        .map(|(s, _)| *s)
+                        .collect::<Vec<_>>(),
+                ))
+            })
+        });
+        // Before `C`'s sync the hook starts the reader and waits until its
+        // cut open has begun; that open then waits on `done`.
+        w.insert_wal_rows(id, &[row(5)]).unwrap();
+        w.evict_before(id, 4).unwrap();
+        assert!(w.reclaim().unwrap() > 0, "the reclaim punched");
+        done.wait();
+        let got = reader.join().unwrap();
+        let (rows, segs) = got.unwrap_or_else(|e| panic!("the synced read: {e}"));
+        assert!(
+            rows.is_empty() || rows == vec![5],
+            "the synced read's rows: {rows:?}"
+        );
+        assert!(
+            segs == vec![1, 2, 3, 4] || segs == vec![4],
+            "segments {segs:?}"
+        );
+    });
+    assert_eq!(fs.hooks_pending(), 0, "both hooks ran");
+}
