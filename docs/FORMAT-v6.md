@@ -1227,7 +1227,7 @@ commit failed are counted and readable (a new public counter; v5's
 the consecutive-failure count resets only on a tick commit (audit finding 5).
 
 A directory sync (after the rename of a create, a rebase or
-`snapshot_into`, at a writer's open of a rebased file, and in each
+`snapshot_into`, at every writer's open (§8.1), and in each
 append after a rebase whose own directory sync failed, §10.6) opens the
 directory and syncs it with the same call as a full sync; Windows does
 not sync directories. When opening the directory fails with
@@ -1290,7 +1290,10 @@ after it, §10.1, and any torn write; on a full volume it may first punch
 them, or keep the length and overwrite them with zeros, §10.1 "A full
 volume") and writes. After truncating it writes the last record of the
 log and the sync markers immediately before it again (§7, "A failed
-sync"), syncs the file, rebuilds its liveness state (§10.2) from the
+sync"), syncs the file, syncs the directory of the resolved path (unix;
+the rename that put the file there may be a create's or a rebase's whose
+own directory sync failed or never ran, §9, §10.6), rebuilds its
+liveness state (§10.2) from the
 catalog, and punches every whole block between the header's block and
 the newest index that holds no byte of a record the newest index names,
 by `ref` (the blob's record) or by record offset (`LiveRecords`,
@@ -1414,6 +1417,14 @@ Create is atomic (audit requirement 10). The writer:
    macOS, `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows, and
    `link` then `unlink` where none of those is supported; then syncs the
    directory.
+
+When the directory sync of step 3 fails, or the process is killed before
+it, the name is in the directory but a power loss can remove it. Create
+returns the error, and a second create of the path returns
+`AlreadyExists`. The next writer's open syncs the directory before it
+appends (§8.1), so no commit is acknowledged in a file whose name is not
+durable. A file nobody opens for writing after such a create can still
+be lost at a power loss; it holds no commit.
 
 A file under the archive's name therefore has a valid header and index, or
 does not exist. A kill between steps 1 and 3 leaves the temporary file; it is
@@ -1953,10 +1964,9 @@ before the rename. When the directory sync of step 3 fails, it skips step 4
 (after a power loss that undid the rename, an old file ending in
 `Superseded` would refuse every writer, §8.1), returns the error, and
 keeps writing the new file; each later append syncs the directory after
-its own sync and fails if that fails, until one succeeds. A writer's open of a
-file whose header has `rebased_from` syncs the directory of the resolved
-path too, and fails if that fails, for a rebasing writer killed after its
-directory sync failed. A rebase that `rewrite::compact` requested and
+its own sync and fails if that fails, until one succeeds. A writer's open
+syncs the directory of the resolved path too, and fails if that fails
+(§8.1), for a rebasing writer killed after its directory sync failed. A rebase that `rewrite::compact` requested and
 that fails before the rename is counted as skipped rather than failing
 the compaction; one whose directory sync fails after the rename is
 counted in `rebases` only.
@@ -2213,6 +2223,16 @@ where a commit whose sync failed is taken as synced. The synced view lags the ha
 at most that one record, and the handle's own view is unchanged by a
 publisher's call. A writing handle's catalog takes a commit only after the
 commit's sync returns, so on a writing handle the two views are one.
+
+An open of the synced view that leaves the last record out opens the
+file again cut at that record's start (§4.2 over the first bytes only).
+The cut open reads a length that cannot change, so it cannot tell a
+record punched under it from a damaged one (§4.2, "Restarts"): a writer
+that writes an index after the cut and punches what the cut view's
+newest index names makes it fail with `Error::Corrupt`. When that open
+fails with `Corrupt` and the file's length has changed since the first
+open read it, the open starts again from the first, up to three times;
+it returns `Corrupt` when the length has not changed, or after the third.
 
 A held view costs memory only. v5's warning that a held snapshot stops
 checkpoints has no counterpart.

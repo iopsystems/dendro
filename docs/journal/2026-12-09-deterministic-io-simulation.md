@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-09
-updated: 2026-12-09
+updated: 2026-12-28
 ---
 
 # A deterministic simulation of the v6 log's file I/O
@@ -319,6 +319,11 @@ before 2e3d625 do not reproduce at 5632347 and are not cited.
    reports `Corrupt` with `damaged_record`'s message. Random in-order seeds
    129 and 225 in all three modes; the largest class in every
    configuration of the long run.
+   Fixed 2026-12-28 (see "The five linear seeds that failed at c47bd32"):
+   when the cut open reports `Corrupt` and the file's length moved since
+   the first open, `open_view` opens again. In the three seeds traced
+   there, the first open returned the whole log, whose last commit was
+   not yet followed by its marker, not an older log.
 5. **A create whose directory sync failed is never made durable.**
    `create_in` (`src/archive/v6/writer.rs:463`) returns the error after the
    rename; a retry gets `AlreadyExists`; `ArchiveMut::open` syncs the
@@ -331,6 +336,9 @@ before 2e3d625 do not reproduce at 5632347 and are not cited.
    Random in-order adversarial seeds 482 (the file a dead writer left is
    gone) and 770 (an open finds no file); punch in-order adversarial 486
    and 530.
+   Fixed 2026-12-28 (see "The five linear seeds that failed at c47bd32"):
+   a writer's open syncs the directory of every file. Seed 770's create
+   was killed at the directory sync, not failed by it.
 6. **Open's damage rule fires on two different punched-index fallbacks.**
    `open_counting` (`src/archive/v6/log.rs:363`) reports damage when two
    consecutive attempts restart on the same record with different lengths.
@@ -437,6 +445,98 @@ a panic. Finding 7's counts fell from 2 random and 54 punch seeds at
 ce5c42d, because since 5632347 a later write into a dropped block writes
 it again (see finding 7). Two classes are not traced: the synced read of
 8254, and the punch profile's plain-read `Corrupt`.
+
+## The five linear seeds that failed at c47bd32
+
+Added 2026-12-28. On main at c47bd32 (and at 9d54918), the random profile
+in adversarial mode with in-order images, seeds 0..1000, linear layout,
+failed five seeds: 103, 249, 631, 770 and 914. Reproduce one with
+`SIM_IN_ORDER=1 run-seeds.sh adversarial <seed> 1`. Each was traced with
+`SIM_TRACE=1` on a binary built from c47bd32, with a print added (not
+committed) in `open_view` (`src/archive/store/mod.rs`) to show which of
+its opens failed, and with the trace line for read errors that the
+harness now prints (`classify_error`). Two causes; both were defects, one
+in the writer's open and one in the reader's synced open.
+
+| Seed | First violation | Fault sequence | Cause |
+| --- | --- | --- | --- |
+| 249 | invariant 1: an open failed with no fault reaching it, "No such file or directory" (20 times) | the create's two writes, sync and rename land; `EIO` at its directory sync; the create is retried and gets `AlreadyExists`; a writer opens the file, which syncs no directory because the file is not rebased; state 1 is acknowledged; a power loss (at a later writer's open) keeps none of the unsynced directory operations, so the name is gone | finding 5 |
+| 770 | the same (19 times), then "the file a dead writer left does not open" | as 249, with a kill at the create's directory sync instead of `EIO`; the respawned writer gets `AlreadyExists`, opens, and 29 states are acknowledged (a rebase among them did not reach its rename, so it synced no directory); a power loss at a write removes the name | finding 5 |
+| 103 | strict: a synced read returned `Corrupt`, "the record at offset 8136, which the log or the newest index's LiveRecords names, does not check" | a reader's synced read opens the file after a segment commit's sync and before its marker: the log ends at the commit (6895192, the file's length), no non-zero `sync` follows it, so the read opens again cut at 3867392; during that cut open the writer acknowledges states 28 to 30, is reopened, writes an index past the cut, and punches [8192, 589824), which holds the record at 8136 that the cut view's newest index names | finding 4 |
+| 631 | strict: a synced read returned `Corrupt`, "the record at offset 521016 ... does not check" | a writer is killed writing the marker after state 12's tick commit; the next writer's open truncates to the commit (2582296), writes it again and syncs it; the reader's synced read then finds the log ending at that commit with the file's length there, so nothing follows it, and opens again cut at 2580872; during that cut open the writer acknowledges states 13 to 31, punching [524288, 2576384) at state 19, which holds the segment record at 521016 that the cut view's index names, and rebases the file at state 24; the reader stays on the old file | finding 4 |
+| 914 | strict: a synced read returned `Corrupt`, "the newest index, or a record between it and the last record (at 11068024), does not check" | the synced read's first open ends at a commit at 11069424 with no marker after it; cut at 11068088; during the cut open the writer acknowledges states 29 to 32 and punches [8192, 2973696) and [2973696, 6070272), which hold the indexes and records the cut open falls back to; it falls back to the first index (168) and reads zeros from 8192 | finding 4 |
+
+**Finding 5 (249, 770).** `create_in` returns the error of its
+directory sync after the rename; nothing retried that sync, and
+`adopt_locked_as` (`src/archive/v6/writer.rs`) synced the directory only
+for a file whose header has `rebased_from`. FORMAT-v6.md §9 promises that
+a name holds a valid archive or nothing, and §7 that an acknowledged
+commit survives a power loss; a writer acknowledged commits in a file
+whose name was not durable, so this is a defect, not a case outside the
+format. Fixed in 721e28a: the open syncs the directory of the resolved
+path for every linear file, as the region writer's open does
+(`adopt_regions`), and fails if that fails. The format document's §8.1
+and §9 now say so. Directed tests
+`sim::directed::a_writers_open_makes_a_create_whose_directory_sync_failed_durable`
+and `..._killed_at_its_directory_sync_durable` failed before the change
+with "No such file or directory" and pass after it. Retrying the
+directory sync at the create's next successful file sync was not chosen:
+after a kill there is no next sync in that process, and the next
+writer's open is the first point every path reaches.
+
+**Finding 4 (103, 631, 914).** `open_view` with `synced` opens the file
+again through `Capped` when the last record is a commit that `held_back`
+leaves out. `Capped::len_now` returns at most the cut, so the cut open
+never sees the length change that §10.1 guarantees before a punch, and
+§4.2's restart rule reads the punched record as damage. §12.3 reserves
+`Corrupt` for damage ("damage is never reported as retryable"), and
+nothing in the file was damaged, so this is a reader defect; it loses no
+commit, which is why the journal's first pass counted it under invariant
+1's allowance. Fixed in b0da473: when the cut open returns `Corrupt` and
+the file's length differs from the length the first open read,
+`open_view` starts again from the first open, up to three times, and
+returns the `Corrupt` when the length did not move or after the third.
+A damaged record in a file whose length does not move is still
+`Corrupt` at once. Directed test
+`sim::directed::a_synced_read_cut_at_an_unsynced_commit_survives_a_punch_during_its_open`
+pauses the cut open at its first read (two barriers in `before_call`
+hooks) while the writer commits, evicts three back-to-back segments and
+reclaims; before the change it failed with "the record at offset 544,
+which the log or the newest index's LiveRecords names, does not check".
+With row commits between the segments the punch kept every block that
+holds a record's head or tail, and the cut open, which reads frames but
+not blobs, passed before the change; the test writes the segments back
+to back for that reason. A file whose length returns to the value the
+first open read during the cut open (the length-return case above) is
+not told apart; I have not seen one in a trace.
+
+**Released lines.** The 0.8 line has no version 6 code (no
+`src/archive/v6` at v0.8.5; it writes SQLite files), so neither fix
+applies to it. v0.9.0-alpha.1, alpha.2 and alpha.3 have both defects:
+the `rebased_from` condition on the open's directory sync and the cut
+open through `Capped` are in each.
+
+**Schedules shift.** Both fixes add file calls (a directory sync at every
+writer open; extra reads after a cut open fails), so every seed runs a
+different schedule after them. Seeds 103 and 482 pass after the first fix
+alone without reaching the case, so a pass of the original five is not
+by itself evidence; the directed tests are.
+
+**The sweep after both fixes.** At b0da473, the same configuration
+(random profile, adversarial, in order, linear, seeds 0..1000, three
+jobs): 998 pass, among them the five above and 482. Two fail, 180 and
+697, both passing at c47bd32, both with finding 3's message: 180 a
+synced read, "record 19 after the newest index is a second index"; 697 a
+plain read, "record 6 after the newest index is a second index". Traced
+with `SIM_TRACE=1`: in 180 the reader's backward search reads
+[8391472, 12585776) and takes the marker at 12381072, the writer then
+appends an `Index` at [12381136, 12381992), and the forward chain from
+the index at 10336704 reads onto it; in 697 the index the forward chain
+reads onto, at [938192, 938616), is written by a writer's open during
+the reader's search. That is finding 3's mechanism, which neither change
+touches (`build` in `src/archive/v6/log.rs`); the schedules moved onto
+it. It is a reader returning `Corrupt` for an undamaged file, as finding
+4 was, and is not fixed here.
 
 ## The length-return case
 
