@@ -1660,6 +1660,9 @@ impl LogWriter {
         // successor's `prev_end`, kept when the successor has since been
         // freed and its header no longer says it (§R3).
         let mut section_ends = Vec::new();
+        // The newest `Index`'s record length: §R6.2's refusal of a commit
+        // larger than an empty region less it.
+        let mut last_index_len = 0;
         {
             let m = Mapped {
                 inner: &w.media,
@@ -1667,6 +1670,7 @@ impl LogWriter {
                 check_headers: false,
             };
             if let Ok(Some(f)) = read_framed(&m, w.newest_index, w.newest_index + region_bytes) {
+                last_index_len = f.layout.record_len;
                 if let Ok(i) = decode_index_in(&f.meta, Some(&o_regions.space)) {
                     if let Some(s) = i.regions {
                         high_seq = high_seq.max(s.high_seq);
@@ -1731,7 +1735,7 @@ impl LogWriter {
             stopped: None,
             enospc: false,
             punches: Vec::new(),
-            last_index_len: 0,
+            last_index_len,
             regions_abandoned: 0,
             punch_failed: 0,
             #[cfg(any(test, feature = "test-support"))]
