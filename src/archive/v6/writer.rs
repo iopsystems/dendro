@@ -1185,16 +1185,17 @@ impl LogWriter {
             if regions_file && !regions_writer {
                 return Err(Error::UnsupportedFeature {
                     what,
-                    feature: "the regions layout (header bit 0), which this writer does not \
-                              write; open it with the regions layout option"
+                    feature: "layout: the file is in the regions layout (header bit 0), which \
+                              a writer opened with Layout::Linear does not write; open it with \
+                              Layout::Regions"
                         .into(),
                 });
             }
             if !regions_file && regions_writer {
                 return Err(Error::UnsupportedFeature {
                     what,
-                    feature: "the linear layout, which a writer opened with the regions layout \
-                              option does not write"
+                    feature: "layout: the file is in the linear layout, which a writer opened \
+                              with Layout::Regions does not write; open it with Layout::Linear"
                         .into(),
                 });
             }

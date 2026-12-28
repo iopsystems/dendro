@@ -89,8 +89,11 @@ pub(crate) struct Live {
 }
 
 impl Live {
+    /// Count the record at `at` as live. A record already counted keeps
+    /// its pins: `of_catalog` reaches a record once per pin it holds.
     fn insert(&mut self, at: u64, len: u64, keep: bool) {
-        if self.records.insert(at, (len, 0, keep)).is_none() {
+        if let std::collections::btree_map::Entry::Vacant(e) = self.records.entry(at) {
+            e.insert((len, 0, keep));
             *self.by_seq.entry(seq_of(at)).or_default() += len;
             self.total += len;
         }
@@ -337,7 +340,10 @@ impl Regions {
         ));
     }
 
-    fn regions_section(&self) -> RegionsSection {
+    /// The `Regions` section of an `Index` written in the head region at
+    /// position `head`: a region change's `Index` passes its new head,
+    /// so the region it leaves gets its `end` (§R3).
+    fn regions_section(&self, head: u32) -> RegionsSection {
         let mut regions: Vec<RegionEntry> = self
             .in_use
             .iter()
@@ -345,7 +351,7 @@ impl Regions {
                 position,
                 seq: r.seq,
                 role: r.role,
-                end: if position == self.head {
+                end: if position == head {
                     0
                 } else {
                     self.ends.get(&r.seq).copied().unwrap_or(0)
@@ -531,6 +537,32 @@ impl LogWriter {
         self.rg().zeros_to
     }
 
+    /// The `Regions` section of the newest `Index`, as the file holds it.
+    #[cfg(test)]
+    pub(crate) fn newest_regions_section_for_test(&self) -> RegionsSection {
+        let r = self.rg();
+        let m = Mapped {
+            inner: &self.media,
+            space: &r.space,
+            check_headers: false,
+        };
+        let end = addr(seq_of(self.newest_index), r.region_bytes);
+        let f = read_framed(&m, self.newest_index, end)
+            .expect("the newest Index reads")
+            .expect("the newest Index checks");
+        decode_index_in(&f.meta, Some(&r.space))
+            .expect("the newest Index decodes")
+            .regions
+            .expect("a Regions section")
+    }
+
+    /// The bytes an `Index` of the catalog as of now takes.
+    #[cfg(test)]
+    pub(crate) fn index_len_now_for_test(&self) -> u64 {
+        self.encode_index_record(self.next_number, self.end_file())
+            .len() as u64
+    }
+
     /// The live counters this handle kept (§R7.1).
     #[cfg(test)]
     pub(crate) fn region_live(&self) -> &Live {
@@ -572,6 +604,22 @@ impl LogWriter {
             punch_failed: r.punch_failed,
             held_positions: r.held.len() as u64,
         })
+    }
+
+    /// `space_stats().log_bytes`: where the log ends, as a file offset. On
+    /// a region file, the end of the head region's log.
+    pub(crate) fn log_end_file(&self) -> u64 {
+        if self.regions.is_some() {
+            self.end_file()
+        } else {
+            self.end
+        }
+    }
+
+    /// `space_stats().block_size` on a region file: the filesystem block
+    /// its punches round to (§R7.3).
+    pub(crate) fn region_block_size(&self) -> u64 {
+        sys::block_size(self.file())
     }
 
     /// The file offset of the end of the log.
@@ -714,6 +762,12 @@ impl LogWriter {
     /// sync; a failure of the zeros alone is not one.
     fn head_write(&mut self, record: &[u8], how: Durability) -> std::io::Result<()> {
         let at = self.end_file();
+        debug_assert!(
+            at + record.len() as u64 <= self.rg().head_end(),
+            "a record of {} bytes at {at:#x} runs past the head region's end {:#x}",
+            record.len(),
+            self.rg().head_end()
+        );
         sys::write_at(self.file(), &self.faults, record, at)?;
         self.zeros_ahead(at + record.len() as u64);
         sys::sync(self.file(), &self.faults, how)
@@ -742,6 +796,13 @@ impl LogWriter {
                 }
             }
         }
+    }
+
+    /// Whether the head region's log is only the `Index` its region change
+    /// wrote after its header.
+    fn at_opening_index(&self) -> bool {
+        let seq = self.rg().head_in_use().seq;
+        self.index_ends_log == Some(self.end) && self.newest_index == addr(seq, HEADER_BLOCK)
     }
 
     /// The writer leaves the head region after a failed write or sync in
@@ -817,17 +878,20 @@ impl LogWriter {
         )
         .ok_or_else(|| Error::Message("commit too large".into()))?;
         let len = layout.record_len;
+        let too_large = |w: &LogWriter| {
+            Error::Message(format!(
+                "a commit of {len} bytes does not fit a region of {} bytes after its \
+                 opening Index of {} bytes (FORMAT-v6-regions §R6.2)",
+                w.rg().region_bytes,
+                w.rg().last_index_len
+            ))
+        };
         let room_empty = {
             let r = self.rg();
-            r.region_bytes - HEADER_BLOCK - r.last_index_len
+            (r.region_bytes - HEADER_BLOCK).checked_sub(r.last_index_len)
         };
-        if len + MARKER_LEN > room_empty {
-            return Err(Error::Message(format!(
-                "{}: a commit of {len} bytes does not fit an empty region of {} bytes \
-                 (FORMAT-v6-regions §R6.2)",
-                self.path.display(),
-                self.rg().region_bytes
-            )));
+        if room_empty.is_none_or(|room| len + MARKER_LEN > room) {
+            return Err(too_large(self));
         }
         // Checked before anything is written, so a refused operation writes
         // nothing; the offsets are taken again after any change.
@@ -836,6 +900,13 @@ impl LogWriter {
                 .try_commit(self.end, self.end + layout.body_start, &decoded.ops)?;
         self.catalog.revert(checked);
         let fits = |w: &LogWriter| w.end_file() + len + MARKER_LEN <= w.rg().head_end();
+        if self.rg().pending.is_none() && !fits(self) && self.at_opening_index() {
+            // The head region holds only the `Index` a change opened it
+            // with, the catalog's as of now: another change would open
+            // with the same `Index`, and the commit would not fit there
+            // either.
+            return Err(too_large(self));
+        }
         if self.rg().pending.is_none() && self.sync_markers && self.marker_due && fits(self) {
             // A failure leaves the region; the change below takes the
             // commit elsewhere.
@@ -843,6 +914,11 @@ impl LogWriter {
         }
         if self.rg().pending.is_some() || !fits(self) {
             self.region_change()?;
+            // The change's `Index` is of the catalog as of now, and can be
+            // larger than the one the check above measured.
+            if !fits(self) {
+                return Err(too_large(self));
+            }
         }
         let how = if self
             .last_full_sync
@@ -1056,15 +1132,102 @@ impl LogWriter {
         self.change_at(p, prev)
     }
 
-    /// §R6.3 steps 2 and 3 at position `p`.
+    /// §R6.3 steps 2 and 3 at position `p`. The `Index` is encoded first:
+    /// one that does not fit an empty region is refused before the header
+    /// is written, so the refusal takes no position and changes nothing,
+    /// and every later attempt is refused the same way until the catalog
+    /// is smaller.
     fn change_at(&mut self, p: u32, prev: Prev) -> Result<()> {
         let region_bytes = self.rg().region_bytes;
         let start = self.rg().start(p);
+        let n = nonce()?;
+        let h = {
+            let r = self.rg();
+            let seq = r.high_seq + 1;
+            RegionHeader {
+                seq,
+                nonce: n,
+                position: p,
+                file_uuid: r.file_uuid,
+                role: Role::Head,
+                head_seq: seq,
+                prev: Some(prev),
+            }
+        };
+        // The new region as it is once its header synced, for the `Index`'s
+        // references and its `Regions` section; taken back if the header
+        // is not written.
+        let old_end = {
+            let r = self.rg_mut();
+            r.high_seq = h.seq;
+            r.in_use.insert(
+                p,
+                InUse {
+                    seq: h.seq,
+                    nonce: h.nonce,
+                    role: Role::Head,
+                },
+            );
+            let old_end = r.ends.insert(prev.seq, prev.end);
+            r.rebuild_space();
+            old_end
+        };
+        let index_at = start + HEADER_BLOCK;
+        let record = {
+            let seed = seed_crc(h.seq, h.nonce);
+            let meta = self
+                .rg()
+                .encode_index_meta(&self.catalog, addr(h.seq, HEADER_BLOCK), p);
+            encode_seeded(
+                Some(seed),
+                Kind::Index as u8,
+                prev.first_number,
+                index_at,
+                &meta,
+                &[],
+            )
+        };
+        let undo = |w: &mut LogWriter, keep_seq: bool| {
+            let r = w.rg_mut();
+            r.in_use.remove(&p);
+            match old_end {
+                Some(e) => r.ends.insert(prev.seq, e),
+                None => r.ends.remove(&prev.seq),
+            };
+            if !keep_seq {
+                r.high_seq = h.seq - 1;
+            }
+            r.rebuild_space();
+        };
+        if record.len() as u64 + MARKER_LEN > region_bytes - HEADER_BLOCK {
+            // No parts in this build: an `Index` that does not fit an empty
+            // region cannot be written (§R2.1). Nothing is written, and the
+            // change stays as it was.
+            undo(self, false);
+            let r = self.rg_mut();
+            if r.pending.is_none() {
+                r.pending = Some(Pending::Leave {
+                    abandoned: prev.abandoned,
+                });
+            }
+            return Err(Error::Message(format!(
+                "the Index of {} bytes does not fit an empty region of {region_bytes} bytes, \
+                 and this build writes no Index parts (FORMAT-v6-regions §R3.1)",
+                record.len()
+            )));
+        }
         // Growth: the file's length holds the region whole before its
         // header is written, so a reader's vector holds the position.
-        let len = self.media.len_now().map_err(io(&self.path, "stat"))?;
+        let len = match self.media.len_now() {
+            Ok(l) => l,
+            Err(e) => {
+                undo(self, false);
+                return Err(io(&self.path, "stat")(e));
+            }
+        };
         if len < start + region_bytes {
             if let Err(e) = sys::grow_to(self.file(), &self.faults, start + region_bytes) {
+                undo(self, false);
                 if is_enospc(&e) {
                     self.rg_mut().enospc = true;
                 }
@@ -1079,26 +1242,15 @@ impl LogWriter {
                 return Err(io(&self.path, "extend")(e));
             }
         }
-        let n = nonce()?;
-        let r = self.rg_mut();
-        r.high_seq += 1;
-        r.high_head_seq = r.high_seq;
-        let h = RegionHeader {
-            seq: r.high_seq,
-            nonce: n,
-            position: p,
-            file_uuid: r.file_uuid,
-            role: Role::Head,
-            head_seq: r.high_seq,
-            prev: Some(prev),
-        };
-        r.free.remove(&p);
+        self.rg_mut().high_head_seq = h.seq;
+        self.rg_mut().free.remove(&p);
         let written = sys::write_at(self.file(), &self.faults, &h.encode_block(), start)
             .and_then(|()| sys::sync(self.file(), &self.faults, Durability::Commit));
         trace(|| format!("header p{p} seq {} prev {prev:?}: {written:?}", h.seq));
         if let Err(e) = written {
             // §R6.3: the position is held until the change completes, and
-            // the retry goes elsewhere.
+            // the retry goes elsewhere. The seq stays issued.
+            undo(self, true);
             let r = self.rg_mut();
             if is_enospc(&e) {
                 r.enospc = true;
@@ -1112,59 +1264,26 @@ impl LogWriter {
         }
         // The new region is in use from its header's sync: its `Index`
         // resolves through it.
-        let r = self.rg_mut();
-        r.in_use.insert(
-            p,
-            InUse {
-                seq: h.seq,
-                nonce: h.nonce,
-                role: Role::Head,
-            },
-        );
-        r.ends.insert(prev.seq, prev.end);
-        r.rebuild_space();
-        let index_at = start + HEADER_BLOCK;
-        let record = {
-            let seed = seed_crc(h.seq, h.nonce);
-            let meta = self
-                .rg()
-                .encode_index_meta(&self.catalog, addr(h.seq, HEADER_BLOCK));
-            encode_seeded(
-                Some(seed),
-                Kind::Index as u8,
-                prev.first_number,
-                index_at,
-                &meta,
-                &[],
-            )
-        };
-        if record.len() as u64 + MARKER_LEN > region_bytes - HEADER_BLOCK {
-            // No parts in this build: an `Index` that does not fit an empty
-            // region cannot be written (§R2.1).
-            let r = self.rg_mut();
-            r.pending = Some(Pending::Index {
-                position: p,
-                header: h,
-                record,
-            });
-            return Err(Error::Message(format!(
-                "{}: the Index does not fit an empty region of {region_bytes} bytes, and this \
-                 build writes no Index parts (FORMAT-v6-regions §R3.1)",
-                self.path.display()
-            )));
-        }
         self.write_change_index(p, h, record)
     }
 
     /// §R6.3 step 3, or its retry: write the change's `Index` and sync.
     fn write_change_index(&mut self, p: u32, h: RegionHeader, record: Vec<u8>) -> Result<()> {
         let index_at = self.rg().start(p) + HEADER_BLOCK;
+        let end = index_at + record.len() as u64;
+        let mut zeros_to = end;
         let written = sys::write_at(self.file(), &self.faults, &record, index_at).and_then(|()| {
-            // Zeros ahead in the new region (§R7.5), before the sync.
+            // Zeros ahead in the new region (§R7.5), before the sync. A
+            // failure does not fail the change, as in `zeros_ahead`: the
+            // zeros start at the `Index`'s end, and the first commit that
+            // needs them writes them again.
             let r = self.rg();
-            let end = index_at + record.len() as u64;
             let to = (end + ZEROS_AHEAD).min(r.start(p) + r.region_bytes);
-            let _ = sys::write_zeros(self.file(), &self.faults, end, to);
+            match sys::write_zeros(self.file(), &self.faults, end, to) {
+                Ok(()) => zeros_to = to,
+                Err(e) if is_enospc(&e) => self.rg_mut().enospc = true,
+                Err(_) => {}
+            }
             sys::sync(self.file(), &self.faults, Durability::Commit)
         });
         trace(|| format!("index p{p} seq {}: {written:?}", h.seq));
@@ -1180,7 +1299,7 @@ impl LogWriter {
             });
             return Err(io(&self.path, "write a region's Index in")(e));
         }
-        self.complete_change(p, h, record.len() as u64);
+        self.complete_change(p, h, record.len() as u64, zeros_to);
         Ok(())
     }
 
@@ -1191,7 +1310,7 @@ impl LogWriter {
     /// The change's `Index` sync returned: the new region is the base
     /// (§R6.3 step 3); then step 4's punch of the left region, and the
     /// frees of the positions the change held.
-    fn complete_change(&mut self, p: u32, h: RegionHeader, index_len: u64) {
+    fn complete_change(&mut self, p: u32, h: RegionHeader, index_len: u64, zeros_to: u64) {
         let prev = h.prev.expect("a head header");
         let old = self.rg().head;
         let index_at = self.rg().start(p) + HEADER_BLOCK;
@@ -1200,7 +1319,7 @@ impl LogWriter {
             let r = self.rg_mut();
             r.head = p;
             r.index_file = index_at;
-            r.zeros_to = (index_at + index_len + ZEROS_AHEAD).min(r.start(p) + r.region_bytes);
+            r.zeros_to = zeros_to;
             r.synced_end = index_at + index_len;
             r.synced_number = prev.first_number;
             r.pending = None;
@@ -1382,6 +1501,11 @@ impl LogWriter {
     /// the head region, changing region first if they do not fit, then
     /// §7's full sync, then a punch of the zeros ahead of the log.
     pub(super) fn region_close(&mut self) -> Result<()> {
+        if self.rg().pending.is_some() {
+            // §R6.4: nothing more is written in a region the writer owes
+            // leaving; `Closed` goes after the change's `Index`.
+            self.region_change()?;
+        }
         if self.closed_at_open != Some(self.end) {
             if self.index_ends_log != Some(self.end) {
                 self.region_write_index()?;
@@ -1522,6 +1646,10 @@ impl LogWriter {
         // tombstones included, and the newest `Index`'s `high_seq`.
         let mut high_seq = v.headers().map(|h| h.seq).max().unwrap_or(0);
         let high_head_seq = v.headers().map(|h| h.head_seq).max().unwrap_or(0);
+        // The newest `Index`'s `end` of each left head region: its
+        // successor's `prev_end`, kept when the successor has since been
+        // freed and its header no longer says it (§R3).
+        let mut section_ends = Vec::new();
         {
             let m = Mapped {
                 inner: &w.media,
@@ -1532,6 +1660,12 @@ impl LogWriter {
                 if let Ok(i) = decode_index_in(&f.meta, Some(&o_regions.space)) {
                     if let Some(s) = i.regions {
                         high_seq = high_seq.max(s.high_seq);
+                        section_ends.extend(
+                            s.regions
+                                .iter()
+                                .filter(|e| e.role == Role::Head && e.end != 0)
+                                .map(|e| (e.seq, e.end)),
+                        );
                     }
                 }
             }
@@ -1561,6 +1695,9 @@ impl LogWriter {
                     ends.entry(p.seq).or_insert(p.end);
                 }
             }
+        }
+        for (seq, end) in section_ends {
+            ends.entry(seq).or_insert(end);
         }
         let mut rg = Regions {
             region_bytes,
@@ -1748,9 +1885,10 @@ impl LogWriter {
 }
 
 impl Regions {
-    /// The meta of an `Index` of `catalog` at log address `at`.
-    fn encode_index_meta(&self, catalog: &Catalog, at: u64) -> Vec<u8> {
-        let section = self.regions_section();
+    /// The meta of an `Index` of `catalog` at log address `at`, in the
+    /// head region at position `head`.
+    fn encode_index_meta(&self, catalog: &Catalog, at: u64, head: u32) -> Vec<u8> {
+        let section = self.regions_section(head);
         encode_index_in(
             catalog,
             catalog.live_records(),
@@ -1762,7 +1900,7 @@ impl Regions {
     /// An `Index` record of `catalog` with `number` at file offset `at` in
     /// the head region.
     fn encode_index(&self, catalog: &Catalog, number: u64, at: u64) -> Vec<u8> {
-        let meta = self.encode_index_meta(catalog, self.head_addr(at));
+        let meta = self.encode_index_meta(catalog, self.head_addr(at), self.head);
         encode_seeded(Some(self.seed()), Kind::Index as u8, number, at, &meta, &[])
     }
 }

@@ -168,8 +168,9 @@ impl ArchiveMut {
 
     /// [`open`](Self::open) for a writer of `layout`. **Unstable**: see
     /// [`Layout`]. A file of the other layout is refused with
-    /// [`Error::UnsupportedFeature`]; a v4 or v5 file is converted only for
-    /// [`Layout::Linear`].
+    /// [`Error::UnsupportedFeature`]. A v4 or v5 file is converted only for
+    /// [`Layout::Linear`]; [`Layout::Regions`] refuses it with
+    /// [`Error::UnsupportedFeature`], writing nothing.
     pub fn open_with_layout(path: &Path, layout: Layout) -> Result<Self> {
         Self::open_with_as(path, Faults::none(), layout)
     }
@@ -219,6 +220,15 @@ impl ArchiveMut {
 
     fn open_with_as(path: &Path, faults: Faults, layout: Layout) -> Result<Self> {
         let format = format_of(sniff(path)?)?;
+        if matches!(format, super::Format::Older(_)) && matches!(layout, Layout::Regions { .. }) {
+            return Err(Error::UnsupportedFeature {
+                what: path.display().to_string(),
+                feature: "layout: the file is a v4 or v5 archive, which a writer opened with \
+                          Layout::Regions does not convert; open it with Layout::Linear to \
+                          convert it to the linear layout"
+                    .into(),
+            });
+        }
         #[cfg(feature = "read-v5")]
         if let (super::Format::Older(v), Layout::Linear) = (format, layout) {
             super::super::convert::hooks::reach(

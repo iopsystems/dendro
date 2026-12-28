@@ -514,3 +514,306 @@ fn under_enospc_a_first_header_prefers_an_unpunched_region() {
     drop(db);
     check(&path, id, &[1]);
 }
+
+fn big_meta(n: &str, bytes: usize) -> SourceMeta {
+    let mut m = meta(n);
+    m.metadata.insert("pad".into(), "x".repeat(bytes));
+    m
+}
+
+/// §R6.2: a commit that fits an empty region less the last `Index`, but
+/// not the region a change opens with a larger `Index`, is refused with
+/// nothing written, and a retry does not change region again.
+#[test]
+fn a_commit_that_does_not_fit_after_the_change_index_is_refused() {
+    let (_d, path) = tmp("a.dendro");
+    let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
+    let id = db.insert_source(&meta("a")).unwrap();
+    db.insert_source(&big_meta("b", 1 << 20)).unwrap();
+    let big = row(1, 3584 << 10);
+    let e = db.insert_wal_rows(id, &[big.clone()]).unwrap_err();
+    assert!(e.to_string().contains("does not fit"), "{e}");
+    let head = with_writer(&db, |w| w.head_region());
+    let len = std::fs::metadata(&path).unwrap().len();
+    // The retry is refused at once, in the same region.
+    let e = db.insert_wal_rows(id, &[big]).unwrap_err();
+    assert!(e.to_string().contains("does not fit"), "{e}");
+    assert_eq!(with_writer(&db, |w| w.head_region()), head);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+    let (p, _) = head;
+    let end = with_writer(&db, |w| w.end_file_for_test());
+    assert!(end <= region::FIRST_REGION + u64::from(p + 1) * S);
+    check(&path, id, &[]);
+    for ts in 2..=40 {
+        db.insert_wal_rows(id, &[row(ts, 64 << 10)]).unwrap();
+    }
+    let want: Vec<i64> = (2..=40).collect();
+    check(&path, id, &want);
+    drop(db);
+    check(&path, id, &want);
+    let mut db = ArchiveMut::open_with_layout(&path, layout()).unwrap();
+    db.insert_wal_rows(id, &[row(41, 1024)]).unwrap();
+    drop(db);
+    let want: Vec<i64> = (2..=41).collect();
+    check(&path, id, &want);
+}
+
+/// §R6.3 without `Index` parts: once the catalog's `Index` does not fit an
+/// empty region, a region change is refused before its header is written,
+/// on every attempt, and the file stays readable. Every operation adds
+/// less to the `Index` than its record adds to the log, so the catalog is
+/// grown to within a small commit of a region, and region changes, each
+/// adding an entry to the `Regions` section, take it past.
+#[test]
+fn an_index_that_does_not_fit_an_empty_region_consumes_no_region() {
+    let (_d, path) = tmp("a.dendro");
+    let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
+    let id = db.insert_source(&meta("a")).unwrap();
+    let mut size = 900usize << 10;
+    let mut n = 0;
+    loop {
+        n += 1;
+        assert!(n < 2000, "the catalog never filled a region");
+        match db.insert_source(&big_meta(&format!("s{n}"), size)) {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("does not fit") && size > 1 => size /= 2,
+            Err(e) if e.to_string().contains("does not fit") => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    let mut changes = 0;
+    let index_err = loop {
+        changes += 1;
+        assert!(changes < 200, "the Index never outgrew a region");
+        with_writer(&db, |w| w.force_region_change());
+        match db.settle_for_test() {
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("Index of") => break e,
+            Err(e) => panic!("{e}"),
+        }
+    };
+    assert!(
+        index_err.to_string().contains("does not fit"),
+        "{index_err}"
+    );
+    let head = with_writer(&db, |w| w.head_region());
+    let len = std::fs::metadata(&path).unwrap().len();
+    let end = with_writer(&db, |w| w.end_file_for_test());
+    assert!(end <= region::FIRST_REGION + u64::from(head.0 + 1) * S);
+    for k in 0..3 {
+        let e = db.insert_source(&meta(&format!("t{k}"))).unwrap_err();
+        assert!(e.to_string().contains("does not fit"), "{e}");
+        assert_eq!(with_writer(&db, |w| w.head_region()), head);
+        assert!(with_writer(&db, |w| w.held_positions()).is_empty());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+    }
+    let sources = Archive::open(&path).unwrap().read_sources().unwrap().len();
+    check(&path, id, &[]);
+    // Close cannot write its `Index`; the file stays as it was.
+    drop(db);
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(db.read_sources().unwrap().len(), sources);
+    drop(db);
+    check(&path, id, &[]);
+    // A writer open returns a writer whose commits are refused the same way.
+    let mut db = ArchiveMut::open_with_layout(&path, layout()).unwrap();
+    let e = db.insert_source(&meta("u")).unwrap_err();
+    assert!(e.to_string().contains("does not fit"), "{e}");
+    drop(db);
+    check(&path, id, &[]);
+}
+
+/// §R7.1: counters kept by commit equal a rebuild with a commit holding
+/// rows of two streams, and after a writer open retires one of them.
+#[test]
+fn a_record_pinned_twice_keeps_both_pins_after_a_reopen() {
+    let (_d, path) = tmp("a.dendro");
+    let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
+    let id = db.insert_source(&meta("a")).unwrap();
+    let two = |ts| {
+        let mut b = row(ts, 1024);
+        b.stream = "v".into();
+        [row(ts, 1024), b]
+    };
+    db.insert_wal_rows(id, &two(1)).unwrap();
+    with_writer(&db, |w| {
+        assert_eq!(*w.region_live(), w.region_live_rebuilt())
+    });
+    drop(db);
+    let mut db = ArchiveMut::open_with_layout(&path, layout()).unwrap();
+    with_writer(&db, |w| {
+        assert_eq!(*w.region_live(), w.region_live_rebuilt())
+    });
+    let before = db.space_stats().unwrap().regions.unwrap().live_bytes;
+    db.discard_live_rows(id, &|s: &str| s == STREAM).unwrap();
+    with_writer(&db, |w| {
+        assert_eq!(*w.region_live(), w.region_live_rebuilt())
+    });
+    let after = db.space_stats().unwrap().regions.unwrap().live_bytes;
+    assert_eq!(after, before, "the record still holds a row of stream v");
+}
+
+/// A rebase writes the linear layout; a region writer refuses it.
+#[test]
+fn a_region_writer_refuses_a_rebase() {
+    let (_d, path) = tmp("a.dendro");
+    let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
+    let id = db.insert_source(&meta("a")).unwrap();
+    db.insert_wal_rows(id, &[row(1, 1024)]).unwrap();
+    assert!(matches!(db.rebase(), Err(Error::UnsupportedFeature { .. })));
+    drop(db);
+    drop(ArchiveMut::open_with_layout(&path, layout()).unwrap());
+    check(&path, id, &[1]);
+}
+
+/// §R7.7: `log_bytes` on a region file is the file offset where the head
+/// region's log ends, and `block_size` is the filesystem's.
+#[test]
+fn space_stats_of_a_region_file_report_file_quantities() {
+    let (_d, path) = tmp("a.dendro");
+    let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
+    let id = db.insert_source(&meta("a")).unwrap();
+    for ts in 1..=100 {
+        db.insert_wal_rows(id, &[row(ts, 64 << 10)]).unwrap();
+    }
+    let st = db.space_stats().unwrap();
+    let end = with_writer(&db, |w| w.end_file_for_test());
+    assert_eq!(st.log_bytes, end);
+    assert!(st.log_bytes <= st.apparent_bytes);
+    assert!(st.block_size > 0);
+}
+
+/// §R6.4: close after a failed sync changes region before it writes
+/// `Closed`; nothing more is written in the left region.
+#[test]
+fn close_with_a_change_owed_writes_nothing_in_the_left_region() {
+    let (_d, path) = tmp("a.dendro");
+    let faults = Faults::none();
+    let mut db = ArchiveMut::create_with_layout_faults(&path, layout(), faults.clone()).unwrap();
+    let (p0, _) = with_writer(&db, |w| w.head_region());
+    let failed_at = with_writer(&db, |w| w.end_file_for_test());
+    // The first commit's write, then its sync.
+    fail_in(&faults, 2);
+    assert!(db.insert_source(&meta("a")).is_err());
+    let before = std::fs::read(&path).unwrap();
+    drop(db);
+    let after = std::fs::read(&path).unwrap();
+    let region_end = (region::FIRST_REGION + S) as usize;
+    let at = failed_at as usize;
+    assert_eq!(
+        after[at..region_end],
+        before[at..region_end],
+        "close wrote in region {p0}"
+    );
+    let db = Archive::open(&path).unwrap();
+    assert!(db.read_sources().unwrap().is_empty());
+}
+
+/// §R3: the `Regions` section's `end` of a head region that is not the
+/// newest is its successor's `prev_end`, at a change and after an open.
+#[test]
+fn the_regions_section_records_where_each_left_region_ends() {
+    let (_d, path) = tmp("a.dendro");
+    let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
+    let id = db.insert_source(&meta("a")).unwrap();
+    for ts in 1..=200 {
+        db.insert_wal_rows(id, &[row(ts, 64 << 10)]).unwrap();
+    }
+    let ends = |path: &Path| {
+        let v = vector(path);
+        let prev_end: BTreeMap<u64, u64> = v
+            .headers()
+            .filter_map(|h| h.prev)
+            .filter(|p| p.seq != 0)
+            .map(|p| (p.seq, p.end))
+            .collect();
+        (v.newest_head().unwrap().seq, prev_end)
+    };
+    let check_section = |db: &ArchiveMut| {
+        let (head, prev_end) = ends(&path);
+        let section = with_writer(db, |w| w.newest_regions_section_for_test());
+        assert!(section.regions.len() > 1);
+        for e in &section.regions {
+            if e.seq == head {
+                assert_eq!(e.end, 0);
+            } else if let Some(&pe) = prev_end.get(&e.seq) {
+                assert_eq!(e.end, pe, "region seq {}", e.seq);
+            }
+        }
+    };
+    check_section(&db);
+    drop(db);
+    let mut db = ArchiveMut::open_with_layout(&path, layout()).unwrap();
+    // Changes made after the open.
+    for ts in 201..=400 {
+        db.insert_wal_rows(id, &[row(ts, 64 << 10)]).unwrap();
+    }
+    check_section(&db);
+}
+
+/// §R7.5 at a region size where "the rest of the region" binds: the zeros
+/// ahead never pass the head region's end.
+#[test]
+fn zeros_ahead_stop_at_the_end_of_a_small_head_region() {
+    let (_d, path) = tmp("a.dendro");
+    let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
+    let id = db.insert_source(&meta("a")).unwrap();
+    for ts in 1..=200 {
+        db.insert_wal_rows(id, &[row(ts, 64 << 10)]).unwrap();
+        let (p, _) = with_writer(&db, |w| w.head_region());
+        let head_end = region::FIRST_REGION + u64::from(p + 1) * S;
+        let (z, end) = with_writer(&db, |w| (w.zeros_to(), w.end_file_for_test()));
+        assert!(z >= end, "zeros reach the log's end");
+        assert!(
+            z <= head_end,
+            "zeros at {z} past the head region's end {head_end}"
+        );
+        // No region is freed here, so the head is the highest position.
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(len, head_end, "the file grew past the head region");
+    }
+}
+
+/// §R7.5 at a region change: zeros that fail to be written are not taken
+/// as written, and the first commit that needs them writes them.
+#[test]
+fn zeros_that_fail_at_a_change_are_written_by_the_next_commit() {
+    let (_d, path) = tmp("a.dendro");
+    let (mut db, faults, id) = faulty(&path, 3);
+    with_writer(&db, |w| w.force_region_change());
+    faults.set_fail_allocate(true);
+    db.settle_for_test().unwrap();
+    let (z, end) = with_writer(&db, |w| (w.zeros_to(), w.end_file_for_test()));
+    assert_eq!(z, end, "no zeros were written after the change's Index");
+    faults.set_fail_allocate(false);
+    db.insert_wal_rows(id, &[row(4, 1024)]).unwrap();
+    let (z, end) = with_writer(&db, |w| (w.zeros_to(), w.end_file_for_test()));
+    assert!(z > end, "the commit wrote the zeros ahead");
+    drop(db);
+    check(&path, id, &[1, 2, 3, 4]);
+}
+
+/// The refusals of a layout say what to do, not that a newer dendro reads
+/// the file.
+#[test]
+fn layout_refusals_name_the_layout_to_open_with() {
+    let (_d, path) = tmp("a.dendro");
+    drop(ArchiveMut::create_with_layout(&path, layout()).unwrap());
+    let e = ArchiveMut::open(&path).unwrap_err().to_string();
+    assert!(e.contains("Layout::Regions") && !e.contains("newer"), "{e}");
+    let (_d2, lin) = tmp("b.dendro");
+    drop(ArchiveMut::create(&lin).unwrap());
+    let e = ArchiveMut::open_with_layout(&lin, layout())
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("Layout::Linear") && !e.contains("newer"), "{e}");
+    let path_text = path.display().to_string();
+    let mut db = ArchiveMut::open_with_layout(&path, layout()).unwrap();
+    let id = db.insert_source(&meta("a")).unwrap();
+    let e = db
+        .insert_wal_rows(id, &[row(1, 5 << 20)])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("does not fit"), "{e}");
+    assert!(e.matches(&path_text).count() <= 1, "{e}");
+}

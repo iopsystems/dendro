@@ -247,7 +247,10 @@ impl ArchiveMut {
     /// one hard link: the other names would stay on the replaced file. Both
     /// are checked before the copy and again just before the rename.
     ///
-    /// An archive in memory has no file to rebase; this returns an error.
+    /// An archive in memory has no file to rebase, and a file in the
+    /// regions layout ([`Layout::Regions`](crate::archive::Layout::Regions))
+    /// is not rebased; both return an error, the second
+    /// [`Error::UnsupportedFeature`].
     pub fn rebase(&mut self) -> Result<()> {
         self.rebase_with(false, None).map(|_| ())
     }
@@ -284,6 +287,17 @@ impl ArchiveMut {
                 return Err(Error::Message(
                     "an archive in memory has no file to rebase".into(),
                 ));
+            }
+            if w.region_space().is_some() {
+                // A rebase writes the linear layout (FORMAT-v6.md §10.6);
+                // a region file frees space by cleaning (FORMAT-v6-regions
+                // §R7.4).
+                return Err(Error::UnsupportedFeature {
+                    what: w.path().display().to_string(),
+                    feature: "layout: the file is in the regions layout, and a rebase writes \
+                              the linear layout; a region file is not rebased"
+                        .into(),
+                });
             }
             (
                 w.path().to_path_buf(),
@@ -570,7 +584,7 @@ impl ArchiveMut {
         });
         Ok(SpaceStats {
             apparent_bytes: apparent,
-            log_bytes: w.end(),
+            log_bytes: w.log_end_file(),
             allocated_bytes: allocated,
             live_bytes: st.live_bytes,
             wal_record_bytes: st.wal_record_bytes,
@@ -580,7 +594,11 @@ impl ArchiveMut {
             punched_bytes: st.punched_bytes,
             punchable_bytes: st.punchable_bytes,
             last_commit_punchable_increase: st.last_commit_punchable_increase,
-            block_size: st.block,
+            block_size: if w.region_space().is_some() {
+                w.region_block_size()
+            } else {
+                st.block
+            },
             preallocations_refused: st.counts.preallocations_refused,
             punches_refused: st.counts.punches_refused,
             rebases: st.counts.rebases,

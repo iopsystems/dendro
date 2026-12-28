@@ -12,6 +12,10 @@
 //! a caller that matches must keep a `_` arm.
 
 use std::fmt;
+
+/// The start of an [`Error::UnsupportedFeature`] `feature` about a file's
+/// layout: what follows it is the whole explanation, remedy included.
+pub(crate) const LAYOUT: &str = "layout: ";
 use std::path::PathBuf;
 
 /// This crate's result type.
@@ -207,6 +211,10 @@ pub enum Error {
     /// kind, operation or index section whose code has the high bit set, a
     /// non-zero flag or reserved field, or, for a writing handle, any content
     /// this build would skip (FORMAT-v6.md §2.3). A newer dendro reads it.
+    ///
+    /// Also a file in a layout the handle was not opened to write
+    /// ([`Layout`](crate::archive::Layout)), or an operation a region file
+    /// does not take; the message then says what to do instead.
     UnsupportedFeature {
         /// The file, or `<bytes>`.
         what: String,
@@ -388,11 +396,16 @@ impl fmt::Display for Error {
             Error::Corrupt { what, detail } => {
                 write!(f, "{what}: the archive is damaged: {detail}")
             }
-            Error::UnsupportedFeature { what, feature } => write!(
-                f,
-                "{what} uses a feature this build of dendro does not implement ({feature}); \
-                 a newer dendro reads it"
-            ),
+            Error::UnsupportedFeature { what, feature } => match feature.strip_prefix(LAYOUT) {
+                // A layout this handle does not write: the remedy is in
+                // the text, and is not a newer dendro.
+                Some(detail) => write!(f, "{what}: {detail}"),
+                None => write!(
+                    f,
+                    "{what} uses a feature this build of dendro does not implement \
+                     ({feature}); a newer dendro reads it"
+                ),
+            },
             Error::Evicted { what } => {
                 write!(f, "{what} changed under the read; open or refresh it again")
             }
