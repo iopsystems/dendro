@@ -8,6 +8,13 @@
 // fused onto whatever item ended up below them, and five public methods
 // shipped blank before this lint named them.
 #![warn(missing_docs)]
+// A module documented by both a `///` on its `pub mod` line and a `//!` in
+// its file has its doc links resolved in the parent module's scope by rustdoc
+// 1.100 and in the module's own scope by rustdoc 1.101. A link there with a
+// bare label resolves under one and not the other, so those links name
+// `crate::...` targets. Each toolchain reports the targets it could resolve
+// without as `redundant_explicit_links`, so the lint is off.
+#![allow(rustdoc::redundant_explicit_links)]
 
 //! dendro is a segmented Parquet archive with a write-ahead log, in a single
 //! append-only file. It is for append-heavy, time-ordered data that has to stay
