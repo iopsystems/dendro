@@ -215,7 +215,9 @@ minutes, so retention drops nothing and they are expected to keep growing.
   covered the planted slope in 95% of 400 series at φ = 0, 91% at φ = 0.5
   and 88% at φ = 0.7; the SE therefore understates the spread by up to
   about 15% at the autocorrelations seen here (r1 up to 0.71). Without the
-  correction the coverage was 73% and 59% at φ = 0.5 and 0.7.
+  correction the coverage was 73% and 59% at φ = 0.5 and 0.7. With 37
+  samples the corrected interval covers less, about 84% at φ = 0.7; no SE
+  from a 37-sample fit is quoted here.
 - Positive control, not rerun: round 2 above, 01a2817a-b7fe-71c9-3a53-22c30bc1b619.
   It differs from this run in more than metriken-storage. It locked
   metriken-storage 0.15.1 (`src/writer.rs` is the same in 0.15.1 and
@@ -317,7 +319,7 @@ Against round 2 on matching windows: both fits have 37 samples over
   in v5a-4h, 5,357 in v5a-15m. The count on each archive had return code 0. The loop's
   glob also matched each dump directory's `snap.dendro`, which is not an
   archive, and those four calls panicked with return code 101. They are not
-  counts. The control run 01a2808f-79f0-719e-dcd6-daef38ef1c31 had about
+  counts. `run.toml` now globs `snap-*.dendro`. The control run 01a2808f-79f0-719e-dcd6-daef38ef1c31 had about
   590,000 new series an hour in the same two metrics. That figure came from
   SystemsLab's recording, not from a dump. The dumps give churn over the
   whole run only, not per interval.

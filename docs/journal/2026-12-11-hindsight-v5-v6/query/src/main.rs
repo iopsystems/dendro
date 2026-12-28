@@ -13,6 +13,9 @@
 //!                                     G2Q_SKIP=route,route leaves those
 //!                                     sections out of q1 (one that ran the
 //!                                     process out of memory).
+//!   gate2query series <file> <tag> <metric>...
+//!                                     label sets per kind and distinct
+//!                                     values per label key, per metric.
 //!
 //! Copied from Gate 2's harness (2026-11-18-single-file-log-container/gate2/
 //! query) with the q1/q2 selector and G2Q_SKIP added, so each query's peak
