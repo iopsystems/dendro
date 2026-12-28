@@ -808,13 +808,6 @@ impl LogWriter {
         }
     }
 
-    /// Whether the head region's log is only the `Index` its region change
-    /// wrote after its header.
-    fn at_opening_index(&self) -> bool {
-        let seq = self.rg().head_in_use().seq;
-        self.index_ends_log == Some(self.end) && self.newest_index == addr(seq, HEADER_BLOCK)
-    }
-
     /// The writer leaves the head region after a failed write or sync in
     /// it (§R6.4): the next record changes region first.
     fn leave_after_failure(&mut self, e: &std::io::Error) {
@@ -900,6 +893,10 @@ impl LogWriter {
             let r = self.rg();
             (r.region_bytes - HEADER_BLOCK).checked_sub(r.last_index_len)
         };
+        // `last_index_len` is the newest `Index` the writer wrote or a
+        // writer open read. When the head region holds only the `Index` a
+        // change opened it with, this is the same test as `fits` below, so
+        // a retry there is refused here with no further change.
         if room_empty.is_none_or(|room| len + MARKER_LEN > room) {
             return Err(too_large(self));
         }
@@ -910,13 +907,6 @@ impl LogWriter {
                 .try_commit(self.end, self.end + layout.body_start, &decoded.ops)?;
         self.catalog.revert(checked);
         let fits = |w: &LogWriter| w.end_file() + len + MARKER_LEN <= w.rg().head_end();
-        if self.rg().pending.is_none() && !fits(self) && self.at_opening_index() {
-            // The head region holds only the `Index` a change opened it
-            // with, the catalog's as of now: another change would open
-            // with the same `Index`, and the commit would not fit there
-            // either.
-            return Err(too_large(self));
-        }
         if self.rg().pending.is_none() && self.sync_markers && self.marker_due && fits(self) {
             // A failure leaves the region; the change below takes the
             // commit elsewhere.
