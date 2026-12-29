@@ -64,8 +64,11 @@ prerelease, but does not publish to crates.io.
   segments dropped since, in a region freed since, opens. An open whose
   parts cost more than eight times the file's length plus 1 MiB to
   read, check and merge is `Error::Corrupt`, with an error that says so;
-  an `Index` that states the same sources, streams, segments and parts
-  as one checked before it in the log adds nothing to that cost.
+  an earlier `Index` of the log whose source ids, stream ids, inline
+  segment keys and `Parts` entries equal those of an `Index` already
+  checked is not checked again, so cycles that append rows or change
+  metadata, and change no source, stream, segment or part, do not add to
+  that cost. The newest `Index` is always read, merged and charged.
   `verify` at `Depth::Full` also reports a part that is not the one blob
   of a `Blobs` record in a cold region, for each distinct part reference
   an `Index` of the newest head region's log names. A `Parts` section that does

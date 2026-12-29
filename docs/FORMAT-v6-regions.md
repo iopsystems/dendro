@@ -596,7 +596,12 @@ CRC and its region's header (§R5 step 4), and keeps it by `(seq, offset)`,
 since it never changes; a refresh reads only parts it has not seen
 (§R8.2). A dead entry's `ref`s are not in the catalog the `Index`
 states, so §R5 step 5 does not check them, and the region they name may
-since have been freed or reused. One-source buffers have no parts: their `Index` (about 1.1 MB
+since have been freed or reused. A reader may refuse, as `Corrupt`, a
+file whose parts cost more to read, check and merge than a limit it
+sets from the file's length; dendro's reader sets eight times the
+file's length plus 1 MiB, and charges each body it reads its length,
+each part it merges its body's length, and each `Segments` entry it
+checks 16 bytes. One-source buffers have no parts: their `Index` (about 1.1 MB
 at 4 hours of retention) stays below T.
 
 ## R4. Cadence

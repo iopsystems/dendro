@@ -3789,22 +3789,22 @@ writer keeps every region an `Index` in the base head region's log names
 inline: `index_seqs` in `writer/regions.rs` decodes each of them, and the
 writer open frees only regions neither the catalog nor those `Index`
 records name. The writer frees regions nowhere else outside held
-positions. §R7.1 and §R7.2 do not state that hold for inline items;
-see the open question in the handoff of this round.
+positions. §R6.4 states this hold for a writer open; §R7.1 and §R7.2,
+the general rules for freeing, state it only for parts.
 
-**Equal `Index` records are checked once.** Open and close cycles that
-change no segment write `Index` records whose `Sources`, `Streams`,
-`Segments` and `Parts` sections are byte-equal. `parts::check` reads
-nothing else of an `Index` (the part bodies are named in `Parts` by
-length and CRC, and the vector is the attempt's), so they check the same
-way. The open's walk of the earlier `Index` records (`region_log`) and
-the refresh's step 2 skip an `Index` whose `index::parts_check_key` (the
-four sections with their codes and lengths) equals one already checked
-in that open or refresh. The meta is still decoded, so its inline
-`ref`s are still resolved, under the log's search budget. The set holds
-each distinct key once, each a part of a meta in the log, so it is no
-larger than the base region's log; building and comparing a key costs
-its length, which the decode of the same meta already costs.
+**Equal `Index` records are checked once.** The open's walk of the
+earlier `Index` records (`region_log`) and the refresh's step 2 skip an
+`Index` whose `index::parts_check_key` equals one already checked in
+that open or refresh. In this round the key was the `Sources`,
+`Streams`, `Segments` and `Parts` sections with their codes and
+lengths, on the claim that open and close cycles that change no segment
+write those sections byte-equal. That claim is wrong: `Streams` holds
+each stream's live-row summary, `rows_from`, `wal_floor` and `carry`,
+and `Sources` holds metadata, the heartbeat and `complete`, so one
+appended row or one patched key gives a new key. The fourth round below
+builds the key from what `parts::check` reads. The meta is still
+decoded, so its inline `ref`s are still resolved, under the log's
+search budget.
 
 `a_head_log_of_thousands_of_index_records_naming_a_large_segments_part_opens`:
 8 MiB regions, one commit of 12,000 one-byte segments, all moved to a
@@ -3830,9 +3830,12 @@ The limit that remains (arithmetic, not measured): each distinct earlier
 `Index` costs 16 bytes per `Segments` entry it names. With 12,000
 entries (P about 828 KB of bodies, read once and merged once) in a file
 of two 8 MiB regions (F about 16.8 MB, a budget of 8F + 1 MiB, about
-135 MB), about 700 distinct earlier `Index` records fit: a head log in
-which about 700 open and close cycles each change the segment set
-(a drop, an append) is refused. The error now says that the parts cost
+135 MB), about 700 distinct earlier `Index` records fit. With the
+fourth round's key, a record is distinct when its source ids, stream
+ids, inline segment keys or `Parts` entries differ from every record
+checked before it: a head log in which about 700 cycles each change the
+segment set (a segment sealed or dropped) or the parts is refused, and
+one in which cycles only append rows or patch metadata is not. The error now says that the parts cost
 more than the budget to read, check and merge; it no longer says the
 `Parts` sections name more bytes than the file holds, which is false
 when the cost is repeated checks.
@@ -3855,3 +3858,79 @@ charge stops with the cache empty) is red when `load` does not charge.
 of two blobs of a `Blobs` record in a cold region opens, `Quick` reports
 nothing and `Full` one problem) is red when `verify` takes every blob
 of a record as a part's.
+
+### Fourth round
+
+A review of the third round found the skip's key too wide. Its probe:
+8 MiB regions, one `Segments` part of 12,000 entries, and cycles that
+each append one WAL row and write an `Index` were refused with the
+parts budget's error at 700 cycles; cycles that each patch one metadata
+key, the same at 1,000.
+
+**The key holds what the check reads.** `parts::resolve` loads each
+part named by its `ref` and `what`, charges by the body's length or its
+entry count, and `parts::check` reads, of the decoded `IndexMeta`:
+
+- each part's `source_id`, looked up among the catalog's sources;
+- each entry's `(source_id, stream_id)`, looked up among the source's
+  streams;
+- each live entry's `(source_id, stream_id, seq)`, looked up among the
+  stream's inline segments;
+- each part's `edits`: `entries` against the body's count, and the
+  `dead` bits; and its body `ref` (address, length, CRC) and `what`,
+  through `load` and the cache.
+
+`index::parts_check_key` now takes the decoded `IndexMeta` and writes,
+each list prefixed by its `u32` count: the source ids; the
+`(source_id, stream_id)` pairs; the inline `(source_id, stream_id,
+seq)` keys; and the `Parts` section as `parts::encode_section` writes
+it with log addresses (`what`, `source_id`, the body's address, length
+and CRC, the `removed` keys or `entries` and the `dead` bitmap). Every
+field has a fixed width or a length prefix, so two states never encode
+alike. The inline `ref`s are not in it: the decode of every `Index`
+resolves them. Each item of the key is no longer than the meta bytes it
+comes from (a source is at least 28 bytes of meta, a stream 12, an
+inline segment more than 16, a part's `ref` 24 against 16 in the key),
+and the counts are covered by the `Archive` section, so a key is no
+larger than its meta and building it is linear in the meta; the set of
+keys is no larger than the metas of the log. The open (`region_log` in
+`log.rs`) and the refresh (step 2 in `store/mod.rs`) both use it.
+
+Tests (`region/parts_tests.rs` unless named), each red at the third
+round's key:
+
+- `a_head_log_of_index_records_each_after_an_appended_row_opens`: the
+  12,000-entry part and 1,000 cycles, each a WAL row appended and the row
+  before it retired (so 1,000 records fit one 8 MiB head log), then an
+  `Index`; opens by `log::open` and `open_bytes` with every segment.
+- `a_head_log_of_index_records_each_after_a_metadata_patch_opens`: the
+  same with each cycle patching one metadata key.
+- `a_refresh_over_index_records_each_after_an_appended_row_succeeds` and
+  `a_refresh_over_index_records_each_after_a_metadata_patch_succeeds`
+  (`store/region_tests.rs`): a view opened with the part read, the same
+  1,000 cycles, then a refresh that succeeds.
+
+At the third round's key the four fail with the parts budget's error.
+Tests of each part of the key, each an earlier `Index` that differs from
+a valid one before it in one respect, `Corrupt`, and red when that part
+of the key is dropped (its count with it):
+
+- `an_earlier_index_differing_only_in_a_parts_entry_count_is_checked`:
+  the `Parts` entry states 6 entries over a body of 5 (`Parts`).
+- `an_earlier_index_differing_only_by_a_missing_stream_is_checked`:
+  `Streams` lacks stream 2, which the part holds entries of (the stream
+  pairs).
+- `an_earlier_index_differing_only_by_a_missing_source_is_checked`:
+  `Sources` lacks source 2, which has a metadata part and no stream
+  (the source ids).
+- `an_earlier_index_with_the_same_parts_and_other_segments_is_checked`,
+  from the third round (the inline segment keys).
+
+`a_body_named_many_times_counts_against_the_budget` still passes.
+
+**The budget in the spec.** §R3.1 "Reading" now says that a reader may
+refuse, as `Corrupt`, a file whose parts cost more to read, check and
+merge than a limit it sets from the file's length, and gives this
+reader's: eight times the file's length plus 1 MiB.
+
+**Not built.** As in the earlier rounds: the writer's share of parts.
