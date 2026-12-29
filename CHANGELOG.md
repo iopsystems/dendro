@@ -111,6 +111,14 @@ prerelease, but does not publish to crates.io.
   copies, so its cost grew with the metadata and live rows held rather
   than with what it changed. One copy remains, made when a transaction
   starts. Files written and errors returned are unchanged.
+- `ArchiveMut::insert_wal_rows`, `insert_wal_rows_batch` and
+  `Transaction::insert_wal_rows` refuse a row at or below its stream's
+  newest row, sealed or live, with the new `Error::OutOfOrder`, and write
+  nothing of the commit: the rule `Writer` already applied (FORMAT-v6.md
+  §5.1). Before, the row was written, and a live one was readable at the
+  origin but never shipped by a replication publisher already past it.
+  The bound is the archive before the commit, so a stream's rows may still
+  arrive in any order within one commit. `Writer` is unaffected.
 
 ### Fixed
 
