@@ -369,6 +369,239 @@ Against round 2 on matching windows: both fits have 37 samples over
 - Churn was comparable to the earlier control over the whole run (596,000
   against about 590,000 label sets an hour in the two metrics).
 
+## metriken-storage 0.15.1 and 0.15.3 side by side
+
+The check above compared a 0.15.3 run with an earlier 0.15.1 run that
+differed in rustc and harness commit. This run puts both builds on one
+host at once: does the 0.15.3 build's RssAnon stop growing after its
+15-minute window fills, for v6cc and for v5? Context
+01a2be70-a924-70b0-ad6b-c55200fc2c97 on the iop-aws instance.
+
+### Filed before the first submission
+
+The context description (created 2026-12-28T20:56:24Z) carries the
+statistic and prediction. Statistic, per process: median RssAnon over the
+last 30 minutes minus median RssAnon over 1200–3000 s, divided by the time
+between the two windows' centres, in MB/h (1 MB = 10⁶ B).
+
+- Expected: each 0.15.3 process under 10 MB/h; each 0.15.1 process above
+  50 MB/h.
+- Refuted for an arm if its 0.15.3 processes are not at least 30 MB/h below
+  its 0.15.1 processes; cannot tell if the two processes of one build
+  differ from each other by more than the difference between builds.
+- Secondary: the least-squares slope from `memslope.py`, with its
+  AR(1)-corrected standard error.
+
+### Verdict by the filed criterion
+
+From `python3 -I memdelta.py run.log` at commit 82542b2, on run 2 of
+experiment 01a2bea6-f66f-7158-4b72-474a17b694cf. One run; each floor is one
+pair of processes in that run.
+
+- v5: not refuted. The smallest 0.15.1 figure is 46.1 MB/h above the
+  largest 0.15.3 figure (`gap_rule=met`), and the within-build floor
+  (5.7 MB/h) is below the 49.5 MB/h difference of the build means
+  (`floor_rule=ok`). The expected result was not met: v5a_153 is 12.5 MB/h,
+  above the 10 MB/h line.
+- v6cc: refuted by the filed rule, and not attributable to the fix. The gap
+  is 26.9 MB/h, under 30 (`gap_rule=failed`; `floor_rule=ok`, floor
+  8.9 MB/h against a 33.1 MB/h difference of means). The positive control
+  did not grow as filed: v6ccb_151 is 48.4 MB/h, under 50
+  (`control=did_not_grow`). Both 0.15.3 v6cc processes (21.5 and 18.0 MB/h)
+  are above the 10 MB/h line.
+
+### Method
+
+- Builds, both from harness source 9647e4b, rezolus 34b1e426, rustc
+  1.101.0: 01a2be70-c326-7156-5f3a-c5633b85f45e (`METRIKEN_STORAGE=0.15.1`)
+  and 01a2be70-c3c9-7171-2a3b-c3b70eba23d9 (`METRIKEN_STORAGE=0.15.3`).
+  Each log has `RESULT crit=metriken_storage_check want=<version> ok=true`.
+  The run's `commit.txt` gives the same src, rezolus and rustc for both
+  sets.
+- Cancelled run 01a2be89-f28c-7122-8b85-0f0f139174d6 (HEAP=1, source
+  dendro-src-9647e4b.tgz): a harness defect. At the first heap sample
+  (600 s), the gdb `malloc_stats()` sampler added in 9647e4b exited 1 for
+  every process, and all eight hindsight processes exited with status 135
+  (SIGBUS) before the next check at 660 s. It was cancelled at 21:55Z; its
+  run.log was not uploaded, and why the gdb call killed the processes is
+  not known. HEAP=1 is a NO-GO until that is understood: the same call
+  worked in each build's gdb check, so the check does not show it is safe
+  in a run.
+- Run 01a2bea6-f66f-7158-4b72-474a17b694cf, the one resubmission: HEAP=0,
+  `SRC=dendro-src-2c54b3c.tgz`, `BINS=h-bins-ms0153.tgz`,
+  `BINS2=h-bins-ms0151.tgz`, `BINS2_TAG=ms0151`, PLAN "15m:xfs",
+  `RUN_S=10800`, `QUERY_S=60`, `AGENT_PORT=4251`, `AGENT_HEALTHY=32`,
+  `SERIES="cgroup_syscall task_cpu_usage"`, one c7i.xlarge, eight
+  15-minute processes: v5a/v5b and v6cca/v6ccb of each build
+  (`ARMS="v5a_151=rezolus-v5-ms0151 v5a_153=rezolus-v5
+  v6cca_151=rezolus-v6cc-ms0151 v6cca_153=rezolus-v6cc
+  v5b_151=rezolus-v5-ms0151 v5b_153=rezolus-v5
+  v6ccb_151=rezolus-v6cc-ms0151 v6ccb_153=rezolus-v6cc"`).
+- SystemsLab started this experiment three times. Runs 0 (instance
+  i-052fd9ac58b94091c, 21:56:17Z–23:41:22Z) and 1 (i-040e7dc545044cd9f,
+  23:44:02Z–01:48:53Z) ended `spot_interrupted` and the server ran it
+  again. Run 2 (i-00fa30403298a23ce, 2026-12-29 02:07:31Z–05:13:32Z) ended
+  with the agent exiting and the job `complete`. Every figure here is from
+  run 2. Its artifacts are run 2's own: the job log starts at 02:07:31Z
+  with `attempt: 2` on host ip-172-31-12-39, the host the machine log
+  assigned i-00fa30403298a23ce to at 02:07:31Z; run.log's `crit=host` names
+  host=ip-172-31-12-39 and `crit=t0` is 02:07:57Z; the experiment has one
+  out-set1.tgz; each process has 181 `crit=proc` samples from 0.4 s to
+  10801.3 s, with no gap over 60.6 s.
+- Statistic script: commit 82542b2 changed memdelta.py before the data
+  were opened. The late window is run_s − 1800 s to the end, with run_s
+  read from `crit=host` (the filed text measured it from each process's
+  last sample; here every last sample is at 10801.3 s, so the two
+  differ by 1.3 s). It prints the two rules as separate fields, the
+  verdict (`refuted` when the gap is under 30 MB/h; `cannot_tell` only when
+  the gap is met and the floor exceeds the difference of means), refuses a
+  short process, a window under 28 samples and an arm without two
+  processes per build, and echoes `crit=early_exit` and `crit=abort`.
+  Outside the filed statistic, added in the same commit: the median over
+  5400–7200 s, the two segment rates, and `control=did_not_grow` when any
+  0.15.1 process is under 50 MB/h. `memdelta_check.py` runs it on synthetic
+  series (plateaus with planted drops give within 2 MB/h of 0, ramps their
+  planted rate, a persistent 40 MB step at 4000 s gives 18.6 MB/h) and on
+  nine mutants with one rule disabled in each; every mutant fails a check.
+
+### Measured
+
+Run 2 of 01a2bea6-f66f-7158-4b72-474a17b694cf, one run.
+
+Validity: run.log ends `2026-12-29T05:09:15Z done`, with no `crit=abort`
+and no `crit=early_exit`. `crit=agentcheck ok=true healthy=32 want=32`.
+Eight `crit=dump ok=true`. Each process has 30 samples in 1200–3000 s and
+31 in 9000–10801 s.
+
+Version evidence, from run 2's job log and run.log:
+
+- `crit=binset set=bins` (0.15.3): metriken-storage-v5.txt, -v6carry.txt,
+  -v6cc.txt and -v6main.txt each `metriken-storage=0.15.3`;
+  `crit=binset set=ms0151`: the same four files each
+  `metriken-storage=0.15.1`.
+- `crit=bin` sha256: rezolus-v5-ms0151 (v5a_151, v5b_151)
+  d54dac1d8ef105a170b17207d683d5e0bc2d0917ca5a9f50948cca696dc91aa0;
+  rezolus-v6cc-ms0151 (v6cca_151, v6ccb_151)
+  6f41cfc2fd320eabcfb131f51ad103a10ff14e215b371c012d00fcd3c510c0a1;
+  rezolus-v5 (v5a_153, v5b_153)
+  bee4a0e070bd2a879db091b13776f951205cc51c3b2a16201aa94a564177c8db;
+  rezolus-v6cc (v6cca_153, v6ccb_153)
+  1e703e608ae95a7e9f7428bc158beb66367365290d74ec5e9866697eb6d91a06.
+
+Filed statistic (`memdelta.py run.log`), RssAnon medians in MB and the
+difference in MB/h between window centres 2100 s and 9900 s:
+
+| process | early median | late median | MB/h |
+|---|---|---|---|
+| v5a_151 | 171.4 | 298.5 | 58.6 |
+| v5b_151 | 167.9 | 297.2 | 59.7 |
+| v5a_153 | 156.7 | 183.8 | 12.5 |
+| v5b_153 | 160.5 | 175.3 | 6.8 |
+| v6cca_151 | 172.3 | 296.5 | 57.3 |
+| v6ccb_151 | 153.1 | 258.1 | 48.4 |
+| v6cca_153 | 121.7 | 168.3 | 21.5 |
+| v6ccb_153 | 139.1 | 178.1 | 18.0 |
+
+| arm | floor 0.15.1 | floor 0.15.3 | between builds (means) | min 0.15.1 − max 0.15.3 | expected_met |
+|---|---|---|---|---|---|
+| v5 | 1.0 | 5.7 | 49.5 | 46.1 | false |
+| v6cc | 8.9 | 3.5 | 33.1 | 26.9 | false |
+
+Each floor is one pair, one run.
+
+Computed with the committed script, outside the filed statistic: medians
+over 1200–3000, 5400–7200 and 9000–10801 s (MB), and the rates between
+their centres (2100, 6300, 9900 s), in MB/h:
+
+| process | early | middle | late | early to middle | middle to late |
+|---|---|---|---|---|---|
+| v5a_151 | 171.4 | 282.1 | 298.5 | 94.9 | 16.3 |
+| v5b_151 | 167.9 | 276.6 | 297.2 | 93.2 | 20.6 |
+| v5a_153 | 156.7 | 175.9 | 183.8 | 16.4 | 8.0 |
+| v5b_153 | 160.5 | 176.1 | 175.3 | 13.4 | −0.8 |
+| v6cca_151 | 172.3 | 256.1 | 296.5 | 71.8 | 40.4 |
+| v6ccb_151 | 153.1 | 249.0 | 258.1 | 82.2 | 9.1 |
+| v6cca_153 | 121.7 | 168.2 | 168.3 | 39.9 | 0.2 |
+| v6ccb_153 | 139.1 | 168.5 | 178.1 | 25.2 | 9.7 |
+
+Secondary, least-squares RssAnon slope from 1200 s to the end
+(`memslope.py run.log probe.log`, 161 samples each), MB/h ± AR(1)-corrected
+SE: v5a_151 55.0 ± 6.2, v5b_151 61.4 ± 7.2, v5a_153 13.9 ± 1.3, v5b_153
+8.5 ± 1.2, v6cca_151 54.2 ± 3.0, v6ccb_151 53.8 ± 5.1, v6cca_153
+19.8 ± 2.2, v6ccb_153 17.6 ± 2.3.
+
+Private_Dirty per mapping class from smaps (`crit=smaps`, every 600 s, 4
+samples per window, same statistic, `memdelta.py`), MB/h: anonymous
+mappings v5a_151 60.6, v5b_151 61.0, v5a_153 11.9, v5b_153 7.5, v6cca_151
+53.1, v6ccb_151 54.9, v6cca_153 22.1, v6ccb_153 18.3; `[heap]` 0.0 to 2.5,
+with medians of 5.5 to 14.9 MB. These sums count the dirty private pages
+of each mapping class (the anonymous-mapping medians are 8 to 22 MB below
+RssAnon's), so, like RssAnon, they cannot separate memory glibc malloc
+keeps after a free from live allocations. This run has no live-heap number: HEAP=0, and no `malloc_stats`
+data were recorded.
+
+Churn: `crit=churn` every 600 s. The loadgen's `jobs_max` rose by 2996 to
+3002 in each of the 17 intervals from 600 s to 10800 s. Kernel forks
+(`/proc/stat processes`) rose by 68,702 to 70,053 per interval, except
+80,233 in the interval ending at 3600 s. Both are measured at the load
+generator and the host: cgroups created, and every fork on the host
+including the harness's own. Neither counts the series the agent exported.
+
+Label sets in each 15-minute dump (`series.txt`, `gate2query series`; each
+dump finished in about 5 s, against the 900 s the step allows):
+cgroup_syscall has 4813 to 4853 distinct `__uid__` per dump over dump spans
+of 1064 to 1200 s (4.0 to 4.5 a second, against about 5 a second of new job
+cgroups); task_cpu_usage has 72,760 to 73,493. The dumps cover only the
+last window, so they do not show churn earlier in the run.
+
+MemAvailable (`probe.log`, every 300 s, 37 samples from 0 to 10800 s):
+minimum 4,442,568 kB, at 9900 s.
+
+Host time: `systemslab context cost 01a2be70-a924-70b0-ad6b-c55200fc2c97`
+gave 8.13 instance-hours ($0.59) on c7i.xlarge on 2026-12-29, against a
+budget of 5.0. 1.20 instance-hours were spent before the resubmission
+(two builds and the cancelled run); runs 0 and 1 of the resubmission held
+instances for 3.83 h between them and recorded nothing used here; run 2
+held its instance for 3.10 h. The overrun is the two spot interruptions.
+
+### Inferred, not measured
+
+- The 0.15.1 control grew about 50 to 60 MB/h by the filed statistic, not
+  the 100 MB/h expected from the earlier runs. Its growth is front-loaded:
+  72 to 95 MB/h from the early to the middle window, then 9 to 40 MB/h.
+  Three of the four 0.15.1 processes grew under 21 MB/h in the last part of
+  the run. The 0.15.3 processes slowed too, from 13 to 40 MB/h to −1 to
+  10 MB/h. Churn did not change during the run (`jobs_max` per interval),
+  so the slowing is not a fall in new cgroups. What slows both builds is not
+  known; the run has no live-heap number to say whether it is allocator
+  retention reaching a steady size.
+- In the last part of the run the two 0.15.1 v6cc processes differ by
+  31 MB/h (40.4 against 9.1), larger than the filed statistic's floor.
+  Segment rates are noisier than the filed statistic and rest on one run.
+- For v5, the fix's effect is consistent with the earlier check: the
+  0.15.3 processes grow about 50 MB/h less than the 0.15.1 processes on the
+  same host, outside a floor of 5.7 MB/h. For v6cc, the 0.15.3 processes
+  grow about 33 MB/h less than the 0.15.1 processes, outside a floor of
+  8.9 MB/h, but the filed gap rule failed by 3.1 MB/h and the control fell
+  short of its line. The 0.15.3 v6cc processes still grew about 20 MB/h
+  overall, and v6cca_153 grew 0.2 MB/h after the middle window.
+- Spot placement: each of the three launches was spot with the reason
+  "estimated duration 3496s within max_spot_duration 3600s". `systemslab
+  infra estimate --help` says the duration is the median of completed runs
+  with the same experiment name. The only completed run named
+  `dendro-hindsight-v5-v6-set1-port4251` before this one was
+  01a280a7-d345-7103-f951-44a895851e25; with this run added, `infra
+  estimate` now reports 7329 s over 2 runs. The c7i tag has `market` and
+  `max-spot-duration` unset, so the global `auto` policy and its threshold
+  apply. No spec field that selects the market was found in the spec
+  reference or `submit --help`: market and max-spot-duration are fields of
+  the virtual tag. In run.toml the field that decides it is the
+  experiment `name`, which selects the run history the estimate uses.
+  Giving a long run its own name (for example with `{RUN_S}` in it) keeps
+  short runs out of its estimate; I do not know what `auto` chooses for a
+  name with no history. Only a tag with `market` on-demand is certain to
+  avoid spot, and that is an operator change.
+
 ## For the next long run
 
 - Keep `AGENT_PORT=4251` (run.toml's default) for any run longer than about
@@ -390,3 +623,9 @@ Against round 2 on matching windows: both fits have 37 samples over
   0.15.3 (01a2bdd1-b730-712d-6a93-1b1ac703a48c). The
   `MIN_AVAIL_KB` abort makes a host that runs short stop recording, dump,
   and upload instead of being cut off.
+- Do not set `HEAP=1` (01a2be89-f28c-7122-8b85-0f0f139174d6: all eight
+  processes exited with SIGBUS at the first gdb `malloc_stats()` sample).
+- A run longer than an hour under an experiment name whose history is
+  short runs is placed on spot and can be interrupted and rerun
+  (01a2bea6-f66f-7158-4b72-474a17b694cf ran three times); see the side by
+  side section above.
