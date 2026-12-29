@@ -476,7 +476,7 @@ back in 39fac5c, after the data had been read; every figure here is from
   0.15.1 process at least 50 MB/h); it does not qualify the verdict.
   `memdelta_check.py` runs it on synthetic series (plateaus with planted
   drops give within 2 MB/h of 0, ramps their planted rate, a persistent
-  40 MB step at 4000 s gives 18.6 MB/h) and on 20 mutants, one rule changed
+  40 MB step at 4000 s gives 18.6 MB/h) and on 18 mutants, one rule changed
   in each; every mutant fails a check.
 
 ### Measured
