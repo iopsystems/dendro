@@ -24,9 +24,9 @@ Writes a run.log (crit=host run_s=10800, one crit=proc sample per 60 s from
 
 Groups and what each must print:
 - v5: old ramp250 x2, new plateau x2: gap_rule=met floor_rule=ok
-  control=grew verdict=not_refuted expected_met=true;
+  control_over_50=true verdict=not_refuted expected_met=true;
 - v6cc: ramp40 in both builds: gap_rule=failed verdict=refuted (exactly)
-  control=did_not_grow;
+  control_over_50=false;
 - v7: old ramp60 and ramp250, new plateau x2: gap_rule=met
   floor_rule=exceeded verdict=cannot_tell;
 - v8: old plateau x2, new ramp250 x2 (new grows faster): verdict=refuted;

@@ -415,8 +415,8 @@ Commit 82542b2 took the late window from 9000 s (run_s − 1800 s) in place
 of each process's last sample minus 1800 s (9001.3 s here), as filed. That
 admitted one more sample per process and moved v6ccb_151 from 50.2 to
 48.4 MB/h and the v6cc gap from 28.6 to 26.9 MB/h. The script was changed
-back in 39fac5c, after the data had been read; every figure here is from
-39fac5c.
+back in 39fac5c, after the data had been read; every `memdelta.py` figure
+here is from 39fac5c.
 
 ### Method
 
@@ -539,14 +539,15 @@ between their centres (2100, 6300, 9901.3 s), in MB/h:
 | v6cca_153 | 121.7 | 168.2 | 168.3 | 39.9 | 0.2 |
 | v6ccb_153 | 139.1 | 168.5 | 178.1 | 25.2 | 9.6 |
 
-One step falls inside the middle window. Between the samples at about
-5700 s and 5760 s, RssAnon rose 40.1, 41.5, 42.3 and 41.7 MB in v5a_151,
+Computed after the run from run.log's `crit=proc` lines, by no committed
+script and outside the filed statistic: one step falls inside the middle
+window. Between the samples at about 5700 s and 5760 s, RssAnon rose 40.1, 41.5, 42.3 and 41.7 MB in v5a_151,
 v5b_151, v6cca_151 and v6ccb_151, and 0.0 MB in each of the four 0.15.3
 processes. (In v5a_151 and v5b_151 the sample before it had fallen 16.7
 and 17.2 MB.) Between about 2820 s and 2880 s, v5a_151, v5b_151 and
 v6cca_151 rose 14.6, 13.6 and 14.8 MB; v6ccb_151 fell 22.0 MB in the same
-interval, between rises of 41.3 and 38.9 MB, and the 0.15.3 processes rose
-0.2, 0.0, 0.0 and −18.9 MB. Because the 5760 s step lies in the middle
+interval, between rises of 41.3 and 38.9 MB, and the 0.15.3 processes
+changed by 0.2, 0.0, 0.0 and −18.9 MB. Because the 5760 s step lies in the middle
 window, the segment rates do not show that 0.15.1 growth is levelling
 off.
 
@@ -610,14 +611,18 @@ held its instance for 3.10 h. The overrun is the two spot interruptions.
   (occupant number by identity) and `described: HashSet<u64>`, which are
   only inserted into; 0.15.3 adds `GroupState::forget_before`, which
   removes occupants not seen since the retention cutoff and shrinks the
-  maps. So a per-series table exists in 0.15.1 that could account for
-  steps at those counts. I did not count how many such tables a process
-  holds, so I have not checked that their doubling adds up to 40 MB, and
-  per-task series (about 115 new tasks a second from the fork count) would
-  reach their resize points at other times, which I have not compared with
-  the data. If the hypothesis holds, the next step would be near 11,500 s,
-  after this run ended, and this run understates the long-run 0.15.1
-  growth.
+  maps. One such cgroup table doubling at 28,672 entries adds only about
+  1 to 3 MB (33 bytes a slot for `occupants` and 9 for `described`,
+  without the strings), so 40 MB would need many of them. A per-task table
+  is larger: at 458,752 entries (7/8 of 524,288) the same arithmetic gives
+  about 22 MB net and 44 MB newly allocated. The earlier 4-hour dump had
+  411,191 `task_cpu_usage` label sets over 5110 s, about 80 a second, and
+  at that rate a per-task table reaches 229,376 and 458,752 entries near
+  2850 s and 5700 s. This run's per-task rate was not measured over the
+  whole run, and I have not counted the tables a process holds or their
+  sizes. If the hypothesis holds, the next step would be near 11,400 to
+  11,500 s, after this run ended, and this run understates the long-run
+  0.15.1 growth.
 - In the middle to late segment the two 0.15.1 v6cc processes differ by
   27.8 MB/h (40.6 against 12.8), more than the filed statistic's floor.
   Segment rates are noisier than the filed statistic and rest on one run.
