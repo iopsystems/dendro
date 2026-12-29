@@ -3543,13 +3543,19 @@ step 4's.
   goes inline.
 - Open (§R5 step 4) reads the parts of every `Index` in the base's log,
   the ones a later `Index` replaces included, each once: a body is read,
-  checked by its CRC, decoded and merged. The bytes count against the
-  attempt's search budget, so hostile input naming many overlapping
-  parts is bounded as hostile record nests are.
+  checked by its CRC, decoded and merged. The length of every part
+  named counts against the attempt's search budget, a body taken from
+  the cache included, since each merge copies the body: input that names
+  one body from many sources, or from many `Index` records, is bounded as
+  hostile record nests are (`a_body_named_many_times_counts_against_the_budget`).
+  The first version charged only reads, and a review found that forty
+  names of one cached 1.9 MiB body opened, with forty copies.
 - Refresh (§R8.2 step 2) reads only parts its view has not read, each
   followed by a read of its region's header (§R8.3), and keeps the bodies
   for the next refresh. A part that is gone, does not check or does not
-  merge opens the view again, and the open decides what to report.
+  merge opens the view again, and the open decides what to report. The
+  parts' lengths count against an open's budget for the file's length,
+  and past it the view opens again (not tested).
 - `verify` runs the open (`open_capped`), so it makes the open's part
   checks at both depths.
 - `ArchiveMut::open_with_layout(.., Layout::Regions { .. })` refuses a
