@@ -1048,3 +1048,104 @@ fn an_earlier_index_with_the_same_parts_and_other_segments_is_checked() {
         "{e}"
     );
 }
+
+/// `load` charges each body it reads its length, before it reads it, and
+/// a body it takes from the cache nothing: a charge refused stops the
+/// load with no read of that body.
+#[test]
+fn load_charges_each_body_it_reads_before_reading_it() {
+    use super::parts::{load, PartCache, PartError};
+    let f = with_parts();
+    let i = newest_index(&f);
+    let o = open(&f).unwrap();
+    let space = &o.regions.as_ref().unwrap().space;
+    let m = Mapped {
+        inner: f.bytes(),
+        space,
+        check_headers: false,
+    };
+    let lens: Vec<u64> = i.parts.iter().map(|p| u64::from(p.body.len)).collect();
+    let mut cache = PartCache::default();
+    let mut charged = Vec::new();
+    load(&m, &i.parts, &mut cache, |n| {
+        charged.push(n);
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+    assert_eq!(charged, lens);
+    // Every body is in the cache now: nothing is charged.
+    charged.clear();
+    load(&m, &i.parts, &mut cache, |n| {
+        charged.push(n);
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+    assert!(charged.is_empty(), "{charged:?}");
+    // A refused charge: the body is not read, so the cache stays empty.
+    let mut cache = PartCache::default();
+    match load(&m, &i.parts, &mut cache, |_| Err(())) {
+        Err(PartError::Stopped(())) => {}
+        other => panic!("not stopped: {other:?}"),
+    }
+    assert!(cache.is_empty());
+}
+
+/// §R2.6: a part is "a `Blobs` record of its own, with `count` 1". A part
+/// that is one blob of a `Blobs` record of two, in a cold region, checks
+/// by its CRC and opens; `verify` at `Depth::Full` reports it.
+#[test]
+fn verify_finds_a_part_that_shares_its_blobs_record() {
+    use crate::archive::Depth;
+    let mut f = content();
+    let map = std::collections::BTreeMap::from([("shared".to_string(), "record".to_string())]);
+    let space = f.w.space();
+    let bytes = Body::Metadata(map.clone()).encode(crate::archive::v6::index::Addrs(Some(&space)));
+    let p = f.cold_region(&[&bytes, b"another blob"]);
+    let start = f.region_start(p) as usize;
+    let end = start + f.region_bytes() as usize;
+    let at = start
+        + f.bytes()[start..end]
+            .windows(bytes.len())
+            .position(|w| w == &bytes[..])
+            .expect("the blob is in the region");
+    let space = f.w.space();
+    // The cold region's `seq` is the newest issued.
+    let seq = space.high_seq();
+    assert_eq!(space.region(seq).map(|(q, _)| q), Some(p));
+    let body = crate::archive::v6::codec::Ref {
+        offset: space.to_addr(seq, at as u64).unwrap(),
+        len: bytes.len() as u32,
+        crc: crc32c::crc32c(&bytes),
+    };
+    f.w.name_part(SRC, body, Body::Metadata(map.clone()));
+    index_with(&mut f, |refs| {
+        refs[0].edits = Edits::Metadata { removed: vec![] }
+    });
+    assert_eq!(
+        open(&f).unwrap().catalog.sources[&SRC].metadata["shared"],
+        "record"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.dendro");
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = Archive::open(&path).unwrap();
+    let problems = |depth| -> Vec<String> {
+        db.verify(depth)
+            .unwrap()
+            .problems
+            .iter()
+            .map(|p| format!("{p:?}"))
+            .collect()
+    };
+    assert!(
+        problems(Depth::Quick).is_empty(),
+        "{:?}",
+        problems(Depth::Quick)
+    );
+    let full = problems(Depth::Full);
+    assert_eq!(full.len(), 1, "{full:?}");
+    assert!(
+        full[0].contains("is not the one blob of a Blobs record of a cold region"),
+        "{full:?}"
+    );
+}
