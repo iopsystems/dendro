@@ -220,22 +220,6 @@ pub(crate) fn decode_section(
     Ok(parts)
 }
 
-/// Every part must name a source the `Sources` section holds: a part's
-/// metadata merges into that source's entry, and its segments into that
-/// source's streams.
-pub(crate) fn check_sources(parts: &[PartRef], catalog: &Catalog) -> DecodeResult<()> {
-    match parts
-        .iter()
-        .find(|p| !catalog.sources.contains_key(&p.source_id))
-    {
-        Some(p) => Err(Malformed(format!(
-            "the Parts section names source {}, which the Sources section does not hold",
-            p.source_id
-        ))),
-        None => Ok(()),
-    }
-}
-
 #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 /// Encode the `Parts` section.
 pub(crate) fn encode_section(parts: &[PartRef], a: Addrs<'_>) -> Vec<u8> {

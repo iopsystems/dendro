@@ -624,7 +624,6 @@ pub(crate) fn decode_index_in(meta: &[u8], space: Option<&Space>) -> Result<Inde
         return Err(Malformed("a region file's index has no Regions section".into()).into());
     }
     let parts = part_refs.unwrap_or_default();
-    parts::check_sources(&parts, &catalog)?;
     catalog.skipped_unknown = skipped;
     Ok(IndexMeta {
         catalog,
