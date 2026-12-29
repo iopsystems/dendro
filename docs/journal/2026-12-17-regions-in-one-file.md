@@ -3519,3 +3519,118 @@ from an export of that commit with its own target directory) and on this
 section's binary give 1,048 identical seed and violation lines once the
 elapsed time and the three new fields are removed, and the same five
 seeds fail on both (103, 249, 631, 770, 914, as before).
+
+## Step 3, with parts: the readers read `Index` parts
+
+The plan's step 3 left the reader's share of choice 11 for later: "With
+parts: the `Parts` section, the merge of bitmaps and overlays and its
+`Corrupt` cases, in open, refresh, `verify` and the fuzz targets." This
+section is that share. The writer's share (moving entries into parts,
+frozen entries, the rewrite rule, a cold region in the writer) is still
+step 4's.
+
+### What was built
+
+- `src/archive/v6/region/parts.rs`: the `Parts` section (`0x8b`) and the
+  bodies it names (`what` 0, a metadata map; `what` 1, `Segments`
+  entries), the merge into the catalog an `Index` states (§R3.1), a cache
+  of the bodies read keyed by log address, `(seq, offset)`, and an
+  encoder, `parts::split` with `index::encode_index_with_parts`, that
+  states a catalog over a set of parts: an entry of a part that the
+  catalog no longer holds, or holds with another value, gets its `dead`
+  bit and stays inline at its current value; a key of a metadata part
+  the catalog lacks goes into `removed`, and a key whose value differs
+  goes inline.
+- Open (§R5 step 4) reads the parts of every `Index` in the base's log,
+  the ones a later `Index` replaces included, each once: a body is read,
+  checked by its CRC, decoded and merged. The bytes count against the
+  attempt's search budget, so hostile input naming many overlapping
+  parts is bounded as hostile record nests are.
+- Refresh (§R8.2 step 2) reads only parts its view has not read, each
+  followed by a read of its region's header (§R8.3), and keeps the bodies
+  for the next refresh. A part that is gone, does not check or does not
+  merge opens the view again, and the open decides what to report.
+- `verify` runs the open (`open_capped`), so it makes the open's part
+  checks at both depths.
+- `ArchiveMut::open_with_layout(.., Layout::Regions { .. })` refuses a
+  file whose open read any part, with `UnsupportedFeature`: the writer
+  keeps no part's region live (§R7.1), so it would free a cold region
+  that an `Index` in its base's log names.
+- The test writer of region files (`region/testing.rs`) writes parts as
+  `Blobs` records of one blob in a cold region and names them in every
+  later `Index` through the encoder above; `RegionFixture` gains
+  `move_segments_to_part`, `move_metadata_to_part`, `unname_part`,
+  `add_source_with_metadata` and `patch_metadata`.
+- Fuzz seeds `parts`, `parts-dead` and `parts-region-change` in
+  `fuzz/seeds/regions/`.
+
+### The damage cases and their tests
+
+Each is `Corrupt` with a message naming the rule, tested in
+`src/archive/v6/region/parts_tests.rs`:
+
+| case | spec | test |
+|---|---|---|
+| a part's `entries` differ from its body's | §R3.1 | `entries_that_differ_from_the_body_are_corrupt` |
+| a segment in two parts | §R3.1 | `a_segment_in_two_parts_is_corrupt` |
+| a segment in a part with its bit clear and inline | §R3.1 | `a_segment_in_a_part_and_inline_is_corrupt` |
+| a source with two metadata parts | §R3.1 | `a_source_with_two_metadata_parts_is_corrupt` |
+| a part larger than half a region | §R2.1 | `a_part_larger_than_half_a_region_is_corrupt` |
+| a part that does not match its CRC | §R5 step 4 | `a_part_that_fails_its_crc_is_corrupt` |
+| a `dead_len` other than 0 or `ceil(entries / 8)` | §R3.1 | `a_dead_bitmap_of_another_length_is_corrupt` |
+| an entry of a stream `Streams` does not define | §R3.1 | `an_entry_of_an_undefined_stream_is_corrupt` |
+| a part of a source `Sources` does not hold | not named; see below | `a_part_of_an_unknown_source_is_corrupt` |
+| a body out of order, or with bytes after it | §R3.1, §R9 "its encoding" | `a_part_body_out_of_order_or_with_trailing_bytes_is_corrupt` |
+| a part inside its region's header block | §R2.2 | `a_part_inside_a_header_block_is_corrupt` |
+| two `Parts` sections | as for `Regions` | `a_parts_section_twice_is_corrupt` |
+| a part named only by an earlier `Index` of the log, damaged | §R5 step 4 | `a_damaged_part_of_an_earlier_index_is_corrupt` |
+| a part whose region holds another `seq`, at open | §R3, §R5 step 5 | `a_part_whose_region_holds_another_seq_is_corrupt_at_open` |
+
+A `what` other than 0 and 1 is `UnsupportedFeature`, not `Corrupt`
+(§R3.1, "What does not move"): `an_unknown_what_is_an_unsupported_feature`.
+
+A part whose region now holds another `seq` is gone (§R3). At open it is
+step 5's mismatch: the reader restarts, and two attempts on the same
+vector report `Corrupt`; the test checks one restart, then `Corrupt`, for
+the region freed and for it reused. At refresh it is §R8.3's "the refresh
+opens again": `a_refresh_over_a_part_whose_region_was_freed_opens_again`
+(the writer moved on; the open succeeds) and
+`a_refresh_over_a_part_in_a_freed_region_reports_the_opens_corrupt` (the
+file names a freed region; the open's `Corrupt`), both in
+`src/archive/store/region_tests.rs`.
+
+`a_refresh_reads_only_the_parts_it_has_not_read` counts reads by the
+length of each part's body: a refresh over an `Index` naming the view's
+two parts reads neither, and one over an `Index` naming them and a third
+reads the third once.
+
+`verify` has no part check the open does not make: §R9's list (each
+part's CRC, its encoding, its `entries` against its body, its `dead`
+length, no segment stated twice) is the open's, over the same `Index`es,
+since the open reads every `Index` of the log. `verify_finds_a_damaged_part`
+damages a part after the handle opened and finds it at `Quick` and
+`Full`.
+
+`a_catalog_with_parts_equals_the_one_stated_inline` compares the catalog
+of a file whose `Index` names a metadata part and a `Segments` part with
+that of a file stating the same content inline;
+`dead_bits_and_removed_keys_state_the_changes` does the same after drops,
+a replacement, a new segment and a `PatchMetadata`, before the next
+`Index`, after it (checking its `dead` bits and `removed`) and after a
+region change. Its `Index`es are padded with a skipped section to the
+inline twin's length, so later records lie at the same log addresses.
+
+### Not built
+
+- §R8.3's extension of a view's vector: a part in a region whose `seq`
+  the view's vector does not hold fails to decode, and the refresh opens
+  again, as it did before for any `Index` naming such a region. Correct,
+  at the cost of an open each time the writer opens a cold region for
+  parts.
+- The writer's share (above), and the writer's live counting of part
+  regions (§R7.1).
+- The model: `spec/tla/README.md` lists `Index` parts under "What is
+  abstracted away" ("an `Index` carries its catalog whole") and the crash
+  rows about parts as not covered, while step 2 of the plan lists part
+  liveness and "an open never brings back a dropped or replaced entry of
+  a part" for the model. No TLA+ check covers this reader.

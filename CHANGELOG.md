@@ -51,10 +51,15 @@ prerelease, but does not publish to crates.io.
   bit 0 of its `reserved` field and gives `region_bytes`. `Archive::open`,
   `Archive::open_bytes`, `refresh` and `verify` read such a file, and a
   read of an item in a region the writer freed or reused under the handle
-  returns `Error::Evicted`, never another item's bytes. A region header
-  of a later layout (a `role` above 2) and an `Index` that names parts
-  (the `Parts` section) are refused with `Error::UnsupportedFeature`: this
-  release does not read them yet. By default every writer still writes
+  returns `Error::Evicted`, never another item's bytes. An `Index` may
+  name parts (the `Parts` section): source metadata and segment entries
+  kept in cold regions, which open, `refresh` and `verify` read and merge
+  into the catalog; a refresh reads only parts its handle has not read.
+  A damaged part, or a part whose region was freed or reused while the
+  newest `Index` names it, makes the open `Error::Corrupt`. A region
+  header of a later layout (a `role` above 2) and a part of a kind this
+  release does not know are refused with `Error::UnsupportedFeature`.
+  By default every writer still writes
   the layout of the earlier 0.9.0 prereleases, and `ArchiveMut::open` and
   `Writer::open` refuse a region file with `Error::UnsupportedFeature`.
   Files of the earlier layout read as before.
@@ -67,7 +72,9 @@ prerelease, but does not publish to crates.io.
   until the region layout becomes the only one; the default,
   `Layout::Linear`, is unchanged. A linear writer refuses a region file
   and a region writer a linear file, with `Error::UnsupportedFeature`.
-  This writer writes each `Index` whole (no parts), does not clean, and
+  This writer writes each `Index` whole (no parts), refuses to open a
+  file whose `Index` names parts (`Error::UnsupportedFeature`), does not
+  clean, and
   frees a region only at a writer open or after a failed header; the
   background `Writer` has no layout option yet. Without parts, an `Index`
   larger than an empty region cannot be written: the first commit that
