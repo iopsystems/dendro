@@ -14,9 +14,7 @@ use std::sync::Arc;
 
 use crate::archive::v6::catalog::{Catalog, Segment};
 use crate::archive::v6::codec::{len32, DecodeResult, Get, Malformed, Put, Ref};
-use crate::archive::v6::index::{
-    get_segment, put_segment, segment_min_len, Addrs, IndexError, IndexMeta,
-};
+use crate::archive::v6::index::{put_segment, segment_min_len, Addrs, IndexError, IndexMeta};
 use crate::archive::v6::io::ReadAt;
 
 /// The `Parts` index section's code (§R3.1): the high bit of its low byte
@@ -82,7 +80,8 @@ impl PartRef {
     }
 }
 
-/// A part's body, decoded.
+/// A part's body as a writer holds it: a `Segments` part's `ref`s are log
+/// addresses. A reader decodes a body as [`Loaded`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Body {
     /// The source's `metadata` map as of the part.
@@ -93,13 +92,6 @@ pub(crate) enum Body {
 }
 
 impl Body {
-    pub(crate) fn what(&self) -> u8 {
-        match self {
-            Body::Metadata(_) => WHAT_METADATA,
-            Body::Segments(_) => WHAT_SEGMENTS,
-        }
-    }
-
     /// The body's bytes: the map in the `Sources` section's encoding, or
     /// `u32 entries, entries × (u32 stream_id, entry)` with each `entry` a
     /// `Segments` entry (§4.1, §R3).
@@ -118,35 +110,132 @@ impl Body {
         }
         out
     }
+}
+
+/// A `ref` in a part's body as stored: in a region file `(seq, offset)`
+/// with `offset` a file offset, in a linear file a file offset (`seq` 0).
+/// It is resolved to a log address only for an entry that is live in the
+/// `Index` being read (FORMAT-v6-regions §R5 step 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StoredRef {
+    seq: u64,
+    file: Ref,
+}
+
+impl StoredRef {
+    fn get(g: &mut Get<'_>, a: Addrs<'_>, what: &str) -> DecodeResult<StoredRef> {
+        let seq = if a.0.is_some() { g.u64(what)? } else { 0 };
+        let offset = g.u64(what)?;
+        Ok(StoredRef {
+            seq,
+            file: g.reference_tail(offset, what)?,
+        })
+    }
+
+    /// The `ref` with its offset a log address: an offset outside the
+    /// regions, or in a region that does not hold `seq`, is malformed.
+    fn resolve(&self, a: Addrs<'_>) -> DecodeResult<Ref> {
+        let offset = match a.0 {
+            Some(space) => space.to_addr(self.seq, self.file.offset)?,
+            None => self.file.offset,
+        };
+        Ok(Ref {
+            offset,
+            ..self.file
+        })
+    }
+}
+
+/// One entry of a `Segments` part's body as read: `(stream_id, seq)` and
+/// the segment, its `ref`s not resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub(crate) stream_id: u32,
+    pub(crate) seq: u64,
+    rows: u64,
+    first_ts: i64,
+    last_ts: i64,
+    dropped_leading: u64,
+    data: StoredRef,
+    index: Option<StoredRef>,
+}
+
+impl Entry {
+    fn get(g: &mut Get<'_>, a: Addrs<'_>) -> DecodeResult<Entry> {
+        Ok(Entry {
+            stream_id: g.u32("stream_id")?,
+            seq: g.u64("seq")?,
+            rows: g.u64("rows")?,
+            first_ts: g.i64("first_ts")?,
+            last_ts: g.i64("last_ts")?,
+            dropped_leading: g.u64("dropped_leading")?,
+            data: StoredRef::get(g, a, "data")?,
+            index: g.opt("index", |g| StoredRef::get(g, a, "index"))?,
+        })
+    }
+
+    /// The segment, its data and caller-index `ref`s resolved through `a`.
+    fn segment(&self, a: Addrs<'_>) -> DecodeResult<Segment> {
+        Ok(Segment {
+            rows: self.rows,
+            first_ts: self.first_ts,
+            last_ts: self.last_ts,
+            dropped_leading: self.dropped_leading,
+            data: self.data.resolve(a)?,
+            index: self.index.map(|r| r.resolve(a)).transpose()?,
+        })
+    }
+}
+
+/// A part's body as a reader decodes and keeps it: a `Segments` part's
+/// `ref`s are not resolved, so the same body serves every `Index` and
+/// header vector that names it, and a dead entry's `ref` is never
+/// resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Loaded {
+    /// The source's `metadata` map as of the part.
+    Metadata(BTreeMap<String, String>),
+    /// The entries, ordered by `stream_id` then `seq`; an entry's ordinal
+    /// is its position here.
+    Segments(Vec<Entry>),
+}
+
+impl Loaded {
+    pub(crate) fn what(&self) -> u8 {
+        match self {
+            Loaded::Metadata(_) => WHAT_METADATA,
+            Loaded::Segments(_) => WHAT_SEGMENTS,
+        }
+    }
 
     /// Decode a body of `what`. Nothing may follow it, and a `Segments`
     /// body's entries must be ordered by `stream_id` then `seq`, each pair
-    /// once.
-    pub(crate) fn decode(what: u8, bytes: &[u8], a: Addrs<'_>) -> DecodeResult<Body> {
+    /// once. No `ref` is resolved.
+    pub(crate) fn decode(what: u8, bytes: &[u8], a: Addrs<'_>) -> DecodeResult<Loaded> {
         let mut g = Get::new(bytes);
         let body = match what {
-            WHAT_METADATA => Body::Metadata(g.map("metadata part")?),
+            WHAT_METADATA => Loaded::Metadata(g.map("metadata part")?),
             _ => {
                 let n = g.count("part entries", 4 + segment_min_len(a))?;
-                let mut entries: Vec<(u32, u64, Segment)> = Vec::with_capacity(n);
+                let mut entries: Vec<Entry> = Vec::with_capacity(n);
                 for _ in 0..n {
-                    let stream_id = g.u32("stream_id")?;
-                    let (seq, seg) = get_segment(&mut g, a)?;
-                    if let Some(&(ls, lq, _)) = entries.last() {
-                        if (ls, lq) == (stream_id, seq) {
+                    let e = Entry::get(&mut g, a)?;
+                    let (stream_id, seq) = (e.stream_id, e.seq);
+                    if let Some(l) = entries.last() {
+                        if (l.stream_id, l.seq) == (stream_id, seq) {
                             return Err(Malformed(format!(
                                 "segment {seq} of stream {stream_id} is stated twice in one part"
                             )));
                         }
-                        if (ls, lq) > (stream_id, seq) {
+                        if (l.stream_id, l.seq) > (stream_id, seq) {
                             return Err(Malformed(
                                 "the part's entries are not ordered by stream_id then seq".into(),
                             ));
                         }
                     }
-                    entries.push((stream_id, seq, seg));
+                    entries.push(e);
                 }
-                Body::Segments(entries)
+                Loaded::Segments(entries)
             }
         };
         g.finish("part body")?;
@@ -253,11 +342,15 @@ pub(crate) fn encode_section(parts: &[PartRef], a: Addrs<'_>) -> Vec<u8> {
 /// than its `what`, a part whose `entries` differ from its body's, an
 /// entry of a stream the `Streams` section does not define (a dead entry
 /// included), and a segment stated twice (in two parts, or in a part with
-/// its bit clear and inline).
+/// its bit clear and inline). The data and caller-index `ref`s of each
+/// live entry are resolved through `a`: one that names a region `a`'s
+/// space does not hold with its `seq` fails §R5 step 5. A dead entry's
+/// `ref`s are not resolved: the catalog does not name them.
 pub(crate) fn check(
     catalog: &Catalog,
     parts: &[PartRef],
-    bodies: &[Arc<Body>],
+    bodies: &[Arc<Loaded>],
+    a: Addrs<'_>,
 ) -> DecodeResult<()> {
     let mut live = std::collections::HashSet::new();
     for (p, body) in parts.iter().zip(bodies) {
@@ -268,8 +361,8 @@ pub(crate) fn check(
             ))
         })?;
         match (&p.edits, &**body) {
-            (Edits::Metadata { .. }, Body::Metadata(_)) => {}
-            (Edits::Segments { entries, .. }, Body::Segments(list)) => {
+            (Edits::Metadata { .. }, Loaded::Metadata(_)) => {}
+            (Edits::Segments { entries, .. }, Loaded::Segments(list)) => {
                 if list.len() as u64 != u64::from(*entries) {
                     return Err(Malformed(format!(
                         "{} has {entries} entries in the Parts section and {} in its body",
@@ -277,8 +370,9 @@ pub(crate) fn check(
                         list.len()
                     )));
                 }
-                for (i, (stream_id, seq, _)) in list.iter().enumerate() {
-                    let Some(st) = source.streams.get(stream_id) else {
+                for (i, e) in list.iter().enumerate() {
+                    let (stream_id, seq) = (e.stream_id, e.seq);
+                    let Some(st) = source.streams.get(&stream_id) else {
                         return Err(Malformed(format!(
                             "{} holds an entry of stream {stream_id}, which the Streams \
                              section does not define",
@@ -288,8 +382,7 @@ pub(crate) fn check(
                     if p.dead(i) {
                         continue;
                     }
-                    if st.segments.contains_key(seq)
-                        || !live.insert((p.source_id, *stream_id, *seq))
+                    if st.segments.contains_key(&seq) || !live.insert((p.source_id, stream_id, seq))
                     {
                         return Err(Malformed(format!(
                             "segment {seq} of stream {stream_id} of source {} is stated twice \
@@ -297,6 +390,13 @@ pub(crate) fn check(
                             p.source_id
                         )));
                     }
+                    e.segment(a).map_err(|m| {
+                        Malformed(format!(
+                            "{} holds segment {seq} of stream {stream_id} live, and {}",
+                            p.describe(),
+                            m.0
+                        ))
+                    })?;
                 }
             }
             _ => {
@@ -316,20 +416,22 @@ pub(crate) fn check(
 /// - metadata: the part's map, less the keys `removed` lists, then the
 ///   inline map over it;
 /// - segments: the entries of each `Segments` part whose `dead` bit is
-///   clear, added to the inline entries.
+///   clear, their `ref`s resolved through `a`, added to the inline
+///   entries.
 pub(crate) fn merge(
     catalog: &mut Catalog,
     parts: &[PartRef],
-    bodies: &[Arc<Body>],
+    bodies: &[Arc<Loaded>],
+    a: Addrs<'_>,
 ) -> DecodeResult<()> {
-    check(catalog, parts, bodies)?;
+    check(catalog, parts, bodies, a)?;
     for (p, body) in parts.iter().zip(bodies) {
         let source = catalog
             .sources
             .get_mut(&p.source_id)
             .expect("checked: the source is held");
         match (&p.edits, &**body) {
-            (Edits::Metadata { removed }, Body::Metadata(map)) => {
+            (Edits::Metadata { removed }, Loaded::Metadata(map)) => {
                 let mut m = map.clone();
                 for k in removed {
                     m.remove(k);
@@ -337,15 +439,15 @@ pub(crate) fn merge(
                 m.extend(std::mem::take(&mut source.metadata));
                 source.metadata = m;
             }
-            (Edits::Segments { .. }, Body::Segments(list)) => {
-                for (i, (stream_id, seq, seg)) in list.iter().enumerate() {
+            (Edits::Segments { .. }, Loaded::Segments(list)) => {
+                for (i, e) in list.iter().enumerate() {
                     if !p.dead(i) {
                         source
                             .streams
-                            .get_mut(stream_id)
+                            .get_mut(&e.stream_id)
                             .expect("checked: the stream is defined")
                             .segments
-                            .insert(*seq, seg.clone());
+                            .insert(e.seq, e.segment(a)?);
                     }
                 }
             }
@@ -374,16 +476,16 @@ pub(crate) enum Use {
 
 impl Use {
     /// What using `bodies` this way is charged.
-    fn cost(self, parts: &[PartRef], bodies: &[Arc<Body>]) -> u64 {
+    fn cost(self, parts: &[PartRef], bodies: &[Arc<Loaded>]) -> u64 {
         parts
             .iter()
             .zip(bodies)
             .map(|(p, b)| match (self, &**b) {
                 (Use::Merge, _) => u64::from(p.body.len),
-                (Use::Check, Body::Segments(list)) => {
+                (Use::Check, Loaded::Segments(list)) => {
                     (list.len() as u64).saturating_mul(CHECK_ENTRY_BYTES)
                 }
-                (Use::Check, Body::Metadata(_)) => 0,
+                (Use::Check, Loaded::Metadata(_)) => 0,
             })
             .fold(0, u64::saturating_add)
     }
@@ -398,21 +500,27 @@ struct Cached {
     crc: u32,
     nonce: u64,
     used: bool,
-    body: Arc<Body>,
+    body: Arc<Loaded>,
 }
 
 /// The part bodies a reader has read, by log address, `(seq, offset)`
 /// (§R3.1 "Reading"). A body is taken from here only for a `ref` with the
 /// same length, CRC and `what`, while the space it is read through holds
 /// its region's `seq` with the nonce it was read under: a region freed
-/// and reused, or a `seq` issued again, has another nonce.
+/// and reused, or a `seq` issued again, has another nonce. Each body is
+/// kept as decoded, its `ref`s not resolved ([`Loaded`]), so a body taken
+/// from here checks and merges under a later `Index` and header vector
+/// as one read again does.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PartCache {
     parts: BTreeMap<u64, Cached>,
+    /// Every part `ref` [`load`] has been asked for since
+    /// [`seed`](Self::seed), whether read or taken from here.
+    named: std::collections::BTreeSet<Ref>,
 }
 
 impl PartCache {
-    fn get(&mut self, p: &PartRef, nonce: Option<u64>) -> Option<Arc<Body>> {
+    fn get(&mut self, p: &PartRef, nonce: Option<u64>) -> Option<Arc<Loaded>> {
         let c = self.parts.get_mut(&p.body.offset).filter(|c| {
             c.len == p.body.len
                 && c.crc == p.body.crc
@@ -423,7 +531,7 @@ impl PartCache {
         Some(Arc::clone(&c.body))
     }
 
-    fn insert(&mut self, p: &PartRef, nonce: u64, body: Arc<Body>) {
+    fn insert(&mut self, p: &PartRef, nonce: u64, body: Arc<Loaded>) {
         self.parts.insert(
             p.body.offset,
             Cached {
@@ -436,9 +544,13 @@ impl PartCache {
         );
     }
 
-    /// The cache an open starts from: these bodies, none of them used yet.
+    /// The cache an open starts from: these bodies, none of them used yet,
+    /// and no `ref` named.
     pub(crate) fn seed(&self) -> PartCache {
-        let mut c = self.clone();
+        let mut c = PartCache {
+            parts: self.parts.clone(),
+            named: Default::default(),
+        };
         for p in c.parts.values_mut() {
             p.used = false;
         }
@@ -455,13 +567,11 @@ impl PartCache {
         self.parts.is_empty()
     }
 
-    /// The `ref` of each part held: its log address, length and CRC.
+    /// Each distinct part `ref` (log address, length and CRC) named since
+    /// [`seed`](Self::seed): two `Parts` entries at one address with
+    /// another length or CRC are two.
     pub(crate) fn refs(&self) -> impl Iterator<Item = Ref> + '_ {
-        self.parts.iter().map(|(&offset, c)| Ref {
-            offset,
-            len: c.len,
-            crc: c.crc,
-        })
+        self.named.iter().copied()
     }
 
     /// The log addresses of the parts read.
@@ -496,7 +606,7 @@ pub(crate) fn load<R: ReadAt + ?Sized, E>(
     parts: &[PartRef],
     cache: &mut PartCache,
     mut charge: impl FnMut(u64) -> Result<(), E>,
-) -> Result<Vec<Arc<Body>>, PartError<E>> {
+) -> Result<Vec<Arc<Loaded>>, PartError<E>> {
     let a = Addrs(r.space().map(|s| &**s));
     let nonce_of = |p: &PartRef| {
         r.space()
@@ -518,6 +628,7 @@ pub(crate) fn load<R: ReadAt + ?Sized, E>(
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(outside(p)),
                 Err(e) => return Err(PartError::Io(e)),
             }
+            cache.named.insert(p.body);
             out.push(b);
             continue;
         }
@@ -533,20 +644,22 @@ pub(crate) fn load<R: ReadAt + ?Sized, E>(
                 p.describe()
             )));
         }
-        let body = Body::decode(p.what(), &bytes, a).map_err(|m| {
+        let body = Loaded::decode(p.what(), &bytes, a).map_err(|m| {
             PartError::Damaged(format!("{} does not decode: {}", p.describe(), m.0))
         })?;
         let body = Arc::new(body);
         // A read through a space holds its region's nonce; one without a
         // space (a test) keeps 0.
         cache.insert(p, nonce.unwrap_or(0), Arc::clone(&body));
+        cache.named.insert(p.body);
         out.push(body);
     }
     Ok(out)
 }
 
 /// [`load`] the parts `index` names, charge what `how` costs, then
-/// [`merge`] them into its catalog or only [`check`] them.
+/// [`merge`] them into its catalog or only [`check`] them, resolving the
+/// `ref`s of live entries through `r`'s space.
 pub(crate) fn resolve<R: ReadAt + ?Sized, E>(
     r: &R,
     index: &mut IndexMeta,
@@ -559,9 +672,10 @@ pub(crate) fn resolve<R: ReadAt + ?Sized, E>(
     }
     let bodies = load(r, &index.parts, cache, &mut charge)?;
     charge(how.cost(&index.parts, &bodies)).map_err(PartError::Stopped)?;
+    let a = Addrs(r.space().map(|s| &**s));
     match how {
-        Use::Merge => merge(&mut index.catalog, &index.parts, &bodies),
-        Use::Check => check(&index.catalog, &index.parts, &bodies),
+        Use::Merge => merge(&mut index.catalog, &index.parts, &bodies, a),
+        Use::Check => check(&index.catalog, &index.parts, &bodies, a),
     }
     .map_err(|m| PartError::Damaged(m.0))
 }

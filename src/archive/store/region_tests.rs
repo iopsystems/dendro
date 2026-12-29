@@ -796,3 +796,53 @@ fn a_refresh_over_a_part_in_a_freed_region_reports_the_opens_corrupt() {
         "{got:?}"
     );
 }
+
+/// A refresh across ordinary retention: the part names segments 1 and 2
+/// in head region A, an `Index` sets their `dead` bits, the writer
+/// changes region and frees A. The refresh opens again (the head
+/// changed), and the open neither resolves the dead entries' `ref`s from
+/// the part it holds nor from one it reads: the view holds segment 3.
+#[test]
+fn a_refresh_over_dead_entries_naming_a_freed_region_succeeds() {
+    for opened_with_part in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.dendro");
+        let mut f = RegionFixture::create(S);
+        assert_eq!(f.add_source("source"), SOURCE);
+        assert_eq!(f.define_stream(SOURCE, "s"), STREAM);
+        f.segment(SOURCE, STREAM, 1, 1, 10, 10, b"one");
+        f.segment(SOURCE, STREAM, 2, 1, 20, 20, b"two");
+        let a = f.head_position();
+        let mut db = None;
+        if !opened_with_part {
+            std::fs::write(&path, f.bytes()).unwrap();
+            db = Some(scripted(&path));
+        }
+        f.change_region();
+        f.segment(SOURCE, STREAM, 3, 1, 30, 30, b"three");
+        f.move_segments_to_part(SOURCE);
+        f.index();
+        if opened_with_part {
+            std::fs::write(&path, f.bytes()).unwrap();
+            let d = scripted(&path);
+            assert!(!regions(&d).parts.is_empty());
+            db = Some(d);
+        }
+        let db = db.unwrap();
+        f.drop_segment(SOURCE, STREAM, 1);
+        f.drop_segment(SOURCE, STREAM, 2);
+        f.index();
+        f.change_region();
+        f.free(a);
+        std::fs::write(&path, f.bytes()).unwrap();
+        db.refresh()
+            .unwrap_or_else(|e| panic!("opened with the part: {opened_with_part}: {e}"));
+        let segs: Vec<u64> = db
+            .read_segments(i64::from(SOURCE), "s")
+            .unwrap()
+            .iter()
+            .map(|s| s.seq)
+            .collect();
+        assert_eq!(segs, vec![3], "opened with the part: {opened_with_part}");
+    }
+}

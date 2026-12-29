@@ -823,3 +823,149 @@ fn set_identity_un_names_a_metadata_part() {
         assert_eq!(catalog(&a), catalog(&b), "keep naming: {keep_naming}");
     }
 }
+
+/// Segments 1 and 2 of stream 1 in head region A, a region change,
+/// segment 3, all three moved to a part, segments 1 and 2 dropped, an
+/// `Index` naming the part with their `dead` bits, a region change, and
+/// region A freed (§R7.2: nothing the catalog names is in it). With
+/// `reuse`, a region change then takes A's position again. Returns the
+/// file and A's position.
+fn retained(reuse: bool) -> (RegionFixture, u32) {
+    let mut f = RegionFixture::create(S);
+    assert_eq!(f.add_source("src"), SRC);
+    assert_eq!(f.define_stream(SRC, "s"), 1);
+    f.segment(SRC, 1, 1, 1, 10, 10, b"one");
+    f.segment(SRC, 1, 2, 1, 20, 20, b"two");
+    let a = f.head_position();
+    f.change_region();
+    f.segment(SRC, 1, 3, 1, 30, 30, b"three");
+    f.move_segments_to_part(SRC);
+    f.index();
+    f.drop_segment(SRC, 1, 1);
+    f.drop_segment(SRC, 1, 2);
+    f.index();
+    f.change_region();
+    f.free(a);
+    if reuse {
+        f.change_region();
+        assert_eq!(f.head_position(), a, "the change reuses A's position");
+    }
+    (f, a)
+}
+
+/// Every reader of `f` sees one segment, `seq` 3, of stream 1: a fresh
+/// open, `open_bytes`, and `verify` at both depths with no problem.
+fn reads_segment_3(f: &RegionFixture, what: &str) {
+    use crate::archive::Depth;
+    let o = open(f).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let segs: Vec<u64> = o.catalog.sources[&SRC].streams[&1]
+        .segments
+        .keys()
+        .copied()
+        .collect();
+    assert_eq!(segs, vec![3], "{what}");
+    let a = Archive::open_bytes(f.bytes().to_vec()).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let rows: Vec<u64> = a
+        .read_segments(i64::from(SRC), "s")
+        .unwrap()
+        .iter()
+        .map(|s| s.seq)
+        .collect();
+    assert_eq!(rows, vec![3], "{what}");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.dendro");
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = Archive::open(&path).unwrap_or_else(|e| panic!("{what}: {e}"));
+    for depth in [Depth::Quick, Depth::Full] {
+        let problems = db.verify(depth).unwrap().problems;
+        assert!(problems.is_empty(), "{what}, {depth:?}: {problems:?}");
+    }
+}
+
+/// §R5 step 5 checks "every `(seq, offset)` the resulting catalog names";
+/// a dead entry of a part is not in the catalog, so its `ref`s are not
+/// resolved. After ordinary retention the immutable part still names
+/// segments 1 and 2 in region A, which is freed, and then reused: every
+/// reader opens the file with one segment.
+#[test]
+fn a_dead_entry_naming_a_freed_region_is_not_resolved() {
+    for reuse in [false, true] {
+        let (f, _) = retained(reuse);
+        let i = newest_index(&f);
+        assert_eq!(
+            i.parts[0].edits,
+            Edits::Segments {
+                entries: 3,
+                dead: vec![0b011]
+            },
+            "reuse {reuse}"
+        );
+        reads_segment_3(&f, &format!("reuse {reuse}"));
+    }
+}
+
+/// The same for a dead entry whose caller-index `ref` alone names a freed
+/// region: its data lies in a region in use.
+#[test]
+fn a_dead_entry_whose_caller_index_names_a_freed_region_is_not_resolved() {
+    let mut f = RegionFixture::create(S);
+    assert_eq!(f.add_source("src"), SRC);
+    assert_eq!(f.define_stream(SRC, "s"), 1);
+    f.segment(SRC, 1, 1, 1, 10, 10, b"one");
+    let a = f.head_position();
+    f.change_region();
+    f.segment(SRC, 1, 2, 1, 20, 20, b"two");
+    f.segment(SRC, 1, 3, 1, 30, 30, b"three");
+    let segs = f.w.catalog.sources[&SRC].streams[&1].segments.clone();
+    // Entry 2's data is segment 2's, in the head region; its caller index
+    // names segment 1's data, in A.
+    let mut two = segs[&2].clone();
+    two.index = Some(segs[&1].data);
+    let entries = vec![(1, 2, two), (1, 3, segs[&3].clone())];
+    f.w.write_part(SRC, Body::Segments(entries));
+    f.drop_segment(SRC, 1, 1);
+    f.drop_segment(SRC, 1, 2);
+    f.index();
+    f.change_region();
+    f.free(a);
+    let i = newest_index(&f);
+    assert_eq!(
+        i.parts[0].edits,
+        Edits::Segments {
+            entries: 2,
+            dead: vec![0b01]
+        }
+    );
+    reads_segment_3(&f, "caller index");
+}
+
+/// The converse: a live entry of a part naming a freed region is §R5 step
+/// 5's mismatch. The open restarts once, meets the same mismatch over the
+/// same header vector, and reports `Corrupt`.
+#[test]
+fn a_live_entry_naming_a_freed_region_is_corrupt_after_one_restart() {
+    let mut f = RegionFixture::create(S);
+    assert_eq!(f.add_source("src"), SRC);
+    assert_eq!(f.define_stream(SRC, "s"), 1);
+    f.segment(SRC, 1, 1, 1, 10, 10, b"one");
+    let a = f.head_position();
+    f.change_region();
+    f.segment(SRC, 1, 2, 1, 20, 20, b"two");
+    f.move_segments_to_part(SRC);
+    f.index();
+    f.change_region();
+    // No writer frees a region the catalog names; the reader must not
+    // take it for a dead entry.
+    f.free(a);
+    let (r, counts) = log::open_counting(f.bytes(), "f");
+    let e = match r {
+        Err(e @ Error::Corrupt { .. }) => e.to_string(),
+        other => panic!("not Corrupt: {other:?}"),
+    };
+    assert!(
+        e.contains("holds segment 1 of stream 1 live") && e.contains("no region at position"),
+        "{e}"
+    );
+    assert_eq!(counts.restarts, 1);
+    assert!(corrupt(&f).contains("holds segment 1 of stream 1 live"));
+}
