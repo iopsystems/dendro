@@ -227,6 +227,27 @@ fn fuzz_seeds() -> Vec<(&'static str, RegionFixture)> {
     f.change_region();
     f.wal_row(s, st, 12, b"row");
     out.push(("parts-region-change", f));
+    // A part whose dead entries name segments in a head region since
+    // freed (§R7.2): segments 1 and 2 in region 0, a region change,
+    // segment 3, all three moved to a part, 1 and 2 dropped, an `Index`
+    // with their `dead` bits, a region change, and region 0 freed.
+    let mut f = RegionFixture::create(S);
+    let s = f.add_source("src");
+    let st = f.define_stream(s, "s");
+    f.segment(s, st, 1, 1, 1, 1, b"one");
+    f.segment(s, st, 2, 1, 2, 2, b"two");
+    let a = f.head_position();
+    f.change_region();
+    f.segment(s, st, 3, 1, 3, 3, b"three");
+    f.move_segments_to_part(s);
+    f.index();
+    f.drop_segment(s, st, 1);
+    f.drop_segment(s, st, 2);
+    f.index();
+    f.change_region();
+    f.free(a);
+    f.wal_row(s, st, 10, b"row");
+    out.push(("parts-dead-freed", f));
     out
 }
 
