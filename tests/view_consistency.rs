@@ -222,6 +222,40 @@ fn deleting_the_newest_segment_lowers_the_floor() {
     assert_eq!(live(&Archive::open(&path).unwrap(), id), vec![15]);
 }
 
+/// With no live row, the newest row is the newest segment's end, 20. In
+/// the commit that deletes that segment, a row at 15 is still refused, and
+/// the commit changes nothing; in a later commit it is accepted and live.
+#[test]
+fn a_row_below_a_segment_deleted_in_the_same_commit_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dn.dendro");
+    let (mut db, id) = two_segments(&path);
+    let err = db
+        .transaction(|tx| {
+            tx.delete_segment(id, "s", 1)?;
+            tx.insert_wal_rows(id, &[row(15)])
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::OutOfOrder {
+                ts: 15,
+                newest: 20,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    for reader in [&*db, &Archive::open(&path).unwrap()] {
+        assert!(live(reader, id).is_empty());
+        assert_eq!(reader.read_segments(id, "s").unwrap().len(), 2);
+    }
+    db.transaction(|tx| tx.delete_segment(id, "s", 1)).unwrap();
+    db.insert_wal_rows(id, &[row(15)]).unwrap();
+    assert_eq!(live(&Archive::open(&path).unwrap(), id), vec![15]);
+}
+
 fn caller(ts: i64, byte: u8) -> CallerRow {
     CallerRow {
         ts,
@@ -336,11 +370,11 @@ fn two_segments(path: &std::path::Path) -> (ArchiveMut, i64) {
 }
 
 /// One transaction may delete a stream's newest segment and insert rows on
-/// that stream, in either order. Deleting first lowers the floor to 10 and
-/// carries the live row at 30. The rows inserted are still checked against
-/// the newest row the stream held before the commit, 30, so a row at 15 is
-/// refused although the delete put the floor below it, and the commit that
-/// carried it changes nothing.
+/// that stream, in either order; the live row at 30 is carried. The rows
+/// inserted are checked against the newest row the stream held before the
+/// commit, 30, so a row at 15 is refused although the delete lowers the
+/// floor below it (`deleting_the_newest_segment_lowers_the_floor` shows the
+/// lowered floor), and the commit that carried it changes nothing.
 #[test]
 fn a_transaction_deletes_the_newest_segment_then_inserts_rows() {
     let dir = tempfile::tempdir().unwrap();
@@ -379,9 +413,8 @@ fn a_transaction_deletes_the_newest_segment_then_inserts_rows() {
     }
 }
 
-/// Inserting first: row 35 is above the floor of 20 and stays live when
-/// the delete lowers the floor to 10; a row the reset carries keeps its
-/// bytes.
+/// Inserting first: row 35 stays live across the delete, and a row the
+/// reset carries keeps its bytes.
 #[test]
 fn a_transaction_inserts_rows_then_deletes_the_newest_segment() {
     let dir = tempfile::tempdir().unwrap();
