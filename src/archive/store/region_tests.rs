@@ -684,15 +684,21 @@ fn a_refresh_past_its_parts_budget_opens_again_and_reports_it() {
     let path = dir.path().join("r.dendro");
     let mut f = with_rows(1);
     f.segment(SOURCE, STREAM, 1, 1, 10, 10, b"seg");
-    f.index();
-    std::fs::write(&path, f.bytes()).unwrap();
-    let db = scripted(&path);
+    // The body is written, in a cold region the view's vector holds,
+    // before the view opens; only the later `Index` names it.
     let seg = f.w.catalog.sources[&SOURCE].streams[&STREAM].segments[&1].clone();
     let n = 20_000u64;
     let entries: Vec<_> = (100..100 + n).map(|q| (STREAM, q, seg.clone())).collect();
     let space = f.w.space();
     let bytes = Body::Segments(entries).encode(crate::archive::v6::index::Addrs(Some(&space)));
     let body = f.w.write_part_bytes(&bytes);
+    f.index();
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = scripted(&path);
+    assert!(regions(&db)
+        .space
+        .region(crate::archive::v6::region::seq_of(body.offset))
+        .is_some());
     let dead = vec![0xff; n.div_ceil(8) as usize];
     let refs: Vec<PartRef> = (0..300)
         .map(|_| PartRef {
