@@ -394,17 +394,24 @@ pub(crate) fn archive_identity(meta: &[u8], space: Option<&Space>) -> Option<(Fi
 ///   lookup of each entry's stream;
 /// - the `(source_id, stream_id, seq)` keys of the inline `Segments`
 ///   section, for the rule that a segment is stated once;
-/// - every entry of the `Parts` section, as [`parts::encode_section`]
-///   writes it with log addresses: `what`, `source_id`, the body's
-///   address, length and CRC, and the edits (`removed` keys, or
-///   `entries` and the `dead` bitmap).
+/// - each entry of the `Parts` section: its `what`, for the kind of body
+///   it is checked against; its `source_id`, for the lookup of its
+///   source; the body's log address, length and CRC, which [`parts::load`]
+///   reads it by and checks it against, and whose length the budget
+///   charges; and, for a `Segments` part, `entries`, which the body's
+///   count is checked against, and the `dead` bitmap, which says which
+///   entries are checked as stated. A metadata part's `removed` keys are
+///   not in the key: only [`parts::merge`] reads them, and no merge is
+///   skipped by its key.
 ///
-/// Every field is of fixed width or prefixed by its length, so the key
-/// decodes to one state. Each item of the key is no longer than the meta
-/// bytes it is decoded from (a source is at least 28 bytes there, a
-/// stream 12, an inline segment more than 16, a part's `ref` 24), and the
-/// four counts are no longer than the meta's `Archive` section, so a key
-/// is no larger than its meta, and building it is linear in the meta.
+/// Every field is of fixed width or prefixed by its length, and a part's
+/// `what` says which fields follow its `ref`, so the key decodes to one
+/// state. Each item of the key is no longer than the meta bytes it is
+/// decoded from (a source is at least 28 bytes there, a stream 12, an
+/// inline segment more than 16, a part's `ref` 24 and its edits at least
+/// 4), and the four counts are no longer than the meta's `Archive`
+/// section, so a key is no larger than its meta, and building it is
+/// linear in the meta.
 pub(crate) fn parts_check_key(meta: &IndexMeta) -> Vec<u8> {
     let c = &meta.catalog;
     let mut key = Vec::new();
@@ -430,7 +437,17 @@ pub(crate) fn parts_check_key(meta: &IndexMeta) -> Vec<u8> {
             key.put_u64(*seq);
         }
     }
-    key.extend_from_slice(&parts::encode_section(&meta.parts, Addrs(None)));
+    key.put_u32(len32(meta.parts.len()));
+    for p in &meta.parts {
+        key.put_u8(p.what());
+        key.put_u32(p.source_id);
+        Addrs(None).put_ref(&mut key, p.body);
+        if let parts::Edits::Segments { entries, dead } = &p.edits {
+            key.put_u32(*entries);
+            key.put_u32(len32(dead.len()));
+            key.extend_from_slice(dead);
+        }
+    }
     key
 }
 

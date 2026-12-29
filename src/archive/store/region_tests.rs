@@ -7,6 +7,7 @@ use std::fs::File;
 use std::path::Path;
 
 use super::*;
+use crate::archive::v6::region::parts_tests::large_segments_part;
 use crate::archive::v6::region::testing::RegionFixture;
 
 const S: u64 = 4 << 20;
@@ -909,19 +910,30 @@ fn a_refresh_over_equal_index_records_checks_their_parts_once() {
 }
 
 /// A refresh over 1,000 `Index` records, each written after `cycle`, all
-/// naming one `Segments` part of 12,000 entries that the view has read:
-/// the records' parts check the same way, so the refresh checks them once
-/// and stays within the parts budget.
-fn refreshes_over_cycles(mut cycle: impl FnMut(&mut RegionFixture, i64)) {
-    use crate::archive::v6::region::parts_tests::large_segments_part;
+/// naming the parts of `f`, among them a `Segments` part of 12,000
+/// entries, which the view has read: the records' parts check the same
+/// way, so the refresh checks them once, stays within the parts budget,
+/// and does not open the view again.
+fn refreshes_over_cycles(mut f: RegionFixture, mut cycle: impl FnMut(&mut RegionFixture, i64)) {
     const N: usize = 12_000;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("r.dendro");
-    let mut f = large_segments_part(N as u64);
     f.wal_row(SOURCE, STREAM, 100_000, b"row");
     f.index();
     std::fs::write(&path, f.bytes()).unwrap();
     let db = scripted(&path);
+    let r = regions(&db);
+    let m = crate::archive::v6::region::Mapped {
+        inner: f.bytes(),
+        space: &r.space,
+        check_headers: false,
+    };
+    let at = r.space.to_addr(r.base.seq, f.first_index()).unwrap();
+    let meta_len = crate::archive::v6::record::read_framed(&m, at, u64::MAX)
+        .unwrap()
+        .unwrap()
+        .meta
+        .len();
     let first = f.head_seq();
     for c in 1..=1_000 {
         cycle(&mut f, c);
@@ -930,7 +942,8 @@ fn refreshes_over_cycles(mut cycle: impl FnMut(&mut RegionFixture, i64)) {
     f.wal_row(SOURCE, STREAM, 200_000, b"last");
     assert_eq!(f.head_seq(), first, "one head log");
     std::fs::write(&path, f.bytes()).unwrap();
-    db.refresh().unwrap();
+    let reads = reads_of(&db, meta_len, || db.refresh().unwrap());
+    assert_eq!(reads, 0, "the refresh opened again");
     assert_eq!(rows(&db).unwrap().last(), Some(&200_000));
     assert_eq!(db.read_segments(i64::from(SOURCE), "s").unwrap().len(), N);
 }
@@ -940,7 +953,7 @@ fn refreshes_over_cycles(mut cycle: impl FnMut(&mut RegionFixture, i64)) {
 /// record.
 #[test]
 fn a_refresh_over_index_records_each_after_an_appended_row_succeeds() {
-    refreshes_over_cycles(|f, c| {
+    refreshes_over_cycles(large_segments_part(12_000), |f, c| {
         f.wal_row(SOURCE, STREAM, 100_000 + c, b"row");
         f.retire_rows(SOURCE, STREAM, 100_000 + c - 1);
     });
@@ -950,7 +963,49 @@ fn a_refresh_over_index_records_each_after_an_appended_row_succeeds() {
 /// the `Sources` section differs in every record.
 #[test]
 fn a_refresh_over_index_records_each_after_a_metadata_patch_succeeds() {
-    refreshes_over_cycles(|f, c| {
+    refreshes_over_cycles(large_segments_part(12_000), |f, c| {
         f.patch_metadata(SOURCE, &[("k", &c.to_string())], &[]);
     });
+}
+
+/// [`refreshes_over_cycles`] over a metadata part of 1,000 keys, where
+/// each cycle removes one of them: the metadata part's `removed` edits
+/// differ in every record, and the check does not read them.
+#[test]
+fn a_refresh_over_index_records_each_after_a_metadata_part_key_removal_succeeds() {
+    use crate::archive::v6::region::parts_tests::large_segments_and_metadata_parts;
+    refreshes_over_cycles(large_segments_and_metadata_parts(), |f, c| {
+        f.patch_metadata(SOURCE, &[], &[&format!("k{:04}", c - 1)]);
+    });
+}
+
+/// A refresh that finds a valid `Index` and then one whose `Segments`
+/// part states 6 entries over a body of 5 checks both, and is `Corrupt`.
+#[test]
+fn a_refresh_checks_each_index_it_finds_after_a_valid_one() {
+    use crate::archive::v6::region::parts::Edits;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let mut f = with_rows(1);
+    f.segment(SOURCE, STREAM, 1, 1, 10, 10, b"one");
+    f.move_segments_to_part(SOURCE);
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = scripted(&path);
+    f.index();
+    let mut refs = f.w.parts_section();
+    refs[0].edits = Edits::Segments {
+        entries: 6,
+        dead: vec![],
+    };
+    f.w.parts_override = Some(refs);
+    f.index();
+    f.wal_row(SOURCE, STREAM, 200, b"after");
+    std::fs::write(&path, f.bytes()).unwrap();
+    let e = db.refresh().unwrap_err();
+    assert!(matches!(e, Error::Corrupt { .. }), "{e:?}");
+    assert!(
+        e.to_string()
+            .contains("has 6 entries in the Parts section and 1 in its body"),
+        "{e}"
+    );
 }

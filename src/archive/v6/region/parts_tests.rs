@@ -1036,12 +1036,26 @@ fn a_head_log_of_thousands_of_index_records_naming_a_large_segments_part_opens()
     );
 }
 
-/// `cycle` run 1,000 times over [`large_segments_part`] of 12,000
-/// entries, each time followed by an `Index`, in one head log; the file
-/// opens by path and by bytes with every segment.
-fn opens_after_cycles(mut cycle: impl FnMut(&mut RegionFixture, i64)) {
+/// [`large_segments_part`] of 12,000 entries, and a metadata part of
+/// source 1 holding 1,000 keys, `k0000` to `k0999`, besides `k`.
+pub(crate) fn large_segments_and_metadata_parts() -> RegionFixture {
+    let mut f = large_segments_part(12_000);
+    let keys: Vec<String> = (0..1_000).map(|i| format!("k{i:04}")).collect();
+    let set: Vec<(&str, &str)> = keys.iter().map(|k| (k.as_str(), "v")).collect();
+    f.patch_metadata(SRC, &set, &[]);
+    f.move_metadata_to_part(SRC);
+    f
+}
+
+/// `cycle` run 1,000 times over `f`, which holds a `Segments` part of
+/// 12,000 entries, each time followed by an `Index`, in one head log;
+/// the file opens by path and by bytes with every segment. Returns the
+/// file.
+fn opens_after_cycles(
+    mut f: RegionFixture,
+    mut cycle: impl FnMut(&mut RegionFixture, i64),
+) -> RegionFixture {
     const N: u64 = 12_000;
-    let mut f = large_segments_part(N);
     let first = f.head_seq();
     for c in 1..=1_000 {
         cycle(&mut f, c);
@@ -1058,6 +1072,7 @@ fn opens_after_cycles(mut cycle: impl FnMut(&mut RegionFixture, i64)) {
         a.read_segments(i64::from(SRC), "s").unwrap().len(),
         N as usize
     );
+    f
 }
 
 /// Each cycle appends one WAL row and retires the row before it, which
@@ -1069,7 +1084,7 @@ fn opens_after_cycles(mut cycle: impl FnMut(&mut RegionFixture, i64)) {
 /// stays within the parts budget.
 #[test]
 fn a_head_log_of_index_records_each_after_an_appended_row_opens() {
-    opens_after_cycles(|f, c| {
+    opens_after_cycles(large_segments_part(12_000), |f, c| {
         f.wal_row(SRC, 1, 100_000 + c, b"row");
         f.retire_rows(SRC, 1, 100_000 + c - 1);
     });
@@ -1080,15 +1095,31 @@ fn a_head_log_of_index_records_each_after_an_appended_row_opens() {
 /// appended rows, the parts are checked once.
 #[test]
 fn a_head_log_of_index_records_each_after_a_metadata_patch_opens() {
-    opens_after_cycles(|f, c| {
+    opens_after_cycles(large_segments_part(12_000), |f, c| {
         f.patch_metadata(SRC, &[("k", &c.to_string())], &[]);
     });
 }
 
-/// An earlier `Index` is checked again when a section the check reads
-/// differs from those of every `Index` checked already: here its `Parts`
-/// section equals the one before it, and its inline `Segments` section
-/// states segment 2 of stream 1, which the part also states live.
+/// Each cycle removes one key of the metadata part, which changes the
+/// part's `removed` edits in the `Parts` section, and writes an `Index`.
+/// The check does not read `removed`, so the parts are checked once and
+/// the open stays within the parts budget; the merge drops each key
+/// removed.
+#[test]
+fn a_head_log_of_index_records_each_after_a_metadata_part_key_removal_opens() {
+    let f = large_segments_and_metadata_parts();
+    let last = opens_after_cycles(f, |f, c| {
+        f.patch_metadata(SRC, &[], &[&format!("k{:04}", c - 1)]);
+    });
+    let o = open(&last).unwrap();
+    let keys: Vec<&String> = o.catalog.sources[&SRC].metadata.keys().collect();
+    assert_eq!(keys, ["k"]);
+}
+
+/// An earlier `Index` is checked when its `parts_check_key` differs from
+/// that of every `Index` checked already: here its `Parts` section equals
+/// the one before it, and its inline `Segments` section states segment 2
+/// of stream 1, which the part also states live.
 #[test]
 fn an_earlier_index_with_the_same_parts_and_other_segments_is_checked() {
     let mut f = content();
@@ -1187,6 +1218,136 @@ fn an_earlier_index_differing_only_by_a_missing_source_is_checked() {
         e.contains("the Parts section names source 2, which the Sources section does not hold"),
         "{e}"
     );
+}
+
+/// An earlier `Index` that differs from the valid one before it only in
+/// the id of one stream, 2 there and 77 here, with as many streams, is
+/// checked: the `Segments` part's entries of stream 2 have no stream.
+#[test]
+fn an_earlier_index_differing_only_in_a_stream_id_is_checked() {
+    let mut f = content();
+    f.move_segments_to_part(SRC);
+    let e = earlier_index_differing_in_one_respect(f, |c| {
+        let s = c.sources.get_mut(&SRC).unwrap();
+        let mut st = s.streams.remove(&2).unwrap();
+        // The part holds stream 2's segments; stream 77 states none.
+        st.segments.clear();
+        s.streams.insert(77, st);
+    });
+    assert!(
+        e.contains("holds an entry of stream 2, which the Streams section does not define"),
+        "{e}"
+    );
+}
+
+/// An earlier `Index` that differs from the valid one before it only in
+/// the id of one source, 2 there and 77 here, with as many sources, is
+/// checked: source 2's metadata part has no source.
+#[test]
+fn an_earlier_index_differing_only_in_a_source_id_is_checked() {
+    let mut f = content();
+    assert_eq!(f.add_source_with_metadata("two", &[("x", "1")]), 2);
+    f.move_metadata_to_part(2);
+    let e = earlier_index_differing_in_one_respect(f, |c| {
+        let s = c.sources.remove(&2).unwrap();
+        c.next_source_id = 78;
+        c.sources.insert(77, s);
+    });
+    assert!(
+        e.contains("the Parts section names source 2, which the Sources section does not hold"),
+        "{e}"
+    );
+}
+
+/// An earlier `Index` that differs from the one checked before it only
+/// in the seq of one inline segment, with as many inline segments, is
+/// checked: the first states seq 9,999, which no part holds, and the
+/// second seq 2, which the `Segments` part holds live.
+#[test]
+fn an_earlier_index_differing_only_in_an_inline_segment_seq_is_checked() {
+    let mut f = content();
+    f.move_segments_to_part(SRC);
+    let mut seg = f.w.catalog.sources[&SRC].streams[&1].segments[&2].clone();
+    seg.rows += 8;
+    let refs = f.w.parts_section();
+    let kept = f.w.catalog.clone();
+    for seq in [9_999, 2] {
+        f.w.catalog = kept.clone();
+        let st = f.w.catalog.sources.get_mut(&SRC).unwrap();
+        let segs = &mut st.streams.get_mut(&1).unwrap().segments;
+        segs.insert(seq, seg.clone());
+        f.w.parts_override = Some(refs.clone());
+        f.index();
+    }
+    f.w.catalog = kept;
+    f.wal_row(SRC, 1, 200, b"after");
+    f.index();
+    let e = corrupt(&f);
+    assert!(
+        e.contains("segment 2 of stream 1 of source 1 is stated twice"),
+        "{e}"
+    );
+}
+
+/// `f` over [`content`] with its segments in a part, segment 2 dropped
+/// and stated again inline, so the part holds it dead; then a valid
+/// `Index`, an `Index` whose `Parts` section is the valid one's after
+/// `edit`, and a valid `Index` again. Returns the open's `Corrupt`
+/// message.
+fn earlier_index_with_parts_edited(edit: impl FnOnce(&mut Vec<PartRef>)) -> String {
+    let mut f = content();
+    f.move_segments_to_part(SRC);
+    f.drop_segment(SRC, 1, 2);
+    f.segment(SRC, 1, 2, 9, 20, 29, b"s2 again");
+    f.index();
+    open(&f).unwrap();
+    index_with(&mut f, edit);
+    f.wal_row(SRC, 1, 200, b"after");
+    f.index();
+    corrupt(&f)
+}
+
+/// An earlier `Index` whose `Segments` part differs from the valid one's
+/// only in its `dead` bitmap, empty here, is checked: segment 2 is then
+/// live in the part and inline.
+#[test]
+fn an_earlier_index_differing_only_in_the_dead_bits_is_checked() {
+    let e = earlier_index_with_parts_edited(|refs| {
+        refs[0].edits = Edits::Segments {
+            entries: 5,
+            dead: vec![],
+        };
+    });
+    assert!(
+        e.contains("segment 2 of stream 1 of source 1 is stated twice"),
+        "{e}"
+    );
+}
+
+/// An earlier `Index` whose `Segments` part differs from the valid one's
+/// only in the body's CRC is checked: the body does not match it.
+#[test]
+fn an_earlier_index_differing_only_in_a_part_crc_is_checked() {
+    let e = earlier_index_with_parts_edited(|refs| refs[0].body.crc ^= 1);
+    assert!(e.contains("does not match its CRC"), "{e}");
+}
+
+/// An earlier `Index` whose `Segments` part differs from the valid one's
+/// only in the body's address, 8 bytes on, is checked: the bytes there
+/// do not match the CRC.
+#[test]
+fn an_earlier_index_differing_only_in_a_part_address_is_checked() {
+    let e = earlier_index_with_parts_edited(|refs| refs[0].body.offset += 8);
+    assert!(e.contains("does not match its CRC"), "{e}");
+}
+
+/// An earlier `Index` whose `Segments` part differs from the valid one's
+/// only in the body's length, one byte less, is checked: the bytes do
+/// not match the CRC.
+#[test]
+fn an_earlier_index_differing_only_in_a_part_length_is_checked() {
+    let e = earlier_index_with_parts_edited(|refs| refs[0].body.len -= 1);
+    assert!(e.contains("does not match its CRC"), "{e}");
 }
 
 /// `load` charges each body it reads its length, before it reads it, and
