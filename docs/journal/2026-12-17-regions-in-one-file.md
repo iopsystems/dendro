@@ -3816,7 +3816,15 @@ it fails with the parts budget's error. `an_earlier_index_with_the_same_parts_an
 an earlier `Index` with the same `Parts` section as the one before it
 and an inline `Segments` section that states a segment the part states
 live is `Corrupt`; a key without the `Segments` section turns it red.
-`a_body_named_many_times_counts_against_the_budget` still passes.
+`a_refresh_over_equal_index_records_checks_their_parts_once`
+(`store/region_tests.rs`): a refresh over 1,000 equal `Index` records
+naming a part of 12,000 entries does not open again; without the
+refresh's skip it does. `a_body_named_many_times_counts_against_the_budget`
+still passes. `a_head_log_of_many_index_records_naming_one_part_opens`
+now writes a `PatchMetadata` of another key before each of its 120
+`Index` records: with equal records skipped, it no longer turned red
+when an earlier `Index` is merged rather than checked, and now does
+again.
 
 The limit that remains (arithmetic, not measured): each distinct earlier
 `Index` costs 16 bytes per `Segments` entry it names. With 12,000
