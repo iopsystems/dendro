@@ -6,15 +6,21 @@ for each process: the median RssAnon over the late window minus the median
 over the early window, divided by the time between the two windows'
 centres, in MB/h (1 MB = 10^6 bytes; RssAnon is kB of 1024 bytes). The
 early window is A to B seconds from t0 (default 1200:3000); the late window
-is run_s - S to the process's last sample (S default 1800), where run_s is
-read from crit=host. The centres are (A + B) / 2 and run_s - S / 2. A drop
+is the process's last sample time minus S to its last sample (S default
+1800). The centres are (A + B) / 2 and last - S / 2. run_s, read from
+crit=host, is used only for the checks below. A drop
 or a plateau inside either window moves a median only when it covers half
 the window's samples, which a least-squares slope does not allow for.
 
 Checks, each printed:
-- every crit=early_exit and crit=abort line is printed as it is;
-- no crit=host run_s, or a late window that starts before the early window
-  ends: the script exits non-zero and prints no figure;
+- every crit=early_exit and crit=abort line is printed as it is, and an arm
+  type named in one (or every arm type, for a crit=abort with no arm) gets
+  "verdict=none" in place of a verdict;
+- no crit=host run_s, more than one crit=host or crit=t0 line, or a late
+  window (run_s - S) that starts before the early window ends: the script
+  exits non-zero and prints no figure;
+- samples of each process are sorted by wall_ms and a repeated wall_ms is
+  counted once;
 - a process whose last sample is before run_s - 60 is printed "short" with
   no figure;
 - a window with fewer than 28 samples gives "few_samples" and no figure;
@@ -32,14 +38,16 @@ the old one. Two rules, printed as separate fields:
   difference of means, else exceeded.
 verdict=refuted when gap_rule failed; cannot_tell when gap_rule met and
 floor_rule exceeded; not_refuted otherwise. expected_met (each new process
-under 10 MB/h and each old process above 50) is printed separately. When any
-old-build process is under 50 MB/h the line also says control=did_not_grow:
-the positive control did not grow, and a refuted verdict there says nothing
-about the fix.
+under 10 MB/h and each old process above 50) is printed separately.
 
-Outside the filed statistic (added before the run's data were read): for
-each process the median over 5400-7200 s and the two segment rates, early
-to middle and middle to late, in MB/h between window centres.
+Outside the filed statistic and the filed verdict, on a line of its own:
+control_over_50=true when every old-build process is at least 50 MB/h, else
+false. This rule was added after the run was designed and does not qualify
+the verdict. Also outside the filed statistic (added before the run's data
+were read): for each process the median over 5400-7200 s and the two
+segment rates, early to middle and middle to late, in MB/h between window
+centres. A process with no sample in the middle window gets no middle
+figure.
 
 The same filed statistic is printed for the crit=heap fields and the
 crit=smaps Private_Dirty sums when run.log has them (one sample per 600 s,
@@ -62,17 +70,18 @@ def window(pts, a, b):
     return [v for t, v in pts if a <= t <= b]
 
 
-def delta(pts, early, late_a, run_s, min_n, short_s=60):
+def delta(pts, early, late_s, run_s, min_n, short_s=60):
     """(MB/h, early median, late median, n early, n late) or a reason string."""
     if not pts:
         return "no_samples"
     if pts[-1][0] < run_s - short_s:
         return f"short last_s={pts[-1][0]:.0f}"
+    last = pts[-1][0]
     e = window(pts, *early)
-    l = window(pts, late_a, float("inf"))
+    l = window(pts, last - late_s, last)
     if len(e) < min_n or len(l) < min_n:
         return f"few_samples n_early={len(e)} n_late={len(l)}"
-    ce, cl = (early[0] + early[1]) / 2, late_a + (run_s - late_a) / 2
+    ce, cl = (early[0] + early[1]) / 2, last - late_s / 2
     me, ml = statistics.median(e), statistics.median(l)
     return (ml - me) / ((cl - ce) / 3600), me, ml, len(e), len(l)
 
@@ -93,17 +102,23 @@ def main():
         else:
             sys.exit(f"unknown option {k}")
     t0 = run_s = None
+    n_host = n_t0 = 0
+    halted = set()  # arm types with a crit=early_exit; "*" for a crit=abort with no arm
     anon = {}
     extra = {}  # (field, arm) -> [(s, MB)]
     churn = []
     for line in open(args[0], errors="replace"):
         if line.startswith("RESULT crit=host "):
+            n_host += 1
             run_s = int(kv(line)["run_s"])
             print(line.rstrip())
         elif line.startswith("RESULT crit=t0 "):
+            n_t0 += 1
             t0 = int(kv(line)["wall_ms"]) / 1000
         elif line.startswith(("RESULT crit=early_exit ", "RESULT crit=abort ")):
             print(line.rstrip())
+            m = ARM.match(kv(line).get("arm", ""))
+            halted.add(m.group(1) if m else "*")
         elif line.startswith("RESULT crit=proc "):
             d = kv(line)
             if t0 is None or not d.get("anon_kb"):
@@ -122,6 +137,12 @@ def main():
                     extra.setdefault((f, d["arm"]), []).append((int(d["at_s"]), int(d[f]) * 1024 / 1e6))
         elif line.startswith("RESULT crit=churn "):
             churn.append(kv(line))
+    for series in (anon, extra):
+        for k in series:
+            series[k] = sorted(dict(series[k]).items())
+    if n_host > 1 or n_t0 > 1:
+        print(f"RESULT crit=memdelta ok=false reason=crit_host_{n_host}_crit_t0_{n_t0}")
+        sys.exit(2)
     if run_s is None:
         print("RESULT crit=memdelta ok=false reason=no_run_s")
         sys.exit(2)
@@ -129,11 +150,11 @@ def main():
     if late_a < early[1]:
         print(f"RESULT crit=memdelta ok=false reason=late_window_starts_{late_a}_before_early_ends_{early[1]}")
         sys.exit(2)
-    print(f"t0={t0} run_s={run_s} early_s={early[0]}:{early[1]} late_s={late_a}:end min_n={MIN_N}")
+    print(f"t0={t0} run_s={run_s} early_s={early[0]}:{early[1]} late_s=last-{late_s}:last min_n={MIN_N}")
     print("arm              n_early n_late  early_med_MB  late_med_MB  delta_MB/h")
     stat = {}
     for arm in sorted(anon):
-        r = delta(anon[arm], early, late_a, run_s, MIN_N)
+        r = delta(anon[arm], early, late_s, run_s, MIN_N)
         if isinstance(r, str):
             print(f"{arm:16s} {r}")
             continue
@@ -142,18 +163,24 @@ def main():
     print("outside the filed statistic: medians over the early, middle "
           f"({MID[0]}-{MID[1]} s) and late windows, and the segment rates between their centres")
     print("arm              early_MB  mid_MB  late_MB  early_to_mid_MB/h  mid_to_late_MB/h")
-    ce, cm, cl = (early[0] + early[1]) / 2, (MID[0] + MID[1]) / 2, late_a + late_s / 2
+    ce, cm = (early[0] + early[1]) / 2, (MID[0] + MID[1]) / 2
     for arm in sorted(stat):
         pts = anon[arm]
+        last = pts[-1][0]
+        cl = last - late_s / 2
         me = statistics.median(window(pts, *early))
-        mm = statistics.median(window(pts, *MID))
-        ml = statistics.median(window(pts, late_a, float("inf")))
+        ml = statistics.median(window(pts, last - late_s, last))
+        mid = window(pts, *MID)
+        if not mid:
+            print(f"{arm:16s} {me:8.1f}       - {ml:8.1f}                  -                 -  (no middle sample)")
+            continue
+        mm = statistics.median(mid)
         print(f"{arm:16s} {me:8.1f} {mm:7.1f} {ml:8.1f} {(mm - me) / ((cm - ce) / 3600):18.1f}"
               f" {(ml - mm) / ((cl - cm) / 3600):17.1f}")
     if extra:
         print("field        arm              n_early n_late  early_med_MB  late_med_MB  delta_MB/h")
         for f, arm in sorted(extra):
-            r = delta(extra[(f, arm)], early, late_a, run_s, 1, short_s=660)
+            r = delta(extra[(f, arm)], early, late_s, run_s, 1, short_s=660)
             if isinstance(r, str):
                 print(f"{f:12s} {arm:16s} {r}")
                 continue
@@ -172,6 +199,9 @@ def main():
             f"{b}: " + " ".join(f"{r}={v:.1f}" for r, v in sorted(builds[b])) for b in names))
         if len(names) != 2:
             print(f"  verdict=none reason=builds_{len(names)}")
+            continue
+        if typ in halted or "*" in halted:
+            print("  verdict=none reason=early_exit_or_abort")
             continue
         few = [b for b in names if len(builds[b]) < 2]
         if few:
@@ -192,13 +222,14 @@ def main():
             verdict = "cannot_tell"
         else:
             verdict = "not_refuted"
-        control = "grew" if all(v >= 50 for _, v in builds[old]) else "did_not_grow"
+        over50 = all(v >= 50 for _, v in builds[old])
         exp = all(v < 10 for _, v in builds[new]) and all(v > 50 for _, v in builds[old])
         print("  " + " ".join(f"floor_{b}_MB/h={floors[b]:.1f}" for b in names)
               + f" floor_MB/h={floor:.1f} (one pair per build, one run)")
         print(f"  mean_{old}={mo:.1f} mean_{new}={mn:.1f} between_builds_MB/h={diff:.1f}"
               f" min_{old}_minus_max_{new}={gap:.1f} gap_rule={gap_rule} floor_rule={floor_rule}"
-              f" control={control} verdict={verdict} expected_met={str(exp).lower()}")
+              f" verdict={verdict} expected_met={str(exp).lower()}")
+        print(f"  not filed, added after the run was designed: control_over_50={str(over50).lower()}")
     if churn:
         print("churn at_s  jobs_max  d_jobs  forks_d  (differences from the previous line)")
         prev = None

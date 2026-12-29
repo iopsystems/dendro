@@ -18,15 +18,18 @@
 # after run.sh, `gate2query series` counts each one's label sets and the
 # distinct values of each label key in the v5a and v6cc dumps (series.txt),
 # the series identity churn the hindsight writers saw (every dump's when
-# ARMS is set). BINS2 is always fetched (by default the same file as BINS);
-# when BINS2_TAG is not empty, BINS2 is a second build's binaries: its
-# rezolus-<arm> are installed beside the first build's as
+# ARMS is set). BINS2 is always fetched. Its default is h-bins.tgz whatever
+# BINS is, so a run that sets BINS and has no second build must set BINS2 to
+# the same file. When BINS2_TAG is not empty, BINS2 is a second build's
+# binaries: its rezolus-<arm> are installed beside the first build's as
 # rezolus-<arm>-{BINS2_TAG}, and its COMMITS and metriken-storage-<arm>.txt
 # are printed with the first build's, so the run's log names the version
 # each binary locked. The agent, gate2bench and gate2query come from BINS.
 # ARMS, when not empty, is run.sh's H_ARMS ("<name>=<binary> ..."). HEAP=1
 # samples glibc's malloc_stats() in each hindsight process through gdb every
-# 600 s (run.sh's H_HEAP).
+# 600 s (run.sh's H_HEAP). Do not set HEAP=1: in
+# 01a2be89-f28c-7122-8b85-0f0f139174d6 every hindsight process exited with
+# SIGBUS at the first sample.
 name = "dendro-hindsight-v5-v6-set{SET}-port{AGENT_PORT}"
 
 [params]
@@ -41,6 +44,7 @@ PROBE_IV = "300"
 AGENT_HEALTHY = "32"
 MIN_AVAIL_KB = "500000"
 SERIES = ""
+# Not derived from BINS: set it to the same file when BINS is set and there is no second build.
 BINS2 = "h-bins.tgz"
 BINS2_TAG = ""
 ARMS = ""
