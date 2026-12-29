@@ -1204,8 +1204,13 @@ impl<'a> Transaction<'a> {
     /// When the commit ends with the stream's newest segment gone and no
     /// segment in its place ending at the same row (a compaction puts one
     /// back), the stream's floor is lowered to the newest remaining
-    /// segment's `last_ts` and its live rows carried (FORMAT-v6.md §5.1), so
-    /// a later row above that `last_ts` is accepted and read as live.
+    /// segment's `last_ts` and its live rows carried (FORMAT-v6.md §5.1). A
+    /// row a later commit inserts is live when it is above that `last_ts`
+    /// and above the stream's newest live row. In this commit,
+    /// [`insert_wal_rows`](Self::insert_wal_rows) still refuses a row at or
+    /// below the newest row the stream held before the commit, the deleted
+    /// segment's included: delete and insert in two commits, or insert a
+    /// replacement segment.
     pub fn delete_segment(&self, source_id: i64, stream: &str, seq: u64) -> Result<()> {
         let id = self.source(source_id)?;
         let Some(stream_id) = self.existing_stream(id, stream) else {
@@ -1389,16 +1394,29 @@ impl<'a> Transaction<'a> {
     ///
     /// A row at or below its stream's newest row, sealed or live, as the
     /// archive held it before this commit, is refused with
-    /// [`Error::OutOfOrder`], and none of `rows` is staged: the rule a
-    /// writer applies at the call (FORMAT-v6.md §5.1). A reader that tails a
-    /// stream by timestamp, such as a replication publisher, has passed such
-    /// a row, and would never ship it. The bound is the archive before the
-    /// commit, so a stream's rows may arrive in any order within one commit,
-    /// across calls and sources. A stream's bound is not consulted (a
-    /// replicated copy's writer sets its own); a row above the newest row
-    /// but at or below the stream's floor, or below a segment staged earlier
-    /// in this commit, is written and is not live (§5.1). A second live row
-    /// at one `(stream, ts)` is refused (§5.2).
+    /// [`Error::OutOfOrder`], and none of `rows` is staged. A reader that
+    /// tails a stream by timestamp, such as a replication publisher, has
+    /// passed such a row and would never ship it. The comparison is with the
+    /// archive before the commit, so a stream's rows may arrive in any order
+    /// within one commit, across calls. In the same commit as a
+    /// [`delete_segment`](Self::delete_segment), the newest row compared
+    /// with is still the deleted segment's, when it was the newest.
+    ///
+    /// This is part of the rule a writer applies (FORMAT-v6.md §5.1): the
+    /// stream's recorded bound (FORMAT.md §3.7) is not checked. A replicated
+    /// copy's `Sync` (WIRE.md §4.7) records the newest row it deletes as the
+    /// bound and then inserts the rows the publisher sends again, at or below
+    /// it. The consequence: after `delete_segment` removes a stream's newest
+    /// segment, a later commit can insert a live row above the remaining
+    /// segments and the newest live row but at or below the deleted
+    /// segment's `last_ts`, which a replication publisher has already passed
+    /// and will not ship as a live row.
+    ///
+    /// A row above the newest row but at or below the stream's floor (after
+    /// [`ArchiveMut::discard_live_rows`], [`ArchiveMut::prune_wal`] or
+    /// [`ArchiveMut::evict_before`], for example), or at or below a segment
+    /// staged earlier in this commit, is written and is not live (§5.1). A
+    /// second live row at one `(stream, ts)` is refused (§5.2).
     pub fn insert_wal_rows(&self, source_id: i64, rows: &[WalRow]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
@@ -1427,7 +1445,7 @@ impl<'a> Transaction<'a> {
     /// Refuse the first of `rows` at or below its stream's newest row,
     /// live or sealed, in the catalog the archive held before this commit.
     /// Stream ids are never reused, so a stream this commit defines has no
-    /// entry there and no bound.
+    /// entry there and no newest row.
     fn check_after_newest(&self, source_id: i64, id: u32, rows: &[WalRow]) -> Result<()> {
         let state = self.db.state.borrow();
         let before = match &*state {
@@ -1442,17 +1460,14 @@ impl<'a> Transaction<'a> {
             let Some(stream_id) = self.existing_stream(id, &r.stream) else {
                 continue;
             };
-            let bound = *newest.entry(stream_id).or_insert_with(|| {
+            let last = *newest.entry(stream_id).or_insert_with(|| {
                 let st = source.streams.get(&stream_id)?;
-                st.live
-                    .keys()
-                    .next_back()
-                    .copied()
-                    .into_iter()
-                    .chain(st.segments.values().map(|g| g.last_ts))
-                    .max()
+                // Applying a segment refuses one that overlaps its
+                // neighbours by `seq`, so the last by `seq` ends last.
+                let sealed = st.segments.values().next_back().map(|g| g.last_ts);
+                st.live.keys().next_back().copied().max(sealed)
             });
-            if let Some(n) = bound.filter(|n| r.ts <= *n) {
+            if let Some(n) = last.filter(|n| r.ts <= *n) {
                 return Err(Error::OutOfOrder {
                     source_id,
                     stream: r.stream.clone(),
