@@ -183,7 +183,7 @@ pub(crate) fn decode(f: &Framed) -> std::result::Result<(Decoded, bool), DecodeE
                     Err(DecodeError::Unsupported(format!("index section {code:#x}")))
                 }
                 Err(IndexError::UnknownPart(what)) => Err(DecodeError::Unsupported(format!(
-                    "an index part of what {what}"
+                    "an Index part of kind (`what`) {what}"
                 ))),
             }
         }

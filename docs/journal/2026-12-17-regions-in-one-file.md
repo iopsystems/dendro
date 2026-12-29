@@ -3543,21 +3543,23 @@ step 4's.
   goes inline.
 - Open (§R5 step 4) reads the parts of every `Index` in the base's log,
   the ones a later `Index` replaces included, each once: a body is read,
-  checked by its CRC, decoded and merged. The length of every part
-  named counts against the attempt's search budget, a body taken from
-  the cache included, since each merge copies the body: input that names
-  one body from many sources, or from many `Index` records, is bounded as
-  hostile record nests are (`a_body_named_many_times_counts_against_the_budget`).
+  checked by its CRC and decoded; the newest `Index`'s parts are merged,
+  and an earlier `Index`'s are checked without a merge. What this costs
+  is charged to a parts budget of its own (below, "Second round").
   The first version charged only reads, and a review found that forty
-  names of one cached 1.9 MiB body opened, with forty copies.
+  names of one cached 1.9 MiB body opened, with forty copies. The second
+  version charged every name its body's length, and a review found that
+  a valid file with 40 `Index` records naming one 1.9 MiB part failed.
 - Refresh (§R8.2 step 2) reads only parts its view has not read, each
   followed by a read of its region's header (§R8.3), and keeps the bodies
   for the next refresh. A part that is gone, does not check or does not
   merge opens the view again, and the open decides what to report. The
-  parts' lengths count against an open's budget for the file's length,
-  and past it the view opens again (not tested).
+  bodies read and the checks count against an open's budget for the
+  file's length, and past it the view opens again. The open a refresh
+  makes starts from the view's bodies (below, "Second round").
 - `verify` runs the open (`open_capped`), so it makes the open's part
-  checks at both depths.
+  checks at both depths. At `Depth::Full` it also checks that each part
+  is the one blob of a `Blobs` record in a cold region.
 - `ArchiveMut::open_with_layout(.., Layout::Regions { .. })` refuses a
   file whose open read any part, with `UnsupportedFeature`: the writer
   keeps no part's region live (§R7.1), so it would free a cold region
@@ -3632,7 +3634,8 @@ inline twin's length, so later records lie at the same log addresses.
   the view's vector does not hold fails to decode, and the refresh opens
   again, as it did before for any `Index` naming such a region. Correct,
   at the cost of an open each time the writer opens a cold region for
-  parts.
+  parts; the open takes the parts the view has read from its cache
+  (`a_refresh_over_a_part_in_a_cold_region_opened_after_the_view_opens_again`).
 - The writer's share (above), and the writer's live counting of part
   regions (§R7.1).
 - The model: `spec/tla/README.md` lists `Index` parts under "What is
@@ -3640,3 +3643,92 @@ inline twin's length, so later records lie at the same log addresses.
   rows about parts as not covered, while step 2 of the plan lists part
   liveness and "an open never brings back a dropped or replaced entry of
   a part" for the model. No TLA+ check covers this reader.
+
+### Second round
+
+A review of the first round found that a valid file failed to open, that
+the open a refresh makes read every part again, that `verify` accepted a
+part that is not a `Blobs` record, and that a dead entry of an undefined
+stream was accepted. The lead decided the five open questions about the
+spec; the sentences are in FORMAT-v6-regions §R2.1, §R3.1 and §R9.
+
+**The parts budget.** §R6.5 writes an `Index` at every clean close and
+§R6.4 step 3 goes on in the same region, so one head log can hold many
+`Index` records naming the same parts. Charging every name its body's
+length made a 4 MiB-region file of 8,392,704 bytes with one 1.9 MiB
+metadata part open with 34 `Index` records and fail with 40 (the
+reviewer's probe). The open now charges, against a budget of its own
+(8 times the file's length plus 1 MiB, the search budget's formula) with
+its own error text:
+
+- each body read, its length, once per open (the cache keeps it);
+- the `Index` the catalog is built from, each part's body length per
+  name, since the merge copies the body (one body named by forty sources
+  is still refused: `a_body_named_many_times_counts_against_the_budget`);
+- each earlier `Index`, which is checked and not merged
+  (`parts::check`): 16 bytes per entry of each `Segments` part it names,
+  and nothing for a metadata part.
+
+The work left per earlier `Index`: the decode of its meta (charged by
+the log's own search budget), and per part named a cache lookup and a
+located read of no bytes; per metadata part, a source lookup; per
+`Segments` part, a walk of its entries with a stream lookup and, for a
+live entry, a lookup inline and an insert into a set of
+`(source_id, stream_id, seq)`, which the 16 bytes an entry bound. The
+`Parts` section's names are in the meta, so a hostile `Index` that names
+a body many times pays 37 bytes of meta per name against at most 16 bytes
+per entry of the body; the budget bounds the total.
+
+`a_head_log_of_many_index_records_naming_one_part_opens` writes 120
+`Index` records after the metadata part in that file, and it opens.
+
+Bound at the journal's 14-day sizing (arithmetic, not measured): about
+30 parts of 1 MiB, so P = 30 MiB of bodies and about 414,000 entries at
+76 bytes (72 for the entry, 4 for its `stream_id`); a file of about
+1,629 regions of 8 MiB, F = 12.7 GiB, and a parts budget of about
+102 GiB. The open spends P on reads and P on the newest merge, and
+6.3 MiB on each earlier `Index` naming every part. The budget admits
+about 16,500 `Index` records in a head log. A head region of 8 MiB holds
+fewer: the dead bitmaps alone are up to 52 KB an `Index`, so at most
+about 160. With metadata parts only, an earlier `Index` costs the parts
+budget nothing, and the log's search budget is the bound.
+
+**The open a refresh makes.** Every region change made the refresh open
+the view again with an empty part cache, about 30 MiB re-read per reader
+per region change at 14 days. The cache now keeps, with each body, its
+`len`, `crc`, `what` and the nonce of the region header it was read
+under; `reopen_region_view` passes the view's cache to the open
+(`log::open_seeded`, `open_capped`'s `seed`). An attempt takes a body only
+while its vector holds the body's region with that `seq` and nonce, and
+the vector is read again after the attempt (§R5 step 6), so the region
+held that use throughout. After the open the cache holds only the bodies
+its log's `Index` records named. A refresh that takes a body from the
+cache first reads the body's region header through `Mapped` (a located
+read of no bytes; `check_headers`). Tests (counting reads by each body's
+length): `the_open_a_refresh_makes_takes_the_parts_the_view_has_read`
+(a region change whose `Index` names the view's two parts: each body
+read 0 more times) and
+`the_open_a_refresh_makes_reads_again_a_part_whose_region_was_reused`
+(the cold region's header written again with its `seq` and a new nonce,
+the same bytes at the same addresses: each body read once).
+`a_refresh_over_a_part_whose_region_was_freed_opens_again` now reads 0
+bytes of the new part: the refresh checks the header of the cached part's
+region first, finds it freed, and opens again.
+
+**`verify` and a part that is not a `Blobs` record.** The open accepts as
+a part any range whose CRC matches, as §R5 step 4 says. `verify` at
+`Depth::Full` now collects the one blob of each `Blobs` record with
+`count` 1 that its walk of the cold regions reaches, and reports a part
+the open read that is not one of them.
+`verify_finds_a_part_that_is_not_a_blobs_record` names a WAL row's
+payload in the head region as a metadata part: it merges at open, `Quick`
+reports nothing, and `Full` reports the part.
+
+**Other fixes.** `parts::check` looks up an entry's stream before its
+`dead` bit (`a_dead_entry_of_an_undefined_stream_is_corrupt`). New tests:
+`the_same_entry_twice_in_one_part_is_corrupt` (bits clear and set),
+`set_identity_un_names_a_metadata_part`,
+`a_refresh_past_its_parts_budget_opens_again_and_reports_it`,
+`a_parts_section_in_a_linear_file_is_refused` (`MustUnderstand(139)`),
+`a_refresh_over_a_part_in_a_cold_region_opened_after_the_view_opens_again`
+and `an_open_reads_a_part_two_index_records_name_once`.

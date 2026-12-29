@@ -492,7 +492,7 @@ fn an_unknown_what_is_an_unsupported_feature() {
     f.bytes_mut()[at as usize..at as usize + rec.len()].copy_from_slice(&rec);
     let e = Archive::open_bytes(f.bytes().to_vec()).unwrap_err();
     assert!(
-        matches!(&e, Error::UnsupportedFeature { feature, .. } if feature.contains("what 2")),
+        matches!(&e, Error::UnsupportedFeature { feature, .. } if feature.contains("an Index part of kind (`what`) 2")),
         "{e:?}"
     );
 }

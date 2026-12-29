@@ -54,9 +54,18 @@ prerelease, but does not publish to crates.io.
   returns `Error::Evicted`, never another item's bytes. An `Index` may
   name parts (the `Parts` section): source metadata and segment entries
   kept in cold regions, which open, `refresh` and `verify` read and merge
-  into the catalog; a refresh reads only parts its handle has not read.
-  A damaged part, or a part whose region was freed or reused while the
-  newest `Index` names it, makes the open `Error::Corrupt`. A region
+  into the catalog. A refresh, and the open a refresh makes after the
+  writer changes region, read only parts the handle has not read whose
+  region still holds the `seq` and nonce it was read under. A damaged
+  part, or a part whose region was freed or reused while an `Index` in
+  the newest head region's log names it, makes the open `Error::Corrupt`.
+  So does an open whose parts cost more than eight times the file's
+  length plus 1 MiB to read, check and merge, with an error that says
+  so. `verify` at `Depth::Full` also reports a part that is not the one
+  blob of a `Blobs` record in a cold region. A `Parts` section that does
+  not decode, one of no bytes included, is `Error::Corrupt`, and one that
+  names no part is accepted; earlier builds of this reader refused any
+  `Parts` section with `Error::UnsupportedFeature`. A region
   header of a later layout (a `role` above 2) and a part of a kind this
   release does not know are refused with `Error::UnsupportedFeature`.
   By default every writer still writes
