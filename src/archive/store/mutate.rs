@@ -486,13 +486,18 @@ impl ArchiveMut {
         self.transaction(|tx| tx.replace_segment_index(source_id, stream, seq, index))
     }
 
-    /// Insert one tick's rows, one commit.
+    /// Insert one tick's rows, one commit. A row at or below its stream's
+    /// newest row, sealed or live, is refused with [`Error::OutOfOrder`]
+    /// and nothing is written; see [`Transaction::insert_wal_rows`].
     pub fn insert_wal_rows(&mut self, source_id: i64, rows: &[WalRow]) -> Result<()> {
         self.transaction(|tx| tx.insert_wal_rows(source_id, rows))
     }
 
     /// One tick's rows for several sources, in one commit: atomic across
-    /// sources (FORMAT-v6.md §6, the tick).
+    /// sources (FORMAT-v6.md §6, the tick). The rows are checked against
+    /// each stream's newest row before the commit, as in
+    /// [`Transaction::insert_wal_rows`], so two entries for one source may
+    /// hold a stream's rows in any order.
     pub fn insert_wal_rows_batch(&mut self, ticks: &[(i64, Vec<WalRow>)]) -> Result<()> {
         self.transaction(|tx| {
             for (source_id, rows) in ticks {
