@@ -1380,14 +1380,26 @@ impl<'a> Transaction<'a> {
         self.push_reset(id, stream_id, floor)
     }
 
-    /// Insert one tick's rows for one source. A row at or below its
-    /// stream's floor is written and is not live (FORMAT-v6.md §5.1); a
-    /// second live row at one `(stream, ts)` is refused (§5.2).
+    /// Insert one tick's rows for one source.
+    ///
+    /// A row at or below its stream's newest row, sealed or live, as the
+    /// archive held it before this commit, is refused with
+    /// [`Error::OutOfOrder`], and none of `rows` is staged: the rule a
+    /// writer applies at the call (FORMAT-v6.md §5.1). A reader that tails a
+    /// stream by timestamp, such as a replication publisher, has passed such
+    /// a row, and would never ship it. The bound is the archive before the
+    /// commit, so a stream's rows may arrive in any order within one commit,
+    /// across calls and sources. A stream's bound is not consulted (a
+    /// replicated copy's writer sets its own); a row above the newest row
+    /// but at or below the stream's floor, or below a segment staged earlier
+    /// in this commit, is written and is not live (§5.1). A second live row
+    /// at one `(stream, ts)` is refused (§5.2).
     pub fn insert_wal_rows(&self, source_id: i64, rows: &[WalRow]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
         let id = self.source(source_id)?;
+        self.check_after_newest(source_id, id, rows)?;
         let mut ops = Vec::with_capacity(rows.len());
         for r in rows {
             ops.push(WalRowOp {
@@ -1405,6 +1417,46 @@ impl<'a> Transaction<'a> {
             Error::Message(m) => Error::Message(format!("failed to insert WAL rows: {m}")),
             other => other,
         })
+    }
+
+    /// Refuse the first of `rows` at or below its stream's newest row,
+    /// live or sealed, in the catalog the archive held before this commit.
+    /// Stream ids are never reused, so a stream this commit defines has no
+    /// entry there and no bound.
+    fn check_after_newest(&self, source_id: i64, id: u32, rows: &[WalRow]) -> Result<()> {
+        let state = self.db.state.borrow();
+        let before = match &*state {
+            State::Writer(w) => w.catalog(),
+            State::Reader { view, .. } => &view.catalog,
+        };
+        let Some(source) = before.sources.get(&id) else {
+            return Ok(());
+        };
+        let mut newest: BTreeMap<u32, Option<i64>> = BTreeMap::new();
+        for r in rows {
+            let Some(stream_id) = self.existing_stream(id, &r.stream) else {
+                continue;
+            };
+            let bound = *newest.entry(stream_id).or_insert_with(|| {
+                let st = source.streams.get(&stream_id)?;
+                st.live
+                    .keys()
+                    .next_back()
+                    .copied()
+                    .into_iter()
+                    .chain(st.segments.values().map(|g| g.last_ts))
+                    .max()
+            });
+            if let Some(n) = bound.filter(|n| r.ts <= *n) {
+                return Err(Error::OutOfOrder {
+                    source_id,
+                    stream: r.stream.clone(),
+                    ts: r.ts,
+                    newest: n,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Record that caller-row name `name` of `source_id` has held a row at
