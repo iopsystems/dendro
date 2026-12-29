@@ -85,10 +85,13 @@ pub enum Error {
     /// [`ArchiveMut::insert_wal_rows`](crate::archive::ArchiveMut::insert_wal_rows)
     /// or [`Transaction::insert_wal_rows`](crate::archive::Transaction::insert_wal_rows)
     /// at or below its stream's newest row, sealed or live, as the archive
-    /// held it before the commit (FORMAT-v6.md §5.1). Nothing in the commit
-    /// was written. A reader that tails a stream by timestamp, such as a
-    /// replication publisher, has already passed such a row and would never
-    /// see it.
+    /// held it before the commit (FORMAT-v6.md §5.1). None of the rows of
+    /// that call was written. `ArchiveMut::insert_wal_rows` and
+    /// `insert_wal_rows_batch` then write nothing; a transaction is
+    /// abandoned if its closure returns the error, and commits the rest of
+    /// its work if the closure goes on and returns `Ok`. A reader that tails
+    /// a stream by timestamp, such as a replication publisher, has already
+    /// passed such a row and would never see it.
     OutOfOrder {
         /// The source the row was for.
         source_id: i64,
@@ -382,7 +385,7 @@ impl fmt::Display for Error {
                 f,
                 "source {source_id}, stream {stream:?}: a row at {ts} is at or below the \
                  stream's newest row ({newest}); rows of a stream are inserted in timestamp \
-                 order across commits, and nothing in this commit was written"
+                 order across commits"
             ),
             Error::DuplicateSource { uuid } => write!(
                 f,
