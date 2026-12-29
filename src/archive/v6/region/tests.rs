@@ -202,6 +202,31 @@ fn fuzz_seeds() -> Vec<(&'static str, RegionFixture)> {
     f.begin_change(true);
     f.begin_change(true);
     out.push(("tombstone-and-held", f));
+    // `Index` parts (§R3.1): a metadata part and a `Segments` part in a
+    // cold region, named by an `Index`; then a dropped and a replaced
+    // segment, a patched key, and an `Index` stating them with `dead`
+    // bits and `removed`.
+    let mut f = RegionFixture::create(S);
+    let s = f.add_source_with_metadata("src", &[("a", "1"), ("b", "2")]);
+    let st = f.define_stream(s, "s");
+    for seq in 1..=3u64 {
+        f.segment(s, st, seq, 1, seq as i64, seq as i64, b"seg");
+    }
+    f.wal_row(s, st, 10, b"row");
+    f.move_segments_to_part(s);
+    f.move_metadata_to_part(s);
+    f.index();
+    out.push(("parts", f.clone()));
+    f.drop_segment(s, st, 1);
+    f.drop_segment(s, st, 2);
+    f.segment(s, st, 2, 2, 2, 2, b"seg again");
+    f.patch_metadata(s, &[("c", "3")], &["a"]);
+    f.index();
+    f.wal_row(s, st, 11, b"row");
+    out.push(("parts-dead", f.clone()));
+    f.change_region();
+    f.wal_row(s, st, 12, b"row");
+    out.push(("parts-region-change", f));
     out
 }
 
