@@ -145,7 +145,9 @@ fn write_at(path: &Path, bytes: Vec<u8>, when: When) -> Hook {
 /// Arm `io` so that during each of `open_view`'s attempts the cut open
 /// reads the record at `at` damaged, and the file holds `images[k + 1]`,
 /// undamaged, from the length read after the cut open of attempt `k`.
-fn damage_each_cut_open(io: &Io, path: &Path, images: &[Vec<u8>], at: u64) {
+/// For attempt `late`, the file holds `images[late + 1]` only after that
+/// length read has measured, so the read sees `images[late]`'s length.
+fn damage_each_cut_open(io: &Io, path: &Path, images: &[Vec<u8>], at: u64, late: Option<usize>) {
     let script = script(io);
     let mut queue = std::collections::VecDeque::new();
     for k in 0..images.len() - 1 {
@@ -166,7 +168,7 @@ fn damage_each_cut_open(io: &Io, path: &Path, images: &[Vec<u8>], at: u64) {
             images[k + 1].clone(),
             When::Len {
                 at: cut_bad,
-                before: true,
+                before: late != Some(k),
             },
         ));
     }
@@ -192,7 +194,34 @@ fn a_cut_open_that_fails_while_the_length_moves_ends_in_evicted() {
     let images: Vec<_> = (0..=CUT_REOPENS + 1).map(|k| grown(&u, k)).collect();
     std::fs::write(&path, &u).unwrap();
     let io = scripted(&path);
-    damage_each_cut_open(&io, &path, &images, at);
+    damage_each_cut_open(&io, &path, &images, at, None);
+    let r = open_view(&io, "t", true);
+    assert_eq!(
+        hooks_left(&io),
+        0,
+        "each attempt's cut open read the damage"
+    );
+    assert!(
+        matches!(r, Err(Error::Evicted { .. })),
+        "{:?}",
+        r.map(|_| ())
+    );
+}
+
+/// FORMAT-v6.md §12.1: the length moves between the length read after the
+/// cut open of the attempt before the last and the last attempt's first
+/// open, and not during the last attempt. The result is `Evicted`.
+#[test]
+fn a_length_that_moved_between_the_last_two_attempts_ends_in_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (u, at) = image(dir.path());
+    let path = dir.path().join("r.dendro");
+    let mut images = vec![u.clone(); CUT_REOPENS];
+    images.push(grown(&u, 1));
+    images.push(grown(&u, 1));
+    std::fs::write(&path, &u).unwrap();
+    let io = scripted(&path);
+    damage_each_cut_open(&io, &path, &images, at, Some(CUT_REOPENS - 1));
     let r = open_view(&io, "t", true);
     assert_eq!(
         hooks_left(&io),
@@ -217,7 +246,7 @@ fn a_cut_open_that_fails_at_an_unchanged_length_ends_in_corrupt() {
     let images = vec![u.clone(); CUT_REOPENS + 2];
     std::fs::write(&path, &u).unwrap();
     let io = scripted(&path);
-    damage_each_cut_open(&io, &path, &images, at);
+    damage_each_cut_open(&io, &path, &images, at, None);
     let r = open_view(&io, "t", true);
     assert_eq!(
         hooks_left(&io),
@@ -232,9 +261,8 @@ fn a_cut_open_that_fails_at_an_unchanged_length_ends_in_corrupt() {
 }
 
 /// FORMAT-v6.md §12.3: a record damaged between the first open and the
-/// cut open, with the length unchanged, stays damaged. Both views name
-/// it, so the reopen's first open reads it and `open_view` reports
-/// `Corrupt`.
+/// cut open, with the length unchanged, stays damaged, and `open_view`
+/// reports `Corrupt`.
 #[test]
 fn a_record_damaged_during_the_cut_open_is_corrupt() {
     let dir = tempfile::tempdir().unwrap();

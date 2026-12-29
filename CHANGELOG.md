@@ -132,9 +132,8 @@ prerelease, but does not publish to crates.io.
   record as punched under it. It now opens again after any `Corrupt`
   from that cut open, up to three times. When the last attempt fails the
   same way, it returns `Error::Evicted` (retryable) if the file's length
-  moved, and `Corrupt` if it did not. So a damaged record in a file that a
-  writer keeps growing reads as `Evicted` until the writer stops. Affects
-  0.9.0-alpha.1 through 0.9.0-alpha.3.
+  moved, and `Corrupt` if it did not. Affects 0.9.0-alpha.1 through
+  0.9.0-alpha.3.
 
 ## [0.9.0-alpha.3] - 2026-12-16
 

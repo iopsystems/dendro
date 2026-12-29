@@ -400,8 +400,9 @@ fn is_successor(held: &HeaderMeta, h: &HeaderMeta) -> bool {
 /// during that attempt or differs from the length after the previous one,
 /// and the cut open's `Corrupt` otherwise. A damaged record in a file whose
 /// length does not move fails each attempt the same way and ends in
-/// `Corrupt`; in a file a writer keeps growing it gives `Evicted` until the
-/// length is stable (§12.1).
+/// `Corrupt`. A record that stays damaged, and that both views name, fails
+/// the next attempt's first open, which reports `Corrupt` whatever the
+/// length does (§12.1).
 fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
     let mut prev_len = None;
     let mut attempt = 0;
@@ -4047,7 +4048,7 @@ mod tests {
         assert_eq!(run(libc::EIO), [false; 3]);
     }
 
-    /// FORMAT-v6.md §8.1: a writer open whose directory sync fails with
+    /// A writer open whose directory sync (FORMAT-v6.md §8.1) fails with
     /// `EACCES` or `EROFS` returns that I/O error. Only the open of the
     /// file itself is read as read-only media.
     #[cfg(unix)]

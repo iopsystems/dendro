@@ -320,8 +320,8 @@ before 2e3d625 do not reproduce at 5632347 and are not cited.
    129 and 225 in all three modes; the largest class in every
    configuration of the long run.
    Fixed 2026-12-28 (see "The five linear seeds that failed at c47bd32"):
-   when the cut open reports `Corrupt` and the file's length moved since
-   the first open, `open_view` opens again. In the three seeds traced
+   when the cut open reports `Corrupt`, `open_view` opens again, up to
+   three times. In the three seeds traced
    there, the first open returned the whole log, whose last commit was
    not yet followed by its marker, not an older log.
 5. **A create whose directory sync failed is never made durable.**
@@ -505,8 +505,8 @@ That returned `Corrupt` for an undamaged file at the limit, when the
 writer punched during every cut open, and when a second writer's growth
 returned the length to the value the first open read (the same offset
 drawn, 1 in 511, §10.1). The review of that commit counted a length
-returning after a punch in 141 of 1000 seeds, none of them at a cut
-open; I did not repeat that count. A record damaged in a file whose
+returning after a punch in 141 of 1000 seeds; no synced read in that
+sweep returned `Corrupt` from one. I did not repeat that count. A record damaged in a file whose
 length does not move ends in `Corrupt`. When both views name it, as in
 `a_record_damaged_during_the_cut_open_is_corrupt`, the reopen's first
 open reads it and fails (seen with a print in `open_view`, not
@@ -514,13 +514,20 @@ committed). In a file that does not change, the cut view names no record
 that the first open does not also check: both read the same newest index,
 and the cut removes only the last commit. The one record the cut open
 checks further is its last one, whose blobs it reads (§2.4), and a blob
-that fails there ends the log rather than giving `Corrupt`. A damaged
-record in a file whose length keeps moving while the open runs
-is reported as `Evicted` until the length is stable; FORMAT-v6.md §12.1
-and §12.3 say so. Directed tests in `src/archive/store/cut_open_tests.rs`
+that fails there ends the log rather than giving `Corrupt`. So a record
+that stays damaged gives `Corrupt` whatever the length does: a probe
+with a damaged record that the newest index names, in a file grown by a
+block at every 1st, 3rd or 7th length read, returned `Corrupt` from the
+first open each time. `Evicted` at the limit needs a record that fails in
+each of the four cut opens and checks in each first open between them.
+An earlier version of this section and of FORMAT-v6.md §12.1 said a
+damaged record in a growing file reads as `Evicted`; that was wrong.
+Directed tests in `src/archive/store/cut_open_tests.rs`
 cover the loop: each cut open fails while the length moves (`Evicted`),
-each fails at an unchanged length (`Corrupt`), and a record damaged during
-the cut open (`Corrupt`). Each was seen red: `moved` set to false turns
+each fails at an unchanged length (`Corrupt`), a record damaged during
+the cut open (`Corrupt`), and a length that moves only between the last
+two attempts (`Evicted`; red when the comparison with the previous
+attempt's length is removed). Each was seen red: `moved` set to false turns
 the first red, `moved` set to true the second, a failed cut open
 returning `Evicted` at once all three, and b0da473's length gate the
 first two. Directed test

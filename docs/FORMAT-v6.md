@@ -2239,9 +2239,15 @@ file's length read after that cut open differs from the length the
 attempt's first open read, or from the length read after the previous
 attempt's cut open; otherwise it fails with `Corrupt`. A record damaged
 in a file whose length does not move fails each attempt the same way, at
-the first open when both views name it, and ends in `Corrupt`. A
-damaged record in a file whose length keeps moving while the open runs
-is reported as `Evicted` until the length is stable.
+the first open when both views name it, and ends in `Corrupt`. A record
+that stays damaged, and that both views name, is read by the next
+attempt's first open, and that open reports `Corrupt` whatever the
+length does (§4.2, "Restarts"). `Evicted` at the limit therefore needs a
+record that fails in each of the four cut opens and checks in each first
+open between them: one punched under the cut open, or damaged and then
+restored. When punches fall under all four cut opens and the length
+returns to the same value during the last attempt (§4.2, residual
+cases), the result is `Corrupt` for an undamaged file.
 
 A held view costs memory only. v5's warning that a held snapshot stops
 checkpoints has no counterpart.
@@ -2268,10 +2274,8 @@ changed. If the fresh view holds the item at the same range and the bytes
 still fail, the archive is damaged (`Error::Corrupt`). If the fresh view no
 longer holds the item, or holds it at another range, the read fails with
 `Error::Evicted` (a new error; retryable: refresh and ask again). The same
-rule applies inside and outside `read_snapshot`, so a blob read never
-reports damage as retryable. The synced view's cut open is an exception
-(§12.1): while the file's length keeps moving, it reports a damaged
-record as `Evicted`.
+rule applies inside and outside `read_snapshot`, so damage is never
+reported as retryable.
 
 Bytes under a view change only when a writer removes a failed append (it
 truncates it or, on a full volume, punches and zeros it, §10.1), or when it

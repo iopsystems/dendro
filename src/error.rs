@@ -236,6 +236,10 @@ pub enum Error {
     /// the blob (after a failed write or sync) or punched it, between the
     /// view's refresh and the read. Retryable: refresh or open again.
     ///
+    /// A synced read returns it when its open cut at an unsynced commit
+    /// failed in four attempts and the file's length moved in the last
+    /// (FORMAT-v6.md §12.1). Retryable on the same handle.
+    ///
     /// A refresh returns it when another archive was copied into the file
     /// a reader holds, in place (FORMAT-v6.md §12.1): the file then holds
     /// another `file_uuid` or `generation`. Every later read of that handle
