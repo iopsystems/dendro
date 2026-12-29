@@ -14,10 +14,11 @@
 
 use std::collections::BTreeMap;
 
-use dendro::archive::{Archive, SourceMeta, WalRow};
+use dendro::archive::{Archive, ArchiveMut, Depth, Layout, SegmentMeta, SourceMeta, WalRow};
 use dendro::read;
 use dendro::segment::{EncodeContext, EncodeResult, Segment, SegmentEncoder};
 use dendro::writer::Writer;
+use dendro::Error;
 
 struct Tags;
 
@@ -648,4 +649,262 @@ fn replacing_the_metadata_after_a_discard_keeps_the_bound() {
     );
     drop(w);
     archive.join().unwrap();
+}
+
+/// The live timestamps of one stream, as a fresh reader sees them.
+fn live_ts(path: &std::path::Path, id: i64, stream: &str) -> Vec<i64> {
+    Archive::open(path)
+        .unwrap()
+        .read_wal(id, stream)
+        .unwrap()
+        .iter()
+        .map(|r| r.ts)
+        .collect()
+}
+
+fn layouts() -> [(&'static str, Layout); 2] {
+    [
+        ("linear", Layout::Linear),
+        (
+            "regions",
+            Layout::Regions {
+                region_bytes: 4 << 20,
+            },
+        ),
+    ]
+}
+
+/// `s` with live rows 1, 2 and 5; `t` sealed through 3 with no live row.
+fn late_rows_archive(path: &std::path::Path, layout: Layout) -> (ArchiveMut, i64) {
+    let mut db = ArchiveMut::create_with_layout(path, layout).unwrap();
+    let id = db.insert_source(&meta("a")).unwrap();
+    db.insert_wal_rows(id, &[row("s", 1), row("s", 2), row("s", 5)])
+        .unwrap();
+    db.insert_segment(
+        id,
+        "t",
+        0,
+        &SegmentMeta {
+            rows: 3,
+            first_ts: 1,
+            last_ts: 3,
+        },
+        b"1,2,3",
+    )
+    .unwrap();
+    (db, id)
+}
+
+fn assert_out_of_order(r: dendro::Result<()>, stream: &str, ts: i64, newest: i64, what: &str) {
+    match r {
+        Err(Error::OutOfOrder {
+            stream: s,
+            ts: t,
+            newest: n,
+            ..
+        }) if s == stream && t == ts && n == newest => {}
+        other => panic!("{what}: {other:?}"),
+    }
+}
+
+/// An insert through `ArchiveMut` applies the writer's rule (FORMAT-v6.md
+/// §5.1): a row at or below its stream's newest row, live or sealed, is
+/// refused, through the single insert, the batch and a transaction, on
+/// both layouts. A refused commit writes none of its rows, and the archive
+/// takes the next row in order.
+#[test]
+fn an_insert_at_or_below_the_newest_row_is_refused() {
+    for (name, layout) in layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.dendro");
+        let (mut db, id) = late_rows_archive(&path, layout);
+
+        // Below and at the newest live row.
+        assert_out_of_order(db.insert_wal_rows(id, &[row("s", 3)]), "s", 3, 5, name);
+        assert_out_of_order(db.insert_wal_rows(id, &[row("s", 5)]), "s", 5, 5, name);
+        // Below and at the newest sealed row.
+        assert_out_of_order(db.insert_wal_rows(id, &[row("t", 2)]), "t", 2, 3, name);
+        assert_out_of_order(db.insert_wal_rows(id, &[row("t", 3)]), "t", 3, 3, name);
+        // A good row before the late one in the same call.
+        assert_out_of_order(
+            db.insert_wal_rows(id, &[row("s", 6), row("s", 4)]),
+            "s",
+            4,
+            5,
+            name,
+        );
+        // The batch: the late row in the second entry for the source.
+        assert_out_of_order(
+            db.insert_wal_rows_batch(&[(id, vec![row("s", 6)]), (id, vec![row("t", 1)])]),
+            "t",
+            1,
+            3,
+            name,
+        );
+        // A transaction: the late row in a later call.
+        assert_out_of_order(
+            db.transaction(|tx| {
+                tx.insert_wal_rows(id, &[row("s", 6), row("new", 1)])?;
+                tx.insert_wal_rows(id, &[row("s", 2)])
+            }),
+            "s",
+            2,
+            5,
+            name,
+        );
+        for reader in [&*db, &Archive::open(&path).unwrap()] {
+            let ts = |s| -> Vec<i64> {
+                reader
+                    .read_wal(id, s)
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.ts)
+                    .collect()
+            };
+            assert_eq!(ts("s"), [1, 2, 5], "{name}");
+            assert!(ts("t").is_empty(), "{name}");
+            assert!(ts("new").is_empty(), "{name}");
+        }
+
+        db.insert_wal_rows(id, &[row("s", 6), row("t", 4)]).unwrap();
+        drop(db);
+        assert_eq!(live_ts(&path, id, "s"), [1, 2, 5, 6], "{name}");
+        assert_eq!(live_ts(&path, id, "t"), [4], "{name}");
+        let report = Archive::open(&path).unwrap().verify(Depth::Full).unwrap();
+        assert!(report.problems.is_empty(), "{name}: {:?}", report.problems);
+    }
+}
+
+/// The bound is each stream's newest row before the commit, so a stream's
+/// rows may arrive in any order within one: across calls of a transaction,
+/// and across two entries for one source in one batch, as a writer's tick
+/// can hold.
+#[test]
+fn rows_out_of_order_within_one_commit_are_accepted() {
+    for (name, layout) in layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("within.dendro");
+        let (mut db, id) = late_rows_archive(&path, layout);
+        db.transaction(|tx| {
+            tx.insert_wal_rows(id, &[row("s", 8), row("s", 6)])?;
+            tx.insert_wal_rows(id, &[row("s", 7), row("t", 5)])?;
+            tx.insert_wal_rows(id, &[row("t", 4)])
+        })
+        .unwrap();
+        db.insert_wal_rows_batch(&[
+            (id, vec![row("s", 10), row("t", 7)]),
+            (id, vec![row("s", 9), row("t", 6)]),
+        ])
+        .unwrap();
+        drop(db);
+        assert_eq!(live_ts(&path, id, "s"), [1, 2, 5, 6, 7, 8, 9, 10], "{name}");
+        assert_eq!(live_ts(&path, id, "t"), [4, 5, 6, 7], "{name}");
+    }
+}
+
+/// A writer tick naming one source twice, whose second entry holds a row
+/// below the first entry's, is one commit, and the archive takes it whole.
+#[test]
+fn a_tick_with_two_entries_for_one_source_out_of_order_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("two.dendro");
+    let mut archive = Writer::create(&path, Box::new(Tags)).unwrap();
+    let mut a = archive.add_source(meta("a")).unwrap();
+    let id = a.source_id();
+    archive.wal_tick(vec![(id, vec![row("s", 1_000)])]).unwrap();
+    archive
+        .wal_tick(vec![
+            (id, vec![row("s", 2_000)]),
+            (id, vec![row("s", 1_500)]),
+        ])
+        .unwrap();
+    a.sync().unwrap();
+    assert_eq!(a.dropped_out_of_order(), 0);
+    assert_eq!(live_ts(&path, id, "s"), [1_000, 1_500, 2_000]);
+    drop(a);
+    archive.join().unwrap();
+}
+
+/// A closure that ignores the refusal goes on, and the transaction commits
+/// the rest of its work: only the refused call's rows are missing.
+#[test]
+fn a_transaction_that_ignores_the_refusal_commits_the_rest() {
+    for (name, layout) in layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ignored.dendro");
+        let mut db = ArchiveMut::create_with_layout(&path, layout).unwrap();
+        let id = db.insert_source(&meta("a")).unwrap();
+        db.insert_wal_rows(id, &[row("s", 5)]).unwrap();
+        db.transaction(|tx| {
+            tx.insert_wal_rows(id, &[row("s", 6)])?;
+            assert_out_of_order(tx.insert_wal_rows(id, &[row("s", 3)]), "s", 3, 5, name);
+            tx.insert_wal_rows(id, &[row("s", 7)])
+        })
+        .unwrap();
+        drop(db);
+        assert_eq!(live_ts(&path, id, "s"), [5, 6, 7], "{name}");
+    }
+}
+
+/// Inserts row 7 on `s`, after `retire` has left the stream with no live
+/// row and no segment at or above 7 but a floor at 10, and checks that the
+/// insert is accepted and the row is neither live nor read.
+fn a_row_below_the_floor_is_written_and_not_live(retire: impl Fn(&mut ArchiveMut, i64)) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("floor.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta("a")).unwrap();
+    retire(&mut db, id);
+    assert!(db.read_wal(id, "s").unwrap().is_empty());
+    assert!(db.read_segments(id, "s").unwrap().is_empty());
+    db.insert_wal_rows(id, &[row("s", 7)]).unwrap();
+    for reader in [&*db, &Archive::open(&path).unwrap()] {
+        assert!(reader.live_wal(id, "s").unwrap().is_empty());
+        assert!(reader.read_wal(id, "s").unwrap().is_empty());
+    }
+    drop(db);
+    assert!(read_back(&path).get("a/s").is_none_or(|s| s.is_empty()));
+}
+
+/// After a discard of live rows 5 and 10, the stream holds no row, so a
+/// row at 7 is above its newest row and accepted, and at or below its floor
+/// and not live (FORMAT-v6.md §5.1).
+#[test]
+fn a_row_below_a_discarded_row_is_written_and_not_live() {
+    a_row_below_the_floor_is_written_and_not_live(|db, id| {
+        db.insert_wal_rows(id, &[row("s", 5), row("s", 10)])
+            .unwrap();
+        assert_eq!(db.discard_live_rows(id, &|s| s == "s").unwrap(), 2);
+    });
+}
+
+/// The same after a prune of live rows 5 and 10.
+#[test]
+fn a_row_below_a_pruned_row_is_written_and_not_live() {
+    a_row_below_the_floor_is_written_and_not_live(|db, id| {
+        db.insert_wal_rows(id, &[row("s", 5), row("s", 10)])
+            .unwrap();
+        assert_eq!(db.prune_wal(id, "s", 10).unwrap(), 2);
+    });
+}
+
+/// The same after retention evicts a segment of rows 5 and 10: retention
+/// does not lower the floor.
+#[test]
+fn a_row_below_an_evicted_segment_is_written_and_not_live() {
+    a_row_below_the_floor_is_written_and_not_live(|db, id| {
+        db.insert_segment(
+            id,
+            "s",
+            0,
+            &SegmentMeta {
+                rows: 2,
+                first_ts: 5,
+                last_ts: 10,
+            },
+            b"5,10",
+        )
+        .unwrap();
+        assert_eq!(db.evict_before(id, 11).unwrap().segments, 1);
+    });
 }

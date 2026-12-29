@@ -81,6 +81,28 @@ pub enum Error {
         floor: i64,
     },
 
+    /// A WAL row inserted through
+    /// [`ArchiveMut::insert_wal_rows`](crate::archive::ArchiveMut::insert_wal_rows)
+    /// or [`Transaction::insert_wal_rows`](crate::archive::Transaction::insert_wal_rows)
+    /// at or below its stream's newest row, sealed or live, as the archive
+    /// held it before the commit (FORMAT-v6.md §5.1). None of the rows of
+    /// that call was written. `ArchiveMut::insert_wal_rows` and
+    /// `insert_wal_rows_batch` then write nothing; a transaction is
+    /// abandoned if its closure returns the error, and commits the rest of
+    /// its work if the closure goes on and returns `Ok`. A reader that tails
+    /// a stream by timestamp, such as a replication publisher, has already
+    /// passed such a row and would never see it.
+    OutOfOrder {
+        /// The source the row was for.
+        source_id: i64,
+        /// The row's stream.
+        stream: String,
+        /// The row's timestamp.
+        ts: i64,
+        /// The stream's newest row before the commit.
+        newest: i64,
+    },
+
     /// A source with this uuid is already in the archive. A uuid is a
     /// source's identity (FORMAT.md §3.1), so a second source with it would
     /// claim to be the first: an insert, a plain copy and a replication
@@ -353,6 +375,17 @@ impl fmt::Display for Error {
                 "source {source_id}: timestamp {ts} is not after the newest row its previous \
                  writer session left ({floor}); the clock went backwards across the restart, \
                  and rows would collide or run backwards"
+            ),
+            Error::OutOfOrder {
+                source_id,
+                stream,
+                ts,
+                newest,
+            } => write!(
+                f,
+                "source {source_id}, stream {stream:?}: a row at {ts} is at or below the \
+                 stream's newest row ({newest}); rows of a stream are inserted in timestamp \
+                 order across commits"
             ),
             Error::DuplicateSource { uuid } => write!(
                 f,
