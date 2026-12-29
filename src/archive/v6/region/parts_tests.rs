@@ -702,18 +702,22 @@ fn a_body_named_many_times_counts_against_the_budget() {
 /// records naming the same parts. Each `Index` the catalog is not built
 /// from is checked, not merged: its metadata parts cost a source lookup.
 /// Here 120 `Index` records name one metadata part of about 1.9 MiB in a
-/// file of about 8 MiB, and the file opens.
+/// file of about 8 MiB, and the file opens. Each follows a `PatchMetadata`
+/// of another key, so no two state the same `Sources` section and each
+/// is checked.
 #[test]
 fn a_head_log_of_many_index_records_naming_one_part_opens() {
     let mut f = RegionFixture::create(S);
     let value = "v".repeat(1_900_000);
     let id = f.add_source_with_metadata("src", &[("k", &value)]);
     f.move_metadata_to_part(id);
-    for _ in 0..120 {
+    for n in 0..120 {
+        f.patch_metadata(id, &[(&format!("n{n}"), "x")], &[]);
         f.index();
     }
     let o = open(&f).unwrap();
     assert_eq!(o.catalog.sources[&id].metadata["k"], value);
+    assert_eq!(o.catalog.sources[&id].metadata.len(), 121);
     assert!(f.bytes().len() < 9 << 20, "{}", f.bytes().len());
     let a = Archive::open_bytes(f.bytes().to_vec()).unwrap();
     assert_eq!(a.read_sources().unwrap().len(), 1);

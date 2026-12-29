@@ -672,9 +672,9 @@ fn a_refresh_over_a_part_in_a_cold_region_opened_after_the_view_opens_again() {
     assert_eq!(meta.get("k").map(String::len), Some(300));
 }
 
-/// A refresh charges the parts it reads and checks to an open's search
-/// budget for the file's length (§R3.1), and opens again past it; the open
-/// reports the budget. Here an `Index` the refresh finds names one
+/// A refresh charges the parts it reads and checks to the parts budget
+/// (the same formula) for the file's length (§R3.1), and opens again past
+/// it; the open reports the parts budget. Here an `Index` the refresh finds names one
 /// `Segments` body, every entry dead, three hundred times: each check of
 /// it is charged per entry.
 #[test]
@@ -845,4 +845,65 @@ fn a_refresh_over_dead_entries_naming_a_freed_region_succeeds() {
             .collect();
         assert_eq!(segs, vec![3], "opened with the part: {opened_with_part}");
     }
+}
+
+/// A refresh's step 2 checks the parts of an `Index` whose `Sources`,
+/// `Streams`, `Segments` and `Parts` sections equal those of one it has
+/// checked already once: here a thousand such `Index` records naming a
+/// `Segments` part of 12,000 entries, whose checks would cost more than
+/// the parts budget, refresh without an open. An open reads the meta of
+/// the base's first `Index`, and the refresh reads it 0 times.
+#[test]
+fn a_refresh_over_equal_index_records_checks_their_parts_once() {
+    use crate::archive::v6::ops::{Op, SegmentOp};
+    const N: u64 = 12_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let mut f = with_rows(1);
+    let ops: Vec<Op<Vec<u8>>> = (1..=N)
+        .map(|seq| {
+            Op::Segment(SegmentOp {
+                source_id: SOURCE,
+                stream_id: STREAM,
+                seq,
+                rows: 1,
+                first_ts: seq as i64,
+                last_ts: seq as i64,
+                dropped_leading: 0,
+                data: vec![1],
+                index: None,
+            })
+        })
+        .collect();
+    f.w.commit(&ops);
+    f.move_segments_to_part(SOURCE);
+    f.index();
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = scripted(&path);
+    let first = f.first_index();
+    let r = regions(&db);
+    let m = crate::archive::v6::region::Mapped {
+        inner: f.bytes(),
+        space: &r.space,
+        check_headers: false,
+    };
+    let at = r.space.to_addr(r.base.seq, first).unwrap();
+    let meta_len = crate::archive::v6::record::read_framed(&m, at, u64::MAX)
+        .unwrap()
+        .unwrap()
+        .meta
+        .len();
+    let seq = f.head_seq();
+    f.w.write_indexes(1_000);
+    f.wal_row(SOURCE, STREAM, 2, b"row 2");
+    assert_eq!(f.head_seq(), seq, "one head log");
+    let len = f.bytes().len() as u64;
+    assert!(1_000 * N * 16 > log::search_budget(len));
+    std::fs::write(&path, f.bytes()).unwrap();
+    let reads = reads_of(&db, meta_len, || db.refresh().unwrap());
+    assert_eq!(reads, 0, "the refresh opened again");
+    assert_eq!(
+        db.read_segments(i64::from(SOURCE), "s").unwrap().len(),
+        N as usize
+    );
 }
