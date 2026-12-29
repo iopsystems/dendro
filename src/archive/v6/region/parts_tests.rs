@@ -1111,6 +1111,84 @@ fn an_earlier_index_with_the_same_parts_and_other_segments_is_checked() {
     );
 }
 
+/// `f` with a valid `Index`, then an `Index` whose `Parts` section is the
+/// one the valid `Index` names and whose inline catalog is `f`'s after
+/// `edit`, then a valid `Index` again; the first two are earlier records
+/// of the open's log. Returns the open's `Corrupt` message.
+fn earlier_index_differing_in_one_respect(
+    mut f: RegionFixture,
+    edit: impl FnOnce(&mut crate::archive::v6::catalog::Catalog),
+) -> String {
+    f.index();
+    let refs = f.w.parts_section();
+    let kept = f.w.catalog.clone();
+    edit(&mut f.w.catalog);
+    f.w.parts_override = Some(refs);
+    f.index();
+    f.w.catalog = kept;
+    f.wal_row(SRC, 1, 200, b"after");
+    f.index();
+    corrupt(&f)
+}
+
+/// An earlier `Index` that differs from the valid one before it only in
+/// its `Parts` section, whose `Segments` part states 6 entries over a
+/// body of 5, is checked, and is `Corrupt`.
+#[test]
+fn an_earlier_index_differing_only_in_a_parts_entry_count_is_checked() {
+    let mut f = content();
+    f.move_segments_to_part(SRC);
+    f.index();
+    let mut refs = f.w.parts_section();
+    refs[0].edits = Edits::Segments {
+        entries: 6,
+        dead: vec![],
+    };
+    f.w.parts_override = Some(refs);
+    f.index();
+    f.wal_row(SRC, 1, 200, b"after");
+    f.index();
+    let e = corrupt(&f);
+    assert!(
+        e.contains("has 6 entries in the Parts section and 5 in its body"),
+        "{e}"
+    );
+}
+
+/// An earlier `Index` that differs from the valid one before it only in
+/// that its `Streams` section lacks stream 2, which the `Segments` part
+/// holds entries of, is checked, and is `Corrupt`.
+#[test]
+fn an_earlier_index_differing_only_by_a_missing_stream_is_checked() {
+    let mut f = content();
+    f.move_segments_to_part(SRC);
+    let e = earlier_index_differing_in_one_respect(f, |c| {
+        c.sources.get_mut(&SRC).unwrap().streams.remove(&2).unwrap();
+    });
+    assert!(
+        e.contains("holds an entry of stream 2, which the Streams section does not define"),
+        "{e}"
+    );
+}
+
+/// An earlier `Index` that differs from the valid one before it only in
+/// that its `Sources` section lacks source 2, which has a metadata part
+/// and no stream, is checked, and is `Corrupt`.
+#[test]
+fn an_earlier_index_differing_only_by_a_missing_source_is_checked() {
+    let mut f = content();
+    assert_eq!(f.add_source_with_metadata("two", &[("x", "1")]), 2);
+    f.move_metadata_to_part(2);
+    let e = earlier_index_differing_in_one_respect(f, |c| {
+        let s = c.sources.remove(&2).unwrap();
+        assert!(s.streams.is_empty());
+    });
+    assert!(
+        e.contains("the Parts section names source 2, which the Sources section does not hold"),
+        "{e}"
+    );
+}
+
 /// `load` charges each body it reads its length, before it reads it, and
 /// a body it takes from the cache nothing: a charge refused stops the
 /// load with no read of that body.

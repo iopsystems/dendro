@@ -323,6 +323,12 @@ impl RegionWriter {
         let mut meta = match self.parts_override.take() {
             None => encode_index_with_parts(&self.catalog, live, offset, &space, &section, &named),
             Some(refs) => {
+                // A part of a source the catalog no longer holds does not
+                // shape the inline sections.
+                let named: Vec<NamedPart<'_>> = named
+                    .into_iter()
+                    .filter(|p| self.catalog.sources.contains_key(&p.source_id))
+                    .collect();
                 let (inline, _) = parts::split(&self.catalog, &named);
                 let mut meta = encode_index_in(&inline, live, offset, Some((&space, &section)));
                 let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
