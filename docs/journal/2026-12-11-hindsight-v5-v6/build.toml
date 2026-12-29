@@ -29,7 +29,7 @@ export HOME=/root
 mkdir -p /tmp/job/src /tmp/job/bin
 echo 1 > /tmp/job/status
 tar --warning=no-unknown-keyword -xzf src.tgz -C /tmp/job/src || { echo UNTAR FAILED; exit 0; }
-for i in 1 2 3 4 5 6; do command -v clang >/dev/null && command -v patch >/dev/null && break; apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq git build-essential clang libelf-dev zlib1g-dev pkg-config curl patch xfsprogs zstd >/dev/null 2>&1 || sleep 20; done
+for i in 1 2 3 4 5 6; do command -v clang >/dev/null && command -v patch >/dev/null && command -v gdb >/dev/null && break; apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq git build-essential clang libelf-dev zlib1g-dev pkg-config curl patch xfsprogs zstd gdb >/dev/null 2>&1 || sleep 20; done
 curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal >/dev/null 2>&1
 export PATH="$HOME/.cargo/bin:$PATH"
 rustup component add rustfmt >/dev/null 2>&1
@@ -50,6 +50,31 @@ if [ -n "{METRIKEN_STORAGE}" ]; then
   for v in v5 v6main v6carry v6cc; do grep -qx "metriken-storage {METRIKEN_STORAGE}" /tmp/job/bin/metriken-storage-$v.txt || MS_OK=false; done
 fi
 echo "RESULT crit=metriken_storage_check want={METRIKEN_STORAGE} ok=$MS_OK"
+# gdb check: glibc's malloc_stats() called through gdb in a running
+# rezolus-v6cc hindsight process (as run.sh's H_HEAP does), fed by a
+# procfs-only rezolus-v6main agent. Reported only; it does not fail the build.
+G=/tmp/job/gdbcheck; mkdir -p $G
+printf '[general]\nlisten = "127.0.0.1:4299"\n\n[defaults]\nenabled = false\n\n[samplers.memory_meminfo]\nenabled = true\n\n[samplers.cpu_cores]\nenabled = true\n' > $G/agent.toml
+/tmp/job/bin/rezolus-v6main $G/agent.toml > $G/agent.log 2>&1 &
+GA=$!
+for i in $(seq 1 60); do curl -sf http://127.0.0.1:4299/ >/dev/null && break; sleep 1; done
+mkdir -p $G/buf $G/dump
+printf '[general]\nduration = "15m"\nsource = "127.0.0.1:4299"\nbuffer_dir = "%s"\noutput = "%s"\n' $G/buf $G/dump/snap.dendro > $G/hs.toml
+/tmp/job/bin/rezolus-v6cc hindsight $G/hs.toml > $G/hs.log 2>&1 &
+GH=$!
+sleep 30
+off=$(stat -c %s $G/hs.log)
+timeout -s KILL 60 gdb -nx -batch -p $GH -ex 'call (void) malloc_stats()' > $G/gdb.out 2>&1; grc=$?
+kill -CONT $GH 2>/dev/null
+sleep 2
+tail -c +$((off + 1)) $G/hs.log | grep -A2 '^Total (incl. mmap):'
+alive=false; kill -0 $GH 2>/dev/null && alive=true
+sleep 10
+kill -0 $GH 2>/dev/null || alive=false
+GOK=false; tail -c +$((off + 1)) $G/hs.log | grep -q '^in use bytes' && [ $grc = 0 ] && [ $alive = true ] && GOK=true
+echo "RESULT crit=gdbcheck ok=$GOK gdb_rc=$grc alive_after_12s=$alive"
+[ $GOK = true ] || { tail -5 $G/gdb.out; tail -5 $G/hs.log; }
+kill $GH $GA 2>/dev/null; wait $GH $GA 2>/dev/null
 for v in v6main v6carry v6cc; do echo "deps differing v5 vs $v:"; diff /tmp/job/bin/deps-v5.txt /tmp/job/bin/deps-$v.txt; done
 n=$(ls /tmp/job/bin | grep -cE '^(gate2bench|gate2query-v5|gate2query-v6|rezolus-v5|rezolus-v6main|rezolus-v6carry|rezolus-v6cc|eofmap|loadgen)$')
 [ "$n" = 9 ] && [ $MS_OK = true ] && echo 0 > /tmp/job/status

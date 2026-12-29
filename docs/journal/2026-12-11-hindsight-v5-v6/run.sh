@@ -121,8 +121,14 @@ LOADGEN=$!
 
 ARMS=()
 declare -A PID BINOF MNTA
-for v in v5a v5b v6main v6carry v6cc; do
-  case $v in v5*) b=rezolus-v5;; *) b=rezolus-$v;; esac
+# H_ARMS: "<name>=<binary in BIN> ...", one process per entry per lookback;
+# a name must start with v5 or v6, which picks the query tool. Default: v5a,
+# v5b (rezolus-v5), v6main, v6carry and v6cc (rezolus-<name>).
+ARMSPEC=${H_ARMS:-v5a=rezolus-v5 v5b=rezolus-v5 v6main=rezolus-v6main v6carry=rezolus-v6carry v6cc=rezolus-v6cc}
+for e in $ARMSPEC; do
+  v=${e%%=*} b=${e#*=}
+  [ -x "$BIN/$b" ] || { echo "RESULT crit=abort reason=no_binary arm=$v bin=$b"; exit 1; }
+  echo "RESULT crit=bin arm=$v bin=$b sha256=$(sha256sum "$BIN/$b" | cut -c1-64)"
   for lb in "${LBS[@]}"; do
     arm=$v-$lb
     ARMS+=("$arm")
@@ -196,6 +202,55 @@ size_sample() {
   done
 }
 
+# H_HEAP=1 is not safe to use: in run 01a2be89-f28c-7122-8b85-0f0f139174d6
+# every hindsight process exited with status 135 (SIGBUS) at the first
+# sample, gdb exited 1, and the cause is not known. The same call worked on
+# a 30-second-old process in the build's check.
+# H_HEAP=1: every 600 s, glibc's malloc_stats() in each hindsight process,
+# called through gdb (rezolus links no allocator of its own, so this is
+# glibc malloc's own count): "system bytes" is what malloc holds from the
+# kernel, "in use bytes" what the program has allocated and not freed, both
+# including mmapped chunks. malloc_stats() writes to the process's stderr,
+# hs-<arm>.log; the line is taken from what the log gained during the call.
+# gdb stops the process for the call (gdb_ms). Also each process's
+# Private_Dirty and Rss summed per mapping class from /proc/<pid>/smaps:
+# [heap] (the main arena), anon (unnamed mappings: other arenas, mmapped
+# chunks, thread stacks), file and other ([stack], [vdso], ...).
+heap_sample() {
+  local s=$1
+  for arm in "${ARMS[@]}"; do
+    local p=${PID[$arm]}
+    [ -n "$p" ] && [ -d /proc/$p ] || continue
+    local sm; sm=$(awk '/^[0-9a-f]+-[0-9a-f]+ / {c = (NF < 6) ? "anon" : ($6 == "[heap]") ? "heap" : ($6 ~ /^\[/) ? "other" : "file"}
+      /^Rss:/ {r[c] += $2} /^Private_Dirty:/ {d[c] += $2}
+      END {printf "heap_pd_kb=%d anon_pd_kb=%d file_pd_kb=%d other_pd_kb=%d heap_rss_kb=%d anon_rss_kb=%d", d["heap"], d["anon"], d["file"], d["other"], r["heap"], r["anon"]}' /proc/$p/smaps 2>/dev/null)
+    echo "RESULT crit=smaps at_s=$s arm=$arm $sm"
+    [ "${H_HEAP:-0}" = 1 ] || continue
+    local lg="$OUT/hs-$arm.log" off t1 rc
+    off=$(stat -c %s "$lg")
+    t1=$(now_ms)
+    timeout -s KILL 60 gdb -nx -batch -p "$p" -ex 'call (void) malloc_stats()' > /tmp/job/gdb.out 2>&1
+    rc=$?
+    kill -CONT "$p" 2>/dev/null
+    local ms=$(( $(now_ms) - t1 ))
+    sleep 1
+    local hs; hs=$(tail -c +$(( off + 1 )) "$lg" | awk '/^Arena [0-9]+:/ {n++} /^Total \(incl\. mmap\):/ {t = 1} t && /^system bytes/ {sb = $NF} t && /^in use bytes/ {ub = $NF} t && /^max mmap bytes/ {mb = $NF; t = 0}
+      END {printf "arenas=%d sys_b=%s inuse_b=%s max_mmap_b=%s", n, (sb == "" ? "none" : sb), (ub == "" ? "none" : ub), (mb == "" ? "none" : mb)}')
+    echo "RESULT crit=heap at_s=$s arm=$arm $hs gdb_rc=$rc gdb_ms=$ms alive=$([ -d /proc/$p ] && echo true || echo false)"
+    [ $rc = 0 ] || tail -3 /tmp/job/gdb.out
+  done
+}
+# Every 600 s: the loadgen's churn so far. jobs_max is the highest job-<n>
+# cgroup that exists (each job gets a new cgroup), live_jobs how many exist,
+# forks the kernel's count of tasks created since boot (/proc/stat
+# "processes", threads included).
+churn_sample() {
+  local s=$1
+  local jm; jm=$(ls /sys/fs/cgroup/loadgen 2>/dev/null | sed -n 's/^job-//p' | sort -n | tail -1)
+  local lj; lj=$(ls -d /sys/fs/cgroup/loadgen/job-* 2>/dev/null | wc -l)
+  echo "RESULT crit=churn at_s=$s jobs_max=${jm:-0} live_jobs=$lj forks=$(awk '/^processes / {print $2}' /proc/stat)"
+}
+
 next_size=$(( T0 + 600 ))
 MIN_AVAIL=${H_MIN_AVAIL_KB:-500000}
 ABORT=
@@ -212,16 +267,21 @@ while [ $(date +%s) -lt $(( T0 + RUN_S )) ]; do
       wait ${PID[$arm]}; rc=$?
       echo "RESULT crit=early_exit arm=$arm exit=$rc at_s=$(( $(date +%s) - T0 ))"
       tail -5 "$OUT/hs-$arm.log"
+      dmesg 2>/dev/null | tail -5 | sed "s/^/DMESG $arm /"
       PID[$arm]=""
     fi
   done
   if [ $(date +%s) -ge $next_size ]; then
+    churn_sample $(( $(date +%s) - T0 ))
+    heap_sample $(( $(date +%s) - T0 ))
     size_sample
     next_size=$(( next_size + 600 ))
   fi
   d=$(( 60 - ( ($(date +%s) - T0) % 60 ) ))
   sleep $d
 done
+churn_sample $(( $(date +%s) - T0 ))
+heap_sample $(( $(date +%s) - T0 ))
 size_sample
 proc_sample
 # The space-stats files live in the buffer directories, which hindsight
@@ -257,7 +317,9 @@ for arm in "${ARMS[@]}"; do
   [ -n "$f" ] && DUMPS+=("$arm=$f")
 done
 "$BIN/gate2bench" stat "${DUMPS[@]}" | sed 's/crit=space/crit=dumpspace/'
-"$BIN/gate2query-v6" list "$(ls ${MNTA[v6cc-${LBS[0]}]}/dump-v6cc-${LBS[0]}/*.dendro | head -1)" > "$OUT/queries.txt" 2>&1
+for arm in "${ARMS[@]}"; do
+  case $arm in v6*) "$BIN/gate2query-v6" list "$(ls ${MNTA[$arm]}/dump-$arm/*.dendro | head -1)" > "$OUT/queries.txt" 2>&1; break;; esac
+done
 log "query phase"
 
 # Query phase: nothing else runs. Each measurement is its own process, as the
