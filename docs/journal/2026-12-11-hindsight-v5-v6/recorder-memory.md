@@ -394,21 +394,29 @@ between the two windows' centres, in MB/h (1 MB = 10⁶ B).
 
 ### Verdict by the filed criterion
 
-From `python3 -I memdelta.py run.log` at commit 82542b2, on run 2 of
+From `python3 -I memdelta.py run.log` at commit 39fac5c, on run 2 of
 experiment 01a2bea6-f66f-7158-4b72-474a17b694cf. One run; each floor is one
 pair of processes in that run.
 
-- v5: not refuted. The smallest 0.15.1 figure is 46.1 MB/h above the
+- v5: not refuted. The smallest 0.15.1 figure is 46.0 MB/h above the
   largest 0.15.3 figure (`gap_rule=met`), and the within-build floor
-  (5.7 MB/h) is below the 49.5 MB/h difference of the build means
-  (`floor_rule=ok`). The expected result was not met: v5a_153 is 12.5 MB/h,
+  (5.5 MB/h) is below the 49.4 MB/h difference of the build means
+  (`floor_rule=ok`). The expected result was not met: v5a_153 is 12.6 MB/h,
   above the 10 MB/h line.
-- v6cc: refuted by the filed rule, and not attributable to the fix. The gap
-  is 26.9 MB/h, under 30 (`gap_rule=failed`; `floor_rule=ok`, floor
-  8.9 MB/h against a 33.1 MB/h difference of means). The positive control
-  did not grow as filed: v6ccb_151 is 48.4 MB/h, under 50
-  (`control=did_not_grow`). Both 0.15.3 v6cc processes (21.5 and 18.0 MB/h)
-  are above the 10 MB/h line.
+- v6cc: refuted by the filed rule. The gap is 28.6 MB/h, under 30
+  (`gap_rule=failed`; `floor_rule=ok`, floor 7.3 MB/h against a 34.0 MB/h
+  difference of means). The 0.15.3 processes still grew about 34 MB/h less
+  than the 0.15.1 processes. The gap misses the 30 MB/h line by 1.4 MB/h,
+  less than the within-build floor of 7.3 MB/h, so one run does not settle
+  whether the true gap is above or below 30. Both 0.15.3 v6cc processes
+  (21.5 and 18.0 MB/h) are above the 10 MB/h line.
+
+Commit 82542b2 took the late window from 9000 s (run_s − 1800 s) in place
+of each process's last sample minus 1800 s (9001.3 s here), as filed. That
+admitted one more sample per process and moved v6ccb_151 from 50.2 to
+48.4 MB/h and the v6cc gap from 28.6 to 26.9 MB/h. The script was changed
+back in 39fac5c, after the data had been read; every figure here is from
+39fac5c.
 
 ### Method
 
@@ -448,21 +456,28 @@ pair of processes in that run.
   host=ip-172-31-12-39 and `crit=t0` is 02:07:57Z; the experiment has one
   out-set1.tgz; each process has 181 `crit=proc` samples from 0.4 s to
   10801.3 s, with no gap over 60.6 s.
-- Statistic script: commit 82542b2 changed memdelta.py before the data
-  were opened. The late window is run_s − 1800 s to the end, with run_s
-  read from `crit=host` (the filed text measured it from each process's
-  last sample; here every last sample is at 10801.3 s, so the two
-  differ by 1.3 s). It prints the two rules as separate fields, the
-  verdict (`refuted` when the gap is under 30 MB/h; `cannot_tell` only when
-  the gap is met and the floor exceeds the difference of means), refuses a
-  short process, a window under 28 samples and an arm without two
-  processes per build, and echoes `crit=early_exit` and `crit=abort`.
-  Outside the filed statistic, added in the same commit: the median over
-  5400–7200 s, the two segment rates, and `control=did_not_grow` when any
-  0.15.1 process is under 50 MB/h. `memdelta_check.py` runs it on synthetic
-  series (plateaus with planted drops give within 2 MB/h of 0, ramps their
-  planted rate, a persistent 40 MB step at 4000 s gives 18.6 MB/h) and on
-  nine mutants with one rule disabled in each; every mutant fails a check.
+- All eight processes were started by one loop in run.sh with no wait
+  between them (pids 4703 to 4711), interleaved by build, and every one is
+  in the first sample 0.4 s after t0; they share one host, one agent and
+  one filesystem.
+- Statistic script: memdelta.py at 39fac5c. The late window is each
+  process's last sample minus 1800 s to its last sample, as filed; run_s
+  from `crit=host` is used only to mark a process "short" when its last
+  sample is before run_s − 60 s. It prints the two rules as separate
+  fields and the verdict (`refuted` when the gap is under 30 MB/h;
+  `cannot_tell` only when the gap is met and the floor exceeds the
+  difference of means). It refuses a short process, a window under 28
+  samples, an arm without two processes per build, and a log with more
+  than one `crit=host` or `crit=t0`; it sorts samples by wall_ms and counts
+  a repeated wall_ms once; it echoes `crit=early_exit` and `crit=abort` and
+  withholds the verdict of an arm they name. Outside the filed statistic:
+  the median over 5400–7200 s and the two segment rates, and, on its own
+  line, `control_over_50`, a rule added after the run was designed (every
+  0.15.1 process at least 50 MB/h); it does not qualify the verdict.
+  `memdelta_check.py` runs it on synthetic series (plateaus with planted
+  drops give within 2 MB/h of 0, ramps their planted rate, a persistent
+  40 MB step at 4000 s gives 18.6 MB/h) and on 20 mutants, one rule changed
+  in each; every mutant fails a check.
 
 ### Measured
 
@@ -471,7 +486,7 @@ Run 2 of 01a2bea6-f66f-7158-4b72-474a17b694cf, one run.
 Validity: run.log ends `2026-12-29T05:09:15Z done`, with no `crit=abort`
 and no `crit=early_exit`. `crit=agentcheck ok=true healthy=32 want=32`.
 Eight `crit=dump ok=true`. Each process has 30 samples in 1200–3000 s and
-31 in 9000–10801 s.
+30 in its late window, 9001.3–10801.3 s.
 
 Version evidence, from run 2's job log and run.log:
 
@@ -488,41 +503,52 @@ Version evidence, from run 2's job log and run.log:
   rezolus-v6cc (v6cca_153, v6ccb_153)
   1e703e608ae95a7e9f7428bc158beb66367365290d74ec5e9866697eb6d91a06.
 
-Filed statistic (`memdelta.py run.log`), RssAnon medians in MB and the
-difference in MB/h between window centres 2100 s and 9900 s:
+Filed statistic (`memdelta.py run.log` at 39fac5c), RssAnon medians in MB
+and the difference in MB/h between window centres 2100 s and 9901.3 s:
 
 | process | early median | late median | MB/h |
 |---|---|---|---|
 | v5a_151 | 171.4 | 298.5 | 58.6 |
-| v5b_151 | 167.9 | 297.2 | 59.7 |
-| v5a_153 | 156.7 | 183.8 | 12.5 |
-| v5b_153 | 160.5 | 175.3 | 6.8 |
-| v6cca_151 | 172.3 | 296.5 | 57.3 |
-| v6ccb_151 | 153.1 | 258.1 | 48.4 |
+| v5b_151 | 167.9 | 297.7 | 59.9 |
+| v5a_153 | 156.7 | 184.1 | 12.6 |
+| v5b_153 | 160.5 | 176.0 | 7.2 |
+| v6cca_151 | 172.3 | 296.7 | 57.4 |
+| v6ccb_151 | 153.1 | 261.8 | 50.2 |
 | v6cca_153 | 121.7 | 168.3 | 21.5 |
 | v6ccb_153 | 139.1 | 178.1 | 18.0 |
 
 | arm | floor 0.15.1 | floor 0.15.3 | between builds (means) | min 0.15.1 − max 0.15.3 | expected_met |
 |---|---|---|---|---|---|
-| v5 | 1.0 | 5.7 | 49.5 | 46.1 | false |
-| v6cc | 8.9 | 3.5 | 33.1 | 26.9 | false |
+| v5 | 1.2 | 5.5 | 49.4 | 46.0 | false |
+| v6cc | 7.3 | 3.5 | 34.0 | 28.6 | false |
 
 Each floor is one pair, one run.
 
 Computed with the committed script, outside the filed statistic: medians
-over 1200–3000, 5400–7200 and 9000–10801 s (MB), and the rates between
-their centres (2100, 6300, 9900 s), in MB/h:
+over 1200–3000 s, 5400–7200 s and the late window (MB), and the rates
+between their centres (2100, 6300, 9901.3 s), in MB/h:
 
 | process | early | middle | late | early to middle | middle to late |
 |---|---|---|---|---|---|
 | v5a_151 | 171.4 | 282.1 | 298.5 | 94.9 | 16.3 |
-| v5b_151 | 167.9 | 276.6 | 297.2 | 93.2 | 20.6 |
-| v5a_153 | 156.7 | 175.9 | 183.8 | 16.4 | 8.0 |
-| v5b_153 | 160.5 | 176.1 | 175.3 | 13.4 | −0.8 |
-| v6cca_151 | 172.3 | 256.1 | 296.5 | 71.8 | 40.4 |
-| v6ccb_151 | 153.1 | 249.0 | 258.1 | 82.2 | 9.1 |
+| v5b_151 | 167.9 | 276.6 | 297.7 | 93.2 | 21.1 |
+| v5a_153 | 156.7 | 175.9 | 184.1 | 16.4 | 8.2 |
+| v5b_153 | 160.5 | 176.1 | 176.0 | 13.4 | −0.1 |
+| v6cca_151 | 172.3 | 256.1 | 296.7 | 71.8 | 40.6 |
+| v6ccb_151 | 153.1 | 249.0 | 261.8 | 82.2 | 12.8 |
 | v6cca_153 | 121.7 | 168.2 | 168.3 | 39.9 | 0.2 |
-| v6ccb_153 | 139.1 | 168.5 | 178.1 | 25.2 | 9.7 |
+| v6ccb_153 | 139.1 | 168.5 | 178.1 | 25.2 | 9.6 |
+
+One step falls inside the middle window. Between the samples at about
+5700 s and 5760 s, RssAnon rose 40.1, 41.5, 42.3 and 41.7 MB in v5a_151,
+v5b_151, v6cca_151 and v6ccb_151, and 0.0 MB in each of the four 0.15.3
+processes. (In v5a_151 and v5b_151 the sample before it had fallen 16.7
+and 17.2 MB.) Between about 2820 s and 2880 s, v5a_151, v5b_151 and
+v6cca_151 rose 14.6, 13.6 and 14.8 MB; v6ccb_151 fell 22.0 MB in the same
+interval, between rises of 41.3 and 38.9 MB, and the 0.15.3 processes rose
+0.2, 0.0, 0.0 and −18.9 MB. Because the 5760 s step lies in the middle
+window, the segment rates do not show that 0.15.1 growth is levelling
+off.
 
 Secondary, least-squares RssAnon slope from 1200 s to the end
 (`memslope.py run.log probe.log`, 161 samples each), MB/h ± AR(1)-corrected
@@ -535,10 +561,10 @@ samples per window, same statistic, `memdelta.py`), MB/h: anonymous
 mappings v5a_151 60.6, v5b_151 61.0, v5a_153 11.9, v5b_153 7.5, v6cca_151
 53.1, v6ccb_151 54.9, v6cca_153 22.1, v6ccb_153 18.3; `[heap]` 0.0 to 2.5,
 with medians of 5.5 to 14.9 MB. These sums count the dirty private pages
-of each mapping class (the anonymous-mapping medians are 8 to 22 MB below
-RssAnon's), so, like RssAnon, they cannot separate memory glibc malloc
-keeps after a free from live allocations. This run has no live-heap number: HEAP=0, and no `malloc_stats`
-data were recorded.
+of each mapping class (the anonymous-mapping medians are about 5 to 22 MB
+below RssAnon's), so, like RssAnon, they cannot separate memory glibc
+malloc keeps after a free from live allocations. This run has no live-heap
+number: HEAP=0, and no `malloc_stats` data were recorded.
 
 Churn: `crit=churn` every 600 s. The loadgen's `jobs_max` rose by 2996 to
 3002 in each of the 17 intervals from 600 s to 10800 s. Kernel forks
@@ -566,25 +592,42 @@ held its instance for 3.10 h. The overrun is the two spot interruptions.
 
 ### Inferred, not measured
 
-- The 0.15.1 control grew about 50 to 60 MB/h by the filed statistic, not
-  the 100 MB/h expected from the earlier runs. Its growth is front-loaded:
-  72 to 95 MB/h from the early to the middle window, then 9 to 40 MB/h.
-  Three of the four 0.15.1 processes grew under 21 MB/h in the last part of
-  the run. The 0.15.3 processes slowed too, from 13 to 40 MB/h to −1 to
-  10 MB/h. Churn did not change during the run (`jobs_max` per interval),
-  so the slowing is not a fall in new cgroups. What slows both builds is not
-  known; the run has no live-heap number to say whether it is allocator
-  retention reaching a steady size.
-- In the last part of the run the two 0.15.1 v6cc processes differ by
-  31 MB/h (40.4 against 9.1), larger than the filed statistic's floor.
+- The 0.15.1 processes grew 50.2 to 59.9 MB/h by the filed statistic, not
+  the 100 MB/h expected from the earlier runs. The segment rates fall from
+  72 to 95 MB/h (early to middle) to 13 to 41 MB/h (middle to late), and
+  the 0.15.3 rates from 13 to 40 MB/h to −0.1 to 9.6 MB/h, with churn
+  steady (`jobs_max` per interval). The 0.15.1 drop is not evidence of
+  levelling off: the 40 MB step at 5760 s, in every 0.15.1 process and in
+  no 0.15.3 process, is inside the middle window, so it raises the early
+  to middle rate and lowers the middle to late one. The run does not
+  identify what allocates at that step.
+- Hypothesis, not a finding: a hash table of series that 0.15.1 never
+  shrinks resizes there. At about 5 new job cgroups a second (`jobs_max`),
+  the count reaches 14,336 (7/8 of 16,384) near 2870 s and 28,672 (7/8 of
+  32,768) near 5730 s, the load at which a hashbrown table (Rust's std
+  `HashMap`) doubles. In the metriken-storage 0.15.1 source, the writer's
+  per-group state for a long table holds `occupants: HashMap<String, u64>`
+  (occupant number by identity) and `described: HashSet<u64>`, which are
+  only inserted into; 0.15.3 adds `GroupState::forget_before`, which
+  removes occupants not seen since the retention cutoff and shrinks the
+  maps. So a per-series table exists in 0.15.1 that could account for
+  steps at those counts. I did not count how many such tables a process
+  holds, so I have not checked that their doubling adds up to 40 MB, and
+  per-task series (about 115 new tasks a second from the fork count) would
+  reach their resize points at other times, which I have not compared with
+  the data. If the hypothesis holds, the next step would be near 11,500 s,
+  after this run ended, and this run understates the long-run 0.15.1
+  growth.
+- In the middle to late segment the two 0.15.1 v6cc processes differ by
+  27.8 MB/h (40.6 against 12.8), more than the filed statistic's floor.
   Segment rates are noisier than the filed statistic and rest on one run.
-- For v5, the fix's effect is consistent with the earlier check: the
-  0.15.3 processes grow about 50 MB/h less than the 0.15.1 processes on the
-  same host, outside a floor of 5.7 MB/h. For v6cc, the 0.15.3 processes
-  grow about 33 MB/h less than the 0.15.1 processes, outside a floor of
-  8.9 MB/h, but the filed gap rule failed by 3.1 MB/h and the control fell
-  short of its line. The 0.15.3 v6cc processes still grew about 20 MB/h
-  overall, and v6cca_153 grew 0.2 MB/h after the middle window.
+- For v5, the result agrees with the earlier check: the 0.15.3 processes
+  grow about 49 MB/h less than the 0.15.1 processes on the same host,
+  outside a floor of 5.5 MB/h. For v6cc, the 0.15.3 processes grow about
+  34 MB/h less, outside a floor of 7.3 MB/h, but the filed gap rule failed
+  by 1.4 MB/h, within that floor. The 0.15.3 v6cc processes still grew 18
+  to 22 MB/h by the filed statistic, and v6cca_153 grew 0.2 MB/h after the
+  middle window.
 - Spot placement: each of the three launches was spot with the reason
   "estimated duration 3496s within max_spot_duration 3600s". `systemslab
   infra estimate --help` says the duration is the median of completed runs
@@ -625,7 +668,7 @@ held its instance for 3.10 h. The overrun is the two spot interruptions.
   and upload instead of being cut off.
 - Do not set `HEAP=1` (01a2be89-f28c-7122-8b85-0f0f139174d6: all eight
   processes exited with SIGBUS at the first gdb `malloc_stats()` sample).
-- A run longer than an hour under an experiment name whose history is
-  short runs is placed on spot and can be interrupted and rerun
-  (01a2bea6-f66f-7158-4b72-474a17b694cf ran three times); see the side by
-  side section above.
+- 01a2bea6-f66f-7158-4b72-474a17b694cf, a three-hour run under an
+  experiment name whose one earlier completed run was short, was placed on
+  spot each time and ran three times (two spot interruptions); see the side
+  by side section above.
