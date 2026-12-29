@@ -120,19 +120,21 @@ prerelease, but does not publish to crates.io.
   process was killed before it, a second create returned
   `AlreadyExists`, and a writer that then opened the file acknowledged
   commits in a file whose name a power loss could remove, taking those
-  commits with it. The open now fails if that directory sync fails.
-  Affects 0.9.0-alpha.1 through 0.9.0-alpha.3; on ext4 and xfs the first
-  commit that grew the file usually made the rename durable through the
-  journal.
+  commits with it. The open now fails if that directory sync fails. The
+  directory sync runs on unix only; on Windows it does nothing, as
+  before. Affects 0.9.0-alpha.1 through 0.9.0-alpha.3.
 - A version 6 reader's synced view (the one `ArchivePublisher` reads) no
   longer reports `Error::Corrupt` for an undamaged archive when the
   writer punched records while the view was opened (its first read, or a
   refresh that opens the file again). When the last record was a
   commit not yet synced, the read opened the file again cut at that
   commit, and that open could not see the length change that marks a
-  record as punched under it. It now opens again when the file's length
-  changed, and returns `Corrupt` only when it did not, or after three
-  attempts. Affects 0.9.0-alpha.1 through 0.9.0-alpha.3.
+  record as punched under it. It now opens again after any `Corrupt`
+  from that cut open, up to three times. When the last attempt fails the
+  same way, it returns `Error::Evicted` (retryable) if the file's length
+  moved, and `Corrupt` if it did not. So a damaged record in a file that a
+  writer keeps growing reads as `Evicted` until the writer stops. Affects
+  0.9.0-alpha.1 through 0.9.0-alpha.3.
 
 ## [0.9.0-alpha.3] - 2026-12-16
 

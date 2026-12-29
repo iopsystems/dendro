@@ -4047,6 +4047,31 @@ mod tests {
         assert_eq!(run(libc::EIO), [false; 3]);
     }
 
+    /// FORMAT-v6.md §8.1: a writer open whose directory sync fails with
+    /// `EACCES` or `EROFS` returns that I/O error. Only the open of the
+    /// file itself is read as read-only media.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_open_whose_directory_sync_is_refused_is_not_read_only_media() {
+        use super::super::v6::fault::Faults;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.dendro");
+        drop(ArchiveMut::create(&path).unwrap());
+        for code in [libc::EACCES, libc::EROFS] {
+            let faults = Faults::none();
+            faults.set_dir_sync_errno(Some(code));
+            match ArchiveMut::open_with(&path, faults) {
+                Err(Error::Io {
+                    ref doing,
+                    ref source,
+                    ..
+                }) if doing == "sync the directory of" && source.raw_os_error() == Some(code) => {}
+                r => panic!("errno {code}: {:?}", r.map(|_| ())),
+            }
+        }
+        assert!(ArchiveMut::open(&path).is_ok());
+    }
+
     /// A writer's open of a rebased file fails when its directory sync
     /// fails.
     #[cfg(unix)]

@@ -1966,10 +1966,11 @@ before the rename. When the directory sync of step 3 fails, it skips step 4
 keeps writing the new file; each later append syncs the directory after
 its own sync and fails if that fails, until one succeeds. A writer's open
 syncs the directory of the resolved path too, and fails if that fails
-(§8.1), for a rebasing writer killed after its directory sync failed. A rebase that `rewrite::compact` requested and
-that fails before the rename is counted as skipped rather than failing
-the compaction; one whose directory sync fails after the rename is
-counted in `rebases` only.
+(§8.1), for a rebasing writer killed after its directory sync failed. A
+rebase that `rewrite::compact` requested and that fails before the
+rename is counted as skipped rather than failing the compaction; one
+whose directory sync fails after the rename is counted in `rebases`
+only.
 
 A consumer that follows a live archive by path keeps one `Archive` handle
 and lets `refresh` move it across rebases (§12.1), rather than re-opening
@@ -2226,13 +2227,21 @@ commit's sync returns, so on a writing handle the two views are one.
 
 An open of the synced view that leaves the last record out opens the
 file again cut at that record's start (§4.2 over the first bytes only).
-The cut open reads a length that cannot change, so it cannot tell a
-record punched under it from a damaged one (§4.2, "Restarts"): a writer
-that writes an index after the cut and punches what the cut view's
-newest index names makes it fail with `Error::Corrupt`. When that open
-fails with `Corrupt` and the file's length has changed since the first
-open read it, the open starts again from the first, up to three times;
-it returns `Corrupt` when the length has not changed, or after the third.
+The cut open reads the file's length capped at the cut, so it never sees
+the file grow past the cut, and it cannot tell a record punched under it
+from a damaged one (§4.2, "Restarts"): a writer that writes an index
+after the cut and punches what the cut view's newest index names makes
+it fail with `Error::Corrupt`. So when the cut open fails with
+`Corrupt`, the open starts again from the first, whatever the length
+did, up to three times. When the cut open of the last of those attempts
+fails with `Corrupt` too, the open fails with `Error::Evicted` if the
+file's length read after that cut open differs from the length the
+attempt's first open read, or from the length read after the previous
+attempt's cut open; otherwise it fails with `Corrupt`. A record damaged
+in a file whose length does not move fails each attempt the same way, at
+the first open when both views name it, and ends in `Corrupt`. A
+damaged record in a file whose length keeps moving while the open runs
+is reported as `Evicted` until the length is stable.
 
 A held view costs memory only. v5's warning that a held snapshot stops
 checkpoints has no counterpart.
@@ -2259,8 +2268,10 @@ changed. If the fresh view holds the item at the same range and the bytes
 still fail, the archive is damaged (`Error::Corrupt`). If the fresh view no
 longer holds the item, or holds it at another range, the read fails with
 `Error::Evicted` (a new error; retryable: refresh and ask again). The same
-rule applies inside and outside `read_snapshot`, so damage is never
-reported as retryable.
+rule applies inside and outside `read_snapshot`, so a blob read never
+reports damage as retryable. The synced view's cut open is an exception
+(§12.1): while the file's length keeps moving, it reports a damaged
+record as `Evicted`.
 
 Bytes under a view change only when a writer removes a failed append (it
 truncates it or, on a full volume, punches and zeros it, §10.1), or when it
