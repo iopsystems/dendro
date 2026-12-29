@@ -272,9 +272,10 @@ fn headers<R: ReadAt + ?Sized>(
     Ok(())
 }
 
-/// `Depth::Full`'s checks of every region (§R9), and of `parts`, the
-/// `ref` of each part the open read: each must be the one blob of a
-/// `Blobs` record that a cold region's walk ([`cold`]) reached.
+/// `Depth::Full`'s checks of every region (§R9), and of `parts`, each
+/// distinct part `ref` (address, length and CRC) an `Index` of the
+/// base's log names: each must be the one blob of a `Blobs` record that a
+/// cold region's walk ([`cold`]) reached.
 #[allow(clippy::too_many_arguments)]
 fn full<R: ReadAt + ?Sized>(
     m: &Mapped<'_, R>,

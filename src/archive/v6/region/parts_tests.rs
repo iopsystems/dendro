@@ -1149,3 +1149,77 @@ fn verify_finds_a_part_that_shares_its_blobs_record() {
         "{full:?}"
     );
 }
+
+/// `verify` at `Depth::Full` checks every distinct part `ref` an `Index`
+/// names, not one per address: two `Parts` entries at one log address
+/// with different lengths are two parts. Here one body of 113 bytes is
+/// the one blob of its `Blobs` record and decodes as a metadata map; its
+/// first 73 bytes decode as a `Segments` body of one entry, named with
+/// its `dead` bit set, and are not a `Blobs` record's one blob.
+#[test]
+fn verify_checks_each_part_named_at_one_address() {
+    use crate::archive::v6::codec::{Put, Ref};
+    use crate::archive::Depth;
+    let mut b = Vec::new();
+    // The Segments body: entries 1, stream_id 1. The map: 1 entry, a key
+    // of 1 byte.
+    b.put_u32(1);
+    b.put_u32(1);
+    // The entry's seq; the map's key "k" and the value's length, 100.
+    b.push(b'k');
+    b.put_u32(100);
+    b.extend([b'a'; 3]);
+    // rows, first_ts, last_ts, dropped_leading, the data ref's seq and
+    // offset; then its len and crc, and no caller index.
+    b.extend([b'a'; 48]);
+    b.put_u32(1);
+    b.put_u32(7);
+    b.push(0);
+    assert_eq!(b.len(), 73);
+    b.extend([b'z'; 40]);
+    let mut f = content();
+    let whole = f.w.write_part_bytes(&b);
+    let prefix = Ref {
+        offset: whole.offset,
+        len: 73,
+        crc: crc32c::crc32c(&b[..73]),
+    };
+    let map = std::collections::BTreeMap::from([(
+        "k".to_string(),
+        String::from_utf8(b[13..].to_vec()).unwrap(),
+    )]);
+    f.w.name_part(SRC, prefix, Body::Segments(vec![]));
+    f.w.name_part(SRC, whole, Body::Metadata(map.clone()));
+    index_with(&mut f, |refs| {
+        refs[0].edits = Edits::Segments {
+            entries: 1,
+            dead: vec![1],
+        };
+        refs[1].edits = Edits::Metadata { removed: vec![] };
+    });
+    let o = open(&f).unwrap();
+    assert_eq!(o.catalog.sources[&SRC].metadata["k"], map["k"]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.dendro");
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = Archive::open(&path).unwrap();
+    let problems = |depth| -> Vec<String> {
+        db.verify(depth)
+            .unwrap()
+            .problems
+            .iter()
+            .map(|p| format!("{p:?}"))
+            .collect()
+    };
+    assert!(
+        problems(Depth::Quick).is_empty(),
+        "{:?}",
+        problems(Depth::Quick)
+    );
+    let full = problems(Depth::Full);
+    assert_eq!(full.len(), 1, "{full:?}");
+    assert!(
+        full[0].contains("is not the one blob of a Blobs record of a cold region"),
+        "{full:?}"
+    );
+}
