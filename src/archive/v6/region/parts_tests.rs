@@ -585,6 +585,61 @@ fn verify_finds_a_damaged_part() {
     }
 }
 
+/// §R2.6: "A part is a `Blobs` record of its own, with `count` 1", in a
+/// cold region. The open checks a part by its CRC and its region's header
+/// (§R5 step 4), so a range of a head region whose bytes match the CRC
+/// opens; `verify` at `Depth::Full` reports it (§R9). Here an `Index`
+/// names the payload of a WAL row, which encodes a metadata map, as a
+/// metadata part.
+#[test]
+fn verify_finds_a_part_that_is_not_a_blobs_record() {
+    use crate::archive::Depth;
+    let mut f = content();
+    let map = std::collections::BTreeMap::from([("from".to_string(), "a row".to_string())]);
+    let space = f.w.space();
+    let bytes = Body::Metadata(map.clone()).encode(crate::archive::v6::index::Addrs(Some(&space)));
+    f.wal_row(SRC, 2, 500, &bytes);
+    let row = f.w.catalog.sources[&SRC].streams[&2].live[&500].row;
+    f.w.name_part(SRC, row, Body::Metadata(map.clone()));
+    // The part's key is merged in, not removed.
+    index_with(&mut f, |refs| {
+        refs[0].edits = Edits::Metadata { removed: vec![] }
+    });
+    let mut want = f.w.catalog.sources[&SRC].metadata.clone();
+    for (k, v) in &map {
+        want.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    assert_eq!(open(&f).unwrap().catalog.sources[&SRC].metadata, want);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.dendro");
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = Archive::open(&path).unwrap();
+    let problems = |depth| -> Vec<String> {
+        db.verify(depth)
+            .unwrap()
+            .problems
+            .iter()
+            .map(|p| format!("{p:?}"))
+            .collect()
+    };
+    assert!(
+        problems(Depth::Quick).is_empty(),
+        "{:?}",
+        problems(Depth::Quick)
+    );
+    let full = problems(Depth::Full);
+    assert_eq!(full.len(), 1, "{full:?}");
+    assert!(
+        full[0].contains("is not the one blob of a Blobs record of a cold region"),
+        "{full:?}"
+    );
+    // The control: the same file with the part in a cold region.
+    let f = with_parts();
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = Archive::open(&path).unwrap();
+    assert!(db.verify(Depth::Full).unwrap().problems.is_empty());
+}
+
 /// A writer of this build does not open a file whose `Index` names parts.
 #[cfg(feature = "write")]
 #[test]
