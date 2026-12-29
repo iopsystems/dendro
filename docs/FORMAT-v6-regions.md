@@ -594,7 +594,9 @@ refuses a `what` it does not know).
 **Reading.** An open reads each part an `Index` names once, checks its
 CRC and its region's header (§R5 step 4), and keeps it by `(seq, offset)`,
 since it never changes; a refresh reads only parts it has not seen
-(§R8.2). One-source buffers have no parts: their `Index` (about 1.1 MB
+(§R8.2). A dead entry's `ref`s are not in the catalog the `Index`
+states, so §R5 step 5 does not check them, and the region they name may
+since have been freed or reused. One-source buffers have no parts: their `Index` (about 1.1 MB
 at 4 hours of retention) stays below T.
 
 ## R4. Cadence
