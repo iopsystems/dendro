@@ -477,7 +477,7 @@ it. "The evidence, condition by condition" in §R8.2 says so.
    header H(s) fails its sync; a cold header or tombstone X with
    `head_seq` s becomes durable; H's page is evicted; the writer stops.
    Every view has `h` = `v` below s, and every probe reopens. Adopted
-   the lead's fix (draft §R8.1, §R8.2 step 4's first bullet and step 6,
+   the fix proposed in review (draft §R8.1, §R8.2 step 4's first bullet and step 6,
    "A head that failed, and the bound"): an open whose vector holds a
    `head_seq` above `h` records the highest as the bound `b`, with the
    position and `(seq, nonce)` of one value X that carries it, and the
@@ -3833,9 +3833,11 @@ of two 8 MiB regions (F about 16.8 MB, a budget of 8F + 1 MiB, about
 135 MB), about 700 distinct earlier `Index` records fit. With the
 fourth round's key, a record is distinct when its source ids, stream
 ids, inline segment keys or `Parts` entries differ from every record
-checked before it: a head log in which about 700 cycles each change the
-segment set (a segment sealed or dropped) or the parts is refused, and
-one in which cycles only append rows or patch metadata is not. The error now says that the parts cost
+checked before it (since the fifth round, the keys a metadata part's
+entry lists as `removed` are not compared): a head log in which about
+700 cycles each change the segment set (a segment sealed or dropped) or
+the parts the check reads is refused, and one in which cycles only
+append rows, patch metadata or remove keys of a metadata part is not. The error now says that the parts cost
 more than the budget to read, check and merge; it no longer says the
 `Parts` sections name more bytes than the file holds, which is false
 when the cost is repeated checks.
@@ -3885,9 +3887,10 @@ each list prefixed by its `u32` count: the source ids; the
 `(source_id, stream_id)` pairs; the inline `(source_id, stream_id,
 seq)` keys; and the `Parts` section as `parts::encode_section` writes
 it with log addresses (`what`, `source_id`, the body's address, length
-and CRC, the `removed` keys or `entries` and the `dead` bitmap). Every
-field has a fixed width or a length prefix, so two states never encode
-alike. The inline `ref`s are not in it: the decode of every `Index`
+and CRC, the `removed` keys or `entries` and the `dead` bitmap). The
+`removed` keys were a mistake: no check reads them, and each removal
+gave a new key (corrected in the fifth round, below). Every field has a
+fixed width or a length prefix, so two states never encode alike. The inline `ref`s are not in it: the decode of every `Index`
 resolves them. Each item of the key is no longer than the meta bytes it
 comes from (a source is at least 28 bytes of meta, a stream 12, an
 inline segment more than 16, a part's `ref` 24 against 16 in the key),
@@ -3932,5 +3935,69 @@ of the key is dropped (its count with it):
 refuse, as `Corrupt`, a file whose parts cost more to read, check and
 merge than a limit it sets from the file's length, and gives this
 reader's: eight times the file's length plus 1 MiB.
+
+**Not built.** As in the earlier rounds: the writer's share of parts.
+
+### Fifth round
+
+A review of the fourth round found one field in the key that no check
+reads: the `removed` keys of a metadata part's edits. Only `parts::merge`
+reads them. Its probe: 8 MiB regions, a `Segments` part of 12,000
+entries, a metadata part of 1,000 keys, and 1,000 cycles in one head log,
+each removing one key and writing an `Index`, was refused with the parts
+budget's error.
+
+**The key.** `index::parts_check_key` no longer copies the `Parts`
+section through `parts::encode_section`; it writes each entry's `what`,
+`source_id`, the body's log address, length and CRC and, for a
+`Segments` part, `entries` and the `dead` bitmap. A part's `what` says
+which fields follow its `ref`, so the key still decodes to one state.
+What reads each field:
+
+- the source ids: `parts::check`'s lookup of each part's source
+  (`catalog.sources.get(&p.source_id)`);
+- the `(source_id, stream_id)` pairs: `check`'s lookup of each entry's
+  stream (`source.streams.get(&stream_id)`);
+- the inline `(source_id, stream_id, seq)` keys: `check`'s rule that a
+  segment is stated once (`st.segments.contains_key(&seq)`);
+- `what`: `check`'s match of the edits against the body's kind, and
+  `PartCache::get` and `Loaded::decode` in `load`;
+- `source_id`: `check`'s source lookup;
+- the body's address, length and CRC: `load`'s read
+  (`read_vec_at(p.body.offset, p.body.len)`), its CRC check and
+  `PartCache::get`; the length is also what `Use::cost` charges a merge;
+- `entries`: `check`'s comparison with the body's count;
+- the `dead` bitmap: `check`'s `p.dead(i)`.
+
+Tests (`region/parts_tests.rs` unless named):
+
+- `a_head_log_of_index_records_each_after_a_metadata_part_key_removal_opens`
+  and `a_refresh_over_index_records_each_after_a_metadata_part_key_removal_succeeds`
+  (`store/region_tests.rs`): the reviewer's probe by open and by
+  refresh; both fail with the parts budget's error at the fourth round's
+  key. The open also checks that the merge removed every key.
+- `refreshes_over_cycles` now asserts that the refresh read no `Index`
+  of the meta's length again, as
+  `a_refresh_over_equal_index_records_checks_their_parts_once` does: past
+  the budget a refresh opens the view again, and that open succeeds, so
+  the cycle tests passed without the refresh's skip. With the skip
+  removed from the refresh only, the three refresh cycle tests are red.
+- `a_refresh_checks_each_index_it_finds_after_a_valid_one`
+  (`store/region_tests.rs`): a refresh finds a valid `Index` and then one
+  whose `Segments` part states 6 entries over a body of 1, and is
+  `Corrupt`; red when the refresh skips every `Index` after the first.
+- One test for each field of the key that had none, each an earlier
+  `Index` that differs from a valid one before it only in that field,
+  `Corrupt`, and red with that field alone dropped from the key:
+  `an_earlier_index_differing_only_in_a_source_id_is_checked`,
+  `…_in_a_stream_id_…`, `…_in_an_inline_segment_seq_…` (same counts,
+  another id), `…_in_the_dead_bits_…`, `…_in_a_part_crc_…`,
+  `…_in_a_part_address_…` and `…_in_a_part_length_…`.
+
+**The budget in the spec.** §R3.1's sentence on this reader's budget
+read as if a merged `Index` also paid 16 bytes per entry; it now says
+the budget charges each body read its length, each part merged its
+body's length, and, for an `Index` whose parts are checked without
+merging, 16 bytes per `Segments` entry.
 
 **Not built.** As in the earlier rounds: the writer's share of parts.
