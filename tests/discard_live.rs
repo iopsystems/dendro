@@ -192,7 +192,7 @@ fn the_archive_spelling_discards_the_same_rows() {
     assert!(wal(&path, "bad").is_empty());
 }
 
-/// Rows inserted at or before the stream's newest segment are not live
+/// Rows at or before the stream's newest segment are not live
 /// (FORMAT-v6.md §5.1), so a discard neither counts nor returns them; only
 /// the row past the segment goes.
 #[test]
@@ -201,6 +201,11 @@ fn rows_a_segment_covers_are_not_live_and_not_counted() {
     let path = dir.path().join("covered.dendro");
     let mut db = ArchiveMut::create(&path).unwrap();
     let id = db.insert_source(&source()).unwrap();
+    db.insert_wal_rows(
+        id,
+        &[row("bad", 1_000), row("bad", 2_000), row("bad", 3_000)],
+    )
+    .unwrap();
     db.insert_segment(
         id,
         "bad",
@@ -211,11 +216,6 @@ fn rows_a_segment_covers_are_not_live_and_not_counted() {
             last_ts: 2_000,
         },
         b"x",
-    )
-    .unwrap();
-    db.insert_wal_rows(
-        id,
-        &[row("bad", 1_000), row("bad", 2_000), row("bad", 3_000)],
     )
     .unwrap();
     assert_eq!(wal(&path, "bad"), [3_000]);
