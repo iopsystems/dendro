@@ -474,8 +474,9 @@ a name holds a valid archive or nothing, and §7 that an acknowledged
 commit survives a power loss; a writer acknowledged commits in a file
 whose name was not durable, so this is a defect, not a case outside the
 format. Fixed in 721e28a: the open syncs the directory of the resolved
-path for every linear file, as the region writer's open does
-(`adopt_regions`), and fails if that fails. The format document's §8.1
+path for every linear file, and fails if that fails. The region writer's
+open (`adopt_regions`) also syncs the directory at every open, but of the
+path as given, without resolving symlinks; that is not changed here. The format document's §8.1
 and §9 now say so. Directed tests
 `sim::directed::a_writers_open_makes_a_create_whose_directory_sync_failed_durable`
 and `..._killed_at_its_directory_sync_durable` failed before the change
@@ -492,12 +493,37 @@ never sees the length change that §10.1 guarantees before a punch, and
 `Corrupt` for damage ("damage is never reported as retryable"), and
 nothing in the file was damaged, so this is a reader defect; it loses no
 commit, which is why the journal's first pass counted it under invariant
-1's allowance. Fixed in b0da473: when the cut open returns `Corrupt` and
-the file's length differs from the length the first open read,
-`open_view` starts again from the first open, up to three times, and
-returns the `Corrupt` when the length did not move or after the third.
-A damaged record in a file whose length does not move is still
-`Corrupt` at once. Directed test
+1's allowance. Fixed in b0da473, and changed after review: when the
+cut open returns `Corrupt`, `open_view` starts again from the first open,
+up to three times (`CUT_REOPENS`), whatever the length did. If the last
+attempt's cut open fails too, it returns `Evicted` when the file's length
+read after that cut open differs from the length that attempt's first
+open read or from the length read after the previous attempt, and the
+`Corrupt` otherwise. b0da473 reopened only when the length had moved
+since the first open, and returned `Corrupt` after the third attempt.
+That returned `Corrupt` for an undamaged file at the limit, when the
+writer punched during every cut open, and when a second writer's growth
+returned the length to the value the first open read (the same offset
+drawn, 1 in 511, §10.1). The review of that commit counted a length
+returning after a punch in 141 of 1000 seeds, none of them at a cut
+open; I did not repeat that count. A record damaged in a file whose
+length does not move ends in `Corrupt`. When both views name it, as in
+`a_record_damaged_during_the_cut_open_is_corrupt`, the reopen's first
+open reads it and fails (seen with a print in `open_view`, not
+committed). In a file that does not change, the cut view names no record
+that the first open does not also check: both read the same newest index,
+and the cut removes only the last commit. The one record the cut open
+checks further is its last one, whose blobs it reads (§2.4), and a blob
+that fails there ends the log rather than giving `Corrupt`. A damaged
+record in a file whose length keeps moving while the open runs
+is reported as `Evicted` until the length is stable; FORMAT-v6.md §12.1
+and §12.3 say so. Directed tests in `src/archive/store/cut_open_tests.rs`
+cover the loop: each cut open fails while the length moves (`Evicted`),
+each fails at an unchanged length (`Corrupt`), and a record damaged during
+the cut open (`Corrupt`). Each was seen red: `moved` set to false turns
+the first red, `moved` set to true the second, a failed cut open
+returning `Evicted` at once all three, and b0da473's length gate the
+first two. Directed test
 `sim::directed::a_synced_read_cut_at_an_unsynced_commit_survives_a_punch_during_its_open`
 pauses the cut open at its first read (two barriers in `before_call`
 hooks) while the writer commits, evicts three back-to-back segments and
@@ -506,9 +532,7 @@ which the log or the newest index's LiveRecords names, does not check".
 With row commits between the segments the punch kept every block that
 holds a record's head or tail, and the cut open, which reads frames but
 not blobs, passed before the change; the test writes the segments back
-to back for that reason. A file whose length returns to the value the
-first open read during the cut open (the length-return case above) is
-not told apart; I have not seen one in a trace.
+to back for that reason.
 
 **Released lines.** The 0.8 line has no version 6 code (no
 `src/archive/v6` at v0.8.5; it writes SQLite files), so neither fix
@@ -518,13 +542,14 @@ open through `Capped` are in each.
 
 **Schedules shift.** Both fixes add file calls (a directory sync at every
 writer open; extra reads after a cut open fails), so every seed runs a
-different schedule after them. Seeds 103 and 482 pass after the first fix
-alone without reaching the case, so a pass of the original five is not
-by itself evidence; the directed tests are.
+different schedule after them. Seed 103 passes after the first fix alone
+without reaching the case, so a pass of the original five is not by
+itself evidence; the directed tests are.
 
 **The sweep after both fixes.** At b0da473, the same configuration
 (random profile, adversarial, in order, linear, seeds 0..1000, three
-jobs): 998 pass, among them the five above and 482. Two fail, 180 and
+jobs): 998 pass, among them the five above. Seed 482, which a note
+named, passes at c47bd32 and after the fixes. Two fail, 180 and
 697, both passing at c47bd32, both with finding 3's message: 180 a
 synced read, "record 19 after the newest index is a second index"; 697 a
 plain read, "record 6 after the newest index is a second index". Traced
