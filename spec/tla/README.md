@@ -268,7 +268,9 @@ item of the view and reads its blob; on a mismatch it opens the file again
 (§12.3) and returns `Evicted` when that view no longer holds the item,
 `Corrupt` when it does and the bytes still do not match. Readers in `Pub`
 keep the synced view: `held_back` (pre-zeros: the file is longer than the
-commit; zeros: a non-zero cell follows it) and the capped open.
+commit; zeros: a non-zero cell follows it) and the capped open. The model
+returns the capped open's result; `open_view`'s reopen after a capped open
+that fails with `Corrupt` is not modelled.
 
 ### Invariants
 

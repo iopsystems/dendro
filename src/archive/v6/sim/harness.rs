@@ -1349,6 +1349,7 @@ fn check_read(env: &Env, m: &Model, floor: usize, synced: bool) -> usize {
 }
 
 fn classify_error(env: &Env, e: &Error, hit: bool, _db: Option<&Archive>, what: &str) -> usize {
+    sched::trace(|| format!("{what} returned an error: {e}"));
     let mut o = env.oracle();
     match e {
         Error::Evicted { .. } => {
