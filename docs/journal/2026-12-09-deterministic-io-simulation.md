@@ -557,11 +557,22 @@ with `SIM_TRACE=1`: in 180 the reader's backward search reads
 [8391472, 12585776) and takes the marker at 12381072, the writer then
 appends an `Index` at [12381136, 12381992), and the forward chain from
 the index at 10336704 reads onto it; in 697 the index the forward chain
-reads onto, at [938192, 938616), is written by a writer's open during
-the reader's search. That is finding 3's mechanism, which neither change
+reads onto, at [938192, 938616), is written during the reader's search
+by the close of the old handle in a writer's `Reopen` operation, which is
+killed at that write. That is finding 3's mechanism, which neither change
 touches (`build` in `src/archive/v6/log.rs`); the schedules moved onto
 it. It is a reader returning `Corrupt` for an undamaged file, as finding
 4 was, and is not fixed here.
+
+After review the reopen rule changed (above). At ff87bbb, the same
+configuration with four jobs gives the same result: 998 pass, and 180
+and 697 fail with the same messages. Traced again with `SIM_TRACE=1` at
+ff87bbb, both runs read and write the same offsets as above: in 180 the
+writer's `Index` at [12381136, 12381992) follows the reader's read of
+[8391472, 12585776), and in 697 the writer's `Reopen` writes the close's
+`Index` at [938192, 938616) and is killed there. The region layout in
+the same configuration (`SIM_LAYOUT=regions`, seeds 0..1000, four jobs)
+passes all 1000 at ff87bbb.
 
 ## The length-return case
 
