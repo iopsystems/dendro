@@ -65,8 +65,10 @@ pub(crate) struct Regions {
     /// The view's bound (§R8.1), if its vector holds a value whose
     /// `head_seq` is above `h`.
     pub(crate) bound: Option<Bound>,
-    /// The `Index` parts the view has read, by `(seq, offset)` (§R3.1
-    /// "Reading"): a refresh reads only parts not here.
+    /// The `Index` parts the view has read, by `(seq, offset)` and the
+    /// nonce of the region header they were read under (§R3.1
+    /// "Reading"): a refresh, and the open a refresh makes, read only
+    /// parts not here.
     pub(crate) parts: PartCache,
 }
 
@@ -129,13 +131,14 @@ pub(crate) fn read_vector<R: ReadAt + ?Sized>(
 /// [`Error::Evicted`]. Two consecutive attempts that read the same vector
 /// and fail with the same error report it ("Errors and the header
 /// vector").
+#[cfg(test)]
 pub(crate) fn open<R: ReadAt + ?Sized>(
     r: &R,
     what: &str,
     header: &HeaderMeta,
     counts: &mut Counts,
 ) -> Result<Opened> {
-    open_capped(r, what, header, counts, None)
+    open_capped(r, what, header, counts, None, &PartCache::default())
 }
 
 /// [`open`], with the base region's log read no further than the log
@@ -145,12 +148,17 @@ pub(crate) fn open<R: ReadAt + ?Sized>(
 /// When that region's header is no longer the one the cap was taken
 /// under, the region was reused, and the open reports `Evicted` (§R8.3:
 /// a capped open that fails on a record whose region's header changed).
+/// The open takes a part body `seed` holds instead of reading it, when
+/// the attempt's header vector holds the body's region with the `seq` and
+/// nonce it was read under; [`Regions::parts`] then holds the bodies the
+/// log's `Index` records name.
 pub(crate) fn open_capped<R: ReadAt + ?Sized>(
     r: &R,
     what: &str,
     header: &HeaderMeta,
     counts: &mut Counts,
     cap: Option<&Cap>,
+    seed: &PartCache,
 ) -> Result<Opened> {
     let mut last: Option<(Vector, String)> = None;
     let mut tries = 0;
@@ -170,7 +178,7 @@ pub(crate) fn open_capped<R: ReadAt + ?Sized>(
                 return Err(evicted());
             }
         }
-        let result = attempt(r, what, header, &v, counts, cap.map(|c| c.at));
+        let result = attempt(r, what, header, &v, counts, cap.map(|c| c.at), seed);
         let again = read_vector(r, what, header)?;
         // §R5 step 6: blocks that do not check compare by their bytes.
         let moved = again != v;
@@ -212,6 +220,7 @@ fn attempt<R: ReadAt + ?Sized>(
     v: &Vector,
     counts: &mut Counts,
     cap: Option<u64>,
+    seed: &PartCache,
 ) -> Result<Opened> {
     let region_bytes = header.region_bytes.expect("a region file");
     let file_len = r
@@ -329,10 +338,16 @@ fn attempt<R: ReadAt + ?Sized>(
         }
         _ => {}
     }
-    let mut parts = PartCache::default();
+    // A body `seed` holds is taken only while this attempt's vector holds
+    // its region's `seq` with the nonce it was read under; the vector is
+    // read again after the attempt (§R5 step 6), so the region held that
+    // use throughout. The cache keeps the bodies this log's `Index`
+    // records name.
+    let mut parts = seed.seed();
     let mut opened = region_log(
         &m, what, header, base_index, limit, exact, file_len, counts, &mut parts,
     )?;
+    parts.retain_used();
     debug_assert_eq!(seq_of(opened.end), base.seq);
     opened.regions = Some(Regions {
         space: Arc::clone(&space),

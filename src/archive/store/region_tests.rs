@@ -511,8 +511,10 @@ fn a_refresh_reads_only_the_parts_it_has_not_read() {
         counts.push((first, second));
     }
     assert_eq!(counts, vec![(0, 0), (0, 0), (0, 1)]);
-    // The control: an open reads every part.
-    std::fs::write(&path, &state2).unwrap();
+    // The control: an open of the same file reads each of the three parts
+    // once, so a read of a part's length is seen.
+    let opened: Vec<u32> = lens.iter().map(|&n| reads_in_open(&state2, n)).collect();
+    assert_eq!(opened, vec![1, 1, 1]);
     let db = scripted(&path);
     let src = db.read_sources().unwrap();
     let meta = |id: u32| {
@@ -521,6 +523,199 @@ fn a_refresh_reads_only_the_parts_it_has_not_read() {
             .map(|s| s.meta.metadata.clone())
     };
     assert_eq!(meta(three).unwrap().get("k").map(String::len), Some(700));
+}
+
+/// How many reads of `n` bytes [`log::open`] makes of a file holding
+/// `image`.
+fn reads_in_open(image: &[u8], n: usize) -> u32 {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("count.dendro");
+    std::fs::write(&path, image).unwrap();
+    let script = Script::default();
+    *script.0.borrow_mut() = Some(Hook {
+        when: When::Read { n, at: u32::MAX },
+        run: Box::new(|| {}),
+    });
+    let io = Io::Scripted(sys::os(File::open(&path).unwrap()), script);
+    log::open(&io, "count").unwrap();
+    let Io::Scripted(_, script) = &io else {
+        unreachable!()
+    };
+    let Some(Hook {
+        when: When::Read { at, .. },
+        ..
+    }) = &*script.0.borrow()
+    else {
+        panic!("the hook ran");
+    };
+    u32::MAX - at
+}
+
+/// §R5 step 4: "a part already read is not read again". Two `Index`
+/// records of the log name one part, and the open reads its body once.
+#[test]
+fn an_open_reads_a_part_two_index_records_name_once() {
+    let mut f = with_rows(1);
+    let (_, l1) = add_part_source(&mut f, "one", 300);
+    f.index();
+    f.wal_row(SOURCE, STREAM, 2, b"row 2");
+    f.index();
+    assert_eq!(reads_in_open(f.bytes(), l1 as usize), 1);
+}
+
+/// §R3.1 "Reading": a part never changes, so the open a refresh makes
+/// takes the parts the view has read instead of reading them again, while
+/// their regions hold the `seq` and nonce they were read under. The view
+/// opened on an `Index` naming two parts; the writer changed region, and
+/// the new head's `Index` names the same two. The refresh opens again and
+/// reads neither body.
+#[test]
+fn the_open_a_refresh_makes_takes_the_parts_the_view_has_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let mut f = with_rows(1);
+    let (_, l1) = add_part_source(&mut f, "one", 300);
+    let (_, l2) = add_part_source(&mut f, "two", 500);
+    f.index();
+    let state0 = f.bytes().to_vec();
+    let base0 = {
+        std::fs::write(&path, &state0).unwrap();
+        regions(&scripted(&path)).base
+    };
+    f.change_region();
+    f.wal_row(SOURCE, STREAM, 2, b"row 2");
+    let state1 = f.bytes().to_vec();
+    let mut counts = Vec::new();
+    for n in [l1, l2] {
+        std::fs::write(&path, &state0).unwrap();
+        let db = scripted(&path);
+        std::fs::write(&path, &state1).unwrap();
+        counts.push(reads_of(&db, n as usize, || db.refresh().unwrap()));
+        let r = regions(&db);
+        assert!(!r.base.same(&base0), "opened again on the new head");
+        assert_eq!(r.parts.addresses().len(), 2);
+        assert_eq!(rows(&db).unwrap(), vec![1, 2]);
+    }
+    assert_eq!(counts, vec![0, 0]);
+    // The control: an open of the same file reads each body once.
+    assert_eq!(reads_in_open(&state1, l1 as usize), 1);
+}
+
+/// The negative: the parts' cold region was freed and reused under the
+/// same `seq` (a `seq` issued again, §R8.3), and holds the same part
+/// bytes at the same addresses under another nonce. The open a refresh
+/// makes does not take the bodies it holds, and reads each again.
+#[test]
+fn the_open_a_refresh_makes_reads_again_a_part_whose_region_was_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let mut f = with_rows(1);
+    let (_, l1) = add_part_source(&mut f, "one", 300);
+    let (_, l2) = add_part_source(&mut f, "two", 500);
+    f.index();
+    let state0 = f.bytes().to_vec();
+    let cold = crate::archive::v6::region::seq_of(f.w.parts[0].body.offset);
+    let (p, nonce) = f.w.space().region(cold).unwrap();
+    f.w.reissue_cold(p);
+    let (q, again) = f.w.space().region(cold).unwrap();
+    assert_eq!(p, q);
+    assert_ne!(nonce, again);
+    f.change_region();
+    f.wal_row(SOURCE, STREAM, 2, b"row 2");
+    let state1 = f.bytes().to_vec();
+    let mut counts = Vec::new();
+    for n in [l1, l2] {
+        std::fs::write(&path, &state0).unwrap();
+        let db = scripted(&path);
+        std::fs::write(&path, &state1).unwrap();
+        counts.push(reads_of(&db, n as usize, || db.refresh().unwrap()));
+        assert_eq!(rows(&db).unwrap(), vec![1, 2]);
+    }
+    assert_eq!(counts, vec![1, 1]);
+}
+
+/// §R8.3: a part's `ref` that a refresh read names a `seq` the view's
+/// vector does not hold, a cold region opened after the view's open. The
+/// `Index` naming it does not decode under the view's regions, and the
+/// refresh opens again (§R8.3 extends the vector instead; the outcome, a
+/// view that holds the part, is the same).
+#[test]
+fn a_refresh_over_a_part_in_a_cold_region_opened_after_the_view_opens_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let mut f = with_rows(1);
+    f.index();
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = scripted(&path);
+    let before = regions(&db);
+    let (id, _) = add_part_source(&mut f, "one", 300);
+    let cold = crate::archive::v6::region::seq_of(f.w.parts[0].body.offset);
+    assert!(
+        before.space.region(cold).is_none(),
+        "a region the view does not hold"
+    );
+    f.index();
+    f.wal_row(SOURCE, STREAM, 2, b"row 2");
+    std::fs::write(&path, f.bytes()).unwrap();
+    db.refresh().unwrap();
+    let r = regions(&db);
+    assert!(r.space.region(cold).is_some());
+    assert_eq!(r.parts.addresses(), vec![f.w.parts[0].body.offset]);
+    assert_eq!(rows(&db).unwrap(), vec![1, 2]);
+    let src = db.read_sources().unwrap();
+    let meta = &src
+        .iter()
+        .find(|s| s.id == i64::from(id))
+        .unwrap()
+        .meta
+        .metadata;
+    assert_eq!(meta.get("k").map(String::len), Some(300));
+}
+
+/// A refresh charges the parts it reads and checks to an open's search
+/// budget for the file's length (§R3.1), and opens again past it; the open
+/// reports the budget. Here an `Index` the refresh finds names one
+/// `Segments` body, every entry dead, three hundred times: each check of
+/// it is charged per entry.
+#[test]
+fn a_refresh_past_its_parts_budget_opens_again_and_reports_it() {
+    use crate::archive::v6::region::parts::{Body, Edits, PartRef};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let mut f = with_rows(1);
+    f.segment(SOURCE, STREAM, 1, 1, 10, 10, b"seg");
+    f.index();
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = scripted(&path);
+    let seg = f.w.catalog.sources[&SOURCE].streams[&STREAM].segments[&1].clone();
+    let n = 20_000u64;
+    let entries: Vec<_> = (100..100 + n).map(|q| (STREAM, q, seg.clone())).collect();
+    let space = f.w.space();
+    let bytes = Body::Segments(entries).encode(crate::archive::v6::index::Addrs(Some(&space)));
+    let body = f.w.write_part_bytes(&bytes);
+    let dead = vec![0xff; n.div_ceil(8) as usize];
+    let refs: Vec<PartRef> = (0..300)
+        .map(|_| PartRef {
+            source_id: SOURCE,
+            body,
+            edits: Edits::Segments {
+                entries: n as u32,
+                dead: dead.clone(),
+            },
+        })
+        .collect();
+    f.w.parts_override = Some(refs);
+    f.index();
+    f.wal_row(SOURCE, STREAM, 2, b"row 2");
+    let len = f.bytes().len() as u64;
+    // Three hundred checks of 16 bytes an entry are more than the budget.
+    assert!(300 * n * 16 > log::search_budget(len));
+    std::fs::write(&path, f.bytes()).unwrap();
+    let got = db.refresh();
+    assert!(
+        matches!(&got, Err(Error::Corrupt { detail, .. }) if detail.contains("cost more than")),
+        "{got:?}"
+    );
 }
 
 /// §R8.3: when a part's `ref` that a refresh read names a region whose
@@ -558,9 +753,11 @@ fn a_refresh_over_a_part_whose_region_was_freed_opens_again() {
     f.free(p);
     f.wal_row(SOURCE, STREAM, 2, b"row 2");
     std::fs::write(&path, f.bytes()).unwrap();
-    // Step 2 reads the new part, then its region's header.
+    // Step 2 takes the part the view holds, after a read of its region's
+    // header, which holds another `seq`: the refresh opens again before it
+    // reads the new part.
     let reads = reads_of(&db, l2 as usize, || db.refresh().unwrap());
-    assert_eq!(reads, 1);
+    assert_eq!(reads, 0);
     let r = regions(&db);
     assert!(!r.base.same(&base), "opened again on the new head");
     assert!(r.parts.is_empty());

@@ -100,10 +100,10 @@ impl Body {
         }
     }
 
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     /// The body's bytes: the map in the `Sources` section's encoding, or
     /// `u32 entries, entries × (u32 stream_id, entry)` with each `entry` a
     /// `Segments` entry (§4.1, §R3).
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     pub(crate) fn encode(&self, a: Addrs<'_>) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
@@ -220,8 +220,8 @@ pub(crate) fn decode_section(
     Ok(parts)
 }
 
-#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 /// Encode the `Parts` section.
+#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 pub(crate) fn encode_section(parts: &[PartRef], a: Addrs<'_>) -> Vec<u8> {
     let mut f = Vec::new();
     f.put_u32(len32(parts.len()));
@@ -246,38 +246,29 @@ pub(crate) fn encode_section(parts: &[PartRef], a: Addrs<'_>) -> Vec<u8> {
     f
 }
 
-/// Merge `parts`, whose bodies are `bodies`, into `catalog`, which holds an
-/// `Index`'s inline sections (§R3.1, "The catalog an `Index` states"):
-///
-/// - metadata: the part's map, less the keys `removed` lists, then the
-///   inline map over it;
-/// - segments: the entries of each `Segments` part whose `dead` bit is
-///   clear, added to the inline entries.
-///
-/// A part whose `entries` differ from its body's, an entry of a stream the
-/// `Streams` section does not define, and a segment stated twice (in two
-/// parts, or in a part with its bit clear and inline) are damage.
-pub(crate) fn merge(
-    catalog: &mut Catalog,
+/// Check `parts`, whose bodies are `bodies`, against `catalog`, which
+/// holds an `Index`'s inline sections (§R3.1, "The catalog an `Index`
+/// states"), without building the merged catalog. Damage: a part of a
+/// source the `Sources` section does not hold, a body of another kind
+/// than its `what`, a part whose `entries` differ from its body's, an
+/// entry of a stream the `Streams` section does not define (a dead entry
+/// included), and a segment stated twice (in two parts, or in a part with
+/// its bit clear and inline).
+pub(crate) fn check(
+    catalog: &Catalog,
     parts: &[PartRef],
     bodies: &[Arc<Body>],
 ) -> DecodeResult<()> {
+    let mut live = std::collections::HashSet::new();
     for (p, body) in parts.iter().zip(bodies) {
-        let source = catalog.sources.get_mut(&p.source_id).ok_or_else(|| {
+        let source = catalog.sources.get(&p.source_id).ok_or_else(|| {
             Malformed(format!(
                 "the Parts section names source {}, which the Sources section does not hold",
                 p.source_id
             ))
         })?;
         match (&p.edits, &**body) {
-            (Edits::Metadata { removed }, Body::Metadata(map)) => {
-                let mut m = map.clone();
-                for k in removed {
-                    m.remove(k);
-                }
-                m.extend(std::mem::take(&mut source.metadata));
-                source.metadata = m;
-            }
+            (Edits::Metadata { .. }, Body::Metadata(_)) => {}
             (Edits::Segments { entries, .. }, Body::Segments(list)) => {
                 if list.len() as u64 != u64::from(*entries) {
                     return Err(Malformed(format!(
@@ -286,18 +277,20 @@ pub(crate) fn merge(
                         list.len()
                     )));
                 }
-                for (i, (stream_id, seq, seg)) in list.iter().enumerate() {
-                    if p.dead(i) {
-                        continue;
-                    }
-                    let Some(st) = source.streams.get_mut(stream_id) else {
+                for (i, (stream_id, seq, _)) in list.iter().enumerate() {
+                    let Some(st) = source.streams.get(stream_id) else {
                         return Err(Malformed(format!(
                             "{} holds an entry of stream {stream_id}, which the Streams \
                              section does not define",
                             p.describe()
                         )));
                     };
-                    if st.segments.insert(*seq, seg.clone()).is_some() {
+                    if p.dead(i) {
+                        continue;
+                    }
+                    if st.segments.contains_key(seq)
+                        || !live.insert((p.source_id, *stream_id, *seq))
+                    {
                         return Err(Malformed(format!(
                             "segment {seq} of stream {stream_id} of source {} is stated twice \
                              (in two parts, or in a part and inline)",
@@ -317,44 +310,158 @@ pub(crate) fn merge(
     Ok(())
 }
 
-/// A part body read and checked, as a [`PartCache`] holds it.
+/// [`check`] `parts`, then merge them into `catalog` (§R3.1, "The catalog
+/// an `Index` states"):
+///
+/// - metadata: the part's map, less the keys `removed` lists, then the
+///   inline map over it;
+/// - segments: the entries of each `Segments` part whose `dead` bit is
+///   clear, added to the inline entries.
+pub(crate) fn merge(
+    catalog: &mut Catalog,
+    parts: &[PartRef],
+    bodies: &[Arc<Body>],
+) -> DecodeResult<()> {
+    check(catalog, parts, bodies)?;
+    for (p, body) in parts.iter().zip(bodies) {
+        let source = catalog
+            .sources
+            .get_mut(&p.source_id)
+            .expect("checked: the source is held");
+        match (&p.edits, &**body) {
+            (Edits::Metadata { removed }, Body::Metadata(map)) => {
+                let mut m = map.clone();
+                for k in removed {
+                    m.remove(k);
+                }
+                m.extend(std::mem::take(&mut source.metadata));
+                source.metadata = m;
+            }
+            (Edits::Segments { .. }, Body::Segments(list)) => {
+                for (i, (stream_id, seq, seg)) in list.iter().enumerate() {
+                    if !p.dead(i) {
+                        source
+                            .streams
+                            .get_mut(stream_id)
+                            .expect("checked: the stream is defined")
+                            .segments
+                            .insert(*seq, seg.clone());
+                    }
+                }
+            }
+            _ => unreachable!("checked: each body is of its part's kind"),
+        }
+    }
+    Ok(())
+}
+
+/// The bytes a [`check`] of one `Segments` entry is charged: the
+/// `(source_id, stream_id, seq)` key it keeps.
+pub(crate) const CHECK_ENTRY_BYTES: u64 = 16;
+
+/// What a reader does with the parts of an `Index` it has read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Use {
+    /// [`merge`]: the catalog is kept. Each part named is charged its
+    /// body's length, since the merge copies the body.
+    Merge,
+    /// [`check`] only: the catalog is replaced by a later `Index`'s, or
+    /// was built another way. Each `Segments` part named is charged
+    /// [`CHECK_ENTRY_BYTES`] per entry of its body; a metadata part costs
+    /// a source lookup and is not charged.
+    Check,
+}
+
+impl Use {
+    /// What using `bodies` this way is charged.
+    fn cost(self, parts: &[PartRef], bodies: &[Arc<Body>]) -> u64 {
+        parts
+            .iter()
+            .zip(bodies)
+            .map(|(p, b)| match (self, &**b) {
+                (Use::Merge, _) => u64::from(p.body.len),
+                (Use::Check, Body::Segments(list)) => {
+                    (list.len() as u64).saturating_mul(CHECK_ENTRY_BYTES)
+                }
+                (Use::Check, Body::Metadata(_)) => 0,
+            })
+            .fold(0, u64::saturating_add)
+    }
+}
+
+/// A part body read and checked, as a [`PartCache`] holds it: the `ref`
+/// it was read for, the nonce of the region header it was read under, and
+/// whether the current open has used it.
 #[derive(Debug, Clone)]
 struct Cached {
     len: u32,
     crc: u32,
+    nonce: u64,
+    used: bool,
     body: Arc<Body>,
 }
 
 /// The part bodies a reader has read, by log address, `(seq, offset)`
 /// (§R3.1 "Reading"). A body is taken from here only for a `ref` with the
-/// same length, CRC and `what`.
+/// same length, CRC and `what`, while the space it is read through holds
+/// its region's `seq` with the nonce it was read under: a region freed
+/// and reused, or a `seq` issued again, has another nonce.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PartCache {
     parts: BTreeMap<u64, Cached>,
 }
 
 impl PartCache {
-    fn get(&self, p: &PartRef) -> Option<Arc<Body>> {
-        self.parts
-            .get(&p.body.offset)
-            .filter(|c| c.len == p.body.len && c.crc == p.body.crc && c.body.what() == p.what())
-            .map(|c| Arc::clone(&c.body))
+    fn get(&mut self, p: &PartRef, nonce: Option<u64>) -> Option<Arc<Body>> {
+        let c = self.parts.get_mut(&p.body.offset).filter(|c| {
+            c.len == p.body.len
+                && c.crc == p.body.crc
+                && c.body.what() == p.what()
+                && Some(c.nonce) == nonce
+        })?;
+        c.used = true;
+        Some(Arc::clone(&c.body))
     }
 
-    fn insert(&mut self, p: &PartRef, body: Arc<Body>) {
+    fn insert(&mut self, p: &PartRef, nonce: u64, body: Arc<Body>) {
         self.parts.insert(
             p.body.offset,
             Cached {
                 len: p.body.len,
                 crc: p.body.crc,
+                nonce,
+                used: true,
                 body,
             },
         );
     }
 
+    /// The cache an open starts from: these bodies, none of them used yet.
+    pub(crate) fn seed(&self) -> PartCache {
+        let mut c = self.clone();
+        for p in c.parts.values_mut() {
+            p.used = false;
+        }
+        c
+    }
+
+    /// Drop the bodies not used since [`seed`](Self::seed).
+    pub(crate) fn retain_used(&mut self) {
+        self.parts.retain(|_, c| c.used);
+    }
+
     /// Whether no part has been read.
     pub(crate) fn is_empty(&self) -> bool {
         self.parts.is_empty()
+    }
+
+    /// The `ref` of each part held: its log address, length and CRC.
+    pub(crate) fn refs(&self) -> impl Iterator<Item = Ref> + '_ {
+        self.parts.iter().map(|(&offset, c)| Ref {
+            offset,
+            len: c.len,
+            crc: c.crc,
+        })
     }
 
     /// The log addresses of the parts read.
@@ -367,7 +474,7 @@ impl PartCache {
 /// Why the parts of an `Index` were not read and merged.
 #[derive(Debug)]
 pub(crate) enum PartError<E> {
-    /// The caller's budget refused a part's length.
+    /// The caller's budget refused a charge.
     Stopped(E),
     /// A read failed other than by reaching past a region.
     Io(std::io::Error),
@@ -378,11 +485,12 @@ pub(crate) enum PartError<E> {
 
 /// Read each part of `parts` that `cache` does not hold through `r`, which
 /// reads at log addresses: check its CRC and decode it. `charge` is called
-/// with the length of every part named, one taken from `cache` included,
-/// before it is read or taken: a merge copies the body, so its cost grows
-/// with each name, and one cached body named many times, or by many
-/// `Index` records, is charged each time. Returns the bodies in the order
-/// of `parts`, and puts those read into `cache`.
+/// with the length of each body read, before it is read. A body taken from
+/// `cache` is first located through `r` with a read of no bytes, so the
+/// `ref` must lie in a region `r`'s space holds, with the nonce the body
+/// was read under, and a reader that checks headers after each read
+/// ([`super::Mapped`]) reads the region's header (§R8.3). Returns the
+/// bodies in the order of `parts`, and puts those read into `cache`.
 pub(crate) fn load<R: ReadAt + ?Sized, E>(
     r: &R,
     parts: &[PartRef],
@@ -390,21 +498,33 @@ pub(crate) fn load<R: ReadAt + ?Sized, E>(
     mut charge: impl FnMut(u64) -> Result<(), E>,
 ) -> Result<Vec<Arc<Body>>, PartError<E>> {
     let a = Addrs(r.space().map(|s| &**s));
+    let nonce_of = |p: &PartRef| {
+        r.space()
+            .and_then(|s| s.region(super::seq_of(p.body.offset)))
+            .map(|(_, n)| n)
+    };
+    let outside = |p: &PartRef| {
+        PartError::Damaged(format!(
+            "{} lies outside its region's records",
+            p.describe()
+        ))
+    };
     let mut out = Vec::with_capacity(parts.len());
     for p in parts {
-        charge(u64::from(p.body.len)).map_err(PartError::Stopped)?;
-        if let Some(b) = cache.get(p) {
+        let nonce = nonce_of(p);
+        if let Some(b) = cache.get(p, nonce) {
+            match r.read_exact_at(&mut [], p.body.offset) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(outside(p)),
+                Err(e) => return Err(PartError::Io(e)),
+            }
             out.push(b);
             continue;
         }
+        charge(u64::from(p.body.len)).map_err(PartError::Stopped)?;
         let bytes = match r.read_vec_at(p.body.offset, p.body.len as usize) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Err(PartError::Damaged(format!(
-                    "{} lies outside its region's records",
-                    p.describe()
-                )))
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(outside(p)),
             Err(e) => return Err(PartError::Io(e)),
         };
         if crc32c::crc32c(&bytes) != p.body.crc {
@@ -417,29 +537,38 @@ pub(crate) fn load<R: ReadAt + ?Sized, E>(
             PartError::Damaged(format!("{} does not decode: {}", p.describe(), m.0))
         })?;
         let body = Arc::new(body);
-        cache.insert(p, Arc::clone(&body));
+        // A read through a space holds its region's nonce; one without a
+        // space (a test) keeps 0.
+        cache.insert(p, nonce.unwrap_or(0), Arc::clone(&body));
         out.push(body);
     }
     Ok(out)
 }
 
-/// [`load`] the parts `index` names, then [`merge`] them into its catalog.
+/// [`load`] the parts `index` names, charge what `how` costs, then
+/// [`merge`] them into its catalog or only [`check`] them.
 pub(crate) fn resolve<R: ReadAt + ?Sized, E>(
     r: &R,
     index: &mut IndexMeta,
     cache: &mut PartCache,
-    charge: impl FnMut(u64) -> Result<(), E>,
+    how: Use,
+    mut charge: impl FnMut(u64) -> Result<(), E>,
 ) -> Result<(), PartError<E>> {
     if index.parts.is_empty() {
         return Ok(());
     }
-    let bodies = load(r, &index.parts, cache, charge)?;
-    merge(&mut index.catalog, &index.parts, &bodies).map_err(|m| PartError::Damaged(m.0))
+    let bodies = load(r, &index.parts, cache, &mut charge)?;
+    charge(how.cost(&index.parts, &bodies)).map_err(PartError::Stopped)?;
+    match how {
+        Use::Merge => merge(&mut index.catalog, &index.parts, &bodies),
+        Use::Check => check(&index.catalog, &index.parts, &bodies),
+    }
+    .map_err(|m| PartError::Damaged(m.0))
 }
 
-#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 /// A part an `Index` is to name, as its writer holds it: the source, the
 /// body's log address, length and CRC, and the decoded body.
+#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NamedPart<'a> {
     pub(crate) source_id: u32,
@@ -447,7 +576,6 @@ pub(crate) struct NamedPart<'a> {
     pub(crate) content: &'a Body,
 }
 
-#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 /// Split `catalog` over `named` (§R3.1, "Frozen entries"): the inline
 /// catalog and the `Parts` entries that, merged, state `catalog` again.
 /// A `Segments` entry of a part that `catalog` holds with the same value
@@ -461,6 +589,7 @@ pub(crate) struct NamedPart<'a> {
 /// # Panics
 ///
 /// When a part names a source `catalog` does not hold.
+#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 pub(crate) fn split(catalog: &Catalog, named: &[NamedPart<'_>]) -> (Catalog, Vec<PartRef>) {
     let mut inline = catalog.clone();
     let mut refs = Vec::with_capacity(named.len());

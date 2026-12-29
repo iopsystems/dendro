@@ -40,7 +40,14 @@ pub(super) fn verify_view(
         at: view.end,
         region: r.base,
     };
-    let opened = match region::open::open_capped(io, what, &view.header, &mut counts, Some(&cap)) {
+    let opened = match region::open::open_capped(
+        io,
+        what,
+        &view.header,
+        &mut counts,
+        Some(&cap),
+        &Default::default(),
+    ) {
         Ok(o) => Some(o),
         Err(e @ (Error::Corrupt { .. } | Error::UnsupportedFeature { .. })) => {
             problems.push(Problem::Corrupt(e.to_string()));

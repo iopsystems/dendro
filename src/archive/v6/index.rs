@@ -679,6 +679,24 @@ mod tests {
         assert_eq!(decode_index(&meta), Err(IndexError::MustUnderstand(0x80)));
     }
 
+    /// A `Parts` section (FORMAT-v6-regions §R3.1, code 0x8b) is a
+    /// region file's: in a linear file it is a section with the high bit
+    /// that this reader does not understand.
+    #[test]
+    fn a_parts_section_in_a_linear_file_is_refused() {
+        let mut meta = encode_index(&Catalog::new([7; 16]), 64);
+        let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
+        meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
+        meta.put_u16(PARTS_SECTION);
+        meta.put_u32(4);
+        meta.put_u32(0);
+        assert_eq!(
+            decode_index(&meta),
+            Err(IndexError::MustUnderstand(PARTS_SECTION))
+        );
+        assert_eq!(PARTS_SECTION, 139);
+    }
+
     #[test]
     fn an_unknown_section_without_the_high_bit_is_skipped_and_flagged() {
         let mut meta = encode_index(&Catalog::new([7; 16]), 64);

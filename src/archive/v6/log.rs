@@ -438,11 +438,24 @@ pub(crate) struct Counts {
 
 /// [`open`], and what it did.
 pub(crate) fn open_counting<R: ReadAt + ?Sized>(r: &R, what: &str) -> (Result<Opened>, Counts) {
+    open_seeded(r, what, &PartCache::default())
+}
+
+/// [`open_counting`], where a region file's open takes the `Index` parts
+/// `seed` holds instead of reading them again, when their regions still
+/// hold the `seq` and nonce they were read under
+/// ([`super::region::open::open_capped`]).
+pub(crate) fn open_seeded<R: ReadAt + ?Sized>(
+    r: &R,
+    what: &str,
+    seed: &PartCache,
+) -> (Result<Opened>, Counts) {
     let mut counts = Counts::default();
     let result = (|| {
         let (header_rec, header, header_extra) = read_header(r, what)?;
         if header.region_bytes.is_some() {
-            let mut opened = super::region::open::open(r, what, &header, &mut counts)?;
+            let mut opened =
+                super::region::open::open_capped(r, what, &header, &mut counts, None, seed)?;
             opened.header_extra = header_extra;
             return Ok(opened);
         }
@@ -655,6 +668,10 @@ struct Search<'a, R: ?Sized> {
     limit: u64,
     counts: &'a mut Counts,
     used: u64,
+    /// What reading, checking and merging `Index` parts has cost
+    /// (FORMAT-v6-regions §R3.1), against a budget of its own, also
+    /// `limit`.
+    parts_used: u64,
     frames: HashMap<u64, Option<Info>>,
     anchors: HashMap<u64, Anchor>,
     /// For each index of this file whose meta does not decode, by offset,
@@ -710,6 +727,22 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
                     "finding the end of the log verified more than {BUDGET_FACTOR} times the \
                      file's length plus {BUDGET_CONST} bytes of meta and blobs: the bytes after \
                      the last record hold record-shaped data nested too deep to search"
+                ),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Charge `n` bytes of reading, checking or merging `Index` parts.
+    fn charge_parts(&mut self, n: u64) -> std::result::Result<(), Attempt> {
+        self.parts_used = self.parts_used.saturating_add(n);
+        if self.parts_used > self.limit {
+            return Err(Attempt::OverBudget(corrupt(
+                self.what,
+                format!(
+                    "the parts the Index records of the log name cost more than {BUDGET_FACTOR} \
+                     times the file's length plus {BUDGET_CONST} bytes to read, check and merge: \
+                     the Parts sections name more part bytes than the file can hold"
                 ),
             )));
         }
@@ -1346,6 +1379,7 @@ fn attempt_at<R: ReadAt + ?Sized>(
         limit: search_budget(len),
         counts,
         used: 0,
+        parts_used: 0,
         frames: HashMap::new(),
         anchors: HashMap::new(),
         unreadable: HashMap::new(),
@@ -1484,19 +1518,21 @@ fn attempt_at<R: ReadAt + ?Sized>(
     }
 }
 
-/// Read the parts `index`, the `Index` at `at`, names and merge them into
-/// its catalog (FORMAT-v6-regions §R3.1, §R5 step 4), taking those already
-/// read from `cache`. The length of every part named, read or taken from
-/// `cache`, counts against the attempt's budget.
+/// Read the parts `index`, the `Index` at `at`, names, and merge them into
+/// its catalog or check them, as `how` says (FORMAT-v6-regions §R3.1, §R5
+/// step 4), taking those already read from `cache`. Each body read, and
+/// what `how` costs ([`parts::Use`]), is charged to the attempt's parts
+/// budget.
 fn resolve_parts<R: ReadAt + ?Sized>(
     s: &mut Search<'_, R>,
     index: &mut IndexMeta,
     at: u64,
     cache: &mut PartCache,
+    how: parts::Use,
 ) -> std::result::Result<(), Attempt> {
     let r = s.r;
     let what = s.what;
-    parts::resolve(r, index, cache, |n| s.charge(n)).map_err(|e| match e {
+    parts::resolve(r, index, cache, how, |n| s.charge_parts(n)).map_err(|e| match e {
         PartError::Stopped(a) => a,
         PartError::Io(e) => read_err(what, e),
         PartError::Damaged(m) => Attempt::Failed(corrupt(
@@ -1563,7 +1599,7 @@ fn build<R: ReadAt + ?Sized>(
     };
     let index_rec = &records[0];
     if let Some(cache) = parts {
-        resolve_parts(s, &mut index, index_rec.offset, cache)?;
+        resolve_parts(s, &mut index, index_rec.offset, cache, parts::Use::Merge)?;
     }
     let mut catalog = index.catalog.clone();
     catalog.skipped_unknown |= index_skipped;
@@ -1759,6 +1795,7 @@ fn region_search<'a, R: ReadAt + ?Sized>(
         limit: search_budget(file_len),
         counts,
         used: 0,
+        parts_used: 0,
         frames: HashMap::new(),
         anchors: HashMap::new(),
         unreadable: HashMap::new(),
@@ -1777,8 +1814,12 @@ fn region_search<'a, R: ReadAt + ?Sized>(
 /// newest, read to the `prev_end` its successor names). An `Index` inside
 /// the log is part of it; the catalog is built from the last one, as a
 /// linear file's from its newest. `file_len` sizes the search budget.
-/// The parts every `Index` of the log names are read once each, kept in
-/// `parts`, and merged into that `Index`'s catalog (§R3.1).
+/// The parts every `Index` of the log names are read once each and kept in
+/// `parts` (§R3.1). Those of the `Index` the catalog is built from are
+/// merged into it; those of an earlier `Index` are checked as a merge
+/// would check them ([`parts::check`]). A body `parts` already holds,
+/// read under the nonce the space now holds for its region, is not read
+/// again.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn region_log<R: ReadAt + ?Sized>(
     r: &R,
@@ -1859,7 +1900,9 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
             chain.push(next);
         }
         // §R5 step 4: the parts of every `Index` of the log are read, those
-        // of an `Index` a later one replaces included.
+        // of an `Index` a later one replaces included. A later `Index`
+        // replaces this one's catalog, so its parts are checked and not
+        // merged.
         for info in chain[..newest]
             .iter()
             .filter(|i| i.kind == Kind::Index as u8)
@@ -1868,7 +1911,7 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
                 return Err(Attempt::Changed { len: s.len });
             };
             if let (Decoded::Index(mut i), _) = decode_or_fail(what, &f)? {
-                resolve_parts(&mut s, &mut i, info.offset, parts)?;
+                resolve_parts(&mut s, &mut i, info.offset, parts, parts::Use::Check)?;
             }
         }
         let opened = build(&mut s, header, &chain[newest..], Some(parts))?;

@@ -526,6 +526,51 @@ impl RegionWriter {
         self.parts.remove(i);
     }
 
+    /// Write the header of the cold region at `p` again with its `seq`
+    /// and a new nonce, as a region freed and reused under a `seq` issued
+    /// again holds it (FORMAT-v6-regions §R8.3), and write each named
+    /// part in it again, the same bytes at the same place, under the new
+    /// seed.
+    pub(crate) fn reissue_cold(&mut self, p: u32) {
+        use crate::archive::v6::codec::{Blob, Put};
+        let old = self.regions[&p];
+        assert_eq!(old.role, Role::Cold, "a cold region");
+        let mut h = super::read_region_header(
+            &self.bytes[..],
+            p,
+            self.region_bytes,
+            &self.header.file_uuid,
+        )
+        .expect("reads from memory")
+        .expect("a header this build reads")
+        .expect("a header that checks");
+        h.nonce = self.next_nonce();
+        let start = self.region_start(p);
+        self.put(start, &h.encode_block());
+        self.regions.get_mut(&p).expect("in use").nonce = h.nonce;
+        let seed = seed_crc(h.seq, h.nonce);
+        for part in self.parts.clone() {
+            if super::seq_of(part.body.offset) != h.seq {
+                continue;
+            }
+            let mut meta = Vec::new();
+            meta.put_u32(1);
+            meta.put_blob(Blob {
+                offset: 0,
+                len: part.body.len,
+                crc: part.body.crc,
+            });
+            let body_start =
+                crate::archive::v6::record::Layout::of(meta.len() as u32, u64::from(part.body.len))
+                    .expect("fits")
+                    .body_start;
+            let at = start + super::within(part.body.offset);
+            let body = self.bytes[at as usize..at as usize + part.body.len as usize].to_vec();
+            let rec = encode_seeded(Some(seed), Kind::Blobs as u8, 0, 0, &meta, &body);
+            self.put(at - body_start, &rec);
+        }
+    }
+
     /// The entries of `source_id`'s segments that no named part holds
     /// live, as a `Segments` part's body orders them.
     pub(crate) fn inline_segments(
@@ -763,6 +808,10 @@ impl RegionFixture {
     /// new `Segments` part in a cold region (FORMAT-v6-regions §R3.1), and
     /// name it in every later `Index`. Returns the part's index among the
     /// parts named.
+    ///
+    /// # Panics
+    ///
+    /// When the file has no source `source_id`.
     pub fn move_segments_to_part(&mut self, source_id: u32) -> usize {
         let entries = self.w.inline_segments(source_id);
         self.w.write_part(source_id, Body::Segments(entries))
@@ -772,6 +821,10 @@ impl RegionFixture {
     /// cold region, in place of any metadata part the source has, and name
     /// it in every later `Index`. Returns the part's index among the parts
     /// named.
+    ///
+    /// # Panics
+    ///
+    /// When the file has no source `source_id`.
     pub fn move_metadata_to_part(&mut self, source_id: u32) -> usize {
         if let Some(i) = self
             .w
@@ -786,6 +839,10 @@ impl RegionFixture {
     }
 
     /// Stop naming the part at index `i` among the parts named.
+    ///
+    /// # Panics
+    ///
+    /// When fewer than `i + 1` parts are named.
     pub fn unname_part(&mut self, i: usize) {
         self.w.unname_part(i)
     }

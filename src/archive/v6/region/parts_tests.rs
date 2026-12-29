@@ -605,12 +605,12 @@ fn a_writer_refuses_a_file_with_parts() {
     assert_eq!(std::fs::read(&path).unwrap(), f.bytes());
 }
 
-/// A merge copies a part's body, so a body named many times is charged
-/// to the open's search budget each time, a cached one included. Here
-/// forty sources name one metadata body of about 1.9 MiB; the file is
-/// about 8 MiB, and the budget eight times that plus 1 MiB. Charged only
-/// when read, the body would cost 1.9 MiB, and the open would build forty
-/// copies of it.
+/// A merge copies a part's body, so the `Index` the catalog is built from
+/// is charged each body's length for every part it names, to a parts
+/// budget of eight times the file's length plus 1 MiB. Here forty sources
+/// name one metadata body of about 1.9 MiB; the file is about 8 MiB.
+/// Charged only when read, the body would cost 1.9 MiB, and the open would
+/// build forty copies of it.
 #[test]
 fn a_body_named_many_times_counts_against_the_budget() {
     let mut f = RegionFixture::create(S);
@@ -636,5 +636,135 @@ fn a_body_named_many_times_counts_against_the_budget() {
     f.w.parts_override = Some(refs);
     f.index();
     let e = corrupt(&f);
-    assert!(e.contains("verified more than"), "{e}");
+    assert!(
+        e.contains("parts the Index records of the log name cost more than"),
+        "{e}"
+    );
+}
+
+/// §R6.5 writes an `Index` at every clean close, and §R6.4 step 3 goes on
+/// in the same region, so a head region's log can hold many `Index`
+/// records naming the same parts. Each `Index` the catalog is not built
+/// from is checked, not merged: its metadata parts cost a source lookup.
+/// Here 120 `Index` records name one metadata part of about 1.9 MiB in a
+/// file of about 8 MiB, and the file opens.
+#[test]
+fn a_head_log_of_many_index_records_naming_one_part_opens() {
+    let mut f = RegionFixture::create(S);
+    let value = "v".repeat(1_900_000);
+    let id = f.add_source_with_metadata("src", &[("k", &value)]);
+    f.move_metadata_to_part(id);
+    for _ in 0..120 {
+        f.index();
+    }
+    let o = open(&f).unwrap();
+    assert_eq!(o.catalog.sources[&id].metadata["k"], value);
+    assert!(f.bytes().len() < 9 << 20, "{}", f.bytes().len());
+    let a = Archive::open_bytes(f.bytes().to_vec()).unwrap();
+    assert_eq!(a.read_sources().unwrap().len(), 1);
+}
+
+/// §R3.1: "an entry of a stream the `Streams` section does not define" is
+/// damage, a dead entry included.
+#[test]
+fn a_dead_entry_of_an_undefined_stream_is_corrupt() {
+    let mut f = content();
+    let mut entries = f.w.inline_segments(SRC);
+    entries.retain(|e| e.0 == 2);
+    for e in &mut entries {
+        e.0 = 9;
+    }
+    f.w.write_part(SRC, Body::Segments(entries));
+    index_with(&mut f, |refs| {
+        refs[0].edits = Edits::Segments {
+            entries: 2,
+            dead: vec![0b11],
+        }
+    });
+    let e = corrupt(&f);
+    assert!(
+        e.contains("stream 9, which the Streams section does not define"),
+        "{e}"
+    );
+}
+
+/// §R3.1: a `Segments` body is "ordered by `stream_id` then the segment's
+/// `seq`", so one entry twice in one body is damage, whether its `dead`
+/// bits are clear or set.
+#[test]
+fn the_same_entry_twice_in_one_part_is_corrupt() {
+    for dead in [vec![], vec![0b11]] {
+        let mut f = content();
+        let mut entries = f.w.inline_segments(SRC);
+        entries.truncate(1);
+        entries.push(entries[0].clone());
+        let space = f.w.space();
+        let bytes = Body::Segments(entries).encode(crate::archive::v6::index::Addrs(Some(&space)));
+        let body = f.w.write_part_bytes(&bytes);
+        f.w.name_part(SRC, body, Body::Segments(vec![]));
+        index_with(&mut f, |refs| {
+            refs[0].edits = Edits::Segments {
+                entries: 2,
+                dead: dead.clone(),
+            }
+        });
+        let e = corrupt(&f);
+        assert!(e.contains("is stated twice in one part"), "{dead:?}: {e}");
+    }
+}
+
+/// §R3.1, "Frozen entries": after a `SetIdentity` of a source whose
+/// metadata is in a part, "the part is no longer named; the source's
+/// metadata is inline again". The catalog equals the inline twin's before
+/// the next `Index` (the log applies the `SetIdentity` to the merged
+/// catalog) and after it. A part still named, with the part's keys
+/// `removed`, states the same catalog.
+#[test]
+fn set_identity_un_names_a_metadata_part() {
+    use crate::archive::v6::ops::Op;
+    let set_identity = |f: &mut RegionFixture| {
+        let labels = f.w.catalog.sources[&SRC].labels.clone();
+        f.w.commit(&[Op::SetIdentity {
+            source_id: SRC,
+            labels,
+            metadata: [("x".to_string(), "9".to_string())].into(),
+        }]);
+    };
+    for keep_naming in [false, true] {
+        let mut a = content();
+        a.move_metadata_to_part(SRC);
+        let mut b = content();
+        b.cold_region(&[b"nothing names this"]);
+        change_both(&mut a, &mut b, |f| {
+            f.index();
+        });
+        change_both(&mut a, &mut b, set_identity);
+        assert_eq!(catalog(&a), catalog(&b));
+        if !keep_naming {
+            let i =
+                a.w.parts
+                    .iter()
+                    .position(|p| matches!(p.content, Body::Metadata(_)))
+                    .unwrap();
+            a.unname_part(i);
+        }
+        change_both(&mut a, &mut b, |f| {
+            f.index();
+        });
+        let i = newest_index(&a);
+        assert_eq!(i.parts.len(), usize::from(keep_naming));
+        if keep_naming {
+            assert_eq!(
+                i.parts[0].edits,
+                Edits::Metadata {
+                    removed: vec!["a".into(), "b".into(), "c".into()]
+                }
+            );
+        }
+        assert_eq!(
+            i.catalog.sources[&SRC].metadata,
+            [("x".to_string(), "9".to_string())].into()
+        );
+        assert_eq!(catalog(&a), catalog(&b), "keep naming: {keep_naming}");
+    }
 }

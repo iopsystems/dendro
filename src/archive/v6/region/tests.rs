@@ -738,10 +738,24 @@ fn a_capped_open_of_a_reused_region_is_evicted() {
     let header = crate::archive::v6::log::read_header(f.bytes(), "f")
         .unwrap()
         .1;
-    let got = open::open_capped(f.bytes(), "f", &header, &mut Counts::default(), Some(&cap));
+    let got = open::open_capped(
+        f.bytes(),
+        "f",
+        &header,
+        &mut Counts::default(),
+        Some(&cap),
+        &Default::default(),
+    );
     assert!(matches!(got, Err(Error::Evicted { .. })), "{got:?}");
     // The same region unchanged: the cap applies.
-    let got = open::open_capped(&bytes[..], "f", &header, &mut Counts::default(), Some(&cap));
+    let got = open::open_capped(
+        &bytes[..],
+        "f",
+        &header,
+        &mut Counts::default(),
+        Some(&cap),
+        &Default::default(),
+    );
     assert_eq!(got.unwrap().end, opened.end);
 }
 
