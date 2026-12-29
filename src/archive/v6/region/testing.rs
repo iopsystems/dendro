@@ -531,6 +531,7 @@ impl RegionWriter {
     /// again holds it (FORMAT-v6-regions §R8.3), and write each named
     /// part in it again, the same bytes at the same place, under the new
     /// seed.
+    #[cfg(test)]
     pub(crate) fn reissue_cold(&mut self, p: u32) {
         use crate::archive::v6::codec::{Blob, Put};
         let old = self.regions[&p];
