@@ -2241,11 +2241,13 @@ attempt's cut open; otherwise it fails with `Corrupt`. A record damaged
 in a file whose length does not move fails each attempt the same way, at
 the first open when both views name it, and ends in `Corrupt`. A record
 that stays damaged, and that both views name, is read by the next
-attempt's first open, and that open reports `Corrupt` whatever the
-length does (§4.2, "Restarts"). `Evicted` at the limit therefore needs a
-record that fails in each of the four cut opens and checks in each first
-open between them: one punched under the cut open, or damaged and then
-restored. When punches fall under all four cut opens and the length
+attempt's first open, which reports it by §4.2's rules: `Corrupt`,
+except that a record that reads as punched in a file whose length
+changes during every attempt gives `Evicted` until the writer stops
+(§4.2, "Restarts"). `Evicted` at the limit of this open therefore needs
+each of the four cut opens to fail on a record the next first open does
+not find damaged: one punched under the cut open, which the newer index
+no longer names, or one damaged and then restored. When punches fall under all four cut opens and the length
 returns to the same value during the last attempt (§4.2, residual
 cases), the result is `Corrupt` for an undamaged file.
 

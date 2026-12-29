@@ -515,13 +515,19 @@ that the first open does not also check: both read the same newest index,
 and the cut removes only the last commit. The one record the cut open
 checks further is its last one, whose blobs it reads (§2.4), and a blob
 that fails there ends the log rather than giving `Corrupt`. So a record
-that stays damaged gives `Corrupt` whatever the length does: a probe
-with a damaged record that the newest index names, in a file grown by a
-block at every 1st, 3rd or 7th length read, returned `Corrupt` from the
-first open each time. `Evicted` at the limit needs a record that fails in
-each of the four cut opens and checks in each first open between them.
-An earlier version of this section and of FORMAT-v6.md §12.1 said a
-damaged record in a growing file reads as `Evicted`; that was wrong.
+that stays damaged is reported by the first open, not by this loop. In
+probes with a record that the newest index names: filled with `0xa5`, in
+a file grown by a block at every 1st, 3rd or 7th length read, the first
+open returned `Corrupt` each time; with a 512-byte block zeroed, so that
+it reads as punched, in a file grown at every length read, the first
+open returned `Evicted`, which is §4.2's rule ("Restarts"), and
+`Corrupt` when the file grew at every third length read or not at all.
+`Evicted` at this loop's limit needs each of the four cut opens to fail
+on a record the next first open does not find damaged: one punched under
+the cut open, which the newer index no longer names, or one damaged and
+then restored. An earlier version of this section and of FORMAT-v6.md
+§12.1 said this loop reports a damaged record in a growing file as
+`Evicted`; that was wrong.
 Directed tests in `src/archive/store/cut_open_tests.rs`
 cover the loop: each cut open fails while the length moves (`Evicted`),
 each fails at an unchanged length (`Corrupt`), a record damaged during

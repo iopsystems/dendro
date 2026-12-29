@@ -401,8 +401,8 @@ fn is_successor(held: &HeaderMeta, h: &HeaderMeta) -> bool {
 /// and the cut open's `Corrupt` otherwise. A damaged record in a file whose
 /// length does not move fails each attempt the same way and ends in
 /// `Corrupt`. A record that stays damaged, and that both views name, fails
-/// the next attempt's first open, which reports `Corrupt` whatever the
-/// length does (§12.1).
+/// the next attempt's first open, which reports it by §4.2's restart
+/// rules (§12.1).
 fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
     let mut prev_len = None;
     let mut attempt = 0;
