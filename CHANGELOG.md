@@ -113,12 +113,18 @@ prerelease, but does not publish to crates.io.
   starts. Files written and errors returned are unchanged.
 - `ArchiveMut::insert_wal_rows`, `insert_wal_rows_batch` and
   `Transaction::insert_wal_rows` refuse a row at or below its stream's
-  newest row, sealed or live, with the new `Error::OutOfOrder`, and write
-  nothing of the commit: the rule `Writer` already applied (FORMAT-v6.md
-  §5.1). Before, the row was written, and a live one was readable at the
-  origin but never shipped by a replication publisher already past it.
-  The bound is the archive before the commit, so a stream's rows may still
-  arrive in any order within one commit. `Writer` is unaffected.
+  newest row, sealed or live, with the new `Error::OutOfOrder`; none of the
+  rows of that call is written, and the single insert and the batch write
+  nothing. Before, such a row was written (live when above the stream's
+  floor, and then never shipped by a replication publisher already past
+  it), except at a live row's timestamp, which was refused with
+  `Error::Message`. The comparison is with the archive before the commit,
+  so rows may arrive in any order within one commit, and `Writer` is
+  unaffected. Deleting a stream's newest segment and inserting rows at or
+  below its end in one transaction is now refused: use two commits, or
+  insert a replacement segment. The stream's recorded bound is not checked,
+  so after `delete_segment` removes the newest segment a later commit can
+  still insert a live row that a publisher has passed and will not ship.
 
 ### Fixed
 
