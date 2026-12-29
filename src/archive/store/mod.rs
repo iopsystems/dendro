@@ -148,10 +148,15 @@ struct Hook {
     run: Box<dyn FnOnce() + Send>,
 }
 
-/// The armed [`Hook`] of an [`Io::Scripted`], if any.
+/// The armed [`Hook`] of an [`Io::Scripted`], if any, and the hooks armed
+/// one after another once it has run. Each queued hook counts its `at`
+/// from the read after the one that ran the hook before it.
 #[cfg(test)]
 #[derive(Default)]
-struct Script(RefCell<Option<Hook>>);
+struct Script(
+    RefCell<Option<Hook>>,
+    RefCell<std::collections::VecDeque<Hook>>,
+);
 
 #[cfg(test)]
 impl std::fmt::Debug for Script {
@@ -176,7 +181,9 @@ impl Script {
             }
             return None;
         }
-        slot.take().map(|h| h.run)
+        let run = slot.take().map(|h| h.run);
+        *slot = self.1.borrow_mut().pop_front();
+        run
     }
 
     /// The closure, when it runs before a read of `n` bytes.
@@ -192,7 +199,9 @@ impl Script {
             *at -= 1;
             return None;
         }
-        slot.take().map(|h| h.run)
+        let run = slot.take().map(|h| h.run);
+        *slot = self.1.borrow_mut().pop_front();
+        run
     }
 }
 
@@ -203,12 +212,14 @@ impl ReadAt for Io {
             Io::Bytes(b) => b.len_now(),
             #[cfg(test)]
             Io::Scripted(f, script) => {
-                if let Some(run) = script.on_len(true) {
-                    run();
-                }
+                // A hook queued behind one that runs before this read
+                // counts from the next read.
+                let ran = script.on_len(true).map(|run| run()).is_some();
                 let len = f.len_now();
-                if let Some(run) = script.on_len(false) {
-                    run();
+                if !ran {
+                    if let Some(run) = script.on_len(false) {
+                        run();
+                    }
                 }
                 len
             }
@@ -378,16 +389,21 @@ fn is_successor(held: &HeaderMeta, h: &HeaderMeta) -> bool {
 /// the one the open read, which a writer rewrites only after its append
 /// failed (§2.4).
 ///
-/// The cut open reads through [`Capped`], whose length cannot change, so
-/// it cannot see the length change that tells a record punched under an
-/// open from a damaged one (§10.1, §4.2 "Restarts"). A writer that wrote
-/// an index past the cut and punched what the cut view's index names
-/// meanwhile makes it report `Corrupt`. When the file's length moved
-/// during the cut open, the whole open is done again, up to
-/// [`CUT_REOPENS`] times; the cut open's `Corrupt` is returned only when
-/// the length did not move, or after the last attempt, so damage is still
-/// never reported as retryable (§12.3).
+/// The cut open reads through [`Capped`], whose length is at most the cut,
+/// so it never shows the file growing past it. It cannot see the length
+/// change that tells a record punched under an open from a damaged one
+/// (§10.1, §4.2 "Restarts"). A writer that wrote an index past the cut and
+/// punched what the cut view's index names meanwhile makes it report
+/// `Corrupt`. So a `Corrupt` from the cut open is not reported at once: the
+/// whole open is done again, up to [`CUT_REOPENS`] times. After the last
+/// attempt the result is [`Error::Evicted`] when the file's length moved
+/// during that attempt or differs from the length after the previous one,
+/// and the cut open's `Corrupt` otherwise. A damaged record in a file whose
+/// length does not move fails each attempt the same way and ends in
+/// `Corrupt`; in a file a writer keeps growing it gives `Evicted` until the
+/// length is stable (§12.1).
 fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
+    let mut prev_len = None;
     let mut attempt = 0;
     loop {
         let opened = log::open(io, what)?;
@@ -423,11 +439,19 @@ fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
                 view.opened_len = opened.len;
                 return Ok(view);
             }
-            Err(e @ Error::Corrupt { .. }) if attempt < CUT_REOPENS => {
+            Err(e @ Error::Corrupt { .. }) => {
                 let len = io.len_now().map_err(|e| read_failed(what, e))?;
-                if len == opened.len {
-                    return Err(e);
+                if attempt == CUT_REOPENS {
+                    let moved = len != opened.len || prev_len.is_some_and(|p| p != opened.len);
+                    return Err(if moved {
+                        Error::Evicted {
+                            what: what.to_string(),
+                        }
+                    } else {
+                        e
+                    });
                 }
+                prev_len = Some(len);
                 attempt += 1;
             }
             Err(e) => return Err(e),
@@ -436,7 +460,7 @@ fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
 }
 
 /// How many times [`open_view`] opens the file again after its cut open
-/// reported `Corrupt` while the file's length moved.
+/// reported `Corrupt`.
 const CUT_REOPENS: usize = 3;
 
 /// Open again a reader's view of a region file, which must be the same
@@ -2878,6 +2902,8 @@ fn names_superseded(f: &Handle, path: &Path) -> bool {
     cfg!(unix) && sys::is_file_at(f, path).is_ok_and(|same| same)
 }
 
+#[cfg(test)]
+mod cut_open_tests;
 #[cfg(test)]
 mod region_tests;
 #[cfg(test)]
