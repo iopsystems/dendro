@@ -824,3 +824,87 @@ fn a_tick_with_two_entries_for_one_source_out_of_order_is_kept() {
     drop(a);
     archive.join().unwrap();
 }
+
+/// A closure that ignores the refusal goes on, and the transaction commits
+/// the rest of its work: only the refused call's rows are missing.
+#[test]
+fn a_transaction_that_ignores_the_refusal_commits_the_rest() {
+    for (name, layout) in layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ignored.dendro");
+        let mut db = ArchiveMut::create_with_layout(&path, layout).unwrap();
+        let id = db.insert_source(&meta("a")).unwrap();
+        db.insert_wal_rows(id, &[row("s", 5)]).unwrap();
+        db.transaction(|tx| {
+            tx.insert_wal_rows(id, &[row("s", 6)])?;
+            assert_out_of_order(tx.insert_wal_rows(id, &[row("s", 3)]), "s", 3, 5, name);
+            tx.insert_wal_rows(id, &[row("s", 7)])
+        })
+        .unwrap();
+        drop(db);
+        assert_eq!(live_ts(&path, id, "s"), [5, 6, 7], "{name}");
+    }
+}
+
+/// Inserts row 7 on `s`, after `retire` has left the stream with no live
+/// row and no segment at or above 7 but a floor at 10, and checks that the
+/// insert is accepted and the row is neither live nor read.
+fn a_row_below_the_floor_is_written_and_not_live(retire: impl Fn(&mut ArchiveMut, i64)) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("floor.dendro");
+    let mut db = ArchiveMut::create(&path).unwrap();
+    let id = db.insert_source(&meta("a")).unwrap();
+    retire(&mut db, id);
+    assert!(db.read_wal(id, "s").unwrap().is_empty());
+    assert!(db.read_segments(id, "s").unwrap().is_empty());
+    db.insert_wal_rows(id, &[row("s", 7)]).unwrap();
+    for reader in [&*db, &Archive::open(&path).unwrap()] {
+        assert!(reader.live_wal(id, "s").unwrap().is_empty());
+        assert!(reader.read_wal(id, "s").unwrap().is_empty());
+    }
+    drop(db);
+    assert!(read_back(&path).get("a/s").is_none_or(|s| s.is_empty()));
+}
+
+/// After a discard of live rows 5 and 10, the stream holds no row, so a
+/// row at 7 is above its newest row and accepted, and at or below its floor
+/// and not live (FORMAT-v6.md §5.1).
+#[test]
+fn a_row_below_a_discarded_row_is_written_and_not_live() {
+    a_row_below_the_floor_is_written_and_not_live(|db, id| {
+        db.insert_wal_rows(id, &[row("s", 5), row("s", 10)])
+            .unwrap();
+        assert_eq!(db.discard_live_rows(id, &|s| s == "s").unwrap(), 2);
+    });
+}
+
+/// The same after a prune of live rows 5 and 10.
+#[test]
+fn a_row_below_a_pruned_row_is_written_and_not_live() {
+    a_row_below_the_floor_is_written_and_not_live(|db, id| {
+        db.insert_wal_rows(id, &[row("s", 5), row("s", 10)])
+            .unwrap();
+        assert_eq!(db.prune_wal(id, "s", 10).unwrap(), 2);
+    });
+}
+
+/// The same after retention evicts a segment of rows 5 and 10: retention
+/// does not lower the floor.
+#[test]
+fn a_row_below_an_evicted_segment_is_written_and_not_live() {
+    a_row_below_the_floor_is_written_and_not_live(|db, id| {
+        db.insert_segment(
+            id,
+            "s",
+            0,
+            &SegmentMeta {
+                rows: 2,
+                first_ts: 5,
+                last_ts: 10,
+            },
+            b"5,10",
+        )
+        .unwrap();
+        assert_eq!(db.evict_before(id, 11).unwrap().segments, 1);
+    });
+}
