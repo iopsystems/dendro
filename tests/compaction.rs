@@ -1265,3 +1265,60 @@ fn a_rebase_failure_after_its_rename_is_not_counted_as_skipped() {
     }
     assert!(replaced >= 3, "{replaced} failures fell after the rename");
 }
+
+/// `compact` on a file in the region layout merges the segments and does
+/// not rebase: the rebase is refused on a region file, the refusal is not
+/// counted in `rebases_skipped`, and `compact` returns `Ok`.
+#[test]
+fn compact_on_a_region_file_merges_and_does_not_rebase() {
+    use dendro::archive::Layout;
+    let layout = Layout::Regions {
+        region_bytes: 4 << 20,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.dendro");
+    let mut db = ArchiveMut::create_with_layout(&path, layout).unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    for k in 0..10i64 {
+        let rows = [row(2 * k + 1, 3), row(2 * k + 2, 3)];
+        let ts: Vec<i64> = rows.iter().map(|r| r.ts).collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("timestamp", DataType::Int64, false),
+            Field::new("v0", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ts.clone())) as ArrayRef,
+                Arc::new(Int64Array::from(ts.clone())) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let bytes = encode_batch(schema, &batch).unwrap();
+        let m = dendro::archive::SegmentMeta {
+            rows: 2,
+            first_ts: ts[0],
+            last_ts: ts[1],
+        };
+        db.insert_segment(id, "s", k as u64 + 1, &m, &bytes)
+            .unwrap();
+    }
+    let before = timestamps(&path);
+    assert_eq!(before.len(), 20);
+    let len = std::fs::metadata(&path).unwrap().len();
+    let done = compact(&mut db, &CompactSpec::to_rows(8)).unwrap();
+    assert_eq!((done.before, done.after, done.merges), (10, 3, 3));
+    let stats = db.space_stats().unwrap();
+    assert_eq!(stats.rebases, 0);
+    assert_eq!(stats.rebases_skipped, 0);
+    assert_eq!(stats.last_rebase_skipped, None);
+    assert!(stats.regions.is_some(), "still a region file");
+    assert!(
+        std::fs::metadata(&path).unwrap().len() >= len,
+        "no rebase shrank the file"
+    );
+    drop(db);
+    assert_eq!(timestamps(&path), before);
+    // The file still opens for writing only with the regions layout.
+    ArchiveMut::open_with_layout(&path, layout).unwrap();
+}

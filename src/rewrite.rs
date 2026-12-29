@@ -367,7 +367,10 @@ pub fn compact_stream_with<M: MetadataMerge + ?Sized>(
 /// `last_rebase_skipped`. A failure after it (the directory sync) leaves
 /// the archive rebased and is counted in `rebases` only. Until a directory
 /// sync succeeds, every later append to the archive then fails
-/// ([`ArchiveMut::rebase`]). On v5, merging
+/// ([`ArchiveMut::rebase`]). On a file in the region layout
+/// ([`Layout::Regions`](crate::archive::Layout::Regions)) the rebase is
+/// refused: `compact` merges, returns `Ok`, and counts nothing in
+/// `rebases` or `rebases_skipped`, so the file does not shrink. On v5, merging
 /// 400 segments to one took a read
 /// from 12.10 ms to 643 µs.
 pub fn compact(db: &mut ArchiveMut, spec: &CompactSpec) -> Result<Compacted> {

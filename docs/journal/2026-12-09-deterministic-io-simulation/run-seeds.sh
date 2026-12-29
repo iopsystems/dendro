@@ -2,9 +2,10 @@
 # Run simulation seeds in parallel: run-seeds.sh <mode> <first> <count> [jobs]
 # <mode> is adversarial, ext4 or xfs. Prints one line per seed, ending in
 # the layout it ran (SIM_LAYOUT, linear by default); a failing seed prints
-# its violations. Exits non-zero when any seed failed, and when the seed
-# lines printed are not one per seed asked for (a build that failed, or a
-# stale binary that does not run the seeds).
+# its violations. Exits 3 when the seed lines tagged with the layout asked
+# for are not one per seed (a build that failed, or a stale binary that
+# does not run the seeds or ignores SIM_LAYOUT), whether or not a seed
+# failed; otherwise 1 when any seed failed.
 set -euo pipefail
 mode=$1 first=$2 count=$3 jobs=${4:-8}
 cd "$(git rev-parse --show-toplevel)"
@@ -30,12 +31,17 @@ for j in $(seq 0 $((jobs - 1))); do
 done
 wait || true
 cat "$out"/*.log | grep -E '^seed |^violation' || true
-lines=$(cat "$out"/*.log | grep -cE '^seed [0-9]+ (ok|FAILED)' || true)
+# Only seed lines that end in the layout asked for count: a binary that
+# ignores SIM_LAYOUT prints untagged lines, or lines with the other tag.
+want=${SIM_LAYOUT:-linear}
+lines=$(cat "$out"/*.log | grep -cE "^seed [0-9]+ (ok|FAILED) .*layout=${want}:?\$" || true)
+failed=0
 if grep -q 'FAILED' "$out"/*.log; then
   echo "failures:"; grep -h 'FAILED' "$out"/*.log
-  exit 1
+  failed=1
 fi
 if [ "$lines" -ne "$count" ]; then
-  echo "run-seeds.sh: $lines seed lines for $count seeds; logs in $out" >&2
+  echo "run-seeds.sh: $lines seed lines tagged layout=$want for $count seeds; logs in $out" >&2
   exit 3
 fi
+exit $failed
