@@ -812,9 +812,10 @@ fn the_next_writer_opens_a_closed_log_with_trailing_zeros() {
 /// acknowledged. The power fails, keeping no directory operation that was
 /// not synced (the adversarial mode keeps a file's synced bytes but not a
 /// rename whose directory sync never ran). The file must open and hold
-/// row 1. Before the open synced the directory of a file that was not
-/// rebased, the path did not exist (simulation seeds 249 and 770, random
-/// profile, adversarial, in order).
+/// row 1. Without the open's directory sync the path does not exist after
+/// the power loss (the journal entry's "The five linear seeds that
+/// failed at c47bd32": seeds 249 and 770, random profile, adversarial, in
+/// order).
 fn a_create_whose_directory_sync_failed(crash: bool) {
     use crate::archive::v6::fault::FaultPoint;
     use crate::error::Error;
@@ -871,10 +872,12 @@ fn a_writers_open_makes_a_create_killed_at_its_directory_sync_durable() {
 /// meanwhile the writer finishes `C`, evicts the first three segments and
 /// reclaims, which writes an index past the cut and punches the evicted
 /// records. The cut open cannot see the length change that marks a record
-/// as punched (§10.1), so it read the punched records its newest index
-/// names as damage and returned `Corrupt` (the simulation's finding 4:
-/// random profile, adversarial, in order, seeds 103, 631 and 914). The read
-/// must succeed with a view that holds `C`'s row or leaves it out.
+/// as punched (§10.1), so it reads the punched records its newest index
+/// names as damage and fails with `Corrupt`; without the reopen
+/// (`open_view`) the synced read returns that error (the journal
+/// entry's finding 4: random profile, adversarial, in order, seeds 103, 631
+/// and 914). The read must succeed with a view that holds `C`'s row or
+/// leaves it out.
 #[test]
 fn a_synced_read_cut_at_an_unsynced_commit_survives_a_punch_during_its_open() {
     use crate::archive::v6::sim::fs::SimCall;

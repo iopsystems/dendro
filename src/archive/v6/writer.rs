@@ -2400,14 +2400,14 @@ mod clock_tests {
 }
 
 #[cfg(all(test, unix))]
-mod rebased_dir_tests {
+mod renamed_dir_tests {
     use super::*;
 
-    /// A writer's open of a rebased file syncs the directory the rebase
-    /// renamed in: through a symlink, the target's directory, not the
-    /// link's. A path that does not resolve is an error.
+    /// A writer's open syncs the directory of the resolved path: through a
+    /// symlink, the target's directory, not the link's. A path that does
+    /// not resolve is an error.
     #[test]
-    fn the_rebased_directory_is_the_resolved_paths() {
+    fn the_synced_directory_is_the_resolved_paths() {
         let outer = tempfile::tempdir().unwrap();
         let a = outer.path().join("a");
         let b = outer.path().join("b");
