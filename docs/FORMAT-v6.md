@@ -2247,9 +2247,10 @@ changes during every attempt gives `Evicted` until the writer stops
 (§4.2, "Restarts"). `Evicted` at the limit of this open therefore needs
 each of the four cut opens to fail on a record the next first open does
 not find damaged: one punched under the cut open, which the newer index
-no longer names, or one damaged and then restored. When punches fall under all four cut opens and the length
-returns to the same value during the last attempt (§4.2, residual
-cases), the result is `Corrupt` for an undamaged file.
+no longer names, or one damaged and then restored. When punches fall
+under all four cut opens and the length returns to the same value during
+the last attempt (§4.2, residual cases), the result is `Corrupt` for an
+undamaged file.
 
 A held view costs memory only. v5's warning that a held snapshot stops
 checkpoints has no counterpart.
