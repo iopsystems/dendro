@@ -17,6 +17,7 @@ use super::record::{
     align8, read_frame, read_framed, Framed, Head, HeaderMeta, Kind, Layout, END_SYNC,
     FEATURE_REGIONS, FORMAT_VERSION, HEADER_OFFSET, HEAD_LEN, MAGIC, MUST_UNDERSTAND, TAIL_LEN,
 };
+use super::region::parts::{self, PartCache, PartError};
 use crate::error::{Error, Result};
 
 /// The backward search reads this much per step (§4.2 step 2).
@@ -181,6 +182,9 @@ pub(crate) fn decode(f: &Framed) -> std::result::Result<(Decoded, bool), DecodeE
                 Err(IndexError::MustUnderstand(code)) => {
                     Err(DecodeError::Unsupported(format!("index section {code:#x}")))
                 }
+                Err(IndexError::UnknownPart(what)) => Err(DecodeError::Unsupported(format!(
+                    "an index part of what {what}"
+                ))),
             }
         }
         Kind::Closed => {
@@ -1450,7 +1454,7 @@ fn attempt_at<R: ReadAt + ?Sized>(
                 }),
             });
         }
-        let opened = build(&mut s, header, &chain)?;
+        let opened = build(&mut s, header, &chain, None)?;
         // §4.2 step 6. A writer punches records only after it has written
         // the index that made them dead and then moved the file's length
         // (§10.1), so a punch after this attempt read the length changes
@@ -1480,11 +1484,35 @@ fn attempt_at<R: ReadAt + ?Sized>(
     }
 }
 
+/// Read the parts `index`, the `Index` at `at`, names and merge them into
+/// its catalog (FORMAT-v6-regions §R3.1, §R5 step 4), taking those already
+/// read from `cache`. The bytes read count against the attempt's budget.
+fn resolve_parts<R: ReadAt + ?Sized>(
+    s: &mut Search<'_, R>,
+    index: &mut IndexMeta,
+    at: u64,
+    cache: &mut PartCache,
+) -> std::result::Result<(), Attempt> {
+    let r = s.r;
+    let what = s.what;
+    parts::resolve(r, index, cache, |n| s.charge(n)).map_err(|e| match e {
+        PartError::Stopped(a) => a,
+        PartError::Io(e) => read_err(what, e),
+        PartError::Damaged(m) => Attempt::Failed(corrupt(
+            what,
+            format!("the Index at log address {at:#x}: {m}"),
+        )),
+    })
+}
+
 /// Build the catalog from the index (`chain[0]`) and the records after it.
+/// In a region file, `parts` holds the parts read so far, and the index's
+/// parts are merged into its catalog.
 fn build<R: ReadAt + ?Sized>(
     s: &mut Search<'_, R>,
     header: &HeaderMeta,
     chain: &[Info],
+    parts: Option<&mut PartCache>,
 ) -> std::result::Result<Opened, Attempt> {
     let what = s.what;
     let len = s.len;
@@ -1529,10 +1557,13 @@ fn build<R: ReadAt + ?Sized>(
     let mut decoded = decoded.into_iter();
     // `chain[0]` is the walk's index, and the frame read above matched its
     // kind, so this holds an `Index`. Restart rather than panic if not.
-    let Some((Decoded::Index(index), index_skipped)) = decoded.next() else {
+    let Some((Decoded::Index(mut index), index_skipped)) = decoded.next() else {
         return Err(restart(None));
     };
     let index_rec = &records[0];
+    if let Some(cache) = parts {
+        resolve_parts(s, &mut index, index_rec.offset, cache)?;
+    }
     let mut catalog = index.catalog.clone();
     catalog.skipped_unknown |= index_skipped;
     if let Some(at) = rebuild_live(s, &index, &mut catalog, index_rec.offset)? {
@@ -1745,6 +1776,8 @@ fn region_search<'a, R: ReadAt + ?Sized>(
 /// newest, read to the `prev_end` its successor names). An `Index` inside
 /// the log is part of it; the catalog is built from the last one, as a
 /// linear file's from its newest. `file_len` sizes the search budget.
+/// The parts every `Index` of the log names are read once each, kept in
+/// `parts`, and merged into that `Index`'s catalog (§R3.1).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn region_log<R: ReadAt + ?Sized>(
     r: &R,
@@ -1755,6 +1788,7 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
     exact: bool,
     file_len: u64,
     counts: &mut Counts,
+    parts: &mut PartCache,
 ) -> Result<Opened> {
     let mut s = region_search(r, what, header.file_uuid, limit, file_len, counts);
     let run = (|| -> std::result::Result<Opened, Attempt> {
@@ -1823,7 +1857,20 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
             }
             chain.push(next);
         }
-        let opened = build(&mut s, header, &chain[newest..])?;
+        // §R5 step 4: the parts of every `Index` of the log are read, those
+        // of an `Index` a later one replaces included.
+        for info in chain[..newest]
+            .iter()
+            .filter(|i| i.kind == Kind::Index as u8)
+        {
+            let Some(f) = s.framed(info.offset)? else {
+                return Err(Attempt::Changed { len: s.len });
+            };
+            if let (Decoded::Index(mut i), _) = decode_or_fail(what, &f)? {
+                resolve_parts(&mut s, &mut i, info.offset, parts)?;
+            }
+        }
+        let opened = build(&mut s, header, &chain[newest..], Some(parts))?;
         if exact && opened.end != limit {
             return Err(Attempt::Failed(corrupt(
                 what,

@@ -828,17 +828,6 @@ fn verify_finds_a_regions_section_without_the_base_as_newest() {
     );
 }
 
-/// A `Parts` section (0x8b, required) is not read by this build: the open
-/// reports `UnsupportedFeature`.
-#[test]
-fn a_parts_section_is_an_unsupported_feature() {
-    let mut f = with_rows(1);
-    f.w.extra_section = Some(0x8b);
-    f.index();
-    let e = Archive::open_bytes(f.bytes().to_vec()).unwrap_err();
-    assert!(matches!(e, Error::UnsupportedFeature { .. }), "{e:?}");
-}
-
 /// Reads of `images[n]`, where `n` counts the header-vector reads made so
 /// far: the file holds the same headers throughout and another record
 /// content, which a writer changing a log's tail does without moving the

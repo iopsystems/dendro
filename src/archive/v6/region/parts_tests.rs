@@ -1,0 +1,604 @@
+//! `Index` parts (FORMAT-v6-regions §R3.1): the merge in open, against a
+//! file that states the same catalog inline, and each damage case.
+
+use super::parts::{Body, Edits, PartRef};
+use super::testing::RegionFixture;
+use super::*;
+use crate::archive::v6::log::{self, Opened};
+use crate::archive::Archive;
+use crate::error::Error;
+
+const S: u64 = MIN_REGION_BYTES;
+const SRC: u32 = 1;
+
+/// A source with metadata, two streams, five segments and live rows.
+fn content() -> RegionFixture {
+    let mut f = RegionFixture::create(S);
+    assert_eq!(
+        f.add_source_with_metadata("src", &[("a", "1"), ("b", "2"), ("c", "3")]),
+        SRC
+    );
+    assert_eq!(f.define_stream(SRC, "s"), 1);
+    assert_eq!(f.define_stream(SRC, "t"), 2);
+    for seq in 1..=3u64 {
+        let ts = seq as i64 * 10;
+        f.segment(SRC, 1, seq, 2, ts, ts + 1, format!("s{seq}").as_bytes());
+    }
+    for seq in 1..=2u64 {
+        let ts = seq as i64 * 10;
+        f.segment(SRC, 2, seq, 2, ts, ts + 1, format!("t{seq}").as_bytes());
+    }
+    f.wal_row(SRC, 1, 100, b"live");
+    f
+}
+
+/// [`content`] with its segments and metadata moved into parts, and an
+/// `Index` naming them.
+fn with_parts() -> RegionFixture {
+    let mut f = content();
+    f.move_segments_to_part(SRC);
+    f.move_metadata_to_part(SRC);
+    f.index();
+    f
+}
+
+/// [`content`] with the same regions in use and the same catalog inline:
+/// a cold region holding a blob nothing names, then an `Index`.
+fn inline_twin() -> RegionFixture {
+    let mut f = content();
+    f.cold_region(&[b"nothing names this"]);
+    f.index();
+    f
+}
+
+fn open(f: &RegionFixture) -> crate::error::Result<Opened> {
+    log::open(f.bytes(), "f")
+}
+
+fn corrupt(f: &RegionFixture) -> String {
+    match Archive::open_bytes(f.bytes().to_vec()) {
+        Err(e @ Error::Corrupt { .. }) => e.to_string(),
+        Err(e) => panic!("not Corrupt: {e:?}"),
+        Ok(_) => panic!("opened"),
+    }
+}
+
+/// The parts the next `Index` of `f` would name, edited by `edit`, and an
+/// `Index` naming them.
+fn index_with(f: &mut RegionFixture, edit: impl FnOnce(&mut Vec<PartRef>)) {
+    let mut refs = f.w.parts_section();
+    edit(&mut refs);
+    f.w.parts_override = Some(refs);
+    f.index();
+}
+
+/// The newest `Index` of `f`, decoded, with its parts unmerged.
+fn newest_index(f: &RegionFixture) -> crate::archive::v6::index::IndexMeta {
+    let o = open(f).unwrap();
+    let space = &o.regions.as_ref().unwrap().space;
+    let m = Mapped {
+        inner: f.bytes(),
+        space,
+        check_headers: false,
+    };
+    let fr = read_framed(&m, o.newest_index, o.end).unwrap().unwrap();
+    match log::decode(&fr).unwrap().0 {
+        log::Decoded::Index(i) => *i,
+        _ => panic!("not an Index"),
+    }
+}
+
+/// §R3.1, "The catalog an `Index` states": a file whose newest `Index`
+/// names a metadata part and a `Segments` part opens to the catalog of a
+/// file that states the same content inline. The parts are named, and
+/// the inline sections leave out what they hold.
+#[test]
+fn a_catalog_with_parts_equals_the_one_stated_inline() {
+    let f = with_parts();
+    let i = newest_index(&f);
+    assert_eq!(i.parts.len(), 2);
+    let src = &i.catalog.sources[&SRC];
+    assert!(src.metadata.is_empty());
+    assert!(src.streams.values().all(|s| s.segments.is_empty()));
+    let got = open(&f).unwrap();
+    let want = open(&inline_twin()).unwrap();
+    assert_eq!(got.catalog, want.catalog);
+    assert_eq!(got.regions.as_ref().unwrap().parts.addresses().len(), 2);
+    assert_eq!(want.catalog.sources[&SRC].metadata.len(), 3);
+    assert_eq!(
+        want.catalog.sources[&SRC]
+            .streams
+            .values()
+            .map(|s| s.segments.len())
+            .sum::<usize>(),
+        5
+    );
+    // The same through the public reads.
+    let a = Archive::open_bytes(f.bytes().to_vec()).unwrap();
+    let b = Archive::open_bytes(inline_twin().bytes().to_vec()).unwrap();
+    assert_eq!(a.read_sources().unwrap(), b.read_sources().unwrap());
+    for s in ["s", "t"] {
+        assert_eq!(
+            a.read_segments(1, s).unwrap(),
+            b.read_segments(1, s).unwrap()
+        );
+    }
+}
+
+/// The meta length of the newest `Index` of `f`.
+fn index_meta_len(f: &RegionFixture) -> usize {
+    let o = open(f).unwrap();
+    let m = Mapped {
+        inner: f.bytes(),
+        space: &o.regions.as_ref().unwrap().space,
+        check_headers: false,
+    };
+    read_framed(&m, o.newest_index, o.end)
+        .unwrap()
+        .unwrap()
+        .meta
+        .len()
+}
+
+/// Apply the same changes to a file with parts, `a`, and its inline
+/// twin, `b`. When `op` writes an `Index`, `a`'s is padded to the length
+/// of `b`'s, so the records after it lie at the same log addresses in
+/// both.
+fn change_both(a: &mut RegionFixture, b: &mut RegionFixture, op: impl Fn(&mut RegionFixture)) {
+    let before = open(b).unwrap().newest_index;
+    op(b);
+    if open(b).unwrap().newest_index != before {
+        a.w.pad_index_to = Some(index_meta_len(b));
+    }
+    op(a);
+    a.w.pad_index_to = None;
+}
+
+/// The catalog of `f`, with `skipped_unknown` clear: the padding of a
+/// file with parts is a section this build skips.
+fn catalog(f: &RegionFixture) -> crate::archive::v6::catalog::Catalog {
+    let mut c = open(f).unwrap().catalog;
+    c.skipped_unknown = false;
+    c
+}
+
+/// §R3.1, "Frozen entries": the log after an `Index` with parts applies
+/// to the merged catalog, and the next `Index` states the changes as
+/// `dead` bits, inline replacements and `removed` keys. At each step the
+/// catalog equals the inline twin's, before the next `Index`, after it,
+/// and after a region change whose `Index` names the parts again.
+#[test]
+fn dead_bits_and_removed_keys_state_the_changes() {
+    let mut a = content();
+    a.move_segments_to_part(SRC);
+    a.move_metadata_to_part(SRC);
+    let mut b = content();
+    b.cold_region(&[b"nothing names this"]);
+    change_both(&mut a, &mut b, |f| {
+        f.index();
+    });
+    change_both(&mut a, &mut b, |f| {
+        f.drop_segment(SRC, 1, 2);
+        // Replace a segment in place: a drop, then the same seq again.
+        f.drop_segment(SRC, 2, 1);
+        f.segment(SRC, 2, 1, 3, 10, 12, b"t1 again");
+        f.segment(SRC, 1, 4, 1, 40, 40, b"s4");
+        f.patch_metadata(SRC, &[("a", "one"), ("d", "4")], &["b"]);
+    });
+    assert_eq!(catalog(&a), catalog(&b));
+    change_both(&mut a, &mut b, |f| {
+        f.index();
+    });
+    let i = newest_index(&a);
+    let dead: Vec<_> = i.parts.iter().map(|p| p.edits.clone()).collect();
+    assert!(
+        dead.contains(&Edits::Metadata {
+            removed: vec!["b".into()]
+        }),
+        "{dead:?}"
+    );
+    // Ordinals: (1,1) (1,2) (1,3) (2,1) (2,2); (1,2) dropped and (2,1)
+    // replaced.
+    assert!(
+        dead.contains(&Edits::Segments {
+            entries: 5,
+            dead: vec![0b0_1010],
+        }),
+        "{dead:?}"
+    );
+    let inline = &i.catalog.sources[&SRC];
+    assert_eq!(
+        inline.metadata.keys().collect::<Vec<_>>(),
+        vec!["a", "d"],
+        "a set key and a changed key inline"
+    );
+    assert_eq!(
+        inline.streams[&2].segments.len(),
+        1,
+        "the replacement inline"
+    );
+    assert_eq!(catalog(&a), catalog(&b));
+    change_both(&mut a, &mut b, |f| {
+        f.change_region();
+        f.wal_row(SRC, 1, 101, b"after");
+    });
+    assert_eq!(newest_index(&a).parts.len(), 2);
+    assert_eq!(catalog(&a), catalog(&b));
+}
+
+/// Region files without parts read no part.
+#[test]
+fn a_file_without_parts_reads_none() {
+    let o = open(&inline_twin()).unwrap();
+    assert!(o.regions.unwrap().parts.is_empty());
+}
+
+// The damage cases. Each is `Corrupt`, and the message names the rule.
+
+/// §R3.1: "The `entries` of the part's `edits` in the `Parts` section
+/// must equal the body's `entries`; a part whose counts differ is damage
+/// (`Corrupt`)."
+#[test]
+fn entries_that_differ_from_the_body_are_corrupt() {
+    let mut f = content();
+    f.move_segments_to_part(SRC);
+    index_with(&mut f, |refs| {
+        refs[0].edits = Edits::Segments {
+            entries: 6,
+            dead: vec![],
+        }
+    });
+    let e = corrupt(&f);
+    assert!(
+        e.contains("6 entries in the Parts section and 5 in its body"),
+        "{e}"
+    );
+}
+
+/// §R3.1: "A segment stated twice (in two parts ...) is damage."
+#[test]
+fn a_segment_in_two_parts_is_corrupt() {
+    let mut f = content();
+    f.move_segments_to_part(SRC);
+    let entries = match &f.w.parts[0].content {
+        Body::Segments(e) => e.clone(),
+        _ => unreachable!(),
+    };
+    f.w.write_part(SRC, Body::Segments(entries));
+    // The encoder sets the second part's bits; a damaged section clears
+    // them.
+    index_with(&mut f, |refs| {
+        refs[1].edits = Edits::Segments {
+            entries: 5,
+            dead: vec![],
+        }
+    });
+    let e = corrupt(&f);
+    assert!(e.contains("is stated twice"), "{e}");
+}
+
+/// §R3.1: "A segment stated twice (... in a part with its bit clear and
+/// inline) is damage."
+#[test]
+fn a_segment_in_a_part_and_inline_is_corrupt() {
+    let mut f = content();
+    f.move_segments_to_part(SRC);
+    // The part's entry for (1, 2) live, and the same seq inline.
+    f.drop_segment(SRC, 1, 2);
+    f.segment(SRC, 1, 2, 9, 20, 29, b"s2 again");
+    index_with(&mut f, |refs| {
+        refs[0].edits = Edits::Segments {
+            entries: 5,
+            dead: vec![],
+        }
+    });
+    let e = corrupt(&f);
+    assert!(
+        e.contains("segment 2 of stream 1 of source 1 is stated twice"),
+        "{e}"
+    );
+}
+
+/// §R3.1: "A source has at most one such part" (a metadata part).
+#[test]
+fn a_source_with_two_metadata_parts_is_corrupt() {
+    let mut f = content();
+    f.move_metadata_to_part(SRC);
+    index_with(&mut f, |refs| {
+        let again = refs[0].clone();
+        refs.push(again);
+    });
+    let e = corrupt(&f);
+    assert!(e.contains("has two metadata parts"), "{e}");
+}
+
+/// §R2.1: "A part must fit half a region."
+#[test]
+fn a_part_larger_than_half_a_region_is_corrupt() {
+    let mut f = content();
+    f.move_metadata_to_part(SRC);
+    index_with(&mut f, |refs| refs[0].body.len = (S / 2 + 1) as u32);
+    let e = corrupt(&f);
+    assert!(e.contains("more than half a region"), "{e}");
+    // The control: at half a region exactly, the size check passes and
+    // the CRC check fails.
+    let mut f = content();
+    f.move_metadata_to_part(SRC);
+    index_with(&mut f, |refs| refs[0].body.len = (S / 2) as u32);
+    let e = corrupt(&f);
+    assert!(!e.contains("more than half a region"), "{e}");
+}
+
+/// §R5 step 4: each part is "checked by its CRC". A body damaged in
+/// place does not match the CRC its `ref` carries.
+#[test]
+fn a_part_that_fails_its_crc_is_corrupt() {
+    let mut f = content();
+    f.move_metadata_to_part(SRC);
+    f.index();
+    let body = f.w.parts[0].body;
+    let space = f.w.space();
+    let (_, at) = space.to_file(body.offset).unwrap();
+    f.bytes_mut()[at as usize + 2] ^= 1;
+    let e = corrupt(&f);
+    assert!(e.contains("does not match its CRC"), "{e}");
+}
+
+/// §R3.1: "`dead` is either empty (`dead_len` 0, no entry dead) or
+/// `ceil(entries / 8)` bytes ... as is a `dead_len` of another length."
+#[test]
+fn a_dead_bitmap_of_another_length_is_corrupt() {
+    let mut f = content();
+    f.move_segments_to_part(SRC);
+    index_with(&mut f, |refs| {
+        refs[0].edits = Edits::Segments {
+            entries: 5,
+            dead: vec![0, 0],
+        }
+    });
+    let e = corrupt(&f);
+    assert!(e.contains("dead bitmap of 2 bytes"), "{e}");
+}
+
+/// §R3.1: "... as is ... an entry of a stream the `Streams` section does
+/// not define."
+#[test]
+fn an_entry_of_an_undefined_stream_is_corrupt() {
+    let mut f = content();
+    let mut entries = f.w.inline_segments(SRC);
+    entries.retain(|e| e.0 == 2);
+    for e in &mut entries {
+        e.0 = 9;
+    }
+    f.w.write_part(SRC, Body::Segments(entries));
+    index_with(&mut f, |refs| {
+        refs[0].edits = Edits::Segments {
+            entries: 2,
+            dead: vec![],
+        }
+    });
+    let e = corrupt(&f);
+    assert!(
+        e.contains("stream 9, which the Streams section does not define"),
+        "{e}"
+    );
+}
+
+/// A part of a source the `Sources` section does not hold: its metadata
+/// and segments have no source to merge into.
+#[test]
+fn a_part_of_an_unknown_source_is_corrupt() {
+    let mut f = content();
+    f.move_metadata_to_part(SRC);
+    index_with(&mut f, |refs| refs[0].source_id = 7);
+    let e = corrupt(&f);
+    assert!(e.contains("names source 7"), "{e}");
+}
+
+/// §R3.1: a `Segments` body is "ordered by `stream_id` then the segment's
+/// `seq`", and nothing follows it; §R9 checks "its encoding".
+#[test]
+fn a_part_body_out_of_order_or_with_trailing_bytes_is_corrupt() {
+    let mut f = content();
+    let mut entries = f.w.inline_segments(SRC);
+    entries.swap(0, 1);
+    f.w.write_part(SRC, Body::Segments(entries));
+    index_with(&mut f, |_| {});
+    let e = corrupt(&f);
+    assert!(e.contains("not ordered by stream_id then seq"), "{e}");
+
+    let mut f = content();
+    let space = f.w.space();
+    let mut bytes = Body::Metadata(f.w.catalog.sources[&SRC].metadata.clone())
+        .encode(crate::archive::v6::index::Addrs(Some(&space)));
+    bytes.push(0);
+    let body = f.w.write_part_bytes(&bytes);
+    f.w.name_part(SRC, body, Body::Metadata(Default::default()));
+    index_with(&mut f, |_| {});
+    let e = corrupt(&f);
+    assert!(
+        e.contains("does not decode") && e.contains("trailing"),
+        "{e}"
+    );
+}
+
+/// A part's `ref` must lie in its region's records, after the header
+/// block (§R2.2).
+#[test]
+fn a_part_inside_a_header_block_is_corrupt() {
+    let mut f = content();
+    f.move_metadata_to_part(SRC);
+    index_with(&mut f, |refs| {
+        refs[0].body.offset = within_set(refs[0].body.offset, 64)
+    });
+    let e = corrupt(&f);
+    assert!(e.contains("lies outside its region's records"), "{e}");
+}
+
+fn within_set(a: u64, w: u64) -> u64 {
+    addr(seq_of(a), w)
+}
+
+/// "the Parts section appears twice".
+#[test]
+fn a_parts_section_twice_is_corrupt() {
+    let mut f = content();
+    f.move_metadata_to_part(SRC);
+    f.w.extra_section = Some(parts::PARTS_SECTION);
+    f.index();
+    let e = corrupt(&f);
+    assert!(e.contains("the Parts section appears twice"), "{e}");
+}
+
+/// §R3.1, "What does not move": "a reader refuses a `what` it does not
+/// know", by §14.6's high-bit rule: `UnsupportedFeature`, not `Corrupt`.
+#[test]
+fn an_unknown_what_is_an_unsupported_feature() {
+    let mut f = content();
+    f.move_metadata_to_part(SRC);
+    f.index();
+    // Find the Parts section's first `what` byte in the newest Index and
+    // set it to 2, then rewrite the record's CRCs.
+    let o = open(&f).unwrap();
+    let space = o.regions.as_ref().unwrap().space.clone();
+    let (_, at) = space.to_file(o.newest_index).unwrap();
+    let m = Mapped {
+        inner: f.bytes(),
+        space: &space,
+        check_headers: false,
+    };
+    let fr = read_framed(&m, o.newest_index, o.end).unwrap().unwrap();
+    let mut meta = fr.meta.clone();
+    let code = parts::PARTS_SECTION.to_le_bytes();
+    let pos = (0..meta.len() - 10)
+        .rev()
+        .find(|&i| meta[i..i + 2] == code && meta[i + 6..i + 10] == 1u32.to_le_bytes())
+        .expect("the Parts section");
+    meta[pos + 10] = 2;
+    let (seq, nonce) = {
+        let (p, n) = space.region(seq_of(o.newest_index)).unwrap();
+        let _ = p;
+        (seq_of(o.newest_index), n)
+    };
+    let rec = crate::archive::v6::record::encode_seeded(
+        Some(seed_crc(seq, nonce)),
+        fr.head.kind,
+        fr.head.number,
+        fr.head.index_offset,
+        &meta,
+        &[],
+    );
+    assert_eq!(rec.len() as u64, o.end - o.newest_index);
+    f.bytes_mut()[at as usize..at as usize + rec.len()].copy_from_slice(&rec);
+    let e = Archive::open_bytes(f.bytes().to_vec()).unwrap_err();
+    assert!(
+        matches!(&e, Error::UnsupportedFeature { feature, .. } if feature.contains("what 2")),
+        "{e:?}"
+    );
+}
+
+/// §R5 step 4: the parts of every `Index` of the log are read, an
+/// earlier one's included, so a damaged part that only an `Index` a later
+/// one replaces names is still found.
+#[test]
+fn a_damaged_part_of_an_earlier_index_is_corrupt() {
+    let mut f = content();
+    let i = f.move_metadata_to_part(SRC);
+    f.index();
+    let body = f.w.parts[i].body;
+    f.unname_part(i);
+    f.index();
+    f.wal_row(SRC, 1, 101, b"after");
+    let space = f.w.space();
+    let (_, at) = space.to_file(body.offset).unwrap();
+    open(&f).unwrap();
+    f.bytes_mut()[at as usize] ^= 1;
+    let e = corrupt(&f);
+    assert!(e.contains("does not match its CRC"), "{e}");
+}
+
+/// §R3: "a part whose region now holds another `seq` is gone." §R5 step
+/// 5: every part the `Index` names "must lie in a region whose header
+/// holds that `seq`"; "a reader whose two consecutive attempts read the
+/// same header vector and meet the same mismatch reports `Corrupt`". The
+/// cold region is freed, and then reused by another cold region.
+#[test]
+fn a_part_whose_region_holds_another_seq_is_corrupt_at_open() {
+    let f0 = with_parts();
+    let cold = f0.w.parts[0].body;
+    let space = f0.w.space();
+    let (p, _) = space.region(seq_of(cold.offset)).unwrap();
+    for reuse in [false, true] {
+        let mut f = f0.clone();
+        f.free_unpunched(p);
+        if reuse {
+            assert_eq!(f.cold_region(&[b"another use"]), p);
+        }
+        let mut counts = log::Counts::default();
+        let (header_rec, header, _) = log::read_header(f.bytes(), "f").unwrap();
+        let _ = header_rec;
+        let got = open::open(f.bytes(), "f", &header, &mut counts);
+        let e = got.unwrap_err();
+        assert!(matches!(e, Error::Corrupt { .. }), "{e:?}");
+        assert!(
+            e.to_string()
+                .contains(&format!("names seq {}", seq_of(cold.offset))),
+            "{e}"
+        );
+        // The second attempt read the same vector and met the same
+        // mismatch.
+        assert_eq!(counts.restarts, 1);
+    }
+}
+
+/// `verify` runs the open's checks of every part (§R9): a part damaged
+/// after the handle opened is reported at both depths.
+#[test]
+fn verify_finds_a_damaged_part() {
+    use crate::archive::Depth;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.dendro");
+    let mut f = with_parts();
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = Archive::open(&path).unwrap();
+    assert!(db.verify(Depth::Full).unwrap().problems.is_empty());
+    let body = f.w.parts[0].body;
+    let (_, at) = f.w.space().to_file(body.offset).unwrap();
+    f.bytes_mut()[at as usize + 1] ^= 1;
+    std::fs::write(&path, f.bytes()).unwrap();
+    for depth in [Depth::Quick, Depth::Full] {
+        let problems: Vec<String> = db
+            .verify(depth)
+            .unwrap()
+            .problems
+            .iter()
+            .map(|p| format!("{p:?}"))
+            .collect();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("does not match its CRC")),
+            "{depth:?}: {problems:?}"
+        );
+    }
+}
+
+/// A writer of this build does not open a file whose `Index` names parts.
+#[cfg(feature = "write")]
+#[test]
+fn a_writer_refuses_a_file_with_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.dendro");
+    let f = with_parts();
+    std::fs::write(&path, f.bytes()).unwrap();
+    let e = crate::archive::ArchiveMut::open_with_layout(
+        &path,
+        crate::archive::Layout::Regions { region_bytes: S },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&e, Error::UnsupportedFeature { feature, .. } if feature.contains("Index parts")),
+        "{e:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), f.bytes());
+}

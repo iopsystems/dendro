@@ -772,6 +772,32 @@ fn refresh_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Re
         at = f.end();
         frames.push(f);
     }
+    // Step 2: the parts an `Index` found here names that the view has not
+    // read (§R3.1), each followed by a read of its region's header
+    // (§R8.3). A part that is gone, does not check or does not merge opens
+    // the view again, and the open reports it.
+    let mut parts_read = None;
+    for f in frames.iter().filter(|f| f.head.kind == Kind::Index as u8) {
+        let Ok((log::Decoded::Index(mut i), _)) = log::decode(f) else {
+            return reopen_region_view(io, view, what, synced);
+        };
+        if i.parts.is_empty() {
+            continue;
+        }
+        let checked = Mapped {
+            inner: io,
+            space: &space,
+            check_headers: true,
+        };
+        let cache = parts_read.get_or_insert_with(|| r.parts.clone());
+        match region::parts::resolve(&checked, &mut i, cache, |_| Ok::<(), ()>(())) {
+            Ok(()) => {}
+            Err(region::parts::PartError::Io(e)) if !region::is_gone(&e) => {
+                return Err(read_failed(what, e))
+            }
+            Err(_) => return reopen_region_view(io, view, what, synced),
+        }
+    }
     // Step 3.
     let Some(pv) = probe(io, r, &file_uuid, what)? else {
         return reopen_region_view(io, view, what, synced);
@@ -848,6 +874,9 @@ fn refresh_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Re
     r.vector = pv;
     if !keep_bound {
         r.bound = None;
+    }
+    if let Some(p) = parts_read {
+        r.parts = p;
     }
     if let Some(f) = frames.last() {
         view.catalog = catalog;

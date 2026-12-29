@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use super::parts::PartCache;
 use super::{addr, seq_of, Mapped, RegionHeader, Role, Slot, Space, Vector, HEADER_BLOCK};
 use crate::archive::v6::io::ReadAt;
 use crate::archive::v6::log::{region_holds_a_record, region_log, Counts, Opened};
@@ -64,6 +65,9 @@ pub(crate) struct Regions {
     /// The view's bound (§R8.1), if its vector holds a value whose
     /// `head_seq` is above `h`.
     pub(crate) bound: Option<Bound>,
+    /// The `Index` parts the view has read, by `(seq, offset)` (§R3.1
+    /// "Reading"): a refresh reads only parts not here.
+    pub(crate) parts: PartCache,
 }
 
 impl Regions {
@@ -325,7 +329,10 @@ fn attempt<R: ReadAt + ?Sized>(
         }
         _ => {}
     }
-    let mut opened = region_log(&m, what, header, base_index, limit, exact, file_len, counts)?;
+    let mut parts = PartCache::default();
+    let mut opened = region_log(
+        &m, what, header, base_index, limit, exact, file_len, counts, &mut parts,
+    )?;
     debug_assert_eq!(seq_of(opened.end), base.seq);
     opened.regions = Some(Regions {
         space: Arc::clone(&space),
@@ -333,6 +340,7 @@ fn attempt<R: ReadAt + ?Sized>(
         in_progress,
         vector: Vector { slots: Vec::new() },
         bound: None,
+        parts,
     });
     Ok(opened)
 }
