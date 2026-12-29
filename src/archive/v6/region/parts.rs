@@ -82,6 +82,7 @@ impl PartRef {
 
 /// A part's body as a writer holds it: a `Segments` part's `ref`s are log
 /// addresses. A reader decodes a body as [`Loaded`].
+#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Body {
     /// The source's `metadata` map as of the part.
