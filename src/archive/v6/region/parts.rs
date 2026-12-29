@@ -367,7 +367,7 @@ impl PartCache {
 /// Why the parts of an `Index` were not read and merged.
 #[derive(Debug)]
 pub(crate) enum PartError<E> {
-    /// The caller's check before a read refused it.
+    /// The caller's budget refused a part's length.
     Stopped(E),
     /// A read failed other than by reaching past a region.
     Io(std::io::Error),
@@ -377,23 +377,26 @@ pub(crate) enum PartError<E> {
 }
 
 /// Read each part of `parts` that `cache` does not hold through `r`, which
-/// reads at log addresses: check its CRC and decode it. `before_read` is
-/// called with each part's length before it is read. Returns the bodies in
-/// the order of `parts`, and puts those read into `cache`.
+/// reads at log addresses: check its CRC and decode it. `charge` is called
+/// with the length of every part named, one taken from `cache` included,
+/// before it is read or taken: a merge copies the body, so its cost grows
+/// with each name, and one cached body named many times, or by many
+/// `Index` records, is charged each time. Returns the bodies in the order
+/// of `parts`, and puts those read into `cache`.
 pub(crate) fn load<R: ReadAt + ?Sized, E>(
     r: &R,
     parts: &[PartRef],
     cache: &mut PartCache,
-    mut before_read: impl FnMut(u64) -> Result<(), E>,
+    mut charge: impl FnMut(u64) -> Result<(), E>,
 ) -> Result<Vec<Arc<Body>>, PartError<E>> {
     let a = Addrs(r.space().map(|s| &**s));
     let mut out = Vec::with_capacity(parts.len());
     for p in parts {
+        charge(u64::from(p.body.len)).map_err(PartError::Stopped)?;
         if let Some(b) = cache.get(p) {
             out.push(b);
             continue;
         }
-        before_read(u64::from(p.body.len)).map_err(PartError::Stopped)?;
         let bytes = match r.read_vec_at(p.body.offset, p.body.len as usize) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -425,12 +428,12 @@ pub(crate) fn resolve<R: ReadAt + ?Sized, E>(
     r: &R,
     index: &mut IndexMeta,
     cache: &mut PartCache,
-    before_read: impl FnMut(u64) -> Result<(), E>,
+    charge: impl FnMut(u64) -> Result<(), E>,
 ) -> Result<(), PartError<E>> {
     if index.parts.is_empty() {
         return Ok(());
     }
-    let bodies = load(r, &index.parts, cache, before_read)?;
+    let bodies = load(r, &index.parts, cache, charge)?;
     merge(&mut index.catalog, &index.parts, &bodies).map_err(|m| PartError::Damaged(m.0))
 }
 

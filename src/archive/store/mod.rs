@@ -775,8 +775,11 @@ fn refresh_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Re
     // Step 2: the parts an `Index` found here names that the view has not
     // read (§R3.1), each followed by a read of its region's header
     // (§R8.3). A part that is gone, does not check or does not merge opens
-    // the view again, and the open reports it.
+    // the view again, and the open reports it. The lengths of the parts
+    // named count against an open's search budget for the file's length;
+    // past it, the view is opened again, and the open reports the budget.
     let mut parts_read = None;
+    let mut budget = log::search_budget(io.len_now().map_err(|e| read_failed(what, e))?);
     for f in frames.iter().filter(|f| f.head.kind == Kind::Index as u8) {
         let Ok((log::Decoded::Index(mut i), _)) = log::decode(f) else {
             return reopen_region_view(io, view, what, synced);
@@ -790,7 +793,14 @@ fn refresh_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Re
             check_headers: true,
         };
         let cache = parts_read.get_or_insert_with(|| r.parts.clone());
-        match region::parts::resolve(&checked, &mut i, cache, |_| Ok::<(), ()>(())) {
+        let charge = |n: u64| match budget.checked_sub(n) {
+            Some(left) => {
+                budget = left;
+                Ok(())
+            }
+            None => Err(()),
+        };
+        match region::parts::resolve(&checked, &mut i, cache, charge) {
             Ok(()) => {}
             Err(region::parts::PartError::Io(e)) if !region::is_gone(&e) => {
                 return Err(read_failed(what, e))

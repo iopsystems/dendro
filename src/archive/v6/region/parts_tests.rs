@@ -521,7 +521,9 @@ fn a_damaged_part_of_an_earlier_index_is_corrupt() {
 /// 5: every part the `Index` names "must lie in a region whose header
 /// holds that `seq`"; "a reader whose two consecutive attempts read the
 /// same header vector and meet the same mismatch reports `Corrupt`". The
-/// cold region is freed, and then reused by another cold region.
+/// cold region is freed, and then reused by another cold region. The
+/// check is the `Index`'s decode, which resolves every `(seq, offset)`,
+/// a part's `ref` included, through the regions of the header vector.
 #[test]
 fn a_part_whose_region_holds_another_seq_is_corrupt_at_open() {
     let f0 = with_parts();
@@ -601,4 +603,38 @@ fn a_writer_refuses_a_file_with_parts() {
         "{e:?}"
     );
     assert_eq!(std::fs::read(&path).unwrap(), f.bytes());
+}
+
+/// A merge copies a part's body, so a body named many times is charged
+/// to the open's search budget each time, a cached one included. Here
+/// forty sources name one metadata body of about 1.9 MiB; the file is
+/// about 8 MiB, and the budget eight times that plus 1 MiB. Charged only
+/// when read, the body would cost 1.9 MiB, and the open would build forty
+/// copies of it.
+#[test]
+fn a_body_named_many_times_counts_against_the_budget() {
+    let mut f = RegionFixture::create(S);
+    let ids: Vec<u32> = (0..40).map(|i| f.add_source(&format!("src{i}"))).collect();
+    let big = std::collections::BTreeMap::from([("k".to_string(), "v".repeat(1_900_000))]);
+    let space = f.w.space();
+    let bytes = Body::Metadata(big.clone()).encode(crate::archive::v6::index::Addrs(Some(&space)));
+    let body = f.w.write_part_bytes(&bytes);
+    let refs: Vec<PartRef> = ids
+        .iter()
+        .map(|&source_id| PartRef {
+            source_id,
+            body,
+            edits: Edits::Metadata { removed: vec![] },
+        })
+        .collect();
+    // The control: named by one source, the file opens.
+    let mut one = f.clone();
+    one.w.parts_override = Some(refs[..1].to_vec());
+    one.index();
+    let o = open(&one).unwrap();
+    assert_eq!(o.catalog.sources[&ids[0]].metadata, big);
+    f.w.parts_override = Some(refs);
+    f.index();
+    let e = corrupt(&f);
+    assert!(e.contains("verified more than"), "{e}");
 }

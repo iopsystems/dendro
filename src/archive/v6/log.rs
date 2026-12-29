@@ -1486,7 +1486,8 @@ fn attempt_at<R: ReadAt + ?Sized>(
 
 /// Read the parts `index`, the `Index` at `at`, names and merge them into
 /// its catalog (FORMAT-v6-regions §R3.1, §R5 step 4), taking those already
-/// read from `cache`. The bytes read count against the attempt's budget.
+/// read from `cache`. The length of every part named, read or taken from
+/// `cache`, counts against the attempt's budget.
 fn resolve_parts<R: ReadAt + ?Sized>(
     s: &mut Search<'_, R>,
     index: &mut IndexMeta,
