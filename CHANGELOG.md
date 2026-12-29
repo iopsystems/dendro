@@ -55,14 +55,20 @@ prerelease, but does not publish to crates.io.
   name parts (the `Parts` section): source metadata and segment entries
   kept in cold regions, which open, `refresh` and `verify` read and merge
   into the catalog. A refresh, and the open a refresh makes after the
-  writer changes region, read only parts the handle has not read whose
-  region still holds the `seq` and nonce it was read under. A damaged
-  part, or a part whose region was freed or reused while an `Index` in
-  the newest head region's log names it, makes the open `Error::Corrupt`.
-  So does an open whose parts cost more than eight times the file's
-  length plus 1 MiB to read, check and merge, with an error that says
-  so. `verify` at `Depth::Full` also reports a part that is not the one
-  blob of a `Blobs` record in a cold region. A `Parts` section that does
+  writer changes region, do not read again a part the handle has read
+  while its region still holds the `seq` and nonce it was read under. A
+  damaged part, a part whose region was freed or reused while an `Index`
+  in the newest head region's log names it, or a live entry of a part
+  that names a segment in such a region, makes the open `Error::Corrupt`;
+  a dead entry's references are not followed, so a part that names
+  segments dropped since, in a region freed since, opens. An open whose
+  parts cost more than eight times the file's length plus 1 MiB to
+  read, check and merge is `Error::Corrupt`, with an error that says so;
+  an `Index` that states the same sources, streams, segments and parts
+  as one checked before it in the log adds nothing to that cost.
+  `verify` at `Depth::Full` also reports a part that is not the one blob
+  of a `Blobs` record in a cold region, for each distinct part reference
+  an `Index` of the newest head region's log names. A `Parts` section that does
   not decode, one of no bytes included, is `Error::Corrupt`, and one that
   names no part is accepted; earlier builds of this reader refused any
   `Parts` section with `Error::UnsupportedFeature`. A region

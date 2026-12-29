@@ -3649,8 +3649,8 @@ inline twin's length, so later records lie at the same log addresses.
 A review of the first round found that a valid file failed to open, that
 the open a refresh makes read every part again, that `verify` accepted a
 part that is not a `Blobs` record, and that a dead entry of an undefined
-stream was accepted. The lead decided the five open questions about the
-spec; the sentences are in FORMAT-v6-regions §R2.1, §R3.1 and §R9.
+stream was accepted. The five open questions about the spec were
+decided; the sentences are in FORMAT-v6-regions §R2.1, §R3.1 and §R9.
 
 **The parts budget.** §R6.5 writes an `Index` at every clean close and
 §R6.4 step 3 goes on in the same region, so one head log can hold many
@@ -3689,9 +3689,11 @@ Bound at the journal's 14-day sizing (arithmetic, not measured): about
 102 GiB. The open spends P on reads and P on the newest merge, and
 6.3 MiB on each earlier `Index` naming every part. The budget admits
 about 16,500 `Index` records in a head log. A head region of 8 MiB holds
-fewer: the dead bitmaps alone are up to 52 KB an `Index`, so at most
-about 160. With metadata parts only, an earlier `Index` costs the parts
-budget nothing, and the log's search budget is the bound.
+fewer: about 160 when every part has a dead entry (the dead bitmaps alone
+are up to 52 KB an `Index`); with none, the `Regions` section of about
+34 KB bounds it at about 245. With metadata parts only, an earlier
+`Index` costs the parts budget nothing, and the log's search budget is
+the bound.
 
 **The open a refresh makes.** Every region change made the refresh open
 the view again with an empty part cache, about 30 MiB re-read per reader
@@ -3732,3 +3734,116 @@ reports nothing, and `Full` reports the part.
 `a_parts_section_in_a_linear_file_is_refused` (`MustUnderstand(139)`),
 `a_refresh_over_a_part_in_a_cold_region_opened_after_the_view_opens_again`
 and `an_open_reads_a_part_two_index_records_name_once`.
+
+### Third round
+
+A review of the second round found that a part whose dead entry names a
+segment in a freed region made every fresh open `Corrupt`, that the
+parts budget still refused valid files with `Segments` parts at
+thousands of `Index` records in one head log, and that `verify` checked
+one part per address.
+
+**Dead entries are not resolved.** A part is immutable, so after
+ordinary retention (the segment dropped, its `dead` bit set in the next
+`Index`, its region freed, §R7.2) the part still holds the old
+`(seq, offset)`. The decode resolved every entry's data and caller-index
+`ref` through the header vector, before the `dead` bits were looked at,
+so a fresh open, `verify` and a writer open failed; a handle with the
+part cached kept working. §R5 step 5 covers "every `(seq, offset)` the
+resulting catalog names", and a dead entry is not in it. A body is now
+decoded with its `ref`s as stored (`parts::Loaded`, `parts::Entry`):
+`seq` and file offset. `parts::check` resolves the `ref`s of each entry
+live in the `Index` being read, and `parts::merge` resolves them again
+as it inserts; a mismatch is step 5's (open: restart, then `Corrupt` on
+an equal vector; refresh: open again). The order check, the check of an
+entry stated twice in one body and the stream lookup still apply to dead
+entries. The cache keeps the unresolved body, so a body taken from it
+and one read again give the same result under a later `Index` and a
+later vector. Tests (`region/parts_tests.rs` unless named):
+
+- `a_dead_entry_naming_a_freed_region_is_not_resolved`: segments 1 and 2
+  in head region A, a region change, segment 3, all three moved to a
+  part, 1 and 2 dropped, an `Index` with their `dead` bits, a region
+  change, A freed; and the same with A's position reused by a later
+  region change. A fresh open, `open_bytes`, and `verify` at `Quick`
+  and `Full` all see segment 3 alone, with no problem.
+- `a_dead_entry_whose_caller_index_names_a_freed_region_is_not_resolved`:
+  the same where the dead entry's data lies in a region in use and its
+  caller-index `ref` alone names A.
+- `a_live_entry_naming_a_freed_region_is_corrupt_after_one_restart`: the
+  converse, with one restart counted.
+- `a_refresh_over_dead_entries_naming_a_freed_region_succeeds`
+  (`store/region_tests.rs`): a view opened before the part was written,
+  and one opened with the part read, each refreshed after A is freed.
+- The fuzz seed `parts-dead-freed` in `fuzz/seeds/regions/`.
+
+Resolving dead entries too (the mutation) turns the first, second and
+fourth red, and the compact seed test (`a_compact_region_image_reads_as_the_file`).
+
+An entry can be live in an earlier `Index` of the base's log and dead in
+a later one. Each `Index` is checked with the entries live in it, so an
+earlier `Index` naming a live entry in a freed region still fails the
+open, as an earlier `Index` naming such a region inline already did: the
+decode of every `Index` in the log resolves its inline `ref`s. Main's
+writer keeps every region an `Index` in the base head region's log names
+inline: `index_seqs` in `writer/regions.rs` decodes each of them, and the
+writer open frees only regions neither the catalog nor those `Index`
+records name. The writer frees regions nowhere else outside held
+positions. §R7.1 and §R7.2 do not state that hold for inline items;
+see the open question in the handoff of this round.
+
+**Equal `Index` records are checked once.** Open and close cycles that
+change no segment write `Index` records whose `Sources`, `Streams`,
+`Segments` and `Parts` sections are byte-equal. `parts::check` reads
+nothing else of an `Index` (the part bodies are named in `Parts` by
+length and CRC, and the vector is the attempt's), so they check the same
+way. The open's walk of the earlier `Index` records (`region_log`) and
+the refresh's step 2 skip an `Index` whose `index::parts_check_key` (the
+four sections with their codes and lengths) equals one already checked
+in that open or refresh. The meta is still decoded, so its inline
+`ref`s are still resolved, under the log's search budget. The set holds
+each distinct key once, each a part of a meta in the log, so it is no
+larger than the base region's log; building and comparing a key costs
+its length, which the decode of the same meta already costs.
+
+`a_head_log_of_thousands_of_index_records_naming_a_large_segments_part_opens`:
+8 MiB regions, one commit of 12,000 one-byte segments, all moved to a
+part, 4,461 `Index` records in one head log (written by the test
+writer's `write_indexes`, which splits the catalog once and writes what
+`write_index` writes; the test compares two of each): opens, with
+12,000 segments, through `log::open` and `open_bytes`. Without the skip
+it fails with the parts budget's error. `an_earlier_index_with_the_same_parts_and_other_segments_is_checked`:
+an earlier `Index` with the same `Parts` section as the one before it
+and an inline `Segments` section that states a segment the part states
+live is `Corrupt`; a key without the `Segments` section turns it red.
+`a_body_named_many_times_counts_against_the_budget` still passes.
+
+The limit that remains (arithmetic, not measured): each distinct earlier
+`Index` costs 16 bytes per `Segments` entry it names. With 12,000
+entries (P about 828 KB of bodies, read once and merged once) in a file
+of two 8 MiB regions (F about 16.8 MB, a budget of 8F + 1 MiB, about
+135 MB), about 700 distinct earlier `Index` records fit: a head log in
+which about 700 open and close cycles each change the segment set
+(a drop, an append) is refused. The error now says that the parts cost
+more than the budget to read, check and merge; it no longer says the
+`Parts` sections name more bytes than the file holds, which is false
+when the cost is repeated checks.
+
+**`verify` checks every distinct part `ref`.** `PartCache` is keyed by
+address, so two `Parts` entries at one address with another length or
+CRC gave `verify` one check. The cache now records each `ref` `load` is
+asked for since the open's seed (`PartCache::refs`), and `verify` at
+`Depth::Full` checks each. `verify_checks_each_part_named_at_one_address`
+names one 113-byte body as a metadata part and its first 73 bytes, which
+decode as a `Segments` body of one dead entry, as a `Segments` part; the
+first is a `Blobs` record's one blob and the second is not, and
+`verify` reports one problem; with the old `refs` it reports none.
+
+**Tests for two rules without one.**
+`load_charges_each_body_it_reads_before_reading_it` (a body read is
+charged its length before the read; a cached body nothing; a refused
+charge stops with the cache empty) is red when `load` does not charge.
+`verify_finds_a_part_that_shares_its_blobs_record` (a part that is one
+of two blobs of a `Blobs` record in a cold region opens, `Quick` reports
+nothing and `Full` one problem) is red when `verify` takes every blob
+of a record as a part's.
