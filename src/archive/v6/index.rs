@@ -382,31 +382,60 @@ pub(crate) fn archive_identity(meta: &[u8], space: Option<&Space>) -> Option<(Fi
     None
 }
 
-/// Decode an index meta of a linear file.
-#[cfg_attr(not(test), allow(dead_code))]
-/// The `Sources`, `Streams`, `Segments` and `Parts` sections of an index
-/// meta, each with its code and length, in the meta's order: everything
-/// [`parts::check`] reads of an `Index` besides the part bodies, which
-/// the `Parts` section names by length and CRC. Two `Index` records of
-/// one file with equal keys, read through one header vector, check the
-/// same way. `None` when the meta does not split into sections.
-pub(crate) fn parts_check_key(meta: &[u8]) -> Option<Vec<u8>> {
-    let mut g = Get::new(meta);
-    let n = g.count("section_count", 6).ok()?;
+/// What [`parts::resolve`] reads of a decoded `Index` to check its parts,
+/// as bytes: two `Index` records of one file with equal keys, checked
+/// through one header vector, check the same way, so a reader checks
+/// each key once. The key holds, each list prefixed by its `u32` count
+/// and in the catalog's order:
+///
+/// - the source ids of the `Sources` section, for the lookup of each
+///   part's source;
+/// - the `(source_id, stream_id)` pairs of the `Streams` section, for the
+///   lookup of each entry's stream;
+/// - the `(source_id, stream_id, seq)` keys of the inline `Segments`
+///   section, for the rule that a segment is stated once;
+/// - every entry of the `Parts` section, as [`parts::encode_section`]
+///   writes it with log addresses: `what`, `source_id`, the body's
+///   address, length and CRC, and the edits (`removed` keys, or
+///   `entries` and the `dead` bitmap).
+///
+/// Every field is of fixed width or prefixed by its length, so the key
+/// decodes to one state. Each item of the key is no longer than the meta
+/// bytes it is decoded from (a source is at least 28 bytes there, a
+/// stream 12, an inline segment more than 16, a part's `ref` 24), and the
+/// four counts are no longer than the meta's `Archive` section, so a key
+/// is no larger than its meta, and building it is linear in the meta.
+pub(crate) fn parts_check_key(meta: &IndexMeta) -> Vec<u8> {
+    let c = &meta.catalog;
     let mut key = Vec::new();
-    for _ in 0..n {
-        let code = g.u16("section code").ok()?;
-        let len = g.u32("section len").ok()?;
-        let f = g.take(len as usize, "section").ok()?;
-        if matches!(code, SOURCES | STREAMS | SEGMENTS | PARTS_SECTION) {
-            key.put_u16(code);
-            key.put_u32(len);
-            key.extend_from_slice(f);
+    key.put_u32(len32(c.sources.len()));
+    for id in c.sources.keys() {
+        key.put_u32(*id);
+    }
+    let streams = || {
+        c.sources
+            .iter()
+            .flat_map(|(id, s)| s.streams.iter().map(move |(sid, st)| (*id, *sid, st)))
+    };
+    key.put_u32(len32(streams().count()));
+    for (id, stream_id, _) in streams() {
+        key.put_u32(id);
+        key.put_u32(stream_id);
+    }
+    key.put_u32(len32(streams().map(|(_, _, st)| st.segments.len()).sum()));
+    for (id, stream_id, st) in streams() {
+        for seq in st.segments.keys() {
+            key.put_u32(id);
+            key.put_u32(stream_id);
+            key.put_u64(*seq);
         }
     }
-    Some(key)
+    key.extend_from_slice(&parts::encode_section(&meta.parts, Addrs(None)));
+    key
 }
 
+/// Decode an index meta of a linear file.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
     decode_index_in(meta, None)
 }

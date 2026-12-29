@@ -311,7 +311,6 @@ pub(crate) fn decode_section(
 }
 
 /// Encode the `Parts` section.
-#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 pub(crate) fn encode_section(parts: &[PartRef], a: Addrs<'_>) -> Vec<u8> {
     let mut f = Vec::new();
     f.put_u32(len32(parts.len()));

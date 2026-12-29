@@ -1901,10 +1901,10 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
         // §R5 step 4: the parts of every `Index` of the log are read, those
         // of an `Index` a later one replaces included. A later `Index`
         // replaces this one's catalog, so its parts are checked and not
-        // merged. An `Index` whose sections the check reads are those of
-        // one checked already checks the same way, and is not checked
-        // again; `checked` holds each distinct key once, so it is no
-        // larger than the metas of the log.
+        // merged. An `Index` whose `parts_check_key` equals that of one
+        // checked already checks the same way, and is not checked again;
+        // `checked` holds each distinct key once, and a key is no larger
+        // than its meta, so it is no larger than the metas of the log.
         let mut checked: HashSet<Vec<u8>> = HashSet::new();
         for info in chain[..newest]
             .iter()
@@ -1917,12 +1917,12 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
                 if i.parts.is_empty() {
                     continue;
                 }
-                let key = crate::archive::v6::index::parts_check_key(&f.meta);
-                if key.as_ref().is_some_and(|k| checked.contains(k)) {
+                let key = crate::archive::v6::index::parts_check_key(&i);
+                if checked.contains(&key) {
                     continue;
                 }
                 resolve_parts(&mut s, &mut i, info.offset, parts, parts::Use::Check)?;
-                checked.extend(key);
+                checked.insert(key);
             }
         }
         let opened = build(&mut s, header, &chain[newest..], Some(parts))?;

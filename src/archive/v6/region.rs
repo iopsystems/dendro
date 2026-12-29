@@ -670,6 +670,6 @@ pub(crate) mod parts;
 pub(crate) mod testing;
 
 #[cfg(test)]
-mod parts_tests;
+pub(crate) mod parts_tests;
 #[cfg(test)]
 mod tests;

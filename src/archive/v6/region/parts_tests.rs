@@ -974,20 +974,15 @@ fn a_live_entry_naming_a_freed_region_is_corrupt_after_one_restart() {
     assert!(corrupt(&f).contains("holds segment 1 of stream 1 live"));
 }
 
-/// Open and close cycles that change no segment write `Index` records
-/// whose `Sources`, `Streams`, `Segments` and `Parts` sections are equal.
-/// The open checks the parts of the first such earlier `Index` and not
-/// those of the others, which check the same way, so a log of thousands
-/// of them naming a `Segments` part of 12,000 entries opens within the
-/// parts budget.
-#[test]
-fn a_head_log_of_thousands_of_index_records_naming_a_large_segments_part_opens() {
+/// A file of 8 MiB regions whose source [`SRC`] has stream 1 with `n`
+/// segments, all moved into one `Segments` part, and no `Index` naming
+/// the part yet.
+pub(crate) fn large_segments_part(n: u64) -> RegionFixture {
     use crate::archive::v6::ops::{Op, SegmentOp};
-    const N: u64 = 12_000;
     let mut f = RegionFixture::create(8 << 20);
-    assert_eq!(f.add_source("src"), SRC);
+    assert_eq!(f.add_source_with_metadata("src", &[("k", "0")]), SRC);
     assert_eq!(f.define_stream(SRC, "s"), 1);
-    let ops: Vec<Op<Vec<u8>>> = (1..=N)
+    let ops: Vec<Op<Vec<u8>>> = (1..=n)
         .map(|seq| {
             Op::Segment(SegmentOp {
                 source_id: SRC,
@@ -1004,6 +999,20 @@ fn a_head_log_of_thousands_of_index_records_naming_a_large_segments_part_opens()
         .collect();
     f.w.commit(&ops);
     f.move_segments_to_part(SRC);
+    f
+}
+
+/// Open and close cycles that change no segment, stream, source or part
+/// write `Index` records whose parts check the same way, though other
+/// fields of their `Sources` and `Streams` sections (a heartbeat, a live
+/// summary) may differ. Here the records are equal: the open checks the
+/// parts of the first earlier `Index` and not those of the others, so a
+/// log of thousands of them naming a `Segments` part of 12,000 entries
+/// opens within the parts budget.
+#[test]
+fn a_head_log_of_thousands_of_index_records_naming_a_large_segments_part_opens() {
+    const N: u64 = 12_000;
+    let mut f = large_segments_part(N);
     let first = f.head_seq();
     // `write_indexes` writes the Index records `index` writes.
     let (mut x, mut y) = (f.clone(), f.clone());
@@ -1025,6 +1034,55 @@ fn a_head_log_of_thousands_of_index_records_naming_a_large_segments_part_opens()
         a.read_segments(i64::from(SRC), "s").unwrap().len(),
         N as usize
     );
+}
+
+/// `cycle` run 1,000 times over [`large_segments_part`] of 12,000
+/// entries, each time followed by an `Index`, in one head log; the file
+/// opens by path and by bytes with every segment.
+fn opens_after_cycles(mut cycle: impl FnMut(&mut RegionFixture, i64)) {
+    const N: u64 = 12_000;
+    let mut f = large_segments_part(N);
+    let first = f.head_seq();
+    for c in 1..=1_000 {
+        cycle(&mut f, c);
+        f.index();
+    }
+    assert_eq!(f.head_seq(), first, "one head log");
+    let o = open(&f).unwrap();
+    assert_eq!(
+        o.catalog.sources[&SRC].streams[&1].segments.len(),
+        N as usize
+    );
+    let a = Archive::open_bytes(f.bytes().to_vec()).unwrap();
+    assert_eq!(
+        a.read_segments(i64::from(SRC), "s").unwrap().len(),
+        N as usize
+    );
+}
+
+/// Each cycle appends one WAL row and retires the row before it, which
+/// changes the stream's live summary and `rows_from` in the `Streams`
+/// section and the `LiveRecords` section (retiring keeps the `Index`
+/// small enough for 1,000 in one head log), and writes an `Index`. No
+/// source, stream, inline segment or part changes, so the earlier
+/// records check the same way and the open checks the parts once: it
+/// stays within the parts budget.
+#[test]
+fn a_head_log_of_index_records_each_after_an_appended_row_opens() {
+    opens_after_cycles(|f, c| {
+        f.wal_row(SRC, 1, 100_000 + c, b"row");
+        f.retire_rows(SRC, 1, 100_000 + c - 1);
+    });
+}
+
+/// Each cycle patches one metadata key, which changes the source's
+/// entry in the `Sources` section, and writes an `Index`. As with
+/// appended rows, the parts are checked once.
+#[test]
+fn a_head_log_of_index_records_each_after_a_metadata_patch_opens() {
+    opens_after_cycles(|f, c| {
+        f.patch_metadata(SRC, &[("k", &c.to_string())], &[]);
+    });
 }
 
 /// An earlier `Index` is checked again when a section the check reads

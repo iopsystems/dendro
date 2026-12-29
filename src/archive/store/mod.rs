@@ -843,11 +843,11 @@ fn refresh_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Re
     // read (§R3.1), and those it has read, each followed by a read of its
     // region's header (§R8.3), and checked as a merge checks them. A part
     // that is gone, does not check or does not merge opens the view again,
-    // and the open reports it. An `Index` whose sections the check reads
-    // are those of one checked here already is not checked again. The
-    // bodies read and the checks count against the parts budget (the same
-    // formula) for the file's length; past it, the view is opened again,
-    // and the open reports the parts budget.
+    // and the open reports it. An `Index` whose `parts_check_key` equals
+    // that of one checked here already is not checked again. The bodies
+    // read and the checks count against the parts budget, eight times the
+    // file's length plus 1 MiB; past it, the view is opened again, and the
+    // open reports the parts budget.
     let mut parts_read = None;
     let mut seen = std::collections::HashSet::new();
     let mut budget = log::search_budget(io.len_now().map_err(|e| read_failed(what, e))?);
@@ -858,8 +858,8 @@ fn refresh_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Re
         if i.parts.is_empty() {
             continue;
         }
-        let key = crate::archive::v6::index::parts_check_key(&f.meta);
-        if key.as_ref().is_some_and(|k| seen.contains(k)) {
+        let key = crate::archive::v6::index::parts_check_key(&i);
+        if seen.contains(&key) {
             continue;
         }
         let checked = Mapped {
@@ -882,7 +882,7 @@ fn refresh_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Re
             }
             Err(_) => return reopen_region_view(io, view, what, synced),
         }
-        seen.extend(key);
+        seen.insert(key);
     }
     // Step 3.
     let Some(pv) = probe(io, r, &file_uuid, what)? else {

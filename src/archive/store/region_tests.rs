@@ -672,11 +672,11 @@ fn a_refresh_over_a_part_in_a_cold_region_opened_after_the_view_opens_again() {
     assert_eq!(meta.get("k").map(String::len), Some(300));
 }
 
-/// A refresh charges the parts it reads and checks to the parts budget
-/// (the same formula) for the file's length (§R3.1), and opens again past
-/// it; the open reports the parts budget. Here an `Index` the refresh finds names one
-/// `Segments` body, every entry dead, three hundred times: each check of
-/// it is charged per entry.
+/// A refresh charges the parts it reads and checks to the parts budget,
+/// eight times the file's length plus 1 MiB (§R3.1 "Reading"), and opens
+/// again past it; the open reports the parts budget. Here an `Index` the
+/// refresh finds names one `Segments` body, every entry dead, three
+/// hundred times: each check of it is charged per entry.
 #[test]
 fn a_refresh_past_its_parts_budget_opens_again_and_reports_it() {
     use crate::archive::v6::region::parts::{Body, Edits, PartRef};
@@ -906,4 +906,51 @@ fn a_refresh_over_equal_index_records_checks_their_parts_once() {
         db.read_segments(i64::from(SOURCE), "s").unwrap().len(),
         N as usize
     );
+}
+
+/// A refresh over 1,000 `Index` records, each written after `cycle`, all
+/// naming one `Segments` part of 12,000 entries that the view has read:
+/// the records' parts check the same way, so the refresh checks them once
+/// and stays within the parts budget.
+fn refreshes_over_cycles(mut cycle: impl FnMut(&mut RegionFixture, i64)) {
+    use crate::archive::v6::region::parts_tests::large_segments_part;
+    const N: usize = 12_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.dendro");
+    let mut f = large_segments_part(N as u64);
+    f.wal_row(SOURCE, STREAM, 100_000, b"row");
+    f.index();
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = scripted(&path);
+    let first = f.head_seq();
+    for c in 1..=1_000 {
+        cycle(&mut f, c);
+        f.index();
+    }
+    f.wal_row(SOURCE, STREAM, 200_000, b"last");
+    assert_eq!(f.head_seq(), first, "one head log");
+    std::fs::write(&path, f.bytes()).unwrap();
+    db.refresh().unwrap();
+    assert_eq!(rows(&db).unwrap().last(), Some(&200_000));
+    assert_eq!(db.read_segments(i64::from(SOURCE), "s").unwrap().len(), N);
+}
+
+/// [`refreshes_over_cycles`] where each cycle appends one WAL row and
+/// retires the one before it: the `Streams` section differs in every
+/// record.
+#[test]
+fn a_refresh_over_index_records_each_after_an_appended_row_succeeds() {
+    refreshes_over_cycles(|f, c| {
+        f.wal_row(SOURCE, STREAM, 100_000 + c, b"row");
+        f.retire_rows(SOURCE, STREAM, 100_000 + c - 1);
+    });
+}
+
+/// [`refreshes_over_cycles`] where each cycle patches one metadata key:
+/// the `Sources` section differs in every record.
+#[test]
+fn a_refresh_over_index_records_each_after_a_metadata_patch_succeeds() {
+    refreshes_over_cycles(|f, c| {
+        f.patch_metadata(SOURCE, &[("k", &c.to_string())], &[]);
+    });
 }
