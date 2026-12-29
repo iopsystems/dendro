@@ -384,6 +384,29 @@ pub(crate) fn archive_identity(meta: &[u8], space: Option<&Space>) -> Option<(Fi
 
 /// Decode an index meta of a linear file.
 #[cfg_attr(not(test), allow(dead_code))]
+/// The `Sources`, `Streams`, `Segments` and `Parts` sections of an index
+/// meta, each with its code and length, in the meta's order: everything
+/// [`parts::check`] reads of an `Index` besides the part bodies, which
+/// the `Parts` section names by length and CRC. Two `Index` records of
+/// one file with equal keys, read through one header vector, check the
+/// same way. `None` when the meta does not split into sections.
+pub(crate) fn parts_check_key(meta: &[u8]) -> Option<Vec<u8>> {
+    let mut g = Get::new(meta);
+    let n = g.count("section_count", 6).ok()?;
+    let mut key = Vec::new();
+    for _ in 0..n {
+        let code = g.u16("section code").ok()?;
+        let len = g.u32("section len").ok()?;
+        let f = g.take(len as usize, "section").ok()?;
+        if matches!(code, SOURCES | STREAMS | SEGMENTS | PARTS_SECTION) {
+            key.put_u16(code);
+            key.put_u32(len);
+            key.extend_from_slice(f);
+        }
+    }
+    Some(key)
+}
+
 pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
     decode_index_in(meta, None)
 }

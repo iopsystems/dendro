@@ -351,6 +351,47 @@ impl RegionWriter {
         self.record(Kind::Index, &meta, &[])
     }
 
+    /// Write `n` `Index` records of the catalog in the head region, as `n`
+    /// open and close cycles that change nothing write, splitting the
+    /// catalog over the named parts once. Each is the `Index`
+    /// [`write_index`](Self::write_index) writes there.
+    #[cfg(test)]
+    pub(crate) fn write_indexes(&mut self, n: usize) {
+        let space = self.space();
+        let named: Vec<NamedPart<'_>> = self
+            .parts
+            .iter()
+            .map(|p| NamedPart {
+                source_id: p.source_id,
+                body: p.body,
+                content: &p.content,
+            })
+            .collect();
+        let (inline, refs) = parts::split(&self.catalog, &named);
+        let live = self.catalog.live_records();
+        for _ in 0..n {
+            let at = self.at;
+            self.index_at = at;
+            let section = self.regions_section();
+            let mut meta = encode_index_in(
+                &inline,
+                live.clone(),
+                self.head_addr(at),
+                Some((&space, &section)),
+            );
+            if !refs.is_empty() {
+                let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
+                meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
+                index::section(
+                    &mut meta,
+                    PARTS_SECTION,
+                    parts::encode_section(&refs, Addrs(Some(&space))),
+                );
+            }
+            self.record(Kind::Index, &meta, &[]);
+        }
+    }
+
     /// Write a commit of `ops` without its marker, changing region first
     /// when it does not fit (§R6.2); returns its file offset.
     pub(crate) fn commit_bare(&mut self, ops: &[Op<Vec<u8>>]) -> u64 {

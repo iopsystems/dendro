@@ -969,3 +969,82 @@ fn a_live_entry_naming_a_freed_region_is_corrupt_after_one_restart() {
     assert_eq!(counts.restarts, 1);
     assert!(corrupt(&f).contains("holds segment 1 of stream 1 live"));
 }
+
+/// Open and close cycles that change no segment write `Index` records
+/// whose `Sources`, `Streams`, `Segments` and `Parts` sections are equal.
+/// The open checks the parts of the first such earlier `Index` and not
+/// those of the others, which check the same way, so a log of thousands
+/// of them naming a `Segments` part of 12,000 entries opens within the
+/// parts budget.
+#[test]
+fn a_head_log_of_thousands_of_index_records_naming_a_large_segments_part_opens() {
+    use crate::archive::v6::ops::{Op, SegmentOp};
+    const N: u64 = 12_000;
+    let mut f = RegionFixture::create(8 << 20);
+    assert_eq!(f.add_source("src"), SRC);
+    assert_eq!(f.define_stream(SRC, "s"), 1);
+    let ops: Vec<Op<Vec<u8>>> = (1..=N)
+        .map(|seq| {
+            Op::Segment(SegmentOp {
+                source_id: SRC,
+                stream_id: 1,
+                seq,
+                rows: 1,
+                first_ts: seq as i64,
+                last_ts: seq as i64,
+                dropped_leading: 0,
+                data: vec![1],
+                index: None,
+            })
+        })
+        .collect();
+    f.w.commit(&ops);
+    f.move_segments_to_part(SRC);
+    let first = f.head_seq();
+    // `write_indexes` writes the Index records `index` writes.
+    let (mut x, mut y) = (f.clone(), f.clone());
+    x.index();
+    x.index();
+    y.w.write_indexes(2);
+    assert_eq!(x.bytes(), y.bytes());
+    f.w.write_indexes(4_461);
+    assert_eq!(f.head_seq(), first, "one head log");
+    // A head region of 8 MiB and the cold region holding the part.
+    assert!(f.bytes().len() <= 17 << 20, "{}", f.bytes().len());
+    let o = open(&f).unwrap();
+    assert_eq!(
+        o.catalog.sources[&SRC].streams[&1].segments.len(),
+        N as usize
+    );
+    let a = Archive::open_bytes(f.bytes().to_vec()).unwrap();
+    assert_eq!(
+        a.read_segments(i64::from(SRC), "s").unwrap().len(),
+        N as usize
+    );
+}
+
+/// An earlier `Index` is checked again when a section the check reads
+/// differs from those of every `Index` checked already: here its `Parts`
+/// section equals the one before it, and its inline `Segments` section
+/// states segment 2 of stream 1, which the part also states live.
+#[test]
+fn an_earlier_index_with_the_same_parts_and_other_segments_is_checked() {
+    let mut f = content();
+    f.move_segments_to_part(SRC);
+    f.index();
+    f.drop_segment(SRC, 1, 2);
+    f.segment(SRC, 1, 2, 9, 20, 29, b"s2 again");
+    index_with(&mut f, |refs| {
+        refs[0].edits = Edits::Segments {
+            entries: 5,
+            dead: vec![],
+        }
+    });
+    f.wal_row(SRC, 1, 200, b"after");
+    f.index();
+    let e = corrupt(&f);
+    assert!(
+        e.contains("segment 2 of stream 1 of source 1 is stated twice"),
+        "{e}"
+    );
+}

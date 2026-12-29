@@ -6,7 +6,7 @@
 //! index and the commits after it. Nothing scans the file from the start:
 //! records before the newest index may be punched.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::catalog::{Catalog, LiveRow};
 use super::codec::{FileId, Get, Malformed};
@@ -741,8 +741,7 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
                 self.what,
                 format!(
                     "the parts the Index records of the log name cost more than {BUDGET_FACTOR} \
-                     times the file's length plus {BUDGET_CONST} bytes to read, check and merge: \
-                     the Parts sections name more part bytes than the file can hold"
+                     times the file's length plus {BUDGET_CONST} bytes to read, check and merge"
                 ),
             )));
         }
@@ -1902,7 +1901,11 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
         // §R5 step 4: the parts of every `Index` of the log are read, those
         // of an `Index` a later one replaces included. A later `Index`
         // replaces this one's catalog, so its parts are checked and not
-        // merged.
+        // merged. An `Index` whose sections the check reads are those of
+        // one checked already checks the same way, and is not checked
+        // again; `checked` holds each distinct key once, so it is no
+        // larger than the metas of the log.
+        let mut checked: HashSet<Vec<u8>> = HashSet::new();
         for info in chain[..newest]
             .iter()
             .filter(|i| i.kind == Kind::Index as u8)
@@ -1911,7 +1914,15 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
                 return Err(Attempt::Changed { len: s.len });
             };
             if let (Decoded::Index(mut i), _) = decode_or_fail(what, &f)? {
+                if i.parts.is_empty() {
+                    continue;
+                }
+                let key = crate::archive::v6::index::parts_check_key(&f.meta);
+                if key.as_ref().is_some_and(|k| checked.contains(k)) {
+                    continue;
+                }
                 resolve_parts(&mut s, &mut i, info.offset, parts, parts::Use::Check)?;
+                checked.extend(key);
             }
         }
         let opened = build(&mut s, header, &chain[newest..], Some(parts))?;
