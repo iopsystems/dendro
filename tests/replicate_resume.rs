@@ -2671,3 +2671,55 @@ fn a_row_inserted_below_a_shipped_row_is_refused_at_the_origin() {
     assert_eq!(readable(&o)["s"], [1, 2, 5, 6]);
     assert_eq!(readable(&c), readable(&o));
 }
+
+/// The insert does not check the stream's recorded bound, only its newest
+/// row before the commit. After a delete of the newest segment lowers the
+/// floor, a later commit can insert a live row the publisher has passed:
+/// it is live at the origin, and the next poll does not ship it.
+#[test]
+fn a_row_below_a_deleted_newest_segment_is_live_and_not_shipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (o, c) = (dir.path().join("o"), dir.path().join("c"));
+    let mut db = ArchiveMut::create(&o).unwrap();
+    let id = db
+        .insert_source(&SourceMeta {
+            labels: BTreeMap::from([("source".to_string(), "a".to_string())]),
+            metadata: BTreeMap::new(),
+            clock_anchor_wall_ns: 0,
+        })
+        .unwrap();
+    let seal = |db: &mut ArchiveMut, seq: u64, ts: &[i64]| {
+        let meta = SegmentMeta {
+            rows: ts.len() as u64,
+            first_ts: ts[0],
+            last_ts: ts[ts.len() - 1],
+        };
+        db.insert_segment(id, "s", seq, &meta, &tags(ts.iter().copied()))
+            .unwrap();
+    };
+    seal(&mut db, 0, &[1, 2, 3, 4, 5]);
+    db.insert_wal_rows(id, &[row("s", 6), row("s", 8), row("s", 10)])
+        .unwrap();
+    let mut link = connect(&o, &c);
+    assert_eq!(shipped_rows(&link.frames, "s"), [6, 8, 10]);
+
+    seal(&mut db, 1, &[6, 8, 10]);
+    link.poll(&o);
+    db.transaction(|tx| tx.delete_segment(id, "s", 1)).unwrap();
+    db.insert_wal_rows(id, &[row("s", 7)]).unwrap();
+    let live: Vec<i64> = Archive::open(&o)
+        .unwrap()
+        .live_wal(id, "s")
+        .unwrap()
+        .iter()
+        .map(|r| r.ts)
+        .collect();
+    assert_eq!(live, [7]);
+
+    let (_, frames) = link.poll(&o);
+    assert!(shipped_rows(&frames, "s").is_empty(), "{frames:?}");
+    drop(db);
+    link.close();
+    assert_eq!(readable(&o)["s"], [1, 2, 3, 4, 5, 7]);
+    assert!(!readable(&c)["s"].contains(&7), "{:?}", readable(&c));
+}
