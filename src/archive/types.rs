@@ -453,7 +453,10 @@ pub struct SpaceStats {
     /// zeros after the log (FORMAT-v6.md §10.1), and a close removes them.
     pub apparent_bytes: u64,
     /// Where the log ends: the bytes of every record, live, dead or
-    /// punched, from the start of the file.
+    /// punched, from the start of the file. On a file in the regions
+    /// layout, the file offset where the head region's log ends; the
+    /// regions before it may be in use, free or punched, so it is not a
+    /// count of record bytes there (see [`regions`](Self::regions)).
     pub log_bytes: u64,
     /// Bytes allocated to the file (`st_blocks` × 512), preallocation
     /// included; `None` where the platform does not report it, and for an
@@ -483,7 +486,7 @@ pub struct SpaceStats {
     /// Zero when the most recent record is an index whose punch has run;
     /// otherwise how much the most recent record raised `punchable_bytes`.
     pub last_commit_punchable_increase: u64,
-    /// The filesystem block a punch rounds to.
+    /// The filesystem block a punch rounds to, in both layouts.
     pub block_size: u64,
     /// Preallocations the filesystem refused as unsupported, on this
     /// handle. The writer then appends without preallocating.
@@ -505,6 +508,46 @@ pub struct SpaceStats {
     pub rebases_skipped: u64,
     /// Why the last skipped rebase did not finish.
     pub last_rebase_skipped: Option<String>,
+    /// For a file in the region layout (FORMAT-v6-regions §R7.7), the
+    /// writer's region figures; `None` for a file in the linear layout.
+    /// On a region file `apparent_bytes`, `allocated_bytes`, `log_bytes`
+    /// and `block_size` are as documented above, `live_bytes` is
+    /// [`RegionSpaceStats::live_bytes`], and the fields of the linear
+    /// layout's record table (`wal_record_bytes`, `oldest_wal_record_ts`,
+    /// `awaiting_index_bytes`, `dead_bytes`, `punched_bytes`,
+    /// `punchable_bytes`, `last_commit_punchable_increase`) and the rebase
+    /// and preallocation counts are 0 or `None`.
+    /// Unstable until the region layout is the only one: its fields can
+    /// change in any release.
+    pub regions: Option<RegionSpaceStats>,
+}
+
+/// A region file's space figures (FORMAT-v6-regions §R7.7), from
+/// [`SpaceStats::regions`]. Unstable until the region layout is the only
+/// one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RegionSpaceStats {
+    /// The size of every region.
+    pub region_bytes: u64,
+    /// Region positions the file's length holds.
+    pub regions_in_file: u64,
+    /// Regions whose header is a head or cold region the writer has not
+    /// freed.
+    pub regions_in_use: u64,
+    /// Bytes of the records the catalog names an item in, from the
+    /// writer's per-region live counters (§R7.1).
+    pub live_bytes: u64,
+    /// Bytes from the start of each region in use to the end of its log.
+    pub in_use_bytes: u64,
+    /// Regions this handle left after a failed write or sync (§R6.4).
+    pub regions_abandoned: u64,
+    /// Punches that failed, on this handle: of a left region's zeros and
+    /// unused tail, of a freed region, and of the zeros ahead at close.
+    pub punch_failed: u64,
+    /// Positions held and not yet freed (§R6.3): after a header's write or
+    /// sync failed, and a writer open's position of a change in progress.
+    pub held_positions: u64,
 }
 
 /// The archive file's size in pages. See [`Archive::page_stats`].
@@ -668,4 +711,38 @@ pub struct CopiedDocuments {
     /// combining archives checks this to choose between the two or rename
     /// one.
     pub forked: Vec<Fork>,
+}
+
+/// The on-disk layout a writer writes (FORMAT-v6-regions).
+///
+/// **Unstable.** A file in the regions layout may not be readable by a
+/// later build until the regions layout becomes the only one; the option
+/// is then removed. The default is [`Layout::Linear`]. A region writer
+/// does not clean, does not free a region whose live count falls to zero
+/// while it runs, and writes no `Index` parts: an `Index` larger than an
+/// empty region is refused, and the writer then takes no further commit.
+/// A writer opened with one layout refuses a file of the other with
+/// [`Error::UnsupportedFeature`](crate::Error::UnsupportedFeature).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Layout {
+    /// One append-only log (FORMAT-v6.md).
+    #[default]
+    Linear,
+    /// Fixed regions of `region_bytes` inside one file (FORMAT-v6-regions):
+    /// a whole MiB from 4 MiB to 1 GiB.
+    Regions {
+        /// The size of every region of the file.
+        region_bytes: u64,
+    },
+}
+
+impl Layout {
+    /// The regions layout with its default size, 8 MiB (FORMAT-v6-regions
+    /// §R2.1, choice 2).
+    pub const fn regions() -> Layout {
+        Layout::Regions {
+            region_bytes: 8 << 20,
+        }
+    }
 }

@@ -21,6 +21,17 @@ use super::space::{self, Added, Space};
 use super::sys::{self, Durability, Handle, OpenHow, SpaceCall};
 use crate::error::{Error, Result};
 
+pub(crate) mod regions;
+
+/// The on-disk layout a writer writes (FORMAT-v6-regions). Unstable until
+/// the regions layout becomes the only one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LayoutChoice {
+    #[default]
+    Linear,
+    Regions(u64),
+}
+
 /// The longest a writer goes without a full sync (§7) while it is appending.
 /// [`LogWriter::sync_if_due`] covers a writer that stops appending; the
 /// caller that owns the writer's clock calls it.
@@ -59,11 +70,12 @@ pub(crate) fn rebase_path(path: &Path) -> PathBuf {
 }
 
 /// `path` with its symlinks resolved: a rebase renames in the directory of
-/// the resolved path (§10.6), so that is the directory a writer's open of a
-/// rebased file syncs. A path that does not resolve is an error rather
-/// than a sync of the link's own directory.
+/// the resolved path (§10.6), and a create in the directory of a path that
+/// was not a link (§9), so that is the directory a writer's open syncs. A
+/// path that does not resolve is an error rather than a sync of the link's
+/// own directory.
 #[cfg(unix)]
-fn rebased_dir_path(path: &Path) -> Result<PathBuf> {
+fn renamed_dir_path(path: &Path) -> Result<PathBuf> {
     sys::canonicalize(path).map_err(io(path, "resolve the path of"))
 }
 
@@ -395,6 +407,9 @@ pub(crate) struct LogWriter {
     /// writer's would take the second's for no change. 0 until the first
     /// extension draws it.
     len_salt: u64,
+    /// The region layout's state, for a writer of a region file
+    /// (FORMAT-v6-regions §R6); `None` for the linear layout.
+    regions: Option<Box<regions::Regions>>,
 }
 
 /// How often a writer with `DENDRO_SPACE_STATS=1` appends a line.
@@ -426,6 +441,25 @@ impl LogWriter {
     /// and `path` holds a valid empty archive; create then tries once more
     /// to remove the temporary name.
     pub(crate) fn create(path: &Path, faults: Faults) -> Result<LogWriter> {
+        Self::create_as(path, faults, LayoutChoice::Linear)
+    }
+
+    /// [`create`](Self::create) in the layout `layout`: for the regions
+    /// layout (FORMAT-v6-regions §R6.1) the magic, the header with bit 0 and
+    /// `region_bytes`, zeros to 4,096, region 0's header and its `Index`,
+    /// synced under the temporary name and renamed.
+    pub(crate) fn create_as(
+        path: &Path,
+        faults: Faults,
+        layout: LayoutChoice,
+    ) -> Result<LogWriter> {
+        if let LayoutChoice::Regions(n) = layout {
+            if !super::region::valid_region_bytes(n) {
+                return Err(Error::Message(format!(
+                    "region_bytes {n} is not a whole MiB from 4 MiB to 1 GiB"
+                )));
+            }
+        }
         if sys::exists(path) {
             return Err(Error::AlreadyExists(path.to_path_buf()));
         }
@@ -437,7 +471,7 @@ impl LogWriter {
         }
         let tmp = PathBuf::from(tmp);
         let file = sys::open(&tmp, OpenHow::CreateNew).map_err(io(&tmp, "create"))?;
-        match Self::create_in(file, &tmp, path, faults.clone()) {
+        match Self::create_in(file, &tmp, path, faults.clone(), layout) {
             Ok(w) => Ok(w),
             Err((e, renamed)) => {
                 if !renamed {
@@ -457,6 +491,7 @@ impl LogWriter {
         tmp: &Path,
         path: &Path,
         faults: Faults,
+        layout: LayoutChoice,
     ) -> std::result::Result<LogWriter, (Error, bool)> {
         let early = |e| (e, false);
         if !sys::try_lock(&file)
@@ -466,6 +501,31 @@ impl LogWriter {
             return Err(early(Error::InUse {
                 what: tmp.display().to_string(),
             }));
+        }
+        if let LayoutChoice::Regions(region_bytes) = layout {
+            let (header, catalog, rg, image) =
+                Self::first_region_records(region_bytes).map_err(early)?;
+            sys::write_at(&file, &faults, &image, 0)
+                .map_err(io(tmp, "write"))
+                .map_err(early)?;
+            // The length holds region 0 whole, so a reader's header vector
+            // holds it (FORMAT-v6-regions §R2: whole regions plus 4,096).
+            sys::grow_to(&file, &faults, super::region::FIRST_REGION + region_bytes)
+                .map_err(io(tmp, "extend"))
+                .map_err(early)?;
+            sys::sync(&file, &faults, Durability::Full)
+                .map_err(io(tmp, "sync"))
+                .map_err(early)?;
+            Self::rename_created(tmp, path, &faults)?;
+            return Ok(Self::fresh_regions(
+                Media::File(file),
+                path,
+                faults,
+                header,
+                catalog,
+                rg,
+                image.len() as u64,
+            ));
         }
         let (header, catalog, head, index) = Self::first_records().map_err(early)?;
         let index_at = head.len() as u64;
@@ -478,16 +538,7 @@ impl LogWriter {
         sys::sync(&file, &faults, Durability::Full)
             .map_err(io(tmp, "sync"))
             .map_err(early)?;
-        match sys::rename_noreplace(tmp, path, &faults) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(early(Error::AlreadyExists(path.to_path_buf())));
-            }
-            Err(e) => return Err(early(io(tmp, "rename")(e))),
-        }
-        sys::sync_dir(path, &faults)
-            .map_err(io(path, "sync the directory of"))
-            .map_err(|e| (e, true))?;
+        Self::rename_created(tmp, path, &faults)?;
         let block = sys::block_size(&file);
         let mut w = Self::fresh(
             Media::File(file),
@@ -505,6 +556,27 @@ impl LogWriter {
             index.len() as u64,
         ));
         Ok(w)
+    }
+
+    /// §9 steps 4 and 5: rename the temporary file to `path` without
+    /// replacing, then sync the directory. The `bool` in the error says
+    /// whether the rename happened.
+    fn rename_created(
+        tmp: &Path,
+        path: &Path,
+        faults: &Faults,
+    ) -> std::result::Result<(), (Error, bool)> {
+        let early = |e| (e, false);
+        match sys::rename_noreplace(tmp, path, faults) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(early(Error::AlreadyExists(path.to_path_buf())));
+            }
+            Err(e) => return Err(early(io(tmp, "rename")(e))),
+        }
+        sys::sync_dir(path, faults)
+            .map_err(io(path, "sync the directory of"))
+            .map_err(|e| (e, true))
     }
 
     /// The magic and header record, and the empty index after them, of a
@@ -579,6 +651,7 @@ impl LogWriter {
             max_len: 0,
             punch_held: false,
             len_salt: 0,
+            regions: None,
         }
     }
 
@@ -724,6 +797,7 @@ impl LogWriter {
                 max_len: 0,
                 punch_held: false,
                 len_salt: 0,
+                regions: None,
             };
             if let Err(e) = w.media.write_at(&w.faults, &head, 0) {
                 // A crash fault refuses the removal, as a kill would.
@@ -823,6 +897,10 @@ impl LogWriter {
     /// reaches the device, and the drive's cache is left to the full sync
     /// before the rename. The copy stays unsynced for every other purpose.
     pub(crate) fn write_back(&mut self) -> Result<()> {
+        debug_assert!(
+            self.regions.is_none(),
+            "a copy is written in the linear layout"
+        );
         let path = self.path.clone();
         self.sync_log(Durability::Commit).map_err(io(&path, "sync"))
     }
@@ -1010,7 +1088,9 @@ impl LogWriter {
     /// [`open_counted`](Self::open_counted).
     #[cfg(test)]
     pub(crate) fn open(path: &Path, faults: Faults) -> Result<LogWriter> {
-        Self::open_by(path, faults, || open_rw(path).map_err(io(path, "open")))
+        Self::open_by(path, faults, LayoutChoice::Linear, || {
+            open_rw(path).map_err(io(path, "open"))
+        })
     }
 
     /// Open the archive at `path` for writing, as `open` does, with a
@@ -1032,9 +1112,10 @@ impl LogWriter {
         path: &Path,
         faults: Faults,
         counted: &crate::archive::registry::Counted,
+        layout: LayoutChoice,
     ) -> Result<LogWriter> {
         let what = path.display().to_string();
-        Self::open_by(path, faults, || {
+        Self::open_by(path, faults, layout, || {
             counted
                 .with_file(
                     true,
@@ -1053,6 +1134,7 @@ impl LogWriter {
     fn open_by(
         path: &Path,
         faults: Faults,
+        layout: LayoutChoice,
         open: impl Fn() -> Result<Handle>,
     ) -> Result<LogWriter> {
         let what = path.display().to_string();
@@ -1062,7 +1144,7 @@ impl LogWriter {
                 return Err(Error::InUse { what });
             }
             faults.locked();
-            match Self::adopt_locked(file, path, faults.clone())? {
+            match Self::adopt_locked_as(file, path, faults.clone(), layout)? {
                 Some(w) => return Ok(w),
                 None => continue,
             }
@@ -1076,27 +1158,61 @@ impl LogWriter {
     /// held: `None` when `file` is no longer the file at `path` or is
     /// superseded. An in-place conversion (FORMAT-v6.md §14.3 step 8)
     /// continues here with the lock it took on its copy.
+    #[cfg(feature = "read-v5")]
     pub(crate) fn adopt_locked(
         file: Handle,
         path: &Path,
         faults: Faults,
+    ) -> Result<Option<LogWriter>> {
+        Self::adopt_locked_as(file, path, faults, LayoutChoice::Linear)
+    }
+
+    /// The rest of [`open`](Self::open) for a writer of `layout`. A
+    /// linear writer refuses a region file and a region writer a linear
+    /// file, each with [`Error::UnsupportedFeature`].
+    pub(crate) fn adopt_locked_as(
+        file: Handle,
+        path: &Path,
+        faults: Faults,
+        layout: LayoutChoice,
     ) -> Result<Option<LogWriter>> {
         let what = path.display().to_string();
         {
             if !sys::is_file_at(&file, path).map_err(io(path, "stat"))? {
                 return Ok(None);
             }
-            // A region file (FORMAT-v6-regions): this build reads it, and its
-            // writers write only the linear layout, so none may append to it.
-            if log::read_header(&file, &what)?.1.region_bytes.is_some() {
+            let regions_file = log::read_header(&file, &what)?.1.region_bytes.is_some();
+            let regions_writer = matches!(layout, LayoutChoice::Regions(_));
+            if regions_file && !regions_writer {
                 return Err(Error::UnsupportedFeature {
                     what,
-                    feature: "the regions layout (header bit 0), which this build reads and \
-                              does not write"
+                    feature: "layout: the file is in the regions layout (header bit 0), which \
+                              a writer opened with Layout::Linear does not write; open it with \
+                              Layout::Regions"
+                        .into(),
+                });
+            }
+            if !regions_file && regions_writer {
+                return Err(Error::UnsupportedFeature {
+                    what,
+                    feature: "layout: the file is in the linear layout, which a writer opened \
+                              with Layout::Regions does not write; open it with Layout::Linear"
                         .into(),
                 });
             }
             let opened = log::open(&file, &what)?;
+            if regions_file {
+                if opened.catalog.skipped_unknown || opened.header_extra {
+                    return Err(Error::UnsupportedFeature {
+                        what,
+                        feature: "a record, operation, index section or field this build \
+                                  skips; a writer would drop it"
+                            .into(),
+                    });
+                }
+                sys::remove_v5_sidecars(path, &file);
+                return Self::adopt_regions(Media::File(file), path, faults, opened).map(Some);
+            }
             if opened.last_kind == Kind::Superseded as u8 {
                 return Ok(None);
             }
@@ -1141,13 +1257,17 @@ impl LogWriter {
                 w.sync_log(Durability::Commit).map_err(io(path, "sync"))?;
                 false
             };
-            // A rebased file: the rebasing writer's directory sync after its
-            // rename may have failed before it was killed (§10.6). Sync the
-            // directory before this writer reports any commit durable.
-            // Windows does not sync directories (§7), so nothing is resolved.
+            // The directory sync after the rename that put this file at the
+            // path may have failed, or its writer was killed before it: a
+            // create's (§9) or a rebase's (§10.6). A retried create returns
+            // `AlreadyExists`, and nothing else syncs the directory, so a
+            // power loss could remove the name and every commit in the file.
+            // Sync the directory before this writer reports any commit
+            // durable. Windows does not sync directories (§7), so nothing is
+            // resolved.
             #[cfg(unix)]
-            if w.header.rebased_from.is_some() {
-                let real = rebased_dir_path(path)?;
+            {
+                let real = renamed_dir_path(path)?;
                 sys::sync_dir(&real, &w.faults).map_err(io(path, "sync the directory of"))?;
             }
             // A commit with operations as the last record has no marker after
@@ -1217,6 +1337,7 @@ impl LogWriter {
             max_len: 0,
             punch_held: false,
             len_salt: 0,
+            regions: None,
         }
     }
 
@@ -1489,6 +1610,9 @@ impl LogWriter {
     /// write a `Commit` record, which with no operations is a sync marker
     /// (§2.4).
     pub(crate) fn settle(&mut self) -> Result<()> {
+        if self.regions.is_some() {
+            return self.region_settle();
+        }
         if self.torn_tail {
             return self.truncate_tail().map(|_| ());
         }
@@ -1501,6 +1625,9 @@ impl LogWriter {
     /// is written before the record (§2.4). May then append an index
     /// (§4.3).
     pub(crate) fn commit<B: AsRef<[u8]>>(&mut self, ops: &[Op<B>]) -> Result<()> {
+        if self.regions.is_some() {
+            return self.region_commit(ops);
+        }
         let (meta, body) = encode_commit(ops);
         check_meta(&meta)?;
         let decoded = decode_commit(&meta, body.len() as u64).map_err(|e| {
@@ -1921,6 +2048,10 @@ impl LogWriter {
     pub(crate) fn mark_synced_commits(&mut self) {
         self.sync_markers = matches!(self.media, Media::File(_));
         if self.sync_markers && self.marker_due {
+            if self.regions.is_some() {
+                let _ = self.region_sync_if_due();
+                return;
+            }
             self.mark_synced();
         }
     }
@@ -1996,6 +2127,9 @@ impl LogWriter {
     /// (§2.4), so an idle writer's last commit becomes
     /// shippable at the next check rather than at its next commit.
     pub(crate) fn sync_if_due(&mut self) -> Result<()> {
+        if self.regions.is_some() {
+            return self.region_sync_if_due();
+        }
         if self.torn_tail {
             self.truncate_tail()?;
         }
@@ -2032,6 +2166,9 @@ impl LogWriter {
 
     /// Append an `Index` record of the catalog as of the last record (§4.1).
     pub(crate) fn write_index(&mut self) -> Result<()> {
+        if self.regions.is_some() {
+            return self.region_write_index();
+        }
         self.write_owed_marker()?;
         let live = self.catalog.live_records();
         self.write_index_meta(
@@ -2158,6 +2295,9 @@ impl LogWriter {
             return Ok(());
         }
         self.closed = true;
+        if self.regions.is_some() {
+            return self.region_close();
+        }
         if self.closed_at_open != Some(self.end) {
             if self.index_ends_log != Some(self.end) {
                 self.write_index()?;
@@ -2260,14 +2400,14 @@ mod clock_tests {
 }
 
 #[cfg(all(test, unix))]
-mod rebased_dir_tests {
+mod renamed_dir_tests {
     use super::*;
 
-    /// A writer's open of a rebased file syncs the directory the rebase
-    /// renamed in: through a symlink, the target's directory, not the
-    /// link's. A path that does not resolve is an error.
+    /// A writer's open syncs the directory of the resolved path: through a
+    /// symlink, the target's directory, not the link's. A path that does
+    /// not resolve is an error.
     #[test]
-    fn the_rebased_directory_is_the_resolved_paths() {
+    fn the_synced_directory_is_the_resolved_paths() {
         let outer = tempfile::tempdir().unwrap();
         let a = outer.path().join("a");
         let b = outer.path().join("b");
@@ -2276,8 +2416,8 @@ mod rebased_dir_tests {
         std::fs::write(b.join("real.dendro"), b"x").unwrap();
         let link = a.join("link.dendro");
         std::os::unix::fs::symlink(b.join("real.dendro"), &link).unwrap();
-        let got = rebased_dir_path(&link).unwrap();
+        let got = renamed_dir_path(&link).unwrap();
         assert_eq!(got.parent().unwrap(), std::fs::canonicalize(&b).unwrap());
-        assert!(rebased_dir_path(&a.join("missing.dendro")).is_err());
+        assert!(renamed_dir_path(&a.join("missing.dendro")).is_err());
     }
 }

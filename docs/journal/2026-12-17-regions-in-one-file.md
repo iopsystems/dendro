@@ -2568,7 +2568,7 @@ From the review of the two branches held unmerged (not run here):
 | Race 1: the forward read frames an `Index` after the newest one and reports `Corrupt` "a second index" | Two triggers. (a) The writer wrote the `Index` into the zeros after the log before moving the length, where the open's backward search had read zeros. (b) After a failed sync, the writer truncated the failed commit and wrote the next record, an `Index`, at the same offset with the same number. The branch's prose names both; its tests and model configurations exercise (a) only. The fix restarts the open: "a record after the index that is itself an `Index` restarts at step 2". It does not read past the later `Index`. | Both triggers are gone under B: there is no backward search, the head's `Index` is at a fixed place, and nothing is truncated inside a handle (§R6.4). What carries is a rule, not the code: a later `Index` inside a region is part of its log, and the forward read takes it (§R2.4). The branch's restart is not counted as an attempt on which the file changed. Its test of a file that does not change needs that: a record naming an index before the newest restarts every time, and must end in `Corrupt` at the limit. The branch that keeps the length found in TLA+ that, with the length kept, the restart must count as a change, or a reader racing three failed `Index` syncs ends in `Corrupt`. Round 1 of this entry said the fix "needs the restart counted as a changed attempt". That conflicts with the first branch's own test: the two branches disagree, and round 1's table did not say so. Under B the header vector settles it: a restart counts as a change only when the vector changed. |
 | Race 2: the synced view's capped reopen reports `Corrupt` after a punch under the cap | Trigger: punching. Fix: map that `Corrupt` to `Evicted`. | The fix carries as a rule: a capped (synced) open that fails on a record whose region's header changed is `Evicted`. Region reuse is the new trigger. |
 | Race 3: the equal-error rule keeps a `Corrupt` ("no record after the header leads back to an index") across two attempts whose length moved | The length as evidence. The branch has directed tests that fail on main before its fix, as its commit message says, among them `no_record_leading_to_an_index_under_two_attempts_on_a_moving_length_restarts`. Round 1 said there were none, following the brief. | The fix does not carry: the length is not evidence under B, and the header vector replaces it (above). The test's case, an error that stands although the file moved, is a mutation for `Regions.tla` (the equal-vector rule with the vector not compared). |
-| Seed 4557: a file a dead writer left does not open ("no record after the header leads back to an index"), the same on main | Not traced: the simulation entry on the branch says "is not traced". Round 1's "plausibly a length that survived without the create's `Index`" is this entry's guess, not a finding. | Under B, create writes the header, region 0's header and its `Index`, syncs, then renames (FORMAT-v6 §9). The open does not search from the end, so this message cannot arise. But the mechanism is unknown, so the class (a dead writer's file and create durability) must be re-run in the simulation on the region layout before it is called closed. |
+| Seed 4557: a file a dead writer left does not open ("no record after the header leads back to an index"), the same on main | Not traced: the simulation entry on the branch says "is not traced". Round 1's "plausibly a length that survived without the create's `Index`" is this entry's guess, not a finding. | Under B, create writes the header, region 0's header and its `Index`, syncs, then renames (FORMAT-v6 §9). The open does not search from the end, so this message cannot arise. But the mechanism is unknown, so the class (a dead writer's file and create durability) must be re-run in the simulation on the region layout before it is called closed. Checked after step 4 ("Follow-ups after step 4"): seed 4557 passes in the nine regions configurations, and of the 54,000 seeds of that sweep, 28,649 opened the file a killed or powered-off writer left and 2,073 had a kill or power loss before the writer's first operation, counted by harness counters, all with 0 failures. |
 | The length never decreases within a writing handle; the paths by which a length returns | The length as evidence, and truncation. In the branch's seed 5761, the 14 shrinks of the length came from two places. Six were writer opens truncating the zeros back to the log. Eight were `release_past` (`src/archive/v6/sys.rs`), which grows the file by a byte and cuts it back, to free preallocated blocks past the end, at every writer open and close. Path (d) is a killed writer followed by a writer open that truncates back to a length a reader read, with a punch in between; the branch leaves it open. | Subsumed. Nothing truncates after open or at open (§R6.4). Nothing is preallocated past the end, since the zeros are written inside the head region, so `release_past` has nothing to do and goes. The length changes only by whole regions added at the end. What carries is the simulation's invariant that the length never shrinks, kept as an invariant of B. Path (d) does not arise: a writer open of a region file leaves the base region after an unclean end (draft §R6.4) and truncates nothing. |
 
 The S3 shipping design (the 2026-12-15 entry) under B:
@@ -2991,3 +2991,531 @@ text was brought up to date. No rule changes.
    the claims; both runs were stopped at a 90-minute cap at depth 49;
    whether check (b) is needed is still not shown), and item 17's
    third mutation (fails `WriterReopens`).
+
+## Step 4: the region writer
+
+### What was built
+
+A writer of region files, behind a layout option. `archive::Layout`
+(`Linear`, the default, or `Regions { region_bytes }`; `Layout::regions()`
+is 8 MiB) is passed to `ArchiveMut::create_with_layout` and
+`ArchiveMut::open_with_layout`. It is documented as unstable until step 7.
+`ArchiveMut::create`, `open` and every existing caller still write the
+linear layout. A linear writer refuses a region file and a region writer
+refuses a linear file, each with `Error::UnsupportedFeature`
+(`a_linear_writer_refuses_a_region_file_and_the_other_way_round`). The
+background `Writer` has no layout option yet.
+
+The code is `src/archive/v6/writer/regions.rs`; `LogWriter` in
+`src/archive/v6/writer.rs` dispatches to it when it holds a region file.
+
+- Create (§R6.1): the header with bit 0 and `region_bytes`, region 0's
+  header (`seq` 1) and its `Index`, the length set to hold region 0 whole,
+  a full sync, the rename, and the directory sync.
+- Filling (§R6.2, §R7.5): each commit is written, its zeros ahead written
+  inside the head region (8 MiB ahead, never past the region's end), and
+  synced; the marker follows. Nothing is preallocated past the region and
+  `release_past` is not called on a region file, so the file length never
+  falls. A commit that does not fit in the rest of the region changes
+  region first, without the owed marker.
+- Region change (§R6.3): the header at a position chosen by the three
+  rules, its sync, then the completing `Index` with `prev` naming the
+  base's last synced commit, its zeros and its sync. A failed header write
+  or sync holds the position and retries at another, chosen by the
+  tombstone-or-does-not-check rule; a failed `Index` write or sync retries
+  the same bytes at the same position. Held positions are tombstoned once
+  the change completes. More than max(2, a quarter of the regions in use)
+  counted failures in an hour stops the writer.
+- A failed commit write or sync leaves the region (§R6.4): the next record
+  goes to a new region whose `prev` has `abandoned` set and ends before
+  the failed record. Nothing inside the handle is truncated.
+- Writer open (§R6.4): the header vector and the base as the reader finds
+  them; a change in progress is completed at another position, the
+  in-progress one held; otherwise the base's unsynced tail is written
+  again and synced, and an unclean end changes region with `abandoned`
+  set, while a `Closed` end continues in the same region. Regions in use
+  that neither the catalog nor any `Index` in the base's log names are
+  freed (tombstone, sync, punch). The directory is synced before the open
+  returns.
+- Close (§R6.5): an `Index` if one is owed, `Closed` with a full sync, and
+  the zeros ahead punched.
+- Live counters (§R7.1, §R7.7): per record and per region, kept from the
+  catalog's undo log (`Applied::pin_changes` in `catalog.rs`), so a commit
+  costs in proportion to what it changed. They replace `Space` on a region
+  file; the linear layout keeps `Space`. `space_stats` reports them in
+  `SpaceStats::regions`.
+  `segments_and_eviction_keep_the_live_counters_equal_to_a_rebuild`
+  compares them with a rebuild from the catalog after every commit.
+
+`Index` parts (§R3.1) are not built. The writer writes the `Index` whole.
+An `Index` that does not fit in an empty region is refused with
+`Error::Message` ("this build writes no Index parts"), as is a commit that
+does not fit; `Error::RecordTooLarge`, which §R6.2 names, does not exist
+yet. The reader still refuses a `Parts` section. What the writer does on
+every attempt after the first refusal is in "Fixes after review" below.
+
+### Not built in this step
+
+Cleaning, and the freeing of left regions whose live count reaches zero:
+the live writer frees only held positions; a writer open frees orphaned
+regions. The `ENOSPC` move of a change's `Index` to another position
+(§R7.6, "may") is not built: under `ENOSPC` the writer prefers an
+unpunched free region for a header and otherwise fails the commit. Copies,
+conversion and the publisher are unchanged.
+
+### Directed tests
+
+In `src/archive/store/region_writer_tests.rs`. Each was seen red under the
+mutation named, set with `DENDRO_REGION_MUTATION=<name>` in a test build
+(`Mutation` in `regions.rs`):
+
+| test | rule | mutation that turns it red |
+| --- | --- | --- |
+| `a_first_header_takes_the_lowest_free_region` | §R6.3 lowest free | `FirstHeaderGrows` (takes a new position past the end) |
+| `a_header_retry_skips_a_free_region_whose_header_checks` | §R6.3 tombstone or does not check | `RetryTakesChecking` (the retry takes the lowest free) |
+| `under_enospc_a_first_header_prefers_an_unpunched_region` | §R6.3 unpunched free | `IgnoreUnpunched` |
+| `a_failed_header_write_retries_at_another_position_and_frees_the_first` | §R12 header torn; header's own sync fails | `RetrySamePosition` |
+| `a_failed_change_index_is_written_again_at_the_same_position` | §R12 header synced, `Index` not | `IndexRetryWritesHeader` |
+| `repeated_header_failures_stop_the_writer_at_the_cap` | §R6.3 the cap | `NoCap` |
+| `a_failed_commit_sync_leaves_the_region` | §R12 a sync fails, the writer changes region | `StayAfterFailure` |
+| `a_writer_open_after_a_kill_changes_region_from_the_last_commit` | §R12 region change after a commit, marker written or not; killed after a failed sync | `PrevEndPastMarker` |
+| `a_writer_open_completes_a_change_in_progress_elsewhere` | §R12 a change retried at a writer open | `OpenSamePosition` |
+| `a_change_index_whose_sync_failed_and_whose_bytes_persist_is_the_base` | §R6.3 an `Index` whose sync failed and whose bytes persist | none (no rule to break; the open is the reader's) |
+| `zeros_ahead_stay_inside_the_head_region` | §R7.5 | none |
+
+The §R12 rows for growth before a header, a lost marker, and freeing
+(tombstone written or synced, punch in progress) have no directed test;
+the simulation produces them (below). The rows for cleaning and parts are
+not produced by this writer.
+
+### The simulation on regions
+
+`SIM_LAYOUT=regions` makes `src/archive/v6/sim/harness.rs` create and
+reopen with `Layout::Regions { region_bytes: 4 MiB }`; the default stays
+linear. The rebase operation is skipped on a region file. Oracle check 4
+(after a close with no fault, the file's length is its log's end) applies
+only to the linear layout; on regions it is replaced by: no call shrinks
+the file (`FsStats::shrinks` is 0 at the end of every run). `bounded_seeds_regions_{adversarial,
+ext4_ordered,xfs}` run eight seeds each in `cargo test`.
+
+The long run, with the library code of the commit that made the open
+free nothing after a failed read (the commits after it change only
+`space_stats` reporting and test-only items; a build of the final code
+gives the same line for each of seeds 0..300, random, in-order,
+adversarial), `strict` on, 4 MiB regions,
+one shared 16-core machine, four shards per configuration, the nine
+configurations one after another. Each failure class named below was
+fixed before this run; the counts are of this run only.
+
+| Run | Seeds | Failed |
+| --- | --- | --- |
+| random, in-order, adversarial | 0..10000 | 0 |
+| random, in-order, ext4 | 0..10000 | 0 |
+| random, in-order, xfs | 0..10000 | 0 |
+| punch, in-order, adversarial | 0..5000 | 0 |
+| punch, in-order, ext4 | 0..5000 | 0 |
+| punch, in-order, xfs | 0..5000 | 0 |
+| random, out of order, adversarial | 0..3000 | 0 |
+| random, out of order, ext4 | 0..3000 | 0 |
+| random, out of order, xfs | 0..3000 | 0 |
+
+54,000 seeds, no failure of any oracle check (1 to 6, with check 4 as
+above). Seed 4557 is in every range but the out-of-order ones and was
+also run alone in all nine configurations: it passes in each. Of the
+random runs, 3,157 of 10,000 per mode had a power loss, and in a sample
+of seeds 0..99 (random, in-order, adversarial) every run changed region,
+47 killed a writer and opened the file it left (the dead-writer check),
+and 97 freed a region. (Corrected after review: an earlier version said
+every run covers the create-durability case because every run starts
+with a create. That is false: the case needs a kill or power loss before
+the first writer operation, and the review counted 6 such runs in seeds
+0..99. I did not recount them.)
+
+Positive controls, the same binary with a mutation set: `PrevEndPastMarker`
+fails 10 of 1,000 seeds (184, 282, 293, 383, 417, 507, 617, 649, 673,
+823; random, in-order, adversarial, 0..1000; an earlier version said 12,
+counting two harness lines for some seeds), with
+`verify` reporting that a region's log does not end at its successor's
+`prev_end`. `StayAfterFailure` fails 0 of 200 in-order and 0 of 1,000
+out-of-order seeds: the simulation does not catch a writer that goes on
+writing in a region after a failed sync, and only
+`a_failed_commit_sync_leaves_the_region` does. I don't know whether the
+simulated file system's fault model can produce the loss that leaving
+the region guards against (§R6.4: a later sync returning success over
+pages a failed sync dropped); this run does not show it.
+
+
+The linear layout is unchanged in the simulation: random, in-order,
+adversarial seeds 0..1000 give the same line per seed (steps, commits
+acknowledged, crashes and file-system counts) on this branch and on main
+at 9d54918, and the same five seeds fail on both with the same
+violations (103, 249, 631, 770, 914; not traced here, and not changed
+by this step). Two of them, 249 and 770, are an open that finds no file
+("No such file or directory"), the message of the class this step fixed
+for the region writer open (seed 102 below). Whether the mechanism is
+the same is not traced; by reading the code, the linear writer open
+syncs the directory only for a file a rebase made.
+
+Three classes failed during the sweeps and were fixed before the counts
+above; each was traced with `SIM_TRACE=1` and the writer's `REGIONS`
+trace lines, not from the error string:
+
+1. Seed 7 (random, adversarial, in-order): after a clean close and
+   reopen, the writer open freed region `seq` 2, which the catalog no
+   longer named, but the base's first `Index` (record 17) still named it.
+   An open decodes every `Index` in the base's log, and the step 3 reader
+   converts every reference in each through the header vector when it
+   decodes it, so the open reported `Corrupt` ("a reference names seq 2
+   ... no region at position 1 holds that seq"). §R5 step 5 checks only
+   the catalog that results from reading the log to its end. The writer
+   now keeps every region an `Index` in the base's log names, until the
+   base changes. The alternative, a reader that checks references only
+   in the final catalog, is a reader change and is not made here; see
+   "Specification" below.
+2. Seed 102: a create was killed at its directory sync, after the rename;
+   the next writer opened the file and acknowledged commits, and a power
+   loss then took back the rename, so the file did not exist. The writer
+   open now syncs the directory before it returns.
+3. Seeds 453 and 3301: an injected `EIO` on the read of the base's first
+   `Index` during a writer open made the scan of the base's log skip it,
+   and the open freed region 0, which that `Index` names. A read error
+   while scanning the base's log now makes the open free nothing.
+
+### Commit cost by allocation count
+
+`docs/journal/2026-12-17-commit-catalog-clone/probe/src/bin/retention_cost.rs`:
+one source, 112 streams, one 64-byte row per stream per second, a 1 KiB
+segment per stream each minute, and `evict_before` past the retention,
+warmed up for the retention plus two minutes. Median of 30 tick commits
+and of 30 transactions that stage a tick and return `Err` (the
+transaction's own cost, including its copy of the catalog). Allocation
+counts include reallocations; bytes are the sizes requested.
+
+| layout | retention | segments held | commit | transaction only | writer (difference) |
+| --- | --- | --- | --- | --- | --- |
+| regions | 15 min | 1,680 | 1,047 allocs, 630,342 B | 943, 527,922 B | 104, 102,420 B |
+| regions | 4 h | 26,880 | 5,191, 4,397,406 B | 5,087, 4,294,706 B | 104, 102,700 B |
+| linear | 15 min | 1,680 | 1,039, 866,702 B | 943, 527,922 B | 96, 338,780 B |
+| linear | 4 h | 26,880 | 5,189, 6,468,318 B | 5,087, 4,294,706 B | 102, 2,173,612 B |
+
+What the region writer adds to a commit is the same at 4 hours as at 15
+minutes: 104 allocations, and 102,700 bytes against 102,420 (0.3% more).
+The linear writer's bytes grow 6.4 times over the same range, from
+`PinsBefore` and `on_commit` walking every pin of the touched streams.
+The whole commit still grows with retention in both layouts, 1,047 to
+5,191 allocations on regions, and all of that growth is in the
+transaction-only column: the copy of the catalog that `Transaction::new`
+makes, which step 1 left (see that entry's "Left"). So the acceptance
+"allocations per commit at 4 hours within 10% of 15 minutes" holds for
+the writer's part and not for the whole commit until that copy goes.
+
+Run from the probe directory:
+
+```sh
+cargo build --release --bin retention_cost
+for l in regions linear; do for r in 900 14400; do
+    "$CARGO_TARGET_DIR/release/retention_cost" "$DIR" $l $r
+done; done
+```
+
+### Specification
+
+Two sentences were added to §R6.4 after review (see "Fixes after
+review"); no other rule in `FORMAT-v6-regions.md` was changed. Points
+found ambiguous or incomplete while building the writer:
+
+- §R5 step 5 checks the references of the final catalog, but step 4
+  decodes every `Index` in the base's log, and a reader that resolves
+  each `Index`'s references as it decodes it fails on a region freed
+  after that `Index`. §R7.2 says the writer frees a region only after the
+  commits that removed its items are durable, which does not stop an
+  earlier `Index` in the same base log from naming it. This writer keeps
+  such regions until the base changes. §R6.4 now says so: a writer open
+  frees no region an `Index` in the base's log names. No model
+  configuration covers this: `Regions.tla` does not model the catalog
+  inside an `Index`.
+- §R6.1 says create follows §9 and renames; it did not say that a writer
+  open of a file whose create may not have synced its directory must sync
+  it. This writer does, always, and §R6.4 now says so. No model
+  configuration covers it: `Regions.tla` has no directory. Whether the
+  open should sync the directory of the symlink-resolved path, rather than
+  of the path given, is not decided; the writer syncs the directory of the
+  path given.
+- §R6.2 names `Error::RecordTooLarge`; the crate has no such variant, and
+  this writer returns `Error::Message`.
+- After `Closed`, the writer continues in the same region and takes
+  `Closed`'s end as the synced point for the next change's `prev_end`.
+  §R6.5 implies this but does not say it.
+
+### Fixes after review
+
+A review of the step 4 writer found the cases below. Each fix has a
+directed test in `src/archive/store/region_writer_tests.rs` (one in
+`src/archive/convert/tests.rs`), seen red on the code before the fix or
+under the mutation named.
+
+| test | what it checks | red on |
+| --- | --- | --- |
+| `a_commit_that_does_not_fit_after_the_change_index_is_refused` | §R6.2: a commit checked against the head region again after a change, whose `Index` is of the catalog as of now; a retry when the head holds only its opening `Index` is refused with no further change, by the check against an empty region less the last `Index` (corrected after step 4: this row said the test checks the separate retry rule at an opening `Index`, which no state reached and which is removed; see "Follow-ups after step 4") | the code before the fix (the commit returned `Ok` and ended 529,048 bytes past its region) |
+| `an_index_that_does_not_fit_an_empty_region_consumes_no_region` | §R6.3 without parts: the `Index` is encoded before the header; one that does not fit is refused with nothing written, on every attempt | the size check removed (the debug assertion in `head_write` fires: a record past the head region's end) |
+| `a_record_pinned_twice_keeps_both_pins_after_a_reopen` | §R7.1: a record the catalog pins twice keeps both pins in the counters a writer open builds | the code before the fix (`Live::insert` reset the pins) |
+| `a_region_writer_refuses_a_rebase` | a rebase of a region file is refused | the code before the fix (it wrote a linear file) |
+| `space_stats_of_a_region_file_report_file_quantities` | `log_bytes` is a file offset, `block_size` is not 0 | the code before the fix |
+| `close_with_a_change_owed_writes_nothing_in_the_left_region` | §R6.4: close changes region first when a change is owed | the code before the fix; also `StayAfterFailure` |
+| `the_regions_section_records_where_each_left_region_ends` | §R3: `end` of a left head region is its successor's `prev_end`, at a change and after a writer open | the code before the fix (`end` 0) |
+| `zeros_ahead_stop_at_the_end_of_a_small_head_region` | §R7.5 at 4 MiB regions, where "the rest of the region" binds | the clamp and the early return removed from `zeros_ahead` (the 32 MiB test, `zeros_ahead_stay_inside_the_head_region`, stays green under that mutation) |
+| `zeros_that_fail_at_a_change_are_written_by_the_next_commit` | §R7.5: zeros that fail at a change are not counted as written | the old `zeros_to` expression |
+| `layout_refusals_name_the_layout_to_open_with` | the layout refusals say which `Layout` to open with, not "a newer dendro reads it" | the code before the fix |
+| `a_regions_writer_refuses_a_v5_file_and_leaves_it` | a v5 file with `Layout::Regions` is `UnsupportedFeature`, not `NotAnArchive` | the code before the fix |
+| `a_writer_open_steps_over_a_lost_marker_before_an_empty_commit` | §R2.4, §R6.4 step 3: the walk back to the last commit with operations steps over one lost marker | the code before the fix (`Corrupt` on a file a reader opens); also `PrevEndPastMarker` |
+| `a_writer_open_does_not_write_back_a_tail_that_changed_since_it_was_checked` | §R6.4 step 2: the tail is written again only if it still frames and checks, blobs included | the check removed |
+
+The step 4 mutations, run again on the final code
+(`DENDRO_REGION_MUTATION=<name>` on the test binary, filtered to
+`region_writer_tests`; with no mutation all 26 pass):
+
+| mutation | tests that fail |
+| --- | --- |
+| `RetrySamePosition` | `a_failed_header_write_retries_at_another_position_and_frees_the_first`, `a_header_retry_skips_a_free_region_whose_header_checks`, `repeated_header_failures_stop_the_writer_at_the_cap` |
+| `RetryTakesChecking` | `a_header_retry_skips_a_free_region_whose_header_checks` |
+| `FirstHeaderGrows` | `a_first_header_takes_the_lowest_free_region`, `a_header_retry_skips_a_free_region_whose_header_checks`, `under_enospc_a_first_header_prefers_an_unpunched_region` |
+| `IgnoreUnpunched` | `under_enospc_a_first_header_prefers_an_unpunched_region` |
+| `StayAfterFailure` | `a_failed_commit_sync_leaves_the_region`, `close_with_a_change_owed_writes_nothing_in_the_left_region` |
+| `IndexRetryWritesHeader` | `a_failed_change_index_is_written_again_at_the_same_position` |
+| `NoCap` | `repeated_header_failures_stop_the_writer_at_the_cap` |
+| `OpenSamePosition` | `a_writer_open_completes_a_change_in_progress_elsewhere` |
+| `PrevEndPastMarker` | `a_writer_open_after_a_kill_changes_region_from_the_last_commit`, `a_writer_open_steps_over_a_lost_marker_before_an_empty_commit` |
+
+Limits the fixes set, without parts. An `Index` grows more slowly than
+the log for every operation measured (per byte of log, 0.90 for sources
+with 1 KiB of metadata, 0.63 for rows on new streams, 0.93 for 100 such
+rows in one commit, 0.33 for empty segments), so the catalog fills a
+region only up to a commit's size short of it, and the `Index` passes an
+empty region only through the `Regions` section's entry per region in
+use, which region changes add without log. Once a commit does not fit
+the region after the `Index` its change would write, every commit of that
+size is refused at once; smaller ones are written. Once the `Index` does
+not fit an empty region, commits that fit the rest of the head region are
+written, and every commit that needs a change, and close, are refused
+with "the Index of N bytes does not fit an empty region"; nothing is
+written for them, no position is taken, and the file reads to its last
+record. A writer open of such a file returns a writer whose commits are
+refused the same way. The commit refusal's text gave the path twice
+(`commit_ops` adds it to an `Error::Message`); neither message includes it
+now.
+
+Two more writer-open fixes came from the review's plausible items. The
+walk back from the end of the log to the last commit with operations
+(`last_synced_point`) did not step over a lost marker, so a lost marker
+followed by an empty commit made the writer open return `Corrupt` on a
+file a reader opens. No `ArchiveMut` call writes an empty commit (it is a
+settle there), so only a caller of `LogWriter::commit` with no operations
+reaches it. And the rewrite of the base's tail read the bytes from the
+file a second time and wrote them without checking them; it now writes
+them only if they still frame and check, so a page evicted after a failed
+writeback between the open's read and the rewrite fails the open instead
+of leaving a change whose `prev_end` names bytes the disk does not hold.
+
+`run-seeds.sh` now names the layout on each seed line, sends the build's
+diagnostics to stderr, exits 3 when the seed lines are not one per seed,
+and takes `SIM_BIN` to run a copied binary. The review saw a shared
+target directory between two worktrees give a stale binary that ignored
+`SIM_LAYOUT` and reported every seed ok: cargo names the test binary by a
+hash of its metadata, not its source, so both checkouts wrote
+`dendro-f5eb397adb83f197` in one place. The linear comparison was redone
+with separate target directories: main at 9d54918 built in its own
+worktree and target directory, the two binaries compared (they differ),
+and random, in-order, adversarial seeds 0..1000 run on each. With the
+elapsed time and the layout tag removed, the 1,000 seed lines are
+identical, the 43 violation lines are identical, and the same five seeds
+fail on both (103, 249, 631, 770, 914). The run prints each failing seed
+twice, once among the seed lines and once under "failures:"; counting
+`FAILED` lines therefore doubles the failures, which is how the
+`PrevEndPastMarker` count above was first given as 12.
+
+The sweep again, on the final code: the test binary built once and
+copied (`SIM_BIN`), `SIM_LAYOUT=regions`, `strict` on, 4 MiB regions,
+three shards per configuration on a shared, loaded machine.
+
+| Run | Seeds | Failed |
+| --- | --- | --- |
+| random, in-order, adversarial | 0..10000 | 0 |
+| random, in-order, ext4 | 0..10000 | 0 |
+| random, in-order, xfs | 0..10000 | 0 |
+| punch, in-order, adversarial | 0..5000 | 0 |
+| punch, in-order, ext4 | 0..5000 | 0 |
+| punch, in-order, xfs | 0..5000 | 0 |
+| random, out of order, adversarial | 0..3000 | 0 |
+| random, out of order, ext4 | 0..3000 | 0 |
+| random, out of order, xfs | 0..3000 | 0 |
+
+54,000 seeds, each with one seed line naming `layout=regions`, no
+failure of any oracle check, and `shrinks: 0` in every line. Seed 4557,
+run alone in all nine configurations, passes in each. The positive
+control, `PrevEndPastMarker` on random, in-order, adversarial seeds
+0..1000, fails 9 seeds (188, 293, 310, 383, 417, 507, 512, 544, 649), each
+with `verify` reporting that a region's log does not end at its
+successor's `prev_end` (invariant 5); the set differs from the earlier
+run's because the writer's calls changed.
+
+Specification changes, both in §R6.4 and both writer rules this step's
+code already followed: a writer open syncs the file's directory before it
+reports any commit durable; and the regions a writer open frees exclude
+those an `Index` in the base's log names (a part, or any reference it
+holds), not only the parts it names. No model configuration covers
+either.
+
+### Follow-ups after step 4
+
+The second review of step 4 left five findings that did not block the
+merge. Each is below with its test; every test was seen red on the code
+before its fix or under the mutation named.
+
+`last_index_len` after a writer open. A writer open that continued after
+`Closed` left `last_index_len` at 0, so a commit that fit an empty region
+but not an empty region less the `Index` passed the first size check,
+made a region change (header and `Index` written), and was refused only
+then; a commit larger than a region was reported as not fitting "after its
+opening Index of 0 bytes". The open now takes the length of the newest
+`Index` record it reads. Test:
+`after_a_writer_open_a_commit_that_does_not_fit_with_the_index_writes_nothing`
+(a 3.5 MiB commit after a 1 MiB source, 4 MiB regions); before the fix the
+file grew from 4,198,400 to 8,392,704 bytes.
+
+The refusal at an opening `Index` is removed. In `region_commit`, `fits`
+at a head region holding only its opening `Index` is the same inequality
+as the check against an empty region less `last_index_len`, whenever
+`last_index_len` is that `Index`'s length. Every path to that state sets
+it: create, `complete_change`, and now the writer open (whose state after
+`Closed` is not an opening `Index` anyway: `index_ends_log` is `None`
+there). No state reaches the branch, so there is no test that fails
+without it. The row for
+`a_commit_that_does_not_fit_after_the_change_index_is_refused` in "Fixes
+after review" is corrected: the retry it checks is refused by the earlier
+check.
+
+Invariant 7 in the simulation. `src/archive/v6/sim/harness.rs` now
+checks, after each writer open and before each close of a region file:
+the live counters the writer kept equal `Live::of_catalog` over the
+records in the file (lengths, pins and the document flag of every record,
+not only the totals); the newest `Index` gives each left head region the
+`prev_end` that any header naming it as `prev_seq` gives; and each left
+head region the catalog names keeps the `end` the first checked `Index`
+gave it (cleared at a power loss, which can take back a change). The
+reads go through the writer's own file inside `sched::quiet`, which takes
+no scheduling point and draws no fault, so a run's schedule is the same
+with the check as without it; on a linear file the check returns before
+any read. The seed line now also prints `region_checks`,
+`dead_writer_opens` and `create_interrupted` (before `layout=`).
+
+The restored counter bug (`Live::insert` resetting a record's pins) was
+not caught at first: 0 of 200 in-order, 1,000 out-of-order and 1,000
+punch seeds (random or punch, adversarial). Reading the workload explained
+it: every tick wrote one row, so no record held two pins, and the bug only
+changes the pins of a record reached twice. On a region file every fourth
+tick now writes two rows in one commit; the linear workload is unchanged.
+With that, the restored bug fails 956 of 1,000 random, in-order,
+adversarial seeds and 510 of 1,000 punch, in-order, adversarial seeds, each
+with "the live counters kept ... differ from a rebuild from the catalog";
+the same build without the mutation fails 0 of each.
+
+The first version of the check also failed unmutated seeds, and each was
+traced with `SIM_TRACE=1` and the writer's `REGIONS` lines:
+
+1. Seed 63 (punch, in-order, adversarial), a writer bug: an injected `EIO`
+   on the writer open's second read of the newest `Index`, the one that
+   reads its `Regions` section, was ignored. The open went on without the
+   `end` of region seq 1, whose successor's header had been freed, and
+   the next `Index` gave seq 1 the `end` 0. By reading the code, the same
+   failure also skipped the section's `high_seq` and, after the first fix
+   above, `last_index_len`. The open now returns the error, as the scan of
+   the base's log does since seeds 453 and 3301. Test:
+   `a_writer_open_whose_read_of_the_newest_index_fails_returns_the_error`
+   in `src/archive/v6/sim/directed.rs`, with a new hook,
+   `SimFs::fail_read`, that fails one read with `EIO`; red with the read
+   error ignored (the open succeeded and the next `Index` gave seq 1 the
+   `end` 0).
+2. Seed 65 (punch), not a writer bug as the specification stands: a
+   header attempt at position 3 (seq 15) failed with `ENOSPC` with its
+   header in the file, the retry at position 5 completed the change, and
+   the tombstones that would free position 3 failed with `EIO`. A later
+   writer open found seq 15's header and listed it in the `Regions`
+   section as a head region with `end` 0. It has no successor and no log,
+   and §R3 defines `end` only through a successor's `prev_end`.
+3. Seed 928 (punch), also not a writer bug: region seq 1, which the
+   catalog no longer named, was freed, its tombstone failed, and its
+   successor's header was freed. Nothing in the file then gives its
+   `end`, and the next writer open's section gives 0.
+
+The check that a left head region has a non-zero `end` was replaced by the
+comparison across `Index` records above, restricted to regions the
+catalog names, which is what readers read; that comparison still fails
+seed 63 under the code before its fix. I don't know whether §R3 should
+give a header attempt left behind, or an unnamed region whose freeing
+failed, an `end` (its `HEADER_BLOCK` offset, say); no reader reads either.
+
+`run-seeds.sh` counts only seed lines that end in the tag of the layout
+asked for (`layout=${SIM_LAYOUT:-linear}`, with `:` after it on a failing
+seed's line) and exits 3 when they are not one per seed. With stand-in
+binaries printing ten seed lines: untagged, exit 3 ("0 seed lines tagged
+layout=regions for 10 seeds"); tagged `linear` under `SIM_LAYOUT=regions`,
+exit 3; tagged `regions`, exit 0; one tagged `FAILED` line among them,
+exit 1. The script before the change exited 0 on the untagged binary.
+
+`compact` on a region file: run in
+`compact_on_a_region_file_merges_and_does_not_rebase`
+(`tests/compaction.rs`). It merged 10 segments to 3 and returned `Ok`;
+`rebases`, `rebases_skipped` and `last_rebase_skipped` stayed 0 and
+`None` and the file did not shrink, because the refused rebase is not
+counted (`count_skipped_rebase` finds no counts on a region writer). The
+doc comment of `compact` said such a failure is counted in
+`rebases_skipped`; it now says what happens on a region file.
+
+The step 4 mutations, run again (`DENDRO_REGION_MUTATION=<name>`,
+filtered to `region_writer_tests`; with no mutation all 27 pass): the
+same tests fail under each as in the table in "Fixes after review".
+
+The sweep, on the code of this section: the test binary built once and
+copied (`SIM_BIN`), `SIM_LAYOUT=regions`, `strict` on, 4 MiB regions,
+four shards per configuration, two or three configurations at a time on a
+shared, loaded machine. The binary was built before the last commits,
+which change formatting, feature gates, documentation and a test outside
+the library's test binary.
+
+| Run | Seeds | Failed | Seeds with a dead writer's file opened | Seeds with the create interrupted |
+| --- | --- | --- | --- | --- |
+| random, in-order, adversarial | 0..10000 | 0 | 5,559 | 369 |
+| random, in-order, ext4 | 0..10000 | 0 | 5,561 | 369 |
+| random, in-order, xfs | 0..10000 | 0 | 5,561 | 369 |
+| punch, in-order, adversarial | 0..5000 | 0 | 2,275 | 212 |
+| punch, in-order, ext4 | 0..5000 | 0 | 2,277 | 212 |
+| punch, in-order, xfs | 0..5000 | 0 | 2,277 | 212 |
+| random, out of order, adversarial | 0..3000 | 0 | 1,716 | 110 |
+| random, out of order, ext4 | 0..3000 | 0 | 1,712 | 110 |
+| random, out of order, xfs | 0..3000 | 0 | 1,711 | 110 |
+
+54,000 seeds, each with one seed line tagged `layout=regions` and
+`shrinks: 0`, no failure of any oracle check (1 to 7), and 362,780
+invariant 7 checks. The two counts come from counters in the harness, per
+seed line: `dead_writer_opens` counts the reader opens of the file a
+writer left when a kill or a power loss ended it (the check whose message
+seed 4557 gave), and `create_interrupted` is set when a kill or power loss
+came before the writer's first operation, during the create or the
+settle after it. In seeds 0..99 (random, in-order, adversarial) they give
+51 and 6. The earlier sample gave 47 and 6; a build without the two-row
+ticks gives 57 and 6, and I don't know how the 47 was counted. Seed 4557,
+run alone in all nine configurations, passes in each. The positive
+control, `PrevEndPastMarker` on random, in-order, adversarial seeds
+0..1000, fails 12 seeds (188, 293, 323, 324, 417, 512, 566, 649, 656, 725,
+819, 877), with `verify` or a strict open reporting that a region's log
+does not end where its successor's `prev_end` says; invariant 7 reports
+none of them: by reading the code, the writer records a left region's
+`end` from the `prev_end` it writes in the successor's header, so
+`PrevEndPastMarker` moves both together.
+
+The linear layout in the simulation is unchanged by this section: random,
+in-order, adversarial seeds 0..1000 on a binary of main at c47bd32 (built
+from an export of that commit with its own target directory) and on this
+section's binary give 1,048 identical seed and violation lines once the
+elapsed time and the three new fields are removed, and the same five
+seeds fail on both (103, 249, 631, 770, 914, as before).

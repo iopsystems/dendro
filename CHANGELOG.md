@@ -54,11 +54,41 @@ prerelease, but does not publish to crates.io.
   returns `Error::Evicted`, never another item's bytes. A region header
   of a later layout (a `role` above 2) and an `Index` that names parts
   (the `Parts` section) are refused with `Error::UnsupportedFeature`: this
-  release does not read them yet. No writer of this release writes the
-  layout: every writer still writes the layout of the earlier 0.9.0
-  prereleases, and `ArchiveMut::open` and `Writer::open` refuse a region
-  file with `Error::UnsupportedFeature`. Files of the earlier layout read
-  as before.
+  release does not read them yet. By default every writer still writes
+  the layout of the earlier 0.9.0 prereleases, and `ArchiveMut::open` and
+  `Writer::open` refuse a region file with `Error::UnsupportedFeature`.
+  Files of the earlier layout read as before.
+- `ArchiveMut::create_with_layout` and `ArchiveMut::open_with_layout`
+  with `archive::Layout::Regions { region_bytes }` (or `Layout::regions()`,
+  8 MiB regions) write the region layout: create, filling a region with
+  the zeros ahead inside it, region changes with retries at another
+  position after a failed header, leaving a region after a failed write or
+  sync, the writer open after a clean or unclean end, and close. Unstable
+  until the region layout becomes the only one; the default,
+  `Layout::Linear`, is unchanged. A linear writer refuses a region file
+  and a region writer a linear file, with `Error::UnsupportedFeature`.
+  This writer writes each `Index` whole (no parts), does not clean, and
+  frees a region only at a writer open or after a failed header; the
+  background `Writer` has no layout option yet. Without parts, an `Index`
+  larger than an empty region cannot be written: the first commit that
+  needs a region change after that is refused with nothing written, and
+  so are every later commit and close, in this handle and after a writer
+  open. The file stays readable. A commit larger than an empty region
+  less the last `Index` written, or read at a writer open, is refused and
+  is not written, including in the first commits after a writer open of a
+  cleanly closed file; when
+  the catalog grew since the last `Index`, a region change is made first.
+  A writer open returns the error when its read of the newest `Index`
+  fails.
+  A region writer refuses `ArchiveMut::rebase`, and refuses a v4 or v5
+  file, with `Error::UnsupportedFeature` (`Error::ReadV5Disabled` for a
+  v4 or v5 file without the `read-v5` feature).
+- `SpaceStats::regions` (`RegionSpaceStats`): for a region file, the
+  region size, regions in the file and in use, live and in-use bytes,
+  regions left after a failure, failed punches, and held positions.
+  On a region file `SpaceStats::live_bytes` is the writer's live count,
+  `log_bytes` the file offset where the head region's log ends, and
+  `block_size` the filesystem block. Unstable, like the layout.
 - Behind `test-support`: `archive::RegionFixture`, a writer of region files
   in memory for tests of the readers. It is not part of the API and can
   change in any release.
@@ -81,6 +111,29 @@ prerelease, but does not publish to crates.io.
   copies, so its cost grew with the metadata and live rows held rather
   than with what it changed. One copy remains, made when a transaction
   starts. Files written and errors returned are unchanged.
+
+### Fixed
+
+- A version 6 writer's open (`ArchiveMut::open`, `Writer::open`) now
+  syncs the archive's directory for every file, not only for a rebased
+  one. When a create's directory sync after its rename failed, or the
+  process was killed before it, a second create returned
+  `AlreadyExists`, and a writer that then opened the file acknowledged
+  commits in a file whose name a power loss could remove, taking those
+  commits with it. The open now fails if that directory sync fails. The
+  directory sync runs on unix only; on Windows it does nothing, as
+  before. Affects 0.9.0-alpha.1 through 0.9.0-alpha.3.
+- A version 6 reader's synced view (the one `ArchivePublisher` reads) no
+  longer reports `Error::Corrupt` for an undamaged archive when the
+  writer punched records while the view was opened (its first read, or a
+  refresh that opens the file again). When the last record was a
+  commit not yet synced, the read opened the file again cut at that
+  commit, and that open could not see the length change that marks a
+  record as punched under it. It now opens again after any `Corrupt`
+  from that cut open, up to three times. When the last attempt fails the
+  same way, it returns `Error::Evicted` (retryable) if the file's length
+  moved, and `Corrupt` if it did not. Affects 0.9.0-alpha.1 through
+  0.9.0-alpha.3.
 
 ## [0.9.0-alpha.3] - 2026-12-16
 

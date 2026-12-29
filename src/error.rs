@@ -14,6 +14,10 @@
 use std::fmt;
 use std::path::PathBuf;
 
+/// The start of an [`Error::UnsupportedFeature`] `feature` about a file's
+/// layout: what follows it is the whole explanation, remedy included.
+pub(crate) const LAYOUT: &str = "layout: ";
+
 /// This crate's result type.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -207,6 +211,10 @@ pub enum Error {
     /// kind, operation or index section whose code has the high bit set, a
     /// non-zero flag or reserved field, or, for a writing handle, any content
     /// this build would skip (FORMAT-v6.md §2.3). A newer dendro reads it.
+    ///
+    /// Also a file in a layout the handle was not opened to write
+    /// ([`Layout`](crate::archive::Layout)), or an operation a region file
+    /// does not take; the message then says what to do instead.
     UnsupportedFeature {
         /// The file, or `<bytes>`.
         what: String,
@@ -227,6 +235,10 @@ pub enum Error {
     /// build that happens only when the writer removed the record holding
     /// the blob (after a failed write or sync) or punched it, between the
     /// view's refresh and the read. Retryable: refresh or open again.
+    ///
+    /// A synced read returns it when its open cut at an unsynced commit
+    /// failed in four attempts and the file's length moved in the last
+    /// (FORMAT-v6.md §12.1). Retryable on the same handle.
     ///
     /// A refresh returns it when another archive was copied into the file
     /// a reader holds, in place (FORMAT-v6.md §12.1): the file then holds
@@ -388,11 +400,16 @@ impl fmt::Display for Error {
             Error::Corrupt { what, detail } => {
                 write!(f, "{what}: the archive is damaged: {detail}")
             }
-            Error::UnsupportedFeature { what, feature } => write!(
-                f,
-                "{what} uses a feature this build of dendro does not implement ({feature}); \
-                 a newer dendro reads it"
-            ),
+            Error::UnsupportedFeature { what, feature } => match feature.strip_prefix(LAYOUT) {
+                // A layout this handle does not write: the remedy is in
+                // the text, and is not a newer dendro.
+                Some(detail) => write!(f, "{what}: {detail}"),
+                None => write!(
+                    f,
+                    "{what} uses a feature this build of dendro does not implement \
+                     ({feature}); a newer dendro reads it"
+                ),
+            },
             Error::Evicted { what } => {
                 write!(f, "{what} changed under the read; open or refresh it again")
             }

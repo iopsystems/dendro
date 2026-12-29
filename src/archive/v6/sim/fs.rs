@@ -483,7 +483,8 @@ struct Hook {
     trigger: Box<dyn FnMut(Who, SimCall) -> bool + Send>,
     action: Box<dyn FnOnce() + Send>,
     /// Fail the call with `EIO` as a simulated fault after the action
-    /// (only a sync honours it; see [`SimFs::before_failed_sync`]).
+    /// (a sync and a read honour it; see [`SimFs::before_failed_sync`] and
+    /// [`SimFs::fail_read`]).
     fail: bool,
 }
 
@@ -650,6 +651,27 @@ impl SimFs {
             .push(Hook {
                 trigger: Box::new(move |w, c| w == who && c == SimCall::Sync),
                 action: Box::new(action),
+                fail: true,
+            });
+    }
+
+    /// Fail with `EIO` the first read by `who` for which `trigger` holds,
+    /// as a simulated fault.
+    #[cfg(test)]
+    pub(crate) fn fail_read(
+        &self,
+        who: Who,
+        mut trigger: impl FnMut(u64, u64) -> bool + Send + 'static,
+    ) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Hook {
+                trigger: Box::new(move |w, c| match c {
+                    SimCall::Read { off, len } => w == who && trigger(off, len),
+                    _ => false,
+                }),
+                action: Box::new(|| {}),
                 fail: true,
             });
     }
@@ -1202,12 +1224,14 @@ impl SimFile {
 
     pub(crate) fn read_exact_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
         #[cfg(test)]
-        let _ = self.hook(SimCall::Read {
+        let hooked = self.hook(SimCall::Read {
             off,
             len: buf.len() as u64,
         });
+        #[cfg(not(test))]
+        let hooked = false;
         let (mut st, fault) = self.enter(Call::Read)?;
-        if fault.fails() {
+        if fault.fails() || hooked {
             st.stats.eio += 1;
             return Err(errno(EIO));
         }
@@ -1233,12 +1257,14 @@ impl SimFile {
     /// A read that may return fewer bytes at the end of file.
     pub(crate) fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<usize> {
         #[cfg(test)]
-        let _ = self.hook(SimCall::Read {
+        let hooked = self.hook(SimCall::Read {
             off,
             len: buf.len() as u64,
         });
+        #[cfg(not(test))]
+        let hooked = false;
         let (mut st, fault) = self.enter(Call::Read)?;
-        if fault.fails() {
+        if fault.fails() || hooked {
             st.stats.eio += 1;
             return Err(errno(EIO));
         }
