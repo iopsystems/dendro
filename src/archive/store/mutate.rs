@@ -267,8 +267,15 @@ impl ArchiveMut {
         }
         .map_err(|e| match e {
             // The file or the filesystem refuses writes: a reader opens it.
-            Error::Io { ref source, .. }
-                if matches!(
+            // Only the open of the file itself says so; the same kinds from
+            // the open's later calls (the directory sync, resolving the
+            // path) are returned as they are.
+            Error::Io {
+                ref source,
+                ref doing,
+                ..
+            } if doing == "open"
+                && matches!(
                     source.kind(),
                     std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
                 ) =>

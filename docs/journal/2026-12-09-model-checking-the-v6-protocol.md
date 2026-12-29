@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-09
-updated: 2026-12-14
+updated: 2026-12-28
 ---
 
 # Model checking the v6 writer and reader protocol
@@ -566,6 +566,14 @@ affect it.
 Candidate fix modelled (`FixCapped`): a capped open's `Corrupt` is reported
 as `Evicted`, since the bytes it needs were removed by a punch the full
 length would have shown.
+
+Status, 2026-12-28: fixed by a reopen rather than by `FixCapped`.
+`open_view` opens the file again from the first open after any `Corrupt`
+from the capped open, up to three times, and returns `Evicted` after the last when the
+file's length moved, `Corrupt` when it did not. See the simulation entry,
+[2026-12-09-deterministic-io-simulation.md](2026-12-09-deterministic-io-simulation.md),
+"The five linear seeds that failed at c47bd32" (its finding 4 is this
+finding). `V6.tla` does not model the reopen.
 
 ### 4. The length returns to a value a reader read (both designs)
 

@@ -148,10 +148,15 @@ struct Hook {
     run: Box<dyn FnOnce() + Send>,
 }
 
-/// The armed [`Hook`] of an [`Io::Scripted`], if any.
+/// The armed [`Hook`] of an [`Io::Scripted`], if any, and the hooks armed
+/// one after another once it has run. Each queued hook counts its `at`
+/// from the read after the one that ran the hook before it.
 #[cfg(test)]
 #[derive(Default)]
-struct Script(RefCell<Option<Hook>>);
+struct Script(
+    RefCell<Option<Hook>>,
+    RefCell<std::collections::VecDeque<Hook>>,
+);
 
 #[cfg(test)]
 impl std::fmt::Debug for Script {
@@ -176,7 +181,9 @@ impl Script {
             }
             return None;
         }
-        slot.take().map(|h| h.run)
+        let run = slot.take().map(|h| h.run);
+        *slot = self.1.borrow_mut().pop_front();
+        run
     }
 
     /// The closure, when it runs before a read of `n` bytes.
@@ -192,7 +199,9 @@ impl Script {
             *at -= 1;
             return None;
         }
-        slot.take().map(|h| h.run)
+        let run = slot.take().map(|h| h.run);
+        *slot = self.1.borrow_mut().pop_front();
+        run
     }
 }
 
@@ -203,12 +212,14 @@ impl ReadAt for Io {
             Io::Bytes(b) => b.len_now(),
             #[cfg(test)]
             Io::Scripted(f, script) => {
-                if let Some(run) = script.on_len(true) {
-                    run();
-                }
+                // A hook queued behind one that runs before this read
+                // counts from the next read.
+                let ran = script.on_len(true).map(|run| run()).is_some();
                 let len = f.len_now();
-                if let Some(run) = script.on_len(false) {
-                    run();
+                if !ran {
+                    if let Some(run) = script.on_len(false) {
+                        run();
+                    }
                 }
                 len
             }
@@ -377,38 +388,81 @@ fn is_successor(held: &HeaderMeta, h: &HeaderMeta) -> bool {
 /// file cut at that record's start. So is a last record that is no longer
 /// the one the open read, which a writer rewrites only after its append
 /// failed (§2.4).
+///
+/// The cut open reads through [`Capped`], whose length is at most the cut,
+/// so it never shows the file growing past it. It cannot see the length
+/// change that tells a record punched under an open from a damaged one
+/// (§10.1, §4.2 "Restarts"). A writer that wrote an index past the cut and
+/// punched what the cut view's index names meanwhile makes it report
+/// `Corrupt`. So a `Corrupt` from the cut open is not reported at once: the
+/// whole open is done again, up to [`CUT_REOPENS`] times. After the last
+/// attempt the result is [`Error::Evicted`] when the file's length moved
+/// during that attempt or differs from the length after the previous one,
+/// and the cut open's `Corrupt` otherwise. A damaged record in a file whose
+/// length does not move fails each attempt the same way and ends in
+/// `Corrupt`. A record that stays damaged, and that both views name, fails
+/// the next attempt's first open, which reports it by §4.2's restart
+/// rules (§12.1).
 fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
-    let opened = log::open(io, what)?;
-    if opened.regions.is_some() {
-        return open_region_view(io, opened, what, synced);
-    }
-    if !synced || opened.last_kind != Kind::Commit as u8 {
-        return Ok(View::of(opened));
-    }
-    // A read past the end of the file means the writer truncated the
-    // commit after its sync failed (§2.4): it is held back.
-    let framed = match log::commit_ending_at(io, opened.end) {
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
-        r => r.map_err(|e| read_failed(what, e))?,
-    };
-    let keep = match framed {
-        Some((f, c)) if f.tail() == opened.last_tail => {
-            !held_back(io, &f, &c).map_err(|e| read_failed(what, e))?
+    let mut prev_len = None;
+    let mut attempt = 0;
+    loop {
+        let opened = log::open(io, what)?;
+        if opened.regions.is_some() {
+            return open_region_view(io, opened, what, synced);
         }
-        _ => false,
-    };
-    if keep {
-        return Ok(View::of(opened));
+        if !synced || opened.last_kind != Kind::Commit as u8 {
+            return Ok(View::of(opened));
+        }
+        // A read past the end of the file means the writer truncated the
+        // commit after its sync failed (§2.4): it is held back.
+        let framed = match log::commit_ending_at(io, opened.end) {
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
+            r => r.map_err(|e| read_failed(what, e))?,
+        };
+        let keep = match framed {
+            Some((f, c)) if f.tail() == opened.last_tail => {
+                !held_back(io, &f, &c).map_err(|e| read_failed(what, e))?
+            }
+            _ => false,
+        };
+        if keep {
+            return Ok(View::of(opened));
+        }
+        let record_len = u64::from_le_bytes(opened.last_tail[..8].try_into().expect("8 bytes"));
+        let cut = Capped {
+            inner: io,
+            end: opened.end - record_len,
+        };
+        match log::open(&cut, what) {
+            Ok(o) => {
+                let mut view = View::of(o);
+                view.opened_len = opened.len;
+                return Ok(view);
+            }
+            Err(e @ Error::Corrupt { .. }) => {
+                let len = io.len_now().map_err(|e| read_failed(what, e))?;
+                if attempt == CUT_REOPENS {
+                    let moved = len != opened.len || prev_len.is_some_and(|p| p != opened.len);
+                    return Err(if moved {
+                        Error::Evicted {
+                            what: what.to_string(),
+                        }
+                    } else {
+                        e
+                    });
+                }
+                prev_len = Some(len);
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let record_len = u64::from_le_bytes(opened.last_tail[..8].try_into().expect("8 bytes"));
-    let cut = Capped {
-        inner: io,
-        end: opened.end - record_len,
-    };
-    let mut view = View::of(log::open(&cut, what)?);
-    view.opened_len = opened.len;
-    Ok(view)
 }
+
+/// How many times [`open_view`] opens the file again after its cut open
+/// reported `Corrupt`.
+const CUT_REOPENS: usize = 3;
 
 /// Open again a reader's view of a region file, which must be the same
 /// file.
@@ -2850,6 +2904,8 @@ fn names_superseded(f: &Handle, path: &Path) -> bool {
 }
 
 #[cfg(test)]
+mod cut_open_tests;
+#[cfg(test)]
 mod region_tests;
 #[cfg(test)]
 mod region_writer_tests;
@@ -3500,12 +3556,13 @@ mod tests {
         assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
     }
 
-    /// A writer's open of a rebased file syncs the directory (FORMAT-v6.md
-    /// §10.6), in case the rebasing writer's own directory sync failed
-    /// before it was killed. The open of a file never rebased does not.
+    /// A writer's open syncs the directory (FORMAT-v6.md §8.1), of a file
+    /// never rebased, in case its create's directory sync failed or never
+    /// ran (§9), and of a rebased file, in case the rebasing writer's did
+    /// (§10.6).
     #[cfg(unix)]
     #[test]
-    fn a_writer_open_of_a_rebased_file_syncs_the_directory() {
+    fn a_writer_open_syncs_the_directory_of_a_created_and_of_a_rebased_file() {
         use super::super::v6::fault::{FaultPoint, Faults};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("d.dendro");
@@ -3517,7 +3574,7 @@ mod tests {
             drop(ArchiveMut::open_with(path, faults.clone()).unwrap());
             faults.calls()
         };
-        assert!(!opened(&path).contains(&FaultPoint::SyncDir));
+        assert!(opened(&path).contains(&FaultPoint::SyncDir));
         let mut db = ArchiveMut::open(&path).unwrap();
         db.insert_wal_rows(
             id,
@@ -3989,6 +4046,31 @@ mod tests {
         assert_eq!(run(libc::ENOTSUP), [true; 3]);
         assert_eq!(run(libc::EOPNOTSUPP), [true; 3]);
         assert_eq!(run(libc::EIO), [false; 3]);
+    }
+
+    /// A writer open whose directory sync (FORMAT-v6.md §8.1) fails with
+    /// `EACCES` or `EROFS` returns that I/O error. Only the open of the
+    /// file itself is read as read-only media.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_open_whose_directory_sync_is_refused_is_not_read_only_media() {
+        use super::super::v6::fault::Faults;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.dendro");
+        drop(ArchiveMut::create(&path).unwrap());
+        for code in [libc::EACCES, libc::EROFS] {
+            let faults = Faults::none();
+            faults.set_dir_sync_errno(Some(code));
+            match ArchiveMut::open_with(&path, faults) {
+                Err(Error::Io {
+                    ref doing,
+                    ref source,
+                    ..
+                }) if doing == "sync the directory of" && source.raw_os_error() == Some(code) => {}
+                r => panic!("errno {code}: {:?}", r.map(|_| ())),
+            }
+        }
+        assert!(ArchiveMut::open(&path).is_ok());
     }
 
     /// A writer's open of a rebased file fails when its directory sync

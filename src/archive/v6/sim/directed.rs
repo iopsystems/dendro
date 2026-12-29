@@ -801,6 +801,164 @@ fn the_next_writer_opens_a_closed_log_with_trailing_zeros() {
     }
 }
 
+/// FORMAT-v6.md §8.1 and §9: a writer's open syncs the directory, so a
+/// create whose directory sync failed (`crash` false) or was killed
+/// (`crash` true) does not lose the file, and the commits acknowledged in
+/// it, at the next power loss.
+///
+/// The create renames its temporary file to the path and its directory
+/// sync fails, so the rename is not durable. A second create of the path
+/// returns `AlreadyExists`; a writer then opens the file and commits row 1,
+/// acknowledged. The power fails, keeping no directory operation that was
+/// not synced (the adversarial mode keeps a file's synced bytes but not a
+/// rename whose directory sync never ran). The file must open and hold
+/// row 1. Without the open's directory sync the path does not exist after
+/// the power loss (the journal entry's "The five linear seeds that
+/// failed at c47bd32": seeds 249 and 770, random profile, adversarial, in
+/// order).
+fn a_create_whose_directory_sync_failed(crash: bool) {
+    use crate::archive::v6::fault::FaultPoint;
+    use crate::error::Error;
+
+    let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    // The create's counted calls: two writes, a sync, the rename, the
+    // directory sync.
+    let at = 5;
+    let faults = Faults::new(if crash {
+        Fault::Crash { at, short: None }
+    } else {
+        Fault::Fail { at }
+    });
+    let r = ArchiveMut::create_with(&path, faults.clone());
+    assert!(r.is_err(), "the create's directory sync failed");
+    drop(r);
+    assert_eq!(faults.calls().last(), Some(&FaultPoint::SyncDir));
+    assert!(fs.len_of("a.dendro").is_some(), "the rename happened");
+    match ArchiveMut::create(&path) {
+        Err(Error::AlreadyExists(_)) => {}
+        r => panic!("a second create: {:?}", r.map(|_| ())),
+    }
+    let mut w = ArchiveMut::open(&path).unwrap();
+    let id = w.insert_source(&source()).unwrap();
+    w.insert_wal_rows(id, &[row(1)]).unwrap();
+    drop(w);
+    fs.crash(&mut |_| 0);
+    let db = Archive::open(&path).unwrap_or_else(|e| {
+        panic!("the file a writer acknowledged commits in is gone after a power loss: {e}")
+    });
+    assert_eq!(live(&db, id), vec![1], "row 1 was acknowledged");
+}
+
+#[test]
+fn a_writers_open_makes_a_create_whose_directory_sync_failed_durable() {
+    a_create_whose_directory_sync_failed(false);
+}
+
+#[test]
+fn a_writers_open_makes_a_create_killed_at_its_directory_sync_durable() {
+    a_create_whose_directory_sync_failed(true);
+}
+
+/// FORMAT-v6.md §12.1 and §12.3: a synced read whose open is cut at an
+/// unsynced commit (`open_view` over `Capped`) does not report damage when
+/// the writer punches the cut view's records during that open.
+///
+/// The writer commits four segments one after another, then a row commit
+/// `C`.
+/// Before `C`'s sync a reader's first synced read opens the file: `C` is
+/// the last record and no marker follows it, so the read opens the file
+/// again cut at `C`'s start. That second open is paused at its first read;
+/// meanwhile the writer finishes `C`, evicts the first three segments and
+/// reclaims, which writes an index past the cut and punches the evicted
+/// records. The cut open cannot see the length change that marks a record
+/// as punched (§10.1), so it reads the punched records its newest index
+/// names as damage and fails with `Corrupt`; without the reopen
+/// (`open_view`) the synced read returns that error (the journal
+/// entry's finding 4: random profile, adversarial, in order, seeds 103, 631
+/// and 914). The read must succeed with a view that holds `C`'s row or
+/// leaves it out.
+#[test]
+fn a_synced_read_cut_at_an_unsynced_commit_survives_a_punch_during_its_open() {
+    use crate::archive::v6::sim::fs::SimCall;
+    use std::sync::Barrier;
+
+    let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    let mut w = ArchiveMut::create(&path).unwrap();
+    let id = w.insert_source(&source()).unwrap();
+    for seq in 1..=4u64 {
+        w.insert_segment(id, "s", seq, &seg_meta(seq), &seg_bytes(seq, 256 << 10))
+            .unwrap();
+    }
+    let db = Archive::open(&path).unwrap();
+
+    // `go`: the writer is about to sync `C`; `cut`: the reader's cut open
+    // has begun; `done`: the writer has punched.
+    let go = Arc::new(Barrier::new(2));
+    let cut = Arc::new(Barrier::new(2));
+    let done = Arc::new(Barrier::new(2));
+    {
+        let fs2 = fs.clone();
+        let (go, cut, done) = (go.clone(), cut.clone(), done.clone());
+        let cut2 = cut.clone();
+        fs.before_call(
+            |who, call| who == Who::Writer && call == SimCall::Sync,
+            move || {
+                // The second read of the magic in the reader's synced read
+                // is the cut open's first read.
+                let mut magic = 0;
+                fs2.before_call(
+                    move |who, call| {
+                        if who == Who::Reader && matches!(call, SimCall::Read { off: 0, .. }) {
+                            magic += 1;
+                        }
+                        magic == 2
+                    },
+                    move || {
+                        cut2.wait();
+                        done.wait();
+                    },
+                );
+                go.wait();
+                cut.wait();
+            },
+        );
+    }
+    std::thread::scope(|s| {
+        let go = &go;
+        let reader = s.spawn(move || {
+            go.wait();
+            db.read_synced(|r| {
+                Ok((
+                    live(r, id),
+                    r.read_segment_meta(id, "s")?
+                        .iter()
+                        .map(|(s, _)| *s)
+                        .collect::<Vec<_>>(),
+                ))
+            })
+        });
+        // Before `C`'s sync the hook starts the reader and waits until its
+        // cut open has begun; that open then waits on `done`.
+        w.insert_wal_rows(id, &[row(5)]).unwrap();
+        w.evict_before(id, 4).unwrap();
+        assert!(w.reclaim().unwrap() > 0, "the reclaim punched");
+        done.wait();
+        let got = reader.join().unwrap();
+        let (rows, segs) = got.unwrap_or_else(|e| panic!("the synced read: {e}"));
+        assert!(
+            rows.is_empty() || rows == vec![5],
+            "the synced read's rows: {rows:?}"
+        );
+        assert!(
+            segs == vec![1, 2, 3, 4] || segs == vec![4],
+            "segments {segs:?}"
+        );
+    });
+    assert_eq!(fs.hooks_pending(), 0, "both hooks ran");
+}
+
 /// FORMAT-v6-regions §R3, §R6.4: a writer open reads the newest `Index` a
 /// second time for its `Regions` section, which holds the `end` of each
 /// left head region whose successor has since been freed. When that read

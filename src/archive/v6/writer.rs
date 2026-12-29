@@ -70,11 +70,12 @@ pub(crate) fn rebase_path(path: &Path) -> PathBuf {
 }
 
 /// `path` with its symlinks resolved: a rebase renames in the directory of
-/// the resolved path (§10.6), so that is the directory a writer's open of a
-/// rebased file syncs. A path that does not resolve is an error rather
-/// than a sync of the link's own directory.
+/// the resolved path (§10.6), and a create in the directory of a path that
+/// was not a link (§9), so that is the directory a writer's open syncs. A
+/// path that does not resolve is an error rather than a sync of the link's
+/// own directory.
 #[cfg(unix)]
-fn rebased_dir_path(path: &Path) -> Result<PathBuf> {
+fn renamed_dir_path(path: &Path) -> Result<PathBuf> {
     sys::canonicalize(path).map_err(io(path, "resolve the path of"))
 }
 
@@ -1256,13 +1257,17 @@ impl LogWriter {
                 w.sync_log(Durability::Commit).map_err(io(path, "sync"))?;
                 false
             };
-            // A rebased file: the rebasing writer's directory sync after its
-            // rename may have failed before it was killed (§10.6). Sync the
-            // directory before this writer reports any commit durable.
-            // Windows does not sync directories (§7), so nothing is resolved.
+            // The directory sync after the rename that put this file at the
+            // path may have failed, or its writer was killed before it: a
+            // create's (§9) or a rebase's (§10.6). A retried create returns
+            // `AlreadyExists`, and nothing else syncs the directory, so a
+            // power loss could remove the name and every commit in the file.
+            // Sync the directory before this writer reports any commit
+            // durable. Windows does not sync directories (§7), so nothing is
+            // resolved.
             #[cfg(unix)]
-            if w.header.rebased_from.is_some() {
-                let real = rebased_dir_path(path)?;
+            {
+                let real = renamed_dir_path(path)?;
                 sys::sync_dir(&real, &w.faults).map_err(io(path, "sync the directory of"))?;
             }
             // A commit with operations as the last record has no marker after
@@ -2395,14 +2400,14 @@ mod clock_tests {
 }
 
 #[cfg(all(test, unix))]
-mod rebased_dir_tests {
+mod renamed_dir_tests {
     use super::*;
 
-    /// A writer's open of a rebased file syncs the directory the rebase
-    /// renamed in: through a symlink, the target's directory, not the
-    /// link's. A path that does not resolve is an error.
+    /// A writer's open syncs the directory of the resolved path: through a
+    /// symlink, the target's directory, not the link's. A path that does
+    /// not resolve is an error.
     #[test]
-    fn the_rebased_directory_is_the_resolved_paths() {
+    fn the_synced_directory_is_the_resolved_paths() {
         let outer = tempfile::tempdir().unwrap();
         let a = outer.path().join("a");
         let b = outer.path().join("b");
@@ -2411,8 +2416,8 @@ mod rebased_dir_tests {
         std::fs::write(b.join("real.dendro"), b"x").unwrap();
         let link = a.join("link.dendro");
         std::os::unix::fs::symlink(b.join("real.dendro"), &link).unwrap();
-        let got = rebased_dir_path(&link).unwrap();
+        let got = renamed_dir_path(&link).unwrap();
         assert_eq!(got.parent().unwrap(), std::fs::canonicalize(&b).unwrap());
-        assert!(rebased_dir_path(&a.join("missing.dendro")).is_err());
+        assert!(renamed_dir_path(&a.join("missing.dendro")).is_err());
     }
 }

@@ -112,6 +112,29 @@ prerelease, but does not publish to crates.io.
   than with what it changed. One copy remains, made when a transaction
   starts. Files written and errors returned are unchanged.
 
+### Fixed
+
+- A version 6 writer's open (`ArchiveMut::open`, `Writer::open`) now
+  syncs the archive's directory for every file, not only for a rebased
+  one. When a create's directory sync after its rename failed, or the
+  process was killed before it, a second create returned
+  `AlreadyExists`, and a writer that then opened the file acknowledged
+  commits in a file whose name a power loss could remove, taking those
+  commits with it. The open now fails if that directory sync fails. The
+  directory sync runs on unix only; on Windows it does nothing, as
+  before. Affects 0.9.0-alpha.1 through 0.9.0-alpha.3.
+- A version 6 reader's synced view (the one `ArchivePublisher` reads) no
+  longer reports `Error::Corrupt` for an undamaged archive when the
+  writer punched records while the view was opened (its first read, or a
+  refresh that opens the file again). When the last record was a
+  commit not yet synced, the read opened the file again cut at that
+  commit, and that open could not see the length change that marks a
+  record as punched under it. It now opens again after any `Corrupt`
+  from that cut open, up to three times. When the last attempt fails the
+  same way, it returns `Error::Evicted` (retryable) if the file's length
+  moved, and `Corrupt` if it did not. Affects 0.9.0-alpha.1 through
+  0.9.0-alpha.3.
+
 ## [0.9.0-alpha.3] - 2026-12-16
 
 ### Added
