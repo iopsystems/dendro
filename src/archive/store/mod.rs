@@ -353,7 +353,8 @@ fn refresh_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()
 /// file, so no successor check ran. That is [`Error::Evicted`]: an open of
 /// the path reads the copy. A copy of the same file, which has its
 /// `file_uuid` and `generation`, is not told apart from the writer's own
-/// appends and truncates; the reader reads it.
+/// appends and truncates; the reader reads it. In a region file
+/// [`not_behind`] checks for such a copy.
 fn same_file(held: &HeaderMeta, now: &HeaderMeta, what: &str) -> Result<()> {
     if now.file_uuid != held.file_uuid || now.generation != held.generation {
         return Err(Error::Evicted {
@@ -1564,8 +1565,13 @@ impl Archive {
     /// file. When the file then holds a `file_uuid` or `generation` other
     /// than the view's, `refresh` returns [`Error::Evicted`], as does every
     /// later read of the handle; the caller opens the path again to read
-    /// the copy. A copy of this same file is read as this file, from its
-    /// newest index, and may lack commits the handle already returned.
+    /// the copy. In the linear layout, a copy of this same file is read as
+    /// this file, from its newest index, and may lack commits the handle
+    /// already returned. In the regions layout, such a copy returns
+    /// [`Error::Evicted`] too when its newest head region is older than the
+    /// one the handle read from, or when it lacks records the handle read
+    /// beyond what a failed commit's dropped pages account for
+    /// (FORMAT-v6-regions §R8.2, "A file overwritten in place").
     ///
     /// Every read outside [`read_snapshot`](Self::read_snapshot) does this
     /// first, so a caller rarely needs to.
