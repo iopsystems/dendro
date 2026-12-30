@@ -5,7 +5,7 @@
 # its violations. Exits 3 when the seed lines tagged with the layout asked
 # for are not one per seed (a build that failed, or a stale binary that
 # does not run the seeds or ignores SIM_LAYOUT), whether or not a seed
-# failed; otherwise 1 when any seed failed.
+# failed; otherwise 1 when any seed failed or any process exited non-zero.
 #
 # Each process writes stderr, which carries the seed and violation lines,
 # to <j>.log, and stdout, which carries the test harness's own lines, to
@@ -47,7 +47,7 @@ for p in ${pids[@]+"${pids[@]}"}; do
 done
 cat "$out"/*.log | grep -E '^seed |^violation' || true
 for e in ${exited[@]+"${exited[@]}"}; do
-  echo "process $out/${e%%:*} exited ${e#*:}; its stdout:"
+  echo "process ${e%%:*} exited ${e#*:}; stderr in $out/${e%%:*}.log; its stdout:"
   cat "$out/${e%%:*}.out"
 done
 # Only seed lines that end in the layout asked for count: a binary that
@@ -55,6 +55,8 @@ done
 want=${SIM_LAYOUT:-linear}
 lines=$(cat "$out"/*.log | grep -cE "^seed [0-9]+ (ok|FAILED) .*layout=${want}:?\$" || true)
 failed=0
+# A process can fail after its last seed line (libtest's verdict is on stdout).
+if [ "${#exited[@]}" -gt 0 ]; then failed=1; fi
 if grep -q 'FAILED' "$out"/*.log; then
   echo "failures:"; grep -h 'FAILED' "$out"/*.log
   failed=1
