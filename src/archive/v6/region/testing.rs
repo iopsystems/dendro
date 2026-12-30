@@ -13,17 +13,27 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::parts::{self, Body, NamedPart, PartRef, PARTS_SECTION};
 use super::{
     addr, region_start, seed_crc, Prev, RegionEntry, RegionHeader, RegionsSection, Role, Space,
     Vector, FIRST_REGION, HEADER_BLOCK,
 };
 use crate::archive::v6::catalog::Catalog;
 use crate::archive::v6::codec::FileId;
-use crate::archive::v6::index::encode_index_in;
+use crate::archive::v6::index::{self, encode_index_in, encode_index_with_parts, Addrs};
 use crate::archive::v6::ops::{decode_commit, encode_commit, Op};
 use crate::archive::v6::record::{
     encode, encode_closed, encode_seeded, HeaderMeta, Kind, FORMAT_VERSION, MAGIC,
 };
+
+/// A part the test writer has written: its source, its body's log
+/// address, length and CRC, and the body.
+#[derive(Debug, Clone)]
+pub(crate) struct WrittenPart {
+    pub(crate) source_id: u32,
+    pub(crate) body: crate::archive::v6::codec::Ref,
+    pub(crate) content: Body,
+}
 
 /// A region in use, as the test writer tracks it.
 #[derive(Debug, Clone, Copy)]
@@ -72,6 +82,18 @@ pub(crate) struct RegionWriter {
     pub(crate) regions_override: Option<RegionsSection>,
     /// A section of this type, empty, added to the next `Index`.
     pub(crate) extra_section: Option<u16>,
+    /// The meta length each `Index` is padded to with a section this
+    /// build skips (code 0x40), when it is shorter by 6 bytes or more.
+    pub(crate) pad_index_to: Option<usize>,
+    /// The parts every `Index` names, in order (§R3.1), until
+    /// [`unname_part`](Self::unname_part) drops one.
+    pub(crate) parts: Vec<WrittenPart>,
+    /// A `Parts` section the next `Index` writes in place of the true
+    /// one, for tests of damage. The inline sections are the true ones.
+    pub(crate) parts_override: Option<Vec<PartRef>>,
+    /// The cold region parts are written to, and the file offset where
+    /// its next `Blobs` record goes.
+    cold: Option<(u32, u64)>,
     /// The file offset of a commit whose write or sync failed: the head
     /// region's log ends there, and the next change leaves the region
     /// with `prev_abandoned` (§R6.4).
@@ -115,6 +137,10 @@ impl RegionWriter {
             failed_at: None,
             regions_override: None,
             extra_section: None,
+            pad_index_to: None,
+            parts: Vec::new(),
+            parts_override: None,
+            cold: None,
         };
         let prev = Prev {
             seq: 0,
@@ -283,19 +309,93 @@ impl RegionWriter {
             .regions_override
             .take()
             .unwrap_or_else(|| self.regions_section());
-        let mut meta = encode_index_in(
-            &self.catalog,
-            self.catalog.live_records(),
-            self.head_addr(at),
-            Some((&space, &section)),
-        );
+        let named: Vec<NamedPart<'_>> = self
+            .parts
+            .iter()
+            .map(|p| NamedPart {
+                source_id: p.source_id,
+                body: p.body,
+                content: &p.content,
+            })
+            .collect();
+        let live = self.catalog.live_records();
+        let offset = self.head_addr(at);
+        let mut meta = match self.parts_override.take() {
+            None => encode_index_with_parts(&self.catalog, live, offset, &space, &section, &named),
+            Some(refs) => {
+                // A part of a source the catalog no longer holds does not
+                // shape the inline sections.
+                let named: Vec<NamedPart<'_>> = named
+                    .into_iter()
+                    .filter(|p| self.catalog.sources.contains_key(&p.source_id))
+                    .collect();
+                let (inline, _) = parts::split(&self.catalog, &named);
+                let mut meta = encode_index_in(&inline, live, offset, Some((&space, &section)));
+                let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
+                meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
+                index::section(
+                    &mut meta,
+                    PARTS_SECTION,
+                    parts::encode_section(&refs, Addrs(Some(&space))),
+                );
+                meta
+            }
+        };
         if let Some(kind) = self.extra_section.take() {
             let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
             meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
             meta.extend_from_slice(&kind.to_le_bytes());
             meta.extend_from_slice(&0u32.to_le_bytes());
         }
+        if let Some(n) = self.pad_index_to {
+            if let Some(pad) = n.checked_sub(meta.len() + 6) {
+                let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
+                meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
+                index::section(&mut meta, 0x40, vec![0; pad]);
+            }
+        }
         self.record(Kind::Index, &meta, &[])
+    }
+
+    /// Write `n` `Index` records of the catalog in the head region, as `n`
+    /// open and close cycles that change nothing write, splitting the
+    /// catalog over the named parts once. Each is the `Index`
+    /// [`write_index`](Self::write_index) writes there.
+    #[cfg(test)]
+    pub(crate) fn write_indexes(&mut self, n: usize) {
+        let space = self.space();
+        let named: Vec<NamedPart<'_>> = self
+            .parts
+            .iter()
+            .map(|p| NamedPart {
+                source_id: p.source_id,
+                body: p.body,
+                content: &p.content,
+            })
+            .collect();
+        let (inline, refs) = parts::split(&self.catalog, &named);
+        let live = self.catalog.live_records();
+        for _ in 0..n {
+            let at = self.at;
+            self.index_at = at;
+            let section = self.regions_section();
+            let mut meta = encode_index_in(
+                &inline,
+                live.clone(),
+                self.head_addr(at),
+                Some((&space, &section)),
+            );
+            if !refs.is_empty() {
+                let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
+                meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
+                index::section(
+                    &mut meta,
+                    PARTS_SECTION,
+                    parts::encode_section(&refs, Addrs(Some(&space))),
+                );
+            }
+            self.record(Kind::Index, &meta, &[]);
+        }
     }
 
     /// Write a commit of `ops` without its marker, changing region first
@@ -393,6 +493,168 @@ impl RegionWriter {
             r.end = at + rec.len() as u64;
         }
         p
+    }
+
+    /// Write `body` as a part (§R2.6): a `Blobs` record of one blob in the
+    /// cold region parts go to, opening one when there is none or the
+    /// record does not fit. Returns the body's log address, length and
+    /// CRC. Nothing names it until [`name_part`](Self::name_part).
+    pub(crate) fn write_part_bytes(&mut self, body: &[u8]) -> crate::archive::v6::codec::Ref {
+        use crate::archive::v6::codec::{len32, Blob, Put, Ref};
+        let blob = Blob {
+            offset: 0,
+            len: len32(body.len()),
+            crc: crc32c::crc32c(body),
+        };
+        let mut meta = Vec::new();
+        meta.put_u32(1);
+        meta.put_blob(blob);
+        let len = encode(Kind::Blobs as u8, 0, 0, &meta, body).len() as u64;
+        let fits = |&(p, at): &(u32, u64)| at + len <= self.region_start(p) + self.region_bytes;
+        let (p, at) = match self.cold.filter(fits) {
+            Some(c) => c,
+            None => {
+                let p = self.next_position();
+                self.write_header(p, Role::Cold, None);
+                (p, self.region_start(p) + HEADER_BLOCK)
+            }
+        };
+        let r = self.regions[&p];
+        let rec = encode_seeded(
+            Some(seed_crc(r.seq, r.nonce)),
+            Kind::Blobs as u8,
+            0,
+            0,
+            &meta,
+            body,
+        );
+        self.put(at, &rec);
+        let end = at + rec.len() as u64;
+        self.cold = Some((p, end));
+        self.regions.get_mut(&p).expect("in use").end = end;
+        let body_start =
+            crate::archive::v6::record::Layout::of(len32(meta.len()), body.len() as u64)
+                .expect("fits")
+                .body_start;
+        Ref {
+            offset: addr(r.seq, at - self.region_start(p) + body_start),
+            len: blob.len,
+            crc: blob.crc,
+        }
+    }
+
+    /// Write `content` as a part of `source_id` and name it in every
+    /// later `Index`. Returns its index in [`parts`](Self::parts).
+    pub(crate) fn write_part(&mut self, source_id: u32, content: Body) -> usize {
+        let space = self.space();
+        let bytes = content.encode(Addrs(Some(&space)));
+        let body = self.write_part_bytes(&bytes);
+        self.name_part(source_id, body, content)
+    }
+
+    /// Name the part at `body` in every later `Index`. Returns its index
+    /// in [`parts`](Self::parts).
+    pub(crate) fn name_part(
+        &mut self,
+        source_id: u32,
+        body: crate::archive::v6::codec::Ref,
+        content: Body,
+    ) -> usize {
+        self.parts.push(WrittenPart {
+            source_id,
+            body,
+            content,
+        });
+        self.parts.len() - 1
+    }
+
+    /// Stop naming part `i`.
+    pub(crate) fn unname_part(&mut self, i: usize) {
+        self.parts.remove(i);
+    }
+
+    /// Write the header of the cold region at `p` again with its `seq`
+    /// and a new nonce, as a region freed and reused under a `seq` issued
+    /// again holds it (FORMAT-v6-regions §R8.3), and write each named
+    /// part in it again, the same bytes at the same place, under the new
+    /// seed.
+    #[cfg(test)]
+    pub(crate) fn reissue_cold(&mut self, p: u32) {
+        use crate::archive::v6::codec::{Blob, Put};
+        let old = self.regions[&p];
+        assert_eq!(old.role, Role::Cold, "a cold region");
+        let mut h = super::read_region_header(
+            &self.bytes[..],
+            p,
+            self.region_bytes,
+            &self.header.file_uuid,
+        )
+        .expect("reads from memory")
+        .expect("a header this build reads")
+        .expect("a header that checks");
+        h.nonce = self.next_nonce();
+        let start = self.region_start(p);
+        self.put(start, &h.encode_block());
+        self.regions.get_mut(&p).expect("in use").nonce = h.nonce;
+        let seed = seed_crc(h.seq, h.nonce);
+        for part in self.parts.clone() {
+            if super::seq_of(part.body.offset) != h.seq {
+                continue;
+            }
+            let mut meta = Vec::new();
+            meta.put_u32(1);
+            meta.put_blob(Blob {
+                offset: 0,
+                len: part.body.len,
+                crc: part.body.crc,
+            });
+            let body_start =
+                crate::archive::v6::record::Layout::of(meta.len() as u32, u64::from(part.body.len))
+                    .expect("fits")
+                    .body_start;
+            let at = start + super::within(part.body.offset);
+            let body = self.bytes[at as usize..at as usize + part.body.len as usize].to_vec();
+            let rec = encode_seeded(Some(seed), Kind::Blobs as u8, 0, 0, &meta, &body);
+            self.put(at - body_start, &rec);
+        }
+    }
+
+    /// The entries of `source_id`'s segments that no named part holds
+    /// live, as a `Segments` part's body orders them.
+    pub(crate) fn inline_segments(
+        &self,
+        source_id: u32,
+    ) -> Vec<(u32, u64, crate::archive::v6::catalog::Segment)> {
+        let named: Vec<NamedPart<'_>> = self
+            .parts
+            .iter()
+            .map(|p| NamedPart {
+                source_id: p.source_id,
+                body: p.body,
+                content: &p.content,
+            })
+            .collect();
+        let (inline, _) = parts::split(&self.catalog, &named);
+        inline.sources[&source_id]
+            .streams
+            .iter()
+            .flat_map(|(&sid, st)| st.segments.iter().map(move |(&q, s)| (sid, q, s.clone())))
+            .collect()
+    }
+
+    /// The `Parts` section the next `Index` would write.
+    #[cfg(test)]
+    pub(crate) fn parts_section(&self) -> Vec<PartRef> {
+        let named: Vec<NamedPart<'_>> = self
+            .parts
+            .iter()
+            .map(|p| NamedPart {
+                source_id: p.source_id,
+                body: p.body,
+                content: &p.content,
+            })
+            .collect();
+        parts::split(&self.catalog, &named).1
     }
 
     /// Write a sync marker: a commit with no operations.
@@ -554,6 +816,83 @@ impl RegionFixture {
                 heartbeat_interval_ns: None,
             })]);
         source_id
+    }
+
+    /// Commit an `AddSource` with `metadata` and its marker; returns the
+    /// source id.
+    pub fn add_source_with_metadata(&mut self, uuid: &str, metadata: &[(&str, &str)]) -> u32 {
+        let source_id = self.w.catalog.next_source_id;
+        self.w
+            .commit(&[Op::AddSource(crate::archive::v6::ops::AddSource {
+                source_id,
+                uuid: uuid.into(),
+                origin: None,
+                labels: Default::default(),
+                metadata: metadata
+                    .iter()
+                    .map(|&(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                clock_anchor_wall_ns: 0,
+                complete: false,
+                heartbeat: None,
+                heartbeat_interval_ns: None,
+            })]);
+        source_id
+    }
+
+    /// Commit a `PatchMetadata` and its marker.
+    pub fn patch_metadata(&mut self, source_id: u32, set: &[(&str, &str)], remove: &[&str]) -> u64 {
+        self.w.commit(&[Op::PatchMetadata {
+            source_id,
+            set: set
+                .iter()
+                .map(|&(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            remove: remove.iter().map(|k| k.to_string()).collect(),
+        }])
+    }
+
+    /// Write the segments of `source_id` that no part holds live into a
+    /// new `Segments` part in a cold region (FORMAT-v6-regions §R3.1), and
+    /// name it in every later `Index`. Returns the part's index among the
+    /// parts named.
+    ///
+    /// # Panics
+    ///
+    /// When the file has no source `source_id`.
+    pub fn move_segments_to_part(&mut self, source_id: u32) -> usize {
+        let entries = self.w.inline_segments(source_id);
+        self.w.write_part(source_id, Body::Segments(entries))
+    }
+
+    /// Write the metadata of `source_id` into a new metadata part in a
+    /// cold region, in place of any metadata part the source has, and name
+    /// it in every later `Index`. Returns the part's index among the parts
+    /// named.
+    ///
+    /// # Panics
+    ///
+    /// When the file has no source `source_id`.
+    pub fn move_metadata_to_part(&mut self, source_id: u32) -> usize {
+        if let Some(i) = self
+            .w
+            .parts
+            .iter()
+            .position(|p| p.source_id == source_id && matches!(p.content, Body::Metadata(_)))
+        {
+            self.w.unname_part(i);
+        }
+        let map = self.w.catalog.sources[&source_id].metadata.clone();
+        self.w.write_part(source_id, Body::Metadata(map))
+    }
+
+    /// Stop naming the part at index `i` among the parts named.
+    ///
+    /// # Panics
+    ///
+    /// When fewer than `i + 1` parts are named.
+    pub fn unname_part(&mut self, i: usize) {
+        self.w.unname_part(i)
     }
 
     /// Commit a `DefineStream` and its marker; returns the stream id.

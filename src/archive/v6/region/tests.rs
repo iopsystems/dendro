@@ -202,6 +202,52 @@ fn fuzz_seeds() -> Vec<(&'static str, RegionFixture)> {
     f.begin_change(true);
     f.begin_change(true);
     out.push(("tombstone-and-held", f));
+    // `Index` parts (§R3.1): a metadata part and a `Segments` part in a
+    // cold region, named by an `Index`; then a dropped and a replaced
+    // segment, a patched key, and an `Index` stating them with `dead`
+    // bits and `removed`.
+    let mut f = RegionFixture::create(S);
+    let s = f.add_source_with_metadata("src", &[("a", "1"), ("b", "2")]);
+    let st = f.define_stream(s, "s");
+    for seq in 1..=3u64 {
+        f.segment(s, st, seq, 1, seq as i64, seq as i64, b"seg");
+    }
+    f.wal_row(s, st, 10, b"row");
+    f.move_segments_to_part(s);
+    f.move_metadata_to_part(s);
+    f.index();
+    out.push(("parts", f.clone()));
+    f.drop_segment(s, st, 1);
+    f.drop_segment(s, st, 2);
+    f.segment(s, st, 2, 2, 2, 2, b"seg again");
+    f.patch_metadata(s, &[("c", "3")], &["a"]);
+    f.index();
+    f.wal_row(s, st, 11, b"row");
+    out.push(("parts-dead", f.clone()));
+    f.change_region();
+    f.wal_row(s, st, 12, b"row");
+    out.push(("parts-region-change", f));
+    // A part whose dead entries name segments in a head region since
+    // freed (§R7.2): segments 1 and 2 in region 0, a region change,
+    // segment 3, all three moved to a part, 1 and 2 dropped, an `Index`
+    // with their `dead` bits, a region change, and region 0 freed.
+    let mut f = RegionFixture::create(S);
+    let s = f.add_source("src");
+    let st = f.define_stream(s, "s");
+    f.segment(s, st, 1, 1, 1, 1, b"one");
+    f.segment(s, st, 2, 1, 2, 2, b"two");
+    let a = f.head_position();
+    f.change_region();
+    f.segment(s, st, 3, 1, 3, 3, b"three");
+    f.move_segments_to_part(s);
+    f.index();
+    f.drop_segment(s, st, 1);
+    f.drop_segment(s, st, 2);
+    f.index();
+    f.change_region();
+    f.free(a);
+    f.wal_row(s, st, 10, b"row");
+    out.push(("parts-dead-freed", f));
     out
 }
 
@@ -713,10 +759,24 @@ fn a_capped_open_of_a_reused_region_is_evicted() {
     let header = crate::archive::v6::log::read_header(f.bytes(), "f")
         .unwrap()
         .1;
-    let got = open::open_capped(f.bytes(), "f", &header, &mut Counts::default(), Some(&cap));
+    let got = open::open_capped(
+        f.bytes(),
+        "f",
+        &header,
+        &mut Counts::default(),
+        Some(&cap),
+        &Default::default(),
+    );
     assert!(matches!(got, Err(Error::Evicted { .. })), "{got:?}");
     // The same region unchanged: the cap applies.
-    let got = open::open_capped(&bytes[..], "f", &header, &mut Counts::default(), Some(&cap));
+    let got = open::open_capped(
+        &bytes[..],
+        "f",
+        &header,
+        &mut Counts::default(),
+        Some(&cap),
+        &Default::default(),
+    );
     assert_eq!(got.unwrap().end, opened.end);
 }
 
@@ -826,17 +886,6 @@ fn verify_finds_a_regions_section_without_the_base_as_newest() {
             .any(|p| p.contains("as the newest head region")),
         "{quick:?}"
     );
-}
-
-/// A `Parts` section (0x8b, required) is not read by this build: the open
-/// reports `UnsupportedFeature`.
-#[test]
-fn a_parts_section_is_an_unsupported_feature() {
-    let mut f = with_rows(1);
-    f.w.extra_section = Some(0x8b);
-    f.index();
-    let e = Archive::open_bytes(f.bytes().to_vec()).unwrap_err();
-    assert!(matches!(e, Error::UnsupportedFeature { .. }), "{e:?}");
 }
 
 /// Reads of `images[n]`, where `n` counts the header-vector reads made so

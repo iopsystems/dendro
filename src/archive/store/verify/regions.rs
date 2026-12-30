@@ -20,9 +20,10 @@ use crate::error::{Error, Result};
 /// view reaches, every blob a read can return with §R8.3's header check,
 /// the `Regions` section against the header vector, and every header and
 /// tombstone ([`headers`]). At `Depth::Full`, also every other head
-/// region's log to its end, every cold region's `Blobs` records and the
-/// `prev_seq` chain. Bytes after a region's end are an earlier use's and
-/// are not checked.
+/// region's log to its end, every cold region's `Blobs` records, the
+/// `prev_seq` chain, and that each part an `Index` of the base's log names
+/// is the one blob of a `Blobs` record of a cold region. Bytes after a
+/// region's end are an earlier use's and are not checked.
 pub(super) fn verify_view(
     db: &Archive,
     io: &Io,
@@ -40,7 +41,14 @@ pub(super) fn verify_view(
         at: view.end,
         region: r.base,
     };
-    let opened = match region::open::open_capped(io, what, &view.header, &mut counts, Some(&cap)) {
+    let opened = match region::open::open_capped(
+        io,
+        what,
+        &view.header,
+        &mut counts,
+        Some(&cap),
+        &Default::default(),
+    ) {
         Ok(o) => Some(o),
         Err(e @ (Error::Corrupt { .. } | Error::UnsupportedFeature { .. })) => {
             problems.push(Problem::Corrupt(e.to_string()));
@@ -103,6 +111,10 @@ pub(super) fn verify_view(
         &mut problems,
     )?;
     if depth == Depth::Full {
+        let parts: Vec<Ref> = opened
+            .iter()
+            .flat_map(|o| o.regions.as_ref().expect("a region open").parts.refs())
+            .collect();
         full(
             &m,
             what,
@@ -110,6 +122,7 @@ pub(super) fn verify_view(
             r,
             &vector,
             file_len,
+            &parts,
             &mut counts,
             &mut problems,
         )?;
@@ -259,7 +272,10 @@ fn headers<R: ReadAt + ?Sized>(
     Ok(())
 }
 
-/// `Depth::Full`'s checks of every region (§R9).
+/// `Depth::Full`'s checks of every region (§R9), and of `parts`, each
+/// distinct part `ref` (address, length and CRC) an `Index` of the
+/// base's log names: each must be the one blob of a `Blobs` record that a
+/// cold region's walk ([`cold`]) reached.
 #[allow(clippy::too_many_arguments)]
 fn full<R: ReadAt + ?Sized>(
     m: &Mapped<'_, R>,
@@ -268,9 +284,11 @@ fn full<R: ReadAt + ?Sized>(
     r: &Regions,
     vector: &Vector,
     file_len: u64,
+    parts: &[Ref],
     counts: &mut Counts,
     problems: &mut Vec<Problem>,
 ) -> Result<()> {
+    let mut singles = std::collections::BTreeSet::new();
     let region_bytes = r.space.region_bytes;
     // The `prev_seq` chain from the newest head region: each names an
     // earlier head region, or one freed since.
@@ -335,8 +353,18 @@ fn full<R: ReadAt + ?Sized>(
                     Err(e) => return Err(e),
                 }
             }
-            Role::Cold => cold(m, h, region_bytes, problems),
+            Role::Cold => cold(m, h, region_bytes, &mut singles, problems),
             Role::Tombstone => {}
+        }
+    }
+    for p in parts {
+        if !singles.contains(&(p.offset, p.len, p.crc)) {
+            problems.push(Problem::Corrupt(format!(
+                "the Index part at {} bytes into region seq {} is not the one blob of a Blobs \
+                 record of a cold region that checks under its region's seed",
+                within(p.offset),
+                seq_of(p.offset)
+            )));
         }
     }
     Ok(())
@@ -356,11 +384,14 @@ fn log_end(vector: &Vector, space: &Space, h: &RegionHeader) -> Option<u64> {
 
 /// A cold region's `Blobs` records (§R2.6): from its header block on, each
 /// checks under the region, is numbered 0, and every blob in it matches its
-/// CRC. They end at the first span that does not check.
+/// CRC. They end at the first span that does not check. The log address,
+/// length and CRC of the blob of each record with `count` 1 that checks
+/// go into `singles`: the records a part may be.
 fn cold<R: ReadAt + ?Sized>(
     m: &Mapped<'_, R>,
     h: &RegionHeader,
     region_bytes: u64,
+    singles: &mut std::collections::BTreeSet<(u64, u32, u32)>,
     problems: &mut Vec<Problem>,
 ) {
     let limit = addr(h.seq, region_bytes);
@@ -378,6 +409,7 @@ fn cold<R: ReadAt + ?Sized>(
         }
         match decode_blobs(&f.meta, f.head.body_len) {
             Ok(blobs) => {
+                let single = blobs.len() == 1;
                 for b in blobs {
                     let ok = m
                         .read_vec_at(f.body_start() + b.offset, b.len as usize)
@@ -389,6 +421,8 @@ fn cold<R: ReadAt + ?Sized>(
                             within(at),
                             h.seq
                         )));
+                    } else if single {
+                        singles.insert((f.body_start() + b.offset, b.len, b.crc));
                     }
                 }
             }

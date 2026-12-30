@@ -112,8 +112,10 @@ its `Index`). So:
   splits a seal batch and a too-large segment (§R6.2).
 - an `Index` is kept small by parts (§R3.1): the writer moves `Segments`
   entries and source metadata out of it into parts before it would
-  exceed T, the lesser of a quarter of a region and 2 MiB. A part must
-  fit half a region, so an `AddSource` (or a `PatchMetadata` or
+  exceed T, the lesser of a quarter of a region and 2 MiB. A reader
+  refuses a part whose body is longer than half a region as damage
+  (`Corrupt`); a writer keeps the whole `Blobs` record within half a
+  region. So an `AddSource` (or a `PatchMetadata` or
   `SetIdentity`) is refused with `RecordTooLarge` only when one source's
   metadata alone exceeds half an empty region: 4 MiB less a header at
   8 MiB. An `Index` that is still larger than half a region after every
@@ -501,7 +503,8 @@ The `body` of a part, the bytes its `ref` names:
   (u32 stream_id, entry)`, where `entry` is a `Segments` entry (§4.1,
   with §R3's `seq` in each `ref`), ordered by `stream_id` then the
   segment's `seq`. An entry's *ordinal* is its position in this list,
-  from 0. A part holds at most 1 MiB of entries (a writer constant). The
+  from 0. A part holds at most 1 MiB of entries (a writer constant,
+  which a reader does not enforce). The
   `entries` of the part's `edits` in the `Parts` section must equal the
   body's `entries`; a part whose counts differ is damage (`Corrupt`).
 
@@ -521,8 +524,12 @@ sections with its parts merged in:
   entry dead) or `ceil(entries / 8)` bytes, bit `i % 8` of byte `i / 8`
   set for a dead ordinal `i`. A segment stated twice (in two parts, or
   in a part with its bit clear and inline) is damage (`Corrupt`), as is
-  a `dead_len` of another length or an entry of a stream the `Streams`
-  section does not define.
+  a `dead_len` of another length, an entry of a stream the `Streams`
+  section does not define, or a part of either `what` that names a
+  source the `Sources` section does not hold. A reader ignores `dead`
+  bits past `entries` in the last byte, and `removed` keys the part does
+  not hold or that repeat; it accepts a metadata part with an empty map
+  and a `Segments` part with no entries.
 
 The log after the `Index` applies to this merged catalog exactly as
 FORMAT-v6 §3 says; no operation names a part.
@@ -587,7 +594,14 @@ refuses a `what` it does not know).
 **Reading.** An open reads each part an `Index` names once, checks its
 CRC and its region's header (§R5 step 4), and keeps it by `(seq, offset)`,
 since it never changes; a refresh reads only parts it has not seen
-(§R8.2). One-source buffers have no parts: their `Index` (about 1.1 MB
+(§R8.2). A dead entry's `ref`s are not in the catalog the `Index`
+states, so §R5 step 5 does not check them, and the region they name may
+since have been freed or reused. A reader may refuse, as `Corrupt`, a
+file whose parts cost more to read, check and merge than a limit it
+sets from the file's length; dendro's reader sets eight times the
+file's length plus 1 MiB, and charges each body it reads its length,
+each part it merges its body's length, and, for an `Index` whose parts
+it checks without merging, 16 bytes for each `Segments` entry. One-source buffers have no parts: their `Index` (about 1.1 MB
 at 4 hours of retention) stays below T.
 
 ## R4. Cadence
@@ -2200,8 +2214,12 @@ changed reports `Evicted`, not `Corrupt`.
   header or a tombstone. These header checks run at every depth; they
   cost one read per region. At `Depth::Full`, it also checks every head
   region's log to its `end`, every cold region's `Blobs` records and the
-  `prev_seq` chain. Bytes after a region's end are an earlier use's and
-  are not checked. (Round 5 checked a tombstone's position and
+  `prev_seq` chain, and that each part an `Index` in the newest head
+  region's log names is the one blob of a `Blobs` record with `count` 1
+  in a cold region, a record that checks under that region's seed
+  (§R2.3, §R2.6); an open checks a part only by its CRC and its region's
+  header. Bytes after a region's end are an earlier use's and are not
+  checked. (Round 5 checked a tombstone's position and
   `file_uuid` only, and a header's `head_seq` only at `Depth::Full`,
   and the entry's tombstone table said "`head_seq` at most the record's
   own `seq`". This rule now replaces both.)
