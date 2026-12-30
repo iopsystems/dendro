@@ -402,7 +402,7 @@ reg_r6_move2_gone             pass stopped
 # machine, so times are run stats only.  Passing configs (distinct,
 # depth): reg_p_base 34,727,510, 152 (19 min); reg_p_refresh 11,194,518,
 # 251 (7 min); reg_p_drop 10,728,465, 171 (8 min); reg_p_faults 741,393,
-# 30; reg_p_clean 204,153, 28; reg_p_crash 938,447, 31; reg_p_close
+# 30; reg_p_clean_open 78,543,232, 171 (53 min); reg_p_clean 204,153, 28; reg_p_crash 938,447, 31; reg_p_close
 # 15,356, 29.  Witnesses and mutations, trace length in states (for a
 # counterexample, the depth at which TLC found it): base_reach 24,
 # refresh_reach 28, drop_reach 18, faults_reach 14, crash_reach 15,
@@ -416,6 +416,7 @@ reg_p_refresh                 pass
 reg_p_drop                    pass
 reg_p_faults                  pass
 reg_p_clean                   pass
+reg_p_clean_open              pass
 reg_p_base_reach              NoPartFreed
 reg_p_refresh_reach           NoRefreshPart
 reg_p_drop_reach              NoDeadDrop

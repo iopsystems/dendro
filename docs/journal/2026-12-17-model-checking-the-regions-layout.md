@@ -1645,7 +1645,7 @@ and those for faults, crashes and a writer open have no reader:
 | `reg_p_base` | opens | K 2, 6 records, 6 headers | pass | 34,727,510 | 152 |
 | `reg_p_refresh` | opens, then 1 op | K 3, 5 records, 3 headers | pass | 11,194,518 | 251 |
 | `reg_p_drop` | opens | K 3, 7 records, 3 headers | pass | 10,728,465 | 171 |
-| `reg_p_clean_open` | opens | K 3, 7 records, 3 headers, cleaning | «CLEANOPEN» |
+| `reg_p_clean_open` | opens | K 3, 7 records, 3 headers, cleaning | pass | 78,543,232 | 171 |
 | `reg_p_faults` | none | K 2, 6 records, 6 headers, failed syncs, dropped pages | pass | 741,393 | 30 |
 | `reg_p_crash` | none | K 2, 6 records, 6 headers, a kill or power loss, failed syncs, a writer open | pass | 938,447 | 31 |
 | `reg_p_close` | none | K 3, 8 records, 6 headers, a close, a writer open | pass | 15,356 | 29 |
