@@ -300,3 +300,35 @@ fn a_copy_lacking_only_an_unsynced_last_commit_is_read_as_its_dropped_pages() {
         assert_eq!(outcome(db.refresh().and_then(|()| rows(&db))), plain_want);
     }
 }
+
+/// What a live writer's dropped pages leave is not taken for an earlier
+/// copy. A failed sync can drop the marker after a synced commit, and
+/// the commit after it. A synced open then leaves out the synced commit
+/// too (§R2.5: nothing numbered one more follows it), so the check
+/// compares the held view with the open before that cut.
+#[test]
+fn dropped_pages_after_a_synced_commit_are_not_an_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("held.dendro");
+    let id = 1;
+    let rows = |db: &Archive| db.live_wal(id, STREAM).map(|r| r.len());
+    let synced = |db: &Archive| db.read_synced(|d| d.live_wal(id, STREAM).map(|r| r.len()));
+    // Row 10 synced, its marker dropped: row 10 is left with no marker.
+    let dropped = fixture(9, true);
+    // A synced view that ends at row 10's marker.
+    std::fs::write(&path, fixture(10, false)).unwrap();
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(synced(&db).unwrap(), 10);
+    std::fs::write(&path, &dropped).unwrap();
+    assert_eq!(outcome(synced(&db)), "Ok(9)");
+    assert_eq!(outcome(db.refresh().and_then(|()| rows(&db))), "Ok(10)");
+    // A plain view that ends at row 11, whose sync failed; its pages and
+    // row 10's marker are dropped. The first synced open is compared with
+    // the plain view.
+    std::fs::write(&path, fixture(10, true)).unwrap();
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(rows(&db).unwrap(), 11);
+    std::fs::write(&path, &dropped).unwrap();
+    assert_eq!(outcome(synced(&db)), "Ok(9)");
+    assert_eq!(outcome(db.refresh().and_then(|()| rows(&db))), "Ok(10)");
+}

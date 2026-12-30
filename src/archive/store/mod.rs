@@ -476,20 +476,23 @@ fn reopen_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Res
         .map(|r| r.parts.clone())
         .unwrap_or_default();
     let opened = log::open_seeded(io, what, &seed).0?;
+    same_file(&view.header, &opened.header, what)?;
+    not_behind(view, &opened, synced, what)?;
     let fresh = if opened.regions.is_some() {
         open_region_view(io, opened, what, synced)?
     } else {
         open_view(io, what, synced)?
     };
     same_file(&view.header, &fresh.header, what)?;
-    not_behind(view, &fresh, synced, what)?;
     *view = fresh;
     Ok(())
 }
 
 /// Check that `fresh`, a new open of the region file a reader holds, is
 /// not behind `held`, the reader's view of it (FORMAT-v6-regions §R8.2
-/// "A file overwritten in place"). `same_file` cannot tell an earlier copy
+/// "A file overwritten in place"). `fresh` is the open before a synced
+/// view's cut (`open_region_view`): a failed sync can drop the marker
+/// after a synced commit, and the cut then leaves that commit out too. `same_file` cannot tell an earlier copy
 /// of the same file restored over it in place: it has the same
 /// `file_uuid`, and `generation` is absent in a region file. Without a
 /// restore (and no view outlives a power loss) neither of these happens:
@@ -505,13 +508,14 @@ fn reopen_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Res
 ///   marker and one failed record follows a sync that returned (§R2.5,
 ///   §R6.4), so at most two records at the end of a plain view can be
 ///   dropped pages that a later open does not find. A synced view's last
-///   commit with operations is synced; only its marker, or a failed
-///   `Index` and the marker before it, can go.
+///   commit with operations is synced, so an open before the cut finds
+///   it; only its marker, or a failed `Index` and the marker before it,
+///   can go.
 ///
 /// Either is [`Error::Evicted`]: the file holds an earlier state than the
 /// one the reader has returned. A restore that drops no more than that
 /// slack is read as the writer's dropped pages are.
-fn not_behind(held: &View, fresh: &View, held_synced: bool, what: &str) -> Result<()> {
+fn not_behind(held: &View, fresh: &Opened, held_synced: bool, what: &str) -> Result<()> {
     let (Some(h), Some(f)) = (&held.regions, &fresh.regions) else {
         return Ok(());
     };
@@ -1909,9 +1913,21 @@ impl Archive {
                 match slot.as_mut() {
                     Some(s) => refresh_view(io, s, &self.what, true)?,
                     None => {
-                        let fresh = open_view(io, &self.what, true)?;
+                        // A region file's open is checked before a synced
+                        // open cuts it (`not_behind`).
+                        let fresh = if view.regions.is_some() {
+                            let opened = log::open(io, &self.what)?;
+                            same_file(&view.header, &opened.header, &self.what)?;
+                            not_behind(view, &opened, false, &self.what)?;
+                            if opened.regions.is_some() {
+                                open_region_view(io, opened, &self.what, true)?
+                            } else {
+                                open_view(io, &self.what, true)?
+                            }
+                        } else {
+                            open_view(io, &self.what, true)?
+                        };
                         same_file(&view.header, &fresh.header, &self.what)?;
-                        not_behind(view, &fresh, false, &self.what)?;
                         *slot = Some(fresh);
                     }
                 }
@@ -2060,10 +2076,10 @@ impl Archive {
     fn reopen(&self) -> Result<()> {
         let mut state = self.state.borrow_mut();
         if let State::Reader { io, view } = &mut *state {
-            let opened = View::of(log::open(&*io, &self.what)?);
+            let opened = log::open(&*io, &self.what)?;
             same_file(&view.header, &opened.header, &self.what)?;
             not_behind(view, &opened, false, &self.what)?;
-            *view = opened;
+            *view = View::of(opened);
         }
         Ok(())
     }
