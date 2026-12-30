@@ -674,6 +674,10 @@ P7 = {
     # A close whose Index names parts, a writer open after it, Index records
     # in the log.
     "reg_p_close": m(PB, Readers="{}", K=3, MaxRec=8, MaxHdr=6, Closes=T, MaxOpens=1),
+    # The same with a kill or power loss and failed syncs: a close's Index
+    # naming parts not yet durable, or failed, and adopted.
+    "reg_p_close_crash": m(PB, Readers="{}", K=3, MaxRec=8, MaxHdr=6, Closes=T, MaxOpens=1,
+                           MaxCrash=1, PowerLoss=T, SyncFail=T),
     # Cleaning: moved and carried items of a part, a part rewritten (three
     # slots a region, so a part holds two entries and can be partly dead).
     "reg_p_clean": m(PB, Readers="{}", K=3, MaxRec=8, MaxHdr=5, Clean=T),
@@ -688,6 +692,7 @@ P7_REACH = {
     "reg_p_faults_reach": ("reg_p_faults", "NoHoldBinds"),
     "reg_p_crash_reach": ("reg_p_crash", "NoAdopt"),
     "reg_p_close_reach": ("reg_p_close", "NoOpenKeepsPart"),
+    "reg_p_close_crash_reach": ("reg_p_close_crash", "NoAdopt"),
     "reg_p_clean_reach": ("reg_p_clean", "NoDeadMove"),
     "reg_p_clean_rewrite": ("reg_p_clean", "NoRewrite"),
 }
