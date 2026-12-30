@@ -1739,14 +1739,14 @@ come (`reg_p_close_crash_parts`), and `MutNoCloseHold` fails
 **The hold of a log `Index`** has no mutation of its own. A scratch copy
 of the model whose `LogSync` takes no hold when the sync fails (the
 change and the close keep theirs) fails `WriterReopens` on
-`reg_p_close_crash`'s bounds in 14 states (22,113 distinct states found).
+`reg_p_close_crash`'s bounds in 14 states.
 
 **`IdxSame`.** §R6.3's retry writes the same `Index` again. Every other
 parts config runs `IdxSame = FALSE`, where the retry writes a new
 `Index` from the writer's state. That `Index` never names a part written
 after the failure: `PartWrite` needs `w.n = -1`, so no part is written
-while a retry is owed. (`Unpend` can put back the part that a pending
-rewrite replaced, which the failed `Index` did not name; that is not
+while the `Index`'s retry is owed. (`Unpend` can put back the part that
+a pending rewrite replaced, which the failed `Index` did not name; that is not
 reached at `reg_p_crash`'s bounds.) Scratch invariants on
 `reg_p_crash`'s bounds, outside the tree, over two `Index` records at
 slot 1 of the same header (a failed change `Index` and its retry): that
@@ -1895,9 +1895,9 @@ The mutations:
 ### §R12's rows about parts
 
 Each of §R12's six rows that name parts, with the config whose space
-holds it and the witness that shows it reached, where one does. A row
-with no witness is in its config's space by the actions the config
-allows, and no run here shows it reached.
+holds it and the witness that shows it reached, where one does. For a
+row or case with no witness, the scratch runs after the list show it
+reached, or not.
 
 1. Parts written and synced, the `Index` that names them not yet durable
    (a region change, a cleaning's or a close's `Index`): `reg_p_crash`
@@ -1907,8 +1907,11 @@ allows, and no run here shows it reached.
    with the crash and the writer open still to come by
    `reg_p_close_crash_parts`. No witness for the other two.
 2. Region change: parts and header synced, the new `Index` not:
-   `reg_p_crash` (a kill or power loss before the `Index` is durable; the
-   writer open completes the change at another position) and
+   `reg_p_crash` (a kill or power loss before the `Index` is durable, and
+   the writer open that follows; its completion of the change at another
+   position is not covered while the parts' cold region is in place,
+   since the base, the in-progress position and that region use all
+   three positions) and
    `reg_p_faults` and `reg_p_faults_crash` (a live writer's retried
    `Index`; `reg_p_faults` checks only `PunchSafe` for parts); the retry
    as the same record, `reg_p_crash_idxsame`, reached by
@@ -1930,6 +1933,23 @@ allows, and no run here shows it reached.
    `reg_p_drop` (dropped, with a reader; `reg_p_drop_reach`),
    `reg_p_clean_open` (moved, with a reader; `reg_p_clean_open_reach`),
    `reg_p_clean` (moved; `reg_p_clean_reach`).
+
+For the rows and cases above with no witness, scratch invariants outside
+the tree, each saying that the case is not reached, were run on the
+smallest config named for it (a copy of the model with ghosts that
+record, at a kill or power loss, which case the writer was in). Each
+failed, so each case is reached: on `reg_p_crash`, row 1 at a region
+change (a part synced, a kill before the change's header, the writer
+open; 10 states) and with a log `Index` (a kill or power loss while the
+`Index` naming a new part is being synced, the writer open; 16 states);
+row 2 up to the writer open (13 states); row 3, adopted (15 states) and
+not (a power loss drops the failed `Index`; 15 states); row 4 with a
+log `Index`, adopted (17 states); on `reg_p_faults`, row 2's live retry
+of a failed `Index` that names a part (15 states). Row 2's completion of
+the change at another position after the writer open passed on
+`reg_p_crash` (960,374 distinct states with the ghosts, depth 31),
+while the same ghost without the row's condition (any change a writer
+open with a change in progress completes) failed in 12 states.
 
 ### Does the design hold?
 
@@ -1998,9 +2018,15 @@ What these configs do not cover:
   from each `Index`'s inline entries, parts and dead marks with `full`,
   so it tests that formula, not the order in which an open or refresh
   reads them.
-- A retry that names a part written after its change's failure: the
-  model's writer writes no part while a retry is owed (see `IdxSame`
-  above).
+- Row 2's writer open completing the change at another position while
+  the parts' cold region is in place: the base, the in-progress position
+  and that region use all three positions, and a writer open frees
+  nothing until the change completes (see §R12's rows above).
+- A retry that names a part written after its change's failure. After a
+  failed `Index` the model's writer writes no part (see `IdxSame`
+  above). After a failed header it can, which §R6.3 does not do, but
+  with three positions the retry then has no position to take: the base,
+  the held position and the part's cold region use them all.
 
 ## Results
 

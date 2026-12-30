@@ -796,7 +796,9 @@ names no part written after the failure (`PartWrite` needs `w.n = -1`)
 and can name fewer than the failed one (its cold region closed after
 the failure, `Unpend` drops a pending part, and the retry states its
 items inline). No config covers a retry that names a part written after
-the failure; §R6.3 does not allow one. Each passing config has a witness (`_reach`,
+its change's failure; §R6.3 does not allow one. (After a failed header
+the model's writer can write a part, but with three positions the retry
+then has none to take.) Each passing config has a witness (`_reach`,
 `reg_p_clean_rewrite`, `reg_p_close_crash_parts`, `reg_p_base_gone`),
 and each mutation (`reg_p_mut_*`) runs on a passing config's bounds.
 
@@ -871,8 +873,10 @@ TLC names the claim they break, `ViewsNoExcluded`.
   (`reg_p_close_crash`; reached with the crash and the writer open still
   to come: `reg_p_close_crash_parts`); a region change with parts and
   header synced and the new `Index` not (`reg_p_crash`,
-  `reg_p_faults_crash`; the live retry is in `reg_p_faults`'s space, which
-  checks only `PunchSafe` for parts, and in `reg_p_faults_crash`'s; the
+  `reg_p_faults_crash` up to the writer open: with three positions it has
+  none left to complete the change at; the live retry is in
+  `reg_p_faults`'s space, which checks only `PunchSafe` for parts, and in
+  `reg_p_faults_crash`'s; the
   retry as the same `Index` record, `reg_p_crash_idxsame`, reached:
   `reg_p_crash_idxsame_reach`); the change's `Index` naming new parts
   failing its sync, a kill before the retry, the `Index` adopted or not
@@ -886,6 +890,6 @@ TLC names the claim they break, `ViewsNoExcluded`.
   `reg_p_clean_rewrite`); an item of a part dropped or moved after the
   newest `Index` (`reg_p_drop`, `reg_p_clean_open`, `reg_p_clean`;
   reached: `reg_p_drop_reach`, `reg_p_clean_open_reach`,
-  `reg_p_clean_reach`). A row with no witness named is in its config's
-  space by the actions it allows; no run shows it reached. The `ENOSPC`
-  retry of the change-`Index` row is not covered.
+  `reg_p_clean_reach`). For a row with no witness named, the journal
+  entry's scratch runs show it reached, except as stated above. The
+  `ENOSPC` retry of the change-`Index` row is not covered.
