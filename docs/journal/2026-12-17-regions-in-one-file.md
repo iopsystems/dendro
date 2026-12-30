@@ -4162,8 +4162,8 @@ new `Index` does not name it.
 The spec now defines *waits* once in §R7.4, for both the test and the
 candidates. A closed region (one in use that is not the base, the
 region of a change in progress or the open cold region) waits while
-this handle has cleaned it (steps 2 to 5 done and their commits synced)
-or while its live-byte count is 0, whatever made it so. The second
+this handle has cleaned it in its current use, under its present `seq`
+(steps 2 to 5 done and their commits synced), or while its live-byte count is 0, whatever made it so. The second
 covers a region retention emptied, one emptied by a seal, carry or
 move, and a head region whose commits added no live item. It also
 covers a region with a count of 0 that waits on §R7.2's conditions
@@ -4178,7 +4178,12 @@ adopt a failed `MoveBlobs`. Once named, such a region no longer waits
 by its count. And "this handle": nothing on disk says that a region was
 cleaned, and a writer open rebuilds the counts from the catalog. After
 an open, a region an earlier handle cleaned waits only if its count is
-0; otherwise it is a candidate again. Cleaning it again moves nothing
+0; otherwise it is treated like any other closed region, and is a
+candidate again if the definition says so. And "in its current use": a
+region is a position, reused after it is freed (§R2.1, §R7.3). Without
+the `seq`, a region that this handle cleaned, freed, used again and
+closed would wait for ever and count at nothing. The new use's header
+has a new `seq` (§R2.2), so the earlier cleaning no longer applies. Cleaning it again moves nothing
 it need not: a victim that holds only a `rows_from` record, or only old
 parts, has nothing for steps 2 to 5 to restate (step 5 writes again
 only the parts the newest `Index` names).
@@ -4239,10 +4244,41 @@ What the spec changed with it:
   of 0, named by no `Index` and no failed record. Punching it would
   leave the `MoveBlobs` or `Index` that names it naming a punched
   region, which is `Corrupt`. §R7.2 now keeps a region that holds a
-  blob or part the writer is still to name. A blob or part the writer
-  will not name, after a failed write or sync, does not keep it; the
+  blob or part the writer is still to name. The
   paragraphs on a failed `Blobs` or part write now refer to §R7.2's
   conditions rather than list two of them.
+- *When a blob or part stops being still to name.* Nothing said so for
+  a cleaning that stops part-way. If one `Blobs` record synced and the
+  next failed, with no `MoveBlobs` written, the first record would keep
+  its region for the life of the handle. If a victim holds two parts and
+  the copy of the first synced while the second failed, the next pass
+  writes the first again; were both copies named, a segment would be
+  stated twice, which is `Corrupt` (§R3.1). §R7.4 now says that when a
+  cleaning stops, what this cleaning of the victim synced is no longer
+  still to name, unless a committed `MoveBlobs` names it; the same for
+  the other parts of a failed attempt at an `Index`. Those copies are
+  dead bytes, and a later cleaning or the next attempt writes what it
+  needs again. The new parts of victims already cleaned are kept: the
+  next `Index` names them. A header or `Index` retry whose parts did not
+  fail keeps its parts (§R6.3). §R7.2's condition refers to this.
+- *What stops a cleaning.* The paragraph listed a failed `Blobs` write
+  or sync and a failed `MoveBlobs` commit. A failed commit of step 2 or
+  4, and a failed part of step 5, stop it as well; the victim then keeps
+  what no synced commit moved and does not count as cleaned.
+- *Regions left allocated by a kill.* A writer killed after a
+  tombstone's sync and before its punch leaves a free region allocated
+  whole, and the next writer open does not punch it: it takes only
+  headers that are not tombstones (§R6.4), and `writer/regions.rs`
+  inserts every other position into the free set as already punched.
+  The same holds for a left region's zeros when the writer is killed
+  before §R6.3 step 4. §R7.5 lists this among what its count leaves
+  out, with a failed punch and one withheld after `ENOSPC`.
+- *Smaller.* Step 6 defines a victim's *old parts* once (every part it
+  holds that §R7.1 counts as live, whether or not step 5 wrote it
+  again). §R7.5 speaks of a waiting region that holds a `rows_from` or
+  `carry` record, not a victim: a region retention emptied can hold a
+  `carry` record with no live row too. Two rows of §R12 refer to
+  §R7.2's conditions rather than list two of them.
 
 **A victim that holds a `rows_from` or `carry` record.** Step 6 says
 such a victim may wait for many region changes, or never be freed. Under
@@ -4251,8 +4287,9 @@ dropped, while its region stays allocated whole. A `rows_from` record's
 bytes count among the live bytes; a `carry` record's do not when it
 holds no live row (the correction above). So the file can stay above F
 times the live bytes by one region for each such victim, for as long as
-its stream keeps the record. Such victims are at most as many as those
-records, at most two per stream (FORMAT-v6 §4.1's `Streams` holds an
+its stream keeps the record; the same for a region retention emptied
+that holds a `carry` record with no live row. Such regions are at most
+as many as those records, at most two per stream (FORMAT-v6 §4.1's `Streams` holds an
 optional `rows_from` and an optional `carry`). What frees such a victim
 is still open (the 2026-12-29 section's second item).
 
