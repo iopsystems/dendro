@@ -2611,10 +2611,10 @@ fn a_group_past_the_staging_limit_is_adopted_frame_by_frame() {
 /// A row inserted through `ArchiveMut` at or below its stream's newest live
 /// row is refused at the origin. The publisher ships a stream's live rows
 /// after the newest it has sent, so a row at 3 committed after it shipped 5
-/// would be live at the origin and never sent, with no frame saying so. The
-/// refused insert leaves the origin as it was, the next row in order ships,
-/// and after a later seal on the origin the copy holds what the origin
-/// holds.
+/// would be live at the origin and never sent as a live row, with no frame
+/// saying so. The refused insert leaves the origin as it was, the next row
+/// in order ships, and after a later seal on the origin the copy holds what
+/// the origin holds.
 #[test]
 fn a_row_inserted_below_a_shipped_row_is_refused_at_the_origin() {
     let dir = tempfile::tempdir().unwrap();
