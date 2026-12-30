@@ -386,16 +386,23 @@ impl ArchiveMut {
         }
     }
 
-    /// Run `f` as one commit: every write the closure issues is checked
-    /// against the catalog as it is issued, and written as one `Commit`
-    /// record when `f` returns `Ok`. Nothing is written when `f` returns
-    /// `Err`. A refused operation returns its error to the closure and is
-    /// left out; if `f` ignores it and returns `Ok`, the rest is written.
-    /// When `f` issues no operation, or every one it issues is refused, no
-    /// record is written. If an earlier write failed (a commit, or the sync
-    /// marker or index written after one) and its bytes could not be
-    /// removed from the file, the call tries again and returns that error,
-    /// discarding `f`'s result.
+    /// Run `f` as one commit: each operation a call in the closure stages is
+    /// checked against the catalog as it is staged, and the staged
+    /// operations are written as one `Commit` record when `f` returns `Ok`.
+    /// Nothing is written when `f` returns `Err`. To write nothing after a
+    /// call fails, return its error from `f`. If `f` ignores the error and
+    /// returns `Ok`, what is staged is written. Rows refused with
+    /// [`Error::OutOfOrder`] stage nothing; another failed call can leave
+    /// part of its work staged, such as the definition of a new stream, and
+    /// can make later calls in `f` fail. When nothing is staged, no `Commit`
+    /// record is written.
+    ///
+    /// If an earlier write failed (a commit, or a record written after one)
+    /// and its cleanup is still owed, the call does the cleanup after `f`
+    /// returns `Ok` and before it writes what is staged. In a region file
+    /// the cleanup is a change of region, which writes an `Index` even when
+    /// nothing is staged. If the cleanup fails, the call returns that error,
+    /// writes nothing staged and discards `f`'s result.
     pub fn transaction<T>(&mut self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let tx = Transaction::new(&self.db);
         let out = f(&tx)?;
@@ -1400,9 +1407,9 @@ impl<'a> Transaction<'a> {
     /// tails a stream by timestamp, such as a replication publisher, has
     /// passed such a row and would never ship it as a live row. The
     /// comparison is with the archive before the commit, so a stream's rows
-    /// may arrive in any order within one commit, across calls. In the same commit as a
-    /// [`delete_segment`](Self::delete_segment), the newest row compared
-    /// with is still the deleted segment's, when it was the newest.
+    /// may arrive in any order within one commit, across calls. In the same
+    /// commit as a [`delete_segment`](Self::delete_segment), the newest row
+    /// compared with is still the deleted segment's, when it was the newest.
     ///
     /// This is part of the rule a writer applies (FORMAT-v6.md §5.1): the
     /// stream's recorded bound (FORMAT.md §3.7) is not checked. A replicated

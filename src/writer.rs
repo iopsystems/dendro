@@ -2125,9 +2125,9 @@ fn commit_tick(
     // this row exactly as it shadows one already sealed. At or below the
     // newest LIVE row it can be read, but a reader that tails the stream by
     // timestamp has already passed it: a replication publisher ships the rows
-    // after the newest it sent, and never this one. At the same timestamp it
-    // would collide with the row there, which costs the whole tick. See
-    // `docs/journal/2026-09-11-out-of-order-appends.md`.
+    // after the newest it sent, and never this one as a live row. At the same
+    // timestamp it would collide with the row there, which costs the whole
+    // tick. See `docs/journal/2026-09-11-out-of-order-appends.md`.
     //
     // The bound is the newest row before this tick, so a stream's rows may
     // arrive in any order within one tick; a second row at one
