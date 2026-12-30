@@ -1926,14 +1926,14 @@ reached, or not.
    before it leaves the region: `reg_p_crash`, `reg_p_faults_crash` and
    `reg_p_close_crash`; with a close's `Index` the hold is checked by
    `reg_p_mut_noclosehold`; `reg_p_close_crash_reach`'s trace is this
-   row with a log `Index` (its
-   sync fails, a kill, the writer open adopts it and keeps the part's
-   region).
+   row with a log `Index` (its sync fails, a kill, the writer open
+   adopts it and keeps the part's region).
 5. A part rewritten, the new `Index` durable, the old part's region not
-   yet freed: `reg_p_clean`, reached by `reg_p_clean_rewrite`. Nothing
-   opens the file in this state: `reg_p_clean` has no reader and no
-   writer open, so it checks only that the old part's region is freed
-   safely (`PunchSafe`).
+   yet freed: `reg_p_clean`, reached by `reg_p_clean_rewrite`. Only
+   the state is reached. `reg_p_clean` has no reader and no writer
+   open, and no header write left once the new `Index` is durable, so
+   nothing opens the file in this state and the old part's region is
+   not freed.
 6. A segment of a part dropped or moved after the newest `Index`:
    `reg_p_drop` (dropped, with a reader; `reg_p_drop_reach`),
    `reg_p_clean_open` (moved, with a reader; `reg_p_clean_open_reach`),
@@ -1949,9 +1949,9 @@ open; 10 states) and with a log `Index` (a kill or power loss while the
 `Index` naming a new part is being synced, the writer open; 16 states);
 row 2 up to the writer open (13 states); row 3, adopted (15 states) and
 not, up to the writer open (a power loss drops the failed `Index`; 15
-states); row 4 with a
-log `Index`, adopted (17 states); on `reg_p_faults`, row 2's live retry
-of a failed `Index` that names a part (15 states). Row 2's completion of
+states); row 4 with a log `Index`, adopted (17 states); on
+`reg_p_faults`, row 2's live retry of a failed `Index` that names a
+part (15 states). Row 2's completion of
 the change at another position after the writer open passed on
 `reg_p_crash` (960,374 distinct states with the ghosts, depth 31),
 while the same ghost without the row's condition (any change a writer
@@ -2026,9 +2026,9 @@ What these configs do not cover:
   reads them.
 - Row 2's writer open, and row 3's when the `Index` is not adopted,
   completing the change at another position while the parts' cold
-  region is in place: the base, the in-progress position
-  and that region use all three positions, and a writer open frees
-  nothing until the change completes (see §R12's rows above).
+  region is in place: the base, the in-progress position and that
+  region use all three positions, and a writer open frees nothing
+  until the change completes (see §R12's rows above).
 - A retry that names a part written after its change's failure. After a
   failed `Index` the model's writer writes no part (see `IdxSame`
   above). After a failed header it can, which §R6.3 does not do. With
@@ -2036,8 +2036,9 @@ What these configs do not cover:
   region use them all, so the retry has a position to take only once
   that cold region is closed and freed, and it then does not name the
   part.
-- Row 5's open: `reg_p_clean` has no reader and no writer open, so it
-  checks only that the old part's region is freed safely (`PunchSafe`).
+- Row 5's open, and the freeing of the old part's region: `reg_p_clean`
+  has no reader and no writer open, and once the new `Index` is durable
+  it has no header write left for the tombstone.
   A writer open whose base's log names a rewritten part, with the old
   copy still present, is not reached on `reg_p_crash`, `reg_p_close` or
   `reg_p_close_crash` either.

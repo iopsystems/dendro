@@ -787,8 +787,9 @@ reads once. `reg_p_faults`, `reg_p_crash`, `reg_p_faults_crash`,
 `reg_p_clean` have no readers, so they check the writer's side only.
 `reg_p_faults` and `reg_p_clean` have no writer open either
 (`MaxOpens = 0`, `MaxCrash = 0`), so only `PunchSafe` sees their parts.
-`reg_p_faults` reaches the hold of a failed `Index` (`reg_p_faults_reach`)
-but does not check it, and `MutNoPartHold` passes there.
+`reg_p_faults` reaches the hold of a failed `Index`
+(`reg_p_faults_reach`) but does not check it, and `MutNoPartHold`
+passes there.
 `reg_p_crash` and `reg_p_faults_crash` (the same with dropped pages)
 check it. `reg_p_crash_idxsame` is `reg_p_crash` with `IdxSame`: a
 change's retry syncs the same `Index` record again, naming the same
@@ -800,9 +801,10 @@ items inline). No config covers a retry that names a part written after
 its change's failure; §R6.3 does not allow one. (After a failed header
 the model's writer can write a part. With three positions the retry has
 a position to take only once the part's cold region is closed and
-freed, and it then does not name the part.) Each passing config has a witness (`_reach`,
-`reg_p_clean_rewrite`, `reg_p_close_crash_parts`, `reg_p_base_gone`),
-and each mutation (`reg_p_mut_*`) runs on a passing config's bounds.
+freed, and it then does not name the part.) Each passing config has a
+witness (`_reach`, `reg_p_clean_rewrite`, `reg_p_close_crash_parts`,
+`reg_p_base_gone`), and each mutation (`reg_p_mut_*`) runs on a passing
+config's bounds.
 
 Round 6's configs are at the end of `gen.py`, before the parts configs.
 `reg_r6_move2` (item 18) and `reg_r6_reissue3` (item 20) check the
@@ -891,10 +893,11 @@ TLC names the claim they break, `ViewsNoExcluded`.
   `reg_p_close_crash_reach`; with a close's `Index`, checked by
   `reg_p_mut_noclosehold`); a part rewritten and the new `Index` durable,
   the old part's region not yet freed (`reg_p_clean`; reached:
-  `reg_p_clean_rewrite`; `reg_p_clean` has no reader and no writer open,
-  so it checks only that the old part's region is freed safely,
-  `PunchSafe`, and nothing opens the file in this state); an item of a part dropped or moved after the
-  newest `Index` (`reg_p_drop`, `reg_p_clean_open`, `reg_p_clean`;
+  `reg_p_clean_rewrite`; `reg_p_clean` has no reader and no writer
+  open, and no header write left once the new `Index` is durable, so
+  in this state nothing opens the file and the old part's region is
+  not freed); an item of a part dropped or moved after the newest
+  `Index` (`reg_p_drop`, `reg_p_clean_open`, `reg_p_clean`;
   reached: `reg_p_drop_reach`, `reg_p_clean_open_reach`,
   `reg_p_clean_reach`). For a row with no witness named, the journal
   entry's scratch runs show it reached, except as stated above. The
