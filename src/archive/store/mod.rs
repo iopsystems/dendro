@@ -538,13 +538,13 @@ pub(crate) fn take_not_behind_fired() -> u64 {
 /// not count. A synced view's last commit with operations is synced; only
 /// its marker, or a failed `Index` and the marker before it, can go.
 ///
-/// Either is [`Error::Evicted`]: the file holds an earlier state than the
-/// one the reader has returned. A restore that drops no more than that
-/// slack is read as the writer's dropped pages are. A restore is not
-/// seen once the file no longer holds a trace of it: a copy whose writer
-/// went on in the same head region past the view's last record (a copy
-/// of a cleanly closed file), or whose regions that would show it have
-/// all been freed.
+/// Any of these is [`Error::Evicted`]: the file holds an earlier state
+/// than the one the reader has returned. A restore that drops no more
+/// than that slack is read as the writer's dropped pages are. A restore
+/// is not seen once the file no longer holds a trace of it: a copy whose
+/// writer went on in the same head region past the view's last record (a
+/// copy of a cleanly closed file), or whose regions that would show it
+/// have all been freed or overwritten.
 fn not_behind(held: &View, fresh: &Opened, held_synced: bool, what: &str) -> Result<()> {
     let (Some(h), Some(f)) = (&held.regions, &fresh.regions) else {
         return Ok(());

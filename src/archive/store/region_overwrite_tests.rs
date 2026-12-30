@@ -509,3 +509,39 @@ fn the_views_head_seq_under_another_nonce_is_evicted() {
     };
     assert_eq!(refresh_over(&held, &other), "Evicted");
 }
+
+/// The view's head `seq` under another nonce in a tombstone, not a head
+/// header: the copy's writer issued that `seq` to a region it then freed.
+/// The copy's newest head has a higher `seq` and does not name the view's
+/// head as its base, so only the tombstone shows the restore.
+#[test]
+fn a_tombstone_holding_the_views_head_seq_under_another_nonce_is_evicted() {
+    // Head at position 0 (`seq` 1), cold regions at 1 (`seq` 2) and 2
+    // (`seq` 3).
+    let start = || {
+        let mut f = rows_fixture(5);
+        f.cold_region(&[b"one"]);
+        f.cold_region(&[b"two"]);
+        f
+    };
+    // The view's head: position 3, `seq` 4.
+    let held = {
+        let mut f = start();
+        f.change_region();
+        assert_eq!(f.head_seq(), 4);
+        f.bytes().to_vec()
+    };
+    // A tombstone at position 2 with `seq` 4 under another nonce, one at
+    // position 1 with `seq` 5, and the head at position 1, `seq` 6, whose
+    // base is `seq` 1.
+    let other = {
+        let mut f = start();
+        f.reseed(0x1234_5678);
+        f.free(2);
+        f.free(1);
+        f.change_region();
+        assert_eq!(f.head_seq(), 6);
+        f.bytes().to_vec()
+    };
+    assert_eq!(refresh_over(&held, &other), "Evicted");
+}
