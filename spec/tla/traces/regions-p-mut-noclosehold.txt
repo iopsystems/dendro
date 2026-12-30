@@ -1,0 +1,21 @@
+  1 Initial predicate n=1 [1:1,.,.] durable=[1:1,.,.] w=idle@0k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  2 WriterStep     n=2 [1:1,.,. | .:.,.,.] durable=[1:1,.,.] w=idle@0k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  3 WriterStep     n=2 [1:1,2,. | .:.,.,.] durable=[1:1,.,.] w=sync@0k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  4 WriterStep     n=2 [1:1,2,. | .:.,.,.] durable=[1:1,2,. | .:.,.,.] w=idle@0k3 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  5 WriterStep     n=2 [1:1,2,3 | .:.,.,.] durable=[1:1,2,. | .:.,.,.] w=sync@0k3 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  6 WriterStep     n=2 [1:1,2,3 | .:.,.,.] durable=[1:1,2,3 | .:.,.,.] w=idle@0k4 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  7 WriterStep     n=2 [1:1,2,3 | 2:.,.,.] durable=[1:1,2,3 | .:.,.,.] w=hsync@0k4 rd=?/? rres=<<>> rbad=<<>> hw=<<1, 2, 0>> vec=? vec2=? view.vec=?
+  8 WriterStep     n=2 [1:1,2,3 | 2:.,.,.] durable=[1:1,2,3 | 2:.,.,.] w=idx@0k4 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  9 WriterStep     n=2 [1:1,2,3 | 2:4,.,.] durable=[1:1,2,3 | 2:.,.,.] w=isync@0k4 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 10 WriterStep     n=2 [1:1,2,3 | 2:4,.,.] durable=[1:1,2,3 | 2:4,.,.] w=idle@1k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 11 WriterStep     n=3 [1:1,2,3 | 2:4,.,. | .:.,.,.] durable=[1:1,2,3 | 2:4,.,.] w=idle@1k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 12 WriterStep     n=3 [1:1,2,3 | 2:4,.,. | 3:.,.,.] durable=[1:1,2,3 | 2:4,.,.] w=csync@1k2 rd=?/? rres=<<>> rbad=<<>> hw=<<2, 3, 0>> vec=? vec2=? view.vec=?
+ 13 WriterStep     n=3 [1:1,2,3 | 2:4,.,. | 3:.,.,.] durable=[1:1,2,3 | 2:4,.,. | 3:.,.,.] w=idle@1k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 14 WriterStep     n=3 [1:1,2,3 | 2:4,.,. | 3:5,.,.] durable=[1:1,2,3 | 2:4,.,. | 3:.,.,.] w=psync@1k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 15 WriterStep     n=3 [1:1,2,3 | 2:4,.,. | 3:5,.,.] durable=[1:1,2,3 | 2:4,.,. | 3:5,.,.] w=idle@1k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 16 WriterStep     n=3 [1:1,2,3 | 2:4,6,7 | 3:5,.,.] durable=[1:1,2,3 | 2:4,.,. | 3:5,.,.] w=xsync@1k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 17 WriterStep     n=3 [1:1,2,3 | 2:4,6,7 | 3:5,.,.] durable=[1:1,2,3 | 2:4,.,. | 3:5,.,.] w=idle@1k4 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 18 WriterStep     n=3 [1:1,2,3 | 2:4,6,7 | 3:5,.,.] durable=[1:1,2,3 | 2:4,.,. | 3:5,.,.] w=idle@1k4 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 19 WriterStep     n=3 [1:1,2,3 | 2:4,6,7 | 4:5,.,.] durable=[1:1,2,3 | 2:4,.,. | 3:5,.,.] w=tsync@1k4 ab rd=?/? rres=<<>> rbad=<<>> hw=<<2, 4, 3>> vec=? vec2=? view.vec=?
+ 20 Kill           n=3 [1:1,2,3 | 2:4,6,7 | 4:5,.,.] durable=[1:1,2,3 | 2:4,.,. | 3:5,.,.] w=down@1k4 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 21 Reopen         n=3 [1:1,2,3 | 2:4,6,7 | 4:5,.,.] durable=[1:1,2,3 | 2:4,.,. | 3:5,.,.] w=refused@1k4 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?

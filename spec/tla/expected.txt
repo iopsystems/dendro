@@ -404,12 +404,16 @@ reg_r6_move2_gone             pass stopped
 # 11,194,518, 251 (7 min); reg_p_drop 10,728,465, 171 (8 min);
 # reg_p_faults 741,393, 30; reg_p_clean_open 78,543,232, 171 (53 min);
 # reg_p_clean 204,153, 28; reg_p_crash 938,447, 31; reg_p_close 15,356,
-# 29; reg_p_close_crash 230,413, 27.  Witnesses and mutations, trace
+# 29; reg_p_close_crash 485,771, 30 (seven records; at six, 230,413,
+# 27); reg_p_faults_crash 6,422,108, 33 (15 min); reg_p_crash_idxsame
+# 336,398, 28.  Witnesses and mutations, trace
 # length in states (for a counterexample, the depth at which TLC found
 # it): base_reach 24, refresh_reach 28, drop_reach 18, faults_reach 14,
 # crash_reach 15, close_reach 18, close_crash_reach 12, clean_reach 18,
-# clean_rewrite 26, clean_open_reach 18; mut_newest 21, mut_nosync 13,
-# mut_nohold 17, mut_keepnoparts 15, mut_nodead 35.  With Parts off,
+# clean_rewrite 26, clean_open_reach 18, close_crash_parts 16,
+# faults_crash_reach 14, crash_idxsame_reach 14, base_gone 31;
+# mut_newest 21, mut_nosync 13, mut_nohold 17, mut_keepnoparts 15,
+# mut_nodead 35, mut_noclosehold 21, mut_nohold_faults 17.  With Parts off,
 # re-run on this model: reg_base 1,126,446, 104; reg_clean 13,871,059,
 # 110; reg_crash 2,995,473, 113 (each as above); reg_r6_hold_open
 # stopped at the 90-minute cap at 28,946,440 distinct, level 25, no
@@ -438,3 +442,11 @@ reg_p_mut_newest              PunchSafe
 reg_p_mut_nosync              WriterReopens
 reg_p_mut_nohold              WriterReopens
 reg_p_mut_keepnoparts         PunchSafe
+reg_p_faults_crash            pass
+reg_p_crash_idxsame           pass
+reg_p_close_crash_parts       NoCloseParts
+reg_p_faults_crash_reach      NoHoldBinds
+reg_p_crash_idxsame_reach     NoSameRetry
+reg_p_base_gone               NoOpenPartGone
+reg_p_mut_noclosehold         WriterReopens
+reg_p_mut_nohold_faults       WriterReopens
