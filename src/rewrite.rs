@@ -897,7 +897,14 @@ fn copy_sources(
     // retention landing mid-copy can evict a segment between the query that
     // selected it and the read that copies its bytes. `read_snapshot`'s own
     // doc names that second one; this is the path it was describing.
-    src.read_snapshot(|src| copy_sources_snapshotted(src, tx, spec, encoder, as_copies))
+    //
+    // All of it or none: a refusal part way through (the encoder, a source
+    // the destination already holds) would otherwise leave the sources and
+    // rows copied before it staged, and a closure that ignores the error
+    // would write a copy that is missing part of a source without a sign.
+    src.read_snapshot(|src| {
+        tx.atomic(|| copy_sources_snapshotted(src, tx, spec, encoder, as_copies))
+    })
 }
 
 fn copy_sources_snapshotted(
