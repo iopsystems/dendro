@@ -91,7 +91,7 @@ pub enum Error {
     /// abandoned if its closure returns the error, and commits the rest of
     /// its work if the closure goes on and returns `Ok`. A reader that tails
     /// a stream by timestamp, such as a replication publisher, has already
-    /// passed such a row and would never see it.
+    /// passed such a row and would never ship it as a live row.
     OutOfOrder {
         /// The source the row was for.
         source_id: i64,

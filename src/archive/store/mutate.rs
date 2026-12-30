@@ -389,7 +389,9 @@ impl ArchiveMut {
     /// Run `f` as one commit: every write the closure issues is checked
     /// against the catalog as it is issued, and written as one `Commit`
     /// record when `f` returns `Ok`. Nothing is written when `f` returns
-    /// `Err` or an operation is refused. When `f` issues no operation, no
+    /// `Err`. A refused operation returns its error to the closure and is
+    /// left out; if `f` ignores it and returns `Ok`, the rest is written.
+    /// When `f` issues no operation, or every one it issues is refused, no
     /// record is written. If an earlier write failed (a commit, or the sync
     /// marker or index written after one) and its bytes could not be
     /// removed from the file, the call tries again and returns that error,
@@ -1209,8 +1211,8 @@ impl<'a> Transaction<'a> {
     /// and above the stream's newest live row. In this commit,
     /// [`insert_wal_rows`](Self::insert_wal_rows) still refuses a row at or
     /// below the newest row the stream held before the commit, the deleted
-    /// segment's included: delete and insert in two commits, or insert a
-    /// replacement segment.
+    /// segment's included: delete and insert in two commits (when the stream
+    /// has no newer live row), or insert a replacement segment.
     pub fn delete_segment(&self, source_id: i64, stream: &str, seq: u64) -> Result<()> {
         let id = self.source(source_id)?;
         let Some(stream_id) = self.existing_stream(id, stream) else {
@@ -1396,9 +1398,9 @@ impl<'a> Transaction<'a> {
     /// archive held it before this commit, is refused with
     /// [`Error::OutOfOrder`], and none of `rows` is staged. A reader that
     /// tails a stream by timestamp, such as a replication publisher, has
-    /// passed such a row and would never ship it. The comparison is with the
-    /// archive before the commit, so a stream's rows may arrive in any order
-    /// within one commit, across calls. In the same commit as a
+    /// passed such a row and would never ship it as a live row. The
+    /// comparison is with the archive before the commit, so a stream's rows
+    /// may arrive in any order within one commit, across calls. In the same commit as a
     /// [`delete_segment`](Self::delete_segment), the newest row compared
     /// with is still the deleted segment's, when it was the newest.
     ///
@@ -1463,7 +1465,9 @@ impl<'a> Transaction<'a> {
             let last = *newest.entry(stream_id).or_insert_with(|| {
                 let st = source.streams.get(&stream_id)?;
                 // Applying a segment refuses one that overlaps its
-                // neighbours by `seq`, so the last by `seq` ends last.
+                // neighbours by `seq`, so the last by `seq` ends last. An
+                // `Index` is not checked for this on load; `verify` reports
+                // one that breaks it.
                 let sealed = st.segments.values().next_back().map(|g| g.last_ts);
                 st.live.keys().next_back().copied().max(sealed)
             });
