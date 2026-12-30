@@ -481,7 +481,56 @@ fn reopen_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Res
         open_view(io, what, synced)?
     };
     same_file(&view.header, &fresh.header, what)?;
+    not_behind(view, &fresh, synced, what)?;
     *view = fresh;
+    Ok(())
+}
+
+/// Check that `fresh`, a new open of the region file a reader holds, is
+/// not behind `held`, the reader's view of it (FORMAT-v6-regions §R8.2
+/// "A file overwritten in place"). `same_file` cannot tell an earlier copy
+/// of the same file restored over it in place: it has the same
+/// `file_uuid`, and `generation` is absent in a region file. Without a
+/// restore (and no view outlives a power loss) neither of these happens:
+///
+/// - The newest head header `fresh` read (its change in progress, or else
+///   its base) has a lower `seq` than `held`'s base, or the same `seq` and
+///   another `nonce`. `held`'s base header had synced before any record of
+///   its log was written (§R6.3), and a position's durable value only
+///   increases (§R2.7), so a later open finds that header or one with a
+///   higher `seq`.
+/// - `fresh` reads the same base and ends more than `slack` records before
+///   `held`'s last record. In a head region, every record but the owed
+///   marker and one failed record follows a sync that returned (§R2.5,
+///   §R6.4), so at most two records at the end of a plain view can be
+///   dropped pages that a later open does not find. A synced view's last
+///   commit with operations is synced; only its marker, or a failed
+///   `Index` and the marker before it, can go.
+///
+/// Either is [`Error::Evicted`]: the file holds an earlier state than the
+/// one the reader has returned. A restore that drops no more than that
+/// slack is read as the writer's dropped pages are.
+fn not_behind(held: &View, fresh: &View, held_synced: bool, what: &str) -> Result<()> {
+    let (Some(h), Some(f)) = (&held.regions, &fresh.regions) else {
+        return Ok(());
+    };
+    let top = f.in_progress.unwrap_or(f.base);
+    let older = top.seq < h.base.seq || (top.seq == h.base.seq && !top.same(&h.base));
+    let shorter = f.base.same(&h.base) && {
+        let record_len = u64::from_le_bytes(held.last_tail[..8].try_into().expect("8 bytes"));
+        let marker = held.last_kind == Kind::Commit as u8 && record_len == log::MARKER_LEN;
+        let slack = match (held_synced, marker, held.last_kind == Kind::Commit as u8) {
+            (true, false, true) => 0,
+            (_, true, _) => 1,
+            _ => 2,
+        };
+        fresh.last_number.saturating_add(slack) < held.last_number
+    };
+    if older || shorter {
+        return Err(Error::Evicted {
+            what: what.to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -798,8 +847,15 @@ fn refresh_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Re
     let file_uuid = view.header.file_uuid;
     let base = r.base;
     // Step 1.
-    let now = region::read_region_header(io, base.position, region_bytes, &file_uuid)
-        .map_err(|e| read_failed(what, e))?;
+    // A region file never shrinks under a writer: a header block past the
+    // end means the file was overwritten in place by a shorter one, which
+    // the open checks (`not_behind`).
+    let now = match region::read_region_header(io, base.position, region_bytes, &file_uuid) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return reopen_region_view(io, view, what, synced)
+        }
+        r => r.map_err(|e| read_failed(what, e))?,
+    };
     if !matches!(now, Ok(Some(h)) if h.same(&base)) {
         return reopen_region_view(io, view, what, synced);
     }
@@ -1849,6 +1905,7 @@ impl Archive {
                     None => {
                         let fresh = open_view(io, &self.what, true)?;
                         same_file(&view.header, &fresh.header, &self.what)?;
+                        not_behind(view, &fresh, false, &self.what)?;
                         *slot = Some(fresh);
                     }
                 }
@@ -1997,9 +2054,10 @@ impl Archive {
     fn reopen(&self) -> Result<()> {
         let mut state = self.state.borrow_mut();
         if let State::Reader { io, view } = &mut *state {
-            let opened = log::open(&*io, &self.what)?;
+            let opened = View::of(log::open(&*io, &self.what)?);
             same_file(&view.header, &opened.header, &self.what)?;
-            *view = View::of(opened);
+            not_behind(view, &opened, false, &self.what)?;
+            *view = opened;
         }
         Ok(())
     }
@@ -2966,6 +3024,8 @@ fn names_superseded(f: &Handle, path: &Path) -> bool {
 
 #[cfg(test)]
 mod cut_open_tests;
+#[cfg(test)]
+mod region_overwrite_tests;
 #[cfg(test)]
 mod region_tests;
 #[cfg(test)]
