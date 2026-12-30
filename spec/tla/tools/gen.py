@@ -153,7 +153,9 @@ RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              Tomb=F, Probe5=F, MutNoHeadSeq=F, MutPunchFirst=F, MutSeqNoTomb=F, FixIPHdr=F,
              MixedRead=F, Probe6=F, ReReads=3, MutReReadHdrOnly=F, MutNoGoneA=F, MutNoGoneB=F,
              FixIPHdr2=F, MutIPHdrFirst=F, RetryIdx=F, IdxSame=F, MutOpenReadBack=F, RetryMove=F, MutRetrySameMem=F, HSBound=F,
-             MutHSBNoPos=F, MoveBack='"none"', CapN=0, MutFreeHeld=F, MutOpenUnnamed=F)
+             MutHSBNoPos=F, MoveBack='"none"', CapN=0, MutFreeHeld=F, MutOpenUnnamed=F,
+             Parts=F, MutPartNewest=F, MutPartNoSync=F, MutNoPartHold=F, MutNoDead=F,
+             MutOpenKeepNoParts=F)
 RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet NoHidden"
 RCONFIGS = {
     # The model with the findings' fixes (FixFailedHold, FixDropGone, FixPrevEnd,
