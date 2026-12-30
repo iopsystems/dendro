@@ -1,0 +1,15 @@
+  1 Initial predicate n=1 [1:1,.] durable=[1:1,.] w=idle@0k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  2 WriterStep     n=2 [1:1,. | .:.,.] durable=[1:1,.] w=idle@0k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  3 WriterStep     n=2 [1:1,2 | .:.,.] durable=[1:1,.] w=sync@0k2 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  4 WriterStep     n=2 [1:1,2 | .:.,.] durable=[1:1,2 | .:.,.] w=idle@0k3 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  5 WriterStep     n=2 [1:1,2 | 2:.,.] durable=[1:1,2 | .:.,.] w=csync@0k3 rd=?/? rres=<<>> rbad=<<>> hw=<<1, 2, 0>> vec=? vec2=? view.vec=?
+  6 WriterStep     n=2 [1:1,2 | 2:.,.] durable=[1:1,2 | 2:.,.] w=idle@0k3 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  7 WriterStep     n=3 [1:1,2 | 2:.,. | .:.,.] durable=[1:1,2 | 2:.,.] w=idle@0k3 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  8 WriterStep     n=3 [1:1,2 | 2:3,. | .:.,.] durable=[1:1,2 | 2:.,.] w=psync@0k3 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+  9 WriterStep     n=3 [1:1,2 | 2:3,. | .:.,.] durable=[1:1,2 | 2:3,. | .:.,.] w=idle@0k3 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 10 WriterStep     n=3 [1:1,2 | 2:3,. | 3:.,.] durable=[1:1,2 | 2:3,. | .:.,.] w=hsync@0k3 rd=?/? rres=<<>> rbad=<<>> hw=<<2, 3, 0>> vec=? vec2=? view.vec=?
+ 11 WriterStep     n=3 [1:1,2 | 2:3,. | 3:.,.] durable=[1:1,2 | 2:3,. | 3:.,.] w=idx@0k3 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 12 WriterStep     n=3 [1:1,2 | 2:3,. | 3:4,.] durable=[1:1,2 | 2:3,. | 3:.,.] w=isync@0k3 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 13 Kill           n=3 [1:1,2 | 2:3,. | 3:4,.] durable=[1:1,2 | 2:3,. | 3:.,.] w=down@0k3 rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 14 Reopen         n=3 [1:1,2 | 2:3,. | 3:4,.] durable=[1:1,2 | 2:3,. | 3:4,.] w=idle@2k2 ab rd=?/? rres=<<>> rbad=<<>> vec=? vec2=? view.vec=?
+ 15 WriterStep     n=3 [1:1,2 | 4:3,. | 3:4,.] durable=[1:1,2 | 2:3,. | 3:4,.] w=tsync@2k2 ab rd=?/? rres=<<>> rbad=<<>> hw=<<1, 4, 2>> vec=? vec2=? view.vec=?

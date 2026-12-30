@@ -431,7 +431,7 @@ synced view, a prefix of one whose commits were all synced).
 | `BlobSound` | a blob read returns the item's bytes or `Evicted`, across region reuse |
 | `BlobQuiet` | a blob read of a non-synced view returns `Evicted` only when the item's region header changed since the view's header vector was read |
 | `NoHidden` | when a refresh presents after dropping markers past a later head's `prev_end`, the view holds no commit with operations at or past that `prev_end`: the refresh's check of only the view's last record and what its forward read found misses none (`FEval`'s comment gives the argument) |
-| `NoRevived` | with `Parts` (round 7): no open or refresh presents an item that was dropped, or an old location of one that was moved, because a part still holds it: the catalog a view presents is the one the writer meant each `Index` in its log to state (the ghost `full`), with the log applied |
+| `NoRevived` | with `Parts` (the journal entry's round 7): no open or refresh presents an item that was dropped, or an old location of one that was moved, because a part still holds it: the catalog a view presents is the one the writer meant each `Index` in its log to state (the ghost `full`), with the log applied |
 | `OpsEnd` | under `FairSpec` (`reg_live`): every reader operation ends |
 
 ### Fixes and mutations
@@ -620,7 +620,7 @@ Witnesses, each expected to fail:
   a `seq` was issued again, after the view's headers, at neither the
   view's base nor its in-progress position.
 
-### Round 7: `Index` parts
+### `Index` parts (the journal entry's round 7)
 
 `Parts` (off in every config but `reg_p_*`) lets an `Index` name parts
 (§R3.1). A part is a record of kind `P` in a cold region; its `cat`
@@ -749,16 +749,16 @@ and `reg_r6_hold_open_r8` are `reg_tomb_hold_open`'s bounds with
 invariants hold trivially there: they check the writer's side
 (`WriterReopens`, `Durable`, `PunchSafe`) only.
 
-Round 7's configs (`reg_p_*`, `Parts` on, with `TB6`) are at the end of
+The `Index` parts configs (`reg_p_*`, `Parts` on, with `TB6`) are at the end of
 `gen.py`. They check `NoRevived` as well as round 6's invariants.
 `reg_p_base`, `reg_p_drop` and `reg_p_clean_open` have a reader that
 opens only; `reg_p_refresh` a reader that opens and then refreshes or
-reads once. `reg_p_faults`, `reg_p_crash`, `reg_p_close` and
-`reg_p_clean` have no readers, so they check the writer's side only. Each
+reads once. `reg_p_faults`, `reg_p_crash`, `reg_p_close`,
+`reg_p_close_crash` and `reg_p_clean` have no readers, so they check the writer's side only. Each
 passing config has a witness (`_reach`, and `reg_p_clean_rewrite`), and
 each mutation (`reg_p_mut_*`) runs on a passing config's bounds.
 
-Round 6's configs are at the end of `gen.py`, before round 7's. `reg_r6_move2` (item 18)
+Round 6's configs are at the end of `gen.py`, before the parts configs. `reg_r6_move2` (item 18)
 and `reg_r6_reissue3` (item 20) check the draft's claims, not
 `ViewsSound`. With the moved retry and dropped pages, two failed header
 attempts at two positions can both fall inside an open, and each can be
@@ -818,16 +818,16 @@ TLC names the claim they break, `ViewsNoExcluded`.
   loss (`reg_crash_faults`); a failed sync, then a region change
   (`reg_faults`); killed after a failed sync with dropped pages
   (`reg_crash_faults`). Not covered: `ENOSPC`. The rows about `Index`
-  parts, with `Parts` (round 7): parts written and synced, the `Index`
+  parts, with `Parts` (the journal entry's round 7): parts written and synced, the `Index`
   not yet durable, at a region change or for an `Index` in the log
-  (`reg_p_crash`); for a close's `Index` not covered (`reg_p_close` has
-  no crash); a region change with parts and header synced and the new
+  (`reg_p_crash`), for a close's (`reg_p_close_crash`); a region change with parts and header synced and the new
   `Index` not (`reg_p_crash`, and the live retry in `reg_p_faults`); the
   change's `Index` naming new parts failing its sync, a kill before the
   retry, the `Index` adopted or not (`reg_p_crash`; adopted:
   `reg_p_crash_reach`); an `Index` naming parts failing, its bytes
   persisting, a kill before the writer leaves the region (`reg_p_crash`,
-  the same witness); a part rewritten and the new `Index` durable, the
+  `reg_p_close_crash`; reached with a log `Index`:
+  `reg_p_close_crash_reach`); a part rewritten and the new `Index` durable, the
   old part's region not yet freed (`reg_p_clean`; reached:
   `reg_p_clean_rewrite`); an item of a part dropped or moved after the
   newest `Index` (`reg_p_drop`, `reg_p_clean_open`, `reg_p_clean`;

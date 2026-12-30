@@ -644,11 +644,12 @@ rwrite("reg_r6_hold_unnamed", m(RBASE, HOLD8, MutOpenUnnamed=T), inv=RINV5)
 rwrite("reg_r6_cap_freeheld", m(RBASE, CAP, TB6, MutFreeHeld=T), inv=RINV5_WEAK)
 
 # ---------------------------------------------------------------------------
-# Round 7: Index parts (§R3.1, §R7.1, §R7.2, §R6.4, §R8.2), on round 6's
+# The journal entry's round 7: Index parts (§R3.1, §R7.1, §R7.2, §R6.4, §R8.2), on round 6's
 # rules (TB6).  Parts are off in every config above.  Each config with
 # parts checks NoRevived too.  The reader configs are small: an open over
 # three positions with mixed reads is the costly part.  reg_p_faults,
-# reg_p_crash, reg_p_close and reg_p_clean have no readers (Readers = {}),
+# reg_p_crash, reg_p_close, reg_p_close_crash and reg_p_clean have no
+# readers (Readers = {}),
 # so the reader invariants hold trivially there: they check the writer's
 # side (WriterReopens, Durable, PunchSafe).
 PINV = RINV5 + " NoRevived"

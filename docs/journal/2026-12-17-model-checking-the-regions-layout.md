@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-17
-updated: 2026-12-22
+updated: 2026-12-29
 ---
 
 # Model checking the regions layout
@@ -441,7 +441,8 @@ failed `Index`: it names regions outside its own as a `MoveBlobs` does.
 The mutations to add: free a part's region once the newest `Index` no
 longer names it (round 4's §R7.1 says the base's first `Index` still
 needs it), and a part written after its `Index`. Each `Index` would cost
-one or two more record writes, so `MaxRec` rises by about two.
+one or two more record writes, so `MaxRec` rises by about two. (Round 7
+models parts along these lines.)
 
 ## Round 3 (2026-12-21)
 
@@ -1570,6 +1571,253 @@ and `mut_punchfirst`. The rule changes only which position a change
 takes when a header attempt is held, and those configs' results came
 from other mechanisms, but they were not checked again.
 
+## Round 7 (2026-12-29): `Index` parts
+
+An `Index` may hold some catalog entries in parts: immutable records in
+cold regions that the `Index` names by reference (§R3.1). No writer
+writes parts yet. The plan's step 2 asked the model to take them before
+the writer does, along round 2's sketch ("Index parts", above). This
+round models them behind an option, `Parts`, off in every earlier
+config. With `Parts` off, `gen.py` adds the new constants to every
+earlier config as `FALSE` and changes nothing else in them, and
+`reg_base`, `reg_clean`, `reg_crash` and `reg_r6_hold_open` re-run to
+the counts `expected.txt` gives («RERUNS»). `spec/tla/README.md`, "`Index` parts
+(the journal entry's round 7)", describes the model; in short:
+
+- A part is a record of kind `P` in a cold region; an `Index` record's
+  `cat` is its inline entries, `pt` its parts, and `dead` its dead marks;
+  the catalog it states is the inline entries and every part's entries
+  whose mark is clear. A ghost, `full`, holds the catalog the writer
+  meant it to state.
+- The writer writes and syncs a part before the `Index` that names it:
+  before the header at a region change, and before a close's `Index` or
+  an `Index` in the log (`LogIndex`, standing for a cleaning's, §R7.4
+  step 1). Each `Index` marks dead the entries of its parts that the
+  catalog no longer holds, states a moved entry's new location inline,
+  and stops naming a part whose entries are all dead. A cleaning, or
+  §R3.1's rule, rewrites a part's live entries as a new part that the
+  next `Index` names in place of the old one (§R7.4 step 5). A part's
+  failed sync closes the cold region and the part is never named.
+- A part's region is live while an `Index` in the base's log names it
+  (`w.lp`, §R7.1). A failed `Index` holds its parts' regions until a
+  region change completes (`w.held`, §R7.2). The writer open keeps them
+  (§R6.4).
+- An open reads the parts of every `Index` in the log with §R5's header
+  check and restart; a refresh reads the parts it has not read (§R8.2
+  step 2).
+- `NoRevived`: an open or refresh never presents an item that was
+  dropped, or an old location of one that was moved, because a part
+  still holds it. The catalog a view presents must be the one folded
+  from each `Index`'s `full`.
+
+Every run has 4 TLC workers, one at a time, on a machine shared with
+other builds, so times are run stats only. For a failing config the
+number is the length of the counterexample trace in states.
+
+### Inline items: which of §R6.4's and §R7.1's rules
+
+An open owner question: §R6.4 keeps any region an `Index` in the base's
+log names, inline items included, where §R7.1 and §R7.2 state that only
+for parts. The model does not settle it. It models today's writer:
+`index_seqs` in `src/archive/v6/writer/regions.rs` has the writer open
+keep every region an `Index` in the base's log names an entry in. So at
+a writer open the model has §R6.4's rule for inline items (`w.li`, kept
+until a region change completes), and in the live writer §R7.1's (the
+catalog, plus the regions of the parts in `w.lp`). No config here
+checks the other choice, freeing an inline item's region at a writer
+open by the catalog alone. The live writer already frees that way, and
+every config passes with it, which suggests the writer open could too,
+but no run here shows it.
+
+### The configs
+
+Three positions, one reader, with round 6's rules (`Tomb`, `Probe5`,
+`MixedRead`, `Probe6`, `FixIPHdr2`, `RetryIdx`, `RetryMove`). An open over
+three positions with mixed reads is costly. A reader that also
+refreshes, at two record slots a region and six record and six header
+writes, passed 21 million distinct states in 13 minutes with 2.7 million
+still queued, and was stopped. So the configs with readers are small,
+and those for faults, crashes and a writer open have no reader:
+
+
+| config | reader | bounds | result | distinct states | depth |
+|---|---|---|---|---|---|
+| `reg_p_base` | opens | K 2, 6 records, 6 headers | pass | 34,727,510 | 152 |
+| `reg_p_refresh` | opens, then 1 op | K 3, 5 records, 3 headers | pass | 11,194,518 | 251 |
+| `reg_p_drop` | opens | K 3, 7 records, 3 headers | pass | 10,728,465 | 171 |
+| `reg_p_clean_open` | opens | K 3, 7 records, 3 headers, cleaning | «CLEANOPEN» |
+| `reg_p_faults` | none | K 2, 6 records, 6 headers, failed syncs, dropped pages | pass | 741,393 | 30 |
+| `reg_p_crash` | none | K 2, 6 records, 6 headers, a kill or power loss, failed syncs, a writer open | pass | 938,447 | 31 |
+| `reg_p_close` | none | K 3, 8 records, 6 headers, a close, a writer open | pass | 15,356 | 29 |
+| `reg_p_close_crash` | none | `reg_p_close` with a kill or power loss and failed syncs | «CLOSECRASH» |
+| `reg_p_clean` | none | K 3, 8 records, 5 headers, cleaning | pass | 204,153 | 28 |
+
+K is the record slots a region (slot 1 a head's `Index`); every config
+has three positions.
+
+The witnesses fail as expected, so each config reaches the state it is
+for: `reg_p_base_reach` (`NoPartFreed`, 24 states),
+`reg_p_refresh_reach` (`NoRefreshPart`, 28), `reg_p_drop_reach`
+(`NoDeadDrop`, 18), `reg_p_clean_open_reach` (`NoDeadMove`, 18),
+`reg_p_faults_reach` (`NoHoldBinds`, 14), `reg_p_crash_reach`
+(`NoAdopt`, 15), `reg_p_close_reach` (`NoOpenKeepsPart`, 18),
+`reg_p_close_crash_reach` (`NoAdopt`, 12), `reg_p_clean_reach`
+(`NoDeadMove`, 18) and `reg_p_clean_rewrite` (`NoRewrite`, 26).
+
+### The mutations
+
+Each mutation runs on a passing config's bounds, so that config is its
+control. Each gives a counterexample (trace length in
+states; the traces are in `spec/tla/traces/regions-p-mut-*.txt`):
+
+| mutation | config | bounds of | violates | trace |
+|---|---|---|---|---|
+| `MutPartNewest` | `reg_p_mut_newest` | `reg_p_close` | `PunchSafe` | 21 |
+| `MutPartNoSync` | `reg_p_mut_nosync` | `reg_p_crash` | `WriterReopens` | 13 |
+| `MutNoPartHold` | `reg_p_mut_nohold` | `reg_p_crash` | `WriterReopens` | 17 |
+| `MutNoDead` | `reg_p_mut_nodead` | `reg_p_drop` | `NoRevived` | 35 |
+| `MutOpenKeepNoParts` | `reg_p_mut_keepnoparts` | `reg_p_crash` | `PunchSafe` | 15 |
+
+### What the traces show
+
+Record ids are in the order written; "region 1" is position 1.
+
+- `reg_p_base_reach` (24 states): an item is added in region 0; a cold
+  region opens at 1 and a part holding the item is written and synced
+  there; the change into 2 names the part in its `Index`. The item is
+  dropped, region 0 is freed (tombstone, sync, punch), and the change
+  into 0 writes an `Index` that names no part, all its entries dead. Once
+  that `Index`'s sync returns no `Index` in the base's log names the part;
+  the cold region is closed and region 1 freed.
+- `reg_p_refresh_reach` (28): a reader opens while the item's commit
+  sync is pending and takes it (a plain view). The writer writes a part
+  of the item into a cold region and an `Index` in region 0's log naming
+  it. A refresh reads that `Index` forward while its sync is pending,
+  probes, and is about to present, having read the part it had not.
+- `reg_p_drop_reach` (18): two items in region 0; the change into 1
+  states them inline; a part holding both is written into a cold region
+  at 2; one item is dropped; the log `Index` written next names the part
+  with the dropped item's mark set.
+- `reg_p_faults_reach` (14): an item, a part of it in cold region 1, the
+  change into 2 whose `Index` names the part fails its sync, and the cold
+  region is closed: the part is no longer pending, no `Index` whose sync
+  returned names it, and only the hold keeps region 1.
+- `reg_p_crash_reach` (15): the same to the failed `Index` sync; a kill;
+  the writer open finds the `Index` (its page still cached), takes the
+  change as completed, and keeps the part's region.
+- `reg_p_close_reach` (18): two items, the change into 1, a
+  part of both at 2, a close whose `Index` names the part, and a writer
+  open after `Closed` that keeps region 2.
+- `reg_p_close_crash_reach` (12): an item, a part of it in cold region
+  1, a log `Index` in region 0 naming the part whose sync fails, a kill
+  before the writer leaves the region, and a writer open that adopts the
+  `Index` (still in the page cache) and keeps region 1.
+- `reg_p_clean_reach` (18) and `reg_p_clean_open_reach` (18): a part of
+  two items, one of them then carried into the head, and the next
+  `Index` marks the part's copy dead and states the carried one inline.
+- `reg_p_clean_rewrite` (26): an item's blob is copied into cold region 1
+  and moved there (`MoveBlobs`); a part of it is written in region 1 and
+  named by the change into 2; region 0 is freed and the cold region
+  closed; a new cold region at 0 takes a rewrite of the part, and a log
+  `Index` names the rewrite in place of the old part.
+
+The mutations:
+
+- `reg_p_mut_newest` (21, `PunchSafe`): two items; a part of one
+  of them in cold region 1; the change into 2 names it; the item is
+  dropped; a log `Index` in region 2 names no part (all its entries
+  dead), and the writer, keeping only the newest `Index`'s parts, writes
+  region 1's tombstone. The base's first `Index` still names the part,
+  and the durable log holds it.
+- `reg_p_mut_nosync` (13, `WriterReopens`): the change into 2 has
+  its header synced; the part is written after it, and the `Index` that
+  names it after that; a power loss keeps the `Index` and not the part.
+  The writer open finds the change completed, and its `Index` names a
+  part whose slot holds nothing.
+- `reg_p_mut_nohold` (17, `WriterReopens`): the change's `Index`
+  naming a part fails its sync; the cold region is closed, and with no
+  hold its region is freed (its tombstone written); a kill; the writer
+  open finds the `Index`, still in the page cache, takes the change as
+  completed, and its `Index` names a part in a region that now holds a
+  tombstone. This is §R7.2's case for a region change's own `Index`.
+- `reg_p_mut_keepnoparts` (15, `PunchSafe`): a kill while the
+  change's `Index`, naming a part, is being synced; the writer open takes
+  the change as completed but leaves the part's region out of its keep
+  set, and frees it, though the durable log's `Index` names it.
+- `reg_p_mut_nodead` (35, `NoRevived`): two items stated inline in
+  region 1; a part holding both, in cold region 2; one item dropped; a
+  log `Index` names the part with no dead mark. A plain view opens while
+  that `Index`'s sync is pending, takes it, and presents the dropped item
+  again. (No crash is needed: the `Index` states a catalog the writer
+  did not mean.)
+
+### §R12's rows about parts
+
+Each of §R12's six rows that name parts, with the config whose space
+holds it and the witness that shows it reached, where one does. A row
+with no witness is in its config's space by the actions the config
+allows, and no run here shows it reached.
+
+1. Parts written and synced, the `Index` that names them not yet durable
+   (a region change, a cleaning's or a close's `Index`): `reg_p_crash`
+   for a region change and for an `Index` in the log, the stand-in for a
+   cleaning's (a kill or power loss after `PartSync`), and
+   `reg_p_close_crash` for a close's `Index`. No witness.
+2. Region change: parts and header synced, the new `Index` not:
+   `reg_p_crash` (a kill or power loss before the `Index` is durable; the
+   writer open completes the change at another position) and
+   `reg_p_faults` (a live writer's retried `Index`). No witness.
+3. Region change: the `Index` naming new parts fails its sync after the
+   header's returned, the writer killed before the retry: `reg_p_crash`;
+   the adopted case is `reg_p_crash_reach`'s trace. The `ENOSPC` retry at
+   another position is not covered (no `ENOSPC`).
+4. An `Index` naming parts fails, its bytes persist, the writer killed
+   before it leaves the region: `reg_p_crash` and `reg_p_close_crash`;
+   `reg_p_close_crash_reach`'s trace is this row with a log `Index` (its
+   sync fails, a kill, the writer open adopts it and keeps the part's
+   region).
+5. A part rewritten, the new `Index` durable, the old part's region not
+   yet freed: `reg_p_clean`, reached by `reg_p_clean_rewrite`.
+6. A segment of a part dropped or moved after the newest `Index`:
+   `reg_p_drop` (dropped, with a reader; `reg_p_drop_reach`),
+   `reg_p_clean_open` (moved, with a reader; `reg_p_clean_open_reach`),
+   `reg_p_clean` (moved; `reg_p_clean_reach`).
+
+### Does the design hold?
+
+**For parts, yes, at the bounds run.** No config with the rules of
+§R3.1, §R6.4, §R7.1, §R7.2 and §R7.4 fails, and each rule is needed at
+these bounds. Without it, the model fails as follows:
+
+- keeping a part only while the newest `Index` names it fails
+  `PunchSafe` (§R7.1's "any `Index` in the base's log");
+- not syncing a part before its `Index` fails `WriterReopens`;
+- not holding a failed `Index`'s parts fails `WriterReopens` (§R7.2);
+- leaving the dead marks out fails `NoRevived` (§R3.1);
+- leaving parts out of the writer open's keep set fails `PunchSafe`
+  (§R6.4).
+
+No rule of the design was refuted, so no rule change is proposed.
+
+One point the text leaves implicit: §R7.1 makes a part live while an
+`Index` names it, so a part written and synced and not yet named is
+live by no rule. The design's writer writes nothing else between a
+part's sync and the `Index` (or header) that follows, and the part lies
+in the open cold region, which is never freed, so nothing frees it in
+between. The model's writer may do other cold-region work in between.
+If the cold region then closes (`CloseCold`, or a failed `Blobs` sync),
+the model's writer stops naming that part and writes its entries again;
+a writer that named it anyway would have to keep its region. §R7.4's
+rule for a failed part write ("the writer writes the parts again, into
+a new cold region") reads the same way.
+
+What these configs do not cover: a reader with faults or a crash at
+parts' bounds (a reader configuration with a kill, failed syncs and five
+records grew past 1.4 million states in four minutes with its queue
+still growing, so it was not run to the end); sources' metadata parts
+(`what` 0); the size rules (T, the 1 MiB part, the rewrite threshold);
+`ENOSPC`.
+
 ## Results
 
 TLC 1.8.0 on a shared 16-core machine, `TLC_HEAP=24g` (run.sh's default),
@@ -1774,8 +2022,8 @@ On tombstones (round 3):
   `reg_tomb_reissue` (to its depth), `reg_tomb_asis_drophdr`.
 
 Not expressible in the model: `ENOSPC` while extending or reusing (no
-full volume), and round 4's rows about `Index` parts (the model has no
-parts; see "Index parts" above).
+full volume). Round 4's rows about `Index` parts are covered with
+`Parts` (round 7, "§R12's rows about parts").
 
 ## Draft changes
 
