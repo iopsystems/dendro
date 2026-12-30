@@ -189,18 +189,18 @@ fn outcome(r: Result<usize>) -> String {
 }
 
 /// What each read under a reader opened before the overwrite returns:
-/// a refresh, a synced read with its synced view built before the
+/// a refresh, a second refresh, a synced read with its synced view built before the
 /// overwrite, a synced read whose synced view is first built after it, a
 /// reopen, and a blob read inside `read_snapshot` (which does not refresh
 /// first, so the read itself meets the overwrite).
-fn outcomes(kind: Kind) -> [String; 5] {
+fn outcomes(kind: Kind) -> [String; 6] {
     let c = case(kind);
     let db = c.reader();
     c.overwrite();
     let refresh = outcome(db.refresh().and_then(|()| c.rows(&db)));
-    // The handle keeps its view: the next refresh fails the same way, and
-    // an open of the path reads what was written over it.
-    assert_eq!(outcome(db.refresh().map(|()| 0)), refresh);
+    // The handle keeps its view: the next refresh fails the same way.
+    let again = outcome(db.refresh().and_then(|()| c.rows(&db)));
+    // An open of the path reads what was written over it.
     let fresh = Archive::open(&c.path).unwrap();
     assert!(c.rows(&fresh).unwrap() < c.held_rows || matches!(kind, Kind::Other));
 
@@ -226,10 +226,10 @@ fn outcomes(kind: Kind) -> [String; 5] {
         c.overwrite();
         c.blob(d)
     }));
-    [refresh, synced, synced_first, reopen, blob]
+    [refresh, again, synced, synced_first, reopen, blob]
 }
 
-const EVICTED: [&str; 5] = ["Evicted"; 5];
+const EVICTED: [&str; 6] = ["Evicted"; 6];
 
 /// The copy's newest head region has a lower `seq` than the view's base,
 /// and the file is shorter. Before the check, the refresh and the synced
