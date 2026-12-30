@@ -1,6 +1,10 @@
 //! A call on a [`Transaction`] that returns `Err` leaves the staged catalog
 //! and the staged operations as they were, so a closure that ignores the
 //! error stages what the same closure without that call stages.
+//!
+//! A document's uuid and wall time are minted per call, so two runs of
+//! one sequence are compared with each document uuid replaced by the
+//! revision's place in the catalog and each wall time by 0.
 
 use std::collections::BTreeMap;
 
@@ -10,8 +14,23 @@ use super::*;
 
 const STREAMS: [&str; 3] = ["a", "b", "c"];
 
+/// Document names; the empty one is refused.
+const NAMES: [&str; 3] = ["x", "y", ""];
+
+/// What a `put_document_if_current` expects the current revision to be.
+#[derive(Debug, Clone)]
+enum Expect {
+    /// The staged current revision.
+    Current,
+    /// No current revision.
+    Absent,
+    /// A revision that is not the current one.
+    Other,
+}
+
 /// One public call on a [`Transaction`], or a crate-internal one that
-/// stages more than one operation. A source index of 0 is the archive's
+/// stages more than one operation. The copy functions of `rewrite` are
+/// tested in `tests/transaction_refused.rs`. A source index of 0 is the archive's
 /// source; any other is a source it does not hold.
 #[derive(Debug, Clone)]
 enum Call {
@@ -32,12 +51,27 @@ enum Call {
     ClockOffset(u8, i64, i64),
     CallerRows(u8, u8, Vec<i64>),
     Complete(u8, bool),
+    SegmentWithIndex(u8, u8, u64, i64, i64, bool),
+    CallerBound(u8, u8, i64),
+    Origin(u8),
+    Identity(u8, u8),
+    PutDocument(u8, bool),
+    PutDocumentIfCurrent(u8, bool, Expect),
+    DeleteDocument(u8),
 }
 
 fn call() -> impl Strategy<Value = Call> {
-    let src = 0u8..3;
+    // Mostly the source the archive holds: a call on one it does not hold
+    // is refused before it stages anything, and undoes nothing.
+    let src = prop_oneof![5 => Just(0u8), 1 => 1u8..3].boxed();
     let stream = 0u8..3;
     let ts = -1i64..12;
+    let name = 0u8..3;
+    let expect = prop_oneof![
+        Just(Expect::Current),
+        Just(Expect::Absent),
+        Just(Expect::Other)
+    ];
     prop_oneof![
         (0u8..3).prop_map(Call::Source),
         (
@@ -45,6 +79,20 @@ fn call() -> impl Strategy<Value = Call> {
             prop::collection::vec((stream.clone(), ts.clone()), 1..4)
         )
             .prop_map(|(s, rows)| Call::Rows(s, rows)),
+        // Rows with a repeated ts, mostly on the stream not yet defined:
+        // refused after the stream is defined and the rows before it
+        // are taken.
+        (
+            src.clone(),
+            prop_oneof![1 => Just(0u8), 3 => Just(2u8)],
+            prop::collection::vec(4i64..8, 0..2),
+            4i64..8
+        )
+            .prop_map(|(s, t, before, ts)| {
+                let mut rows: Vec<(u8, i64)> = before.into_iter().map(|b| (t, b)).collect();
+                rows.extend([(t, ts), (t, ts)]);
+                Call::Rows(s, rows)
+            }),
         (src.clone(), stream.clone(), 0u64..3, ts.clone(), ts.clone())
             .prop_map(|(s, t, seq, a, b)| Call::Segment(s, t, seq, a, b)),
         (src.clone(), stream.clone(), 0u64..3)
@@ -79,7 +127,23 @@ fn call() -> impl Strategy<Value = Call> {
             prop::collection::vec(ts.clone(), 1..3)
         )
             .prop_map(|(s, t, rows)| Call::CallerRows(s, t, rows)),
-        (src, any::<bool>()).prop_map(|(s, c)| Call::Complete(s, c)),
+        (src.clone(), any::<bool>()).prop_map(|(s, c)| Call::Complete(s, c)),
+        (
+            src.clone(),
+            stream.clone(),
+            0u64..3,
+            ts.clone(),
+            ts.clone(),
+            any::<bool>()
+        )
+            .prop_map(|(s, t, seq, a, b, i)| Call::SegmentWithIndex(s, t, seq, a, b, i)),
+        (src.clone(), stream, ts).prop_map(|(s, t, b)| Call::CallerBound(s, t, b)),
+        src.clone().prop_map(Call::Origin),
+        (src, 0u8..3).prop_map(|(s, n)| Call::Identity(s, n)),
+        (name.clone(), any::<bool>()).prop_map(|(n, j)| Call::PutDocument(n, j)),
+        (name.clone(), any::<bool>(), expect)
+            .prop_map(|(n, j, e)| Call::PutDocumentIfCurrent(n, j, e)),
+        name.prop_map(Call::DeleteDocument),
     ]
 }
 
@@ -114,7 +178,7 @@ fn segment(first_ts: i64, last_ts: i64) -> SegmentMeta {
 
 /// An archive with source 0: `a` sealed through 3 with live rows 4 and 5,
 /// `b` with live row 2, caller rows of `a` at 1 and 2, and clock offsets
-/// at 1 and 2.
+/// at 1 and 2; and a document `k/x`.
 fn archive() -> (ArchiveMut, i64) {
     let mut db = ArchiveMut::create_in_memory().unwrap();
     let id = db.insert_source_with_uuid(&meta(), Some(&uuid(0))).unwrap();
@@ -130,6 +194,7 @@ fn archive() -> (ArchiveMut, i64) {
         tx.insert_clock_offset(id, 2, 1)
     })
     .unwrap();
+    db.put_document("k", "x", "s/1", "1").unwrap();
     (db, id)
 }
 
@@ -192,8 +257,95 @@ fn make(tx: &Transaction<'_>, id: i64, call: &Call) -> Result<String> {
         }
         Call::Complete(s, true) => format!("{:?}", tx.mark_complete(src(*s))?),
         Call::Complete(s, false) => format!("{:?}", tx.mark_incomplete(src(*s))?),
+        Call::SegmentWithIndex(s, t, seq, a, b, i) => format!(
+            "{:?}",
+            tx.insert_segment_with_index(
+                src(*s),
+                st(*t),
+                *seq,
+                &segment(*a, *b),
+                b"seg",
+                i.then_some(&b"ix"[..])
+            )?
+        ),
+        Call::CallerBound(s, t, b) => {
+            format!("{:?}", tx.record_caller_row_bound(src(*s), st(*t), *b)?)
+        }
+        Call::Origin(s) => format!("{:?}", tx.set_origin(src(*s), &uuid(9))?),
+        Call::Identity(s, n) => {
+            let labels = BTreeMap::from([("source".to_string(), format!("{n}"))]);
+            format!(
+                "{:?}",
+                tx.set_source_identity(src(*s), &labels, &BTreeMap::new())?
+            )
+        }
+        // Only the id: the uuid is minted per call.
+        Call::PutDocument(n, json) => {
+            let body = if *json { "2" } else { "not json" };
+            format!(
+                "{:?}",
+                tx.put_document("k", NAMES[usize::from(*n)], "s/1", body)?
+                    .id
+            )
+        }
+        Call::PutDocumentIfCurrent(n, json, expect) => {
+            let name = NAMES[usize::from(*n)];
+            let body = if *json { "3" } else { "not json" };
+            let current = tx
+                .staged()
+                .documents
+                .iter()
+                .rev()
+                .find(|d| d.kind == "k" && d.name == name)
+                .filter(|d| d.content.is_some())
+                .map(|d| d.uuid.clone());
+            let other = uuid(8);
+            let expected = match expect {
+                Expect::Current => current.as_deref(),
+                Expect::Absent => None,
+                Expect::Other => Some(other.as_str()),
+            };
+            let id = tx
+                .put_document_if_current("k", name, "s/1", body, expected)?
+                .id;
+            format!("{id:?}")
+        }
+        Call::DeleteDocument(n) => {
+            let r = tx.delete_document("k", NAMES[usize::from(*n)])?;
+            format!("{:?}", r.map(|r| r.id))
+        }
     };
     Ok(out)
+}
+
+/// `staged` with each document uuid replaced by the revision's place in
+/// the catalog and each wall time by 0, so two runs that mint different
+/// uuids and read different clocks compare equal.
+fn minted_out((mut catalog, mut ops): Staged) -> Staged {
+    let place: BTreeMap<String, String> = catalog
+        .documents
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.uuid.clone(), format!("revision {i}")))
+        .collect();
+    let rename = |u: &mut String| *u = place[u.as_str()].clone();
+    for d in &mut catalog.documents {
+        rename(&mut d.uuid);
+        if let Some(u) = &mut d.supersedes {
+            rename(u);
+        }
+        d.created_wall_ns = 0;
+    }
+    for op in &mut ops {
+        if let Op::PutDocument(d) = op {
+            rename(&mut d.uuid);
+            if let Some(u) = &mut d.supersedes {
+                rename(u);
+            }
+            d.created_wall_ns = 0;
+        }
+    }
+    (catalog, ops)
 }
 
 /// What a transaction has staged.
@@ -243,7 +395,7 @@ proptest! {
             }
             staged(tx)
         });
-        prop_assert!(with_refused == without);
+        prop_assert!(minted_out(with_refused) == minted_out(without));
     }
 }
 
