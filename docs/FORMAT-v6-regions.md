@@ -2272,9 +2272,10 @@ the limits below.
      base's `seq`, and the in-progress header, which may not be durable,
      is not compared. No view outlives a power loss.
   2. a header or tombstone in the vector it read holds `v` with another
-     `nonce`. A writer issues a `seq` again only when no durable header
-     or tombstone holds it (§R8.3), and the view's head header is
-     durable.
+     `nonce`. The view's head header is durable, and a later write to
+     its block, a tombstone or another region's header, carries a higher
+     `seq`. A writer open takes its next `seq` above every one it reads
+     (§R8.3), so no writer issues `v` again.
   3. it reads the view's head as its base, with the same `seq` and
      `nonce`, and its last record's number is more than `k` below the
      view's.
@@ -2302,13 +2303,18 @@ the limits below.
     view can lose a commit with operations that way (its last, with no
     marker after it), and that commit may be a failed one (§R8.3). A
     plain view ending in an `Index` can lose it and the marker before it.
+    A synced view can stop showing its last commit when the marker after
+    it is dropped, by a copy or by a writer's failed sync: §R2.5 then
+    cuts the open before that commit. The file still holds the commit,
+    and the synced view shows it again once a record numbered one more
+    follows it, or a later head's `prev_end` is at or after its end.
   - A copy whose writer has gone on in the view's head region past the
     view's last record number, as after a copy of a cleanly closed file
     (§R6.4 step 3), and a copy whose regions that would show the restore
     (its own head at `v`, and the heads that name `v`) have all been
-    freed. The file then holds no trace of the restore, and a refresh
-    takes the copy's history, which can lack commits the view
-    presented, synced ones included.
+    freed or overwritten. The file then holds no trace of the restore,
+    and a refresh takes the copy's history, which can lack commits the
+    view presented, synced ones included.
 - **A blob read under a held view** (`read_snapshot`, which does not
   refresh) uses §R8.3's rules. A region whose header the copy does not
   hold is `Evicted`. A range past the copy's end, or bytes that fail the
@@ -2317,11 +2323,12 @@ the limits below.
   the copy holds at the same range is returned. It is the same in both
   files, since a region's bytes under one `seq` and `nonce` only grow.
 
-While the overwrite is unfinished, a refresh reads a file that is part
-one and part the other. It can then return an error other than
-`Evicted`, such as `Corrupt` for a record the view names whose bytes
-the copy has replaced; a refresh after the copy is whole returns
-`Evicted`.
+While the overwrite is unfinished, the file can be empty, hold only the
+start of the copy, or be part one file and part the other. A refresh
+can then return an error other than `Evicted`, such as `NotAnArchive`
+for an empty file, or `Corrupt` for a record the view names whose
+bytes the copy has replaced. The copy is whole once the file has its
+bytes and its length; a refresh is then compared as above.
 
 Each check compares the open's result with the view, and reads nothing
 more. The handle keeps its view when the check fails. A later refresh
@@ -2476,19 +2483,22 @@ and, for a head region, the opening `Index` of the next head region,
 without which a restore still needs the region's log. A head region
 whose commits were all `Beat` or `PatchMetadata` never held a live
 item, and the last applies alone. Without the third, a restore can lose
-every head: commit X retires the last live row of head H1 and ships,
-the writer changes to H2, whose `Index` is durable on the host but not
-shipped, H1's objects are deleted, and the host is lost; the bucket
-holds no newest head. Without the second, a restore can lose the region: the base H1's `Index` names
+the newest head and the acknowledged commits in it: commit X retires the
+last live row of head H1 and ships, the writer changes to H2, whose
+`Index` is durable on the host but not shipped, H1's objects are
+deleted, and the host is lost; the bucket holds neither H1 nor H2, so a
+restore takes an older head if one is left, without commit X and the
+commits before it in H1, or finds none. Without the second, a restore can lose the region: the base H1's `Index` names
 region R inline, commit X removes R's last item and ships, R's objects
 are deleted, and the host is lost before the next head's `Index` ships;
 the restored file's newest head is H1, whose `Index` names R, which
 reads as zeros, and the open reports `Corrupt` (§R5 step 4). The
 uploader deletes a region's objects once that record has shipped. §R7.2 lists that floor among its conditions. A writer open with
 an uploader attached frees nothing at open (§R6.4) until the uploader
-has caught up with the log it found and, for a region whose hold the
-open's own region change ended, has shipped that change's opening
-`Index`. Tombstones are not shipped:
+has caught up with the log it found and, for a region that the open's
+own region change lets it free (a region whose hold that change ended,
+the head region the change left, and the in-progress position of a
+change it completed), has shipped that change's opening `Index`. Tombstones are not shipped:
 restoring the file is placing each object at its position, and a
 position no object fills reads as zeros, which is free (§R2.2).
 
