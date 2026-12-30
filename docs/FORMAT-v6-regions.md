@@ -1364,17 +1364,39 @@ in use at once.
 **Choice 3 (decided 2026-12-18): F = 1.2,** a writer constant, not a
 format field.
 
-While the bytes of regions in use (each counted from its start to the end
-of what is written in it) exceed F times the live bytes, the writer
+While the bytes of regions in use exceed F times the live bytes, the writer
 cleans one closed region (head or cold, not the base and not the open cold
 region; a cold region may hold parts): the one with the fewest live bytes, the lowest `seq` on a tie,
-and only if at most half its bytes are live. A closed region with no
-live bytes, or one already cleaned, that waits for a region change
-(step 6: its old parts, or an `Index` in the base's log that names it,
-§R7.2's `Index` hold) is not a candidate: cleaning it would move
-nothing. A region that retention emptied while the hold keeps it is
-such a region, though it was never cleaned. If none qualifies, it
-waits.
+and only if at most half its bytes are live, and not one that waits.
+
+A closed region *waits* from when either of these holds until it is
+freed (§R7.2):
+
+- it has been cleaned: steps 2 to 5 are done and their commits synced
+  (step 6), whatever it still holds;
+- its live-byte count (§R7.1) is 0, whatever made it so: retention or
+  another operation that removes an item (§R7.1), or, for a head region,
+  commits that added no live item to it.
+
+What it waits for is §R7.2's conditions. Usually these include the
+`Index` hold, which ends only at a region change (step 6); a victim
+that held parts waits at least for the change that drops its old parts
+(step 5); a victim that holds a stream's `rows_from` or `carry`
+record may wait for many region changes, or never be freed (step 6). A
+region that waits is not a candidate: cleaning it would move nothing.
+
+The loop's test counts the bytes of each region in use from its start to
+the end of what is written in it, except a region that waits, which the
+test counts at the bytes of its parts that §R7.1 counts as live, and at
+nothing when it holds none: a region that waits because its live-byte
+count is 0 holds no live part. So a victim stops counting whole when
+step 6's commits are synced, not when it is freed. This exception is the
+test's only: `in_use_bytes` (§R7.7) and the bound of §R7.5 count a
+waiting region whole, and the file can stay above F times the live
+bytes, by up to what waiting regions hold, until they are freed
+(§R7.5). The live bytes are the sum of the live-byte counts (§R7.1), a
+waiting region's included.
+
 Victims are cleaned after a commit's sync, one after another, until the
 target holds or no closed region qualifies.
 
@@ -1433,9 +1455,16 @@ To clean a victim:
    named by every later `Index` while the stream keeps it, so the region
    change that frees it may never come. §R7.1 lists both records as live
    items, so such a victim also holds more than its old parts after
-   these commits. This draft does not yet say what frees it. Until it is freed, a victim that held parts counts as
-   in use at its parts' bytes; how a victim without parts counts while
-   it waits is not decided (the journal entry's 2026-12-29 section).
+   these commits. This draft does not yet say what frees it. From these
+   commits until it is freed the victim waits, and the loop's test
+   counts it as the loop's paragraph says: at the bytes of its old parts
+   while §R7.1 counts them as live, that is until the region change that
+   drops them, and at nothing after that or if it held no part. A victim
+   that holds a `rows_from` or `carry` record so counts at nothing,
+   once its old parts are dropped, for as long as the stream keeps the
+   record, while its whole region stays
+   allocated and in use, and the record's bytes count among the live
+   bytes (§R7.1); §R7.5 says what that leaves in the file.
 
 If a `Blobs` write, its sync, or the `MoveBlobs` commit fails, the cleaning
 stops: the victim keeps its live items, the open cold region is closed,
@@ -1483,14 +1512,30 @@ At 16 MiB or less the head region is zeroed to its end within two commits
 of its start, so the head region is allocated whole: the floor on
 allocated bytes is about one region, whatever is live.
 
-Bound on allocated bytes, whatever F: every closed region in use that the
-cleaner leaves is more than half live, so the regions in use hold at most
-2 times the live bytes, plus the head and the open cold region (the head's
-zeros ahead included), plus the regions cleaned or emptied by retention
-that still wait for a region change to free them (some may wait for
-many, §R7.4 step 6; §R7.2's `Index` hold; how many a cleaning pass leaves waiting is not
-bounded here), plus a header block per region in use and a
-tombstone block per free region (§R7.3). F sets
+Bound on allocated bytes. Take the closed regions in use that neither
+wait (§R7.4) nor are left uncleaned by §R7.4 step 2 (those are outside
+this bound). A cleaning pass that does not stop on a failure (§R7.4)
+ends when the loop's test holds or when no closed region qualifies. In
+the first case these regions hold at most F times the live bytes; in
+the second each of them is more than half live, so together they hold at
+most 2 times the live bytes. So they hold at most max(F, 2) times the
+live bytes, 2 times at F = 1.2. Allocated bytes, outside the regions
+step 2 leaves and the positions held for a change (§R6.3, "Held
+positions"), are at most that, plus the head and the open cold region
+(the head's zeros ahead included), plus the regions that wait, whole,
+plus a header block per region in use and a tombstone block per free
+region (§R7.3). The waiting regions are a
+term of their own: the loop's test counts them only at their live
+parts' bytes, so F does not bound them, and while regions wait the file
+can stay above F times the live bytes by up to what they hold. A region
+that §R7.2's `Index` hold keeps is freed at the first region change
+whose new `Index` does not name it, if §R7.2's other conditions hold by
+then. Some wait for many region changes, or are never freed. Among
+them (§R7.4 step 6), a victim that holds a `rows_from` or `carry` record
+stays allocated whole for as long as its stream keeps the record. Such
+victims are at most as many as those records, and a stream has at most
+one of each (FORMAT-v6 §4.1's `Streams`). How many regions a cleaning
+pass leaves waiting is not bounded here. F sets
 where below that bound the file settles: in the model, at the default
 8 MiB and F = 1.2, 1.18 times the live bytes at 4 hours with the zeros
 counted. That model frees a region as soon as nothing in it is live; it
@@ -1585,6 +1630,14 @@ the carry fields go; added are `region_bytes`, `regions_in_file`,
 `regions_in_use`, `live_bytes`, `in_use_bytes`, `cleanings`,
 `bytes_cleaned`, `regions_abandoned`, `punch_failed`. A reader handle
 reports the same from its view (rezolus's tests and status read a reader).
+
+`in_use_bytes` is the sum, over the regions in use, of the bytes from
+each region's start to the end of what is written in it (for a head
+region, the end of its log). A region that waits (§R7.4) is in use until
+it is freed, and counts whole: `in_use_bytes` does not take the
+exception of §R7.4's loop test, which counts it only at its live parts'
+bytes. So `in_use_bytes` can exceed F times `live_bytes` when the loop's
+test holds.
 
 ### R7.8 New operations
 
