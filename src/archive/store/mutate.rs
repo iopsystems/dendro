@@ -358,10 +358,11 @@ impl ArchiveMut {
     /// An empty `ops` writes no `Commit` record (an empty `Commit` is a
     /// sync marker, FORMAT-v6.md §2.4). It does the cleanup of an earlier
     /// failed write when that is owed, as
-    /// [`transaction`](Self::transaction) describes: in a linear file a
-    /// truncate of the failed write's bytes, in a region file a change of
-    /// region, which writes an `Index`. It returns an error only when the
-    /// cleanup fails. With no cleanup owed it writes nothing.
+    /// [`transaction`](Self::transaction) describes: in a linear file it
+    /// truncates the failed write's bytes, or overwrites them with zeros
+    /// when the truncate fails; in a region file it changes region, which
+    /// writes an `Index`. It returns an error only when the cleanup fails.
+    /// With no cleanup owed it writes nothing.
     pub(crate) fn commit_ops<B: AsRef<[u8]>>(&mut self, ops: &[Op<B>]) -> Result<()> {
         let mut state = self.db.state.borrow_mut();
         let State::Writer(w) = &mut *state else {
@@ -403,10 +404,12 @@ impl ArchiveMut {
     ///
     /// If an earlier write failed (a commit, or a record written after one)
     /// and its cleanup is still owed, the call does the cleanup after `f`
-    /// returns `Ok` and before it writes what is staged. In a region file
-    /// the cleanup is a change of region, which writes an `Index` even when
-    /// nothing is staged. If the cleanup fails, the call returns that error,
-    /// writes nothing staged and discards `f`'s result.
+    /// returns `Ok` and before it writes what is staged, also when nothing
+    /// is staged. In a linear file the cleanup truncates the failed write's
+    /// bytes, or overwrites them with zeros when the truncate fails. In a
+    /// region file it is a change of region, which writes an `Index`. If
+    /// the cleanup fails, the call returns that error, writes nothing
+    /// staged and discards `f`'s result.
     pub fn transaction<T>(&mut self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let tx = Transaction::new(&self.db);
         let out = f(&tx)?;
