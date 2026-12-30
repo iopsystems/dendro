@@ -4260,8 +4260,15 @@ What the spec changed with it:
   the other parts of a failed attempt at an `Index`. Those copies are
   dead bytes, and a later cleaning or the next attempt writes what it
   needs again. The new parts of victims already cleaned are kept: the
-  next `Index` names them. A header or `Index` retry whose parts did not
-  fail keeps its parts (§R6.3). §R7.2's condition refers to this.
+  next `Index` names them, or drops them as §R3.1 says. A header or
+  `Index` retry whose parts did not fail keeps its parts (§R6.3).
+  §R7.2's condition refers to this. The condition is argued, not
+  model-checked. `spec/tla/Regions.tla` keeps a part still to name
+  (`w.pq`) only in the open cold region: when that region closes
+  (`CloseCold`, or a failed cold sync or `MoveBlobs`), `Unpend` stops
+  naming the part and names the part it replaced again, and copies no
+  `MoveBlobs` names are given up. So no run has a closed region kept
+  for a blob or part still to name.
 - *What stops a cleaning.* The paragraph listed a failed `Blobs` write
   or sync and a failed `MoveBlobs` commit. A failed commit of step 2 or
   4, and a failed part of step 5, stop it as well; the victim then keeps
