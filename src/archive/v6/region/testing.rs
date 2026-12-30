@@ -961,6 +961,34 @@ impl RegionFixture {
             })])
     }
 
+    /// [`segment`](Self::segment) with no marker after the commit: a
+    /// commit whose sync has not returned (§R2.5). Returns its file
+    /// offset.
+    #[allow(clippy::too_many_arguments)]
+    pub fn segment_unsynced(
+        &mut self,
+        source_id: u32,
+        stream_id: u32,
+        seq: u64,
+        rows: u64,
+        first_ts: i64,
+        last_ts: i64,
+        data: &[u8],
+    ) -> u64 {
+        self.w
+            .commit_bare(&[Op::Segment(crate::archive::v6::ops::SegmentOp {
+                source_id,
+                stream_id,
+                seq,
+                rows,
+                first_ts,
+                last_ts,
+                dropped_leading: 0,
+                data: data.to_vec(),
+                index: None,
+            })])
+    }
+
     /// Commit a `RetireRows` of a stream through `through_ts`.
     pub fn retire_rows(&mut self, source_id: u32, stream_id: u32, through_ts: i64) -> u64 {
         self.w.commit(&[Op::RetireRows {

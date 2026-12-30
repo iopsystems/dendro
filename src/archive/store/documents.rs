@@ -369,117 +369,120 @@ impl Transaction<'_> {
     /// match it. See [`copy_documents_into`](crate::rewrite::copy_documents_into).
     #[cfg_attr(not(feature = "write"), allow(dead_code))]
     pub(crate) fn copy_documents_from(&self, src: &Archive) -> Result<CopiedDocuments> {
-        src.read_snapshot(|src| {
-            let revs: Vec<Rev> = src.with(|c| c.documents.clone())?;
-            let mut report = CopiedDocuments::default();
-            // Revisions at this index and above are ones this copy wrote.
-            let first_new = self.staged().documents.len();
-            // Per document this copy inserted into: the newest revision
-            // before the first insert (uuid, and whether it is a deletion),
-            // and the uuid of the last revision inserted.
-            let mut touched: BTreeMap<DocKey, Touched> = BTreeMap::new();
-            for (i, rev) in revs.iter().enumerate() {
-                let content = match &rev.content {
-                    None => None,
-                    Some((schema, _)) => {
-                        let body = src
-                            .fetch(|c| {
-                                c.documents
-                                    .get(i)
-                                    .and_then(|d| d.content.as_ref().map(|x| x.1))
-                            })?
-                            .ok_or_else(|| Error::Evicted {
-                                what: src.what.clone(),
-                            })?;
-                        Some((schema.clone(), body))
-                    }
-                };
-                let held = self
-                    .staged()
-                    .documents
-                    .iter()
-                    .find(|d| d.uuid == rev.uuid)
-                    .map(|d| {
-                        (
-                            d.kind.clone(),
-                            d.name.clone(),
-                            d.content.as_ref().map(|c| c.0.clone()),
-                        )
-                    });
-                if let Some((kind, name, schema)) = held {
-                    let same = kind == rev.kind
-                        && name == rev.name
-                        && schema.as_ref() == content.as_ref().map(|c| &c.0)
-                        && self.held_body(&rev.uuid)?.as_ref() == content.as_ref().map(|c| &c.1);
-                    if !same {
-                        return Err(Error::Message(format!(
-                            "document revision {} ({}/{}) is in both archives with different \
+        self.atomic(|| {
+            src.read_snapshot(|src| {
+                let revs: Vec<Rev> = src.with(|c| c.documents.clone())?;
+                let mut report = CopiedDocuments::default();
+                // Revisions at this index and above are ones this copy wrote.
+                let first_new = self.staged().documents.len();
+                // Per document this copy inserted into: the newest revision
+                // before the first insert (uuid, and whether it is a deletion),
+                // and the uuid of the last revision inserted.
+                let mut touched: BTreeMap<DocKey, Touched> = BTreeMap::new();
+                for (i, rev) in revs.iter().enumerate() {
+                    let content = match &rev.content {
+                        None => None,
+                        Some((schema, _)) => {
+                            let body = src
+                                .fetch(|c| {
+                                    c.documents
+                                        .get(i)
+                                        .and_then(|d| d.content.as_ref().map(|x| x.1))
+                                })?
+                                .ok_or_else(|| Error::Evicted {
+                                    what: src.what.clone(),
+                                })?;
+                            Some((schema.clone(), body))
+                        }
+                    };
+                    let held = self
+                        .staged()
+                        .documents
+                        .iter()
+                        .find(|d| d.uuid == rev.uuid)
+                        .map(|d| {
+                            (
+                                d.kind.clone(),
+                                d.name.clone(),
+                                d.content.as_ref().map(|c| c.0.clone()),
+                            )
+                        });
+                    if let Some((kind, name, schema)) = held {
+                        let same = kind == rev.kind
+                            && name == rev.name
+                            && schema.as_ref() == content.as_ref().map(|c| &c.0)
+                            && self.held_body(&rev.uuid)?.as_ref()
+                                == content.as_ref().map(|c| &c.1);
+                        if !same {
+                            return Err(Error::Message(format!(
+                                "document revision {} ({}/{}) is in both archives with different \
                              contents; a revision never changes, so one of the two files is \
                              wrong, and the copy cannot tell which",
-                            rev.uuid, rev.kind, rev.name
-                        )));
+                                rev.uuid, rev.kind, rev.name
+                            )));
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                // A pointer this archive cannot resolve (the source's
-                // catalog holds every revision a revision supersedes, but a
-                // file this crate did not write may not) is carried as
-                // superseding nothing rather than failing the copy.
-                let supersedes = rev.supersedes.clone().filter(|u| {
-                    let known = self.staged().documents.iter().any(|d| &d.uuid == u);
-                    if !known {
-                        tracing::warn!(
+                    // A pointer this archive cannot resolve (the source's
+                    // catalog holds every revision a revision supersedes, but a
+                    // file this crate did not write may not) is carried as
+                    // superseding nothing rather than failing the copy.
+                    let supersedes = rev.supersedes.clone().filter(|u| {
+                        let known = self.staged().documents.iter().any(|d| &d.uuid == u);
+                        if !known {
+                            tracing::warn!(
                             "document {}/{}: revision {} supersedes {u}, which neither archive \
                              holds; copied as superseding nothing",
                             rev.kind,
                             rev.name,
                             rev.uuid
                         );
-                    }
-                    known
-                });
-                let key = (rev.kind.clone(), rev.name.clone());
-                // The newest revision before this copy touched the document,
-                // captured once: later inserts of this copy must not become
-                // the baseline.
-                let before = match touched.remove(&key) {
-                    Some((before, _)) => before,
-                    None => newest(&self.staged(), &rev.kind, &rev.name)
-                        .map(|(_, d)| (d.uuid.clone(), d.content.is_none())),
-                };
-                self.push(Op::PutDocument(PutDocument {
-                    uuid: rev.uuid.clone(),
-                    kind: rev.kind.clone(),
-                    name: rev.name.clone(),
-                    content,
-                    created_wall_ns: rev.created_wall_ns,
-                    supersedes,
-                }))?;
-                touched.insert(key, (before, rev.uuid.clone()));
-                report.inserted += 1;
-            }
-            let staged = self.staged();
-            for ((kind, name), (before, last)) in touched {
-                if let Some((before_uuid, before_deleted)) = before {
-                    let (reaches, shares) = ancestry(&staged, &last, &before_uuid, first_new);
-                    // A deletion with nothing in common with the incoming
-                    // chain was a document that no longer existed; anything
-                    // else the new revision does not supersede was displaced.
-                    if !reaches && (!before_deleted || shares) {
-                        let current = newest(&staged, &kind, &name)
-                            .map(|(_, d)| d.uuid.clone())
-                            .unwrap_or_default();
-                        report.forked.push(Fork {
-                            kind: kind.clone(),
-                            name: name.clone(),
-                            displaced: before_uuid,
-                            current,
-                        });
-                    }
+                        }
+                        known
+                    });
+                    let key = (rev.kind.clone(), rev.name.clone());
+                    // The newest revision before this copy touched the document,
+                    // captured once: later inserts of this copy must not become
+                    // the baseline.
+                    let before = match touched.remove(&key) {
+                        Some((before, _)) => before,
+                        None => newest(&self.staged(), &rev.kind, &rev.name)
+                            .map(|(_, d)| (d.uuid.clone(), d.content.is_none())),
+                    };
+                    self.push(Op::PutDocument(PutDocument {
+                        uuid: rev.uuid.clone(),
+                        kind: rev.kind.clone(),
+                        name: rev.name.clone(),
+                        content,
+                        created_wall_ns: rev.created_wall_ns,
+                        supersedes,
+                    }))?;
+                    touched.insert(key, (before, rev.uuid.clone()));
+                    report.inserted += 1;
                 }
-                report.current.push((kind, name));
-            }
-            Ok(report)
+                let staged = self.staged();
+                for ((kind, name), (before, last)) in touched {
+                    if let Some((before_uuid, before_deleted)) = before {
+                        let (reaches, shares) = ancestry(&staged, &last, &before_uuid, first_new);
+                        // A deletion with nothing in common with the incoming
+                        // chain was a document that no longer existed; anything
+                        // else the new revision does not supersede was displaced.
+                        if !reaches && (!before_deleted || shares) {
+                            let current = newest(&staged, &kind, &name)
+                                .map(|(_, d)| d.uuid.clone())
+                                .unwrap_or_default();
+                            report.forked.push(Fork {
+                                kind: kind.clone(),
+                                name: name.clone(),
+                                displaced: before_uuid,
+                                current,
+                            });
+                        }
+                    }
+                    report.current.push((kind, name));
+                }
+                Ok(report)
+            })
         })
     }
 }
