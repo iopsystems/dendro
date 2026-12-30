@@ -504,7 +504,7 @@ Init ==
             num |-> 1, gnum |-> 1, ab |-> FALSE, cat |-> {}, use |-> {0}, n |-> -1, nh |-> 0,
             c |-> -1, ch |-> 0, ck |-> 0, copy |-> {}, high |-> 1, mark |-> FALSE, held |-> {},
             hhs |-> 1, tp |-> -1, hok |-> FALSE, hp |-> {}, fl |-> 0,
-            pt |-> {}, pq |-> 0, rq |-> 0, lp |-> {}]
+            pt |-> {}, pq |-> 0, rq |-> 0, lp |-> {}, li |-> {}]
     /\ g = [expect |-> {}, unsure |-> {}, refused |-> FALSE, durBad |-> FALSE,
             punchBad |-> FALSE, crashes |-> 0, opens |-> 0, capped |-> FALSE,
             fidx |-> {}, adopted |-> FALSE, okp |-> FALSE]
@@ -570,7 +570,11 @@ NewRec(h, p, k, num, kind, x, to, cat, high) ==
 (* one), in the open cold region; w.rq: the part it replaces (§R7.4 step  *)
 (* 5), or 0; w.lp: the parts an Index in the base's log names, whose sync *)
 (* returned (live, §R7.1).  w.pt less w.pq is a subset of w.lp, so Free   *)
-(* keeps the regions of w.lp, and the open cold region holds w.pq.        *)
+(* keeps the regions of w.lp, and the open cold region holds w.pq.  w.li: *)
+(* after a writer open, the regions an Index in the base's log names an   *)
+(* entry in (inline or through a part), kept until a region change        *)
+(* completes: the writer open's keep set as today's writer has it (§R6.4, *)
+(* for inline items too); the live writer frees by the catalog (§R7.1).   *)
 PartRegs(P) == {rec[pid].p : pid \in P}
 InPart == UNION {rec[pid].cat : pid \in w.pt}
 (* An Index's record: the parts with a live entry, each entry of theirs    *)
@@ -785,7 +789,8 @@ Switch ==
     /\ LET nm == IF cells[w.n][1] = 0 THEN {} ELSE rec[cells[w.n][1]].pt IN
        w' = [w EXCEPT !.pc = "idle", !.p = w.n, !.h = w.nh, !.k = 2, !.good = 2,
                       !.num = hi[w.nh].fn, !.gnum = hi[w.nh].fn, !.ab = FALSE, !.n = -1, !.nh = 0, !.mark = FALSE,
-                      !.held = {}, !.hok = FALSE, !.hp = {}, !.pt = nm, !.pq = 0, !.rq = 0, !.lp = nm]
+                      !.held = {}, !.hok = FALSE, !.hp = {}, !.pt = nm, !.pq = 0, !.rq = 0, !.lp = nm,
+                      !.li = {}]
 
 HSyncOK ==
     /\ w.pc = "hsync"
@@ -909,7 +914,7 @@ Free(p) ==
     /\ w.pc \in (IF Tomb THEN {"idle"} ELSE {"idle", "sync"})
     /\ p \in w.use /\ p \notin {w.p, w.n, w.c}
     /\ ~\E e \in FreeCat : e[3] = p
-    /\ p \notin PartRegs(w.lp)
+    /\ p \notin PartRegs(w.lp) \cup w.li
     /\ FixFailedHold => p \notin (IF MutFreeHeld THEN w.held \ w.hp ELSE w.held)
     /\ g' = [g EXCEPT !.punchBad = g.punchBad \/ NamedDurably(p)]
     /\ IF ~Tomb
@@ -1149,8 +1154,13 @@ Reopen ==
                 \* (§R6.4, §R7.1); MutOpenKeepNoParts leaves them out.
                 lpo == IF MutOpenKeepNoParts THEN {} ELSE PartsOf(s.ids)
                 lastI == s.ids[MaxOf({i \in 1..Len(s.ids) : rec[s.ids[i]].kind = "I"})]
+                \* With Parts, today's writer open keeps every region an Index in the
+                \* base's log names an entry in, inline items too (§R6.4).
+                li == IF ~Parts THEN {}
+                      ELSE {e[3] : e \in UNION {IF rec[s.ids[i]].kind = "I" THEN TIdxCat(Tb, rec[s.ids[i]])
+                                                ELSE {} : i \in 1..Len(s.ids)}}
                 keep == {e[3] : e \in s.cat} \cup {b} \cup (IF s.ip # -1 THEN {s.ip} ELSE {})
-                        \cup PartRegs(lpo)
+                        \cup PartRegs(lpo) \cup li
                 punch == {p \in 0..(nreg - 1) : p \notin keep /\ cells[p][0] # 0
                                                 /\ HRole(cells[p][0]) # "T"}
                 \* With a change in progress, the punches wait until it completes
@@ -1186,7 +1196,7 @@ Reopen ==
                               \cup (IF mv THEN {s.ip} ELSE {}),
                      hhs |-> IF Tomb THEN HighHead(cells, nreg) ELSE 1, tp |-> -1,
                      hok |-> FALSE, hp |-> IF mv THEN {s.ip} ELSE {}, fl |-> 0,
-                     pt |-> rec[lastI].pt, pq |-> 0, rq |-> 0, lp |-> lpo]
+                     pt |-> rec[lastI].pt, pq |-> 0, rq |-> 0, lp |-> lpo, li |-> li]
             /\ g' = [g EXCEPT !.durBad = g.durBad \/ ~DurOK(s.cat), !.expect = s.cat,
                               !.unsure = Pending(s), !.opens = g.opens + 1,
                               !.adopted = g.adopted \/ \E i \in 1..Len(s.ids) : s.ids[i] \in g.fidx,

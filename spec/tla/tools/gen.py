@@ -674,8 +674,9 @@ P7 = {
     # A close whose Index names parts, a writer open after it, Index records
     # in the log.
     "reg_p_close": m(PB, Readers="{}", K=3, MaxRec=8, MaxHdr=6, Closes=T, MaxOpens=1),
-    # Cleaning: moved and carried items of a part, a part rewritten.
-    "reg_p_clean": m(PB, Readers="{}", MaxRec=7, MaxHdr=7, Clean=T),
+    # Cleaning: moved and carried items of a part, a part rewritten (three
+    # slots a region, so a part holds two entries and can be partly dead).
+    "reg_p_clean": m(PB, Readers="{}", K=3, MaxRec=8, MaxHdr=5, Clean=T),
 }
 # A witness for each: the state the config is for is reached (each is
 # expected to fail).

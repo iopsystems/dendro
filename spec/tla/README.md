@@ -431,6 +431,7 @@ synced view, a prefix of one whose commits were all synced).
 | `BlobSound` | a blob read returns the item's bytes or `Evicted`, across region reuse |
 | `BlobQuiet` | a blob read of a non-synced view returns `Evicted` only when the item's region header changed since the view's header vector was read |
 | `NoHidden` | when a refresh presents after dropping markers past a later head's `prev_end`, the view holds no commit with operations at or past that `prev_end`: the refresh's check of only the view's last record and what its forward read found misses none (`FEval`'s comment gives the argument) |
+| `NoRevived` | with `Parts` (round 7): no open or refresh presents an item that was dropped, or an old location of one that was moved, because a part still holds it: the catalog a view presents is the one the writer meant each `Index` in its log to state (the ghost `full`), with the log applied |
 | `OpsEnd` | under `FairSpec` (`reg_live`): every reader operation ends |
 
 ### Fixes and mutations
@@ -618,6 +619,101 @@ Witnesses, each expected to fail:
 - `ReissueThirdWitness` and `ReissueThirdWitnessF` (`NoReissueThird`):
   a `seq` was issued again, after the view's headers, at neither the
   view's base nor its in-progress position.
+
+### Round 7: `Index` parts
+
+`Parts` (off in every config but `reg_p_*`) lets an `Index` name parts
+(§R3.1). A part is a record of kind `P` in a cold region; its `cat`
+holds catalog entries and never changes. An `Index` record's `cat` is
+then its inline entries, `pt` the parts it names, and `dead` its dead
+marks, each a pair of a part and one of its entries; the catalog it
+states is its inline entries and each part's entries whose mark is clear
+(`TIdxCat`). Its ghost field `full` is the catalog the writer meant it to
+state, the writer's catalog when it wrote the `Index`.
+
+The writer:
+
+- `PartWrite(0)` writes a part holding every entry no part holds
+  (§R3.1, "Moving entries"); `PartWrite(q)` writes a part holding the
+  live entries of part `q`, which it replaces in the next `Index` (§R7.4
+  step 5's rewrite; §R3.1's rule, whose live entries return inline and
+  move to a new part in the same `Index`, has the same effect). Either
+  goes into the open cold region and is synced (`PartSync`) before any
+  `Index` names it; at a region change, before the new header. A failed
+  part sync closes the cold region, and the part is never named. At most
+  one part is pending (written, synced, named by no `Index` whose sync
+  returned).
+- Every `Index` (a region change's, a close's, and `LogIndex`, an `Index`
+  in the log standing for a cleaning's, §R7.4 step 1) names the parts in
+  `w.pt` that hold a live entry, marks dead each of their entries the
+  catalog no longer holds, and states inline what no part holds
+  (`IdxRec`). So an item dropped or moved after a part was written is
+  dead in the next `Index`, and a moved item's new location is inline.
+- `CloseCold`: the writer may close its open cold region (it is full, in
+  a file). A pending part in a cold region that closes is not named, and
+  the part it replaced is named again.
+- `w.lp` holds the parts an `Index` in the base's log names whose sync
+  returned (§R7.1). `Free` keeps their regions. A completed region
+  change sets it to the parts the new `Index` names; a close's or a log
+  `Index` adds to it.
+- A failed `Index` sync (a change's, a close's, a log `Index`) adds the
+  regions of its parts to `w.held` (§R7.2), released when a region change
+  completes.
+- The writer open keeps the regions of the parts every `Index` in the
+  base's log names (§R6.4), and starts `w.lp` from them.
+
+The readers: an open reads the parts of every `Index` in the log, a part
+a step (`OMeta`), with §R5's header check (its region's header in the
+vector must hold its `seq` as a cold region, else a mismatch) and
+restart (a part whose slot does not hold it has its region's header read
+again: changed, restart; unchanged, the attempt fails at step 4). The
+model reads them after the log rather than as it reaches each `Index`: a
+part never changes, so when it is read decides only whether it is still
+there, and steps 5 and 6 check the vector after both. A refresh reads the
+parts that the `Index` records its forward read found name and that its
+view has not read, in `FPres`'s step with the other header reads, and
+opens again if one is not there (§R8.2 step 2); their regions go into
+the view's vector as §R8.3 says.
+
+Mutations, each on a passing config's bounds:
+
+- `MutPartNewest`: a part is live only while the newest `Index` in the
+  base's log names it.
+- `MutPartNoSync`: a part is not synced before its `Index`, whose own
+  sync is the first to cover it. At a region change the part is written
+  after the header's sync, before the `Index`. A part written after its
+  `Index` is not synced before it either, so this stands for both.
+- `MutNoPartHold`: a failed `Index` does not hold its parts' regions.
+- `MutNoDead`: an `Index` leaves out its dead marks.
+- `MutOpenKeepNoParts`: the writer open's keep set leaves out parts.
+
+Witnesses, each expected to fail:
+
+- `NoPartFreed`: a part a synced `Index` named is gone from its slot with
+  no writer open, so the live writer freed it after a region change.
+- `NoAdopt`: a writer open's base log holds an `Index` naming parts whose
+  sync failed.
+- `NoHoldBinds`: a part a failed `Index` named lies in a held region that
+  no other rule keeps.
+- `NoDeadDrop` and `NoDeadMove`: an `Index` marks dead the entry of an
+  item it no longer holds (dropped), or holds at another location
+  (moved).
+- `NoRewrite`: a synced `Index` names a part that replaced another.
+- `NoRefreshPart`: a refresh is about to present, having read a part its
+  view had not.
+- `NoOpenKeepsPart`: a writer open kept a region for a part.
+
+**Inline items and §R6.4 (an open owner question).** §R6.4 keeps any
+region an `Index` in the base's log names, for inline items too; §R7.1
+and §R7.2 state that only for parts. The model does not decide between
+them. It follows today's writer (`index_seqs` in
+`src/archive/v6/writer/regions.rs`): a writer open keeps every region an
+`Index` in the base's log names an entry in, inline or through a part,
+and every region a part it names lies in; it frees none of them until a
+region change completes (`w.li`, cleared by `Switch`). The live writer
+frees by the catalog and keeps the regions of the parts in `w.lp`
+(§R7.1's rule). So for inline items the model has §R6.4's rule at a
+writer open and §R7.1's in the live writer.
 
 ### Region configs
 
