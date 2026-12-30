@@ -1579,10 +1579,16 @@ writes parts yet. The plan's step 2 asked the model to take them before
 the writer does, along round 2's sketch ("Index parts", above). This
 round models them behind an option, `Parts`, off in every earlier
 config. With `Parts` off, `gen.py` adds the new constants to every
-earlier config as `FALSE` and changes nothing else in them, and
-`reg_base`, `reg_clean`, `reg_crash` and `reg_r6_hold_open` re-run to
-the counts `expected.txt` gives («RERUNS»). `spec/tla/README.md`, "`Index` parts
-(the journal entry's round 7)", describes the model; in short:
+earlier config as `FALSE` and changes nothing else in them.
+`reg_base` (1,126,446 distinct states, depth 104), `reg_clean`
+(13,871,059, 110) and `reg_crash` (2,995,473, 113) re-run on this model
+to the counts `expected.txt` gives. `reg_r6_hold_open` did not finish:
+it ran twice on a machine shared with other jobs' builds, and was
+stopped at 6,352,835 distinct states after 18 minutes and at 28,946,440
+(level 25, 3,595,365 states on the queue, no violation) at the
+90-minute cap, against 34,122,035 and depth 33 in `expected.txt`.
+`spec/tla/README.md`, "`Index` parts (the journal entry's round 7)",
+describes the model; in short:
 
 - A part is a record of kind `P` in a cold region; an `Index` record's
   `cat` is its inline entries, `pt` its parts, and `dead` its dead marks;
