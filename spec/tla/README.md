@@ -431,6 +431,7 @@ synced view, a prefix of one whose commits were all synced).
 | `BlobSound` | a blob read returns the item's bytes or `Evicted`, across region reuse |
 | `BlobQuiet` | a blob read of a non-synced view returns `Evicted` only when the item's region header changed since the view's header vector was read |
 | `NoHidden` | when a refresh presents after dropping markers past a later head's `prev_end`, the view holds no commit with operations at or past that `prev_end`: the refresh's check of only the view's last record and what its forward read found misses none (`FEval`'s comment gives the argument) |
+| `NoRevived` | with `Parts` (the journal entry's round 7): no open or refresh presents an item that was dropped, or an old location of one that was moved, because a part still holds it: the catalog a view presents is the one the writer meant each `Index` in its log to state (the ghost `full`), with the log applied |
 | `OpsEnd` | under `FairSpec` (`reg_live`): every reader operation ends |
 
 ### Fixes and mutations
@@ -619,6 +620,130 @@ Witnesses, each expected to fail:
   a `seq` was issued again, after the view's headers, at neither the
   view's base nor its in-progress position.
 
+### `Index` parts (the journal entry's round 7)
+
+`Parts` (off in every config but `reg_p_*`) lets an `Index` name parts
+(§R3.1). A part is a record of kind `P` in a cold region; its `cat`
+holds catalog entries and never changes. An `Index` record's `cat` is
+then its inline entries, `pt` the parts it names, and `dead` its dead
+marks, each a pair of a part and one of its entries; the catalog it
+states is its inline entries and each part's entries whose mark is clear
+(`TIdxCat`). Its ghost field `full` is the catalog the writer meant it to
+state, the writer's catalog when it wrote the `Index`.
+
+The writer:
+
+- `PartWrite(0)` writes a part holding every entry no part holds
+  (§R3.1, "Moving entries"); `PartWrite(q)` writes a part holding the
+  live entries of part `q`, which it replaces in the next `Index` (§R7.4
+  step 5's rewrite; §R3.1's rule, whose live entries return inline and
+  move to a new part in the same `Index`, has the same effect). Either
+  goes into the open cold region and is synced (`PartSync`) before any
+  `Index` names it; at a region change, before the new header. A failed
+  part sync closes the cold region, and the part is never named. At most
+  one part is pending (written, synced, named by no `Index` whose sync
+  returned).
+- Every `Index` (a region change's, a close's, and `LogIndex`, an `Index`
+  in the log standing for a cleaning's, §R7.4 step 1) names the parts in
+  `w.pt` that hold a live entry, marks dead each of their entries the
+  catalog no longer holds, and states inline what no part holds
+  (`IdxRec`). So an item dropped or moved after a part was written is
+  dead in the next `Index`, and a moved item's new location is inline.
+- `CloseCold`: the writer may close its open cold region (it is full, in
+  a file). A pending part in a cold region that closes is not named, and
+  the part it replaced is named again.
+- `w.lp` holds the parts an `Index` in the base's log names whose sync
+  returned (§R7.1). `Free` keeps their regions. A completed region
+  change sets it to the parts the new `Index` names; a close's or a log
+  `Index` adds to it.
+- A failed `Index` sync (a change's, a close's, a log `Index`) adds the
+  regions of its parts to `w.held` (§R7.2), released when a region change
+  completes.
+- The writer open keeps the regions of the parts every `Index` in the
+  base's log names (§R6.4), and starts `w.lp` from them.
+
+The readers: an open reads the parts of every `Index` in the log, a part
+a step (`OMeta`), with §R5's header check (its region's header in the
+vector must hold its `seq` as a cold region, else a mismatch) and
+restart (a part whose slot does not hold it has its region's header read
+again: changed, restart; unchanged, the attempt fails at step 4). The
+model reads them after the log rather than as it reaches each `Index`: a
+part never changes, so when it is read decides only whether it is still
+there, and steps 5 and 6 check the vector after both. A refresh reads the
+parts that the `Index` records its forward read found name and that its
+view has not read, in `FPres`'s step with the other header reads, and
+opens again if one is not there (§R8.2 step 2); their regions go into
+the view's vector as §R8.3 says.
+
+Mutations, each on a passing config's bounds:
+
+- `MutPartNewest`: a part is live only while the newest `Index` in the
+  base's log names it.
+- `MutPartNoSync`: a part is not synced before its `Index`, whose own
+  sync is the first to cover it. At a region change the part is written
+  after the header's sync, before the `Index`. A part written after its
+  `Index` is not synced before it either, so this stands for both.
+- `MutNoPartHold`: a failed `Index` does not hold its parts' regions.
+- `MutNoCloseHold`: the same for a close's `Index` only.
+- `MutNoDead`: an `Index` leaves out its dead marks.
+- `MutOpenKeepNoParts`: the writer open's keep set leaves out parts.
+
+Witnesses, each expected to fail:
+
+- `NoPartFreed`: a part a synced `Index` named is gone from its slot with
+  no writer open, so the live writer freed it after a region change.
+- `NoAdopt`: a writer open's base log holds an `Index` naming parts whose
+  sync failed.
+- `NoHoldBinds`: a part a failed `Index` named lies in a held region that
+  no other rule keeps.
+- `NoDeadDrop` and `NoDeadMove`: an `Index` marks dead the entry of an
+  item it no longer holds (dropped), or holds at another location
+  (moved).
+- `NoRewrite`: a synced `Index` names a part that replaced another.
+- `NoRefreshPart`: a refresh is about to present, having read a part its
+  view had not.
+- `NoOpenKeepsPart`: a writer open kept a region for a part.
+- `NoCloseParts`: a close's `Index` naming parts is written while the
+  crash and the writer open are both still to come.
+- `NoOpenPartGone`: an open's next part read finds the part's region
+  header as its vector says, and the part gone from its slot.
+- `NoSameRetry`: a change's retry syncs again the very `Index` record
+  that named parts and failed its sync (`IdxSame`).
+
+**Inline items.** §R7.2's `Index` hold keeps every region an `Index` in
+the base's log names, inline or through a part, the live writer
+included, until a region change whose new `Index` no longer names it,
+because the reader resolves every reference of every `Index` in the log
+(§R5 step 4; `decode_index_in` in `src/archive/v6/index.rs`, and the
+comment on `index_seqs` in `src/archive/v6/writer/regions.rs`). The
+model does not have that hold for inline references in the live writer:
+
+- The writer open keeps every region an `Index` in the base's log names
+  an entry in, inline or through a part (`w.li`), and every region a
+  part it names lies in (`w.lp`). `Switch` clears `w.li` and sets `w.lp`
+  to the parts the new `Index` names. For inline references this is
+  what `index_seqs` does. `index_seqs` does not read parts: the
+  production writer refuses a file whose `Index` names any.
+- The live writer frees by the catalog and keeps the regions of the
+  parts in `w.lp` (§R7.1's rule). That frees a region that only a
+  superseded `Index` in the base's log names inline, which the rule above
+  does not allow.
+- The readers and the writer open resolve only the references of the
+  final catalog (`TStaticOpen`, `OLog`, `OMeta` and `NamedDurably` apply
+  the item check to the catalog after the log is applied) and every part
+  of every `Index` in the log. So an open that meets a freed inline
+  reference of a superseded `Index` succeeds in the model, and no pass
+  here is evidence about freeing a region that a superseded `Index`
+  names inline. (With every `Index`'s references resolved in
+  `TStaticOpen`, `reg_p_crash` fails `WriterReopens` in 13 states.)
+
+**What `NoRevived` tests.** A view's catalog is computed from the `rec`
+table: each `Index` record's inline entries, parts and dead marks
+(`IdxRec`, read back through `TIdxCat`) against the catalog the writer
+meant it to state (`full`). So `NoRevived` tests the formula of the dead
+marks and inline entries (`IdxRec` against `TIdxCat`); it does not test
+interleavings of the writer and the reads.
+
 ### Region configs
 
 `expected.txt` marks with `stopped` the configs no run has finished;
@@ -653,12 +778,41 @@ and `reg_r6_hold_open_r8` are `reg_tomb_hold_open`'s bounds with
 invariants hold trivially there: they check the writer's side
 (`WriterReopens`, `Durable`, `PunchSafe`) only.
 
-Round 6's configs are at the end of `gen.py`. `reg_r6_move2` (item 18)
-and `reg_r6_reissue3` (item 20) check the draft's claims, not
-`ViewsSound`. With the moved retry and dropped pages, two failed header
-attempts at two positions can both fall inside an open, and each can be
-read when it is not there (`reg_r6_move2_sound`, `reg_r6_reissue3_sound`);
-the draft does not claim `ViewsSound` with dropped header pages.
+The `Index` parts configs (`reg_p_*`, `Parts` on, with `TB6`) are at the
+end of `gen.py`. They check `NoRevived` as well as round 6's invariants.
+`reg_p_base`, `reg_p_drop` and `reg_p_clean_open` have a reader that
+opens only; `reg_p_refresh` a reader that opens and then refreshes or
+reads once. `reg_p_faults`, `reg_p_crash`, `reg_p_faults_crash`,
+`reg_p_crash_idxsame`, `reg_p_close`, `reg_p_close_crash` and
+`reg_p_clean` have no readers, so they check the writer's side only.
+`reg_p_faults` and `reg_p_clean` have no writer open either
+(`MaxOpens = 0`, `MaxCrash = 0`), so only `PunchSafe` sees their parts.
+`reg_p_faults` reaches the hold of a failed `Index`
+(`reg_p_faults_reach`) but does not check it, and `MutNoPartHold`
+passes there.
+`reg_p_crash` and `reg_p_faults_crash` (the same with dropped pages)
+check it. `reg_p_crash_idxsame` is `reg_p_crash` with `IdxSame`: a
+change's retry syncs the same `Index` record again, naming the same
+parts, as §R6.3 says; with `IdxSame` off it writes a new `Index`, which
+names no part written after the failure (`PartWrite` needs `w.n = -1`)
+and can name fewer than the failed one (its cold region closed after
+the failure, `Unpend` drops a pending part, and the retry states its
+items inline). No config covers a retry that names a part written after
+its change's failure; §R6.3 does not allow one. (After a failed header
+the model's writer can write a part. With three positions the retry has
+a position to take only once the part's cold region is closed and
+freed, and it then does not name the part.) Each passing config has a
+witness (`_reach`, `reg_p_clean_rewrite`, `reg_p_close_crash_parts`,
+`reg_p_base_gone`), and each mutation (`reg_p_mut_*`) runs on a passing
+config's bounds.
+
+Round 6's configs are at the end of `gen.py`, before the parts configs.
+`reg_r6_move2` (item 18) and `reg_r6_reissue3` (item 20) check the
+draft's claims, not `ViewsSound`. With the moved retry and dropped
+pages, two failed header attempts at two positions can both fall inside
+an open, and each can be read when it is not there
+(`reg_r6_move2_sound`, `reg_r6_reissue3_sound`); the draft does not
+claim `ViewsSound` with dropped header pages.
 `reg_r6_reissue3f` and `reg_r6_reissue3f_nogoneb` check `ViewsSound` for
 gone check (b) with the writer frozen during the open. The
 `_freeheld` configs and `reg_r6_move2_back` check the draft's claims, so
@@ -669,9 +823,10 @@ TLC names the claim they break, `ViewsNoExcluded`.
 - Bytes, CRCs, offsets and alignment: a record is one slot and a CRC is
   the record's id; a region holds `K` records. Only headers tear; a record
   slot after a power loss holds the whole record or what was there before.
-- One stream of items; no segments, sources or documents. An `Index` or
-  commit carries its catalog whole (`cat`); the `Regions` section is not
-  modelled apart from `high_seq`.
+- One stream of items; no segments, sources or documents. An `Index`
+  carries its catalog whole (`cat`), or with `Parts` its inline entries
+  and the parts it names; the `Regions` section is not modelled apart
+  from `high_seq`.
 - The open's search for a head's `Index` reads in one step; forward reads
   take one record a step.
 - A punch frees the whole region or (with `PunchFail`) nothing. It is
@@ -680,7 +835,21 @@ TLC names the claim they break, `ViewsNoExcluded`.
 - `ENOSPC` is not modelled (§R7.6), nor the size and cleaning policy
   (§R7.4: F, victim choice, when to change region): the writer may change
   region or clean whenever it is idle.
-- `Index` parts (§R3.1, round 4): an `Index` carries its catalog whole.
+- `Index` parts (§R3.1), with `Parts`: a part holds catalog entries of
+  the one stream, never sources' metadata (`what` 0, `removed`); parts
+  have no size, so the 1 MiB limit, the threshold T and the rewrite rule's
+  "half or more dead" are not modelled: the writer may move every entry
+  no part holds into a new part before any `Index`, and may rewrite any
+  named part outside the open cold region, at any time. At most one part
+  is pending at a time, and each `Index` names the parts it names
+  through `w.pt`. A part's CRC is its record id, and a part is checked
+  whole. Damage to a part (a count mismatch, a segment stated twice) is
+  not modelled. An open reads the parts after the log, not as it reaches
+  each `Index`, and a refresh reads them in its presenting step. An open
+  or a refresh that skipped the part reads would not be caught: the
+  catalog it presents comes from `rec` whether it read the parts or not,
+  and step 6 catches any header change, the tombstone that frees a
+  part's region included.
 - Torn writes inside a record, and record-shaped bytes inside a blob.
 - Crash-table rows (§R12) covered: a commit's write or sync in progress
   (`reg_crash`, `reg_crash_faults`); a lost marker (`Markers` in
@@ -701,5 +870,35 @@ TLC names the claim they break, `ViewsNoExcluded`.
   before it leaves the region (`reg_clean_crash`); a failed sync, then a power
   loss (`reg_crash_faults`); a failed sync, then a region change
   (`reg_faults`); killed after a failed sync with dropped pages
-  (`reg_crash_faults`). Not covered: `ENOSPC`, and the rows about `Index`
-  parts.
+  (`reg_crash_faults`). Not covered: `ENOSPC`. The rows about `Index`
+  parts, with `Parts` (the journal entry's round 7): parts written and
+  synced, the `Index` not yet durable, at a region change or for an
+  `Index` in the log (`reg_p_crash`, `reg_p_faults_crash`), for a close's
+  (`reg_p_close_crash`; reached with the crash and the writer open still
+  to come: `reg_p_close_crash_parts`); a region change with parts and
+  header synced and the new `Index` not (`reg_p_crash`,
+  `reg_p_faults_crash` up to the writer open: with three positions it has
+  none left to complete the change at while the parts' cold region is in
+  place; the live retry is in
+  `reg_p_faults`'s space, which checks only `PunchSafe` for parts, and in
+  `reg_p_faults_crash`'s; the
+  retry as the same `Index` record, `reg_p_crash_idxsame`, reached:
+  `reg_p_crash_idxsame_reach`); the change's `Index` naming new parts
+  failing its sync, a kill before the retry, the `Index` adopted or not
+  (not adopted: up to the writer open, as for the row before)
+  (`reg_p_crash`, `reg_p_faults_crash`; adopted: `reg_p_crash_reach`);
+  an `Index` naming parts failing, its bytes persisting, a kill before
+  the writer leaves the region (`reg_p_crash`, `reg_p_faults_crash`,
+  `reg_p_close_crash`; reached with a log `Index`:
+  `reg_p_close_crash_reach`; with a close's `Index`, checked by
+  `reg_p_mut_noclosehold`); a part rewritten and the new `Index` durable,
+  the old part's region not yet freed (`reg_p_clean`; reached:
+  `reg_p_clean_rewrite`; `reg_p_clean` has no reader and no writer
+  open, and no header write left once the new `Index` is durable, so
+  in this state nothing opens the file and the old part's region is
+  not freed); an item of a part dropped or moved after the newest
+  `Index` (`reg_p_drop`, `reg_p_clean_open`, `reg_p_clean`;
+  reached: `reg_p_drop_reach`, `reg_p_clean_open_reach`,
+  `reg_p_clean_reach`). For a row with no witness named, the journal
+  entry's scratch runs show it reached, except as stated above. The
+  `ENOSPC` retry of the change-`Index` row is not covered.

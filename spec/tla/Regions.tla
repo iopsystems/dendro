@@ -161,9 +161,20 @@ CONSTANTS
                       \* exceed CapN
     MutFreeHeld,      \* mutation of item 19: a position held for a failed header attempt
                       \* may be freed (a tombstone) before the change completes
-    MutOpenUnnamed    \* item 17's third mutation: a writer open takes as free every
+    MutOpenUnnamed,   \* item 17's third mutation: a writer open takes as free every
                       \* region its catalog does not name, but the base and the
                       \* in-progress position, a held cold region included
+    Parts,            \* §R3.1: an Index may name parts, records in cold regions that
+                      \* hold some of its catalog's entries, with dead marks
+    MutPartNewest,    \* mutation: a part is live only while the newest Index in the
+                      \* base's log names it (§R7.1 says any Index in that log)
+    MutPartNoSync,    \* mutation: a part is not synced before the Index that names it
+                      \* (the Index's own sync is the first to cover it)
+    MutNoPartHold,    \* mutation: a failed Index does not hold its parts' regions (§R7.2)
+    MutNoCloseHold,   \* mutation: MutNoPartHold for a close's Index only
+    MutNoDead,        \* mutation: an Index leaves out the dead marks of its parts
+    MutOpenKeepNoParts \* mutation: the writer open's keep set leaves out the parts the
+                      \* Index records in the base's log name (§R6.4)
 
 ASSUME Pub \subseteq Readers
 ASSUME K >= 2 /\ NP >= 1
@@ -184,7 +195,7 @@ MaxOf(S) == CHOOSE x \in S : \A y \in S : y <= x
 
 NullHdr == [p |-> 0, seq |-> 0, role |-> "-", ps |-> 0, pe |-> 0, fn |-> 0, hs |-> 0]
 NullRec == [h |-> 0, seq |-> 0, p |-> 0, k |-> 0, num |-> 0, kind |-> "-", x |-> 0,
-            to |-> NoLoc, cat |-> {}, high |-> 0]
+            to |-> NoLoc, cat |-> {}, high |-> 0, pt |-> {}, dead |-> {}, full |-> {}]
 
 VARIABLES
     cells, dcells,    \* what a read sees now; what survives a power loss
@@ -258,9 +269,19 @@ Moved(cat, x, l) == IF Has(cat, x) THEN Without(cat, x) \cup {<<x, l[1], l[2], l
 Items(cat) == {e[1] : e \in cat}
 LocOf(cat, x) == CHOOSE e \in cat : e[1] = x
 
+(* Parts (§R3.1).  A part is a record of kind "P" in a cold region; its   *)
+(* cat holds catalog entries and never changes.  An Index record's cat is *)
+(* its inline entries, pt the parts it names and dead its dead marks,     *)
+(* <<part, entry>>; the catalog it states is its inline entries with each *)
+(* part's entries whose mark is clear.  full is a ghost: the catalog the   *)
+(* writer meant it to state (NoRevived).  Without Parts, pt, dead and full *)
+(* are empty and an Index states its cat.                                  *)
+TIdxCat(T, r) == r.cat \cup UNION {{e \in T.rec[pid].cat : <<pid, e>> \notin r.dead} : pid \in r.pt}
+TPartsOf(T, ids) == UNION {T.rec[ids[i]].pt : i \in 1..Len(ids)}
+
 TApply(T, cat, id) ==
     LET r == T.rec[id] IN
-    CASE r.kind = "I" -> r.cat
+    CASE r.kind = "I" -> TIdxCat(T, r)
       [] r.kind = "C" -> cat \cup {<<id, r.seq, r.p, r.k>>}
       [] r.kind = "K" -> Without(cat, r.x)
       [] r.kind = "R" -> Moved(cat, r.x, TLoc(T, id))
@@ -270,6 +291,11 @@ TApply(T, cat, id) ==
 RECURSIVE TFold(_, _, _, _)
 TFold(T, cat, ids, i) == IF i > Len(ids) THEN cat ELSE TFold(T, TApply(T, cat, ids[i]), ids, i + 1)
 TCatOf(T, ids) == TFold(T, {}, ids, 1)
+
+(* The catalog the writer meant: each Index states its full catalog. *)
+TGApply(T, cat, id) == IF T.rec[id].kind = "I" THEN T.rec[id].full ELSE TApply(T, cat, id)
+RECURSIVE TGFold(_, _, _, _)
+TGFold(T, cat, ids, i) == IF i > Len(ids) THEN cat ELSE TGFold(T, TGApply(T, cat, ids[i]), ids, i + 1)
 
 (* The items a commit touches, for the durability ghost. *)
 TTouch(T, id) == IF T.rec[id].kind = "C" THEN {id}
@@ -316,11 +342,20 @@ TItemOK(T, c, L, e) ==
     /\ p < L /\ c[p][0] # 0 /\ THS(T, c[p][0]) = e[2] /\ THRole(T, c[p][0]) # "T"
     /\ (THRole(T, c[p][0]) = "H" => TRecOK(T, c, p, e[4], c[p][0]))
 
+(* Steps 4 and 5 for a part: its region's header holds its seq, as a cold *)
+(* region, and its slot holds it (a part's CRC, like a blob's, is not      *)
+(* seeded: the bytes are the part's or not).                               *)
+TPartOK(T, c, L, pid) == LET q == T.rec[pid] IN
+                         /\ q.p < L /\ THS(T, c[q.p][0]) = q.seq /\ THRole(T, c[q.p][0]) = "C"
+                         /\ c[q.p][q.k] = pid
+
 TStaticOpen(T, c, L) ==
     LET s == TStaticCore(T, c, L) IN
     IF s.t # "log" THEN Bad
     ELSE LET cat == TCatOf(T, s.ids) IN
-         IF \A e \in cat : TItemOK(T, c, L, e) THEN [s EXCEPT !.t = "opened", !.cat = cat] ELSE Bad
+         IF /\ \A e \in cat : TItemOK(T, c, L, e)
+            /\ \A pid \in TPartsOf(T, s.ids) : TPartOK(T, c, L, pid)
+         THEN [s EXCEPT !.t = "opened", !.cat = cat] ELSE Bad
 
 (* The next seq (§R8.3): above every header and tombstone in the vector  *)
 (* and every Index's high_seq (MutSeqNoTomb: tombstones left out).        *)
@@ -364,6 +399,10 @@ Loc(id) == TLoc(Tb, id)
 Apply(cat, id) == TApply(Tb, cat, id)
 Fold(cat, ids, i) == TFold(Tb, cat, ids, i)
 CatOf(ids) == TCatOf(Tb, ids)
+GFold(cat, ids, i) == TGFold(Tb, cat, ids, i)
+GCatOf(ids) == TGFold(Tb, {}, ids, 1)
+PartsOf(ids) == TPartsOf(Tb, ids)
+PartOK(c, L, pid) == TPartOK(Tb, c, L, pid)
 Touch(id) == TTouch(Tb, id)
 BlobIs(c, p, k, x) == TBlobIs(Tb, c, p, k, x)
 Heads(c, L) == THeads(Tb, c, L)
@@ -402,8 +441,10 @@ Observe ==
 
 (* No region a durable catalog names, nor the durable log's base, is      *)
 (* punched or given a new header (PunchSafe).                              *)
+(* With Parts, a part an Index in the durable log names counts too.       *)
 NamedDurably(p) == LET d == DurOpen IN
-                   d.t = "opened" /\ (p = d.base \/ \E e \in d.cat : e[3] = p)
+                   d.t = "opened" /\ (p = d.base \/ \E e \in d.cat : e[3] = p
+                                     \/ \E pid \in PartsOf(d.ids) : rec[pid].p = p)
 
 -----------------------------------------------------------------------------
 (* Syncs. *)
@@ -440,10 +481,10 @@ NoA == [pc |-> "idle", op |-> "-", x |-> 0, L |-> 0, i |-> 0,
         n |-> 0, base |-> 0, bh |-> 0, lim |-> 0, k |-> 0, ids |-> <<>>, ip |-> -1,
         todo |-> {}, restarts |-> 0, pvec |-> <<0, [p \in Pos |-> 0]>>, perr |-> NoErr,
         err |-> NoErr, crc |-> FALSE, ex |-> {}, pass2 |-> FALSE, cut |-> 0,
-        after |-> FALSE, lk |-> 0, dh |-> {}, ipd |-> FALSE, rr |-> 0, ipok |-> FALSE]
+        after |-> FALSE, lk |-> 0, dh |-> {}, ipd |-> FALSE, rr |-> 0, ipok |-> FALSE, pts |-> {}]
 NoView == [ok |-> FALSE, base |-> 0, bh |-> 0, k |-> 0, lastId |-> 0,
            cat |-> {}, vec |-> [p \in Pos |-> 0], hh |-> 0, ip |-> -1, ih |-> 0,
-           hb |-> 0, hbp |-> -1, hbv |-> 0]
+           hb |-> 0, hbp |-> -1, hbv |-> 0, pts |-> {}, gcat |-> {}]
 
 Init ==
     /\ cells = [p \in Pos |-> [s \in Slots |-> IF p = 0 /\ s \in {0, 1} THEN 1 ELSE 0]]
@@ -455,16 +496,19 @@ Init ==
     /\ nextH = 2
     /\ rec = [id \in 1..MaxRec |-> IF id = 1 THEN [h |-> 1, seq |-> 1, p |-> 0, k |-> 1, num |-> 1,
                                                     kind |-> "I", x |-> 0, to |-> NoLoc,
-                                                    cat |-> {}, high |-> 1]
+                                                    cat |-> {}, high |-> 1, pt |-> {},
+                                                    dead |-> {}, full |-> {}]
                                    ELSE NullRec]
     /\ nextR = 2
     /\ synced = {1}
     /\ w = [pc |-> "idle", op |-> "-", cur |-> 0, p |-> 0, h |-> 1, k |-> 2, good |-> 2,
             num |-> 1, gnum |-> 1, ab |-> FALSE, cat |-> {}, use |-> {0}, n |-> -1, nh |-> 0,
             c |-> -1, ch |-> 0, ck |-> 0, copy |-> {}, high |-> 1, mark |-> FALSE, held |-> {},
-            hhs |-> 1, tp |-> -1, hok |-> FALSE, hp |-> {}, fl |-> 0]
+            hhs |-> 1, tp |-> -1, hok |-> FALSE, hp |-> {}, fl |-> 0,
+            pt |-> {}, pq |-> 0, rq |-> 0, lp |-> {}, li |-> {}]
     /\ g = [expect |-> {}, unsure |-> {}, refused |-> FALSE, durBad |-> FALSE,
-            punchBad |-> FALSE, crashes |-> 0, opens |-> 0, capped |-> FALSE]
+            punchBad |-> FALSE, crashes |-> 0, opens |-> 0, capped |-> FALSE,
+            fidx |-> {}, adopted |-> FALSE, okp |-> FALSE]
     /\ rd = [r \in Readers |-> NoA]
     /\ view = [r \in Readers |-> NoView]
     /\ rres = [r \in Readers |-> "-"]
@@ -519,7 +563,42 @@ Capped == CapN > 0 /\ w.fl > CapN
 
 NewRec(h, p, k, num, kind, x, to, cat, high) ==
     [h |-> h, seq |-> hi[h].seq, p |-> p, k |-> k, num |-> num, kind |-> kind, x |-> x,
-     to |-> to, cat |-> cat, high |-> high]
+     to |-> to, cat |-> cat, high |-> high, pt |-> {}, dead |-> {}, full |-> {}]
+
+(* Parts (§R3.1, §R7.1).  w.pt: the parts the writer's next Index names,  *)
+(* before those whose every entry is dead are left out; w.pq: a part      *)
+(* written and synced that no Index whose sync returned names yet (at most *)
+(* one), in the open cold region; w.rq: the part it replaces (§R7.4 step  *)
+(* 5), or 0; w.lp: the parts an Index in the base's log names, whose sync *)
+(* returned (live, §R7.1).  w.pt less w.pq is a subset of w.lp, so Free   *)
+(* keeps the regions of w.lp, and the open cold region holds w.pq.  w.li: *)
+(* after a writer open, the regions an Index in the base's log names an   *)
+(* entry in (inline or through a part), kept until a region change        *)
+(* completes (§R6.4, for inline items too; for inline references this is *)
+(* what index_seqs keeps, and the production writer refuses parts); the   *)
+(* live writer frees by the catalog (§R7.1).                              *)
+PartRegs(P) == {rec[pid].p : pid \in P}
+InPart == UNION {rec[pid].cat : pid \in w.pt}
+(* An Index's record: the parts with a live entry, each entry of theirs    *)
+(* that the catalog no longer holds marked dead (dropped, or moved: the   *)
+(* moved entry's new location is then inline), and inline what no part   *)
+(* holds.  MutNoDead leaves the marks out.                                  *)
+IdxRec(h, seq, p, k, num, high) ==
+    LET nm == {pid \in w.pt : rec[pid].cat \cap w.cat # {}} IN
+    [h |-> h, seq |-> seq, p |-> p, k |-> k, num |-> num, kind |-> "I", x |-> 0, to |-> NoLoc,
+     cat |-> w.cat \ UNION {rec[pid].cat : pid \in nm}, high |-> high, pt |-> nm,
+     dead |-> IF MutNoDead THEN {}
+              ELSE UNION {{<<pid, e>> : e \in rec[pid].cat \ w.cat} : pid \in nm},
+     full |-> IF Parts THEN w.cat ELSE {}]
+(* A pending part's cold region closed before an Index named it: it is    *)
+(* not named, and the part it replaced is named again.                     *)
+Unpend(w1) == IF w.pq = 0 THEN w1
+              ELSE [w1 EXCEPT !.pt = (w.pt \ {w.pq}) \cup (IF w.rq # 0 THEN {w.rq} ELSE {}),
+                              !.pq = 0, !.rq = 0]
+(* A failed Index holds the regions of its parts (§R7.2) until the region *)
+(* change that excludes it completes; g.fidx records it for the witness.  *)
+HoldParts(nm) == IF MutNoPartHold THEN w.held ELSE w.held \cup PartRegs(nm)
+FailIdx(id) == IF rec[id].pt # {} THEN g.fidx \cup {id} ELSE g.fidx
 
 (* §R6.2: append a record to the head region; its sync follows.  After a   *)
 (* commit with operations the only record written is its marker.           *)
@@ -580,10 +659,11 @@ CommitSyncBad ==
     /\ SyncBad
     /\ LET id == w.cur
            mv == rec[id].kind = "V" IN
-       /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 1, !.ab = TRUE, !.fl = Fl1,
-                         !.c = IF mv THEN -1 ELSE w.c,
-                         !.copy = IF mv THEN {} ELSE w.copy,
-                         !.held = IF mv THEN w.held \cup {rec[id].to[2]} ELSE w.held]
+       /\ LET w1 == [w EXCEPT !.pc = "idle", !.k = w.k + 1, !.ab = TRUE, !.fl = Fl1,
+                              !.c = IF mv THEN -1 ELSE w.c,
+                              !.copy = IF mv THEN {} ELSE w.copy,
+                              !.held = IF mv THEN w.held \cup {rec[id].to[2]} ELSE w.held] IN
+          w' = IF mv THEN Unpend(w1) ELSE w1
        /\ g' = [g EXCEPT !.unsure = g.unsure \cup Touch(id)]
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, rseen, rchg, rmv>>
     /\ UnchRd
@@ -593,7 +673,7 @@ CommitSyncBad ==
 Grow ==
     /\ Live /\ w.pc = "idle" /\ nreg < NP
     /\ \/ NeedChange /\ w.n = -1 /\ ChangePos = {}
-       \/ Clean /\ w.c = -1 /\ FreePos = {}
+       \/ (Clean \/ Parts) /\ w.c = -1 /\ FreePos = {}
     /\ nreg' = nreg + 1
     /\ UNCHANGED <<cells, dcells, dnreg, dropped, tabVars, w, g>>
     /\ UnchRd
@@ -670,9 +750,7 @@ StartChange ==
        /\ g' = [g EXCEPT !.punchBad = g.punchBad \/ (p # w.n /\ NamedDurably(p))]
        /\ IF MutHdrAfterIndex
           THEN /\ nextR <= MaxRec
-               /\ rec' = [rec EXCEPT ![nextR] = [h |-> h, seq |-> hd.seq, p |-> p, k |-> 1,
-                                                 num |-> hd.fn, kind |-> "I", x |-> 0,
-                                                 to |-> NoLoc, cat |-> w.cat, high |-> hd.seq]]
+               /\ rec' = [rec EXCEPT ![nextR] = IdxRec(h, hd.seq, p, 1, hd.fn, hd.seq)]
                /\ nextR' = nextR + 1
                /\ cells' = [cells EXCEPT ![p][1] = nextR]
                /\ w' = [w EXCEPT !.pc = "hdr", !.n = p, !.nh = h, !.high = hd.seq, !.hhs = IF Tomb THEN hd.seq ELSE 1,
@@ -709,9 +787,12 @@ Switch ==
        \/ /\ PunchFail /\ ~TailSure   \* the tail punch fails (§R7.3: not an error)
           /\ cells' = cells /\ dcells' = SyncedCells
     /\ g' = [g EXCEPT !.unsure = {}]
-    /\ w' = [w EXCEPT !.pc = "idle", !.p = w.n, !.h = w.nh, !.k = 2, !.good = 2,
+    \* The new base's log is its Index: the parts it names are live (§R7.1).
+    /\ LET nm == IF cells[w.n][1] = 0 THEN {} ELSE rec[cells[w.n][1]].pt IN
+       w' = [w EXCEPT !.pc = "idle", !.p = w.n, !.h = w.nh, !.k = 2, !.good = 2,
                       !.num = hi[w.nh].fn, !.gnum = hi[w.nh].fn, !.ab = FALSE, !.n = -1, !.nh = 0, !.mark = FALSE,
-                      !.held = {}, !.hok = FALSE, !.hp = {}]
+                      !.held = {}, !.hok = FALSE, !.hp = {}, !.pt = nm, !.pq = 0, !.rq = 0, !.lp = nm,
+                      !.li = {}]
 
 HSyncOK ==
     /\ w.pc = "hsync"
@@ -732,22 +813,25 @@ HSyncOK ==
 (* RetryMove: after a failed header sync, the change leaves the position   *)
 (* (still in use, held until a change completes) for another; CapN counts *)
 (* it once, when it becomes held.                                         *)
+(* With Parts, a failed Index sync holds its parts' regions (§R7.2).      *)
 ChangeSyncBad ==
     /\ w.pc \in {"hsync", "isync"}
     /\ SyncBad
-    /\ w' = IF RetryMove /\ ~w.hok
-            THEN [w EXCEPT !.pc = "idle", !.nh = 0, !.n = -1, !.held = w.held \cup {w.n},
-                           !.hp = w.hp \cup {w.n}, !.fl = IF w.n \in w.hp THEN w.fl ELSE Fl1]
-            ELSE [w EXCEPT !.pc = "idle", !.nh = IF w.hok THEN w.nh ELSE 0]
-    /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, g, rseen, rchg, rmv>>
+    /\ LET fi == IF w.pc = "isync" THEN cells[w.n][1] ELSE 0
+           hd == IF fi = 0 THEN w.held ELSE HoldParts(rec[fi].pt) IN
+       /\ w' = IF RetryMove /\ ~w.hok
+               THEN [w EXCEPT !.pc = "idle", !.nh = 0, !.n = -1, !.held = hd \cup {w.n},
+                              !.hp = w.hp \cup {w.n}, !.fl = IF w.n \in w.hp THEN w.fl ELSE Fl1]
+               ELSE [w EXCEPT !.pc = "idle", !.nh = IF w.hok THEN w.nh ELSE 0, !.held = hd]
+       /\ g' = IF fi = 0 THEN g ELSE [g EXCEPT !.fidx = FailIdx(fi)]
+    /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, rseen, rchg, rmv>>
     /\ UnchRd
     /\ HWNext
 
 IdxWrite ==
     /\ w.pc = "idx" /\ nextR <= MaxRec
     /\ LET id == nextR IN
-       /\ rec' = [rec EXCEPT ![id] = NewRec(w.nh, w.n, 1, hi[w.nh].fn, "I", 0, NoLoc,
-                                            w.cat, w.high)]
+       /\ rec' = [rec EXCEPT ![id] = IdxRec(w.nh, hi[w.nh].seq, w.n, 1, hi[w.nh].fn, w.high)]
        /\ nextR' = id + 1
        /\ cells' = [cells EXCEPT ![w.n][1] = id]
     /\ w' = [w EXCEPT !.pc = "isync"]
@@ -768,7 +852,7 @@ ISyncOK ==
 (* §R6.3, last paragraph: a cold region's header is synced before any     *)
 (* Blobs record is written into it.                                        *)
 OpenCold ==
-    /\ Clean /\ w.pc = "idle" /\ w.c = -1 /\ FreePos # {} /\ nextH <= MaxHdr
+    /\ (Clean \/ Parts) /\ w.pc = "idle" /\ w.c = -1 /\ FreePos # {} /\ nextH <= MaxHdr
     /\ LET p == Min(FreePos)
            h == nextH IN
        /\ hi' = [hi EXCEPT ![h] = [p |-> p, seq |-> w.high + 1, role |-> "C", ps |-> 0,
@@ -799,7 +883,7 @@ ColdSyncOK ==
 ColdSyncBad ==
     /\ w.pc \in {"csync", "bsync"}
     /\ SyncBad
-    /\ w' = [w EXCEPT !.pc = "idle", !.c = -1, !.copy = {}]
+    /\ w' = Unpend([w EXCEPT !.pc = "idle", !.c = -1, !.copy = {}])
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, g, rseen, rchg, rmv>>
     /\ UnchRd
     /\ HWNext
@@ -832,6 +916,7 @@ Free(p) ==
     /\ w.pc \in (IF Tomb THEN {"idle"} ELSE {"idle", "sync"})
     /\ p \in w.use /\ p \notin {w.p, w.n, w.c}
     /\ ~\E e \in FreeCat : e[3] = p
+    /\ p \notin PartRegs(w.lp) \cup w.li
     /\ FixFailedHold => p \notin (IF MutFreeHeld THEN w.held \ w.hp ELSE w.held)
     /\ g' = [g EXCEPT !.punchBad = g.punchBad \/ NamedDurably(p)]
     /\ IF ~Tomb
@@ -885,7 +970,7 @@ Close ==
     /\ w.k + 1 <= K /\ nextR + 1 <= MaxRec
     /\ LET i == nextR
            x == nextR + 1 IN
-       /\ rec' = [rec EXCEPT ![i] = NewRec(w.h, w.p, w.k, w.num + 1, "I", 0, NoLoc, w.cat, w.high),
+       /\ rec' = [rec EXCEPT ![i] = IdxRec(w.h, hi[w.h].seq, w.p, w.k, w.num + 1, w.high),
                              ![x] = NewRec(w.h, w.p, w.k + 1, w.num + 2, "X", 0, NoLoc, {}, 0)]
        /\ nextR' = nextR + 2
        /\ cells' = [cells EXCEPT ![w.p][w.k] = i, ![w.p][w.k + 1] = x]
@@ -897,12 +982,103 @@ Close ==
 
 CloseSync ==
     /\ w.pc = "xsync"
-    /\ \/ /\ SyncOK
+    /\ LET i == cells[w.p][w.k]
+           nm == rec[i].pt IN
+       \/ /\ SyncOK
           /\ w' = [w EXCEPT !.pc = "closed", !.k = w.k + 2, !.good = w.k + 2, !.num = w.num + 2,
-                            !.gnum = w.num + 2]
+                            !.gnum = w.num + 2, !.pt = nm, !.pq = 0, !.rq = 0,
+                            !.lp = IF MutPartNewest THEN nm ELSE w.lp \cup nm]
+          /\ UNCHANGED g
        \/ /\ SyncBad
-          /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 2, !.ab = TRUE, !.fl = Fl1]
+          /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 2, !.ab = TRUE, !.fl = Fl1, !.pt = nm,
+                            !.held = IF MutNoCloseHold THEN w.held ELSE HoldParts(nm)]
+          /\ g' = [g EXCEPT !.fidx = FailIdx(i)]
+    /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, rseen, rchg, rmv>>
+    /\ UnchRd
+    /\ HWNext
+
+(* Parts (§R3.1, §R7.4).  PartWrite(0) writes a part holding the entries  *)
+(* no part holds (§R3.1's "Moving entries"); PartWrite(q) writes a part    *)
+(* holding the live entries of part q, which it replaces in the next       *)
+(* Index (§R7.4 step 5's rewrite, and §R3.1's rule, whose live entries     *)
+(* return inline and move to a new part in the same Index).  Each goes in  *)
+(* the open cold region and is synced before any Index names it; at a     *)
+(* region change, before the new header (StartChange needs w.n = -1).      *)
+(* MutPartNoSync: no sync of its own; with a change, it is written after   *)
+(* the header's sync, before the Index.                                    *)
+PartWrite(q) ==
+    LET body == IF q = 0 THEN w.cat \ InPart ELSE rec[q].cat \cap w.cat
+        id == nextR IN
+    /\ Parts /\ w.pq = 0 /\ w.c # -1 /\ w.ck <= K /\ nextR <= MaxRec
+    /\ \/ w.pc = "idle" /\ w.n = -1
+       \/ MutPartNoSync /\ w.pc = "idx"
+    /\ (q # 0 => rec[q].p # w.c)
+    /\ body # {}
+    /\ rec' = [rec EXCEPT ![id] = NewRec(w.ch, w.c, w.ck, 0, "P", q, NoLoc, body, 0)]
+    /\ nextR' = id + 1
+    /\ cells' = [cells EXCEPT ![w.c][w.ck] = id]
+    /\ w' = IF MutPartNoSync
+            THEN [w EXCEPT !.ck = w.ck + 1, !.pt = (w.pt \ {q}) \cup {id}, !.pq = id, !.rq = q]
+            ELSE [w EXCEPT !.pc = "psync", !.cur = id, !.rq = q]
+    /\ UNCHANGED <<dcells, nreg, dnreg, dropped, hi, nextH, synced, g>>
+    /\ UnchRd
+    /\ Observe
+    /\ HWNext
+
+(* The part's sync.  A failure closes the open cold region and the part   *)
+(* is never named (§R7.4, last paragraph but one).                          *)
+PartSync ==
+    /\ w.pc = "psync"
+    /\ \/ /\ SyncOK
+          /\ w' = [w EXCEPT !.pc = "idle", !.ck = w.ck + 1, !.pt = (w.pt \ {w.rq}) \cup {w.cur},
+                            !.pq = w.cur]
+       \/ /\ SyncBad
+          /\ w' = [w EXCEPT !.pc = "idle", !.c = -1, !.copy = {}, !.rq = 0]
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, g, rseen, rchg, rmv>>
+    /\ UnchRd
+    /\ HWNext
+
+(* The writer closes its open cold region (it is full, in a file; the     *)
+(* model's policy is free); copies not yet named by a MoveBlobs are given  *)
+(* up, and a pending part is not named.                                    *)
+CloseCold ==
+    /\ Parts /\ w.pc = "idle" /\ w.c # -1 /\ w.ck > 1
+    /\ w' = Unpend([w EXCEPT !.c = -1, !.copy = {}])
+    /\ UNCHANGED <<fileVars, tabVars, g, rseen, rchg, rmv>>
+    /\ UnchRd
+    /\ HWNext
+
+(* An Index in the head region's log (a cleaning's, §R7.4 step 1, or the  *)
+(* cadence's, §R4), when the writer has parts to name.  Its sync returns: *)
+(* the parts it names join the live set (MutPartNewest: replace it).  It  *)
+(* fails: the writer leaves the region (§R6.4), and the parts' regions are *)
+(* held (§R7.2).                                                           *)
+LogIndex ==
+    /\ Parts /\ w.pc = "idle" /\ ~NeedChange /\ w.n = -1 /\ ~(Markers /\ w.mark)
+    /\ nextR <= MaxRec /\ w.pt # {}
+    /\ LET id == nextR IN
+       /\ rec' = [rec EXCEPT ![id] = IdxRec(w.h, hi[w.h].seq, w.p, w.k, w.num + 1, w.high)]
+       /\ nextR' = id + 1
+       /\ cells' = [cells EXCEPT ![w.p][w.k] = id]
+       /\ w' = [w EXCEPT !.pc = "lsync", !.cur = id]
+    /\ UNCHANGED <<dcells, nreg, dnreg, dropped, hi, nextH, synced, g>>
+    /\ UnchRd
+    /\ Observe
+    /\ HWNext
+
+LogSync ==
+    /\ w.pc = "lsync"
+    /\ LET nm == rec[w.cur].pt IN
+       \/ /\ SyncOK
+          /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 1, !.good = w.k + 1, !.num = w.num + 1,
+                            !.gnum = w.num + 1, !.mark = FALSE, !.pt = nm, !.pq = 0, !.rq = 0,
+                            !.lp = IF MutPartNewest THEN nm ELSE w.lp \cup nm]
+          /\ UNCHANGED g
+       \/ /\ SyncBad
+          /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 1, !.ab = TRUE, !.fl = Fl1, !.pt = nm,
+                            !.held = HoldParts(nm)]
+          /\ g' = [g EXCEPT !.fidx = FailIdx(w.cur)]
+    /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, rseen, rchg, rmv>>
     /\ UnchRd
     /\ HWNext
 
@@ -976,7 +1152,18 @@ Reopen ==
                 d1 == [p \in Pos |-> [k \in Slots |->
                          IF Dropped(p, k) /\ <<p, k>> \notin rew THEN dcells[p][k]
                          ELSE cells[p][k]]]
+                \* Parts: every part an Index in the base's log names is live
+                \* (§R6.4, §R7.1); MutOpenKeepNoParts leaves them out.
+                lpo == IF MutOpenKeepNoParts THEN {} ELSE PartsOf(s.ids)
+                lastI == s.ids[MaxOf({i \in 1..Len(s.ids) : rec[s.ids[i]].kind = "I"})]
+                \* With Parts, the writer open keeps every region an Index in the
+                \* base's log names an entry in, inline items too (§R6.4), as
+                \* index_seqs does for inline references.
+                li == IF ~Parts THEN {}
+                      ELSE {e[3] : e \in UNION {IF rec[s.ids[i]].kind = "I" THEN TIdxCat(Tb, rec[s.ids[i]])
+                                                ELSE {} : i \in 1..Len(s.ids)}}
                 keep == {e[3] : e \in s.cat} \cup {b} \cup (IF s.ip # -1 THEN {s.ip} ELSE {})
+                        \cup PartRegs(lpo) \cup li
                 punch == {p \in 0..(nreg - 1) : p \notin keep /\ cells[p][0] # 0
                                                 /\ HRole(cells[p][0]) # "T"}
                 \* With a change in progress, the punches wait until it completes
@@ -1011,9 +1198,12 @@ Reopen ==
                      held |-> (IF late /\ ~MutOpenUnnamed THEN punch ELSE {})
                               \cup (IF mv THEN {s.ip} ELSE {}),
                      hhs |-> IF Tomb THEN HighHead(cells, nreg) ELSE 1, tp |-> -1,
-                     hok |-> FALSE, hp |-> IF mv THEN {s.ip} ELSE {}, fl |-> 0]
+                     hok |-> FALSE, hp |-> IF mv THEN {s.ip} ELSE {}, fl |-> 0,
+                     pt |-> rec[lastI].pt, pq |-> 0, rq |-> 0, lp |-> lpo, li |-> li]
             /\ g' = [g EXCEPT !.durBad = g.durBad \/ ~DurOK(s.cat), !.expect = s.cat,
-                              !.unsure = Pending(s), !.opens = g.opens + 1]
+                              !.unsure = Pending(s), !.opens = g.opens + 1,
+                              !.adopted = g.adopted \/ \E i \in 1..Len(s.ids) : s.ids[i] \in g.fidx,
+                              !.okp = g.okp \/ lpo # {}]
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
     /\ UnchRd
     /\ Observe
@@ -1140,12 +1330,17 @@ HBPos(a) == Min({p \in 0..(a.L - 1) : VHS(a, p) = HBound(a)})
 (* The view an open leaves.  A synced view leaves out a final commit with *)
 (* operations that nothing follows (§R2.5); records up to an in-progress  *)
 (* change's prev_end are synced by its second rule.                        *)
+(* Parts: a view whose catalog differs from the one the writer meant (a   *)
+(* part's entry dropped or moved, brought back) is marked (NoRevived).     *)
+Revived(cat, gcat) == IF Parts /\ cat # gcat THEN {"revived"} ELSE {}
+
 OpenDone(r, a) ==
     LET ids == IF r \in Pub /\ a.ip = -1 /\ Len(a.ids) > 1
                   /\ rec[a.ids[Len(a.ids)]].kind \in Ops
                THEN SubSeq(a.ids, 1, Len(a.ids) - 1) ELSE a.ids
         last == ids[Len(ids)]
-        cat == CatOf(ids) IN
+        cat == CatOf(ids)
+        gcat == IF Parts THEN GCatOf(ids) ELSE {} IN
     /\ view' = Upd(view, r, [ok |-> TRUE, base |-> a.base, bh |-> a.bh, k |-> rec[last].k + 1,
                              lastId |-> last, cat |-> cat, vec |-> a.vec,
                              hh |-> IF ~Probe5 THEN 0 ELSE IF a.ip # -1 THEN HS(a.vec[a.ip]) ELSE HS(a.bh),
@@ -1153,9 +1348,10 @@ OpenDone(r, a) ==
                              ih |-> IF Probe5 /\ a.ip # -1 THEN a.vec[a.ip] ELSE 0,
                              hb |-> IF HSBound THEN HBound(a) ELSE 0,
                              hbp |-> IF HSBound /\ HBound(a) > 0 THEN HBPos(a) ELSE -1,
-                             hbv |-> IF HSBound /\ HBound(a) > 0 THEN a.vec[HBPos(a)] ELSE 0])
+                             hbv |-> IF HSBound /\ HBound(a) > 0 THEN a.vec[HBPos(a)] ELSE 0,
+                             pts |-> PartsOf(a.ids), gcat |-> gcat])
     /\ rres' = Upd(rres, r, "ok")
-    /\ rbad' = Upd(rbad, r, CheckView(r, cat, ids))
+    /\ rbad' = Upd(rbad, r, CheckView(r, cat, ids) \cup Revived(cat, gcat))
     /\ rd' = Upd(rd, r, Idle(a))
     /\ UNCHANGED <<rbq, rops, rseen, rchg, rmv>>
 
@@ -1246,7 +1442,7 @@ OLog(r) ==
        THEN Goto(r, [a EXCEPT !.k = s.next, !.ids = Append(a.ids, s.id)])
        ELSE IF a.ip # -1 /\ a.k # a.lim + 1
             THEN Err(r, a, <<"gap", a.base>>)
-            ELSE Goto(r, [a EXCEPT !.pc = "o_meta", !.todo = CatOf(a.ids)])
+            ELSE Goto(r, [a EXCEPT !.pc = "o_meta", !.todo = CatOf(a.ids), !.pts = PartsOf(a.ids)])
     /\ RUnch
 
 (* A record checks at the slot after k in a head region (a failed commit,  *)
@@ -1256,10 +1452,25 @@ Follows(p, k, h) == k < K /\ RecOK(cells, p, k + 1, h)
 (* Steps 4 and 5, an item a step: its region's header in the vector holds *)
 (* its seq (else a mismatch); a record in a head region checks, else that  *)
 (* region's header is read again.                                          *)
+(* Parts (§R5 steps 4 and 5): first the parts every Index in the log      *)
+(* names, a part a step.  The model reads them after the log: a part never *)
+(* changes, so when it is read decides only whether it is still there.    *)
+(* Its region's header in the vector must hold its seq as a cold region    *)
+(* (else a mismatch); a part whose slot does not hold it has its region's  *)
+(* header read again: changed, restart; not, the attempt fails at step 4.  *)
 OMeta(r) ==
     LET a == rd[r] IN
     /\ a.pc = "o_meta"
-    /\ IF a.todo = {}
+    /\ IF a.pts # {}
+       THEN LET pid == CHOOSE x \in a.pts : TRUE
+                q == rec[pid] IN
+            IF q.p >= a.L \/ HS(a.vec[q.p]) # q.seq \/ HRole(a.vec[q.p]) # "C"
+            THEN Err(r, a, <<"mismatch", pid>>)
+            ELSE IF cells[q.p][q.k] = pid THEN Goto(r, [a EXCEPT !.pts = a.pts \ {pid}])
+            ELSE IF MutNoMetaReread THEN Finish(r, "corrupt")
+            ELSE IF cells[q.p][0] # a.vec[q.p] THEN Restart(r, a, NoErr)
+            ELSE Err(r, a, <<"part", pid>>)
+       ELSE IF a.todo = {}
        THEN IF MutNoMetaReread \/ MutNoStep6 THEN OpenDone(r, a)
             ELSE Goto(r, [a EXCEPT !.pc = "o_s6len"])
        ELSE LET e == CHOOSE e \in a.todo : TRUE
@@ -1336,6 +1547,9 @@ FFwd(r) ==
 (* the value it was recorded with (MutHSBNoPos: any value).                *)
 BoundApplies(v, a) == HSBound /\ v.hbp # -1 /\ (MutHSBNoPos \/ a.vec2[v.hbp] = v.hbv)
 
+(* The parts the Index records step 2 found name that the view has not read. *)
+NewParts(r, a) == PartsOf(NewIds(r, a)) \ view[r].pts
+
 (* Step 5: present what step 2 found.  Each location a new record names   *)
 (* in a region whose seq the vector lacks has its header read and added    *)
 (* (§R8.3); one that no longer holds that seq reopens.  PresentFirst: a    *)
@@ -1356,17 +1570,29 @@ FPres(r) ==
         next == IF a.after THEN Reopen0(a) ELSE Idle(a)
         \* HSBound (§R8.2 step 6): the view keeps its bound while the probe
         \* took the bound's value at its position, and drops it otherwise.
-        keepb == ~Probe5 \/ BoundApplies(v, a) IN
+        keepb == ~Probe5 \/ BoundApplies(v, a)
+        \* Parts (§R8.2 step 2): the parts a new Index names that the view has
+        \* not read, each read with its region's header (one step, as the
+        \* headers above); one not there opens again.  Their regions go into
+        \* the vector as §R8.3 says.
+        newp == NewParts(r, a)
+        pok == \A pid \in newp : PartOK(cells, nreg, pid)
+        pmiss == {rec[pid].p : pid \in {pid \in newp : \/ HS(v.vec[rec[pid].p]) # rec[pid].seq
+                                                       \/ HRole(v.vec[rec[pid].p]) # "C"}}
+        gcat == IF Parts THEN GFold(v.gcat, new, 1) ELSE v.gcat IN
     /\ a.pc = "f_pres"
-    /\ IF new # <<>> /\ ~ok
+    /\ IF (new # <<>> /\ ~ok) \/ ~pok
        THEN Goto(r, Reopen0(a))
        ELSE /\ view' = Upd(view, r, [v EXCEPT !.k = rec[last].k + 1, !.lastId = last,
-                                              !.cat = cat, !.vec = vec,
+                                              !.cat = cat,
+                                              !.vec = [p \in Pos |-> IF p \in pmiss THEN cells[p][0]
+                                                                     ELSE vec[p]],
                                               !.hb = IF keepb THEN v.hb ELSE 0,
                                               !.hbp = IF keepb THEN v.hbp ELSE -1,
-                                              !.hbv = IF keepb THEN v.hbv ELSE 0])
+                                              !.hbv = IF keepb THEN v.hbv ELSE 0,
+                                              !.pts = v.pts \cup newp, !.gcat = gcat])
             /\ rres' = Upd(rres, r, "ok")
-            /\ rbad' = Upd(rbad, r, CheckView(r, cat, new) \cup Behind(r, v))
+            /\ rbad' = Upd(rbad, r, CheckView(r, cat, new) \cup Behind(r, v) \cup Revived(cat, gcat))
             /\ rd' = Upd(rd, r, next)
             /\ UNCHANGED <<rbq, rops, rseen, rchg, rmv>>
     /\ RUnch
@@ -1571,6 +1797,8 @@ WriterOp ==
     \/ \E p \in Pos : Free(p)
     \/ TombSync
     \/ Close \/ CloseSync
+    \/ \E q \in {0} \cup w.pt : PartWrite(q)
+    \/ PartSync \/ CloseCold \/ LogIndex \/ LogSync
 
 WriterStep ==
     \/ CapStop
@@ -1584,6 +1812,7 @@ Spec == Init /\ [][Next]_vars
 
 WriterInFlight == CommitSyncOK \/ CommitSyncBad \/ OpenReadBack \/ HdrWrite \/ HSyncOK \/ ChangeSyncBad
                   \/ IdxWrite \/ ISyncOK \/ ColdSyncOK \/ ColdSyncBad \/ CloseSync \/ TombSync
+                  \/ PartSync \/ LogSync
 FairSpec == Spec /\ WF_vars(WriterInFlight)
                  /\ \A r \in Readers : WF_vars(ReaderStep(r) /\ rd[r].pc # "idle")
 
@@ -1797,10 +2026,57 @@ ShapeReissue3F == /\ ShapeReissue3
                                           => w.pc \in {"idle", "down"}
 ReissueThirdWitnessF == ShapeReissue3F => NoReissueThird
 
+(* Parts witnesses, each expected to fail.  NoPartFreed: a part that a    *)
+(* synced Index named is gone from its slot (freed) with no writer open,   *)
+(* so the live writer freed it after a region change.  NoAdopt: a writer  *)
+(* open's base log holds an Index naming parts whose sync failed.         *)
+(* NoHoldBinds: below.                                                     *)
+(* NoDeadDrop, NoDeadMove: an Index marks dead the entry of an item it no *)
+(* longer holds (dropped), or holds at another location (moved).           *)
+(* NoRewrite: a synced Index names a part that replaced another (§R7.4    *)
+(* step 5).  NoRefreshPart: a refresh presents having read a part its     *)
+(* view had not.                                                           *)
+NoPartFreed == ~\E pid \in 1..(nextR - 1) :
+                  /\ rec[pid].kind = "P" /\ g.opens = 0
+                  /\ \E id \in synced : rec[id].kind = "I" /\ pid \in rec[id].pt
+                  /\ cells[rec[pid].p][rec[pid].k] # pid
+NoAdopt == ~g.adopted
+(* NoOpenKeepsPart: a writer open kept a region for a part an Index in    *)
+(* the base's log names (§R6.4).                                           *)
+NoOpenKeepsPart == ~g.okp
+(* NoHoldBinds: a part a failed Index named is in a held region that no   *)
+(* other rule keeps (not live, not pending, not the open cold region).    *)
+NoHoldBinds == ~\E id \in g.fidx : \E pid \in rec[id].pt :
+                  /\ rec[pid].p \in w.held /\ rec[pid].p # w.c
+                  /\ pid \notin w.lp /\ pid \notin w.pt
+NoDeadDrop == ~\E id \in 1..(nextR - 1) :
+                 rec[id].kind = "I" /\ \E d \in rec[id].dead : ~Has(rec[id].full, d[2][1])
+NoDeadMove == ~\E id \in 1..(nextR - 1) :
+                 rec[id].kind = "I" /\ \E d \in rec[id].dead : Has(rec[id].full, d[2][1])
+NoRewrite == ~\E id \in synced : rec[id].kind = "I" /\ \E pid \in rec[id].pt : rec[pid].x # 0
+(* NoCloseParts: a close's Index naming parts is written while the crash *)
+(* and the writer open are both still to come.  NoOpenPartGone: an open's  *)
+(* next part read (OMeta) finds the part's region header as its vector     *)
+(* says but the part gone from its slot (freed): the open starts again or *)
+(* fails.  NoSameRetry: a change's retry syncs again the very Index record *)
+(* whose sync failed, one that names parts (IdxSame).                      *)
+NoCloseParts == ~(/\ w.pc = "xsync" /\ g.crashes = 0 /\ g.opens = 0
+                  /\ rec[cells[w.p][w.k]].pt # {})
+NoOpenPartGone == \A r \in Readers :
+                     ~(/\ rd[r].pc = "o_meta" /\ rd[r].pts # {}
+                       /\ LET pid == CHOOSE x \in rd[r].pts : TRUE
+                              q == rec[pid] IN
+                          /\ q.p < rd[r].L /\ HS(rd[r].vec[q.p]) = q.seq
+                          /\ HRole(rd[r].vec[q.p]) = "C" /\ cells[q.p][q.k] # pid)
+NoSameRetry == ~(w.pc = "isync" /\ w.n # -1 /\ cells[w.n][1] \in g.fidx)
+NoRefreshPart == \A r \in Readers :
+                    ~(/\ rd[r].pc = "f_pres" /\ NewParts(r, rd[r]) # {}
+                      /\ \A pid \in NewParts(r, rd[r]) : PartOK(cells, nreg, pid))
+
 TypeOK ==
     /\ nreg \in 1..NP /\ dnreg \in 1..NP
     /\ w.pc \in {"idle", "sync", "hdr", "hsync", "idx", "isync", "csync", "bsync", "xsync",
-                 "tsync", "orb", "down", "refused", "closed"}
+                 "tsync", "orb", "psync", "lsync", "down", "refused", "closed"}
     /\ \A r \in Readers : rres[r] \in {"-", "ok", "evicted", "corrupt"}
 
 (* An open, a refresh or a read returns a view, the item's bytes or       *)
@@ -1811,7 +2087,14 @@ NoCorrupt == \A r \in Readers : rres[r] # "corrupt"
 (* operation; a synced view, a prefix of it with every commit synced.     *)
 (* ("behind", from Probe5's refreshes, is ViewsCurrent's, not this one's: *)
 (* a view the file held during the refresh but left before it began.)     *)
-ViewsSound == \A r \in Readers : rbad[r] \ {"behind"} = {}
+ViewsSound == \A r \in Readers : rbad[r] \ {"behind", "revived"} = {}
+
+(* Parts (§R3.1): an open or refresh never presents an item that was     *)
+(* dropped, or an old location of one that was moved, because a part      *)
+(* still holds it: the catalog a view presents is the one the writer meant *)
+(* each Index in its log to state, with the log applied.  ViewsSound      *)
+(* leaves this out: the view is still a log the file had.                  *)
+NoRevived == \A r \in Readers : "revived" \notin rbad[r]
 
 (* The draft's own claim for refresh (§R8.2, Choice 5): once the writer   *)
 (* has written the header that excludes a record, no later operation      *)
