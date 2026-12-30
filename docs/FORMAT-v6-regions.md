@@ -1229,8 +1229,10 @@ after the sync. It never rebases and never truncates.
 
 An item is live while the catalog names it: a live row's record, a
 segment's data and caller index, a caller run's record, a document
-revision's body, `rows_from` and `carry` records, as §10.2 lists. The
-writer keeps a live-byte count per region in use, updated by each commit:
+revision's body, a stream's `rows_from` record, as §10.2 lists. A
+stream's `carry` record is live only while it holds a live row, like
+any record: `Streams.carry` names it, but does not keep it live
+(FORMAT-v6 §8.1, §10.4). The writer keeps a live-byte count per region in use, updated by each commit:
 a record adds its bytes to its region; an operation that removes an item
 (`RetireRows`, `DropSegments`, a seal, `DropCallerRows`, a carry or a
 move) subtracts the item's record bytes once its record holds nothing
@@ -1244,7 +1246,8 @@ rule of §R3.1 keeps dead entries to about half of a part.
 
 The live-byte count is not the test for freeing. A region whose count
 is 0 is still kept while an `Index` in the base's log names anything in
-it, an inline reference as well as a part (§R7.2, *the `Index` hold*):
+it, an inline reference as well as a part, a `carry` offset included
+(§R7.2, *the `Index` hold*):
 an operation that removes an item lowers the count at once, but an
 earlier `Index` that names the item is still in the log, and an open
 decodes it.
@@ -1314,6 +1317,14 @@ A region is free when all of these hold:
   both kinds. Every other failed commit
   names only items in the head region it was written to, which is not
   free while it is the base;
+- it holds no blob or part that the writer is still to name: a `Blobs`
+  record synced for a `MoveBlobs` not yet committed (§R7.4 step 3), or
+  a part synced for an `Index` not yet written (§R3.1, "Writing
+  parts"; §R7.4 step 5). Such a region can be closed, with a live-byte
+  count of 0, before that record is written: the open cold region
+  fills, and the next opens. A blob or part that the writer will not
+  name, after a failed write or sync (§R7.4, the paragraphs after step
+  6), does not keep its region;
 - it is not a position held for a change's failed header attempt, or
   left by a writer open or an `ENOSPC` retry, until that change has
   completed (§R6.3, "Held positions"): its header names the base, and a
@@ -1364,41 +1375,55 @@ in use at once.
 **Choice 3 (decided 2026-12-18): F = 1.2,** a writer constant, not a
 format field.
 
-While the bytes of regions in use exceed F times the live bytes, the writer
-cleans one closed region (head or cold, not the base and not the open cold
-region; a cold region may hold parts): the one with the fewest live bytes, the lowest `seq` on a tie,
-and only if at most half its bytes are live, and not one that waits.
+A *closed* region is a region in use that is not the base head region,
+nor the region of a change in progress, nor the open cold region (§R7.2's
+first condition); a closed cold region may hold parts.
 
-A closed region *waits* from when either of these holds until it is
-freed (§R7.2):
+While the bytes of regions in use exceed F times the live bytes (the
+*loop's test*, below), the writer cleans one closed region: of the
+candidates, the one with the fewest live bytes, the lowest `seq` on a
+tie. A *candidate* is a closed region at most half of whose bytes are
+live, that does not wait, that holds no blob or part the writer is
+still to name (§R7.2: its live items are not all known yet), and that
+step 2 has not left uncleaned in the same pass.
 
-- it has been cleaned: steps 2 to 5 are done and their commits synced
-  (step 6), whatever it still holds;
-- its live-byte count (§R7.1) is 0, whatever made it so: retention or
-  another operation that removes an item (§R7.1), or, for a head region,
-  commits that added no live item to it.
+A closed region *waits* while either of these holds:
 
-What it waits for is §R7.2's conditions. Usually these include the
+- this handle has cleaned it: steps 2 to 5 are done and their commits
+  synced (step 6), whatever it still holds;
+- its live-byte count (§R7.1) is 0, whatever made it so: retention, for
+  one, or a head region whose commits added no live item to it.
+
+No record says that a region was cleaned, so a writer open does not
+know it. After an open, a region that an earlier handle cleaned waits if
+its count is 0; otherwise it is a candidate like any other, and waits
+again once this handle has cleaned it. A region with a count of 0 can
+gain live bytes, and then no longer waits by the second item: a cold
+region closed before the `MoveBlobs` or `Index` that names its blobs or
+parts (§R7.2), or one whose failed `MoveBlobs` a writer open adopts
+(below).
+
+A region that waits is not a candidate: cleaning it would move nothing.
+It is freed when §R7.2's conditions hold. Usually these include the
 `Index` hold, which ends only at a region change (step 6); a victim
 that held parts waits at least for the change that drops its old parts
-(step 5); a victim that holds a stream's `rows_from` or `carry`
-record may wait for many region changes, or never be freed (step 6). A
-region that waits is not a candidate: cleaning it would move nothing.
+(step 5); a victim that holds a stream's `rows_from` or `carry` record
+may wait for many region changes, or never be freed (step 6).
 
-The loop's test counts the bytes of each region in use from its start to
-the end of what is written in it, except a region that waits, which the
-test counts at the bytes of its parts that §R7.1 counts as live, and at
-nothing when it holds none: a region that waits because its live-byte
-count is 0 holds no live part. So a victim stops counting whole when
-step 6's commits are synced, not when it is freed. This exception is the
-test's only: `in_use_bytes` (§R7.7) and the bound of §R7.5 count a
-waiting region whole, and the file can stay above F times the live
-bytes, by up to what waiting regions hold, until they are freed
-(§R7.5). The live bytes are the sum of the live-byte counts (§R7.1), a
-waiting region's included.
+The loop's test compares two sums. The bytes of regions in use are, for
+each region in use, the bytes from its start to the end of what is
+written in it, except a region that waits: the test counts it at the
+bytes of its parts that §R7.1 counts as live, and at nothing when it
+holds none. A region that waits because its count is 0 holds no live
+part, so it counts at nothing. The live bytes are the sum of the
+live-byte counts (§R7.1), a waiting region's included. This exception
+is the test's only: `in_use_bytes` (§R7.7) and the bound of §R7.5 count
+a waiting region whole. So when the test holds, the regions in use can
+still exceed F times the live bytes, by up to what the waiting regions
+hold, until they are freed.
 
 Victims are cleaned after a commit's sync, one after another, until the
-target holds or no closed region qualifies.
+test holds or no candidate is left: a *cleaning pass*.
 
 To clean a victim:
 
@@ -1426,53 +1451,56 @@ To clean a victim:
    Sync. Then commit `MoveBlobs` in the head naming each blob's new place.
 4. Restate its live caller rows with `CarryCallerRows` and its current
    document revisions with `CarryDocument` (§R7.8).
-5. Write each live part it holds again, as a new part of its live
-   entries (§R3.1's rewrite), into the open cold region, and sync. The
-   next `Index` names the new part in place of the old. That is the
-   opening `Index` of the next region change, so a victim that held parts
-   is freed only after that change: until then the base's log has an
-   `Index` naming the old part (§R7.1, §R7.2's `Index` hold).
+5. Write each part it holds that the newest `Index` names again, as a
+   new part of its live entries (§R3.1's rewrite), into the open cold
+   region, and sync. The next `Index` (§R4 says when one is written)
+   names the new part in place of the old. A part that only an earlier
+   `Index` in the base's log names is not written again, nor is a part
+   with no live entry: the newest `Index` states its live entries
+   elsewhere, or it has none, and a segment stated twice is `Corrupt`
+   (§R3.1). An `Index` in the base's log names the old part until the
+   next region change, so a victim that held parts is freed only after
+   that change (§R7.1, §R7.2's `Index` hold).
 6. When those commits are synced, the victim holds nothing live but the
-   old parts of step 5, which the base's log still names (§R7.1). Its
-   live count falls to 0 at the next region change, when the new head's
-   `Index` is durable and no `Index` in the base's log names them; a
-   victim that held no part reaches 0 at once. Either way it is freed
-   only when §R7.2 holds, the `Index` hold included: while an `Index` in
-   the base's log names anything in the victim, a part or an inline
-   reference, it waits for the next region change whose new `Index`
-   does not name it. A victim that held no part waits too whenever such
-   an `Index` names it, which is the usual case: the base's opening
-   `Index` names every item live at the last region change, and a
-   victim is never the base, so its items were written before that
-   `Index` unless it is a cold region written to since. Step 1's `Index`
-   names the victim's items too, but step 1 writes one only when no
-   `Index` after a head victim is durable, which the base's opening
-   `Index` is. Only a victim that no `Index` in the base's log names is
-   freed once its live count is 0. It is freed by §R7.2 and §R7.3.
+   old parts of step 5, while §R7.1 counts them as live, and a stream's
+   `rows_from` record, if it holds one (below). The old parts stop
+   counting at the next region change, when the new head's `Index` is
+   durable and no `Index` in the base's log names them. The victim is
+   freed by §R7.2 and §R7.3 once §R7.2 holds, the `Index` hold
+   included: while an `Index` in the base's log names anything in the
+   victim, a part or an inline reference, it waits for the next region
+   change whose new `Index` does not name it. A victim that held no part
+   is named so too in the usual case: the base's opening `Index` names
+   every item live at the last region change, and a victim is never the
+   base, so its items were written before that `Index` unless it is a
+   cold region written to since. Step 1's `Index` names the victim's
+   items too, but step 1 writes one only when no `Index` after a head
+   victim is durable, which the base's opening `Index` is. Only a
+   victim that no `Index` in the base's log names is freed once its
+   live count is 0.
+
    Cleaning does not restate a stream's `rows_from` record (its newest
-   `ResetStream`) or its `carry` record when that record holds no live
-   row, and an `Index` names both (§R3); a victim that holds one is
-   named by every later `Index` while the stream keeps it, so the region
-   change that frees it may never come. §R7.1 lists both records as live
-   items, so such a victim also holds more than its old parts after
-   these commits. This draft does not yet say what frees it. From these
-   commits until it is freed the victim waits, and the loop's test
-   counts it as the loop's paragraph says: at the bytes of its old parts
-   while §R7.1 counts them as live, that is until the region change that
-   drops them, and at nothing after that or if it held no part. A victim
-   that holds a `rows_from` or `carry` record so counts at nothing,
-   once its old parts are dropped, for as long as the stream keeps the
-   record, while its whole region stays
-   allocated and in use, and the record's bytes count among the live
-   bytes (§R7.1); §R7.5 says what that leaves in the file.
+   `ResetStream`), nor its `carry` record when that record holds no
+   live row, and an `Index` names both (§R3). A victim that holds one
+   is named by every later `Index` while the stream keeps it, so the
+   region change that frees it may never come. A `rows_from` record is
+   live (§R7.1), so a victim that holds one keeps a live-byte count
+   above 0; a `carry` record that holds no live row is not, so a victim
+   that holds such a `carry` record and no `rows_from` record has a
+   count of 0 once its old parts are dropped. This draft does not yet say what frees such a victim.
+
+   From these commits the victim waits. The loop's test counts it at
+   the bytes of its old parts until the region change that drops them,
+   and at nothing after that, or from the start if it held no part.
+   §R7.5 says what a victim that is never freed leaves in the file.
 
 If a `Blobs` write, its sync, or the `MoveBlobs` commit fails, the cleaning
 stops: the victim keeps its live items, the open cold region is closed,
 and the next cleaning opens a new one. When the `Blobs` write or sync
-failed, the failed record is never named; the region is freed by §R7.2
-when its live count is 0 and no `Index` in the base's log names it (the
-`Index` hold), which may be later, since it can also hold parts and
-blobs that earlier `MoveBlobs` or `Index` records name. When
+failed, the failed record is never named; the region is freed when
+§R7.2's conditions hold, which may be later, since it can also hold
+parts and blobs that earlier `MoveBlobs` or `Index` records name (the
+`Index` hold), or that the writer is still to name. When
 the `MoveBlobs` commit's write or sync failed, the commit may still be on
 disk: the writer leaves the head region (§R6.4), and §R7.2 holds the cold
 region until that region change has completed, its new `Index` synced,
@@ -1480,16 +1508,15 @@ with a `prev_end` that excludes the `MoveBlobs`. Only then is the cold
 region free. A writer killed
 before that leaves the cold region in place, and the next writer open
 either adopts the `MoveBlobs` (its catalog names the cold region) or does
-not (the `MoveBlobs` is never named, and the region is freed by §R7.2
-when its live count is 0 and no `Index` in the base's log names it).
+not (the `MoveBlobs` is never named, and the region is freed when
+§R7.2's conditions hold).
 
 A part's write or sync that fails is handled as a `Blobs` one: the open
 cold region is closed, the failed part is never named, and the region is
-freed by §R7.2 when its live count is 0 and no `Index` in the base's log
-names it. The `Index`
-that would have named the part is not written; the writer writes the
-parts again, into a new cold region, before it next writes that `Index`
-(the region change is retried as §R6.3 says).
+freed when §R7.2's conditions hold. The `Index` that would have named
+the part is not written; the writer writes the parts again, into a new
+cold region, before it next writes that `Index` (the region change is
+retried as §R6.3 says).
 
 **Choice 6.** A `Writer` that is about to carry a stream's live rows for
 the third time seals the stream instead (as `maybe_seal` would at its
