@@ -1649,7 +1649,7 @@ and those for faults, crashes and a writer open have no reader:
 | `reg_p_faults` | none | K 2, 6 records, 6 headers, failed syncs, dropped pages | pass | 741,393 | 30 |
 | `reg_p_crash` | none | K 2, 6 records, 6 headers, a kill or power loss, failed syncs, a writer open | pass | 938,447 | 31 |
 | `reg_p_close` | none | K 3, 8 records, 6 headers, a close, a writer open | pass | 15,356 | 29 |
-| `reg_p_close_crash` | none | `reg_p_close` with a kill or power loss and failed syncs | «CLOSECRASH» |
+| `reg_p_close_crash` | none | K 3, 6 records, 4 headers, a close, a kill or power loss, failed syncs, a writer open | pass | 230,413 | 27 |
 | `reg_p_clean` | none | K 3, 8 records, 5 headers, cleaning | pass | 204,153 | 28 |
 
 K is the record slots a region (slot 1 a head's `Index`); every config

@@ -675,9 +675,11 @@ P7 = {
     # A close whose Index names parts, a writer open after it, Index records
     # in the log.
     "reg_p_close": m(PB, Readers="{}", K=3, MaxRec=8, MaxHdr=6, Closes=T, MaxOpens=1),
-    # The same with a kill or power loss and failed syncs: a close's Index
-    # naming parts not yet durable, or failed, and adopted.
-    "reg_p_close_crash": m(PB, Readers="{}", K=3, MaxRec=8, MaxHdr=6, Closes=T, MaxOpens=1,
+    # A close with a kill or power loss and failed syncs: a close's Index
+    # naming parts not yet durable, or failed, and adopted.  Smaller than
+    # reg_p_close: at its eight records and six headers this passed 3.3
+    # million states in nine minutes with its queue still growing.
+    "reg_p_close_crash": m(PB, Readers="{}", K=3, MaxRec=6, MaxHdr=4, Closes=T, MaxOpens=1,
                            MaxCrash=1, PowerLoss=T, SyncFail=T),
     # Cleaning: moved and carried items of a part, a part rewritten (three
     # slots a region, so a part holds two entries and can be partly dead).
