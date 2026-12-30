@@ -1232,11 +1232,11 @@ segment's data and caller index, a caller run's record, a document
 revision's body, a stream's `rows_from` record, as §10.2 lists. A
 stream's `carry` record is live only while it holds a live row, like
 any record: `Streams.carry` names it, but does not keep it live
-(FORMAT-v6 §8.1, §10.4). The writer keeps a live-byte count per region in use, updated by each commit:
-a record adds its bytes to its region; an operation that removes an item
-(`RetireRows`, `DropSegments`, a seal, `DropCallerRows`, a carry or a
-move) subtracts the item's record bytes once its record holds nothing
-live. Per-record detail is computed only for a region being cleaned, by
+(FORMAT-v6 §8.1, §10.4). The writer keeps a live-byte count per region
+in use, updated by each commit: a record adds its bytes to its region;
+an operation that removes an item (`RetireRows`, `DropSegments`, a
+seal, `DropCallerRows`, a carry or a move) subtracts the item's record
+bytes once its record holds nothing live. Per-record detail is computed only for a region being cleaned, by
 walking the catalog's references into it.
 
 A part (§R3.1) counts as live while an `Index` in the base head region's
@@ -1487,7 +1487,8 @@ To clean a victim:
    live (§R7.1), so a victim that holds one keeps a live-byte count
    above 0; a `carry` record that holds no live row is not, so a victim
    that holds such a `carry` record and no `rows_from` record has a
-   count of 0 once its old parts are dropped. This draft does not yet say what frees such a victim.
+   count of 0 once its old parts are dropped. This draft does not yet
+   say what frees such a victim.
 
    From these commits the victim waits. The loop's test counts it at
    the bytes of its old parts until the region change that drops them,
@@ -1539,26 +1540,35 @@ At 16 MiB or less the head region is zeroed to its end within two commits
 of its start, so the head region is allocated whole: the floor on
 allocated bytes is about one region, whatever is live.
 
-Bound on allocated bytes. Take the closed regions in use that neither
-wait (§R7.4) nor are left uncleaned by §R7.4 step 2 (those are outside
-this bound). A cleaning pass that does not stop on a failure (§R7.4)
-ends when the loop's test holds or when no closed region qualifies. In
-the first case these regions hold at most F times the live bytes; in
-the second each of them is more than half live, so together they hold at
-most 2 times the live bytes. So they hold at most max(F, 2) times the
-live bytes, 2 times at F = 1.2. Allocated bytes, outside the regions
-step 2 leaves and the positions held for a change (§R6.3, "Held
-positions"), are at most that, plus the head and the open cold region
-(the head's zeros ahead included), plus the regions that wait, whole,
-plus a header block per region in use and a tombstone block per free
-region (§R7.3). The waiting regions are a
-term of their own: the loop's test counts them only at their live
-parts' bytes, so F does not bound them, and while regions wait the file
-can stay above F times the live bytes by up to what they hold. A region
-that §R7.2's `Index` hold keeps is freed at the first region change
-whose new `Index` does not name it, if §R7.2's other conditions hold by
-then. Some wait for many region changes, or are never freed. Among
-them (§R7.4 step 6), a victim that holds a `rows_from` or `carry` record
+Bound on allocated bytes, at the end of a cleaning pass that did not
+stop on a failure (§R7.4). Take the closed regions (§R7.4) that do not
+wait, that step 2 did not leave uncleaned, and that hold no blob or part
+the writer is still to name (§R7.2). If the pass ended because the
+loop's test holds, they hold at most F times the live bytes, since the
+test counts each of them whole. If it ended because no candidate is
+left, each of them is more than half live, so together they hold at
+most 2 times the live bytes. Either way they hold at most max(F, 2)
+times the live bytes: 2 times at F = 1.2. Between passes, and after one
+that stopped on a failure, they can hold more.
+
+Allocated bytes at that point are at most that, plus the head and the
+open cold region (the head's zeros ahead included), plus, whole, the
+regions that wait and the closed regions that hold a blob or part the
+writer is still to name, plus a header block per region in use and a
+tombstone block per free region (§R7.3). Outside this count are the
+regions step 2 leaves, the positions held for a change (§R6.3, "Held
+positions"), and what a punch leaves allocated when it fails (§R7.3,
+§R6.3 step 4, §R6.5) or when the writer withholds it after `ENOSPC`
+(§R7.6).
+
+The waiting regions are a term of their own. The loop's test counts
+them only at their live parts' bytes, so F does not bound them: when
+the test holds, the regions in use can still exceed F times the live
+bytes, by up to what the waiting regions hold. A region that §R7.2's
+`Index` hold keeps is freed at the first region change whose new
+`Index` does not name it, if §R7.2's other conditions hold by then.
+Some wait for many region changes, or are never freed. Among them
+(§R7.4 step 6), a victim that holds a `rows_from` or `carry` record
 stays allocated whole for as long as its stream keeps the record. Such
 victims are at most as many as those records, and a stream has at most
 one of each (FORMAT-v6 §4.1's `Streams`). How many regions a cleaning
@@ -1638,11 +1648,10 @@ the stuck file on a full volume rather than write over that header.
 **A writer stuck by the `Index` hold.** A live writer can be stuck with
 no change in progress. When its head region is full, no region is free
 and growing the file fails with `ENOSPC`, the region change cannot
-start. The regions that only §R7.2's `Index` hold keeps, cleaning's
-victims and regions retention emptied, hold no live item (a victim may
-still hold old parts, which §R7.1 counts as live), but they are not
-freed: the hold ends only at a region change, and that change is
-the one that needs a region. Every commit fails, and the writer stops at
+start. The regions that only §R7.2's `Index` hold keeps (cleaning's
+victims and regions retention emptied, for example) are not freed: the
+hold ends only at a region change, and that change is the one that
+needs a region. Every commit fails, and the writer stops at
 the dropped-tick limit, as above. A writer open frees no such region
 either, since it keeps every region an `Index` in the base's log names
 (§R6.4), and after an unclean end its own region change (§R6.4 step 3)
@@ -2657,7 +2666,7 @@ What open recovers. "Acknowledged": the commit's sync returned success.
 | killed after a commit's write, before its sync returned, the sync having failed | the commit's pages possibly clean and not on disk | the next writer's open writes the checked bytes again and syncs before changing region (§R6.4 step 2); if the pages were evicted, they do not check and the log ends before the commit, which was never acknowledged |
 | `ENOSPC` while extending or reusing | the change or the commit not written | §R7.6; the file is as after a failed commit |
 | parts written and synced, the `Index` that names them not yet durable (a region change, a cleaning's or a close's `Index`) | parts in the open cold region that no durable `Index` names | the base's `Index` and its own parts are read as before; the next writer open frees a cold region that holds nothing named (§R6.4), or keeps one that also holds named blobs or parts, the unnamed parts dead bytes in it |
-| region change: parts and header synced, the new `Index` not | a change in progress; the base's parts, and the new ones, which no `Index` that checks names | the base is read to `prev_end` with its own parts, which are still live (§R7.1). A live writer writes the same `Index` again (§R6.3). The next writer open completes the change at another position (§R6.4 step 1): it builds the `Index` from the base's catalog and moves entries into parts as §R3.1 says, writing new parts as needed. The parts the failed attempt wrote are named by no `Index` that checks; they are dead bytes, and their cold region is freed by §R7.2 when its live count is 0 and no `Index` in the base's log names it |
+| region change: parts and header synced, the new `Index` not | a change in progress; the base's parts, and the new ones, which no `Index` that checks names | the base is read to `prev_end` with its own parts, which are still live (§R7.1). A live writer writes the same `Index` again (§R6.3). The next writer open completes the change at another position (§R6.4 step 1): it builds the `Index` from the base's catalog and moves entries into parts as §R3.1 says, writing new parts as needed. The parts the failed attempt wrote are named by no `Index` that checks; they are dead bytes, and their cold region is freed when §R7.2's conditions hold |
 | region change: the `Index`, naming new parts, fails its sync, after the header's sync returned; the writer is killed before the retry | the header; the `Index` whole, torn or absent; the parts' cold region still in place, since §R7.2 holds it until a change completes | if the `Index`'s bytes persisted and check, the change completed and its `Index` names the parts, which the hold kept. Otherwise a change in progress: the base is read to `prev_end` with its own parts, and the next writer open completes the change at another position (§R6.4 step 1), with an `Index` built from the base's catalog; the failed attempt's parts are named by nothing that checks, and their region is freed once nothing else in it is live and no `Index` in the base's log names it (§R7.2's `Index` hold). A live writer instead writes the same `Index` again, with the same parts (§R6.3). After `ENOSPC` the retry is at another position, and the first position's header names the base; if its `Index` persisted, it names the parts, so §R7.2 holds them until the retried change completes, wherever it is |
 | an `Index` naming parts fails its write or sync, its bytes persist, the writer is killed before it leaves the region | the `Index` in the base's log; its parts' cold region still in place, since §R7.2 held it | the open reads the `Index` and its parts; a writer open writes the `Index` again (§R6.4 step 2) and keeps the parts' region |
 | a part rewritten by cleaning or by §R3.1's rule, the new `Index` durable, the old part's region not yet punched | both copies | the open reads the parts the base's `Index` records name; the old part's region is free once the base has no `Index` naming it, and is freed (§R7.3) |
