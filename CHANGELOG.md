@@ -89,10 +89,11 @@ prerelease, but does not publish to crates.io.
   file restored over it, and another file copied over it. Earlier builds
   of this reader read an earlier copy as the file, and so returned an
   older history than they had already returned. A shorter copy failed
-  the refresh with an I/O error. One case is still read silently: a copy
-  that lacks only a plain view's last commit, with no marker after that
-  commit, is read as that commit's dropped pages would be
-  (FORMAT-v6-regions §R8.2, "A file overwritten in place").
+  the refresh with an I/O error. A copy that lacks only records a failed
+  sync can drop at the end of a plain view is still read silently, as
+  those dropped pages would be. Those records are at most the view's
+  last commit, when no marker follows it, and the marker before that
+  commit (FORMAT-v6-regions §R8.2, "A file overwritten in place").
 - `ArchiveMut::create_with_layout` and `ArchiveMut::open_with_layout`
   with `archive::Layout::Regions { region_bytes }` (or `Layout::regions()`,
   8 MiB regions) write the region layout: create, filling a region with

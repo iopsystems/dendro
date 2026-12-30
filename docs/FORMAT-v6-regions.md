@@ -2139,7 +2139,11 @@ follows.
 - **An earlier copy.** The open a refresh makes (step 1, 2, 4 or 5) is
   compared with the view it would replace. So are a reader's reopen and
   the first open of its synced view, which compare with the plain view.
-  The open is `Evicted` if:
+  For a synced view, the open compared is the one before §R2.5 cuts it
+  at a last commit that nothing numbered one more follows. A failed sync
+  can drop the marker after a synced commit, and that cut then leaves
+  out the synced commit too. Comparing the cut open would report a
+  writer's dropped pages as a restore. The open is `Evicted` if:
   1. the newest head header it read (its change in progress, else its
      base) has a `seq` below `v`, or `v` and another `nonce`. Without a
      restore this does not happen. The view's head header was synced
@@ -2159,7 +2163,7 @@ follows.
      records, whose pages a failed sync can drop. A synced view's last
      commit with operations is synced. A synced view can end with the
      marker after that commit, or with an `Index` whose sync failed
-     after that marker.
+     after that marker. The open before the cut still finds that commit.
 
   A region file never shrinks under a writer. A header block that step 1
   reads past the end of the file opens again, and the open is compared
