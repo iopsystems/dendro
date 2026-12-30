@@ -679,6 +679,16 @@ choosing large regions. (The model behind the journal entry also wrote an
    kernel dropped (§7), not damage: restart at step 2, and the next
    attempt's log ends before it. Otherwise the attempt fails at this
    step.
+
+   Every reference of each `Index` in the log, the base's first and every
+   later one, must name a region whose header holds its `seq`: each `ref`
+   and record offset of its inline sections (§R3), each part its `Parts`
+   section names, each `ref` of a live entry of a part, and each record
+   its `LiveRecords` lists. A reference that does not fails the attempt,
+   with step 5's outcome for a mismatch. A dead entry's `ref`s are not
+   checked (§R3.1). This is what §R7.2's `Index` hold protects: an
+   earlier `Index` in the log is checked as the newest is, though the
+   commits after it may have removed what it names.
 5. Every `(seq, offset)` the resulting catalog names, and every part its
    `Index` names, must lie in a region
    whose header holds that `seq`. A mismatch means the writer freed or
@@ -692,12 +702,20 @@ choosing large regions. (The model behind the journal entry also wrote an
    (`DropSegments`, `RetireRows`), and the writer frees a region only after
    the commits that removed its items are durable and only while no
    `Index` in the base's log names anything in it (§R7.2, the `Index`
-   hold). So a log read to its end names no item in a freed region:
-   neither the catalog it ends with, whose items the durable commits
-   left live, nor any `Index` it decoded on the way, whose parts and
-   references step 4 read and resolved too, though the commits after
-   that `Index` may have removed them. A dead entry of a part is not
-   such a reference (§R3.1). The `Regions` section is not
+   hold). So neither the catalog a log read to its end builds, whose
+   items the durable commits left live, nor any `Index` in that log,
+   whose references step 4 resolves, names a region that has been freed:
+   the first because the commits that removed its items are durable, the
+   second by the hold. A dead entry of a part is not such a reference
+   (§R3.1). No operation in the log refers to bytes outside its own
+   record, except a `MoveBlobs`, whose `to` names a cold region (§R7.8). That region may have been
+   freed since: a later operation in the same log drops the segment or
+   moves its blob again, no `Index` names the region, and §R7.2 frees
+   it. So an open does not resolve a `MoveBlobs`'s `to` when it applies
+   the operation, only the references of the catalog it ends with (this
+   step) and of each `Index` (step 4). A refresh that meets such a
+   `MoveBlobs` can find the region gone and open again (§R8.2); the
+   open applies it without resolving it. The `Regions` section is not
    compared with the vector: it is as of its `Index`, and a region it lists
    may since have been freed and reused.
 6. Read the length and every region header again. If the vector
@@ -1239,9 +1257,8 @@ A region is free when all of these hold:
   `Index` there names makes the open `Corrupt`. This holds whatever the
   live-byte count: a region that holds no live byte, because the
   commits after the `Index` removed its items, is kept all the same. It
-  is freed only after the next region change, once the new head's
-  `Index` sync has returned and that `Index`, the first of the new
-  base's log, does not name it. A dead entry of a part is not a
+  is freed only after a region change whose new `Index`, the first of
+  the new base's log, does not name it, once that `Index` is durable. A dead entry of a part is not a
   reference the `Index` holds, so the hold does not keep the region its
   `ref`s name (§R3.1);
 - for a head region, a later head region's `Index` (or a later `Index`
@@ -1251,8 +1268,10 @@ A region is free when all of these hold:
   per-commit sync: a punch is a metadata change, and on a platform whose
   per-commit sync is a barrier it could otherwise reach the disk before
   the commit that freed the region;
-- when an uploader is attached (§R10), it has shipped the commit that
-  freed the region and every commit before it;
+- when an uploader is attached (§R10), it has shipped the record that
+  frees the region, as §R10 names it (with the `Index` hold, the
+  opening `Index` of the region change that ended the hold), and every
+  record before it;
 - it is not a region that a failed record names outside its own head
   region, until the region change that excludes the record has
   completed: the new head's `Index` sync has returned (§R6.3). Two kinds
@@ -1335,10 +1354,13 @@ While the bytes of regions in use (each counted from its start to the end
 of what is written in it) exceed F times the live bytes, the writer
 cleans one closed region (head or cold, not the base and not the open cold
 region; a cold region may hold parts): the one with the fewest live bytes, the lowest `seq` on a tie,
-and only if at most half its bytes are live. A region already cleaned
-that waits for the next region change (step 6: its old parts, or an
-`Index` in the base's log that names it) is not a candidate: cleaning it
-again would move nothing. If none qualifies, it waits.
+and only if at most half its bytes are live. A closed region with no
+live bytes, or one already cleaned, that waits for a region change
+(step 6: its old parts, or an `Index` in the base's log that names it,
+§R7.2's `Index` hold) is not a candidate: cleaning it would move
+nothing. A region that retention emptied while the hold keeps it is
+such a region, though it was never cleaned. If none qualifies, it
+waits.
 Victims are cleaned after a commit's sync, one after another, until the
 target holds or no closed region qualifies.
 
@@ -1377,17 +1399,29 @@ To clean a victim:
 6. When those commits are synced, the victim holds nothing live but the
    old parts of step 5, which the base's log still names (§R7.1). Its
    live count falls to 0 at the next region change, when the new head's
-   `Index` sync returns and no `Index` in the base's log names them; a
+   `Index` is durable and no `Index` in the base's log names them; a
    victim that held no part reaches 0 at once. Either way it is freed
    only when §R7.2 holds, the `Index` hold included: while an `Index` in
    the base's log names anything in the victim, a part or an inline
-   reference, it waits for the next region change, whose new `Index`
-   names none of it. A victim that held no part waits too whenever such
-   an `Index` names it, which is the usual case: step 1's `Index`, and
-   the base's opening `Index` for any item already live at the last
-   region change, name its items. Only a victim that no `Index` in the
-   base's log names is freed once its live count is 0. It is freed by
-   §R7.2 and §R7.3. Until then it counts as in use, at its parts' bytes.
+   reference, it waits for the next region change whose new `Index`
+   does not name it. A victim that held no part waits too whenever such
+   an `Index` names it, which is the usual case: the base's opening
+   `Index` names every item live at the last region change, and a
+   victim is never the base, so its items were written before that
+   `Index` unless it is a cold region opened since. Step 1's `Index`
+   names the victim's items too, but step 1 writes one only when no
+   `Index` after a head victim is durable, which the base's opening
+   `Index` is. Only a victim that no `Index` in the base's log names is
+   freed once its live count is 0. It is freed by §R7.2 and §R7.3.
+   Cleaning does not restate a stream's `rows_from` record (its newest
+   `ResetStream`) or its `carry` record when that record holds no live
+   row, and an `Index` names both (§R3); a victim that holds one is
+   named by every later `Index` while the stream keeps it, so the region
+   change that frees it may never come. §R7.1 lists both records as live
+   items, so such a victim also holds more than its old parts after
+   these commits. This draft does not yet say what frees it. Until it is freed, a victim that held parts counts as
+   in use at its parts' bytes; how a victim without parts counts while
+   it waits is not decided (the journal entry's 2026-12-29 section).
 
 If a `Blobs` write, its sync, or the `MoveBlobs` commit fails, the cleaning
 stops: the victim keeps its live items, the open cold region is closed,
@@ -2298,11 +2332,16 @@ uploader deletes the objects of a region freed at a writer open, as it
 does those of any freed region. The writer may not free a region until
 the uploader has shipped the record that frees it and every record
 before it (the punch floor, applied to freeing). That record is the
-commit that removed the region's last live item; for a region whose last
-live items were parts, it is the opening `Index` of the region change
-after which no `Index` in the base's log names them (§R7.1, §R7.4 step
-6). The uploader deletes a region's objects once that record has
-shipped. §R7.2 lists that floor among its conditions. A writer open with
+later of two: the commit that removed the region's last live item, and,
+when an `Index` in the log of the base at that commit named anything in
+the region, parts or inline references (§R7.2's `Index` hold), the
+opening `Index` of the region change that ended the hold. Without the
+second, a restore can lose the region: the base H1's `Index` names
+region R inline, commit X removes R's last item and ships, R's objects
+are deleted, and the host is lost before the next head's `Index` ships;
+the restored file's newest head is H1, whose `Index` names R, which
+reads as zeros, and the open reports `Corrupt` (§R5 step 4). The
+uploader deletes a region's objects once that record has shipped. §R7.2 lists that floor among its conditions. A writer open with
 an uploader attached frees nothing at open (§R6.4) until the uploader
 has caught up with the log it found. Tombstones are not shipped:
 restoring the file is placing each object at its position, and a
