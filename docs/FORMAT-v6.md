@@ -1159,7 +1159,7 @@ Each rule below is `FORMAT.md`'s, restated against records:
 | `replace_segment_index` | `SegmentIndex` |
 | `insert_segment`, `insert_segment_with_index` (`ArchiveMut`, used by metriken-storage's converter) | `Segment` |
 | `Transaction::delete_segment` | `DropSegments` and `Bound`; of a stream's newest segment, outside a compaction that replaces it, also `ResetStream` and `CarryRows` (§5.1) |
-| `ArchiveMut::transaction` | every operation the closure issues, buffered and written as one `Commit` when it returns `Ok`; nothing is written on `Err` |
+| `ArchiveMut::transaction` | the operations the closure's calls stage, buffered and written as one `Commit` when it returns `Ok`; nothing is written on `Err` |
 | `insert_source(_with_uuid)`, `set_origin`, `set_heartbeat_interval` | `AddSource`, `SetOrigin`, `SetHeartbeatInterval` |
 | `checkpoint_passive`, `CHECKPOINT_INTERVAL`, `wal_autocheckpoint` | removed: every commit is in the file |
 | `incremental_vacuum`, `reclaim_if_fragmented`, `RECLAIM_*` | replaced by punching dead records (§10.3) |

@@ -3996,25 +3996,38 @@ Tests (`region/parts_tests.rs` unless named):
   (`store/region_tests.rs`): a refresh finds a valid `Index` and then one
   whose `Segments` part states 6 entries over a body of 1, and is
   `Corrupt`; red when the refresh skips every `Index` after the first.
-- One test for each id, address and bitmap field of the key, each an
-  earlier `Index` that differs from the one checked before it only in
-  that field, `Corrupt`, and red with that field alone dropped from the
-  key: `an_earlier_index_differing_only_in_a_source_id_is_checked` (the
+- One test for each id, address and bitmap field of the key, and for a
+  `Segments` part's `entries`, each an earlier `Index` that differs from
+  the one checked before it only in that field, `Corrupt`, and red with
+  that field alone dropped from the key:
+  `an_earlier_index_differing_only_in_a_source_id_is_checked` (the
   source ids), `…_in_a_stream_source_id_…` and `…_in_a_stream_id_…`
   (the two ids of a `(source_id, stream_id)` pair),
   `…_in_an_inline_segment_source_id_…`,
   `…_in_an_inline_segment_stream_id_…` and
   `…_in_an_inline_segment_seq_…` (the three of an inline key),
   `…_in_a_part_source_id_…`, `…_in_a_part_crc_…`,
-  `…_in_a_part_address_…`, `…_in_a_part_length_…` and
+  `…_in_a_part_address_…`, `…_in_a_part_length_…`,
+  `…_in_a_parts_entry_count_…` (6 entries stated over a body of 5) and
   `…_in_the_dead_bits_…` (the bitmap's bytes, at the same length). Each
-  keeps every count of the key, so each is red with only its field
-  dropped. A part's `what`, and each of the five counts (sources,
+  keeps the five counts below: the entry-count test changes a part's
+  `entries`, which is not one of them, and its part's bitmap is empty
+  at both values. So each is red with only its field dropped; without
+  `entries`, `a_refresh_checks_each_index_it_finds_after_a_valid_one` is
+  red too. These tests name one part each, so a key that kept only the
+  first part of the list passed them all:
+  `…_in_its_second_parts_crc_…` names two parts, the second's CRC
+  changed, and is red when the key walks only the first part (its count
+  kept). A part's `what`, and each of the five counts (sources,
   streams, inline segments, parts, and a `dead` bitmap's length)
-  dropped alone, turn no test red. Without one of them the key is
-  ambiguous only between two `Index` records whose other fields line
-  up byte for byte, one with a field the other lacks, and no test
-  builds such a pair.
+  dropped alone, turn no test red. Without the count of parts the key
+  is still unambiguous: the parts are its last list, and each entry's
+  length follows from its own bytes (a `what`, a source id and a ref of
+  fixed width, then, for a `Segments` part, `entries` and the bitmap
+  after its length). Without a `what` or one of the other four counts
+  the key is ambiguous only between two `Index` records whose other
+  fields line up byte for byte, one with a field the other lacks, and
+  no test builds such a pair.
 
 **The budget in the spec.** §R3.1's sentence on this reader's budget
 read as if a merged `Index` also paid 16 bytes per entry; it now says
