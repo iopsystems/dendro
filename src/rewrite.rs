@@ -848,6 +848,10 @@ pub fn shared_sources(a: &Archive, b: &Archive) -> Result<Vec<String>> {
 /// provided both calls run inside one
 /// [`src.read_snapshot`](Archive::read_snapshot); otherwise a revision
 /// written to `src` between them is copied here and is not in the report.
+///
+/// On `Err` nothing of the copy is staged in `tx`: not the sources, rows or
+/// documents copied before the step that failed. A caller that ignores the
+/// error and commits writes what its other calls staged.
 pub fn copy_sources_into(
     src: &Archive,
     tx: &Transaction<'_>,
@@ -869,6 +873,9 @@ pub fn copy_sources_into(
 ///
 /// The encoder sees the uuid the source has in `src` while the copy seals
 /// its live tail, not the one the copy is minted with.
+///
+/// On `Err` nothing of the copy is staged in `tx`, as with
+/// [`copy_sources_into`].
 pub fn copy_sources_into_as_copies(
     src: &Archive,
     tx: &Transaction<'_>,
@@ -897,7 +904,14 @@ fn copy_sources(
     // retention landing mid-copy can evict a segment between the query that
     // selected it and the read that copies its bytes. `read_snapshot`'s own
     // doc names that second one; this is the path it was describing.
-    src.read_snapshot(|src| copy_sources_snapshotted(src, tx, spec, encoder, as_copies))
+    //
+    // All of it or none: a refusal part way through (the encoder, a source
+    // the destination already holds) would otherwise leave the sources and
+    // rows copied before it staged, and a closure that ignores the error
+    // would write a copy that is missing part of a source without a sign.
+    src.read_snapshot(|src| {
+        tx.atomic(|| copy_sources_snapshotted(src, tx, spec, encoder, as_copies))
+    })
 }
 
 fn copy_sources_snapshotted(
@@ -1131,6 +1145,9 @@ fn copy_sources_snapshotted(
 ///
 /// `src` is read in one [`Archive::read_snapshot`], one body at a time.
 /// `src` may be a converted v4 archive, which holds none.
+///
+/// On `Err` none of the revisions are staged in `tx`, as with
+/// [`copy_sources_into`].
 pub fn copy_documents_into(src: &Archive, tx: &Transaction<'_>) -> Result<CopiedDocuments> {
     tx.copy_documents_from(src)
 }

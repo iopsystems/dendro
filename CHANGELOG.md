@@ -157,6 +157,33 @@ prerelease, but does not publish to crates.io.
 
 ### Fixed
 
+- A call on the `Transaction` that `ArchiveMut::transaction` hands its
+  closure, and `rewrite::copy_sources_into`,
+  `rewrite::copy_sources_into_as_copies` and
+  `rewrite::copy_documents_into` on it, now stage nothing when they
+  return `Err`. Before, such a call could leave part of its work staged,
+  and a closure that ignored the error and returned `Ok` wrote that part.
+  0.8.5 is affected in `Transaction::insert_wal_rows`, which kept the
+  rows before the refused one, and in the copies of sources, which could
+  write a source whose encoder refused, marked complete if the original
+  was. In 0.9.0-alpha.1 through 0.9.0-alpha.3, for example:
+  `Transaction::insert_segment` or `Transaction::insert_wal_rows` refused
+  on a new stream still defined the stream; `Transaction::set_heartbeat`
+  refused for a negative heartbeat still set the interval given with it;
+  rows refused on an existing stream (two at one timestamp) could stay
+  live in what the closure had staged, so a later row at that timestamp in
+  the same closure was refused as a second live row, and a later
+  `Transaction::delete_segment` of the stream failed with `Error::Corrupt`
+  on an undamaged file; `Transaction::delete_segment` refused for a
+  damaged live row still dropped the segment; a copy of sources whose
+  encoder refused a live tail still wrote the source, marked complete if
+  the original was, with the streams before the refused one whole, the
+  refused stream without its live tail, and the streams after it
+  missing; a copy refused for a source the destination already held
+  still wrote the sources before it; and a copy of documents refused for
+  a damaged revision still wrote the revisions before it. A closure that
+  returns the error writes nothing, as before, and calls that succeed
+  stage what they did.
 - A version 6 writer's open (`ArchiveMut::open`, `Writer::open`) now
   syncs the archive's directory for every file, not only for a rebased
   one. When a create's directory sync after its rename failed, or the
