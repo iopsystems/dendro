@@ -710,14 +710,14 @@ Witnesses, each expected to fail:
 - `NoSameRetry`: a change's retry syncs again the very `Index` record
   that named parts and failed its sync (`IdxSame`).
 
-**Inline items.** §R6.4 keeps any region an `Index` in the base's log
-names, for inline items too; §R7.1 and §R7.2 state that only for parts.
-The rule the writer is to follow is: keep every region an `Index` in the
-base's log names, inline or through a part, the live writer included,
+**Inline items.** §R7.2's `Index` hold keeps every region an `Index` in
+the base's log names, inline or through a part, the live writer
+included, until a region change whose new `Index` no longer names it,
 because the reader resolves every reference of every `Index` in the log
-(`decode_index_in` in `src/archive/v6/index.rs`, and the comment on
-`index_seqs` in `src/archive/v6/writer/regions.rs`). The model does not
-have that rule yet:
+(§R5 step 4; `decode_index_in` in `src/archive/v6/index.rs`, and the
+comment on `index_seqs` in `src/archive/v6/writer/regions.rs`). The
+model was written when §R7.1 and §R7.2 stated that only for parts, and
+does not have the hold for inline references yet:
 
 - The writer open keeps every region an `Index` in the base's log names
   an entry in, inline or through a part, and every region a part it

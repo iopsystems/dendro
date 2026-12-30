@@ -1636,15 +1636,17 @@ gone-part witness `reg_p_base_gone`, and two mutations
 
 ### Inline items: which of §R6.4's and §R7.1's rules
 
-§R6.4 keeps any region an `Index` in the base's log names, inline items
-included, where §R7.1 and §R7.2 state that only for parts. The owner
-decided on 2026-12-29: the writer keeps every region that an `Index` in
-the base's log names, for inline references as well as parts, the live
-writer included, because the reader resolves every reference of every
-`Index` in the log (`decode_index_in` in `src/archive/v6/index.rs`; the
-comment on `index_seqs` in `src/archive/v6/writer/regions.rs`). The
-model does not have that rule yet; changing it is later work. What the
-model has:
+When this round began, §R6.4 kept any region an `Index` in the base's
+log names, inline items included, where §R7.1 and §R7.2 stated that only
+for parts. The owner decided on 2026-12-29: the writer keeps every
+region that an `Index` in the base's log names, for inline references as
+well as parts, the live writer included, because the reader resolves
+every reference of every `Index` in the log (`decode_index_in` in
+`src/archive/v6/index.rs`; the comment on `index_seqs` in
+`src/archive/v6/writer/regions.rs`). The spec now states it as §R7.2's
+`Index` hold, with §R5 step 4 resolving every reference of each `Index`
+in the log. The model does not have that rule yet; changing it is later
+work. What the model has:
 
 - What it resolves: the references of the final catalog, the one left
   after the log is applied (`TStaticOpen`, `OLog` and `OMeta`, the
