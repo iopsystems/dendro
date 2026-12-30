@@ -714,7 +714,7 @@ choosing large regions. (The model behind the journal entry also wrote an
    it. So an open does not resolve a `MoveBlobs`'s `to` when it applies
    the operation, only the references of the catalog it ends with (this
    step) and of each `Index` (step 4). A refresh that meets such a
-   `MoveBlobs` can find the region gone and open again (§R8.2); the
+   `MoveBlobs` can find the region gone and open again (§R8.3); the
    open applies it without resolving it. The `Regions` section is not
    compared with the vector: it is as of its `Index`, and a region it lists
    may since have been freed and reused.
@@ -853,7 +853,8 @@ The change also ends §R7.2's `Index` hold for every region that only an
 `Index` in the left region's log named: once the new `Index` is durable
 (§7's full sync), each such region that the new `Index` does not name
 and that meets §R7.2's other conditions is free, and is freed as §R7.3
-says, in one batch.
+says, in one batch; one that a condition still keeps, such as the
+uploader's floor, is freed later, when that condition holds.
 
 If step 1's parts, step 2 or step 3 fail, the change is retried at the
 next commit, with the same `prev_*`. Where the retry starts, and where it
@@ -1280,9 +1281,11 @@ A region is free when all of these hold:
   per-commit sync is a barrier it could otherwise reach the disk before
   the commit that freed the region;
 - when an uploader is attached (§R10), it has shipped the record that
-  frees the region, as §R10 names it (with the `Index` hold, the
-  opening `Index` of the region change that ended the hold), and every
-  record before it;
+  frees the region, as §R10 names it (the latest of: the commit that
+  removed its last live item; with the `Index` hold, the opening
+  `Index` of the region change that ended the hold; for a head region,
+  the opening `Index` of the next head region), and every record before
+  it;
 - it is not a region that a failed record names outside its own head
   region, until the region change that excludes the record has
   completed: the new head's `Index` sync has returned (§R6.3). Two kinds
@@ -1419,7 +1422,7 @@ To clean a victim:
    an `Index` names it, which is the usual case: the base's opening
    `Index` names every item live at the last region change, and a
    victim is never the base, so its items were written before that
-   `Index` unless it is a cold region opened since. Step 1's `Index`
+   `Index` unless it is a cold region written to since. Step 1's `Index`
    names the victim's items too, but step 1 writes one only when no
    `Index` after a head victim is durable, which the base's opening
    `Index` is. Only a victim that no `Index` in the base's log names is
@@ -1484,8 +1487,8 @@ Bound on allocated bytes, whatever F: every closed region in use that the
 cleaner leaves is more than half live, so the regions in use hold at most
 2 times the live bytes, plus the head and the open cold region (the head's
 zeros ahead included), plus the regions cleaned or emptied by retention
-since the last region change, which wait for the next one (§R7.4 step
-6, §R7.2's `Index` hold; how many a cleaning pass leaves waiting is not
+that still wait for a region change to free them (some may wait for
+many, §R7.4 step 6; §R7.2's `Index` hold; how many a cleaning pass leaves waiting is not
 bounded here), plus a header block per region in use and a
 tombstone block per free region (§R7.3). F sets
 where below that bound the file settles: in the model, at the default
@@ -1555,12 +1558,18 @@ either. The file then stays stuck:
   frees the held positions and any region that the change waited on.
   Nothing in the file needs repair.
 
+Completing in place would need no allocation here, but round 8 showed
+that a writer open cannot tell whether the in-progress header is durable
+(§R6.4 step 1, "Why not at the same position"), so this draft accepts
+the stuck file on a full volume rather than write over that header.
+
 **A writer stuck by the `Index` hold.** A live writer can be stuck with
 no change in progress. When its head region is full, no region is free
 and growing the file fails with `ENOSPC`, the region change cannot
 start. The regions that only §R7.2's `Index` hold keeps, cleaning's
-victims and regions retention emptied, hold no live byte, but they are
-not freed: the hold ends only at a region change, and that change is
+victims and regions retention emptied, hold no live item (a victim may
+still hold old parts, which §R7.1 counts as live), but they are not
+freed: the hold ends only at a region change, and that change is
 the one that needs a region. Every commit fails, and the writer stops at
 the dropped-tick limit, as above. A writer open frees no such region
 either, since it keeps every region an `Index` in the base's log names
@@ -1568,11 +1577,6 @@ either, since it keeps every region an `Index` in the base's log names
 needs a region as well. Recovery is as above: free space on the volume
 outside the file, or grow it; the next region change then completes and
 ends the hold, and the regions it kept are freed.
-
-Completing in place would need no allocation here, but round 8 showed
-that a writer open cannot tell whether the in-progress header is durable
-(§R6.4 step 1, "Why not at the same position"), so this draft accepts
-the stuck file on a full volume rather than write over that header.
 
 ### R7.7 `space_stats`
 
@@ -2359,18 +2363,27 @@ uploader deletes the objects of a region freed at a writer open, as it
 does those of any freed region. The writer may not free a region until
 the uploader has shipped the record that frees it and every record
 before it (the punch floor, applied to freeing). That record is the
-later of two: the commit that removed the region's last live item, and,
-when an `Index` in the log of the base at that commit named anything in
-the region, parts or inline references (§R7.2's `Index` hold), the
-opening `Index` of the region change that ended the hold. Without the
-second, a restore can lose the region: the base H1's `Index` names
+latest of these that apply: the commit that removed the region's last
+live item; when an `Index` in the log of the base at that commit named
+anything in the region, parts or inline references (§R7.2's `Index`
+hold), the opening `Index` of the region change that ended the hold;
+and, for a head region, the opening `Index` of the next head region,
+without which a restore still needs the region's log. A head region
+whose commits were all `Beat` or `PatchMetadata` never held a live
+item, and the last applies alone. Without the third, a restore can lose
+every head: commit X retires the last live row of head H1 and ships,
+the writer changes to H2, whose `Index` is durable on the host but not
+shipped, H1's objects are deleted, and the host is lost; the bucket
+holds no newest head. Without the second, a restore can lose the region: the base H1's `Index` names
 region R inline, commit X removes R's last item and ships, R's objects
 are deleted, and the host is lost before the next head's `Index` ships;
 the restored file's newest head is H1, whose `Index` names R, which
 reads as zeros, and the open reports `Corrupt` (§R5 step 4). The
 uploader deletes a region's objects once that record has shipped. §R7.2 lists that floor among its conditions. A writer open with
 an uploader attached frees nothing at open (§R6.4) until the uploader
-has caught up with the log it found. Tombstones are not shipped:
+has caught up with the log it found and, for a region whose hold the
+open's own region change ended, has shipped that change's opening
+`Index`. Tombstones are not shipped:
 restoring the file is placing each object at its position, and a
 position no object fills reads as zeros, which is free (§R2.2).
 

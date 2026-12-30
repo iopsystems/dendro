@@ -2586,7 +2586,10 @@ The S3 shipping design (the 2026-12-15 entry) under B:
 - **W1, the punch floor**, becomes a *reuse floor*: the writer must not
   free (punch or reuse) a region until the uploader has shipped the commit
   that made it free, and every commit before it. Until then the bucket's
-  newest `Index` may still name the region's items.
+  newest `Index` may still name the region's items. Which record that
+  is, with the `Index` hold and for a head region that was left, is in
+  "2026-12-29: an `Index` in the base's log keeps the regions it names"
+  below (FORMAT-v6-regions §R10).
 - **W2, a range safe to ship**, applies to the head region only, by the
   synced test above. Cold regions and closed head regions never change
   until freed, so the uploader ships each once, whole, after its last
@@ -4055,7 +4058,8 @@ names no item in a freed region", which holds only if such regions are
 kept. Cleaning makes the case common: the base's opening `Index` names
 every item live at the last region change, and a victim is never the
 base, so its items were written before that `Index` unless it is a cold
-region opened since. (Cleaning's step 1 `Index` also names a head
+region written to since (the open cold region stays open across region
+changes). (Cleaning's step 1 `Index` also names a head
 victim's items, but step 1 writes one only when no `Index` after the
 victim is durable, and the base's opening `Index` is.)
 
@@ -4076,11 +4080,20 @@ is not a reference the `Index` holds, so §R3.1's sentence that a dead
 entry's region may be freed stands.
 
 Two consequences changed other text. §R10's shipping floor: the record
-that frees a region is now the later of the commit that removed its last
-live item and the opening `Index` of the region change that ended the
-hold; with the old floor, an uploader could delete a region's objects
-while the newest shipped head's `Index` still named it, and a restore
-from that point is `Corrupt`. §R5 step 5: a `MoveBlobs` in the base's
+that frees a region is now the latest of those that apply: the commit
+that removed its last live item; the opening `Index` of the region
+change that ended the hold; and, for a head region, the opening `Index`
+of the next head region. With the old floor, an uploader could delete a
+region's objects while the newest shipped head's `Index` still named
+it, and a restore from that point is `Corrupt`. The old floor also left
+out a head region that was left: a commit that retires the head's last
+live row ships, the writer changes to the next head, whose `Index` is
+durable on the host but not shipped, the left head's objects are
+deleted, and a host lost then leaves the bucket with no newest head. A
+head whose commits were all `Beat` or `PatchMetadata` never held a live
+item, so only the next head's `Index` frees it. A writer open with an
+uploader also waits, for a region whose hold its own region change
+ended, until that change's opening `Index` has shipped. §R5 step 5: a `MoveBlobs` in the base's
 log can name a cold region that a later operation in the same log
 emptied, which no `Index` names and §R7.2 frees, so step 5 now says the
 claim for the catalog and for each `Index`, and that an open does not
@@ -4118,7 +4131,8 @@ and bursts can be larger. That is not measured.
 - *A victim the hold may never release.* Cleaning does not restate a
   stream's `rows_from` record (its newest `ResetStream`) or its `carry`
   record when that record holds no live row, and an `Index` names both
-  (`catalog_seqs` and `space::all_pins` in the writer). A victim that
+  (`catalog_seqs` in `src/archive/v6/writer/regions.rs`, and
+  `space::all_pins` in `src/archive/v6/space.rs`). A victim that
   holds one is named by every later `Index` while the stream keeps it,
   so no region change ends the hold; §R7.1 also lists both records as
   live. §R7.4 step 6 now says so and does not say what frees it.
