@@ -4013,3 +4013,61 @@ body's length, and, for an `Index` whose parts are checked without
 merging, 16 bytes per `Segments` entry.
 
 **Not built.** As in the earlier rounds: the writer's share of parts.
+
+## 2026-12-29: an `Index` in the base's log keeps the regions it names
+
+**The contradiction.** An open decodes every `Index` in the base head
+region's log and resolves every reference in each, with their parts
+(§R5 step 4); a freed region that an earlier `Index` there names makes
+the open `Corrupt`. The spec disagreed with itself about keeping such
+regions. §R6.4 (what a writer open frees) kept a region "named by an
+`Index` in the base's log (a part it names, or any reference it
+holds)". §R7.1 said so only for parts, and its live-byte count drops an
+item when an operation removes it. §R7.2 let a region be freed once its
+live count was 0 and its other conditions held, none of which covered a
+region an earlier `Index` still references. §R7.4 step 6 said "a victim
+that held no part reaches 0 at once", and it was then freed. §R5 step 5
+said "a log read to its end names no item in a freed region", which
+holds only if such regions are kept. A cleaning makes the case common:
+step 1 writes an `Index` naming a head victim's items before it moves
+them, and the base's opening `Index` names every item live at the last
+region change.
+
+The writer of step 4 already followed §R6.4: `index_seqs` in
+`src/archive/v6/writer/regions.rs` collects the regions every `Index`
+in the base's log names (inline references; that writer writes no
+parts), and a writer open frees none of them. There is no cleaner yet.
+
+**The decision (owner, 2026-12-30).** Tighten the spec: the writer
+keeps every region that an `Index` in the base head region's log names,
+for inline references as well as parts. The reader is not loosened.
+§R7.2 now states it once as a condition for freeing, *the `Index`
+hold*, and §R5 step 5, §R6.4, §R7.1 and §R7.4 refer to it. §R7.1 keeps
+the live-byte count apart from it: a region can hold no live byte and
+still be kept. A dead entry of a part is not a reference the `Index`
+holds, so §R3.1's sentence that a dead entry's region may be freed
+stands.
+
+**Not taken: loosen the reader.** A reader could resolve only the
+references of the catalog it ends with, and skip or tolerate a freed
+region named only by an earlier `Index`. That keeps the old §R7.4 (a
+victim without parts freed at once) but gives up §R5 step 4's check of
+every `Index` in the log, which is how an open finds a damaged earlier
+`Index` or part, and it changes the readers that main already has.
+
+**The cost.** A region that such an `Index` names is freed only after
+the next region change, whose new `Index` no longer names it. Most
+cleaning victims are such regions, so they stay allocated, in use, until
+then; so do regions that retention empties.
+
+**Open.** §R7.4's loop cleans victims "until the target holds", and a
+waiting victim "counts as in use, at its parts' bytes". If a waiting
+victim counts whole, as §R7.4's definition of bytes in use says, a pass
+does not lower bytes in use by cleaning and can go on to clean every
+qualifying region; if it counts at its parts' bytes, as step 6 says,
+bytes in use undercount what is allocated until the change. §R7.5's
+bound now carries the waiting regions as a term of their own, not
+bounded. On a full volume, a cleaning that needs a new cold region
+allocates before anything it cleans is freed, and the region change that
+would end the hold needs a free position or growth itself (§R7.6). These
+are not settled here.
