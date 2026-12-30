@@ -171,6 +171,7 @@ CONSTANTS
     MutPartNoSync,    \* mutation: a part is not synced before the Index that names it
                       \* (the Index's own sync is the first to cover it)
     MutNoPartHold,    \* mutation: a failed Index does not hold its parts' regions (§R7.2)
+    MutNoCloseHold,   \* mutation: MutNoPartHold for a close's Index only
     MutNoDead,        \* mutation: an Index leaves out the dead marks of its parts
     MutOpenKeepNoParts \* mutation: the writer open's keep set leaves out the parts the
                       \* Index records in the base's log name (§R6.4)
@@ -989,7 +990,7 @@ CloseSync ==
           /\ UNCHANGED g
        \/ /\ SyncBad
           /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 2, !.ab = TRUE, !.fl = Fl1, !.pt = nm,
-                            !.held = HoldParts(nm)]
+                            !.held = IF MutNoCloseHold THEN w.held ELSE HoldParts(nm)]
           /\ g' = [g EXCEPT !.fidx = FailIdx(i)]
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, rseen, rchg, rmv>>
     /\ UnchRd
@@ -2051,6 +2052,21 @@ NoDeadDrop == ~\E id \in 1..(nextR - 1) :
 NoDeadMove == ~\E id \in 1..(nextR - 1) :
                  rec[id].kind = "I" /\ \E d \in rec[id].dead : Has(rec[id].full, d[2][1])
 NoRewrite == ~\E id \in synced : rec[id].kind = "I" /\ \E pid \in rec[id].pt : rec[pid].x # 0
+(* NoCloseParts: a close's Index naming parts is written while the crash *)
+(* and the writer open are both still to come.  NoOpenPartGone: an open's  *)
+(* next part read (OMeta) finds the part's region header as its vector     *)
+(* says but the part gone from its slot (freed): the open starts again or *)
+(* fails.  NoSameRetry: a change's retry syncs again the very Index record *)
+(* whose sync failed, one that names parts (IdxSame).                      *)
+NoCloseParts == ~(/\ w.pc = "xsync" /\ g.crashes = 0 /\ g.opens = 0
+                  /\ rec[cells[w.p][w.k]].pt # {})
+NoOpenPartGone == \A r \in Readers :
+                     ~(/\ rd[r].pc = "o_meta" /\ rd[r].pts # {}
+                       /\ LET pid == CHOOSE x \in rd[r].pts : TRUE
+                              q == rec[pid] IN
+                          /\ q.p < rd[r].L /\ HS(rd[r].vec[q.p]) = q.seq
+                          /\ HRole(rd[r].vec[q.p]) = "C" /\ cells[q.p][q.k] # pid)
+NoSameRetry == ~(w.pc = "isync" /\ w.n # -1 /\ cells[w.n][1] \in g.fidx)
 NoRefreshPart == \A r \in Readers :
                     ~(/\ rd[r].pc = "f_pres" /\ NewParts(r, rd[r]) # {}
                       /\ \A pid \in NewParts(r, rd[r]) : PartOK(cells, nreg, pid))
