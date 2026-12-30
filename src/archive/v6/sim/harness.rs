@@ -523,7 +523,13 @@ pub fn run(cfg: &Config, chooser: Box<dyn Chooser>, rng_seed: u64) -> Result<Rep
     }
     for r in 0..cfg.readers {
         let env = env.clone();
-        tasks.push((false, Box::new(move || reader_task(&env, r + 1))));
+        tasks.push((
+            false,
+            Box::new(move || {
+                reader_task(&env, r + 1);
+                check_not_behind(&env, "a reader's last op");
+            }),
+        ));
     }
     let ran = sched.run(tasks, Duration::from_secs(60));
     let mut o = env.oracle();
@@ -1218,7 +1224,10 @@ fn reader_task(env: &Env, me: usize) {
             return;
         }
     }
+    // A count left by an earlier run on this thread is not this run's.
+    crate::archive::store::take_not_behind_fired();
     for i in 0..env.cfg.reader_ops {
+        check_not_behind(env, "a reader op");
         sched::boundary();
         if env.sched.aborted().is_some() {
             return;
@@ -1348,8 +1357,21 @@ fn check_read(env: &Env, m: &Model, floor: usize, synced: bool) -> usize {
     }
 }
 
+/// A violation when a read on this thread found its file overwritten in
+/// place by an earlier copy (FORMAT-v6-regions §R8.2): the simulator never
+/// does that, so the check took a writer's state for a restore.
+fn check_not_behind(env: &Env, what: &str) {
+    let n = crate::archive::store::take_not_behind_fired();
+    if n > 0 {
+        env.oracle().violation(format!(
+            "{what}: a held view was read as overwritten in place {n} times, with no overwrite"
+        ));
+    }
+}
+
 fn classify_error(env: &Env, e: &Error, hit: bool, _db: Option<&Archive>, what: &str) -> usize {
     sched::trace(|| format!("{what} returned an error: {e}"));
+    check_not_behind(env, what);
     let mut o = env.oracle();
     match e {
         Error::Evicted { .. } => {

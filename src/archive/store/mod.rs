@@ -488,6 +488,21 @@ fn reopen_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Res
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// How many times [`not_behind`] found an open behind the view, on
+    /// this thread: the simulator never writes an earlier copy over a
+    /// file, so it fails a run where this is not 0.
+    static NOT_BEHIND_FIRED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Take the count of [`not_behind`]'s `Evicted` on this thread since the
+/// last call.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn take_not_behind_fired() -> u64 {
+    NOT_BEHIND_FIRED.with(|n| n.replace(0))
+}
+
 /// Check that `fresh`, a new open of the region file a reader holds, is
 /// not behind `held`, the reader's view of it (FORMAT-v6-regions §R8.2
 /// "A file overwritten in place"). `same_file` cannot tell an earlier
@@ -557,6 +572,8 @@ fn not_behind(held: &View, fresh: &Opened, held_synced: bool, what: &str) -> Res
                 .is_some_and(|p| p.seq == v && behind(p.first_number.saturating_sub(1)))
     });
     if older || reissued || shorter || left_short {
+        #[cfg(any(test, feature = "test-support"))]
+        NOT_BEHIND_FIRED.with(|n| n.set(n.get() + 1));
         return Err(Error::Evicted {
             what: what.to_string(),
         });
