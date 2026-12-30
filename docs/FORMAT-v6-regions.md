@@ -2278,7 +2278,8 @@ the limits below.
      (§R8.3), so no writer issues `v` again. A write to that block that
      fails partway can leave no `seq` there; but the block is written
      only once a later head, with a higher `seq`, is durable (§R7.2), and
-     a writer open reads that one.
+     a writer open reads that head or a newer one, since the newest head
+     is never freed.
   3. it reads the view's head as its base, with the same `seq` and
      `nonce`, and its last record's number is more than `k` below the
      view's.
@@ -2491,10 +2492,11 @@ last live row of head H1 and ships, the writer changes to H2, whose
 `Index` is durable on the host but not shipped, H1's objects are
 deleted, and the host is lost; the bucket holds neither H1 nor H2. If
 an older head is left, a restore takes it, without commit X and the
-commits before it in H1, or reports `Corrupt` when that head's log
-names a region whose objects have been deleted (§R5 step 4). If none is
-left, the open reports `Corrupt`, since the file has no head region
-(§R5 step 3). Without the second, a restore can lose the region: the
+commits before it in H1, or reports `Corrupt` when an `Index` in that
+head's log, or the catalog the log ends with, names a region whose
+objects have been deleted (§R5 steps 4 and 5). If none is left, the
+open reports `Corrupt`, since the file has no head region (§R5 step 3).
+Without the second, a restore can lose the region: the
 base H1's `Index` names region R inline, commit X removes R's last item
 and ships, R's objects are deleted, and the host is lost before the next
 head's `Index` ships; the restored file's newest head is H1, whose
