@@ -2318,8 +2318,9 @@ the limits below.
   files, since a region's bytes under one `seq` and `nonce` only grow.
 
 While the overwrite is unfinished, a refresh reads a file that is part
-one and part the other. It can then return `Corrupt`, or an error that
-the file is not an archive; a refresh after the copy is whole returns
+one and part the other. It can then return an error other than
+`Evicted`, such as `Corrupt` for a record the view names whose bytes
+the copy has replaced; a refresh after the copy is whole returns
 `Evicted`.
 
 Each check compares the open's result with the view, and reads nothing
