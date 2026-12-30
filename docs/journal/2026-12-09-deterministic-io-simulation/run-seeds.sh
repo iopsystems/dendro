@@ -2,10 +2,12 @@
 # Run simulation seeds in parallel: run-seeds.sh <mode> <first> <count> [jobs]
 # <mode> is adversarial, ext4 or xfs. Prints one line per seed, ending in
 # the layout it ran (SIM_LAYOUT, linear by default); a failing seed prints
-# its violations. Exits 3 when the seed lines tagged with the layout asked
-# for are not one per seed (a build that failed, or a stale binary that
-# does not run the seeds or ignores SIM_LAYOUT), whether or not a seed
-# failed; otherwise 1 when any seed failed or any process exited non-zero.
+# its violations. Exits with cargo's status when the build fails, and 2
+# when the build names no test binary. Otherwise exits 3 when the seed
+# lines tagged with the layout asked for are not one per seed (a binary
+# that cannot run, or a stale one that does not run the seeds or ignores
+# SIM_LAYOUT), whether or not a seed failed; otherwise 1 when any seed
+# failed or any process exited non-zero.
 #
 # Each process writes stderr, which carries the seed and violation lines,
 # to <j>.log, and stdout, which carries the test harness's own lines, to

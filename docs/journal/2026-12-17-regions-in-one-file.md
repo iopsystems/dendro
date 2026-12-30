@@ -2194,6 +2194,11 @@ rows, for which plan step 5's replay stays the test.
 
 ## The design, in one page
 
+(Since 2026-12-29 a region that an `Index` in the base's log names is
+not freed at once, even with nothing live: see "2026-12-29: an `Index`
+in the base's log keeps the regions it names" below. The text here is
+as it was.)
+
 The format text is [FORMAT-v6-regions.md](../FORMAT-v6-regions.md), a
 draft of the sections of FORMAT-v6 that change. In short:
 
@@ -2320,6 +2325,11 @@ answers it by running the same crash replay and gates on the region
 layout before 0.9.0.
 
 ## Cleaning
+
+(Since 2026-12-29 a region that an `Index` in the base's log names is
+not freed at once, even with nothing live: see "2026-12-29: an `Index`
+in the base's log keeps the regions it names" below. The text here is
+as it was.)
 
 The rule is the gate's, at F = 1.2 (draft §R7.4, choice 3):
 
@@ -2576,7 +2586,10 @@ The S3 shipping design (the 2026-12-15 entry) under B:
 - **W1, the punch floor**, becomes a *reuse floor*: the writer must not
   free (punch or reuse) a region until the uploader has shipped the commit
   that made it free, and every commit before it. Until then the bucket's
-  newest `Index` may still name the region's items.
+  newest `Index` may still name the region's items. Which record that
+  is, with the `Index` hold and for a head region that was left, is in
+  "2026-12-29: an `Index` in the base's log keeps the regions it names"
+  below (FORMAT-v6-regions §R10).
 - **W2, a range safe to ship**, applies to the head region only, by the
   synced test above. Cold regions and closed head regions never change
   until freed, so the uploader ships each once, whole, after its last
@@ -3986,25 +3999,38 @@ Tests (`region/parts_tests.rs` unless named):
   (`store/region_tests.rs`): a refresh finds a valid `Index` and then one
   whose `Segments` part states 6 entries over a body of 1, and is
   `Corrupt`; red when the refresh skips every `Index` after the first.
-- One test for each id, address and bitmap field of the key, each an
-  earlier `Index` that differs from the one checked before it only in
-  that field, `Corrupt`, and red with that field alone dropped from the
-  key: `an_earlier_index_differing_only_in_a_source_id_is_checked` (the
+- One test for each id, address and bitmap field of the key, and for a
+  `Segments` part's `entries`, each an earlier `Index` that differs from
+  the one checked before it only in that field, `Corrupt`, and red with
+  that field alone dropped from the key:
+  `an_earlier_index_differing_only_in_a_source_id_is_checked` (the
   source ids), `…_in_a_stream_source_id_…` and `…_in_a_stream_id_…`
   (the two ids of a `(source_id, stream_id)` pair),
   `…_in_an_inline_segment_source_id_…`,
   `…_in_an_inline_segment_stream_id_…` and
   `…_in_an_inline_segment_seq_…` (the three of an inline key),
   `…_in_a_part_source_id_…`, `…_in_a_part_crc_…`,
-  `…_in_a_part_address_…`, `…_in_a_part_length_…` and
+  `…_in_a_part_address_…`, `…_in_a_part_length_…`,
+  `…_in_a_parts_entry_count_…` (6 entries stated over a body of 5) and
   `…_in_the_dead_bits_…` (the bitmap's bytes, at the same length). Each
-  keeps every count of the key, so each is red with only its field
-  dropped. A part's `what`, and each of the five counts (sources,
+  keeps the five counts below: the entry-count test changes a part's
+  `entries`, which is not one of them, and its part's bitmap is empty
+  at both values. So each is red with only its field dropped; without
+  `entries`, `a_refresh_checks_each_index_it_finds_after_a_valid_one` is
+  red too. These tests name one part each, so a key that kept only the
+  first part of the list passed them all:
+  `…_in_its_second_parts_crc_…` names two parts, the second's CRC
+  changed, and is red when the key walks only the first part (its count
+  kept). A part's `what`, and each of the five counts (sources,
   streams, inline segments, parts, and a `dead` bitmap's length)
-  dropped alone, turn no test red. Without one of them the key is
-  ambiguous only between two `Index` records whose other fields line
-  up byte for byte, one with a field the other lacks, and no test
-  builds such a pair.
+  dropped alone, turn no test red. Without the count of parts the key
+  is still unambiguous: the parts are its last list, and each entry's
+  length follows from its own bytes (a `what`, a source id and a ref of
+  fixed width, then, for a `Segments` part, `entries` and the bitmap
+  after its length). Without a `what` or one of the other four counts
+  the key is ambiguous only between two `Index` records whose other
+  fields line up byte for byte, one with a field the other lacks, and
+  no test builds such a pair.
 
 **The budget in the spec.** §R3.1's sentence on this reader's budget
 read as if a merged `Index` also paid 16 bytes per entry; it now says
@@ -4013,3 +4039,108 @@ body's length, and, for an `Index` whose parts are checked without
 merging, 16 bytes per `Segments` entry.
 
 **Not built.** As in the earlier rounds: the writer's share of parts.
+
+## 2026-12-29: an `Index` in the base's log keeps the regions it names
+
+**The contradiction.** An open decodes every `Index` in the base head
+region's log and resolves every reference in each, with their parts
+(FORMAT-v6-regions §R5 step 4, which now says so); a freed region that
+an earlier `Index` there names makes the open `Corrupt`. The spec
+disagreed with itself about keeping such regions. §R6.4 (what a writer
+open frees) kept a region "named by an `Index` in the base's log (a part
+it names, or any reference it holds)". §R7.1 said so only for parts, and
+its live-byte count drops an item when an operation removes it. §R7.2
+let a region be freed once its live count was 0 and its other conditions
+held, none of which covered a region an earlier `Index` still
+references. §R7.4 step 6 said "a victim that held no part reaches 0 at
+once", and it was then freed. §R5 step 5 said "a log read to its end
+names no item in a freed region", which holds only if such regions are
+kept. Cleaning makes the case common: the base's opening `Index` names
+every item live at the last region change, and a victim is never the
+base, so its items were written before that `Index` unless it is a cold
+region written to since (the open cold region stays open across region
+changes). (Cleaning's step 1 `Index` also names a head
+victim's items, but step 1 writes one only when no `Index` after the
+victim is durable, and the base's opening `Index` is.)
+
+The writer of step 4 already followed §R6.4: `index_seqs` in
+`src/archive/v6/writer/regions.rs` collects the regions every `Index`
+in the base's log names (inline references and `LiveRecords`; that
+writer writes no parts and refuses a file that has them), and a writer
+open frees none of them. There is no cleaner yet.
+
+**The decision (owner, 2026-12-29).** Tighten the spec: the writer
+keeps every region that an `Index` in the base head region's log names,
+for inline references as well as parts. The reader is not loosened.
+§R7.2 now states it once as a condition for freeing, *the `Index`
+hold*, and §R5 steps 4 and 5, §R6.3, §R6.4, §R7.1, §R7.4, §R9, §R10 and
+§R12 refer to it. §R7.1 keeps the live-byte count apart from it: a
+region can hold no live byte and still be kept. A dead entry of a part
+is not a reference the `Index` holds, so §R3.1's sentence that a dead
+entry's region may be freed stands.
+
+Two consequences changed other text. §R10's shipping floor: the record
+that frees a region is now the latest of those that apply: the commit
+that removed its last live item; the opening `Index` of the region
+change that ended the hold; and, for a head region, the opening `Index`
+of the next head region. With the old floor, an uploader could delete a
+region's objects while the newest shipped head's `Index` still named
+it, and a restore from that point is `Corrupt`. The old floor also left
+out a head region that was left: a commit that retires the head's last
+live row ships, the writer changes to the next head, whose `Index` is
+durable on the host but not shipped, the left head's objects are
+deleted, and a host lost then leaves the bucket with no newest head. A
+head whose commits were all `Beat` or `PatchMetadata` never held a live
+item, so only the next head's `Index` frees it. A writer open with an
+uploader also waits, for a region whose hold its own region change
+ended, until that change's opening `Index` has shipped. §R5 step 5: a `MoveBlobs` in the base's
+log can name a cold region that a later operation in the same log
+emptied, which no `Index` names and §R7.2 frees, so step 5 now says the
+claim for the catalog and for each `Index`, and that an open does not
+resolve a `MoveBlobs`'s `to` when it applies it. A `MoveBlobs` is not
+added to the hold: that is a wider rule than the decision.
+
+**Not taken: loosen the reader.** A reader could resolve only the
+references of the catalog it ends with, and skip or tolerate a freed
+region named only by an earlier `Index`. That keeps the old §R7.4 (a
+victim without parts freed at once) but gives up §R5 step 4's check of
+every `Index` in the log, which is how an open finds a damaged earlier
+`Index` or part, and it changes the readers that main already has.
+
+**The cost.** A region that such an `Index` names is freed only after
+a region change whose new `Index` no longer names it. Most cleaning
+victims are such regions, so they stay allocated, in use, until then;
+so do regions that retention empties. The figures for this design (the
+1.18 times live bytes at 8 MiB and F = 1.2, the burst sizes behind §R5
+step 6's restart limit of eight) come from `regionmodel.rs`, which
+frees a region as soon as nothing in it is live. Under the hold, frees
+collect and come together after a region change, so allocated bytes
+and bursts can be larger. That is not measured.
+
+**Open.** None of these is settled here.
+
+- *Cleaning's loop.* §R7.4 cleans victims "until the target holds", and
+  counts bytes in use as each region in use from its start to the end
+  of what is written. A victim waiting for the hold is still in use, so
+  cleaning it does not lower bytes in use, and a pass can go on to clean
+  every qualifying region. Regions that retention emptied and the hold
+  keeps raise bytes in use the same way. Step 6 says a victim that held
+  parts counts "at its parts' bytes"; how a waiting victim without parts
+  counts is not decided. §R7.5's bound now carries the waiting regions
+  as a term of its own, not bounded.
+- *A victim the hold may never release.* Cleaning does not restate a
+  stream's `rows_from` record (its newest `ResetStream`) or its `carry`
+  record when that record holds no live row, and an `Index` names both
+  (`catalog_seqs` in `src/archive/v6/writer/regions.rs`, and
+  `space::all_pins` in `src/archive/v6/space.rs`). A victim that
+  holds one is named by every later `Index` while the stream keeps it,
+  so no region change ends the hold; §R7.1 also lists both records as
+  live. §R7.4 step 6 now says so and does not say what frees it.
+- *A full volume.* A writer whose head is full, with no free region and
+  growth failing, cannot start the region change that would end the
+  hold, so the regions only the hold keeps are not freed (§R7.6, "A
+  writer stuck by the `Index` hold"). Recovery is free space outside
+  the file. A cleaning that needs a new cold region allocates before
+  anything it cleans is freed.
+- *Restart bursts and the size figures,* above: not measured under the
+  hold.
