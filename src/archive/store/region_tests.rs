@@ -980,7 +980,7 @@ fn a_refresh_over_index_records_each_after_a_metadata_part_key_removal_succeeds(
 }
 
 /// A refresh that finds a valid `Index` and then one whose `Segments`
-/// part states 6 entries over a body of 5 checks both, and is `Corrupt`.
+/// part states 6 entries over a body of 1 checks both, and is `Corrupt`.
 #[test]
 fn a_refresh_checks_each_index_it_finds_after_a_valid_one() {
     use crate::archive::v6::region::parts::Edits;

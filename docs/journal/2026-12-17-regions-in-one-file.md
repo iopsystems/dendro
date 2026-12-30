@@ -3986,13 +3986,25 @@ Tests (`region/parts_tests.rs` unless named):
   (`store/region_tests.rs`): a refresh finds a valid `Index` and then one
   whose `Segments` part states 6 entries over a body of 1, and is
   `Corrupt`; red when the refresh skips every `Index` after the first.
-- One test for each field of the key that had none, each an earlier
-  `Index` that differs from a valid one before it only in that field,
-  `Corrupt`, and red with that field alone dropped from the key:
-  `an_earlier_index_differing_only_in_a_source_id_is_checked`,
-  `…_in_a_stream_id_…`, `…_in_an_inline_segment_seq_…` (same counts,
-  another id), `…_in_the_dead_bits_…`, `…_in_a_part_crc_…`,
-  `…_in_a_part_address_…` and `…_in_a_part_length_…`.
+- One test for each id, address and bitmap field of the key, each an
+  earlier `Index` that differs from the one checked before it only in
+  that field, `Corrupt`, and red with that field alone dropped from the
+  key: `an_earlier_index_differing_only_in_a_source_id_is_checked` (the
+  source ids), `…_in_a_stream_source_id_…` and `…_in_a_stream_id_…`
+  (the two ids of a `(source_id, stream_id)` pair),
+  `…_in_an_inline_segment_source_id_…`,
+  `…_in_an_inline_segment_stream_id_…` and
+  `…_in_an_inline_segment_seq_…` (the three of an inline key),
+  `…_in_a_part_source_id_…`, `…_in_a_part_crc_…`,
+  `…_in_a_part_address_…`, `…_in_a_part_length_…` and
+  `…_in_the_dead_bits_…` (the bitmap's bytes, at the same length). Each
+  keeps every count of the key, so each is red with only its field
+  dropped. A part's `what`, and each of the five counts (sources,
+  streams, inline segments, parts, and a `dead` bitmap's length)
+  dropped alone, turn no test red. Without one of them the key is
+  ambiguous only between two `Index` records whose other fields line
+  up byte for byte, one with a field the other lacks, and no test
+  builds such a pair.
 
 **The budget in the spec.** §R3.1's sentence on this reader's budget
 read as if a merged `Index` also paid 16 bytes per entry; it now says

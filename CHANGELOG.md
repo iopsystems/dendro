@@ -69,7 +69,8 @@ prerelease, but does not publish to crates.io.
   entry lists as removed, equal those of an `Index` already checked is
   not checked again, so cycles that append rows, change metadata or
   remove keys of a metadata part, and change no source, stream, segment
-  or part body, do not add to that cost. The newest `Index` is always read, merged and charged.
+  or part body, do not add to that cost. The newest `Index` is always
+  read, merged and charged.
   `verify` at `Depth::Full` also reports a part that is not the one blob
   of a `Blobs` record in a cold region, for each distinct part reference
   an `Index` of the newest head region's log names. A `Parts` section that does

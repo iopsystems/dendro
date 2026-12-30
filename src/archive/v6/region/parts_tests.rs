@@ -1241,6 +1241,27 @@ fn an_earlier_index_differing_only_in_a_stream_id_is_checked() {
 }
 
 /// An earlier `Index` that differs from the valid one before it only in
+/// the source of stream 2, source 1 there and source 2 here, with as many
+/// streams of the same ids, is checked: source 1's `Segments` part holds
+/// entries of stream 2, which source 1 no longer has.
+#[test]
+fn an_earlier_index_differing_only_in_a_stream_source_id_is_checked() {
+    let mut f = content();
+    assert_eq!(f.add_source_with_metadata("two", &[("x", "1")]), 2);
+    f.move_segments_to_part(SRC);
+    let e = earlier_index_differing_in_one_respect(f, |c| {
+        let mut st = c.sources.get_mut(&SRC).unwrap().streams.remove(&2).unwrap();
+        // The part holds stream 2's segments; source 2's stream 2 states none.
+        st.segments.clear();
+        c.sources.get_mut(&2).unwrap().streams.insert(2, st);
+    });
+    assert!(
+        e.contains("holds an entry of stream 2, which the Streams section does not define"),
+        "{e}"
+    );
+}
+
+/// An earlier `Index` that differs from the valid one before it only in
 /// the id of one source, 2 there and 77 here, with as many sources, is
 /// checked: source 2's metadata part has no source.
 #[test]
@@ -1289,6 +1310,92 @@ fn an_earlier_index_differing_only_in_an_inline_segment_seq_is_checked() {
     );
 }
 
+/// [`content`] with a source 2 that has streams 1 and 2, and source 1's
+/// segments in a part; then an `Index` that states one segment `seq`
+/// inline, in stream `first.1` of source `first.0`, which no part holds,
+/// and opens; then an `Index` that states it in stream `second.1` of
+/// source `second.0` instead, and a valid `Index`. Returns the open's
+/// `Corrupt` message.
+fn earlier_index_differing_only_in_an_inline_segment_stream(
+    first: (u32, u32),
+    second: (u32, u32),
+    seq: u64,
+) -> String {
+    let mut f = content();
+    assert_eq!(f.add_source_with_metadata("two", &[("x", "1")]), 2);
+    assert_eq!(f.define_stream(2, "s"), 1);
+    assert_eq!(f.define_stream(2, "t"), 2);
+    f.move_segments_to_part(SRC);
+    let mut seg = f.w.catalog.sources[&SRC].streams[&1].segments[&2].clone();
+    seg.rows += 8;
+    let refs = f.w.parts_section();
+    let kept = f.w.catalog.clone();
+    for (n, (src, st)) in [first, second].into_iter().enumerate() {
+        f.w.catalog = kept.clone();
+        let s = f.w.catalog.sources.get_mut(&src).unwrap();
+        let segs = &mut s.streams.get_mut(&st).unwrap().segments;
+        segs.insert(seq, seg.clone());
+        f.w.parts_override = Some(refs.clone());
+        f.index();
+        if n == 0 {
+            open(&f).unwrap();
+        }
+    }
+    f.w.catalog = kept;
+    f.wal_row(SRC, 1, 200, b"after");
+    f.index();
+    corrupt(&f)
+}
+
+/// An earlier `Index` that differs from the one checked before it only
+/// in the source of one inline segment, with as many inline segments, is
+/// checked: the first states seq 2 in stream 1 of source 2, which no part
+/// holds, and the second in stream 1 of source 1, whose `Segments` part
+/// holds seq 2 live.
+#[test]
+fn an_earlier_index_differing_only_in_an_inline_segment_source_id_is_checked() {
+    let e = earlier_index_differing_only_in_an_inline_segment_stream((2, 1), (SRC, 1), 2);
+    assert!(
+        e.contains("segment 2 of stream 1 of source 1 is stated twice"),
+        "{e}"
+    );
+}
+
+/// An earlier `Index` that differs from the one checked before it only
+/// in the stream of one inline segment, with as many inline segments, is
+/// checked: the first states seq 3 in stream 2 of source 1, which no part
+/// holds, and the second in stream 1, whose seq 3 the `Segments` part
+/// holds live.
+#[test]
+fn an_earlier_index_differing_only_in_an_inline_segment_stream_id_is_checked() {
+    let e = earlier_index_differing_only_in_an_inline_segment_stream((SRC, 2), (SRC, 1), 3);
+    assert!(
+        e.contains("segment 3 of stream 1 of source 1 is stated twice"),
+        "{e}"
+    );
+}
+
+/// An earlier `Index` that differs from the valid one before it only in
+/// the source its `Segments` part names, 2 here where it is 1 there, is
+/// checked: source 2 has no stream, so the part's entries name streams
+/// the `Streams` section does not define for it.
+#[test]
+fn an_earlier_index_differing_only_in_a_part_source_id_is_checked() {
+    let mut f = content();
+    assert_eq!(f.add_source_with_metadata("two", &[("x", "1")]), 2);
+    f.move_segments_to_part(SRC);
+    f.index();
+    open(&f).unwrap();
+    index_with(&mut f, |refs| refs[0].source_id = 2);
+    f.wal_row(SRC, 1, 200, b"after");
+    f.index();
+    let e = corrupt(&f);
+    assert!(
+        e.contains("which the Streams section does not define"),
+        "{e}"
+    );
+}
+
 /// `f` over [`content`] with its segments in a part, segment 2 dropped
 /// and stated again inline, so the part holds it dead; then a valid
 /// `Index`, an `Index` whose `Parts` section is the valid one's after
@@ -1308,14 +1415,18 @@ fn earlier_index_with_parts_edited(edit: impl FnOnce(&mut Vec<PartRef>)) -> Stri
 }
 
 /// An earlier `Index` whose `Segments` part differs from the valid one's
-/// only in its `dead` bitmap, empty here, is checked: segment 2 is then
-/// live in the part and inline.
+/// only in its `dead` bitmap, one byte with no bit set here, is checked:
+/// segment 2 is then live in the part and inline.
 #[test]
 fn an_earlier_index_differing_only_in_the_dead_bits_is_checked() {
     let e = earlier_index_with_parts_edited(|refs| {
+        assert!(matches!(
+            &refs[0].edits,
+            Edits::Segments { entries: 5, dead } if dead.len() == 1
+        ));
         refs[0].edits = Edits::Segments {
             entries: 5,
-            dead: vec![],
+            dead: vec![0],
         };
     });
     assert!(
