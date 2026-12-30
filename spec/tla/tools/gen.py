@@ -680,7 +680,8 @@ P7 = {
                             PowerLoss=T, SyncFail=T, PageDrop=T),
     # reg_p_crash with the retry of §R6.3 as written (IdxSame): a failed
     # change Index is synced again as the same record, naming the same parts.
-    # With IdxSame off, the retry writes a new Index, which may name others.
+    # With IdxSame off, the retry writes a new Index, which names no part
+    # written after the failure (PartWrite needs w.n = -1) and can name fewer.
     "reg_p_crash_idxsame": m(PB, Readers="{}", MaxRec=6, MaxHdr=6, MaxCrash=1, MaxOpens=1,
                              PowerLoss=T, SyncFail=T, IdxSame=T),
     # A close whose Index names parts, a writer open after it, Index records

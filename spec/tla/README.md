@@ -716,13 +716,14 @@ included, until a region change whose new `Index` no longer names it,
 because the reader resolves every reference of every `Index` in the log
 (§R5 step 4; `decode_index_in` in `src/archive/v6/index.rs`, and the
 comment on `index_seqs` in `src/archive/v6/writer/regions.rs`). The
-model was written when §R7.1 and §R7.2 stated that only for parts, and
-does not have the hold for inline references yet:
+model does not have that hold for inline references in the live writer:
 
 - The writer open keeps every region an `Index` in the base's log names
-  an entry in, inline or through a part, and every region a part it
-  names lies in, until a region change completes (`w.li`, cleared by
-  `Switch`), as `index_seqs` does.
+  an entry in, inline or through a part (`w.li`), and every region a
+  part it names lies in (`w.lp`). `Switch` clears `w.li` and sets `w.lp`
+  to the parts the new `Index` names. For inline references this is
+  what `index_seqs` does. `index_seqs` does not read parts: the
+  production writer refuses a file whose `Index` names any.
 - The live writer frees by the catalog and keeps the regions of the
   parts in `w.lp` (§R7.1's rule). That frees a region that only a
   superseded `Index` in the base's log names inline, which the rule above
@@ -791,7 +792,11 @@ but does not check it, and `MutNoPartHold` passes there.
 check it. `reg_p_crash_idxsame` is `reg_p_crash` with `IdxSame`: a
 change's retry syncs the same `Index` record again, naming the same
 parts, as §R6.3 says; with `IdxSame` off it writes a new `Index`, which
-may name other parts. Each passing config has a witness (`_reach`,
+names no part written after the failure (`PartWrite` needs `w.n = -1`)
+and can name fewer than the failed one (its cold region closed after
+the failure, `Unpend` drops a pending part, and the retry states its
+items inline). No config covers a retry that names a part written after
+the failure; §R6.3 does not allow one. Each passing config has a witness (`_reach`,
 `reg_p_clean_rewrite`, `reg_p_close_crash_parts`, `reg_p_base_gone`),
 and each mutation (`reg_p_mut_*`) runs on a passing config's bounds.
 

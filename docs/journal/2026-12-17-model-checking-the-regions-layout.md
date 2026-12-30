@@ -1656,8 +1656,11 @@ work. What the model has:
   that meets a freed inline reference of such an `Index` succeeds in the
   model.
 - The writer open keeps every region an `Index` in the base's log names
-  an entry in, inline or through a part, as `index_seqs` does (`w.li`,
-  kept until a region change completes).
+  an entry in, inline or through a part (`w.li`), and every region a
+  part it names lies in (`w.lp`). `Switch` clears `w.li` and sets `w.lp`
+  to the parts the new `Index` names. For inline references this is what
+  `index_seqs` does. `index_seqs` does not read parts: the production
+  writer refuses a file whose `Index` names any (`UnsupportedFeature`).
 - The live writer frees by the catalog, and keeps the regions of the
   parts in `w.lp` (§R7.1's rule for parts). The decided rule does not
   allow that: it frees a region that only a superseded `Index` in the
@@ -1733,11 +1736,31 @@ records it reaches a close's `Index` naming a part with both still to
 come (`reg_p_close_crash_parts`), and `MutNoCloseHold` fails
 `WriterReopens` (`reg_p_mut_noclosehold`).
 
+**The hold of a log `Index`** has no mutation of its own. A scratch copy
+of the model whose `LogSync` takes no hold when the sync fails (the
+change and the close keep theirs) fails `WriterReopens` on
+`reg_p_close_crash`'s bounds in 14 states (22,113 distinct states found).
+
 **`IdxSame`.** §R6.3's retry writes the same `Index` again. Every other
 parts config runs `IdxSame = FALSE`, where the retry writes a new
-`Index` from the writer's state, which may name other parts (a part
-written since, or one rewritten). `reg_p_crash_idxsame` is
-`reg_p_crash` with `IdxSame` on; it passes, and
+`Index` from the writer's state. That `Index` never names a part written
+after the failure: `PartWrite` needs `w.n = -1`, so no part is written
+while a retry is owed. (`Unpend` can put back the part that a pending
+rewrite replaced, which the failed `Index` did not name; that is not
+reached at `reg_p_crash`'s bounds.) Scratch invariants on
+`reg_p_crash`'s bounds, outside the tree, over two `Index` records at
+slot 1 of the same header (a failed change `Index` and its retry): that
+the retry names no part the failed one did not passed (938,447 distinct
+states, depth 31, as `reg_p_crash`), and that no such pair names a part
+failed in 15 states, so the pass is not vacuous. The retry can name
+fewer: an invariant that it names every part the failed `Index` named
+failed in 16 states, where the cold region of a pending part closes
+after the failure (`CloseCold`), `Unpend` drops the part, and the retry
+states the item inline. So no config covers a retry that names a part
+written after the failure. §R6.3 does not allow one either: a retry
+after a failed `Index` writes the same bytes again, and a retry after a
+failed header goes from step 2, past step 1's parts.
+`reg_p_crash_idxsame` is `reg_p_crash` with `IdxSame` on; it passes, and
 `reg_p_crash_idxsame_reach` shows the retry of a failed `Index` naming a
 part, as the same record.
 
@@ -1971,6 +1994,13 @@ What these configs do not cover:
   catches any header change).
 - Sources' metadata parts (`what` 0); the size rules (T, the 1 MiB part,
   the rewrite threshold); `ENOSPC`.
+- The interleavings behind `NoRevived`: it compares the catalog computed
+  from each `Index`'s inline entries, parts and dead marks with `full`,
+  so it tests that formula, not the order in which an open or refresh
+  reads them.
+- A retry that names a part written after its change's failure: the
+  model's writer writes no part while a retry is owed (see `IdxSame`
+  above).
 
 ## Results
 

@@ -574,8 +574,9 @@ NewRec(h, p, k, num, kind, x, to, cat, high) ==
 (* keeps the regions of w.lp, and the open cold region holds w.pq.  w.li: *)
 (* after a writer open, the regions an Index in the base's log names an   *)
 (* entry in (inline or through a part), kept until a region change        *)
-(* completes: the writer open's keep set as today's writer has it (§R6.4, *)
-(* for inline items too); the live writer frees by the catalog (§R7.1).   *)
+(* completes (§R6.4, for inline items too; for inline references this is *)
+(* what index_seqs keeps, and the production writer refuses parts); the   *)
+(* live writer frees by the catalog (§R7.1).                              *)
 PartRegs(P) == {rec[pid].p : pid \in P}
 InPart == UNION {rec[pid].cat : pid \in w.pt}
 (* An Index's record: the parts with a live entry, each entry of theirs    *)
@@ -1155,8 +1156,9 @@ Reopen ==
                 \* (§R6.4, §R7.1); MutOpenKeepNoParts leaves them out.
                 lpo == IF MutOpenKeepNoParts THEN {} ELSE PartsOf(s.ids)
                 lastI == s.ids[MaxOf({i \in 1..Len(s.ids) : rec[s.ids[i]].kind = "I"})]
-                \* With Parts, today's writer open keeps every region an Index in the
-                \* base's log names an entry in, inline items too (§R6.4).
+                \* With Parts, the writer open keeps every region an Index in the
+                \* base's log names an entry in, inline items too (§R6.4), as
+                \* index_seqs does for inline references.
                 li == IF ~Parts THEN {}
                       ELSE {e[3] : e \in UNION {IF rec[s.ids[i]].kind = "I" THEN TIdxCat(Tb, rec[s.ids[i]])
                                                 ELSE {} : i \in 1..Len(s.ids)}}
