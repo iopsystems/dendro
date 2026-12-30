@@ -749,7 +749,16 @@ and `reg_r6_hold_open_r8` are `reg_tomb_hold_open`'s bounds with
 invariants hold trivially there: they check the writer's side
 (`WriterReopens`, `Durable`, `PunchSafe`) only.
 
-Round 6's configs are at the end of `gen.py`. `reg_r6_move2` (item 18)
+Round 7's configs (`reg_p_*`, `Parts` on, with `TB6`) are at the end of
+`gen.py`. They check `NoRevived` as well as round 6's invariants.
+`reg_p_base`, `reg_p_drop` and `reg_p_clean_open` have a reader that
+opens only; `reg_p_refresh` a reader that opens and then refreshes or
+reads once. `reg_p_faults`, `reg_p_crash`, `reg_p_close` and
+`reg_p_clean` have no readers, so they check the writer's side only. Each
+passing config has a witness (`_reach`, and `reg_p_clean_rewrite`), and
+each mutation (`reg_p_mut_*`) runs on a passing config's bounds.
+
+Round 6's configs are at the end of `gen.py`, before round 7's. `reg_r6_move2` (item 18)
 and `reg_r6_reissue3` (item 20) check the draft's claims, not
 `ViewsSound`. With the moved retry and dropped pages, two failed header
 attempts at two positions can both fall inside an open, and each can be
@@ -765,9 +774,10 @@ TLC names the claim they break, `ViewsNoExcluded`.
 - Bytes, CRCs, offsets and alignment: a record is one slot and a CRC is
   the record's id; a region holds `K` records. Only headers tear; a record
   slot after a power loss holds the whole record or what was there before.
-- One stream of items; no segments, sources or documents. An `Index` or
-  commit carries its catalog whole (`cat`); the `Regions` section is not
-  modelled apart from `high_seq`.
+- One stream of items; no segments, sources or documents. An `Index`
+  carries its catalog whole (`cat`), or with `Parts` its inline entries
+  and the parts it names; the `Regions` section is not modelled apart
+  from `high_seq`.
 - The open's search for a head's `Index` reads in one step; forward reads
   take one record a step.
 - A punch frees the whole region or (with `PunchFail`) nothing. It is
@@ -776,7 +786,17 @@ TLC names the claim they break, `ViewsNoExcluded`.
 - `ENOSPC` is not modelled (§R7.6), nor the size and cleaning policy
   (§R7.4: F, victim choice, when to change region): the writer may change
   region or clean whenever it is idle.
-- `Index` parts (§R3.1, round 4): an `Index` carries its catalog whole.
+- `Index` parts (§R3.1), with `Parts`: a part holds catalog entries of
+  the one stream, never sources' metadata (`what` 0, `removed`); parts
+  have no size, so the 1 MiB limit, the threshold T and the rewrite rule's
+  "half or more dead" are not modelled: the writer may move every entry
+  no part holds into a new part before any `Index`, and may rewrite any
+  named part outside the open cold region, at any time. At most one part
+  is pending at a time, and each `Index` names the parts it names
+  through `w.pt`. A part's CRC is its record id, and a part is checked
+  whole. Damage to a part (a count mismatch, a segment stated twice) is
+  not modelled. An open reads the parts after the log, not as it reaches
+  each `Index`, and a refresh reads them in its presenting step.
 - Torn writes inside a record, and record-shaped bytes inside a blob.
 - Crash-table rows (§R12) covered: a commit's write or sync in progress
   (`reg_crash`, `reg_crash_faults`); a lost marker (`Markers` in
@@ -797,5 +817,21 @@ TLC names the claim they break, `ViewsNoExcluded`.
   before it leaves the region (`reg_clean_crash`); a failed sync, then a power
   loss (`reg_crash_faults`); a failed sync, then a region change
   (`reg_faults`); killed after a failed sync with dropped pages
-  (`reg_crash_faults`). Not covered: `ENOSPC`, and the rows about `Index`
-  parts.
+  (`reg_crash_faults`). Not covered: `ENOSPC`. The rows about `Index`
+  parts, with `Parts` (round 7): parts written and synced, the `Index`
+  not yet durable, at a region change or for an `Index` in the log
+  (`reg_p_crash`); for a close's `Index` not covered (`reg_p_close` has
+  no crash); a region change with parts and header synced and the new
+  `Index` not (`reg_p_crash`, and the live retry in `reg_p_faults`); the
+  change's `Index` naming new parts failing its sync, a kill before the
+  retry, the `Index` adopted or not (`reg_p_crash`; adopted:
+  `reg_p_crash_reach`); an `Index` naming parts failing, its bytes
+  persisting, a kill before the writer leaves the region (`reg_p_crash`,
+  the same witness); a part rewritten and the new `Index` durable, the
+  old part's region not yet freed (`reg_p_clean`; reached:
+  `reg_p_clean_rewrite`); an item of a part dropped or moved after the
+  newest `Index` (`reg_p_drop`, `reg_p_clean_open`, `reg_p_clean`;
+  reached: `reg_p_drop_reach`, `reg_p_clean_open_reach`,
+  `reg_p_clean_reach`). A row with no witness named is in its config's
+  space by the actions it allows; no run shows it reached. The `ENOSPC`
+  retry of the change-`Index` row is not covered.

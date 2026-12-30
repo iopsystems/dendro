@@ -397,3 +397,24 @@ reg_r6_reissue3_h5_reach      ReissueThirdWitness
 reg_r6_reissue3_h5            pass stopped
 reg_r6_reissue3_h5_nogoneb    pass stopped
 reg_r6_move2_gone             pass stopped
+# Round 7 (Index parts, §R3.1; Parts on, with round 6's rules; see the
+# journal's "Round 7").  4 workers, one run at a time, on a shared
+# machine, so times are run stats only.  Passing configs (distinct,
+# depth): reg_p_base 34,727,510, 152 (19 min); reg_p_refresh 11,194,518,
+# 251 (7 min); reg_p_drop 10,728,465, 171 (8 min); reg_p_faults 741,393,
+# 30; reg_p_clean 204,153, 28.  Witnesses and mutations, trace length in
+# states: base_reach 24, refresh_reach 28, drop_reach 18, faults_reach 14,
+# clean_reach 18, clean_rewrite 26, clean_open_reach 18, mut_nodead 35.
+reg_p_base                    pass
+reg_p_refresh                 pass
+reg_p_drop                    pass
+reg_p_faults                  pass
+reg_p_clean                   pass
+reg_p_base_reach              NoPartFreed
+reg_p_refresh_reach           NoRefreshPart
+reg_p_drop_reach              NoDeadDrop
+reg_p_faults_reach            NoHoldBinds
+reg_p_clean_reach             NoDeadMove
+reg_p_clean_rewrite           NoRewrite
+reg_p_clean_open_reach        NoDeadMove
+reg_p_mut_nodead              NoRevived
