@@ -157,6 +157,19 @@ prerelease, but does not publish to crates.io.
 
 ### Fixed
 
+- A call on the `Transaction` that `ArchiveMut::transaction` hands its
+  closure now stages nothing when it returns `Err`. Since 0.9.0-alpha.1
+  such a call could leave part of its work staged, and a closure that
+  ignored the error and returned `Ok` wrote that part:
+  `Transaction::insert_segment` or `Transaction::insert_wal_rows` refused
+  on a new stream still defined the stream; `Transaction::set_heartbeat`
+  refused for a negative heartbeat still set the interval given with it;
+  and rows refused on an existing stream (two at one timestamp) could stay
+  live in what the closure had staged, so a later row at that timestamp in
+  the same closure was refused as a second live row, and a later
+  `Transaction::delete_segment` of the stream failed with `Error::Corrupt`
+  on an undamaged file. A closure that returns the error writes nothing,
+  as before, and calls that succeed stage what they did.
 - A version 6 writer's open (`ArchiveMut::open`, `Writer::open`) now
   syncs the archive's directory for every file, not only for a rebased
   one. When a create's directory sync after its rename failed, or the

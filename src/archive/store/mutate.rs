@@ -355,10 +355,13 @@ impl ArchiveMut {
     /// Write `ops` as one `Commit` record (FORMAT-v6.md §3): checked against
     /// the catalog first, so a refused operation writes nothing.
     ///
-    /// An empty `ops` writes no record (an empty `Commit` is a sync marker,
-    /// FORMAT-v6.md §2.4). It retries the truncate of an earlier failed
-    /// write's bytes when that is owed and returns its error, and
-    /// otherwise writes nothing and returns `Ok`.
+    /// An empty `ops` writes no `Commit` record (an empty `Commit` is a
+    /// sync marker, FORMAT-v6.md §2.4). It does the cleanup of an earlier
+    /// failed write when that is owed, as
+    /// [`transaction`](Self::transaction) describes: in a linear file a
+    /// truncate of the failed write's bytes, in a region file a change of
+    /// region, which writes an `Index`. It returns an error only when the
+    /// cleanup fails. With no cleanup owed it writes nothing.
     pub(crate) fn commit_ops<B: AsRef<[u8]>>(&mut self, ops: &[Op<B>]) -> Result<()> {
         let mut state = self.db.state.borrow_mut();
         let State::Writer(w) = &mut *state else {
@@ -389,13 +392,14 @@ impl ArchiveMut {
     /// Run `f` as one commit: each operation a call in the closure stages is
     /// checked against the catalog as it is staged, and the staged
     /// operations are written as one `Commit` record when `f` returns `Ok`.
-    /// Nothing is written when `f` returns `Err`. To write nothing after a
-    /// call fails, return its error from `f`. If `f` ignores the error and
-    /// returns `Ok`, what is staged is written. Rows refused with
-    /// [`Error::OutOfOrder`] stage nothing; another failed call can leave
-    /// part of its work staged, such as the definition of a new stream, and
-    /// can make later calls in `f` fail. When nothing is staged, no `Commit`
-    /// record is written.
+    /// Nothing is written when `f` returns `Err`.
+    ///
+    /// A call that returns `Err` stages nothing: the staged catalog and
+    /// operations are as they were before the call, so the calls after it
+    /// in `f` see the archive as if it had not been made. If `f` ignores the
+    /// error and returns `Ok`, what the other calls staged is written; to
+    /// write nothing after a call fails, return its error from `f`. When
+    /// nothing is staged, no `Commit` record is written.
     ///
     /// If an earlier write failed (a commit, or a record written after one)
     /// and its cleanup is still owed, the call does the cleanup after `f`
@@ -586,8 +590,9 @@ impl ArchiveMut {
     /// `discard` accepts, keeping their segments, caller rows and the
     /// source's clock offsets. Returns the number of rows retired. One
     /// commit, or none when `discard` accepts no stream. With no commit to
-    /// write, it still retries the truncate of an earlier failed write's
-    /// bytes and returns that error.
+    /// write, it still does the cleanup of an earlier failed write when
+    /// that is owed, as [`transaction`](Self::transaction) does, and
+    /// returns an error only when the cleanup fails.
     ///
     /// Each stream's newest row is recorded as its bound first (FORMAT.md
     /// §3.7), so a writer on this file drops a later row at or below it.
@@ -695,7 +700,7 @@ impl ArchiveMut {
 
 /// The writes that make up one commit, handed to
 /// [`ArchiveMut::transaction`]'s closure. Everything here lands or nothing
-/// does.
+/// does, and a call that returns `Err` stages none of its work.
 ///
 /// Each write is checked against the archive as the commit has left it so
 /// far, so an id `insert_source` returns can be used by the writes after it.
