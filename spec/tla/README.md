@@ -785,8 +785,9 @@ opens only; `reg_p_refresh` a reader that opens and then refreshes or
 reads once. `reg_p_faults`, `reg_p_crash`, `reg_p_faults_crash`,
 `reg_p_crash_idxsame`, `reg_p_close`, `reg_p_close_crash` and
 `reg_p_clean` have no readers, so they check the writer's side only.
-`reg_p_faults` has no writer open either, so only `PunchSafe` sees its
-parts: it reaches the hold of a failed `Index` (`reg_p_faults_reach`)
+`reg_p_faults` and `reg_p_clean` have no writer open either
+(`MaxOpens = 0`, `MaxCrash = 0`), so only `PunchSafe` sees their parts.
+`reg_p_faults` reaches the hold of a failed `Index` (`reg_p_faults_reach`)
 but does not check it, and `MutNoPartHold` passes there.
 `reg_p_crash` and `reg_p_faults_crash` (the same with dropped pages)
 check it. `reg_p_crash_idxsame` is `reg_p_crash` with `IdxSame`: a
@@ -797,8 +798,9 @@ and can name fewer than the failed one (its cold region closed after
 the failure, `Unpend` drops a pending part, and the retry states its
 items inline). No config covers a retry that names a part written after
 its change's failure; §R6.3 does not allow one. (After a failed header
-the model's writer can write a part, but with three positions the retry
-then has none to take.) Each passing config has a witness (`_reach`,
+the model's writer can write a part. With three positions the retry has
+a position to take only once the part's cold region is closed and
+freed, and it then does not name the part.) Each passing config has a witness (`_reach`,
 `reg_p_clean_rewrite`, `reg_p_close_crash_parts`, `reg_p_base_gone`),
 and each mutation (`reg_p_mut_*`) runs on a passing config's bounds.
 
@@ -874,12 +876,14 @@ TLC names the claim they break, `ViewsNoExcluded`.
   to come: `reg_p_close_crash_parts`); a region change with parts and
   header synced and the new `Index` not (`reg_p_crash`,
   `reg_p_faults_crash` up to the writer open: with three positions it has
-  none left to complete the change at; the live retry is in
+  none left to complete the change at while the parts' cold region is in
+  place; the live retry is in
   `reg_p_faults`'s space, which checks only `PunchSafe` for parts, and in
   `reg_p_faults_crash`'s; the
   retry as the same `Index` record, `reg_p_crash_idxsame`, reached:
   `reg_p_crash_idxsame_reach`); the change's `Index` naming new parts
   failing its sync, a kill before the retry, the `Index` adopted or not
+  (not adopted: up to the writer open, as for the row before)
   (`reg_p_crash`, `reg_p_faults_crash`; adopted: `reg_p_crash_reach`);
   an `Index` naming parts failing, its bytes persisting, a kill before
   the writer leaves the region (`reg_p_crash`, `reg_p_faults_crash`,
@@ -887,7 +891,9 @@ TLC names the claim they break, `ViewsNoExcluded`.
   `reg_p_close_crash_reach`; with a close's `Index`, checked by
   `reg_p_mut_noclosehold`); a part rewritten and the new `Index` durable,
   the old part's region not yet freed (`reg_p_clean`; reached:
-  `reg_p_clean_rewrite`); an item of a part dropped or moved after the
+  `reg_p_clean_rewrite`; `reg_p_clean` has no reader and no writer open,
+  so it checks only that the old part's region is freed safely,
+  `PunchSafe`, and nothing opens the file in this state); an item of a part dropped or moved after the
   newest `Index` (`reg_p_drop`, `reg_p_clean_open`, `reg_p_clean`;
   reached: `reg_p_drop_reach`, `reg_p_clean_open_reach`,
   `reg_p_clean_reach`). For a row with no witness named, the journal
