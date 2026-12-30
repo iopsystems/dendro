@@ -2275,7 +2275,10 @@ the limits below.
      `nonce`. The view's head header is durable, and a later write to
      its block, a tombstone or another region's header, carries a higher
      `seq`. A writer open takes its next `seq` above every one it reads
-     (§R8.3), so no writer issues `v` again.
+     (§R8.3), so no writer issues `v` again. A write to that block that
+     fails partway can leave no `seq` there; but the block is written
+     only once a later head, with a higher `seq`, is durable (§R7.2), and
+     a writer open reads that one.
   3. it reads the view's head as its base, with the same `seq` and
      `nonce`, and its last record's number is more than `k` below the
      view's.
@@ -2486,19 +2489,22 @@ item, and the last applies alone. Without the third, a restore can lose
 the newest head and the acknowledged commits in it: commit X retires the
 last live row of head H1 and ships, the writer changes to H2, whose
 `Index` is durable on the host but not shipped, H1's objects are
-deleted, and the host is lost; the bucket holds neither H1 nor H2, so a
-restore takes an older head if one is left, without commit X and the
-commits before it in H1, or finds none. Without the second, a restore can lose the region: the base H1's `Index` names
-region R inline, commit X removes R's last item and ships, R's objects
-are deleted, and the host is lost before the next head's `Index` ships;
-the restored file's newest head is H1, whose `Index` names R, which
-reads as zeros, and the open reports `Corrupt` (§R5 step 4). The
-uploader deletes a region's objects once that record has shipped. §R7.2 lists that floor among its conditions. A writer open with
-an uploader attached frees nothing at open (§R6.4) until the uploader
-has caught up with the log it found and, for a region that the open's
-own region change lets it free (a region whose hold that change ended,
-the head region the change left, and the in-progress position of a
-change it completed), has shipped that change's opening `Index`. Tombstones are not shipped:
+deleted, and the host is lost; the bucket holds neither H1 nor H2. If
+an older head is left, a restore takes it, without commit X and the
+commits before it in H1, or reports `Corrupt` when that head's log
+names a region whose objects have been deleted (§R5 step 4). If none is
+left, the open reports `Corrupt`, since the file has no head region
+(§R5 step 3). Without the second, a restore can lose the region: the
+base H1's `Index` names region R inline, commit X removes R's last item
+and ships, R's objects are deleted, and the host is lost before the next
+head's `Index` ships; the restored file's newest head is H1, whose
+`Index` names R, which reads as zeros, and the open reports `Corrupt`
+(§R5 step 4). The uploader deletes a region's objects once that record
+has shipped. §R7.2 lists that floor among its conditions. A writer open
+with an uploader attached frees nothing at open (§R6.4) until the
+uploader has caught up with the log it found and, for a region that
+§R7.2 keeps until the open's own region change has completed, has
+shipped that change's opening `Index`. Tombstones are not shipped:
 restoring the file is placing each object at its position, and a
 position no object fills reads as zeros, which is free (§R2.2).
 
