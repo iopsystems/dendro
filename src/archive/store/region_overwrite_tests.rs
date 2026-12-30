@@ -332,3 +332,180 @@ fn dropped_pages_after_a_synced_commit_are_not_an_overwrite() {
     assert_eq!(outcome(synced(&db)), "Ok(9)");
     assert_eq!(outcome(db.refresh().and_then(|()| rows(&db))), "Ok(10)");
 }
+
+/// What a handle held over the overwrite returns once a writer has opened
+/// the restored copy and appended `more` rows: a handle refreshed before
+/// the writer opened the copy (which saw `Evicted`), then plain and
+/// synced reads of handles not refreshed in between.
+fn after_a_writer(kind: Kind, more: i64, n: usize) -> [String; 4] {
+    let c = case(kind);
+    let refreshed = c.reader();
+    let plain = c.reader();
+    let synced = c.reader();
+    c.overwrite();
+    let first = outcome(refreshed.refresh().and_then(|()| c.rows(&refreshed)));
+    let mut w = ArchiveMut::open_with_layout(&c.path, Layout::Regions { region_bytes: S }).unwrap();
+    let from = 100_000;
+    insert(&mut w, c.id, from, from + more - 1, n);
+    drop(w);
+    [
+        first,
+        outcome(refreshed.refresh().and_then(|()| c.rows(&refreshed))),
+        outcome(c.rows(&plain)),
+        outcome(c.synced_rows(&synced)),
+    ]
+}
+
+/// A restore is followed by a writer: the copy (of a live file, so an
+/// unclean end) is opened by a writer, which changes region at once
+/// (§R6.4) and appends. The copy is taken within the view's head region,
+/// so the writer's new head names the view's head as its base, with a
+/// `first_number` far below the view's last record. A handle that saw
+/// `Evicted` and handles that did not refresh in between all report it.
+#[test]
+fn a_restored_copy_a_writer_then_opened_is_evicted() {
+    assert_eq!(after_a_writer(Kind::SameRegion, 2, 1 << 10), ["Evicted"; 4]);
+}
+
+/// The same after a restore from before a region change, once the
+/// writer on the copy has issued `seq`s past the view's: the copy then
+/// holds the view's head `seq` under another nonce.
+#[test]
+fn a_restored_copy_whose_writer_passed_the_views_seq_is_evicted() {
+    assert_eq!(
+        after_a_writer(Kind::EarlierRegion, 250, 64 << 10),
+        ["Evicted"; 4]
+    );
+}
+
+/// What is not seen: a copy of a cleanly closed file, whose writer goes
+/// on in the same head region after `Closed` (§R6.4 step 3) past the
+/// view's last record number. The file holds no trace of the restore,
+/// and the handle reads the copy's history, which lacks rows it returned.
+#[test]
+fn a_restored_closed_copy_written_past_the_view_is_not_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("held.dendro");
+    let (mut db, id) = create(&path);
+    insert(&mut db, id, 1, 10, 1 << 10);
+    drop(db);
+    let copy = std::fs::read(&path).unwrap();
+    let mut db = ArchiveMut::open_with_layout(&path, Layout::Regions { region_bytes: S }).unwrap();
+    insert(&mut db, id, 11, 20, 1 << 10);
+    drop(db);
+    let held = Archive::open(&path).unwrap();
+    let rows = |db: &Archive| db.live_wal(id, STREAM).map(|r| r.len());
+    assert_eq!(rows(&held).unwrap(), 20);
+    std::fs::write(&path, &copy).unwrap();
+    assert_eq!(
+        outcome(held.refresh().and_then(|()| rows(&held))),
+        "Evicted"
+    );
+    let mut db = ArchiveMut::open_with_layout(&path, Layout::Regions { region_bytes: S }).unwrap();
+    insert(&mut db, id, 100, 129, 1 << 10);
+    drop(db);
+    assert_eq!(outcome(held.refresh().and_then(|()| rows(&held))), "Ok(40)");
+}
+
+/// A fixture file with `rows` WAL rows, each with its marker.
+fn rows_fixture(rows: i64) -> crate::archive::v6::region::testing::RegionFixture {
+    use crate::archive::v6::region::testing::RegionFixture;
+    let mut f = RegionFixture::create(S);
+    let source = f.add_source("source");
+    let stream = f.define_stream(source, STREAM);
+    for ts in 1..=rows {
+        f.wal_row(source, stream, ts, b"row");
+    }
+    f
+}
+
+/// Hold a plain view of `held`, write `image` over it, and refresh.
+fn refresh_over(held: &[u8], image: &[u8]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("held.dendro");
+    std::fs::write(&path, held).unwrap();
+    let db = Archive::open(&path).unwrap();
+    db.live_wal(1, STREAM).unwrap();
+    std::fs::write(&path, image).unwrap();
+    outcome(
+        db.refresh()
+            .and_then(|()| db.live_wal(1, STREAM).map(|r| r.len())),
+    )
+}
+
+/// A reader took a region change's `Index`, whose sync then failed and
+/// whose page was dropped: the file holds the new head's header and not
+/// its `Index`. The open reads the change as in progress, its base the
+/// earlier head; the newest head header is the view's own, so it is not
+/// older.
+#[test]
+fn a_dropped_index_of_the_views_head_is_not_an_overwrite() {
+    let mut f = rows_fixture(5);
+    f.begin_change_after_commit();
+    let dropped = f.bytes().to_vec();
+    f.finish_change();
+    assert_eq!(refresh_over(f.bytes(), &dropped), "Ok(5)");
+}
+
+/// A plain view that ends in an `Index` after a commit and its marker,
+/// whose syncs failed: the `Index` and the marker are dropped pages, and
+/// the copy that ends at the commit is read. One more record, the commit
+/// too, is `Evicted`.
+#[test]
+fn a_view_ending_in_an_index_allows_two_dropped_records() {
+    use crate::archive::v6::region::testing::RegionFixture;
+    let build = |unsynced: bool| -> RegionFixture {
+        let mut f = rows_fixture(5);
+        if unsynced {
+            f.wal_row_unsynced(1, 1, 6, b"row");
+        }
+        f
+    };
+    let at_commit = build(true).bytes().to_vec();
+    let before_commit = build(false).bytes().to_vec();
+    let mut f = build(true);
+    f.marker();
+    f.index();
+    let held = f.bytes().to_vec();
+    assert_eq!(refresh_over(&held, &at_commit), "Ok(6)");
+    assert_eq!(refresh_over(&held, &before_commit), "Evicted");
+}
+
+/// A synced view bounded by a change in progress ends at a commit with
+/// operations (§R2.5): that commit is synced, so a copy that lacks it is
+/// `Evicted`, though it lacks only one record.
+#[test]
+fn a_synced_view_ending_in_a_commit_allows_none() {
+    let before = rows_fixture(5).bytes().to_vec();
+    let mut f = rows_fixture(5);
+    f.wal_row_unsynced(1, 1, 6, b"row");
+    f.begin_change_after_commit();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("held.dendro");
+    std::fs::write(&path, f.bytes()).unwrap();
+    let db = Archive::open(&path).unwrap();
+    let synced = |db: &Archive| db.read_synced(|d| d.live_wal(1, STREAM).map(|r| r.len()));
+    assert_eq!(synced(&db).unwrap(), 6);
+    std::fs::write(&path, &before).unwrap();
+    assert_eq!(outcome(synced(&db)), "Evicted");
+}
+
+/// Two files of one lineage whose head regions hold the same `seq` with
+/// different nonces: one writer issued that `seq` for another region
+/// than the other did. A live writer never issues the `seq` of a view's
+/// head again, since that header synced.
+#[test]
+fn the_views_head_seq_under_another_nonce_is_evicted() {
+    let held = {
+        let mut f = rows_fixture(5);
+        f.change_region();
+        f.bytes().to_vec()
+    };
+    let other = {
+        let mut f = rows_fixture(5);
+        f.reseed(0x1234_5678);
+        f.change_region();
+        f.bytes().to_vec()
+    };
+    assert_eq!(refresh_over(&held, &other), "Evicted");
+}

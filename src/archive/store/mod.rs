@@ -490,48 +490,73 @@ fn reopen_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Res
 
 /// Check that `fresh`, a new open of the region file a reader holds, is
 /// not behind `held`, the reader's view of it (FORMAT-v6-regions §R8.2
-/// "A file overwritten in place"). `fresh` is the open before a synced
-/// view's cut (`open_region_view`): a failed sync can drop the marker
-/// after a synced commit, and the cut then leaves that commit out too. `same_file` cannot tell an earlier copy
-/// of the same file restored over it in place: it has the same
-/// `file_uuid`, and `generation` is absent in a region file. Without a
-/// restore (and no view outlives a power loss) neither of these happens:
+/// "A file overwritten in place"). `same_file` cannot tell an earlier
+/// copy of the same file restored over it in place: it has the same
+/// `file_uuid`, and `generation` is absent in a region file. For a synced
+/// view, `fresh` is the open before its cut (`open_region_view`): a
+/// failed sync can drop the marker after a synced commit, and the cut
+/// then leaves that commit out too.
 ///
-/// - The newest head header `fresh` read (its change in progress, or else
-///   its base) has a lower `seq` than `held`'s base, or the same `seq` and
-///   another `nonce`. `held`'s base header had synced before any record of
-///   its log was written (§R6.3), and a position's durable value only
-///   increases (§R2.7), so a later open finds that header or one with a
-///   higher `seq`.
-/// - `fresh` reads the same base and ends more than `slack` records before
-///   `held`'s last record. In a head region, every record but the owed
-///   marker and one failed record follows a sync that returned (§R2.5,
-///   §R6.4), so at most two records at the end of a plain view can be
-///   dropped pages that a later open does not find. A synced view's last
-///   commit with operations is synced, so an open before the cut finds
-///   it; only its marker, or a failed `Index` and the marker before it,
-///   can go.
+/// `fresh` is behind when:
+///
+/// - the newest head header it read (its change in progress, or else its
+///   base) has a lower `seq` than `held`'s base;
+/// - a header or tombstone in its vector holds the `seq` of `held`'s base
+///   with another `nonce`;
+/// - it reads `held`'s base as its base, and ends more than `slack`
+///   records before `held`'s last record;
+/// - a later head header in its vector names `held`'s base as its own
+///   base, and the log it gives that base (to one less than its
+///   `first_number`) ends more than `slack` records before `held`'s last
+///   record.
+///
+/// None of these happens without a restore (and no view outlives a power
+/// loss). `held`'s base header had synced before any record of its log
+/// was written (§R6.3), and a position's durable value only increases
+/// (§R2.7), so a later open finds that header or one with a higher
+/// `seq`, and no writer issues its `seq` again (§R8.3). A writer leaves a
+/// head region with `prev_end` after its last record whose sync returned
+/// and `first_number` one more (§R6.3, §R6.4). In a head region, every
+/// record but the owed marker and one failed record follows a sync that
+/// returned (§R2.5, §R6.4), so at most two records at the end of a plain
+/// view can be dropped pages that a later open, or the later head, does
+/// not count. A synced view's last commit with operations is synced; only
+/// its marker, or a failed `Index` and the marker before it, can go.
 ///
 /// Either is [`Error::Evicted`]: the file holds an earlier state than the
 /// one the reader has returned. A restore that drops no more than that
-/// slack is read as the writer's dropped pages are.
+/// slack is read as the writer's dropped pages are. A restore is not
+/// seen once the file no longer holds a trace of it: a copy whose writer
+/// went on in the same head region past the view's last record (a copy
+/// of a cleanly closed file), or whose regions that would show it have
+/// all been freed.
 fn not_behind(held: &View, fresh: &Opened, held_synced: bool, what: &str) -> Result<()> {
     let (Some(h), Some(f)) = (&held.regions, &fresh.regions) else {
         return Ok(());
     };
-    let top = f.in_progress.unwrap_or(f.base);
-    let older = top.seq < h.base.seq || (top.seq == h.base.seq && !top.same(&h.base));
-    let shorter = f.base.same(&h.base) && {
-        let record_len = u64::from_le_bytes(held.last_tail[..8].try_into().expect("8 bytes"));
-        let marker = held.last_kind == Kind::Commit as u8 && record_len == log::MARKER_LEN;
-        let slack = match (held_synced, marker, held.last_kind == Kind::Commit as u8) {
-            (true, false, true) => 0,
-            (_, true, _) => 1,
-            _ => 2,
-        };
-        fresh.last_number.saturating_add(slack) < held.last_number
+    let v = h.base.seq;
+    let older = f.in_progress.unwrap_or(f.base).seq < v;
+    let reissued = f
+        .vector
+        .headers()
+        .any(|x| x.seq == v && x.nonce != h.base.nonce);
+    let record_len = u64::from_le_bytes(held.last_tail[..8].try_into().expect("8 bytes"));
+    let is_commit = held.last_kind == Kind::Commit as u8;
+    let marker = is_commit && record_len == log::MARKER_LEN;
+    let slack = match (held_synced, marker, is_commit) {
+        (true, false, true) => 0,
+        (_, true, _) => 1,
+        _ => 2,
     };
-    if older || shorter {
+    let behind = |last: u64| last.saturating_add(slack) < held.last_number;
+    let shorter = f.base.same(&h.base) && behind(fresh.last_number);
+    let left_short = f.vector.headers().any(|x| {
+        x.role == region::Role::Head
+            && x.seq > v
+            && x.prev
+                .is_some_and(|p| p.seq == v && behind(p.first_number.saturating_sub(1)))
+    });
+    if older || reissued || shorter || left_short {
         return Err(Error::Evicted {
             what: what.to_string(),
         });
