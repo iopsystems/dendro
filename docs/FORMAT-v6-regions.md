@@ -2123,6 +2123,70 @@ checks, `Superseded` and `generation` following. A region file is never
 renamed over; the device and inode check of §12.1 still reports a file
 replaced by another.
 
+**A file overwritten in place.** The device and inode check does not see
+a file whose bytes are replaced in place under a reader: an earlier copy
+of the same file restored over the path the reader holds (§R10: a
+restore places each object at its position), or another file copied
+over it (`cp other.dendro held.dendro`). An earlier copy has the view's
+`file_uuid`, and a region file has no `generation` (§R1), so §12.1's
+same-file check passes it. A reader reports both as `Evicted`, as
+follows.
+
+- **Another file** holds another `file_uuid` in every region header, so
+  step 1 finds the view's head region gone (§R2.2) and opens again. The
+  open reads another `file_uuid` in the file's header, which §12.1's
+  same-file check refuses.
+- **An earlier copy.** The open a refresh makes (step 1, 2, 4 or 5) is
+  compared with the view it would replace. So are a reader's reopen and
+  the first open of its synced view, which compare with the plain view.
+  The open is `Evicted` if:
+  1. the newest head header it read (its change in progress, else its
+     base) has a `seq` below `v`, or `v` and another `nonce`. Without a
+     restore this does not happen. The view's head header was synced
+     before any record of its log was written (§R6.3), and a position's
+     durable value only increases (§R2.7). So a later open finds that
+     header or a head with a higher `seq`. A view whose open found a
+     change in progress holds the base as its head, so its `v` is the
+     base's `seq`, and the in-progress header, which may not be durable,
+     is not compared. No view outlives a power loss.
+  2. it reads the view's head as its base, with the same `seq` and
+     `nonce`, and its last record's number is more than `k` below the
+     view's. `k` is 0 for a synced view whose last record is a commit
+     with operations, 1 for a view whose last record is a marker, and 2
+     otherwise. In a head region, every record after the last one whose
+     sync returned is either the owed marker or the one failed record
+     after which the writer leaves the region (§R2.5, §R6.4). That is two
+     records, whose pages a failed sync can drop. A synced view's last
+     commit with operations is synced. A synced view can end with the
+     marker after that commit, or with an `Index` whose sync failed
+     after that marker.
+
+  A region file never shrinks under a writer. A header block that step 1
+  reads past the end of the file opens again, and the open is compared
+  as above. Before this rule, a restore of a shorter copy failed the
+  refresh with an I/O error.
+
+  An earlier copy that lacks no more than `k` records is read as a
+  failed commit's dropped pages are. The refresh takes the copy and does
+  not report it. Only a plain view whose last record is a commit with
+  operations, with no marker after it, can lose a commit that way, and
+  that commit may be a failed one (§R8.3). A synced view reports every
+  copy that lacks a commit it presented. A copy whose newest head has a
+  higher `seq` than `v` is not checked: it holds a later state of the
+  file than the view does.
+- **A blob read under a held view** (`read_snapshot`, which does not
+  refresh) uses §R8.3's rules. A region whose header the copy does not
+  hold is `Evicted`. A range past the copy's end, or bytes that fail the
+  CRC, are compared again against a fresh open (§12.3). The open no
+  longer names the item, so the read is `Evicted`. A blob whose bytes
+  the copy holds at the same range is returned. It is the same in both
+  files, since a region's bytes under one `seq` and `nonce` only grow.
+
+Each check compares the open's result with the view, and reads nothing
+more. The handle keeps its view when the check fails. Each later
+refresh opens again and returns `Evicted` again, so a caller opens the
+path again to read the file written over it.
+
 ### R8.3 Reading a blob, and `Evicted`
 
 A read of a blob reads the range, checks its CRC, then reads its region's
@@ -2187,6 +2251,12 @@ reads several blobs of one region reads the header once, after the last.
 
 A capped (synced) open that fails on a record whose region's header
 changed reports `Evicted`, not `Corrupt`.
+
+A file overwritten in place under a held view (§R8.2, "A file
+overwritten in place") reads by these rules. A region header holding
+another `file_uuid` does not check. A blob that an earlier copy lacks
+fails its CRC, or lies past the file's end, and §12.3's re-check finds
+it gone. Both are `Evicted`.
 
 ## R9. Copies, verify and `open_bytes`
 

@@ -83,6 +83,16 @@ prerelease, but does not publish to crates.io.
   the layout of the earlier 0.9.0 prereleases, and `ArchiveMut::open` and
   `Writer::open` refuse a region file with `Error::UnsupportedFeature`.
   Files of the earlier layout read as before.
+- A reader of a region file that is overwritten in place under it
+  returns `Error::Evicted` from `refresh`, from a synced read, and from a
+  blob read under a held view. This covers an earlier copy of the same
+  file restored over it, and another file copied over it. Earlier builds
+  of this reader read an earlier copy as the file, and so returned an
+  older history than they had already returned. A shorter copy failed
+  the refresh with an I/O error. One case is still read silently: a copy
+  that lacks only a plain view's last commit, with no marker after that
+  commit, is read as that commit's dropped pages would be
+  (FORMAT-v6-regions §R8.2, "A file overwritten in place").
 - `ArchiveMut::create_with_layout` and `ArchiveMut::open_with_layout`
   with `archive::Layout::Regions { region_bytes }` (or `Layout::regions()`,
   8 MiB regions) write the region layout: create, filling a region with
