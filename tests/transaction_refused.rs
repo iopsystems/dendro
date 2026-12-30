@@ -319,7 +319,7 @@ fn a_copy_refused_for_a_held_source_stages_nothing() {
     );
 }
 
-/// Flip the low bit of every byte of each occurrence of `needle` in the
+/// Flip the low bit of the first byte of each occurrence of `needle` in the
 /// file at `path`.
 fn damage(path: &Path, needle: &[u8]) {
     let mut bytes = std::fs::read(path).unwrap();
