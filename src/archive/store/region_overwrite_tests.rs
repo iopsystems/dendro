@@ -232,17 +232,17 @@ fn outcomes(kind: Kind) -> [String; 6] {
 const EVICTED: [&str; 6] = ["Evicted"; 6];
 
 /// The copy's newest head region has a lower `seq` than the view's base,
-/// and the file is shorter. Before the check, the refresh and the synced
-/// refresh failed with an I/O error (a header read past the end), and the
-/// first synced read and the reopen returned the copy's 30 rows of 200.
+/// and the file is shorter: the refresh reads the view's head header past
+/// the file's end and opens again. The copy holds 30 rows of the view's
+/// 200, and not the segment the blob read asks for.
 #[test]
 fn an_earlier_copy_from_before_a_region_change_is_evicted() {
     assert_eq!(outcomes(Kind::EarlierRegion), EVICTED);
 }
 
 /// The copy holds the view's head region header, same `seq` and nonce,
-/// with a shorter log. Before the check, every read but the blob read
-/// returned the copy's 10 rows of 50.
+/// with a shorter log: 10 rows of the view's 50, and not the segment the
+/// blob read asks for.
 #[test]
 fn an_earlier_copy_within_the_same_head_region_is_evicted() {
     assert_eq!(outcomes(Kind::SameRegion), EVICTED);

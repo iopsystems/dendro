@@ -266,11 +266,13 @@ pub enum Error {
     /// a reader holds, in place (FORMAT-v6.md §12.1): the file then holds
     /// another `file_uuid` or `generation`. In a file of the regions layout
     /// it also returns it when an earlier copy of the same file was written
-    /// over it in place and lacks records the handle had read, beyond the
-    /// last commit's dropped pages (FORMAT-v6-regions §R8.2, "A file
-    /// overwritten in place"). So does a synced read or a blob read of that
-    /// handle. Every later read of that handle returns it too; open the
-    /// path again.
+    /// over it in place and lacks records the handle had read, beyond what
+    /// a writer's failed sync can drop (FORMAT-v6-regions §R8.2, "A file
+    /// overwritten in place"). So does a synced read, and a blob read of an
+    /// item the copy does not hold. Open the path again: a later read of
+    /// the same handle can return it again, or, in the regions layout once
+    /// a writer has opened the copy and gone on, read the copy's history,
+    /// which can lack records the handle returned.
     Evicted {
         /// The file.
         what: String,
@@ -551,8 +553,11 @@ impl Error {
     ///
     /// An [`Error::Evicted`] from a refresh of a file that had another
     /// archive copied into it in place, or, in the regions layout, an
-    /// earlier copy of the same file, does not clear on the same handle:
-    /// a retry must open the path again.
+    /// earlier copy of the same file, is not one to retry on the same
+    /// handle: a retry must open the path again. A retry on the handle
+    /// returns it again, or, in the regions layout once a writer has
+    /// opened the copy and gone on, reads the copy's history without an
+    /// error (FORMAT-v6-regions §R8.2).
     pub fn is_retryable(&self) -> bool {
         match self.root() {
             Error::Evicted { .. } => return true,

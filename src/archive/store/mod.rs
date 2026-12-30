@@ -1614,10 +1614,15 @@ impl Archive {
     /// the copy. In the linear layout, a copy of this same file is read as
     /// this file, from its newest index, and may lack commits the handle
     /// already returned. In the regions layout, such a copy returns
-    /// [`Error::Evicted`] too when its newest head region is older than the
-    /// one the handle read from, or when it lacks records the handle read
-    /// beyond what a failed commit's dropped pages account for
-    /// (FORMAT-v6-regions §R8.2, "A file overwritten in place").
+    /// [`Error::Evicted`] too while the file shows it is behind the
+    /// handle's view: it lacks records the handle read, beyond what a
+    /// writer's failed sync can drop, or holds the `seq` of the view's head
+    /// region under another nonce. Once a writer has opened the copy and
+    /// gone on, the file can stop showing that (FORMAT-v6-regions §R8.2,
+    /// "A file overwritten in place"), and a refresh then reads the copy
+    /// without an error, though it can lack commits the handle returned.
+    /// So after an [`Error::Evicted`] open the path again; do not retry on
+    /// the handle.
     ///
     /// Every read outside [`read_snapshot`](Self::read_snapshot) does this
     /// first, so a caller rarely needs to.

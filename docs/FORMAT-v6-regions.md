@@ -2237,55 +2237,78 @@ of the same file restored over the path the reader holds (§R10: a
 restore places each object at its position), or another file copied
 over it (`cp other.dendro held.dendro`). An earlier copy has the view's
 `file_uuid`, and a region file has no `generation` (§R1), so §12.1's
-same-file check passes it. A reader reports both as `Evicted`, as
-follows.
+same-file check passes it. A reader reports both as `Evicted`, within
+the limits below.
 
 - **Another file** holds another `file_uuid` in every region header, so
   step 1 finds the view's head region gone (§R2.2) and opens again. The
   open reads another `file_uuid` in the file's header, which §12.1's
   same-file check refuses.
-- **An earlier copy.** The open a refresh makes (step 1, 2, 4 or 5) is
-  compared with the view it would replace. So are a reader's reopen and
-  the first open of its synced view, which compare with the plain view.
-  For a synced view, the open compared is the one before §R2.5 cuts it
-  at a last commit that nothing numbered one more follows. A failed sync
-  can drop the marker after a synced commit, and that cut then leaves
-  out the synced commit too. Comparing the cut open would report a
-  writer's dropped pages as a restore. The open is `Evicted` if:
+- **An earlier copy.** Every open a refresh makes (steps 1 to 5, and
+  §R8.3's when a reference names a region that was freed) is compared
+  with the view it would replace. So are a reader's reopen and the
+  first open of its synced view, which compare with the plain view. For
+  a synced view, the open compared is the one before §R2.5 cuts it at a
+  last commit that nothing numbered one more follows. A failed sync can
+  drop the marker after a synced commit, and that cut then leaves out
+  the synced commit too. Comparing the cut open would report a writer's
+  dropped pages as a restore.
+
+  Let `k` be 0 for a synced view whose last record is a commit with
+  operations, 1 for a view whose last record is a marker, and 2
+  otherwise. In a head region, every record after the last one whose
+  sync returned is either the owed marker or the one failed record after
+  which the writer leaves the region (§R2.5, §R6.4). That is two
+  records, whose pages a failed sync can drop. A synced view's last
+  commit with operations is synced. A synced view can end with the
+  marker after that commit, or with an `Index` whose sync failed after
+  that marker. The open is `Evicted` if:
   1. the newest head header it read (its change in progress, else its
-     base) has a `seq` below `v`, or `v` and another `nonce`. Without a
-     restore this does not happen. The view's head header was synced
+     base) has a `seq` below `v`. The view's head header was synced
      before any record of its log was written (§R6.3), and a position's
      durable value only increases (§R2.7). So a later open finds that
      header or a head with a higher `seq`. A view whose open found a
      change in progress holds the base as its head, so its `v` is the
      base's `seq`, and the in-progress header, which may not be durable,
      is not compared. No view outlives a power loss.
-  2. it reads the view's head as its base, with the same `seq` and
+  2. a header or tombstone in the vector it read holds `v` with another
+     `nonce`. A writer issues a `seq` again only when no durable header
+     or tombstone holds it (§R8.3), and the view's head header is
+     durable.
+  3. it reads the view's head as its base, with the same `seq` and
      `nonce`, and its last record's number is more than `k` below the
-     view's. `k` is 0 for a synced view whose last record is a commit
-     with operations, 1 for a view whose last record is a marker, and 2
-     otherwise. In a head region, every record after the last one whose
-     sync returned is either the owed marker or the one failed record
-     after which the writer leaves the region (§R2.5, §R6.4). That is two
-     records, whose pages a failed sync can drop. A synced view's last
-     commit with operations is synced. A synced view can end with the
-     marker after that commit, or with an `Index` whose sync failed
-     after that marker. The open before the cut still finds that commit.
+     view's.
+  4. a head header in the vector it read, with a `seq` above `v`, names
+     `v` as its base, and its `first_number` less one is more than `k`
+     below the view's last record's number. A writer leaves a head
+     region with `prev_end` after the last commit with operations or
+     `Index` whose sync returned, and `first_number` one more (§R6.3,
+     §R6.4), so only the records `k` allows for lie beyond it.
+
+  Without a restore none of these happens. The fourth sees a copy taken
+  within the view's head region once a writer has opened it: the open
+  after an unclean end changes region at once (§R6.4), and the new head
+  names the view's head with the copy's shorter log. The second sees a
+  copy taken before a region change once its writer has issued `v` for
+  a head of its own.
 
   A region file never shrinks under a writer. A header block that step 1
   reads past the end of the file opens again, and the open is compared
-  as above. Before this rule, a restore of a shorter copy failed the
-  refresh with an I/O error.
+  as above.
 
-  An earlier copy that lacks no more than `k` records is read as a
-  failed commit's dropped pages are. The refresh takes the copy and does
-  not report it. Only a plain view whose last record is a commit with
-  operations, with no marker after it, can lose a commit that way, and
-  that commit may be a failed one (§R8.3). A synced view reports every
-  copy that lacks a commit it presented. A copy whose newest head has a
-  higher `seq` than `v` is not checked: it holds a later state of the
-  file than the view does.
+  What is not reported:
+  - A copy that lacks no more than `k` records is read as a failed
+    commit's dropped pages are. The refresh takes the copy. Only a plain
+    view can lose a commit with operations that way (its last, with no
+    marker after it), and that commit may be a failed one (§R8.3). A
+    plain view ending in an `Index` can lose it and the marker before it.
+  - A copy whose writer has gone on in the view's head region past the
+    view's last record number, as after a copy of a cleanly closed file
+    (§R6.4 step 3), and a copy whose regions that would show the restore
+    (its own head at `v`, and the heads that name `v`) have all been
+    freed. The file then holds no trace of the restore, and a refresh
+    takes the copy's history, which can lack commits the view
+    presented, synced ones included.
 - **A blob read under a held view** (`read_snapshot`, which does not
   refresh) uses §R8.3's rules. A region whose header the copy does not
   hold is `Evicted`. A range past the copy's end, or bytes that fail the
@@ -2294,10 +2317,17 @@ follows.
   the copy holds at the same range is returned. It is the same in both
   files, since a region's bytes under one `seq` and `nonce` only grow.
 
+While the overwrite is unfinished, a refresh reads a file that is part
+one and part the other. It can then return `Corrupt`, or an error that
+the file is not an archive; a refresh after the copy is whole returns
+`Evicted`.
+
 Each check compares the open's result with the view, and reads nothing
-more. The handle keeps its view when the check fails. Each later
-refresh opens again and returns `Evicted` again, so a caller opens the
-path again to read the file written over it.
+more. The handle keeps its view when the check fails. A later refresh
+of the handle opens again and is compared again: it returns `Evicted`
+while the file holds a trace of the restore, and takes the copy's
+history once it does not. So a caller that gets `Evicted` from a
+refresh opens the path again, and does not retry on the handle.
 
 ### R8.3 Reading a blob, and `Evicted`
 
