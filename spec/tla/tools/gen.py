@@ -155,7 +155,7 @@ RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              FixIPHdr2=F, MutIPHdrFirst=F, RetryIdx=F, IdxSame=F, MutOpenReadBack=F, RetryMove=F, MutRetrySameMem=F, HSBound=F,
              MutHSBNoPos=F, MoveBack='"none"', CapN=0, MutFreeHeld=F, MutOpenUnnamed=F,
              Parts=F, MutPartNewest=F, MutPartNoSync=F, MutNoPartHold=F, MutNoCloseHold=F, MutNoDead=F,
-             MutOpenKeepNoParts=F)
+             MutOpenKeepNoParts=F, IdxHold=F, MutNoIdxHold=F, MutOpenNoIdxHold=F)
 RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet NoHidden"
 RCONFIGS = {
     # The model with the findings' fixes (FixFailedHold, FixDropGone, FixPrevEnd,
@@ -652,8 +652,12 @@ rwrite("reg_r6_cap_freeheld", m(RBASE, CAP, TB6, MutFreeHeld=T), inv=RINV5_WEAK)
 # readers (Readers = {}),
 # so the reader invariants hold trivially there: they check the writer's
 # side (WriterReopens, Durable, PunchSafe).
-PINV = RINV5 + " NoRevived"
-PB = m(TB6, Parts=T, NP=3, K=2)
+# Round 8 turns on IdxHold (§R7.2's Index hold for every reference) in
+# every config with parts; the passing ones check HoldKept too, the
+# mutations not (so each reports the invariant it reported before).
+PINV0 = RINV5 + " NoRevived"
+PINV = PINV0 + " HoldKept"
+PB = m(TB6, Parts=T, NP=3, K=2, IdxHold=T)
 P7 = {
     # Opens only, no faults: a part written, named, its entries dropped,
     # its region freed after a region change.
@@ -734,4 +738,35 @@ for n, o in P7.items():
 for n, (base, wit) in P7_REACH.items():
     rwrite(n, m(RBASE, P7[base]), inv="TypeOK " + wit)
 for n, (base, o) in P7_MUT.items():
-    rwrite(n, m(RBASE, P7[base], o), inv=PINV)
+    rwrite(n, m(RBASE, P7[base], o), inv=PINV0)
+
+# ---------------------------------------------------------------------------
+# The journal entry's round 8: §R7.2's Index hold for inline references
+# (IdxHold, on in PB above).  The hold's witness and its two mutations on
+# reg_p_crash's bounds.
+rwrite("reg_p_crash_hold", m(RBASE, P7["reg_p_crash"]), inv="TypeOK NoHoldRelease")
+rwrite("reg_p_mut_noidxhold", m(RBASE, P7["reg_p_crash"], MutNoIdxHold=T), inv=PINV0)
+rwrite("reg_p_mut_opennoidxhold", m(RBASE, P7["reg_p_crash"], MutOpenNoIdxHold=T), inv=PINV0)
+# Four positions (§R12's rows "region change: parts and header synced, the
+# new Index not" and the next): the base, the in-progress position, the
+# parts' cold region, and the position a writer open completes the change
+# at.  Five record and five header writes, a kill or power loss, failed
+# syncs, one writer open.
+NP4 = m(PB, Readers="{}", NP=4, MaxRec=5, MaxHdr=5, MaxCrash=1, MaxOpens=1, PowerLoss=T,
+        SyncFail=T)
+rwrite("reg_p_np4", m(RBASE, NP4), inv=PINV)
+rwrite("reg_p_np4_redo", m(RBASE, NP4), inv="TypeOK NoOpenRedoParts")
+rwrite("reg_p_np4_redo_failed", m(RBASE, NP4), inv="TypeOK NoOpenRedoFailed")
+# A part rewritten (§R12's row "a part rewritten ..."), then opened: five
+# positions (the item's head region, the old part's cold region, the head
+# whose Index names the old part, the new part's cold region, the head
+# whose Index names the new part), seven records and six headers (the old
+# part's region's tombstone the last).  A kill and a writer open, no
+# reader; and a reader that opens once, only after the seventh record.
+RW = m(PB, NP=5, MaxRec=7, MaxHdr=6, MaxOps=0)
+rwrite("reg_p_rewrite_open", m(RBASE, RW, Readers="{}", MaxCrash=1, MaxOpens=1), inv=PINV)
+rwrite("reg_p_rewrite_open_reach", m(RBASE, RW, Readers="{}", MaxCrash=1, MaxOpens=1),
+       inv="TypeOK NoRewriteOpenFree")
+rwrite("reg_p_rewrite_read", m(RBASE, RW), inv=PINV, constraint="ShapeRewrite")
+rwrite("reg_p_rewrite_read_reach", m(RBASE, RW), inv="TypeOK NoRewriteReadFree",
+       constraint="ShapeRewrite")

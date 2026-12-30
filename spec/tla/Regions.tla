@@ -173,8 +173,17 @@ CONSTANTS
     MutNoPartHold,    \* mutation: a failed Index does not hold its parts' regions (§R7.2)
     MutNoCloseHold,   \* mutation: MutNoPartHold for a close's Index only
     MutNoDead,        \* mutation: an Index leaves out the dead marks of its parts
-    MutOpenKeepNoParts \* mutation: the writer open's keep set leaves out the parts the
+    MutOpenKeepNoParts,\* mutation: the writer open's keep set leaves out the parts the
                       \* Index records in the base's log name (§R6.4)
+    IdxHold,          \* §R7.2's Index hold for every reference: an open resolves the
+                      \* catalog of every Index in the base's log (inline references and
+                      \* its parts' live entries), not only the final catalog's; the live
+                      \* writer keeps every region an Index in the base's log names until
+                      \* the next region change completes; NamedDurably counts them
+    MutNoIdxHold,     \* mutation of IdxHold: the live writer keeps no region for the
+                      \* references of an Index in the base's log (it frees by the catalog)
+    MutOpenNoIdxHold  \* mutation of IdxHold: a writer open keeps no region for the inline
+                      \* references of an Index in the base's log (its parts' entries only)
 
 ASSUME Pub \subseteq Readers
 ASSUME K >= 2 /\ NP >= 1
@@ -278,6 +287,11 @@ LocOf(cat, x) == CHOOSE e \in cat : e[1] = x
 (* are empty and an Index states its cat.                                  *)
 TIdxCat(T, r) == r.cat \cup UNION {{e \in T.rec[pid].cat : <<pid, e>> \notin r.dead} : pid \in r.pt}
 TPartsOf(T, ids) == UNION {T.rec[ids[i]].pt : i \in 1..Len(ids)}
+(* The references of every Index in a log: the catalog each states, its   *)
+(* inline entries and its parts' live entries (a dead entry is not a       *)
+(* reference, §R3.1).                                                      *)
+TIdxRefs(T, ids) == UNION {IF T.rec[ids[i]].kind = "I" THEN TIdxCat(T, T.rec[ids[i]]) ELSE {} :
+                             i \in 1..Len(ids)}
 
 TApply(T, cat, id) ==
     LET r == T.rec[id] IN
@@ -355,6 +369,8 @@ TStaticOpen(T, c, L) ==
     ELSE LET cat == TCatOf(T, s.ids) IN
          IF /\ \A e \in cat : TItemOK(T, c, L, e)
             /\ \A pid \in TPartsOf(T, s.ids) : TPartOK(T, c, L, pid)
+            \* IdxHold: every reference of every Index in the log (§R5 step 4).
+            /\ IdxHold => \A e \in TIdxRefs(T, s.ids) : TItemOK(T, c, L, e)
          THEN [s EXCEPT !.t = "opened", !.cat = cat] ELSE Bad
 
 (* The next seq (§R8.3): above every header and tombstone in the vector  *)
@@ -402,6 +418,7 @@ CatOf(ids) == TCatOf(Tb, ids)
 GFold(cat, ids, i) == TGFold(Tb, cat, ids, i)
 GCatOf(ids) == TGFold(Tb, {}, ids, 1)
 PartsOf(ids) == TPartsOf(Tb, ids)
+IdxRefs(ids) == TIdxRefs(Tb, ids)
 PartOK(c, L, pid) == TPartOK(Tb, c, L, pid)
 Touch(id) == TTouch(Tb, id)
 BlobIs(c, p, k, x) == TBlobIs(Tb, c, p, k, x)
@@ -441,10 +458,13 @@ Observe ==
 
 (* No region a durable catalog names, nor the durable log's base, is      *)
 (* punched or given a new header (PunchSafe).                              *)
-(* With Parts, a part an Index in the durable log names counts too.       *)
+(* With Parts, a part an Index in the durable log names counts too; with  *)
+(* IdxHold, every reference of an Index in that log.                       *)
 NamedDurably(p) == LET d == DurOpen IN
-                   d.t = "opened" /\ (p = d.base \/ \E e \in d.cat : e[3] = p
-                                     \/ \E pid \in PartsOf(d.ids) : rec[pid].p = p)
+                   d.t = "opened" /\ \/ p = d.base
+                                     \/ \E e \in d.cat : e[3] = p
+                                     \/ \E pid \in PartsOf(d.ids) : rec[pid].p = p
+                                     \/ IdxHold /\ \E f \in IdxRefs(d.ids) : f[3] = p
 
 -----------------------------------------------------------------------------
 (* Syncs. *)
@@ -508,7 +528,7 @@ Init ==
             pt |-> {}, pq |-> 0, rq |-> 0, lp |-> {}, li |-> {}]
     /\ g = [expect |-> {}, unsure |-> {}, refused |-> FALSE, durBad |-> FALSE,
             punchBad |-> FALSE, crashes |-> 0, opens |-> 0, capped |-> FALSE,
-            fidx |-> {}, adopted |-> FALSE, okp |-> FALSE]
+            fidx |-> {}, adopted |-> FALSE, okp |-> FALSE, oh |-> 0, oseq |-> 0]
     /\ rd = [r \in Readers |-> NoA]
     /\ view = [r \in Readers |-> NoView]
     /\ rres = [r \in Readers |-> "-"]
@@ -572,12 +592,20 @@ NewRec(h, p, k, num, kind, x, to, cat, high) ==
 (* 5), or 0; w.lp: the parts an Index in the base's log names, whose sync *)
 (* returned (live, §R7.1).  w.pt less w.pq is a subset of w.lp, so Free   *)
 (* keeps the regions of w.lp, and the open cold region holds w.pq.  w.li: *)
-(* after a writer open, the regions an Index in the base's log names an   *)
-(* entry in (inline or through a part), kept until a region change        *)
-(* completes (§R6.4, for inline items too; for inline references this is *)
-(* what index_seqs keeps, and the production writer refuses parts); the   *)
-(* live writer frees by the catalog (§R7.1).                              *)
+(* the regions an Index in the base's log names an entry in (inline or    *)
+(* through a part), kept until a region change completes (§R7.2's Index  *)
+(* hold).  A writer open sets it (§R6.4; for inline references this is    *)
+(* what index_seqs keeps, and the production writer refuses parts).  With *)
+(* IdxHold the live writer keeps it too: a region change sets it to what  *)
+(* the new Index names, and an Index in the log or a close's adds what it *)
+(* names once its sync returns.  Without IdxHold a region change empties  *)
+(* it and the live writer frees by the catalog (§R7.1).  An Index whose  *)
+(* sync failed adds nothing: until the change that excludes it completes, *)
+(* the writer commits nothing, so its catalog is w.cat, which Free keeps   *)
+(* (HoldKept checks this).                                                 *)
 PartRegs(P) == {rec[pid].p : pid \in P}
+RefRegs(r) == {e[3] : e \in TIdxCat(Tb, r)}
+LiAdd(r) == IF IdxHold /\ ~MutNoIdxHold THEN w.li \cup RefRegs(r) ELSE w.li
 InPart == UNION {rec[pid].cat : pid \in w.pt}
 (* An Index's record: the parts with a live entry, each entry of theirs    *)
 (* that the catalog no longer holds marked dead (dropped, or moved: the   *)
@@ -788,11 +816,14 @@ Switch ==
           /\ cells' = cells /\ dcells' = SyncedCells
     /\ g' = [g EXCEPT !.unsure = {}]
     \* The new base's log is its Index: the parts it names are live (§R7.1).
-    /\ LET nm == IF cells[w.n][1] = 0 THEN {} ELSE rec[cells[w.n][1]].pt IN
+    \* IdxHold: the hold moves to what the new Index names (§R6.3, §R7.2).
+    /\ LET nm == IF cells[w.n][1] = 0 THEN {} ELSE rec[cells[w.n][1]].pt
+           li == IF ~IdxHold \/ MutNoIdxHold \/ cells[w.n][1] = 0 THEN {}
+                 ELSE RefRegs(rec[cells[w.n][1]]) IN
        w' = [w EXCEPT !.pc = "idle", !.p = w.n, !.h = w.nh, !.k = 2, !.good = 2,
                       !.num = hi[w.nh].fn, !.gnum = hi[w.nh].fn, !.ab = FALSE, !.n = -1, !.nh = 0, !.mark = FALSE,
                       !.held = {}, !.hok = FALSE, !.hp = {}, !.pt = nm, !.pq = 0, !.rq = 0, !.lp = nm,
-                      !.li = {}]
+                      !.li = li]
 
 HSyncOK ==
     /\ w.pc = "hsync"
@@ -987,7 +1018,7 @@ CloseSync ==
        \/ /\ SyncOK
           /\ w' = [w EXCEPT !.pc = "closed", !.k = w.k + 2, !.good = w.k + 2, !.num = w.num + 2,
                             !.gnum = w.num + 2, !.pt = nm, !.pq = 0, !.rq = 0,
-                            !.lp = IF MutPartNewest THEN nm ELSE w.lp \cup nm]
+                            !.lp = IF MutPartNewest THEN nm ELSE w.lp \cup nm, !.li = LiAdd(rec[i])]
           /\ UNCHANGED g
        \/ /\ SyncBad
           /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 2, !.ab = TRUE, !.fl = Fl1, !.pt = nm,
@@ -1072,7 +1103,8 @@ LogSync ==
        \/ /\ SyncOK
           /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 1, !.good = w.k + 1, !.num = w.num + 1,
                             !.gnum = w.num + 1, !.mark = FALSE, !.pt = nm, !.pq = 0, !.rq = 0,
-                            !.lp = IF MutPartNewest THEN nm ELSE w.lp \cup nm]
+                            !.lp = IF MutPartNewest THEN nm ELSE w.lp \cup nm,
+                            !.li = LiAdd(rec[w.cur])]
           /\ UNCHANGED g
        \/ /\ SyncBad
           /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 1, !.ab = TRUE, !.fl = Fl1, !.pt = nm,
@@ -1158,10 +1190,14 @@ Reopen ==
                 lastI == s.ids[MaxOf({i \in 1..Len(s.ids) : rec[s.ids[i]].kind = "I"})]
                 \* With Parts, the writer open keeps every region an Index in the
                 \* base's log names an entry in, inline items too (§R6.4), as
-                \* index_seqs does for inline references.
+                \* index_seqs does for inline references.  MutOpenNoIdxHold: its
+                \* parts' entries only.
                 li == IF ~Parts THEN {}
-                      ELSE {e[3] : e \in UNION {IF rec[s.ids[i]].kind = "I" THEN TIdxCat(Tb, rec[s.ids[i]])
+                      ELSE IF MutOpenNoIdxHold
+                      THEN {e[3] : e \in UNION {IF rec[s.ids[i]].kind = "I"
+                                                THEN TIdxCat(Tb, rec[s.ids[i]]) \ rec[s.ids[i]].cat
                                                 ELSE {} : i \in 1..Len(s.ids)}}
+                      ELSE {e[3] : e \in IdxRefs(s.ids)}
                 keep == {e[3] : e \in s.cat} \cup {b} \cup (IF s.ip # -1 THEN {s.ip} ELSE {})
                         \cup PartRegs(lpo) \cup li
                 punch == {p \in 0..(nreg - 1) : p \notin keep /\ cells[p][0] # 0
@@ -1203,7 +1239,11 @@ Reopen ==
             /\ g' = [g EXCEPT !.durBad = g.durBad \/ ~DurOK(s.cat), !.expect = s.cat,
                               !.unsure = Pending(s), !.opens = g.opens + 1,
                               !.adopted = g.adopted \/ \E i \in 1..Len(s.ids) : s.ids[i] \in g.fidx,
-                              !.okp = g.okp \/ lpo # {}]
+                              !.okp = g.okp \/ lpo # {},
+                              \* IdxHold, for the witnesses: the in-progress header the
+                              \* open found, and the seq the open's writer starts from.
+                              !.oh = IF IdxHold /\ s.ip # -1 THEN cells[s.ip][0] ELSE 0,
+                              !.oseq = IF IdxHold THEN HighSeq(cells, nreg, s.ids) ELSE 0]
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
     /\ UnchRd
     /\ Observe
@@ -1442,7 +1482,8 @@ OLog(r) ==
        THEN Goto(r, [a EXCEPT !.k = s.next, !.ids = Append(a.ids, s.id)])
        ELSE IF a.ip # -1 /\ a.k # a.lim + 1
             THEN Err(r, a, <<"gap", a.base>>)
-            ELSE Goto(r, [a EXCEPT !.pc = "o_meta", !.todo = CatOf(a.ids), !.pts = PartsOf(a.ids)])
+            ELSE Goto(r, [a EXCEPT !.pc = "o_meta", !.pts = PartsOf(a.ids),
+                                   !.todo = CatOf(a.ids) \cup (IF IdxHold THEN IdxRefs(a.ids) ELSE {})])
     /\ RUnch
 
 (* A record checks at the slot after k in a head region (a failed commit,  *)
@@ -1451,7 +1492,8 @@ Follows(p, k, h) == k < K /\ RecOK(cells, p, k + 1, h)
 
 (* Steps 4 and 5, an item a step: its region's header in the vector holds *)
 (* its seq (else a mismatch); a record in a head region checks, else that  *)
-(* region's header is read again.                                          *)
+(* region's header is read again.  The items are the final catalog's and,  *)
+(* with IdxHold, every reference of every Index in the log (§R5 step 4).  *)
 (* Parts (§R5 steps 4 and 5): first the parts every Index in the log      *)
 (* names, a part a step.  The model reads them after the log: a part never *)
 (* changes, so when it is read decides only whether it is still there.    *)
@@ -2072,6 +2114,63 @@ NoSameRetry == ~(w.pc = "isync" /\ w.n # -1 /\ cells[w.n][1] \in g.fidx)
 NoRefreshPart == \A r \in Readers :
                     ~(/\ rd[r].pc = "f_pres" /\ NewParts(r, rd[r]) # {}
                       /\ \A pid \in NewParts(r, rd[r]) : PartOK(cells, nreg, pid))
+
+(* §R7.2's Index hold, writer side (IdxHold): while the writer is live, *)
+(* every region an Index names is in use (not freed), for each Index that *)
+(* is in the file under the header it was written under, and is the       *)
+(* base's (its log's, or one whose sync failed) or a change's not yet     *)
+(* excluded (a header seq above the base's).  For an Index whose sync     *)
+(* failed this is the question whether it needs a hold of its own.         *)
+HoldKept == Live => \A id \in 1..(nextR - 1) :
+               LET r == rec[id] IN
+               (/\ r.kind = "I" /\ cells[r.p][r.k] = id /\ cells[r.p][0] = r.h
+                /\ (r.h = w.h \/ HS(r.h) > HS(w.h)))
+               => RefRegs(r) \cup PartRegs(r.pt) \subseteq w.use
+
+(* reg_p_rewrite_read: the reader opens only after the seventh record     *)
+(* write (in its configs, the Index that names the rewritten part).        *)
+ShapeRewrite == \A r \in Readers : (rd[r].op = "open" /\ rd[r].pc # "idle") => nextR = 8
+
+(* IdxHold witnesses, each expected to fail.  NoHoldRelease: an Index in a *)
+(* base's log names an item in another region inline; a later commit in   *)
+(* that base drops it; the next change's Index (durable) names nothing in *)
+(* that region; the region is then freed (a tombstone with a later seq).  *)
+NoHoldRelease ==
+    ~\E id \in synced, kd \in synced, j \in synced, t \in 1..(nextH - 1) :
+        /\ rec[id].kind = "I" /\ rec[kd].kind = "K" /\ rec[kd].h = rec[id].h
+        /\ rec[kd].num > rec[id].num
+        /\ rec[j].kind = "I" /\ rec[j].k = 1 /\ hi[rec[j].h].ps = rec[id].seq
+        /\ \E e \in TIdxCat(Tb, rec[id]) :
+              /\ e[1] = rec[kd].x /\ e[3] # rec[id].p
+              /\ e[3] \notin RefRegs(rec[j]) \cup PartRegs(rec[j].pt)
+              /\ hi[t].role = "T" /\ hi[t].p = e[3] /\ hi[t].seq > rec[j].seq
+(* §R12, "region change: parts and header synced, the new Index not": a   *)
+(* writer open found that change in progress (g.oh) and completed it at   *)
+(* another position (the base is a later head with the same prev_seq);  *)
+(* a part synced before that change's header, named by no durable Index, *)
+(* and no Index of the attempt failed.  NoOpenRedoFailed: the next row,   *)
+(* the attempt's Index, naming parts, failed its sync and was not adopted *)
+(* (the change completed elsewhere).                                       *)
+OpenRedo == /\ g.oh # 0 /\ Live /\ w.n = -1 /\ ~w.ab /\ w.h > g.oh /\ hi[w.h].ps = hi[g.oh].ps
+            /\ hi[g.oh].p # w.p
+NoOpenRedoParts == ~(/\ OpenRedo
+                     /\ ~\E id \in g.fidx : rec[id].h = g.oh
+                     /\ \E pid \in synced : /\ rec[pid].kind = "P" /\ rec[pid].h < g.oh
+                                            /\ ~\E id \in synced : rec[id].kind = "I" /\ pid \in rec[id].pt)
+NoOpenRedoFailed == ~(OpenRedo /\ \E id \in g.fidx : rec[id].h = g.oh)
+(* §R12, "a part rewritten ...": a durable Index names a part that        *)
+(* replaced another, and the replaced part's region holds a tombstone     *)
+(* written after a writer open (NoRewriteOpenFree), or a reader's view    *)
+(* holds the rewritten part while that region holds a tombstone            *)
+(* (NoRewriteReadFree).                                                    *)
+RewriteFreed(pid, after) ==
+    /\ rec[pid].kind = "P" /\ rec[pid].x # 0
+    /\ HRole(cells[rec[rec[pid].x].p][0]) = "T" /\ HS(cells[rec[rec[pid].x].p][0]) > after
+NoRewriteOpenFree == ~(/\ g.opens >= 1
+                       /\ \E id \in synced : /\ rec[id].kind = "I" /\ rec[id].seq <= g.oseq
+                                             /\ \E pid \in rec[id].pt : RewriteFreed(pid, g.oseq))
+NoRewriteReadFree == \A r \in Readers :
+                        ~(view[r].ok /\ \E pid \in view[r].pts : RewriteFreed(pid, 0))
 
 TypeOK ==
     /\ nreg \in 1..NP /\ dnreg \in 1..NP
