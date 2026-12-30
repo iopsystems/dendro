@@ -1443,6 +1443,23 @@ fn an_earlier_index_differing_only_in_a_part_crc_is_checked() {
     assert!(e.contains("does not match its CRC"), "{e}");
 }
 
+/// An earlier `Index` that names two parts and differs from the valid one
+/// before it only in the second part's CRC is checked: the key holds
+/// every part of the list, not only the first.
+#[test]
+fn an_earlier_index_differing_only_in_its_second_parts_crc_is_checked() {
+    let mut f = with_parts();
+    open(&f).unwrap();
+    index_with(&mut f, |refs| {
+        assert_eq!(refs.len(), 2);
+        refs[1].body.crc ^= 1;
+    });
+    f.wal_row(SRC, 1, 200, b"after");
+    f.index();
+    let e = corrupt(&f);
+    assert!(e.contains("does not match its CRC"), "{e}");
+}
+
 /// An earlier `Index` whose `Segments` part differs from the valid one's
 /// only in the body's address, 8 bytes on, is checked: the bytes there
 /// do not match the CRC.
