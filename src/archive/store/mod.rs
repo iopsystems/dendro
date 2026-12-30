@@ -353,7 +353,8 @@ fn refresh_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()
 /// file, so no successor check ran. That is [`Error::Evicted`]: an open of
 /// the path reads the copy. A copy of the same file, which has its
 /// `file_uuid` and `generation`, is not told apart from the writer's own
-/// appends and truncates; the reader reads it.
+/// appends and truncates; the reader reads it. In a region file
+/// [`not_behind`] checks for such a copy.
 fn same_file(held: &HeaderMeta, now: &HeaderMeta, what: &str) -> Result<()> {
     if now.file_uuid != held.file_uuid || now.generation != held.generation {
         return Err(Error::Evicted {
@@ -475,6 +476,8 @@ fn reopen_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Res
         .map(|r| r.parts.clone())
         .unwrap_or_default();
     let opened = log::open_seeded(io, what, &seed).0?;
+    same_file(&view.header, &opened.header, what)?;
+    not_behind(view, &opened, synced, what)?;
     let fresh = if opened.regions.is_some() {
         open_region_view(io, opened, what, synced)?
     } else {
@@ -482,6 +485,99 @@ fn reopen_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Res
     };
     same_file(&view.header, &fresh.header, what)?;
     *view = fresh;
+    Ok(())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// How many times [`not_behind`] found an open behind the view, on
+    /// this thread: the simulator never writes an earlier copy over a
+    /// file, so it fails a run where this is not 0.
+    static NOT_BEHIND_FIRED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Take the count of [`not_behind`]'s `Evicted` on this thread since the
+/// last call.
+#[cfg(all(any(test, feature = "test-support"), feature = "write"))]
+pub(crate) fn take_not_behind_fired() -> u64 {
+    NOT_BEHIND_FIRED.with(|n| n.replace(0))
+}
+
+/// Check that `fresh`, a new open of the region file a reader holds, is
+/// not behind `held`, the reader's view of it (FORMAT-v6-regions §R8.2
+/// "A file overwritten in place"). `same_file` cannot tell an earlier
+/// copy of the same file restored over it in place: it has the same
+/// `file_uuid`, and `generation` is absent in a region file. For a synced
+/// view, `fresh` is the open before its cut (`open_region_view`): a
+/// failed sync can drop the marker after a synced commit, and the cut
+/// then leaves that commit out too.
+///
+/// `fresh` is behind when:
+///
+/// - the newest head header it read (its change in progress, or else its
+///   base) has a lower `seq` than `held`'s base;
+/// - a header or tombstone in its vector holds the `seq` of `held`'s base
+///   with another `nonce`;
+/// - it reads `held`'s base as its base, and ends more than `slack`
+///   records before `held`'s last record;
+/// - a later head header in its vector names `held`'s base as its own
+///   base, and the log it gives that base (to one less than its
+///   `first_number`) ends more than `slack` records before `held`'s last
+///   record.
+///
+/// None of these happens without a restore (and no view outlives a power
+/// loss). `held`'s base header had synced before any record of its log
+/// was written (§R6.3), and a position's durable value only increases
+/// (§R2.7), so a later open finds that header or one with a higher
+/// `seq`, and no writer issues its `seq` again (§R8.3). A writer leaves a
+/// head region with `prev_end` after its last record whose sync returned
+/// and `first_number` one more (§R6.3, §R6.4). In a head region, every
+/// record but the owed marker and one failed record follows a sync that
+/// returned (§R2.5, §R6.4), so at most two records at the end of a plain
+/// view can be dropped pages that a later open, or the later head, does
+/// not count. A synced view's last commit with operations is synced; only
+/// its marker, or a failed `Index` and the marker before it, can go.
+///
+/// Either is [`Error::Evicted`]: the file holds an earlier state than the
+/// one the reader has returned. A restore that drops no more than that
+/// slack is read as the writer's dropped pages are. A restore is not
+/// seen once the file no longer holds a trace of it: a copy whose writer
+/// went on in the same head region past the view's last record (a copy
+/// of a cleanly closed file), or whose regions that would show it have
+/// all been freed.
+fn not_behind(held: &View, fresh: &Opened, held_synced: bool, what: &str) -> Result<()> {
+    let (Some(h), Some(f)) = (&held.regions, &fresh.regions) else {
+        return Ok(());
+    };
+    let v = h.base.seq;
+    let older = f.in_progress.unwrap_or(f.base).seq < v;
+    let reissued = f
+        .vector
+        .headers()
+        .any(|x| x.seq == v && x.nonce != h.base.nonce);
+    let record_len = u64::from_le_bytes(held.last_tail[..8].try_into().expect("8 bytes"));
+    let is_commit = held.last_kind == Kind::Commit as u8;
+    let marker = is_commit && record_len == log::MARKER_LEN;
+    let slack = match (held_synced, marker, is_commit) {
+        (true, false, true) => 0,
+        (_, true, _) => 1,
+        _ => 2,
+    };
+    let behind = |last: u64| last.saturating_add(slack) < held.last_number;
+    let shorter = f.base.same(&h.base) && behind(fresh.last_number);
+    let left_short = f.vector.headers().any(|x| {
+        x.role == region::Role::Head
+            && x.seq > v
+            && x.prev
+                .is_some_and(|p| p.seq == v && behind(p.first_number.saturating_sub(1)))
+    });
+    if older || reissued || shorter || left_short {
+        #[cfg(any(test, feature = "test-support"))]
+        NOT_BEHIND_FIRED.with(|n| n.set(n.get() + 1));
+        return Err(Error::Evicted {
+            what: what.to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -798,8 +894,15 @@ fn refresh_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Re
     let file_uuid = view.header.file_uuid;
     let base = r.base;
     // Step 1.
-    let now = region::read_region_header(io, base.position, region_bytes, &file_uuid)
-        .map_err(|e| read_failed(what, e))?;
+    // A region file never shrinks under a writer: a header block past the
+    // end means the file was overwritten in place by a shorter one, which
+    // the open checks (`not_behind`).
+    let now = match region::read_region_header(io, base.position, region_bytes, &file_uuid) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return reopen_region_view(io, view, what, synced)
+        }
+        r => r.map_err(|e| read_failed(what, e))?,
+    };
     if !matches!(now, Ok(Some(h)) if h.same(&base)) {
         return reopen_region_view(io, view, what, synced);
     }
@@ -1508,8 +1611,18 @@ impl Archive {
     /// file. When the file then holds a `file_uuid` or `generation` other
     /// than the view's, `refresh` returns [`Error::Evicted`], as does every
     /// later read of the handle; the caller opens the path again to read
-    /// the copy. A copy of this same file is read as this file, from its
-    /// newest index, and may lack commits the handle already returned.
+    /// the copy. In the linear layout, a copy of this same file is read as
+    /// this file, from its newest index, and may lack commits the handle
+    /// already returned. In the regions layout, such a copy returns
+    /// [`Error::Evicted`] too while the file shows it is behind the
+    /// handle's view: it lacks records the handle read, beyond what a
+    /// writer's failed sync can drop, or holds the `seq` of the view's head
+    /// region under another nonce. Once a writer has opened the copy and
+    /// gone on, the file can stop showing that (FORMAT-v6-regions §R8.2,
+    /// "A file overwritten in place"), and a refresh then reads the copy
+    /// without an error, though it can lack commits the handle returned.
+    /// So after an [`Error::Evicted`] open the path again; do not retry on
+    /// the handle.
     ///
     /// Every read outside [`read_snapshot`](Self::read_snapshot) does this
     /// first, so a caller rarely needs to.
@@ -1847,7 +1960,20 @@ impl Archive {
                 match slot.as_mut() {
                     Some(s) => refresh_view(io, s, &self.what, true)?,
                     None => {
-                        let fresh = open_view(io, &self.what, true)?;
+                        // A region file's open is checked before a synced
+                        // open cuts it (`not_behind`).
+                        let fresh = if view.regions.is_some() {
+                            let opened = log::open(io, &self.what)?;
+                            same_file(&view.header, &opened.header, &self.what)?;
+                            not_behind(view, &opened, false, &self.what)?;
+                            if opened.regions.is_some() {
+                                open_region_view(io, opened, &self.what, true)?
+                            } else {
+                                open_view(io, &self.what, true)?
+                            }
+                        } else {
+                            open_view(io, &self.what, true)?
+                        };
                         same_file(&view.header, &fresh.header, &self.what)?;
                         *slot = Some(fresh);
                     }
@@ -1999,6 +2125,7 @@ impl Archive {
         if let State::Reader { io, view } = &mut *state {
             let opened = log::open(&*io, &self.what)?;
             same_file(&view.header, &opened.header, &self.what)?;
+            not_behind(view, &opened, false, &self.what)?;
             *view = View::of(opened);
         }
         Ok(())
@@ -2966,6 +3093,8 @@ fn names_superseded(f: &Handle, path: &Path) -> bool {
 
 #[cfg(test)]
 mod cut_open_tests;
+#[cfg(test)]
+mod region_overwrite_tests;
 #[cfg(test)]
 mod region_tests;
 #[cfg(test)]

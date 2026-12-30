@@ -425,14 +425,18 @@ fn a_region_partly_punched_is_not_read() {
 /// A sync fails and drops the commit's pages after a plain view took the
 /// commit: once evicted, its bytes read as what was there before. The
 /// open's log ends before the commit, a blob read of it in the view is
-/// `Evicted` (§R8.3), and a refresh opens again (§R8.2 step 5).
+/// `Evicted` (§R8.3), and a refresh opens again (§R8.2 step 5). The
+/// commit has no marker after it: the writer writes one only after the
+/// commit's sync returned (§R2.5). A file that loses a commit and its
+/// marker holds an earlier copy, which the refresh reports as `Evicted`
+/// (§R8.2, "A file overwritten in place").
 #[test]
 fn a_dropped_commit_a_view_took_is_evicted_and_refreshed_away() {
     let mut f = with_rows(2);
     let (_dir, path) = on_disk(&f);
     let db = Archive::open(&path).unwrap();
     let before = f.clone();
-    f.segment(SOURCE, STREAM, 1, 10, -10, 0, b"segment bytes");
+    f.segment_unsynced(SOURCE, STREAM, 1, 10, -10, 0, b"segment bytes");
     rewrite(&path, &f);
     assert_eq!(
         db.read_segment_bytes(i64::from(SOURCE), "s", 1).unwrap(),
