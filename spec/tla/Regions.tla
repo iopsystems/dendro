@@ -507,7 +507,7 @@ Init ==
             pt |-> {}, pq |-> 0, rq |-> 0, lp |-> {}]
     /\ g = [expect |-> {}, unsure |-> {}, refused |-> FALSE, durBad |-> FALSE,
             punchBad |-> FALSE, crashes |-> 0, opens |-> 0, capped |-> FALSE,
-            fidx |-> {}, adopted |-> FALSE]
+            fidx |-> {}, adopted |-> FALSE, okp |-> FALSE]
     /\ rd = [r \in Readers |-> NoA]
     /\ view = [r \in Readers |-> NoView]
     /\ rres = [r \in Readers |-> "-"]
@@ -1189,7 +1189,8 @@ Reopen ==
                      pt |-> rec[lastI].pt, pq |-> 0, rq |-> 0, lp |-> lpo]
             /\ g' = [g EXCEPT !.durBad = g.durBad \/ ~DurOK(s.cat), !.expect = s.cat,
                               !.unsure = Pending(s), !.opens = g.opens + 1,
-                              !.adopted = g.adopted \/ \E i \in 1..Len(s.ids) : s.ids[i] \in g.fidx]
+                              !.adopted = g.adopted \/ \E i \in 1..Len(s.ids) : s.ids[i] \in g.fidx,
+                              !.okp = g.okp \/ lpo # {}]
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
     /\ UnchRd
     /\ Observe
@@ -2016,6 +2017,7 @@ ReissueThirdWitnessF == ShapeReissue3F => NoReissueThird
 (* synced Index named is gone from its slot (freed) with no writer open,   *)
 (* so the live writer freed it after a region change.  NoAdopt: a writer  *)
 (* open's base log holds an Index naming parts whose sync failed.         *)
+(* NoHoldBinds: below.                                                     *)
 (* NoDeadDrop, NoDeadMove: an Index marks dead the entry of an item it no *)
 (* longer holds (dropped), or holds at another location (moved).           *)
 (* NoRewrite: a synced Index names a part that replaced another (§R7.4    *)
@@ -2026,6 +2028,14 @@ NoPartFreed == ~\E pid \in 1..(nextR - 1) :
                   /\ \E id \in synced : rec[id].kind = "I" /\ pid \in rec[id].pt
                   /\ cells[rec[pid].p][rec[pid].k] # pid
 NoAdopt == ~g.adopted
+(* NoOpenKeepsPart: a writer open kept a region for a part an Index in    *)
+(* the base's log names (§R6.4).                                           *)
+NoOpenKeepsPart == ~g.okp
+(* NoHoldBinds: a part a failed Index named is in a held region that no   *)
+(* other rule keeps (not live, not pending, not the open cold region).    *)
+NoHoldBinds == ~\E id \in g.fidx : \E pid \in rec[id].pt :
+                  /\ rec[pid].p \in w.held /\ rec[pid].p # w.c
+                  /\ pid \notin w.lp /\ pid \notin w.pt
 NoDeadDrop == ~\E id \in 1..(nextR - 1) :
                  rec[id].kind = "I" /\ \E d \in rec[id].dead : ~Has(rec[id].full, d[2][1])
 NoDeadMove == ~\E id \in 1..(nextR - 1) :

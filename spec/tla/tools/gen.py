@@ -642,3 +642,65 @@ rwrite("reg_r6_reissue3f_reach", m(RBASE, RE3, TB6), inv="TypeOK ReissueThirdWit
 rwrite("reg_r6_hold_unnamed", m(RBASE, HOLD8, MutOpenUnnamed=T), inv=RINV5)
 # Item 19's mutation (`MutFreeHeld`) on the cap's bounds.
 rwrite("reg_r6_cap_freeheld", m(RBASE, CAP, TB6, MutFreeHeld=T), inv=RINV5_WEAK)
+
+# ---------------------------------------------------------------------------
+# Round 7: Index parts (§R3.1, §R7.1, §R7.2, §R6.4, §R8.2), on round 6's
+# rules (TB6).  Parts are off in every config above.  Each config with
+# parts checks NoRevived too.  The reader configs are small: an open over
+# three positions with mixed reads is the costly part.  reg_p_faults,
+# reg_p_crash, reg_p_close and reg_p_clean have no readers (Readers = {}),
+# so the reader invariants hold trivially there: they check the writer's
+# side (WriterReopens, Durable, PunchSafe).
+PINV = RINV5 + " NoRevived"
+PB = m(TB6, Parts=T, NP=3, K=2)
+P7 = {
+    # Opens only, no faults: a part written, named, its entries dropped,
+    # its region freed after a region change.
+    "reg_p_base": m(PB, MaxOps=0, MaxRec=6, MaxHdr=6),
+    # Three slots a region, so an Index in the log (LogIndex) names a part;
+    # a refresh reads a part it has not read.
+    "reg_p_refresh": m(PB, K=3, MaxOps=1, MaxRec=5, MaxHdr=3),
+    # An item of a part dropped, then an Index that marks it dead; opens only.
+    "reg_p_drop": m(PB, K=3, MaxOps=0, MaxRec=7, MaxHdr=3),
+    # The same with cleaning (moves and carries of a part's items).
+    "reg_p_clean_open": m(PB, K=3, MaxOps=0, MaxRec=7, MaxHdr=3, Clean=T),
+    # The writer's side.  Failed syncs with dropped pages: a failed Index's
+    # parts held (§R7.2).
+    "reg_p_faults": m(PB, Readers="{}", MaxRec=6, MaxHdr=6, SyncFail=T, PageDrop=T),
+    # A kill or power loss, failed syncs, a writer open that adopts a failed
+    # Index naming parts (§R12) and keeps its parts (§R6.4).
+    "reg_p_crash": m(PB, Readers="{}", MaxRec=6, MaxHdr=6, MaxCrash=1, MaxOpens=1,
+                     PowerLoss=T, SyncFail=T),
+    # A close whose Index names parts, a writer open after it, Index records
+    # in the log.
+    "reg_p_close": m(PB, Readers="{}", K=3, MaxRec=8, MaxHdr=6, Closes=T, MaxOpens=1),
+    # Cleaning: moved and carried items of a part, a part rewritten.
+    "reg_p_clean": m(PB, Readers="{}", MaxRec=7, MaxHdr=7, Clean=T),
+}
+# A witness for each: the state the config is for is reached (each is
+# expected to fail).
+P7_REACH = {
+    "reg_p_base_reach": ("reg_p_base", "NoPartFreed"),
+    "reg_p_refresh_reach": ("reg_p_refresh", "NoRefreshPart"),
+    "reg_p_drop_reach": ("reg_p_drop", "NoDeadDrop"),
+    "reg_p_clean_open_reach": ("reg_p_clean_open", "NoDeadMove"),
+    "reg_p_faults_reach": ("reg_p_faults", "NoHoldBinds"),
+    "reg_p_crash_reach": ("reg_p_crash", "NoAdopt"),
+    "reg_p_close_reach": ("reg_p_close", "NoOpenKeepsPart"),
+    "reg_p_clean_reach": ("reg_p_clean", "NoDeadMove"),
+    "reg_p_clean_rewrite": ("reg_p_clean", "NoRewrite"),
+}
+# The mutations, each on a passing config's bounds.
+P7_MUT = {
+    "reg_p_mut_newest": ("reg_p_close", dict(MutPartNewest=T)),
+    "reg_p_mut_nosync": ("reg_p_crash", dict(MutPartNoSync=T)),
+    "reg_p_mut_nohold": ("reg_p_crash", dict(MutNoPartHold=T)),
+    "reg_p_mut_nodead": ("reg_p_drop", dict(MutNoDead=T)),
+    "reg_p_mut_keepnoparts": ("reg_p_crash", dict(MutOpenKeepNoParts=T)),
+}
+for n, o in P7.items():
+    rwrite(n, m(RBASE, o), inv=PINV)
+for n, (base, wit) in P7_REACH.items():
+    rwrite(n, m(RBASE, P7[base]), inv="TypeOK " + wit)
+for n, (base, o) in P7_MUT.items():
+    rwrite(n, m(RBASE, P7[base], o), inv=PINV)
