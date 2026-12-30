@@ -84,8 +84,8 @@ prerelease, but does not publish to crates.io.
   `Writer::open` refuse a region file with `Error::UnsupportedFeature`.
   Files of the earlier layout read as before.
 - A reader of a region file that is overwritten in place under it
-  returns `Error::Evicted` from `refresh`, from a synced read and from a
-  reopen. This covers an earlier copy of the same file restored over it,
+  returns `Error::Evicted` from `refresh` and from a synced read. This
+  covers an earlier copy of the same file restored over it,
   and another file copied over it. A blob read under a held view returns
   the blob when the copy holds it at the same range, and `Evicted` when
   it does not. A copy that lacks only records a failed sync can drop at
