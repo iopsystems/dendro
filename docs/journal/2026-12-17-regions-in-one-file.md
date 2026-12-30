@@ -4127,7 +4127,8 @@ first, is settled in the 2026-12-30 section below.)
   `space::all_pins` in `src/archive/v6/space.rs`). A victim that
   holds one is named by every later `Index` while the stream keeps it,
   so no region change ends the hold; §R7.1 also lists both records as
-  live. §R7.4 step 6 now says so and does not say what frees it.
+  live (wrong for `carry`: corrected in the 2026-12-30 section). §R7.4
+  step 6 now says so and does not say what frees it.
 - *A full volume.* A writer whose head is full, with no free region and
   growth failing, cannot start the region change that would end the
   hold, so the regions only the hold keeps are not freed (§R7.6, "A
@@ -4159,40 +4160,106 @@ freed: for a region the hold keeps, at the first region change whose
 new `Index` does not name it.
 
 The spec now defines *waits* once in §R7.4, for both the test and the
-candidates: a closed region waits, until it is freed (§R7.2), from when
-it has been cleaned (steps 2 to 5 done and their commits synced) or its
-live-byte count is 0, whatever made it so. The second covers a region
-retention emptied, one emptied by a seal, carry or move, and a head
-region whose commits added no live item. It also covers a region with a
-count of 0 that waits on §R7.2's conditions other than the hold (the
-full sync, an uploader's shipping); these too count at nothing, since
-the definition does not ask what the region waits for.
+candidates. A closed region (one in use that is not the base, the
+region of a change in progress or the open cold region) waits while
+this handle has cleaned it (steps 2 to 5 done and their commits synced)
+or while its live-byte count is 0, whatever made it so. The second
+covers a region retention emptied, one emptied by a seal, carry or
+move, and a head region whose commits added no live item. It also
+covers a region with a count of 0 that waits on §R7.2's conditions
+other than the hold (the full sync, an uploader's shipping); these too
+count at nothing, since the definition does not ask what the region
+waits for. Cleaning them would move nothing.
 
-What the spec changed with it: §R7.4 step 6's last sentence; §R7.5's
-bound, which now covers a pass that ends with the test holding (the
-closed regions that do not wait then hold at most F times the live
-bytes) as well as one where no region qualifies (each more than half
-live, at most 2 times), so at most max(F, 2) times; and §R7.7, which
-says `in_use_bytes` counts a waiting region whole. The writer of step 4
-already does: `region_stats` in `src/archive/v6/writer/regions.rs`
-sums, over every region it has not freed, the bytes from the region's
-start to the end of its log.
+"While", not "until it is freed": a region with a count of 0 can gain
+live bytes. A cold region can fill and close before the `MoveBlobs` or
+`Index` that names its blobs or parts is written, and a writer open can
+adopt a failed `MoveBlobs`. Once named, such a region no longer waits
+by its count. And "this handle": nothing on disk says that a region was
+cleaned, and a writer open rebuilds the counts from the catalog. After
+an open, a region an earlier handle cleaned waits only if its count is
+0; otherwise it is a candidate again. Cleaning it again moves nothing
+it need not: a victim that holds only a `rows_from` record, or only old
+parts, has nothing for steps 2 to 5 to restate (step 5 writes again
+only the parts the newest `Index` names).
+
+Rejected for the definition: defining *waits* by a region's content (no
+live item but parts the newest `Index` does not name, and records with
+no live row). It survives a reopen, but needs per-record detail for
+regions not being cleaned, which §R7.1 avoids.
+
+What the spec changed with it:
+
+- §R7.4: the loop's paragraph defines the candidates, *waits*, and the
+  two sums the test compares. A region that step 2 leaves uncleaned
+  (a stream whose carry does not fit an empty region) is not a
+  candidate again in the same pass; without that, it still qualifies,
+  still has the fewest live bytes, and the loop picks it for ever. A
+  region that holds a blob or part the writer is still to name is not a
+  candidate either: its live items are not all known, and step 5 could
+  not tell which of its parts to write again.
+- §R7.4 step 5 writes again only the parts the newest `Index` names.
+  After a clean close and a reopen, a victim's old part is still named
+  by the base's opening `Index` and counts as live, so the victim is a
+  candidate again; writing that part's live entries again would state
+  segments the newest `Index` already states, which §R3.1 makes
+  `Corrupt`.
+- §R7.4 step 6's last sentence, which said how a victim without parts
+  counts "is not decided".
+- §R7.5's bound is stated at the end of a cleaning pass that did not
+  stop on a failure. Its closed regions are those that do not wait,
+  that step 2 did not leave, and that hold nothing still to be named.
+  A pass that ends with the test holding leaves them at most F times
+  the live bytes (the test counts each of them whole); one that ends
+  with no candidate leaves each more than half live, at most 2 times.
+  So at most max(F, 2). Between passes they can hold more. Outside the
+  count are also what a failed or withheld punch leaves allocated
+  (§R7.3, §R7.6).
+- §R7.7 says `in_use_bytes` counts a waiting region whole. The writer
+  of step 4 does so for head regions: `region_stats` in
+  `src/archive/v6/writer/regions.rs` sums, over every region it has not
+  freed, the bytes from the region's start to the end of its log for a
+  head region, and the header block for a cold region; the writer
+  writes no cold region today.
+
+**Corrections found on the way.**
+
+- *A `carry` record is not live by itself.* §R7.1 listed `rows_from`
+  and `carry` records as live items. FORMAT-v6 §8.1 and §10.4 say that
+  `Streams.carry` does not keep its record live; the record is live
+  while it holds a live row, like any record. The writer's counter
+  agrees (`stream_pins` in `src/archive/v6/space.rs` leaves `carry`
+  out). The `Index` hold does include it (`catalog_seqs` in
+  `regions.rs`). So a victim that holds only a `carry` record with no
+  live row has a count of 0 once its old parts are dropped, and waits
+  by its count; one that holds a `rows_from` record keeps a count above
+  0.
+- *A cold region whose blobs or parts are not yet named.* §R7.2's
+  conditions let such a region be freed: it can be closed with a count
+  of 0, named by no `Index` and no failed record. Punching it would
+  leave the `MoveBlobs` or `Index` that names it naming a punched
+  region, which is `Corrupt`. §R7.2 now keeps a region that holds a
+  blob or part the writer is still to name. A blob or part the writer
+  will not name, after a failed write or sync, does not keep it; the
+  paragraphs on a failed `Blobs` or part write now refer to §R7.2's
+  conditions rather than list two of them.
 
 **A victim that holds a `rows_from` or `carry` record.** Step 6 says
-such a victim may wait for many region changes, or never be freed.
-Under the decision the loop counts it at nothing once its old parts are
-dropped, while its region stays allocated whole and the record's bytes
-count among the live bytes. So the file can stay above F times the live
-bytes by one region for each such victim, for as long as its stream
-keeps the record. Such victims are at most as many as those records, at
-most two per stream (FORMAT-v6 §4.1's `Streams` holds an optional
-`rows_from` and an optional `carry`). What frees such a victim is still
-open (the 2026-12-29 section's second item).
+such a victim may wait for many region changes, or never be freed. Under
+the decision the loop counts it at nothing once its old parts are
+dropped, while its region stays allocated whole. A `rows_from` record's
+bytes count among the live bytes; a `carry` record's do not when it
+holds no live row (the correction above). So the file can stay above F
+times the live bytes by one region for each such victim, for as long as
+its stream keeps the record. Such victims are at most as many as those
+records, at most two per stream (FORMAT-v6 §4.1's `Streams` holds an
+optional `rows_from` and an optional `carry`). What frees such a victim
+is still open (the 2026-12-29 section's second item).
 
 **Not taken: end a pass with an early region change.** Changing the
 head region when a pass ends would end the hold for the pass's victims
-at once, once the new `Index` is durable. It gives up the rest of the head region and
-writes an extra `Index` per pass.
+at once, once the new `Index` is durable. It gives up the rest of the
+head region and writes an extra `Index` per pass.
 
 **Not taken: count a waiting region whole.** The test would then not
 fall when a victim is cleaned, and a pass would clean every region that
@@ -4210,7 +4277,8 @@ so they include no region that waits, under any of the three.
   in the base's log names it), so its live-byte count is not 0 and it
   does not wait by the definition, though it waits for the region change
   whose `Index` no longer names those parts (§R3.1). The test counts it
-  whole, its dead `Blobs` records included; if they are more than half
-  of it, it is a candidate, and cleaning it makes it wait. One reading
-  of "a region retention emptied" counts it at its parts' bytes; the
-  spec's definition counts it whole.
+  whole, its dead `Blobs` records included; if at most half of it is
+  live, it is a candidate while the test fails, and cleaning it (which
+  writes no part again, step 5) makes it wait. One reading of "a region
+  retention emptied" counts it at its parts' bytes; the spec's
+  definition counts it whole.

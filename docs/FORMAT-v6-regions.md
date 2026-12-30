@@ -1236,8 +1236,9 @@ any record: `Streams.carry` names it, but does not keep it live
 in use, updated by each commit: a record adds its bytes to its region;
 an operation that removes an item (`RetireRows`, `DropSegments`, a
 seal, `DropCallerRows`, a carry or a move) subtracts the item's record
-bytes once its record holds nothing live. Per-record detail is computed only for a region being cleaned, by
-walking the catalog's references into it.
+bytes once its record holds nothing live. Per-record detail is
+computed only for a region being cleaned, by walking the catalog's
+references into it.
 
 A part (§R3.1) counts as live while an `Index` in the base head region's
 log, or in a change in progress, names it. Its whole `Blobs` record
@@ -1375,9 +1376,9 @@ in use at once.
 **Choice 3 (decided 2026-12-18): F = 1.2,** a writer constant, not a
 format field.
 
-A *closed* region is a region in use that is not the base head region,
-nor the region of a change in progress, nor the open cold region (§R7.2's
-first condition); a closed cold region may hold parts.
+A *closed* region is a region in use that is not the base head
+region, nor the region of a change in progress, nor the open cold
+region (§R7.2's first condition); a closed cold region may hold parts.
 
 While the bytes of regions in use exceed F times the live bytes (the
 *loop's test*, below), the writer cleans one closed region: of the
