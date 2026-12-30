@@ -2970,6 +2970,8 @@ mod cut_open_tests;
 mod region_tests;
 #[cfg(test)]
 mod region_writer_tests;
+#[cfg(test)]
+mod transaction_tests;
 
 #[cfg(test)]
 mod tests {

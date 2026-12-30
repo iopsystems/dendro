@@ -1,12 +1,12 @@
 //! [`ArchiveMut`] and [`Transaction`]: every write is one `Commit` record
 //! (FORMAT-v6.md §6).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::super::types::*;
-use super::super::v6::catalog::Catalog;
+use super::super::v6::catalog::{Applied, Catalog};
 use super::super::v6::codec::Blob;
 use super::super::v6::fault::Faults;
 use super::super::v6::ops::{
@@ -702,11 +702,29 @@ impl ArchiveMut {
 pub struct Transaction<'a> {
     staged: RefCell<Catalog>,
     ops: RefCell<Vec<Op<Vec<u8>>>>,
+    /// What the calls inside [`atomic`](Self::atomic) changed, oldest
+    /// first, for undoing a call that fails. Empty outside it.
+    journal: RefCell<Vec<Step>>,
+    /// How many [`atomic`](Self::atomic) calls are running.
+    depth: Cell<u32>,
     /// The offset the record will be written at, which the staged catalog
     /// records as each row's record.
     record_at: u64,
     /// The handle the commit is for, to read what it holds.
     db: &'a Archive,
+}
+
+/// One change a call made to a [`Transaction`], holding what undoes it.
+enum Step {
+    /// An operation pushed onto `ops`, and what applying it changed in the
+    /// staged catalog.
+    Pushed(Applied),
+    /// An operation [`push_reset`](Transaction::push_reset) took out of
+    /// `ops`, and the index it goes back to.
+    OpRemoved(usize, Op<Vec<u8>>),
+    /// Rows `push_reset` took out of the `WalRows` at an index of `ops`,
+    /// each with its index in that operation's rows, in ascending order.
+    RowsRemoved(usize, Vec<(usize, WalRowOp<Vec<u8>>)>),
 }
 
 /// `op` with each byte string replaced by a blob of its length, for applying
@@ -915,17 +933,21 @@ impl<'a> Transaction<'a> {
         Transaction {
             staged: RefCell::new(catalog),
             ops: RefCell::new(Vec::new()),
+            journal: RefCell::new(Vec::new()),
+            depth: Cell::new(0),
             record_at,
             db,
         }
     }
 
     /// Check `op` against the catalog as the commit has left it, and add it.
+    /// On `Err` the staged catalog and the operations are as they were.
     pub(crate) fn push(&self, op: Op<Vec<u8>>) -> Result<()> {
         let at = self.record_at;
-        self.staged
+        let applied = self
+            .staged
             .borrow_mut()
-            .apply_commit(at, at, &[blobless(&op)])
+            .try_commit(at, at, &[blobless(&op)])
             .map_err(|e| match e {
                 Error::Message(m) => {
                     Error::Message(m.strip_prefix("operation 0: ").unwrap_or(&m).to_string())
@@ -933,7 +955,63 @@ impl<'a> Transaction<'a> {
                 other => other,
             })?;
         self.ops.borrow_mut().push(op);
+        self.record(Step::Pushed(applied));
         Ok(())
+    }
+
+    /// Keep `step` for undoing, inside [`atomic`](Self::atomic).
+    fn record(&self, step: Step) {
+        if self.depth.get() > 0 {
+            self.journal.borrow_mut().push(step);
+        }
+    }
+
+    /// Run `f`, a call that may change the staged catalog and the
+    /// operations more than once, so that on `Err` both are as they were
+    /// before it. Calls nest: an inner one that fails undoes only its own
+    /// changes.
+    ///
+    /// Each change keeps only what undoes it (the catalog's
+    /// [`try_commit`](Catalog::try_commit) log, or the operations
+    /// `push_reset` took out), not a copy of the catalog or of the
+    /// operations.
+    pub(crate) fn atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let mark = self.journal.borrow().len();
+        self.depth.set(self.depth.get() + 1);
+        let out = f();
+        self.depth.set(self.depth.get() - 1);
+        if out.is_err() {
+            self.undo_to(mark);
+        }
+        if self.depth.get() == 0 {
+            self.journal.borrow_mut().clear();
+        }
+        out
+    }
+
+    /// Undo the changes the journal holds after its first `mark`, newest
+    /// first.
+    fn undo_to(&self, mark: usize) {
+        let steps = self.journal.borrow_mut().split_off(mark);
+        let mut ops = self.ops.borrow_mut();
+        let mut staged = self.staged.borrow_mut();
+        for step in steps.into_iter().rev() {
+            match step {
+                Step::Pushed(applied) => {
+                    ops.pop();
+                    staged.revert(applied);
+                }
+                Step::OpRemoved(at, op) => ops.insert(at, op),
+                Step::RowsRemoved(at, removed) => {
+                    let Op::WalRows { rows, .. } = &mut ops[at] else {
+                        unreachable!("rows were taken out of a WalRows");
+                    };
+                    for (i, r) in removed {
+                        rows.insert(i, r);
+                    }
+                }
+            }
+        }
     }
 
     /// The operations staged so far.
@@ -1055,24 +1133,56 @@ impl<'a> Transaction<'a> {
     /// added to the stream earlier, and any earlier reset and carry of it,
     /// are taken out of the operations first. A caller that keeps some of
     /// those rows carries them after this.
+    ///
+    /// Inside [`atomic`](Self::atomic), what it takes out is kept for
+    /// undoing.
     fn push_reset(&self, sid: u32, stid: u32, floor: Option<i64>) -> Result<()> {
-        self.ops.borrow_mut().retain_mut(|op| match op {
-            Op::WalRows { source_id, rows } if *source_id == sid => {
-                rows.retain(|r| r.stream_id != stid);
-                !rows.is_empty()
+        {
+            let mut ops = self.ops.borrow_mut();
+            let before = std::mem::take(&mut *ops);
+            for op in before {
+                match op {
+                    Op::WalRows { source_id, rows }
+                        if source_id == sid && rows.iter().any(|r| r.stream_id == stid) =>
+                    {
+                        if rows.iter().all(|r| r.stream_id == stid) {
+                            self.record(Step::OpRemoved(
+                                ops.len(),
+                                Op::WalRows { source_id, rows },
+                            ));
+                            continue;
+                        }
+                        let mut kept = Vec::with_capacity(rows.len());
+                        let mut removed = Vec::new();
+                        for (i, r) in rows.into_iter().enumerate() {
+                            if r.stream_id == stid {
+                                removed.push((i, r));
+                            } else {
+                                kept.push(r);
+                            }
+                        }
+                        self.record(Step::RowsRemoved(ops.len(), removed));
+                        ops.push(Op::WalRows {
+                            source_id,
+                            rows: kept,
+                        });
+                    }
+                    Op::CarryRows {
+                        source_id,
+                        stream_id,
+                        ..
+                    }
+                    | Op::ResetStream {
+                        source_id,
+                        stream_id,
+                        ..
+                    } if (source_id, stream_id) == (sid, stid) => {
+                        self.record(Step::OpRemoved(ops.len(), op));
+                    }
+                    op => ops.push(op),
+                }
             }
-            Op::CarryRows {
-                source_id,
-                stream_id,
-                ..
-            }
-            | Op::ResetStream {
-                source_id,
-                stream_id,
-                ..
-            } => (*source_id, *stream_id) != (sid, stid),
-            _ => true,
-        });
+        }
         self.push(Op::ResetStream {
             source_id: sid,
             stream_id: stid,
@@ -1186,24 +1296,26 @@ impl<'a> Transaction<'a> {
         caller_index: Option<&[u8]>,
         dropped_leading: u64,
     ) -> Result<()> {
-        let id = self.source(source_id)?;
-        let stream_id = self.stream_id(id, stream)?;
-        self.push(Op::Segment(SegmentOp {
-            source_id: id,
-            stream_id,
-            seq,
-            rows: meta.rows,
-            first_ts: meta.first_ts,
-            last_ts: meta.last_ts,
-            dropped_leading,
-            data: bytes.to_vec(),
-            index: caller_index.map(<[u8]>::to_vec),
-        }))
-        .map_err(|e| match e {
-            Error::Message(m) => {
-                Error::Message(format!("failed to insert segment {stream}#{seq}: {m}"))
-            }
-            other => other,
+        self.atomic(|| {
+            let id = self.source(source_id)?;
+            let stream_id = self.stream_id(id, stream)?;
+            self.push(Op::Segment(SegmentOp {
+                source_id: id,
+                stream_id,
+                seq,
+                rows: meta.rows,
+                first_ts: meta.first_ts,
+                last_ts: meta.last_ts,
+                dropped_leading,
+                data: bytes.to_vec(),
+                index: caller_index.map(<[u8]>::to_vec),
+            }))
+            .map_err(|e| match e {
+                Error::Message(m) => {
+                    Error::Message(format!("failed to insert segment {stream}#{seq}: {m}"))
+                }
+                other => other,
+            })
         })
     }
 
@@ -1221,22 +1333,24 @@ impl<'a> Transaction<'a> {
     /// segment's included: delete and insert in two commits (when the stream
     /// has no newer live row), or insert a replacement segment.
     pub fn delete_segment(&self, source_id: i64, stream: &str, seq: u64) -> Result<()> {
-        let id = self.source(source_id)?;
-        let Some(stream_id) = self.existing_stream(id, stream) else {
-            return Ok(());
-        };
-        let exists = self.staged.borrow().sources[&id].streams[&stream_id]
-            .segments
-            .contains_key(&seq);
-        if !exists {
-            return Ok(());
-        }
-        self.bound_newest(id, stream_id, None)?;
-        self.push(Op::DropSegments {
-            source_id: id,
-            segments: vec![(stream_id, seq)],
-        })?;
-        self.lower_floor(id, stream_id)
+        self.atomic(|| {
+            let id = self.source(source_id)?;
+            let Some(stream_id) = self.existing_stream(id, stream) else {
+                return Ok(());
+            };
+            let exists = self.staged.borrow().sources[&id].streams[&stream_id]
+                .segments
+                .contains_key(&seq);
+            if !exists {
+                return Ok(());
+            }
+            self.bound_newest(id, stream_id, None)?;
+            self.push(Op::DropSegments {
+                source_id: id,
+                segments: vec![(stream_id, seq)],
+            })?;
+            self.lower_floor(id, stream_id)
+        })
     }
 
     /// Record the stream's newest row, live or sealed, as its bound, when
@@ -1318,41 +1432,43 @@ impl<'a> Transaction<'a> {
         above: Option<i64>,
         upto: Option<i64>,
     ) -> Result<usize> {
-        let id = self.source(source_id)?;
-        let Some(stream_id) = self.existing_stream(id, stream) else {
-            return Ok(0);
-        };
-        let in_range = |ts: i64| above.is_none_or(|a| ts > a) && upto.is_none_or(|u| ts <= u);
-        let (removed, through, below_kept, floor) = {
-            let staged = self.staged.borrow();
-            let st = &staged.sources[&id].streams[&stream_id];
-            let removed: Vec<i64> = st.live.keys().copied().filter(|&t| in_range(t)).collect();
-            let below_kept = st
-                .live
-                .keys()
-                .any(|&t| !in_range(t) && removed.first().is_some_and(|&r| t < r));
-            (
-                removed.len(),
-                removed.last().copied(),
-                below_kept,
-                st.wal_floor,
-            )
-        };
-        let Some(through) = through else {
-            return Ok(0);
-        };
-        if !below_kept {
-            self.push(Op::RetireRows {
-                source_id: id,
-                stream_id,
-                through_ts: through,
-            })?;
-            return Ok(removed);
-        }
-        // Rows below the range stay live: reset the stream at its floor and
-        // carry every live row outside the range.
-        self.reset_keeping(id, stream_id, floor, |ts| !in_range(ts))?;
-        Ok(removed)
+        self.atomic(|| {
+            let id = self.source(source_id)?;
+            let Some(stream_id) = self.existing_stream(id, stream) else {
+                return Ok(0);
+            };
+            let in_range = |ts: i64| above.is_none_or(|a| ts > a) && upto.is_none_or(|u| ts <= u);
+            let (removed, through, below_kept, floor) = {
+                let staged = self.staged.borrow();
+                let st = &staged.sources[&id].streams[&stream_id];
+                let removed: Vec<i64> = st.live.keys().copied().filter(|&t| in_range(t)).collect();
+                let below_kept = st
+                    .live
+                    .keys()
+                    .any(|&t| !in_range(t) && removed.first().is_some_and(|&r| t < r));
+                (
+                    removed.len(),
+                    removed.last().copied(),
+                    below_kept,
+                    st.wal_floor,
+                )
+            };
+            let Some(through) = through else {
+                return Ok(0);
+            };
+            if !below_kept {
+                self.push(Op::RetireRows {
+                    source_id: id,
+                    stream_id,
+                    through_ts: through,
+                })?;
+                return Ok(removed);
+            }
+            // Rows below the range stay live: reset the stream at its floor and
+            // carry every live row outside the range.
+            self.reset_keeping(id, stream_id, floor, |ts| !in_range(ts))?;
+            Ok(removed)
+        })
     }
 
     /// Set a stream's floor to `floor`, which may lower it, and retire
@@ -1366,11 +1482,13 @@ impl<'a> Transaction<'a> {
         stream: &str,
         floor: Option<i64>,
     ) -> Result<()> {
-        let id = self.source(source_id)?;
-        let Some(stream_id) = self.existing_stream(id, stream) else {
-            return Ok(());
-        };
-        self.push_reset(id, stream_id, floor)
+        self.atomic(|| {
+            let id = self.source(source_id)?;
+            let Some(stream_id) = self.existing_stream(id, stream) else {
+                return Ok(());
+            };
+            self.push_reset(id, stream_id, floor)
+        })
     }
 
     /// A `ResetStream` of a stream to `floor`, then a `CarryRows` of its
@@ -1427,27 +1545,29 @@ impl<'a> Transaction<'a> {
     /// staged earlier in this commit, is written and is not live (§5.1). A
     /// second live row at one `(stream, ts)` is refused (§5.2).
     pub fn insert_wal_rows(&self, source_id: i64, rows: &[WalRow]) -> Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let id = self.source(source_id)?;
-        self.check_after_newest(source_id, id, rows)?;
-        let mut ops = Vec::with_capacity(rows.len());
-        for r in rows {
-            ops.push(WalRowOp {
-                stream_id: self.stream_id(id, &r.stream)?,
-                ts: r.ts,
-                wall_offset: r.wall_offset,
-                row: r.row.clone(),
-            });
-        }
-        self.push(Op::WalRows {
-            source_id: id,
-            rows: ops,
-        })
-        .map_err(|e| match e {
-            Error::Message(m) => Error::Message(format!("failed to insert WAL rows: {m}")),
-            other => other,
+        self.atomic(|| {
+            if rows.is_empty() {
+                return Ok(());
+            }
+            let id = self.source(source_id)?;
+            self.check_after_newest(source_id, id, rows)?;
+            let mut ops = Vec::with_capacity(rows.len());
+            for r in rows {
+                ops.push(WalRowOp {
+                    stream_id: self.stream_id(id, &r.stream)?,
+                    ts: r.ts,
+                    wall_offset: r.wall_offset,
+                    row: r.row.clone(),
+                });
+            }
+            self.push(Op::WalRows {
+                source_id: id,
+                rows: ops,
+            })
+            .map_err(|e| match e {
+                Error::Message(m) => Error::Message(format!("failed to insert WAL rows: {m}")),
+                other => other,
+            })
         })
     }
 
@@ -1604,21 +1724,23 @@ impl<'a> Transaction<'a> {
         heartbeat: Option<i64>,
         interval_ns: Option<i64>,
     ) -> Result<()> {
-        let id = self.source(source_id)?;
-        if let Some(interval_ns) = interval_ns {
-            self.push(Op::SetHeartbeatInterval {
-                source_id: id,
-                interval_ns,
-            })?;
-        }
-        if let Some(h) = heartbeat {
-            let h = u64::try_from(h)
-                .map_err(|_| Error::Message(format!("heartbeat {h} is negative")))?;
-            self.push(Op::Beat {
-                beats: vec![(id, h)],
-            })?;
-        }
-        Ok(())
+        self.atomic(|| {
+            let id = self.source(source_id)?;
+            if let Some(interval_ns) = interval_ns {
+                self.push(Op::SetHeartbeatInterval {
+                    source_id: id,
+                    interval_ns,
+                })?;
+            }
+            if let Some(h) = heartbeat {
+                let h = u64::try_from(h)
+                    .map_err(|_| Error::Message(format!("heartbeat {h} is negative")))?;
+                self.push(Op::Beat {
+                    beats: vec![(id, h)],
+                })?;
+            }
+            Ok(())
+        })
     }
 
     /// Record that `source_id` is a copy of the source whose uuid is
@@ -1661,62 +1783,66 @@ impl<'a> Transaction<'a> {
 
     /// [`ArchiveMut::prune_wal`], in this commit.
     pub(crate) fn prune_wal(&self, source_id: i64, stream: &str, upto_ts: i64) -> Result<usize> {
-        let id = self.source(source_id)?;
-        let Some(stream_id) = self.existing_stream(id, stream) else {
-            return Ok(0);
-        };
-        let (count, newest, watermark) = {
-            let staged = self.staged.borrow();
-            let st = &staged.sources[&id].streams[&stream_id];
-            let newest = st
-                .live
-                .keys()
-                .next_back()
-                .copied()
-                .into_iter()
-                .chain(st.segments.values().map(|g| g.last_ts))
-                .max();
-            (
-                st.live.range(..=upto_ts).count(),
-                newest,
-                st.segments.values().map(|g| g.last_ts).max(),
-            )
-        };
-        if watermark.is_none_or(|w| upto_ts > w) {
-            self.bound_newest(id, stream_id, None)?;
-        }
-        if count > 0 {
-            let through = newest.map_or(upto_ts, |n| n.min(upto_ts));
-            self.push(Op::RetireRows {
-                source_id: id,
-                stream_id,
-                through_ts: through,
-            })?;
-        }
-        Ok(count)
+        self.atomic(|| {
+            let id = self.source(source_id)?;
+            let Some(stream_id) = self.existing_stream(id, stream) else {
+                return Ok(0);
+            };
+            let (count, newest, watermark) = {
+                let staged = self.staged.borrow();
+                let st = &staged.sources[&id].streams[&stream_id];
+                let newest = st
+                    .live
+                    .keys()
+                    .next_back()
+                    .copied()
+                    .into_iter()
+                    .chain(st.segments.values().map(|g| g.last_ts))
+                    .max();
+                (
+                    st.live.range(..=upto_ts).count(),
+                    newest,
+                    st.segments.values().map(|g| g.last_ts).max(),
+                )
+            };
+            if watermark.is_none_or(|w| upto_ts > w) {
+                self.bound_newest(id, stream_id, None)?;
+            }
+            if count > 0 {
+                let through = newest.map_or(upto_ts, |n| n.min(upto_ts));
+                self.push(Op::RetireRows {
+                    source_id: id,
+                    stream_id,
+                    through_ts: through,
+                })?;
+            }
+            Ok(count)
+        })
     }
 
     /// Retire a stream's live rows, recording its newest row as its bound
     /// first. Returns how many there were.
     pub(crate) fn discard_live(&self, source_id: i64, stream: &str) -> Result<usize> {
-        let id = self.source(source_id)?;
-        let Some(stream_id) = self.existing_stream(id, stream) else {
-            return Ok(0);
-        };
-        self.bound_newest(id, stream_id, None)?;
-        let (count, newest_live) = {
-            let staged = self.staged.borrow();
-            let st = &staged.sources[&id].streams[&stream_id];
-            (st.live.len(), st.live.keys().next_back().copied())
-        };
-        if let Some(through) = newest_live {
-            self.push(Op::RetireRows {
-                source_id: id,
-                stream_id,
-                through_ts: through,
-            })?;
-        }
-        Ok(count)
+        self.atomic(|| {
+            let id = self.source(source_id)?;
+            let Some(stream_id) = self.existing_stream(id, stream) else {
+                return Ok(0);
+            };
+            self.bound_newest(id, stream_id, None)?;
+            let (count, newest_live) = {
+                let staged = self.staged.borrow();
+                let st = &staged.sources[&id].streams[&stream_id];
+                (st.live.len(), st.live.keys().next_back().copied())
+            };
+            if let Some(through) = newest_live {
+                self.push(Op::RetireRows {
+                    source_id: id,
+                    stream_id,
+                    through_ts: through,
+                })?;
+            }
+            Ok(count)
+        })
     }
 
     /// Retention (FORMAT-v6.md §6): `DropSegments` of the segments wholly
@@ -1732,86 +1858,88 @@ impl<'a> Transaction<'a> {
         streams: Option<&dyn Fn(&str) -> bool>,
         floor: Option<CallerRowFloor<'_>>,
     ) -> Result<Evicted> {
-        let id = self.source(source_id)?;
-        let mut total = Evicted::default();
-        let accepts = |name: &str| streams.is_none_or(|f| f(name));
-        let in_scope: Vec<u32> = {
-            let staged = self.staged.borrow();
-            staged.sources[&id]
-                .streams
-                .iter()
-                .filter(|(_, st)| accepts(&st.name))
-                .map(|(&sid, _)| sid)
-                .collect()
-        };
-        let mut drop = Vec::new();
-        for &stream_id in &in_scope {
-            self.bound_newest(id, stream_id, Some(cutoff_ts))?;
-            let staged = self.staged.borrow();
-            let st = &staged.sources[&id].streams[&stream_id];
-            total.kept_live_rows += st.live.range(..cutoff_ts).count();
-            for (&seq, g) in &st.segments {
-                if g.last_ts < cutoff_ts {
-                    drop.push((stream_id, seq));
+        self.atomic(|| {
+            let id = self.source(source_id)?;
+            let mut total = Evicted::default();
+            let accepts = |name: &str| streams.is_none_or(|f| f(name));
+            let in_scope: Vec<u32> = {
+                let staged = self.staged.borrow();
+                staged.sources[&id]
+                    .streams
+                    .iter()
+                    .filter(|(_, st)| accepts(&st.name))
+                    .map(|(&sid, _)| sid)
+                    .collect()
+            };
+            let mut drop = Vec::new();
+            for &stream_id in &in_scope {
+                self.bound_newest(id, stream_id, Some(cutoff_ts))?;
+                let staged = self.staged.borrow();
+                let st = &staged.sources[&id].streams[&stream_id];
+                total.kept_live_rows += st.live.range(..cutoff_ts).count();
+                for (&seq, g) in &st.segments {
+                    if g.last_ts < cutoff_ts {
+                        drop.push((stream_id, seq));
+                    }
                 }
             }
-        }
-        total.segments = drop.len();
-        if !drop.is_empty() {
-            self.push(Op::DropSegments {
-                source_id: id,
-                segments: drop,
-            })?;
-        }
-        // Caller rows: every name the pass accepts, cut at the cutoff or at
-        // the caller's floor for it when that is older.
-        let names: Vec<String> = {
-            let staged = self.staged.borrow();
-            staged.sources[&id]
-                .caller
-                .keys()
-                .filter(|n| accepts(n))
-                .cloned()
-                .collect()
-        };
-        for name in names {
-            let cut = match floor {
-                Some(f) => f(&name, self.oldest_row(id, &name)).min(cutoff_ts),
-                None => cutoff_ts,
+            total.segments = drop.len();
+            if !drop.is_empty() {
+                self.push(Op::DropSegments {
+                    source_id: id,
+                    segments: drop,
+                })?;
+            }
+            // Caller rows: every name the pass accepts, cut at the cutoff or at
+            // the caller's floor for it when that is older.
+            let names: Vec<String> = {
+                let staged = self.staged.borrow();
+                staged.sources[&id]
+                    .caller
+                    .keys()
+                    .filter(|n| accepts(n))
+                    .cloned()
+                    .collect()
             };
-            total.caller_rows += self.drop_caller_rows(db, id, &name, cut)?;
-        }
-        // The clock-offset series is per source. A whole-source pass cuts
-        // it at the cutoff; a per-stream pass cuts it at the oldest row the
-        // source still holds anywhere, and at the cutoff when it holds none.
-        let below = if streams.is_none() {
-            cutoff_ts
-        } else {
-            let staged = self.staged.borrow();
-            staged.sources[&id]
-                .streams
-                .values()
-                .flat_map(|st| {
-                    st.segments
-                        .values()
-                        .map(|g| g.first_ts)
-                        .chain(st.live.keys().next().copied())
-                })
-                .min()
-                .unwrap_or(cutoff_ts)
-        };
-        let any = self.staged.borrow().sources[&id]
-            .clock_offsets
-            .range(..below)
-            .next()
-            .is_some();
-        if any {
-            self.push(Op::DropClockOffsets {
-                source_id: id,
-                below_ts: below,
-            })?;
-        }
-        Ok(total)
+            for name in names {
+                let cut = match floor {
+                    Some(f) => f(&name, self.oldest_row(id, &name)).min(cutoff_ts),
+                    None => cutoff_ts,
+                };
+                total.caller_rows += self.drop_caller_rows(db, id, &name, cut)?;
+            }
+            // The clock-offset series is per source. A whole-source pass cuts
+            // it at the cutoff; a per-stream pass cuts it at the oldest row the
+            // source still holds anywhere, and at the cutoff when it holds none.
+            let below = if streams.is_none() {
+                cutoff_ts
+            } else {
+                let staged = self.staged.borrow();
+                staged.sources[&id]
+                    .streams
+                    .values()
+                    .flat_map(|st| {
+                        st.segments
+                            .values()
+                            .map(|g| g.first_ts)
+                            .chain(st.live.keys().next().copied())
+                    })
+                    .min()
+                    .unwrap_or(cutoff_ts)
+            };
+            let any = self.staged.borrow().sources[&id]
+                .clock_offsets
+                .range(..below)
+                .next()
+                .is_some();
+            if any {
+                self.push(Op::DropClockOffsets {
+                    source_id: id,
+                    below_ts: below,
+                })?;
+            }
+            Ok(total)
+        })
     }
 
     /// The oldest row stream `name` of source `id` holds, segments and live
