@@ -1232,13 +1232,13 @@ segment's data and caller index, a caller run's record, a document
 revision's body, a stream's `rows_from` record, as §10.2 lists.
 `Streams.carry` names a stream's `carry` record but does not keep it
 live (FORMAT-v6 §8.1, §10.4): the record is live while it holds
-something live, like any record. The writer keeps a live-byte count per region
-in use, updated by each commit: a record adds its bytes to its region;
-an operation that removes an item (`RetireRows`, `DropSegments`, a
-seal, `DropCallerRows`, a carry or a move) subtracts the item's record
-bytes once its record holds nothing live. Per-record detail is
-computed only for a region being cleaned, by walking the catalog's
-references into it.
+something live, like any record. The writer keeps a live-byte count per
+region in use, updated by each commit: a record adds its bytes to its
+region; an operation that removes an item (`RetireRows`, `DropSegments`,
+a seal, `DropCallerRows`, a carry or a move) subtracts the item's record
+bytes once its record holds nothing live. Per-record detail is computed
+only for a region being cleaned, by walking the catalog's references
+into it.
 
 A part (§R3.1) counts as live while an `Index` in the base head region's
 log, or in a change in progress, names it. Its whole `Blobs` record
@@ -1397,22 +1397,23 @@ A closed region *waits* while either of these holds:
 - its live-byte count (§R7.1) is 0, whatever made it so: retention, for
   one, or a head region whose commits added no live item to it.
 
-No record says that a region was cleaned, so a writer open does not
-know it. After an open, a region that an earlier handle cleaned waits if
-its count is 0; otherwise it is treated like any other closed region: a
-candidate if the definition above says so, and waiting once this
-handle has cleaned it. A region that is freed and used again has a new
-`seq` (§R2.2, §R7.3), so a cleaning of an earlier use does not make it
-wait. A region with a count of 0 can gain live bytes, and then no longer waits by the second item: a cold
-region closed before the `MoveBlobs` or `Index` that names its blobs or
-parts (§R7.2), or one whose failed `MoveBlobs` a writer open adopts
-(below).
+No record says that a region was cleaned, so a writer open does not know
+it. After an open, a region that an earlier handle cleaned waits if its
+count is 0; otherwise it is treated like any other closed region: a
+candidate if the definition above says so, and waiting once this handle
+has cleaned it. A region that is freed and used again has a new `seq`
+(§R2.2, §R7.3), so a cleaning of an earlier use does not make it wait. A
+region with a count of 0 can gain live bytes, and then no longer waits
+by the second item: a cold region closed before the `MoveBlobs` or
+`Index` that names its blobs or parts (§R7.2), or one whose failed
+`MoveBlobs` a writer open adopts (below).
 
-A region that waits is freed when §R7.2's conditions hold. Usually
-these include the `Index` hold, which ends only at a region change
-(step 6); a victim that held parts waits at least for the change that
-drops its old parts (step 6); a waiting region that holds a stream's
-`rows_from` or `carry` record may wait for many region changes, or never be freed (step 6).
+A region that waits is freed when §R7.2's conditions hold. Usually these
+include the `Index` hold, which ends only at a region change (step 6); a
+victim that held parts waits at least for the change that drops its old
+parts (step 6); a waiting region that holds a stream's `rows_from` or
+`carry` record may wait for many region changes, or never be freed (step
+6).
 
 The loop's test compares two sums. The bytes of regions in use are, for
 each region in use, the bytes from its start to the end of what is
@@ -1427,7 +1428,8 @@ still exceed F times the live bytes, by up to what the waiting regions
 hold, until they are freed.
 
 Victims are cleaned after a commit's sync, one after another, until the
-test holds or no candidate is left: a *cleaning pass*.
+test holds, no candidate is left, or a cleaning stops on a failure
+(below): a *cleaning pass*.
 
 To clean a victim:
 
@@ -1500,27 +1502,28 @@ To clean a victim:
    and at nothing after that, or from the start if it held no part.
    §R7.5 says what a victim that is never freed leaves in the file.
 
-A cleaning stops when one of its writes or syncs fails: a commit of
-step 2 or 4, a `Blobs` record's or the `MoveBlobs` commit's (step 3), or
-a part's (step 5). The victim keeps the live items that no synced
-commit of this cleaning has moved, and does not wait by the first item
-of *waits*, since steps 2 to 5 are not all done. A failed commit leaves
-the head region as any does (§R6.4). If a `Blobs` write, its sync, or
-the `MoveBlobs` commit fails, the open cold region is closed, and the
-next cleaning opens a new one. When the `Blobs` write or sync
-failed, the failed record is never named; the region is freed when
-§R7.2's conditions hold, which may be later, since it can also hold
-parts and blobs that earlier `MoveBlobs` or `Index` records name (the
-`Index` hold), or that the writer is still to name. When
-the `MoveBlobs` commit's write or sync failed, the commit may still be on
-disk: the writer leaves the head region (§R6.4), and §R7.2 holds the cold
-region until that region change has completed, its new `Index` synced,
-with a `prev_end` that excludes the `MoveBlobs`. Only then is the cold
-region free. A writer killed
-before that leaves the cold region in place, and the next writer open
-either adopts the `MoveBlobs` (its catalog names the cold region) or does
-not (the `MoveBlobs` is never named, and the region is freed when
-§R7.2's conditions hold).
+A cleaning stops when one of its writes or syncs fails, such as a commit
+of step 2 or 4, a `Blobs` record's or the `MoveBlobs` commit's (step 3),
+or a part's (step 5). The cleaning pass ends with it. The next pass,
+after a later commit's sync, may choose the victim again. The victim
+keeps the live items that no synced commit of this cleaning has moved,
+and does not wait by the first item of *waits*, since steps 2 to 5 are
+not all done. A failed commit leaves the head region as any does
+(§R6.4). If a `Blobs` write, its sync, or the `MoveBlobs` commit fails,
+the open cold region is closed, and the next cleaning opens a new one.
+When the `Blobs` write or sync failed, the failed record is never named;
+the region is freed when §R7.2's conditions hold, which may be later,
+since it can also hold parts and blobs that earlier `MoveBlobs` or
+`Index` records name (the `Index` hold), or that the writer is still to
+name. When the `MoveBlobs` commit's write or sync failed, the commit may
+still be on disk: the writer leaves the head region (§R6.4), and §R7.2
+holds the cold region until that region change has completed, its new
+`Index` synced, with a `prev_end` that excludes the `MoveBlobs`. Only
+then is the cold region free. A writer killed before that leaves the
+cold region in place, and the next writer open either adopts the
+`MoveBlobs` (its catalog names the cold region) or does not (the
+`MoveBlobs` is never named, and the region is freed when §R7.2's
+conditions hold).
 
 A part's write or sync that fails is handled as a `Blobs` one: the open
 cold region is closed, the failed part is never named, and the region is
@@ -1530,15 +1533,14 @@ cleaning (above). For a part written for an `Index` under §R3.1, that
 parts it needs again (below), into a new cold region (a region change
 is retried as §R6.3 says).
 
-When a cleaning stops, the writer is no longer still to name (§R7.2)
-any blob or part that this cleaning of the victim synced, unless a
-committed `MoveBlobs` names it. The same holds, when a part written for
-an `Index` under §R3.1 fails, for the other parts written for that
-attempt at the `Index`. These copies are dead bytes: a later cleaning,
-or the next attempt, writes what it needs again. The new parts of
-victims already cleaned are not affected: the next `Index` names them.
-A header or `Index` retry whose parts did not fail keeps its parts
-(§R6.3).
+When a cleaning stops, the blobs and parts it synced that no committed
+`MoveBlobs` names are no longer still to name (§R7.2). The same holds,
+when a part written for an `Index` under §R3.1 fails, for the other
+parts written for that attempt at the `Index`. These copies are dead
+bytes: a later cleaning, or the next attempt, writes what it needs
+again. The new parts of victims already cleaned are not affected: the
+next `Index` names them, or drops them as §R3.1 says. A header or
+`Index` retry whose parts did not fail keeps its parts (§R6.3).
 
 **Choice 6.** A `Writer` that is about to carry a stream's live rows for
 the third time seals the stream instead (as `maybe_seal` would at its
@@ -1582,25 +1584,24 @@ positions"), and what stays allocated because a punch failed (§R7.3,
 §R6.3 step 4, §R6.5), was withheld after `ENOSPC` (§R7.6), or was not
 reached before the writer was killed (§R12).
 
-The waiting regions are a term of their own. The loop's test counts
-them only at their live parts' bytes, so F does not bound them: when
-the test holds, the regions in use can still exceed F times the live
-bytes, by up to what the waiting regions hold. A region that §R7.2's
-`Index` hold keeps is freed at the first region change whose new
-`Index` does not name it, if §R7.2's other conditions hold by then.
-Some wait for many region changes, or are never freed. Among them
-(§R7.4 step 6), a waiting region that holds a `rows_from` or `carry`
-record stays allocated whole for as long as its stream keeps the
-record: a victim, or a region that retention emptied, which can hold a
-`carry` record that holds no live row. Such regions are at most as
-many as those records, and a stream has at most
-one of each (FORMAT-v6 §4.1's `Streams`). How many regions a cleaning
-pass leaves waiting is not bounded here. F sets
-where below that bound the file settles: in the model, at the default
-8 MiB and F = 1.2, 1.18 times the live bytes at 4 hours with the zeros
-counted. That model frees a region as soon as nothing in it is live; it
-has no `Index` hold, so regions waiting for a region change are not in
-the figure, and how far the hold raises it is not measured.
+The waiting regions are a term of their own. The loop's test counts them
+only at their live parts' bytes, so F does not bound them: when the test
+holds, the regions in use can still exceed F times the live bytes, by up
+to what the waiting regions hold. A region that §R7.2's `Index` hold
+keeps is freed at the first region change whose new `Index` does not
+name it, if §R7.2's other conditions hold by then. Some wait for many
+region changes, or are never freed. Among them (§R7.4 step 6), a waiting
+region that holds a `rows_from` or `carry` record stays allocated whole
+for as long as its stream keeps the record: a victim, or a region with a
+live-byte count of 0, which can hold a `carry` record that holds no live
+row. Such regions are at most as many as those records, and a stream has
+at most one of each (FORMAT-v6 §4.1's `Streams`). How many regions a
+cleaning pass leaves waiting is not bounded here. F sets where below
+that bound the file settles: in the model, at the default 8 MiB and F =
+1.2, 1.18 times the live bytes at 4 hours with the zeros counted. That
+model frees a region as soon as nothing in it is live; it has no `Index`
+hold, so regions waiting for a region change are not in the figure, and
+how far the hold raises it is not measured.
 
 ### R7.6 A full volume
 

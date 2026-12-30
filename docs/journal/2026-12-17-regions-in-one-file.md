@@ -4160,33 +4160,34 @@ freed: for a region the hold keeps, at the first region change whose
 new `Index` does not name it.
 
 The spec now defines *waits* once in §R7.4, for both the test and the
-candidates. A closed region (one in use that is not the base, the
-region of a change in progress or the open cold region) waits while
-this handle has cleaned it in its current use, under its present `seq`
-(steps 2 to 5 done and their commits synced), or while its live-byte count is 0, whatever made it so. The second
-covers a region retention emptied, one emptied by a seal, carry or
-move, and a head region whose commits added no live item. It also
-covers a region with a count of 0 that waits on §R7.2's conditions
-other than the hold (the full sync, an uploader's shipping); these too
-count at nothing, since the definition does not ask what the region
-waits for. Cleaning them would move nothing.
+candidates. A closed region (one in use that is not the base, the region
+of a change in progress or the open cold region) waits while this handle
+has cleaned it in its current use, under its present `seq` (steps 2 to 5
+done and their commits synced), or while its live-byte count is 0,
+whatever made it so. The second covers a region retention emptied, one
+emptied by a seal, carry or move, and a head region whose commits added
+no live item. It also covers a region with a count of 0 that waits on
+§R7.2's conditions other than the hold (the full sync, an uploader's
+shipping); these too count at nothing, since the definition does not ask
+what the region waits for. Cleaning them would move nothing.
 
 "While", not "until it is freed": a region with a count of 0 can gain
 live bytes. A cold region can fill and close before the `MoveBlobs` or
 `Index` that names its blobs or parts is written, and a writer open can
-adopt a failed `MoveBlobs`. Once named, such a region no longer waits
-by its count. And "this handle": nothing on disk says that a region was
+adopt a failed `MoveBlobs`. Once named, such a region no longer waits by
+its count. And "this handle": nothing on disk says that a region was
 cleaned, and a writer open rebuilds the counts from the catalog. After
 an open, a region an earlier handle cleaned waits only if its count is
 0; otherwise it is treated like any other closed region, and is a
-candidate again if the definition says so. And "in its current use": a
-region is a position, reused after it is freed (§R2.1, §R7.3). Without
-the `seq`, a region that this handle cleaned, freed, used again and
-closed would wait for ever and count at nothing. The new use's header
-has a new `seq` (§R2.2), so the earlier cleaning no longer applies. Cleaning it again moves nothing
-it need not: a victim that holds only a `rows_from` record, or only old
-parts, has nothing for steps 2 to 5 to restate (step 5 writes again
-only the parts the newest `Index` names).
+candidate again if the definition says so. Cleaning it again moves
+nothing it need not: a victim that holds only a `rows_from` record, or
+only old parts, has nothing for steps 2 to 5 to restate (step 5 writes
+again only the parts the newest `Index` names). And "in its current
+use": a region is a position, reused after it is freed (§R2.1, §R7.3).
+Without the `seq`, a region that this handle cleaned, freed, used again
+and closed would wait for ever and count at nothing. The new use's
+header has a new `seq` (§R2.2), so the earlier cleaning no longer
+applies.
 
 Rejected for the definition: defining *waits* by a region's content (no
 live item but parts the newest `Index` does not name, and records with
@@ -4264,7 +4265,12 @@ What the spec changed with it:
 - *What stops a cleaning.* The paragraph listed a failed `Blobs` write
   or sync and a failed `MoveBlobs` commit. A failed commit of step 2 or
   4, and a failed part of step 5, stop it as well; the victim then keeps
-  what no synced commit moved and does not count as cleaned.
+  what no synced commit moved and does not count as cleaned. Nor did the
+  text say that the pass ends there. The victim is still the candidate
+  with the fewest live bytes, so on a full volume the loop would have
+  chosen it again and failed again, without end: no commit fails, so the
+  dropped-tick limit does not count it. The pass now ends with the
+  failure, and the next one starts after a later commit's sync.
 - *Regions left allocated by a kill.* A writer killed after a
   tombstone's sync and before its punch leaves a free region allocated
   whole, and the next writer open does not punch it: it takes only
@@ -4276,9 +4282,9 @@ What the spec changed with it:
 - *Smaller.* Step 6 defines a victim's *old parts* once (every part it
   holds that §R7.1 counts as live, whether or not step 5 wrote it
   again). §R7.5 speaks of a waiting region that holds a `rows_from` or
-  `carry` record, not a victim: a region retention emptied can hold a
-  `carry` record with no live row too. Two rows of §R12 refer to
-  §R7.2's conditions rather than list two of them.
+  `carry` record, not a victim: any region with a count of 0 can hold a
+  `carry` record with no live row. Two rows of §R12 refer to §R7.2's
+  conditions rather than list two of them.
 
 **A victim that holds a `rows_from` or `carry` record.** Step 6 says
 such a victim may wait for many region changes, or never be freed. Under
@@ -4287,11 +4293,12 @@ dropped, while its region stays allocated whole. A `rows_from` record's
 bytes count among the live bytes; a `carry` record's do not when it
 holds no live row (the correction above). So the file can stay above F
 times the live bytes by one region for each such victim, for as long as
-its stream keeps the record; the same for a region retention emptied
+its stream keeps the record; the same for a region with a count of 0
 that holds a `carry` record with no live row. Such regions are at most
-as many as those records, at most two per stream (FORMAT-v6 §4.1's `Streams` holds an
-optional `rows_from` and an optional `carry`). What frees such a victim
-is still open (the 2026-12-29 section's second item).
+as many as those records, at most two per stream (FORMAT-v6 §4.1's
+`Streams` holds an optional `rows_from` and an optional `carry`). What
+frees such a victim is still open (the 2026-12-29 section's second
+item).
 
 **Not taken: end a pass with an early region change.** Changing the
 head region when a pass ends would end the hold for the pass's victims
