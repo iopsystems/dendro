@@ -665,8 +665,11 @@ impl RegionsSection {
 }
 
 pub(crate) mod open;
+pub(crate) mod parts;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod testing;
 
+#[cfg(test)]
+pub(crate) mod parts_tests;
 #[cfg(test)]
 mod tests;

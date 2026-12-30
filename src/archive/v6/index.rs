@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::catalog::{CallerName, CallerRun, Catalog, Document, Segment, Source, Stream};
 use super::codec::{len32, put_opt, DecodeResult, FileId, Get, Malformed, Put, Ref};
 use super::record::MUST_UNDERSTAND;
+use super::region::parts::{self, NamedPart, PartRef, PARTS_SECTION};
 use super::region::{RegionsSection, Space, REGIONS_SECTION};
 
 const ARCHIVE: u16 = 1;
@@ -40,6 +41,10 @@ pub(crate) struct IndexMeta {
     /// The `Regions` section (FORMAT-v6-regions §R3), present exactly in
     /// a region file.
     pub(crate) regions: Option<RegionsSection>,
+    /// The parts the `Parts` section names (FORMAT-v6-regions §R3.1), in
+    /// its order; empty without the section. `catalog` holds the inline
+    /// sections only until [`parts::merge`] merges the parts into it.
+    pub(crate) parts: Vec<PartRef>,
 }
 
 /// Why an index meta does not decode.
@@ -49,6 +54,9 @@ pub(crate) enum IndexError {
     /// A section code with the high bit of its low byte set that this
     /// build does not implement.
     MustUnderstand(u16),
+    /// A part whose `what` this build does not implement
+    /// (FORMAT-v6-regions §R3.1, "What does not move").
+    UnknownPart(u8),
 }
 
 impl From<Malformed> for IndexError {
@@ -57,7 +65,7 @@ impl From<Malformed> for IndexError {
     }
 }
 
-fn section(out: &mut Vec<u8>, code: u16, f: Vec<u8>) {
+pub(crate) fn section(out: &mut Vec<u8>, code: u16, f: Vec<u8>) {
     out.put_u16(code);
     out.put_u32(len32(f.len()));
     out.extend_from_slice(&f);
@@ -80,10 +88,10 @@ pub(crate) fn encode_index_listing(catalog: &Catalog, live: BTreeSet<u64>, offse
 /// (FORMAT-v6-regions §R3), converted from log addresses through the
 /// regions of a [`Space`].
 #[derive(Clone, Copy)]
-struct Addrs<'a>(Option<&'a Space>);
+pub(crate) struct Addrs<'a>(pub(crate) Option<&'a Space>);
 
 impl Addrs<'_> {
-    fn put(&self, out: &mut Vec<u8>, a: u64) {
+    pub(crate) fn put(&self, out: &mut Vec<u8>, a: u64) {
         match self.0 {
             None => out.put_u64(a),
             Some(space) => {
@@ -95,12 +103,12 @@ impl Addrs<'_> {
             }
         }
     }
-    fn put_ref(&self, out: &mut Vec<u8>, r: Ref) {
+    pub(crate) fn put_ref(&self, out: &mut Vec<u8>, r: Ref) {
         self.put(out, r.offset);
         out.put_u32(r.len);
         out.put_u32(r.crc);
     }
-    fn get(&self, g: &mut Get<'_>, what: &str) -> DecodeResult<u64> {
+    pub(crate) fn get(&self, g: &mut Get<'_>, what: &str) -> DecodeResult<u64> {
         match self.0 {
             None => g.u64(what),
             Some(space) => {
@@ -110,7 +118,7 @@ impl Addrs<'_> {
             }
         }
     }
-    fn get_ref(&self, g: &mut Get<'_>, what: &str) -> DecodeResult<Ref> {
+    pub(crate) fn get_ref(&self, g: &mut Get<'_>, what: &str) -> DecodeResult<Ref> {
         match self.0 {
             None => g.reference(what),
             Some(_) => {
@@ -121,7 +129,7 @@ impl Addrs<'_> {
         }
     }
     /// The bytes one address takes.
-    fn width(&self) -> usize {
+    pub(crate) fn width(&self) -> usize {
         if self.0.is_some() {
             16
         } else {
@@ -200,13 +208,7 @@ pub(crate) fn encode_index_in(
         f.put_u32(stream_id);
         f.put_u32(len32(st.segments.len()));
         for (&seq, seg) in &st.segments {
-            f.put_u64(seq);
-            f.put_u64(seg.rows);
-            f.put_i64(seg.first_ts);
-            f.put_i64(seg.last_ts);
-            f.put_u64(seg.dropped_leading);
-            a.put_ref(&mut f, seg.data);
-            put_opt(&mut f, seg.index, |o, v| a.put_ref(o, v));
+            put_segment(&mut f, a, seq, seg);
         }
     }
     section(&mut out, SEGMENTS, f);
@@ -288,6 +290,68 @@ pub(crate) fn encode_index_in(
     out
 }
 
+/// A `Segments` entry (§4.1): its `seq`, then the segment.
+pub(crate) fn put_segment(f: &mut Vec<u8>, a: Addrs<'_>, seq: u64, seg: &Segment) {
+    f.put_u64(seq);
+    f.put_u64(seg.rows);
+    f.put_i64(seg.first_ts);
+    f.put_i64(seg.last_ts);
+    f.put_u64(seg.dropped_leading);
+    a.put_ref(f, seg.data);
+    put_opt(f, seg.index, |o, v| a.put_ref(o, v));
+}
+
+/// The fewest bytes a `Segments` entry takes.
+pub(crate) fn segment_min_len(a: Addrs<'_>) -> usize {
+    49 + a.width()
+}
+
+/// Decode a `Segments` entry (§4.1).
+pub(crate) fn get_segment(f: &mut Get<'_>, a: Addrs<'_>) -> DecodeResult<(u64, Segment)> {
+    let seq = f.u64("seq")?;
+    let seg = Segment {
+        rows: f.u64("rows")?,
+        first_ts: f.i64("first_ts")?,
+        last_ts: f.i64("last_ts")?,
+        dropped_leading: f.u64("dropped_leading")?,
+        data: a.get_ref(f, "data")?,
+        index: f.opt("index", |f| a.get_ref(f, "index"))?,
+    };
+    Ok((seq, seg))
+}
+
+#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+/// Encode `catalog` as the meta of an `Index` of a region file that
+/// names `named` in its `Parts` section (FORMAT-v6-regions §R3.1). Each
+/// part's `edits` say how `catalog` differs from it: a `Segments` entry of
+/// the part that `catalog` no longer holds, or holds with another value,
+/// has its `dead` bit set; a metadata key of the part that `catalog` does
+/// not hold is listed in `removed`. The inline sections hold the rest:
+/// every segment no part states live, and every metadata key whose value
+/// differs from the part's or that the part does not hold. With `named`
+/// empty this is [`encode_index_in`].
+pub(crate) fn encode_index_with_parts(
+    catalog: &Catalog,
+    live: BTreeSet<u64>,
+    offset: u64,
+    space: &Space,
+    regions: &RegionsSection,
+    named: &[NamedPart<'_>],
+) -> Vec<u8> {
+    let (inline, refs) = parts::split(catalog, named);
+    let mut out = encode_index_in(&inline, live, offset, Some((space, regions)));
+    if !refs.is_empty() {
+        let count = u32::from_le_bytes(out[..4].try_into().expect("a section count"));
+        out[..4].copy_from_slice(&(count + 1).to_le_bytes());
+        section(
+            &mut out,
+            PARTS_SECTION,
+            parts::encode_section(&refs, Addrs(Some(space))),
+        );
+    }
+    out
+}
+
 fn missing(what: &str) -> Malformed {
     Malformed(format!(
         "{what} names a source the Sources section does not hold"
@@ -318,6 +382,75 @@ pub(crate) fn archive_identity(meta: &[u8], space: Option<&Space>) -> Option<(Fi
     None
 }
 
+/// What [`parts::resolve`] reads of a decoded `Index` to check its parts,
+/// as bytes: two `Index` records of one file with equal keys, checked
+/// through one header vector, check the same way, so a reader checks
+/// each key once. The key holds, each list prefixed by its `u32` count
+/// and in the catalog's order:
+///
+/// - the source ids of the `Sources` section, for the lookup of each
+///   part's source;
+/// - the `(source_id, stream_id)` pairs of the `Streams` section, for the
+///   lookup of each entry's stream;
+/// - the `(source_id, stream_id, seq)` keys of the inline `Segments`
+///   section, for the rule that a segment is stated once;
+/// - each entry of the `Parts` section: its `what`, for the kind of body
+///   it is checked against; its `source_id`, for the lookup of its
+///   source; the body's log address, length and CRC, which [`parts::load`]
+///   reads it by and checks it against, and whose length the budget
+///   charges; and, for a `Segments` part, `entries`, which the body's
+///   count is checked against, and the `dead` bitmap, which says which
+///   entries are checked as stated. A metadata part's `removed` keys are
+///   not in the key: only [`parts::merge`] reads them, and no merge is
+///   skipped by its key.
+///
+/// Every field is of fixed width or prefixed by its length, and a part's
+/// `what` says which fields follow its `ref`, so the key decodes to one
+/// state. Each item of the key is no longer than the meta bytes it is
+/// decoded from (a source is at least 28 bytes there, a stream 12, an
+/// inline segment more than 16, a part's `ref` 24 and its edits at least
+/// 4), and the four counts are no longer than the meta's `Archive`
+/// section, so a key is no larger than its meta, and building it is
+/// linear in the meta.
+pub(crate) fn parts_check_key(meta: &IndexMeta) -> Vec<u8> {
+    let c = &meta.catalog;
+    let mut key = Vec::new();
+    key.put_u32(len32(c.sources.len()));
+    for id in c.sources.keys() {
+        key.put_u32(*id);
+    }
+    let streams = || {
+        c.sources
+            .iter()
+            .flat_map(|(id, s)| s.streams.iter().map(move |(sid, st)| (*id, *sid, st)))
+    };
+    key.put_u32(len32(streams().count()));
+    for (id, stream_id, _) in streams() {
+        key.put_u32(id);
+        key.put_u32(stream_id);
+    }
+    key.put_u32(len32(streams().map(|(_, _, st)| st.segments.len()).sum()));
+    for (id, stream_id, st) in streams() {
+        for seq in st.segments.keys() {
+            key.put_u32(id);
+            key.put_u32(stream_id);
+            key.put_u64(*seq);
+        }
+    }
+    key.put_u32(len32(meta.parts.len()));
+    for p in &meta.parts {
+        key.put_u8(p.what());
+        key.put_u32(p.source_id);
+        Addrs(None).put_ref(&mut key, p.body);
+        if let parts::Edits::Segments { entries, dead } = &p.edits {
+            key.put_u32(*entries);
+            key.put_u32(len32(dead.len()));
+            key.extend_from_slice(dead);
+        }
+    }
+    key
+}
+
 /// Decode an index meta of a linear file.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
@@ -331,6 +464,7 @@ pub(crate) fn decode_index(meta: &[u8]) -> Result<IndexMeta, IndexError> {
 pub(crate) fn decode_index_in(meta: &[u8], space: Option<&Space>) -> Result<IndexMeta, IndexError> {
     let a = Addrs(space);
     let mut regions = None;
+    let mut part_refs: Option<Vec<PartRef>> = None;
     let mut g = Get::new(meta);
     let n = g.count("section_count", 6)?;
     let mut catalog: Option<Catalog> = None;
@@ -425,17 +559,9 @@ pub(crate) fn decode_index_in(meta: &[u8], space: Option<&Space>) -> Result<Inde
                         .get_mut(&id)
                         .and_then(|s| s.streams.get_mut(&stream_id))
                         .ok_or_else(|| missing("Segments"))?;
-                    let m = f.count("segments", 49 + a.width())?;
+                    let m = f.count("segments", segment_min_len(a))?;
                     for _ in 0..m {
-                        let seq = f.u64("seq")?;
-                        let seg = Segment {
-                            rows: f.u64("rows")?,
-                            first_ts: f.i64("first_ts")?,
-                            last_ts: f.i64("last_ts")?,
-                            dropped_leading: f.u64("dropped_leading")?,
-                            data: a.get_ref(&mut f, "data")?,
-                            index: f.opt("index", |f| a.get_ref(f, "index"))?,
-                        };
+                        let (seq, seg) = get_segment(&mut f, a)?;
                         if st.segments.insert(seq, seg).is_some() {
                             return Err(Malformed(format!("segment {seq} repeated")).into());
                         }
@@ -530,6 +656,13 @@ pub(crate) fn decode_index_in(meta: &[u8], space: Option<&Space>) -> Result<Inde
                 }
                 regions = Some(RegionsSection::decode(&mut f)?);
             }
+            PARTS_SECTION if space.is_some() => {
+                if part_refs.is_some() {
+                    return Err(Malformed("the Parts section appears twice".into()).into());
+                }
+                let space = space.expect("checked above");
+                part_refs = Some(parts::decode_section(&mut f, a, space.region_bytes)?);
+            }
             _ if (code as u8) & MUST_UNDERSTAND != 0 => {
                 return Err(IndexError::MustUnderstand(code));
             }
@@ -559,6 +692,7 @@ pub(crate) fn decode_index_in(meta: &[u8], space: Option<&Space>) -> Result<Inde
     if space.is_some() && regions.is_none() {
         return Err(Malformed("a region file's index has no Regions section".into()).into());
     }
+    let parts = part_refs.unwrap_or_default();
     catalog.skipped_unknown = skipped;
     Ok(IndexMeta {
         catalog,
@@ -566,6 +700,7 @@ pub(crate) fn decode_index_in(meta: &[u8], space: Option<&Space>) -> Result<Inde
         live,
         offset,
         regions,
+        parts,
     })
 }
 
@@ -611,6 +746,24 @@ mod tests {
         meta.put_u16(0x0080);
         meta.put_u32(0);
         assert_eq!(decode_index(&meta), Err(IndexError::MustUnderstand(0x80)));
+    }
+
+    /// A `Parts` section (FORMAT-v6-regions §R3.1, code 0x8b) is a
+    /// region file's: in a linear file it is a section with the high bit
+    /// that this reader does not understand.
+    #[test]
+    fn a_parts_section_in_a_linear_file_is_refused() {
+        let mut meta = encode_index(&Catalog::new([7; 16]), 64);
+        let count = u32::from_le_bytes(meta[..4].try_into().unwrap());
+        meta[..4].copy_from_slice(&(count + 1).to_le_bytes());
+        meta.put_u16(PARTS_SECTION);
+        meta.put_u32(4);
+        meta.put_u32(0);
+        assert_eq!(
+            decode_index(&meta),
+            Err(IndexError::MustUnderstand(PARTS_SECTION))
+        );
+        assert_eq!(PARTS_SECTION, 139);
     }
 
     #[test]

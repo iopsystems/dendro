@@ -465,9 +465,21 @@ fn open_view(io: &Io, what: &str, synced: bool) -> Result<View> {
 const CUT_REOPENS: usize = 3;
 
 /// Open again a reader's view of a region file, which must be the same
-/// file.
+/// file. The open takes the `Index` parts the view has read whose regions
+/// still hold the `seq` and nonce they were read under, instead of reading
+/// them again (FORMAT-v6-regions §R3.1 "Reading").
 fn reopen_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Result<()> {
-    let fresh = open_view(io, what, synced)?;
+    let seed = view
+        .regions
+        .as_ref()
+        .map(|r| r.parts.clone())
+        .unwrap_or_default();
+    let opened = log::open_seeded(io, what, &seed).0?;
+    let fresh = if opened.regions.is_some() {
+        open_region_view(io, opened, what, synced)?
+    } else {
+        open_view(io, what, synced)?
+    };
     same_file(&view.header, &fresh.header, what)?;
     *view = fresh;
     Ok(())
@@ -566,7 +578,8 @@ fn open_region_view(io: &Io, opened: Opened, what: &str, synced: bool) -> Result
             region: r.base,
         };
         let mut counts = log::Counts::default();
-        let opened = region::open::open_capped(io, what, &view.header, &mut counts, Some(&cap))?;
+        let opened =
+            region::open::open_capped(io, what, &view.header, &mut counts, Some(&cap), &r.parts)?;
         let capped = opened
             .regions
             .as_ref()
@@ -826,6 +839,51 @@ fn refresh_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Re
         at = f.end();
         frames.push(f);
     }
+    // Step 2: the parts an `Index` found here names that the view has not
+    // read (§R3.1), and those it has read, each followed by a read of its
+    // region's header (§R8.3), and checked as a merge checks them. A part
+    // that is gone, does not check or does not merge opens the view again,
+    // and the open reports it. An `Index` whose `parts_check_key` equals
+    // that of one checked here already is not checked again. The bodies
+    // read and the checks count against the parts budget, eight times the
+    // file's length plus 1 MiB; past it, the view is opened again, and the
+    // open reports the parts budget.
+    let mut parts_read = None;
+    let mut seen = std::collections::HashSet::new();
+    let mut budget = log::search_budget(io.len_now().map_err(|e| read_failed(what, e))?);
+    for f in frames.iter().filter(|f| f.head.kind == Kind::Index as u8) {
+        let Ok((log::Decoded::Index(mut i), _)) = log::decode(f) else {
+            return reopen_region_view(io, view, what, synced);
+        };
+        if i.parts.is_empty() {
+            continue;
+        }
+        let key = crate::archive::v6::index::parts_check_key(&i);
+        if seen.contains(&key) {
+            continue;
+        }
+        let checked = Mapped {
+            inner: io,
+            space: &space,
+            check_headers: true,
+        };
+        let cache = parts_read.get_or_insert_with(|| r.parts.clone());
+        let charge = |n: u64| match budget.checked_sub(n) {
+            Some(left) => {
+                budget = left;
+                Ok(())
+            }
+            None => Err(()),
+        };
+        match region::parts::resolve(&checked, &mut i, cache, region::parts::Use::Check, charge) {
+            Ok(()) => {}
+            Err(region::parts::PartError::Io(e)) if !region::is_gone(&e) => {
+                return Err(read_failed(what, e))
+            }
+            Err(_) => return reopen_region_view(io, view, what, synced),
+        }
+        seen.insert(key);
+    }
     // Step 3.
     let Some(pv) = probe(io, r, &file_uuid, what)? else {
         return reopen_region_view(io, view, what, synced);
@@ -902,6 +960,9 @@ fn refresh_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Re
     r.vector = pv;
     if !keep_bound {
         r.bound = None;
+    }
+    if let Some(p) = parts_read {
+        r.parts = p;
     }
     if let Some(f) = frames.last() {
         view.catalog = catalog;

@@ -51,10 +51,35 @@ prerelease, but does not publish to crates.io.
   bit 0 of its `reserved` field and gives `region_bytes`. `Archive::open`,
   `Archive::open_bytes`, `refresh` and `verify` read such a file, and a
   read of an item in a region the writer freed or reused under the handle
-  returns `Error::Evicted`, never another item's bytes. A region header
-  of a later layout (a `role` above 2) and an `Index` that names parts
-  (the `Parts` section) are refused with `Error::UnsupportedFeature`: this
-  release does not read them yet. By default every writer still writes
+  returns `Error::Evicted`, never another item's bytes. An `Index` may
+  name parts (the `Parts` section): source metadata and segment entries
+  kept in cold regions, which open, `refresh` and `verify` read and merge
+  into the catalog. A refresh, and the open a refresh makes after the
+  writer changes region, do not read again a part the handle has read
+  while its region still holds the `seq` and nonce it was read under. A
+  damaged part, a part whose region was freed or reused while an `Index`
+  in the newest head region's log names it, or a live entry of a part
+  that names a segment in such a region, makes the open `Error::Corrupt`;
+  a dead entry's references are not followed, so a part that names
+  segments dropped since, in a region freed since, opens. An open whose
+  parts cost more than eight times the file's length plus 1 MiB to
+  read, check and merge is `Error::Corrupt`, with an error that says so;
+  an earlier `Index` of the log whose source ids, stream ids, inline
+  segment keys and `Parts` entries, less the keys a metadata part's
+  entry lists as removed, equal those of an `Index` already checked is
+  not checked again, so cycles that append rows, change metadata or
+  remove keys of a metadata part, and change no source, stream, segment
+  or part body, do not add to that cost. The newest `Index` is always
+  read, merged and charged.
+  `verify` at `Depth::Full` also reports a part that is not the one blob
+  of a `Blobs` record in a cold region, for each distinct part reference
+  an `Index` of the newest head region's log names. A `Parts` section that does
+  not decode, one of no bytes included, is `Error::Corrupt`, and one that
+  names no part is accepted; earlier builds of this reader refused any
+  `Parts` section with `Error::UnsupportedFeature`. A region
+  header of a later layout (a `role` above 2) and a part of a kind this
+  release does not know are refused with `Error::UnsupportedFeature`.
+  By default every writer still writes
   the layout of the earlier 0.9.0 prereleases, and `ArchiveMut::open` and
   `Writer::open` refuse a region file with `Error::UnsupportedFeature`.
   Files of the earlier layout read as before.
@@ -67,7 +92,9 @@ prerelease, but does not publish to crates.io.
   until the region layout becomes the only one; the default,
   `Layout::Linear`, is unchanged. A linear writer refuses a region file
   and a region writer a linear file, with `Error::UnsupportedFeature`.
-  This writer writes each `Index` whole (no parts), does not clean, and
+  This writer writes each `Index` whole (no parts), refuses to open a
+  file whose `Index` names parts (`Error::UnsupportedFeature`), does not
+  clean, and
   frees a region only at a writer open or after a failed header; the
   background `Writer` has no layout option yet. Without parts, an `Index`
   larger than an empty region cannot be written: the first commit that
@@ -116,15 +143,17 @@ prerelease, but does not publish to crates.io.
   newest row, sealed or live, with the new `Error::OutOfOrder`; none of the
   rows of that call is written, and the single insert and the batch write
   nothing. Before, such a row was written (live when above the stream's
-  floor, and then never shipped by a replication publisher already past
-  it), except at a live row's timestamp, which was refused with
-  `Error::Message`. The comparison is with the archive before the commit,
-  so rows may arrive in any order within one commit, and `Writer` is
-  unaffected. Deleting a stream's newest segment and inserting rows at or
-  below its end in one transaction is now refused: use two commits, or
-  insert a replacement segment. The stream's recorded bound is not checked,
-  so after `delete_segment` removes the newest segment a later commit can
-  still insert a live row that a publisher has passed and will not ship.
+  floor, and then never shipped as a live row by a replication publisher
+  already past it), except at a live row's timestamp, which was refused
+  with `Error::Message`. The comparison is with the archive before the
+  commit, so rows may arrive in any order within one commit, and `Writer`
+  is unaffected. Deleting a stream's newest segment and inserting rows at
+  or below its end in one transaction is now refused: use two commits
+  (when the stream has no newer live row), or insert a replacement
+  segment. The stream's recorded bound is not checked, so after
+  `delete_segment` removes the newest segment a later commit can still
+  insert a live row that a publisher has passed and will not ship as a
+  live row.
 
 ### Fixed
 

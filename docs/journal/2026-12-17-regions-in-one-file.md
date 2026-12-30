@@ -477,7 +477,7 @@ it. "The evidence, condition by condition" in §R8.2 says so.
    header H(s) fails its sync; a cold header or tombstone X with
    `head_seq` s becomes durable; H's page is evicted; the writer stops.
    Every view has `h` = `v` below s, and every probe reopens. Adopted
-   the lead's fix (draft §R8.1, §R8.2 step 4's first bullet and step 6,
+   the fix proposed in review (draft §R8.1, §R8.2 step 4's first bullet and step 6,
    "A head that failed, and the bound"): an open whose vector holds a
    `head_seq` above `h` records the highest as the bound `b`, with the
    position and `(seq, nonce)` of one value X that carries it, and the
@@ -2194,6 +2194,11 @@ rows, for which plan step 5's replay stays the test.
 
 ## The design, in one page
 
+(Since 2026-12-29 a region that an `Index` in the base's log names is
+not freed at once, even with nothing live: see "2026-12-29: an `Index`
+in the base's log keeps the regions it names" below. The text here is
+as it was.)
+
 The format text is [FORMAT-v6-regions.md](../FORMAT-v6-regions.md), a
 draft of the sections of FORMAT-v6 that change. In short:
 
@@ -2320,6 +2325,11 @@ answers it by running the same crash replay and gates on the region
 layout before 0.9.0.
 
 ## Cleaning
+
+(Since 2026-12-29 a region that an `Index` in the base's log names is
+not freed at once, even with nothing live: see "2026-12-29: an `Index`
+in the base's log keeps the regions it names" below. The text here is
+as it was.)
 
 The rule is the gate's, at F = 1.2 (draft §R7.4, choice 3):
 
@@ -2576,7 +2586,10 @@ The S3 shipping design (the 2026-12-15 entry) under B:
 - **W1, the punch floor**, becomes a *reuse floor*: the writer must not
   free (punch or reuse) a region until the uploader has shipped the commit
   that made it free, and every commit before it. Until then the bucket's
-  newest `Index` may still name the region's items.
+  newest `Index` may still name the region's items. Which record that
+  is, with the `Index` hold and for a head region that was left, is in
+  "2026-12-29: an `Index` in the base's log keeps the regions it names"
+  below (FORMAT-v6-regions §R10).
 - **W2, a range safe to ship**, applies to the head region only, by the
   synced test above. Cold regions and closed head regions never change
   until freed, so the uploader ships each once, whole, after its last
@@ -3519,3 +3532,615 @@ from an export of that commit with its own target directory) and on this
 section's binary give 1,048 identical seed and violation lines once the
 elapsed time and the three new fields are removed, and the same five
 seeds fail on both (103, 249, 631, 770, 914, as before).
+
+## Step 3, with parts: the readers read `Index` parts
+
+The plan's step 3 left the reader's share of choice 11 for later: "With
+parts: the `Parts` section, the merge of bitmaps and overlays and its
+`Corrupt` cases, in open, refresh, `verify` and the fuzz targets." This
+section is that share. The writer's share (moving entries into parts,
+frozen entries, the rewrite rule, a cold region in the writer) is still
+step 4's.
+
+### What was built
+
+- `src/archive/v6/region/parts.rs`: the `Parts` section (`0x8b`) and the
+  bodies it names (`what` 0, a metadata map; `what` 1, `Segments`
+  entries), the merge into the catalog an `Index` states (§R3.1), a cache
+  of the bodies read keyed by log address, `(seq, offset)`, and an
+  encoder, `parts::split` with `index::encode_index_with_parts`, that
+  states a catalog over a set of parts: an entry of a part that the
+  catalog no longer holds, or holds with another value, gets its `dead`
+  bit and stays inline at its current value; a key of a metadata part
+  the catalog lacks goes into `removed`, and a key whose value differs
+  goes inline.
+- Open (§R5 step 4) reads the parts of every `Index` in the base's log,
+  the ones a later `Index` replaces included, each once: a body is read,
+  checked by its CRC and decoded; the newest `Index`'s parts are merged,
+  and an earlier `Index`'s are checked without a merge. What this costs
+  is charged to a parts budget of its own (below, "Second round").
+  The first version charged only reads, and a review found that forty
+  names of one cached 1.9 MiB body opened, with forty copies. The second
+  version charged every name its body's length, and a review found that
+  a valid file with 40 `Index` records naming one 1.9 MiB part failed.
+- Refresh (§R8.2 step 2) reads only parts its view has not read, each
+  followed by a read of its region's header (§R8.3), and keeps the bodies
+  for the next refresh. A part that is gone, does not check or does not
+  merge opens the view again, and the open decides what to report. The
+  bodies read and the checks count against an open's budget for the
+  file's length, and past it the view opens again. The open a refresh
+  makes starts from the view's bodies (below, "Second round").
+- `verify` runs the open (`open_capped`), so it makes the open's part
+  checks at both depths. At `Depth::Full` it also checks that each part
+  is the one blob of a `Blobs` record in a cold region.
+- `ArchiveMut::open_with_layout(.., Layout::Regions { .. })` refuses a
+  file whose open read any part, with `UnsupportedFeature`: the writer
+  keeps no part's region live (§R7.1), so it would free a cold region
+  that an `Index` in its base's log names.
+- The test writer of region files (`region/testing.rs`) writes parts as
+  `Blobs` records of one blob in a cold region and names them in every
+  later `Index` through the encoder above; `RegionFixture` gains
+  `move_segments_to_part`, `move_metadata_to_part`, `unname_part`,
+  `add_source_with_metadata` and `patch_metadata`.
+- Fuzz seeds `parts`, `parts-dead` and `parts-region-change` in
+  `fuzz/seeds/regions/`.
+
+### The damage cases and their tests
+
+Each is `Corrupt` with a message naming the rule, tested in
+`src/archive/v6/region/parts_tests.rs`:
+
+| case | spec | test |
+|---|---|---|
+| a part's `entries` differ from its body's | §R3.1 | `entries_that_differ_from_the_body_are_corrupt` |
+| a segment in two parts | §R3.1 | `a_segment_in_two_parts_is_corrupt` |
+| a segment in a part with its bit clear and inline | §R3.1 | `a_segment_in_a_part_and_inline_is_corrupt` |
+| a source with two metadata parts | §R3.1 | `a_source_with_two_metadata_parts_is_corrupt` |
+| a part larger than half a region | §R2.1 | `a_part_larger_than_half_a_region_is_corrupt` |
+| a part that does not match its CRC | §R5 step 4 | `a_part_that_fails_its_crc_is_corrupt` |
+| a `dead_len` other than 0 or `ceil(entries / 8)` | §R3.1 | `a_dead_bitmap_of_another_length_is_corrupt` |
+| an entry of a stream `Streams` does not define | §R3.1 | `an_entry_of_an_undefined_stream_is_corrupt` |
+| a part of a source `Sources` does not hold | not named; see below | `a_part_of_an_unknown_source_is_corrupt` |
+| a body out of order, or with bytes after it | §R3.1, §R9 "its encoding" | `a_part_body_out_of_order_or_with_trailing_bytes_is_corrupt` |
+| a part inside its region's header block | §R2.2 | `a_part_inside_a_header_block_is_corrupt` |
+| two `Parts` sections | as for `Regions` | `a_parts_section_twice_is_corrupt` |
+| a part named only by an earlier `Index` of the log, damaged | §R5 step 4 | `a_damaged_part_of_an_earlier_index_is_corrupt` |
+| a part whose region holds another `seq`, at open | §R3, §R5 step 5 | `a_part_whose_region_holds_another_seq_is_corrupt_at_open` |
+
+A `what` other than 0 and 1 is `UnsupportedFeature`, not `Corrupt`
+(§R3.1, "What does not move"): `an_unknown_what_is_an_unsupported_feature`.
+
+A part whose region now holds another `seq` is gone (§R3). At open it is
+step 5's mismatch: the reader restarts, and two attempts on the same
+vector report `Corrupt`; the test checks one restart, then `Corrupt`, for
+the region freed and for it reused. At refresh it is §R8.3's "the refresh
+opens again": `a_refresh_over_a_part_whose_region_was_freed_opens_again`
+(the writer moved on; the open succeeds) and
+`a_refresh_over_a_part_in_a_freed_region_reports_the_opens_corrupt` (the
+file names a freed region; the open's `Corrupt`), both in
+`src/archive/store/region_tests.rs`.
+
+`a_refresh_reads_only_the_parts_it_has_not_read` counts reads by the
+length of each part's body: a refresh over an `Index` naming the view's
+two parts reads neither, and one over an `Index` naming them and a third
+reads the third once.
+
+`verify` has no part check the open does not make: §R9's list (each
+part's CRC, its encoding, its `entries` against its body, its `dead`
+length, no segment stated twice) is the open's, over the same `Index`es,
+since the open reads every `Index` of the log. `verify_finds_a_damaged_part`
+damages a part after the handle opened and finds it at `Quick` and
+`Full`.
+
+`a_catalog_with_parts_equals_the_one_stated_inline` compares the catalog
+of a file whose `Index` names a metadata part and a `Segments` part with
+that of a file stating the same content inline;
+`dead_bits_and_removed_keys_state_the_changes` does the same after drops,
+a replacement, a new segment and a `PatchMetadata`, before the next
+`Index`, after it (checking its `dead` bits and `removed`) and after a
+region change. Its `Index`es are padded with a skipped section to the
+inline twin's length, so later records lie at the same log addresses.
+
+### Not built
+
+- §R8.3's extension of a view's vector: a part in a region whose `seq`
+  the view's vector does not hold fails to decode, and the refresh opens
+  again, as it did before for any `Index` naming such a region. Correct,
+  at the cost of an open each time the writer opens a cold region for
+  parts; the open takes the parts the view has read from its cache
+  (`a_refresh_over_a_part_in_a_cold_region_opened_after_the_view_opens_again`).
+- The writer's share (above), and the writer's live counting of part
+  regions (§R7.1).
+- The model: `spec/tla/README.md` lists `Index` parts under "What is
+  abstracted away" ("an `Index` carries its catalog whole") and the crash
+  rows about parts as not covered, while step 2 of the plan lists part
+  liveness and "an open never brings back a dropped or replaced entry of
+  a part" for the model. No TLA+ check covers this reader.
+
+### Second round
+
+A review of the first round found that a valid file failed to open, that
+the open a refresh makes read every part again, that `verify` accepted a
+part that is not a `Blobs` record, and that a dead entry of an undefined
+stream was accepted. The five open questions about the spec were
+decided; the sentences are in FORMAT-v6-regions §R2.1, §R3.1 and §R9.
+
+**The parts budget.** §R6.5 writes an `Index` at every clean close and
+§R6.4 step 3 goes on in the same region, so one head log can hold many
+`Index` records naming the same parts. Charging every name its body's
+length made a 4 MiB-region file of 8,392,704 bytes with one 1.9 MiB
+metadata part open with 34 `Index` records and fail with 40 (the
+reviewer's probe). The open now charges, against a budget of its own
+(8 times the file's length plus 1 MiB, the search budget's formula) with
+its own error text:
+
+- each body read, its length, once per open (the cache keeps it);
+- the `Index` the catalog is built from, each part's body length per
+  name, since the merge copies the body (one body named by forty sources
+  is still refused: `a_body_named_many_times_counts_against_the_budget`);
+- each earlier `Index`, which is checked and not merged
+  (`parts::check`): 16 bytes per entry of each `Segments` part it names,
+  and nothing for a metadata part.
+
+The work left per earlier `Index`: the decode of its meta (charged by
+the log's own search budget), and per part named a cache lookup and a
+located read of no bytes; per metadata part, a source lookup; per
+`Segments` part, a walk of its entries with a stream lookup and, for a
+live entry, a lookup inline and an insert into a set of
+`(source_id, stream_id, seq)`, which the 16 bytes an entry bound. The
+`Parts` section's names are in the meta, so a hostile `Index` that names
+a body many times pays 37 bytes of meta per name against at most 16 bytes
+per entry of the body; the budget bounds the total.
+
+`a_head_log_of_many_index_records_naming_one_part_opens` writes 120
+`Index` records after the metadata part in that file, and it opens.
+
+Bound at the journal's 14-day sizing (arithmetic, not measured): about
+30 parts of 1 MiB, so P = 30 MiB of bodies and about 414,000 entries at
+76 bytes (72 for the entry, 4 for its `stream_id`); a file of about
+1,629 regions of 8 MiB, F = 12.7 GiB, and a parts budget of about
+102 GiB. The open spends P on reads and P on the newest merge, and
+6.3 MiB on each earlier `Index` naming every part. The budget admits
+about 16,500 `Index` records in a head log. A head region of 8 MiB holds
+fewer: about 160 when every part has a dead entry (the dead bitmaps alone
+are up to 52 KB an `Index`); with none, the `Regions` section of about
+34 KB bounds it at about 245. With metadata parts only, an earlier
+`Index` costs the parts budget nothing, and the log's search budget is
+the bound.
+
+**The open a refresh makes.** Every region change made the refresh open
+the view again with an empty part cache, about 30 MiB re-read per reader
+per region change at 14 days. The cache now keeps, with each body, its
+`len`, `crc`, `what` and the nonce of the region header it was read
+under; `reopen_region_view` passes the view's cache to the open
+(`log::open_seeded`, `open_capped`'s `seed`). An attempt takes a body only
+while its vector holds the body's region with that `seq` and nonce, and
+the vector is read again after the attempt (§R5 step 6), so the region
+held that use throughout. After the open the cache holds only the bodies
+its log's `Index` records named. A refresh that takes a body from the
+cache first reads the body's region header through `Mapped` (a located
+read of no bytes; `check_headers`). Tests (counting reads by each body's
+length): `the_open_a_refresh_makes_takes_the_parts_the_view_has_read`
+(a region change whose `Index` names the view's two parts: each body
+read 0 more times) and
+`the_open_a_refresh_makes_reads_again_a_part_whose_region_was_reused`
+(the cold region's header written again with its `seq` and a new nonce,
+the same bytes at the same addresses: each body read once).
+`a_refresh_over_a_part_whose_region_was_freed_opens_again` now reads 0
+bytes of the new part: the refresh checks the header of the cached part's
+region first, finds it freed, and opens again.
+
+**`verify` and a part that is not a `Blobs` record.** The open accepts as
+a part any range whose CRC matches, as §R5 step 4 says. `verify` at
+`Depth::Full` now collects the one blob of each `Blobs` record with
+`count` 1 that its walk of the cold regions reaches, and reports a part
+the open read that is not one of them.
+`verify_finds_a_part_that_is_not_a_blobs_record` names a WAL row's
+payload in the head region as a metadata part: it merges at open, `Quick`
+reports nothing, and `Full` reports the part.
+
+**Other fixes.** `parts::check` looks up an entry's stream before its
+`dead` bit (`a_dead_entry_of_an_undefined_stream_is_corrupt`). New tests:
+`the_same_entry_twice_in_one_part_is_corrupt` (bits clear and set),
+`set_identity_un_names_a_metadata_part`,
+`a_refresh_past_its_parts_budget_opens_again_and_reports_it`,
+`a_parts_section_in_a_linear_file_is_refused` (`MustUnderstand(139)`),
+`a_refresh_over_a_part_in_a_cold_region_opened_after_the_view_opens_again`
+and `an_open_reads_a_part_two_index_records_name_once`.
+
+### Third round
+
+A review of the second round found that a part whose dead entry names a
+segment in a freed region made every fresh open `Corrupt`, that the
+parts budget still refused valid files with `Segments` parts at
+thousands of `Index` records in one head log, and that `verify` checked
+one part per address.
+
+**Dead entries are not resolved.** A part is immutable, so after
+ordinary retention (the segment dropped, its `dead` bit set in the next
+`Index`, its region freed, §R7.2) the part still holds the old
+`(seq, offset)`. The decode resolved every entry's data and caller-index
+`ref` through the header vector, before the `dead` bits were looked at,
+so a fresh open, `verify` and a writer open failed; a handle with the
+part cached kept working. §R5 step 5 covers "every `(seq, offset)` the
+resulting catalog names", and a dead entry is not in it. A body is now
+decoded with its `ref`s as stored (`parts::Loaded`, `parts::Entry`):
+`seq` and file offset. `parts::check` resolves the `ref`s of each entry
+live in the `Index` being read, and `parts::merge` resolves them again
+as it inserts; a mismatch is step 5's (open: restart, then `Corrupt` on
+an equal vector; refresh: open again). The order check, the check of an
+entry stated twice in one body and the stream lookup still apply to dead
+entries. The cache keeps the unresolved body, so a body taken from it
+and one read again give the same result under a later `Index` and a
+later vector. Tests (`region/parts_tests.rs` unless named):
+
+- `a_dead_entry_naming_a_freed_region_is_not_resolved`: segments 1 and 2
+  in head region A, a region change, segment 3, all three moved to a
+  part, 1 and 2 dropped, an `Index` with their `dead` bits, a region
+  change, A freed; and the same with A's position reused by a later
+  region change. A fresh open, `open_bytes`, and `verify` at `Quick`
+  and `Full` all see segment 3 alone, with no problem.
+- `a_dead_entry_whose_caller_index_names_a_freed_region_is_not_resolved`:
+  the same where the dead entry's data lies in a region in use and its
+  caller-index `ref` alone names A.
+- `a_live_entry_naming_a_freed_region_is_corrupt_after_one_restart`: the
+  converse, with one restart counted.
+- `a_refresh_over_dead_entries_naming_a_freed_region_succeeds`
+  (`store/region_tests.rs`): a view opened before the part was written,
+  and one opened with the part read, each refreshed after A is freed.
+- The fuzz seed `parts-dead-freed` in `fuzz/seeds/regions/`.
+
+Resolving dead entries too (the mutation) turns the first, second and
+fourth red, and the compact seed test (`a_compact_region_image_reads_as_the_file`).
+
+An entry can be live in an earlier `Index` of the base's log and dead in
+a later one. Each `Index` is checked with the entries live in it, so an
+earlier `Index` naming a live entry in a freed region still fails the
+open, as an earlier `Index` naming such a region inline already did: the
+decode of every `Index` in the log resolves its inline `ref`s. Main's
+writer keeps every region an `Index` in the base head region's log names
+inline: `index_seqs` in `writer/regions.rs` decodes each of them, and the
+writer open frees only regions neither the catalog nor those `Index`
+records name. The writer frees regions nowhere else outside held
+positions. §R6.4 states this hold for a writer open; §R7.1 and §R7.2,
+the general rules for freeing, state it only for parts.
+
+**Equal `Index` records are checked once.** The open's walk of the
+earlier `Index` records (`region_log`) and the refresh's step 2 skip an
+`Index` whose `index::parts_check_key` equals one already checked in
+that open or refresh. In this round the key was the `Sources`,
+`Streams`, `Segments` and `Parts` sections with their codes and
+lengths, on the claim that open and close cycles that change no segment
+write those sections byte-equal. That claim is wrong: `Streams` holds
+each stream's live-row summary, `rows_from`, `wal_floor` and `carry`,
+and `Sources` holds metadata, the heartbeat and `complete`, so one
+appended row or one patched key gives a new key. The fourth round below
+builds the key from what `parts::check` reads. The meta is still
+decoded, so its inline `ref`s are still resolved, under the log's
+search budget.
+
+`a_head_log_of_thousands_of_index_records_naming_a_large_segments_part_opens`:
+8 MiB regions, one commit of 12,000 one-byte segments, all moved to a
+part, 4,461 `Index` records in one head log (written by the test
+writer's `write_indexes`, which splits the catalog once and writes what
+`write_index` writes; the test compares two of each): opens, with
+12,000 segments, through `log::open` and `open_bytes`. Without the skip
+it fails with the parts budget's error. `an_earlier_index_with_the_same_parts_and_other_segments_is_checked`:
+an earlier `Index` with the same `Parts` section as the one before it
+and an inline `Segments` section that states a segment the part states
+live is `Corrupt`; a key without the `Segments` section turns it red.
+`a_refresh_over_equal_index_records_checks_their_parts_once`
+(`store/region_tests.rs`): a refresh over 1,000 equal `Index` records
+naming a part of 12,000 entries does not open again; without the
+refresh's skip it does. `a_body_named_many_times_counts_against_the_budget`
+still passes. `a_head_log_of_many_index_records_naming_one_part_opens`
+now writes a `PatchMetadata` of another key before each of its 120
+`Index` records: with equal records skipped, it no longer turned red
+when an earlier `Index` is merged rather than checked, and now does
+again.
+
+The limit that remains (arithmetic, not measured): each distinct earlier
+`Index` costs 16 bytes per `Segments` entry it names. With 12,000
+entries (P about 828 KB of bodies, read once and merged once) in a file
+of two 8 MiB regions (F about 16.8 MB, a budget of 8F + 1 MiB, about
+135 MB), about 700 distinct earlier `Index` records fit. With the
+fourth round's key, a record is distinct when its source ids, stream
+ids, inline segment keys or `Parts` entries differ from every record
+checked before it (since the fifth round, the keys a metadata part's
+entry lists as `removed` are not compared): a head log in which about
+700 cycles each change the segment set (a segment sealed or dropped) or
+the parts the check reads is refused, and one in which cycles only
+append rows, patch metadata or remove keys of a metadata part is not. The error now says that the parts cost
+more than the budget to read, check and merge; it no longer says the
+`Parts` sections name more bytes than the file holds, which is false
+when the cost is repeated checks.
+
+**`verify` checks every distinct part `ref`.** `PartCache` is keyed by
+address, so two `Parts` entries at one address with another length or
+CRC gave `verify` one check. The cache now records each `ref` `load` is
+asked for since the open's seed (`PartCache::refs`), and `verify` at
+`Depth::Full` checks each. `verify_checks_each_part_named_at_one_address`
+names one 113-byte body as a metadata part and its first 73 bytes, which
+decode as a `Segments` body of one dead entry, as a `Segments` part; the
+first is a `Blobs` record's one blob and the second is not, and
+`verify` reports one problem; with the old `refs` it reports none.
+
+**Tests for two rules without one.**
+`load_charges_each_body_it_reads_before_reading_it` (a body read is
+charged its length before the read; a cached body nothing; a refused
+charge stops with the cache empty) is red when `load` does not charge.
+`verify_finds_a_part_that_shares_its_blobs_record` (a part that is one
+of two blobs of a `Blobs` record in a cold region opens, `Quick` reports
+nothing and `Full` one problem) is red when `verify` takes every blob
+of a record as a part's.
+
+### Fourth round
+
+A review of the third round found the skip's key too wide. Its probe:
+8 MiB regions, one `Segments` part of 12,000 entries, and cycles that
+each append one WAL row and write an `Index` were refused with the
+parts budget's error at 700 cycles; cycles that each patch one metadata
+key, the same at 1,000.
+
+**The key holds what the check reads.** `parts::resolve` loads each
+part named by its `ref` and `what`, charges by the body's length or its
+entry count, and `parts::check` reads, of the decoded `IndexMeta`:
+
+- each part's `source_id`, looked up among the catalog's sources;
+- each entry's `(source_id, stream_id)`, looked up among the source's
+  streams;
+- each live entry's `(source_id, stream_id, seq)`, looked up among the
+  stream's inline segments;
+- each part's `edits`: `entries` against the body's count, and the
+  `dead` bits; and its body `ref` (address, length, CRC) and `what`,
+  through `load` and the cache.
+
+`index::parts_check_key` now takes the decoded `IndexMeta` and writes,
+each list prefixed by its `u32` count: the source ids; the
+`(source_id, stream_id)` pairs; the inline `(source_id, stream_id,
+seq)` keys; and the `Parts` section as `parts::encode_section` writes
+it with log addresses (`what`, `source_id`, the body's address, length
+and CRC, the `removed` keys or `entries` and the `dead` bitmap). The
+`removed` keys were a mistake: no check reads them, and each removal
+gave a new key (corrected in the fifth round, below). Every field has a
+fixed width or a length prefix, so two states never encode alike. The inline `ref`s are not in it: the decode of every `Index`
+resolves them. Each item of the key is no longer than the meta bytes it
+comes from (a source is at least 28 bytes of meta, a stream 12, an
+inline segment more than 16, a part's `ref` 24 against 16 in the key),
+and the counts are covered by the `Archive` section, so a key is no
+larger than its meta and building it is linear in the meta; the set of
+keys is no larger than the metas of the log. The open (`region_log` in
+`log.rs`) and the refresh (step 2 in `store/mod.rs`) both use it.
+
+Tests (`region/parts_tests.rs` unless named), each red at the third
+round's key:
+
+- `a_head_log_of_index_records_each_after_an_appended_row_opens`: the
+  12,000-entry part and 1,000 cycles, each a WAL row appended and the row
+  before it retired (so 1,000 records fit one 8 MiB head log), then an
+  `Index`; opens by `log::open` and `open_bytes` with every segment.
+- `a_head_log_of_index_records_each_after_a_metadata_patch_opens`: the
+  same with each cycle patching one metadata key.
+- `a_refresh_over_index_records_each_after_an_appended_row_succeeds` and
+  `a_refresh_over_index_records_each_after_a_metadata_patch_succeeds`
+  (`store/region_tests.rs`): a view opened with the part read, the same
+  1,000 cycles, then a refresh that succeeds.
+
+At the third round's key the four fail with the parts budget's error.
+Tests of each part of the key, each an earlier `Index` that differs from
+a valid one before it in one respect, `Corrupt`, and red when that part
+of the key is dropped (its count with it):
+
+- `an_earlier_index_differing_only_in_a_parts_entry_count_is_checked`:
+  the `Parts` entry states 6 entries over a body of 5 (`Parts`).
+- `an_earlier_index_differing_only_by_a_missing_stream_is_checked`:
+  `Streams` lacks stream 2, which the part holds entries of (the stream
+  pairs).
+- `an_earlier_index_differing_only_by_a_missing_source_is_checked`:
+  `Sources` lacks source 2, which has a metadata part and no stream
+  (the source ids).
+- `an_earlier_index_with_the_same_parts_and_other_segments_is_checked`,
+  from the third round (the inline segment keys).
+
+`a_body_named_many_times_counts_against_the_budget` still passes.
+
+**The budget in the spec.** §R3.1 "Reading" now says that a reader may
+refuse, as `Corrupt`, a file whose parts cost more to read, check and
+merge than a limit it sets from the file's length, and gives this
+reader's: eight times the file's length plus 1 MiB.
+
+**Not built.** As in the earlier rounds: the writer's share of parts.
+
+### Fifth round
+
+A review of the fourth round found one field in the key that no check
+reads: the `removed` keys of a metadata part's edits. Only `parts::merge`
+reads them. Its probe: 8 MiB regions, a `Segments` part of 12,000
+entries, a metadata part of 1,000 keys, and 1,000 cycles in one head log,
+each removing one key and writing an `Index`, was refused with the parts
+budget's error.
+
+**The key.** `index::parts_check_key` no longer copies the `Parts`
+section through `parts::encode_section`; it writes each entry's `what`,
+`source_id`, the body's log address, length and CRC and, for a
+`Segments` part, `entries` and the `dead` bitmap. A part's `what` says
+which fields follow its `ref`, so the key still decodes to one state.
+What reads each field:
+
+- the source ids: `parts::check`'s lookup of each part's source
+  (`catalog.sources.get(&p.source_id)`);
+- the `(source_id, stream_id)` pairs: `check`'s lookup of each entry's
+  stream (`source.streams.get(&stream_id)`);
+- the inline `(source_id, stream_id, seq)` keys: `check`'s rule that a
+  segment is stated once (`st.segments.contains_key(&seq)`);
+- `what`: `check`'s match of the edits against the body's kind, and
+  `PartCache::get` and `Loaded::decode` in `load`;
+- `source_id`: `check`'s source lookup;
+- the body's address, length and CRC: `load`'s read
+  (`read_vec_at(p.body.offset, p.body.len)`), its CRC check and
+  `PartCache::get`; the length is also what `Use::cost` charges a merge;
+- `entries`: `check`'s comparison with the body's count;
+- the `dead` bitmap: `check`'s `p.dead(i)`.
+
+Tests (`region/parts_tests.rs` unless named):
+
+- `a_head_log_of_index_records_each_after_a_metadata_part_key_removal_opens`
+  and `a_refresh_over_index_records_each_after_a_metadata_part_key_removal_succeeds`
+  (`store/region_tests.rs`): the reviewer's probe by open and by
+  refresh; both fail with the parts budget's error at the fourth round's
+  key. The open also checks that the merge removed every key.
+- `refreshes_over_cycles` now asserts that the refresh read no `Index`
+  of the meta's length again, as
+  `a_refresh_over_equal_index_records_checks_their_parts_once` does: past
+  the budget a refresh opens the view again, and that open succeeds, so
+  the cycle tests passed without the refresh's skip. With the skip
+  removed from the refresh only, the three refresh cycle tests are red.
+- `a_refresh_checks_each_index_it_finds_after_a_valid_one`
+  (`store/region_tests.rs`): a refresh finds a valid `Index` and then one
+  whose `Segments` part states 6 entries over a body of 1, and is
+  `Corrupt`; red when the refresh skips every `Index` after the first.
+- One test for each id, address and bitmap field of the key, and for a
+  `Segments` part's `entries`, each an earlier `Index` that differs from
+  the one checked before it only in that field, `Corrupt`, and red with
+  that field alone dropped from the key:
+  `an_earlier_index_differing_only_in_a_source_id_is_checked` (the
+  source ids), `…_in_a_stream_source_id_…` and `…_in_a_stream_id_…`
+  (the two ids of a `(source_id, stream_id)` pair),
+  `…_in_an_inline_segment_source_id_…`,
+  `…_in_an_inline_segment_stream_id_…` and
+  `…_in_an_inline_segment_seq_…` (the three of an inline key),
+  `…_in_a_part_source_id_…`, `…_in_a_part_crc_…`,
+  `…_in_a_part_address_…`, `…_in_a_part_length_…`,
+  `…_in_a_parts_entry_count_…` (6 entries stated over a body of 5) and
+  `…_in_the_dead_bits_…` (the bitmap's bytes, at the same length). Each
+  keeps the five counts below: the entry-count test changes a part's
+  `entries`, which is not one of them, and its part's bitmap is empty
+  at both values. So each is red with only its field dropped; without
+  `entries`, `a_refresh_checks_each_index_it_finds_after_a_valid_one` is
+  red too. These tests name one part each, so a key that kept only the
+  first part of the list passed them all:
+  `…_in_its_second_parts_crc_…` names two parts, the second's CRC
+  changed, and is red when the key walks only the first part (its count
+  kept). A part's `what`, and each of the five counts (sources,
+  streams, inline segments, parts, and a `dead` bitmap's length)
+  dropped alone, turn no test red. Without the count of parts the key
+  is still unambiguous: the parts are its last list, and each entry's
+  length follows from its own bytes (a `what`, a source id and a ref of
+  fixed width, then, for a `Segments` part, `entries` and the bitmap
+  after its length). Without a `what` or one of the other four counts
+  the key is ambiguous only between two `Index` records whose other
+  fields line up byte for byte, one with a field the other lacks, and
+  no test builds such a pair.
+
+**The budget in the spec.** §R3.1's sentence on this reader's budget
+read as if a merged `Index` also paid 16 bytes per entry; it now says
+the budget charges each body read its length, each part merged its
+body's length, and, for an `Index` whose parts are checked without
+merging, 16 bytes per `Segments` entry.
+
+**Not built.** As in the earlier rounds: the writer's share of parts.
+
+## 2026-12-29: an `Index` in the base's log keeps the regions it names
+
+**The contradiction.** An open decodes every `Index` in the base head
+region's log and resolves every reference in each, with their parts
+(FORMAT-v6-regions §R5 step 4, which now says so); a freed region that
+an earlier `Index` there names makes the open `Corrupt`. The spec
+disagreed with itself about keeping such regions. §R6.4 (what a writer
+open frees) kept a region "named by an `Index` in the base's log (a part
+it names, or any reference it holds)". §R7.1 said so only for parts, and
+its live-byte count drops an item when an operation removes it. §R7.2
+let a region be freed once its live count was 0 and its other conditions
+held, none of which covered a region an earlier `Index` still
+references. §R7.4 step 6 said "a victim that held no part reaches 0 at
+once", and it was then freed. §R5 step 5 said "a log read to its end
+names no item in a freed region", which holds only if such regions are
+kept. Cleaning makes the case common: the base's opening `Index` names
+every item live at the last region change, and a victim is never the
+base, so its items were written before that `Index` unless it is a cold
+region written to since (the open cold region stays open across region
+changes). (Cleaning's step 1 `Index` also names a head
+victim's items, but step 1 writes one only when no `Index` after the
+victim is durable, and the base's opening `Index` is.)
+
+The writer of step 4 already followed §R6.4: `index_seqs` in
+`src/archive/v6/writer/regions.rs` collects the regions every `Index`
+in the base's log names (inline references and `LiveRecords`; that
+writer writes no parts and refuses a file that has them), and a writer
+open frees none of them. There is no cleaner yet.
+
+**The decision (owner, 2026-12-29).** Tighten the spec: the writer
+keeps every region that an `Index` in the base head region's log names,
+for inline references as well as parts. The reader is not loosened.
+§R7.2 now states it once as a condition for freeing, *the `Index`
+hold*, and §R5 steps 4 and 5, §R6.3, §R6.4, §R7.1, §R7.4, §R9, §R10 and
+§R12 refer to it. §R7.1 keeps the live-byte count apart from it: a
+region can hold no live byte and still be kept. A dead entry of a part
+is not a reference the `Index` holds, so §R3.1's sentence that a dead
+entry's region may be freed stands.
+
+Two consequences changed other text. §R10's shipping floor: the record
+that frees a region is now the latest of those that apply: the commit
+that removed its last live item; the opening `Index` of the region
+change that ended the hold; and, for a head region, the opening `Index`
+of the next head region. With the old floor, an uploader could delete a
+region's objects while the newest shipped head's `Index` still named
+it, and a restore from that point is `Corrupt`. The old floor also left
+out a head region that was left: a commit that retires the head's last
+live row ships, the writer changes to the next head, whose `Index` is
+durable on the host but not shipped, the left head's objects are
+deleted, and a host lost then leaves the bucket with no newest head. A
+head whose commits were all `Beat` or `PatchMetadata` never held a live
+item, so only the next head's `Index` frees it. A writer open with an
+uploader also waits, for a region whose hold its own region change
+ended, until that change's opening `Index` has shipped. §R5 step 5: a `MoveBlobs` in the base's
+log can name a cold region that a later operation in the same log
+emptied, which no `Index` names and §R7.2 frees, so step 5 now says the
+claim for the catalog and for each `Index`, and that an open does not
+resolve a `MoveBlobs`'s `to` when it applies it. A `MoveBlobs` is not
+added to the hold: that is a wider rule than the decision.
+
+**Not taken: loosen the reader.** A reader could resolve only the
+references of the catalog it ends with, and skip or tolerate a freed
+region named only by an earlier `Index`. That keeps the old §R7.4 (a
+victim without parts freed at once) but gives up §R5 step 4's check of
+every `Index` in the log, which is how an open finds a damaged earlier
+`Index` or part, and it changes the readers that main already has.
+
+**The cost.** A region that such an `Index` names is freed only after
+a region change whose new `Index` no longer names it. Most cleaning
+victims are such regions, so they stay allocated, in use, until then;
+so do regions that retention empties. The figures for this design (the
+1.18 times live bytes at 8 MiB and F = 1.2, the burst sizes behind §R5
+step 6's restart limit of eight) come from `regionmodel.rs`, which
+frees a region as soon as nothing in it is live. Under the hold, frees
+collect and come together after a region change, so allocated bytes
+and bursts can be larger. That is not measured.
+
+**Open.** None of these is settled here.
+
+- *Cleaning's loop.* §R7.4 cleans victims "until the target holds", and
+  counts bytes in use as each region in use from its start to the end
+  of what is written. A victim waiting for the hold is still in use, so
+  cleaning it does not lower bytes in use, and a pass can go on to clean
+  every qualifying region. Regions that retention emptied and the hold
+  keeps raise bytes in use the same way. Step 6 says a victim that held
+  parts counts "at its parts' bytes"; how a waiting victim without parts
+  counts is not decided. §R7.5's bound now carries the waiting regions
+  as a term of its own, not bounded.
+- *A victim the hold may never release.* Cleaning does not restate a
+  stream's `rows_from` record (its newest `ResetStream`) or its `carry`
+  record when that record holds no live row, and an `Index` names both
+  (`catalog_seqs` in `src/archive/v6/writer/regions.rs`, and
+  `space::all_pins` in `src/archive/v6/space.rs`). A victim that
+  holds one is named by every later `Index` while the stream keeps it,
+  so no region change ends the hold; §R7.1 also lists both records as
+  live. §R7.4 step 6 now says so and does not say what frees it.
+- *A full volume.* A writer whose head is full, with no free region and
+  growth failing, cannot start the region change that would end the
+  hold, so the regions only the hold keeps are not freed (§R7.6, "A
+  writer stuck by the `Index` hold"). Recovery is free space outside
+  the file. A cleaning that needs a new cold region allocates before
+  anything it cleans is freed.
+- *Restart bursts and the size figures,* above: not measured under the
+  hold.
