@@ -2194,6 +2194,11 @@ rows, for which plan step 5's replay stays the test.
 
 ## The design, in one page
 
+(Since 2026-12-29 a region that an `Index` in the base's log names is
+not freed at once, even with nothing live: see "2026-12-29: an `Index`
+in the base's log keeps the regions it names" below. The text here is
+as it was.)
+
 The format text is [FORMAT-v6-regions.md](../FORMAT-v6-regions.md), a
 draft of the sections of FORMAT-v6 that change. In short:
 
@@ -2320,6 +2325,11 @@ answers it by running the same crash replay and gates on the region
 layout before 0.9.0.
 
 ## Cleaning
+
+(Since 2026-12-29 a region that an `Index` in the base's log names is
+not freed at once, even with nothing live: see "2026-12-29: an `Index`
+in the base's log keeps the regions it names" below. The text here is
+as it was.)
 
 The rule is the gate's, at F = 1.2 (draft §R7.4, choice 3):
 
@@ -4018,35 +4028,51 @@ merging, 16 bytes per `Segments` entry.
 
 **The contradiction.** An open decodes every `Index` in the base head
 region's log and resolves every reference in each, with their parts
-(§R5 step 4); a freed region that an earlier `Index` there names makes
-the open `Corrupt`. The spec disagreed with itself about keeping such
-regions. §R6.4 (what a writer open frees) kept a region "named by an
-`Index` in the base's log (a part it names, or any reference it
-holds)". §R7.1 said so only for parts, and its live-byte count drops an
-item when an operation removes it. §R7.2 let a region be freed once its
-live count was 0 and its other conditions held, none of which covered a
-region an earlier `Index` still references. §R7.4 step 6 said "a victim
-that held no part reaches 0 at once", and it was then freed. §R5 step 5
-said "a log read to its end names no item in a freed region", which
-holds only if such regions are kept. A cleaning makes the case common:
-step 1 writes an `Index` naming a head victim's items before it moves
-them, and the base's opening `Index` names every item live at the last
-region change.
+(FORMAT-v6-regions §R5 step 4, which now says so); a freed region that
+an earlier `Index` there names makes the open `Corrupt`. The spec
+disagreed with itself about keeping such regions. §R6.4 (what a writer
+open frees) kept a region "named by an `Index` in the base's log (a part
+it names, or any reference it holds)". §R7.1 said so only for parts, and
+its live-byte count drops an item when an operation removes it. §R7.2
+let a region be freed once its live count was 0 and its other conditions
+held, none of which covered a region an earlier `Index` still
+references. §R7.4 step 6 said "a victim that held no part reaches 0 at
+once", and it was then freed. §R5 step 5 said "a log read to its end
+names no item in a freed region", which holds only if such regions are
+kept. Cleaning makes the case common: the base's opening `Index` names
+every item live at the last region change, and a victim is never the
+base, so its items were written before that `Index` unless it is a cold
+region opened since. (Cleaning's step 1 `Index` also names a head
+victim's items, but step 1 writes one only when no `Index` after the
+victim is durable, and the base's opening `Index` is.)
 
 The writer of step 4 already followed §R6.4: `index_seqs` in
 `src/archive/v6/writer/regions.rs` collects the regions every `Index`
-in the base's log names (inline references; that writer writes no
-parts), and a writer open frees none of them. There is no cleaner yet.
+in the base's log names (inline references and `LiveRecords`; that
+writer writes no parts and refuses a file that has them), and a writer
+open frees none of them. There is no cleaner yet.
 
-**The decision (owner, 2026-12-30).** Tighten the spec: the writer
+**The decision (owner, 2026-12-29).** Tighten the spec: the writer
 keeps every region that an `Index` in the base head region's log names,
 for inline references as well as parts. The reader is not loosened.
 §R7.2 now states it once as a condition for freeing, *the `Index`
-hold*, and §R5 step 5, §R6.4, §R7.1 and §R7.4 refer to it. §R7.1 keeps
-the live-byte count apart from it: a region can hold no live byte and
-still be kept. A dead entry of a part is not a reference the `Index`
-holds, so §R3.1's sentence that a dead entry's region may be freed
-stands.
+hold*, and §R5 steps 4 and 5, §R6.3, §R6.4, §R7.1, §R7.4, §R9, §R10 and
+§R12 refer to it. §R7.1 keeps the live-byte count apart from it: a
+region can hold no live byte and still be kept. A dead entry of a part
+is not a reference the `Index` holds, so §R3.1's sentence that a dead
+entry's region may be freed stands.
+
+Two consequences changed other text. §R10's shipping floor: the record
+that frees a region is now the later of the commit that removed its last
+live item and the opening `Index` of the region change that ended the
+hold; with the old floor, an uploader could delete a region's objects
+while the newest shipped head's `Index` still named it, and a restore
+from that point is `Corrupt`. §R5 step 5: a `MoveBlobs` in the base's
+log can name a cold region that a later operation in the same log
+emptied, which no `Index` names and §R7.2 frees, so step 5 now says the
+claim for the catalog and for each `Index`, and that an open does not
+resolve a `MoveBlobs`'s `to` when it applies it. A `MoveBlobs` is not
+added to the hold: that is a wider rule than the decision.
 
 **Not taken: loosen the reader.** A reader could resolve only the
 references of the catalog it ends with, and skip or tolerate a freed
@@ -4056,18 +4082,38 @@ every `Index` in the log, which is how an open finds a damaged earlier
 `Index` or part, and it changes the readers that main already has.
 
 **The cost.** A region that such an `Index` names is freed only after
-the next region change, whose new `Index` no longer names it. Most
-cleaning victims are such regions, so they stay allocated, in use, until
-then; so do regions that retention empties.
+a region change whose new `Index` no longer names it. Most cleaning
+victims are such regions, so they stay allocated, in use, until then;
+so do regions that retention empties. The figures for this design (the
+1.18 times live bytes at 8 MiB and F = 1.2, the burst sizes behind §R5
+step 6's restart limit of eight) come from `regionmodel.rs`, which
+frees a region as soon as nothing in it is live. Under the hold, frees
+collect and come together after a region change, so allocated bytes
+and bursts can be larger. That is not measured.
 
-**Open.** §R7.4's loop cleans victims "until the target holds", and a
-waiting victim "counts as in use, at its parts' bytes". If a waiting
-victim counts whole, as §R7.4's definition of bytes in use says, a pass
-does not lower bytes in use by cleaning and can go on to clean every
-qualifying region; if it counts at its parts' bytes, as step 6 says,
-bytes in use undercount what is allocated until the change. §R7.5's
-bound now carries the waiting regions as a term of their own, not
-bounded. On a full volume, a cleaning that needs a new cold region
-allocates before anything it cleans is freed, and the region change that
-would end the hold needs a free position or growth itself (§R7.6). These
-are not settled here.
+**Open.** None of these is settled here.
+
+- *Cleaning's loop.* §R7.4 cleans victims "until the target holds", and
+  counts bytes in use as each region in use from its start to the end
+  of what is written. A victim waiting for the hold is still in use, so
+  cleaning it does not lower bytes in use, and a pass can go on to clean
+  every qualifying region. Regions that retention emptied and the hold
+  keeps raise bytes in use the same way. Step 6 says a victim that held
+  parts counts "at its parts' bytes"; how a waiting victim without parts
+  counts is not decided. §R7.5's bound now carries the waiting regions
+  as a term of its own, not bounded.
+- *A victim the hold may never release.* Cleaning does not restate a
+  stream's `rows_from` record (its newest `ResetStream`) or its `carry`
+  record when that record holds no live row, and an `Index` names both
+  (`catalog_seqs` and `space::all_pins` in the writer). A victim that
+  holds one is named by every later `Index` while the stream keeps it,
+  so no region change ends the hold; §R7.1 also lists both records as
+  live. §R7.4 step 6 now says so and does not say what frees it.
+- *A full volume.* A writer whose head is full, with no free region and
+  growth failing, cannot start the region change that would end the
+  hold, so the regions only the hold keeps are not freed (§R7.6, "A
+  writer stuck by the `Index` hold"). Recovery is free space outside
+  the file. A cleaning that needs a new cold region allocates before
+  anything it cleans is freed.
+- *Restart bursts and the size figures,* above: not measured under the
+  hold.
