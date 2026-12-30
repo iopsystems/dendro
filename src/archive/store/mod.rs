@@ -498,7 +498,7 @@ thread_local! {
 
 /// Take the count of [`not_behind`]'s `Evicted` on this thread since the
 /// last call.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(any(test, feature = "test-support"), feature = "write"))]
 pub(crate) fn take_not_behind_fired() -> u64 {
     NOT_BEHIND_FIRED.with(|n| n.replace(0))
 }
