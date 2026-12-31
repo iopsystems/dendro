@@ -4943,8 +4943,17 @@ reproduced, and that the `Leave` arm of a region change had no test.
   leaves a region after a failed sync with bytes unsynced in it, so a
   later sync there does not cover a dropped page. The `prev` of a change
   in progress is that header's, the same kind of value. `high_seq` and
-  `head_seq` are maxima over headers that read: one that is not durable
-  makes them higher than needed, never lower.
+  `head_seq` are maxima over the headers the open reads: one of those
+  that is not durable makes them higher than needed, never lower.
+  (Corrected in place: this said "over headers that read", as if every
+  header that could read were counted. The open reads only positions
+  the file holds whole (§R5 step 2). A header at a growth position whose
+  block landed while the extension to the whole region was lost is not
+  read, and its `seq` could be issued again; a later growth into that
+  position whose own header was lost showed the old header again, and
+  two positions held one `seq`. A writer open now zeroes such a header
+  block and syncs before it issues any `seq`, §R6.4's "A position held
+  in part"; sim `one_seq_in_use_at_two_positions`.)
 - *The `Leave` arm.* Sim `the_leave_arm_after_a_failed_sync_in_the_retry`
   reaches it in a file with 12 or more regions in use, with no test hook
   owing the change: a call of a change fails before the new header, then
