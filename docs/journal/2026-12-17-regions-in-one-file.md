@@ -4641,11 +4641,11 @@ and reverted; none is a `Mutation` variant):
   `free_after_full_sync` checks them too. Test: sim
   `a_deferred_free_skips_a_position_freed_and_reused_since`, red with
   the check replaced by `true` (the panic "an index names only items of
-  regions in use", in the writer's own close). The review's random fault test
-  is kept as `random_faults_and_ends_with_parts`, ignored by default:
-  each seed runs some seconds in a debug build, and the review saw it
-  fail 4 of 399 seeds before the fix, so a few seeds would not show the
-  defect. It was not run with the fix reverted in this round.
+  regions in use", in the writer's own close). The review's random fault
+  test was kept as `random_faults_and_ends_with_parts`, ignored by
+  default. It was not run with the fix reverted in this round; the
+  fourth round found that it does not detect the defect, and removed it
+  (below).
 - *`verify` reported a torn part for good.* New parts go to the open cold
   region, which often holds parts an `Index` names already, and a power
   loss before their sync can tear one. `cold()` in
@@ -4770,3 +4770,121 @@ measured again.
 
 **Left as it is.** `plan` encodes the whole `Index` once per part it
 takes (2,002 encodings for 2,000 small maps); a later task.
+
+### Fourth round: the third review's findings
+
+A review of the third round's code found one blocking defect,
+reproduced twice, and six smaller findings. Each mutation below was made
+by hand and reverted; none is a `Mutation` variant.
+
+- *`verify` at `Depth::Full` reported an undamaged file as `Corrupt`*
+  after one power loss, or one failed sync, at a writer open: "the
+  Regions section gives cold region seq 3 the end 0, outside the
+  region". An `Index` attempt opened a cold region and synced its header
+  and parts, then failed or lost power before its own sync. The next
+  writer open put that region in use from the header vector; no `Index`
+  had listed it, so the writer had no `end` for it, and
+  `regions_section` wrote 0 in the `Index` of the open's region change.
+  When the tombstone that frees the region did not last, or that
+  `Index`'s sync failed, that `Index` was the newest and `verify`
+  reported it. The writer open now reads, for each region in use that
+  is neither the base nor a change in progress and has no `end` from a
+  header's `prev_end` or the newest `Index`'s `Regions` section, where
+  the records that check in it end (`records_end`), as `verify` walks a
+  cold region: `Blobs` records numbered 0 whose blobs match their CRCs.
+  A region that holds none ends at its header block, which §R3 now
+  says. Tests: sim
+  `a_power_loss_during_the_open_that_frees_an_unlisted_cold_region` (the
+  power fails before each sync of the open in turn, keeping nothing, all
+  or a random part of what was not synced, and `verify` runs before any
+  later open) and
+  `failed_syncs_at_the_open_that_frees_an_unlisted_cold_region` (one or
+  two syncs of the open fail; `verify` after the open, a commit and the
+  close). Both red with the read removed and the assertion below off.
+  - *The class.* `regions_section` takes each `end` from `ends`, and
+    gives the head region 0. The ways a region in use but the head could
+    have no entry: a cold region gets one when its header is synced
+    (`open_cold`), and `write_parts` only moves it or puts it back; a
+    left head region gets its successor's `prev_end` when the change is
+    made (`change_at`, which takes it back with the change); at a writer
+    open, entries come from every header's `prev_end` and the newest
+    `Index`'s section. What was left is a region in use at the open that
+    the newest `Index` does not list and no header names as `prev`: a
+    cold region opened after that `Index` (the defect above), and a left
+    head region freed before that `Index` whose tombstone did not last
+    while its successor's did (a tombstone write that failed, as
+    `free_positions` takes the region out of `in_use` either way). Both
+    now get the end of their records. No test reaches the second; for a
+    head region, the end of the records that check can lie past the
+    `prev_end` its lost successor gave, when records after the last
+    synced one landed (see Open questions). `regions_section` now has a
+    debug assertion that every region in use but the head has an `end`;
+    `cargo test --all-features` passed with it (1053 tests).
+- *§R9 said of an unlisted cold region that nothing refers to it.*
+  §R7.4 step 3 commits a `MoveBlobs` that can name a blob in a cold
+  region opened after the newest `Index`. §R9 now says such an end is not
+  a problem by itself, and that a blob there that a later commit names
+  is checked as every blob a read can return is; the comment on
+  `ColdEnd::Unlisted` says the same. These are the two spec changes of
+  this round, with §R3's clause above.
+- *`prev_abandoned` 0 after a failed sync made the writer leave.* In
+  `region_change`, the arm with no change owed called `fresh_prev(false)`
+  although `prepare_parts` can return success after a failed full sync
+  that set a change owed with `abandoned`. The arm now takes the flag
+  from the change owed. The arm of a change owed without `abandoned`
+  read its flag before `prepare_parts`, and `leave_after_failure` did
+  not change a change already owed: it now sets `abandoned` on such a
+  change, and counts it as a region left after a failure, and the arm
+  reads the flag after `prepare_parts`. Test: sim
+  `prev_abandoned_after_a_failed_full_sync_in_a_change`, red with the
+  first arm's flag `false`. No test reaches the second arm's case: a
+  try that failed a part write and then a sync of the retry stopped the
+  writer at the cap before a change completed.
+- *`random_faults_and_ends_with_parts` did not detect its defect.* The
+  review saw 400 seeds pass with both `seq` checks of the deferred frees
+  removed, and the test ran no `verify` between an end and the next
+  writer open and cut no power inside an open, so it missed the defect
+  above too. It was rewritten with both (and cold caps of 3 KiB, 8 KiB,
+  40 KiB or none), and passed seeds 1..=12 at this round's code. With
+  the `seq` checks of `free_held` and `free_after_full_sync` both
+  replaced by `true`, it ran about ten minutes (some 60 seeds from 1, in
+  a debug build) without a failing seed before the run was stopped. A
+  test that does not fail without the check it is kept for is removed:
+  `a_deferred_free_skips_a_position_freed_and_reused_since` is the test
+  of that check.
+- *An end outside a cold region.* No test noticed when `verify`'s report
+  was removed. `a_cold_regions_end_outside_it_is_reported` writes an
+  `Index` that gives a cold region the end 0 (a test hook,
+  `set_region_end_for_test`), and is red without the report.
+- *Words.* The third round's entry said the panic came from a reader's
+  open; the backtrace shows the writer's own close. A comment in
+  `parts_are_durable_before_the_index_that_names_them` said `verify`
+  reports a torn part in a cold region no `Index` lists until a writer
+  open; it does not, and the test now runs `verify` there.
+  `with_an_unkept_cold_region` lost a doc comment that described another
+  setup. The doc of `ends` says it holds cold regions' ends too. The
+  CHANGELOG said a part about half dead is written again; the writer
+  names it no more and its live entries go back inline, into a new part
+  only if the `Index` would still exceed T.
+
+**Counts measured again at the fourth round's code.** The change to
+`prev_abandoned` and to a change owed moves what a seed does.
+
+- `SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0 1000 4`
+  exits 0: all 1000 seeds pass. Of them, 972 wrote a part, 35 rewrote
+  one, 791 stopped naming a part all of whose entries had died, and 549
+  freed a cold region (the third round: 973, 37, 794, 551). The linear
+  sweep over the same range fails only on seeds 180 and 697.
+
+**Open questions.** §R3 gives a head region that is not the newest the
+`end` "where its log ends (its successor's `prev_end`)". A writer open
+that finds a left head region in use whose successor's header is a
+tombstone, and that the newest `Index` does not list, cannot read that
+`prev_end`. It gives the end of the records that check in the region.
+One reading: that is where its log ends, and is right. The other: the
+log ends at the `prev_end` the lost header gave, which can be shorter
+when records after the last synced one landed; then the writer has no
+right value, and §R3 would need to say what such a region's `end` is
+(or the writer would leave it out of the section). The region is freed
+by the same open, and `verify` reads a head region's end only from its
+successor's header, so no reader or `verify` sees the value.
