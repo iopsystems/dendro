@@ -109,8 +109,11 @@ its `Index`). So:
   that holds four times its largest record (blob or `Index`), up to 1 GiB;
 - a commit, document, segment or `Index` that does not fit is refused
   with an error (`Error::Message`, naming the length that does not fit
-  and the region size), and the handle is unchanged. The `Writer`
-  splits a seal batch and a too-large segment (§R6.2).
+  and the region size), and nothing of it is written. A refused `Index`
+  leaves a region change owed, so later commits are refused too while it
+  does not fit; a commit can also be refused after the region change
+  made for it. The `Writer` splits a seal batch and a too-large segment
+  (§R6.2).
 - an `Index` is kept small by parts (§R3.1): the writer moves `Segments`
   entries and source metadata out of it into parts before it would
   exceed T, the lesser of a quarter of a region and 2 MiB. A reader
@@ -474,9 +477,11 @@ u32 count, count × (u32 position, u64 seq, u8 role, u64 end), u64 high_seq
 
 `end` is the offset where a head region's log ends (its successor's
 `prev_end`) for a head region that is not the newest, the end of the last
-`Blobs` record whose sync returned for a cold region (its header block's
-end when it holds none), and 0 for the newest head region.
-A writer open that finds a region in use that the newest `Index` does
+`Blobs` record written there by a move, or by the parts of one `Index`,
+all of whose writes and syncs returned, for a cold region (its header
+block's end when there is none), and 0 for the newest head region. A
+writer open starts from the `end` the newest `Index` gives a region it
+lists. A writer open that finds a region in use that the newest `Index` does
 not list and no later header names gives it its header block's end,
 whatever records read there: they may not be on the disk. A cold region
 whose `Blobs` records the catalog names past the `end` so found (a
@@ -983,12 +988,13 @@ writer returns its error for a commit, an `Index` on request, a region
 change and a cleaning operation, and writes nothing for them. Its
 periodic sync (`sync_if_due`) does not check whether it stopped: it can
 still write an owed marker when no change is owed, run §7's full sync,
-and issue the punches queued before it stopped (a left head region's
-tail, the rest of a freed region, §R7.3). A held region
-costs its header block, 4 KiB allocated, and, when it came from growth,
-one region of the file's length, all a hole but that block. An `Index`
-failure holds nothing: its retry stays at the position, and spends no
-`seq` and no region.
+and issue the tail punches of left head regions queued before it stopped
+(step 4). Its close (§R6.5) writes its `Index` and `Closed` when no change
+is owed and they fit the head region; otherwise it returns the error. A
+held region costs its header block, 4 KiB allocated, and, when it came
+from growth, one region of the file's length, all a hole but that block.
+An `Index` failure holds nothing: its retry stays at the position, and
+spends no `seq` and no region.
 
 **Why another position** (round 9). Round 8 retried a failed header
 write or sync at the same position, writing a new header over the
@@ -1307,10 +1313,11 @@ part: from such a power loss until the next growth. No reader sees the
 change: no vector holds the position, a refresh's probe
 reads only positions the file holds whole (§R8.2 step 3), and the bytes
 a view records beyond its vector's length are zeros, which the block
-now holds. A writer open that succeeds treats a file cut short from
-outside inside its last region the same way, so that region's header is
-not recoverable after it. When the catalog names something in that
-region, the open fails first (§R5) and writes nothing. Two other ways
+now holds. A writer open whose read of the file (§R5) succeeds treats a
+file cut short from outside inside its last region the same way, so that
+region's header is not recoverable after it. When the catalog names
+something in that region, the open fails first (§R5) and writes nothing.
+Two other ways
 were weighed:
 
 - **Counting the header's `seq`** toward the next `seq`, and leaving
@@ -2757,12 +2764,13 @@ it gone. Both are `Evicted`.
   region's log names is the one blob of a `Blobs` record with `count` 1
   in a cold region, a record that checks under that region's seed
   (§R2.3, §R2.6); an open checks a part only by its CRC and its region's
-  header. Bytes after a region's end are not checked: they are an
-  earlier use's, or, in a cold region, records of a failed attempt (a
-  part or `Blobs` record whose write or sync failed, §R3), or, in a
-  region a writer open gave its header block's end (§R3), anything that
-  read there. For a cold region that the newest `Index`'s `Regions` section
-  does not list, the first record or blob that does not check is its end,
+  header. Bytes after a region's end are not checked. They can be an
+  earlier use's; in a left head region, a marker, a failed record or
+  zeros after its `prev_end`; in a cold region, records written after
+  the newest `Index`, or those of an attempt in which a write or sync
+  failed (§R3); or, in a region a writer open gave its header block's
+  end (§R3), anything that reads there. For a cold region that the
+  newest `Index`'s `Regions` section does not list, the first record or blob that does not check is its end,
   and is not a problem by itself: a blob there that a commit after that
   `Index` names is checked as every blob a read can return is. A blob a
   `MoveBlobs` names in a cold region is not past the end of the log,

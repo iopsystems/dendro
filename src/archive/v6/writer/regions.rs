@@ -2002,10 +2002,12 @@ impl LogWriter {
     /// after the sync of the change's `Index` returned
     /// ([`Self::write_change_index`], `Durability::Commit`: `F_BARRIERFSYNC`
     /// on macOS, the same call as a full sync elsewhere). That sync orders
-    /// every write issued before it, the commits that made these regions
-    /// free among them, whichever handle wrote them, before every write
-    /// issued after it, so no tombstone here reaches the disk before them,
-    /// which is what §R7.2 and §R7.3 ask of §7's full sync. The full sync
+    /// the commits that made these regions free before every write issued
+    /// after it, whichever handle wrote them: each one's own sync returned,
+    /// or the writer open wrote it again and synced it (`rewrite_tail`).
+    /// (Not on a macOS filesystem that refuses both sync calls, FORMAT-v6
+    /// §7.) So no tombstone here reaches the disk before them, which is
+    /// what §R7.2 and §R7.3 ask of §7's full sync. The full sync
     /// in [`Self::free_positions`] then comes before any punch.
     fn free_held(&mut self) {
         let mut to_free: Vec<u32> = std::mem::take(&mut self.rg_mut().held)
@@ -2421,11 +2423,12 @@ impl LogWriter {
         }
         // A region in use that the newest `Index` does not list and no
         // later header names: a cold region opened after that `Index` (an
-        // attempt whose `Index` failed or was lost), the head header of an
-        // earlier failed attempt of a change, in progress or completed
-        // before its position was freed, or a region
-        // freed before that `Index` whose tombstone did not last, its
-        // successor's gone. Its `end` is its header block's end, whatever
+        // attempt whose `Index` failed or was lost), or one whose header's
+        // own sync failed before it (a held position, which no `Index`
+        // lists), the head header of an earlier failed attempt of a
+        // change, in progress or completed before its position was freed,
+        // or a region freed before that `Index` whose tombstone did not
+        // last, its successor's gone. Its `end` is its header block's end, whatever
         // records read there (§R3): they may be pages a failed sync
         // dropped, still in the page cache (§R6.4). The next `Index` lists
         // it until it is freed.

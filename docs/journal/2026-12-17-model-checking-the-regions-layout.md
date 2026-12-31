@@ -2552,7 +2552,7 @@ file whose region 0 holds its header and `Index`, synced: `matches`.
 | S23 | `parts_on_commit` | a commit's `SetIdentity` stops naming its source's metadata part: the part leaves the writer's parts | none | `code only` | It writes nothing, but decides what the next `Index` names and what `free_unkept_cold` keeps (the writer's parts). The model has no metadata parts; a part leaves `w.pt` there only when `PartWrite(q)` replaces it, when an `Index` leaves it out because no entry of it is live, or when its cold region closes before an `Index` names it (`Unpend`). |
 | S24 | `region_commit` | a commit that does not fit an empty region beside the next `Index` as planned, or beside the change's `Index`, is refused | none | `code only` | Nothing is written, unless the refusal comes after a change it made (S25). The model has no sizes. |
 | S25 | `region_commit` | a record that does not fit the head region with a marker after it: `region_change` first | `StartChange` (enabled by `NeedChange`'s `w.k > K`) | `matches` | The model's region is full at `K` records; the code's when the bytes do not fit. |
-| S26 | `after_full_sync_if`, from `region_commit`, `full_sync` and `region_close` | after a full sync: `last_full_sync` set, `unsynced` cleared, the queued punches run (`run_punches`); after a commit's `Commit` sync: `unsynced` set | none | `code only` | These choose the next commit's sync (`Full` once `DURABLE_INTERVAL` has passed since the last full sync, else `Commit`) and whether `region_sync_if_due` runs a full sync. Every model sync is §7's full sync, so the model has no such choice. Running the punches here is §R7.3's order (W7, and the tail punch below). Syncs of a header, an `Index` (a change's, or one in the head region), parts, the rewritten tail, the zeros or a cleaning operation's `Blobs` records (W11, W14, W3's for an `Index`, W20, W23, W18, W25, and the sync in `write_blobs`) do not pass through it. |
+| S26 | `after_full_sync_if`, from `region_commit`, `full_sync` and `region_close` | after a full sync: `last_full_sync` set, `unsynced` cleared, the queued punches run (`run_punches`); after a commit's `Commit` sync: `unsynced` set | none | `code only` | These choose the next commit's sync (`Full` once `DURABLE_INTERVAL` has passed since the last full sync, else `Commit`) and whether `region_sync_if_due` runs a full sync. Every model sync is §7's full sync, so the model has no such choice. Running the punches here is §R7.3's order (W7, and the tail punch below). Syncs of a header, an `Index` (a change's, or one in the head region), parts, the rewritten tail, the zeros or a cleaning operation's `Blobs` records (W11, W14, W3's for an `Index`, W20, W23, W18, W25, and the sync in `write_blobs`) do not pass through it (`write_blobs` came with the cleaning operations, after this table). |
 
 #### Model actions with no code, and environment steps
 
@@ -2614,6 +2614,9 @@ rows (M1 to M6), 30 reader rows (R1 to R30), 87 in all. A row with more
 than one status (W7, W8, W17, W18, W19, W20, S13, S17, S18, S19, S21,
 R12, R24) counts once under each: `matches` 48, `reordered` 15, `code
 only` 33, `model only` 6.
+
+Corrected 2026-12-31: rows S18, S26, W24 and R24, and S4 and S17 in
+"What this round finds".
 
 ### Calls the simulation can split, and reorderings
 

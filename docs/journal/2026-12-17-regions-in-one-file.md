@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-17
-updated: 2026-12-22
+updated: 2026-12-31
 ---
 
 # v6 as fixed regions inside one file
@@ -4981,7 +4981,10 @@ reproduced, and that the `Leave` arm of a region change had no test.
   inside an operation or a writer open, and a reader and `verify` after
   every end before any writer open. Its doc comment gives the command.
   It passes seeds 260..310 at this round's code and fails seeds 266 and
-  283 with `records_end` put back.
+  283 with `records_end` put back. (Added 2026-12-31: the test has since
+  changed what a seed does. With the same defect put back, seed 283
+  alone fails in that range at the default 120 steps, and 283 and 292 at
+  240.)
 
 **Counts at this round's code.** `cargo test --all-features
 --no-fail-fast` passes 1058 tests (14 ignored).

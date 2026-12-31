@@ -112,9 +112,10 @@ struct Counts {
     lost_marker_synced: u64,
 }
 
-/// How many of the states a commit may have left [`Run::hist`] keeps: a
-/// synced view lags the writer by at most the commits not yet marked as
-/// synced, so it reads one of the last few.
+/// How many of the states a commit may have left [`Run::hist`] keeps.
+/// Failed commits count, so a synced view can be many states back. The
+/// check shows that a synced read returns a state that was written, not
+/// that it is a recent one.
 const HIST: usize = 150;
 
 struct Run {
