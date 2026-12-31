@@ -2141,6 +2141,17 @@ HoldKept == Live => \A id \in 1..(nextR - 1) :
 (* no change in progress (so that Index, if a change's, is durable).       *)
 ShapeRewrite == \A r \in Readers : (rd[r].op = "open" /\ rd[r].pc # "idle") => (nextR = 8 /\ w.n = -1)
 
+(* HoldKept's case for item 6: with the writer idle, an Index whose sync  *)
+(* failed (in the file under its header, not durable) names inline a     *)
+(* region that is neither its own nor the base.  Expected to fail.        *)
+NoFailInline ==
+    ~(/\ Live /\ w.pc = "idle"
+      /\ \E id \in 1..(nextR - 1) :
+            /\ rec[id].kind = "I" /\ id \notin synced
+            /\ cells[rec[id].p][rec[id].k] = id /\ cells[rec[id].p][0] = rec[id].h
+            /\ (rec[id].h = w.h \/ HS(rec[id].h) > HS(w.h))
+            /\ \E q \in {e[3] : e \in rec[id].cat} : q \notin {rec[id].p, w.p})
+
 (* IdxHold witnesses, each expected to fail.  NoHoldRelease: an Index in a *)
 (* base's log names an item in another region inline; a later commit in   *)
 (* that base drops it; the next change's Index (durable) names nothing in *)

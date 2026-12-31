@@ -745,6 +745,8 @@ for n, (base, o) in P7_MUT.items():
 # (IdxHold, on in PB above).  The hold's witness and its two mutations on
 # reg_p_crash's bounds.
 rwrite("reg_p_crash_hold", m(RBASE, P7["reg_p_crash"]), inv="TypeOK NoHoldRelease")
+# HoldKept meets a failed Index naming another region inline (item 6).
+rwrite("reg_p_crash_failinline", m(RBASE, P7["reg_p_crash"]), inv="TypeOK NoFailInline")
 rwrite("reg_p_mut_noidxhold", m(RBASE, P7["reg_p_crash"], MutNoIdxHold=T), inv=PINV0)
 rwrite("reg_p_mut_opennoidxhold", m(RBASE, P7["reg_p_crash"], MutOpenNoIdxHold=T), inv=PINV0)
 # Four positions (§R12's rows "region change: parts and header synced, the

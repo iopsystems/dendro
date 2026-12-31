@@ -450,3 +450,14 @@ reg_p_crash_idxsame_reach     NoSameRetry
 reg_p_base_gone               NoOpenPartGone
 reg_p_mut_noclosehold         WriterReopens
 reg_p_mut_nohold_faults       WriterReopens
+# The journal entry's round 8 (§R7.2's Index hold for inline references,
+# IdxHold, on in every reg_p_* config; see the journal's "Round 8").
+# Every reg_p_* row above was run again on this round's model; the
+# counts are in the comment at the end of this block.
+reg_p_np4                     pass
+reg_p_rewrite_open            pass
+reg_p_rewrite_read            pass
+reg_p_np4_redo                NoOpenRedoParts
+reg_p_np4_redo_failed         NoOpenRedoFailed
+reg_p_rewrite_open_reach      NoRewriteOpenFree
+reg_p_rewrite_read_reach      NoRewriteReadFree
