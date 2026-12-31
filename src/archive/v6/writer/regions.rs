@@ -1,5 +1,5 @@
-//! The writer of region files (FORMAT-v6-regions §R6, §R7.1 to §R7.3,
-//! §R7.5, §R7.7): create, filling a head region with zeros kept ahead of
+//! The writer of region files (FORMAT-v6-regions §R6, §R7.1 to §R7.5,
+//! §R7.7): create, filling a head region with zeros kept ahead of
 //! its log, region change with its retries and held positions, leaving a
 //! region after a failed write or sync, writer open, close, and the live
 //! bytes of each region in use.
@@ -14,8 +14,11 @@
 //! region's log names, by an inline reference or a part, stays in use
 //! until the next region change (§R7.2, the `Index` hold).
 //!
-//! Absent: cleaning, freeing a head region whose live count falls to 0
-//! while the writer runs, copies and conversion. A region change whose
+//! After each commit's sync the writer runs a cleaning pass (§R7.4, the
+//! `cleaner` submodule), and it frees closed regions that nothing keeps,
+//! left head regions and cold regions alike, while it runs (§R7.2).
+//!
+//! Absent: copies and conversion. A region change whose
 //! `Index`, with what can move in parts moved, does not fit an empty
 //! region is refused before its header is written, on every attempt:
 //! commits that fit the head region are still written, and once one does
@@ -1011,8 +1014,8 @@ impl LogWriter {
     }
 
     /// Free the regions at `positions` as §R7.3 does (a tombstone, a full
-    /// sync, a punch); the writer itself frees regions only at open and
-    /// after a change. The catalog must name nothing in them.
+    /// sync, a punch), without the full sync the writer's own frees make
+    /// first. The catalog must name nothing in them.
     #[cfg(test)]
     pub(crate) fn free_for_test(&mut self, positions: &[u32]) {
         assert!(!positions.contains(&self.rg().head));

@@ -686,6 +686,12 @@ impl LogWriter {
         self.regions.as_deref()?.clean.last_failure.clone()
     }
 
+    /// The first pass that reached its cap on victims, or after which
+    /// §R7.5's bound did not hold.
+    pub(crate) fn clean_violation(&self) -> Option<String> {
+        self.regions.as_deref()?.clean.violation.clone()
+    }
+
     /// Passes run, and the most victims one has had.
     pub(crate) fn clean_passes(&self) -> (u64, u64) {
         self.regions

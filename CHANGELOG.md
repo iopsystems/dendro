@@ -146,10 +146,23 @@ prerelease, but does not publish to crates.io.
   `Index` gives it, and a cold region no `Index` lists up to its first
   record that does not check, so a part torn by a power loss before its
   sync, which nothing names, is not reported. A writer open adopts a
-  file whose `Index` names parts. The writer does not clean, and frees a
-  region at a writer open, after a failed header, and a cold region that
-  nothing names when the writer changes region or closes a cold region;
-  the background `Writer` has no layout option yet. An `Index` larger
+  file whose `Index` names parts. After each commit's sync the writer
+  runs a cleaning pass (FORMAT-v6-regions §R7.4): while the bytes of the
+  regions in use exceed 1.2 times the live bytes, it cleans the closed
+  region at most half live with the fewest live bytes, restating its rows,
+  segment blobs, caller rows, document bodies and `Index` parts in the
+  head and a cold region. A cleaned region is freed once no `Index` in the
+  head region's log names it, usually at the next region change. A
+  failed write or sync ends the pass; a cleaning that is refused (rows of
+  one name that do not fit one commit, a document revision that cannot be
+  restated, a row or body that does not match its CRC) leaves the region
+  as it was, and later passes do not choose it again until its live bytes
+  change. The writer frees a left head region or cold region that nothing
+  keeps while it runs, as well as at a writer open and after a failed
+  header; a punch queued for a region is dropped when its position is
+  freed or reused. A `MoveBlobs` whose commit would not fit is refused
+  before any blob is written. The background `Writer` has no layout option
+  yet. An `Index` larger
   than an empty region with what can move in parts moved cannot be
   written: the first commit that needs a region change after that is
   refused with nothing written, and so are every later commit and close,
@@ -171,7 +184,10 @@ prerelease, but does not publish to crates.io.
   v4 or v5 file without the `read-v5` feature).
 - `SpaceStats::regions` (`RegionSpaceStats`): for a region file, the
   region size, regions in the file and in use, live and in-use bytes,
-  regions left after a failure, failed punches, and held positions.
+  regions left after a failure, failed punches, held positions, the
+  regions cleaned and the live bytes their cleanings moved, and the
+  regions that wait to be freed, whose cleaning was refused, or that hold
+  a stream's `rows_from` or `carry` record.
   On a region file `SpaceStats::live_bytes` is the writer's live count,
   `log_bytes` the file offset where the head region's log ends, and
   `block_size` the filesystem block. Unstable, like the layout.

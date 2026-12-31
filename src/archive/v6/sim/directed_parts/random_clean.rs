@@ -108,6 +108,12 @@ struct Counts {
     held_evicted: u64,
     reads: u64,
     lost_marker_synced: u64,
+    /// Victims the writer's cleaner cleaned, and the most victims one
+    /// pass had (FORMAT-v6-regions §R7.4).
+    cleanings: u64,
+    most_victims: u64,
+    /// The cleanings the current handle had reported at the last check.
+    handle_cleanings: u64,
 }
 
 struct Run {
@@ -373,7 +379,27 @@ impl Run {
         }
     }
 
-    fn writer_state(&self) -> Result<(), String> {
+    fn writer_state(&mut self) -> Result<(), String> {
+        // The cleaner's passes (§R7.4, §R7.5): none reached its cap on
+        // victims, and the bound held at the end of each that did not stop
+        // on a failure.
+        let (cleanings, most, violation) = self.s.lw(|w| {
+            (
+                w.region_stats().map_or(0, |r| r.cleanings),
+                w.clean_passes().1,
+                w.clean_violation(),
+            )
+        });
+        if let Some(v) = violation {
+            return Err(v);
+        }
+        // A new handle starts its counts again.
+        if cleanings < self.n.handle_cleanings {
+            self.n.handle_cleanings = 0;
+        }
+        self.n.cleanings += cleanings - self.n.handle_cleanings;
+        self.n.handle_cleanings = cleanings;
+        self.n.most_victims = self.n.most_victims.max(most);
         self.s.lw(|w| {
             if w.holds_to_name_for_test() {
                 return Err("to_name is not empty after a call".to_string());
@@ -621,6 +647,8 @@ fn run_seeds(from: u64, to: u64, steps: u64, modes: &[CrashMode], all: bool) {
                     n.held_evicted += c.held_evicted;
                     n.reads += c.reads;
                     n.lost_marker_synced += c.lost_marker_synced;
+                    n.cleanings += c.cleanings;
+                    n.most_victims = n.most_victims.max(c.most_victims);
                 }
                 Ok(Err(e)) => {
                     println!("seed {seed} {mode:?}: {e}");
@@ -641,6 +669,7 @@ fn run_seeds(from: u64, to: u64, steps: u64, modes: &[CrashMode], all: bool) {
     }
     println!("{n:?}");
     assert!(n.moves > 0 && n.caller > 0 && n.docs > 0 && (n.held_evicted > 0 || !all));
+    assert!(n.cleanings > 0 || !all, "the cleaner cleaned nothing");
     assert!(bad.is_empty(), "{} bad: {bad:?}", bad.len());
 }
 
