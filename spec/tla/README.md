@@ -380,7 +380,8 @@ One writer, each step its own action so readers interleave: write a
 record (commit, marker, `Blobs`), sync it (success or `EIO`), grow the
 file by a region, start a region change at the lowest free position, write
 and sync its header, write and sync the first `Index`, punch the old
-base's tail after `prev_end` (§R6.3; may fail with `PunchFail`), open a
+base's tail after `prev_end` (§R6.3; may fail with `PunchFail`; with
+`TailLate`, at a later idle state, below), open a
 cold region and copy blobs into it, free a region (punch; may fail with
 `PunchFail`), close (`Index`, `Closed`), be killed, lose power, and
 reopen (§R6.4, with the free set rebuilt from the catalog). A region a
@@ -471,6 +472,21 @@ search of the whole space, so those two configs name a state constraint
 only at the points the scenario needs; so do the `reg_probe_*` configs on
 the four-header base `reg_twohop` (`ShapeTwoHop`). A constraint only prunes states, so
 what it finds is a behaviour of `Spec`.
+
+`TailLate` takes the left region's tail punch out of `Switch`'s step, as
+the writer issues it: after §7's full sync that follows the change
+(§R7.3), which can come after more commits into the new head, reader
+steps or a close. `Switch` queues `<<position, prev_end, left header>>`
+in `w.tq`, and `TailPunch` issues it at any later idle or closed writer
+state while the position still holds that header; under `PunchFail` it
+may fail. A kill, a power loss or a writer open loses the queue, and
+`Free` of the position drops its entry. The model's syncs are all full
+syncs, so `TailPunch` may come as early as the step after `Switch`.
+`TailBad` sets `PunchSafe`'s flag if the punch would remove a slot the
+durable log names. `TailLate` excludes `TailSure`. The `reg_late_*`
+configs have it on; `NoLateTail` is its witness. The table that pairs
+each of the region writer's file calls, and each reader read, with the
+model's actions is in the journal entry's round 9.
 
 ### Round 5's design: tombstones
 
@@ -911,6 +927,11 @@ The journal entry's round 8 adds, with `IdxHold`:
   a region, seven records and three headers), with the witness
   `reg_p_log_reach` (`NoLogHoldBinds`) and the mutation
   `reg_p_mut_nologhold` (`MutNoLogHold`).
+
+The `reg_late_*` configs (`TailLate`, at the end of `gen.py`) are
+`reg_base`, `reg_base_punchfail`, `reg_lazy_crash`, `reg_faults` and
+`reg_p_crash` with the tail punch issued late; `reg_late_reach` is the
+witness `NoLateTail` on `reg_faults`'s bounds.
 
 Round 6's configs are at the end of `gen.py`, before the parts configs.
 `reg_r6_move2` (item 18) and `reg_r6_reissue3` (item 20) check the
