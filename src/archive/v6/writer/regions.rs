@@ -875,6 +875,14 @@ impl LogWriter {
         self.rg().free.iter().map(|(&p, &b)| (p, b)).collect()
     }
 
+    /// Turn the sync marker after each commit on or off (§12.1): off, a
+    /// commit leaves no record unsynced after it, and a failed sync then
+    /// does not leave the head region (§R6.4).
+    #[cfg(test)]
+    pub(crate) fn set_sync_markers_for_test(&mut self, on: bool) {
+        self.sync_markers = on;
+    }
+
     /// The file offset where the log ends.
     #[cfg(test)]
     pub(crate) fn end_file_for_test(&self) -> u64 {
@@ -1978,14 +1986,32 @@ impl LogWriter {
         Ok(())
     }
 
-    /// An `Index` inside the head region (§R4): before `Closed`, and on
-    /// request. When a change is owed, the change is made instead, and its
-    /// `Index` is the one written.
+    /// An `Index` inside the head region (§R4), on request. When a change
+    /// is owed, the change is made instead, and its `Index` is the one
+    /// written. A writer stopped at the cap (§R6.3) returns its error and
+    /// writes nothing, as a commit does.
     pub(super) fn region_write_index(&mut self) -> Result<()> {
+        if let Some(e) = self.stopped_error() {
+            return Err(e);
+        }
+        self.write_index_in_region()
+    }
+
+    /// [`Self::region_write_index`] without the stopped check, for a close
+    /// (§R6.5): a stopped writer's close writes its `Index` and `Closed`
+    /// as it did before the cap stopped it, unless a change is owed, which
+    /// returns the stopped error.
+    fn write_index_in_region(&mut self) -> Result<()> {
         if self.rg().pending.is_some() {
             return self.region_change();
         }
         self.prepare_parts()?;
+        if self.rg().pending.is_some() {
+            // A full sync in `prepare_parts` (before freeing a closed cold
+            // region) failed and the writer leaves the head region (§R6.4):
+            // the `Index` goes after the change's header instead.
+            return self.region_change();
+        }
         if self.parts_cost_over() {
             // One more `Index` here would take the parts cost of the base's
             // log past the writer's share of a reader's limit: the change's
@@ -2057,7 +2083,7 @@ impl LogWriter {
         }
         if self.closed_at_open != Some(self.end) {
             if self.index_ends_log != Some(self.end) {
-                self.region_write_index()?;
+                self.write_index_in_region()?;
             }
             let finished = self.catalog.sources.values().all(|s| s.complete);
             let meta = encode_closed(finished);

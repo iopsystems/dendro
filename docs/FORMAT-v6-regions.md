@@ -2573,7 +2573,10 @@ it gone. Both are `Evicted`.
   in a cold region, a record that checks under that region's seed
   (§R2.3, §R2.6); an open checks a part only by its CRC and its region's
   header. Bytes after a region's end are an earlier use's and are not
-  checked. (Round 5 checked a tombstone's position and
+  checked. For a cold region that the newest `Index`'s `Regions` section
+  does not list, the first record or blob that does not check is its end,
+  and is not a problem: nothing refers to such a region, so no data
+  depends on it. (Round 5 checked a tombstone's position and
   `file_uuid` only, and a header's `head_seq` only at `Depth::Full`,
   and the entry's tombstone table said "`head_seq` at most the record's
   own `seq`". This rule now replaces both.)

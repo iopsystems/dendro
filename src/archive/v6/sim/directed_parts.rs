@@ -512,47 +512,6 @@ fn a_failed_parts_sync_leaves_the_head_region_with_its_owed_marker() {
     }
 }
 
-/// The same with the full sync before a free (§R7.3): a cold region fills
-/// while an `Index`'s parts are written, the writer frees the closed cold
-/// regions nothing keeps, and the full sync before their tombstones
-/// fails, an owed marker unsynced in the head region. The writer frees
-/// nothing and leaves the head region.
-#[test]
-fn a_failed_full_sync_before_a_free_leaves_the_head_region() {
-    struct Cap;
-    impl Drop for Cap {
-        fn drop(&mut self) {
-            crate::archive::v6::writer::regions::set_cold_cap(None);
-        }
-    }
-    let mut left = 0;
-    for n in 1..9 {
-        crate::archive::v6::writer::regions::set_cold_cap(Some(3 << 10));
-        let _cap = Cap;
-        let mut s = Sim::new();
-        s.segments(200, 300);
-        s.lw(|w| w.force_region_change());
-        s.segment(300).unwrap();
-        s.drop_segments(&(0..150).collect::<Vec<_>>());
-        s.index().unwrap();
-        for q in 301..420 {
-            s.put(q, 8);
-        }
-        s.end_before_a_page(430);
-        s.fs.fail_nth_sync(Who::Writer, n);
-        let failed = s.index().is_err();
-        if s.lw(|w| w.pending_for_test()) == "leave" {
-            left += 1;
-        }
-        assert!(failed || s.fs.hooks_pending() == 1, "sync {n}");
-        let _ = s.segment(700);
-        let want = s.catalog();
-        s.power_loss(false);
-        reads_as(&s.path, &want);
-    }
-    assert!(left > 0);
-}
-
 /// §R7.4, a part written for an `Index` that fails: the open cold region
 /// is closed, and the other parts written for the same attempt are given
 /// up with the failed one. The next `Index` writes the parts it needs
@@ -889,4 +848,195 @@ fn random_faults_and_ends_with_parts() {
             }
         }
     }
+}
+
+/// The `verify(Full)` problems of the file at `path`.
+fn problems(path: &Path) -> Vec<crate::archive::Problem> {
+    Archive::open(path)
+        .unwrap()
+        .verify(Depth::Full)
+        .unwrap()
+        .problems
+}
+
+/// §R9, a cold region's end: an `Index` writes new parts into the open
+/// cold region, after parts the newest `Index` names, and the power fails
+/// just before their sync, landing a random part of what was not synced.
+/// The torn parts lie past the end the newest `Index`'s `Regions` section
+/// gives the region, so `verify` reports nothing, before a writer open,
+/// after one (which keeps the region, since it holds named parts), and
+/// after later work and region changes. The landings run are those, of
+/// the generator's first 49, that tear a part: a walk of the region to
+/// the first record that does not check, as `verify` did, reports one.
+#[test]
+fn a_torn_part_after_named_parts_is_not_a_problem() {
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    for i in 1..=49 {
+        let mut x = rng.n(u64::MAX) | 1;
+        if ![12, 28, 37, 49].contains(&i) {
+            continue;
+        }
+        let mut s = Sim::new();
+        s.segments(200, 300);
+        let fs = Arc::clone(&s.fs);
+        s.fs.before_call(
+            |who, call| who == Who::Writer && call == super::fs::SimCall::Sync,
+            move || {
+                fs.crash(&mut |k| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    ((x >> 7) % k as u64) as usize
+                })
+            },
+        );
+        let _ = s.index();
+        assert_eq!(s.fs.hooks_pending(), 0);
+        drop(s.w.take());
+        let p0 = problems(&s.path);
+        s.reopen();
+        drop(s.w.take());
+        let p1 = problems(&s.path);
+        s.reopen();
+        for q in 1000..1012 {
+            s.put(q, 700 << 10);
+        }
+        s.index().unwrap();
+        drop(s.w.take());
+        s.reopen();
+        drop(s.w.take());
+        let p2 = problems(&s.path);
+        assert!(
+            p0.is_empty() && p1.is_empty() && p2.is_empty(),
+            "{p0:?} {p1:?} {p2:?}"
+        );
+    }
+}
+
+/// §R3's `end` of a cold region after a failed part: an `Index` writes new
+/// parts into the open cold region, after parts the newest `Index` names,
+/// and their sync fails. The parts are given up, and the next `Index`
+/// gives the region the end it had before them, so that a power loss
+/// that drops the failed parts leaves no record before that end that does
+/// not check, and `verify` reports nothing.
+#[test]
+fn a_failed_part_does_not_move_its_cold_regions_end() {
+    let mut s = Sim::new();
+    s.segments(200, 300);
+    let cold_before = cold(&s);
+    s.fs.fail_nth_sync(Who::Writer, 1);
+    assert!(s.index().is_err());
+    assert_eq!(s.fs.hooks_pending(), 0);
+    s.index().unwrap();
+    assert!(cold(&s).contains(&cold_before[0]), "the region is kept");
+    s.segment(3000).unwrap();
+    let want = s.catalog();
+    s.power_loss(false);
+    reads_as(&s.path, &want);
+}
+
+/// Cold regions of at most `cap` bytes for writers this thread makes, until
+/// dropped.
+struct ColdCap;
+
+impl Drop for ColdCap {
+    fn drop(&mut self) {
+        crate::archive::v6::writer::regions::set_cold_cap(None);
+    }
+}
+
+fn cold_cap(cap: u64) -> ColdCap {
+    crate::archive::v6::writer::regions::set_cold_cap(Some(cap));
+    ColdCap
+}
+
+/// A writer with segments `0..300` whose last `Index` attempt failed at
+/// a sync after it opened a cold region and wrote parts there: that
+/// region is closed, holds no part that anything names, and is freed at
+/// the next free of closed cold regions. No owed marker was unsynced, so
+/// the writer stays in the head region. Its cold regions are capped at
+/// 3 KiB, so that an `Index`'s parts fill one.
+/// A writer with segments `0..300` whose last `Index` attempt opened a
+/// cold region, failed to write its first part there, and then failed
+/// the full sync before freeing that region (§R7.3). Sync markers are off
+/// until it returns, so no record lies unsynced after the last commit and
+/// the writer stays in the head region (§R6.4). The region is closed,
+/// holds nothing, and is freed at the next free of closed cold regions.
+/// Cold regions are capped at 3 KiB, so that an `Index`'s parts fill one.
+fn with_an_unkept_cold_region() -> (ColdCap, Sim, u32) {
+    let cap = cold_cap(3 << 10);
+    let s = Sim::new();
+    s.lw(|w| w.set_sync_markers_for_test(false));
+    s.segments(200, 300);
+    s.lw(|w| w.close_cold_for_test());
+    let before = cold(&s);
+    // The new cold region's header write, its sync, then its first part.
+    s.fail_in(3);
+    // The header's sync, then the full sync before the free.
+    s.fs.fail_nth_sync(Who::Writer, 2);
+    assert!(s.index().is_err());
+    s.faults.set(None);
+    assert_eq!(s.fs.hooks_pending(), 0);
+    assert_eq!(s.lw(|w| w.pending_for_test()), "none");
+    let new: Vec<u32> = cold(&s)
+        .into_iter()
+        .filter(|p| !before.contains(p))
+        .collect();
+    assert_eq!(new.len(), 1, "the closed region kept");
+    s.lw(|w| w.set_sync_markers_for_test(true));
+    (cap, s, new[0])
+}
+
+/// §R6.4 with parts, the full sync before a free (§R7.3): an `Index`'s
+/// parts fill a cold region, the writer frees the closed cold region
+/// nothing keeps, and the full sync before its tombstone fails while an
+/// owed marker, unsynced, lies in the head region. The writer frees
+/// nothing and leaves the head region, and the `Index` goes after the
+/// change's header, not after the marker the failed sync may have
+/// dropped: a power loss then leaves a file that `verify` finds nothing
+/// in. Each sync of the `Index` fails in turn; the one that returns
+/// success after a region change is the full sync's (with no failure the
+/// writer stays in the head region, a failure of a sync before the free
+/// returns an error, and the full sync is the last before the `Index`'s).
+#[test]
+fn a_failed_full_sync_before_a_free_leaves_the_head_region_before_the_index() {
+    let setup = |s: &Sim| {
+        for q in 301..340 {
+            s.put(q, 8);
+        }
+        s.end_before_a_page(430);
+    };
+    {
+        let (_cap, s, unkept) = with_an_unkept_cold_region();
+        setup(&s);
+        let head = s.lw(|w| w.head_region());
+        s.index().unwrap();
+        assert!(!cold(&s).contains(&unkept), "freed");
+        assert_eq!(s.lw(|w| w.head_region()), head, "no change");
+    }
+    let mut reached = 0;
+    for n in 1..8 {
+        let (_cap, mut s, unkept) = with_an_unkept_cold_region();
+        setup(&s);
+        let head = s.lw(|w| w.head_region());
+        s.fs.fail_nth_sync(Who::Writer, n);
+        let r = s.index();
+        if s.fs.hooks_pending() > 0 {
+            break;
+        }
+        if r.is_ok() && s.lw(|w| w.head_region()) != head {
+            // The full sync failed: the writer left the head region before
+            // the `Index`, and the change freed the closed region.
+            reached += 1;
+            assert_eq!(s.lw(|w| w.pending_for_test()), "none", "sync {n}");
+            assert!(!cold(&s).contains(&unkept), "sync {n}");
+        }
+        // The cap may stop the writer: the setup's failure and this one
+        // count toward it.
+        let _ = s.segment(700);
+        let want = s.catalog();
+        s.power_loss(false);
+        reads_as(&s.path, &want);
+    }
+    assert_eq!(reached, 1);
 }

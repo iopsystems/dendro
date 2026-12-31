@@ -558,12 +558,17 @@ impl LogWriter {
     ///
     /// On error the parts this attempt wrote are given up with the failed
     /// one (§R7.4): none is named, and the next attempt writes what it
-    /// needs again.
+    /// needs again. The end of each cold region they were written to goes
+    /// back to where it was before the attempt, so that no `Regions`
+    /// section gives an end past a part whose write or sync failed, which
+    /// a power loss may leave torn and `verify` would report (§R3, §R9).
     fn write_parts(&mut self, new: Vec<(u32, Body)>) -> std::io::Result<Vec<WPart>> {
         let mut out = Vec::with_capacity(new.len());
-        match self.write_parts_into(new, &mut out) {
+        let mut before = BTreeMap::new();
+        match self.write_parts_into(new, &mut out, &mut before) {
             Ok(()) => Ok(out),
             Err(e) => {
+                self.rg_mut().ends.extend(before);
                 if self.rg().mutated(Mutation::KeepAttemptPartsAfterFailure) {
                     let r = self.rg_mut();
                     r.parts.extend(out);
@@ -574,11 +579,14 @@ impl LogWriter {
         }
     }
 
-    /// [`Self::write_parts`], each part pushed to `out` once written.
+    /// [`Self::write_parts`], each part pushed to `out` once written, and
+    /// the end of each cold region it writes to, before its first part,
+    /// put in `before` by `seq`.
     fn write_parts_into(
         &mut self,
         new: Vec<(u32, Body)>,
         out: &mut Vec<WPart>,
+        before: &mut BTreeMap<u64, u64>,
     ) -> std::io::Result<()> {
         let space = std::sync::Arc::clone(&self.rg().space);
         for (source_id, body) in new {
@@ -603,6 +611,7 @@ impl LogWriter {
                 self.open_cold()?;
             }
             let c = self.rg().cold.expect("a cold region is open");
+            before.entry(c.seq).or_insert(c.next);
             let rec = encode_seeded(
                 Some(seed_crc(c.seq, c.nonce)),
                 Kind::Blobs as u8,

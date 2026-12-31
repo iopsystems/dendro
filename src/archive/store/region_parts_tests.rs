@@ -1406,3 +1406,81 @@ fn a_part_whose_record_is_over_half_a_region_is_not_written() {
         verified(&path);
     }
 }
+
+/// Flip one byte of `path` at `at`.
+fn flip(path: &Path, at: u64) {
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[at as usize] ^= 0xff;
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// §R9 and §R3: a cold region the newest `Index` lists ends where its
+/// `Regions` section says, and every record before that end must check.
+/// Damage to the frame of the region's first part, which an open never
+/// reads (it checks a part by its body's CRC), is reported at
+/// `Depth::Full`.
+#[test]
+fn damage_before_a_listed_cold_regions_end_is_reported() {
+    let (_l, mut r) = with_parts();
+    let cold = cold_regions(&r)[0];
+    r.close();
+    verified(&r.path);
+    flip(
+        &r.path,
+        region::region_start(cold, S) + region::HEADER_BLOCK,
+    );
+    let db = Archive::open(&r.path).unwrap();
+    let rep = db.verify(Depth::Full).unwrap();
+    assert!(
+        rep.problems
+            .iter()
+            .any(|p| matches!(p, Problem::Corrupt(m) if m.contains("stop checking"))),
+        "{:?}",
+        rep.problems
+    );
+}
+
+/// §R9, a cold region no `Index` lists: the first record that does not
+/// check is its end, and is not a problem. An `Index` whose parts were
+/// written to a new cold region failed and did not persist; the first
+/// part there is then damaged, and `verify` reports nothing.
+#[test]
+fn damage_in_a_cold_region_no_index_lists_is_not_a_problem() {
+    let (_l, _r, copy, _new, _old_cold, new_cold) = index_fails_after_parts(false);
+    verified(&copy);
+    flip(
+        &copy,
+        region::region_start(new_cold, S) + region::HEADER_BLOCK + 40,
+    );
+    verified(&copy);
+}
+
+/// §R6.3, "The cap", for an `Index` on request: each failed cold header
+/// holds its position and counts toward the cap, and once the writer has
+/// stopped, `write_index` returns the stopped error and writes nothing,
+/// as a commit does, instead of holding one more position per call. A
+/// close of the stopped writer still writes its `Index` and `Closed`, as
+/// before the check, and the file then opens with the writer's catalog.
+#[test]
+fn index_requests_past_the_cap_hold_no_more_positions() {
+    let (_l, mut r) = with_parts();
+    r.segments(200, 300, 20);
+    r.w(|w| w.close_cold_for_test());
+    let mut errs = vec![];
+    for _ in 0..12 {
+        // The new cold region's header write.
+        r.fail_in(1);
+        errs.push(r.w(|w| w.write_index()).unwrap_err().to_string());
+        r.faults.set(None);
+    }
+    let held = r.w(|w| w.held_positions().len());
+    assert!(held <= 3, "{held} positions held: {errs:?}");
+    assert!(errs[11].contains("the writer stopped"), "{errs:?}");
+    let e = r.commit(vec![r.seg_op(900)]).unwrap_err().to_string();
+    assert!(e.contains("the writer stopped"), "{e}");
+    let want = norm(&r.catalog());
+    r.w(|w| w.close_in_place()).unwrap();
+    r.close();
+    assert_eq!(norm(&opened(&r.path).unwrap()), want);
+    verified(&r.path);
+}

@@ -583,13 +583,23 @@ fn problems(f: &RegionFixture, depth: crate::archive::Depth) -> Vec<String> {
         .collect()
 }
 
-/// A damaged blob in a cold region is found at `Depth::Full` only: no
-/// read returns it.
+/// A damaged blob in a cold region the newest `Index` lists is found at
+/// `Depth::Full` only: no read returns it. In a cold region no `Index`
+/// lists, the first blob that does not check is the region's end, and is
+/// not a problem (§R9).
 #[test]
 fn verify_full_finds_a_damaged_cold_blob() {
     use crate::archive::Depth;
     let mut f = with_rows(2);
     let p = f.cold_region(&[b"a cold blob of some length"]);
+    let unlisted = {
+        let mut g = f.clone();
+        let at = g.region_start(p) + HEADER_BLOCK + 80;
+        g.bytes_mut()[at as usize] ^= 1;
+        g
+    };
+    assert!(problems(&unlisted, Depth::Full).is_empty());
+    f.index();
     let at = f.region_start(p) + HEADER_BLOCK;
     // The body follows the 40-byte head, the meta and its CRC.
     let body = at as usize + 80;
