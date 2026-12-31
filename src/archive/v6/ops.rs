@@ -318,43 +318,26 @@ pub(crate) fn encode_commit_in<B: AsRef<[u8]>>(
     (meta, body)
 }
 
-/// The two halves, in row order, of a live-row or caller-row operation of
-/// more than one row; any other operation is given back as `Err`.
-pub(crate) fn halve_rows<B>(op: Op<B>) -> Result<(Op<B>, Op<B>), Op<B>> {
+/// Split a live-row or caller-row operation of more than one row in two:
+/// `op` keeps the first half of its rows, and the second half, in row
+/// order, is returned as an operation of its own. Any other operation is
+/// left as it is, and `None` returned.
+pub(crate) fn halve_rows<B>(op: &mut Op<B>) -> Option<Op<B>> {
     match op {
-        Op::WalRows {
-            source_id,
-            mut rows,
-        } if rows.len() > 1 => {
-            let tail = rows.split_off(rows.len() / 2);
-            Ok((
-                Op::WalRows { source_id, rows },
-                Op::WalRows {
-                    source_id,
-                    rows: tail,
-                },
-            ))
-        }
+        Op::WalRows { source_id, rows } if rows.len() > 1 => Some(Op::WalRows {
+            source_id: *source_id,
+            rows: rows.split_off(rows.len() / 2),
+        }),
         Op::CallerRows {
             source_id,
             name,
-            mut rows,
-        } if rows.len() > 1 => {
-            let tail = rows.split_off(rows.len() / 2);
-            Ok((
-                Op::CallerRows {
-                    source_id,
-                    name: name.clone(),
-                    rows,
-                },
-                Op::CallerRows {
-                    source_id,
-                    name,
-                    rows: tail,
-                },
-            ))
-        }
-        op => Err(op),
+            rows,
+        } if rows.len() > 1 => Some(Op::CallerRows {
+            source_id: *source_id,
+            name: name.clone(),
+            rows: rows.split_off(rows.len() / 2),
+        }),
+        _ => None,
     }
 }
 

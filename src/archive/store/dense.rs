@@ -130,13 +130,10 @@ impl<'a> Batcher<'a> {
             if commit_record_len(4 + m, b) > room {
                 // A row operation too long for the room beside a large
                 // `Index` is halved, since its rows may each fit.
-                op = match halve_rows(op) {
-                    Ok((first, rest)) => {
-                        self.push_region(first, bytes / 2)?;
-                        return self.push_region(rest, bytes - bytes / 2);
-                    }
-                    Err(op) => op,
-                };
+                if let Some(rest) = halve_rows(&mut op) {
+                    self.push_region(op, bytes / 2)?;
+                    return self.push_region(rest, bytes - bytes / 2);
+                }
             }
             self.room = Some((4, 0, room));
         }
