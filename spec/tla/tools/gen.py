@@ -155,7 +155,8 @@ RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              FixIPHdr2=F, MutIPHdrFirst=F, RetryIdx=F, IdxSame=F, MutOpenReadBack=F, RetryMove=F, MutRetrySameMem=F, HSBound=F,
              MutHSBNoPos=F, MoveBack='"none"', CapN=0, MutFreeHeld=F, MutOpenUnnamed=F,
              Parts=F, MutPartNewest=F, MutPartNoSync=F, MutNoPartHold=F, MutNoCloseHold=F, MutNoDead=F,
-             MutOpenKeepNoParts=F, IdxHold=F, MutNoIdxHold=F, MutOpenNoIdxHold=F)
+             MutOpenKeepNoParts=F, IdxHold=F, MutNoIdxHold=F, MutOpenNoIdxHold=F,
+             MutNoLogHold=F, MutNoHfGuard=F)
 RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet NoHidden"
 RCONFIGS = {
     # The model with the findings' fixes (FixFailedHold, FixDropGone, FixPrevEnd,
@@ -757,7 +758,11 @@ rwrite("reg_p_mut_opennoidxhold", m(RBASE, P7["reg_p_crash"], MutOpenNoIdxHold=T
 # syncs, one writer open.
 NP4 = m(PB, Readers="{}", NP=4, MaxRec=5, MaxHdr=5, MaxCrash=1, MaxOpens=1, PowerLoss=T,
         SyncFail=T)
-rwrite("reg_p_np4", m(RBASE, NP4), inv=PINV)
+# reg_p_np4 also checks NoLateCold (the w.hf guard: no part in a cold
+# region opened after a failed header attempt is named by that change's
+# Index); reg_p_mut_nohf drops the guard.
+rwrite("reg_p_np4", m(RBASE, NP4), inv=PINV + " NoLateCold")
+rwrite("reg_p_mut_nohf", m(RBASE, NP4, MutNoHfGuard=T), inv=PINV0 + " NoLateCold")
 rwrite("reg_p_np4_redo", m(RBASE, NP4), inv="TypeOK NoOpenRedoParts")
 rwrite("reg_p_np4_redo_failed", m(RBASE, NP4), inv="TypeOK NoOpenRedoFailed")
 # A part rewritten (§R12's row "a part rewritten ..."), then opened: five
@@ -773,3 +778,12 @@ rwrite("reg_p_rewrite_open_reach", m(RBASE, RW, Readers="{}", MaxCrash=1, MaxOpe
 rwrite("reg_p_rewrite_read", m(RBASE, RW), inv=PINV, constraint="ShapeRewrite")
 rwrite("reg_p_rewrite_read_reach", m(RBASE, RW), inv="TypeOK NoRewriteReadFree",
        constraint="ShapeRewrite")
+# A log Index adding to the live writer's hold: reg_p_clean's kind of run
+# at two positions and five slots a region, so the base's log holds Index
+# records and no region change can free what they name until the next
+# change completes.  reg_p_log_reach: such a region is kept by the log
+# Index's addition alone; reg_p_mut_nologhold: a log Index adds nothing.
+LOG = m(PB, Readers="{}", NP=2, K=5, MaxRec=7, MaxHdr=3, Clean=T)
+rwrite("reg_p_log", m(RBASE, LOG), inv=PINV)
+rwrite("reg_p_log_reach", m(RBASE, LOG), inv="TypeOK NoLogHoldBinds")
+rwrite("reg_p_mut_nologhold", m(RBASE, LOG, MutNoLogHold=T), inv=PINV0)

@@ -182,8 +182,12 @@ CONSTANTS
                       \* the next region change completes; NamedDurably counts them
     MutNoIdxHold,     \* mutation of IdxHold: the live writer keeps no region for the
                       \* references of an Index in the base's log (it frees by the catalog)
-    MutOpenNoIdxHold  \* mutation of IdxHold: a writer open keeps no region for the inline
+    MutOpenNoIdxHold, \* mutation of IdxHold: a writer open keeps no region for the inline
                       \* references of an Index in the base's log (its parts' entries only)
+    MutNoLogHold,     \* mutation of IdxHold: a log Index adds nothing to the live writer's
+                      \* hold when its sync returns
+    MutNoHfGuard      \* mutation: no w.hf guard; after a failed header sync (RetryMove) the
+                      \* writer may write parts before the retry
 
 ASSUME Pub \subseteq Readers
 ASSUME K >= 2 /\ NP >= 1
@@ -598,7 +602,10 @@ NewRec(h, p, k, num, kind, x, to, cat, high) ==
 (* hold).  A writer open sets it (§R6.4, §R7.2).  With IdxHold the live   *)
 (* writer keeps it too: a region change sets it to what the new Index    *)
 (* names, and an Index in the log or a close's adds what it names once    *)
-(* its sync returns.  Without IdxHold a region change empties             *)
+(* its sync returns.  The close's addition changes nothing here: Free     *)
+(* needs the writer idle (or syncing), and a closed writer's next step is *)
+(* a writer open, which sets w.li again, or a power loss.                 *)
+(* Without IdxHold a region change empties                                *)
 (* it and the live writer frees by the catalog (§R7.1).  An Index whose  *)
 (* sync failed adds nothing: until the change that excludes it completes, *)
 (* the writer commits nothing, so its catalog is w.cat, which Free keeps   *)
@@ -1047,7 +1054,7 @@ PartWrite(q) ==
     LET body == IF q = 0 THEN w.cat \ InPart ELSE rec[q].cat \cap w.cat
         id == nextR IN
     /\ Parts /\ w.pq = 0 /\ w.c # -1 /\ w.ck <= K /\ nextR <= MaxRec
-    /\ \/ w.pc = "idle" /\ w.n = -1 /\ ~w.hf
+    /\ \/ w.pc = "idle" /\ w.n = -1 /\ (~w.hf \/ MutNoHfGuard)
        \/ MutPartNoSync /\ w.pc = "idx"
     /\ (q # 0 => rec[q].p # w.c)
     /\ body # {}
@@ -1110,7 +1117,7 @@ LogSync ==
           /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 1, !.good = w.k + 1, !.num = w.num + 1,
                             !.gnum = w.num + 1, !.mark = FALSE, !.pt = nm, !.pq = 0, !.rq = 0,
                             !.lp = IF MutPartNewest THEN nm ELSE w.lp \cup nm,
-                            !.li = LiAdd(rec[w.cur])]
+                            !.li = IF MutNoLogHold THEN w.li ELSE LiAdd(rec[w.cur])]
           /\ UNCHANGED g
        \/ /\ SyncBad
           /\ w' = [w EXCEPT !.pc = "idle", !.k = w.k + 1, !.ab = TRUE, !.fl = Fl1, !.pt = nm,
@@ -2134,9 +2141,39 @@ HoldKept == Live => \A id \in 1..(nextR - 1) :
                 /\ (r.h = w.h \/ HS(r.h) > HS(w.h)))
                => RefRegs(r) \cup PartRegs(r.pt) \subseteq w.use
 
+(* IdxHold's witness for a log Index: with the writer idle, an Index in   *)
+(* the base's log (slot 2 or later) names a region that only its own     *)
+(* addition to w.li keeps: in use, not the base, the change in progress   *)
+(* or the open cold region, not named by the catalog, by a part the log   *)
+(* names or by the base's first Index, and not held.  Expected to fail.   *)
+NoLogHoldBinds ==
+    ~(/\ Live /\ w.pc = "idle"
+      /\ \E a \in 1..(nextR - 1) :
+            /\ rec[a].kind = "I" /\ rec[a].h = w.h /\ rec[a].k > 1
+            /\ cells[rec[a].p][rec[a].k] = a /\ cells[rec[a].p][0] = w.h
+            /\ \E q \in RefRegs(rec[a]) :
+                  /\ q \in w.use \ {w.p, w.n, w.c}
+                  /\ q \notin {e[3] : e \in w.cat} \cup PartRegs(w.lp) \cup w.held
+                  /\ ~\E j \in 1..(nextR - 1) :
+                        /\ rec[j].kind = "I" /\ rec[j].h = w.h /\ rec[j].k = 1
+                        /\ cells[rec[j].p][1] = j /\ cells[rec[j].p][0] = w.h
+                        /\ q \in RefRegs(rec[j]))
+
+(* The w.hf guard (a header retry goes to step 2, past the parts, §R6.3): *)
+(* before any writer open, a change's Index being synced names no part in *)
+(* a cold region whose header was written after one of that change's      *)
+(* failed header attempts (a header at a held position, w.hp, with a seq  *)
+(* above the base's).  A writer open is left out: one that completes a    *)
+(* change in progress may write parts before its header (§R12).            *)
+NoLateCold ==
+    ~(/\ w.pc = "isync" /\ g.opens = 0
+      /\ \E pid \in rec[cells[w.n][1]].pt : \E h \in 1..(nextH - 1) :
+            /\ hi[h].role = "H" /\ hi[h].p \in w.hp /\ hi[h].seq > HS(w.h)
+            /\ hi[h].seq < rec[pid].seq)
+
 (* reg_p_rewrite_read: the reader opens only after the seventh record     *)
-(* write (in its configs, the Index that names the rewritten part) with   *)
-(* no change in progress (so that Index, if a change's, is durable).       *)
+(* write (nextR = 8; any record can be the seventh) with no change in     *)
+(* progress (so a change's Index among them is durable).                   *)
 ShapeRewrite == \A r \in Readers : (rd[r].op = "open" /\ rd[r].pc # "idle") => (nextR = 8 /\ w.n = -1)
 
 (* HoldKept's case for a failed Index: with the writer idle, an Index    *)
