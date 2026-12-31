@@ -23,7 +23,9 @@ use crate::error::{Error, Result};
 /// region's log to its end, every cold region's `Blobs` records, the
 /// `prev_seq` chain, and that each part an `Index` of the base's log names
 /// is the one blob of a `Blobs` record of a cold region. Bytes after a
-/// region's end are an earlier use's and are not checked.
+/// region's end are not checked: an earlier use's, records of a failed
+/// attempt in a cold region, or anything in a region a writer open gave
+/// its header block's end.
 pub(super) fn verify_view(
     db: &Archive,
     io: &Io,

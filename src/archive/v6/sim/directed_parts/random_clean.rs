@@ -899,9 +899,9 @@ const ALL_MODES: [CrashMode; 3] = [
 /// `listed` (0 none open, 1 one open that no `Index` lists, 2 one listed
 /// with an earlier `end`), the amounts of unsynced data kept `keeps` (0
 /// none, 1 all but one, 2 a random part), and a power loss before the
-/// open's `ns`th calls; the move fails at every `k_step`th call. Returns the power losses
-/// run, the moves that failed, the moves after which the next commit
-/// failed too, and the opens that adopted a cold region.
+/// open's `ns`th calls; the move fails at every `k_step`th call. Returns
+/// the power losses run, the moves that failed, the moves after which the
+/// next commit failed too, and the opens that adopted a cold region.
 fn failed_call_sweep(
     modes: &[CrashMode],
     listed: &[u8],
@@ -1105,8 +1105,9 @@ fn operations_together_in_one_commit_keep_the_counters() {
     assert_eq!(problems(&s.path), vec![]);
 }
 
-/// Two revisions with one uuid: whether a file can hold them, and that
-/// both can then be carried out of a region.
+/// Two revisions with one uuid: `verify` accepts a file that holds them,
+/// and two calls of `CarryDocument` of that uuid restate the first and never
+/// the second.
 #[test]
 fn a_second_revision_with_a_uuid_already_held() {
     let s = sim(CrashMode::Adversarial);
@@ -1346,9 +1347,9 @@ fn data_seq(s: &Sim, q: u64) -> u64 {
 }
 
 /// A `Blobs` record written into a cold region an `Index` lists, whose
-/// sync fails: the region keeps the `end` it had (§R7.4: a failed `Blobs` record is never
-/// named), so the next `Index` lists no record past what is on the disk,
-/// and `verify` reports nothing.
+/// sync fails: the region keeps the `end` it had (§R7.4: a failed `Blobs`
+/// record is never named), so the next `Index` lists no record past what
+/// is on the disk, and `verify` reports nothing.
 #[test]
 fn a_failed_blobs_sync_leaves_the_cold_regions_end() {
     let s = sim(CrashMode::Adversarial);

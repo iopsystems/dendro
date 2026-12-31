@@ -235,8 +235,9 @@ impl Live {
         }
     }
 
-    /// Stop counting those of `records` that hold nothing live: the
-    /// `MoveBlobs` that was to name them was not kept.
+    /// Stop counting those of `records` that hold nothing live: after a
+    /// `MoveBlobs` that failed, or one that names a later copy of the same
+    /// blob.
     #[cfg_attr(
         not(all(any(test, feature = "test-support"), feature = "write")),
         allow(dead_code)

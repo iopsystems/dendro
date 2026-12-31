@@ -5023,7 +5023,11 @@ safe in every order of loss.
 
 No test distinguishes the sync of the zeros: every later sync of the
 file that returns covers them too, so a test sees the zeros durable by
-the time anything it checks is. It stays because the zeros must be
+the time anything it checks is. (Corrected 2026-12-31: that reason is
+incomplete. With no change in progress, the open's rewrite of the tail
+syncs before any `seq` is issued, and that sync covers the zeros; no
+test has a power loss in an open that completes a change in progress
+beside a position held in part.) It stays because the zeros must be
 durable before the open issues a `seq` or writes a growth: without the
 sync, a power loss before the next sync that returns may keep a later
 header with a reissued `seq` and a length change over the position, and
@@ -5090,7 +5094,8 @@ its header), in which a reader's 3 segments become 2 both without
 is the one that holds the zeros before the first `seq`. The shared
 helper also asserts that each crash pick reached its state: after the
 first power loss the file ends 4,096 bytes into a position whose block
-holds a header, and after the last the length covers the position and
+is not all zeros (corrected 2026-12-31: this said "holds a header",
+which the helper does not check), and after the last the length covers the position and
 the change's header did not land.
 
 **The journal's fifth round** said `high_seq` and `head_seq` were maxima
@@ -5309,8 +5314,11 @@ not lower the clip (`a_later_caller_carry_with_a_lower_through_ts_keeps_the_clip
 in `catalog.rs`, red with `below_ts = Some(clip)`); the cold region's
 `end` put back when a `Blobs` record's sync fails
 (`a_failed_blobs_sync_leaves_the_cold_regions_end`, red with
-`r.ends.extend(before)` removed; a failed write does not reach the
-case, since `end` moves only after a write returns); the blobs-to-name
+`r.ends.extend(before)` removed; a failed write reaches it only when an
+earlier record of the same move was written (corrected 2026-12-31: this
+said a failed write does not reach the case, since `end` moves only
+after a write returns, which is false for a move of two or more `Blobs`
+records)); the blobs-to-name
 hold cleared on that path (`a_failed_blobs_write_keeps_no_region_for_blobs_to_name`,
 red with `r.to_name.clear()` removed); a failed `MoveBlobs` commit
 closes its cold region (`a_failed_move_commit_closes_its_cold_region`,
@@ -5362,4 +5370,6 @@ release build: `random_cleaning_with_readers` over seeds 1..301 in each
 crash mode (17708 moves, 9202 caller carries and 5903 document carries
 returned; 797 held views read as evicted; 11 synced reads met the
 lost-marker defect above), and both full crash sweeps (13689 power
-losses in the first, 4914 of them after a failed move).
+losses in the first, and 4914 runs with a failed move; corrected
+2026-12-31: this said 4914 of the power losses came after a failed
+move, but the count includes runs in which no power loss happened).
