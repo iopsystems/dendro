@@ -846,14 +846,16 @@ Switch ==
 (* TailLate: the left region's tail punch, queued by Switch, issued later  *)
 (* (§R7.3: after §7's full sync that follows the change; the writer issues *)
 (* it from that sync, which may come after more commits, reader steps, a   *)
-(* close, or inside the change's own frees of held positions).  t is        *)
-(* <<position, prev_end, left header>>; the punch needs the position to    *)
-(* hold the left header still (it is not reused: Free drops the entry).    *)
-(* The model's syncs are all full syncs, so it may issue the punch at any  *)
-(* idle state after Switch, as early as the step after it.  PunchFail: it  *)
-(* fails (the queue entry goes, as the writer's does after a failed punch  *)
-(* or under ENOSPC).  TailBad: the punch removes a slot the durable log    *)
-(* names, or the durable base's.                                           *)
+(* close, or inside the change's own frees of held positions or of cold   *)
+(* regions nothing keeps).  t is <<position, prev_end, left header>>; the  *)
+(* punch needs the position to hold the left header still (it is not      *)
+(* reused: Free drops the entry).  The model's syncs are all full syncs,   *)
+(* so it may issue the punch at any idle state after Switch, as early as   *)
+(* the step after it.  A writer stopped at the cap can still issue a       *)
+(* queued punch from a full sync; the model's stopped writer ("down")      *)
+(* takes no step.  PunchFail: it fails (the queue entry goes, as the       *)
+(* writer's does after a failed punch or under ENOSPC).  TailBad: the      *)
+(* punch removes a slot the durable log names, or the durable base's.     *)
 TailBad(p, pe) == LET d == DurOpen IN
                   d.t = "opened" /\ \/ p = d.base
                                     \/ \E e \in d.cat \cup (IF IdxHold THEN IdxRefs(d.ids) ELSE {}) :
@@ -2286,6 +2288,13 @@ NoRewriteReadFree == \A r \in Readers :
 (* prev_end).                                                               *)
 NoLateTail == ~(/\ w.k > 2 /\ \E r \in Readers : rd[r].pc # "idle"
                 /\ \E t \in w.tq : \E s \in RecSlots : s >= t[2] /\ cells[t[1]][s] # 0)
+
+(* TailLate's second witness: an idle (or closed) writer whose queued   *)
+(* tail punch would remove a record, its position still holding the left *)
+(* header.  It shows a late punch that removes something.                *)
+NoTailCut == ~(/\ w.pc \in {"idle", "closed"}
+               /\ \E t \in w.tq : /\ cells[t[1]][0] = t[3]
+                                /\ \E s \in RecSlots : s >= t[2] /\ cells[t[1]][s] # 0)
 
 TypeOK ==
     /\ nreg \in 1..NP /\ dnreg \in 1..NP

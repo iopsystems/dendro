@@ -476,15 +476,19 @@ what it finds is a behaviour of `Spec`.
 `TailLate` takes the left region's tail punch out of `Switch`'s step, as
 the writer issues it: after §7's full sync that follows the change
 (§R7.3), which can come after more commits into the new head, reader
-steps or a close. `Switch` queues `<<position, prev_end, left header>>`
+steps or a close, or inside the change's own frees of held positions or
+of cold regions nothing keeps. `Switch` queues `<<position, prev_end, left header>>`
 in `w.tq`, and `TailPunch` issues it at any later idle or closed writer
 state while the position still holds that header; under `PunchFail` it
 may fail. A kill, a power loss or a writer open loses the queue, and
 `Free` of the position drops its entry. The model's syncs are all full
 syncs, so `TailPunch` may come as early as the step after `Switch`.
 `TailBad` sets `PunchSafe`'s flag if the punch would remove a slot the
-durable log names. `TailLate` excludes `TailSure`. The `reg_late_*`
-configs have it on; `NoLateTail` is its witness. The table that pairs
+durable log names. `TailLate` excludes `TailSure`. A writer stopped at
+the cap can still issue a queued punch from a full sync, while the
+model's stopped writer takes no step; `CapN` is 0 in every late config.
+The `reg_late_*` configs have it on; `NoLateTail` and `NoTailCut` are
+its witnesses. The table that pairs
 each of the region writer's file calls, and each reader read, with the
 model's actions is in the journal entry's round 9.
 
@@ -931,7 +935,15 @@ The journal entry's round 8 adds, with `IdxHold`:
 The `reg_late_*` configs (`TailLate`, at the end of `gen.py`) are
 `reg_base`, `reg_base_punchfail`, `reg_lazy_crash`, `reg_faults` and
 `reg_p_crash` with the tail punch issued late; `reg_late_reach` is the
-witness `NoLateTail` on `reg_faults`'s bounds.
+witness `NoLateTail` on `reg_faults`'s bounds. In `reg_late_base` and
+`reg_late_base_punchfail` no commit fails and there are no markers, so
+the tail is always empty and `TailPunch` removes nothing; the other
+three reach a tail with records. `reg_late_code` checks a late punch
+against a reader under the code's rules: `reg_late_base` with `Tomb`,
+`Probe5`, `FixIPHdr2`, `MixedRead`, `Probe6`, `RetryIdx`, `RetryMove`,
+`IdxSame` and `SyncFail`, `K = 2`, `MaxRec = 4`, `MaxHdr = 4`, and
+`ViewsCurrent` added to the invariants; `reg_late_code_reach` is its
+witness `NoTailCut` (a queued punch that would remove a record).
 
 Round 6's configs are at the end of `gen.py`, before the parts configs.
 `reg_r6_move2` (item 18) and `reg_r6_reissue3` (item 20) check the

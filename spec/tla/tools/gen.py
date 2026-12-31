@@ -810,3 +810,14 @@ for n, o in LATE.items():
     rwrite(n, dict(o, TailLate=T))
 rwrite("reg_late_reach", dict(RCONFIGS["reg_faults"], TailLate=T), inv="TypeOK NoLateTail")
 rwrite("reg_late_p_crash", m(RBASE, P7["reg_p_crash"], TailLate=T), inv=PINV)
+
+# A late punch against a reader under the code's rules (tombstones, the
+# probes, mixed reads, the retries, failed syncs), with ViewsCurrent; and
+# its witness that a queued punch removes a record.  In reg_late_base and
+# reg_late_base_punchfail no commit fails and there are no markers, so the
+# tail is empty there.
+LATE_CODE = dict(RCONFIGS["reg_base"], Tomb=T, Probe5=T, FixIPHdr2=T, MixedRead=T,
+                 Probe6=T, RetryIdx=T, RetryMove=T, IdxSame=T, SyncFail=T,
+                 K=2, MaxRec=4, MaxHdr=4, TailLate=T)
+rwrite("reg_late_code", LATE_CODE, inv=RINV + " ViewsCurrent")
+rwrite("reg_late_code_reach", LATE_CODE, inv="TypeOK NoTailCut")
