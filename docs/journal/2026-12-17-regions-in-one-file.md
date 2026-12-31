@@ -5089,7 +5089,12 @@ needed, never lower. That holds for the headers the open reads; it is
 corrected in place above.
 
 **Counts at this change's code.** `cargo test --all-features
---no-fail-fast` passes 1062 tests (14 ignored).
+--no-fail-fast` passes 1064 tests (14 ignored), and `cargo test
+--no-default-features --features archive` 514 (2 ignored); the second
+review's two tests added 2 to the first and none to the second, which
+builds without the `write` feature they need. The second review changed no code outside
+the simulator's tests, so the sweeps and random ranges below, run at
+the first review's code, were not repeated.
 `random_work_with_verify_after_every_end` reports 0 bad over seeds
 400..700 and 2000..2300.
 `SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0 1000 4`
