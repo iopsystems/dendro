@@ -1263,9 +1263,8 @@ in. The simulation's ext4 mode keeps that order and does not reach the
 case; its xfs mode, which moves the length when a write lands whole, and
 `CrashMode::Adversarial` do. The header's sync never returned, so
 nothing was written after it in that region, and the open does not see
-it:
-the header vector holds only positions the file holds whole (§R5 step
-2), so its `seq` is not counted toward the next (§R8.3). Left in place,
+it: the header vector holds only positions the file holds whole (§R5
+step 2), so its `seq` is not counted toward the next (§R8.3). Left in place,
 it reads again once a later growth makes the file hold the position
 whole and the power fails after that growth's length change and before
 its header is written. By then its `seq` can be in use at another
