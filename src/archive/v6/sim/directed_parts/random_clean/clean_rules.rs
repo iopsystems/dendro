@@ -152,3 +152,85 @@ fn a_move_into_two_cold_regions_raises_the_opens_high_seq_to_the_higher() {
         "b {b}: the open wrote {written:?}"
     );
 }
+
+/// §R6.4 for a `Blobs` record: a failed sync of the file may have dropped
+/// any of its dirty pages, an owed marker in the head region among them,
+/// though the sync was for the moved blobs. The writer leaves the head
+/// region, as after a failed sync of a part, so no record follows a hole
+/// there. The sync that fails is the new cold region's header's, then the
+/// record's.
+#[test]
+fn a_failed_blobs_sync_leaves_the_head_region_with_its_owed_marker() {
+    for n in 1..3 {
+        let mut s = Sim::new();
+        s.segments(200, 300);
+        s.put(400, 2000);
+        s.end_before_a_page(401);
+        s.lw(|w| w.close_cold_for_test());
+        let head = s.lw(|w| w.head_region());
+        s.fs.fail_nth_sync(Who::Writer, n);
+        let r = s.lw(|w| w.move_blobs(&[(s.src, s.stream, 400, MOVE_DATA)]));
+        assert!(r.is_err(), "sync {n}");
+        assert_eq!(s.fs.hooks_pending(), 0, "sync {n}");
+        assert_eq!(s.lw(|w| w.pending_for_test()), "leave", "sync {n}");
+        s.segment(3000).unwrap();
+        assert_ne!(s.lw(|w| w.head_region()), head, "sync {n}");
+        let want = s.catalog();
+        s.power_loss(false);
+        reads_as(&s.path, &want);
+    }
+}
+
+/// A damaged segment blob and a damaged document body: `MoveBlobs` and
+/// `CarryDocument` are each refused as `Corrupt`, before any write or
+/// sync.
+#[test]
+fn a_damaged_blob_and_a_damaged_body_are_refused_with_nothing_written() {
+    use std::os::unix::fs::FileExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d.dendro");
+    let faults = Faults::none();
+    let mut w = ArchiveMut::create_with_layout_faults(&path, LAYOUT, faults.clone()).unwrap();
+    let meta = SourceMeta {
+        labels: Default::default(),
+        metadata: Default::default(),
+        clock_anchor_wall_ns: 0,
+    };
+    let id = w.insert_source(&meta).unwrap();
+    let m = SegmentMeta {
+        rows: 1,
+        first_ts: 0,
+        last_ts: 5,
+    };
+    w.insert_segment(id, "s", 0, &m, b"a segment to damage")
+        .unwrap();
+    let (src, stream) = w.with_log_writer(|lw| {
+        let (&src, s) = lw.catalog().sources.iter().next().unwrap();
+        (src, s.stream_id("s").unwrap())
+    });
+    w.with_log_writer(|lw| {
+        lw.commit(&[Op::PutDocument(PutDocument {
+            uuid: "u".into(),
+            kind: "k".into(),
+            name: "d0".into(),
+            content: Some(("s".into(), b"\"a body to damage\"".to_vec())),
+            created_wall_ns: 0,
+            supersedes: None,
+        })])
+    })
+    .unwrap();
+    let b = std::fs::read(&path).unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    for pat in [&b"a segment to damage"[..], b"a body to damage"] {
+        let at = b.windows(pat.len()).position(|x| x == pat).unwrap();
+        f.write_all_at(b"X", at as u64).unwrap();
+    }
+    drop(f);
+    let calls = faults.count();
+    let r = w.with_log_writer(|lw| lw.move_blobs(&[(src, stream, 0, MOVE_DATA)]));
+    assert!(matches!(r, Err(Error::Corrupt { .. })), "{r:?}");
+    assert_eq!(faults.count(), calls, "no write or sync for the move");
+    let d = w.with_log_writer(|lw| lw.carry_document("u"));
+    assert!(matches!(d, Err(Error::Corrupt { .. })), "{d:?}");
+    assert_eq!(faults.count(), calls, "no write or sync for the carry");
+}
