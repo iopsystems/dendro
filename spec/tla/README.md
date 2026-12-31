@@ -792,8 +792,8 @@ with `IdxHold`) serve `NoOpenRedoParts`, `NoOpenRedoFailed` and
 **A header retry and parts.** With `RetryMove`, a failed header sync
 leaves `w.n = -1`. §R6.3 sends that retry to step 2, past the parts, so
 `w.hf` (set only with `Parts`) keeps `PartWrite` off until the change
-completes. A writer open that completes a change in progress may still
-write parts before its header (§R12). `NoLateCold` checks the guard:
+completes or a writer open clears it. A writer open that completes a
+change in progress may still write parts before its header (§R12). `NoLateCold` checks the guard:
 before any writer open, a change's `Index` being synced names no part
 in a cold region whose header was written after one of that change's
 failed header attempts (a header at a held position with a `seq` above
@@ -865,16 +865,16 @@ Failed syncs and retries:
 
 - `reg_p_faults` reaches the hold of a failed `Index`
   (`reg_p_faults_reach`) and checks it through `HoldKept`:
-  `MutNoPartHold` fails `HoldKept` there. `reg_p_crash` and
+  `MutNoPartHold` fails `HoldKept` there (a scratch run). `reg_p_crash` and
   `reg_p_faults_crash` (the same with dropped pages) check it through a
   writer open (`WriterReopens`).
 - `reg_p_crash_idxsame` is `reg_p_crash` with `IdxSame`: a change's
   retry syncs the same `Index` record again, naming the same parts, as
-  §R6.3 says. With `IdxSame` off the retry writes a new `Index`. That
-  `Index` names no part written after the failure (`PartWrite` needs
-  `w.n = -1`), and can name fewer parts than the failed one: its cold
-  region closed after the failure, `Unpend` drops a pending part, and
-  the retry states its items inline.
+  §R6.3 says. With `IdxSame` off the live writer's retry writes a new
+  `Index`. That `Index` names no part written after the failure
+  (`PartWrite` needs `w.n = -1`), and can name fewer parts than the
+  failed one: its cold region closed after the failure, `Unpend` drops
+  a pending part, and the retry states its items inline.
 - No retry by the live writer names a part written after its change's
   failure. After a failed `Index` no part is written while its retry
   is owed. After a failed header, `w.hf` keeps `PartWrite` off until

@@ -2080,8 +2080,8 @@ hold", describes it; in short:
   that an `Index` names (an entry or a part) is in use, for each `Index`
   in the file under the header it was written under that is the base's
   (in its log, or one whose sync failed) or a change's not yet excluded.
-- `w.hf`: no part is written after a failed header attempt until the
-  change completes (below).
+- `w.hf`: the live writer writes no part after a failed header attempt
+  until the change completes; a writer open clears it (below).
 
 Every run has 4 TLC workers, one run at a time, on a machine shared
 with other builds, so times are run stats only. For a counterexample
@@ -2374,9 +2374,9 @@ states), `reg_p_crash` (1,087,931) and `reg_p_np4` (510,942, without
 `NoLateCold`) pass their other invariants, and `reg_p_crash_idxsame`
 (385,665), `reg_p_close_crash` (549,082) and `reg_p_faults_crash`
 (8,208,986) pass `WriterReopens`, `Durable`, `PunchSafe` and
-`HoldKept` (scratch runs). No other parts config has failed syncs, so
-none can reach a failed header. So `NoLateCold` on `reg_p_np4` is the
-only check of the guard.
+`HoldKept` (scratch runs). No other passing parts config has failed
+syncs, so none can reach a failed header. So `NoLateCold` on
+`reg_p_np4` is the only check of the guard.
 
 ### §R12's rows about parts, again
 
@@ -2404,10 +2404,10 @@ them:
 
 ### Does the design hold?
 
-**Yes, at the bounds run.** No config with the hold fails, and the hold
-is needed at these bounds for the live writer, a log `Index`'s
-addition included, and for a writer open (the three mutations of the
-hold). No rule of the design was refuted, so no
+**Yes, at the bounds run.** Every config in the table above, each with
+the hold, passes, and the hold is needed at these bounds for the live
+writer, a log `Index`'s addition included, and for a writer open (the
+three mutations of the hold). No rule of the design was refuted, so no
 rule change is proposed.
 
 What this round does not cover:
