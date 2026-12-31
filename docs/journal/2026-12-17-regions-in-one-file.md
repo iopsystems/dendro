@@ -5057,6 +5057,6 @@ corrected in place above.
 `SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0 1000 4`
 exits 0: of the 1000 seeds, 977 wrote a part, 44 rewrote one, 799
 stopped naming a part all of whose entries had died, and 581 freed a
-cold region (the fifth round: 973, 37, 794, 551; the simulator's zeros
-past the end change what a seed does). The linear sweep over the same
+cold region (the fifth round: 973, 37, 794, 551; the open's zeroing and the
+simulator's zeros past the end change what a seed does). The linear sweep over the same
 range fails only on seeds 180 and 697.
