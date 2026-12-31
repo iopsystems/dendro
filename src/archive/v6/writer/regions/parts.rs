@@ -27,9 +27,9 @@ use super::{
     WPart, INDEX_SLACK, PART_META,
 };
 use crate::archive::v6::catalog::{Catalog, Segment};
-use crate::archive::v6::io::ReadAt;
 use crate::archive::v6::codec::{len32, Blob, Put, Ref};
 use crate::archive::v6::index::{self, encode_index_in, put_segment, Addrs, IndexMeta};
+use crate::archive::v6::io::ReadAt;
 use crate::archive::v6::log;
 use crate::archive::v6::ops::Op;
 use crate::archive::v6::record::{encode_seeded, read_framed, Kind, Layout};
@@ -231,7 +231,11 @@ impl Regions {
             let mut entries: Vec<(i64, u32, u64, &Segment)> = inline.sources[&source_id]
                 .streams
                 .iter()
-                .flat_map(|(&sid, st)| st.segments.iter().map(move |(&q, g)| (g.last_ts, sid, q, g)))
+                .flat_map(|(&sid, st)| {
+                    st.segments
+                        .iter()
+                        .map(move |(&q, g)| (g.last_ts, sid, q, g))
+                })
                 .collect();
             entries.sort_by_key(|e| (e.0, e.1, e.2));
             let mut body_len = 4u64;
@@ -575,7 +579,9 @@ impl LogWriter {
     /// A read that fails, an `Index` that does not decode, or a part that
     /// does not read or check, is an error: the caller then frees nothing
     /// rather than a region such an `Index` might name.
-    pub(super) fn index_names(&self) -> std::io::Result<(BTreeSet<u64>, BTreeMap<u64, (u64, u64)>)> {
+    pub(super) fn index_names(
+        &self,
+    ) -> std::io::Result<(BTreeSet<u64>, BTreeMap<u64, (u64, u64)>)> {
         let r = self.rg();
         let base = r.head_in_use().seq;
         let m = Mapped {
@@ -670,7 +676,11 @@ impl LogWriter {
             check_headers: false,
         };
         let mut out = BTreeSet::new();
-        for &at in self.region_frames(&BTreeSet::from([base]))?.range(from + 1..).map(|(a, _)| a) {
+        for &at in self
+            .region_frames(&BTreeSet::from([base]))?
+            .range(from + 1..)
+            .map(|(a, _)| a)
+        {
             if at >= self.end {
                 break;
             }
@@ -754,9 +764,7 @@ impl LogWriter {
             .parts
             .iter()
             .filter_map(|p| match &p.content {
-                Body::Segments(list) => {
-                    Some((p.body.offset, list.iter().map(|e| e.1).collect()))
-                }
+                Body::Segments(list) => Some((p.body.offset, list.iter().map(|e| e.1).collect())),
                 Body::Metadata(_) => None,
             })
             .collect()

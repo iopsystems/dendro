@@ -1225,7 +1225,10 @@ impl LogWriter {
             let next = if self.rg().mutated(Mutation::RoomFromNewestIndex) {
                 self.rg().last_index_len
             } else {
-                self.rg().plan(&self.catalog).len.saturating_add(INDEX_SLACK)
+                self.rg()
+                    .plan(&self.catalog)
+                    .len
+                    .saturating_add(INDEX_SLACK)
             };
             if !room_empty(next) {
                 return Err(too_large(self));
@@ -2367,6 +2370,12 @@ impl Regions {
         let meta = self.encode_index_meta(catalog, self.head_addr(at), self.head);
         encode_seeded(Some(self.seed()), Kind::Index as u8, number, at, &meta, &[])
     }
+}
+
+/// Whether `c` names an item in the region `seq`.
+#[cfg(test)]
+pub(crate) fn catalog_names_seq_for_test(c: &Catalog, seq: u64) -> bool {
+    catalog_seqs(c).contains(&seq)
 }
 
 /// The seqs of the regions a catalog names an item in: every pin, each

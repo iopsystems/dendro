@@ -811,10 +811,10 @@ pub(crate) fn split(catalog: &Catalog, named: &[NamedPart<'_>]) -> (Catalog, Vec
                     let known_dead = np.dead.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0);
                     let live = !known_dead
                         && held
-                        .streams
-                        .get(stream_id)
-                        .and_then(|st| st.segments.get(seq))
-                        == Some(seg);
+                            .streams
+                            .get(stream_id)
+                            .and_then(|st| st.segments.get(seq))
+                            == Some(seg);
                     let taken = live
                         && source
                             .streams

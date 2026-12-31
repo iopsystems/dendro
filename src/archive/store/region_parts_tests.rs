@@ -58,7 +58,12 @@ fn source_meta() -> SourceMeta {
     SourceMeta {
         labels: [("n".to_string(), "a".to_string())].into_iter().collect(),
         metadata: (0..40)
-            .map(|i| (format!("key{i:02}"), format!("value {i} {}", "x".repeat(40))))
+            .map(|i| {
+                (
+                    format!("key{i:02}"),
+                    format!("value {i} {}", "x".repeat(40)),
+                )
+            })
             .collect(),
         clock_anchor_wall_ns: 0,
     }
@@ -69,7 +74,8 @@ impl Rec {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("p.dendro");
         let faults = Faults::none();
-        let mut db = ArchiveMut::create_with_layout_faults(&path, layout(), faults.clone()).unwrap();
+        let mut db =
+            ArchiveMut::create_with_layout_faults(&path, layout(), faults.clone()).unwrap();
         let id = db.insert_source(&source_meta()).unwrap();
         let m = crate::archive::SegmentMeta {
             rows: 1,
@@ -160,8 +166,7 @@ impl Rec {
         self.close();
         self.faults = Faults::none();
         self.db = Some(
-            ArchiveMut::open_with_layout_faults(&self.path, layout(), self.faults.clone())
-                .unwrap(),
+            ArchiveMut::open_with_layout_faults(&self.path, layout(), self.faults.clone()).unwrap(),
         );
     }
 
@@ -185,8 +190,8 @@ fn norm(c: &Catalog) -> String {
     let mut out = String::new();
     for (id, s) in &c.sources {
         out += &format!(
-            "source {id} {} {:?} {:?} {:?} {} {:?}\n",
-            s.uuid, s.origin, s.labels, s.metadata, s.complete, s.heartbeat
+            "source {id} {:?} {:?} {:?} {} {:?}\n",
+            s.origin, s.labels, s.metadata, s.complete, s.heartbeat
         );
         for (sid, st) in &s.streams {
             out += &format!("  stream {sid} {}\n", st.name);
@@ -461,9 +466,9 @@ fn set_identity_stops_naming_the_metadata_part() {
     r.segments(1, 20, 20);
     r.index();
     let body = r.metadata_part().expect("the metadata moved");
-    let new: BTreeMap<String, String> = (0..30)
-        .map(|i| (format!("new{i:02}"), "y".repeat(50)))
-        .collect();
+    // The same map: the rewrite rule alone would keep the part, so only
+    // the `SetIdentity` row stops naming it.
+    let new: BTreeMap<String, String> = source_meta().metadata;
     r.commit(vec![Op::SetIdentity {
         source_id: r.src,
         labels: [("n".to_string(), "b".to_string())].into(),
@@ -566,10 +571,384 @@ fn a_part_half_dead_inside_is_rewritten() {
     assert!(2 * dead.len() >= n, "{dead:?} of {n}");
     r.drop_segments(&dead);
     r.index();
-    assert!(r.held().iter().all(|h| h.1 != body), "the part is named again");
+    assert!(
+        r.held().iter().all(|h| h.1 != body),
+        "the part is named again"
+    );
     let segs = &r.catalog().sources[&r.src].streams[&r.stream].segments;
     for q in seqs.iter().step_by(2) {
         assert!(segs.contains_key(q), "live segment {q} kept");
     }
+    reopens_as_written(&mut r);
+}
+
+/// The positions of the cold regions the writer has in use.
+fn cold_regions(r: &Rec) -> Vec<u32> {
+    r.w(|w| w.regions_in_use_for_test())
+        .into_iter()
+        .filter(|u| u.2 == Role::Cold)
+        .map(|u| u.0)
+        .collect()
+}
+
+/// The part `ref`s (body log addresses) the `Index` records of the log a
+/// reader opens at `path` name.
+fn named_at_open(path: &Path) -> Vec<u64> {
+    let f = std::fs::File::open(path).unwrap();
+    let o = crate::archive::v6::log::open(&f, "t").unwrap();
+    o.regions.unwrap().parts.refs().map(|r| r.offset).collect()
+}
+
+/// Open `path` for writing, check the regions in use with `check`, and
+/// close; then a reader's catalog is `want` and `verify` finds nothing.
+fn writer_open(path: &Path, want: &str, check: impl FnOnce(&LogWriter)) {
+    let db = ArchiveMut::open_with_layout(path, layout()).unwrap();
+    {
+        let state = db.db.state.borrow();
+        let State::Writer(w) = &*state else {
+            unreachable!()
+        };
+        assert_eq!(norm(w.catalog()), want, "the writer open's catalog");
+        assert_eq!(*w.region_live(), w.region_live_rebuilt());
+        check(w);
+    }
+    drop(db);
+    assert_eq!(norm(&opened(path).unwrap()), want, "after the writer open");
+    verified(path);
+}
+
+/// An in-region `Index` whose new parts were written and synced, and whose
+/// own write or sync then failed: the copy a kill leaves, and the parts
+/// the `Index` was to name, the new cold region they went to, and the cold
+/// region of the parts named before. `named` picks a failure after which
+/// the `Index`'s bytes persisted (a failed sync), or not (a failed write).
+fn index_fails_after_parts(named: bool) -> (Limits, Rec, PathBuf, Vec<u64>, u32, u32) {
+    for k in 1..40 {
+        let (l, r) = with_parts();
+        let old_cold = cold_regions(&r)[0];
+        r.segments(200, 300, 20);
+        r.w(|w| w.close_cold_for_test());
+        let before = r.held();
+        r.fail_in(k);
+        let res = r.w(|w| w.write_index());
+        r.faults.set(None);
+        let new: Vec<u64> = r
+            .held()
+            .into_iter()
+            .filter(|h| !before.contains(h))
+            .map(|h| h.1)
+            .collect();
+        if res.is_ok() || new.is_empty() || r.w(|w| w.pending_for_test()) != "leave" {
+            continue;
+        }
+        let copy = r.killed_copy();
+        let at_open = named_at_open(&copy);
+        if new.iter().all(|a| at_open.contains(a)) != named {
+            continue;
+        }
+        let new_cold = *cold_regions(&r)
+            .iter()
+            .find(|&&p| p != old_cold)
+            .expect("a second cold region");
+        return (l, r, copy, new, old_cold, new_cold);
+    }
+    panic!("no failure left the state asked for");
+}
+
+/// §R12, "parts written and synced, the `Index` that names them not yet
+/// durable": a writer open frees a cold region that holds nothing named,
+/// and keeps one that holds named parts.
+#[test]
+fn parts_synced_before_an_index_that_never_lands() {
+    let (_l, r, copy, _new, old_cold, new_cold) = index_fails_after_parts(false);
+    let want = norm(&r.catalog());
+    writer_open(&copy, &want, |_| {});
+    assert_eq!(
+        role_at(&copy, old_cold),
+        Some(Role::Cold),
+        "named parts kept"
+    );
+    assert_eq!(
+        role_at(&copy, new_cold),
+        Some(Role::Tombstone),
+        "unnamed parts freed"
+    );
+}
+
+/// §R12, "an `Index` naming parts fails its write or sync, its bytes
+/// persist, the writer is killed before it leaves the region": the open
+/// reads the `Index` and its parts, and a writer open keeps their region.
+#[test]
+fn an_index_naming_parts_that_failed_and_persisted_keeps_them() {
+    let (_l, r, copy, new, _old_cold, new_cold) = index_fails_after_parts(true);
+    let want = norm(&r.catalog());
+    writer_open(&copy, &want, |w| {
+        let held: Vec<u64> = w.parts_held().into_iter().map(|h| h.2).collect();
+        assert!(new.iter().all(|a| held.contains(a)), "{held:?}");
+    });
+    assert_eq!(role_at(&copy, new_cold), Some(Role::Cold));
+}
+
+/// A region change whose header synced and whose `Index`, naming new
+/// parts, failed: the copy a kill leaves, the new parts' cold region, and
+/// whether the `Index` persisted (`landed`) as `want_landed` asks.
+fn change_index_fails(want_landed: bool) -> (Limits, Rec, PathBuf, u32) {
+    for k in 1..40 {
+        let (l, r) = with_parts();
+        let old_cold = cold_regions(&r)[0];
+        r.segments(200, 300, 20);
+        r.w(|w| {
+            w.close_cold_for_test();
+            w.force_region_change();
+        });
+        r.fail_in(k);
+        let res = r.commit(vec![r.seg_op(300)]);
+        r.faults.set(None);
+        if res.is_ok() || r.w(|w| w.pending_for_test()) != "index" {
+            continue;
+        }
+        let Some(&new_cold) = cold_regions(&r).iter().find(|&&p| p != old_cold) else {
+            continue;
+        };
+        let copy = r.killed_copy();
+        let f = std::fs::File::open(&copy).unwrap();
+        let o = crate::archive::v6::log::open(&f, "t").unwrap();
+        let landed = o.regions.unwrap().in_progress.is_none();
+        if landed == want_landed {
+            return (l, r, copy, new_cold);
+        }
+    }
+    panic!("no failure left the state asked for");
+}
+
+/// §R12, "region change: parts and header synced, the new `Index` not":
+/// the base is read with its own parts; a writer open completes the change
+/// at another position with new parts of its own, and frees the failed
+/// attempt's cold region. The live writer writes the same `Index` again.
+#[test]
+fn a_change_whose_index_did_not_land_leaves_its_parts_dead() {
+    let (_l, mut r, copy, new_cold) = change_index_fails(false);
+    let want = norm(&r.catalog());
+    writer_open(&copy, &want, |_| {});
+    assert_eq!(role_at(&copy, new_cold), Some(Role::Tombstone));
+    let held = r.held();
+    r.segments(300, 302, 1);
+    assert_eq!(r.w(|w| w.pending_for_test()), "none");
+    assert!(held.iter().all(|h| r.held().contains(h)));
+    reopens_as_written(&mut r);
+}
+
+/// §R12, "region change: the `Index`, naming new parts, fails its sync,
+/// after the header's sync returned; the writer is killed before the
+/// retry": the `Index`'s bytes persisted, so the change completed, and a
+/// writer open keeps the parts it names.
+#[test]
+fn a_change_whose_failed_index_landed_keeps_its_parts() {
+    let (_l, mut r, copy, new_cold) = change_index_fails(true);
+    let want = norm(&r.catalog());
+    writer_open(&copy, &want, |_| {});
+    assert_eq!(role_at(&copy, new_cold), Some(Role::Cold));
+    r.segments(300, 302, 1);
+    reopens_as_written(&mut r);
+}
+
+/// §R12, "a part rewritten by cleaning or by §R3.1's rule, the new `Index`
+/// durable, the old part's region not yet punched", and §R7.2's `Index`
+/// hold: the old parts' cold region is kept, by the writer and by a writer
+/// open, while an earlier `Index` in the base's log names it, and freed by
+/// the region change after which none does.
+#[test]
+fn a_rewritten_parts_region_is_kept_until_the_next_region_change() {
+    let (_l, mut r) = with_parts();
+    let old_cold = cold_regions(&r)[0];
+    r.w(|w| w.close_cold_for_test());
+    // Keep the first entry of each part: every part is half dead or more
+    // outside its dead prefix, and is rewritten.
+    let dead: Vec<u64> = r
+        .parts_of()
+        .into_iter()
+        .flat_map(|(_, seqs)| seqs.into_iter().skip(1))
+        .collect();
+    r.drop_segments(&dead);
+    r.index();
+    let held: Vec<u64> = r.held().into_iter().map(|h| h.1).collect();
+    assert!(
+        held.iter()
+            .all(|&a| region::seq_of(a) != region::seq_of(r.parts_of_seq(old_cold))),
+        "{held:?}"
+    );
+    assert_eq!(role_at(&r.path, old_cold), Some(Role::Cold));
+    verified(&r.path);
+    // A writer open after a clean close goes on in the same region, whose
+    // log still has the `Index` that names the old parts.
+    r.reopen();
+    assert_eq!(role_at(&r.path, old_cold), Some(Role::Cold));
+    verified(&r.path);
+    // The region change ends the hold.
+    r.w(|w| w.force_region_change());
+    r.segments(300, 301, 1);
+    assert_eq!(role_at(&r.path, old_cold), Some(Role::Tombstone));
+    reopens_as_written(&mut r);
+}
+
+impl Rec {
+    /// A log address in the region at position `p`, for its `seq`.
+    fn parts_of_seq(&self, p: u32) -> u64 {
+        let seq = self
+            .w(|w| w.regions_in_use_for_test())
+            .into_iter()
+            .find(|u| u.0 == p)
+            .expect("in use")
+            .1;
+        region::addr(seq, 0)
+    }
+}
+
+/// §R12, "a segment of a part dropped or moved after the newest `Index`":
+/// the open merges the part's entry, then applies the log; the next
+/// `Index`, a writer open's, sets its `dead` bit.
+#[test]
+fn a_segment_of_a_part_dropped_after_the_newest_index() {
+    let (_l, r) = with_parts();
+    let body = r.part_with(5);
+    r.drop_segments(&[5]);
+    let copy = r.killed_copy();
+    let want = norm(&r.catalog());
+    assert_eq!(norm(&opened(&copy).unwrap()), want);
+    writer_open(&copy, &want, |w| {
+        let parts = w.newest_parts_for_test();
+        let p = parts.iter().find(|p| p.body.offset == body).unwrap();
+        let Edits::Segments { dead, .. } = &p.edits else {
+            unreachable!()
+        };
+        assert!(dead.iter().any(|&b| b != 0), "a dead bit set");
+    });
+    // And once more, from the `Index` that states the bit.
+    writer_open(&copy, &want, |_| {});
+}
+
+/// §R7.2's `Index` hold without parts: a writer open keeps a region that
+/// only an earlier `Index` in the base's log names, through an inline
+/// reference, though the catalog names nothing in it.
+#[test]
+fn a_writer_open_keeps_a_region_only_an_earlier_index_names() {
+    let _l = limits(NO_PARTS.0, NO_PARTS.1);
+    let mut r = Rec::new();
+    r.segments(1, 4, 1);
+    let (p0, _) = r.w(|w| w.head_region());
+    r.w(|w| w.force_region_change());
+    // The change's `Index` names the segments in the first region.
+    r.segments(4, 5, 1);
+    assert_ne!(r.w(|w| w.head_region()).0, p0);
+    r.drop_segments(&[0, 1, 2, 3]);
+    let seq0 = r.parts_of_seq(p0);
+    assert!(
+        !crate::archive::v6::writer::regions::catalog_names_seq_for_test(
+            &r.catalog(),
+            region::seq_of(seq0)
+        ),
+        "the catalog names nothing in the first region"
+    );
+    // A clean close writes an `Index` that does not name it; the writer
+    // open goes on in the same region, whose log has the change's `Index`.
+    r.reopen();
+    assert_eq!(role_at(&r.path, p0), Some(Role::Head));
+    assert_eq!(norm(&opened(&r.path).unwrap()), norm(&r.catalog()));
+    verified(&r.path);
+    r.close();
+}
+
+/// A prepare that fills a cold region and goes on in another: the closed
+/// one holds parts synced and not yet named, and is kept until the `Index`
+/// that names them is written (§R7.2).
+#[test]
+fn a_closed_cold_region_with_unnamed_parts_is_kept() {
+    let _l = limits(SMALL.0, SMALL.1);
+    crate::archive::v6::writer::regions::set_cold_cap(Some(3 << 10));
+    struct Cap;
+    impl Drop for Cap {
+        fn drop(&mut self) {
+            crate::archive::v6::writer::regions::set_cold_cap(None);
+        }
+    }
+    let _c = Cap;
+    let mut r = Rec::new();
+    r.segments(1, 200, 20);
+    r.index();
+    assert!(cold_regions(&r).len() >= 3, "{:?}", cold_regions(&r));
+    r.live_checks();
+    reopens_as_written(&mut r);
+}
+
+/// §R6.2 with parts: a commit that does not fit an empty region less the
+/// newest `Index` is still taken when the next change's `Index`, with the
+/// metadata moved into a part, leaves room for it.
+#[test]
+fn a_commit_that_fits_beside_the_next_index_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.dendro");
+    let mut meta = source_meta();
+    meta.metadata.insert("pad".into(), "x".repeat(1_900_000));
+    let id = {
+        let _l = limits(NO_PARTS.0, NO_PARTS.1);
+        let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
+        let id = db.insert_source(&meta).unwrap();
+        drop(db);
+        id
+    };
+    let mut db = ArchiveMut::open_with_layout(&path, layout()).unwrap();
+    let last = {
+        let state = db.db.state.borrow();
+        let State::Writer(w) = &*state else {
+            unreachable!()
+        };
+        w.last_index_len_for_test()
+    };
+    assert!(last > 1_900_000, "{last}");
+    // Beside the newest `Index` it does not fit; beside the next it does.
+    let n = (S - 4096 - last + (100 << 10)) as usize;
+    let row = crate::archive::WalRow {
+        stream: "w".into(),
+        ts: 1,
+        wall_offset: 0,
+        row: vec![7; n],
+    };
+    db.insert_wal_rows(id, &[row]).unwrap();
+    drop(db);
+    let a = Archive::open(&path).unwrap();
+    assert_eq!(a.live_wal(id, "w").unwrap().len(), 1);
+    verified(&path);
+}
+
+/// The acceptance case: a recording whose `Index` would not fit a region
+/// without parts (about 66,000 segments, 4.5 MB inline) stays writable
+/// with §R3.1's T, reopens for writing, and `verify(Full)` finds nothing.
+/// No `Index` is over T.
+#[test]
+fn a_recording_whose_index_outgrows_a_region_stays_writable() {
+    let mut r = Rec::new();
+    let (t, _) = r.w(|w| w.part_limits_used());
+    assert_eq!(t, S / 4);
+    let mut seq = 1;
+    for round in 0..22 {
+        let ops = (seq..seq + 3000).map(|q| r.seg_op(q)).collect();
+        r.commit(ops).unwrap();
+        seq += 3000;
+        let len = r.w(|w| w.last_index_len_for_test());
+        assert!(len <= t, "round {round}: an Index of {len} bytes, T {t}");
+        if round == 10 {
+            r.reopen();
+        }
+    }
+    r.index();
+    assert!(r.w(|w| w.last_index_len_for_test()) <= t);
+    let n = r.catalog().sources[&r.src].streams[&r.stream]
+        .segments
+        .len();
+    assert_eq!(n, 66_001);
+    r.live_checks();
+    reopens_as_written(&mut r);
+    r.reopen();
+    r.segments(seq, seq + 10, 10);
     reopens_as_written(&mut r);
 }
