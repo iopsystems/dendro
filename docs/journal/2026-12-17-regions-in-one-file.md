@@ -4822,8 +4822,10 @@ by hand and reverted; none is a `Mutation` variant.
     synced one landed (see Open questions). (Corrected in the fifth
     round: both get their header block's end, so that reason no longer
     applies; still no test reaches the second case. The list also missed
-    a third: the head header of an earlier failed attempt of a change in
-    progress, which holds no records.) `regions_section` now has a
+    a third: the head header of an earlier failed attempt of a change, in
+    progress or completed before its position was freed, which holds no
+    records. Corrected 2026-12-31: this said only "of a change in
+    progress".) `regions_section` now has a
     debug assertion that every region in use but the head has an `end`;
     `cargo test --all-features --no-fail-fast` passes with it (1055
     tests).
@@ -4923,8 +4925,10 @@ reproduced, and that the `Leave` arm of a region change had no test.
   the catalog names is checked through its reference, and `region_stats`
   counts the region as its header block until it is freed. The regions
   this covers are a cold region opened after the newest `Index`, the
-  head header of an earlier failed attempt of a change in progress, and
-  a region freed before the newest `Index` whose tombstone did not last.
+  head header of an earlier failed attempt of a change, in progress or
+  completed before its position was freed (corrected 2026-12-31: this
+  said only "of a change in progress"), and a region freed before the
+  newest `Index` whose tombstone did not last.
   Tests: sim `a_kill_after_a_failed_index_sync_then_a_power_loss_in_the_open`
   and `a_kill_in_an_index_then_a_failed_open_then_a_power_loss_in_the_next`,
   each red at the fourth round's code. Each asserts that it ran a
@@ -4938,8 +4942,9 @@ reproduced, and that the `Leave` arm of a region change had no test.
   step 2, `rewrite_tail`), and a failed sync fails the open; with a
   change in progress a reader cuts the base's log at the in-progress
   header's `prev_end` (§R5 step 3), a synced point. The parts that
-  `Index` names were synced before it. A header's `prev_end` was a synced point of its predecessor when the
-  writer wrote it, whether or not that header is durable: a writer
+  `Index` names were synced before it. A header's `prev_end` was a
+  synced point of its predecessor when the writer wrote it, whether or
+  not that header is durable: a writer
   leaves a region after a failed sync with bytes unsynced in it, so a
   later sync there does not cover a dropped page. The `prev` of a change
   in progress is that header's, the same kind of value. `high_seq` and
@@ -4964,7 +4969,12 @@ reproduced, and that the `Leave` arm of a region change had no test.
   set the flag. It may, on success: `prepare_parts` returns `Ok` after a
   failed full sync before a free of a closed cold region. When it
   returns the sync's error, the arm is left and the flag acts on the
-  next attempt. The comment now says both.
+  next attempt. The comment now says both. (Corrected 2026-12-31: not
+  in this arm. A change is owed there, and `free_unkept_cold` returns
+  before any sync when one is, so `prepare_parts` runs no full sync and
+  on success the flag is as it was. Only a failed sync whose error it
+  returns can set the flag, for the next attempt. The comment says
+  that now.)
 - *The random test that found the defect* is kept as the ignored
   `random_work_with_verify_after_every_end`: random commits, drops,
   `Index`es and ends, with failed calls and syncs and power losses

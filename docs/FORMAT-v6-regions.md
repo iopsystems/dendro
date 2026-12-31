@@ -108,7 +108,8 @@ its `Index`). So:
   `region_bytes` as the larger of 16 MiB and the smallest power of two
   that holds four times its largest record (blob or `Index`), up to 1 GiB;
 - a commit, document, segment or `Index` that does not fit is refused
-  with `Error::RecordTooLarge`, and the handle is unchanged. The `Writer`
+  with an error (`Error::Message`, naming the length that does not fit
+  and the region size), and the handle is unchanged. The `Writer`
   splits a seal batch and a too-large segment (§R6.2).
 - an `Index` is kept small by parts (§R3.1): the writer moves `Segments`
   entries and source metadata out of it into parts before it would
@@ -116,7 +117,7 @@ its `Index`). So:
   refuses a part whose body is longer than half a region as damage
   (`Corrupt`); a writer keeps the whole `Blobs` record within half a
   region. So an `AddSource` (or a `PatchMetadata` or
-  `SetIdentity`) is refused with `RecordTooLarge` only when one source's
+  `SetIdentity`) is refused with that error only when one source's
   metadata alone exceeds half an empty region: 4 MiB less a header at
   8 MiB. An `Index` that is still larger than half a region after every
   movable entry has moved (its other sections, §R3.1 "What does not
@@ -473,8 +474,8 @@ u32 count, count × (u32 position, u64 seq, u8 role, u64 end), u64 high_seq
 
 `end` is the offset where a head region's log ends (its successor's
 `prev_end`) for a head region that is not the newest, the end of the last
-`Blobs` record for a cold region (its header block's end when it holds
-none), and 0 for the newest head region.
+`Blobs` record whose sync returned for a cold region (its header block's
+end when it holds none), and 0 for the newest head region.
 A writer open that finds a region in use that the newest `Index` does
 not list and no later header names gives it its header block's end,
 whatever records read there: they may not be on the disk. A cold region
@@ -859,7 +860,7 @@ writer keeps zeros ahead of its log inside the head region (§R7.5). Before
 a commit that would not fit in the rest of the region, the writer changes
 region (§R6.3) without writing the owed marker; the commit goes into the
 new one. A commit larger than an empty region less its header and `Index`
-is refused (`Error::RecordTooLarge`); the `Writer` splits a seal batch into
+is refused (an `Error::Message` naming its length); the `Writer` splits a seal batch into
 several commits, and a segment larger than that into two segments of half
 the rows each, as the ring draft's Choice 4 D does.
 
@@ -977,7 +978,13 @@ an earlier handle, is held but not counted, so held positions can
 accumulate across repeated writer opens that each fail to complete the
 change; every one is freed once a change completes. Either limit leaves
 a stopped writer, as on any failing disk, and the next writer open
-completes the change elsewhere and frees what was held. A held region
+completes the change elsewhere and frees what was held. A stopped
+writer returns its error for a commit, an `Index` on request, a region
+change and a cleaning operation, and writes nothing for them. Its
+periodic sync (`sync_if_due`) does not check whether it stopped: it can
+still write an owed marker when no change is owed, run §7's full sync,
+and issue the punches queued before it stopped (a left head region's
+tail, the rest of a freed region, §R7.3). A held region
 costs its header block, 4 KiB allocated, and, when it came from growth,
 one region of the file's length, all a hole but that block. An `Index`
 failure holds nothing: its retry stays at the position, and spends no
@@ -1300,9 +1307,11 @@ part: from such a power loss until the next growth. No reader sees the
 change: no vector holds the position, a refresh's probe
 reads only positions the file holds whole (§R8.2 step 3), and the bytes
 a view records beyond its vector's length are zeros, which the block
-now holds. A file cut short from outside inside its last region is
-treated the same way, so that region's header is not recoverable after
-a writer open. Two other ways were weighed:
+now holds. A writer open that succeeds treats a file cut short from
+outside inside its last region the same way, so that region's header is
+not recoverable after it. When the catalog names something in that
+region, the open fails first (§R5) and writes nothing. Two other ways
+were weighed:
 
 - **Counting the header's `seq`** toward the next `seq`, and leaving
   the header. The open's own change takes the growth position when no
@@ -2674,7 +2683,7 @@ vector nor the newest `Index` when no `Index` was written after it was
 opened, and the open would issue it again to a region of another role
 or position, which every later open of that log refuses (§R7.8). With a
 change in progress, the base is the older head region, whose log holds
-every commit; the in-progress region holds only its `Index`. That
+every commit; the in-progress region holds only its `Index`. This rule
 avoids most reuse, but not all: a retried header
 whose write was torn reads as free, so the next writer issues its `seq`
 again (§R12); and a header or tombstone whose write failed and whose
@@ -2748,8 +2757,11 @@ it gone. Both are `Evicted`.
   region's log names is the one blob of a `Blobs` record with `count` 1
   in a cold region, a record that checks under that region's seed
   (§R2.3, §R2.6); an open checks a part only by its CRC and its region's
-  header. Bytes after a region's end are an earlier use's and are not
-  checked. For a cold region that the newest `Index`'s `Regions` section
+  header. Bytes after a region's end are not checked: they are an
+  earlier use's, or, in a cold region, records of a failed attempt (a
+  part or `Blobs` record whose write or sync failed, §R3), or, in a
+  region a writer open gave its header block's end (§R3), anything that
+  read there. For a cold region that the newest `Index`'s `Regions` section
   does not list, the first record or blob that does not check is its end,
   and is not a problem by itself: a blob there that a commit after that
   `Index` names is checked as every blob a read can return is. A blob a
