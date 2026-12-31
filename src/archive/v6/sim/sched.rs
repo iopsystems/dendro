@@ -273,6 +273,8 @@ pub(crate) fn note_part(e: PartEvent) {
         s.lock().parts[e as usize] += 1;
     }
 }
+
+/// The scheduler of one run.
 pub struct Sched {
     m: Mutex<S>,
     cv: Condvar,

@@ -1230,3 +1230,170 @@ fn a_one_entry_part_is_taken_only_when_it_shortens_the_index() {
         "{with} bytes with {parts} parts, {without} without"
     );
 }
+
+/// §R3.1's rewrite rule for a metadata part: `removed` keys alone, under
+/// half the part, keep it named; with the inline map over it, the two
+/// together over half the part's body, it is not named again, and the
+/// source's metadata moves into a new part.
+#[test]
+fn a_metadata_part_patched_over_half_is_written_again() {
+    let _l = limits(TINY.0, TINY.1);
+    let mut r = Rec::new();
+    r.segments(1, 20, 20);
+    r.index();
+    let body = r.metadata_part().expect("the metadata moved");
+    r.commit(vec![Op::PatchMetadata {
+        source_id: r.src,
+        set: Default::default(),
+        remove: (0..39).map(|i| format!("key{i:02}")).collect(),
+    }])
+    .unwrap();
+    r.index();
+    assert_eq!(r.metadata_part(), Some(body), "39 keys removed: named");
+    r.commit(vec![Op::PatchMetadata {
+        source_id: r.src,
+        set: (0..30)
+            .map(|i| (format!("key{i:02}"), "y".repeat(48)))
+            .collect(),
+        remove: vec![],
+    }])
+    .unwrap();
+    r.index();
+    let now = r.metadata_part();
+    assert!(now.is_some(), "the metadata moved again");
+    assert_ne!(now, Some(body), "the inline map over half: written again");
+    reopens_as_written(&mut r);
+}
+
+/// §R3.1 "Moving entries": the oldest `last_ts` first, one source at a
+/// time. A second source's segments are newer than every segment of the
+/// first, so every part of the first source comes before any of the
+/// second's.
+#[test]
+fn segments_move_oldest_source_first() {
+    let _l = limits(TINY.0, TINY.1);
+    let mut r = Rec::new();
+    let id =
+        r.db.as_mut()
+            .unwrap()
+            .insert_source(&SourceMeta {
+                labels: [("n".to_string(), "b".to_string())].into(),
+                metadata: Default::default(),
+                clock_anchor_wall_ns: 0,
+            })
+            .unwrap();
+    let m = |ts: i64| crate::archive::SegmentMeta {
+        rows: 1,
+        first_ts: ts,
+        last_ts: ts + 5,
+    };
+    // The second source's segments are written first, with later times.
+    for q in 0..40u64 {
+        r.db.as_mut()
+            .unwrap()
+            .insert_segment(id, "s", q, &m(100_000 + q as i64 * 10), b"newer")
+            .unwrap();
+    }
+    r.segments(1, 40, 20);
+    r.index();
+    let order: Vec<i64> = r
+        .w(|w| w.parts_held())
+        .into_iter()
+        .filter(|p| !p.1)
+        .map(|p| i64::from(p.0))
+        .collect();
+    let src = i64::from(r.src);
+    assert!(order.contains(&id) && order.contains(&src), "{order:?}");
+    let first_other = order.iter().position(|&s| s == id).unwrap();
+    assert!(
+        order[..first_other].iter().all(|&s| s == src)
+            && order[first_other..].iter().all(|&s| s == id),
+        "the older source's parts first: {order:?}"
+    );
+    reopens_as_written(&mut r);
+}
+
+/// §R3.1 "Moving entries": after the segments, sources' metadata, largest
+/// first.
+#[test]
+fn metadata_moves_largest_first() {
+    let _l = limits(TINY.0, TINY.1);
+    let mut r = Rec::new();
+    let mut meta = source_meta();
+    meta.labels = [("n".to_string(), "b".to_string())].into();
+    meta.metadata.insert("pad".to_string(), "z".repeat(4000));
+    let id = r.db.as_mut().unwrap().insert_source(&meta).unwrap();
+    r.segments(1, 20, 20);
+    r.index();
+    let order: Vec<i64> = r
+        .w(|w| w.parts_held())
+        .into_iter()
+        .filter(|p| p.1)
+        .map(|p| i64::from(p.0))
+        .collect();
+    assert_eq!(order, vec![id, i64::from(r.src)], "the larger map first");
+    reopens_as_written(&mut r);
+}
+
+/// §R7.2's `Index` hold at a writer open (§R6.4): the regions of the
+/// entries live in a part that an earlier `Index` of the base's log names
+/// are kept, though the catalog names nothing in them. Here the old head
+/// region holds the segments' data, the change's `Index` names the parts
+/// with every entry live, and the segments are dropped after it.
+#[test]
+fn a_writer_open_keeps_the_regions_of_a_parts_live_entries() {
+    let _l = limits(TINY.0, TINY.1);
+    let mut r = Rec::new();
+    r.segments(1, 200, 20);
+    r.index();
+    let (p0, _) = r.w(|w| w.head_region());
+    r.w(|w| w.force_region_change());
+    r.segments(200, 201, 1);
+    assert_ne!(r.w(|w| w.head_region()).0, p0);
+    r.drop_segments(&(0..200).collect::<Vec<_>>());
+    r.reopen();
+    opened(&r.path).unwrap();
+    assert_eq!(
+        role_at(&r.path, p0),
+        Some(Role::Head),
+        "the old head is kept"
+    );
+    r.close();
+    verified(&r.path);
+}
+
+/// §R2.1 and §R3.1: a part's whole `Blobs` record, not only its body,
+/// must fit half a region. A metadata map whose record is exactly half a
+/// region moves into a part; one a byte longer, whose body still fits
+/// half a region, stays inline.
+#[test]
+fn a_part_whose_record_is_over_half_a_region_is_not_written() {
+    let largest = (0..S / 2)
+        .rev()
+        .find(|&b| {
+            crate::archive::v6::record::Layout::of(20, b)
+                .unwrap()
+                .record_len
+                <= S / 2
+        })
+        .unwrap();
+    for (body, moves) in [(largest, true), (largest + 1, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.dendro");
+        let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
+        // A map of one key: a count, then the key and the value, each
+        // with its length.
+        let value = "v".repeat((body - 4 - 5 - 4) as usize);
+        db.insert_source(&SourceMeta {
+            labels: [("n".to_string(), "a".to_string())].into(),
+            metadata: [("k".to_string(), value)].into(),
+            clock_anchor_wall_ns: 0,
+        })
+        .unwrap();
+        db.with_log_writer(|w| w.write_index()).unwrap();
+        let held = db.with_log_writer(|w| w.parts_held());
+        assert_eq!(held.iter().any(|p| p.1), moves, "a body of {body} bytes");
+        drop(db);
+        verified(&path);
+    }
+}

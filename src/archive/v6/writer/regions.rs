@@ -355,8 +355,9 @@ struct Cold {
 }
 
 /// The parts an `Index` is to name (§R3.1): which of the writer's parts it
-/// keeps, the bodies of the new ones to write, the `Index`'s measured
-/// length, and whether it is still above T with nothing more to move.
+/// keeps, how many of those left out were all dead, the bodies of the new
+/// ones to write, and the `Index`'s measured length, which is above T only
+/// when nothing more can move.
 #[derive(Debug)]
 struct Plan {
     keep: Vec<usize>,
@@ -460,7 +461,7 @@ pub(crate) enum Mutation {
     /// A writer open writes the base's tail again from its last record,
     /// not from the markers before it (§R6.4 step 2).
     TailFromLastRecord,
-    /// A writer open's `index_seqs` ignores the parts an `Index` names
+    /// A writer open's `index_names` ignores the parts an `Index` names
     /// and the regions of their live entries.
     IndexSeqsIgnoreParts,
     /// A writer open keeps only what the newest catalog names, not what
@@ -515,6 +516,14 @@ pub(crate) enum Mutation {
     NewestSourceFirst,
     /// Metadata maps move smallest first.
     SmallestMetadataFirst,
+    /// The metadata part's rewrite rule never drops it.
+    NoMetadataRewrite,
+    /// A writer open's `index_names` counts the regions parts lie in, not
+    /// those of the entries live in them.
+    IndexSeqsIgnorePartEntries,
+    /// A part fits when its body, not its whole record, fits half a
+    /// region.
+    PartFitsBodyOnly,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -554,6 +563,9 @@ impl Mutation {
             Mutation::MoveWhateverTheSize,
             Mutation::NewestSourceFirst,
             Mutation::SmallestMetadataFirst,
+            Mutation::NoMetadataRewrite,
+            Mutation::IndexSeqsIgnorePartEntries,
+            Mutation::PartFitsBodyOnly,
         ];
         let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
             return Mutation::None;
@@ -710,6 +722,9 @@ enum Mutation {
     MoveWhateverTheSize,
     NewestSourceFirst,
     SmallestMetadataFirst,
+    NoMetadataRewrite,
+    IndexSeqsIgnorePartEntries,
+    PartFitsBodyOnly,
 }
 
 /// A test's change to a file before a writer open reads its tail again.
@@ -1305,12 +1320,13 @@ impl LogWriter {
         )
         .ok_or_else(|| Error::Message("commit too large".into()))?;
         let len = layout.record_len;
-        let too_large = |w: &LogWriter| {
+        // `index` is the length of the `Index` measured, and `which` says
+        // which one it is.
+        let too_large = |w: &LogWriter, index: u64, which: &str| {
             Error::Message(format!(
-                "a commit of {len} bytes does not fit a region of {} bytes less the \
-                 last Index of {} bytes (FORMAT-v6-regions §R6.2)",
+                "a commit of {len} bytes does not fit a region of {} bytes less {which} \
+                 of {index} bytes (FORMAT-v6-regions §R6.2)",
                 w.rg().region_bytes,
-                w.rg().last_index_len
             ))
         };
         let room_empty = |index_len: u64| {
@@ -1336,7 +1352,11 @@ impl LogWriter {
                     .saturating_add(INDEX_SLACK)
             };
             if !room_empty(next) {
-                return Err(too_large(self));
+                return Err(too_large(
+                    self,
+                    next,
+                    "the next Index, as planned with its parts,",
+                ));
             }
         }
         // Checked before anything is written, so a refused operation writes
@@ -1356,7 +1376,8 @@ impl LogWriter {
             // The change's `Index` is of the catalog as of now, and can be
             // larger than the one the check above measured.
             if !fits(self) {
-                return Err(too_large(self));
+                let index = self.rg().last_index_len;
+                return Err(too_large(self, index, "the region change's Index"));
             }
         }
         let how = if self

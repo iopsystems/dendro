@@ -131,6 +131,9 @@ impl Regions {
     /// Whether a part's `Blobs` record with a body of `body_len` bytes fits
     /// half a region (§R2.1, §R3.1).
     fn part_fits(&self, body_len: u64) -> bool {
+        if self.mutated(Mutation::PartFitsBodyOnly) {
+            return body_len <= self.region_bytes / 2;
+        }
         Layout::of(PART_META, body_len).is_some_and(|l| l.record_len <= self.region_bytes / 2)
     }
 
@@ -172,6 +175,7 @@ impl Regions {
                     bytes.put_str(v);
                 }
                 2 * bytes.len() as u64 > u64::from(p.body.len)
+                    && !self.mutated(Mutation::NoMetadataRewrite)
             }
             _ => unreachable!("a part's edits are of its body's kind"),
         }
@@ -434,7 +438,7 @@ impl Regions {
         self.note_index(catalog);
     }
 
-    /// The part bytes a part's record holds before its body.
+    /// The bytes of a part's record before its body.
     fn body_start(body_len: u32) -> u64 {
         Layout::of(PART_META, u64::from(body_len))
             .expect("a part fits a record")
@@ -817,7 +821,9 @@ impl LogWriter {
             check = check.saturating_add(Use::Check.cost(&i.parts, &bodies));
             for (p, body) in i.parts.iter().zip(bodies) {
                 seqs.insert(seq_of(p.body.offset));
-                seqs.extend(body.live_seqs(p.dead_bits()));
+                if !r.mutated(Mutation::IndexSeqsIgnorePartEntries) {
+                    seqs.extend(body.live_seqs(p.dead_bits()));
+                }
                 let start = Regions::body_start(p.body.len);
                 let len = Layout::of(PART_META, u64::from(p.body.len))
                     .expect("a part fits a record")
