@@ -468,9 +468,32 @@ impl LogWriter {
     /// Write `new` as parts, each a `Blobs` record of its own with `count`
     /// 1, into the open cold region (opening one, its header synced, when
     /// there is none or the record does not fit), then sync (§R3.1).
+    ///
+    /// On error the parts this attempt wrote are given up with the failed
+    /// one (§R7.4): none is named, and the next attempt writes what it
+    /// needs again.
     fn write_parts(&mut self, new: Vec<(u32, Body)>) -> std::io::Result<Vec<WPart>> {
-        let space = std::sync::Arc::clone(&self.rg().space);
         let mut out = Vec::with_capacity(new.len());
+        match self.write_parts_into(new, &mut out) {
+            Ok(()) => Ok(out),
+            Err(e) => {
+                if self.rg().mutated(Mutation::KeepAttemptPartsAfterFailure) {
+                    let r = self.rg_mut();
+                    r.parts.extend(out);
+                    r.refresh_part_live();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// [`Self::write_parts`], each part pushed to `out` once written.
+    fn write_parts_into(
+        &mut self,
+        new: Vec<(u32, Body)>,
+        out: &mut Vec<WPart>,
+    ) -> std::io::Result<()> {
+        let space = std::sync::Arc::clone(&self.rg().space);
         for (source_id, body) in new {
             let bytes = body.encode(Addrs(Some(&space)));
             let blob = Blob {
@@ -533,16 +556,40 @@ impl LogWriter {
                 return Err(e);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
-    /// A part's write or sync failed: the open cold region is closed
-    /// (§R7.4).
+    /// A part's write or sync, or a cold region's growth or header,
+    /// failed: the open cold region, if any, is closed (§R7.4). A cold
+    /// region closed after a failure is a region left after a failure, and
+    /// counts once toward the cap (§R6.3, "The cap"; §R6.4): past the
+    /// limit the writer stops with this error.
     fn cold_failed(&mut self, e: &std::io::Error) {
         let r = self.rg_mut();
-        r.cold = None;
+        let closed = if r.mutated(Mutation::ColdStaysOpenAfterFailure) {
+            r.cold.is_some()
+        } else {
+            r.cold.take().is_some()
+        };
         if super::is_enospc(e) {
             r.enospc = true;
+        }
+        if closed && !r.mutated(Mutation::ColdFailuresUncounted) {
+            r.regions_abandoned += 1;
+            if r.count_failure() {
+                r.stopped = Some(e.to_string());
+            }
+        }
+    }
+
+    /// A cold region's header attempt at `p` failed: the position is held
+    /// until the next change completes, as a change's failed header's is,
+    /// and counts once toward the cap, when it becomes held (§R6.3).
+    fn cold_header_failed(&mut self, p: u32, e: &std::io::Error) {
+        self.cold_failed(e);
+        let r = self.rg_mut();
+        if r.held.insert(p) && !r.mutated(Mutation::ColdFailuresUncounted) && r.count_failure() {
+            r.stopped = Some(e.to_string());
         }
     }
 
@@ -581,8 +628,7 @@ impl LogWriter {
             });
         trace(|| format!("cold header p{p} seq {}: {written:?}", h.seq));
         if let Err(e) = written {
-            self.cold_failed(&e);
-            self.rg_mut().held.insert(p);
+            self.cold_header_failed(p, &e);
             if sync_failed {
                 self.file_sync_failed(&e);
             }

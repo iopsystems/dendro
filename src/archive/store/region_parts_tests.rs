@@ -1095,3 +1095,45 @@ fn a_writer_open_takes_up_the_parts_cost_of_the_base_log() {
         "{n} Index records with an open, {alone} without"
     );
 }
+
+/// §R6.3 "The cap" and §R6.4 with cold regions: a cold region is opened
+/// the same way as a head region, so a failed cold header's position
+/// counts once when it becomes held, and a cold region closed after a
+/// failed part write or sync counts as a region left after a failure.
+/// Whichever call of a region change's attempt fails, again and again,
+/// the writer stops at the limit instead of using a region per attempt.
+#[test]
+fn cold_region_failures_count_toward_the_cap() {
+    for k in 1..12u64 {
+        let (_l, r) = with_parts();
+        r.segments(200, 300, 20);
+        r.w(|w| {
+            w.close_cold_for_test();
+            w.force_region_change();
+        });
+        let before = r.w(|w| w.regions_in_use_for_test().len() + w.held_positions().len());
+        let mut errs = vec![];
+        for _ in 0..12 {
+            r.fail_in(k);
+            let e = r.commit(vec![r.seg_op(300)]);
+            r.faults.set(None);
+            let ok = e.is_ok();
+            errs.push(e.map_or_else(|e| e.to_string(), |()| "ok".to_string()));
+            if ok {
+                break;
+            }
+        }
+        let after = r.w(|w| w.regions_in_use_for_test().len() + w.held_positions().len());
+        let last = errs.last().unwrap();
+        // Two regions in use: the limit is 2, and the third region left or
+        // position held stops the writer.
+        assert!(
+            last == "ok" || last.contains("the writer stopped"),
+            "call {k}: {errs:?}"
+        );
+        assert!(
+            after <= before + 3,
+            "call {k}: {before} regions, then {after}"
+        );
+    }
+}

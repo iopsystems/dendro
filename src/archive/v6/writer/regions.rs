@@ -499,6 +499,15 @@ pub(crate) enum Mutation {
     /// A failed sync of a part, a cold region's header or a full sync
     /// leaves the writer in the head region, an owed marker unsynced.
     StayAfterFileSync,
+    /// A cold region closed after a failed part, and a position a failed
+    /// cold header holds, do not count toward the cap.
+    ColdFailuresUncounted,
+    /// After a part's failed write or sync the open cold region stays
+    /// open, and the next part goes after the failed one.
+    ColdStaysOpenAfterFailure,
+    /// After a part's failed write or sync, the parts the same attempt
+    /// wrote and synced before it are kept for the next `Index`.
+    KeepAttemptPartsAfterFailure,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -532,6 +541,9 @@ impl Mutation {
             Mutation::IgnorePartsBudget,
             Mutation::OpenForgetsPartsCost,
             Mutation::StayAfterFileSync,
+            Mutation::ColdFailuresUncounted,
+            Mutation::ColdStaysOpenAfterFailure,
+            Mutation::KeepAttemptPartsAfterFailure,
         ];
         let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
             return Mutation::None;
@@ -673,6 +685,9 @@ enum Mutation {
     IgnorePartsBudget,
     OpenForgetsPartsCost,
     StayAfterFileSync,
+    ColdFailuresUncounted,
+    ColdStaysOpenAfterFailure,
+    KeepAttemptPartsAfterFailure,
 }
 
 /// A test's change to a file before a writer open reads its tail again.

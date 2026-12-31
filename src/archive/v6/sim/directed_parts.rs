@@ -552,3 +552,34 @@ fn a_failed_full_sync_before_a_free_leaves_the_head_region() {
     }
     assert!(left > 0);
 }
+
+/// §R7.4, a part written for an `Index` that fails: the open cold region
+/// is closed, and the other parts written for the same attempt are given
+/// up with the failed one. The next `Index` writes the parts it needs
+/// again, into a new cold region; a power loss after it leaves a file
+/// that opens with the writer's catalog. Each sync of the first attempt
+/// fails in turn: the new cold region's header, the parts, the `Index`.
+#[test]
+fn a_failed_part_gives_up_its_attempt_and_closes_the_cold_region() {
+    for close in [true, false] {
+        for n in 1..5 {
+            let mut s = Sim::new();
+            s.segments(200, 300);
+            if close {
+                s.lw(|w| w.close_cold_for_test());
+            }
+            s.fs.fail_nth_sync(Who::Writer, n);
+            let _ = s.index();
+            if s.fs.hooks_pending() > 0 {
+                // The attempt made fewer than `n` syncs.
+                break;
+            }
+            s.index().unwrap();
+            s.segment(300).unwrap();
+            s.live_checks();
+            let want = s.catalog();
+            s.power_loss(false);
+            reads_as(&s.path, &want);
+        }
+    }
+}
