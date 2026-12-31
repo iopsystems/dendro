@@ -952,3 +952,64 @@ fn a_recording_whose_index_outgrows_a_region_stays_writable() {
     r.segments(seq, seq + 10, 10);
     reopens_as_written(&mut r);
 }
+
+/// One run of the operations
+/// `the_catalog_after_each_reopen_is_that_of_a_file_without_parts`
+/// compares, under T and part size `t`: the catalog a reader opens after
+/// each reopen, and how many parts the writer named along the way.
+fn reopened_catalogs(t: (u64, u64)) -> (Vec<String>, usize) {
+    let _l = limits(t.0, t.1);
+    let mut r = Rec::new();
+    let mut out = Vec::new();
+    let mut parts = 0;
+    let mut reopen = |r: &mut Rec, out: &mut Vec<String>| {
+        parts += r.held().len();
+        r.reopen();
+        r.live_checks();
+        out.push(norm(&opened(&r.path).unwrap()));
+        verified(&r.path);
+    };
+    r.segments(1, 200, 10);
+    r.index();
+    reopen(&mut r, &mut out);
+    r.drop_segments(&[3, 4, 5]);
+    r.commit(vec![Op::PatchMetadata {
+        source_id: r.src,
+        set: [("key00".to_string(), "new".to_string())].into(),
+        remove: vec!["key01".to_string()],
+    }])
+    .unwrap();
+    r.segments(200, 230, 10);
+    r.index();
+    reopen(&mut r, &mut out);
+    // Most of the oldest parts die: the rewrite rule's cases.
+    r.drop_segments(&(20..120).collect::<Vec<_>>());
+    r.segments(230, 260, 10);
+    reopen(&mut r, &mut out);
+    r.commit(vec![Op::SetIdentity {
+        source_id: r.src,
+        labels: [("n".to_string(), "b".to_string())].into(),
+        metadata: [("k".to_string(), "v".to_string())].into(),
+    }])
+    .unwrap();
+    r.segments(260, 300, 10);
+    r.index();
+    reopen(&mut r, &mut out);
+    r.close();
+    (out, parts)
+}
+
+/// Acceptance: the same operations under a T that moves segments and
+/// metadata into parts and under one too large for any part leave a
+/// reader the same catalog after every reopen.
+#[test]
+fn the_catalog_after_each_reopen_is_that_of_a_file_without_parts() {
+    let (with, named) = reopened_catalogs(TINY);
+    let (without, none) = reopened_catalogs(NO_PARTS);
+    assert!(named > 0, "the small T moves entries into parts");
+    assert_eq!(none, 0);
+    assert_eq!(with.len(), without.len());
+    for (i, (a, b)) in with.iter().zip(&without).enumerate() {
+        assert_eq!(a, b, "after reopen {i}");
+    }
+}
