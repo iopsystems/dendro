@@ -107,13 +107,6 @@ fn in_use_on_disk(s: &Sim) -> Vec<(u32, u64)> {
         .collect()
 }
 
-fn in_use(w: &ArchiveMut) -> Vec<(u32, u64)> {
-    w.with_log_writer(|lw| lw.regions_in_use_for_test())
-        .into_iter()
-        .map(|u| (u.0, u.1))
-        .collect()
-}
-
 /// A writer open of [`with_a_dead_head_region`] whose full sync before its
 /// frees fails: each sync of the open fails in turn, and the case is the
 /// one where the failed sync is the open's last, a full one, and the open
