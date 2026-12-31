@@ -604,14 +604,22 @@ pub(crate) fn commit_record_len(meta: u64, body: u64) -> u64 {
         .map_or(u64::MAX, |l| l.record_len)
 }
 
-/// The most blob bytes one live-row or caller-row operation of a dense
-/// copy into a region file holds, unless one row is larger (§R9): an
-/// operation is not split between commits, and a commit fits one region.
+/// The most bytes one live-row or caller-row operation of a dense copy
+/// into a region file holds, each row counted as its blob and
+/// [`ROW_META_BYTES`], unless one row is larger (§R9): an operation is not
+/// split between commits, and a commit fits one region.
 pub(crate) const ROW_OP_BYTES: usize = 256 << 10;
 
+/// The bytes a row takes in its operation's meta, at most: a live row's
+/// stream id, `ts`, `wall_offset` and blob reference (a caller row's `ts`
+/// and blob reference are 24). Without them, rows with small or empty
+/// blobs would make an operation of any length.
+pub(crate) const ROW_META_BYTES: usize = 4 + 8 + 8 + 16;
+
 /// The rows of a dense copy, grouped into the row operations that hold
-/// them: into a region file, at most [`ROW_OP_BYTES`] of blobs each,
-/// unless one row is larger; into a linear file, all in one.
+/// them: into a region file, at most [`ROW_OP_BYTES`] each, counted as
+/// [`ROW_OP_BYTES`] says, unless one row is larger; into a linear file,
+/// all in one.
 pub(crate) struct RowOps<R> {
     regions: bool,
     rows: Vec<R>,
@@ -630,7 +638,8 @@ impl<R> RowOps<R> {
     /// Add a row of `len` blob bytes. Returns the operation's rows and
     /// their blob bytes when the row starts a new operation.
     pub(crate) fn add(&mut self, row: R, len: usize) -> Option<(Vec<R>, usize)> {
-        let full = self.regions && !self.rows.is_empty() && self.bytes + len > ROW_OP_BYTES;
+        let with_meta = self.bytes + len + (self.rows.len() + 1) * ROW_META_BYTES;
+        let full = self.regions && !self.rows.is_empty() && with_meta > ROW_OP_BYTES;
         let out = full.then(|| self.take());
         self.rows.push(row);
         self.bytes += len;

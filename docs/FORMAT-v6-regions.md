@@ -2641,7 +2641,8 @@ it gone. Both are `Evicted`.
   in place the layout its writer is opened with. A copy of a region file
   is whole regions, at least one. Rows and caller rows
   come before the segments, the rows of one stream or one name in
-  operations of at most 256 KiB of blobs (or one larger row), so that
+  operations of at most 256 KiB, each row counted with 36 bytes of meta
+  (or one larger row), so that
   each fits a commit. dendro sizes each commit of a copy to the
   room the head region has when the commit starts, or, when its first
   operation does not fit there, to an empty region's beside the `Index`

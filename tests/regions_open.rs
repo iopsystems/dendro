@@ -650,3 +650,39 @@ fn a_writer_refuses_a_region_file() {
         Error::UnsupportedFeature { .. }
     ));
 }
+
+/// 400,000 caller rows with empty blobs of one name, in a region file of
+/// the default 8 MiB regions: their meta, 24 bytes a row, exceeds a
+/// region, and `serialize` and `snapshot_into` copy them.
+#[test]
+fn copies_of_empty_caller_rows_whose_meta_exceeds_a_region() {
+    use dendro::archive::{CallerRow, SourceMeta};
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("a.dendro");
+    let mut db = ArchiveMut::create_with_layout(&p, Layout::regions()).unwrap();
+    let m = SourceMeta {
+        labels: Default::default(),
+        metadata: Default::default(),
+        clock_anchor_wall_ns: 0,
+    };
+    let id = db.insert_source(&m).unwrap();
+    for c in 0..400 {
+        let r: Vec<_> = (0..1000)
+            .map(|i| CallerRow {
+                ts: c * 1000 + i,
+                blob: vec![],
+            })
+            .collect();
+        db.insert_caller_rows(id, "marks", &r).unwrap();
+    }
+    let count = |a: &Archive| {
+        a.read_caller_rows(id, "marks", i64::MIN, i64::MAX)
+            .unwrap()
+            .len()
+    };
+    let c = Archive::open_bytes(db.serialize().unwrap()).unwrap();
+    assert_eq!(count(&c), 400_000);
+    let b = d.path().join("b.dendro");
+    db.snapshot_into(&b).unwrap();
+    assert_eq!(count(&Archive::open(&b).unwrap()), 400_000);
+}

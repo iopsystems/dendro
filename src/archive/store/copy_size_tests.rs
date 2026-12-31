@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use super::copy_tests::{contents, region_bytes_of, S};
 use super::*;
 use crate::archive::types::CallerRow;
-use crate::archive::v6::writer::regions::{set_part_limits, RowOps, ROW_OP_BYTES};
+use crate::archive::v6::writer::regions::{set_part_limits, RowOps, ROW_META_BYTES, ROW_OP_BYTES};
 use crate::archive::{Depth, Faults, Layout, SegmentMeta, SourceMeta, WalRow};
 
 fn tmp() -> (tempfile::TempDir, PathBuf) {
@@ -81,8 +81,8 @@ fn check_copies(path: &Path, n: u64) {
 }
 
 /// Into a region file, rows are grouped into operations of at most
-/// [`ROW_OP_BYTES`] of blobs, unless one row is larger; into a linear
-/// file, all in one, as before region files.
+/// [`ROW_OP_BYTES`], each row counted with [`ROW_META_BYTES`], unless one
+/// row is larger; into a linear file, all in one, as before region files.
 #[test]
 fn row_ops_split_only_into_a_region_file() {
     let sizes = [100 << 10, 100 << 10, 100 << 10, 600 << 10, 1, 1];
@@ -101,7 +101,15 @@ fn row_ops_split_only_into_a_region_file() {
         g.iter().map(|x| x.0.clone()).collect::<Vec<_>>(),
         [vec![0, 1], vec![2], vec![3], vec![4, 5]]
     );
-    assert!(g.iter().all(|(r, n)| r.len() == 1 || *n <= ROW_OP_BYTES));
+    assert!(g
+        .iter()
+        .all(|(r, n)| r.len() == 1 || n + r.len() * ROW_META_BYTES <= ROW_OP_BYTES));
+    // Empty rows: the meta alone ends an operation.
+    let mut ops = RowOps::new(true);
+    let per_op = ROW_OP_BYTES / ROW_META_BYTES;
+    let full: Vec<_> = (0..per_op + 1).filter_map(|i| ops.add(i, 0)).collect();
+    assert_eq!(full.len(), 1);
+    assert_eq!(full[0].0.len(), per_op);
 }
 
 /// §R9: live rows of one stream that together exceed a region are copied,
@@ -475,4 +483,123 @@ fn serialize_of_an_empty_region_file_is_one_region() {
     let (_d, path) = tmp();
     let db = ArchiveMut::create_with_layout(&path, rg(128 << 20)).unwrap();
     assert_eq!(db.serialize().unwrap().len(), 134_221_824);
+}
+
+/// `snapshot_into` and `serialize` of the region file at `path`, each a
+/// region file of `n`-byte regions with the source's contents that opens
+/// for writing: [`check_copies`] less its `verify` and second copy, for
+/// sources of many rows.
+fn check_row_copies(path: &Path, n: u64) {
+    let src = Archive::open(path).unwrap();
+    let want = contents(&src);
+    let a = path.with_extension("snapshot");
+    src.snapshot_into(&a).unwrap();
+    let b = path.with_extension("serialized");
+    std::fs::write(&b, src.serialize().unwrap()).unwrap();
+    for c in [a, b] {
+        assert_eq!(region_bytes_of(&c), Some(n));
+        assert!(contents(&Archive::open(&c).unwrap()) == want);
+        drop(ArchiveMut::open_with_layout(&c, rg(n)).unwrap());
+    }
+}
+
+/// A region file of `n`-byte regions at `path` with `rows` caller rows of
+/// one name, each of `blob` bytes, committed 1,000 at a time.
+fn caller_rows_file(path: &Path, n: u64, rows: usize, blob: usize) {
+    let mut db = ArchiveMut::create_with_layout(path, rg(n)).unwrap();
+    let id = db.insert_source(&meta(0, 1, 1)).unwrap();
+    for c in 0..rows.div_ceil(1000) {
+        let r: Vec<_> = (c * 1000..rows.min(c * 1000 + 1000))
+            .map(|i| CallerRow {
+                ts: i as i64,
+                blob: vec![7; blob],
+            })
+            .collect();
+        db.insert_caller_rows(id, "events", &r).unwrap();
+    }
+}
+
+/// §R9: a row operation counts each row's meta, not only its blob.
+/// 200,000 empty caller rows of one name take 24 bytes each in their
+/// operation, 4.8 MB, more than a 4 MiB region; they are copied.
+#[test]
+fn empty_caller_rows_whose_meta_exceeds_a_region_are_copied() {
+    let (_d, path) = tmp();
+    caller_rows_file(&path, S, 200_000, 0);
+    check_row_copies(&path, S);
+}
+
+/// The same with one-byte caller rows, 25 bytes each in their operation.
+#[test]
+fn one_byte_caller_rows_whose_meta_exceeds_a_region_are_copied() {
+    let (_d, path) = tmp();
+    caller_rows_file(&path, S, 180_000, 1);
+    check_row_copies(&path, S);
+}
+
+/// The same with one-byte live rows of one stream: 37 bytes each in their
+/// operation, 4.4 MB for 120,000, at 4 MiB regions.
+#[test]
+fn one_byte_live_rows_whose_meta_exceeds_a_region_are_copied() {
+    let (_d, path) = tmp();
+    let mut db = ArchiveMut::create_with_layout(&path, rg(S)).unwrap();
+    let id = db.insert_source(&meta(0, 1, 1)).unwrap();
+    for c in 0..120 {
+        let r: Vec<_> = (0..1000).map(|i| wal("cpu", c * 1000 + i, 1)).collect();
+        db.insert_wal_rows(id, &r).unwrap();
+    }
+    drop(db);
+    check_row_copies(&path, S);
+}
+
+/// Conversion counts row meta as copies do: a v5 file with 200,000 empty
+/// caller rows of one name converts to 4 MiB regions with its rows.
+#[cfg(feature = "read-v5")]
+#[test]
+fn a_v5_file_of_empty_caller_rows_whose_meta_exceeds_a_region_converts() {
+    let (_d, path) = tmp();
+    let id = {
+        let mut db = crate::archive::sqlite::ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&meta(0, 1, 1)).unwrap();
+        for c in 0..200 {
+            let r: Vec<_> = (0..1000)
+                .map(|i| CallerRow {
+                    ts: c * 1000 + i,
+                    blob: vec![],
+                })
+                .collect();
+            db.insert_caller_rows(id, "events", &r).unwrap();
+        }
+        id
+    };
+    drop(ArchiveMut::open_with_layout(&path, rg(S)).unwrap());
+    assert_eq!(region_bytes_of(&path), Some(S));
+    let db = Archive::open(&path).unwrap();
+    let rows = db
+        .read_caller_rows(id, "events", i64::MIN, i64::MAX)
+        .unwrap();
+    assert_eq!(rows.len(), 200_000);
+    assert!(db.verify(Depth::Full).unwrap().problems.is_empty());
+}
+
+/// 245,000 clock offsets, 25 bytes of meta each, committed 1,000 at a
+/// time: the copy's commits fill a region to within one operation, so its
+/// room must leave out the marker and, for a batch, the slack for the new
+/// region's `Index` entry.
+#[test]
+fn small_operations_fill_a_region_to_the_brim() {
+    let (_d, path) = tmp();
+    let mut db = ArchiveMut::create_with_layout(&path, rg(S)).unwrap();
+    let id = db.insert_source(&meta(0, 1, 1)).unwrap();
+    for c in 0..245i64 {
+        db.transaction(|tx| {
+            for i in 0..1000 {
+                tx.insert_clock_offset(id, c * 1000 + i, i)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    drop(db);
+    check_row_copies(&path, S);
 }
