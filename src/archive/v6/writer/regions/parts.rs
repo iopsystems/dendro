@@ -463,6 +463,18 @@ impl Regions {
     }
 }
 
+/// What [`LogWriter::index_names`] finds in the base's log.
+pub(super) struct IndexNames {
+    /// The regions an `Index` there names anything in.
+    pub(super) seqs: BTreeSet<u64>,
+    /// The part records they name, by body log address.
+    pub(super) parts: LogParts,
+    /// The cost of checking those parts (`Use::Check`).
+    pub(super) check: u64,
+    /// The highest `seq` a `MoveBlobs` there names, 0 when none does.
+    pub(super) moved_to: u64,
+}
+
 impl LogWriter {
     /// Before an `Index`: apply the rewrite rule, and write and sync the
     /// new parts the `Index` needs (§R3.1). On error the `Index` is not
@@ -666,7 +678,7 @@ impl LogWriter {
     /// region closed after a failure is a region left after a failure, and
     /// counts once toward the cap (§R6.3, "The cap"; §R6.4): past the
     /// limit the writer stops with this error.
-    fn cold_failed(&mut self, e: &std::io::Error) {
+    pub(super) fn cold_failed(&mut self, e: &std::io::Error) {
         let r = self.rg_mut();
         let closed = if r.mutated(Mutation::ColdStaysOpenAfterFailure) {
             r.cold.is_some()
@@ -704,7 +716,7 @@ impl LogWriter {
     /// no `Index`) synced before any record is written in it. A header
     /// whose write or sync fails holds its position until the next change
     /// completes, as a change's failed header does.
-    fn open_cold(&mut self) -> std::io::Result<()> {
+    pub(super) fn open_cold(&mut self) -> std::io::Result<()> {
         let p = self.take_position(Rule::LowestFree);
         let (start, region_bytes) = (self.rg().start(p), self.rg().region_bytes);
         if self.media.len_now()? < start + region_bytes {
@@ -781,6 +793,9 @@ impl LogWriter {
         if !r.mutated(Mutation::UnnamedPartsFree) {
             keep.extend(r.parts.iter().map(|p| seq_of(p.body.offset)));
         }
+        if !r.mutated(Mutation::UnnamedBlobsFree) {
+            keep.extend(r.to_name.iter().copied());
+        }
         let open = r.cold.map(|c| c.position);
         let victims: Vec<u32> = r
             .in_use
@@ -810,7 +825,10 @@ impl LogWriter {
     /// A read that fails, an `Index` that does not decode, or a part that
     /// does not read or check, is an error: a writer open then fails rather
     /// than free a region such an `Index` might name.
-    pub(super) fn index_names(&self) -> std::io::Result<(BTreeSet<u64>, LogParts, u64)> {
+    ///
+    /// Also the highest `seq` a `MoveBlobs` in the base's log names, 0 when
+    /// none does: a writer open issues no `seq` at or below it (§R8.3).
+    pub(super) fn index_names(&self) -> std::io::Result<IndexNames> {
         let r = self.rg();
         let base = r.head_in_use().seq;
         let m = Mapped {
@@ -822,12 +840,28 @@ impl LogWriter {
         let mut parts = BTreeMap::new();
         let mut cache = PartCache::default();
         let mut check = 0u64;
+        let mut moved_to = 0u64;
         for &at in self.region_frames(&BTreeSet::from([base]))?.keys() {
             let Some(f) = read_framed(&m, at, addr(base, r.region_bytes))? else {
                 return Err(std::io::Error::other(format!(
                     "the record at {at:#x} no longer checks"
                 )));
             };
+            if f.head.kind == Kind::Commit as u8 {
+                // The open decoded this log already; a commit that no
+                // longer decodes names nothing here.
+                if let Ok((log::Decoded::Commit(c), _)) = log::decode(&f) {
+                    for op in &c.ops {
+                        if let Op::MoveBlobs { moves } = op {
+                            moved_to = moves
+                                .iter()
+                                .map(|m| seq_of(m.to.offset))
+                                .fold(moved_to, u64::max);
+                        }
+                    }
+                }
+                continue;
+            }
             if f.head.kind != Kind::Index as u8 {
                 continue;
             }
@@ -853,7 +887,12 @@ impl LogWriter {
                 parts.insert(p.body.offset, (p.body.offset - start, len));
             }
         }
-        Ok((seqs, parts, check))
+        Ok(IndexNames {
+            seqs,
+            parts,
+            check,
+            moved_to,
+        })
     }
 
     /// Read the bodies of the parts `index` names through the writer's
@@ -968,7 +1007,7 @@ impl LogWriter {
     /// them: those an `Index` in the base's log names, and the writer's.
     #[cfg(any(test, all(feature = "test-support", feature = "write")))]
     pub(super) fn part_records_rebuilt(&self) -> std::io::Result<BTreeMap<u64, u64>> {
-        let (_, parts, _) = self.index_names()?;
+        let parts = self.index_names()?.parts;
         let mut out: BTreeMap<u64, u64> = parts.into_values().collect();
         out.extend(self.rg().parts.iter().map(|p| p.record));
         Ok(out)

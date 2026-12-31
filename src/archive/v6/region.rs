@@ -413,9 +413,9 @@ fn gone() -> std::io::Error {
 pub(crate) struct Space {
     pub(crate) region_bytes: u64,
     pub(crate) file_uuid: FileId,
-    /// `seq` to `(position, nonce)`. A `seq` that two headers hold is
-    /// left out: neither region can be told to be the one named.
-    by_seq: BTreeMap<u64, (u32, u64)>,
+    /// `seq` to `(position, nonce, role)`. A `seq` that two headers hold
+    /// is left out: neither region can be told to be the one named.
+    by_seq: BTreeMap<u64, (u32, u64, Role)>,
 }
 
 impl Space {
@@ -423,7 +423,10 @@ impl Space {
         let mut by_seq = BTreeMap::new();
         let mut twice = Vec::new();
         for h in v.headers().filter(|h| h.in_use()) {
-            if by_seq.insert(h.seq, (h.position, h.nonce)).is_some() {
+            if by_seq
+                .insert(h.seq, (h.position, h.nonce, h.role))
+                .is_some()
+            {
                 twice.push(h.seq);
             }
         }
@@ -438,22 +441,73 @@ impl Space {
     }
 
     /// The space of a writer's regions in use, given as `(seq, position,
-    /// nonce)`.
+    /// nonce, role)`.
     pub(crate) fn from_regions(
         region_bytes: u64,
         file_uuid: FileId,
-        regions: impl IntoIterator<Item = (u64, u32, u64)>,
+        regions: impl IntoIterator<Item = (u64, u32, u64, Role)>,
     ) -> Space {
         Space {
             region_bytes,
             file_uuid,
-            by_seq: regions.into_iter().map(|(s, p, n)| (s, (p, n))).collect(),
+            by_seq: regions
+                .into_iter()
+                .map(|(s, p, n, r)| (s, (p, n, r)))
+                .collect(),
         }
     }
 
     /// The position and nonce of the region holding `seq`.
     pub(crate) fn region(&self, seq: u64) -> Option<(u32, u64)> {
-        self.by_seq.get(&seq).copied()
+        self.by_seq.get(&seq).map(|&(p, n, _)| (p, n))
+    }
+
+    /// The role of the region holding `seq`.
+    pub(crate) fn role(&self, seq: u64) -> Option<Role> {
+        self.by_seq.get(&seq).map(|&(_, _, r)| r)
+    }
+
+    /// The log address of a `MoveBlobs` operation's `to` (§R7.8), stored
+    /// as `(seq, file_offset)` of a blob of `len` bytes. Unlike an
+    /// `Index`'s references, a commit's `to` may name a `seq` this space
+    /// does not hold: an operation in the log before an open can name a
+    /// cold region freed since, once the segment it moved was dropped
+    /// (§R7.2 does not keep a region for a commit that only the log
+    /// names). Such a `to` is given the log address of `seq` at the same
+    /// offset within its region; nothing reads it while no live item names
+    /// it, and the open refuses a catalog whose live items name it
+    /// (`super::log`). Malformed: an offset before the regions, a blob
+    /// that starts inside the header block or does not end inside its
+    /// region, a `seq` above [`MAX_SEQ`], and a `seq` this space holds at
+    /// another position or in a region that is not cold.
+    pub(crate) fn move_to_addr(
+        &self,
+        seq: u64,
+        file_offset: u64,
+        len: u32,
+    ) -> Result<u64, Malformed> {
+        let rel = file_offset
+            .checked_sub(FIRST_REGION)
+            .ok_or_else(|| Malformed(format!("offset {file_offset} is before the regions")))?;
+        let position = rel / self.region_bytes;
+        let inside = rel % self.region_bytes;
+        if inside < HEADER_BLOCK || inside + u64::from(len) > self.region_bytes {
+            return Err(Malformed(format!(
+                "a moved blob of {len} bytes at offset {file_offset} does not lie in its \
+                 region's records"
+            )));
+        }
+        if seq == 0 || seq > MAX_SEQ {
+            return Err(Malformed(format!("a moved blob names seq {seq}")));
+        }
+        match self.by_seq.get(&seq) {
+            None => Ok(addr(seq, inside)),
+            Some(&(p, _, Role::Cold)) if u64::from(p) == position => Ok(addr(seq, inside)),
+            Some(&(p, _, role)) => Err(Malformed(format!(
+                "a moved blob names seq {seq} at position {position}, and that seq is a \
+                 {role:?} region at position {p}"
+            ))),
+        }
     }
 
     /// The highest `seq` this space holds, 0 when none.

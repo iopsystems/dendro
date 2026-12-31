@@ -12,7 +12,7 @@ use super::catalog::{Catalog, LiveRow};
 use super::codec::{FileId, Get, Malformed};
 use super::index::{archive_identity, check_live, decode_index_in, IndexError, IndexMeta};
 use super::io::ReadAt;
-use super::ops::{decode_commit, visit_blobs, CommitError, CommitMeta, Op};
+use super::ops::{decode_commit_in, visit_blobs, CommitError, CommitMeta, Op};
 use super::record::{
     align8, read_frame, read_framed, Framed, Head, HeaderMeta, Kind, Layout, END_SYNC,
     FEATURE_REGIONS, FORMAT_VERSION, HEADER_OFFSET, HEAD_LEN, MAGIC, MUST_UNDERSTAND, TAIL_LEN,
@@ -158,7 +158,7 @@ pub(crate) fn decode(f: &Framed) -> std::result::Result<(Decoded, bool), DecodeE
             let (h, extra) = HeaderMeta::decode(&f.meta).map_err(malformed)?;
             Ok((Decoded::Header(h), extra))
         }
-        Kind::Commit => match decode_commit(&f.meta, f.head.body_len) {
+        Kind::Commit => match decode_commit_in(&f.meta, f.head.body_len, f.space.as_deref()) {
             Ok(c) => {
                 let skipped = c.skipped;
                 Ok((Decoded::Commit(c), skipped))
@@ -1935,6 +1935,15 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
             }
         }
         let opened = build(&mut s, header, &chain[newest..], Some(parts))?;
+        // §R5 step 5 for a commit's references: a `MoveBlobs` after the
+        // newest `Index` can name a cold region the header vector does not
+        // hold (`Space::move_to_addr`), harmless while the segment it moved
+        // is dropped later in the log, and damage while it is live.
+        if let Some(space) = r.space() {
+            if let Some(m) = moved_out_of_space(&opened.catalog, space) {
+                return Err(Attempt::Failed(corrupt(what, m)));
+            }
+        }
         if exact && opened.end != limit {
             return Err(Attempt::Failed(corrupt(
                 what,
@@ -1949,6 +1958,32 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
         Ok(opened)
     })();
     run.map_err(|a| attempt_error(what, a))
+}
+
+/// A segment blob of `catalog` that lies in a region `space` does not
+/// hold, described; `None` when every one lies in a region it holds. Only
+/// a `MoveBlobs` gives a segment such a blob: an `Index` that names one is
+/// refused as it is decoded, and a commit's own blobs lie in its record.
+pub(crate) fn moved_out_of_space(
+    catalog: &Catalog,
+    space: &super::region::Space,
+) -> Option<String> {
+    for (source_id, source) in &catalog.sources {
+        for (stream_id, stream) in &source.streams {
+            for (seq, seg) in &stream.segments {
+                for r in std::iter::once(seg.data).chain(seg.index) {
+                    let region = super::region::seq_of(r.offset);
+                    if space.region(region).is_none() {
+                        return Some(format!(
+                            "segment {seq} of stream {stream_id} of source {source_id} is \
+                             read from region seq {region}, which no region in use holds"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The records of a head region's log, read forward from its first

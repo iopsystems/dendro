@@ -18,6 +18,8 @@ use crate::archive::v6::region::Role;
 use crate::archive::v6::writer::regions::set_part_limits;
 use crate::archive::{Archive, ArchiveMut, Depth, Layout, SegmentMeta, SourceMeta};
 
+mod random_clean;
+
 const LAYOUT: Layout = Layout::Regions {
     region_bytes: 4 << 20,
 };
@@ -1235,7 +1237,12 @@ fn applied(before: &Segs, ops: &[Op<Vec<u8>>]) -> Segs {
 
 /// One seed of [`random_work_with_verify_after_every_end`]: `steps` random
 /// operations. An error says what went wrong and the steps before it.
-fn random_work(seed: u64, steps: u64) -> Result<(), String> {
+fn random_work(seed: u64, steps: u64) -> Result<[u64; 3], String> {
+    // The `MoveBlobs`, `CarryCallerRows` and `CarryDocument` commits that
+    // returned.
+    let mut cleaning = [0u64; 3];
+    let mut caller_ts = 0i64;
+    let mut docs = 0u64;
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let caps = [Some(3 << 10), Some(8 << 10), Some(40 << 10), None];
     let _cap = ColdCap;
@@ -1247,7 +1254,7 @@ fn random_work(seed: u64, steps: u64) -> Result<(), String> {
     let mut alts: Vec<Segs> = vec![segments_of(&s.catalog())];
     let mut log: Vec<String> = vec![];
     let fail = |step: u64, what: String, log: &[String]| {
-        Err(format!("step {step}: {what}\n   {}", log.join("\n   ")))
+        format!("step {step}: {what}\n   {}", log.join("\n   "))
     };
     let seg = |s: &Sim, q: u64, len: usize| {
         Op::Segment(SegmentOp {
@@ -1270,7 +1277,7 @@ fn random_work(seed: u64, steps: u64) -> Result<(), String> {
         if found.is_empty() {
             Ok(())
         } else {
-            fail(step, format!("{when}: {found:?}"), log)
+            Err(fail(step, format!("{when}: {found:?}"), log))
         }
     };
     for step in 0..steps {
@@ -1322,9 +1329,67 @@ fn random_work(seed: u64, steps: u64) -> Result<(), String> {
                     }];
                 }
             }
-            70..=82 => {
+            70..=76 => {
                 let r = s.index().map_err(|e| e.to_string());
                 log.push(format!("index {r:?}"));
+            }
+            77..=79 => {
+                // Up to three segments' data to cold regions: segments
+                // too large for the cap are refused with nothing written.
+                let c = segments_of(&s.catalog());
+                if !c.is_empty() {
+                    let moves: Vec<(u32, u32, u64, u8)> = (0..1 + rng.n(3))
+                        .map(|_| {
+                            let seq = c[rng.n(c.len() as u64) as usize].0;
+                            (s.src, s.stream, seq, crate::archive::v6::ops::MOVE_DATA)
+                        })
+                        .collect();
+                    let r = s.lw(|w| w.move_blobs(&moves));
+                    cleaning[0] += u64::from(r.is_ok());
+                    log.push(format!("move {moves:?}: {r:?}"));
+                }
+            }
+            80..=81 => {
+                let rows: Vec<(i64, Vec<u8>)> = (0..1 + rng.n(4))
+                    .map(|k| (caller_ts + k as i64, vec![k as u8; 5]))
+                    .collect();
+                caller_ts += rows.len() as i64;
+                ops = vec![Op::CallerRows {
+                    source_id: s.src,
+                    name: "c".into(),
+                    rows,
+                }];
+            }
+            82..=83 => {
+                let through = rng.n(caller_ts as u64 + 1) as i64;
+                let r = s.lw(|w| w.carry_caller_rows(s.src, "c", through));
+                cleaning[1] += u64::from(r.is_ok());
+                log.push(format!("carry caller rows through {through}: {r:?}"));
+            }
+            84..=85 => {
+                docs += 1;
+                ops = vec![Op::PutDocument(crate::archive::v6::ops::PutDocument {
+                    uuid: format!("doc {docs}"),
+                    kind: "k".into(),
+                    name: format!("d{}", docs % 3),
+                    content: Some(("s".into(), format!("\"body {docs}\"").into_bytes())),
+                    created_wall_ns: docs as i64,
+                    supersedes: None,
+                })];
+            }
+            86..=87 => {
+                let uuids: Vec<String> = s
+                    .catalog()
+                    .documents
+                    .iter()
+                    .map(|d| d.uuid.clone())
+                    .collect();
+                if !uuids.is_empty() {
+                    let u = uuids[rng.n(uuids.len() as u64) as usize].clone();
+                    let r = s.lw(|w| w.carry_document(&u));
+                    cleaning[2] += u64::from(r.is_ok());
+                    log.push(format!("carry document {u}: {r:?}"));
+                }
             }
             _ => end = true,
         }
@@ -1371,9 +1436,9 @@ fn random_work(seed: u64, steps: u64) -> Result<(), String> {
         for _ in 0..8 {
             // A reader and `verify` before any writer open.
             match std::panic::catch_unwind(|| segments_at(&s.path)) {
-                Err(_) => return fail(step, "a reader fails".into(), &log),
+                Err(_) => return Err(fail(step, "a reader fails".into(), &log)),
                 Ok(g) if !alts.contains(&g) => {
-                    return fail(step, "a reader's segments differ".into(), &log)
+                    return Err(fail(step, "a reader's segments differ".into(), &log))
                 }
                 _ => {}
             }
@@ -1399,19 +1464,21 @@ fn random_work(seed: u64, steps: u64) -> Result<(), String> {
             }
         }
         if !opened {
-            return fail(step, "no writer open in 8".into(), &log);
+            return Err(fail(step, "no writer open in 8".into(), &log));
         }
         let now = segments_of(&s.catalog());
         if !alts.contains(&now) {
-            return fail(step, "the writer's segments differ".into(), &log);
+            return Err(fail(step, "the writer's segments differ".into(), &log));
         }
         alts = vec![now];
         s.live_checks();
     }
-    Ok(())
+    Ok(cleaning)
 }
 
-/// Random commits, drops, `Index`es, closes, kills and power losses, with
+/// Random commits, drops, `Index`es, moves of segments' data, caller rows
+/// and their carries, documents and their carries, closes, kills and power
+/// losses, with
 /// failed calls and syncs and power losses inside an operation or a
 /// writer open, on cold regions of random caps. After every end, before
 /// any writer open, a reader must find the segments of the last commit
@@ -1433,10 +1500,17 @@ fn random_work_with_verify_after_every_end() {
     };
     let (from, to, steps) = (env("FROM", 1), env("TO", 40), env("STEPS", 120));
     let mut bad = vec![];
+    let (mut seeds, mut commits) = ([0u64; 3], [0u64; 3]);
     for seed in from..to {
         let r = std::panic::catch_unwind(|| random_work(seed, steps));
         let e = match r {
-            Ok(Ok(())) => continue,
+            Ok(Ok(c)) => {
+                for k in 0..3 {
+                    seeds[k] += u64::from(c[k] > 0);
+                    commits[k] += c[k];
+                }
+                continue;
+            }
             Ok(Err(e)) => e,
             Err(p) => format!(
                 "panic: {}",
@@ -1451,6 +1525,10 @@ fn random_work_with_verify_after_every_end() {
         println!("seed {seed}: {}\n{}", lines[0], tail.join("\n"));
         bad.push(seed);
     }
+    println!(
+        "seeds with a MoveBlobs, CarryCallerRows, CarryDocument that returned: {seeds:?}, \
+         commits {commits:?}"
+    );
     println!("{} bad of {from}..{to}: {bad:?}", bad.len());
     assert!(bad.is_empty(), "{bad:?}");
 }

@@ -196,7 +196,7 @@ impl ArchiveMut {
     }
 
     /// Run `f` on the writer.
-    #[cfg(all(test, feature = "write"))]
+    #[cfg(all(any(test, feature = "test-support"), feature = "write"))]
     pub(crate) fn with_log_writer<T>(
         &self,
         f: impl FnOnce(&mut crate::archive::v6::writer::LogWriter) -> T,
@@ -1002,6 +1002,24 @@ fn blobless(op: &Op<Vec<u8>>) -> Op<Blob> {
             source_id: *source_id,
             stream_id: *stream_id,
             floor: *floor,
+        },
+        Op::MoveBlobs { moves } => Op::MoveBlobs {
+            moves: moves.clone(),
+        },
+        Op::CarryCallerRows {
+            source_id,
+            name,
+            through_ts,
+            rows,
+        } => Op::CarryCallerRows {
+            source_id: *source_id,
+            name: name.clone(),
+            through_ts: *through_ts,
+            rows: rows.iter().map(|(ts, r)| (*ts, b(r))).collect(),
+        },
+        Op::CarryDocument { uuid, body } => Op::CarryDocument {
+            uuid: uuid.clone(),
+            body: b(body),
         },
         Op::Unknown { code } => Op::Unknown { code: *code },
     }

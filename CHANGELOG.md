@@ -79,6 +79,17 @@ prerelease, but does not publish to crates.io.
   `Parts` section with `Error::UnsupportedFeature`. A region
   header of a later layout (a `role` above 2) and a part of a kind this
   release does not know are refused with `Error::UnsupportedFeature`.
+  Readers apply the cleaning operations `MoveBlobs`, `CarryCallerRows`
+  and `CarryDocument` (FORMAT-v6-regions §R7.8): a segment's data or
+  caller index read from a copy in a cold region, a name's caller rows
+  and a document's body restated in a later record. An operation whose
+  target does not exist or whose copy is not the blob it replaces is
+  `Error::Corrupt`, as is a log that ends with a segment read from a
+  region freed since; a view held from before a move reads the old copy
+  until its region is freed, then reports the read as evicted. `verify`
+  at `Depth::Full` checks each moved blob through the reference that
+  names it. A linear file holding one of these operations is refused as
+  one holding any unknown operation with the high bit set.
   By default every writer still writes
   the layout of the earlier 0.9.0 prereleases, and `ArchiveMut::open` and
   `Writer::open` refuse a region file with `Error::UnsupportedFeature`.

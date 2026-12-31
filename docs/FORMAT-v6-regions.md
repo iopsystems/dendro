@@ -477,10 +477,18 @@ u32 count, count × (u32 position, u64 seq, u8 role, u64 end), u64 high_seq
 none), and 0 for the newest head region.
 A writer open that finds a region in use that the newest `Index` does
 not list and no later header names gives it its header block's end,
-whatever records read there: they may not be on the disk.
+whatever records read there: they may not be on the disk. A cold region
+whose `Blobs` records the catalog names past the `end` so found (a
+`MoveBlobs` after the newest `Index`, in a cold region it does not list
+or past the `end` it gives) gets instead the end of the last record the
+catalog names there. Those records are on the disk: the open's log up to
+there is synced (§R6.4 step 2 writes and syncs the base's tail; a change
+in progress names a synced `prev_end`), and a `Blobs` record is synced
+before the `MoveBlobs` that names it is written (§R7.4 step 3).
 `high_seq`, after the list, is the highest `seq` the writer had written
 in any region header or tombstone when it wrote the `Index` (§R8.3;
-§R2.7 says why tombstones count).
+§R2.7 says why tombstones count). A writer open's next `seq` is also
+above every `seq` a `MoveBlobs` in the base's log names (§R8.3).
 The section is as of its `Index`: it gives each region's role and `end`
 to `verify` and to tools, and a region it lists may since have been freed
 and reused. Which regions are in use is decided from the catalog (§R5
@@ -1328,7 +1336,10 @@ something live, like any record. The writer keeps a live-byte count per
 region in use, updated by each commit: a record adds its bytes to its
 region; an operation that removes an item (`RetireRows`, `DropSegments`,
 a seal, `DropCallerRows`, a carry or a move) subtracts the item's record
-bytes once its record holds nothing live. Per-record detail is computed
+bytes once its record holds nothing live. A `MoveBlobs` adds the bytes of
+each `Blobs` record it names to its cold region, and a revision's body
+is an item like the others: a `CarryDocument` moves it, and a record
+that holds only a deletion revision holds nothing live. Per-record detail is computed
 only for a region being cleaned, by walking the catalog's references
 into it.
 
@@ -1547,8 +1558,13 @@ To clean a victim:
    open cold region, in order of `last_ts`, in `Blobs` records of at most
    4 MiB or half a region, whichever is less (one blob alone when larger).
    Sync. Then commit `MoveBlobs` in the head naming each blob's new place.
-4. Restate its live caller rows with `CarryCallerRows` and its current
-   document revisions with `CarryDocument` (§R7.8).
+4. Restate its live caller rows with `CarryCallerRows` and every
+   document revision whose body it holds with `CarryDocument` (§R7.8).
+   As in step 2, one name's `CarryCallerRows` cannot be split over
+   commits, since a second one would supersede the first's rows: a
+   name's live rows at or below `through_ts` must fit one commit, up to
+   an empty region's room (§R6.2). If they do not, the call is refused
+   with nothing changed, and the victim is not cleaned.
 5. Write each part it holds that the newest `Index` names again, as a
    new part of its live entries (§R3.1's rewrite), into the open cold
    region, and sync. The next `Index` (§R4 says when one is written)
@@ -1800,7 +1816,74 @@ test holds.
 | 0x92 | `CarryDocument` | `str uuid, blob body` | restates a revision's body; the revision keeps its id and fields |
 
 High-bit codes, so a build without them refuses the archive (§3.2's rule);
-under bit 0 every older build has already refused it at the header.
+under bit 0 every older build has already refused it at the header. A
+file in the linear layout never holds them: its decoder refuses each as
+it refuses any unknown operation with the high bit set.
+
+`to`, in `MoveBlobs`, is a `ref` (§R3): the `seq` of the cold region that
+holds the copy, then the copy's file offset, length and CRC. What each
+operation does, and what a reader does with one whose fields do not hold:
+
+- **`MoveBlobs`.** For each entry in order, the segment's data (`which`
+  0) or caller index (1) is read from `to` from then on; nothing else of
+  the segment changes, and the segment keeps its place in an `Index`
+  part, where the next `Index` sets its `dead` bit and states it inline
+  (§R3.1). Damage (`Corrupt`): a segment, stream or source that does not
+  exist; a `which` other than 0 or 1; a `which` of 1 for a segment
+  without a caller index; a `to` whose length or CRC is not the moved
+  blob's (a copy is verbatim); a `to` that does not lie inside a region's
+  records (before the regions, in a header block, or past the region's
+  end); and a `to` whose `seq` the header vector holds at another
+  position, or in a region that is not cold. A `to` whose `seq` no header
+  holds is not damage by itself: the cold region may have been freed
+  since, after the segment was dropped, since §R7.2 keeps a region for an
+  `Index` that names it and not for a commit. An open that ends with such
+  a `to` still read by a segment of its catalog is damage (§R5 step 5:
+  every `ref` of the catalog the log ends with resolves), and a refresh
+  that meets one opens again (§R8.3).
+- **`CarryCallerRows`.** Each run of the name in an earlier record stops
+  being read at or below `through_ts`: its clip (FORMAT-v6 §3.2's
+  `DropCallerRows` rule) is raised to `through_ts + 1`, and a run with
+  nothing above `through_ts` is dropped (every run, at `through_ts` =
+  `i64::MAX`). A run of the same record, before the operation, is not
+  touched. The carried rows are then a run of their own, of this record,
+  with no clip. A carried row must be one a run of an earlier record
+  reads, at a `ts` within the run's first and last and at or above its
+  clip, and at or below `through_ts`; any other is damage. (A reader holds
+  a run's bounds and count, not its rows, so a row that merely lies in
+  such a run's range passes.) A name with no run and no row carried is a
+  no-op; a source that does not exist is damage.
+- **`CarryDocument`.** The first revision with `uuid`, the one a read by
+  uuid finds, reads its body from this record from then on; its id, kind,
+  name, schema, `created_wall_ns` and `supersedes` are unchanged. Damage:
+  no revision with `uuid`, a revision that is a deletion, and a body whose
+  length or CRC is not the revision's.
+
+Each damage case above is what a writer never writes: it composes each
+operation against the catalog it holds, and an open applies the same log
+to the same catalog. A `seq` that a `MoveBlobs` names is not issued
+again while the log that holds it is the base's: a writer open's next
+`seq` is above every `seq` a `MoveBlobs` in the base's log names (§R8.3),
+so a header that a power loss tore at the freed region's position cannot
+lead the open to give that `seq` to a region of another role or
+position. So no crash makes a well-formed operation fail these checks.
+The one exception is the freed region of a `MoveBlobs` `to`, above,
+which is why that case is not damage.
+
+**The writer's calls.** The region writer has a crate-private call for
+each operation (§R7.4 steps 3 and 4). `MoveBlobs` reads each blob and checks its
+CRC, writes the blobs in order into the open cold region as `Blobs`
+records of at most 4 MiB or half a region, whichever is less (one blob
+alone when larger), opening a cold region when none is open or a record
+does not fit, syncs, then commits the `MoveBlobs`. A blob that does not
+exist, or that does not fit an empty cold region, is refused before
+anything is written. The carries read what they restate from the file,
+check each caller row and body against its CRC, and commit it; one that
+does not match is refused (`Corrupt`) with nothing committed, since
+restated under a fresh CRC it would read as sound from then on. Failures are §R7.4's: a failed `Blobs` write or sync
+closes the open cold region, and its records are never named; a failed
+commit closes it too, and §R7.2 holds the cold regions the `MoveBlobs`
+names until the region change that excludes it has completed.
 
 ## R8. Reading
 
@@ -2567,7 +2650,10 @@ header:
 - otherwise (another `seq`, or a header that does not check): `Evicted`,
   whatever the CRC said.
 
-A view's header vector is extended as it reads: when a reference the view
+A refresh that meets a reference naming a `seq` its vector does not hold
+(an `Index`, a part, or a `MoveBlobs` `to`) opens again, and the open
+reads that region's header. A reader may instead extend its vector:
+a view's header vector is extended as it reads: when a reference the view
 holds names a `seq` the vector does not have (a cold region or head region
 created after the view's open, met in a `MoveBlobs`, a later `Index` or
 a part's `ref` that refresh read), the refresh that read the reference reads that
@@ -2577,9 +2663,19 @@ refresh opens again (§R5). So every blob read compares `seq` and `nonce`.
 
 A `seq` can be issued twice, and the nonce is what makes that safe, here
 and in §R2.3. The next `seq`, for a header or a tombstone, is one more
-than the larger of the highest of any header or tombstone in the header
-vector and the `Regions` section's `high_seq` (after its list) in the
-newest `Index`. That avoids most reuse, but not all: a retried header
+than the largest of the highest of any header or tombstone in the header
+vector, the `Regions` section's `high_seq` (after its list) in the
+newest `Index`, and, at a writer open, the highest `seq` any `MoveBlobs`
+in the base's log names (in its `to`). The last only skips numbers, so
+it cannot make two regions share a `seq`; without it, a cold region
+that a `MoveBlobs` names, freed since with its tombstone overwritten by
+a header a power loss tore (§R2.7), leaves its `seq` in neither the
+vector nor the newest `Index` when no `Index` was written after it was
+opened, and the open would issue it again to a region of another role
+or position, which every later open of that log refuses (§R7.8). With a
+change in progress, the base is the older head region, whose log holds
+every commit; the in-progress region holds only its `Index`. That
+avoids most reuse, but not all: a retried header
 whose write was torn reads as free, so the next writer issues its `seq`
 again (§R12); and a header or tombstone whose write failed and whose
 page was dropped and evicted leaves no trace of its `seq` if nothing
@@ -2681,7 +2777,9 @@ it gone. Both are `Evicted`.
   checked. For a cold region that the newest `Index`'s `Regions` section
   does not list, the first record or blob that does not check is its end,
   and is not a problem by itself: a blob there that a commit after that
-  `Index` names is checked as every blob a read can return is. (Round 5 checked a tombstone's position and
+  `Index` names is checked as every blob a read can return is. A blob a
+  `MoveBlobs` names in a cold region is not past the end of the log,
+  whatever the cold region's `seq` against the base's. (Round 5 checked a tombstone's position and
   `file_uuid` only, and a header's `head_seq` only at `Depth::Full`,
   and the entry's tombstone table said "`head_seq` at most the record's
   own `seq`". This rule now replaces both.)
