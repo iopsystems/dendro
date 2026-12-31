@@ -6,18 +6,19 @@
 //! The operations a cleaning writes (FORMAT-v6-regions §R7.4 steps 3 and
 //! 4, §R7.8): `MoveBlobs`, `CarryCallerRows` and `CarryDocument`, each a
 //! crate-private call on the region writer, for tests, the simulation and
-//! a cleaner that chooses the regions to clean (not in this build).
+//! a cleaner that chooses the regions to clean.
 //!
 //! [`LogWriter::move_blobs`] copies segment blobs, verbatim, into the open
 //! cold region as `Blobs` records, syncs them, then commits a `MoveBlobs`
 //! in the head naming each copy. The cold regions it writes to are kept
 //! while the blobs are still to name, and, when the `MoveBlobs` commit
 //! fails, until the region change that excludes it completes (§R7.2).
-//! The carries read what they restate from the file and commit it.
+//! The carries read what they restate from the file, check each row and
+//! body against its CRC, and commit it.
 
 use std::collections::BTreeMap;
 
-use super::{io, trace, Cold, LogWriter, Regions, HEADER_BLOCK};
+use super::{io, trace, Cold, LogWriter, Mutation, Regions, HEADER_BLOCK};
 use crate::archive::v6::codec::{len32, Blob, Put, Ref};
 use crate::archive::v6::io::ReadAt;
 use crate::archive::v6::ops::{decode_commit_in, MoveBlob, Op, MOVE_DATA, MOVE_INDEX};
@@ -139,14 +140,21 @@ impl LogWriter {
         let committed = self.region_commit(&[Op::<Vec<u8>>::MoveBlobs { moves }]);
         let r = self.rg_mut();
         r.to_name.clear();
+        // A record none of whose blobs is read holds nothing live: every
+        // record when the commit failed, or one whose blobs the list names
+        // again, so that a later record holds the copy that is read.
+        if !r.mutated(Mutation::MoveKeepsUnreadCopies) || committed.is_err() {
+            r.live.drop_unpinned(&written);
+        }
         if committed.is_err() {
             // §R7.4: the commit failed, so the writer leaves the head region
             // and closes the cold one. The cold regions the record names
             // stay in use until that change completes: no free runs while a
             // change is owed, and the change's `prev_end` excludes the
             // record, which may still become durable (§R7.2).
-            r.live.drop_unpinned(&written);
-            r.cold = None;
+            if !r.mutated(Mutation::MoveCommitKeepsCold) {
+                r.cold = None;
+            }
         }
         trace(|| format!("MoveBlobs of {} blobs: {committed:?}", items.len()));
         committed
@@ -337,6 +345,19 @@ impl LogWriter {
                 let bytes = m
                     .read_vec_at(at.offset, at.len as usize)
                     .map_err(io(&self.path, "read caller rows from"))?;
+                // Restated under a fresh CRC, a damaged row would read as
+                // sound from then on, and `verify` could not see it.
+                if crc32c::crc32c(&bytes) != at.crc
+                    && !self.rg().mutated(Mutation::CarryTrustsRowCrc)
+                {
+                    return Err(super::corrupt(
+                        &what,
+                        format!(
+                            "a caller row at offset {:#x} does not match its CRC",
+                            at.offset
+                        ),
+                    ));
+                }
                 rows.push((*ts, bytes));
             }
         }

@@ -163,12 +163,12 @@ impl Sim {
     }
 }
 
-/// A catalog's segments with their blobs' lengths and CRCs: equal before
-/// and after a move.
 /// A segment's seq, rows, first and last ts, data length and CRC, and
 /// caller index length and CRC.
 type Seg = (u64, u64, i64, i64, u32, u32, Option<(u32, u32)>);
 
+/// A catalog's segments with their blobs' lengths and CRCs: equal before
+/// and after a move.
 fn segments_of(c: &Catalog) -> Vec<Seg> {
     c.sources
         .values()
@@ -429,6 +429,28 @@ fn a_failed_move_commit_holds_its_cold_region_until_the_change_completes() {
     assert_eq!(problems(&s.path), vec![]);
 }
 
+/// A move whose commit fails closes its cold region: the next move, with
+/// no failure between, writes to another one (§R7.4).
+#[test]
+fn a_failed_move_commit_closes_its_cold_region() {
+    let s = Sim::new();
+    // The cold header's sync, the `Blobs` sync, then the commit's sync.
+    s.fs.fail_nth_sync(Who::Writer, 3);
+    assert!(s.move_blobs(&[3]).is_err());
+    assert_eq!(s.fs.hooks_pending(), 0);
+    let held = s.colds();
+    assert_eq!(held.len(), 1);
+    s.move_blobs(&[4]).unwrap();
+    let to = seq_of(
+        s.catalog().sources[&s.src].streams[&s.stream].segments[&4]
+            .data
+            .offset,
+    );
+    assert_ne!(to, held[0], "the failed commit's cold region is closed");
+    s.live_checks();
+    assert_eq!(problems(&s.path), vec![]);
+}
+
 /// The trap of §R3's `end` for a cold region no `Index` lists: a
 /// `MoveBlobs` after the newest `Index` names blobs in a cold region that
 /// `Index` does not list, and the writer is killed. The writer open's
@@ -458,7 +480,10 @@ fn a_move_into_an_unlisted_cold_region_then_a_power_loss_inside_the_open() {
             }
             ran += 1;
             let what = format!("n {n} mode {mode}");
-            assert!(!reads_same(&s.path, &after, &what) || true);
+            assert!(
+                reads_same(&s.path, &after, &what),
+                "{what}: the move was synced before the kill"
+            );
             assert_eq!(problems(&s.path), vec![], "{what}");
             s.reopen();
             assert_eq!(s.catalog(), after, "{what}");

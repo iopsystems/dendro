@@ -429,10 +429,8 @@ enum ColdEnd {
     /// The log address the base's newest `Index`'s `Regions` section
     /// gives (§R3): every record before it must check, and bytes after it
     /// are not checked (§R9). A part written after that `Index` lies past
-    /// it, and nothing this build writes names one: no `Index` that
-    /// checks names it, and no commit names a blob in a cold region. Were
-    /// a commit after the `Index` to name a blob there, [`read_problems`]
-    /// would check it, as it checks every blob the catalog names.
+    /// it and is named by nothing. A blob that a `MoveBlobs` after the
+    /// `Index` names there is checked by [`read_problems`].
     Listed(u64),
     /// A cold region the section does not list, opened after that
     /// `Index`: the first record or blob that does not check is its end,

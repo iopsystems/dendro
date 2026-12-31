@@ -1005,8 +1005,7 @@ fn refresh_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Re
     }
     // An `Index` found here names items by `(seq, offset)`; one that names
     // a region the view's vector does not hold fails to decode, and the
-    // view is opened again (§R8.3 extends the vector instead; nothing a
-    // writer of this build writes needs it before `MoveBlobs`).
+    // view is opened again (§R8.3).
     // A `MoveBlobs` that names a region the vector does not hold, a cold
     // region opened since the view's open, decodes (a commit's `to` may
     // name a region freed since, `Space::move_to_addr`); the view is

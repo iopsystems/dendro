@@ -18,6 +18,8 @@ use crate::archive::v6::region::Role;
 use crate::archive::v6::writer::regions::set_part_limits;
 use crate::archive::{Archive, ArchiveMut, Depth, Layout, SegmentMeta, SourceMeta};
 
+mod random_clean;
+
 const LAYOUT: Layout = Layout::Regions {
     region_bytes: 4 << 20,
 };

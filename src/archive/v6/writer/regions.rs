@@ -572,6 +572,16 @@ pub(crate) enum Mutation {
     /// A writer open gives a cold region the newest `Index` does not list
     /// its header block's end, even when the catalog names a blob past it.
     OpenColdEndAtHeader,
+    /// A writer open's `high_seq` ignores the `seq`s the `MoveBlobs` in the
+    /// base's log name.
+    OpenForgetsMovedSeq,
+    /// A successful `move_blobs` keeps counting a `Blobs` record none of
+    /// whose blobs is read.
+    MoveKeepsUnreadCopies,
+    /// `carry_caller_rows` restates a row without checking its CRC.
+    CarryTrustsRowCrc,
+    /// A `MoveBlobs` whose commit fails leaves its cold region open.
+    MoveCommitKeepsCold,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -616,6 +626,10 @@ impl Mutation {
             Mutation::PartFitsBodyOnly,
             Mutation::UnnamedBlobsFree,
             Mutation::OpenColdEndAtHeader,
+            Mutation::OpenForgetsMovedSeq,
+            Mutation::MoveKeepsUnreadCopies,
+            Mutation::CarryTrustsRowCrc,
+            Mutation::MoveCommitKeepsCold,
         ];
         let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
             return Mutation::None;
@@ -796,6 +810,10 @@ enum Mutation {
     PartFitsBodyOnly,
     UnnamedBlobsFree,
     OpenColdEndAtHeader,
+    OpenForgetsMovedSeq,
+    MoveKeepsUnreadCopies,
+    CarryTrustsRowCrc,
+    MoveCommitKeepsCold,
 }
 
 /// A test's change to a file before a writer open reads its tail again.
@@ -1005,6 +1023,12 @@ impl LogWriter {
         let e = r.live.last_end_in(seq)?;
         let (&p, _) = r.in_use.iter().find(|(_, u)| u.seq == seq)?;
         Some(r.start(p) + within(e))
+    }
+
+    /// Whether a cold region is kept for blobs still to name.
+    #[cfg(test)]
+    pub(crate) fn holds_to_name_for_test(&self) -> bool {
+        !self.rg().to_name.is_empty()
     }
 
     /// The live counters this handle kept (§R7.1).
@@ -2495,11 +2519,26 @@ impl LogWriter {
         // fails the open, as a failed read of the newest `Index`'s parts
         // does: without them the writer cannot tell which regions the
         // base's log holds, nor count its parts live (§R7.1, §R7.2).
-        let (s, log_parts, check) = w
+        let parts::IndexNames {
+            seqs: s,
+            parts: log_parts,
+            check,
+            moved_to,
+        } = w
             .index_names()
             .map_err(io(path, "read the Index records of the base region of"))?;
         let kept: BTreeSet<u64> = {
             let r = w.rg_mut();
+            // §R8.3: a `MoveBlobs` in the base's log names a cold region by
+            // its `seq`. That region may since have been freed and its
+            // tombstone overwritten by a header a power loss tore, so that
+            // neither the vector nor the newest `Index` shows the `seq`.
+            // Issued again, it would give the `MoveBlobs` a region of
+            // another role or position, and every open of the base's log
+            // would be `Corrupt`. Nothing before this point issues a `seq`.
+            if !r.mutated(Mutation::OpenForgetsMovedSeq) {
+                r.high_seq = r.high_seq.max(moved_to);
+            }
             r.index_named = s.clone();
             r.log_parts = log_parts;
             r.index_check_cost = if r.mutated(Mutation::OpenForgetsPartsCost) {

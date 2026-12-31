@@ -3,9 +3,7 @@
 //! segment's data and caller index, of a segment held in an `Index` part,
 //! and `CarryCallerRows` and `CarryDocument`. After each, reads give the
 //! same bytes, the writer's live counters equal a rebuild, a reopen gives
-//! the same catalog, and `verify(Full)` reports nothing. The mutations
-//! each test was seen to fail under are in the regions journal's section
-//! on these operations.
+//! the same catalog, and `verify(Full)` reports nothing.
 
 use std::path::{Path, PathBuf};
 
@@ -203,12 +201,12 @@ fn segment_bytes(db: &Archive, id: i64) -> Vec<(u64, Vec<u8>, Option<Vec<u8>>)> 
         .collect()
 }
 
-/// The checks after each operation: the writer's live counters equal a
-/// rebuild; a reader of the file opens the writer's catalog, reads `want`
-/// and verifies; a reopened writer has the same catalog and counters.
 /// Each segment's seq, data and caller index.
 type SegmentBytes = [(u64, Vec<u8>, Option<Vec<u8>>)];
 
+/// The checks after each operation: the writer's live counters equal a
+/// rebuild; a reader of the file opens the writer's catalog, reads `want`
+/// and verifies; a reopened writer has the same catalog and counters.
 fn checks(r: &mut Rec, want: &SegmentBytes) {
     r.live_checks();
     let c = r.catalog();
@@ -682,10 +680,10 @@ fn a_move_of_no_blob_writes_nothing() {
     let _ = region::FIRST_REGION;
 }
 
-/// §R10 and item 6 of the step: the three operations change no data a
-/// follower sees, so a publisher's stream is the same, frame for frame,
-/// for two files written alike, one with a `MoveBlobs`, a
-/// `CarryCallerRows` and a `CarryDocument` among its commits. The
+/// §R10: the three operations change no data a follower sees, so a
+/// publisher's stream is the same, frame for frame, for two files written
+/// alike, one with a `MoveBlobs`, a `CarryCallerRows` and a
+/// `CarryDocument` among its commits. The
 /// publisher reads the catalog, not the operations, so it has nothing to
 /// send for them: its poll right after them sends what the other file's
 /// does, and a publisher opened after them sends the same opening.
@@ -784,4 +782,176 @@ fn a_followers_stream_is_the_same_with_and_without_the_operations() {
     assert_eq!(segments(&plain_late), 12, "{plain_late:?}");
     assert_eq!(with_ops, plain);
     assert_eq!(with_ops_late, plain_late);
+}
+
+/// A follower that resumes gets the same frames from a file whose
+/// segments were moved and whose caller rows were carried since it left
+/// as from one where they were not, and a synced read of a `MoveBlobs`
+/// that is not yet marked as synced reads the earlier copy.
+#[test]
+fn a_resumed_followers_stream_is_the_same_after_the_operations() {
+    use crate::replicate::{ArchivePublisher, Subscriber};
+    use crate::segment::{EncodeContext, EncodeResult, Segment, SegmentEncoder};
+    struct Enc;
+    impl SegmentEncoder for Enc {
+        fn encode(&self, _: &EncodeContext<'_>, rows: &[crate::archive::WalRow]) -> EncodeResult {
+            let Some(last) = rows.last() else {
+                return Ok(None);
+            };
+            Ok(Some(Segment {
+                bytes: rows.iter().flat_map(|r| r.row.clone()).collect(),
+                rows: rows.len() as u64,
+                first_ts: rows[0].ts,
+                last_ts: last.ts,
+                index: None,
+            }))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = None;
+    let mut streams = Vec::new();
+    for ops in [false, true] {
+        let path = dir.path().join(format!("o{ops}.dendro"));
+        let mut db = ArchiveMut::create_with_layout(
+            &path,
+            Layout::Regions {
+                region_bytes: 4 << 20,
+            },
+        )
+        .unwrap();
+        let meta = SourceMeta {
+            labels: [("n".to_string(), "a".to_string())].into_iter().collect(),
+            metadata: Default::default(),
+            clock_anchor_wall_ns: 0,
+        };
+        let id = db
+            .insert_source_with_uuid(&meta, Some("1b4e28ba-2fa1-41d2-883f-0016d3cca427"))
+            .unwrap();
+        let rows = |db: &mut ArchiveMut, q: u64| {
+            let rows: Vec<_> = [q as i64 * 10, q as i64 * 10 + 5]
+                .into_iter()
+                .map(|ts| crate::archive::WalRow {
+                    stream: "s".into(),
+                    ts,
+                    wall_offset: 0,
+                    row: ts.to_le_bytes().to_vec(),
+                })
+                .collect();
+            db.insert_wal_rows(id, &rows).unwrap();
+            db.insert_caller_rows(
+                id,
+                "c",
+                &[crate::archive::CallerRow {
+                    ts: q as i64 * 10,
+                    blob: vec![q as u8; 9],
+                }],
+            )
+            .unwrap();
+        };
+        let seal = |db: &mut ArchiveMut, q: u64| {
+            let m = crate::archive::SegmentMeta {
+                rows: 2,
+                first_ts: q as i64 * 10,
+                last_ts: q as i64 * 10 + 5,
+            };
+            let data: Vec<u8> = [m.first_ts, m.last_ts]
+                .iter()
+                .flat_map(|t| t.to_le_bytes())
+                .collect();
+            db.insert_segment(id, "s", q, &m, &data).unwrap();
+        };
+        for q in 0..4 {
+            rows(&mut db, q);
+        }
+        if request.is_none() {
+            // The follower takes the plain file's first rows and leaves.
+            let copy = dir.path().join("copy.dendro");
+            let w = crate::writer::Writer::create(&copy, Box::new(Enc)).unwrap();
+            let mut sub = Subscriber::new(w);
+            let r = Archive::open(&path).unwrap();
+            let (mut p, first) = ArchivePublisher::catching_up(&r, i64::MIN).unwrap();
+            sub.apply_all(first).unwrap();
+            sub.apply_all(p.next(&r).unwrap()).unwrap();
+            sub.sync().unwrap();
+            drop(sub);
+            let w = crate::writer::Writer::open(&copy, Box::new(Enc)).unwrap();
+            request = Some(Subscriber::resume(w).unwrap().1);
+        }
+        for q in 0..4 {
+            seal(&mut db, q);
+        }
+        for q in 4..9 {
+            rows(&mut db, q);
+            seal(&mut db, q);
+        }
+        rows(&mut db, 9);
+        if ops {
+            let (src, st) = db.with_log_writer(|w| {
+                let (&src, s) = w.catalog().sources.iter().next().unwrap();
+                (src, s.stream_id("s").unwrap())
+            });
+            db.with_log_writer(|w| {
+                for q in [1, 3, 4, 7] {
+                    w.move_blobs(&[(src, st, q, 0)]).unwrap();
+                }
+                w.carry_caller_rows(src, "c", 60).unwrap();
+                w.force_region_change();
+                w.carry_caller_rows(src, "c", 80).unwrap();
+            });
+        }
+        let r = Archive::open(&path).unwrap();
+        let (mut p, mut frames) =
+            ArchivePublisher::resuming(&r, request.as_ref().unwrap()).unwrap();
+        frames.extend(p.next(&r).unwrap());
+        rows(&mut db, 10);
+        frames.extend(p.next(&r).unwrap());
+        streams.push(frames);
+    }
+    assert!(streams[0].len() > 4, "{:?}", streams[0]);
+    assert_eq!(streams[0], streams[1]);
+}
+
+/// A damaged caller row is not restated as a sound one: after a byte of
+/// its body changes on disk, a read of it reports damage, and a carry of
+/// it fails and leaves the file as it was.
+#[test]
+fn a_carry_does_not_give_a_damaged_caller_row_a_new_crc() {
+    let mut r = Rec::new();
+    let id = r.id;
+    let row = crate::archive::CallerRow {
+        ts: 7,
+        blob: b"a caller row to damage".to_vec(),
+    };
+    r.mutw()
+        .insert_caller_rows(id, "c", std::slice::from_ref(&row))
+        .unwrap();
+    let mut bytes = std::fs::read(&r.path).unwrap();
+    let at = bytes
+        .windows(row.blob.len())
+        .position(|w| w == &row.blob[..])
+        .expect("the row's bytes");
+    bytes[at] ^= 1;
+    // In place, through the inode the writer holds.
+    {
+        use std::io::{Seek, Write};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&r.path)
+            .unwrap();
+        f.seek(std::io::SeekFrom::Start(at as u64)).unwrap();
+        f.write_all(&bytes[at..=at]).unwrap();
+    }
+    let read = |p: &std::path::Path| {
+        Archive::open(p)
+            .unwrap()
+            .read_caller_rows(id, "c", i64::MIN, i64::MAX)
+    };
+    assert!(read(&r.path).is_err(), "the damage is reported before");
+    let src = r.src;
+    let carried = r.w(|w| w.carry_caller_rows(src, "c", i64::MAX));
+    let after = read(&r.path);
+    assert!(
+        carried.is_err() && after.is_err(),
+        "carry {carried:?}, then a read returns {after:?}"
+    );
 }

@@ -229,8 +229,8 @@ enum Undo {
     CallerRun(u32, String, bool),
     /// A caller-row name's runs before a drop.
     Caller(u32, String, CallerName),
-    /// A caller-row name before a `CarryCallerRows`; `None` when not held.
-    CallerWas(u32, String, Option<CallerName>),
+    /// A caller-row name before a `CarryCallerRows` that changed it.
+    CallerWas(u32, String, CallerName),
     ClockOffsetInserted(u32, i64),
     ClockOffsetsRemoved(u32, BTreeMap<i64, i64>),
     Bound((u32, u8, String), Option<i64>),
@@ -385,7 +385,7 @@ impl Applied {
                     dropped.entry((*s, name.as_str())).or_insert(Some(old));
                 }
                 Undo::CallerWas(s, name, old) => {
-                    dropped.entry((*s, name.as_str())).or_insert(old.as_ref());
+                    dropped.entry((*s, name.as_str())).or_insert(Some(old));
                 }
                 Undo::PushedDocument => pushed_documents += 1,
                 Undo::DocumentBody(i, old) => {
@@ -659,15 +659,7 @@ impl Catalog {
                 seg.index = index;
             }
             Undo::CallerWas(s, name, was) => {
-                let caller = &mut src(self, s).caller;
-                match was {
-                    Some(n) => {
-                        caller.insert(name, n);
-                    }
-                    None => {
-                        caller.remove(&name);
-                    }
-                }
+                src(self, s).caller.insert(name, was);
             }
             Undo::DocumentBody(i, body) => {
                 if let Some(c) = self.documents[i].content.as_mut() {
@@ -1214,10 +1206,11 @@ impl Catalog {
                         )));
                     }
                 }
-                let Some(mut entry) = was.clone() else {
+                let Some(was) = was else {
                     // No row of the name is live: nothing to restate.
                     return Ok(());
                 };
+                let mut entry = was.clone();
                 // Runs of earlier records stop being read at or below
                 // `through_ts`; a run of this record is not touched.
                 let clip = through_ts.checked_add(1);
@@ -2436,6 +2429,23 @@ mod tests {
             runs(&all, "e").iter().map(|r| r.record).collect::<Vec<_>>(),
             vec![900]
         );
+    }
+
+    /// A later carry with a lower `through_ts` does not lower an earlier
+    /// carry's clip: the rows that carry superseded stay unread.
+    #[test]
+    fn a_later_caller_carry_with_a_lower_through_ts_keeps_the_clip() {
+        let c = apply(&rich(), carry_caller("e", 5, &[1])).unwrap();
+        let mut after = c.clone();
+        after
+            .apply_commit(1000, 1040, &[carry_caller("e", 2, &[1])])
+            .unwrap();
+        let r = runs(&after, "e");
+        assert_eq!(
+            r.iter().map(|r| (r.record, r.below_ts)).collect::<Vec<_>>(),
+            vec![(100, Some(6)), (1000, None)]
+        );
+        assert!(!r[0].reads(5), "superseded by the first carry");
     }
 
     /// A run of the same record, before the carry, is not superseded.
