@@ -5050,13 +5050,16 @@ a later step's loop.
 proptest, a linear file refuses each, malformed bodies, a `to` that does
 not lie in a cold region), `src/archive/v6/catalog.rs` (14 tests of the
 rules), `src/archive/store/region_clean_tests.rs` (12 tests through
-`ArchiveMut` and its `LogWriter`: same bytes, live counters equal a
-rebuild, reader catalog equals the writer's, `verify(Full)` clean,
-reopen gives the same catalog; data and caller index moved, a segment
+`ArchiveMut` and its `LogWriter`: same bytes through `Archive::open`
+and `Archive::open_bytes`, live counters equal a rebuild, reader
+catalog equals the writer's, `verify(Full)` clean through both, reopen
+gives the same catalog; data and caller index moved, a segment
 of an `Index` part moved, caller rows and a document restated, a held
 view reading the old copy until its region is freed and then
 `Evicted`, a follower's stream the same with and without the
-operations, a move into a region freed since), and
+operations, a move into a region freed since, a byte changed in a
+moved blob reported by `verify(Full)` through the segment's reference
+and failing its read), and
 `src/archive/v6/sim/directed_clean.rs` (4 tests on the simulated
 filesystem: a failed move then a kill then a power loss inside the next
 open, over each sync count and crash mode; a kill between the `Blobs`
