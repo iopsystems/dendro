@@ -1587,6 +1587,11 @@ it ran twice on a machine shared with other jobs' builds, and was
 stopped at 6,352,835 distinct states after 18 minutes and at 28,946,440
 (level 25, 3,595,365 states on the queue, no violation) at the
 90-minute cap, against 34,122,035 and depth 33 in `expected.txt`.
+A later clean run at commit ce9a8cf, with 4 workers, finished and
+passed: 34,122,035 distinct states, 122,785,004 generated, depth 33.
+Between ce9a8cf and round 8's base (ad922155) only comments of
+`Regions.tla` and `gen.py` changed
+(`git diff ce9a8cf ad922155 -- spec/tla/Regions.tla spec/tla/tools/gen.py spec/tla/reg_r6_hold_open.cfg`).
 `spec/tla/README.md`, "`Index` parts (the journal entry's round 7)",
 describes the model; in short:
 
