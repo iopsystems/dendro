@@ -4898,3 +4898,77 @@ right value, and §R3 would need to say what such a region's `end` is
 (or the writer would leave it out of the section). The region is freed
 by the same open, and `verify` reads a head region's end only from its
 successor's header, so no reader or `verify` sees the value.
+
+### Fifth round: the fourth review's finding
+
+A review of the fourth round's code found one blocking defect,
+reproduced, and that the `Leave` arm of a region change had no test.
+
+- *`verify` at `Depth::Full` reported an undamaged file as `Corrupt`*:
+  "the Blobs records of cold region seq 3 stop checking 4096 bytes in,
+  before the end the newest Index lists". An `Index` attempt opened a
+  cold region and synced its header; the sync of its parts failed, or
+  the process was killed before it and the next writer open failed at
+  its own first sync. The parts still read, from pages a failed sync
+  had dropped or that no sync had written. The next writer open gave
+  the region the end of the records that read (`records_end`), the
+  `Index` of its region change listed that end, and the power failed
+  before the region's tombstone was durable: that `Index` was the newest
+  and the disk did not hold the parts. §R6.4 says why reading cannot
+  tell: a sync does not write a page dropped after an earlier failed
+  sync. The open now gives every region in use that the newest `Index`
+  does not list and no later header names its header block's end
+  (`records_end` is gone), and §R3 says so. An `end` too short is
+  harmless: `verify` checks a cold region only up to its `end`, a blob
+  the catalog names is checked through its reference, and `region_stats`
+  counts the region as its header block until it is freed. The regions
+  this covers are a cold region opened after the newest `Index`, the
+  head header of an earlier failed attempt of a change in progress, and
+  a region freed before the newest `Index` whose tombstone did not last.
+  Tests: sim `a_kill_after_a_failed_index_sync_then_a_power_loss_in_the_open`
+  and `a_kill_in_an_index_then_a_failed_open_then_a_power_loss_in_the_next`,
+  each red at the fourth round's code. Each asserts that it ran a
+  minimum number of cases.
+- *The other values a writer open writes.* None of the other values
+  the open puts in a new `Index` or header comes from bytes that read
+  but may not be on the disk. The base's log, which holds the newest
+  `Index` with its `Regions` section, is durable up to the last point a
+  sync that returned made so; with no change in progress the open writes
+  the tail after that point again and syncs it before going on (§R6.4
+  step 2, `rewrite_tail`), and a failed sync fails the open; with a
+  change in progress a reader cuts the base's log at the in-progress
+  header's `prev_end` (§R5 step 3), a synced point. The parts that
+  `Index` names were synced before it. A header's `prev_end` was a synced point of its predecessor when the
+  writer wrote it, whether or not that header is durable: a writer
+  leaves a region after a failed sync with bytes unsynced in it, so a
+  later sync there does not cover a dropped page. The `prev` of a change
+  in progress is that header's, the same kind of value. `high_seq` and
+  `head_seq` are maxima over headers that read: one that is not durable
+  makes them higher than needed, never lower.
+- *The `Leave` arm.* Sim `the_leave_arm_after_a_failed_sync_in_the_retry`
+  reaches it in a file with 12 or more regions in use, with no test hook
+  owing the change: a call of a change fails before the new header, then
+  a sync of the retry fails with records unsynced in the head region,
+  and the next commit makes the change, whose header has
+  `prev_abandoned` 1. Red with the upgrade in `leave_after_failure`
+  reverted. The arm's comment said a failed sync in `prepare_parts` may
+  set the flag. It may, on success: `prepare_parts` returns `Ok` after a
+  failed full sync before a free of a closed cold region. When it
+  returns the sync's error, the arm is left and the flag acts on the
+  next attempt. The comment now says both.
+- *The random test that found the defect* is kept as the ignored
+  `random_work_with_verify_after_every_end`: random commits, drops,
+  `Index`es and ends, with failed calls and syncs and power losses
+  inside an operation or a writer open, and a reader and `verify` after
+  every end before any writer open. Its doc comment gives the command.
+  It passes seeds 260..310 at this round's code and fails seeds 266 and
+  283 with `records_end` put back.
+
+**Counts at this round's code.** `cargo test --all-features
+--no-fail-fast` passes 1058 tests (14 ignored).
+`SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0 1000 4`
+exits 0: of the 1000 seeds, 973 wrote a part, 37 rewrote one, 794
+stopped naming a part all of whose entries had died, and 551 freed a
+cold region (the fourth round: 972, 35, 791, 549; the open's `end` moves
+what a seed does). The linear sweep over the same range fails only on
+seeds 180 and 697.
