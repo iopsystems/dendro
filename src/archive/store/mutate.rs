@@ -234,6 +234,17 @@ impl ArchiveMut {
         Self::open_with_as(path, faults, Layout::Linear)
     }
 
+    /// [`open_with_layout`](Self::open_with_layout) with the filesystem
+    /// calls passing through `faults`.
+    #[cfg(test)]
+    pub(crate) fn open_with_layout_faults(
+        path: &Path,
+        layout: Layout,
+        faults: Faults,
+    ) -> Result<Self> {
+        Self::open_with_as(path, faults, layout)
+    }
+
     fn open_with_as(path: &Path, faults: Faults, layout: Layout) -> Result<Self> {
         let format = format_of(sniff(path)?)?;
         if matches!(format, super::Format::Older(_)) && matches!(layout, Layout::Regions { .. }) {

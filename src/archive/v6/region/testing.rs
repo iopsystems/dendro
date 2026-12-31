@@ -316,6 +316,7 @@ impl RegionWriter {
                 source_id: p.source_id,
                 body: p.body,
                 content: &p.content,
+                dead: &[],
             })
             .collect();
         let live = self.catalog.live_records();
@@ -371,6 +372,7 @@ impl RegionWriter {
                 source_id: p.source_id,
                 body: p.body,
                 content: &p.content,
+                dead: &[],
             })
             .collect();
         let (inline, refs) = parts::split(&self.catalog, &named);
@@ -632,6 +634,7 @@ impl RegionWriter {
                 source_id: p.source_id,
                 body: p.body,
                 content: &p.content,
+                dead: &[],
             })
             .collect();
         let (inline, _) = parts::split(&self.catalog, &named);
@@ -652,6 +655,7 @@ impl RegionWriter {
                 source_id: p.source_id,
                 body: p.body,
                 content: &p.content,
+                dead: &[],
             })
             .collect();
         parts::split(&self.catalog, &named).1

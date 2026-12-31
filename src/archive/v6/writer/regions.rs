@@ -25,13 +25,14 @@ use super::{check_meta, io, monotonic_now, random_bytes, LogWriter, Media, DURAB
 use crate::archive::v6::catalog::{Applied, Catalog};
 use crate::archive::v6::codec::FileId;
 use crate::archive::v6::fault::Faults;
-use crate::archive::v6::index::{decode_index_in, encode_index_in};
+use crate::archive::v6::index::decode_index_in;
 use crate::archive::v6::io::ReadAt;
 use crate::archive::v6::log::{self, Opened, MARKER_LEN};
 use crate::archive::v6::ops::{decode_commit, encode_commit, Op};
 use crate::archive::v6::record::{
     encode, encode_closed, encode_seeded, read_framed, Framed, HeaderMeta, Kind, Layout,
 };
+use crate::archive::v6::region::parts::{Body, NamedPart};
 use crate::archive::v6::region::{
     self, addr, region_start, seed_crc, seq_of, within, Mapped, Prev, RegionEntry, RegionHeader,
     RegionsSection, Role, Slot, Space, FIRST_REGION, HEADER_BLOCK,
@@ -39,6 +40,8 @@ use crate::archive::v6::region::{
 use crate::archive::v6::space;
 use crate::archive::v6::sys::{self, Durability, Handle, SpaceCall};
 use crate::error::{Error, Result};
+
+mod parts;
 
 /// The zeros a head region keeps ahead of its log (§R7.5): a commit that
 /// ends within this of the zeros written so far writes this many more, or
@@ -67,8 +70,10 @@ enum Pending {
     Leave { abandoned: bool },
     /// A header attempt's write or sync failed, or a writer open found a
     /// change in progress: the change goes from §R6.3 step 2 at another
-    /// position, with these `prev_*`.
-    Header { prev: Prev },
+    /// position, with these `prev_*`. After a failed header the parts the
+    /// change needs are written and synced (`parts_done`), and the retry
+    /// writes none (§R6.3: no part between a failed header and its retry).
+    Header { prev: Prev, parts_done: bool },
     /// The header's sync returned and the `Index`'s write or sync failed:
     /// the change goes from step 3, writing these bytes again at the same
     /// place and writing no header.
@@ -83,16 +88,42 @@ enum Pending {
 /// record that holds something live adds its bytes to its region, and an
 /// operation that removes its last live item subtracts them. Replaces the
 /// linear layout's record table (`space::Space`) on a region file.
+///
+/// A part's `Blobs` record counts whole in its cold region while an
+/// `Index` in the base's log or in a change in progress names it, or
+/// while the writer holds it synced for the next `Index` to name
+/// ([`Live::set_parts`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Live {
     /// Records holding something live, by log address.
     records: BTreeMap<u64, (u64, u32, bool)>,
+    /// The parts' `Blobs` records counted live, by log address: length.
+    parts: BTreeMap<u64, u64>,
     /// Live bytes by region `seq`.
     by_seq: BTreeMap<u64, u64>,
     total: u64,
 }
 
 impl Live {
+    /// Count exactly the part records `parts` (log address to length) as
+    /// live, in place of those counted before.
+    pub(crate) fn set_parts(&mut self, parts: BTreeMap<u64, u64>) {
+        for (&at, &len) in &self.parts {
+            let s = seq_of(at);
+            let n = self.by_seq.get_mut(&s).expect("a region with a live part");
+            *n -= len;
+            if *n == 0 {
+                self.by_seq.remove(&s);
+            }
+            self.total -= len;
+        }
+        for (&at, &len) in &parts {
+            *self.by_seq.entry(seq_of(at)).or_default() += len;
+            self.total += len;
+        }
+        self.parts = parts;
+    }
+
     /// Count the record at `at` as live. A record already counted keeps
     /// its pins: `of_catalog` reaches a record once per pin it holds.
     fn insert(&mut self, at: u64, len: u64, keep: bool) {
@@ -236,16 +267,124 @@ pub(crate) struct Regions {
     /// the full sync of what was written before it).
     punches: Vec<(u64, u64)>,
     /// The bytes of a written `Index` record's encoding, last measured: a
-    /// commit larger than an empty region less this is refused (§R6.2).
+    /// commit larger than an empty region less this is refused (§R6.2),
+    /// unless the next change's `Index`, with the entries it would move
+    /// into parts, leaves room for it.
     last_index_len: u64,
+    /// T, the inline size above which an `Index` moves entries into parts,
+    /// and the most entry bytes in one `Segments` part (§R3.1).
+    part_t: u64,
+    part_max: u64,
+    /// The parts the next `Index` names, in its `Parts` order: those the
+    /// newest `Index` named that the rewrite rule keeps, and new ones
+    /// written and synced for it (§R3.1).
+    parts: Vec<WPart>,
+    /// The open cold region parts are written to (§R2.6).
+    cold: Option<Cold>,
+    /// The part records an `Index` in the base's log names, or the `Index`
+    /// of a change in progress, written or attempted (a failed `Index`
+    /// may persist): body log address to the record's log address and
+    /// length (§R7.1).
+    log_parts: BTreeMap<u64, (u64, u64)>,
+    /// The `seq`s of the regions an `Index` in the base's log, or of a
+    /// change in progress, names anything in, written or attempted: a
+    /// part, or a reference of the catalog it states (§R7.2, the `Index`
+    /// hold).
+    index_named: BTreeSet<u64>,
     regions_abandoned: u64,
     punch_failed: u64,
     #[cfg(any(test, feature = "test-support"))]
     mutation: Mutation,
 }
 
+/// A part the writer holds (§R3.1): its source, its body's log address,
+/// length and CRC, its `Blobs` record's log address and length, the body,
+/// and the ordinals known dead whatever the catalog holds (an adopted
+/// part's dead entries, whose `ref`s may name freed regions).
+#[derive(Debug, Clone)]
+struct WPart {
+    source_id: u32,
+    body: crate::archive::v6::codec::Ref,
+    record: (u64, u64),
+    content: Body,
+    dead: Vec<u8>,
+}
+
+impl WPart {
+    fn named(&self) -> NamedPart<'_> {
+        NamedPart {
+            source_id: self.source_id,
+            body: self.body,
+            content: &self.content,
+            dead: &self.dead,
+        }
+    }
+
+    fn is_metadata(&self) -> bool {
+        matches!(self.content, Body::Metadata(_))
+    }
+}
+
+/// The open cold region: its position, `seq`, nonce, and the file offset
+/// where its next record goes.
+#[derive(Debug, Clone, Copy)]
+struct Cold {
+    position: u32,
+    seq: u64,
+    nonce: u64,
+    next: u64,
+}
+
+/// The parts an `Index` is to name (§R3.1): which of the writer's parts it
+/// keeps, the bodies of the new ones to write, the `Index`'s measured
+/// length, and whether it is still above T with nothing more to move.
+#[derive(Debug)]
+struct Plan {
+    keep: Vec<usize>,
+    new: Vec<(u32, Body)>,
+    len: u64,
+}
+
+/// The most entry bytes in one `Segments` part (§R3.1, a writer constant).
+const PART_ENTRIES_MAX: u64 = 1 << 20;
+
+/// The most T can be: T = min(`region_bytes` / 4, 2 MiB) (§R3.1).
+const PART_T_MAX: u64 = 2 << 20;
+
+/// What a change's `Index` can grow by over the one measured with the base
+/// as the head: the new region's and a new cold region's `Regions` entries.
+const INDEX_SLACK: u64 = 64;
+
+/// The length of a part's `Blobs` meta: `count` 1, then one blob (§R2.6).
+const PART_META: u32 = 4 + 16;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// T and the most entry bytes in one part, for writers this thread
+    /// creates or opens: small, so a test or a simulated run writes,
+    /// rewrites and frees parts, or large, so none is written.
+    static PART_LIMITS: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Set T and the most entry bytes in one part for writers this thread
+/// creates or opens from now on; `None` for §R3.1's.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn set_part_limits(limits: Option<(u64, u64)>) {
+    PART_LIMITS.with(|l| l.set(limits));
+}
+
+/// T and the most entry bytes in one part for a region of `region_bytes`.
+fn part_limits(region_bytes: u64) -> (u64, u64) {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(l) = PART_LIMITS.with(std::cell::Cell::get) {
+        return l;
+    }
+    ((region_bytes / 4).min(PART_T_MAX), PART_ENTRIES_MAX)
+}
+
 /// A rule broken on purpose, for tests that must fail when the rule is
-/// broken (§R6.3's position rules, §R6.4's leaving).
+/// broken (§R6.3's position rules, §R6.4's leaving, §R3.1's parts and
+/// §R7.2's holds of them).
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Mutation {
@@ -270,6 +409,32 @@ pub(crate) enum Mutation {
     OpenSamePosition,
     /// `prev_end` past the owed marker.
     PrevEndPastMarker,
+    /// A writer open's `index_seqs` ignores the parts an `Index` names
+    /// and the regions of their live entries.
+    IndexSeqsIgnoreParts,
+    /// A writer open keeps only what the newest catalog names, not what
+    /// an earlier `Index` in the base's log names.
+    OpenKeepsCatalogOnly,
+    /// Parts synced and not yet named do not keep their cold region.
+    UnnamedPartsFree,
+    /// A part the rewrite rule drops has its region freed at once, while
+    /// an earlier `Index` in the base's log names it.
+    FreeDroppedPartAtOnce,
+    /// Parts are not synced before the `Index` that names them.
+    PartsNotSynced,
+    /// Every entry of a part is stated live: no `dead` bit is set.
+    NoDeadBits,
+    /// A writer open names none of the parts the newest `Index` names.
+    OpenDropsParts,
+    /// The rewrite rule counts dead prefixes as other dead entries.
+    NoDeadPrefix,
+    /// A part is named again whatever its `dead` bits.
+    NoRewrite,
+    /// `SetIdentity` keeps the source's metadata part named.
+    IdentityKeepsPart,
+    /// The room of an empty region is measured from the newest `Index`
+    /// alone.
+    RoomFromNewestIndex,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -287,6 +452,17 @@ impl Mutation {
             Mutation::NoCap,
             Mutation::OpenSamePosition,
             Mutation::PrevEndPastMarker,
+            Mutation::IndexSeqsIgnoreParts,
+            Mutation::OpenKeepsCatalogOnly,
+            Mutation::UnnamedPartsFree,
+            Mutation::FreeDroppedPartAtOnce,
+            Mutation::PartsNotSynced,
+            Mutation::NoDeadBits,
+            Mutation::OpenDropsParts,
+            Mutation::NoDeadPrefix,
+            Mutation::NoRewrite,
+            Mutation::IdentityKeepsPart,
+            Mutation::RoomFromNewestIndex,
         ];
         let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
             return Mutation::None;
@@ -412,6 +588,17 @@ enum Mutation {
     NoCap,
     OpenSamePosition,
     PrevEndPastMarker,
+    IndexSeqsIgnoreParts,
+    OpenKeepsCatalogOnly,
+    UnnamedPartsFree,
+    FreeDroppedPartAtOnce,
+    PartsNotSynced,
+    NoDeadBits,
+    OpenDropsParts,
+    NoDeadPrefix,
+    NoRewrite,
+    IdentityKeepsPart,
+    RoomFromNewestIndex,
 }
 
 /// A test's change to a file before a writer open reads its tail again.
@@ -586,7 +773,9 @@ impl LogWriter {
         let frames = self
             .region_frames(&self.live_seqs())
             .expect("the regions read");
-        Live::of_catalog(&self.catalog, &frames)
+        let mut live = Live::of_catalog(&self.catalog, &frames);
+        live.set_parts(self.part_records_rebuilt().expect("the parts read"));
+        live
     }
 
     /// The simulation's checks of a region writer's state (§R7.1, §R3),
@@ -609,7 +798,11 @@ impl LogWriter {
         let frames = self
             .region_frames(&self.live_seqs())
             .map_err(|e| format!("the regions do not read: {e}"))?;
-        let rebuilt = Live::of_catalog(&self.catalog, &frames);
+        let mut rebuilt = Live::of_catalog(&self.catalog, &frames);
+        rebuilt.set_parts(
+            self.part_records_rebuilt()
+                .map_err(|e| format!("the parts do not read: {e}"))?,
+        );
         if r.live != rebuilt {
             // The first record whose (length, pins, kept) differ, if any.
             let first = r
@@ -805,6 +998,12 @@ impl LogWriter {
             enospc: false,
             punches: Vec::new(),
             last_index_len: 0,
+            part_t: part_limits(region_bytes).0,
+            part_max: part_limits(region_bytes).1,
+            parts: Vec::new(),
+            cold: None,
+            log_parts: BTreeMap::new(),
+            index_named: BTreeSet::new(),
             regions_abandoned: 0,
             punch_failed: 0,
             #[cfg(any(test, feature = "test-support"))]
@@ -977,16 +1176,28 @@ impl LogWriter {
                 w.rg().last_index_len
             ))
         };
-        let room_empty = {
-            let r = self.rg();
-            (r.region_bytes - HEADER_BLOCK).checked_sub(r.last_index_len)
+        let room_empty = |index_len: u64| {
+            (self.rg().region_bytes - HEADER_BLOCK)
+                .checked_sub(index_len)
+                .is_some_and(|room| len + MARKER_LEN <= room)
         };
         // `last_index_len` is the length of the newest `Index` the writer
-        // wrote or a writer open read. When the head region holds only the `Index` a
-        // change opened it with, this is the same test as `fits` below, so
-        // a retry there is refused here with no further change.
-        if room_empty.is_none_or(|room| len + MARKER_LEN > room) {
-            return Err(too_large(self));
+        // wrote or a writer open read. The next change's `Index` can be
+        // shorter, with entries moved into parts (§R3.1), so a commit that
+        // does not fit beside the newest one is measured against the next
+        // change's as planned. When the head region holds only the `Index`
+        // a change opened it with, the plan measures that `Index` again,
+        // and this is the same test as `fits` below, so a retry there is
+        // refused here with no further change.
+        if !room_empty(self.rg().last_index_len) {
+            let next = if self.rg().mutated(Mutation::RoomFromNewestIndex) {
+                self.rg().last_index_len
+            } else {
+                self.rg().plan(&self.catalog).len.saturating_add(INDEX_SLACK)
+            };
+            if !room_empty(next) {
+                return Err(too_large(self));
+            }
         }
         // Checked before anything is written, so a refused operation writes
         // nothing; the offsets are taken again after any change.
@@ -1039,6 +1250,7 @@ impl LogWriter {
         self.after_full_sync_if(how);
         self.live_on_commit(at, len, &applied, space::holds_document(&decoded.ops));
         drop(applied);
+        self.parts_on_commit(&decoded.ops);
         self.end += len;
         let end_file = self.end_file();
         let number = self.next_number;
@@ -1204,9 +1416,24 @@ impl LogWriter {
                 r.rebuild_space();
                 (header.prev.expect("a head header"), Rule::NotChecking)
             }
-            Some(Pending::Header { prev }) => (prev, Rule::NotChecking),
-            Some(Pending::Leave { abandoned }) => (self.fresh_prev(abandoned), Rule::LowestFree),
-            None => (self.fresh_prev(false), Rule::LowestFree),
+            Some(Pending::Header { prev, parts_done }) => {
+                if !parts_done {
+                    self.prepare_parts()?;
+                }
+                (prev, Rule::NotChecking)
+            }
+            Some(Pending::Leave { abandoned }) => {
+                self.prepare_parts()?;
+                (self.fresh_prev(abandoned), Rule::LowestFree)
+            }
+            None => {
+                if let Err(e) = self.prepare_parts() {
+                    // The change is owed: the next record makes it.
+                    self.rg_mut().pending = Some(Pending::Leave { abandoned: false });
+                    return Err(e);
+                }
+                (self.fresh_prev(false), Rule::LowestFree)
+            }
         };
         let p = if rule == Rule::NotChecking && self.rg().mutated(Mutation::RetrySamePosition) {
             self.rg()
@@ -1288,9 +1515,10 @@ impl LogWriter {
             r.rebuild_space();
         };
         if record.len() as u64 + MARKER_LEN > region_bytes - HEADER_BLOCK {
-            // No parts in this build: an `Index` that does not fit an empty
-            // region cannot be written (§R2.1). Nothing is written, and the
-            // change stays as it was.
+            // Even with every entry and metadata map that can move in
+            // parts, the `Index` does not fit an empty region (§R2.1): what
+            // does not move (§R3.1) is too large. Nothing is written, and
+            // the change stays as it was.
             undo(self, false);
             let r = self.rg_mut();
             if r.pending.is_none() {
@@ -1299,8 +1527,8 @@ impl LogWriter {
                 });
             }
             return Err(Error::Message(format!(
-                "the Index of {} bytes does not fit an empty region of {region_bytes} bytes, \
-                 and this build writes no Index parts (FORMAT-v6-regions §R3.1)",
+                "the Index of {} bytes does not fit an empty region of {region_bytes} bytes \
+                 with what can move in parts moved (FORMAT-v6-regions §R3.1)",
                 record.len()
             )));
         }
@@ -1344,7 +1572,10 @@ impl LogWriter {
                 r.enospc = true;
             }
             r.held.insert(p);
-            r.pending = Some(Pending::Header { prev });
+            r.pending = Some(Pending::Header {
+                prev,
+                parts_done: true,
+            });
             if r.count_failure() {
                 r.stopped = Some(e.to_string());
             }
@@ -1357,6 +1588,11 @@ impl LogWriter {
 
     /// §R6.3 step 3, or its retry: write the change's `Index` and sync.
     fn write_change_index(&mut self, p: u32, h: RegionHeader, record: Vec<u8>) -> Result<()> {
+        // The change in progress's `Index` holds what it names, whether its
+        // write and sync return or not (§R7.2).
+        if let Some(r) = self.regions.as_deref_mut() {
+            r.note_index(&self.catalog);
+        }
         let index_at = self.rg().start(p) + HEADER_BLOCK;
         let end = index_at + record.len() as u64;
         let mut zeros_to = end;
@@ -1426,7 +1662,11 @@ impl LogWriter {
         self.marker_due = false;
         self.index_ends_log = Some(self.end);
         self.closed_at_open = None;
+        if let Some(r) = self.regions.as_deref_mut() {
+            r.reset_index_hold(&self.catalog);
+        }
         self.free_held();
+        self.free_unkept_cold();
     }
 
     /// Free every position the completed change held, and the regions a
@@ -1551,6 +1791,7 @@ impl LogWriter {
         if self.rg().pending.is_some() {
             return self.region_change();
         }
+        self.prepare_parts()?;
         let number = self.next_number;
         let at = self.end_file();
         // Measured with the owed marker before it.
@@ -1568,6 +1809,11 @@ impl LogWriter {
         }
         debug_assert_eq!(self.end_file(), at + marker);
         let at = self.end_file();
+        // In the base's log from its write, whether it returns or not
+        // (§R7.2).
+        if let Some(r) = self.regions.as_deref_mut() {
+            r.note_index(&self.catalog);
+        }
         if let Err(e) = self.head_write(&record, Durability::Commit) {
             self.leave_after_failure(&e);
             return Err(io(&self.path, "append to")(e));
@@ -1637,43 +1883,6 @@ impl LogWriter {
         catalog_seqs(&self.catalog)
     }
 
-    /// The seqs of the regions an `Index` in the base region's log names an
-    /// item in. An open decodes the base's first `Index`, and every later
-    /// one, before it applies the commits after them, and the reader of
-    /// this build resolves each of their references through the header
-    /// vector, so none of those regions may be freed while the base is the
-    /// base, even when the catalog no longer names anything in them.
-    ///
-    /// A read that fails, or an `Index` that does not decode, is an error:
-    /// the caller then frees nothing rather than a region such an `Index`
-    /// might name.
-    fn index_seqs(&self) -> std::io::Result<BTreeSet<u64>> {
-        let r = self.rg();
-        let base = r.head_in_use().seq;
-        let m = Mapped {
-            inner: &self.media,
-            space: &r.space,
-            check_headers: false,
-        };
-        let mut seqs = BTreeSet::new();
-        for &at in self.region_frames(&BTreeSet::from([base]))?.keys() {
-            let Some(f) = read_framed(&m, at, addr(base, r.region_bytes))? else {
-                return Err(std::io::Error::other(format!(
-                    "the record at {at:#x} no longer checks"
-                )));
-            };
-            if f.head.kind != Kind::Index as u8 {
-                continue;
-            }
-            let i = decode_index_in(&f.meta, Some(&r.space)).map_err(|e| {
-                std::io::Error::other(format!("the index at {at:#x} does not decode: {e:?}"))
-            })?;
-            seqs.extend(catalog_seqs(&i.catalog));
-            seqs.extend(i.live_records.iter().map(|&a| seq_of(a)));
-        }
-        Ok(seqs)
-    }
-
     /// The records of the regions `seqs`, by log address, read forward from
     /// each region's first record, stepping over a lost marker (§R2.4). A
     /// read that fails is an error, so a caller never takes a log cut short
@@ -1741,7 +1950,7 @@ impl LogWriter {
         // and a failure fails the open: without the section, the open
         // would lose the `end` of each left head region whose successor
         // has been freed, and the section's `high_seq`.
-        let (section_ends, last_index_len) = {
+        let (section_ends, last_index_len, newest) = {
             let m = Mapped {
                 inner: &w.media,
                 space: &o_regions.space,
@@ -1750,20 +1959,24 @@ impl LogWriter {
             let f = read_framed(&m, w.newest_index, w.newest_index + region_bytes)
                 .map_err(io(path, "read the newest Index of"))?
                 .ok_or_else(|| corrupt(&what, "the newest Index does not check"))?;
-            let s = decode_index_in(&f.meta, Some(&o_regions.space))
-                .map_err(|e| corrupt(&what, format!("the newest Index: {e:?}")))?
+            let newest = decode_index_in(&f.meta, Some(&o_regions.space))
+                .map_err(|e| corrupt(&what, format!("the newest Index: {e:?}")))?;
+            let s = newest
                 .regions
+                .clone()
                 .ok_or_else(|| corrupt(&what, "the newest Index has no Regions section"))?;
             high_seq = high_seq.max(s.high_seq);
+            // The `end` of each left head region, and of each cold region
+            // as of the newest `Index`.
             let ends: Vec<(u64, u64)> = s
                 .regions
                 .iter()
-                .filter(|e| e.role == Role::Head && e.end != 0)
+                .filter(|e| e.role != Role::Tombstone && e.end != 0)
                 .map(|e| (e.seq, e.end))
                 .collect();
             // The record's length: §R6.2's refusal of a commit larger than
             // an empty region less it.
-            (ends, f.layout.record_len)
+            (ends, f.layout.record_len, newest)
         };
         let base = o_regions.base;
         trace(|| {
@@ -1817,6 +2030,12 @@ impl LogWriter {
             enospc: false,
             punches: Vec::new(),
             last_index_len,
+            part_t: part_limits(region_bytes).0,
+            part_max: part_limits(region_bytes).1,
+            parts: Vec::new(),
+            cold: None,
+            log_parts: BTreeMap::new(),
+            index_named: BTreeSet::new(),
             regions_abandoned: 0,
             punch_failed: 0,
             #[cfg(any(test, feature = "test-support"))]
@@ -1848,6 +2067,7 @@ impl LogWriter {
             r.rebuild_space();
             r.pending = Some(Pending::Header {
                 prev: ip.prev.expect("a head header"),
+                parts_done: false,
             });
         } else {
             // §R6.4 step 2: write the base's unsynced tail again, then sync.
@@ -1871,14 +2091,31 @@ impl LogWriter {
                 w.rg_mut().pending = Some(Pending::Leave { abandoned: true });
             }
         }
+        // The parts the newest `Index` names, which the next one names
+        // again unless the rewrite rule drops them (§R3.1).
+        w.adopt_parts(&newest)
+            .map_err(io(path, "read the Index parts of"))?;
         // The regions to free: in use by a header that checks, neither
-        // named by the catalog nor the base (§R6.4).
+        // named by the catalog, nor by an `Index` in the base's log (a
+        // part, or any reference, inline or in a part), nor the base
+        // (§R6.4).
         let named = w.live_seqs();
-        let kept: BTreeSet<u64> = match w.index_seqs() {
-            Ok(s) => named.union(&s).copied().collect(),
+        let kept: BTreeSet<u64> = match w.index_names() {
+            Ok((s, log_parts)) => {
+                let r = w.rg_mut();
+                r.index_named = s.clone();
+                r.log_parts = log_parts;
+                if r.mutated(Mutation::OpenKeepsCatalogOnly) {
+                    named.clone()
+                } else {
+                    named.union(&s).copied().collect()
+                }
+            }
             Err(e) => {
                 trace(|| format!("open: frees nothing: {e}"));
-                w.rg().in_use.values().map(|u| u.seq).collect()
+                let all: BTreeSet<u64> = w.rg().in_use.values().map(|u| u.seq).collect();
+                w.rg_mut().index_named = all.clone();
+                all
             }
         };
         let orphans: Vec<u32> = w
@@ -1902,21 +2139,28 @@ impl LogWriter {
             .region_frames(&named)
             .map_err(io(path, "read the regions of"))?;
         w.rg_mut().live = Live::of_catalog(&w.catalog, &frames);
+        w.rg_mut().refresh_part_live();
         if w.rg().pending.is_some() {
             if let Some(ip) = o_regions.in_progress {
                 w.rg_mut().deferred_frees = orphans;
                 // §R6.4 step 1: if completing fails, the open still returns
-                // the writer, and each commit retries.
-                let p = if w.rg().mutated(Mutation::OpenSamePosition) {
-                    ip.position
-                } else {
-                    w.take_position(Rule::NotChecking)
-                };
-                let prev = ip.prev.expect("a head header");
-                if w.rg().mutated(Mutation::OpenSamePosition) {
-                    w.rg_mut().held.remove(&p);
+                // the writer, and each commit retries. The `Index` is built
+                // from the base's catalog, its new parts written first, so
+                // that a cold region they open does not take the change's
+                // position; if they fail, each commit retries the change
+                // from the parts.
+                if w.prepare_parts().is_ok() {
+                    let p = if w.rg().mutated(Mutation::OpenSamePosition) {
+                        ip.position
+                    } else {
+                        w.take_position(Rule::NotChecking)
+                    };
+                    let prev = ip.prev.expect("a head header");
+                    if w.rg().mutated(Mutation::OpenSamePosition) {
+                        w.rg_mut().held.remove(&p);
+                    }
+                    let _ = w.change_at(p, prev);
                 }
-                let _ = w.change_at(p, prev);
             } else {
                 let _ = w.region_change();
                 if w.rg().pending.is_none() {
@@ -2081,13 +2325,7 @@ impl Regions {
     /// The meta of an `Index` of `catalog` at log address `at`, in the
     /// head region at position `head`.
     fn encode_index_meta(&self, catalog: &Catalog, at: u64, head: u32) -> Vec<u8> {
-        let section = self.regions_section(head);
-        encode_index_in(
-            catalog,
-            catalog.live_records(),
-            at,
-            Some((&self.space, &section)),
-        )
+        self.index_meta(catalog, at, head)
     }
 
     /// An `Index` record of `catalog` with `number` at file offset `at` in

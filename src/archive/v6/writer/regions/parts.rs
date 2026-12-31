@@ -1,0 +1,782 @@
+//! `Index` parts in the region writer (FORMAT-v6-regions §R3.1, §R7.1,
+//! §R7.2): the rewrite rule, moving entries into new parts before an
+//! `Index` whose inline size would exceed T, writing parts into the open
+//! cold region and syncing them before the `Index` that names them, and
+//! the holds that keep a part's region while anything may still read it.
+//!
+//! The writer keeps the parts the next `Index` names (`Regions::parts`).
+//! Every `Index` it writes states, through [`split`], how its catalog
+//! differs from each: the `dead` bits of entries dropped or replaced, the
+//! replacements inline, the metadata overlay and `removed` (§R3.1, "Frozen
+//! entries"). A part is added to that set once its write and sync have
+//! returned, so a header retry after a failed header names the same parts
+//! and writes none.
+//!
+//! A cold region is kept while the catalog names anything in it, while an
+//! `Index` in the base's log or of a change in progress (written, or
+//! attempted, since a failed `Index` can persist) names anything in it,
+//! or while it holds a part the writer holds for the next `Index`, synced
+//! and not yet named. Closed cold regions that nothing keeps are freed at
+//! the end of each region change, once the new `Index` is the base's only
+//! one, and after parts are written.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{
+    catalog_seqs, trace, Body, Cold, InUse, LogWriter, Mutation, NamedPart, Plan, Regions, Rule,
+    WPart, INDEX_SLACK, PART_META,
+};
+use crate::archive::v6::catalog::{Catalog, Segment};
+use crate::archive::v6::io::ReadAt;
+use crate::archive::v6::codec::{len32, Blob, Put, Ref};
+use crate::archive::v6::index::{self, encode_index_in, put_segment, Addrs, IndexMeta};
+use crate::archive::v6::log;
+use crate::archive::v6::ops::Op;
+use crate::archive::v6::record::{encode_seeded, read_framed, Kind, Layout};
+use crate::archive::v6::region::parts::{self as rparts, Edits, PartCache, PartRef, PARTS_SECTION};
+use crate::archive::v6::region::{
+    addr, seed_crc, seq_of, Mapped, RegionHeader, Role, HEADER_BLOCK,
+};
+use crate::archive::v6::sys::{self, Durability};
+use crate::error::Result;
+
+/// The bytes of `bit` set in a `dead` bitmap.
+fn is_set(bits: &[u8], i: usize) -> bool {
+    bits.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0)
+}
+
+impl Regions {
+    /// The parts the next `Index` names, as [`split`] takes them.
+    fn named_parts(&self) -> Vec<NamedPart<'_>> {
+        self.parts.iter().map(WPart::named).collect()
+    }
+
+    /// The meta of an `Index` of `catalog` at log address `at` in the head
+    /// region at position `head`, naming `named` (§R3.1).
+    pub(super) fn index_meta_naming(
+        &self,
+        catalog: &Catalog,
+        at: u64,
+        head: u32,
+        named: &[NamedPart<'_>],
+    ) -> Vec<u8> {
+        let section = self.regions_section(head);
+        let (inline, mut refs) = rparts::split(catalog, named);
+        if self.mutated(Mutation::NoDeadBits) {
+            for r in &mut refs {
+                if let Edits::Segments { dead, .. } = &mut r.edits {
+                    dead.clear();
+                }
+            }
+        }
+        let mut out = encode_index_in(
+            &inline,
+            catalog.live_records(),
+            at,
+            Some((&self.space, &section)),
+        );
+        if !refs.is_empty() {
+            let count = u32::from_le_bytes(out[..4].try_into().expect("a section count"));
+            out[..4].copy_from_slice(&(count + 1).to_le_bytes());
+            index::section(
+                &mut out,
+                PARTS_SECTION,
+                rparts::encode_section(&refs, Addrs(Some(&self.space))),
+            );
+        }
+        out
+    }
+
+    /// The meta of an `Index` naming the writer's parts.
+    pub(super) fn index_meta(&self, catalog: &Catalog, at: u64, head: u32) -> Vec<u8> {
+        self.index_meta_naming(catalog, at, head, &self.named_parts())
+    }
+
+    /// The length of an `Index` record of `catalog` naming `named`, written
+    /// in the head region.
+    fn index_len(&self, catalog: &Catalog, named: &[NamedPart<'_>]) -> u64 {
+        let at = addr(self.head_in_use().seq, HEADER_BLOCK);
+        let meta = self.index_meta_naming(catalog, at, self.head, named);
+        u32::try_from(meta.len())
+            .ok()
+            .and_then(|m| Layout::of(m, 0))
+            .map_or(u64::MAX, |l| l.record_len)
+    }
+
+    /// Whether a part's `Blobs` record with a body of `body_len` bytes fits
+    /// half a region (§R2.1, §R3.1).
+    fn part_fits(&self, body_len: u64) -> bool {
+        Layout::of(PART_META, body_len).is_some_and(|l| l.record_len <= self.region_bytes / 2)
+    }
+
+    /// §R3.1's rewrite rule for part `p`, whose `edits` in an `Index` of
+    /// the catalog are `r` and whose source's inline metadata there is
+    /// `overlay`: whether the next `Index` stops naming it.
+    ///
+    /// A `Segments` part whose every entry is dead is not named again. Of
+    /// one with a live entry, its entries taken in `last_ts` order, the
+    /// dead ones before the first live one are its dead prefix; it is not
+    /// named again when its other dead entries are half or more of its
+    /// entries. A metadata part is not named again when its `removed` keys
+    /// and the inline map over it, their bytes without the counts, exceed
+    /// half its body.
+    fn drops(&self, p: &WPart, r: &PartRef, overlay: &BTreeMap<String, String>) -> bool {
+        match (&p.content, &r.edits) {
+            (Body::Segments(list), Edits::Segments { dead, .. }) => {
+                let n = list.len();
+                let dead_n = (0..n).filter(|&i| is_set(dead, i)).count();
+                if dead_n == n {
+                    return true;
+                }
+                let prefix = if self.mutated(Mutation::NoDeadPrefix) {
+                    0
+                } else {
+                    let mut order: Vec<usize> = (0..n).collect();
+                    order.sort_by_key(|&i| (list[i].2.last_ts, i));
+                    order.iter().take_while(|&&i| is_set(dead, i)).count()
+                };
+                2 * (dead_n - prefix) >= n
+            }
+            (Body::Metadata(_), Edits::Metadata { removed }) => {
+                let mut bytes = Vec::new();
+                for k in removed {
+                    bytes.put_str(k);
+                }
+                for (k, v) in overlay {
+                    bytes.put_str(k);
+                    bytes.put_str(v);
+                }
+                2 * bytes.len() as u64 > u64::from(p.body.len)
+            }
+            _ => unreachable!("a part's edits are of its body's kind"),
+        }
+    }
+
+    /// The parts the next `Index` of `catalog` names (§R3.1): the
+    /// writer's parts the rewrite rule keeps, then new parts of inline
+    /// entries, oldest `last_ts` first, each of one source (that of the
+    /// oldest inline entry left) and at most `part_max` bytes of entries,
+    /// then sources' metadata, largest first, until the `Index` is at
+    /// most T less [`INDEX_SLACK`], or nothing more can move. Writes
+    /// nothing.
+    pub(super) fn plan(&self, catalog: &Catalog) -> Plan {
+        let mut keep: Vec<usize> = (0..self.parts.len()).collect();
+        if !self.mutated(Mutation::NoRewrite) && !self.parts.is_empty() {
+            let named = self.named_parts();
+            let (inline, refs) = rparts::split(catalog, &named);
+            keep.retain(|&k| {
+                let p = &self.parts[k];
+                !self.drops(p, &refs[k], &inline.sources[&p.source_id].metadata)
+            });
+        }
+        let a = Addrs(Some(&self.space));
+        let placeholder = addr(self.head_in_use().seq, HEADER_BLOCK);
+        let mut new: Vec<(u32, Body)> = Vec::new();
+        let mut new_refs: Vec<Ref> = Vec::new();
+        loop {
+            let named: Vec<NamedPart<'_>> = keep
+                .iter()
+                .map(|&k| self.parts[k].named())
+                .chain(new.iter().zip(&new_refs).map(|((s, b), r)| NamedPart {
+                    source_id: *s,
+                    body: *r,
+                    content: b,
+                    dead: &[],
+                }))
+                .collect();
+            let len = self.index_len(catalog, &named);
+            if len.saturating_add(INDEX_SLACK) <= self.part_t {
+                return Plan { keep, new, len };
+            }
+            let metadata_parts: BTreeSet<u32> = named
+                .iter()
+                .filter(|p| matches!(p.content, Body::Metadata(_)))
+                .map(|p| p.source_id)
+                .collect();
+            let (inline, _) = rparts::split(catalog, &named);
+            drop(named);
+            let Some((source_id, body)) = self.next_part(&inline, &metadata_parts) else {
+                return Plan { keep, new, len };
+            };
+            new_refs.push(Ref {
+                offset: placeholder,
+                len: len32(body.encode(a).len()),
+                crc: 0,
+            });
+            new.push((source_id, body));
+        }
+    }
+
+    /// The next part to move out of `inline`, the inline sections of an
+    /// `Index` (§R3.1, "Moving entries"); `None` when nothing more can
+    /// move. Sources in `metadata_parts` already have a metadata part.
+    fn next_part(&self, inline: &Catalog, metadata_parts: &BTreeSet<u32>) -> Option<(u32, Body)> {
+        let a = Addrs(Some(&self.space));
+        let entry_len = |seq: u64, seg: &Segment| {
+            let mut f = Vec::new();
+            put_segment(&mut f, a, seq, seg);
+            4 + f.len() as u64
+        };
+        let oldest = inline
+            .sources
+            .iter()
+            .flat_map(|(&id, s)| {
+                s.streams
+                    .values()
+                    .flat_map(move |st| st.segments.values().map(move |g| (g.last_ts, id)))
+            })
+            .min();
+        if let Some((_, source_id)) = oldest {
+            let mut entries: Vec<(i64, u32, u64, &Segment)> = inline.sources[&source_id]
+                .streams
+                .iter()
+                .flat_map(|(&sid, st)| st.segments.iter().map(move |(&q, g)| (g.last_ts, sid, q, g)))
+                .collect();
+            entries.sort_by_key(|e| (e.0, e.1, e.2));
+            let mut body_len = 4u64;
+            let mut take = Vec::new();
+            for (_, sid, q, g) in entries {
+                let n = entry_len(q, g);
+                let over = body_len + n - 4 > self.part_max || !self.part_fits(body_len + n);
+                if over && !take.is_empty() {
+                    break;
+                }
+                if !self.part_fits(body_len + n) {
+                    break;
+                }
+                body_len += n;
+                take.push((sid, q, g.clone()));
+            }
+            if !take.is_empty() {
+                take.sort_by_key(|e| (e.0, e.1));
+                return Some((source_id, Body::Segments(take)));
+            }
+        }
+        let mut sources: Vec<(u64, u32)> = inline
+            .sources
+            .iter()
+            .filter(|(id, s)| !metadata_parts.contains(id) && !s.metadata.is_empty())
+            .map(|(&id, s)| {
+                let mut f = Vec::new();
+                f.put_map(&s.metadata);
+                (f.len() as u64, id)
+            })
+            .collect();
+        sources.sort_by_key(|&(len, id)| (std::cmp::Reverse(len), id));
+        sources
+            .into_iter()
+            .find(|&(len, _)| self.part_fits(len))
+            .map(|(_, id)| (id, Body::Metadata(inline.sources[&id].metadata.clone())))
+    }
+
+    /// The part records counted live (§R7.1): those an `Index` in the
+    /// base's log or of a change in progress names, and the writer's.
+    fn part_records(&self) -> BTreeMap<u64, u64> {
+        let mut out: BTreeMap<u64, u64> = self.log_parts.values().copied().collect();
+        out.extend(self.parts.iter().map(|p| p.record));
+        out
+    }
+
+    pub(super) fn refresh_part_live(&mut self) {
+        let recs = self.part_records();
+        self.live.set_parts(recs);
+    }
+
+    /// An `Index` naming the writer's parts, of `catalog`, is being written
+    /// in the base's log or as a change's: it holds what it names until a
+    /// change completes (§R7.2, the `Index` hold, failed records included).
+    pub(super) fn note_index(&mut self, catalog: &Catalog) {
+        for p in &self.parts {
+            self.log_parts.insert(p.body.offset, p.record);
+            self.index_named.insert(seq_of(p.body.offset));
+        }
+        self.index_named.extend(catalog_seqs(catalog));
+        self.refresh_part_live();
+    }
+
+    /// A change completed: its `Index`, which names the writer's parts and
+    /// `catalog`, is the only one in the base's log (§R6.3).
+    pub(super) fn reset_index_hold(&mut self, catalog: &Catalog) {
+        self.log_parts.clear();
+        self.index_named.clear();
+        self.note_index(catalog);
+    }
+
+    /// The part bytes a part's record holds before its body.
+    fn body_start(body_len: u32) -> u64 {
+        Layout::of(PART_META, u64::from(body_len))
+            .expect("a part fits a record")
+            .body_start
+    }
+
+    /// The writer's part for `r`, an entry of an `Index`'s `Parts` section,
+    /// whose body reads as `loaded`.
+    fn adopted(&self, r: &PartRef, loaded: &rparts::Loaded) -> WPart {
+        let (content, dead) = loaded.to_body(Addrs(Some(&self.space)), r.dead_bits());
+        let start = Self::body_start(r.body.len);
+        let len = Layout::of(PART_META, u64::from(r.body.len))
+            .expect("a part fits a record")
+            .record_len;
+        WPart {
+            source_id: r.source_id,
+            body: r.body,
+            record: (r.body.offset - start, len),
+            content,
+            dead,
+        }
+    }
+}
+
+impl LogWriter {
+    /// Before an `Index`: apply the rewrite rule, and write and sync the
+    /// new parts the `Index` needs (§R3.1). On error nothing changes but
+    /// the open cold region, which is closed (§R7.4: a failed part is never
+    /// named); the `Index` is not written.
+    pub(super) fn prepare_parts(&mut self) -> Result<()> {
+        let plan = self.rg().plan(&self.catalog);
+        let dropped = self.rg().parts.len() - plan.keep.len();
+        if plan.new.is_empty() && dropped == 0 {
+            return Ok(());
+        }
+        let closed_before = self.rg().cold.map(|c| c.seq);
+        let written = if plan.new.is_empty() {
+            Vec::new()
+        } else {
+            match self.write_parts(plan.new) {
+                Ok(w) => w,
+                Err(e) => {
+                    trace(|| format!("parts: {e}"));
+                    // The cold region a failed part was written to may now
+                    // hold nothing anything keeps.
+                    self.free_unkept_cold();
+                    return Err(super::io(&self.path, "write Index parts in")(e));
+                }
+            }
+        };
+        let r = self.rg_mut();
+        let keep: BTreeSet<usize> = plan.keep.into_iter().collect();
+        let gone: Vec<u64> = r
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| !keep.contains(k))
+            .map(|(_, p)| seq_of(p.body.offset))
+            .collect();
+        let mut k = 0;
+        r.parts.retain(|_| {
+            k += 1;
+            keep.contains(&(k - 1))
+        });
+        trace(|| format!("parts: dropped {dropped}, wrote {}", written.len()));
+        r.parts.extend(written);
+        r.refresh_part_live();
+        if r.mutated(Mutation::FreeDroppedPartAtOnce) {
+            let holding: BTreeSet<u64> = r.parts.iter().map(|p| seq_of(p.body.offset)).collect();
+            let open = r.cold.map(|c| c.seq);
+            let victims: Vec<u32> = r
+                .in_use
+                .iter()
+                .filter(|(_, u)| {
+                    gone.contains(&u.seq) && !holding.contains(&u.seq) && Some(u.seq) != open
+                })
+                .map(|(&p, _)| p)
+                .collect();
+            if !victims.is_empty() {
+                self.free_positions(&victims);
+            }
+        }
+        if self.rg().cold.map(|c| c.seq) != closed_before {
+            // A cold region filled and was closed: free what nothing keeps.
+            self.free_unkept_cold();
+        }
+        Ok(())
+    }
+
+    /// Write `new` as parts, each a `Blobs` record of its own with `count`
+    /// 1, into the open cold region (opening one, its header synced, when
+    /// there is none or the record does not fit), then sync (§R3.1).
+    fn write_parts(&mut self, new: Vec<(u32, Body)>) -> std::io::Result<Vec<WPart>> {
+        let space = std::sync::Arc::clone(&self.rg().space);
+        let mut out = Vec::with_capacity(new.len());
+        for (source_id, body) in new {
+            let bytes = body.encode(Addrs(Some(&space)));
+            let blob = Blob {
+                offset: 0,
+                len: len32(bytes.len()),
+                crc: crc32c::crc32c(&bytes),
+            };
+            let mut meta = Vec::new();
+            meta.put_u32(1);
+            meta.put_blob(blob);
+            debug_assert_eq!(meta.len(), PART_META as usize);
+            let layout = Layout::of(PART_META, bytes.len() as u64).expect("a part fits a record");
+            debug_assert!(layout.record_len <= self.rg().region_bytes / 2);
+            let fits = |c: &Cold, r: &Regions| {
+                c.next + layout.record_len <= r.start(c.position) + r.region_bytes
+            };
+            if !self.rg().cold.is_some_and(|c| fits(&c, self.rg())) {
+                self.rg_mut().cold = None;
+                self.open_cold()?;
+            }
+            let c = self.rg().cold.expect("a cold region is open");
+            let rec = encode_seeded(
+                Some(seed_crc(c.seq, c.nonce)),
+                Kind::Blobs as u8,
+                0,
+                0,
+                &meta,
+                &bytes,
+            );
+            let wrote = sys::write_at(self.file(), &self.faults, &rec, c.next);
+            trace(|| format!("part of source {source_id} at {:#x}: {wrote:?}", c.next));
+            if let Err(e) = wrote {
+                self.cold_failed(&e);
+                return Err(e);
+            }
+            let within = c.next - self.rg().start(c.position);
+            out.push(WPart {
+                source_id,
+                body: Ref {
+                    offset: addr(c.seq, within + layout.body_start),
+                    len: blob.len,
+                    crc: blob.crc,
+                },
+                record: (addr(c.seq, within), layout.record_len),
+                content: body,
+                dead: Vec::new(),
+            });
+            let r = self.rg_mut();
+            let next = c.next + layout.record_len;
+            r.cold = Some(Cold { next, ..c });
+            r.ends.insert(c.seq, next);
+        }
+        if !self.rg().mutated(Mutation::PartsNotSynced) {
+            let synced = sys::sync(self.file(), &self.faults, Durability::Commit);
+            trace(|| format!("parts sync: {synced:?}"));
+            if let Err(e) = synced {
+                self.cold_failed(&e);
+                return Err(e);
+            }
+        }
+        Ok(out)
+    }
+
+    /// A part's write or sync failed: the open cold region is closed
+    /// (§R7.4).
+    fn cold_failed(&mut self, e: &std::io::Error) {
+        let r = self.rg_mut();
+        r.cold = None;
+        if super::is_enospc(e) {
+            r.enospc = true;
+        }
+    }
+
+    /// Open a cold region (§R6.3, last paragraph): the free region with
+    /// the lowest position, or the growth position, its header (`role` 1,
+    /// no `Index`) synced before any record is written in it. A header
+    /// whose write or sync fails holds its position until the next change
+    /// completes, as a change's failed header does.
+    fn open_cold(&mut self) -> std::io::Result<()> {
+        let p = self.take_position(Rule::LowestFree);
+        let (start, region_bytes) = (self.rg().start(p), self.rg().region_bytes);
+        if self.media.len_now()? < start + region_bytes {
+            if let Err(e) = sys::grow_to(self.file(), &self.faults, start + region_bytes) {
+                self.cold_failed(&e);
+                return Err(e);
+            }
+        }
+        let n = super::nonce().map_err(|e| std::io::Error::other(e.to_string()))?;
+        let r = self.rg_mut();
+        r.high_seq += 1;
+        let h = RegionHeader {
+            seq: r.high_seq,
+            nonce: n,
+            position: p,
+            file_uuid: r.file_uuid,
+            role: Role::Cold,
+            head_seq: r.high_head_seq,
+            prev: None,
+        };
+        r.free.remove(&p);
+        let written = sys::write_at(self.file(), &self.faults, &h.encode_block(), start)
+            .and_then(|()| sys::sync(self.file(), &self.faults, Durability::Commit));
+        trace(|| format!("cold header p{p} seq {}: {written:?}", h.seq));
+        if let Err(e) = written {
+            self.cold_failed(&e);
+            self.rg_mut().held.insert(p);
+            return Err(e);
+        }
+        let r = self.rg_mut();
+        r.in_use.insert(
+            p,
+            InUse {
+                seq: h.seq,
+                nonce: n,
+                role: Role::Cold,
+            },
+        );
+        r.ends.insert(h.seq, start + HEADER_BLOCK);
+        r.rebuild_space();
+        r.cold = Some(Cold {
+            position: p,
+            seq: h.seq,
+            nonce: n,
+            next: start + HEADER_BLOCK,
+        });
+        Ok(())
+    }
+
+    /// Free the closed cold regions that nothing keeps (§R7.2): not named
+    /// by the catalog, nor by an `Index` in the base's log or of a change
+    /// in progress, nor holding a part the writer holds for the next
+    /// `Index`. A full sync first makes the commits that removed their
+    /// items durable; then §R7.3.
+    pub(super) fn free_unkept_cold(&mut self) {
+        let r = self.rg();
+        if r.pending.is_some() {
+            // A change is owed or in progress: its completion frees them,
+            // and a writer open's frees wait for it (§R6.4).
+            return;
+        }
+        let mut keep = catalog_seqs(&self.catalog);
+        keep.extend(r.index_named.iter().copied());
+        keep.extend(r.log_parts.keys().map(|&b| seq_of(b)));
+        if !r.mutated(Mutation::UnnamedPartsFree) {
+            keep.extend(r.parts.iter().map(|p| seq_of(p.body.offset)));
+        }
+        let open = r.cold.map(|c| c.position);
+        let victims: Vec<u32> = r
+            .in_use
+            .iter()
+            .filter(|(&p, u)| {
+                u.role == Role::Cold && Some(p) != open && p != r.head && !keep.contains(&u.seq)
+            })
+            .map(|(&p, _)| p)
+            .collect();
+        if victims.is_empty() || self.full_sync().is_err() {
+            return;
+        }
+        self.free_positions(&victims);
+    }
+
+    /// The regions an `Index` in the base's log names anything in (§R7.2,
+    /// the `Index` hold): the references of each one's inline sections,
+    /// the records its `LiveRecords` lists, each part it names, and the
+    /// references of the entries live in its `Segments` parts; and the
+    /// part records they name, by body log address. An open decodes the
+    /// base's first `Index`, and every later one, with their parts, before
+    /// it applies the commits after them, and resolves each of their
+    /// references through the header vector, so none of those regions may
+    /// be freed while the base is the base, even when the catalog no
+    /// longer names anything in them.
+    ///
+    /// A read that fails, an `Index` that does not decode, or a part that
+    /// does not read or check, is an error: the caller then frees nothing
+    /// rather than a region such an `Index` might name.
+    pub(super) fn index_names(&self) -> std::io::Result<(BTreeSet<u64>, BTreeMap<u64, (u64, u64)>)> {
+        let r = self.rg();
+        let base = r.head_in_use().seq;
+        let m = Mapped {
+            inner: &self.media,
+            space: &r.space,
+            check_headers: false,
+        };
+        let mut seqs = BTreeSet::new();
+        let mut parts = BTreeMap::new();
+        let mut cache = PartCache::default();
+        for &at in self.region_frames(&BTreeSet::from([base]))?.keys() {
+            let Some(f) = read_framed(&m, at, addr(base, r.region_bytes))? else {
+                return Err(std::io::Error::other(format!(
+                    "the record at {at:#x} no longer checks"
+                )));
+            };
+            if f.head.kind != Kind::Index as u8 {
+                continue;
+            }
+            let i = crate::archive::v6::index::decode_index_in(&f.meta, Some(&r.space)).map_err(
+                |e| std::io::Error::other(format!("the index at {at:#x} does not decode: {e:?}")),
+            )?;
+            seqs.extend(catalog_seqs(&i.catalog));
+            seqs.extend(i.live_records.iter().map(|&a| seq_of(a)));
+            if r.mutated(Mutation::IndexSeqsIgnoreParts) {
+                continue;
+            }
+            for (p, body) in i.parts.iter().zip(self.load_parts(&i, &mut cache)?) {
+                seqs.insert(seq_of(p.body.offset));
+                seqs.extend(body.live_seqs(p.dead_bits()));
+                let start = Regions::body_start(p.body.len);
+                let len = Layout::of(PART_META, u64::from(p.body.len))
+                    .expect("a part fits a record")
+                    .record_len;
+                parts.insert(p.body.offset, (p.body.offset - start, len));
+            }
+        }
+        Ok((seqs, parts))
+    }
+
+    /// Read the bodies of the parts `index` names through the writer's
+    /// file, each checked against its CRC and decoded.
+    fn load_parts(
+        &self,
+        index: &IndexMeta,
+        cache: &mut PartCache,
+    ) -> std::io::Result<Vec<std::sync::Arc<rparts::Loaded>>> {
+        let r = self.rg();
+        let m = Mapped {
+            inner: &self.media,
+            space: &r.space,
+            check_headers: false,
+        };
+        rparts::load(&m, &index.parts, cache, |_| Ok::<(), ()>(())).map_err(|e| match e {
+            rparts::PartError::Io(e) => e,
+            rparts::PartError::Damaged(d) => std::io::Error::other(d),
+            rparts::PartError::Stopped(()) => unreachable!("nothing is charged"),
+        })
+    }
+
+    /// A writer open's parts (§R6.4): those the newest `Index`, `newest`,
+    /// names, less the metadata part of each source a `SetIdentity` in the
+    /// log after it gave new metadata (§R3.1, "Frozen entries").
+    pub(super) fn adopt_parts(&mut self, newest: &IndexMeta) -> std::io::Result<()> {
+        if newest.parts.is_empty() || self.rg().mutated(Mutation::OpenDropsParts) {
+            return Ok(());
+        }
+        let bodies = self.load_parts(newest, &mut PartCache::default())?;
+        let identity = self.identities_after(self.newest_index)?;
+        let r = self.rg_mut();
+        r.parts = newest
+            .parts
+            .iter()
+            .zip(&bodies)
+            .map(|(p, b)| r.adopted(p, b))
+            .filter(|p| !(p.is_metadata() && identity.contains(&p.source_id)))
+            .collect();
+        Ok(())
+    }
+
+    /// The sources a `SetIdentity` in the base's log after log address
+    /// `from` names.
+    fn identities_after(&self, from: u64) -> std::io::Result<BTreeSet<u32>> {
+        let r = self.rg();
+        if r.mutated(Mutation::IdentityKeepsPart) {
+            return Ok(BTreeSet::new());
+        }
+        let base = r.head_in_use().seq;
+        let m = Mapped {
+            inner: &self.media,
+            space: &r.space,
+            check_headers: false,
+        };
+        let mut out = BTreeSet::new();
+        for &at in self.region_frames(&BTreeSet::from([base]))?.range(from + 1..).map(|(a, _)| a) {
+            if at >= self.end {
+                break;
+            }
+            let Some(f) = read_framed(&m, at, addr(base, r.region_bytes))? else {
+                continue;
+            };
+            if let Ok((log::Decoded::Commit(c), _)) = log::decode(&f) {
+                for op in &c.ops {
+                    if let Op::SetIdentity { source_id, .. } = op {
+                        out.insert(*source_id);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// A commit applied `ops`: a `SetIdentity` stops naming its source's
+    /// metadata part (§R3.1, "Frozen entries").
+    pub(super) fn parts_on_commit<B>(&mut self, ops: &[Op<B>]) {
+        if self.rg().mutated(Mutation::IdentityKeepsPart) {
+            return;
+        }
+        let ids: BTreeSet<u32> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::SetIdentity { source_id, .. } => Some(*source_id),
+                _ => None,
+            })
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let r = self.rg_mut();
+        r.parts
+            .retain(|p| !(p.is_metadata() && ids.contains(&p.source_id)));
+        r.refresh_part_live();
+    }
+
+    /// The part records counted live as a rebuild from the file finds
+    /// them: those an `Index` in the base's log names, and the writer's.
+    pub(super) fn part_records_rebuilt(&self) -> std::io::Result<BTreeMap<u64, u64>> {
+        let (_, parts) = self.index_names()?;
+        let mut out: BTreeMap<u64, u64> = parts.into_values().collect();
+        out.extend(self.rg().parts.iter().map(|p| p.record));
+        Ok(out)
+    }
+
+    /// The parts the next `Index` names: `(source_id, metadata?, body log
+    /// address)`.
+    #[cfg(test)]
+    pub(crate) fn parts_held(&self) -> Vec<(u32, bool, u64)> {
+        self.rg()
+            .parts
+            .iter()
+            .map(|p| (p.source_id, p.is_metadata(), p.body.offset))
+            .collect()
+    }
+
+    /// T and the most entry bytes in one part, as this writer uses them.
+    #[cfg(test)]
+    pub(crate) fn part_limits_used(&self) -> (u64, u64) {
+        (self.rg().part_t, self.rg().part_max)
+    }
+
+    /// The open cold region's position and `seq`.
+    #[cfg(test)]
+    pub(crate) fn open_cold_region(&self) -> Option<(u32, u64)> {
+        self.rg().cold.map(|c| (c.position, c.seq))
+    }
+
+    /// Close the open cold region, as a full one is closed.
+    #[cfg(test)]
+    pub(crate) fn close_cold_for_test(&mut self) {
+        self.rg_mut().cold = None;
+    }
+}
+
+#[cfg(test)]
+impl LogWriter {
+    /// The `Parts` section of the newest `Index`, as the file holds it.
+    pub(crate) fn newest_parts_for_test(&self) -> Vec<PartRef> {
+        let r = self.rg();
+        let m = Mapped {
+            inner: &self.media,
+            space: &r.space,
+            check_headers: false,
+        };
+        let end = addr(seq_of(self.newest_index), r.region_bytes);
+        let f = read_framed(&m, self.newest_index, end)
+            .expect("the newest Index reads")
+            .expect("the newest Index checks");
+        crate::archive::v6::index::decode_index_in(&f.meta, Some(&r.space))
+            .expect("the newest Index decodes")
+            .parts
+    }
+
+    /// The length of the newest `Index` record written, or read at open.
+    pub(crate) fn last_index_len_for_test(&self) -> u64 {
+        self.rg().last_index_len
+    }
+
+    /// The positions and roles of the regions in use.
+    pub(crate) fn regions_in_use_for_test(&self) -> Vec<(u32, u64, Role)> {
+        self.rg()
+            .in_use
+            .iter()
+            .map(|(&p, u)| (p, u.seq, u.role))
+            .collect()
+    }
+}

@@ -1210,17 +1210,6 @@ impl LogWriter {
                             .into(),
                     });
                 }
-                // A writer of this build keeps no part's region live and
-                // writes no `Parts` section (FORMAT-v6-regions §R3.1), so
-                // it would free regions an `Index` still names.
-                if opened.regions.as_ref().is_some_and(|r| !r.parts.is_empty()) {
-                    return Err(Error::UnsupportedFeature {
-                        what,
-                        feature: "Index parts (a Parts section): this build's writer does not \
-                                  write them"
-                            .into(),
-                    });
-                }
                 sys::remove_v5_sidecars(path, &file);
                 return Self::adopt_regions(Media::File(file), path, faults, opened).map(Some);
             }
