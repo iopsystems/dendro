@@ -23,8 +23,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    catalog_seqs, trace, Body, Cold, InUse, LogWriter, Mutation, NamedPart, Plan, Regions, Rule,
-    WPart, INDEX_SLACK, PART_META,
+    catalog_seqs, trace, Body, Cold, InUse, LogParts, LogWriter, Mutation, NamedPart, Plan,
+    Regions, Rule, WPart, INDEX_SLACK, PART_META,
 };
 use crate::archive::v6::catalog::{Catalog, Segment};
 use crate::archive::v6::codec::{len32, Blob, Put, Ref};
@@ -613,9 +613,7 @@ impl LogWriter {
     /// A read that fails, an `Index` that does not decode, or a part that
     /// does not read or check, is an error: a writer open then fails rather
     /// than free a region such an `Index` might name.
-    pub(super) fn index_names(
-        &self,
-    ) -> std::io::Result<(BTreeSet<u64>, BTreeMap<u64, (u64, u64)>)> {
+    pub(super) fn index_names(&self) -> std::io::Result<(BTreeSet<u64>, LogParts)> {
         let r = self.rg();
         let base = r.head_in_use().seq;
         let m = Mapped {
@@ -766,6 +764,7 @@ impl LogWriter {
 
     /// The part records counted live as a rebuild from the file finds
     /// them: those an `Index` in the base's log names, and the writer's.
+    #[cfg(any(test, all(feature = "test-support", feature = "write")))]
     pub(super) fn part_records_rebuilt(&self) -> std::io::Result<BTreeMap<u64, u64>> {
         let (_, parts) = self.index_names()?;
         let mut out: BTreeMap<u64, u64> = parts.into_values().collect();

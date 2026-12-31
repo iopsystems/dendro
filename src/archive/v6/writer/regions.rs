@@ -294,7 +294,7 @@ pub(crate) struct Regions {
     /// of a change in progress, written or attempted (a failed `Index`
     /// may persist): body log address to the record's log address and
     /// length (§R7.1).
-    log_parts: BTreeMap<u64, (u64, u64)>,
+    log_parts: LogParts,
     /// The `seq`s of the regions an `Index` in the base's log, or of a
     /// change in progress, names anything in, written or attempted: a
     /// part, or a reference of the catalog it states (§R7.2, the `Index`
@@ -305,6 +305,10 @@ pub(crate) struct Regions {
     #[cfg(any(test, feature = "test-support"))]
     mutation: Mutation,
 }
+
+/// Part records by their body's log address: the record's log address
+/// and length.
+type LogParts = BTreeMap<u64, (u64, u64)>;
 
 /// A part the writer holds (§R3.1): its source, its body's log address,
 /// length and CRC, its `Blobs` record's log address and length, the body,
@@ -2301,7 +2305,9 @@ impl LogWriter {
                 if r.mutated(Mutation::TailFromLastRecord) {
                     return Ok((end, number, from));
                 }
-                while let Some(g) = ending(from)? {
+                let first = addr(seq_of(from), HEADER_BLOCK);
+                while from > first {
+                    let Some(g) = ending(from)? else { break };
                     let is_marker = g.head.kind == Kind::Commit as u8
                         && matches!(log::decode(&g), Ok((log::Decoded::Commit(c), _)) if c.ops.is_empty());
                     if !is_marker {

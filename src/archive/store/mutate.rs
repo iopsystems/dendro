@@ -167,7 +167,7 @@ impl ArchiveMut {
     }
 
     /// Run `f` on the writer.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "write"))]
     pub(crate) fn with_log_writer<T>(
         &self,
         f: impl FnOnce(&mut crate::archive::v6::writer::LogWriter) -> T,
