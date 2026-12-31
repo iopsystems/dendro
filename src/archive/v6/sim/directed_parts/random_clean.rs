@@ -435,7 +435,9 @@ fn random_clean(seed: u64, steps: u64, mode: CrashMode) -> Result<Counts, String
         doc: 0,
         log: vec![],
         n: Counts::default(),
-        hist: vec![],
+        // Before segment 0's commit: a synced view leaves out a final
+        // commit not yet marked as synced.
+        hist: vec![Model::default()],
     };
     let mut plain = Archive::open(&r.s.path).map_err(|e| e.to_string())?;
     let mut synced = Archive::open(&r.s.path).map_err(|e| e.to_string())?;
