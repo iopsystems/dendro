@@ -735,6 +735,42 @@ fn a_large_v5_file_converts_to_a_dense_region_file() {
     assert_eq!(rows_of_v5_copy(&Archive::open(&path).unwrap()), want);
 }
 
+/// A v5 file whose caller rows of one name, and live rows of one stream,
+/// each exceed an 8 MiB region converts to a region file (FORMAT-v6-regions
+/// §R9), in row operations that each fit a region, with the file's
+/// contents; a linear conversion of the same file has the same contents.
+#[test]
+fn rows_of_one_name_or_stream_over_a_region_convert_to_a_region_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.dendro");
+    {
+        let mut db = sqlite::ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&meta("s")).unwrap();
+        for i in 0..1000 {
+            let blob = vec![i as u8; 10 << 10];
+            db.insert_caller_rows(id, "events", &[CallerRow { ts: i, blob }])
+                .unwrap();
+            let mut r = row("cpu", i);
+            r.row = vec![i as u8; 10 << 10];
+            db.insert_wal_rows(id, &[r]).unwrap();
+        }
+    }
+    let linear = dir.path().join("linear.dendro");
+    std::fs::copy(&path, &linear).unwrap();
+    let want = contents_v5(&path);
+    drop(ArchiveMut::open_with_layout(&path, crate::archive::Layout::regions()).unwrap());
+    assert_eq!(
+        crate::archive::store::copy_tests::region_bytes_of(&path),
+        Some(8 << 20)
+    );
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(contents!(&db), want);
+    let rep = db.verify(crate::archive::Depth::Full).unwrap();
+    assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+    drop(ArchiveMut::open(&linear).unwrap());
+    assert_eq!(contents!(&Archive::open(&linear).unwrap()), want);
+}
+
 /// Each stream's segment metadata and bytes, and live rows, by source
 /// labels.
 type Streams = Vec<(

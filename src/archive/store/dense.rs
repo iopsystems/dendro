@@ -17,7 +17,7 @@ use std::time::Instant;
 use super::super::v6::catalog::Catalog;
 use super::super::v6::fault::Faults;
 use super::super::v6::ops::{op_lens, AddSource, Op, PutDocument, SegmentOp, WalRowOp};
-use super::super::v6::writer::regions::commit_record_len;
+use super::super::v6::writer::regions::{commit_record_len, RowOps};
 use super::super::v6::writer::{LayoutChoice, LogWriter};
 use super::copy_read::PREFETCH_BYTES;
 use super::{read_failed, Archive};
@@ -245,8 +245,16 @@ pub(super) fn copy(
                         )?;
                     }
                 }
-                let mut rows = Vec::with_capacity(st.live.len());
-                let mut n = 0;
+                let push = |b: &mut Batcher, (rows, n)| {
+                    b.push(
+                        Op::WalRows {
+                            source_id: sid,
+                            rows,
+                        },
+                        n,
+                    )
+                };
+                let mut ops = RowOps::new(regions);
                 for (&ts, r) in &st.live {
                     let row = db.blob_at(r.row, |c| {
                         c.sources
@@ -255,34 +263,23 @@ pub(super) fn copy(
                             .and_then(|st| st.live.get(&ts))
                             .map(|r| r.row)
                     })?;
-                    n += row.len();
-                    rows.push(WalRowOp {
+                    let n = row.len();
+                    let op = WalRowOp {
                         stream_id: stid,
                         ts,
                         wall_offset: r.wall_offset,
                         row,
-                    });
+                    };
+                    if let Some(full) = ops.add(op, n) {
+                        push(&mut b, full)?;
+                    }
                 }
-                if !rows.is_empty() {
-                    b.push(
-                        Op::WalRows {
-                            source_id: sid,
-                            rows,
-                        },
-                        n,
-                    )?;
+                if let Some(last) = ops.finish() {
+                    push(&mut b, last)?;
                 }
             }
             for name in s.caller.keys() {
-                let refs = db.caller_rows_of(i64::from(sid), name, i64::MIN, i64::MAX)?;
-                let mut rows = Vec::with_capacity(refs.len());
-                let mut n = 0;
-                for (ts, r) in refs {
-                    let blob = db.caller_blob(i64::from(sid), name, ts, r)?;
-                    n += blob.len();
-                    rows.push((ts, blob));
-                }
-                if !rows.is_empty() {
+                let push = |b: &mut Batcher, (rows, n)| {
                     b.push(
                         Op::CallerRows {
                             source_id: sid,
@@ -290,7 +287,18 @@ pub(super) fn copy(
                             rows,
                         },
                         n,
-                    )?;
+                    )
+                };
+                let mut ops = RowOps::new(regions);
+                for (ts, r) in db.caller_rows_of(i64::from(sid), name, i64::MIN, i64::MAX)? {
+                    let blob = db.caller_blob(i64::from(sid), name, ts, r)?;
+                    let n = blob.len();
+                    if let Some(full) = ops.add((ts, blob), n) {
+                        push(&mut b, full)?;
+                    }
+                }
+                if let Some(last) = ops.finish() {
+                    push(&mut b, last)?;
                 }
             }
         }

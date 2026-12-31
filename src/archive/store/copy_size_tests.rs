@@ -1,0 +1,368 @@
+//! Copies of region files whose content strains a region (FORMAT-v6-regions
+//! §R9): rows of one stream or one name over a region, an `Index` grown by
+//! entries that cannot move into parts, and a seeded random comparison of
+//! a source with its copies. The mutations each was seen to fail under are
+//! in the regions journal's step 6 section.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use super::copy_tests::{contents, region_bytes_of, S};
+use super::*;
+use crate::archive::types::CallerRow;
+use crate::archive::v6::writer::regions::{set_part_limits, RowOps, ROW_OP_BYTES};
+use crate::archive::{Depth, Faults, Layout, SegmentMeta, SourceMeta, WalRow};
+
+fn tmp() -> (tempfile::TempDir, PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("src.dendro");
+    (d, p)
+}
+
+fn rg(n: u64) -> Layout {
+    Layout::Regions { region_bytes: n }
+}
+
+fn meta(n: usize, keys: usize, vlen: usize) -> SourceMeta {
+    SourceMeta {
+        labels: BTreeMap::from([("source".to_string(), format!("s{n}"))]),
+        metadata: (0..keys)
+            .map(|i| (format!("k{i:04}"), "v".repeat(vlen)))
+            .collect(),
+        clock_anchor_wall_ns: 0,
+    }
+}
+
+fn wal(stream: &str, ts: i64, n: usize) -> WalRow {
+    WalRow {
+        stream: stream.into(),
+        ts,
+        wall_offset: 0,
+        row: vec![ts as u8; n],
+    }
+}
+
+/// `copy`, a copy of the region file at `src` whose regions are `n`
+/// bytes: a region file of `n`-byte regions with the source's contents,
+/// that `verify` at `Depth::Full` accepts, that opens for writing and
+/// takes a write, and whose own copy has its contents.
+fn check_copy(src: &Archive, copy: &Path, n: u64) {
+    let want = contents(src);
+    let c = Archive::open(copy).unwrap();
+    assert!(contents(&c) == want, "the copy's contents differ");
+    let p = c.verify(Depth::Full).unwrap().problems;
+    assert!(p.is_empty(), "{p:?}");
+    assert_eq!(region_bytes_of(copy), Some(n));
+    drop(c);
+    let mut w = ArchiveMut::open_with_layout(copy, rg(n)).unwrap();
+    let id = w.insert_source(&meta(99, 1, 1)).unwrap();
+    w.insert_wal_rows(id, &[wal("z", 1, 10)]).unwrap();
+    drop(w);
+    let c = Archive::open(copy).unwrap();
+    let p = c.verify(Depth::Full).unwrap().problems;
+    assert!(p.is_empty(), "after a write: {p:?}");
+    let again = PathBuf::from(format!("{}.again", copy.display()));
+    c.snapshot_into(&again).unwrap();
+    assert!(contents(&Archive::open(&again).unwrap()) == contents(&c));
+}
+
+/// `snapshot_into` and `serialize` of the region file at `path`, each
+/// checked by [`check_copy`].
+fn check_copies(path: &Path, n: u64) {
+    let src = Archive::open(path).unwrap();
+    let p = src.verify(Depth::Full).unwrap().problems;
+    assert!(p.is_empty(), "the source: {p:?}");
+    let a = path.with_extension("snapshot");
+    src.snapshot_into(&a).unwrap();
+    check_copy(&src, &a, n);
+    let b = path.with_extension("serialized");
+    std::fs::write(&b, src.serialize().unwrap()).unwrap();
+    check_copy(&src, &b, n);
+}
+
+/// Into a region file, rows are grouped into operations of at most
+/// [`ROW_OP_BYTES`] of blobs, unless one row is larger; into a linear
+/// file, all in one, as before region files.
+#[test]
+fn row_ops_split_only_into_a_region_file() {
+    let sizes = [100 << 10, 100 << 10, 100 << 10, 600 << 10, 1, 1];
+    let groups = |regions| {
+        let mut ops = RowOps::new(regions);
+        let mut out: Vec<(Vec<usize>, usize)> = Vec::new();
+        for (i, &n) in sizes.iter().enumerate() {
+            out.extend(ops.add(i, n));
+        }
+        out.extend(ops.finish());
+        out
+    };
+    assert_eq!(groups(false), [((0..6).collect(), sizes.iter().sum())]);
+    let g = groups(true);
+    assert_eq!(
+        g.iter().map(|x| x.0.clone()).collect::<Vec<_>>(),
+        [vec![0, 1], vec![2], vec![3], vec![4, 5]]
+    );
+    assert!(g.iter().all(|(r, n)| r.len() == 1 || *n <= ROW_OP_BYTES));
+}
+
+/// §R9: live rows of one stream that together exceed a region are copied,
+/// in operations that each fit one.
+#[test]
+fn live_rows_of_one_stream_over_a_region_are_copied() {
+    let (_d, path) = tmp();
+    let mut db = ArchiveMut::create_with_layout(&path, rg(S)).unwrap();
+    let id = db.insert_source(&meta(0, 1, 1)).unwrap();
+    for i in 0..10 {
+        db.insert_wal_rows(id, &[wal("cpu", i, 512 << 10)]).unwrap();
+    }
+    drop(db);
+    check_copies(&path, S);
+}
+
+/// §R9: caller rows of one name that together exceed a region are
+/// copied: 1,000 rows of 10 KiB at the default 8 MiB regions.
+#[test]
+fn caller_rows_of_one_name_over_a_region_are_copied() {
+    let (_d, path) = tmp();
+    let mut db = ArchiveMut::create_with_layout(&path, Layout::regions()).unwrap();
+    let id = db.insert_source(&meta(0, 1, 1)).unwrap();
+    for i in 0..1000 {
+        let row = CallerRow {
+            ts: i,
+            blob: vec![i as u8; 10 << 10],
+        };
+        db.insert_caller_rows(id, "events", &[row]).unwrap();
+    }
+    drop(db);
+    check_copies(&path, 8 << 20);
+}
+
+/// §R9: a commit that starts a region is sized beside the change's
+/// `Index` as planned, not the newest one: 12,000 documents of 250 bytes,
+/// which stay inline, then 30 of 100 KiB, at 4 MiB regions.
+#[test]
+fn a_copy_sizes_commits_beside_an_index_grown_by_documents() {
+    for (n, body) in [(12_000usize, 250usize), (16_000, 150)] {
+        let (_d, path) = tmp();
+        let mut db = ArchiveMut::create_with_layout(&path, rg(S)).unwrap();
+        for c in 0..n / 500 {
+            db.transaction(|tx| {
+                for i in 0..500 {
+                    let doc = format!("\"{}\"", "x".repeat(body));
+                    tx.put_document("view", &format!("doc{c}-{i}"), "v/1", &doc)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        for i in 0..30 {
+            let doc = format!("\"{}\"", "y".repeat(100 << 10));
+            db.put_document("view", &format!("big{i}"), "v/1", &doc)
+                .unwrap();
+        }
+        drop(db);
+        check_copies(&path, S);
+    }
+}
+
+/// §R9: the same, with the `Index` grown by 120,000 clock offsets copied
+/// before 12 segments of 300 KiB.
+#[test]
+fn a_copy_sizes_commits_beside_an_index_grown_by_clock_offsets() {
+    let (_d, path) = tmp();
+    let mut db = ArchiveMut::create_with_layout(&path, rg(S)).unwrap();
+    let id = db.insert_source(&meta(0, 1, 1)).unwrap();
+    for seq in 0..12u64 {
+        let m = SegmentMeta {
+            rows: 1,
+            first_ts: seq as i64 * 10 + 1,
+            last_ts: seq as i64 * 10 + 2,
+        };
+        db.insert_segment(id, "cpu", seq, &m, &vec![7u8; 300 << 10])
+            .unwrap();
+    }
+    for c in 0..120i64 {
+        db.transaction(|tx| {
+            for i in 0..1000 {
+                tx.insert_clock_offset(id, c * 1000 + i, i)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    drop(db);
+    check_copies(&path, S);
+}
+
+/// A xorshift generator.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, m: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % m
+    }
+}
+
+/// A region file at `path` written by `seed`'s random operations: sources
+/// with metadata, segments up to most of a region (some with a caller
+/// index), live rows, caller rows, documents, deletions and clock
+/// offsets, with injected write failures when `faulty`. Operations the
+/// writer refuses are left out. Returns the writer, open.
+fn random_source(path: &Path, seed: u64, faulty: bool) -> ArchiveMut {
+    let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let faults = Faults::new();
+    let mut db = ArchiveMut::create_with_layout_and_faults(path, rg(S), &faults).unwrap();
+    let mut ids = Vec::new();
+    // Per source and stream: the next free `ts` and segment `seq`.
+    let mut next: BTreeMap<(i64, u64), (i64, u64)> = BTreeMap::new();
+    let mut segments: Vec<(i64, u64, u64)> = Vec::new();
+    let mut caller_ts = 0i64;
+    for step in 0..40 + r.below(120) {
+        if ids.is_empty() || r.below(25) == 0 {
+            let keys = r.below(60) as usize;
+            if let Ok(id) = db.insert_source(&meta(ids.len(), keys, 200)) {
+                ids.push(id);
+            }
+            continue;
+        }
+        let id = ids[r.below(ids.len() as u64) as usize];
+        let st = r.below(3);
+        let name = format!("st{st}");
+        if faulty && r.below(12) == 0 {
+            faults.fail_in(1 + r.below(6));
+        }
+        let e = next.entry((id, st)).or_insert((0, 0));
+        let size = match r.below(10) {
+            0 => (S - S / 4 - (200 << 10) - r.below(1 << 20)) as usize,
+            1..=3 => r.below(600 << 10) as usize,
+            _ => r.below(20 << 10) as usize,
+        };
+        let _ = match r.below(12) {
+            0..=4 => {
+                let m = SegmentMeta {
+                    rows: 1,
+                    first_ts: e.0 + 1,
+                    last_ts: e.0 + 3,
+                };
+                let seq = e.1;
+                let index = (r.below(2) == 0).then_some(&b"ix"[..]);
+                let bytes = vec![step as u8; size + 1];
+                let x = db.insert_segment_with_index(id, &name, seq, &m, &bytes, index);
+                if x.is_ok() {
+                    e.0 += 5;
+                    e.1 += 1;
+                    segments.push((id, st, seq));
+                }
+                x.map(drop)
+            }
+            5..=7 => {
+                let k = 1 + r.below(8) as i64;
+                let rows: Vec<_> = (0..k)
+                    .map(|i| wal(&name, e.0 + 1 + i, size / k as usize))
+                    .collect();
+                let x = db.insert_wal_rows(id, &rows).map(drop);
+                if x.is_ok() {
+                    e.0 += k + 1;
+                }
+                x
+            }
+            8 => {
+                caller_ts += 1;
+                let row = CallerRow {
+                    ts: caller_ts,
+                    blob: vec![3; size],
+                };
+                db.insert_caller_rows(id, "ev", &[row]).map(drop)
+            }
+            9 => {
+                let doc = format!("\"{}\"", "z".repeat(size.min(700 << 10)));
+                db.put_document("v", &format!("d{}", r.below(5)), "v/1", &doc)
+                    .map(drop)
+            }
+            10 if !segments.is_empty() => {
+                let k = r.below(segments.len() as u64) as usize;
+                let (i, s, q) = segments.swap_remove(k);
+                db.transaction(|tx| tx.delete_segment(i, &format!("st{s}"), q))
+                    .map(drop)
+            }
+            10 => Ok(()),
+            _ => {
+                caller_ts += 1;
+                let n = r.below(500) as i64;
+                db.transaction(|tx| {
+                    for i in 0..n {
+                        tx.insert_clock_offset(id, caller_ts * 1000 + i, i)?;
+                    }
+                    Ok(())
+                })
+            }
+        };
+        faults.clear();
+    }
+    db
+}
+
+/// §R9, against a random source: `snapshot_into` of a reader and of the
+/// writer and `serialize` give copies with the source's contents that
+/// `verify` at `Depth::Full` accepts; each copy opens for writing and
+/// takes writes; and a copy of each copy has its contents. Every other
+/// seed runs with small parts, so the copies' `Index`es need parts.
+fn random_copies(faulty: bool, seeds: std::ops::Range<u64>) {
+    for seed in seeds {
+        let small = seed % 2 == 0;
+        set_part_limits(small.then_some((8 << 10, 1 << 10)));
+        let (d, path) = tmp();
+        let db = random_source(&path, seed, faulty);
+        let src = Archive::open(&path).unwrap();
+        for k in 0..3 {
+            let a = d.path().join(format!("a{k}"));
+            let want = match k {
+                0 => {
+                    src.snapshot_into(&a).unwrap();
+                    contents(&src)
+                }
+                1 => {
+                    db.snapshot_into(&a).unwrap();
+                    contents(&db)
+                }
+                _ => {
+                    std::fs::write(&a, src.serialize().unwrap()).unwrap();
+                    contents(&src)
+                }
+            };
+            let c = Archive::open(&a).unwrap();
+            assert!(contents(&c) == want, "seed {seed} copy {k}: contents");
+            let p = c.verify(Depth::Full).unwrap().problems;
+            assert!(p.is_empty(), "seed {seed} copy {k}: {p:?}");
+            drop(c);
+            let mut w = ArchiveMut::open_with_layout(&a, rg(S)).unwrap();
+            let id = w.insert_source(&meta(77, 3, 3)).unwrap();
+            for t in 0..10 {
+                w.insert_wal_rows(id, &[wal("q", t, 600 << 10)]).unwrap();
+            }
+            drop(w);
+            let c = Archive::open(&a).unwrap();
+            let p = c.verify(Depth::Full).unwrap().problems;
+            assert!(p.is_empty(), "seed {seed} copy {k} after writes: {p:?}");
+            let b = d.path().join(format!("b{k}"));
+            c.snapshot_into(&b).unwrap();
+            let b = Archive::open(&b).unwrap();
+            assert!(contents(&b) == contents(&c), "seed {seed} copy {k} again");
+            let p = b.verify(Depth::Full).unwrap().problems;
+            assert!(p.is_empty(), "seed {seed} copy {k} again: {p:?}");
+        }
+    }
+    set_part_limits(None);
+}
+
+#[test]
+fn random_sources_and_their_copies_hold_the_same_contents() {
+    random_copies(false, 1..9);
+}
+
+#[test]
+fn random_sources_written_with_failures_and_their_copies_agree() {
+    random_copies(true, 101..109);
+}

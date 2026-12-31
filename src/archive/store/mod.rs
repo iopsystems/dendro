@@ -3118,6 +3118,8 @@ fn names_superseded(f: &Handle, path: &Path) -> bool {
 }
 
 #[cfg(test)]
+mod copy_size_tests;
+#[cfg(test)]
 pub(super) mod copy_tests;
 #[cfg(test)]
 mod cut_open_tests;

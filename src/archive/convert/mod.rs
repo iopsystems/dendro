@@ -21,7 +21,7 @@ use super::store::{mint_uuid, Archive};
 use super::types::{Revision, SourceRow};
 use super::v6::fault::Faults;
 use super::v6::ops::{op_lens, AddSource, Op, PutDocument, SegmentOp, WalRowOp};
-use super::v6::writer::regions::commit_record_len;
+use super::v6::writer::regions::{commit_record_len, RowOps};
 use super::v6::writer::LogWriter;
 use crate::error::{Error, Result};
 
@@ -217,38 +217,48 @@ fn copy(src: &sqlite::Archive, w: &mut LogWriter, mut on_segment: impl FnMut()) 
             if live.is_empty() {
                 continue;
             }
-            let n = live.iter().map(|r| r.row.len()).sum();
-            let rows = live
-                .into_iter()
-                .map(|r| WalRowOp {
-                    stream_id: stream_id(j).expect("checked above"),
+            let stid = stream_id(j)?;
+            let mut ops = RowOps::new(regions);
+            let mut groups = Vec::new();
+            for r in live {
+                let n = r.row.len();
+                let op = WalRowOp {
+                    stream_id: stid,
                     ts: r.ts,
                     wall_offset: r.wall_offset,
                     row: r.row,
-                })
-                .collect();
-            b.push(
-                Op::WalRows {
-                    source_id: id,
-                    rows,
-                },
-                n,
-            )?;
+                };
+                groups.extend(ops.add(op, n));
+            }
+            groups.extend(ops.finish());
+            for (rows, n) in groups {
+                b.push(
+                    Op::WalRows {
+                        source_id: id,
+                        rows,
+                    },
+                    n,
+                )?;
+            }
         }
         for name in src.caller_row_streams(s.id)? {
-            let rows = src.read_caller_rows(s.id, &name, i64::MIN, i64::MAX)?;
-            if rows.is_empty() {
-                continue;
+            let mut ops = RowOps::new(regions);
+            let mut groups = Vec::new();
+            for r in src.read_caller_rows(s.id, &name, i64::MIN, i64::MAX)? {
+                let n = r.blob.len();
+                groups.extend(ops.add((r.ts, r.blob), n));
             }
-            let n = rows.iter().map(|r| r.blob.len()).sum();
-            b.push(
-                Op::CallerRows {
-                    source_id: id,
-                    name,
-                    rows: rows.into_iter().map(|r| (r.ts, r.blob)).collect(),
-                },
-                n,
-            )?;
+            groups.extend(ops.finish());
+            for (rows, n) in groups {
+                b.push(
+                    Op::CallerRows {
+                        source_id: id,
+                        name: name.clone(),
+                        rows,
+                    },
+                    n,
+                )?;
+            }
         }
         streams_of.push(streams);
     }

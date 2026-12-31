@@ -16,8 +16,8 @@
 //!
 //! The writer writes through [`Media`], so a region file can be built in
 //! memory too (`serialize`, FORMAT-v6-regions §R9). A dense copy sizes its
-//! commits to the head region's room ([`LogWriter::region_room`]), so that
-//! head regions fill in order.
+//! commits to the head region's room ([`LogWriter::region_batch_room`]), so
+//! that head regions fill in order.
 //!
 //! Absent: cleaning, and freeing a head region whose live count falls to 0
 //! while the writer runs. A region change whose
@@ -386,12 +386,6 @@ const PART_T_MAX: u64 = 2 << 20;
 /// as the head: the new region's and a new cold region's `Regions` entries.
 const INDEX_SLACK: u64 = 64;
 
-/// What a dense copy leaves, in a head region it starts, for the next
-/// `Index` to grow by over T or the newest `Index` ([`LogWriter::region_room`]):
-/// the entries its commits add before the change, which the change's
-/// `Index` moves into parts only when it exceeds T.
-const ROOM_SLACK: u64 = 64 << 10;
-
 /// The writer keeps the parts cost of the base's log at most
 /// 1 / `PARTS_COST_SHARE` of the limit a reader sets (§R3.1, "The
 /// writer"), so that an open of the file never refuses it as too costly.
@@ -601,8 +595,6 @@ enum Rule {
     NotChecking,
 }
 
-/// The refusal of an `Index` of `len` bytes that does not fit an empty
-/// region of `region_bytes` beside a marker (§R2.1, §R3.1).
 /// The length of a commit record whose meta is `meta` bytes and whose
 /// body is `body` bytes; `u64::MAX` when it cannot be framed.
 pub(crate) fn commit_record_len(meta: u64, body: u64) -> u64 {
@@ -612,6 +604,54 @@ pub(crate) fn commit_record_len(meta: u64, body: u64) -> u64 {
         .map_or(u64::MAX, |l| l.record_len)
 }
 
+/// The most blob bytes one live-row or caller-row operation of a dense
+/// copy into a region file holds, unless one row is larger (§R9): an
+/// operation is not split between commits, and a commit fits one region.
+pub(crate) const ROW_OP_BYTES: usize = 256 << 10;
+
+/// The rows of a dense copy, grouped into the row operations that hold
+/// them: into a region file, at most [`ROW_OP_BYTES`] of blobs each,
+/// unless one row is larger; into a linear file, all in one.
+pub(crate) struct RowOps<R> {
+    regions: bool,
+    rows: Vec<R>,
+    bytes: usize,
+}
+
+impl<R> RowOps<R> {
+    pub(crate) fn new(regions: bool) -> Self {
+        RowOps {
+            regions,
+            rows: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Add a row of `len` blob bytes. Returns the operation's rows and
+    /// their blob bytes when the row starts a new operation.
+    pub(crate) fn add(&mut self, row: R, len: usize) -> Option<(Vec<R>, usize)> {
+        let full = self.regions && !self.rows.is_empty() && self.bytes + len > ROW_OP_BYTES;
+        let out = full.then(|| self.take());
+        self.rows.push(row);
+        self.bytes += len;
+        out
+    }
+
+    /// The last operation's rows and their blob bytes, if any.
+    pub(crate) fn finish(mut self) -> Option<(Vec<R>, usize)> {
+        (!self.rows.is_empty()).then(|| self.take())
+    }
+
+    fn take(&mut self) -> (Vec<R>, usize) {
+        (
+            std::mem::take(&mut self.rows),
+            std::mem::take(&mut self.bytes),
+        )
+    }
+}
+
+/// The refusal of an `Index` of `len` bytes that does not fit an empty
+/// region of `region_bytes` beside a marker (§R2.1, §R3.1).
 fn index_too_large(len: u64, region_bytes: u64) -> Error {
     Error::Message(format!(
         "the Index of {len} bytes does not fit an empty region of {region_bytes} bytes \
@@ -1106,40 +1146,43 @@ impl LogWriter {
     }
 
     /// For a dense copy, which fills head regions in order (§R9): the
-    /// longest commit record that the head region takes now, and the
-    /// longest a head region takes after a change of region, beside an
-    /// `Index` of at most T (§R3.1) or of the newest `Index`'s length if
-    /// that is longer, with [`ROOM_SLACK`] for the catalog's growth. `None`
-    /// for a linear file.
-    pub(crate) fn region_room(&self) -> Option<(u64, u64)> {
+    /// longest commit record that the head region takes now, beside a
+    /// marker. `None` for a linear file.
+    pub(crate) fn region_room(&self) -> Option<u64> {
         let r = self.regions.as_deref()?;
-        let now = if r.pending.is_some() || r.stopped.is_some() {
+        Some(if r.pending.is_some() || r.stopped.is_some() {
             0
         } else {
             r.head_end()
                 .saturating_sub(self.end_file())
                 .saturating_sub(MARKER_LEN)
-        };
-        let index = r.last_index_len.max(r.part_t) + INDEX_SLACK + ROOM_SLACK;
-        let empty = (r.region_bytes - HEADER_BLOCK)
-            .saturating_sub(index)
-            .saturating_sub(MARKER_LEN);
-        Some((now, empty))
+        })
     }
 
     /// For a dense copy: the longest record of a commit whose first
     /// operation adds `meta` bytes of meta and `body` bytes of body (its
-    /// [`op_lens`](crate::archive::v6::ops::op_lens)): the head region's
-    /// room when that operation alone fits it, else an empty region's,
-    /// since the writer changes region before such a commit
-    /// ([`region_room`](Self::region_room)). `None` for a linear file.
+    /// [`op_lens`](crate::archive::v6::ops::op_lens)). When that operation
+    /// alone fits the head region ([`region_room`](Self::region_room)),
+    /// the head region's room. Else the writer changes region before the
+    /// commit, and the room is an empty region's beside the change's
+    /// `Index`: the `Index` of the catalog as it is now, as planned with
+    /// its parts, plus [`INDEX_SLACK`], as
+    /// [`region_commit`](Self::region_commit) measures it. The plan runs
+    /// only then, so at most once per region change. `None` for a linear
+    /// file.
     pub(crate) fn region_batch_room(&self, meta: u64, body: u64) -> Option<u64> {
-        let (now, empty) = self.region_room()?;
-        Some(if commit_record_len(4 + meta, body) <= now {
-            now
-        } else {
-            empty.max(now)
-        })
+        let now = self.region_room()?;
+        if commit_record_len(4 + meta, body) <= now {
+            return Some(now);
+        }
+        let r = self.rg();
+        let index = r.plan(&self.catalog).len.saturating_add(INDEX_SLACK);
+        Some(
+            (r.region_bytes - HEADER_BLOCK)
+                .saturating_sub(index)
+                .saturating_sub(MARKER_LEN)
+                .max(now),
+        )
     }
 
     /// The file offset of the end of the log.
