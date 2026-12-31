@@ -878,7 +878,7 @@ impl LogWriter {
     /// Turn the sync marker after each commit on or off (§12.1): off, a
     /// commit leaves no record unsynced after it, and a failed sync then
     /// does not leave the head region (§R6.4).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "write"))]
     pub(crate) fn set_sync_markers_for_test(&mut self, on: bool) {
         self.sync_markers = on;
     }
