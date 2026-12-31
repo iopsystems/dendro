@@ -2796,7 +2796,7 @@ machine (times are run stats only):
 | `reg_late_faults` | `reg_faults` (failed commits and markers past `prev_end`, so the tail holds records) | pass | 33,795,142 | 124 | 32 min 19 s | 16,586,297, 124 (as recorded) |
 | `reg_late_p_crash` | `reg_p_crash` (parts, tombstones, retries, the `Index` hold) | pass | 1,742,987 | 31 | 5 min 12 s | 1,081,406, 31 (re-run, unchanged) |
 | `reg_late_reach` | `reg_faults` | `NoLateTail` (witness) | | 11 states | 1 s | |
-| `reg_late_code` | `reg_late_base` with the code's rules (above) | LATECODE_RESULT | LATECODE_DISTINCT | LATECODE_DEPTH | LATECODE_TIME | |
+| `reg_late_code` | `reg_late_base` with the code's rules (above) | pass | 25,064,388 | 231 | 25 min 58 s | |
 | `reg_late_code_reach` | `reg_late_code` | `NoTailCut` (witness) | 160 | 9 | under 1 s | |
 
 The machine's load average reached about 300 during these runs.

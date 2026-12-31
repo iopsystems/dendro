@@ -508,3 +508,9 @@ reg_late_lazy_crash           pass
 reg_late_faults               pass
 reg_late_p_crash              pass
 reg_late_reach                NoLateTail
+# A late punch under the code's rules (Tomb, the probes, mixed reads,
+# the retries, failed syncs; K=2, MaxRec=4, MaxHdr=4), with ViewsCurrent:
+# reg_late_code 25,064,388 distinct, depth 231, 25 min 58 s.  Witness:
+# reg_late_code_reach (a queued punch that removes a record), 160 states.
+reg_late_code                 pass
+reg_late_code_reach           NoTailCut
