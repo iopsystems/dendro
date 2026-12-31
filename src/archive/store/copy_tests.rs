@@ -322,8 +322,8 @@ pub(crate) fn check_dense(path: &Path) {
         (index, Kind::Closed as u8),
         "an Index before Closed"
     );
-    // Every head region but the last is filled: its log is at least half
-    // the region, the rest less than one segment's commit.
+    // Every head region but the last is filled: what its log leaves of the
+    // region is less than two segments and T.
     for (i, log) in logs[..logs.len() - 1].iter().enumerate() {
         let used: u64 = log.iter().map(|r| r.1).sum();
         assert!(

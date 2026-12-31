@@ -4972,3 +4972,105 @@ stopped naming a part all of whose entries had died, and 551 freed a
 cold region (the fourth round: 972, 35, 791, 549; the open's `end` moves
 what a seed does). The linear sweep over the same range fails only on
 seeds 180 and 697.
+
+## Step 6: copies, conversion and the publisher
+
+**What was built.** Plan step 6, from main with the writer's parts
+(#179) merged.
+
+- *The region writer in memory.* The writer's calls on the file
+  (`write_at`, `sync`, `grow_to`, `write_zeros`, `punch`, the block
+  size, a slot read) go through `Media`, so a region file can be built
+  in a buffer. `LogWriter::create_in_memory_as` and `create_on_as` take
+  a layout. This is what `serialize` of a region file needs.
+- *Dense copies* (§R9). `snapshot_into` and `serialize` write the
+  source's layout: a region file with its `region_bytes`, or a linear
+  file as before (`dense.rs`, `layout_of`). Into a region file the copy
+  writes rows and caller rows, then every segment in order of
+  `last_ts`, then documents. Each commit is sized to the room the head
+  region has when its first operation is pushed, or to an empty
+  region's when that operation does not fit there
+  (`LogWriter::region_room`, `region_batch_room`): an empty region less
+  the larger of T and the newest `Index`, 64 bytes of `INDEX_SLACK` and
+  64 KiB of `ROOM_SLACK` for the catalog's growth before the change.
+  The writer itself writes the `Index` at each region start and before
+  `Closed`, moving entries into parts when one would exceed T, so the
+  copy only has to fill regions. Operation lengths come from
+  `ops::op_lens`, which encodes an operation's meta without copying or
+  checksumming its blobs.
+- *Reading the source* (`copy_read.rs`). A copy of a region file reads
+  the blobs it needs ahead of its writes, sorted by region `seq` and then
+  log address, up to 256 MiB (`PREFETCH_BYTES`); the rest are read as
+  the copy writes them. The read-ahead lives on the `Archive`, is taken
+  by the copy's own blob reads (`read_blob`), and is emptied when the
+  outermost `read_snapshot` returns and when the view is opened again.
+  `Archive::restarting` runs a copy in one view and, on `Evicted`, opens
+  the file again and runs it again, three runs in all; inside a caller's
+  `read_snapshot` it runs once, since opening again would move the
+  caller's view. `snapshot_into`, `serialize` and `copy_sources_into*`
+  use it. Before this step `copy_sources_into*` did not restart at all,
+  though FORMAT-v6.md §11.3 said they did.
+- *`copy_sources_into*`.* Every carried source's rows, caller rows and
+  clock observations are staged first, then every segment in order of
+  `last_ts` (a materialized tail segment among them), then the stream
+  bounds, which a segment below them would otherwise be refused under,
+  then the documents. One order for both destination layouts, as
+  FORMAT-v6.md §11.3 already stated for rows before segments.
+- *Conversion.* `ArchiveMut::open_with_layout(path, Layout::Regions)`
+  of a v4 or v5 file converts it in place to a region file, by the same
+  steps as the linear conversion; only the copy's writer and the
+  writer adopted at step 8 differ. The copy orders segments by
+  `last_ts` into a region file and sizes commits as the dense copy does.
+  The readers' conversions (`Archive::open`, `open_bytes`,
+  `copy_forward`) still write linear copies.
+- *The publisher* already read through `read_synced`, whose region view
+  is §R8's synced view; nothing in it changed.
+- *Testing on both layouts.* With `test-support`,
+  `DENDRO_TEST_LAYOUT=regions` (or `regions:<MiB>`) makes
+  `ArchiveMut::create` and `ArchiveMut::open`, and so `Writer` and
+  `Subscriber`, write the regions layout. Each replication test file
+  has a test that runs the file's binary again in a child with it set,
+  the tests that write a commit over 8 MiB on 128 MiB regions, and
+  checks the child writes region files (header bit 0).
+  `tests/convert.rs` loops over both layouts in each test that opens a
+  v4 or v5 file for writing; `convert-open` takes `--regions`.
+
+**Public API.** Added: `ArchiveMut::create_with_layout_and_faults` and
+`ArchiveMut::open_with_layout_and_faults`, both behind `test-support`.
+Changed: `ArchiveMut::open_with_layout` with `Layout::Regions` converts
+a v4 or v5 file where it refused one; `snapshot_into` and `serialize` of
+a region file return a region file; `copy_sources_into*` restart on
+`Evicted` and stage in the order above.
+
+**Directed tests and the mutations each was seen red under.**
+
+| test | mutation |
+|---|---|
+| `copy_tests::a_snapshot_of_a_region_file_is_a_dense_region_file_with_its_contents` | `layout_of` returns `Linear`; the copy not sorted by `last_ts` into a region file |
+| `copy_tests::a_copy_restarts_when_a_region_it_reads_is_freed_and_reused` | read-ahead sorted newest `seq` first; `ATTEMPTS` 1 |
+| `copy_tests::a_copy_that_meets_evicted_on_every_run_fails_after_three` | `ATTEMPTS` 1; `ATTEMPTS` 4 |
+| `copy_tests::copy_sources_into_each_pair_of_layouts_carries_the_contents` | `copy_sources_into`'s segments not sorted by `last_ts` |
+| `copy_tests::copy_sources_into_restarts_on_evicted` | `copy_sources` in `read_snapshot` in place of `restarting` |
+| `tests/convert.rs` `an_in_place_conversion_interrupted_at_any_call_loses_nothing`, `archive_mut_open_of_a_repeated_source_uuid_keeps_later_ones_under_fresh_uuids` (regions runs) | `in_place` writes the linear layout whatever the writer's |
+| `tests/publish_synced.rs` `an_unsynced_commit_of_a_region_file_is_not_published` | the publisher's `read_synced` calls replaced by `read_snapshot`; `read_synced`'s region view opened and refreshed with `synced` false |
+
+The two restart tests free and reuse a region with a second handle,
+`ArchiveMut` on the same file, from a hook the read-ahead calls after
+each blob (`copy_read::set_after_read`): the region the first read came
+from is freed (`free_for_test`, a tombstone and a punch) and the next
+head region takes its position, so the second read in it is `Evicted`.
+The every-run test frees one region per run, three regions in all, and
+asserts two restarts and `Evicted`. The snapshot test's recording, with
+T at 6 KiB, has three sources of 40 metadata keys and 240 segments of
+48 KiB; its copies span at least three head regions, each `Index` is
+at most T, and the newest names parts. `check_dense` also asserts each
+head region but the last holds all but less than two segments and T of
+its room.
+
+The conversion crash test runs its fault sweep (every call of a
+fault-free run failed in turn, once as a crash and once alone) for each
+layout; the call count is measured per layout.
+
+**Not built.** Shipping to object storage (§R10 from its second
+paragraph), and the cleaner. The background `Writer` still has no layout
+option outside the test variable.
