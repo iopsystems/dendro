@@ -455,8 +455,18 @@ reg_p_mut_noclosehold         WriterReopens
 reg_p_mut_nohold_faults       WriterReopens
 # The journal entry's round 8 (§R7.2's Index hold for inline references,
 # IdxHold, on in every reg_p_* config; see the journal's "Round 8").
-# Every reg_p_* row above was run again on this round's model; the
-# counts are in the comment at the end of this block.
+# Every reg_p_* row above was run again on this round's model.  4
+# workers, one run at a time, on a shared machine, so times are run
+# stats only.  Passing configs (distinct, depth; round 7's in brackets):
+# reg_p_base 20,819,552, 152 (34,727,510, 152); reg_p_refresh
+# 11,247,632, 251 (11,194,518, 251); reg_p_drop 10,850,080, 171
+# (10,728,465, 171); reg_p_clean_open 80,071,786, 171 (78,543,232, 171);
+# reg_p_faults 679,205, 30 (741,393, 30); reg_p_faults_crash 8,109,239,
+# 33 (6,422,108, 33); reg_p_crash 1,081,406, 31 (938,447, 31);
+# reg_p_crash_idxsame 381,366, 28 (336,398, 28); reg_p_close 13,976, 29
+# (15,356, 29); reg_p_close_crash 548,681, 30 (485,771, 30); reg_p_clean
+# 180,400, 28 (204,153, 28).  New: reg_p_np4 501,357, 27;
+# reg_p_rewrite_open 190,715, 32; reg_p_rewrite_read 3,286,330, 206.
 reg_p_np4                     pass
 reg_p_rewrite_open            pass
 reg_p_rewrite_read            pass
