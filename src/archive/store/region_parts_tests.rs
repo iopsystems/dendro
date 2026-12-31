@@ -1463,6 +1463,33 @@ fn damage_before_a_listed_cold_regions_end_is_reported() {
     );
 }
 
+/// §R3 and §R9, a cold region's `end` outside the region: an `Index`
+/// whose `Regions` section gives a cold region the end 0 is reported by
+/// `verify`, though every record in the region checks.
+#[test]
+fn a_cold_regions_end_outside_it_is_reported() {
+    let (_l, mut r) = with_parts();
+    let (_, seq, _) = r
+        .w(|w| w.regions_in_use_for_test())
+        .into_iter()
+        .find(|u| u.2 == Role::Cold)
+        .unwrap();
+    verified(&r.path);
+    r.w(|w| w.set_region_end_for_test(seq, 0));
+    r.index();
+    r.close();
+    let db = Archive::open(&r.path).unwrap();
+    let rep = db.verify(Depth::Full).unwrap();
+    assert!(
+        rep.problems.iter().any(|p| matches!(
+            p,
+            Problem::Corrupt(m) if m.contains(&format!("cold region seq {seq} the end 0, outside the region"))
+        )),
+        "{:?}",
+        rep.problems
+    );
+}
+
 /// §R9, a cold region no `Index` lists: the first record that does not
 /// check is its end, and is not a problem. An `Index` whose parts were
 /// written to a new cold region failed and did not persist; the first

@@ -113,10 +113,13 @@ prerelease, but does not publish to crates.io.
   one source at a time, then metadata, largest first, each part only
   when it makes the `Index` shorter. Later `Index`
   records name a part again with the `dead` bits of the segments dropped
-  or replaced since and the metadata keys patched or removed, and write
-  it again when about half of it is dead outside its oldest end, or stop
-  naming it when it is all dead. Every region an `Index` in the head
-  region's log names, by a part or an inline reference, stays in use
+  or replaced since and the metadata keys patched or removed. A part is
+  named no more when all of it is dead, or when half or more of its
+  entries are dead not counting those older than its oldest live one
+  (a metadata part: when its removed keys and the inline map over it
+  exceed half of it); its live entries then go back inline, and into a
+  new part only if the `Index` would still exceed that size. Every
+  region an `Index` in the head region's log names, by a part or an inline reference, stays in use
   until the next region change, and so does a cold region holding parts
   synced for an `Index` not yet written. The writer changes region
   before an `Index` in the head region would take what its region's

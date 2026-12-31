@@ -583,9 +583,9 @@ fn parts_are_durable_before_the_index_that_names_them() {
             let _ = s.index();
             assert_eq!(s.fs.hooks_pending(), 0, "sync {n}");
             drop(s.w.take());
-            // The reader's open, before any writer open frees what nothing
-            // names: a torn part that no `Index` names, in a cold region
-            // that no `Index` lists, is reported by `verify` until then.
+            // The reader's open and `verify`, before any writer open frees
+            // what nothing names.
+            assert_eq!(problems(&s.path), vec![], "sync {n}");
             let f = crate::archive::v6::sys::open(&s.path, crate::archive::v6::sys::OpenHow::Read)
                 .unwrap();
             let o = crate::archive::v6::log::open(&f, "t").unwrap();
@@ -950,12 +950,6 @@ fn cold_cap(cap: u64) -> ColdCap {
     ColdCap
 }
 
-/// A writer with segments `0..300` whose last `Index` attempt failed at
-/// a sync after it opened a cold region and wrote parts there: that
-/// region is closed, holds no part that anything names, and is freed at
-/// the next free of closed cold regions. No owed marker was unsynced, so
-/// the writer stays in the head region. Its cold regions are capped at
-/// 3 KiB, so that an `Index`'s parts fill one.
 /// A writer with segments `0..300` whose last `Index` attempt opened a
 /// cold region, failed to write its first part there, and then failed
 /// the full sync before freeing that region (§R7.3). Sync markers are off
@@ -1068,4 +1062,158 @@ fn a_failed_parts_sync_with_nothing_unsynced_stays_in_the_head_region() {
     let want = s.catalog();
     s.power_loss(false);
     reads_as(&s.path, &want);
+}
+
+/// A file an unclean end left with a cold region that no `Index` lists:
+/// an `Index` attempt opened it, synced its header and its parts, and its
+/// own sync failed before the power went. Its segments, as a reader
+/// reads them.
+fn with_an_unlisted_cold_region() -> (Sim, Segs) {
+    let mut s = Sim::new();
+    s.segments(200, 300);
+    s.lw(|w| w.close_cold_for_test());
+    // The new cold region's header, its parts, then the `Index`.
+    s.fs.fail_nth_sync(Who::Writer, 3);
+    assert!(s.index().is_err());
+    s.power_loss(false);
+    assert_eq!(problems(&s.path), vec![], "before the open");
+    let f = crate::archive::v6::sys::open(&s.path, crate::archive::v6::sys::OpenHow::Read).unwrap();
+    let want = segments_of(&crate::archive::v6::log::open(&f, "t").unwrap().catalog);
+    (s, want)
+}
+
+/// §R3, a cold region's `end`, at a writer open that finds a cold region
+/// no `Index` lists ([`with_an_unlisted_cold_region`]): the `Index` of
+/// the open's region change lists it with the end of its records until
+/// the region is freed. The power fails just before each sync of the open
+/// in turn, keeping nothing unsynced, all of it, or a random part, and
+/// `verify` runs before any later writer open. Were the region listed with
+/// the end 0, outside it, `verify` would report the `Index` of the change
+/// whenever the tombstone that frees the region did not last.
+#[test]
+fn a_power_loss_during_the_open_that_frees_an_unlisted_cold_region() {
+    let mut ran = 0;
+    for n in 1..14u64 {
+        for mode in 0..6u64 {
+            let (s, want) = with_an_unlisted_cold_region();
+            let fs = s.fs.clone();
+            let mut seen = 0;
+            s.fs.before_call(
+                move |who, call| {
+                    if who == Who::Writer && call == super::fs::SimCall::Sync {
+                        seen += 1;
+                    }
+                    seen == n
+                },
+                move || {
+                    let mut r = Rng(mode * 77 + 5);
+                    fs.crash(&mut |k| match mode {
+                        0 => 0,
+                        1 => k - 1,
+                        _ => r.n(k as u64) as usize,
+                    })
+                },
+            );
+            let o = ArchiveMut::open_with_layout(&s.path, LAYOUT);
+            if s.fs.hooks_pending() > 0 {
+                continue;
+            }
+            drop(o);
+            ran += 1;
+            assert_eq!(problems(&s.path), vec![], "sync {n}, mode {mode}");
+            let f = crate::archive::v6::sys::open(&s.path, crate::archive::v6::sys::OpenHow::Read)
+                .unwrap();
+            let got = crate::archive::v6::log::open(&f, "t").unwrap().catalog;
+            assert_eq!(segments_of(&got), want, "sync {n}, mode {mode}");
+        }
+    }
+    assert!(ran > 0);
+}
+
+/// The same open ([`with_an_unlisted_cold_region`]) with one or two of
+/// its syncs failing: `verify` reports nothing after the open, after a
+/// commit and after the close, run before any later writer open.
+#[test]
+fn failed_syncs_at_the_open_that_frees_an_unlisted_cold_region() {
+    let mut ran = 0;
+    for a in 1..10u64 {
+        for b in 0..4u64 {
+            let (mut s, _) = with_an_unlisted_cold_region();
+            s.faults = Faults::none();
+            s.fs.fail_nth_sync(Who::Writer, a);
+            if b > 0 {
+                s.fs.fail_nth_sync(Who::Writer, a + b);
+            }
+            let Ok(w) = ArchiveMut::open_with_layout_faults(&s.path, LAYOUT, s.faults.clone())
+            else {
+                continue;
+            };
+            s.w = Some(w);
+            if s.fs.hooks_pending() > 0 {
+                continue;
+            }
+            ran += 1;
+            assert_eq!(problems(&s.path), vec![], "fail {a}+{b}: after the open");
+            let _ = s.segment(5000);
+            assert_eq!(problems(&s.path), vec![], "fail {a}+{b}: after a commit");
+            drop(s.w.take());
+            assert_eq!(problems(&s.path), vec![], "fail {a}+{b}: after the close");
+        }
+    }
+    assert!(ran > 0);
+}
+
+/// §R2.2's `prev_abandoned` after a failed full sync in a region change:
+/// a commit that does not fit the head region makes a change, whose
+/// `prepare_parts` frees the closed cold region nothing keeps
+/// ([`with_an_unkept_cold_region`]); each sync of the commit fails in
+/// turn. When the full sync before the free fails with records unsynced
+/// in the head region, `prepare_parts` returns success and the writer
+/// leaves the region after a failed sync: the new head region's header
+/// says so, as the count of regions abandoned does.
+#[test]
+fn prev_abandoned_after_a_failed_full_sync_in_a_change() {
+    use crate::archive::v6::region::Vector;
+    let mut reached = 0;
+    for n in 1..9 {
+        let (_cap, s, _) = with_an_unkept_cold_region();
+        for q in 301..340 {
+            s.put(q, 8);
+        }
+        let mut q = 5000;
+        while s.lw(|w| w.end_file_for_test()) % (4 << 20) < (3 << 20) {
+            s.put(q, 500 << 10);
+            q += 1;
+        }
+        let head = s.lw(|w| w.head_region());
+        let abandoned = || s.lw(|w| w.region_stats().unwrap().regions_abandoned);
+        let a0 = abandoned();
+        s.fs.fail_nth_sync(Who::Writer, n);
+        let op = Op::Segment(SegmentOp {
+            source_id: s.src,
+            stream_id: s.stream,
+            seq: q,
+            rows: 1,
+            first_ts: q as i64 * 10,
+            last_ts: q as i64 * 10 + 5,
+            dropped_leading: 0,
+            data: vec![7; 1300 << 10],
+            index: None,
+        });
+        let _ = s.lw(|w| w.commit(&[op]));
+        if s.fs.hooks_pending() > 0 {
+            break;
+        }
+        let a1 = abandoned();
+        let f =
+            crate::archive::v6::sys::open(&s.path, crate::archive::v6::sys::OpenHow::Read).unwrap();
+        let uuid = s.lw(|w| w.header().file_uuid);
+        let v = Vector::read(&f, 4 << 20, &uuid).unwrap().unwrap();
+        let h = *v.newest_head().unwrap();
+        if h.seq != head.1 && a1 > a0 {
+            reached += 1;
+            assert!(h.prev.unwrap().abandoned, "sync {n}: {:?}", h.prev);
+        }
+    }
+    assert!(reached > 0);
 }

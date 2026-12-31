@@ -431,8 +431,9 @@ enum ColdEnd {
     Listed(u64),
     /// A cold region the section does not list, opened after that
     /// `Index`: the first record or blob that does not check is its end,
-    /// and is not a problem (§R9). Nothing refers to the region, so no
-    /// data depends on it.
+    /// and is not a problem by itself (§R9): a blob there that a commit
+    /// after that `Index` names is checked by [`read_problems`], as every
+    /// blob a read can return is.
     Unlisted,
 }
 

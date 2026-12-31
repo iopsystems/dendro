@@ -231,7 +231,8 @@ pub(crate) struct Regions {
     /// Regions in use by position: the head, left head regions, and a
     /// change in progress's new region once its header synced.
     in_use: BTreeMap<u32, InUse>,
-    /// Where each left head region's log ends (file offset), by `seq`.
+    /// Where each left head region's log ends, and each cold region's
+    /// last `Blobs` record (file offset), by `seq` (§R3, `end`).
     ends: BTreeMap<u64, u64>,
     /// The head region's position: the base (§R6.3).
     head: u32,
@@ -650,7 +651,18 @@ impl Regions {
                 end: if position == head {
                     0
                 } else {
-                    self.ends.get(&r.seq).copied().unwrap_or(0)
+                    // Every region in use but the head has its `end`: a
+                    // left head region from its successor's header or an
+                    // `Index`, a cold region from its header and parts,
+                    // and one a writer open finds unlisted from its
+                    // records.
+                    let e = self.ends.get(&r.seq).copied();
+                    debug_assert!(
+                        e.is_some(),
+                        "region seq {} at p{position} has no end",
+                        r.seq
+                    );
+                    e.unwrap_or(0)
                 },
             })
             .collect();
@@ -659,6 +671,12 @@ impl Regions {
             regions,
             high_seq: self.high_seq,
         }
+    }
+
+    /// Whether the change owed, if any, leaves the head region after a
+    /// failed write or sync (`prev_abandoned`, §R2.2).
+    fn leaving_abandoned(&self) -> bool {
+        matches!(self.pending, Some(Pending::Leave { abandoned: true }))
     }
 
     /// Count a region left after a failure or a position held toward the
@@ -1259,7 +1277,9 @@ impl LogWriter {
     }
 
     /// The writer leaves the head region after a failed write or sync in
-    /// it (§R6.4): the next record changes region first.
+    /// it (§R6.4): the next record changes region first, with
+    /// `prev_abandoned` 1, also when a change was already owed for another
+    /// reason and none of it is written yet.
     fn leave_after_failure(&mut self, e: &std::io::Error) {
         let r = self.rg_mut();
         if is_enospc(e) {
@@ -1268,7 +1288,12 @@ impl LogWriter {
         if r.mutated(Mutation::StayAfterFailure) {
             return;
         }
-        if r.pending.is_none() {
+        let newly = match r.pending {
+            None => true,
+            Some(Pending::Leave { abandoned }) => !abandoned,
+            Some(_) => false,
+        };
+        if newly {
             r.pending = Some(Pending::Leave { abandoned: true });
             r.regions_abandoned += 1;
             if r.count_failure() {
@@ -1612,8 +1637,10 @@ impl LogWriter {
                 }
                 (prev, Rule::NotChecking)
             }
-            Some(Pending::Leave { abandoned }) => {
+            Some(Pending::Leave { .. }) => {
                 self.prepare_parts()?;
+                // A failed sync in `prepare_parts` may have set it.
+                let abandoned = self.rg().leaving_abandoned();
                 (self.fresh_prev(abandoned), Rule::LowestFree)
             }
             None => {
@@ -1627,7 +1654,10 @@ impl LogWriter {
                     }
                     return Err(e);
                 }
-                (self.fresh_prev(false), Rule::LowestFree)
+                // A full sync in `prepare_parts` that failed, though it
+                // returned success, leaves the region after a failure.
+                let abandoned = self.rg().leaving_abandoned();
+                (self.fresh_prev(abandoned), Rule::LowestFree)
             }
         };
         let p = if rule == Rule::NotChecking && self.rg().mutated(Mutation::RetrySamePosition) {
@@ -2248,6 +2278,29 @@ impl LogWriter {
         for (seq, end) in section_ends {
             ends.entry(seq).or_insert(end);
         }
+        // A region in use that the newest `Index` does not list and no
+        // later header names: a cold region opened after that `Index` (an
+        // attempt whose `Index` failed or was lost), or a region freed
+        // before it whose tombstone did not last, its successor's gone.
+        // Its `end` is where the records that check in it end, read from
+        // its header block (§R3): the next `Index` lists it until it is
+        // freed.
+        {
+            let m = Mapped {
+                inner: &w.media,
+                space: &o_regions.space,
+                check_headers: false,
+            };
+            let skip = o_regions.in_progress.map(|h| h.position);
+            for (&p, u) in &in_use {
+                if p == o_regions.base.position || Some(p) == skip || ends.contains_key(&u.seq) {
+                    continue;
+                }
+                let end = records_end(&m, u.seq, u.role == Role::Cold, region_bytes);
+                trace(|| format!("open: region p{p} seq {} unlisted, end {end}", u.seq));
+                ends.insert(u.seq, region_start(p, region_bytes) + end);
+            }
+        }
         let mut rg = Regions {
             region_bytes,
             file_uuid,
@@ -2643,4 +2696,46 @@ fn catalog_seqs(c: &Catalog) -> BTreeSet<u64> {
         }
     }
     seqs
+}
+
+/// How far into the region `seq` its records that check reach, from its
+/// header block on: the offset within the region where they end. In a
+/// cold region (`cold`) each must be a `Blobs` record numbered 0 whose
+/// every blob matches its CRC, as `verify` checks up to a cold region's
+/// listed `end` (§R9).
+fn records_end<R: ReadAt + ?Sized>(
+    m: &Mapped<'_, R>,
+    seq: u64,
+    cold: bool,
+    region_bytes: u64,
+) -> u64 {
+    use crate::archive::v6::codec::Get;
+    let limit = addr(seq, region_bytes);
+    let mut at = addr(seq, HEADER_BLOCK);
+    while at < limit {
+        let Ok(Some(f)) = read_framed(m, at, limit) else {
+            break;
+        };
+        if cold {
+            if f.head.kind != Kind::Blobs as u8 || f.head.number != 0 || f.head.index_offset != 0 {
+                break;
+            }
+            let mut g = Get::new(&f.meta);
+            let Ok(n) = g.count("blobs", 16) else { break };
+            let mut ok = true;
+            for _ in 0..n {
+                ok = ok
+                    && g.blob("blob").is_ok_and(|b| {
+                        b.offset.saturating_add(u64::from(b.len)) <= f.head.body_len
+                            && m.read_vec_at(f.body_start() + b.offset, b.len as usize)
+                                .is_ok_and(|v| crc32c::crc32c(&v) == b.crc)
+                    });
+            }
+            if !ok || g.finish("Blobs").is_err() {
+                break;
+            }
+        }
+        at = f.end();
+    }
+    within(at)
 }

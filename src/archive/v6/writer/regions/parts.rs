@@ -1052,4 +1052,11 @@ impl LogWriter {
             .map(|(&p, u)| (p, u.seq, u.role))
             .collect()
     }
+
+    /// Set the `end` the next `Index`'s `Regions` section gives the
+    /// region `seq` (a file offset), right or not.
+    #[cfg(test)]
+    pub(crate) fn set_region_end_for_test(&mut self, seq: u64, end: u64) {
+        self.rg_mut().ends.insert(seq, end);
+    }
 }

@@ -4641,7 +4641,7 @@ and reverted; none is a `Mutation` variant):
   `free_after_full_sync` checks them too. Test: sim
   `a_deferred_free_skips_a_position_freed_and_reused_since`, red with
   the check replaced by `true` (the panic "an index names only items of
-  regions in use", from a reader's open). The review's random fault test
+  regions in use", in the writer's own close). The review's random fault test
   is kept as `random_faults_and_ends_with_parts`, ignored by default:
   each seed runs some seconds in a debug build, and the review saw it
   fail 4 of 399 seeds before the fix, so a few seeds would not show the

@@ -470,7 +470,8 @@ u32 count, count × (u32 position, u64 seq, u8 role, u64 end), u64 high_seq
 
 `end` is the offset where a head region's log ends (its successor's
 `prev_end`) for a head region that is not the newest, the end of the last
-`Blobs` record for a cold region, and 0 for the newest head region.
+`Blobs` record for a cold region (its header block's end when it holds
+none), and 0 for the newest head region.
 `high_seq`, after the list, is the highest `seq` the writer had written
 in any region header or tombstone when it wrote the `Index` (§R8.3;
 §R2.7 says why tombstones count).
@@ -2575,8 +2576,8 @@ it gone. Both are `Evicted`.
   header. Bytes after a region's end are an earlier use's and are not
   checked. For a cold region that the newest `Index`'s `Regions` section
   does not list, the first record or blob that does not check is its end,
-  and is not a problem: nothing refers to such a region, so no data
-  depends on it. (Round 5 checked a tombstone's position and
+  and is not a problem by itself: a blob there that a commit after that
+  `Index` names is checked as every blob a read can return is. (Round 5 checked a tombstone's position and
   `file_uuid` only, and a header's `head_seq` only at `Depth::Full`,
   and the entry's tombstone table said "`head_seq` at most the record's
   own `seq`". This rule now replaces both.)
