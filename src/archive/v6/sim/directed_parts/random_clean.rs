@@ -110,6 +110,11 @@ struct Counts {
     lost_marker_synced: u64,
 }
 
+/// How many of the states a commit may have left [`Run::hist`] keeps: a
+/// synced view lags the writer by at most the commits not yet marked as
+/// synced, so it reads one of the last few.
+const HIST: usize = 150;
+
 struct Run {
     s: Sim,
     rng: Rng,
@@ -119,6 +124,9 @@ struct Run {
     doc: u64,
     log: Vec<String>,
     n: Counts,
+    /// The last [`HIST`] states a commit may have left (`alts` over time,
+    /// each once), for a synced reader, which may lag `alts`.
+    hist: Vec<Model>,
 }
 
 fn sim(mode: CrashMode) -> Sim {
@@ -327,6 +335,13 @@ impl Run {
         }
         if !ops.is_empty() {
             let before = self.alts[0].clone();
+            for a in &self.alts {
+                if !self.hist.contains(a) {
+                    self.hist.push(a.clone());
+                }
+            }
+            let k = self.hist.len().saturating_sub(HIST);
+            self.hist.drain(..k);
             let what = format!("{} ops, first code {}", ops.len(), ops[0].code());
             match self.s.lw(|w| w.commit(&ops)) {
                 Ok(()) => {
@@ -344,6 +359,12 @@ impl Run {
     /// `m` is what the file may hold.
     fn known(&self, m: &Model) -> bool {
         self.alts.iter().any(|a| by_name(a) == *m)
+    }
+
+    /// `m` is what the file may hold, or held after a recent commit: what
+    /// a synced view may read.
+    fn written(&self, m: &Model) -> bool {
+        self.known(m) || self.hist.iter().any(|a| by_name(a) == *m)
     }
 
     /// Read through `db`: what it returns is known, or it reports
@@ -412,6 +433,7 @@ fn random_clean(seed: u64, steps: u64, mode: CrashMode) -> Result<Counts, String
         doc: 0,
         log: vec![],
         n: Counts::default(),
+        hist: vec![],
     };
     let mut plain = Archive::open(&r.s.path).map_err(|e| e.to_string())?;
     let mut synced = Archive::open(&r.s.path).map_err(|e| e.to_string())?;
@@ -495,6 +517,9 @@ fn random_clean(seed: u64, steps: u64, mode: CrashMode) -> Result<Counts, String
             let s2 = synced.read_synced(|db| read_all(db, r.s.src));
             match s2 {
                 // A synced view may leave out the last commit.
+                Ok(m) if !r.written(&m) => {
+                    return context(&r, step, "synced reader: contents never written".into())
+                }
                 Ok(_) | Err(Error::Evicted { .. }) => {}
                 Err(e) => return context(&r, step, format!("synced reader: {e}")),
             }
@@ -543,11 +568,29 @@ fn random_clean(seed: u64, steps: u64, mode: CrashMode) -> Result<Counts, String
                 return context(&r, step, e);
             }
             match synced.read_synced(|db| read_all(db, r.s.src)) {
+                Ok(m) if !r.written(&m) => {
+                    return context(
+                        &r,
+                        step,
+                        "synced after an end: contents never written".into(),
+                    )
+                }
                 Ok(_) => {}
                 // Not of these operations: a synced read after a lost
                 // marker (§R2.4) can refuse the base's log as ending short
                 // of its successor's `prev_end`, with or without them.
+                // `verify` must report the lost marker.
                 Err(e) if e.to_string().contains("not at the prev_end") => {
+                    let lost = problems(&r.s.path)
+                        .iter()
+                        .any(|p| matches!(p, crate::archive::Problem::LostSyncMarker { .. }));
+                    if !lost {
+                        return context(
+                            &r,
+                            step,
+                            format!("synced after an end: {e}, with no lost marker"),
+                        );
+                    }
                     r.n.lost_marker_synced += 1;
                 }
                 Err(e) => return context(&r, step, format!("synced after an end: {e}")),
@@ -770,6 +813,16 @@ fn a_torn_header_after_a_free_does_not_reissue_a_seq_the_log_names() {
         "position reused"
     );
     image[at..at + 100].copy_from_slice(&after[at..at + 100]);
+    // The head headers that check in the file at `path`.
+    let heads = |path: &std::path::Path| {
+        let f =
+            crate::archive::v6::sys::open(path, crate::archive::v6::sys::OpenHow::Read).unwrap();
+        let o = crate::archive::v6::log::open(&f, "t").unwrap();
+        let r = o.regions.as_ref().unwrap();
+        r.vector.headers().filter(|h| h.role == Role::Head).count()
+    };
+    // The opens killed after their own change's header was written: the
+    // case the test is for.
     let mut stopped = 0;
     for k in 1..12u64 {
         let copy = dir.path().join(format!("c{k}.dendro"));
@@ -778,9 +831,12 @@ fn a_torn_header_after_a_free_does_not_reissue_a_seq_the_log_names() {
         // The writer open is killed at its `k`th call.
         let f = Faults::none();
         f.set(Some(Fault::FailFrom { at: k }));
+        let heads_before = heads(&copy);
         let o = ArchiveMut::open_with_layout_faults(&copy, LAYOUT, f.clone());
-        stopped += 1;
         drop(o);
+        // The kill fired (an open that fails to complete its change still
+        // returns the writer, §R6.4), after the header landed.
+        stopped += u64::from(f.count() >= k && heads(&copy) > heads_before);
         let db = Archive::open(&copy).unwrap_or_else(|e| panic!("killed at call {k}: {e}"));
         assert!(db.verify(Depth::Full).unwrap().problems.is_empty());
     }
