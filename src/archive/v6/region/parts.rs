@@ -632,6 +632,7 @@ impl PartCache {
     }
 
     /// Whether no part has been read.
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.parts.is_empty()
     }

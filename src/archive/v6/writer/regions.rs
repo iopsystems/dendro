@@ -275,6 +275,9 @@ pub(crate) struct Regions {
     /// and the most entry bytes in one `Segments` part (§R3.1).
     part_t: u64,
     part_max: u64,
+    /// The most bytes written into one cold region after its header: the
+    /// region's, or less in a test, so that cold regions fill and close.
+    cold_cap: u64,
     /// The parts the next `Index` names, in its `Parts` order: those the
     /// newest `Index` named that the rewrite rule keeps, and new ones
     /// written and synced for it (§R3.1).
@@ -373,6 +376,28 @@ pub(crate) fn set_part_limits(limits: Option<(u64, u64)>) {
     PART_LIMITS.with(|l| l.set(limits));
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static COLD_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Set the most bytes written into one cold region after its header, for
+/// writers this thread creates or opens from now on; `None` for the
+/// region's.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn set_cold_cap(cap: Option<u64>) {
+    COLD_CAP.with(|c| c.set(cap));
+}
+
+fn cold_cap(region_bytes: u64) -> u64 {
+    let all = region_bytes - HEADER_BLOCK;
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(c) = COLD_CAP.with(std::cell::Cell::get) {
+        return c.min(all);
+    }
+    all
+}
+
 /// T and the most entry bytes in one part for a region of `region_bytes`.
 fn part_limits(region_bytes: u64) -> (u64, u64) {
     #[cfg(any(test, feature = "test-support"))]
@@ -435,6 +460,10 @@ pub(crate) enum Mutation {
     /// The room of an empty region is measured from the newest `Index`
     /// alone.
     RoomFromNewestIndex,
+    /// Every operation on a source's identity fields (labels, origin,
+    /// `complete`, heartbeat) stops naming its metadata part, as
+    /// `SetIdentity` does.
+    SourceOpsDropPart,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -463,6 +492,7 @@ impl Mutation {
             Mutation::NoRewrite,
             Mutation::IdentityKeepsPart,
             Mutation::RoomFromNewestIndex,
+            Mutation::SourceOpsDropPart,
         ];
         let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
             return Mutation::None;
@@ -599,6 +629,7 @@ enum Mutation {
     NoRewrite,
     IdentityKeepsPart,
     RoomFromNewestIndex,
+    SourceOpsDropPart,
 }
 
 /// A test's change to a file before a writer open reads its tail again.
@@ -1000,6 +1031,7 @@ impl LogWriter {
             last_index_len: 0,
             part_t: part_limits(region_bytes).0,
             part_max: part_limits(region_bytes).1,
+            cold_cap: cold_cap(region_bytes),
             parts: Vec::new(),
             cold: None,
             log_parts: BTreeMap::new(),
@@ -2032,6 +2064,7 @@ impl LogWriter {
             last_index_len,
             part_t: part_limits(region_bytes).0,
             part_max: part_limits(region_bytes).1,
+            cold_cap: cold_cap(region_bytes),
             parts: Vec::new(),
             cold: None,
             log_parts: BTreeMap::new(),

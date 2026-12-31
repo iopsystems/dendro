@@ -272,3 +272,304 @@ fn an_index_over_t_moves_segments_into_parts() {
     assert_eq!(norm(&opened(&r.path).unwrap()), want);
     verified(&r.path);
 }
+
+/// T so small that every segment and the metadata move.
+const TINY: (u64, u64) = (1 << 10, 1 << 10);
+
+impl Rec {
+    /// "A kill": the file as the page cache holds it, copied while the
+    /// writer still runs.
+    fn killed_copy(&self) -> PathBuf {
+        let to = self.path.with_file_name("copy.dendro");
+        std::fs::copy(&self.path, &to).unwrap();
+        to
+    }
+
+    /// Each `Segments` part the next `Index` names: its body's address and
+    /// its entries' `seq`s.
+    fn parts_of(&self) -> Vec<(u64, Vec<u64>)> {
+        self.w(|w| w.part_entries_for_test())
+    }
+
+    /// The address of the part that holds segment `seq`.
+    fn part_with(&self, seq: u64) -> u64 {
+        self.parts_of()
+            .into_iter()
+            .find(|p| p.1.contains(&seq))
+            .unwrap_or_else(|| panic!("no part holds segment {seq}"))
+            .0
+    }
+
+    /// The metadata part's body address, if one is named.
+    fn metadata_part(&self) -> Option<u64> {
+        self.held().into_iter().find(|h| h.0).map(|h| h.1)
+    }
+
+    fn catalog(&self) -> Catalog {
+        self.w(|w| w.catalog().clone())
+    }
+}
+
+/// A writer whose parts hold segments `0..200`, in parts of a few each.
+fn with_parts() -> (Limits, Rec) {
+    let l = limits(SMALL.0, SMALL.1);
+    let r = Rec::new();
+    r.segments(1, 200, 20);
+    r.index();
+    assert!(r.parts_of().len() >= 5, "{:?}", r.parts_of());
+    (l, r)
+}
+
+/// The catalog the writer holds is the one a reader opens, a writer open
+/// takes up, and every later open after a clean close; `verify` finds
+/// nothing.
+fn reopens_as_written(r: &mut Rec) {
+    let want = norm(&r.catalog());
+    assert_eq!(norm(&opened(&r.path).unwrap()), want, "a reader's open");
+    r.reopen();
+    assert_eq!(norm(&r.catalog()), want, "a writer open");
+    r.live_checks();
+    r.close();
+    assert_eq!(norm(&opened(&r.path).unwrap()), want, "after a close");
+    verified(&r.path);
+}
+
+/// The `dead` bit of the entry of segment `seq` in the newest `Index`'s
+/// `Parts` entry for the part at `body`.
+fn dead_bit(r: &Rec, body: u64, seq: u64) -> bool {
+    let at = r
+        .parts_of()
+        .into_iter()
+        .find(|p| p.0 == body)
+        .and_then(|p| p.1.iter().position(|&q| q == seq))
+        .expect("the part holds the segment");
+    let parts = r.w(|w| w.newest_parts_for_test());
+    let p = parts.iter().find(|p| p.body.offset == body).unwrap();
+    match &p.edits {
+        Edits::Segments { dead, .. } => dead.get(at / 8).is_some_and(|b| b & (1 << (at % 8)) != 0),
+        Edits::Metadata { .. } => unreachable!(),
+    }
+}
+
+/// §R3.1 "Frozen entries", row 1: a segment of a part dropped is stated
+/// by its `dead` bit in the next `Index`; no open brings it back.
+#[test]
+fn a_dropped_segment_of_a_part_has_its_dead_bit_set() {
+    let (_l, mut r) = with_parts();
+    let body = r.part_with(5);
+    r.drop_segments(&[5]);
+    r.index();
+    assert_eq!(r.part_with(6), body, "the part is named again");
+    assert!(dead_bit(&r, body, 5));
+    assert!(!dead_bit(&r, body, 6));
+    assert!(!r.catalog().sources[&r.src].streams[&r.stream]
+        .segments
+        .contains_key(&5));
+    reopens_as_written(&mut r);
+}
+
+/// Row 2: a segment of a part replaced in place (`SegmentIndex`) has its
+/// `dead` bit set, and its current value is inline.
+#[test]
+fn a_replaced_segment_of_a_part_is_dead_there_and_inline() {
+    let (_l, mut r) = with_parts();
+    let body = r.part_with(5);
+    r.commit(vec![Op::SegmentIndex {
+        source_id: r.src,
+        stream_id: r.stream,
+        seq: 5,
+        index: Some(b"a caller index".to_vec()),
+    }])
+    .unwrap();
+    r.index();
+    assert!(dead_bit(&r, body, 5));
+    let seg = r.catalog().sources[&r.src].streams[&r.stream].segments[&5].clone();
+    assert!(seg.index.is_some());
+    reopens_as_written(&mut r);
+}
+
+/// Row 3: a segment added, a compaction's merged segment included, goes
+/// inline as any new entry; the compaction's inputs are dead in their
+/// part.
+#[test]
+fn a_compactions_merged_segment_goes_inline_and_its_inputs_die() {
+    let (_l, mut r) = with_parts();
+    let body = r.part_with(5);
+    let before = r.held();
+    let mut merged = r.seg_op(1000);
+    if let Op::Segment(s) = &mut merged {
+        s.rows = 3;
+    }
+    r.commit(vec![
+        Op::DropSegments {
+            source_id: r.src,
+            segments: vec![(r.stream, 4), (r.stream, 5), (r.stream, 6)],
+        },
+        merged,
+    ])
+    .unwrap();
+    r.index();
+    assert_eq!(r.held(), before, "no part is written or dropped");
+    for q in [4, 5, 6] {
+        assert!(dead_bit(&r, body, q), "input {q}");
+    }
+    assert!(r.parts_of().iter().all(|p| !p.1.contains(&1000)));
+    assert!(r.catalog().sources[&r.src].streams[&r.stream]
+        .segments
+        .contains_key(&1000));
+    reopens_as_written(&mut r);
+}
+
+/// Row 4: `PatchMetadata` of a source whose metadata is in a part: a set
+/// key inline, a removed key in `removed`.
+#[test]
+fn patched_metadata_of_a_part_is_an_overlay_and_removed_keys() {
+    let _l = limits(TINY.0, TINY.1);
+    let mut r = Rec::new();
+    r.segments(1, 20, 20);
+    r.index();
+    let body = r.metadata_part().expect("the metadata moved");
+    r.commit(vec![Op::PatchMetadata {
+        source_id: r.src,
+        set: [("key00".to_string(), "new".to_string())].into(),
+        remove: vec!["key01".to_string()],
+    }])
+    .unwrap();
+    r.index();
+    assert_eq!(r.metadata_part(), Some(body), "the part is named again");
+    let parts = r.w(|w| w.newest_parts_for_test());
+    let p = parts.iter().find(|p| p.body.offset == body).unwrap();
+    assert_eq!(
+        p.edits,
+        Edits::Metadata {
+            removed: vec!["key01".to_string()]
+        }
+    );
+    let m = &r.catalog().sources[&r.src].metadata;
+    assert_eq!(m["key00"], "new");
+    assert!(!m.contains_key("key01"));
+    reopens_as_written(&mut r);
+}
+
+/// Row 5: after `SetIdentity` the source's metadata part is no longer
+/// named, in the writer that applied it and in a writer open that finds
+/// it in the log after the newest `Index`.
+#[test]
+fn set_identity_stops_naming_the_metadata_part() {
+    let _l = limits(TINY.0, TINY.1);
+    let mut r = Rec::new();
+    r.segments(1, 20, 20);
+    r.index();
+    let body = r.metadata_part().expect("the metadata moved");
+    let new: BTreeMap<String, String> = (0..30)
+        .map(|i| (format!("new{i:02}"), "y".repeat(50)))
+        .collect();
+    r.commit(vec![Op::SetIdentity {
+        source_id: r.src,
+        labels: [("n".to_string(), "b".to_string())].into(),
+        metadata: new.clone(),
+    }])
+    .unwrap();
+    // A writer open of the file as it is now: the `SetIdentity` is in the
+    // log after the newest `Index`.
+    let copy = r.killed_copy();
+    {
+        let db = ArchiveMut::open_with_layout(&copy, layout()).unwrap();
+        let state = db.db.state.borrow();
+        let State::Writer(w) = &*state else {
+            unreachable!()
+        };
+        let held: Vec<u64> = w.parts_held().into_iter().map(|h| h.2).collect();
+        assert!(!held.contains(&body), "the open names the old part");
+        assert_eq!(w.catalog().sources[&r.src].metadata, new);
+    }
+    assert_eq!(opened(&copy).unwrap().sources[&r.src].metadata, new);
+    verified(&copy);
+    r.index();
+    assert_ne!(r.metadata_part(), Some(body), "the old part is named");
+    assert_eq!(r.catalog().sources[&r.src].metadata, new);
+    reopens_as_written(&mut r);
+}
+
+/// Row 6: labels, origin, `complete` and the heartbeat fields are never
+/// in a part: changing them leaves every part named as it was.
+#[test]
+fn labels_origin_complete_and_beats_leave_the_parts_alone() {
+    let _l = limits(TINY.0, TINY.1);
+    let mut r = Rec::new();
+    r.segments(1, 20, 20);
+    r.index();
+    assert!(r.metadata_part().is_some());
+    let before = r.held();
+    let src = r.src;
+    r.commit(vec![
+        Op::SetLabels {
+            source_id: src,
+            labels: [("n".to_string(), "c".to_string())].into(),
+        },
+        Op::SetOrigin {
+            source_id: src,
+            origin: "elsewhere".into(),
+        },
+        Op::SetHeartbeatInterval {
+            source_id: src,
+            interval_ns: 1_000_000,
+        },
+        Op::Beat {
+            beats: vec![(src, 7)],
+        },
+        Op::SetComplete {
+            source_id: src,
+            complete: true,
+        },
+    ])
+    .unwrap();
+    r.index();
+    assert_eq!(r.held(), before);
+    reopens_as_written(&mut r);
+}
+
+/// §R3.1's rewrite rule, with a dead prefix: a part dying from its old
+/// end (retention) is named until it dies whole, and then not again.
+#[test]
+fn a_part_dying_from_its_old_end_is_named_until_it_dies_whole() {
+    let (_l, mut r) = with_parts();
+    let (body, seqs) = r.parts_of()[0].clone();
+    assert!(seqs.len() >= 6, "{seqs:?}");
+    let (old, rest) = seqs.split_at(seqs.len() - 2);
+    r.drop_segments(old);
+    r.index();
+    assert!(
+        r.held().iter().any(|h| h.1 == body),
+        "a part whose dead entries are its dead prefix is named again"
+    );
+    r.drop_segments(rest);
+    r.index();
+    assert!(
+        r.held().iter().all(|h| h.1 != body),
+        "a part whose every entry is dead is not named again"
+    );
+    reopens_as_written(&mut r);
+}
+
+/// The rewrite rule without a dead prefix: a part whose dead entries,
+/// none of them before its first live one, are half of its entries is not
+/// named again, and its live entries are stated again, inline or in a new
+/// part.
+#[test]
+fn a_part_half_dead_inside_is_rewritten() {
+    let (_l, mut r) = with_parts();
+    let (body, seqs) = r.parts_of()[0].clone();
+    let n = seqs.len();
+    // Every other entry from the second: none is before the first live one.
+    let dead: Vec<u64> = seqs.iter().skip(1).step_by(2).copied().collect();
+    assert!(2 * dead.len() >= n, "{dead:?} of {n}");
+    r.drop_segments(&dead);
+    r.index();
+    assert!(r.held().iter().all(|h| h.1 != body), "the part is named again");
+    let segs = &r.catalog().sources[&r.src].streams[&r.stream].segments;
+    for q in seqs.iter().step_by(2) {
+        assert!(segs.contains_key(q), "live segment {q} kept");
+    }
+    reopens_as_written(&mut r);
+}

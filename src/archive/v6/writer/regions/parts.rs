@@ -64,8 +64,9 @@ impl Regions {
         let (inline, mut refs) = rparts::split(catalog, named);
         if self.mutated(Mutation::NoDeadBits) {
             for r in &mut refs {
-                if let Edits::Segments { dead, .. } = &mut r.edits {
-                    dead.clear();
+                match &mut r.edits {
+                    Edits::Segments { dead, .. } => dead.clear(),
+                    Edits::Metadata { removed } => removed.clear(),
                 }
             }
         }
@@ -412,7 +413,8 @@ impl LogWriter {
             let layout = Layout::of(PART_META, bytes.len() as u64).expect("a part fits a record");
             debug_assert!(layout.record_len <= self.rg().region_bytes / 2);
             let fits = |c: &Cold, r: &Regions| {
-                c.next + layout.record_len <= r.start(c.position) + r.region_bytes
+                let start = r.start(c.position) + HEADER_BLOCK;
+                c.next + layout.record_len <= start + r.cold_cap
             };
             if !self.rg().cold.is_some_and(|c| fits(&c, self.rg())) {
                 self.rg_mut().cold = None;
@@ -692,11 +694,21 @@ impl LogWriter {
         if self.rg().mutated(Mutation::IdentityKeepsPart) {
             return;
         }
+        let all = self.rg().mutated(Mutation::SourceOpsDropPart);
         let ids: BTreeSet<u32> = ops
             .iter()
-            .filter_map(|op| match op {
-                Op::SetIdentity { source_id, .. } => Some(*source_id),
-                _ => None,
+            .flat_map(|op| match op {
+                Op::SetIdentity { source_id, .. } => vec![*source_id],
+                Op::SetLabels { source_id, .. }
+                | Op::SetOrigin { source_id, .. }
+                | Op::SetComplete { source_id, .. }
+                | Op::SetHeartbeatInterval { source_id, .. }
+                    if all =>
+                {
+                    vec![*source_id]
+                }
+                Op::Beat { beats } if all => beats.iter().map(|b| b.0).collect(),
+                _ => Vec::new(),
             })
             .collect();
         if ids.is_empty() {
@@ -732,6 +744,33 @@ impl LogWriter {
     #[cfg(test)]
     pub(crate) fn part_limits_used(&self) -> (u64, u64) {
         (self.rg().part_t, self.rg().part_max)
+    }
+
+    /// The entries of each `Segments` part the next `Index` names: its
+    /// body's log address, and the `seq` of each entry, in body order.
+    #[cfg(test)]
+    pub(crate) fn part_entries_for_test(&self) -> Vec<(u64, Vec<u64>)> {
+        self.rg()
+            .parts
+            .iter()
+            .filter_map(|p| match &p.content {
+                Body::Segments(list) => {
+                    Some((p.body.offset, list.iter().map(|e| e.1).collect()))
+                }
+                Body::Metadata(_) => None,
+            })
+            .collect()
+    }
+
+    /// The change owed: `none`, `leave`, `header` or `index`.
+    #[cfg(test)]
+    pub(crate) fn pending_for_test(&self) -> &'static str {
+        match self.rg().pending {
+            None => "none",
+            Some(super::Pending::Leave { .. }) => "leave",
+            Some(super::Pending::Header { .. }) => "header",
+            Some(super::Pending::Index { .. }) => "index",
+        }
     }
 
     /// The open cold region's position and `seq`.
