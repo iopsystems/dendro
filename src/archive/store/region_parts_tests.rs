@@ -1013,3 +1013,85 @@ fn the_catalog_after_each_reopen_is_that_of_a_file_without_parts() {
         assert_eq!(a, b, "after reopen {i}");
     }
 }
+
+/// The Index records written, one segment in and one out before each,
+/// until the head region changes (at most 300), with a writer open after
+/// `reopen_at` of them; then the file opens for reading and writing, and
+/// `verify` finds nothing. Returns how many were written before the change.
+fn indexes_over_large_parts(reopen_at: Option<usize>) -> usize {
+    let mut r = Rec::new();
+    let mut seq = 1u64;
+    while seq < 60_001 {
+        r.commit((seq..seq + 3000).map(|q| r.seg_op(q)).collect())
+            .unwrap();
+        seq += 3000;
+    }
+    r.index();
+    // Drop every segment still inline, so the `Index` is small and many
+    // fit the head region.
+    let in_parts: std::collections::BTreeSet<u64> =
+        r.parts_of().into_iter().flat_map(|p| p.1).collect();
+    assert!(in_parts.len() > 40_000, "{}", in_parts.len());
+    let inline: Vec<u64> = (0..seq).filter(|q| !in_parts.contains(q)).collect();
+    r.drop_segments(&inline);
+    r.w(|w| w.force_region_change());
+    r.commit(vec![r.seg_op(seq)]).unwrap();
+    seq += 1;
+    let head = r.w(|w| w.head_region());
+    let mut changed = None;
+    for n in 0..300 {
+        if Some(n) == reopen_at {
+            // A clean close, whose `Index` counts too, then a writer open
+            // that continues in the same region.
+            r.reopen();
+            assert_eq!(r.w(|w| w.head_region()), head);
+        }
+        // One segment in, the one before out: the inline catalog stays one
+        // segment, and each `Index` differs from the one before, so a
+        // reader checks the parts of each.
+        let drop = Op::DropSegments {
+            source_id: r.src,
+            segments: vec![(r.stream, seq - 1)],
+        };
+        r.commit(vec![r.seg_op(seq), drop]).unwrap();
+        seq += 1;
+        r.index();
+        if r.w(|w| w.head_region()) != head {
+            changed = Some(n);
+            break;
+        }
+    }
+    // Without the writer's rule, the reader refuses the file by here.
+    opened(&r.path).unwrap();
+    let n = changed.expect("the parts cost changes region");
+    let copy = r.killed_copy();
+    drop(ArchiveMut::open_with_layout(&copy, layout()).unwrap());
+    verified(&copy);
+    n
+}
+
+/// §R3.1 "The writer", the parts cost: a small inline `Index` over large
+/// parts, written again and again in one head region, would take the
+/// parts cost of the base's log past what a reader accepts (eight times
+/// the file's length plus 1 MiB), and the file would no longer open. The
+/// writer changes region before an `Index` would take that cost past half
+/// the reader's limit, so the file opens for reading and writing.
+#[test]
+fn indexes_over_large_parts_change_region_before_the_readers_parts_limit() {
+    let n = indexes_over_large_parts(None);
+    // Not at once: the rule changes region near half the reader's limit.
+    assert!(n > 50, "the change came after {n} Index records");
+}
+
+/// The parts cost of the base's log is taken up again at a writer open:
+/// the change comes after as many `Index` records as without the open,
+/// not as many again after it.
+#[test]
+fn a_writer_open_takes_up_the_parts_cost_of_the_base_log() {
+    let alone = indexes_over_large_parts(None);
+    let n = indexes_over_large_parts(Some(alone / 2));
+    assert!(
+        n <= alone,
+        "{n} Index records with an open, {alone} without"
+    );
+}

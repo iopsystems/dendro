@@ -545,7 +545,7 @@ pub(crate) enum Use {
 
 impl Use {
     /// What using `bodies` this way is charged.
-    fn cost(self, parts: &[PartRef], bodies: &[Arc<Loaded>]) -> u64 {
+    pub(crate) fn cost(self, parts: &[PartRef], bodies: &[Arc<Loaded>]) -> u64 {
         parts
             .iter()
             .zip(bodies)

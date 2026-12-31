@@ -33,7 +33,9 @@ use crate::archive::v6::io::ReadAt;
 use crate::archive::v6::log;
 use crate::archive::v6::ops::Op;
 use crate::archive::v6::record::{encode_seeded, read_framed, Kind, Layout};
-use crate::archive::v6::region::parts::{self as rparts, Edits, PartCache, PartRef, PARTS_SECTION};
+use crate::archive::v6::region::parts::{
+    self as rparts, Edits, PartCache, PartRef, Use, CHECK_ENTRY_BYTES, PARTS_SECTION,
+};
 use crate::archive::v6::region::{
     addr, seed_crc, seq_of, Mapped, RegionHeader, Role, HEADER_BLOCK,
 };
@@ -53,6 +55,18 @@ fn all_dead(content: &Body, edits: &Edits) -> bool {
         }
         _ => false,
     }
+}
+
+/// What a reader's check of the parts `parts` of one `Index` costs
+/// (§R3.1, "Reading"): [`CHECK_ENTRY_BYTES`] per `Segments` entry.
+fn check_cost(parts: &[WPart]) -> u64 {
+    parts
+        .iter()
+        .map(|p| match &p.content {
+            Body::Segments(list) => (list.len() as u64).saturating_mul(CHECK_ENTRY_BYTES),
+            Body::Metadata(_) => 0,
+        })
+        .fold(0, u64::saturating_add)
 }
 
 impl Regions {
@@ -299,6 +313,22 @@ impl Regions {
             .map(|(_, id)| (id, Body::Metadata(inline.sources[&id].metadata.clone())))
     }
 
+    /// The parts cost of the base's log once one more `Index`, naming
+    /// `parts`, is written there, as a reader charges it (§R3.1,
+    /// "Reading"): each part record named by an `Index` of the log
+    /// charged twice, once read and once merged, and each `Index`'s check
+    /// of its parts. A record's whole length stands for its body's, so
+    /// this is at least what an open charges.
+    pub(super) fn parts_cost_with(&self, parts: &[WPart]) -> u64 {
+        let mut records: BTreeMap<u64, u64> = self.log_parts.values().copied().collect();
+        records.extend(parts.iter().map(|p| p.record));
+        let bodies = records.values().fold(0u64, |a, &l| a.saturating_add(l));
+        bodies
+            .saturating_mul(2)
+            .saturating_add(self.index_check_cost)
+            .saturating_add(check_cost(parts))
+    }
+
     /// The part records counted live (§R7.1): those an `Index` in the
     /// base's log or of a change in progress names, and the writer's.
     fn part_records(&self) -> BTreeMap<u64, u64> {
@@ -316,6 +346,9 @@ impl Regions {
     /// in the base's log or as a change's: it holds what it names until a
     /// change completes (§R7.2, the `Index` hold, failed records included).
     pub(super) fn note_index(&mut self, catalog: &Catalog) {
+        self.index_check_cost = self
+            .index_check_cost
+            .saturating_add(check_cost(&self.parts));
         for p in &self.parts {
             self.log_parts.insert(p.body.offset, p.record);
             self.index_named.insert(seq_of(p.body.offset));
@@ -329,6 +362,7 @@ impl Regions {
     pub(super) fn reset_index_hold(&mut self, catalog: &Catalog) {
         self.log_parts.clear();
         self.index_named.clear();
+        self.index_check_cost = 0;
         self.note_index(catalog);
     }
 
@@ -613,7 +647,7 @@ impl LogWriter {
     /// A read that fails, an `Index` that does not decode, or a part that
     /// does not read or check, is an error: a writer open then fails rather
     /// than free a region such an `Index` might name.
-    pub(super) fn index_names(&self) -> std::io::Result<(BTreeSet<u64>, LogParts)> {
+    pub(super) fn index_names(&self) -> std::io::Result<(BTreeSet<u64>, LogParts, u64)> {
         let r = self.rg();
         let base = r.head_in_use().seq;
         let m = Mapped {
@@ -624,6 +658,7 @@ impl LogWriter {
         let mut seqs = BTreeSet::new();
         let mut parts = BTreeMap::new();
         let mut cache = PartCache::default();
+        let mut check = 0u64;
         for &at in self.region_frames(&BTreeSet::from([base]))?.keys() {
             let Some(f) = read_framed(&m, at, addr(base, r.region_bytes))? else {
                 return Err(std::io::Error::other(format!(
@@ -641,7 +676,9 @@ impl LogWriter {
             if r.mutated(Mutation::IndexSeqsIgnoreParts) {
                 continue;
             }
-            for (p, body) in i.parts.iter().zip(self.load_parts(&i, &mut cache)?) {
+            let bodies = self.load_parts(&i, &mut cache)?;
+            check = check.saturating_add(Use::Check.cost(&i.parts, &bodies));
+            for (p, body) in i.parts.iter().zip(bodies) {
                 seqs.insert(seq_of(p.body.offset));
                 seqs.extend(body.live_seqs(p.dead_bits()));
                 let start = Regions::body_start(p.body.len);
@@ -651,7 +688,7 @@ impl LogWriter {
                 parts.insert(p.body.offset, (p.body.offset - start, len));
             }
         }
-        Ok((seqs, parts))
+        Ok((seqs, parts, check))
     }
 
     /// Read the bodies of the parts `index` names through the writer's
@@ -766,7 +803,7 @@ impl LogWriter {
     /// them: those an `Index` in the base's log names, and the writer's.
     #[cfg(any(test, all(feature = "test-support", feature = "write")))]
     pub(super) fn part_records_rebuilt(&self) -> std::io::Result<BTreeMap<u64, u64>> {
-        let (_, parts) = self.index_names()?;
+        let (_, parts, _) = self.index_names()?;
         let mut out: BTreeMap<u64, u64> = parts.into_values().collect();
         out.extend(self.rg().parts.iter().map(|p| p.record));
         Ok(out)

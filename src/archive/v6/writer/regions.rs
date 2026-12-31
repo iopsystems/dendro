@@ -300,6 +300,12 @@ pub(crate) struct Regions {
     /// part, or a reference of the catalog it states (§R7.2, the `Index`
     /// hold).
     index_named: BTreeSet<u64>,
+    /// What checking the parts of the `Index` records counted in
+    /// `log_parts` costs a reader, charged as §R3.1's "Reading" says:
+    /// [`CHECK_ENTRY_BYTES`](crate::archive::v6::region::parts::CHECK_ENTRY_BYTES)
+    /// per `Segments` entry of each part, for each `Index`. With the parts'
+    /// bodies, the parts cost of the base's log (`Regions::parts_cost_with`).
+    index_check_cost: u64,
     regions_abandoned: u64,
     punch_failed: u64,
     #[cfg(any(test, feature = "test-support"))]
@@ -369,6 +375,11 @@ const PART_T_MAX: u64 = 2 << 20;
 /// What a change's `Index` can grow by over the one measured with the base
 /// as the head: the new region's and a new cold region's `Regions` entries.
 const INDEX_SLACK: u64 = 64;
+
+/// The writer keeps the parts cost of the base's log at most
+/// 1 / `PARTS_COST_SHARE` of the limit a reader sets (§R3.1, "The
+/// writer"), so that an open of the file never refuses it as too costly.
+const PARTS_COST_SHARE: u64 = 2;
 
 /// The length of a part's `Blobs` meta: `count` 1, then one blob (§R2.6).
 const PART_META: u32 = 4 + 16;
@@ -479,6 +490,12 @@ pub(crate) enum Mutation {
     /// `complete`, heartbeat) stops naming its metadata part, as
     /// `SetIdentity` does.
     SourceOpsDropPart,
+    /// An `Index` in the head region is written whatever the parts cost of
+    /// the base's log.
+    IgnorePartsBudget,
+    /// A writer open counts no parts cost for the `Index` records already
+    /// in the base's log.
+    OpenForgetsPartsCost,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -509,6 +526,8 @@ impl Mutation {
             Mutation::IdentityKeepsPart,
             Mutation::RoomFromNewestIndex,
             Mutation::SourceOpsDropPart,
+            Mutation::IgnorePartsBudget,
+            Mutation::OpenForgetsPartsCost,
         ];
         let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
             return Mutation::None;
@@ -647,6 +666,8 @@ enum Mutation {
     IdentityKeepsPart,
     RoomFromNewestIndex,
     SourceOpsDropPart,
+    IgnorePartsBudget,
+    OpenForgetsPartsCost,
 }
 
 /// A test's change to a file before a writer open reads its tail again.
@@ -1077,6 +1098,7 @@ impl LogWriter {
             cold: None,
             log_parts: BTreeMap::new(),
             index_named: BTreeSet::new(),
+            index_check_cost: 0,
             regions_abandoned: 0,
             punch_failed: 0,
             #[cfg(any(test, feature = "test-support"))]
@@ -1870,6 +1892,12 @@ impl LogWriter {
             return self.region_change();
         }
         self.prepare_parts()?;
+        if self.parts_cost_over() {
+            // One more `Index` here would take the parts cost of the base's
+            // log past the writer's share of a reader's limit: the change's
+            // `Index` starts a log of its own (§R3.1, "The writer").
+            return self.region_change();
+        }
         let number = self.next_number;
         let at = self.end_file();
         // Measured with the owed marker before it.
@@ -1907,6 +1935,21 @@ impl LogWriter {
         r.last_index_len = len;
         self.index_ends_log = Some(self.end);
         Ok(())
+    }
+
+    /// Whether an `Index` naming the writer's parts, written in the head
+    /// region now, would take the parts cost of the base's log
+    /// ([`Regions::parts_cost_with`]) past half the limit a reader sets
+    /// from the file's length ([`log::search_budget`]). The file only
+    /// grows while the writer holds it, so the limit an open sets later is
+    /// no lower.
+    fn parts_cost_over(&self) -> bool {
+        let r = self.rg();
+        if r.mutated(Mutation::IgnorePartsBudget) {
+            return false;
+        }
+        let len = self.media.len_now().unwrap_or(0);
+        r.parts_cost_with(&r.parts) > log::search_budget(len) / PARTS_COST_SHARE
     }
 
     /// A clean close (§R6.5): the owed marker, an `Index` and `Closed` in
@@ -2115,6 +2158,7 @@ impl LogWriter {
             cold: None,
             log_parts: BTreeMap::new(),
             index_named: BTreeSet::new(),
+            index_check_cost: 0,
             regions_abandoned: 0,
             punch_failed: 0,
             #[cfg(any(test, feature = "test-support"))]
@@ -2183,13 +2227,18 @@ impl LogWriter {
         // fails the open, as a failed read of the newest `Index`'s parts
         // does: without them the writer cannot tell which regions the
         // base's log holds, nor count its parts live (§R7.1, §R7.2).
-        let (s, log_parts) = w
+        let (s, log_parts, check) = w
             .index_names()
             .map_err(io(path, "read the Index records of the base region of"))?;
         let kept: BTreeSet<u64> = {
             let r = w.rg_mut();
             r.index_named = s.clone();
             r.log_parts = log_parts;
+            r.index_check_cost = if r.mutated(Mutation::OpenForgetsPartsCost) {
+                0
+            } else {
+                check
+            };
             if r.mutated(Mutation::OpenKeepsCatalogOnly) {
                 named.clone()
             } else {
