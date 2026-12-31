@@ -10,6 +10,8 @@ use crate::archive::Revision;
 use crate::error::Error;
 use std::collections::BTreeMap;
 
+mod clean_rules;
+
 /// Everything a reader returns: segments (data, caller index), the caller
 /// rows of `c` in read order, and each document name's revisions.
 #[derive(Clone, Debug, Default, PartialEq)]
