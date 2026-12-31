@@ -27,8 +27,19 @@ use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use dendro::archive::test_hooks::{self, Point};
-use dendro::archive::{sniff, Archive, ArchiveMut, Sniff};
+use dendro::archive::{sniff, Archive, ArchiveMut, Layout, Sniff};
 use dendro::Error;
+
+/// Each test that opens a v4 or v5 file for writing runs for both
+/// layouts: the conversion in place writes the layout the writer is
+/// opened with (FORMAT-v6-regions §R9).
+const LAYOUTS: [Layout; 2] = [Layout::Linear, Layout::regions()];
+
+/// `ArchiveMut::open_with_layout`: `ArchiveMut::open` for the linear
+/// layout.
+fn open_mut(path: &Path, layout: Layout) -> dendro::Result<ArchiveMut> {
+    ArchiveMut::open_with_layout(path, layout)
+}
 
 #[path = "support/old_format.rs"]
 mod old_format;
@@ -78,11 +89,14 @@ fn archive_open_reads_what_the_helper_reads_and_changes_nothing() {
     }
 }
 
-fn convert_open(path: &Path, pause: Option<&Path>) -> Child {
+fn convert_open(path: &Path, pause: Option<&Path>, layout: Layout) -> Child {
     let mut c = Command::new(env!("CARGO_BIN_EXE_convert-open"));
     c.arg(path);
     if let Some(g) = pause {
         c.arg("--pause-after-sniff").arg(g);
+    }
+    if layout != Layout::Linear {
+        c.arg("--regions");
     }
     c.stdout(Stdio::piped()).spawn().unwrap()
 }
@@ -100,15 +114,21 @@ fn outcome(c: Child) -> String {
 #[test]
 #[ignore = "needs DENDRO_OLD_FORMAT_HELPER (tools/old-format-helper)"]
 fn two_writing_opens_convert_once() {
+    for layout in LAYOUTS {
+        two_writing_opens_convert_once_in(layout);
+    }
+}
+
+fn two_writing_opens_convert_once_in(layout: Layout) {
     let dir = tempfile::tempdir().unwrap();
     let path = v5(dir.path(), "a.dendro", 4, true);
     let gate = dir.path().join("gate");
-    let second = convert_open(&path, Some(&gate));
+    let second = convert_open(&path, Some(&gate), layout);
     let reached = sidecar(&gate, ".reached");
     while !reached.exists() {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(outcome(convert_open(&path, None)), "CONVERTED");
+    assert_eq!(outcome(convert_open(&path, None, layout)), "CONVERTED");
     std::fs::write(&gate, b"").unwrap();
     assert_eq!(outcome(second), "OPENED");
     std::fs::remove_file(&gate).unwrap();
@@ -122,8 +142,8 @@ fn two_writing_opens_convert_once() {
     for i in 0..100 {
         let path = dir.path().join(format!("race-{i}.dendro"));
         std::fs::copy(&template, &path).unwrap();
-        let a = convert_open(&path, None);
-        let b = convert_open(&path, None);
+        let a = convert_open(&path, None, layout);
+        let b = convert_open(&path, None, layout);
         let mut got = [outcome(a), outcome(b)];
         got.sort();
         assert!(
@@ -140,6 +160,12 @@ fn two_writing_opens_convert_once() {
 #[test]
 #[ignore = "needs DENDRO_OLD_FORMAT_HELPER (tools/old-format-helper)"]
 fn an_older_writer_waiting_on_the_conversion_meets_the_stamp() {
+    for layout in LAYOUTS {
+        an_older_writer_waiting_on_the_conversion_meets_the_stamp_in(layout);
+    }
+}
+
+fn an_older_writer_waiting_on_the_conversion_meets_the_stamp_in(layout: Layout) {
     let dir = tempfile::tempdir().unwrap();
     let path = v5(dir.path(), "a.dendro", 4, false);
     let want = helper_rows(&path);
@@ -158,7 +184,7 @@ fn an_older_writer_waiting_on_the_conversion_meets_the_stamp() {
         // lock, well inside its 5 s busy timeout.
         std::thread::sleep(Duration::from_millis(1500));
     });
-    let db = ArchiveMut::open(&path).unwrap();
+    let db = open_mut(&path, layout).unwrap();
     drop(db);
     test_hooks::clear(&path);
     let out = child
@@ -190,6 +216,12 @@ fn an_older_writer_waiting_on_the_conversion_meets_the_stamp() {
 #[test]
 #[ignore = "needs DENDRO_OLD_FORMAT_HELPER (tools/old-format-helper)"]
 fn openers_in_the_process_wait_for_an_in_place_conversion() {
+    for layout in LAYOUTS {
+        openers_in_the_process_wait_for_an_in_place_conversion_in(layout);
+    }
+}
+
+fn openers_in_the_process_wait_for_an_in_place_conversion_in(layout: Layout) {
     let dir = tempfile::tempdir().unwrap();
     let path = v5(dir.path(), "a.dendro", 4, true);
     let paused = Arc::new(Barrier::new(2));
@@ -200,7 +232,7 @@ fn openers_in_the_process_wait_for_an_in_place_conversion() {
         r1.wait();
     });
     let conv_path = path.clone();
-    let conversion = std::thread::spawn(move || ArchiveMut::open(&conv_path).map(drop));
+    let conversion = std::thread::spawn(move || open_mut(&conv_path, layout).map(drop));
     paused.wait();
     let open_path = path.clone();
     let openers = std::thread::spawn(move || {
@@ -235,13 +267,19 @@ fn openers_in_the_process_wait_for_an_in_place_conversion() {
 #[test]
 #[ignore = "needs DENDRO_OLD_FORMAT_HELPER (tools/old-format-helper)"]
 fn a_writing_open_of_a_file_an_older_writer_holds_is_refused() {
+    for layout in LAYOUTS {
+        a_writing_open_of_a_file_an_older_writer_holds_is_refused_in(layout);
+    }
+}
+
+fn a_writing_open_of_a_file_an_older_writer_holds_is_refused_in(layout: Layout) {
     let dir = tempfile::tempdir().unwrap();
     let path = v5(dir.path(), "a.dendro", 4, true);
     let held = Held::start(&["hold", p(&path)]);
     let before = std::fs::read(&path).unwrap();
     let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
     let listed = listing(dir.path());
-    assert!(matches!(ArchiveMut::open(&path), Err(Error::InUse { .. })));
+    assert!(matches!(open_mut(&path, layout), Err(Error::InUse { .. })));
     // Refused at `-lock`, before any SQLite open.
     assert_eq!(test_hooks::sqlite_opens(&path), 0);
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -294,6 +332,14 @@ fn archive_open_of_a_held_file_reads_one_commit() {
 #[test]
 #[ignore = "needs DENDRO_OLD_FORMAT_HELPER (tools/old-format-helper)"]
 fn an_older_writer_on_a_rollback_journal_file_writes_nothing_during_the_conversion() {
+    for layout in LAYOUTS {
+        an_older_writer_on_a_rollback_journal_file_writes_nothing_during_the_conversion_in(layout);
+    }
+}
+
+fn an_older_writer_on_a_rollback_journal_file_writes_nothing_during_the_conversion_in(
+    layout: Layout,
+) {
     let dir = tempfile::tempdir().unwrap();
     let wal = v5(dir.path(), "wal.dendro", 4, false);
     let path = dir.path().join("journal.dendro");
@@ -333,7 +379,7 @@ fn an_older_writer_on_a_rollback_journal_file_writes_nothing_during_the_conversi
     });
     let mut converted = None;
     for _ in 0..5 {
-        match ArchiveMut::open(&path) {
+        match open_mut(&path, layout) {
             Ok(db) => {
                 converted = Some(db);
                 break;
@@ -390,6 +436,12 @@ const FIXTURE: &[u8] = include_bytes!("fixtures/v5-dendro-0.8.3.dendro");
 /// converts the file under the reader.
 #[test]
 fn a_reader_conversion_keeps_its_lock_while_other_threads_sniff() {
+    for layout in LAYOUTS {
+        a_reader_conversion_keeps_its_lock_while_other_threads_sniff_in(layout);
+    }
+}
+
+fn a_reader_conversion_keeps_its_lock_while_other_threads_sniff_in(layout: Layout) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.dendro");
     std::fs::write(&path, FIXTURE).unwrap();
@@ -410,10 +462,10 @@ fn a_reader_conversion_keeps_its_lock_while_other_threads_sniff() {
     assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 5 });
     let second_path = path.clone();
     let second = std::thread::spawn(move || rows(&Archive::open(&second_path).unwrap()));
-    assert!(matches!(ArchiveMut::open(&path), Err(Error::InUse { .. })));
+    assert!(matches!(open_mut(&path, layout), Err(Error::InUse { .. })));
     assert!(!second.is_finished(), "the second reader did not wait");
 
-    assert_eq!(outcome(convert_open(&path, None)), "INUSE");
+    assert_eq!(outcome(convert_open(&path, None, layout)), "INUSE");
     assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 5 });
 
     resume.wait();
@@ -434,6 +486,12 @@ fn a_reader_conversion_keeps_its_lock_while_other_threads_sniff() {
 /// process converts the file under it.
 #[test]
 fn a_reader_conversion_waits_for_a_sniff_that_will_close_its_descriptor() {
+    for layout in LAYOUTS {
+        a_reader_conversion_waits_for_a_sniff_that_will_close_its_descriptor_in(layout);
+    }
+}
+
+fn a_reader_conversion_waits_for_a_sniff_that_will_close_its_descriptor_in(layout: Layout) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.dendro");
@@ -469,7 +527,7 @@ fn a_reader_conversion_waits_for_a_sniff_that_will_close_its_descriptor() {
     assert_eq!(sniffer.join().unwrap(), Sniff::Stamped { version: 5 });
     paused.wait();
 
-    assert_eq!(outcome(convert_open(&path, None)), "INUSE");
+    assert_eq!(outcome(convert_open(&path, None, layout)), "INUSE");
 
     resume.wait();
     assert!(!reader.join().unwrap().is_empty());
@@ -485,6 +543,12 @@ fn a_reader_conversion_waits_for_a_sniff_that_will_close_its_descriptor() {
 /// this red.
 #[test]
 fn a_copy_forward_keeps_its_lock_while_other_threads_sniff() {
+    for layout in LAYOUTS {
+        a_copy_forward_keeps_its_lock_while_other_threads_sniff_in(layout);
+    }
+}
+
+fn a_copy_forward_keeps_its_lock_while_other_threads_sniff_in(layout: Layout) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.dendro");
     let dest = dir.path().join("b.dendro");
@@ -501,8 +565,8 @@ fn a_copy_forward_keeps_its_lock_while_other_threads_sniff() {
     paused.wait();
 
     assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 5 });
-    assert!(matches!(ArchiveMut::open(&path), Err(Error::InUse { .. })));
-    assert_eq!(outcome(convert_open(&path, None)), "INUSE");
+    assert!(matches!(open_mut(&path, layout), Err(Error::InUse { .. })));
+    assert_eq!(outcome(convert_open(&path, None, layout)), "INUSE");
 
     resume.wait();
     copy.join().unwrap().unwrap();
@@ -526,6 +590,12 @@ fn a_copy_forward_keeps_its_lock_while_other_threads_sniff() {
 /// copy is made before the refusal.
 #[test]
 fn a_link_made_during_an_in_place_conversion_is_refused_before_the_stamp() {
+    for layout in LAYOUTS {
+        a_link_made_during_an_in_place_conversion_is_refused_before_the_stamp_in(layout);
+    }
+}
+
+fn a_link_made_during_an_in_place_conversion_is_refused_before_the_stamp_in(layout: Layout) {
     use std::sync::atomic::{AtomicBool, Ordering};
     for point in [Point::AfterStep4, Point::AfterStep5] {
         let dir = tempfile::tempdir().unwrap();
@@ -541,7 +611,7 @@ fn a_link_made_during_an_in_place_conversion_is_refused_before_the_stamp() {
         test_hooks::set(Point::AfterFirstSegment, &path, move |_: &Path| {
             c.store(true, Ordering::SeqCst);
         });
-        let r = ArchiveMut::open(&path).map(drop);
+        let r = open_mut(&path, layout).map(drop);
         test_hooks::clear(&path);
         assert!(
             matches!(r, Err(Error::HardLinked { links: 2, .. })),
@@ -569,9 +639,9 @@ fn a_link_made_during_an_in_place_conversion_is_refused_before_the_stamp() {
 /// moment holds a copy of the descriptor until its exec closes it, and the
 /// lock with it. On macOS, with four threads spawning `/usr/bin/true`, an
 /// open-lock-close loop on one file met a held lock 618 times in 20000.
-fn open_mut_retrying(path: &Path) -> ArchiveMut {
+fn open_mut_retrying(path: &Path, layout: Layout) -> ArchiveMut {
     for _ in 0..100 {
-        match ArchiveMut::open(path) {
+        match open_mut(path, layout) {
             Err(Error::InUse { .. }) => std::thread::sleep(Duration::from_millis(20)),
             r => return r.unwrap(),
         }
@@ -599,6 +669,12 @@ fn open_mut_retrying(path: &Path) -> ArchiveMut {
 /// conversion's copy stays in the directory.
 #[test]
 fn an_in_place_conversion_interrupted_at_any_call_loses_nothing() {
+    for layout in LAYOUTS {
+        an_in_place_conversion_interrupted_at_any_call_loses_nothing_in(layout);
+    }
+}
+
+fn an_in_place_conversion_interrupted_at_any_call_loses_nothing_in(layout: Layout) {
     use dendro::archive::Faults;
     let want = rows(&Archive::open_bytes(FIXTURE.to_vec()).unwrap());
     assert!(!want.is_empty());
@@ -607,7 +683,7 @@ fn an_in_place_conversion_interrupted_at_any_call_loses_nothing() {
     let path = dir.path().join("a.dendro");
     std::fs::write(&path, FIXTURE).unwrap();
     let dry = Faults::new();
-    drop(ArchiveMut::open_with_faults(&path, &dry).unwrap());
+    drop(ArchiveMut::open_with_layout_and_faults(&path, layout, &dry).unwrap());
     let calls = dry.calls();
     assert!(calls > 3, "{calls} calls");
 
@@ -623,7 +699,7 @@ fn an_in_place_conversion_interrupted_at_any_call_loses_nothing() {
             } else {
                 faults.fail_in(n);
             }
-            let r = ArchiveMut::open_with_faults(&path, &faults).map(drop);
+            let r = ArchiveMut::open_with_layout_and_faults(&path, layout, &faults).map(drop);
             assert!(faults.fired(), "{case}: never reached");
             let sniffed = sniff(&path).unwrap();
             assert!(
@@ -632,7 +708,7 @@ fn an_in_place_conversion_interrupted_at_any_call_loses_nothing() {
             );
             assert_eq!(rows(&Archive::open(&path).unwrap()), want, "{case}");
             dendro::archive::clear_conversion_cache();
-            drop(open_mut_retrying(&path));
+            drop(open_mut_retrying(&path, layout));
             assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 6 });
             assert_eq!(
                 listing(dir.path()),
@@ -817,9 +893,17 @@ fn archive_open_of_a_repeated_source_uuid_keeps_later_ones_under_fresh_uuids() {
 /// for the in-place conversion.
 #[test]
 fn archive_mut_open_of_a_repeated_source_uuid_keeps_later_ones_under_fresh_uuids() {
+    for layout in LAYOUTS {
+        archive_mut_open_of_a_repeated_source_uuid_keeps_later_ones_under_fresh_uuids_in(layout);
+    }
+}
+
+fn archive_mut_open_of_a_repeated_source_uuid_keeps_later_ones_under_fresh_uuids_in(
+    layout: Layout,
+) {
     let dir = tempfile::tempdir().unwrap();
     let (path, uuid, want) = repeated_uuid(dir.path());
-    drop(ArchiveMut::open(&path).unwrap());
+    drop(open_mut(&path, layout).unwrap());
     assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 6 });
     check_repeated_uuid(&Archive::open(&path).unwrap(), &uuid, &want);
 }
