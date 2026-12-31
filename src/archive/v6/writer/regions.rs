@@ -225,7 +225,10 @@ impl Live {
 
     /// Count the `Blobs` records `records` (log address to length) about
     /// to be named by a `MoveBlobs`: the commit's pins attach to them.
-    #[cfg_attr(not(all(any(test, feature = "test-support"), feature = "write")), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(test, feature = "test-support"), feature = "write")),
+        allow(dead_code)
+    )]
     fn add_blobs(&mut self, records: &[(u64, u64)]) {
         for &(at, len) in records {
             self.insert(at, len, false);
@@ -234,7 +237,10 @@ impl Live {
 
     /// Stop counting those of `records` that hold nothing live: the
     /// `MoveBlobs` that was to name them was not kept.
-    #[cfg_attr(not(all(any(test, feature = "test-support"), feature = "write")), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(test, feature = "test-support"), feature = "write")),
+        allow(dead_code)
+    )]
     fn drop_unpinned(&mut self, records: &[(u64, u64)]) {
         for &(at, _) in records {
             self.settle(at);

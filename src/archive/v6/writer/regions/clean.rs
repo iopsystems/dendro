@@ -1,4 +1,7 @@
-#![cfg_attr(not(all(any(test, feature = "test-support"), feature = "write")), allow(dead_code))]
+#![cfg_attr(
+    not(all(any(test, feature = "test-support"), feature = "write")),
+    allow(dead_code)
+)]
 
 //! The operations a cleaning writes (FORMAT-v6-regions §R7.4 steps 3 and
 //! 4, §R7.8): `MoveBlobs`, `CarryCallerRows` and `CarryDocument`, each a
