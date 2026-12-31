@@ -718,3 +718,148 @@ fn copy_sources_into_restarts_on_evicted() {
     assert!(!now.contains("stream o0\n    seg"), "{now}");
     assert_eq!(copied(&contents(&out)), copied(&now));
 }
+
+/// Seals nothing, and on its first call, which comes while the copy
+/// stages the first source's live rows, frees and reuses the region that
+/// holds the second source's segment.
+struct FreesOnce {
+    writer: std::cell::RefCell<Option<(ArchiveMut, i64)>>,
+    calls: std::cell::Cell<usize>,
+}
+
+impl crate::segment::SegmentEncoder for FreesOnce {
+    fn encode(
+        &self,
+        _ctx: &crate::segment::EncodeContext<'_>,
+        _rows: &[WalRow],
+    ) -> crate::segment::EncodeResult {
+        self.calls.set(self.calls.get() + 1);
+        if let Some((mut db, id)) = self.writer.borrow_mut().take() {
+            db.transaction(|tx| tx.delete_segment(id, "o", 0)).unwrap();
+            with_writer(&db, |w| {
+                w.free_for_test(&[0]);
+                w.force_region_change();
+            });
+            db.insert_wal_rows(id, &[wal("cpu", 200)]).unwrap();
+        }
+        Ok(None)
+    }
+}
+
+/// §R9 and FORMAT-v6.md §11.3: `copy_sources_into` that meets `Evicted`
+/// after it has staged part of the copy, with nothing read ahead, drops
+/// what it staged, starts again on a new view, and copies the writer's
+/// contents as of then.
+#[test]
+fn copy_sources_into_that_meets_evicted_after_staging_drops_what_it_staged() {
+    struct Limit;
+    impl Drop for Limit {
+        fn drop(&mut self) {
+            super::copy_read::set_prefetch_limit(None);
+        }
+    }
+    super::copy_read::set_prefetch_limit(Some(0));
+    let _l = Limit;
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("src.dendro");
+    let mut db = ArchiveMut::create_with_layout(&path, regions()).unwrap();
+    let first = db.insert_source(&meta(0)).unwrap();
+    let id = db.insert_source(&meta(1)).unwrap();
+    let m = SegmentMeta {
+        rows: 1,
+        first_ts: 1,
+        last_ts: 2,
+    };
+    db.insert_segment(id, "o", 0, &m, b"segment").unwrap();
+    with_writer(&db, |w| w.force_region_change());
+    db.insert_wal_rows(first, &[wal("cpu", 100)]).unwrap();
+    let src = Archive::open(&path).unwrap();
+    take_restarts();
+    let enc = FreesOnce {
+        writer: std::cell::RefCell::new(Some((db, id))),
+        calls: std::cell::Cell::new(0),
+    };
+    let mut out = ArchiveMut::create_with_layout(&d.path().join("dst.dendro"), regions()).unwrap();
+    let n = out
+        .transaction(|tx| {
+            crate::rewrite::copy_sources_into(
+                &src,
+                tx,
+                &crate::rewrite::CopySpec::everything(),
+                &enc,
+            )
+        })
+        .unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(take_restarts(), 1, "one restart");
+    assert!(enc.calls.get() >= 2, "{} encoder calls", enc.calls.get());
+    let now = contents(&Archive::open(&path).unwrap());
+    assert!(!now.contains("stream o\n    seg"), "{now}");
+    assert_eq!(copied(&contents(&out)), copied(&now));
+}
+
+/// §R9: inside a caller's `read_snapshot` a copy that meets `Evicted`
+/// runs once and returns it, and the caller's view does not move.
+#[test]
+fn a_copy_inside_a_callers_snapshot_runs_once() {
+    let (d, path) = tmp();
+    let (db, id) = old_regions(&path, 1);
+    let src = Archive::open(&path).unwrap();
+    let w = std::rc::Rc::new(std::cell::RefCell::new(db));
+    let w2 = w.clone();
+    let _h = hook(move |attempt, n, _| {
+        if (attempt, n) == (0, 1) {
+            free_and_reuse(&mut w2.borrow_mut(), id, 0);
+        }
+    });
+    let e = src
+        .read_snapshot(|s| {
+            let e = s.snapshot_into(&d.path().join("a.dendro")).unwrap_err();
+            assert_eq!(
+                s.read_segment_meta(id, "o0").unwrap().len(),
+                2,
+                "the caller's view moved"
+            );
+            Ok(e)
+        })
+        .unwrap();
+    assert!(matches!(e, Error::Evicted { .. }), "{e}");
+    assert_eq!(take_restarts(), 0, "no restart");
+}
+
+/// §R9: a copy releases what it read ahead when it returns, on an error
+/// too, inside a caller's `read_snapshot` as outside it.
+#[test]
+fn a_copy_releases_its_read_ahead_when_it_returns() {
+    let (d, path) = tmp();
+    let (db, _) = old_regions(&path, 2);
+    drop(db);
+    let src = Archive::open(&path).unwrap();
+    let mut out = ArchiveMut::create_with_layout(&d.path().join("o.dendro"), regions()).unwrap();
+    let copy = |out: &mut ArchiveMut, s: &Archive| {
+        out.transaction(|tx| {
+            crate::rewrite::copy_sources_into(
+                s,
+                tx,
+                &crate::rewrite::CopySpec::everything(),
+                &Never,
+            )
+        })
+    };
+    let read = std::rc::Rc::new(std::cell::Cell::new(0));
+    let r2 = read.clone();
+    let _h = hook(move |_, _, _| r2.set(r2.get() + 1));
+    copy(&mut out, &src).unwrap();
+    assert!(src.prefetched.borrow().is_empty());
+    src.read_snapshot(|s| {
+        let before = read.get();
+        // The destination holds the sources now: refused after the read-ahead.
+        copy(&mut out, s).unwrap_err();
+        assert!(read.get() > before, "the copy read ahead");
+        assert!(s.prefetched.borrow().is_empty(), "the read-ahead is held");
+        s.snapshot_into(&d.path().join("a.dendro")).unwrap();
+        assert!(s.prefetched.borrow().is_empty(), "the read-ahead is held");
+        Ok(())
+    })
+    .unwrap();
+}

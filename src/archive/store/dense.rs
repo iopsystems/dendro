@@ -19,7 +19,6 @@ use super::super::v6::fault::Faults;
 use super::super::v6::ops::{op_lens, AddSource, Op, PutDocument, SegmentOp, WalRowOp};
 use super::super::v6::writer::regions::{commit_record_len, RowOps};
 use super::super::v6::writer::{LayoutChoice, LogWriter};
-use super::copy_read::PREFETCH_BYTES;
 use super::{read_failed, Archive};
 use crate::error::{Error, Result};
 
@@ -177,10 +176,7 @@ pub(super) fn copy(
 ) -> Result<()> {
     db.read_snapshot(|db| {
         let catalog: Catalog = db.state.borrow().catalog().clone();
-        db.prefetch(
-            db.copy_refs(&|_, _| true, i64::MIN, i64::MAX)?,
-            PREFETCH_BYTES,
-        )?;
+        db.prefetch(db.copy_refs(&|_, _| true, i64::MIN, i64::MAX)?)?;
         let regions = w.region_room().is_some();
         let mut b = Batcher::new(w, deadline);
         for (&sid, s) in &catalog.sources {

@@ -1,7 +1,7 @@
 //! How a copy reads its source (FORMAT-v6-regions §R9): `snapshot_into`,
 //! `serialize` and `copy_sources_into*` read the blobs of a region file
 //! oldest region `seq` first, ahead of the writes that need them, and start
-//! again on [`Error::Evicted`], at most [`ATTEMPTS`] times.
+//! again on [`Error::Evicted`], [`ATTEMPTS`] runs in all.
 //!
 //! A writer frees a region once nothing live is left in it (§R7.2), and the
 //! regions that empty first are the oldest, so reading them first narrows
@@ -20,6 +20,29 @@ use crate::error::{Error, Result};
 /// The most blob bytes a copy reads ahead of its writes. A larger source's
 /// remaining blobs are read as the copy writes them.
 pub(super) const PREFETCH_BYTES: u64 = 256 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's read-ahead budget for copies on this thread, in place of
+    /// [`PREFETCH_BYTES`].
+    static PREFETCH_LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Set the read-ahead budget of copies on this thread; `None` restores
+/// [`PREFETCH_BYTES`].
+#[cfg(test)]
+pub(crate) fn set_prefetch_limit(limit: Option<u64>) {
+    PREFETCH_LIMIT.with(|l| l.set(limit));
+}
+
+/// The read-ahead budget: [`PREFETCH_BYTES`], or a test's.
+fn prefetch_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(l) = PREFETCH_LIMIT.with(std::cell::Cell::get) {
+        return l;
+    }
+    PREFETCH_BYTES
+}
 
 /// How many times a copy runs before an [`Error::Evicted`] is returned
 /// (FORMAT-v6.md §11.2, FORMAT-v6-regions §R9).
@@ -116,18 +139,21 @@ impl Archive {
     }
 
     /// Read `refs` into this handle's read-ahead, oldest region `seq` first
-    /// and in log order within a region, until `budget` bytes are held
-    /// (§R9). Only on a reader of a region file, inside a `read_snapshot`;
+    /// and in log order within a region, until [`PREFETCH_BYTES`] are held
+    /// (§R9). The read-ahead is released when the copy's
+    /// [`restarting`](Self::restarting) returns, or when the outermost
+    /// `read_snapshot` ends. Only on a reader of a region file, inside a `read_snapshot`;
     /// elsewhere it reads nothing. A blob gone from its region is
     /// [`Error::Evicted`]; one that fails its CRC is left for the copy's own
     /// read of it, which tells damage from eviction.
-    pub(crate) fn prefetch(&self, mut refs: Vec<Ref>, budget: u64) -> Result<()> {
+    pub(crate) fn prefetch(&self, mut refs: Vec<Ref>) -> Result<()> {
         if !self.reads_regions() || self.pinned.get() == 0 {
             return Ok(());
         }
         refs.sort_unstable_by_key(|r| (seq_of(r.offset), r.offset));
         let mut seen = BTreeSet::new();
         let mut held = 0u64;
+        let budget = prefetch_bytes();
         #[cfg_attr(not(test), allow(unused_variables, unused_mut))]
         let mut n = 0usize;
         for r in refs {
@@ -181,8 +207,16 @@ impl Archive {
     /// it fails with [`Error::Evicted`], open the file again and run it
     /// again, [`ATTEMPTS`] runs in all, then return the last `Evicted`.
     /// Inside a caller's `read_snapshot` it runs once: opening again would
-    /// move the caller's view.
+    /// move the caller's view. The read-ahead ([`prefetch`](Self::prefetch))
+    /// is released when it returns, on an error too.
     pub(crate) fn restarting<T>(&self, mut f: impl FnMut(&Archive) -> Result<T>) -> Result<T> {
+        struct Release<'a>(&'a Archive);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.prefetched.borrow_mut().clear();
+            }
+        }
+        let _release = Release(self);
         let mut last = None;
         for attempt in 0..ATTEMPTS {
             #[cfg(test)]

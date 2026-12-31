@@ -939,11 +939,8 @@ fn read_ahead(src: &Archive, spec: &CopySpec<'_>) -> Result<()> {
         spec.start,
         spec.end,
     )?;
-    src.prefetch(refs, COPY_READ_AHEAD)
+    src.prefetch(refs)
 }
-
-/// The most blob bytes [`copy_sources_into`] reads ahead of its writes.
-const COPY_READ_AHEAD: u64 = 256 << 20;
 
 /// A segment the copy stages after every source's rows (FORMAT-v6.md
 /// §11.3, FORMAT-v6-regions §R9).
