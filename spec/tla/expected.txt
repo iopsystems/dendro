@@ -492,3 +492,27 @@ reg_p_log                     pass
 reg_p_log_reach               NoLogHoldBinds
 reg_p_mut_nologhold           PunchSafe
 reg_p_mut_nohf                NoLateCold
+# The journal entry's round 9: the left region's tail punch issued after
+# the change (TailLate), as the writer issues it after the next full sync
+# (§R7.3).  4 workers, TLC_HEAP=12g, one run at a time on a shared machine
+# (load average up to about 300), so times are run stats only.  Passing
+# configs (distinct, depth, time; TailLate off in brackets, re-run on this
+# model unless marked): reg_late_base 1,662,389, 105, 57 s (1,126,446,
+# 104); reg_late_base_punchfail 1,930,725, 105, 1 min 25 s (1,394,782,
+# 104); reg_late_lazy_crash 5,891,795, 114, 22 min 28 s (3,492,614, 113, as recorded above; not re-run);
+# reg_late_p_crash 1,742,987, 31, 5 min 12 s (1,081,406, 31); reg_late_faults
+# 33,795,142, 124, 32 min 19 s (16,586,297, 124, as recorded above; not re-run).  Witness: reg_late_reach, 11 states.
+reg_late_base                 pass
+reg_late_base_punchfail       pass
+reg_late_lazy_crash           pass
+reg_late_faults               pass
+reg_late_p_crash              pass
+reg_late_reach                NoLateTail
+# A late punch under the code's rules (Tomb, the probes, mixed reads,
+# the retries, failed syncs; K=2, MaxRec=4, MaxHdr=4), with ViewsCurrent:
+# reg_late_code 25,064,388 distinct, depth 231, 25 min 58 s.  Witness:
+# reg_late_code_reach (a queued punch that removes a record); its state
+# count varies from run to run, as TLC with 4 workers stops early at a
+# counterexample.
+reg_late_code                 pass
+reg_late_code_reach           NoTailCut

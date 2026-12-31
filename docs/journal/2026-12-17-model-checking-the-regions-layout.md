@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-17
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 
 # Model checking the regions layout
@@ -2444,6 +2444,433 @@ What this round does not cover:
 - A refresh that meets a freed reference of a superseded `Index`: a
   refresh checks the final catalog's references and the parts it has
   not read, as before.
+
+## Round 9 (2026-12-31): the region writer's file calls against `Regions.tla`
+
+This round pairs each file call of the region writer, and each read of
+the region readers, with the `Regions.tla` action it implements, and
+settles the one pairing earlier rounds deferred: the left region's tail
+punch, which the model takes inside `Switch` and the writer issues after
+a later full sync.
+
+### The table
+
+The table describes the code and the model as they stood on 2026-12-31:
+main after the region writer started writing `Index` parts (#179), the
+model gained the `Index` hold (#180), and a writer open started zeroing
+the header block of a position the file holds in part (#181), with this
+round's `TailLate` added to the model. Both are still changing (a fix to `high_seq` at a
+writer open, then the cleaner are next), so the rows name functions and
+actions, not lines. The writer is `src/archive/v6/writer/regions.rs`
+("regions.rs" below) and `src/archive/v6/writer/regions/parts.rs`
+("w/parts.rs"); the readers are `src/archive/v6/region.rs`,
+`region/open.rs` and `region/parts.rs` ("r/parts.rs"), with the parts of
+§R5 and §R8.2 that live in `src/archive/v6/log.rs` and
+`src/archive/store/mod.rs`.
+
+Each row has one of four statuses:
+
+- `matches`: the code and the model take the same step.
+- `reordered`: the same step, in another place or grouping.
+- `model only`: a model action with no code.
+- `code only`: a code rule that writes, syncs, punches, frees or decides
+  one of those, with no model action.
+
+The model's writes never fail (only syncs, punches and, under
+`PageDrop`, the pages a failed sync covered do), and every model sync is
+§7's full sync. Both recur in the reasons below.
+
+#### Writer: each `sys::` call
+
+On 2026-12-31 (the writer writing parts and zeroing a header block held
+in part at a writer open, before the `high_seq` fix at a writer open),
+`grep -c 'sys::'` gives 21 lines in regions.rs and 6 in w/parts.rs; one
+of each is the `use`, which leaves 20 and 5 lines with a call, 25 in
+all. A line with two calls (`write_at(...)
+.and_then(|()| sync(...))`) is split over two lines in the source, so
+each call is one line and one row: W1 to W25.
+
+| # | function | call | `Regions.tla` action | status | reason |
+|---|---|---|---|---|---|
+| W1 | `region_block_size` | `block_size` | none | `code only` | A query for the store's space report; it changes nothing. The model has no bytes or blocks. |
+| W2 | `head_write` | `write_at` of the record | `WriteRec` (from `region_commit`: `AddItem`, `DropItem`, `CarryItem`), `LogIndex` (from `write_index_in_region`), `Close` (from `region_close`) | `matches` | One record at the log's end in the head region. A failed write is treated as a failed sync (`leave_after_failure`); the model's writes do not fail. `Close` writes the `Index` and `Closed` in one step; the code writes them in two `head_write` calls (row S20). |
+| W3 | `head_write` | `sync` (`Full` or `Commit`) | `CommitSyncOK`/`CommitSyncBad`, `LogSync`, `CloseSync` | `reordered` | The zeros ahead (W4) come between the record's write and its sync; the model has no zeros. A `Commit` sync is not §7's full sync, which every model sync is. An explicit full sync (W8) comes before a free in `free_unkept_cold` and `free_after_full_sync`; `free_held` writes its tombstones with no full sync before them, after only the change's `Commit` syncs. |
+| W4 | `zeros_ahead` | `write_zeros` | none | `code only` | §R7.5's zeros ahead of the log. A failure is not an error. The model has no zeros; a slot past the log holds 0 or an old record. |
+| W5 | `region_write_marker` | `write_at` of a marker | `Marker` | `matches` | No sync of its own. A failed write leaves the region (`leave_after_failure`); the model's writes do not fail. |
+| W6 | `run_punches` | `block_size` | none | `code only` | Rounds each punch to whole blocks. The model punches whole slots. |
+| W7 | `run_punches` | `punch` | the tail cut in `Switch` (`TailPunch` with `TailLate`); the rest punch of `TombSync`; none for the close's punch of the zeros ahead | `reordered` (tail), `matches` (free), `code only` (close) | Issued only after §7's full sync returned (`after_full_sync_if`), never with `enospc`. The tail punch: §R7.3 below. The rest punch of a freed region: `TombSync`'s punch after its sync. The close's punch of the zeros ahead of `Closed` (§R7.5) has no model action: the model has no zeros. A failed punch is counted (`punch_failed`), as `PunchFail` leaves the slots. |
+| W8 | `full_sync` | `sync(Full)` | `TombSync` (from `free_positions`); none from `free_unkept_cold`, `free_after_full_sync`, `region_sync_if_due` and `region_close` after a close at open | `matches` (tombstones), `code only` (the rest) | In `free_positions` it is the tombstones' sync. The full sync before a free (`free_unkept_cold`, `free_after_full_sync`) makes the commits that removed the regions' items durable; in the model every commit sync is full, so `Free`'s "acknowledged" is already durable. The cadence's sync (`region_sync_if_due`) and the close's when nothing is written have no model action for the same reason. A failure runs `file_sync_failed` (row S4). |
+| W9 | `change_at` | `grow_to` | `Grow` (first disjunct) | `matches` | Growth before the header (§R7.3), at the change's position past the end. The model's `Grow` is its own step, enabled when the change has no free position; the code grows in the same call. A failed growth undoes the change's memory (row S6); the model's growth does not fail. |
+| W10 | `change_at` | `write_at` of the head header | `StartChange` | `matches` | `StartChange` writes the header slot and moves to `hsync`. `HdrWrite` is the header write of `MutHdrAfterIndex` (the `Index` first), not the code's: it has no code (row M5). |
+| W11 | `change_at` | `sync(Commit)` of the header | `HSyncOK`, `ChangeSyncBad` | `matches` | A failure holds the position and retries the change elsewhere from step 2 (`Pending::Header`, `parts_done: true`): `RetryMove`'s branch of `ChangeSyncBad` with `w.hf`. |
+| W12 | `write_change_index` | `write_at` of the change's `Index` | `IdxWrite`; `IdxRetry` (from `retry_index`) | `matches` | The retry writes the same record from memory (`Pending::Index` keeps it): `IdxRetry` with `IdxSame`. |
+| W13 | `write_change_index` | `write_zeros` in the new region | none | `code only` | §R7.5's zeros ahead in the new region, between the `Index`'s write and its sync. A failure is not an error. |
+| W14 | `write_change_index` | `sync(Commit)` of the `Index` | `ISyncOK`, `ChangeSyncBad` | `reordered` | `ISyncOK` does the sync and `Switch` in one step, the tail cut included. The code completes the change after the sync returns (`complete_change`, row S9) and issues the tail punch after a later full sync (§R7.3 below). A failure: `ChangeSyncBad` with `w.hok` (`Pending::Index`), the parts it names held (`note_index`, row S7). |
+| W15 | `free_positions` | `write_at` of a tombstone | `Free(p)` with `Tomb` | `reordered` | The code writes the tombstones of every position it frees, then one full sync (W8), then the punches; `Free` and `TombSync` take one position at a time. Paired for a position a change held and then released (`free_held`), a writer open's deferred frees (`free_held`, `free_after_full_sync`), and a closed cold region nothing keeps (`free_unkept_cold`). `Free` of a left head region that a commit emptied has no code (row M1). A failed tombstone write leaves the region free and unpunched. |
+| W16 | `adopt_regions` | `sync_dir` (unix) | none | `code only` | A create killed between its rename and its directory sync (FORMAT-v6 §9). The model has no directory. |
+| W17 | `rewrite_tail` | `write_at` of the base's tail | `Reopen` (`d1`, `rew`) | `matches` (no change in progress), `reordered` (a change in progress) | §R6.4 step 2: the base's log written again from the markers before its last record with operations, `Index` or `Closed`. Merged into `Reopen`'s one step. With a change in progress `adopt_regions` does not call `rewrite_tail` (it completes the change instead), while `Reopen` still writes the base's log again. |
+| W18 | `rewrite_tail` | `sync(Commit)` | `Reopen` (`dcells' = d1`, `synced'`) | `matches` (no change in progress), `reordered` (a change in progress) | Merged into `Reopen`'s step; a failure fails the open. With a change in progress the code does not sync here; `Reopen` still syncs the rewritten log, and the code's next sync is of the cold region's header it opens for the parts it writes first (W23), or, with no part to write, of the change's header (W11): `adopt_regions` starts with no cold region open. When the file holds a position in part, the zeros' sync (W25) comes before either, right after the directory sync, and before the tail's rewrite when there is one; it does not come between the rewrite and its sync. |
+| W19 | `write_parts_into` | `write_at` of a part | `PartWrite(q)` | `reordered` (one new part, holding what `PartWrite` writes), `code only` (any other) | The code writes every part a plan needs, then one sync (W20). `PartWrite(0)` holds every entry no part holds, and `PartWrite(q)` the live entries of `q`; the code's part holds the oldest inline entries of one source, up to a size, or a source's metadata, and the rest stays inline. `PartWrite` needs `w.pq = 0`, which an `Index`'s sync restores by naming the part, or `Unpend` by giving it up: an `Index` that names two or more parts no earlier `Index` named has no model behaviour. |
+| W20 | `write_parts_into` | `sync(Commit)` of the parts | `PartSync` | `reordered` (one new part, holding what `PartWrite` writes), `code only` (any other) | One sync for the batch (W19). When the batch opens a cold region part way, that header's sync (W23) already covers the parts written before it. A failure closes the cold region and gives up the attempt's parts (`cold_failed`), as `PartSync`'s failure does; it also runs `file_sync_failed` (row S4). |
+| W21 | `open_cold` | `grow_to` | `Grow` (second disjunct) | `matches` | A cold region at the growth position. `write_parts_into` sets `cold = None` before it calls `open_cold`, so a failure closes nothing and does not count toward the cap (`cold_failed` counts only when it closes an open cold region); the model's growth does not fail. |
+| W22 | `open_cold` | `write_at` of a cold header | `OpenCold` | `matches` | `OpenCold` had no code before parts; it has now. The position is the lowest free one (`Rule::LowestFree`), as `Min(FreePos)`. |
+| W23 | `open_cold` | `sync(Commit)` of the cold header | `ColdSyncOK`, `ColdSyncBad` | `matches` | The code's failure also holds the position until the next change completes and counts toward the cap (row S15); `ColdSyncBad` does neither. |
+| W24 | `clear_partial_header`, from `adopt_regions` | `write_at` of zeros over the header block of the last position, when the file holds it in part | none | `code only` | §R6.4, "A position held in part": a growth whose length change was lost while its header block landed leaves a header the vector does not hold, whose `seq` a later header could reissue. The model has no position the file holds in part: `Grow` adds a whole position, and its growth does not fail. It does not run when the file holds every position whole. The zeros are written whatever the block reads. A failure fails the open. |
+| W25 | `clear_partial_header` | `sync(Full)` of the zeros | none | `code only` | As W24. It comes right after the directory sync (W16) and before every other write of the open (W17, the parts, the change). It is a direct `sys::sync`, not through `after_full_sync_if` (S26), so it runs no queued punch (there are none at an open) and does not set `last_full_sync`. A failure fails the open. |
+
+The create's calls are in `src/archive/v6/writer.rs` (`create_in`: the
+image, growth to region 0's end, a full sync, the rename and its
+directory sync), not in these two files. They are the model's `Init`, a
+file whose region 0 holds its header and `Index`, synced: `matches`.
+
+#### Writer: state changes and rules
+
+| # | function | change | `Regions.tla` action | status | reason |
+|---|---|---|---|---|---|
+| S1 | `region_commit` | catalog tried and reverted before anything is written; applied (`try_commit`) before the write and reverted if the write or sync fails; `end`, `synced_end`, `synced_number`, `next_number`, `marker_due`, live counters and the writer's parts (`parts_on_commit`) after the sync returns | `CommitSyncOK` (`k`, `good`, `num`, `gnum`, `cat`, `mark`) | `reordered` | The catalog is tried and reverted, then applied before the write and reverted if the write or sync fails; the other fields change after the sync returns. `CommitSyncOK` changes them all after the sync. |
+| S2 | `region_commit`, `leave_after_failure` | a failed write or sync: catalog reverted, `Pending::Leave { abandoned: true }`, the cap counted | `CommitSyncBad` (`w.ab`, `w.fl`) | `matches` | `NeedChange == w.ab \/ w.k > K`, and `WriteRec`, `Marker`, `Close` and `LogIndex` need `~NeedChange`. The mutation `StayAfterFailure` (`DENDRO_REGION_MUTATION`) returns before `pending` is set, so the next commit is written in the same region: a `WriteRec` the model does not enable, which breaks `WriteRec`'s `~NeedChange` guard (an unconditional rule). |
+| S3 | `region_write_marker` | a failed marker write leaves the region | none | `code only` | The model's writes do not fail. |
+| S4 | `file_sync_failed`, `region_sync_if_due` | a failed sync of a part, a cold header or a full sync leaves the head region when it holds bytes written since its last synced record (an owed marker); `region_sync_if_due` leaves it after any failed full sync | none | `code only` | `PartSync`'s, `ColdSyncBad`'s and `TombSync`'s failures leave `w.ab` as it was. The model's writer may go on in the region, since its forward read steps over one lost marker (`TFwd`); the code may not. The region change the code then makes has no model step unless the region is full: `StartChange` needs `NeedChange`. |
+| S5 | `change_at` | `high_seq`, `in_use`, `ends`, `space` set before growth and the header write; `high_head_seq` and `free` after growth, before the header write | `StartChange` (`w.high`, `w.use`, `w.n`, `w.nh`), `ChangeSyncBad` | `reordered` | The model updates `w` in the step that writes the header. The code sets its memory first, because the `Index` it encodes before the header names the new region. A failed growth, a failed `stat` or an oversized `Index` takes all of the first group back, the seq included (`undo(self, false)`). A failed header write or sync takes back `in_use`, `ends` and `space`, keeps the seq, `high_head_seq` and `free`, and holds the position (`undo(self, true)`), as `ChangeSyncBad` keeps `w.high`. |
+| S6 | `change_at`, `prepare_parts` | an `Index` too large for an empty region, or a failed growth: nothing written, the change stays owed | none | `code only` | No write. The model has no sizes and its growth does not fail (`ENOSPC` is not modelled). |
+| S7 | `write_change_index`, `write_index_in_region` | `note_index` before the `Index` write: its parts and references are held until a change completes, whether the write and sync return or not (§R7.2) | `ChangeSyncBad` and `LogSync`'s failure (`HoldParts`), `Switch`'s and `LogSync`'s `w.li` (`IdxHold`), `CloseSync`'s `LiAdd` and `HoldParts` | `reordered` | The code holds from the write; the model adds a failed `Index`'s parts at its failure and a synced one's references when its sync returns. A failed `Index`'s inline references are held in the code (`index_named`); in the model `w.cat` keeps them until the change that excludes it completes (round 8, "Does a failed `Index` need an inline hold of its own?"). |
+| S8 | `write_change_index` | a failed `Index` write or sync: `Pending::Index` | `ChangeSyncBad` with `w.hok` | `matches` | `RetryIdx`: the next attempt writes the `Index` alone (W12). |
+| S9 | `complete_change` | the new region is the base: `head`, `index_file`, `zeros_to`, `synced_end`, `pending` cleared, `reset_index_hold`, the tail punch queued in `punches`, then `free_held` and `free_unkept_cold` | `Switch` (from `ISyncOK`) | `reordered` | The tail punch is queued, not issued (§R7.3 below). With `TailLate` the model queues it too (`w.tq`) and the pairing is `matches`. The frees that follow are `Free` steps the model takes later, at any idle state. |
+| S10 | `free_held` | frees the positions the change held and the writer open's deferred frees | `Free(p)` of `w.held` (`FixFailedHold`), and of `Reopen`'s held set | `matches` | The tombstones are one batch (W15). |
+| S11 | `free_unkept_cold` | frees closed cold regions nothing keeps, after a full sync; nothing while a change is owed or in progress | `Free(p)` of a cold region (`w.lp`, `w.li` kept) | `matches` | `Free` needs the region outside the catalog's regions, `w.lp`'s, `w.li` and `w.held`, and not the base, the change's or the open cold region; a pending part is always in the open cold region. The code also keeps the writer's parts, whose region can be closed (S18). |
+| S12 | `free_positions` | after the full sync: `free` marked punched; after a failed one: the rest punches dropped, the region free and unpunched | `TombSync` | `matches` | |
+| S13 | `leave_after_failure`, `count_failure`, `stopped_error` | the cap: `stopped` | `Fl1`, `CapStop` | `matches` (the cap), `code only` (a stopped writer's full sync, punches and close) | `region_commit`, `region_write_index` and `region_change` return the stopped error. `region_sync_if_due` does not check it, so a stopped writer can still run a full sync and issue queued punches, and `region_settle` returns `Ok` when nothing is pending; a close writes its `Index` and `Closed` unless a change is owed. The model's stopped writer takes no step. |
+| S14 | `region_change`, `take_position` | `Pending::Leave`: lowest free (`Rule::LowestFree`); `Pending::Header`: lowest free whose block is a tombstone or does not check (`Rule::NotChecking`); `Pending::Index`: the `Index` alone; parts first unless `parts_done` | `NewPos` (`ChangePos`, `HdrFree`, `HdrMoved`), `IdxRetry`, `PartWrite` before `StartChange` (`w.n = -1`), `w.hf` | `matches` | `MoveBack = "none"`: `take_position` never takes a held position. |
+| S15 | `cold_failed`, `cold_header_failed` | a cold region closed after a failure counts toward the cap; a failed cold header holds its position until the next change completes | `ColdSyncBad`, `PartSync`'s failure | `code only` | `ColdSyncBad` closes the cold region but neither counts it nor holds the position; `Free` may take that position at once. The code's rule is stricter: every behaviour of the code here is one of the model's. |
+| S16 | `take_position` | under `enospc`, prefer an unpunched free position | none | `code only` | `ENOSPC` is not modelled. |
+| S17 | `prepare_parts`, `plan`, `write_parts` | the rewrite rule's plan; a failed attempt gives up its parts and puts each cold region's `end` back | `IdxRec`'s `pt` and `dead`; `PartWrite(q)`; `PartSync`'s failure | `matches` (a part whose every entry is dead; a part replaced by one holding exactly its live entries, in another cold region), `code only` (any other part dropped) | An `Index` of the model leaves out a part with no live entry, and `w.pt` is then the parts it names. `PartWrite(q)` writes exactly the live entries of `q`, and only when `q` is not in the open cold region. The code drops a part with live entries, which go back inline; new parts then take the oldest inline entries of one source, so one can hold entries of several old parts, lie in the same open cold region, or not be written at all. Sizes, the threshold and "half or more dead" are not modelled (README). |
+| S18 | `write_parts_into` | a part that does not fit closes the cold region (`cold = None`) and opens another; the parts already written in it are kept | `CloseCold`, then `OpenCold` | `matches` (every part in the closed region is one an `Index` has named), `code only` (it holds a part no `Index` names yet) | With no part still to name (`w.pq = 0`) `CloseCold` only closes the region. With one, `CloseCold` gives it up (`Unpend`). The code keeps the parts written in the region it closes, and the next `Index` names them (test `a_closed_cold_region_with_unnamed_parts_is_kept`). §R7.2's condition on a part still to name therefore decides a free in the code (`free_unkept_cold` keeps the writer's parts) and never in the model. |
+| S19 | `write_index_in_region` | an `Index` in the head region (a request's, or a close's), the owed marker first, a change instead when one is owed, the parts cost is over (`parts_cost_over`), or it does not fit | `Marker`, `LogIndex`, `LogSync`; `StartChange` | `matches` (with parts), `code only` (without parts; a change for the parts cost) | The model's `LogIndex` needs `w.pt # {}`, an `Index` that names parts. The code also writes one that names none; the model has no action for it. It restates the catalog, and holds what it names (`index_named`) until the next change completes, which the model does not show once a later commit drops an item. A change made because the parts cost is over has no model step: `StartChange` needs `NeedChange`. `parts_cost_over` reads `len_now` for the limit a reader sets from the file's length. |
+| S20 | `region_close` | the owed change, then an `Index` unless the log already ends in one (`write_index_in_region`, its own `Commit` sync), then `Closed` (`head_write`, `Full`), then the punch of the zeros ahead | `Close`, `CloseSync` | `reordered` | `Close` writes both records and syncs once; the code syncs the `Index` before writing `Closed`, so a reader can see the `Index` alone. When the `Index` names parts that state is a `LogIndex` whose sync returned; when it names none, it has no model state (S19). The code writes no `Index` when the log already ends in one (`index_ends_log`), while `Close` always writes both. If `Closed` does not fit after the `Index`, a region change comes first and `Closed` follows its `Index`. A close with nothing written since a clean open runs only a full sync (W8). |
+| S21 | `adopt_regions` | §R5 under the lock; the newest `Index` read again for `high_seq` and the ends; with no change in progress `rewrite_tail`, with one held (`Pending::Header`, `parts_done: false`) and completed at another position, else `Pending::Leave` unless the log ends in `Closed`; `adopt_parts`; `index_names` (every `Index` in the base's log, inline and through parts); `region_frames`'s reads of the regions the catalog names, for the live counters; the orphans freed after a full sync, or deferred while a change is owed | `Reopen` | `matches`, `code only` (the next change's `prev_end` and `first_number` after a trailing marker) | `Reopen`'s `li` is `IdxRefs` of every `Index` in the base's log when `Parts` is on (not `IdxHold`, which governs the live writer's `LiAdd`), which is `index_names`: `Parts` covers the writer open's keep set the journal once listed as uncovered. `high_seq`: the code takes the vector's highest and the newest `Index`'s section; `Reopen` takes every `Index` in the log (`HighSeq`). The two agree because each later `Index` in one log was written with a `high_seq` at least the earlier ones'. The model lets `Free` take an orphan at any idle state; the code frees after the change completes, a subset. With an unclean end, `Reopen` sets `good` and `gnum` to the log's end, markers included; the code's `synced_end` and `synced_number` stop at the last record with operations, `Index` or `Closed`. After a trailing marker the next header's `prev_end` and `first_number` are lower than the ones `StartChange` writes from that state; a live writer's owed marker gives the same shape (`FixPrevEnd`, `Marker`). |
+| S22 | `region_settle` | a change owed after a failure is made before an empty commit reports success | `StartChange` (enabled by `NeedChange`) | `matches` | |
+| S23 | `parts_on_commit` | a commit's `SetIdentity` stops naming its source's metadata part: the part leaves the writer's parts | none | `code only` | It writes nothing, but decides what the next `Index` names and what `free_unkept_cold` keeps (the writer's parts). The model has no metadata parts; a part leaves `w.pt` there only when `PartWrite(q)` replaces it, when an `Index` leaves it out because no entry of it is live, or when its cold region closes before an `Index` names it (`Unpend`). |
+| S24 | `region_commit` | a commit that does not fit an empty region beside the next `Index` as planned, or beside the change's `Index`, is refused | none | `code only` | Nothing is written, unless the refusal comes after a change it made (S25). The model has no sizes. |
+| S25 | `region_commit` | a record that does not fit the head region with a marker after it: `region_change` first | `StartChange` (enabled by `NeedChange`'s `w.k > K`) | `matches` | The model's region is full at `K` records; the code's when the bytes do not fit. |
+| S26 | `after_full_sync_if`, from `region_commit`, `full_sync` and `region_close` | after a full sync: `last_full_sync` set, `unsynced` cleared, the queued punches run (`run_punches`); after a commit's `Commit` sync: `unsynced` set | none | `code only` | These choose the next commit's sync (`Full` once `DURABLE_INTERVAL` has passed since the last full sync, else `Commit`) and whether `region_sync_if_due` runs a full sync. Every model sync is §7's full sync, so the model has no such choice. Running the punches here is §R7.3's order (W7, and the tail punch below). Syncs of a header, an `Index`, parts or the zeros (W11, W14, W20, W23, W25) do not pass through it. |
+
+#### Model actions with no code, and environment steps
+
+| # | `Regions.tla` action | status | reason |
+|---|---|---|---|
+| M1 | `Free(p)` of a left head region a commit emptied | `model only` | No code frees a left head region today; it stays in use until a writer open finds it unnamed. |
+| M2 | `MoveItem`, `CopyBlob`, and their `ColdSyncOK` (`bsync`), `ColdSyncBad` (`bsync`) | `model only` | Cleaning's `Blobs` copies and `MoveBlobs` are not built in the region writer. `CarryItem` is a `WriteRec` of a `CarryRows` commit, which `region_commit` writes like any commit. |
+| M3 | `StartRetry` (`MutRetrySameMem`) | `model only` | A mutation's action. |
+| M4 | `OpenReadBack` (`MutOpenReadBack`) | `model only` | A mutation's action. |
+| M5 | `HdrWrite` (`MutHdrAfterIndex`) | `model only` | A mutation's action: the header after the `Index`. |
+| M6 | `Kill`, `Power`, `Evict` | `matches` | Not writer code: the simulation's kill, power loss and eviction of a page a failed sync dropped (its fault injection). |
+
+The `ENOSPC` move of an `Index` (§R7.6: a failed `Index` under
+`ENOSPC` moves to an unpunched free region with a new header) is not a
+model action: `ENOSPC` is not modelled (README). The code does not move
+either; it retries the `Index` in place (`Pending::Index`). It is a
+format rule with neither model nor code, not a `model only` row.
+
+#### Readers
+
+The readers read through `ReadAt`, not `sys::`. Each row is a read the
+code makes that a `ReaderStep` disjunct covers.
+
+| # | function (file) | read | `ReaderStep` disjunct | status | reason |
+|---|---|---|---|---|---|
+| R1 | `Vector::read` (region.rs), from `read_vector` (open.rs) | `len_now` | `StartOp` (an open), then `OLen` | `matches` | §R5 step 2's length. |
+| R2 | `Vector::read`, `read_slot` (region.rs) | each header block | `OHdr` | `matches` | One position a step in the model. |
+| R3 | `open_capped` (open.rs) | `read_vector` again after the attempt | `OS6Len`, `OS6` | `matches` | §R5 step 6. An error defers to this read and the two-attempt rule (`FixErrReread`). |
+| R4 | `attempt` (open.rs) | `len_now` (`file_len`) | none | `code only` | Bounds the search's budget; the model's search is one step with no size. |
+| R5 | `attempt`, `index_checks` (open.rs) | the newest head's `Index` | `OPick` (`IndexOK`) | `matches` | |
+| R6 | `region_holds_a_record` (log.rs), from `attempt` | the rest of the newest head region | `OSrch` | `matches` | The model reads the search in one step. |
+| R7 | `attempt`, `index_checks` again | the `Index` after the search found a record | `OReIdx` | `matches` | Restart if it checks now, else an error. |
+| R8 | `attempt` (open.rs) | the base's `Index` number against `first_number` | `OPick`, `OSrch` (`IndexOK`'s `num = fn`) | `matches` | |
+| R9 | `region_log` (log.rs), from `attempt` | forward record reads of the base's log, a lost marker stepped over | `OLog` | `matches` | One record (or a lost marker and a record) a step. |
+| R10 | `region_log` (log.rs), `parts::load`/`resolve` (r/parts.rs) | the parts of every `Index` in the log, after the log is walked: the last `Index`'s merged, the earlier ones' checked | `OMeta`'s parts branch | `matches` | The model too reads every part after the log. |
+| R11 | `region_log` (log.rs) | the references of the final catalog and of every `Index` in the log against the vector | `OMeta`'s items branch | `matches` | With `IdxHold`, `TIdxRefs`. |
+| R12 | `parts::load` (r/parts.rs), a body the cache holds | `read_exact_at(&mut [], ..)` | `OMeta`'s parts branch (an open); none (a refresh) | `matches` (an open), `code only` (a refresh) | A zero-length read. In an open `check_headers` is off: the region is looked up in the attempt's vector and nothing is read. In a refresh it is followed by a read of the region's header, for a part the view has read already; `NewParts` leaves those out. The model has no cache. |
+| R13 | `Mapped::read_exact_at` (region.rs) with `check_headers`; `blob_at` (store/mod.rs) | the bytes, then `read_region_header`; on a CRC mismatch `blob_at` opens the file afresh and reads again | `BBlob`, `BHdr` | `matches` | §R8.3. `MutNoBlobHdr` drops the header read. `blob_at`'s fresh open gives `Evicted` when the fresh catalog no longer locates the blob there. |
+| R14 | `refresh_region_view` (store/mod.rs) | `read_region_header` of the view's head | `StartOp` (a refresh), then `FHdr` | `matches` | §R8.2 step 1. |
+| R15 | `refresh_region_view`, `read_tail` | the view's last record's tail | `FFwd`'s slot check | `matches` | |
+| R16 | `refresh_region_view`, `read_framed`, `after_lost_marker` | forward reads from the view's end, to `prev_end` for a view of a change in progress | `FFwd` | `matches` | |
+| R17 | `refresh_region_view`, `parts::resolve` with `check_headers` | the parts each new `Index` names, each followed by its region's header | `FPres` (`NewParts`, `PartOK`) | `reordered` | The code reads them in step 2, before the probe; the model in the presenting step, after it. |
+| R18 | `probe` (store/mod.rs) | `len_now`, then each header, a block that does not check and differs from the vector read again up to `PROBE_RE_READS` (3) times | `FLen`, `FProbe`, `FLen2` | `matches` | `Probe5`/`Probe6`: one pass, no second length read; `ReReads = 3`. |
+| R19 | `probe_moved` (store/mod.rs) | none (the probe's vector) | `FEval` (`above`, the bound, `goneA`, `goneB`) | `matches` | |
+| R20 | `in_progress_moved` (store/mod.rs) | the in-progress change's `Index`, then its header | `FIpIdx`, `FIpHdr` | `matches` | `FixIPHdr2`. |
+| R21 | `tail_still_checks` (store/mod.rs) | the view's last record and every record step 2 found, in one read | `FEval`'s `gone` ("tail") | `matches` | |
+| R22 | `refresh_region_view` | a new record that names a region the view's vector lacks | `FPres` (`miss`: the header read and added, §R8.3) | `model only` | The code opens the view again instead of extending the vector. |
+| R23 | `refresh_region_view`, `read_ref` | the final commit's blobs (§R2.4) | none | `code only` | The model's records are whole: a commit's blobs check with it. |
+| R24 | `region_held_back`, `open_region_view` (store/mod.rs) | a synced view leaves out a final commit with operations: `region_held_back` reads the next record; `open_region_view` frames the last commit again and runs a second, capped open (`open_capped`) with its own vector reads, which can return `Evicted` | `OpenDone`, `NewIds` (`Pub`) | `reordered` (an open that leaves it out), `matches` (a refresh that leaves it out), `code only` (the commit kept because the record after it checks by then) | `OpenDone` and `NewIds` cut the list in one step with no read, whenever the forward read found nothing after the commit. The code reads the record after the commit later (in a refresh, after the probe): if it checks by then, the view ends at the commit, without that record. To leave the commit out, an open opens again with the log cut at its start. |
+| R25 | `not_behind` (store/mod.rs) | the fresh open against the held view | none | `code only` | A file copied in place; the model has one file. |
+| R26 | `rebuild_live` (log.rs), from `region_log` | the meta of each record the log's last `Index` lists in `LiveRecords`, after the log is walked and the parts are read | `OMeta`'s items branch | `matches` | One that does not check is an error of the attempt, which defers to the second vector read and the two-attempt rule (R3). The model checks every item of the final catalog that lies in a head region; the code re-reads only the records `LiveRecords` lists. |
+| R27 | `blobs_check` (log.rs), from `region_log` | every blob of the log's final commit (§2.4) | none | `code only` | The model's records are whole, as R23. |
+| R28 | `refresh_region_view` (store/mod.rs) | `len_now` for the parts budget | none | `code only` | Bounds the parts read in step 2, as R4 bounds the open's search; the model has no sizes. |
+| R29 | `read_header` (log.rs), from `open_seeded` | `len_now`, the magic and the file's `Header` record | none | `code only` | Written at create and not changed after. The model has no file header. |
+| R30 | `build` (log.rs), from `region_log` | each record from the log's last `Index` on, read again after the walk | none | `code only` | A record that reads differently is an error of the attempt, which defers to the second vector read (R3). `OLog` reads each record once. |
+
+Counts: 25 call rows (W1 to W25), 26 state rows (S1 to S26), 6 model
+rows (M1 to M6), 30 reader rows (R1 to R30), 87 in all. A row with more
+than one status (W7, W8, W17, W18, W19, W20, S13, S17, S18, S19, S21,
+R12, R24) counts once under each: `matches` 48, `reordered` 15, `code
+only` 33, `model only` 6.
+
+### Calls the simulation can split, and reorderings
+
+Model actions the code splits across calls between which the
+simulation can run another task, a kill or a power loss:
+
+- `ISyncOK`: the `Index` sync (W14) and `Switch`'s memory update
+  (`complete_change`) are one step in the model; in the code
+  `complete_change` follows the sync's return, then `free_held`'s
+  tombstones and full sync, then `free_unkept_cold`. A kill between
+  them leaves a completed change whose held positions are not freed: a
+  writer open frees them (`Reopen`'s orphans).
+- `Switch`'s tail cut, split from the change by `TailLate` (§R7.3 below).
+- `Close`: two records with two syncs (S20).
+- `Free` and `TombSync`: the code writes several tombstones, syncs once
+  and punches each region (W15, W8, W7).
+- `PartWrite` and `PartSync`: several parts, one sync (W19, W20).
+- `StartChange`: the code sets its memory, grows (W9), writes the header
+  (W10), in three calls; a kill between the growth and the header is
+  §R12's "growth before the header" row, which `Grow` as a step of its
+  own covers.
+- `Reopen`: the reads of §R5, the directory sync (W16), the tail's
+  rewrite and sync when no change is in progress (W17, W18), and the
+  parts' reads. The change and the frees that follow, before the open
+  returns, are the model's own later steps. A kill between them leaves
+  a writer that never returned; the next open starts over.
+  `Reopen`'s sync of the base's tail is atomic in the model; in the code a
+  power loss can come between the rewrite and its sync, which leaves
+  what a power loss just before the open could have left. The zeroing
+  of a header block held in part (W24, W25), when it runs, comes between
+  the directory sync and the rewrite.
+
+Reorderings: the tail punch (W7, W14, S9); the zeros ahead between a
+record's write and its sync (W3, W4, W13); the catalog applied before a
+commit's write (S1); the change's memory before its header (S5); the
+`Index` hold from the write (S7); the batches of tombstones and parts
+(W15, W19, W20); the close's two syncs (S20); a writer open with a
+change in progress, which does not write the base's tail again (W17,
+W18); and on the reader's side the refresh's parts read before the
+probe (R17), and the capped second open that leaves out an unsynced
+commit (R24).
+
+### The rule switches
+
+Each switch of `Regions.tla` on 2026-12-31 and the code site that
+implements its rule (the mutations, `Mut*`, are not listed; the fault
+switches `PowerLoss`, `SyncFail`, `PageDrop`, `PunchFail`, `PunchLazy`,
+`MixedRead` are the simulation's faults, not rules):
+
+- `FixFailedHold`: `free_unkept_cold` returns while a change is owed or
+  in progress, and the held positions are freed only in
+  `complete_change` (`free_held`).
+- `FixErrReread`: `open_capped` reads the vector again after a failed
+  attempt, restarts if it moved, and reports an error only when two
+  attempts read the same vector and met the same error.
+- `FixRefreshProbe`: `refresh_region_view` runs the probe (step 3)
+  after every forward read, whatever step 2 found.
+- `FixPrevEnd`: `fresh_prev` takes `synced_end`, the end of the last
+  record whose sync returned (mutation `PrevEndPastMarker`).
+- `FixDropGone`: `tail_still_checks` (the refresh's tail re-read); a
+  blob read is `blob_at`, which opens the file afresh on a CRC mismatch
+  (`read_failed`'s `Evicted` for a region read whose header changed is
+  §R8.3's rule, not this one); the open's restart on a gone record is
+  `open_capped`'s vector comparison, and with an unchanged vector its
+  same-error-twice rule.
+- `FixIPHdr`: no code site; `FixIPHdr2` replaced it.
+- `FixIPHdr2`: `in_progress_moved` reads the in-progress `Index`, then
+  that position's header.
+- `Probe5`: `probe` (one length read, one pass) and `probe_moved`'s
+  `head_seq` test.
+- `Probe6`: `probe`'s re-reads (`PROBE_RE_READS`), `probe_moved`'s gone
+  checks (a) and (b), and the probe's vector kept by the view.
+- `ProbeOff`: `{"own"}` in the configs; with `Probe5` its other pieces are
+  off, which is `probe`'s single pass.
+- `PresentFirst`: off; `refresh_region_view` opens again before it
+  presents. No code site for it on.
+- `MarkerDrop`: no code site under `Probe5`, where the model does not use
+  it; a view of a change in progress stops at `prev_end` (`bounded`).
+- `RetryIdx`: `Pending::Index` and `retry_index`; `adopt_regions` holds
+  an in-progress position and completes the change at another.
+- `IdxSame`: `retry_index` writes the same record from memory.
+- `RetryMove`: `change_at`'s failure holds the position and sets
+  `Pending::Header`; `take_position(Rule::NotChecking)` takes another.
+- `MoveBack`: `"none"`; `take_position` never takes a held position.
+- `HSBound`: `Bound::of` (open.rs) and `probe_moved`'s bound test.
+- `CapN`: `count_failure` and `stopped` (mutation `NoCap`).
+- `Tomb`: `free_positions` (tombstones, one full sync, punches of the
+  rest).
+- `Parts`: w/parts.rs (`prepare_parts`, `write_parts`, `open_cold`),
+  the writer open's `index_names` (`Reopen`'s `li`, S21), and r/parts.rs.
+- `IdxHold`: the writer's `note_index` and `reset_index_hold`; the
+  reader's `region_log`, which resolves every
+  `Index` in the log.
+- `TailSure`: no code site; the writer's punch can fail
+  (`punch_failed`) and nothing overwrites the tail.
+- `OpenPunchEarly`, `HoldToHeader`: round 1's unsafe rules; no code site.
+- `Markers`, `Closes`, `Clean`: `sync_markers`, `region_close`; `Clean`
+  has none (M2).
+- `TailLate`: `complete_change` queues the punch in `punches`;
+  `run_punches`, from `after_full_sync_if`, issues it.
+- `Restarts`: `RESTARTS` (8) in open.rs, the bound of `open_capped`'s
+  attempts and of `open_region_view`'s loop.
+- `ReReads`: `PROBE_RE_READS` (3) in store/mod.rs.
+- `Pub`: a view opened with `synced` (`open_region_view`, and
+  `region_held_back` in the refresh), which leaves out a final commit
+  whose sync is not known to have returned.
+
+### §R7.3: the tail punch
+
+§R7.3: "Every punch follows §7's full sync of what was written before
+it (§R7.2, §R6.3 step 4, §R6.5), never precedes it." The code follows
+it: `complete_change` queues the left region's tail (from its
+`prev_end` to the region's end) in `punches`, and `run_punches` issues
+it from `after_full_sync_if`, after a full sync returns. Two cases:
+
+- Immediate: `complete_change` ends with `free_held`. When the change
+  held positions, or a writer open deferred frees, `free_held` calls
+  `free_positions`, which writes the tombstones and calls `full_sync`;
+  its `run_punches` issues the tail punch inside `complete_change`.
+  This needs at least one tombstone write to return (with none,
+  `free_positions` returns before the sync) and the full sync to
+  return (on failure the tail punch stays queued; only the rest punches
+  of the regions just tombstoned are dropped). Under `enospc`
+  `run_punches` drops every queued punch. `complete_change` then calls
+  `free_unkept_cold`, whose full sync, before its tombstones, issues
+  the tail punch too when it has a closed cold region nothing keeps to
+  free and the sync returns. So the punch is issued inside
+  `complete_change` when it frees held positions, deferred frees or
+  cold regions nothing keeps.
+- Later: with none of those to free, the punch waits for the next full
+  sync:
+  the next commit whose sync is `Full` (after `DURABLE_INTERVAL`), the
+  cadence's sync, a free's, or the close's. More commits into the new
+  head, reader steps and another region change can come first. A kill
+  loses the queue.
+
+No existing action or config covered this. `ISyncOK` does the `Index`
+sync and `Switch` in one step, and `Switch` cuts the tail in it (the
+comment on `TailSure` says so). `PunchLazy` makes a punch durable late;
+it does not issue it late. `PunchFail`'s branch of `Switch` leaves the
+tail for good, which is the case where the late punch never comes, not
+one where the tail goes away later. So this round adds it to the model
+as its own writer action:
+
+- `TailLate`: `Switch` no longer cuts the tail; it queues
+  `<<position, prev_end, left header>>` in `w.tq`.
+- `TailPunch(t)`: enabled at any idle (or closed) writer state while the
+  position still holds the left header, before the position is reused;
+  it cuts the slots from `prev_end` on, or under `PunchFail` fails.
+  `Free(p)` drops the entry for `p`; `Kill`, `Power` and `Reopen` lose
+  the queue (`Reopen` builds `w` afresh). `PunchLazy` leaves the cut out
+  of `dcells` as for any punch.
+- `TailBad`: a late punch that removes a slot the durable log's catalog
+  (or, with `IdxHold`, any `Index` in it) names, or the durable base,
+  sets `punchBad` (`PunchSafe`).
+
+The model has no full-sync notion apart from its syncs, which are all
+full, so `TailPunch` may come at any idle state after `Switch`, the one
+straight after it included. That is earlier than or as early as the
+code's punch in both cases: the immediate case is `Switch`, then `Free`
+and `TombSync` of the held positions, then `TailPunch`; the later case
+is `TailPunch` after any number of steps. `TailLate` and `TailSure`
+exclude each other (`ASSUME`): a late punch is what `TailSure` rules
+out. One exception: a writer stopped at the cap can still issue a queued
+punch from `region_sync_if_due`'s full sync (S13), while the model's
+stopped writer (`CapStop`, `pc = "down"`) takes no step, `TailPunch`
+included. `CapN` is 0 in every late config, so no writer stops there and
+the results stand.
+
+In `reg_late_base` and `reg_late_base_punchfail` no commit fails and
+there are no markers, so the tail is always empty and `TailPunch`
+removes nothing; the other three reach a tail with records.
+`reg_late_code` checks a late punch against a reader under the code's
+rules: `reg_late_base` with `Tomb`, `Probe5`, `FixIPHdr2`, `MixedRead`,
+`Probe6`, `RetryIdx`, `RetryMove`, `IdxSame` and `SyncFail`, `K = 2`,
+`MaxRec = 4`, `MaxHdr = 4`, and the invariant `ViewsCurrent` besides
+the usual ones. `reg_late_code_reach` is its witness `NoTailCut`: an
+idle (or closed) writer whose queued tail punch, its position still
+holding the left header, would remove a record.
+
+Results, 4 workers, `TLC_HEAP=12g`, one run at a time on the shared
+machine (times are run stats only):
+
+| config | base config | result | distinct states | depth | time | `TailLate` off |
+|---|---|---|---|---|---|---|
+| `reg_late_base` | `reg_base` (the fixed default) | pass | 1,662,389 | 105 | 57 s | 1,126,446, 104 (re-run, unchanged) |
+| `reg_late_base_punchfail` | `reg_base_punchfail` | pass | 1,930,725 | 105 | 1 min 25 s | 1,394,782, 104 (re-run, unchanged) |
+| `reg_late_lazy_crash` | `reg_lazy_crash` | pass | 5,891,795 | 114 | 22 min 28 s | 3,492,614, 113 (as recorded; the re-run was stopped) |
+| `reg_late_faults` | `reg_faults` (failed commits and markers past `prev_end`, so the tail holds records) | pass | 33,795,142 | 124 | 32 min 19 s | 16,586,297, 124 (as recorded) |
+| `reg_late_p_crash` | `reg_p_crash` (parts, tombstones, retries, the `Index` hold) | pass | 1,742,987 | 31 | 5 min 12 s | 1,081,406, 31 (re-run, unchanged) |
+| `reg_late_reach` | `reg_faults` | `NoLateTail` (witness) | | 11 states | 1 s | |
+| `reg_late_code` | `reg_late_base` with the code's rules (above) | pass | 25,064,388 | 231 | 25 min 58 s | |
+| `reg_late_code_reach` | `reg_late_code` | `NoTailCut` (witness) | varies (160, 155) | 9 | under 1 s | |
+
+The machine's load average reached about 300 during these runs.
+`reg_late_code_reach`'s state count varies from run to run (160 in one,
+155 in another): with 4 workers TLC stops at the first counterexample a
+worker finds, and the workers' interleaving decides how many states the
+others have added by then.
+
+`reg_late_reach` is the witness `NoLateTail`: a reader's operation in
+progress while a commit sits in the new head and the queued tail punch
+has a record to remove. TLC reaches it in 11 states: a commit whose
+sync fails in region 0, a change to region 1 whose header sync makes
+that commit durable, a commit in region 1, and a reader starting an
+open with the tail punch of region 0 still queued.
+
+The later punch is safe against the model's invariants at these
+bounds. One hazard for code to come: `punches` keys a tail punch by its
+byte range, not by the region's `seq`. No code frees a left head region
+today (M1), so the range always belongs to the region it was queued
+for. Code that frees one (M1) must drop or issue its tail punch first:
+`free_positions` keeps a queued tail punch when the full sync fails
+(it drops only the rest punches), while the region is free and
+`take_position` can give it to the next change or cold region, whose
+records the stale punch would then remove. The model's `Free` drops
+the entry, so it does not show this.
+
+### What this round finds
+
+- Most `code only` rules have no model action because the model leaves
+  out what they act on (zeros, bytes, sizes, `ENOSPC`, the directory, a
+  failed write, a position the file holds in part, the file header, the
+  choice between a full and a commit sync), or because the code is
+  stricter than the model (S15). Not all: in some the code takes steps
+  the model does not allow, so the model checks nothing of them. The
+  code keeps the parts written in a cold region it closes, which
+  `CloseCold` gives up when one is still to name, so §R7.2's condition
+  on a part still to name decides a free in the code and never in the
+  model (S18). A region change after a failed sync of a part, a cold
+  header or a full sync while a marker is owed (S4), an `Index` that
+  names two or more new parts or a part that is not what `PartWrite`
+  writes (W19, W20), a part with live entries dropped (S17), an `Index`
+  in the head region that names no parts and a change made for the parts
+  cost (S19), a metadata part dropped on `SetIdentity` (S23), a stopped
+  writer that still runs a full sync, issues queued punches and closes
+  (S13), the next change's `prev_end` and `first_number` after a writer
+  open that found a trailing marker (S21), and a synced view that keeps
+  a final commit because the record after it checks by the time it is
+  read (R24) have no model behaviour either.
+- Rows the earlier entries did not record: S4 and S15 (the code's rules
+  for a failed sync outside the head and for a failed cold region), the
+  rules just listed (S13, S17, S18, S19, S21, S23, W19, W20, R24), the
+  zeroing of a header block held in part at a writer open (W24, W25),
+  the sync choice (S26), the refresh's zero-length read of a cached part
+  (R12), the file header's read (R29) and the re-read of the log from
+  its last `Index` (R30), the refresh opening again where §R8.3 and
+  `FPres` extend the vector (R22), and the tail-punch hazard above.
+- `Parts`, not `IdxHold`, covers the writer open's keep set for the
+  regions an `Index` in the base's log names: `Reopen`'s `li` is every
+  such `Index`'s references when `Parts` is on (S21). `IdxHold` decides
+  the live writer's hold (`LiAdd`).
+- `StayAfterFailure` is one writer mutation that breaks an
+  unconditional rule of the model: `WriteRec`'s `~NeedChange` (S2).
+  `FirstHeaderGrows` breaks `NewPos`'s lowest-free rule, and
+  `ColdStaysOpenAfterFailure` breaks `PartSync`'s `w.c = -1` after a
+  failed sync.
 
 ## Results
 

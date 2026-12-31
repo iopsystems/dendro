@@ -380,7 +380,10 @@ write puts there. Three facts bound what a mixed read can do.
   or refresh that made the view records the bytes of each block that
   does not check (§R5 step 2). For a position beyond the vector's length
   the recorded bytes are zeros, since the file is extended with zeros
-  and never truncated (§R6.4).
+  and never truncated (§R6.4), and a header block that a power loss left
+  at a position the file holds only in part is zeroed by the next writer
+  open before any growth makes the file hold that position whole (§R6.4,
+  "A position held in part").
 
   So a read that does not check and differs from the recorded bytes
   overlapped a write. A mix differs from the block as it was before the
@@ -666,7 +669,9 @@ choosing large regions. (The model behind the journal entry also wrote an
    instead. Round 5 recorded "does not check" alone, and `(seq, nonce)`
    alone for a tombstone, though a writer open and §R8.2 use a
    tombstone's `head_seq`. A header with a `role` above 2 is refused
-   (§R2.2).
+   (§R2.2). A last position the file holds only in part is not in the
+   vector: no header a power loss left there had its sync return (§R6.4,
+   "A position held in part").
 3. Take the head region with the highest `seq`. If the vector has no
    head region, the attempt fails at this step (a writer may have freed
    the head while the vector was read, or the file is damaged): see
@@ -1125,7 +1130,8 @@ the regions it names outside its own are held until the writer has left
 A writer opening a file reads it as §R5 does, under the lock, syncs the
 file's directory before it reports any commit durable (a create killed
 between its rename and its directory sync leaves a name that a power loss
-can remove, FORMAT-v6 §9), then:
+can remove, FORMAT-v6 §9), clears a position the file holds in part
+(below), then:
 
 1. If a change is in progress, it completes the change at another
    position, from §R6.3 step 2, with the in-progress header's `prev_*`,
@@ -1243,6 +1249,71 @@ cold region such a `MoveBlobs` or `Index` names is named, and kept. A
 region whose header does not check (torn, or never written at growth) is
 free and left as it is. The writer open never truncates (§8.1's
 truncation does not apply).
+
+**A position held in part.** Before it writes anything else or issues
+any `seq`, when the file holds its last position only in part (the
+file's length is past the position's start and short of its end), the
+writer open writes zeros over the part of that position's header block
+the file holds, whatever the block reads, and syncs. A failed write or
+sync fails the open. The block then
+reads as zeros, as at a growth position whose header was never written
+(§R12), and the next change that takes the growth position writes its
+header there as at any other.
+
+A live writer never leaves a header at such a position: a growth
+extends the file to hold the region whole before it writes the header
+(§R6.3, §R7.3). A power loss can, on a filesystem that does not keep
+the extension before the later write: it can keep the header's write,
+and the length that covers it, and lose the earlier extension to the
+whole region, so the file ends inside the position, at most 4,096 bytes
+in. The simulation's ext4 mode keeps that order and does not reach the
+case; its xfs mode, which moves the length when a write lands whole, and
+`CrashMode::Adversarial` do. The header's sync never returned, so
+nothing was written after it in that region, and the open does not see
+it: the header vector holds only positions the file holds whole (§R5
+step 2), so its `seq` is not counted toward the next (§R8.3). Left in place,
+it reads again once a later growth makes the file hold the position
+whole and the power fails after that growth's length change and before
+its header is written. By then its `seq` can be in use at another
+position, and every open fails with `Corrupt` (two regions with one
+`seq`, or a reference to a region whose header holds another). Or it is
+the newest head header in the file, a change in progress whose
+`prev_end` can be before a commit that opens since have presented: a
+failed commit whose bytes persisted and that step 2 wrote again and
+synced.
+
+Zeroing is safe in every order of loss. The open writes nothing else
+until the zeros' sync returns, so no `seq` is issued, and no growth
+written, while the block can still read as the header after a power
+loss. If the sync fails or the power fails first, the next open writes
+the zeros again and syncs. It does not trust a read of zeros: after a
+failed sync the page cache can read the zeros while the disk still
+holds the header, and a later sync that returns does not write a page
+the failed one dropped (step 2 above writes the base's tail again for
+the same reason). A torn write of the zeros leaves the header as it was
+or a block that does not check; the next open writes over either. After
+the sync returns, a later growth's lost header leaves the
+block as zeros, which is free. The cost is one write of at most 4 KiB
+and one sync per writer open, only while the file holds a position in
+part: from such a power loss until the next growth. No reader sees the
+change: no vector holds the position, a refresh's probe
+reads only positions the file holds whole (§R8.2 step 3), and the bytes
+a view records beyond its vector's length are zeros, which the block
+now holds. A file cut short from outside inside its last region is
+treated the same way, so that region's header is not recoverable after
+a writer open. Two other ways were weighed:
+
+- **Counting the header's `seq`** toward the next `seq`, and leaving
+  the header. The open's own change takes the growth position when no
+  lower position is free. If its header is then lost after its length
+  change landed, the old header is the newest head again, a change in
+  progress, and the base is read to its `prev_end`, which can drop a
+  failed commit that step 2 made durable and a view presented. And the
+  count needs the open's read to show the header, which a page cache
+  holding an earlier open's dropped zeros does not.
+- **Cutting the file** back to the position's start. The file is never
+  truncated (§R2.8 rests on it), and zeros reach the same state with a
+  data write.
 
 ### R6.5 Close
 
@@ -2597,7 +2668,12 @@ newest `Index`. That avoids most reuse, but not all: a retried header
 whose write was torn reads as free, so the next writer issues its `seq`
 again (§R12); and a header or tombstone whose write failed and whose
 page was dropped and evicted leaves no trace of its `seq` if nothing
-after it was written. (Before round 5 a cold region opened after the
+after it was written. (A header that a power loss left at a position
+the file holds only in part is in no header vector, so its `seq` is not
+counted; a writer open zeroes it before it issues a `seq` (§R6.4, "A
+position held in part"), so it never reads again beside a reissue of
+its `seq`, and no vector read after the power loss holds it.)
+(Before round 5 a cold region opened after the
 newest `Index` and punched at a writer open also left no trace; the
 writer open now writes a tombstone there, with a higher `seq`.) In
 each, the earlier header and this one differ in their nonces, so a
@@ -2783,6 +2859,7 @@ What open recovers. "Acknowledged": the commit's sync returned success.
 | a commit's write or sync in progress | the commit whole, torn, or absent | the log to the last record that checks (§R2.4); every acknowledged commit is before it |
 | a marker lost before the next commit | commit, a 64-byte span that does not check, commit | the lost-marker rule reads past the span; bytes of an earlier use or zeros cannot satisfy it, since they do not check under the region |
 | growth: the file extended, header not yet written | a longer file whose last region's header does not check | the region is free; the next change takes it |
+| growth: the header block landed, the extension to the whole region lost (a filesystem that does not keep the extension before the later write) | the file ends inside the last position, at most 4,096 bytes into it, its header block holding a header that checks or bytes that do not; the header's sync never returned | no header vector holds the position (§R5 step 2); the next writer open zeroes the block and syncs before it issues any `seq` (§R6.4, "A position held in part"), so the header never reads again |
 | region change: header write torn | the new position's header does not check | the base is still the newest head; nothing acknowledged is lost; after a power loss, the next writer takes this position if it is the lowest free. (A live writer whose header write or sync failed, rather than tore, retries at another position and holds this one, §R6.3.) |
 | region change: header synced, `Index` not | a header that checks, old or torn bytes after it | a change in progress (§R5 step 3); the base is read to `prev_end`; a live writer retries from the `Index`, without writing the header (§R6.3); the next writer open completes the change at another position and then frees this one (§R6.4 step 1) |
 | a retried change's header torn, after the first attempt's header write or sync failed | the retry's position, another than the first (§R6.3), holds a header that does not check; the first position holds the first attempt's header if a later sync or flush made it durable, else what it held before | if the first header is on disk it is the newest head, a change in progress with no `Index`: the base is read to `prev_end`, and the next writer open completes the change at another position and frees the first (§R6.4 step 1). Otherwise the base is the newest head. Either way nothing acknowledged is lost, and the next writer may issue the torn header's `seq` again, with a new `nonce`, at whichever position it takes. The first attempt wrote no `Index`, since a failed header write or sync stops the change before step 3. An `Index` of an earlier use of the retry's position checks under a new header there only with probability 2^-32, and its `number` is at or below that header's `first_number`, so the open's search does not take it (§R5 step 3) |

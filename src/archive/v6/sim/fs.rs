@@ -173,6 +173,32 @@ impl Image {
         }
     }
 
+    /// Zero every byte past the length. A crash can keep a write's
+    /// sectors past the end while its length change is lost; the file
+    /// then reads as zeros there once it grows again: POSIX requires an
+    /// `ftruncate` that extends a file, and a write past its end, to leave
+    /// the bytes between the old end and the new reading as zeros. The
+    /// blocks stay allocated.
+    fn zero_past_len(&mut self) {
+        let first = self.len.div_ceil(BS);
+        for (_, b) in self.blocks.range_mut(first..) {
+            *b = Blk::Zero;
+        }
+        if !self.len.is_multiple_of(BS) {
+            let b = self.len / BS;
+            if let Some(Blk::Data(d)) = self.blocks.get(&b) {
+                let mut v = d.to_vec();
+                v[(self.len % BS) as usize..].fill(0);
+                let e = if v.iter().all(|&x| x == 0) {
+                    Blk::Zero
+                } else {
+                    Blk::Data(v.into())
+                };
+                self.blocks.insert(b, e);
+            }
+        }
+    }
+
     fn set_len(&mut self, len: u64) {
         if len < self.len {
             let keep = len.div_ceil(BS);
@@ -619,6 +645,18 @@ impl SimFs {
         Some(st.inodes[ino].cur.len)
     }
 
+    /// Fill `buf` from `off` of `name` as it reads now, without a
+    /// scheduling point; zeros past its length.
+    #[cfg(test)]
+    pub(crate) fn bytes_of(&self, name: &str, buf: &mut [u8], off: u64) {
+        let st = self.lock();
+        let ino = st.names.get(name).expect("a file");
+        let img = &st.inodes[ino].cur;
+        buf.fill(0);
+        let n = img.len.saturating_sub(off).min(buf.len() as u64) as usize;
+        img.read(&mut buf[..n], off);
+    }
+
     /// Run `action` once, before the first call for which `trigger`
     /// returns true, outside every lock, so the action can drive another
     /// handle on this filesystem, or block until another thread does. The
@@ -764,11 +802,12 @@ impl SimFs {
                 continue;
             }
             let node = st.inodes.get_mut(&ino).expect("listed");
-            let img = if in_order {
+            let mut img = if in_order {
                 crash_prefix(&node.dur, &node.pending, torn, pick)
             } else {
                 crash_image(&node.dur, &node.pending, mode, torn, pick)
             };
+            img.zero_past_len();
             node.cur = img.clone();
             node.dur = img;
             node.pending.clear();
@@ -1780,5 +1819,31 @@ mod tests {
         let mut b = [0u8; 64];
         g.read_exact_at(&mut b, BS).unwrap();
         assert_eq!(b, [7; 64], "the block's rewrite landed with it");
+    }
+
+    /// A crash can keep a sector of a write past the end and lose the
+    /// write's extension of the length. Once the file grows again, the
+    /// bytes past the old end read as zeros, as POSIX requires of an
+    /// extending `ftruncate`, not as the kept sector.
+    #[test]
+    fn a_sector_kept_past_the_end_reads_as_zeros_once_the_file_grows() {
+        let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+        fs.set_torn(true);
+        let f = open(&fs.path("f"), OpenHow::CreateNew).unwrap();
+        f.write_zeros_at(2 * BS, 0).unwrap();
+        f.sync(Durability::Commit).unwrap();
+        fs.crash(&mut |_| 1);
+        let f = open(&fs.path("f"), OpenHow::ReadWrite).unwrap();
+        f.write_all_at(&[7; 2 * SECTOR as usize], 2 * BS).unwrap();
+        // Sector by sector; the first kept, the second lost; the length
+        // change lost.
+        let mut picks = [2, 1, 0, 0].into_iter();
+        fs.crash(&mut |_| picks.next().expect("four picks"));
+        let f = open(&fs.path("f"), OpenHow::ReadWrite).unwrap();
+        assert_eq!(f.len().unwrap(), 2 * BS, "the length change was lost");
+        f.set_len(3 * BS).unwrap();
+        let mut b = [1u8; SECTOR as usize];
+        f.read_exact_at(&mut b, 2 * BS).unwrap();
+        assert_eq!(b, [0; SECTOR as usize]);
     }
 }
