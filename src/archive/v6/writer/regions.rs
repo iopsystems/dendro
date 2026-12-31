@@ -496,6 +496,9 @@ pub(crate) enum Mutation {
     /// A writer open counts no parts cost for the `Index` records already
     /// in the base's log.
     OpenForgetsPartsCost,
+    /// A failed sync of a part, a cold region's header or a full sync
+    /// leaves the writer in the head region, an owed marker unsynced.
+    StayAfterFileSync,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -528,6 +531,7 @@ impl Mutation {
             Mutation::SourceOpsDropPart,
             Mutation::IgnorePartsBudget,
             Mutation::OpenForgetsPartsCost,
+            Mutation::StayAfterFileSync,
         ];
         let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
             return Mutation::None;
@@ -668,6 +672,7 @@ enum Mutation {
     SourceOpsDropPart,
     IgnorePartsBudget,
     OpenForgetsPartsCost,
+    StayAfterFileSync,
 }
 
 /// A test's change to a file before a writer open reads its tail again.
@@ -1402,10 +1407,28 @@ impl LogWriter {
         }
     }
 
+    /// §7's full sync of the file. A failure is [`Self::file_sync_failed`].
     fn full_sync(&mut self) -> std::io::Result<()> {
-        sys::sync(self.file(), &self.faults, Durability::Full)?;
+        if let Err(e) = sys::sync(self.file(), &self.faults, Durability::Full) {
+            self.file_sync_failed(&e);
+            return Err(e);
+        }
         self.after_full_sync_if(Durability::Full);
         Ok(())
+    }
+
+    /// A sync of the file failed, whatever it was for (a part, a cold
+    /// region's header, the full sync before a free): it may have dropped
+    /// any dirty page of the file, those of the head region included. When
+    /// the head region holds bytes written since its last record whose
+    /// sync returned (an owed marker), the writer leaves it, as after a
+    /// failed sync of a record there (§R6.4): a record written after a
+    /// dropped page would follow a hole in the log.
+    fn file_sync_failed(&mut self, e: &std::io::Error) {
+        if self.end_file() > self.rg().synced_end && !self.rg().mutated(Mutation::StayAfterFileSync)
+        {
+            self.leave_after_failure(e);
+        }
     }
 
     // ---- region change (§R6.3) ----
@@ -1526,8 +1549,13 @@ impl LogWriter {
             }
             None => {
                 if let Err(e) = self.prepare_parts() {
-                    // The change is owed: the next record makes it.
-                    self.rg_mut().pending = Some(Pending::Leave { abandoned: false });
+                    // The change is owed: the next record makes it. A
+                    // failed sync may already have made it owed after a
+                    // failure (`file_sync_failed`).
+                    let r = self.rg_mut();
+                    if r.pending.is_none() {
+                        r.pending = Some(Pending::Leave { abandoned: false });
+                    }
                     return Err(e);
                 }
                 (self.fresh_prev(false), Rule::LowestFree)
@@ -2292,17 +2320,27 @@ impl LogWriter {
                 let _ = w.region_change();
                 if w.rg().pending.is_none() {
                     // The change completed: free what is left over.
-                    let _ = w.full_sync();
-                    w.free_positions(&orphans);
+                    w.free_after_full_sync(orphans);
                 } else {
                     w.rg_mut().deferred_frees = orphans;
                 }
             }
         } else {
-            let _ = w.full_sync();
-            w.free_positions(&orphans);
+            w.free_after_full_sync(orphans);
         }
         Ok(w)
+    }
+
+    /// A writer open's frees (§R6.4): §7's full sync, then §R7.3. A full
+    /// sync that fails may leave the commits that removed the regions'
+    /// items short of the disk, so nothing is freed then: the regions wait
+    /// for the next completed change, as a change's held positions do.
+    fn free_after_full_sync(&mut self, positions: Vec<u32>) {
+        if self.full_sync().is_ok() {
+            self.free_positions(&positions);
+        } else {
+            self.rg_mut().deferred_frees.extend(positions);
+        }
     }
 
     /// The end and number of the base's last commit with operations,

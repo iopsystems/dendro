@@ -529,6 +529,7 @@ impl LogWriter {
             trace(|| format!("parts sync: {synced:?}"));
             if let Err(e) = synced {
                 self.cold_failed(&e);
+                self.file_sync_failed(&e);
                 return Err(e);
             }
         }
@@ -572,12 +573,19 @@ impl LogWriter {
             prev: None,
         };
         r.free.remove(&p);
-        let written = sys::write_at(self.file(), &self.faults, &h.encode_block(), start)
-            .and_then(|()| sys::sync(self.file(), &self.faults, Durability::Commit));
+        let mut sync_failed = false;
+        let written =
+            sys::write_at(self.file(), &self.faults, &h.encode_block(), start).and_then(|()| {
+                sys::sync(self.file(), &self.faults, Durability::Commit)
+                    .inspect_err(|_| sync_failed = true)
+            });
         trace(|| format!("cold header p{p} seq {}: {written:?}", h.seq));
         if let Err(e) = written {
             self.cold_failed(&e);
             self.rg_mut().held.insert(p);
+            if sync_failed {
+                self.file_sync_failed(&e);
+            }
             return Err(e);
         }
         let r = self.rg_mut();

@@ -447,3 +447,108 @@ fn a_segment_of_a_part_dropped_after_the_newest_index_then_a_power_loss() {
     drop(s.w.take());
     reads_as(&s.path, &want);
 }
+
+impl Sim {
+    /// A segment commit of `seq` with `len` bytes of data.
+    fn put(&self, seq: u64, len: usize) {
+        let op: Op<Vec<u8>> = Op::Segment(SegmentOp {
+            source_id: self.src,
+            stream_id: self.stream,
+            seq,
+            rows: 1,
+            first_ts: seq as i64 * 10,
+            last_ts: seq as i64 * 10 + 5,
+            dropped_leading: 0,
+            data: vec![7; len],
+            index: None,
+        });
+        self.lw(|w| w.commit(&[op])).unwrap();
+    }
+
+    /// Commits from segment `seq` on until the head region's log ends 16
+    /// bytes before a 4 KiB page, so that the marker owed after the last
+    /// one straddles two pages. Returns the next free `seq`.
+    fn end_before_a_page(&self, mut seq: u64) -> u64 {
+        let m = |s: &Sim| (s.lw(|w| w.end_file_for_test()) - 64) % 4096;
+        while m(self) != 4080 {
+            let e0 = self.lw(|w| w.end_file_for_test());
+            self.put(seq, 8);
+            seq += 1;
+            let overhead = self.lw(|w| w.end_file_for_test()) - e0 - 8;
+            let need = (4080 + 8192 - m(self) - overhead) % 4096;
+            self.put(seq, need as usize);
+            seq += 1;
+            assert!(seq < 500);
+        }
+        seq
+    }
+}
+
+/// §R6.4 with parts: a sync of the file that fails while the head region
+/// holds an owed marker, unsynced, may have dropped the marker's pages,
+/// though the sync was for a cold region's header or for parts. The
+/// writer leaves the head region, so no record follows a hole there; a
+/// power loss then leaves a file that `verify` finds nothing in.
+#[test]
+fn a_failed_parts_sync_leaves_the_head_region_with_its_owed_marker() {
+    // The new cold region's header's sync, then the parts' sync.
+    for n in 1..3 {
+        let mut s = Sim::new();
+        s.segments(200, 300);
+        s.put(400, 2000);
+        s.end_before_a_page(401);
+        s.lw(|w| w.close_cold_for_test());
+        let head = s.lw(|w| w.head_region());
+        s.fs.fail_nth_sync(Who::Writer, n);
+        assert!(s.index().is_err(), "sync {n}");
+        let pending = s.lw(|w| w.pending_for_test());
+        s.segment(3000).unwrap();
+        let now = s.lw(|w| w.head_region());
+        let want = s.catalog();
+        s.power_loss(false);
+        reads_as(&s.path, &want);
+        assert_eq!(pending, "leave", "sync {n}");
+        assert_ne!(now, head, "sync {n}");
+    }
+}
+
+/// The same with the full sync before a free (§R7.3): a cold region fills
+/// while an `Index`'s parts are written, the writer frees the closed cold
+/// regions nothing keeps, and the full sync before their tombstones
+/// fails, an owed marker unsynced in the head region. The writer frees
+/// nothing and leaves the head region.
+#[test]
+fn a_failed_full_sync_before_a_free_leaves_the_head_region() {
+    struct Cap;
+    impl Drop for Cap {
+        fn drop(&mut self) {
+            crate::archive::v6::writer::regions::set_cold_cap(None);
+        }
+    }
+    let mut left = 0;
+    for n in 1..9 {
+        crate::archive::v6::writer::regions::set_cold_cap(Some(3 << 10));
+        let _cap = Cap;
+        let mut s = Sim::new();
+        s.segments(200, 300);
+        s.lw(|w| w.force_region_change());
+        s.segment(300).unwrap();
+        s.drop_segments(&(0..150).collect::<Vec<_>>());
+        s.index().unwrap();
+        for q in 301..420 {
+            s.put(q, 8);
+        }
+        s.end_before_a_page(430);
+        s.fs.fail_nth_sync(Who::Writer, n);
+        let failed = s.index().is_err();
+        if s.lw(|w| w.pending_for_test()) == "leave" {
+            left += 1;
+        }
+        assert!(failed || s.fs.hooks_pending() == 1, "sync {n}");
+        let _ = s.segment(700);
+        let want = s.catalog();
+        s.power_loss(false);
+        reads_as(&s.path, &want);
+    }
+    assert!(left > 0);
+}
