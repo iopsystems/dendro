@@ -5330,6 +5330,101 @@ over the same range fails only on seeds 180 and 697. `scripts/fuzz.sh 60
 open_bytes open_path verify writer_open` (nightly, as the script
 defaults) found nothing.
 
+### Third round: row meta, and tests for what survived
+
+Main was merged in (the open's zeroing of a header held in part). Its
+`clear_partial_header` wrote through `LogWriter::file()`, which this
+branch removed; it writes and syncs through the writer's media now. The
+five directed simulation tests main added pass, and fail with the call
+removed from the open.
+
+The review reproduced one blocking finding:
+
+- *A row operation counted only its rows' blobs.* A row also takes meta
+  in its operation, 24 bytes for a caller row (`ts`, blob reference) and
+  36 for a live row (stream id, `ts`, `wall_offset`, blob reference), so
+  many small or empty rows of one name or stream still made one
+  operation larger than a region: 400,000 empty caller rows at 8 MiB
+  regions failed in `snapshot_into`, `serialize` and a v5 conversion ("a
+  commit of 9600088 bytes does not fit a region of 8388608 bytes"),
+  which a linear copy writes. `RowOps::add` now counts each row as its
+  blob and `ROW_META_BYTES`, 36, the most a row takes, so an operation
+  is at most 256 KiB in all, or one row. Round 2's "every 256 KiB of
+  blobs" above is the old rule. The other ops a dense copy writes are
+  sized by `op_lens`, meta included, one op at a time, so no other size
+  was computed from blobs alone.
+
+Also fixed or stated:
+
+- The copy limit names a segment, document or row that filled most of a
+  region, and a large metadata map among what grows the copy's `Index`
+  (§R9, `snapshot_into`, the CHANGELOG).
+- A v4 or v5 file with a blob over a region is refused by a region
+  writer and left unchanged; a larger `region_bytes` converts it
+  (`open_with_layout`, the CHANGELOG).
+- `copy_sources_into*` say that the encoder and the spec's filters can
+  be called again, in up to three runs; the CHANGELOG says each blob
+  read ahead is released when the copy uses it, the rest when it returns.
+- A copy of a linear source no longer collects its blob references,
+  caller-row records included, for a read-ahead that reads none.
+- A reopen no longer clears the read-ahead: `restarting` reopens only
+  after its `read_snapshot` returned, which released it.
+- `tests/resume_copy.rs` and `tests/resume_kill.rs` are rerun on region
+  files. In `resume_copy`, a tick dropped after retries is reported in
+  each layout's words ("dropped a write"; "the writer stopped after
+  repeated failed writes"), and the test expects the one of the layout
+  it runs on.
+
+**Directed tests of the third round and the mutations each was seen red
+under**, at this round's code.
+
+| test | mutation |
+|---|---|
+| `copy_size_tests::empty_caller_rows_whose_meta_exceeds_a_region_are_copied` | `RowOps::add` counts blobs only |
+| `copy_size_tests::one_byte_caller_rows_whose_meta_exceeds_a_region_are_copied` | the same |
+| `copy_size_tests::one_byte_live_rows_whose_meta_exceeds_a_region_are_copied` | the same |
+| `copy_size_tests::a_v5_file_of_empty_caller_rows_whose_meta_exceeds_a_region_converts` | the same |
+| `copy_size_tests::row_ops_split_only_into_a_region_file` (an empty-row case added) | the same |
+| `tests/regions_open.rs` `copies_of_empty_caller_rows_whose_meta_exceeds_a_region` | the same |
+| `copy_size_tests::small_operations_fill_a_region_to_the_brim` | the marker left out of `region_room`; out of `region_batch_room`; `INDEX_SLACK` left out of `region_batch_room` |
+| `copy_tests::a_copy_reads_every_blob_ahead_oldest_region_first` | the read-ahead not sorted; documents not read ahead |
+| `copy_tests::the_read_ahead_answers_only_the_reference_it_read` | `take_prefetched` ignores the reference |
+| `convert::tests::a_small_v5_file_converts_to_one_whole_region` | `create_on_as` does not extend the file to region 0 |
+| `convert::tests::a_large_v5_file_converts_to_a_dense_region_file` (one commit in each head region added) | the conversion's batch sized to `region_room` |
+| `convert::tests::a_v5_segment_over_a_region_is_refused_and_converts_at_a_larger_region` | the refused copy not removed |
+| `writer::memory_media_tests::memory_media_zero_what_was_written` | in memory, `write_zeros` does not write zeros |
+| `every_test_here_passes_on_region_files` in `tests/resume_copy.rs` | the test expects the linear message on both layouts |
+
+The read-ahead test puts a document in the oldest region, the second
+source's segment in the next, and the first source's segment, live row
+and caller row in the newest, so the catalog's order is not the order of
+`seq`. The region-0 test converts at 64 MiB regions: at 4 MiB or 16 MiB,
+the conversion's commits write zeros ahead (§R7.5, 8 MiB each) to the
+region's end, and the file is whole without the extension. Two of the
+reviewer's mutations change nothing a test can see on files dendro
+writes, and their code stays: `take_prefetched`'s reference check
+matters only for a catalog holding two references at one offset, which
+a damaged file can, and in-memory zeros only for zeros over bytes
+written before, which a dense copy into memory never writes; each is
+tested at its own level instead. The reopen's clear did nothing, and is
+gone.
+
+The new row-meta tests use a lighter check than `check_copies`: both
+copies, their contents against the source's, `region_bytes`, and a
+writer open, without `verify` or a copy of each copy, since a source of
+200,000 rows makes those the bulk of the run.
+
+**Counts at the third round's code**, rustc 1.101.0: `cargo test
+--all-features --no-fail-fast`, 1104 passed, 14 ignored, in 63 test
+targets; `cargo test --no-default-features --features archive`, 540
+passed, 2 ignored. `SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh
+adversarial 0 1000 4` exits 0: of the 1000 seeds, 977 wrote a part, 44
+rewrote one, 799 stopped naming a part all of whose entries had died,
+and 581 freed a cold region, as at main's code, since the writer did not
+change. The linear sweep over the same range fails only on seeds 180 and
+697. `scripts/fuzz.sh 60 open_bytes open_path verify writer_open`
+(nightly, as the script defaults) found nothing.
+
 **Not built.** Shipping to object storage (§R10 from its second
 paragraph), and the cleaner. The background `Writer` still has no layout
 option outside the test variable.
