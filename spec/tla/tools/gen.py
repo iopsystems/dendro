@@ -671,10 +671,10 @@ P7 = {
     # The same with cleaning (moves and carries of a part's items).
     "reg_p_clean_open": m(PB, K=3, MaxOps=0, MaxRec=7, MaxHdr=3, Clean=T),
     # The writer's side.  Failed syncs with dropped pages: a failed Index's
-    # parts held (§R7.2).  This reaches the hold (reg_p_faults_reach) but
-    # does not check it: with no reader and no writer open, only PunchSafe
-    # sees parts, and MutNoPartHold passes here.  reg_p_crash and
-    # reg_p_faults_crash check it.
+    # parts held (§R7.2), reached by reg_p_faults_reach.  With no reader
+    # and no writer open, PunchSafe and HoldKept see parts; HoldKept (round
+    # 8) checks the hold of a failed Index, and MutNoPartHold fails it here.
+    # In round 7, without HoldKept, MutNoPartHold passed here.
     "reg_p_faults": m(PB, Readers="{}", MaxRec=6, MaxHdr=6, SyncFail=T, PageDrop=T),
     # A kill or power loss, failed syncs, a writer open that adopts a failed
     # Index naming parts (§R12) and keeps its parts (§R6.4).
@@ -779,10 +779,11 @@ rwrite("reg_p_rewrite_read", m(RBASE, RW), inv=PINV, constraint="ShapeRewrite")
 rwrite("reg_p_rewrite_read_reach", m(RBASE, RW), inv="TypeOK NoRewriteReadFree",
        constraint="ShapeRewrite")
 # A log Index adding to the live writer's hold: reg_p_clean's kind of run
-# at two positions and five slots a region, so the base's log holds Index
-# records and no region change can free what they name until the next
-# change completes.  reg_p_log_reach: such a region is kept by the log
-# Index's addition alone; reg_p_mut_nologhold: a log Index adds nothing.
+# (cleaning, no reader, no writer open) at two positions and five slots a
+# region, room for an item moved to the cold region, a log Index stating
+# it there inline, and its drop, in one base.  reg_p_log_reach: a region
+# is kept by the log Index's addition alone; reg_p_mut_nologhold: a log
+# Index adds nothing to the hold.
 LOG = m(PB, Readers="{}", NP=2, K=5, MaxRec=7, MaxHdr=3, Clean=T)
 rwrite("reg_p_log", m(RBASE, LOG), inv=PINV)
 rwrite("reg_p_log_reach", m(RBASE, LOG), inv="TypeOK NoLogHoldBinds")

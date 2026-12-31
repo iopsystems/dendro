@@ -715,7 +715,7 @@ Witnesses, each expected to fail:
 log names, inline or through a part, the live writer included, until a
 region change whose new `Index` no longer names it, because the reader
 resolves every reference of every `Index` in the log (§R5 step 4).
-`IdxHold` (on in every `reg_p_*` config, off in every earlier one)
+`IdxHold` (on in every `reg_p_*` config, off in every other one)
 models it:
 
 - The readers and the writer open resolve the catalog of every `Index`
@@ -730,32 +730,39 @@ models it:
   in its base's log, inline references and parts' entries alike (§R6.4,
   §R7.2). A completed region change sets
   it to what the new `Index` names; a log `Index` or a close's `Index`
-  adds what it names once its sync returns. Without `IdxHold`, `Switch`
-  empties it and the live writer frees by the catalog.
+  adds what it names once its sync returns. The close's addition has no
+  effect in the model: `Free` needs the writer idle (or syncing), and a
+  closed writer's next step is a writer open, which sets `w.li` again,
+  or a power loss. Without `IdxHold`, `Switch` empties `w.li` and the
+  live writer frees by the catalog.
 - An `Index` whose sync failed adds nothing: until the change that
   excludes it completes, the writer commits nothing, so the catalog it
   states is the writer's catalog, which `Free` keeps. `HoldKept` checks
   this with the rest of the hold.
 - `NamedDurably` (so `PunchSafe`) counts the same references.
 
-Two mutations: `MutNoIdxHold`, the live writer keeps no region for an
-`Index`'s references (it frees by the catalog), and `MutOpenNoIdxHold`,
+Three mutations: `MutNoIdxHold`, the live writer keeps no region for an
+`Index`'s references (it frees by the catalog); `MutOpenNoIdxHold`,
 the writer open keeps none for inline references (its parts' entries
-only). Both fail `PunchSafe`.
+only); and `MutNoLogHold`, a log `Index` adds nothing to the live
+writer's hold. Each fails `PunchSafe`. No mutation removes the close's
+addition, which has no effect (above).
 
 `HoldKept`: while the writer is live, every region an `Index` names (an
 entry or a part) is in use, for each `Index` that is in the file under
 the header it was written under and is the base's (in its log, or one
 whose sync failed) or a change's not yet excluded (its header's seq
 above the base's). The passing parts configs check it; the mutations do
-not, so each reports what it reported before.
+not.
 
 Witnesses: `NoHoldRelease` (an `Index` names an item in another region
 inline, a later commit in that base drops it, the next change's durable
 `Index` names nothing there, and the region gets a tombstone after that
 change); `NoFailInline` (with the writer idle, an `Index` whose sync
 failed names inline a region that is neither its own nor the base:
-`HoldKept`'s case for a failed `Index`); `NoOpenRedoParts` and
+`HoldKept`'s case for a failed `Index`); `NoLogHoldBinds` (with the
+writer idle, a log `Index` names a region that only its own addition to
+`w.li` keeps); `NoOpenRedoParts` and
 `NoOpenRedoFailed` (a writer open completes, at another position, a
 change in progress whose parts are synced and named by no durable
 `Index`, without and with a failed `Index` of that attempt); and
@@ -766,11 +773,14 @@ new part). The ghosts `g.oh`, `g.oseq` and `g.odur` (set by a writer
 open, only with `IdxHold`) serve these witnesses.
 
 **A header retry and parts.** With `RetryMove`, a failed header sync
-leaves `w.n = -1`. Round 7's writer could then write a part before the
-retry. §R6.3 sends that retry to step 2, past the parts, so `w.hf` (set
-only with `Parts`) keeps `PartWrite` off until the change completes. A
-writer open that completes a change in progress may still write parts
-before its header (§R12).
+leaves `w.n = -1`. §R6.3 sends that retry to step 2, past the parts, so
+`w.hf` (set only with `Parts`) keeps `PartWrite` off until the change
+completes. A writer open that completes a change in progress may still
+write parts before its header (§R12). `NoLateCold` checks the guard:
+before any writer open, a change's `Index` being synced names no part
+in a cold region whose header was written after one of that change's
+failed header attempts (a header at a held position with a `seq` above
+the base's). `MutNoHfGuard` removes the guard and fails it.
 
 **What `NoRevived` tests.** A view's catalog is computed from the `rec`
 table: each `Index` record's inline entries, parts and dead marks
@@ -817,22 +827,24 @@ The `Index` parts configs (`reg_p_*`, `Parts` and `IdxHold` on, with
 `TB6`) are at the end of `gen.py`. They check `NoRevived` as well as
 round 6's invariants, and the passing ones `HoldKept`.
 `reg_p_base`, `reg_p_drop` and `reg_p_clean_open` have a reader that
-opens only; `reg_p_base` has four positions: with the hold, the
-region of an item a part holds stays in use while the base's `Index`
-names the part, until the next region change, so that region, the
-part's cold region and the base fill three positions and the change
-that frees the part's region needs a fourth (at three, round 8's run
-passed with both its witnesses unreached); `reg_p_refresh` a reader that opens and then refreshes or
-reads once. `reg_p_faults`, `reg_p_crash`, `reg_p_faults_crash`,
+opens only. `reg_p_base` has four positions. With the hold, the region
+of an item a part holds stays in use while the base's `Index` names the
+part, until the next region change. So that region, the part's cold
+region and the base fill three positions, and the change that frees the
+part's region needs a fourth. `reg_p_refresh` has a reader that opens
+and then refreshes or reads once. It does not test the hold: with
+`MutNoIdxHold` and no reader, its bounds pass `PunchSafe` and
+`HoldKept` (252 distinct states), and with its reader too
+(RESULT_REFRESH). `reg_p_faults`, `reg_p_crash`, `reg_p_faults_crash`,
 `reg_p_crash_idxsame`, `reg_p_close`, `reg_p_close_crash` and
 `reg_p_clean` have no readers, so they check the writer's side only.
 `reg_p_faults` and `reg_p_clean` have no writer open either
-(`MaxOpens = 0`, `MaxCrash = 0`), so only `PunchSafe` sees their parts.
-`reg_p_faults` reaches the hold of a failed `Index`
-(`reg_p_faults_reach`) but does not check it, and `MutNoPartHold`
-passes there.
-`reg_p_crash` and `reg_p_faults_crash` (the same with dropped pages)
-check it. `reg_p_crash_idxsame` is `reg_p_crash` with `IdxSame`: a
+(`MaxOpens = 0`, `MaxCrash = 0`), so only `PunchSafe` and `HoldKept` see
+their parts. `reg_p_faults` reaches the hold of a failed `Index`
+(`reg_p_faults_reach`) and checks it through `HoldKept`:
+`MutNoPartHold` fails `HoldKept` there. `reg_p_crash` and
+`reg_p_faults_crash` (the same with dropped pages) check it through a
+writer open (`WriterReopens`). `reg_p_crash_idxsame` is `reg_p_crash` with `IdxSame`: a
 change's retry syncs the same `Index` record again, naming the same
 parts, as §R6.3 says; with `IdxSame` off it writes a new `Index`, which
 names no part written after the failure (`PartWrite` needs `w.n = -1`)
@@ -841,7 +853,9 @@ the failure, `Unpend` drops a pending part, and the retry states its
 items inline). No retry names a part written after its change's
 failure: after a failed `Index` no part is written while its retry is
 owed, and after a failed header `w.hf` keeps `PartWrite` off until the
-change completes, as §R6.3 says. Each passing config has a
+change completes, as §R6.3 says (`NoLateCold` checks this on
+`reg_p_np4`'s bounds, for a part in a cold region opened after the
+failed header). Each passing config has a
 witness (`_reach`, `reg_p_clean_rewrite`, `reg_p_close_crash_parts`,
 `reg_p_base_gone`), and each mutation (`reg_p_mut_*`) runs on a passing
 config's bounds.
@@ -855,7 +869,13 @@ witnesses `reg_p_np4_redo` and `reg_p_np4_redo_failed`; and
 `reg_p_rewrite_open` (five positions, seven records, six headers, a
 kill and a writer open, no reader) and `reg_p_rewrite_read` (the same
 bounds with one reader that opens once, under `ShapeRewrite`), with the
-witnesses `reg_p_rewrite_open_reach` and `reg_p_rewrite_read_reach`.
+witnesses `reg_p_rewrite_open_reach` and `reg_p_rewrite_read_reach`;
+`reg_p_np4` also checks `NoLateCold`, and `reg_p_mut_nohf`
+(`MutNoHfGuard` on its bounds) fails it; and `reg_p_log`
+(`reg_p_clean`'s kind of run at two positions, five slots a region,
+seven records and three headers), with the witness `reg_p_log_reach`
+(`NoLogHoldBinds`) and the mutation `reg_p_mut_nologhold`
+(`MutNoLogHold`).
 
 Round 6's configs are at the end of `gen.py`, before the parts configs.
 `reg_r6_move2` (item 18) and `reg_r6_reissue3` (item 20) check the
@@ -933,8 +953,8 @@ TLC names the claim they break, `ViewsNoExcluded`.
   place; the writer open's completion at a fourth position,
   `reg_p_np4`, reached: `reg_p_np4_redo`, where the header is in the
   file after a kill before its sync returned; the live retry is in
-  `reg_p_faults`'s space, which checks only `PunchSafe` for parts, and in
-  `reg_p_faults_crash`'s; the
+  `reg_p_faults`'s space, which checks only `PunchSafe` and `HoldKept`
+  for parts, and in `reg_p_faults_crash`'s; the
   retry as the same `Index` record, `reg_p_crash_idxsame`, reached:
   `reg_p_crash_idxsame_reach`); the change's `Index` naming new parts
   failing its sync, a kill before the retry, the `Index` adopted or not
@@ -958,8 +978,13 @@ TLC names the claim they break, `ViewsNoExcluded`.
   reached: `reg_p_drop_reach`, `reg_p_clean_open_reach`,
   `reg_p_clean_reach`). For a row with no witness named, the journal
   entry's scratch runs show it reached, except as stated above. The
-  `ENOSPC` retry of the change-`Index` row is not covered, nor a part
-  synced and not yet named when its cold region closes: a change to
-  §R7.2 (not in main's text at round 8's base) keeps that region until
-  an `Index` names the part, and the model drops the
-  pending part and writes its entries again (`CloseCold`, `Unpend`).
+  `ENOSPC` retry of the change-`Index` row is not covered.
+- §R7.2's condition that a region holding a blob or a part still to name
+  is not freed (a `Blobs` record synced for a `MoveBlobs` not yet
+  committed, a part synced for an `Index` not yet written) is not
+  checked, for blobs or for parts. The model's writer closes a cold
+  region only when a cleaning stops (a failed sync) or by `CloseCold`
+  (with `Parts`), and either way gives up the copies no `MoveBlobs`
+  names yet and the pending part, whose entries stay inline (`Unpend`).
+  So a blob or part still to name is always in the open cold region,
+  which `Free` keeps, and the condition never decides a free.

@@ -418,9 +418,9 @@ reg_r6_move2_gone             pass stopped
 # 110; reg_crash 2,995,473, 113 (each as above); reg_r6_hold_open
 # stopped at the 90-minute cap at 28,946,440 distinct, level 25, no
 # violation (shared machine; above: 34,122,035, 33).  A later clean run
-# at commit ce9a8cf with 4 workers passed: 34,122,035 distinct,
-# 122,785,004 generated, depth 33; between ce9a8cf and main (4b949782)
-# only comments of Regions.tla and gen.py changed.
+# with 4 workers passed: 34,122,035 distinct, 122,785,004 generated,
+# depth 33; that run's Regions.tla and gen.py differed from main's at
+# 4b949782 only in comments.
 reg_p_base                    pass
 reg_p_refresh                 pass
 reg_p_drop                    pass
@@ -468,14 +468,15 @@ reg_p_mut_nohold_faults       WriterReopens
 # 33 (6,422,108, 33); reg_p_crash 1,081,406, 31 (938,447, 31);
 # reg_p_crash_idxsame 381,366, 28 (336,398, 28); reg_p_close 13,976, 29
 # (15,356, 29); reg_p_close_crash 548,681, 30 (485,771, 30); reg_p_clean
-# 180,400, 28 (204,153, 28).  New: reg_p_np4 501,357, 27;
-# reg_p_rewrite_open 190,715, 32; reg_p_rewrite_read 3,286,330, 206.
+# 180,400, 28 (204,153, 28).  New: reg_p_np4 501,357, 27 (with
+# NoLateCold, the w.hf guard); reg_p_rewrite_open 190,715, 32;
+# reg_p_rewrite_read 3,286,330, 206; reg_p_log 8,382, 19.
 # Witnesses and mutations, trace length in states: base_reach 23,
 # base_gone 30, crash_hold 16, crash_failinline 14, np4_redo 17,
-# np4_redo_failed 20, rewrite_open_reach 29, rewrite_read_reach 45;
-# mut_noidxhold 11, mut_opennoidxhold 12.  Round 7's other witnesses and
-# mutations report the invariants above; their lengths are in the
-# journal's "Round 8".
+# np4_redo_failed 20, rewrite_open_reach 29, rewrite_read_reach 45,
+# log_reach 17; mut_noidxhold 11, mut_opennoidxhold 12, mut_nologhold
+# 18, mut_nohf 15.  Round 7's other witnesses and mutations report the
+# invariants above; their lengths are in the journal's "Round 8".
 reg_p_np4                     pass
 reg_p_rewrite_open            pass
 reg_p_rewrite_read            pass
@@ -487,3 +488,7 @@ reg_p_crash_hold              NoHoldRelease
 reg_p_crash_failinline        NoFailInline
 reg_p_mut_noidxhold           PunchSafe
 reg_p_mut_opennoidxhold       PunchSafe
+reg_p_log                     pass
+reg_p_log_reach               NoLogHoldBinds
+reg_p_mut_nologhold           PunchSafe
+reg_p_mut_nohf                NoLateCold
