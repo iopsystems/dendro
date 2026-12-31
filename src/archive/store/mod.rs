@@ -1385,8 +1385,9 @@ pub struct Archive {
     refused: Cell<bool>,
     /// Blobs a copy read ahead, oldest region `seq` first, in the view
     /// pinned by the `read_snapshot` it runs in (FORMAT-v6-regions §R9), by
-    /// offset: the read of each returns these bytes once. Emptied when the
-    /// outermost `read_snapshot` returns and when the view is opened again.
+    /// offset: a read of the same reference returns these bytes once.
+    /// Emptied when the copy's `restarting` returns and when the outermost
+    /// `read_snapshot` returns.
     prefetched: RefCell<BTreeMap<u64, (Ref, Vec<u8>)>>,
 }
 

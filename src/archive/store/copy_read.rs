@@ -157,7 +157,9 @@ impl Archive {
         #[cfg_attr(not(test), allow(unused_variables, unused_mut))]
         let mut n = 0usize;
         for r in refs {
-            if !seen.insert(r.offset) {
+            // An empty blob has the offset of the blob after it, and nothing
+            // to hold: passing over it leaves the offset to that blob.
+            if r.len == 0 || !seen.insert(r.offset) {
                 continue;
             }
             if held + u64::from(r.len) > budget {

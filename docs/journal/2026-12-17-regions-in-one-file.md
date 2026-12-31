@@ -5599,7 +5599,8 @@ The review reproduced one blocking finding:
   commit of 9600088 bytes does not fit a region of 8388608 bytes"),
   which a linear copy writes. `RowOps::add` now counts each row as its
   blob and `ROW_META_BYTES`, 36, the most a row takes, so an operation
-  is at most 256 KiB in all, or one row. Round 2's "every 256 KiB of
+  is at most 256 KiB besides the operation's header and name, or one
+  row. Round 2's "every 256 KiB of
   blobs" above is the old rule. The other ops a dense copy writes are
   sized by `op_lens`, meta included, one op at a time, so no other size
   was computed from blobs alone.
@@ -5651,12 +5652,13 @@ and caller row in the newest, so the catalog's order is not the order of
 `seq`. The region-0 test converts at 64 MiB regions: at 4 MiB or 16 MiB,
 the conversion's commits write zeros ahead (§R7.5, 8 MiB each) to the
 region's end, and the file is whole without the extension. Two of the
-reviewer's mutations change nothing a test can see on files dendro
-writes, and their code stays: `take_prefetched`'s reference check
-matters only for a catalog holding two references at one offset, which
-a damaged file can, and in-memory zeros only for zeros over bytes
-written before, which a dense copy into memory never writes; each is
-tested at its own level instead. The reopen's clear did nothing, and is
+reviewer's mutations were tested at their own level, and their code
+stays: `take_prefetched`'s reference check, and in-memory zeros, which
+matter only for zeros over bytes written before, which a dense copy into
+memory never writes. (This round said the reference check mattered only
+for a damaged file. It matters on a sound one: an empty blob and the
+blob after it have one offset, so the offset alone does not name a blob.
+The fourth round below tests it on such a file.) The reopen's clear did nothing, and is
 gone.
 
 The new row-meta tests use a lighter check than `check_copies`: both

@@ -906,8 +906,9 @@ fn a_copy_reads_every_blob_ahead_oldest_region_first() {
 }
 
 /// The read-ahead gives a blob's bytes only for the reference it read
-/// them for: a reference at the same offset with another length, as a
-/// damaged catalog can hold, is read from the file and checked there.
+/// them for: a reference at the same offset with another length is read
+/// from the file and checked there. An empty blob and the blob after it
+/// have one offset, so the offset alone does not name a blob.
 #[test]
 fn the_read_ahead_answers_only_the_reference_it_read() {
     let (_d, path) = tmp();
@@ -1014,4 +1015,70 @@ fn copies_of_a_cleaned_file_hold_the_contents_of_the_uncleaned_one() {
         assert_eq!(copied(&contents(&db)), copied(&want), "{to:?}");
         assert!(db.verify(Depth::Full).unwrap().problems.is_empty());
     }
+}
+
+/// An empty blob has the offset of the blob after it. The read-ahead
+/// passes over empty blobs, so ten caller rows of 50 bytes, each after an
+/// empty one, are all read ahead.
+#[test]
+fn the_read_ahead_holds_the_blob_after_an_empty_one() {
+    let (_d, path) = tmp();
+    let mut db = ArchiveMut::create_with_layout(&path, regions()).unwrap();
+    let id = db.insert_source(&meta(0)).unwrap();
+    let rows: Vec<_> = (0..20)
+        .map(|t| CallerRow {
+            ts: t,
+            blob: vec![t as u8; if t % 2 == 0 { 0 } else { 50 }],
+        })
+        .collect();
+    db.insert_caller_rows(id, "events", &rows).unwrap();
+    drop(db);
+    let src = Archive::open(&path).unwrap();
+    let refs = src.copy_refs(&|_, _| true, i64::MIN, i64::MAX).unwrap();
+    assert_eq!(refs.iter().filter(|r| r.len == 0).count(), 10);
+    src.read_snapshot(|s| {
+        s.prefetch(refs.clone())?;
+        let held = refs
+            .iter()
+            .filter(|r| r.len > 0 && s.take_prefetched(**r).is_some())
+            .count();
+        assert_eq!(held, 10, "blobs of 50 bytes held ahead");
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// An empty caller row and the segment after it in one commit have one
+/// offset: the read-ahead's reference check keeps the segment's bytes
+/// from reading as the empty row's, or the reverse, in a sound file.
+#[test]
+fn the_read_ahead_tells_an_empty_blob_from_the_blob_after_it() {
+    let (d, path) = tmp();
+    let mut db = ArchiveMut::create_with_layout(&path, regions()).unwrap();
+    let id = db.insert_source(&meta(0)).unwrap();
+    let seg = SegmentMeta {
+        rows: 1,
+        first_ts: 1,
+        last_ts: 2,
+    };
+    db.transaction(|tx| {
+        tx.insert_caller_rows(
+            id,
+            "events",
+            &[CallerRow {
+                ts: 1,
+                blob: vec![],
+            }],
+        )?;
+        tx.insert_segment(id, "cpu", 0, &seg, b"segment bytes")
+    })
+    .unwrap();
+    drop(db);
+    let src = Archive::open(&path).unwrap();
+    let want = contents(&src);
+    let snap = d.path().join("snap.dendro");
+    src.snapshot_into(&snap).unwrap();
+    assert_eq!(contents(&Archive::open(&snap).unwrap()), want);
+    let ser = Archive::open_bytes(src.serialize().unwrap()).unwrap();
+    assert_eq!(contents(&ser), want);
 }
