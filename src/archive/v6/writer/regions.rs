@@ -621,6 +621,8 @@ pub(crate) enum Mutation {
     CleanedDoesNotWait,
     /// A pass does not end when a write or sync of a cleaning fails.
     PassGoesOnAfterFailure,
+    /// A region closed during a pass may be a candidate in it.
+    CandidateClosedInPass,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -678,6 +680,7 @@ impl Mutation {
             Mutation::TestCountsWaitingWhole,
             Mutation::CleanedDoesNotWait,
             Mutation::PassGoesOnAfterFailure,
+            Mutation::CandidateClosedInPass,
         ];
         let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
             return Mutation::None;
@@ -894,6 +897,7 @@ enum Mutation {
     TestCountsWaitingWhole,
     CleanedDoesNotWait,
     PassGoesOnAfterFailure,
+    CandidateClosedInPass,
 }
 
 /// A test's change to a file before a writer open reads its tail again.

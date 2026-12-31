@@ -1110,3 +1110,57 @@ fn the_loops_test_counts_a_waiting_region_at_its_live_parts() {
     assert!(in_use * 5 <= live * 6, "{in_use} {live}");
     t.checks(&want);
 }
+
+/// §R7.4: a region the pass itself closes is not a candidate in it. With
+/// cold regions capped at 4 KiB, a cold region the victim's blobs fill is
+/// at most half live (its header block counts among its bytes), and would
+/// otherwise be chosen next, its copies moved into the next, and so on.
+/// The pass ends within the regions in use at its start, and the §R7.5
+/// bound, which leaves out the regions the pass closed, holds.
+#[test]
+fn a_pass_does_not_chase_its_own_copies() {
+    crate::archive::v6::writer::regions::set_cold_cap(Some(4 << 10));
+    struct Cap;
+    impl Drop for Cap {
+        fn drop(&mut self) {
+            crate::archive::v6::writer::regions::set_cold_cap(None);
+        }
+    }
+    let _c = Cap;
+    let mut t = T::new();
+    let id = t.id;
+    for q in 1..40u64 {
+        let m = SegmentMeta {
+            rows: 1,
+            first_ts: q as i64 * 10,
+            last_ts: q as i64 * 10 + 5,
+        };
+        let data = vec![q as u8; 1500];
+        t.db()
+            .insert_segment_with_index(id, "s", q, &m, &data, None)
+            .unwrap();
+    }
+    t.rows("x", 1..=40, 64 << 10);
+    let (_, victim) = t.head();
+    t.change();
+    let want = t.snap();
+    let at_start = t.stats().regions_in_use;
+    let seqs_before: BTreeSet<u64> = t.in_use().values().map(|v| v.0).collect();
+    t.retire("x", i64::MAX);
+    let closed_by_pass = t
+        .in_use()
+        .into_iter()
+        .filter(|(p, v)| v.1 == Role::Cold && !seqs_before.contains(&v.0) && *p != t.head().0)
+        .count();
+    assert!(
+        closed_by_pass >= 2,
+        "{closed_by_pass} cold regions closed by the pass"
+    );
+    let (end, victims, bound) = t.w(|w| w.last_pass()).unwrap();
+    assert!(t.w(|w| w.cleaned_seqs()).contains(&victim));
+    assert_ne!(end, PassEnd::VictimCap);
+    assert!(victims <= at_start, "{victims} victims, {at_start} regions");
+    assert!(bound.is_some_and(|b| b.is_ok()));
+    assert!(t.w(|w| w.clean_violation()).is_none());
+    t.checks(&want);
+}

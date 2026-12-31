@@ -272,13 +272,22 @@ impl Regions {
     /// live bytes, the lowest `seq` on a tie. A candidate is a closed
     /// region at most half of whose bytes are live, that does not wait,
     /// that holds no blob or part still to name, that no step has left
-    /// uncleaned in this pass (`left`), and whose cleaning was not refused
-    /// at its present live-byte count.
-    fn candidate(&self, head_end: u64, left: &BTreeSet<u64>) -> Option<u64> {
+    /// uncleaned in this pass (`left`), whose cleaning was not refused at
+    /// its present live-byte count, and that was in use when the pass
+    /// began (`at_start`): a region the pass itself closed holds copies it
+    /// has just written, and choosing it would let a pass chase its own
+    /// copies from region to region.
+    fn candidate(
+        &self,
+        head_end: u64,
+        left: &BTreeSet<u64>,
+        at_start: &BTreeSet<u64>,
+    ) -> Option<u64> {
         self.closed()
             .filter(|&(p, seq)| {
                 let live = self.live_in(seq);
-                !self.waits(seq)
+                (at_start.contains(&seq) || self.mutated(Mutation::CandidateClosedInPass))
+                    && !self.waits(seq)
                     && live.saturating_mul(2) <= self.written(p, seq, head_end)
                     && !self.holds_to_name(seq)
                     && (!left.contains(&seq) || self.mutated(Mutation::RefusedChosenAgain))
@@ -292,14 +301,20 @@ impl Regions {
     }
 
     /// §R7.5's bound at the end of a pass that did not stop on a failure:
-    /// the closed regions that do not wait, that no step left uncleaned,
-    /// and that hold no blob or part still to name, hold at most
-    /// max(F, 2) times the live bytes.
-    fn bound(&self, head_end: u64, left: &BTreeSet<u64>) -> std::result::Result<(), String> {
+    /// the closed regions that were in use when the pass began (`at_start`),
+    /// that do not wait, that no step left uncleaned, and that hold no blob
+    /// or part still to name, hold at most max(F, 2) times the live bytes.
+    fn bound(
+        &self,
+        head_end: u64,
+        left: &BTreeSet<u64>,
+        at_start: &BTreeSet<u64>,
+    ) -> std::result::Result<(), String> {
         let bytes: u64 = self
             .closed()
             .filter(|&(_, seq)| {
-                !self.waits(seq)
+                at_start.contains(&seq)
+                    && !self.waits(seq)
                     && !left.contains(&seq)
                     && !self.clean.refused.contains_key(&seq)
                     && !self.holds_to_name(seq)
@@ -374,6 +389,7 @@ impl LogWriter {
             return;
         }
         let victims_max = r.in_use.len() as u64;
+        let at_start: BTreeSet<u64> = r.in_use.values().map(|u| u.seq).collect();
         self.rg_mut().clean.running = true;
         let mut left = BTreeSet::new();
         let mut victims = 0u64;
@@ -395,7 +411,7 @@ impl LogWriter {
             if !r.over(head_end) {
                 break PassEnd::TestHolds;
             }
-            let Some(v) = r.candidate(head_end, &left) else {
+            let Some(v) = r.candidate(head_end, &left, &at_start) else {
                 break PassEnd::NoCandidate;
             };
             if victims >= victims_max {
@@ -444,7 +460,7 @@ impl LogWriter {
         let in_use: BTreeSet<u64> = r.in_use.values().map(|u| u.seq).collect();
         r.clean.cleaned.retain(|s| in_use.contains(s));
         r.clean.refused.retain(|s, _| in_use.contains(s));
-        let bound = (end != PassEnd::Failed).then(|| r.bound(head_end, &left));
+        let bound = (end != PassEnd::Failed).then(|| r.bound(head_end, &left, &at_start));
         if r.clean.violation.is_none() {
             r.clean.violation = match (&end, &bound) {
                 (PassEnd::VictimCap, _) => Some(format!(

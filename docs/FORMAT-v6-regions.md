@@ -1498,8 +1498,13 @@ candidates, the one with the fewest live bytes, the lowest `seq` on a
 tie. A *candidate* is a closed region at most half of whose bytes are
 live, that does not wait, that holds no blob or part the writer is
 still to name (§R7.2: its live items are not all known yet), that no
-step has left uncleaned in the same pass, and whose cleaning a call has
-not refused at its present live-byte count (below).
+step has left uncleaned in the same pass, whose cleaning a call has
+not refused at its present live-byte count (below), and that was in use
+when the pass began. A region the pass itself closes (a cold region its
+copies fill, a head region its carries fill) holds what the pass has
+just written; a cold region closed small counts its 4 KiB header block
+among its bytes, so its copies can be half of them or less, and choosing
+it would move the same copies again, into the next such region.
 
 A closed region *waits* while either of these holds:
 
@@ -1542,13 +1547,10 @@ hold, until they are freed.
 Victims are cleaned after a commit's sync, one after another, until the
 test holds, no candidate is left, or a cleaning stops on a failure
 (below): a *cleaning pass*. A pass cleans at most as many victims as
-regions were in use at its start, a writer constant: every victim is
-chosen once in a pass (it waits, or it is left uncleaned), and only a
-region the pass itself closes (a head region its carries fill, a cold
-region its copies fill) could add a candidate, which a region of
-restated live items is not, being more than half live. The cap guards
-that argument; a pass that reaches it ends as one whose test holds, and
-the simulation reports it as a violation.
+regions were in use at its start: every victim is chosen once in a pass
+(it waits, or it is left uncleaned), and a region the pass closes is not
+a candidate in it. The writer also stops a pass there, as a guard; the
+simulation reports a pass that reaches it as a violation.
 
 To clean a victim:
 
@@ -1712,10 +1714,10 @@ of its start, so the head region is allocated whole: the floor on
 allocated bytes is about one region, whatever is live.
 
 Bound on allocated bytes, at the end of a cleaning pass that did not
-stop on a failure (§R7.4). Take the closed regions (§R7.4) that do not
-wait, that no step left uncleaned and whose cleaning was not refused
-(§R7.4), and that hold no blob or part the writer is still to name
-(§R7.2). If the pass ended because the
+stop on a failure (§R7.4). Take the closed regions (§R7.4) that were in
+use when the pass began, that do not wait, that no step left uncleaned
+and whose cleaning was not refused (§R7.4), and that hold no blob or
+part the writer is still to name (§R7.2). If the pass ended because the
 loop's test holds, they hold at most F times the live bytes, since the
 test counts each of them whole. If it ended because no candidate is
 left, each of them is more than half live, so together they hold at
@@ -1725,13 +1727,21 @@ that stopped on a failure, they can hold more.
 
 Allocated bytes at that point are at most that, plus the head and the
 open cold region (the head's zeros ahead included), plus, whole, the
-regions that wait and the closed regions that hold a blob or part the
-writer is still to name, plus a header block per region in use and a
+regions that wait, the closed regions that hold a blob or part the
+writer is still to name, and the regions the pass itself closed, plus a
+header block per region in use and a
 tombstone block per free region (§R7.3). Outside this count are the
 regions a refused cleaning leaves (§R7.4), the positions held for a change (§R6.3, "Held
 positions"), and what stays allocated because a punch failed (§R7.3,
 §R6.3 step 4, §R6.5), was withheld after `ENOSPC` (§R7.6), or was not
 reached before the writer was killed (§R12).
+
+The regions a pass closes are a term of their own. They hold what the
+pass copied, live when it was copied, and what commits between its
+victims wrote; they are not candidates in that pass (§R7.4), so no
+half-live argument covers them, and a small region can be half live or
+less with nothing dead in it, its header block and `Index` counted among
+its bytes. The next pass counts them as it counts any closed region.
 
 The waiting regions are a term of their own. The loop's test counts them
 only at their live parts' bytes, so F does not bound them: when the test
