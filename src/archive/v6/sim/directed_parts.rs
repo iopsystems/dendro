@@ -1210,3 +1210,247 @@ fn the_leave_arm_after_a_failed_sync_in_the_retry() {
     }
     assert!(reached > 0);
 }
+
+/// `before`'s segments after `ops`, as a commit of them that landed would
+/// leave them.
+fn applied(before: &Segs, ops: &[Op<Vec<u8>>]) -> Segs {
+    let mut m: std::collections::BTreeMap<u64, _> = before.iter().map(|x| (x.0, *x)).collect();
+    for op in ops {
+        match op {
+            Op::Segment(g) => {
+                let crc = crc32c::crc32c(&g.data);
+                let len = g.data.len() as u32;
+                m.insert(g.seq, (g.seq, g.rows, g.first_ts, g.last_ts, len, crc));
+            }
+            Op::DropSegments { segments, .. } => {
+                for x in segments {
+                    m.remove(&x.1);
+                }
+            }
+            _ => {}
+        }
+    }
+    m.into_values().collect()
+}
+
+/// One seed of [`random_work_with_verify_after_every_end`]: `steps` random
+/// operations. An error says what went wrong and the steps before it.
+fn random_work(seed: u64, steps: u64) -> Result<(), String> {
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let caps = [Some(3 << 10), Some(8 << 10), Some(40 << 10), None];
+    let _cap = ColdCap;
+    crate::archive::v6::writer::regions::set_cold_cap(caps[rng.n(4) as usize]);
+    let mut s = Sim::new();
+    let mut q = 1000u64;
+    // The segments a reader may find: what the last commit that returned
+    // left, and each failed commit's after it.
+    let mut alts: Vec<Segs> = vec![segments_of(&s.catalog())];
+    let mut log: Vec<String> = vec![];
+    let fail = |step: u64, what: String, log: &[String]| {
+        Err(format!("step {step}: {what}\n   {}", log.join("\n   ")))
+    };
+    let seg = |s: &Sim, q: u64, len: usize| {
+        Op::Segment(SegmentOp {
+            source_id: s.src,
+            stream_id: s.stream,
+            seq: q,
+            rows: 1,
+            first_ts: q as i64 * 10,
+            last_ts: q as i64 * 10 + 5,
+            dropped_leading: 0,
+            data: vec![7; len],
+            index: None,
+        })
+    };
+    let verify = |p: &Path, step: u64, when: &str, log: &[String]| -> Result<(), String> {
+        let found: Vec<_> = problems(p)
+            .into_iter()
+            .filter(|p| !matches!(p, crate::archive::Problem::LostSyncMarker { .. }))
+            .collect();
+        if found.is_empty() {
+            Ok(())
+        } else {
+            fail(step, format!("{when}: {found:?}"), log)
+        }
+    };
+    for step in 0..steps {
+        let mut armed_crash = false;
+        if rng.n(6) == 0 && s.fs.hooks_pending() == 0 {
+            let n = 1 + rng.n(8);
+            s.fs.fail_nth_sync(Who::Writer, n);
+            log.push(format!("fail sync {n}"));
+        } else if rng.n(12) == 0 {
+            let n = 1 + rng.n(10);
+            s.fail_in(n);
+            log.push(format!("fail call {n}"));
+        } else if rng.n(10) == 0 && s.fs.hooks_pending() == 0 {
+            let (n, mode, x) = (1 + rng.n(6), rng.n(4), rng.n(u64::MAX) | 1);
+            power_loss_before_sync(&s.fs, n, mode, x);
+            armed_crash = true;
+            log.push(format!("power loss at sync {n}, mode {mode}"));
+        }
+        let crashes = s.fs.stats().crashes;
+        let mut end = false;
+        let mut ops: Vec<Op<Vec<u8>>> = vec![];
+        match rng.n(100) {
+            0..=34 => {
+                let k = 1 + rng.n(30);
+                ops = (q..q + k).map(|x| seg(&s, x, 8)).collect();
+                q += k;
+            }
+            35..=54 => {
+                ops = vec![seg(&s, q, 1 + rng.n(3 << 19) as usize)];
+                q += 1;
+            }
+            55..=69 => {
+                let c = segments_of(&s.catalog());
+                let k = 1 + rng.n(c.len() as u64 / 3 + 1) as usize;
+                let m = 1 + rng.n(3);
+                let mut d: Vec<(u32, u64)> = c
+                    .iter()
+                    .filter(|x| x.0 % m == 0)
+                    .take(k)
+                    .map(|x| (s.stream, x.0))
+                    .collect();
+                if d.len() + 5 > c.len() {
+                    d.truncate(c.len() / 2);
+                }
+                if !d.is_empty() {
+                    ops = vec![Op::DropSegments {
+                        source_id: s.src,
+                        segments: d,
+                    }];
+                }
+            }
+            70..=82 => {
+                let r = s.index().map_err(|e| e.to_string());
+                log.push(format!("index {r:?}"));
+            }
+            _ => end = true,
+        }
+        if !ops.is_empty() {
+            let before = segments_of(&s.catalog());
+            match s.lw(|w| w.commit(&ops)) {
+                Ok(()) => {
+                    alts = vec![segments_of(&s.catalog())];
+                    log.push(format!("{} ops", ops.len()));
+                }
+                Err(e) => {
+                    alts.push(applied(&before, &ops));
+                    log.push(format!("{} ops: {e}", ops.len()));
+                }
+            }
+        }
+        let crashed = armed_crash && s.fs.stats().crashes > crashes;
+        if crashed {
+            drop(s.w.take());
+            log.push("the power failed".into());
+            end = true;
+        }
+        if !end {
+            if s.lw(|w| w.pending_for_test()) == "none" {
+                verify(&s.path, step, "with the writer open", &log)?;
+            }
+            continue;
+        }
+        if !crashed {
+            let how = rng.n(4);
+            match how {
+                0 => drop(s.w.take()),
+                1 => s.kill(),
+                2 => s.power_loss(false),
+                _ => {
+                    let mut r = Rng(rng.n(u64::MAX) | 1);
+                    s.fs.crash(&mut |k| r.n(k as u64) as usize);
+                    drop(s.w.take());
+                }
+            }
+            log.push(format!("end {how}"));
+        }
+        let mut opened = false;
+        for _ in 0..8 {
+            // A reader and `verify` before any writer open.
+            match std::panic::catch_unwind(|| segments_at(&s.path)) {
+                Err(_) => return fail(step, "a reader fails".into(), &log),
+                Ok(g) if !alts.contains(&g) => {
+                    return fail(step, "a reader's segments differ".into(), &log)
+                }
+                _ => {}
+            }
+            verify(&s.path, step, "after an end", &log)?;
+            if rng.n(4) == 0 && s.fs.hooks_pending() == 0 {
+                let (n, mode, x) = (1 + rng.n(7), rng.n(4), rng.n(u64::MAX) | 1);
+                power_loss_before_sync(&s.fs, n, mode, x);
+            }
+            let crashes = s.fs.stats().crashes;
+            s.faults = Faults::none();
+            let o = ArchiveMut::open_with_layout_faults(&s.path, LAYOUT, s.faults.clone());
+            if s.fs.stats().crashes > crashes {
+                log.push("the power failed in a writer open".into());
+                continue;
+            }
+            match o {
+                Ok(w) => {
+                    s.w = Some(w);
+                    opened = true;
+                    break;
+                }
+                Err(e) => log.push(format!("open: {e}")),
+            }
+        }
+        if !opened {
+            return fail(step, "no writer open in 8".into(), &log);
+        }
+        let now = segments_of(&s.catalog());
+        if !alts.contains(&now) {
+            return fail(step, "the writer's segments differ".into(), &log);
+        }
+        alts = vec![now];
+        s.live_checks();
+    }
+    Ok(())
+}
+
+/// Random commits, drops, `Index`es, closes, kills and power losses, with
+/// failed calls and syncs and power losses inside an operation or a
+/// writer open, on cold regions of random caps. After every end, before
+/// any writer open, a reader must find the segments of the last commit
+/// that returned or of a failed one after it, and `verify(Full)` must
+/// report nothing but lost sync markers; with the writer open and no
+/// change owed, so must `verify`. Run seeds `FROM..TO` (default 1..40)
+/// of `STEPS` operations (default 120) each:
+///
+/// `FROM=260 TO=310 cargo test --release --all-features --lib
+/// random_work_with_verify_after_every_end -- --ignored --nocapture`
+#[test]
+#[ignore = "slow: run by hand"]
+fn random_work_with_verify_after_every_end() {
+    let env = |k: &str, d: u64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let (from, to, steps) = (env("FROM", 1), env("TO", 40), env("STEPS", 120));
+    let mut bad = vec![];
+    for seed in from..to {
+        let r = std::panic::catch_unwind(|| random_work(seed, steps));
+        let e = match r {
+            Ok(Ok(())) => continue,
+            Ok(Err(e)) => e,
+            Err(p) => format!(
+                "panic: {}",
+                p.downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default()
+            ),
+        };
+        let lines: Vec<&str> = e.lines().collect();
+        let tail = &lines[lines.len().saturating_sub(12).max(1)..];
+        println!("seed {seed}: {}\n{}", lines[0], tail.join("\n"));
+        bad.push(seed);
+    }
+    println!("{} bad of {from}..{to}: {bad:?}", bad.len());
+    assert!(bad.is_empty(), "{bad:?}");
+}
