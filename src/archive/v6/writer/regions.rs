@@ -203,7 +203,7 @@ impl Live {
     }
 
     /// The live bytes counted in region `seq`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "write"))]
     pub(crate) fn by_seq_for_test(&self, seq: u64) -> u64 {
         self.by_seq.get(&seq).copied().unwrap_or(0)
     }

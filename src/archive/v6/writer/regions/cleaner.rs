@@ -121,6 +121,10 @@ pub(crate) fn note(n: CleanNote) {
     let _ = n;
 }
 
+/// How the last pass ended, how many victims it cleaned, and §R7.5's bound
+/// at its end (`None` after a pass that stopped on a failure).
+pub(crate) type LastPass = (PassEnd, u64, Option<std::result::Result<(), String>>);
+
 /// The cleaner's state in a region writer.
 #[derive(Debug)]
 pub(crate) struct CleanState {
@@ -144,7 +148,7 @@ pub(crate) struct CleanState {
     /// whether §R7.5's bound held at its end (`None` after a pass that
     /// stopped on a failure, where it need not hold).
     pub(super) passes: u64,
-    pub(super) last: Option<(PassEnd, u64, Option<std::result::Result<(), String>>)>,
+    pub(super) last: Option<LastPass>,
     /// The most victims any pass has had.
     pub(super) most_victims: u64,
     /// The step a cleaning is at, and the step and error of the last
@@ -690,9 +694,7 @@ impl LogWriter {
     /// How the last cleaning pass ended, its victims, and whether §R7.5's
     /// bound held at its end; `None` before any pass.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn last_pass(
-        &self,
-    ) -> Option<(PassEnd, u64, Option<std::result::Result<(), String>>)> {
+    pub(crate) fn last_pass(&self) -> Option<LastPass> {
         self.regions.as_deref()?.clean.last.clone()
     }
 
