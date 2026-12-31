@@ -1814,4 +1814,30 @@ mod tests {
         g.read_exact_at(&mut b, BS).unwrap();
         assert_eq!(b, [7; 64], "the block's rewrite landed with it");
     }
+
+    /// A crash can keep a sector of a write past the end and lose the
+    /// write's extension of the length. Once the file grows again, the
+    /// bytes past the old end read as zeros, as POSIX requires of an
+    /// extending `ftruncate`, not as the kept sector.
+    #[test]
+    fn a_sector_kept_past_the_end_reads_as_zeros_once_the_file_grows() {
+        let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+        fs.set_torn(true);
+        let f = open(&fs.path("f"), OpenHow::CreateNew).unwrap();
+        f.write_zeros_at(2 * BS, 0).unwrap();
+        f.sync(Durability::Commit).unwrap();
+        fs.crash(&mut |_| 1);
+        let f = open(&fs.path("f"), OpenHow::ReadWrite).unwrap();
+        f.write_all_at(&[7; 2 * SECTOR as usize], 2 * BS).unwrap();
+        // Sector by sector; the first kept, the second lost; the length
+        // change lost.
+        let mut picks = [2, 1, 0, 0].into_iter();
+        fs.crash(&mut |_| picks.next().expect("four picks"));
+        let f = open(&fs.path("f"), OpenHow::ReadWrite).unwrap();
+        assert_eq!(f.len().unwrap(), 2 * BS, "the length change was lost");
+        f.set_len(3 * BS).unwrap();
+        let mut b = [1u8; SECTOR as usize];
+        f.read_exact_at(&mut b, 2 * BS).unwrap();
+        assert_eq!(b, [0; SECTOR as usize]);
+    }
 }
