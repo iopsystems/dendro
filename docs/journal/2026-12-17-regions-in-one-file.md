@@ -5158,10 +5158,11 @@ a later step's loop.
   cleared the set before it freed, so the set never decided anything.
   Its mutation never failed a test, and it is gone; the directed test
   now makes a second move fail at its cold header sync while the change
-  is owed, and is red with the owed-change guard removed.
-- *The end a writer open gives a cold region.* The trap the brief
-  named: a writer open gives a cold region the newest `Index` does not
-  list its header block's end (2026-12-29's round). A `MoveBlobs` after
+  is owed, and is red with the owed-change guard removed. That it closes
+  the cold region is held by `a_failed_move_commit_closes_its_cold_region`
+  (second round, below).
+- *The end a writer open gives a cold region.* A writer open gives a
+  cold region the newest `Index` does not list its header block's end (2026-12-29's round). A `MoveBlobs` after
   that `Index` names blobs past that end, so the open's region change
   would write a `Regions` section that cuts them off, and `verify`
   would report the moved blobs past the region's end. The open now
@@ -5193,7 +5194,8 @@ moved blob reported by `verify(Full)` through the segment's reference
 and failing its read), and
 `src/archive/v6/sim/directed_clean.rs` (4 tests on the simulated
 filesystem: a failed move then a kill then a power loss inside the next
-open, over each sync count and crash mode; a kill between the `Blobs`
+open, over each sync count, in one crash mode (`CrashMode::Adversarial`)
+with none, all or a random part of the unsynced data kept; a kill between the `Blobs`
 sync and the commit; a failed `MoveBlobs` commit holding its cold
 region until the change completes; a move into an unlisted cold region
 then a power loss inside the open).
@@ -5219,8 +5221,11 @@ the refresh that does not reopen on a `to` outside its vector (red in
 `verify` that does not skip cold regions in its past-the-log check (red
 in four of the writer tests, `verify_finds_a_damaged_moved_blob` among
 them).
-Writer: `UnnamedBlobsFree`, `OpenColdEndAtHeader`, a failed commit that
-leaves its cold region open, and frees while a change is owed.
+Writer: `UnnamedBlobsFree`, `OpenColdEndAtHeader`, and frees while a
+change is owed. A failed commit that leaves its cold region open was
+listed here in the first round, but stayed green: the test's second
+move failed its own sync, which closes the region anyway. The second
+round's test holds it.
 
 **Simulation.** The regions mix (`src/archive/v6/sim/harness.rs`) now
 writes caller rows, documents and the three operations at random
@@ -5252,3 +5257,79 @@ offset 168, which the log or the newest index's LiveRecords names, does
 not check"). The same program on the base commit of this step gives the
 same error, so the step did not cause it; it is left for a task of its
 own.
+
+### Step 5a, second round
+
+The review of the first round found two defects that block and one
+smaller one; each test below was seen red before its fix and green
+after, and red again with the fix in place under the mutation named.
+
+- **A carry gave a damaged caller row a new CRC.** `carry_caller_rows`
+  read each row from the file and restated it without checking it, so a
+  row damaged on disk was committed under a fresh CRC and from then on
+  read as sound; `verify` could not see it. `move_blobs` and
+  `carry_document` already checked. The carry now refuses the row
+  (`Corrupt`) before anything is committed. Test
+  `a_carry_does_not_give_a_damaged_caller_row_a_new_crc`
+  (`region_clean_tests.rs`); mutation `CarryTrustsRowCrc`.
+- **A writer open could issue a `seq` that a `MoveBlobs` in the base's
+  log names.** A segment moved to a cold region opened after the newest
+  `Index`, then dropped; a failed `Blobs` write freed the region; the
+  next header written at that position was torn by a power loss (§R2.7
+  allows it). Neither the header vector nor the newest `Index` then
+  shows the freed region's `seq`, so the open issued it again, to its
+  new head at the same position. If that open stopped before its
+  `Index`, every later open failed: "a moved blob names seq 2 at
+  position 1, and that seq is a Head region at position 1". A writer
+  open's `high_seq` is now at least the highest `seq` any `MoveBlobs` in
+  the base's log names, collected in the walk `index_names` already
+  makes of that log. It only skips numbers. With a change in progress
+  the base is the older head region, whose log holds every commit.
+  §R3, §R7.8 and §R8.3 state the rule. Test
+  `a_torn_header_after_a_free_does_not_reissue_a_seq_the_log_names`
+  (`sim/directed_parts/random_clean.rs`); mutation `OpenForgetsMovedSeq`.
+- **A blob named twice in one `move_blobs`** left the earlier copy's
+  record counted live: unread records were dropped from the counters
+  only when the commit failed. They are now dropped either way. Test
+  `a_blob_named_twice_in_one_move`; mutation `MoveKeepsUnreadCopies`.
+
+Rules that no committed test held, each now with a directed test seen
+red under a source change: a later carry with a lower `through_ts` must
+not lower the clip (`a_later_caller_carry_with_a_lower_through_ts_keeps_the_clip`
+in `catalog.rs`, red with `below_ts = Some(clip)`); the cold region's
+`end` put back when a `Blobs` record's sync fails
+(`a_failed_blobs_sync_leaves_the_cold_regions_end`, red with
+`r.ends.extend(before)` removed; a failed write does not reach the
+case, since `end` moves only after a write returns); the blobs-to-name
+hold cleared on that path (`a_failed_blobs_write_keeps_no_region_for_blobs_to_name`,
+red with `r.to_name.clear()` removed); a failed `MoveBlobs` commit
+closes its cold region (`a_failed_move_commit_closes_its_cold_region`,
+the next move with no failure between goes to another region, red under
+`MoveCommitKeepsCold`); and the refusal of a blob larger than an empty
+cold region writes nothing
+(`a_blob_larger_than_a_cold_region_is_refused_with_nothing_written`,
+red with the check removed).
+
+The reviewer's random test with readers is
+`random_cleaning_with_readers` (ignored; seeds from `FROM` to `TO`, all
+three crash modes), with two seeds in one mode in the gate. Its two long
+crash sweeps (every call of a move and of the next region change failed,
+a kill, a power loss before each call of the next open, three crash
+modes) take about five minutes each in a debug build, and stay as
+ignored tests; their reduced forms, one crash mode and a few calls, run
+in the gate in seconds. A synced read after a lost marker can still
+refuse the base's log as "not at the prev_end"; main has that defect
+without these operations, and the random test counts it rather than
+fails.
+
+The choices made where the draft was silent, now stated in §R7.8 as
+current behaviour: a `to` in a region no header holds is accepted at
+decode and refused only when still read at the log's end; a carried
+caller row is checked against the runs' bounds and clips, since a
+reader holds no rows (hence the writer's CRC check above); a carry of a
+name with nothing live and no row is a no-op; a `CarryDocument`
+restates the first revision with its uuid; a reader opens again rather
+than extend its vector on a `to` naming a region it does not hold; and
+`CarryCallerRows` gets no lower bound, so a name's live rows at or
+below `through_ts` must fit one commit, or the call is refused and the
+region is not cleaned (§R7.4 step 4).
