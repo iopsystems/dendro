@@ -5353,3 +5353,148 @@ crash mode (17708 moves, 9202 caller carries and 5903 document carries
 returned; 797 held views read as evicted; 11 synced reads met the
 lost-marker defect above), and both full crash sweeps (13689 power
 losses in the first, 4914 of them after a failed move).
+
+## Step 5b: the cleaner
+
+**What was built.** The loop of FORMAT-v6-regions §R7.4, and the freeing
+of head regions while the writer runs (§R7.2, §R7.3). Choice 6's seal and
+size gate, and copies and conversion, are not part of this step.
+
+- *The pass* (`src/archive/v6/writer/regions/cleaner.rs`). After each
+  commit that returns, `region_commit` runs `clean_pass`, unless a change
+  is owed, the writer has stopped, or a pass is already running (a pass's
+  own commits do not start another). The loop's test is
+  `in_use * 5 > live * 6` (F = 1.2, a writer constant), with the head and
+  the open cold region counted at their written bytes and a closed region
+  that waits counted at its live parts' bytes (2026-12-30's round). A
+  candidate is a closed region that does not wait, is at most half live,
+  holds nothing still to name, was in use when the pass began, was not
+  left uncleaned earlier in the pass, and whose cleaning was not refused
+  at its present live-byte count. The victim is the candidate with the
+  fewest live bytes, the lowest `seq` on a tie. Its cleaning runs §R7.4's
+  steps: the live rows as `CarryRows` commits of at most min(4 MiB, half a
+  region), the segment blobs as `MoveBlobs` of at most that many 41-byte
+  entries, the caller rows, the documents, and then the victim's `Index`
+  parts, rewritten in the open cold region and named by the next `Index`.
+- *Refusal and failure.* A step that returns `Error::Io`, or leaves a
+  change owed or the writer stopped, ends the pass: the next commit's
+  pass starts again from the loop's test. Any other error is a
+  *refusal*: a `CarryCallerRows` whose rows do not fit one commit, a
+  damaged row, caller row or document body (`Corrupt`), a later revision
+  of a uuid (`CarryDocument` restates only the first). Nothing was lost:
+  the operations check before they commit. The victim is left uncleaned
+  in this pass, and is not chosen again while its live-byte count stays
+  at the count it was refused at, so a refusal is not repeated every
+  pass. `space_stats` counts those regions as `regions_uncleanable`.
+- *The cap.* A pass cleans at most as many victims as regions were in
+  use when it began, and stops there. The first version reasoned that a
+  region the pass itself closes is more than half live, so cannot become
+  a candidate. The 300-seed random test showed that false. With the
+  simulation's 4 KiB cold cap, a cold region the pass's copies fill holds
+  a 4 KiB header block and about 4 KiB of live copies, so it is half live
+  with nothing dead in it, and the pass chased its own copies from region
+  to region until the cap (seed 180, three victims). Only regions in use
+  when the pass began are candidates now. The regions the pass closes
+  are a term of their own in §R7.5's bound, and the next pass counts them
+  like any other. Test `a_pass_does_not_chase_its_own_copies`; mutation
+  `CandidateClosedInPass`.
+- *Freeing head regions while running* (`free_unkept_cold` in
+  `regions/parts.rs`). After a region change completes, and after a pass
+  that cleaned a victim, the writer frees each closed region, head or
+  cold, that no catalog reference, part, blob still to name, or `Index`
+  in the base's log names. It runs a full sync first, then tombstones and
+  punches as §R7.3 says. Before this step a left head region was freed
+  only at the next writer open.
+- *A queued tail punch at a reused position.* `complete_change` queues
+  the left region's tail punch until the next full sync. If that region is
+  freed and its position reused before the punch runs, the punch would
+  zero the new region's log. `Regions::cancel_punches` drops a queued
+  punch overlapping a position when it is freed or reused (a cold region
+  opened, a header written). Test
+  `a_queued_tail_punch_does_not_punch_a_reused_position`, with a full
+  sync before a free failing first; mutation `QueuedPunchSurvivesReuse`.
+- *`MoveBlobs` checks its commit fits before writing.* `check_move_fits`
+  (`regions/clean.rs`) encodes the commit with each `to` at the width the
+  real one has, and refuses one larger than an empty region less its
+  header and `Index`, before any `Blobs` record is written. Test
+  `a_move_whose_commit_does_not_fit_writes_nothing` (120,000 entries);
+  mutation `MoveWritesBeforeFitCheck`.
+- *`space_stats`* (§R7.7): `cleanings`, `bytes_cleaned`,
+  `regions_waiting`, `regions_uncleanable`, and
+  `regions_with_stream_records` (closed regions holding a stream's
+  `rows_from` record, or its `carry` record with no live row, which
+  cleaning does not restate, so they are never freed).
+
+**Existing tests.** Eleven tests that name positions or count regions
+failed with the cleaner on, because the cleaner or a head free moved
+what they expected. Each was traced: five now keep left head regions
+until the next open (`set_free_heads_for_test(false)`), and six turn the
+cleaner off with the `no_cleaning()` guard.
+
+**Tests.** `src/archive/store/region_cleaner_tests.rs`, 17 tests through
+`ArchiveMut` and its `LogWriter`. Each checks the readers' answers
+before and after, the live counters against a rebuild from the catalog,
+a reopen giving the same catalog, and `verify(Full)`. They cover: a head
+victim freed at the next change; one kept while the `Index` hold names
+it; one kept while it holds a live item; a failed full sync before a
+free; the queued punch; the move that does not fit; caller rows that do
+not fit; a damaged row and a damaged document; a victim holding
+`rows_from`; passes within their victim cap while streams are carried
+again; a reader held across a pass, which keeps its answers or is
+`Evicted`; a follower's stream, the same with cleaning on and off; a
+cold victim with parts; the loop's test counting a waiting region at its
+live parts; a pass not chasing its own copies; and
+`each_failure_of_a_cleaning_ends_the_pass_and_the_next_pass_cleans_it`,
+which fails each call in turn and asserts that failures were reached at
+the rows, blobs (both the `Blobs` append and the `MoveBlobs` commit),
+caller rows, documents and parts steps.
+`src/archive/v6/sim/directed_cleaner.rs` runs the same failures on the
+simulated filesystem, then a kill, then a power loss before each sync of
+the next writer open in each crash mode, and runs `verify(Full)` before
+any later open.
+
+**Mutations** (`DENDRO_REGION_MUTATION`), each seen red in
+`region_cleaner_tests`: `HeadsWaitForOpen`, `HeadIgnoresIndexHold`,
+`QueuedPunchSurvivesReuse`, `MoveWritesBeforeFitCheck`,
+`RefusedChosenAgain`, `RefusedRetriedEveryPass`,
+`TestCountsWaitingWhole`, `CleanedDoesNotWait`,
+`PassGoesOnAfterFailure`, `CandidateClosedInPass`.
+
+**Simulation.** The cleaner is on in the simulation's region layout. The
+seed line gains `clean=[cleaned, heads freed while running, passes ended
+on a failure, refusals]`. `region_check_for_sim` reports a pass that
+reaches its cap, and a pass whose §R7.5 bound fails, as violations. The
+random test with readers (`random_cleaning_with_readers`) checks the
+same after every commit, and fails if no seed cleaned.
+
+**Counts at this step's code** (rustc 1.101.0; the sweeps ran at the
+commit that made only regions in use at a pass's start candidates, and
+the one after it changes only a type's name and a test helper's `cfg`).
+`cargo test --all-features --no-fail-fast` passes 1133 tests (17
+ignored); `cargo test --no-default-features --features archive` passes
+533 (2 ignored). `SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh
+adversarial 0 1000 4` exits 0: of the 1000 seeds, 848 cleaned a region,
+895 freed a head region while the writer ran, 166 ended a pass on a
+failure and 429 refused a cleaning. The linear sweep over the same range
+fails only on seeds 180 and 697. `random_cleaning_with_readers` passes
+seeds 1..301 in each crash mode (release build): 22251 cleanings, at
+most 27 victims in one pass, no pass at its cap and no failed bound;
+2480 held views read as evicted. `scripts/fuzz.sh 60 open_bytes
+open_path verify writer_open` found nothing.
+
+**Open questions.**
+
+- §R7.2's uploader condition is not built: the region layout has no
+  uploader yet, so no floor keeps a head region.
+- A region holding a stream's `rows_from` record, or its `carry` record
+  with no live row, is never freed (§R7.4 step 6 does not restate them).
+  `regions_with_stream_records` counts them. A rule that restates them
+  would need a catalog operation of its own.
+- The refusal rule (not chosen again until the live-byte count changes)
+  is the writer's choice. The spec states it, but the TLA+ model does not
+  check it, nor the cap, nor the in-pass rule.
+- `space_stats` through a reader handle reports zeros for the cleaner's
+  fields, which are the writer's state; the fields say so.
+- A cold region that holds only parts whose entries have all died has
+  live parts' bytes 0, so it waits and the loop's test counts it at 0.
+  That follows the definition; no test isolates that case.
