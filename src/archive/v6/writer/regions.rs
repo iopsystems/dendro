@@ -1639,7 +1639,10 @@ impl LogWriter {
             }
             Some(Pending::Leave { .. }) => {
                 self.prepare_parts()?;
-                // A failed sync in `prepare_parts` may have set it.
+                // `abandoned` as it is now: a full sync before a free in
+                // `prepare_parts` that failed, though it returned
+                // success, may have set it. A failed sync whose error
+                // `prepare_parts` returns sets it for the next attempt.
                 let abandoned = self.rg().leaving_abandoned();
                 (self.fresh_prev(abandoned), Rule::LowestFree)
             }
@@ -2280,25 +2283,21 @@ impl LogWriter {
         }
         // A region in use that the newest `Index` does not list and no
         // later header names: a cold region opened after that `Index` (an
-        // attempt whose `Index` failed or was lost), or a region freed
-        // before it whose tombstone did not last, its successor's gone.
-        // Its `end` is where the records that check in it end, read from
-        // its header block (§R3): the next `Index` lists it until it is
-        // freed.
+        // attempt whose `Index` failed or was lost), the head header of an
+        // earlier failed attempt of a change in progress, or a region
+        // freed before that `Index` whose tombstone did not last, its
+        // successor's gone. Its `end` is its header block's end, whatever
+        // records read there (§R3): they may be pages a failed sync
+        // dropped, still in the page cache (§R6.4). The next `Index` lists
+        // it until it is freed.
         {
-            let m = Mapped {
-                inner: &w.media,
-                space: &o_regions.space,
-                check_headers: false,
-            };
             let skip = o_regions.in_progress.map(|h| h.position);
             for (&p, u) in &in_use {
                 if p == o_regions.base.position || Some(p) == skip || ends.contains_key(&u.seq) {
                     continue;
                 }
-                let end = records_end(&m, u.seq, u.role == Role::Cold, region_bytes);
-                trace(|| format!("open: region p{p} seq {} unlisted, end {end}", u.seq));
-                ends.insert(u.seq, region_start(p, region_bytes) + end);
+                trace(|| format!("open: region p{p} seq {} unlisted", u.seq));
+                ends.insert(u.seq, region_start(p, region_bytes) + HEADER_BLOCK);
             }
         }
         let mut rg = Regions {
@@ -2696,46 +2695,4 @@ fn catalog_seqs(c: &Catalog) -> BTreeSet<u64> {
         }
     }
     seqs
-}
-
-/// How far into the region `seq` its records that check reach, from its
-/// header block on: the offset within the region where they end. In a
-/// cold region (`cold`) each must be a `Blobs` record numbered 0 whose
-/// every blob matches its CRC, as `verify` checks up to a cold region's
-/// listed `end` (§R9).
-fn records_end<R: ReadAt + ?Sized>(
-    m: &Mapped<'_, R>,
-    seq: u64,
-    cold: bool,
-    region_bytes: u64,
-) -> u64 {
-    use crate::archive::v6::codec::Get;
-    let limit = addr(seq, region_bytes);
-    let mut at = addr(seq, HEADER_BLOCK);
-    while at < limit {
-        let Ok(Some(f)) = read_framed(m, at, limit) else {
-            break;
-        };
-        if cold {
-            if f.head.kind != Kind::Blobs as u8 || f.head.number != 0 || f.head.index_offset != 0 {
-                break;
-            }
-            let mut g = Get::new(&f.meta);
-            let Ok(n) = g.count("blobs", 16) else { break };
-            let mut ok = true;
-            for _ in 0..n {
-                ok = ok
-                    && g.blob("blob").is_ok_and(|b| {
-                        b.offset.saturating_add(u64::from(b.len)) <= f.head.body_len
-                            && m.read_vec_at(f.body_start() + b.offset, b.len as usize)
-                                .is_ok_and(|v| crc32c::crc32c(&v) == b.crc)
-                    });
-            }
-            if !ok || g.finish("Blobs").is_err() {
-                break;
-            }
-        }
-        at = f.end();
-    }
-    within(at)
 }

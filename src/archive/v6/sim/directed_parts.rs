@@ -893,7 +893,7 @@ fn with_an_unlisted_cold_region() -> (Sim, Segs) {
 
 /// §R3, a cold region's `end`, at a writer open that finds a cold region
 /// no `Index` lists ([`with_an_unlisted_cold_region`]): the `Index` of
-/// the open's region change lists it with the end of its records until
+/// the open's region change lists it with its header block's end until
 /// the region is freed. The power fails just before each sync of the open
 /// in turn, keeping nothing unsynced, all of it, or a random part, and
 /// `verify` runs before any later writer open. Were the region listed with
@@ -1022,6 +1022,190 @@ fn prev_abandoned_after_a_failed_full_sync_in_a_change() {
         if h.seq != head.1 && a1 > a0 {
             reached += 1;
             assert!(h.prev.unwrap().abandoned, "sync {n}: {:?}", h.prev);
+        }
+    }
+    assert!(reached > 0);
+}
+
+/// Makes the power fail just before the writer's `n`th sync from now,
+/// keeping nothing unsynced (`mode` 0), all of it (1), or a random part
+/// that `seed` picks (any other `mode`).
+fn power_loss_before_sync(fs: &Arc<SimFs>, n: u64, mode: u64, seed: u64) {
+    let f = Arc::clone(fs);
+    let mut seen = 0;
+    fs.before_call(
+        move |who, call| {
+            if who == Who::Writer && call == super::fs::SimCall::Sync {
+                seen += 1;
+            }
+            seen == n
+        },
+        move || {
+            let mut r = Rng(seed);
+            f.crash(&mut |k| match mode {
+                0 => 0,
+                1 => k - 1,
+                _ => r.n(k as u64) as usize,
+            })
+        },
+    );
+}
+
+/// The segments a reader opens at `path`.
+fn segments_at(path: &Path) -> Segs {
+    let f = crate::archive::v6::sys::open(path, crate::archive::v6::sys::OpenHow::Read).unwrap();
+    segments_of(&crate::archive::v6::log::open(&f, "t").unwrap().catalog)
+}
+
+/// §R3, the `end` a writer open gives a region the newest `Index` does
+/// not list: an `Index` attempt opens a cold region and syncs its header,
+/// and its `f`th sync fails (1 the header's, 2 the parts', 3 the
+/// `Index`'s); the process is killed, so the parts written after a failed
+/// sync still read from the page cache. A writer open follows, during
+/// which the power fails just before its `n`th sync, keeping nothing
+/// unsynced, all of it, or a random part. The `Index` of the open's region
+/// change lists the region until its tombstone is durable; were its `end`
+/// taken from the records that read at the open, past what the disk
+/// holds, `verify` would report the region's records as stopping before
+/// that end. `verify` and the segments are checked before any later open.
+#[test]
+fn a_kill_after_a_failed_index_sync_then_a_power_loss_in_the_open() {
+    let mut ran = 0;
+    for f in 1..4u64 {
+        for n in 1..12u64 {
+            for mode in 0..6u64 {
+                let mut s = Sim::new();
+                s.segments(200, 300);
+                s.lw(|w| w.close_cold_for_test());
+                s.fs.fail_nth_sync(Who::Writer, f);
+                assert!(s.index().is_err());
+                s.kill();
+                let want = segments_at(&s.path);
+                assert_eq!(problems(&s.path), vec![], "sync {f}: before the open");
+                power_loss_before_sync(&s.fs, n, mode, mode * 77 + 5);
+                let o = ArchiveMut::open_with_layout(&s.path, LAYOUT);
+                if s.fs.hooks_pending() > 0 {
+                    continue;
+                }
+                drop(o);
+                ran += 1;
+                let ctx = format!("failed sync {f}, power loss at sync {n}, mode {mode}");
+                assert_eq!(problems(&s.path), vec![], "{ctx}");
+                assert_eq!(segments_at(&s.path), want, "{ctx}");
+            }
+        }
+    }
+    assert!(ran >= 100, "{ran}");
+}
+
+/// §R3, as above, with no failed sync in the attempt: the process is
+/// killed at the `k`th file call of an `Index` attempt, which may leave
+/// parts written and not synced. The next writer open's first sync fails,
+/// and the open with it, so nothing it read is made durable; the open
+/// after that loses power just before its `n`th sync, keeping only what
+/// was synced. `verify` and the segments are checked before any later
+/// open.
+#[test]
+fn a_kill_in_an_index_then_a_failed_open_then_a_power_loss_in_the_next() {
+    let (mut refused, mut ran) = (0, 0);
+    for k in 1..9u64 {
+        for n in 1..9u64 {
+            let mut s = Sim::new();
+            s.segments(200, 300);
+            s.lw(|w| w.close_cold_for_test());
+            s.faults.set(Some(Fault::FailFrom {
+                at: s.faults.count() + k,
+            }));
+            if s.index().is_ok() {
+                continue;
+            }
+            s.kill();
+            let want = segments_at(&s.path);
+            s.fs.fail_nth_sync(Who::Writer, 1);
+            if ArchiveMut::open_with_layout(&s.path, LAYOUT).is_ok() {
+                continue;
+            }
+            refused += 1;
+            power_loss_before_sync(&s.fs, n, 0, 0);
+            let o = ArchiveMut::open_with_layout(&s.path, LAYOUT);
+            if s.fs.hooks_pending() > 0 {
+                continue;
+            }
+            drop(o);
+            ran += 1;
+            let ctx = format!("killed at call {k}, power loss at sync {n}");
+            assert_eq!(problems(&s.path), vec![], "{ctx}");
+            assert_eq!(segments_at(&s.path), want, "{ctx}");
+        }
+    }
+    assert!(refused > 0 && ran >= 40, "refused {refused}, ran {ran}");
+}
+
+/// §R2.2's `prev_abandoned` through the `Leave` arm of a region change,
+/// in a file of many regions and no test hook owing the change: a commit
+/// that does not fit the head region makes a change, one of whose calls
+/// fails before the new header (`k`th call from the commit), so the change
+/// is owed with nothing yet abandoned. The retry's `n`th sync fails after
+/// the head region has records unsynced, so the writer leaves it after a
+/// failed sync; the commit after that makes the change. Its header says
+/// the region was left after a failed sync.
+#[test]
+fn the_leave_arm_after_a_failed_sync_in_the_retry() {
+    use crate::archive::v6::region::Vector;
+    let mut reached = 0;
+    for k in 1..4 {
+        for n in 1..3 {
+            let s = Sim::new();
+            for x in 6000..6045 {
+                s.put(x, 1300 << 10);
+            }
+            s.segments(200, 300);
+            s.lw(|w| w.close_cold_for_test());
+            let mut q = 5000;
+            while s.lw(|w| w.end_file_for_test()) % (4 << 20) < (3 << 20) {
+                s.put(q, 500 << 10);
+                q += 1;
+            }
+            assert!(s.lw(|w| w.regions_in_use_for_test()).len() >= 12);
+            let big = |q: u64| {
+                let op = Op::Segment(SegmentOp {
+                    source_id: s.src,
+                    stream_id: s.stream,
+                    seq: q,
+                    rows: 1,
+                    first_ts: q as i64 * 10,
+                    last_ts: q as i64 * 10 + 5,
+                    dropped_leading: 0,
+                    data: vec![7; 1300 << 10],
+                    index: None,
+                });
+                s.lw(|w| w.commit(&[op]))
+            };
+            s.fail_in(k);
+            let first = big(q);
+            s.faults.set(None);
+            if first.is_ok() || s.lw(|w| w.pending_for_test()) != "leave" {
+                continue;
+            }
+            s.fs.fail_nth_sync(Who::Writer, n);
+            let _ = big(q);
+            let left = s.lw(|w| w.pending_for_test()) == "leave";
+            let made = big(q + 1).is_ok();
+            assert_eq!(problems(&s.path), vec![], "call {k}, sync {n}");
+            if !(left && made) {
+                continue;
+            }
+            reached += 1;
+            let f = crate::archive::v6::sys::open(&s.path, crate::archive::v6::sys::OpenHow::Read)
+                .unwrap();
+            let uuid = s.lw(|w| w.header().file_uuid);
+            let v = Vector::read(&f, 4 << 20, &uuid).unwrap().unwrap();
+            let h = *v.newest_head().unwrap();
+            assert!(
+                h.prev.unwrap().abandoned,
+                "call {k}, sync {n}: {:?}",
+                h.prev
+            );
         }
     }
     assert!(reached > 0);
