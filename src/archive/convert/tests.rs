@@ -930,7 +930,7 @@ fn rows_of_v5_copy(db: &Archive) -> Streams {
 fn a_small_v5_file_converts_to_one_whole_region() {
     use crate::archive::v6::writer::regions::ZEROS_AHEAD;
     const N: u64 = 64 << 20;
-    assert!(N > 4 * ZEROS_AHEAD);
+    const { assert!(N > 4 * ZEROS_AHEAD) };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v5.dendro");
     {
