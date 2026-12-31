@@ -2558,16 +2558,24 @@ it gone. Both are `Evicted`.
   one `Index` at each region start and one before `Closed`, each at most
   T, with parts (§R3.1) written to cold regions before the `Index` that
   first names them. Copies read
-  regions oldest `seq` first and restart on `Evicted`, at most three times.
+  regions oldest `seq` first and restart on `Evicted`, three runs in all.
   `snapshot_into` and `serialize` of a region file write a region file
   with its `region_bytes`, and of a linear file a linear file;
   `copy_sources_into*` write the destination's layout, and a conversion
-  in place the layout its writer is opened with. Rows and caller rows
-  come before the segments. dendro sizes each commit of a copy to the
-  room the head region has when the commit starts, or to an empty
-  region's when its first operation does not fit there, leaving room for
-  an `Index` of T or of the newest `Index`'s length, whichever is larger,
-  and 64 KiB more. It reads the blobs a copy of a region file needs
+  in place the layout its writer is opened with. A copy of a region file
+  is whole regions, at least one. Rows and caller rows
+  come before the segments, the rows of one stream or one name in
+  operations of at most 256 KiB of blobs (or one larger row), so that
+  each fits a commit. dendro sizes each commit of a copy to the
+  room the head region has when the commit starts, or, when its first
+  operation does not fit there, to an empty region's beside the `Index`
+  the region change will write: the `Index` of what is committed so far,
+  as planned with its parts, and 64 bytes for the new regions' entries.
+  A copy can fail where its source did not: rows, caller rows and clock
+  offsets are copied before the segments, so a segment that filled most
+  of a region beside a small `Index` in the source does not fit beside
+  one that entries which stay inline, such as clock offsets, have grown.
+  The copy is then refused and writes no file. dendro reads the blobs a copy of a region file needs
   ahead of the writes, oldest `seq` first and in log order within a
   region, up to 256 MiB, and reads the rest as it writes them. A
   `copy_sources_into*` is one commit of the caller's transaction, so it

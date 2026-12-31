@@ -852,6 +852,11 @@ pub fn shared_sources(a: &Archive, b: &Archive) -> Result<Vec<String>> {
 /// On `Err` nothing of the copy is staged in `tx`: not the sources, rows or
 /// documents copied before the step that failed. A caller that ignores the
 /// error and commits writes what its other calls staged.
+///
+/// Into a destination in the regions layout the transaction is one commit,
+/// which must fit one region beside the `Index` the region change before
+/// it writes (FORMAT-v6-regions §R6.2, §R9): a larger one is refused when
+/// it commits, with nothing of it written.
 pub fn copy_sources_into(
     src: &Archive,
     tx: &Transaction<'_>,
@@ -875,7 +880,8 @@ pub fn copy_sources_into(
 /// its live tail, not the one the copy is minted with.
 ///
 /// On `Err` nothing of the copy is staged in `tx`, as with
-/// [`copy_sources_into`].
+/// [`copy_sources_into`]. Into a destination in the regions layout the
+/// whole transaction must fit one region, as with [`copy_sources_into`].
 pub fn copy_sources_into_as_copies(
     src: &Archive,
     tx: &Transaction<'_>,
@@ -1134,7 +1140,7 @@ fn copy_sources_snapshotted(
             if spec.keep_streams.is_some_and(|keep| !keep(stream.as_str())) {
                 continue;
             }
-            // After the segments, which a bound above them would refuse.
+            // Recorded after the segments: the order §R9 states.
             bounds.push((id, stream, ts));
         }
 

@@ -2530,6 +2530,15 @@ impl Archive {
     /// as the head region it starts in has room for, with an `Index` at
     /// each region start and before `Closed`. A reader of such a file reads
     /// the blobs ahead of the writes, oldest region first, up to 256 MiB.
+    /// Such a copy is at least one whole region long.
+    ///
+    /// A copy of a region file can fail where the source did not: the copy
+    /// writes rows, caller rows and clock offsets before the segments, so a
+    /// segment is written beside an `Index` that holds all of them. A
+    /// segment that filled most of a region beside a small `Index` in the
+    /// source does not fit once entries that stay in the `Index`, such as
+    /// clock offsets, have grown it; the copy is then refused, and writes
+    /// no file.
     ///
     /// Runs beside a writer without pausing it. When a blob it needs is
     /// gone under it ([`Error::Evicted`]), it opens the file again and
@@ -2541,7 +2550,10 @@ impl Archive {
     }
 
     /// The bytes [`snapshot_into`](Self::snapshot_into) writes, in memory.
-    /// [`open_bytes`](Self::open_bytes) reads them.
+    /// [`open_bytes`](Self::open_bytes) reads them. Of a linear file, that
+    /// is exactly its log. Of a region file, it is whole regions: at least
+    /// one, so an empty file of 128 MiB regions serializes to 128 MiB and
+    /// 4 KiB. It fails where `snapshot_into` does.
     pub fn serialize(&self) -> Result<Vec<u8>> {
         dense::serialize(self)
     }

@@ -771,6 +771,106 @@ fn rows_of_one_name_or_stream_over_a_region_convert_to_a_region_file() {
     assert_eq!(contents!(&Archive::open(&linear).unwrap()), want);
 }
 
+/// An in-place conversion to a region file whose copy changes region and
+/// writes `Index` parts, with each of its writes, syncs, truncates,
+/// renames and directory syncs failed in turn, once as a crash and once as
+/// a single failure (as `tests/convert.rs` does with a smaller file that
+/// fits one region). After each, the path holds the v5 file or the v6
+/// copy with the file's contents, and the next writer open succeeds, with
+/// the contents, and leaves a file that `verify` at `Depth::Full` accepts.
+#[test]
+fn a_conversion_to_regions_with_changes_and_parts_interrupted_at_any_call_loses_nothing() {
+    use crate::archive::store::copy_tests::{head_logs, regions, small_parts, S};
+    use crate::archive::{Depth, Faults};
+    let _p = small_parts();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.dendro");
+    {
+        let mut db = sqlite::ArchiveMut::create(&path).unwrap();
+        for n in 0..2 {
+            let mut m = meta(&format!("s{n}"));
+            for i in 0..30 {
+                m.metadata.insert(format!("key{i:02}"), "v".repeat(60));
+            }
+            let id = db.insert_source(&m).unwrap();
+            for seq in 0..30u64 {
+                let m = SegmentMeta {
+                    rows: 1,
+                    first_ts: seq as i64 * 10 + 1,
+                    last_ts: seq as i64 * 10 + 2,
+                };
+                db.insert_segment(id, "cpu", seq, &m, &vec![seq as u8; 150 << 10])
+                    .unwrap();
+            }
+            db.insert_wal_rows(id, &[row("cpu", 1000)]).unwrap();
+        }
+        db.put_document("view", "main", "v/1", "{}").unwrap();
+    }
+    let image = std::fs::read(&path).unwrap();
+    let want = contents_v5(&path);
+    let dry = Faults::new();
+    drop(ArchiveMut::open_with_layout_and_faults(&path, regions(), &dry).unwrap());
+    assert_eq!(contents!(&Archive::open(&path).unwrap()), want);
+    // The fault-free run changes region and writes parts, so the calls
+    // below include those of a region change and of a part write.
+    let heads = head_logs(&std::fs::read(&path).unwrap(), S).len();
+    assert!(heads >= 3, "{heads} head regions");
+    let o = crate::archive::v6::log::open(&std::fs::File::open(&path).unwrap(), "t").unwrap();
+    assert!(
+        o.regions.unwrap().parts.refs().next().is_some(),
+        "the newest Index names parts"
+    );
+    let calls = dry.calls();
+    for crash in [true, false] {
+        for n in 1..=calls {
+            let case = format!(
+                "{} at call {n} of {calls}",
+                if crash { "crash" } else { "failure" }
+            );
+            let p = dir.path().join(format!("{crash}{n}.dendro"));
+            std::fs::write(&p, &image).unwrap();
+            let faults = Faults::new();
+            if crash {
+                faults.crash_in(n, None);
+            } else {
+                faults.fail_in(n);
+            }
+            let r = ArchiveMut::open_with_layout_and_faults(&p, regions(), &faults).map(drop);
+            assert!(faults.fired(), "{case}: never reached");
+            let sniffed = sniff(&p).unwrap();
+            assert!(
+                matches!(sniffed, Sniff::Stamped { version: 5 | 6 }),
+                "{case}: {sniffed:?} ({r:?})"
+            );
+            assert_eq!(contents!(&Archive::open(&p).unwrap()), want, "{case}");
+            crate::archive::clear_conversion_cache();
+            let mut opened = false;
+            for _ in 0..100 {
+                match ArchiveMut::open_with_layout(&p, regions()) {
+                    Ok(_) => {
+                        opened = true;
+                        break;
+                    }
+                    Err(Error::InUse { .. }) => {
+                        std::thread::sleep(std::time::Duration::from_millis(20))
+                    }
+                    Err(e) => panic!("{case}: {e}"),
+                }
+            }
+            assert!(opened, "{case}: in use for 2 s");
+            assert_eq!(sniff(&p).unwrap(), Sniff::Stamped { version: 6 });
+            let a = Archive::open(&p).unwrap();
+            assert_eq!(contents!(&a), want, "{case}");
+            let rep = a.verify(Depth::Full).unwrap();
+            assert!(rep.problems.is_empty(), "{case}: {:?}", rep.problems);
+            drop(a);
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+    let left = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(left, 1, "only the first file is left");
+}
+
 /// Each stream's segment metadata and bytes, and live rows, by source
 /// labels.
 type Streams = Vec<(

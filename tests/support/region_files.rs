@@ -5,16 +5,47 @@
 
 use std::process::Command;
 
+/// `--include-ignored` and `--ignored`, as this process was given them.
+fn ignored_flags() -> Vec<String> {
+    std::env::args()
+        .skip(1)
+        .filter(|a| a == "--include-ignored" || a == "--ignored")
+        .collect()
+}
+
+/// The tests of this binary that a run with [`ignored_flags`] and no
+/// filter lists.
+fn listed() -> Vec<String> {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .arg("--list")
+        .args(ignored_flags())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "--list failed");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.strip_suffix(": test"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The count after `word` in a test summary line, e.g. `3` in `3 passed`.
+fn count(summary: &str, word: &str) -> usize {
+    summary
+        .split(';')
+        .find_map(|p| p.trim().strip_suffix(word))
+        .and_then(|p| p.trim().rsplit(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no count of {word} in {summary:?}"))
+}
+
 /// Run the tests of this binary in a child with `DENDRO_TEST_LAYOUT` at
 /// `layout`, passing on `--include-ignored` and `--ignored`, and fail with
-/// the child's output unless every test it ran passed and it ran one.
-fn run(layout: &str, args: Vec<String>) {
+/// the child's output unless every test it ran passed, and the tests it
+/// passed or ignored are the `expected` of this binary's listing.
+fn run(layout: &str, args: Vec<String>, expected: usize) {
     let mut args = args;
-    args.extend(
-        std::env::args()
-            .skip(1)
-            .filter(|a| a == "--include-ignored" || a == "--ignored"),
-    );
+    args.extend(ignored_flags());
     let out = Command::new(std::env::current_exe().unwrap())
         .env("DENDRO_TEST_LAYOUT", layout)
         .args(&args)
@@ -26,9 +57,13 @@ fn run(layout: &str, args: Vec<String>) {
         .find(|l| l.starts_with("test result:"))
         .unwrap_or("no summary")
         .to_string();
+    let ok = out.status.success()
+        && summary.starts_with("test result:")
+        && count(&summary, "failed") == 0
+        && count(&summary, "passed") + count(&summary, "ignored") == expected;
     assert!(
-        out.status.success() && summary.contains(" 0 failed") && !summary.contains(" 0 passed"),
-        "on region files ({layout}): {summary}\n{stdout}\n{}",
+        ok,
+        "on region files ({layout}), {expected} tests expected: {summary}\n{stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
     println!("on region files ({layout}): {summary}");
@@ -57,16 +92,29 @@ pub fn rerun_on_region_files(this: &str, large: &[&str]) {
     let path = d.path().join("probe.dendro");
     drop(dendro::archive::ArchiveMut::create(&path).unwrap());
     assert!(!is_region_file(&path), "this process writes linear files");
+    let all = listed();
+    assert!(all.iter().any(|n| n == this), "{this} is listed");
     let mut skip = Vec::new();
     for name in large {
         skip.push("--skip".into());
         skip.push(name.to_string());
     }
-    run("regions", skip);
+    // `--skip` leaves out every test whose name contains the pattern.
+    let rest = all
+        .iter()
+        .filter(|n| !large.iter().any(|l| n.contains(l)))
+        .count();
+    assert!(rest > 1, "more than {this} runs on region files");
+    run("regions", skip, rest);
     if !large.is_empty() {
         let mut only: Vec<String> = large.iter().map(|n| n.to_string()).collect();
         only.push(this.to_string());
         only.push("--exact".into());
-        run("regions:128", only);
+        let n = all
+            .iter()
+            .filter(|n| *n == this || large.contains(&n.as_str()))
+            .count();
+        assert_eq!(n, large.len() + 1, "every large test is listed");
+        run("regions:128", only, n);
     }
 }

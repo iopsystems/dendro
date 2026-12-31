@@ -366,3 +366,113 @@ fn random_sources_and_their_copies_hold_the_same_contents() {
 fn random_sources_written_with_failures_and_their_copies_agree() {
     random_copies(true, 101..109);
 }
+
+/// Seals nothing: a copy carries live rows as live rows.
+struct Never;
+
+impl crate::segment::SegmentEncoder for Never {
+    fn encode(
+        &self,
+        _ctx: &crate::segment::EncodeContext<'_>,
+        _rows: &[WalRow],
+    ) -> crate::segment::EncodeResult {
+        Ok(None)
+    }
+}
+
+/// `copy_sources_into` into a region file is one commit, which must fit
+/// one region: a copy of 6 MiB into 4 MiB regions is refused when it
+/// commits, and leaves the destination's contents and bytes as they
+/// were; the destination then takes writes and a smaller copy.
+#[test]
+fn copy_sources_into_a_region_file_over_a_region_is_refused_with_nothing_written() {
+    let (d, path) = tmp();
+    let mut db = ArchiveMut::create_with_layout(&path, rg(S)).unwrap();
+    let id = db.insert_source(&meta(0, 1, 1)).unwrap();
+    for seq in 0..12u64 {
+        let m = SegmentMeta {
+            rows: 1,
+            first_ts: seq as i64 * 10 + 1,
+            last_ts: seq as i64 * 10 + 2,
+        };
+        db.insert_segment(id, "cpu", seq, &m, &vec![7u8; 500 << 10])
+            .unwrap();
+    }
+    drop(db);
+    let src = Archive::open(&path).unwrap();
+    let dst = d.path().join("dst.dendro");
+    let mut out = ArchiveMut::create_with_layout(&dst, rg(S)).unwrap();
+    let o = out.insert_source(&meta(5, 1, 1)).unwrap();
+    out.insert_wal_rows(o, &[wal("a", 1, 10)]).unwrap();
+    let before = contents(&out);
+    let bytes = std::fs::read(&dst).unwrap();
+    let everything = crate::rewrite::CopySpec::everything();
+    let e = out
+        .transaction(|tx| crate::rewrite::copy_sources_into(&src, tx, &everything, &Never))
+        .unwrap_err();
+    assert!(e.to_string().contains("does not fit a region"), "{e}");
+    assert_eq!(contents(&out), before);
+    assert!(std::fs::read(&dst).unwrap() == bytes, "bytes written");
+    out.insert_wal_rows(o, &[wal("a", 2, 10)]).unwrap();
+    let spec = crate::rewrite::CopySpec {
+        start: 0,
+        end: 30,
+        ..crate::rewrite::CopySpec::everything()
+    };
+    let n = out
+        .transaction(|tx| crate::rewrite::copy_sources_into(&src, tx, &spec, &Never))
+        .unwrap();
+    assert_eq!(n, 1);
+    drop(out);
+    let p = Archive::open(&dst)
+        .unwrap()
+        .verify(Depth::Full)
+        .unwrap()
+        .problems;
+    assert!(p.is_empty(), "{p:?}");
+}
+
+/// The limit §R9 states: a segment of nearly a region, written beside a
+/// small `Index`, cannot be copied once 20,000 clock offsets, which stay
+/// inline and are copied before segments, have grown the `Index`. The
+/// copy is refused and writes no file.
+#[test]
+fn a_segment_that_fit_only_beside_a_small_index_is_not_copied() {
+    let (d, path) = tmp();
+    let mut db = ArchiveMut::create_with_layout(&path, rg(S)).unwrap();
+    let id = db.insert_source(&meta(0, 1, 1)).unwrap();
+    let m = SegmentMeta {
+        rows: 1,
+        first_ts: 1,
+        last_ts: 2,
+    };
+    db.insert_segment(id, "cpu", 0, &m, &vec![7u8; S as usize - (100 << 10)])
+        .unwrap();
+    for c in 0..20i64 {
+        db.transaction(|tx| {
+            for i in 0..1000 {
+                tx.insert_clock_offset(id, c * 1000 + i, i)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    drop(db);
+    let src = Archive::open(&path).unwrap();
+    assert!(src.verify(Depth::Full).unwrap().problems.is_empty());
+    let a = d.path().join("a.dendro");
+    let e = src.snapshot_into(&a).unwrap_err();
+    assert!(e.to_string().contains("does not fit a region"), "{e}");
+    assert!(!a.exists());
+    let e = src.serialize().unwrap_err();
+    assert!(e.to_string().contains("does not fit a region"), "{e}");
+}
+
+/// `serialize` of a region file is whole regions: an empty file of 128 MiB
+/// regions serializes to the first region's offset and one region.
+#[test]
+fn serialize_of_an_empty_region_file_is_one_region() {
+    let (_d, path) = tmp();
+    let db = ArchiveMut::create_with_layout(&path, rg(128 << 20)).unwrap();
+    assert_eq!(db.serialize().unwrap().len(), 134_221_824);
+}

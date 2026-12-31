@@ -276,6 +276,12 @@ fn copy(src: &sqlite::Archive, w: &mut LogWriter, mut on_segment: impl FnMut()) 
     if regions {
         order.sort_by_key(|g| g.0);
     }
+    // Each stream's caller indexes, read at its first segment and dropped
+    // after its last, with how many of its segments are still to copy.
+    let mut left: HashMap<(i64, usize), usize> = HashMap::new();
+    for g in &order {
+        *left.entry((g.1, g.3)).or_default() += 1;
+    }
     let mut indexes: HashMap<(i64, usize), Indexes> = HashMap::new();
     for (_, v5, id, j, seq, meta) in order {
         let name = &streams_of[usize::try_from(id - 1).expect("a source id from 1")][j];
@@ -285,7 +291,15 @@ fn copy(src: &sqlite::Archive, w: &mut LogWriter, mut on_segment: impl FnMut()) 
         let data = src.read_segment_bytes(v5, name, seq)?.ok_or_else(|| {
             Error::Message(format!("segment {seq} of {name} vanished during the copy"))
         })?;
-        let index = indexes[&(v5, j)].get(&seq).cloned().flatten();
+        let index = indexes
+            .get_mut(&(v5, j))
+            .and_then(|m| m.remove(&seq))
+            .flatten();
+        let n_left = left.get_mut(&(v5, j)).expect("counted above");
+        *n_left -= 1;
+        if *n_left == 0 {
+            indexes.remove(&(v5, j));
+        }
         let n = data.len() + index.as_ref().map_or(0, Vec::len);
         b.push(
             Op::Segment(SegmentOp {

@@ -5013,8 +5013,9 @@ seeds 180 and 697.
 - *`copy_sources_into*`.* Every carried source's rows, caller rows and
   clock observations are staged first, then every segment in order of
   `last_ts` (a materialized tail segment among them), then the stream
-  bounds, which a segment below them would otherwise be refused under,
-  then the documents. One order for both destination layouts, as
+  bounds, then the documents. Bounds after segments is only the order
+  used: a segment staged below a bound recorded first is not refused,
+  and moving the bounds first breaks no test. One order for both destination layouts, as
   FORMAT-v6.md §11.3 already stated for rows before segments.
 - *Conversion.* `ArchiveMut::open_with_layout(path, Layout::Regions)`
   of a v4 or v5 file converts it in place to a region file, by the same
