@@ -21,7 +21,7 @@ use super::{
 use crate::archive::v6::catalog::Catalog;
 use crate::archive::v6::codec::FileId;
 use crate::archive::v6::index::{self, encode_index_in, encode_index_with_parts, Addrs};
-use crate::archive::v6::ops::{decode_commit, encode_commit, Op};
+use crate::archive::v6::ops::{decode_commit_in, encode_commit, encode_commit_in, Op};
 use crate::archive::v6::record::{
     encode, encode_closed, encode_seeded, HeaderMeta, Kind, FORMAT_VERSION, MAGIC,
 };
@@ -403,7 +403,8 @@ impl RegionWriter {
     /// Write a commit of `ops` without its marker, changing region first
     /// when it does not fit (§R6.2); returns its file offset.
     pub(crate) fn commit_bare(&mut self, ops: &[Op<Vec<u8>>]) -> u64 {
-        let (meta, body) = encode_commit(ops);
+        let space = self.space();
+        let (meta, body) = encode_commit_in(ops, Some(&space));
         let len = encode(Kind::Commit as u8, 0, 0, &meta, &body).len() as u64;
         if len + crate::archive::v6::log::MARKER_LEN > self.room() {
             self.change_region(false);
@@ -420,7 +421,7 @@ impl RegionWriter {
         )
         .expect("fits")
         .body_start;
-        let decoded = decode_commit(&meta, body.len() as u64).expect("decodes");
+        let decoded = decode_commit_in(&meta, body.len() as u64, Some(&space)).expect("decodes");
         self.catalog
             .apply_commit(a, body_start, &decoded.ops)
             .expect("the test's commit applies");
@@ -432,7 +433,7 @@ impl RegionWriter {
     /// writer writes nothing more in the region (§R6.4); the next change
     /// names the commit's start as `prev_end`.
     pub(crate) fn commit_failed(&mut self, ops: &[Op<Vec<u8>>]) -> u64 {
-        let (meta, body) = encode_commit(ops);
+        let (meta, body) = encode_commit_in(ops, Some(&self.space()));
         let number = self.number;
         let at = self.record(Kind::Commit, &meta, &body);
         // The number is taken again by the next region's `Index`.

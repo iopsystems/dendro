@@ -666,7 +666,7 @@ impl LogWriter {
     /// region closed after a failure is a region left after a failure, and
     /// counts once toward the cap (§R6.3, "The cap"; §R6.4): past the
     /// limit the writer stops with this error.
-    fn cold_failed(&mut self, e: &std::io::Error) {
+    pub(super) fn cold_failed(&mut self, e: &std::io::Error) {
         let r = self.rg_mut();
         let closed = if r.mutated(Mutation::ColdStaysOpenAfterFailure) {
             r.cold.is_some()
@@ -704,7 +704,7 @@ impl LogWriter {
     /// no `Index`) synced before any record is written in it. A header
     /// whose write or sync fails holds its position until the next change
     /// completes, as a change's failed header does.
-    fn open_cold(&mut self) -> std::io::Result<()> {
+    pub(super) fn open_cold(&mut self) -> std::io::Result<()> {
         let p = self.take_position(Rule::LowestFree);
         let (start, region_bytes) = (self.rg().start(p), self.rg().region_bytes);
         if self.media.len_now()? < start + region_bytes {
@@ -777,6 +777,12 @@ impl LogWriter {
         keep.extend(r.log_parts.keys().map(|&b| seq_of(b)));
         if !r.mutated(Mutation::UnnamedPartsFree) {
             keep.extend(r.parts.iter().map(|p| seq_of(p.body.offset)));
+        }
+        if !r.mutated(Mutation::UnnamedBlobsFree) {
+            keep.extend(r.to_name.iter().copied());
+        }
+        if !r.mutated(Mutation::FailedMoveFrees) {
+            keep.extend(r.failed_moves.iter().copied());
         }
         let open = r.cold.map(|c| c.position);
         let victims: Vec<u32> = r

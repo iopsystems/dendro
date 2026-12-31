@@ -950,6 +950,24 @@ fn blobless(op: &Op<Vec<u8>>) -> Op<Blob> {
             stream_id: *stream_id,
             floor: *floor,
         },
+        Op::MoveBlobs { moves } => Op::MoveBlobs {
+            moves: moves.clone(),
+        },
+        Op::CarryCallerRows {
+            source_id,
+            name,
+            through_ts,
+            rows,
+        } => Op::CarryCallerRows {
+            source_id: *source_id,
+            name: name.clone(),
+            through_ts: *through_ts,
+            rows: rows.iter().map(|(ts, r)| (*ts, b(r))).collect(),
+        },
+        Op::CarryDocument { uuid, body } => Op::CarryDocument {
+            uuid: uuid.clone(),
+            body: b(body),
+        },
         Op::Unknown { code } => Op::Unknown { code: *code },
     }
 }

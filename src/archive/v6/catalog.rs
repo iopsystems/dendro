@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use super::codec::{Blob, FileId, Ref};
-use super::ops::{Op, BOUND_CALLER_ROWS, BOUND_STREAM};
+use super::ops::{Op, BOUND_CALLER_ROWS, BOUND_STREAM, MOVE_DATA, MOVE_INDEX};
 use crate::error::Error;
 
 /// A sealed segment.
@@ -223,10 +223,14 @@ enum Undo {
     SegmentInserted(u32, u32, u64),
     SegmentRemoved(u32, u32, u64, Segment),
     SegmentIndex(u32, u32, u64, Option<Ref>),
+    /// A segment's data and caller index before a `MoveBlobs`.
+    SegmentBlobs(u32, u32, u64, Ref, Option<Ref>),
     /// A run pushed to a caller-row name, and whether the name was held.
     CallerRun(u32, String, bool),
     /// A caller-row name's runs before a drop.
     Caller(u32, String, CallerName),
+    /// A caller-row name before a `CarryCallerRows`; `None` when not held.
+    CallerWas(u32, String, Option<CallerName>),
     ClockOffsetInserted(u32, i64),
     ClockOffsetsRemoved(u32, BTreeMap<i64, i64>),
     Bound((u32, u8, String), Option<i64>),
@@ -239,6 +243,8 @@ enum Undo {
     Heartbeat(u32, Option<u64>),
     Complete(u32, bool),
     PushedDocument,
+    /// A document revision's body before a `CarryDocument`, by position.
+    DocumentBody(usize, Ref),
     SkippedUnknown(bool),
 }
 
@@ -268,7 +274,7 @@ pub(crate) struct Applied(Vec<Undo>);
 #[cfg(test)]
 impl Undo {
     /// How many kinds of [`Undo`] there are.
-    const KINDS: usize = 23;
+    const KINDS: usize = 26;
 
     /// This step's kind, `0..KINDS`. Exhaustive, so a new kind is counted.
     fn kind(&self) -> usize {
@@ -296,6 +302,9 @@ impl Undo {
             Undo::Complete(..) => 20,
             Undo::PushedDocument => 21,
             Undo::SkippedUnknown(..) => 22,
+            Undo::SegmentBlobs(..) => 23,
+            Undo::CallerWas(..) => 24,
+            Undo::DocumentBody(..) => 25,
         }
     }
 }
@@ -323,7 +332,9 @@ impl Applied {
         let mut segments: BTreeMap<(u32, u32, u64), SegmentBefore> = BTreeMap::new();
         let mut removed_data: BTreeMap<(u32, u32, u64), Ref> = BTreeMap::new();
         let mut pushed: BTreeMap<(u32, &str), u32> = BTreeMap::new();
-        let mut dropped: BTreeMap<(u32, &str), &CallerName> = BTreeMap::new();
+        let mut dropped: BTreeMap<(u32, &str), Option<&CallerName>> = BTreeMap::new();
+        let mut pushed_documents = 0usize;
+        let mut bodies: BTreeMap<usize, Ref> = BTreeMap::new();
         for u in &self.0 {
             match u {
                 Undo::LiveInserted(s, t, ts) => {
@@ -357,11 +368,28 @@ impl Applied {
                         .entry((*s, *t, *q))
                         .or_insert(SegmentBefore::IndexWas(*old));
                 }
+                Undo::SegmentBlobs(s, t, q, data, index) => {
+                    let e = segments
+                        .entry((*s, *t, *q))
+                        .or_insert(SegmentBefore::Was(*data, *index));
+                    // A `SegmentIndex` earlier in the record changed only
+                    // the index: the data before the record is this one.
+                    if let SegmentBefore::IndexWas(old) = *e {
+                        *e = SegmentBefore::Was(*data, old);
+                    }
+                }
                 Undo::CallerRun(s, name, _) => {
                     *pushed.entry((*s, name.as_str())).or_default() += 1;
                 }
                 Undo::Caller(s, name, old) => {
-                    dropped.entry((*s, name.as_str())).or_insert(old);
+                    dropped.entry((*s, name.as_str())).or_insert(Some(old));
+                }
+                Undo::CallerWas(s, name, old) => {
+                    dropped.entry((*s, name.as_str())).or_insert(old.as_ref());
+                }
+                Undo::PushedDocument => pushed_documents += 1,
+                Undo::DocumentBody(i, old) => {
+                    bodies.entry(*i).or_insert(*old);
                 }
                 _ => {}
             }
@@ -414,13 +442,28 @@ impl Applied {
                 v.sort_unstable();
                 v
             };
-            let b = runs(old, true);
+            let b = old.map_or_else(Vec::new, |o| runs(o, true));
             let a = after
                 .sources
                 .get(&s)
                 .and_then(|x| x.caller.get(name))
                 .map_or_else(Vec::new, |c| runs(c, false));
             diff(&b, &a, out);
+        }
+        // Document bodies (§R7.1: a revision's body is live). A revision
+        // this record pushed had no body before it.
+        let first_pushed = after.documents.len() - pushed_documents;
+        let body_at =
+            |i: usize| -> Option<u64> { after.documents[i].content.as_ref().map(|c| c.1.offset) };
+        for i in first_pushed..after.documents.len() {
+            out.extend(body_at(i).map(|a| (a, 1)));
+        }
+        for (i, old) in bodies.into_iter().filter(|&(i, _)| i < first_pushed) {
+            let now = body_at(i);
+            if now != Some(old.offset) {
+                out.push((old.offset, -1));
+                out.extend(now.map(|a| (a, 1)));
+            }
         }
 
         /// `-1` for each address in `b` and not in `a`, `+1` for each in
@@ -606,6 +649,30 @@ impl Catalog {
                     .get_mut(&seq)
                     .expect("undo: segment held")
                     .index = index;
+            }
+            Undo::SegmentBlobs(s, t, seq, data, index) => {
+                let seg = st(self, s, t)
+                    .segments
+                    .get_mut(&seq)
+                    .expect("undo: segment held");
+                seg.data = data;
+                seg.index = index;
+            }
+            Undo::CallerWas(s, name, was) => {
+                let caller = &mut src(self, s).caller;
+                match was {
+                    Some(n) => {
+                        caller.insert(name, n);
+                    }
+                    None => {
+                        caller.remove(&name);
+                    }
+                }
+            }
+            Undo::DocumentBody(i, body) => {
+                if let Some(c) = self.documents[i].content.as_mut() {
+                    c.1 = body;
+                }
             }
             Undo::CallerRun(s, name, held) => {
                 let caller = &mut src(self, s).caller;
@@ -1078,6 +1145,134 @@ impl Catalog {
                     log.push(|| Undo::LiveRemoved(at.0, at.1, old));
                 }
             }
+            Op::MoveBlobs { moves } => {
+                for m in moves {
+                    let stream = self.stream(m.source_id, m.stream_id)?;
+                    let seg = stream.segments.get_mut(&m.seq).ok_or_else(|| {
+                        invalid(format!(
+                            "MoveBlobs names segment {}, which does not exist",
+                            m.seq
+                        ))
+                    })?;
+                    let old = match m.which {
+                        MOVE_DATA => seg.data,
+                        MOVE_INDEX => seg.index.ok_or_else(|| {
+                            invalid(format!(
+                                "MoveBlobs moves the caller index of segment {}, which has none",
+                                m.seq
+                            ))
+                        })?,
+                        w => {
+                            return Err(invalid(format!(
+                                "MoveBlobs names blob {w} of segment {}, not 0 or 1",
+                                m.seq
+                            )))
+                        }
+                    };
+                    if (old.len, old.crc) != (m.to.len, m.to.crc) {
+                        return Err(invalid(format!(
+                            "MoveBlobs gives segment {} a copy of {} bytes with CRC {:#x}; the \
+                             blob it moves has {} bytes with CRC {:#x}",
+                            m.seq, m.to.len, m.to.crc, old.len, old.crc
+                        )));
+                    }
+                    log.push(|| {
+                        Undo::SegmentBlobs(m.source_id, m.stream_id, m.seq, seg.data, seg.index)
+                    });
+                    if m.which == MOVE_DATA {
+                        seg.data = m.to;
+                    } else {
+                        seg.index = Some(m.to);
+                    }
+                }
+            }
+            Op::CarryCallerRows {
+                source_id,
+                name,
+                through_ts,
+                rows,
+            } => {
+                let source = self.source(*source_id)?;
+                let was = source.caller.get(name).cloned();
+                // Every carried row must be one a run in an earlier record
+                // reads, at or below `through_ts`: the catalog does not
+                // hold the rows, so a row's `ts` is what can be checked.
+                for (ts, _) in rows {
+                    let read = ts <= through_ts
+                        && was.as_ref().is_some_and(|n| {
+                            n.runs.iter().any(|r| {
+                                r.record < record
+                                    && r.first_ts <= *ts
+                                    && *ts <= r.last_ts
+                                    && r.reads(*ts)
+                            })
+                        });
+                    if !read {
+                        return Err(invalid(format!(
+                            "CarryCallerRows of {name:?} carries a row at ts {ts}, which is above \
+                             through_ts {through_ts} or not live"
+                        )));
+                    }
+                }
+                let Some(mut entry) = was.clone() else {
+                    // No row of the name is live: nothing to restate.
+                    return Ok(());
+                };
+                // Runs of earlier records stop being read at or below
+                // `through_ts`; a run of this record is not touched.
+                let clip = through_ts.checked_add(1);
+                entry.runs.retain_mut(|r| {
+                    if r.record >= record {
+                        return true;
+                    }
+                    let Some(clip) = clip else {
+                        return false;
+                    };
+                    r.below_ts = Some(r.below_ts.map_or(clip, |b| b.max(clip)));
+                    r.last_ts >= clip
+                });
+                if let (Some(first_ts), Some(last_ts)) = (
+                    rows.iter().map(|r| r.0).min(),
+                    rows.iter().map(|r| r.0).max(),
+                ) {
+                    entry.runs.push(CallerRun {
+                        record,
+                        op_index: u32::try_from(op_index).expect("op count is a u32"),
+                        first_ts,
+                        last_ts,
+                        count: u32::try_from(rows.len()).expect("row count is a u32"),
+                        below_ts: None,
+                    });
+                }
+                log.push(|| Undo::CallerWas(*source_id, name.clone(), was));
+                if entry.runs.is_empty() {
+                    source.caller.remove(name);
+                } else {
+                    source.caller.insert(name.clone(), entry);
+                }
+            }
+            Op::CarryDocument { uuid, body } => {
+                let Some(i) = self.documents.iter().position(|d| d.uuid == *uuid) else {
+                    return Err(invalid(format!(
+                        "CarryDocument names revision {uuid:?}, which does not exist"
+                    )));
+                };
+                let Some((_, held)) = self.documents[i].content.as_mut() else {
+                    return Err(invalid(format!(
+                        "CarryDocument restates revision {uuid:?}, a deletion with no body"
+                    )));
+                };
+                if (held.len, held.crc) != (body.len, body.crc) {
+                    return Err(invalid(format!(
+                        "CarryDocument gives revision {uuid:?} a body of {} bytes with CRC \
+                         {:#x}; its body has {} bytes with CRC {:#x}",
+                        body.len, body.crc, held.len, held.crc
+                    )));
+                }
+                let old = *held;
+                *held = body.at(body_start);
+                log.push(|| Undo::DocumentBody(i, old));
+            }
             Op::Unknown { .. } => {
                 log.push(|| Undo::SkippedUnknown(self.skipped_unknown));
                 self.skipped_unknown = true;
@@ -1090,7 +1285,7 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::archive::v6::ops::{AddSource, CarryRowOp, SegmentOp, WalRowOp};
+    use crate::archive::v6::ops::{AddSource, CarryRowOp, MoveBlob, SegmentOp, WalRowOp};
 
     fn blob(offset: u64) -> Blob {
         Blob {
@@ -1511,6 +1706,27 @@ mod tests {
                 created_wall_ns: 0,
                 supersedes: Some("d".into()),
             }),
+            // Region operations (FORMAT-v6-regions §R7.8).
+            Op::MoveBlobs {
+                moves: vec![MoveBlob {
+                    source_id: 1,
+                    stream_id: 1,
+                    seq: 2,
+                    which: MOVE_DATA,
+                    to: blob(70).at(0),
+                }],
+            },
+            // "e" reads ts 9 alone after the drop above.
+            Op::CarryCallerRows {
+                source_id: 1,
+                name: "e".into(),
+                through_ts: 9,
+                rows: vec![(9, blob(6))],
+            },
+            Op::CarryDocument {
+                uuid: "d2".into(),
+                body: blob(8),
+            },
             Op::Unknown { code: 200 },
         ]
     }
@@ -1738,6 +1954,28 @@ mod tests {
                     floor: None,
                 },
             ),
+            (
+                "MoveBlobs of no segment, after a move",
+                Op::MoveBlobs {
+                    moves: vec![move_data(2, 71), move_data(99, 72)],
+                },
+            ),
+            (
+                "CarryCallerRows of a row not live",
+                Op::CarryCallerRows {
+                    source_id: 1,
+                    name: "c".into(),
+                    through_ts: 5,
+                    rows: vec![(2, blob(0))],
+                },
+            ),
+            (
+                "CarryDocument of a deletion",
+                Op::CarryDocument {
+                    uuid: "d".into(),
+                    body: blob(0),
+                },
+            ),
         ];
         for (name, op) in failing {
             let mut ops = prefix();
@@ -1891,8 +2129,520 @@ mod tests {
                 stream_id: b,
                 floor: (t > 2).then_some(u),
             },
+            22 => Op::MoveBlobs {
+                moves: vec![MoveBlob {
+                    source_id: src(a),
+                    stream_id: b % 2 + 1,
+                    seq: (t % 3) as u64,
+                    which: (u % 3) as u8,
+                    to: blob(80 + a as u64).at(0),
+                }],
+            },
+            23 => Op::CarryCallerRows {
+                source_id: src(a),
+                name: name(b),
+                through_ts: t,
+                rows: (0..b % 3).map(|i| (u + i64::from(i), blob(0))).collect(),
+            },
+            24 => Op::CarryDocument {
+                uuid: name(b),
+                body: blob(0),
+            },
             _ => Op::Unknown { code: 200 },
         }
+    }
+
+    fn move_data(seq: u64, to: u64) -> MoveBlob {
+        MoveBlob {
+            source_id: 1,
+            stream_id: 1,
+            seq,
+            which: MOVE_DATA,
+            to: blob(to).at(0),
+        }
+    }
+
+    /// `rich` with segment 2 of stream 1 holding a caller index, and a
+    /// document revision "b" with a body.
+    fn with_moves() -> Catalog {
+        let mut c = rich();
+        c.apply_commit(
+            400,
+            440,
+            &[
+                Op::Segment(SegmentOp {
+                    source_id: 1,
+                    stream_id: 1,
+                    seq: 2,
+                    rows: 3,
+                    first_ts: 20,
+                    last_ts: 30,
+                    dropped_leading: 1,
+                    data: blob(0),
+                    index: Some(Blob {
+                        offset: 1,
+                        len: 5,
+                        crc: 9,
+                    }),
+                }),
+                Op::PutDocument(crate::archive::v6::ops::PutDocument {
+                    uuid: "b".into(),
+                    kind: "k".into(),
+                    name: "n".into(),
+                    content: Some(("schema".into(), blob(10))),
+                    created_wall_ns: 3,
+                    supersedes: None,
+                }),
+            ],
+        )
+        .unwrap();
+        c
+    }
+
+    fn apply(c: &Catalog, op: Op<Blob>) -> Result<Catalog, String> {
+        let mut c = c.clone();
+        c.apply_commit(900, 940, &[op]).map_err(|e| e.to_string())?;
+        Ok(c)
+    }
+
+    fn refused(c: &Catalog, op: Op<Blob>, what: &str) {
+        let e = apply(c, op).unwrap_err();
+        assert!(e.contains(what), "{e}");
+    }
+
+    fn seg(c: &Catalog, seq: u64) -> &Segment {
+        &c.sources[&1].streams[&1].segments[&seq]
+    }
+
+    /// `MoveBlobs` with `which` 0 changes where a segment's data is read
+    /// from, and nothing else of the segment or the catalog.
+    #[test]
+    fn a_move_of_data_changes_only_the_data_ref() {
+        let c = with_moves();
+        let to = Ref {
+            offset: 7 << 32 | 4096,
+            len: 1,
+            crc: 0,
+        };
+        let after = apply(
+            &c,
+            Op::MoveBlobs {
+                moves: vec![MoveBlob {
+                    to,
+                    ..move_data(2, 0)
+                }],
+            },
+        )
+        .unwrap();
+        let mut want = c.clone();
+        want.sources
+            .get_mut(&1)
+            .unwrap()
+            .streams
+            .get_mut(&1)
+            .unwrap()
+            .segments
+            .get_mut(&2)
+            .unwrap()
+            .data = to;
+        assert_eq!(after, want);
+        assert_eq!(seg(&after, 2).index, seg(&c, 2).index);
+    }
+
+    /// `MoveBlobs` with `which` 1 changes where its caller index is read
+    /// from, and nothing else.
+    #[test]
+    fn a_move_of_the_caller_index_changes_only_the_index_ref() {
+        let c = with_moves();
+        let to = Ref {
+            offset: 7 << 32 | 8192,
+            len: 5,
+            crc: 9,
+        };
+        let after = apply(
+            &c,
+            Op::MoveBlobs {
+                moves: vec![MoveBlob {
+                    which: MOVE_INDEX,
+                    to,
+                    ..move_data(2, 0)
+                }],
+            },
+        )
+        .unwrap();
+        let mut want = c.clone();
+        want.sources
+            .get_mut(&1)
+            .unwrap()
+            .streams
+            .get_mut(&1)
+            .unwrap()
+            .segments
+            .get_mut(&2)
+            .unwrap()
+            .index = Some(to);
+        assert_eq!(after, want);
+    }
+
+    /// A `MoveBlobs` whose segment, stream or source does not exist is
+    /// damage: the writer names only a segment of its catalog, and the
+    /// commits before it in the log are the same at every open.
+    #[test]
+    fn a_move_of_a_missing_segment_is_corrupt() {
+        let c = with_moves();
+        refused(
+            &c,
+            Op::MoveBlobs {
+                moves: vec![move_data(5, 0)],
+            },
+            "does not exist",
+        );
+        refused(
+            &c,
+            Op::MoveBlobs {
+                moves: vec![MoveBlob {
+                    stream_id: 99,
+                    ..move_data(2, 0)
+                }],
+            },
+            "does not exist",
+        );
+        refused(
+            &c,
+            Op::MoveBlobs {
+                moves: vec![MoveBlob {
+                    source_id: 9,
+                    ..move_data(2, 0)
+                }],
+            },
+            "does not exist",
+        );
+    }
+
+    /// A `which` other than 0 and 1 is damage; so is a move of the caller
+    /// index of a segment that has none.
+    #[test]
+    fn a_move_of_another_blob_is_corrupt() {
+        let c = with_moves();
+        refused(
+            &c,
+            Op::MoveBlobs {
+                moves: vec![MoveBlob {
+                    which: 2,
+                    ..move_data(2, 0)
+                }],
+            },
+            "not 0 or 1",
+        );
+        refused(
+            &rich(),
+            Op::MoveBlobs {
+                moves: vec![MoveBlob {
+                    which: MOVE_INDEX,
+                    ..move_data(1, 0)
+                }],
+            },
+            "which has none",
+        );
+    }
+
+    /// A copy is verbatim: a `to` whose length or CRC is not the moved
+    /// blob's is damage.
+    #[test]
+    fn a_move_to_a_blob_of_another_length_or_crc_is_corrupt() {
+        let c = with_moves();
+        for to in [
+            Ref {
+                offset: 1,
+                len: 2,
+                crc: 0,
+            },
+            Ref {
+                offset: 1,
+                len: 1,
+                crc: 1,
+            },
+        ] {
+            refused(
+                &c,
+                Op::MoveBlobs {
+                    moves: vec![MoveBlob {
+                        to,
+                        ..move_data(2, 0)
+                    }],
+                },
+                "the blob it moves has",
+            );
+        }
+    }
+
+    fn carry_caller(name: &str, through_ts: i64, ts: &[i64]) -> Op<Blob> {
+        Op::CarryCallerRows {
+            source_id: 1,
+            name: name.into(),
+            through_ts,
+            rows: ts.iter().map(|&t| (t, blob(0))).collect(),
+        }
+    }
+
+    fn runs(c: &Catalog, name: &str) -> Vec<CallerRun> {
+        c.sources[&1]
+            .caller
+            .get(name)
+            .map_or_else(Vec::new, |n| n.runs.clone())
+    }
+
+    /// `CarryCallerRows` restates the name's live rows at or below
+    /// `through_ts`: an earlier run wholly at or below it stops being
+    /// read, one that straddles it is clipped above it, and the carried
+    /// rows are a run of this record.
+    #[test]
+    fn a_caller_carry_supersedes_earlier_runs_at_or_below_through_ts() {
+        let mut c = rich();
+        c.apply_commit(
+            500,
+            540,
+            &[Op::CallerRows {
+                source_id: 1,
+                name: "e".into(),
+                rows: vec![(2, blob(0)), (3, blob(0))],
+            }],
+        )
+        .unwrap();
+        // Runs of "e": [1, 9] at 100, [2, 3] at 500.
+        let after = apply(&c, carry_caller("e", 5, &[1, 2, 3])).unwrap();
+        let r = runs(&after, "e");
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert_eq!((r[0].record, r[0].below_ts), (100, Some(6)));
+        assert!(!r[0].reads(5) && r[0].reads(9));
+        assert_eq!(
+            (
+                r[1].record,
+                r[1].op_index,
+                r[1].first_ts,
+                r[1].last_ts,
+                r[1].count,
+                r[1].below_ts
+            ),
+            (900, 0, 1, 3, 3, None)
+        );
+        // Nothing else changed.
+        let mut want = after.clone();
+        want.sources.get_mut(&1).unwrap().caller = c.sources[&1].caller.clone();
+        assert_eq!(want, c);
+        // At i64::MAX every earlier run stops being read.
+        let all = apply(&c, carry_caller("e", i64::MAX, &[9])).unwrap();
+        assert_eq!(
+            runs(&all, "e").iter().map(|r| r.record).collect::<Vec<_>>(),
+            vec![900]
+        );
+    }
+
+    /// A run of the same record, before the carry, is not superseded.
+    #[test]
+    fn a_caller_carry_leaves_a_run_of_its_own_record() {
+        let c = rich();
+        let mut after = c.clone();
+        after
+            .apply_commit(
+                900,
+                940,
+                &[
+                    Op::CallerRows {
+                        source_id: 1,
+                        name: "e".into(),
+                        rows: vec![(4, blob(0))],
+                    },
+                    carry_caller("e", 5, &[1]),
+                ],
+            )
+            .unwrap();
+        let r = runs(&after, "e");
+        assert_eq!(
+            r.iter()
+                .map(|r| (r.record, r.op_index, r.below_ts))
+                .collect::<Vec<_>>(),
+            vec![(100, 9, Some(6)), (900, 0, None), (900, 1, None)]
+        );
+    }
+
+    /// A carried row above `through_ts` is damage.
+    #[test]
+    fn a_caller_carry_of_a_row_above_through_ts_is_corrupt() {
+        refused(&rich(), carry_caller("e", 5, &[9]), "above");
+    }
+
+    /// A carried row that no run of an earlier record reads is not live,
+    /// and is damage: here below a drop's clip, and between runs.
+    #[test]
+    fn a_caller_carry_of_a_row_not_live_is_corrupt() {
+        let mut c = rich();
+        c.apply_commit(
+            500,
+            540,
+            &[Op::DropCallerRows {
+                source_id: 1,
+                name: "e".into(),
+                below_ts: 2,
+            }],
+        )
+        .unwrap();
+        refused(&c, carry_caller("e", 5, &[1]), "not live");
+        refused(&rich(), carry_caller("c", 5, &[2]), "not live");
+        refused(&rich(), carry_caller("nobody", 5, &[1]), "not live");
+    }
+
+    /// A carry of a name with no live row and no row carried changes
+    /// nothing; a carry of a source that does not exist is damage.
+    #[test]
+    fn a_caller_carry_of_nothing_changes_nothing() {
+        let c = rich();
+        assert_eq!(apply(&c, carry_caller("nobody", 5, &[])).unwrap(), c);
+        refused(
+            &c,
+            Op::CarryCallerRows {
+                source_id: 9,
+                name: "e".into(),
+                through_ts: 5,
+                rows: vec![],
+            },
+            "does not exist",
+        );
+        // With no row carried, the earlier rows at or below through_ts
+        // stop being read: none of them was live.
+        let after = apply(&c, carry_caller("e", 5, &[])).unwrap();
+        assert_eq!(runs(&after, "e")[0].below_ts, Some(6));
+    }
+
+    /// `CarryDocument` restates a revision's body: the revision keeps its
+    /// id (its position) and every field, and only its body's `ref`
+    /// changes, to the carry's record.
+    #[test]
+    fn a_document_carry_changes_only_the_body_ref() {
+        let c = with_moves();
+        let after = apply(
+            &c,
+            Op::CarryDocument {
+                uuid: "b".into(),
+                body: blob(3),
+            },
+        )
+        .unwrap();
+        let i = c.documents.iter().position(|d| d.uuid == "b").unwrap();
+        let mut want = c.clone();
+        want.documents[i].content.as_mut().unwrap().1 = blob(3).at(940);
+        assert_eq!(after, want);
+    }
+
+    /// A carry of a revision that does not exist, of a deletion, or with a
+    /// body of another length or CRC is damage.
+    #[test]
+    fn a_document_carry_of_no_body_or_another_body_is_corrupt() {
+        let c = with_moves();
+        refused(
+            &c,
+            Op::CarryDocument {
+                uuid: "zz".into(),
+                body: blob(0),
+            },
+            "does not exist",
+        );
+        refused(
+            &c,
+            Op::CarryDocument {
+                uuid: "d".into(),
+                body: blob(0),
+            },
+            "deletion",
+        );
+        refused(
+            &c,
+            Op::CarryDocument {
+                uuid: "b".into(),
+                body: Blob {
+                    offset: 0,
+                    len: 2,
+                    crc: 0,
+                },
+            },
+            "its body has",
+        );
+    }
+
+    /// Of two revisions with one uuid, a carry restates the first, the one
+    /// a read by uuid finds.
+    #[test]
+    fn a_document_carry_restates_the_first_revision_of_its_uuid() {
+        let mut c = with_moves();
+        c.apply_commit(
+            600,
+            640,
+            &[Op::PutDocument(crate::archive::v6::ops::PutDocument {
+                uuid: "b".into(),
+                kind: "k".into(),
+                name: "n".into(),
+                content: Some(("schema".into(), blob(0))),
+                created_wall_ns: 4,
+                supersedes: None,
+            })],
+        )
+        .unwrap();
+        let after = apply(
+            &c,
+            Op::CarryDocument {
+                uuid: "b".into(),
+                body: blob(3),
+            },
+        )
+        .unwrap();
+        let held: Vec<_> = after
+            .documents
+            .iter()
+            .filter(|d| d.uuid == "b")
+            .map(|d| d.content.clone().unwrap().1.offset)
+            .collect();
+        assert_eq!(held, vec![943, 640]);
+    }
+
+    /// The pin changes of each operation (the writer's live counters,
+    /// FORMAT-v6-regions §R7.1): the old copy stops counting and the new
+    /// one counts.
+    #[test]
+    fn each_region_operation_moves_its_pin() {
+        let c = with_moves();
+        let changes = |op: Op<Blob>| {
+            let mut after = c.clone();
+            let applied = after.try_commit(900, 940, &[op]).unwrap();
+            let mut out = Vec::new();
+            applied.pin_changes(900, &after, &mut out);
+            out.sort_unstable();
+            out
+        };
+        let to = Ref {
+            offset: 7 << 32 | 4096,
+            len: 1,
+            crc: 0,
+        };
+        assert_eq!(
+            changes(Op::MoveBlobs {
+                moves: vec![MoveBlob {
+                    to,
+                    ..move_data(2, 0)
+                }]
+            }),
+            vec![(440, -1), (to.offset, 1)]
+        );
+        assert_eq!(
+            changes(carry_caller("e", 9, &[1, 9])),
+            vec![(100, -1), (900, 1)]
+        );
+        assert_eq!(
+            changes(Op::CarryDocument {
+                uuid: "b".into(),
+                body: blob(3)
+            }),
+            vec![(450, -1), (943, 1)]
+        );
     }
 
     proptest::proptest! {
@@ -1904,7 +2654,7 @@ mod tests {
         #[test]
         fn try_commit_matches_a_copy_and_reverts(
             ops in proptest::collection::vec(
-                (0u8..23, 0u32..4, 1u32..8, -2i64..40, -2i64..40),
+                (0u8..26, 0u32..4, 1u32..8, -2i64..40, -2i64..40),
                 1..10,
             )
         ) {
