@@ -1082,3 +1082,91 @@ fn the_read_ahead_tells_an_empty_blob_from_the_blob_after_it() {
     let ser = Archive::open_bytes(src.serialize().unwrap()).unwrap();
     assert_eq!(contents(&ser), want);
 }
+
+/// Each stream's name, segment count and live-row count, sorted.
+fn streams_of(db: &Archive) -> Vec<(String, usize, usize)> {
+    let c = db.state.borrow().catalog().clone();
+    let mut out: Vec<_> = c
+        .sources
+        .values()
+        .flat_map(|s| s.streams.values())
+        .map(|s| (s.name.clone(), s.segments.len(), s.live.len()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// §R9: a writer drops the segments of one of three regions, frees the
+/// region and reuses it after the `at`th blob a `snapshot_into` reads
+/// ahead, for each blob, each region, and read-aheads of 60 bytes (one
+/// blob at a time, read again in the copy's own reads) and of everything.
+/// The copy either restarts and holds the file as it is after the change,
+/// or never meets the freed region and holds the file as it was; it is
+/// whole in both.
+#[test]
+fn a_copy_meets_a_freed_region_at_each_blob_it_reads() {
+    use super::copy_read::set_prefetch_limit;
+    let mut restarted = 0;
+    for budget in [Some(60u64), None] {
+        for at in 1..=7usize {
+            for victim in 0..3u32 {
+                let (d, path) = tmp();
+                let mut db = ArchiveMut::create_with_layout(&path, regions()).unwrap();
+                let id = db.insert_source(&meta(0)).unwrap();
+                for k in 0..3u8 {
+                    for q in 0..2u64 {
+                        let m = SegmentMeta {
+                            rows: 1,
+                            first_ts: q as i64 * 5,
+                            last_ts: q as i64 * 5 + 1,
+                        };
+                        db.insert_segment(id, &format!("o{k}"), q, &m, &[k; 40])
+                            .unwrap();
+                    }
+                    with_writer(&db, |w| w.force_region_change());
+                }
+                db.insert_wal_rows(id, &[wal("cpu", 100)]).unwrap();
+                let src = Archive::open(&path).unwrap();
+                let mut held = Some(db);
+                let _h = hook(move |_, n, _| {
+                    if n < at {
+                        return;
+                    }
+                    let Some(mut db) = held.take() else {
+                        return;
+                    };
+                    let stream = format!("o{victim}");
+                    db.transaction(|tx| {
+                        tx.delete_segment(id, &stream, 0)?;
+                        tx.delete_segment(id, &stream, 1)
+                    })
+                    .unwrap();
+                    with_writer(&db, |w| {
+                        w.free_for_test(&[victim]);
+                        w.force_region_change();
+                    });
+                    db.insert_wal_rows(id, &[wal("cpu", 200)]).unwrap();
+                });
+                set_prefetch_limit(budget);
+                let before = streams_of(&src);
+                let a = d.path().join("a.dendro");
+                let r = src.snapshot_into(&a);
+                set_prefetch_limit(None);
+                let case = format!("budget {budget:?}, blob {at}, region {victim}");
+                r.unwrap_or_else(|e| panic!("{case}: {e}"));
+                let n = take_restarts();
+                restarted += n;
+                let c = Archive::open(&a).unwrap();
+                let p = c.verify(Depth::Full).unwrap().problems;
+                assert!(p.is_empty(), "{case}: {p:?}");
+                if n > 0 {
+                    let now = contents(&Archive::open(&path).unwrap());
+                    assert!(contents(&c) == now, "{case}: not the file after the change");
+                } else {
+                    assert_eq!(streams_of(&c), before, "{case}");
+                }
+            }
+        }
+    }
+    assert!(restarted > 10, "{restarted} restarts");
+}

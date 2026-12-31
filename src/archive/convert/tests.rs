@@ -780,15 +780,24 @@ fn rows_of_one_name_or_stream_over_a_region_convert_to_a_region_file() {
     assert_eq!(contents!(&Archive::open(&linear).unwrap()), want);
 }
 
+/// A fault armed on each call of an in-place conversion.
+#[derive(Clone, Copy, Debug)]
+enum Interrupt {
+    /// A crash; a write at the call lands its first `short` bytes.
+    Crash(Option<usize>),
+    /// The call fails, and later calls go through.
+    Fail,
+    /// The call and every later one fail, as on a medium that has died.
+    FailFrom,
+}
+
 /// An in-place conversion to a region file whose copy changes region and
 /// writes `Index` parts, with each of its writes, syncs, truncates,
-/// renames and directory syncs failed in turn, once as a crash and once as
-/// a single failure (as `tests/convert.rs` does with a smaller file that
-/// fits one region). After each, the path holds the v5 file or the v6
-/// copy with the file's contents, and the next writer open succeeds, with
-/// the contents, and leaves a file that `verify` at `Depth::Full` accepts.
-#[test]
-fn a_conversion_to_regions_with_changes_and_parts_interrupted_at_any_call_loses_nothing() {
+/// renames and directory syncs interrupted in turn by each of `modes`.
+/// After each, the path holds the v5 file or the v6 copy with the file's
+/// contents, and the next writer open succeeds, with the contents, and
+/// leaves a file that `verify` at `Depth::Full` accepts.
+fn interrupted_conversions_to_regions_lose_nothing(modes: &[Interrupt]) {
     use crate::archive::store::copy_tests::{head_logs, regions, small_parts, S};
     use crate::archive::{Depth, Faults};
     let _p = small_parts();
@@ -830,19 +839,16 @@ fn a_conversion_to_regions_with_changes_and_parts_interrupted_at_any_call_loses_
         "the newest Index names parts"
     );
     let calls = dry.calls();
-    for crash in [true, false] {
+    for (m, &mode) in modes.iter().enumerate() {
         for n in 1..=calls {
-            let case = format!(
-                "{} at call {n} of {calls}",
-                if crash { "crash" } else { "failure" }
-            );
-            let p = dir.path().join(format!("{crash}{n}.dendro"));
+            let case = format!("{mode:?} at call {n} of {calls}");
+            let p = dir.path().join(format!("{m}-{n}.dendro"));
             std::fs::write(&p, &image).unwrap();
             let faults = Faults::new();
-            if crash {
-                faults.crash_in(n, None);
-            } else {
-                faults.fail_in(n);
+            match mode {
+                Interrupt::Crash(short) => faults.crash_in(n, short),
+                Interrupt::Fail => faults.fail_in(n),
+                Interrupt::FailFrom => faults.fail_from_in(n),
             }
             let r = ArchiveMut::open_with_layout_and_faults(&p, regions(), &faults).map(drop);
             assert!(faults.fired(), "{case}: never reached");
@@ -878,6 +884,25 @@ fn a_conversion_to_regions_with_changes_and_parts_interrupted_at_any_call_loses_
     }
     let left = std::fs::read_dir(dir.path()).unwrap().count();
     assert_eq!(left, 1, "only the first file is left");
+}
+
+/// [`interrupted_conversions_to_regions_lose_nothing`] with each call a
+/// crash, and once a single failure (as `tests/convert.rs` does with a
+/// smaller file that fits one region).
+#[test]
+fn a_conversion_to_regions_with_changes_and_parts_interrupted_at_any_call_loses_nothing() {
+    interrupted_conversions_to_regions_lose_nothing(&[Interrupt::Crash(None), Interrupt::Fail]);
+}
+
+/// The same with each call a crash that tears a write after 1 or 100,000
+/// bytes, and with the medium dead from each call on.
+#[test]
+fn a_conversion_to_regions_torn_or_on_a_dead_medium_at_any_call_loses_nothing() {
+    interrupted_conversions_to_regions_lose_nothing(&[
+        Interrupt::Crash(Some(1)),
+        Interrupt::Crash(Some(100_000)),
+        Interrupt::FailFrom,
+    ]);
 }
 
 /// Each stream's segment metadata and bytes, and live rows, by source
