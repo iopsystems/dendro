@@ -110,15 +110,23 @@ prerelease, but does not publish to crates.io.
   An `Index` whose inline size would exceed the smaller of a quarter
   region and 2 MiB moves entries into parts, written and synced to a cold
   region before the `Index` that names them: the oldest segments first,
-  one source at a time, then metadata, largest first. Later `Index`
+  one source at a time, then metadata, largest first, each part only
+  when it makes the `Index` shorter. Later `Index`
   records name a part again with the `dead` bits of the segments dropped
   or replaced since and the metadata keys patched or removed, and write
   it again when about half of it is dead outside its oldest end, or stop
   naming it when it is all dead. Every region an `Index` in the head
   region's log names, by a part or an inline reference, stays in use
   until the next region change, and so does a cold region holding parts
-  synced for an `Index` not yet written. A writer open adopts a file
-  whose `Index` names parts. The writer does not clean, and frees a
+  synced for an `Index` not yet written. The writer changes region
+  before an `Index` in the head region would take what its region's
+  `Index` records cost a reader to read, check and merge parts past half
+  the limit the reader sets, so the file never becomes one an open
+  refuses as `Corrupt`. A failed sync of parts, of a cold region's
+  header, or before a free, leaves the head region as a failed commit
+  does, and a cold region left after a failed part or header counts
+  toward the cap on regions left after failures. A writer open adopts a
+  file whose `Index` names parts. The writer does not clean, and frees a
   region at a writer open, after a failed header, and a cold region that
   nothing names when the writer changes region or closes a cold region;
   the background `Writer` has no layout option yet. An `Index` larger
