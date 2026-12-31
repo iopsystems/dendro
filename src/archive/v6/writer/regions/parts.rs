@@ -465,9 +465,15 @@ impl Regions {
 
 impl LogWriter {
     /// Before an `Index`: apply the rewrite rule, and write and sync the
-    /// new parts the `Index` needs (§R3.1). On error nothing changes but
-    /// the open cold region, which is closed (§R7.4: a failed part is never
-    /// named); the `Index` is not written.
+    /// new parts the `Index` needs (§R3.1). On error the `Index` is not
+    /// written and the parts this attempt wrote are given up (§R7.4: a
+    /// failed part is never named); the open cold region is closed, and
+    /// counts as a region left after a failure. An error can also hold a
+    /// position (a failed cold header), set a change owed (a failed sync
+    /// with bytes unsynced in the head region, §R6.4), count toward the cap
+    /// and stop the writer there (§R6.3), and free closed cold regions that
+    /// nothing keeps. A full sync before such a free that fails, on success
+    /// as on error, can set a change owed too: the caller checks for one.
     ///
     /// An `Index` that, as planned, would not fit an empty region beside a
     /// marker is refused first, with nothing written (§R2.1): what does
@@ -680,11 +686,15 @@ impl LogWriter {
 
     /// A cold region's header attempt at `p` failed: the position is held
     /// until the next change completes, as a change's failed header's is,
-    /// and counts once toward the cap, when it becomes held (§R6.3).
+    /// and counts once toward the cap, when it becomes held (§R6.3). A
+    /// header goes only to a position not held ([`Self::take_position`]),
+    /// so each failure holds a new one.
     fn cold_header_failed(&mut self, p: u32, e: &std::io::Error) {
         self.cold_failed(e);
         let r = self.rg_mut();
-        if r.held.insert(p) && !r.mutated(Mutation::ColdFailuresUncounted) && r.count_failure() {
+        let newly = r.held.insert(p);
+        debug_assert!(newly, "a cold header at a held position");
+        if !r.mutated(Mutation::ColdFailuresUncounted) && r.count_failure() {
             r.stopped = Some(e.to_string());
         }
     }

@@ -1471,6 +1471,13 @@ impl LogWriter {
         &self.catalog
     }
 
+    /// The catalog, to change without a commit: a test's way to a state
+    /// the commit checks do not let operations reach.
+    #[cfg(test)]
+    pub(crate) fn catalog_mut_for_test(&mut self) -> &mut Catalog {
+        &mut self.catalog
+    }
+
     pub(crate) fn header(&self) -> &HeaderMeta {
         &self.header
     }

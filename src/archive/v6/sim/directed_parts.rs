@@ -1040,3 +1040,32 @@ fn a_failed_full_sync_before_a_free_leaves_the_head_region_before_the_index() {
     }
     assert_eq!(reached, 1);
 }
+
+/// §R6.4's condition for leaving after a failed sync of the file: the head
+/// region holds bytes past its last record whose sync returned. With sync
+/// markers off, nothing lies unsynced after the last commit, so a failed
+/// sync of an `Index`'s parts gives the parts up and leaves nothing to
+/// lose in the head region: the writer stays there, and the next `Index`
+/// goes in the same region. A power loss then leaves a file that `verify`
+/// finds nothing in.
+#[test]
+fn a_failed_parts_sync_with_nothing_unsynced_stays_in_the_head_region() {
+    let mut s = Sim::new();
+    s.lw(|w| w.set_sync_markers_for_test(false));
+    s.segments(200, 300);
+    let head = s.lw(|w| w.head_region());
+    assert_eq!(
+        s.lw(|w| w.end_file_for_test()),
+        s.lw(|w| w.synced_end_for_test())
+    );
+    // The parts' sync: the open cold region takes them.
+    s.fs.fail_nth_sync(Who::Writer, 1);
+    assert!(s.index().is_err());
+    assert_eq!(s.fs.hooks_pending(), 0);
+    assert_eq!(s.lw(|w| w.pending_for_test()), "none");
+    s.index().unwrap();
+    assert_eq!(s.lw(|w| w.head_region()), head);
+    let want = s.catalog();
+    s.power_loss(false);
+    reads_as(&s.path, &want);
+}

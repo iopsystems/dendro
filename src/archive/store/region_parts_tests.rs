@@ -1014,11 +1014,23 @@ fn the_catalog_after_each_reopen_is_that_of_a_file_without_parts() {
     }
 }
 
+/// The parts cost a reader's open of `path` charges, as a share of its
+/// limit (§R3.1, "Reading").
+fn reader_parts_share(path: &Path) -> f64 {
+    use crate::archive::v6::log::{search_budget, PARTS_CHARGED};
+    PARTS_CHARGED.with(|c| c.set(0));
+    opened(path).unwrap();
+    let len = std::fs::metadata(path).unwrap().len();
+    PARTS_CHARGED.with(std::cell::Cell::get) as f64 / search_budget(len) as f64
+}
+
 /// The Index records written, one segment in and one out before each,
 /// until the head region changes (at most 300), with a writer open after
 /// `reopen_at` of them; then the file opens for reading and writing, and
-/// `verify` finds nothing. Returns how many were written before the change.
-fn indexes_over_large_parts(reopen_at: Option<usize>) -> usize {
+/// `verify` finds nothing. Returns how many were written before the change,
+/// and the largest share of its limit a reader's open charged for parts
+/// after each from the 61st on.
+fn indexes_over_large_parts(reopen_at: Option<usize>) -> (usize, f64) {
     let mut r = Rec::new();
     let mut seq = 1u64;
     while seq < 60_001 {
@@ -1039,6 +1051,7 @@ fn indexes_over_large_parts(reopen_at: Option<usize>) -> usize {
     seq += 1;
     let head = r.w(|w| w.head_region());
     let mut changed = None;
+    let mut most = 0.0f64;
     for n in 0..300 {
         if Some(n) == reopen_at {
             // A clean close, whose `Index` counts too, then a writer open
@@ -1060,6 +1073,11 @@ fn indexes_over_large_parts(reopen_at: Option<usize>) -> usize {
             changed = Some(n);
             break;
         }
+        if n >= 60 {
+            // The cost only grows until the change; the share is measured
+            // over the last ones, where it is highest.
+            most = most.max(reader_parts_share(&r.path));
+        }
     }
     // Without the writer's rule, the reader refuses the file by here.
     opened(&r.path).unwrap();
@@ -1067,7 +1085,7 @@ fn indexes_over_large_parts(reopen_at: Option<usize>) -> usize {
     let copy = r.killed_copy();
     drop(ArchiveMut::open_with_layout(&copy, layout()).unwrap());
     verified(&copy);
-    n
+    (n, most)
 }
 
 /// §R3.1 "The writer", the parts cost: a small inline `Index` over large
@@ -1075,12 +1093,17 @@ fn indexes_over_large_parts(reopen_at: Option<usize>) -> usize {
 /// parts cost of the base's log past what a reader accepts (eight times
 /// the file's length plus 1 MiB), and the file would no longer open. The
 /// writer changes region before an `Index` would take that cost past half
-/// the reader's limit, so the file opens for reading and writing.
+/// the reader's limit, so the file opens for reading and writing: no open
+/// after an in-region `Index` charges more than half the limit, and the
+/// last one charges more than a third (the rule changes region near half,
+/// not at once).
 #[test]
 fn indexes_over_large_parts_change_region_before_the_readers_parts_limit() {
-    let n = indexes_over_large_parts(None);
-    // Not at once: the rule changes region near half the reader's limit.
-    assert!(n > 50, "the change came after {n} Index records");
+    let (n, most) = indexes_over_large_parts(None);
+    assert!(
+        most <= 0.5 && most > 0.33,
+        "after {n} Index records, an open charged {most:.3} of its limit"
+    );
 }
 
 /// The parts cost of the base's log is taken up again at a writer open:
@@ -1088,8 +1111,8 @@ fn indexes_over_large_parts_change_region_before_the_readers_parts_limit() {
 /// not as many again after it.
 #[test]
 fn a_writer_open_takes_up_the_parts_cost_of_the_base_log() {
-    let alone = indexes_over_large_parts(None);
-    let n = indexes_over_large_parts(Some(alone / 2));
+    let (alone, _) = indexes_over_large_parts(None);
+    let (n, _) = indexes_over_large_parts(Some(alone / 2));
     assert!(
         n <= alone,
         "{n} Index records with an open, {alone} without"
@@ -1483,4 +1506,52 @@ fn index_requests_past_the_cap_hold_no_more_positions() {
     r.close();
     assert_eq!(norm(&opened(&r.path).unwrap()), want);
     verified(&r.path);
+}
+
+/// §R7.7's `regions_abandoned` counts a cold region closed after a failed
+/// part write (§R7.4), as it counts a head region left after a failure:
+/// the write of the first new part into the open cold region fails, and
+/// the count goes up by one, with no change owed.
+#[test]
+fn a_cold_region_closed_after_a_failed_part_counts_as_abandoned() {
+    let (_l, r) = with_parts();
+    r.segments(200, 300, 20);
+    let before = r.w(|w| w.region_stats().unwrap().regions_abandoned);
+    let open = cold_regions(&r);
+    // The first call is the part's write into the open cold region.
+    r.fail_in(1);
+    assert!(r.w(|w| w.write_index()).is_err());
+    r.faults.set(None);
+    assert_eq!(cold_regions(&r), open, "no cold region opened");
+    assert_eq!(r.w(|w| w.pending_for_test()), "none");
+    let after = r.w(|w| w.region_stats().unwrap().regions_abandoned);
+    assert_eq!(after, before + 1);
+}
+
+/// §R3.1 and §R2.1: an `Index` that, with everything that can move in
+/// parts, would not fit an empty region beside a marker is refused before
+/// any part is written, and the change it is for stays owed. A source's
+/// labels, which never move, are made larger than a region in the
+/// writer's catalog directly: the commit checks (§R6.2) keep operations
+/// from reaching such a catalog, and this refusal is the check behind
+/// them. New segments are inline, so the `Index` would write parts.
+#[test]
+fn an_index_too_large_with_its_parts_is_refused_before_any_part_is_written() {
+    let (_l, r) = with_parts();
+    r.segments(200, 300, 20);
+    r.w(|w| {
+        let src = w.catalog_mut_for_test().sources.get_mut(&r.src).unwrap();
+        src.labels.insert("big".into(), "x".repeat(S as usize));
+    });
+    let parts = r.held();
+    let regions = r.w(|w| w.regions_in_use_for_test());
+    let file = std::fs::metadata(&r.path).unwrap().len();
+    let calls = r.faults.count();
+    let e = r.w(|w| w.write_index()).unwrap_err().to_string();
+    assert!(e.contains("does not fit an empty region"), "{e}");
+    assert_eq!(r.faults.count(), calls, "nothing written");
+    assert_eq!(r.held(), parts);
+    assert_eq!(r.w(|w| w.regions_in_use_for_test()), regions);
+    assert_eq!(std::fs::metadata(&r.path).unwrap().len(), file);
+    assert_eq!(r.w(|w| w.pending_for_test()), "leave");
 }
