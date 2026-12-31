@@ -1788,6 +1788,16 @@ the same log to the same catalog, so no crash makes a well-formed
 operation fail these checks. The one exception is the freed region of a
 `MoveBlobs` `to`, above, which is why that case is not damage.
 
+**Open questions.** Where the draft was silent, this build chose, and
+the owner may choose otherwise: a `to` in a region no header holds is
+accepted at decode and refused only when still read at the log's end;
+a carried caller row is checked against the runs' bounds and clips, not
+against the rows themselves, which a reader does not hold; a carry of a
+name with nothing live and no row is a no-op rather than damage; a
+`CarryDocument` restates the first revision with its uuid; and a reader
+opens again, rather than extending its vector, on a `to` naming a region
+it does not hold.
+
 **The writer's calls.** The region writer has a crate-private call for
 each operation (§R7.4 steps 3 and 4), for the tests, the simulation and
 the cleaner of a later step. `MoveBlobs` reads each blob and checks its

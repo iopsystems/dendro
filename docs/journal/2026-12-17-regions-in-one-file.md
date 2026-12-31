@@ -4972,3 +4972,136 @@ stopped naming a part all of whose entries had died, and 551 freed a
 cold region (the fourth round: 972, 35, 791, 549; the open's `end` moves
 what a seed does). The linear sweep over the same range fails only on
 seeds 180 and 697.
+
+## Step 5a: the cleaning operations
+
+**What was built.** The three operations a cleaning writes (FORMAT-v6-regions
+§R7.8), `MoveBlobs` (0x90), `CarryCallerRows` (0x91) and `CarryDocument`
+(0x92), through the codec, the catalog, the readers, `verify`, the region
+writer's live counters and a crate-private writer call for each. Nothing
+chooses what to clean yet: the calls are for the tests, the simulation and
+a later step's loop.
+
+- *Codec* (`src/archive/v6/ops.rs`). `encode_commit_in` and
+  `decode_commit_in` take the region file's `Space`: a `MoveBlobs` `to`
+  is stored as `(seq, file offset, len, crc)` and held as a log address
+  (`Space::move_to_addr`). Without a space (a linear file) the decoder
+  refuses each of the three as an unknown operation with the high bit set
+  (`MustUnderstand`). Short and overlong bodies are `Malformed`.
+- *Catalog* (`src/archive/v6/catalog.rs`). The rules §R7.8 now states:
+  each damage case is `Corrupt`; a carry of a name with nothing live and
+  nothing carried is a no-op. Three undo kinds (`SegmentBlobs`,
+  `CallerWas`, `DocumentBody`) let `try_commit` revert them, and
+  `pin_changes` moves each pin from the old record to the new one.
+- *A `to` in a region freed since.* §R7.2 keeps a region for an `Index`
+  that names it, not for a commit, so a `MoveBlobs` early in the log can
+  name a cold region freed after the segment was dropped. Decoding
+  accepts a `seq` no header holds; an open whose catalog still reads a
+  segment from one is `Corrupt` (`log::moved_out_of_space`). A refresh
+  that meets a `to` naming a `seq` its vector does not hold opens again,
+  as it does for an `Index` (the spec's vector extension is still not
+  built; §R8.3 now says so).
+- *Documents are pins.* The writer's live counters counted a commit with
+  a document as kept whole. A revision's body is now an item like the
+  others (`live_on_commit(.., false)`), so a `CarryDocument` moves its
+  pin and a record holding only a deletion revision holds nothing live,
+  as the rebuild from the catalog already said.
+- *The writer calls* (`src/archive/v6/writer/regions/clean.rs`).
+  `move_blobs` reads and checks each blob, refuses a missing one or one
+  that does not fit an empty cold region before writing anything, writes
+  `Blobs` records of at most min(4 MiB, half a region, the cold cap) into
+  the open cold region (opening one when needed), syncs, counts the
+  records, and commits. The carries read the rows or body from the file
+  and commit them.
+- *Keeping the cold regions a move names.* Two cases. Blobs synced and
+  not yet named: a `MoveBlobs` whose commit does not fit the head region
+  changes region first, and that change's completion frees each cold
+  region nothing keeps, with no change owed at that point. The writer
+  keeps the cold regions it has written to for the call (`to_name`); test
+  `a_move_whose_commit_changes_region_keeps_the_cold_regions_it_names`,
+  red under `Mutation::UnnamedBlobsFree` (which the simulation's 1000
+  seeds do not catch). A failed `MoveBlobs` commit: the first build kept
+  a set of its cold regions until the change completed, but a failed
+  commit always leaves a change owed (`leave_after_failure`),
+  `free_unkept_cold` does nothing while one is owed, and the completion
+  cleared the set before it freed, so the set never decided anything.
+  Its mutation never failed a test, and it is gone; the directed test
+  now makes a second move fail at its cold header sync while the change
+  is owed, and is red with the owed-change guard removed.
+- *The end a writer open gives a cold region.* The trap the brief
+  named: a writer open gives a cold region the newest `Index` does not
+  list its header block's end (2026-12-29's round). A `MoveBlobs` after
+  that `Index` names blobs past that end, so the open's region change
+  would write a `Regions` section that cuts them off, and `verify`
+  would report the moved blobs past the region's end. The open now
+  gives such a region the end of the last record the catalog names
+  there, when that is further. Those records are on the disk: the
+  open's log up to there is synced, and a `Blobs` record is synced
+  before the `MoveBlobs` that names it is written. Sim test
+  `a_move_into_an_unlisted_cold_region_then_a_power_loss_inside_the_open`
+  power-fails before each of that open's syncs and checks `verify(Full)`
+  before any later open; red under `Mutation::OpenColdEndAtHeader`.
+- *Verify.* A blob a `MoveBlobs` names in a cold region whose `seq` is
+  above the base's was reported "past the end of the log"; the check now
+  skips cold regions (`verify/regions.rs`, `outside`). Found by
+  `checks()` in the writer tests.
+
+**Tests.** `src/archive/v6/ops.rs` (`regions` module: round trip as a
+proptest, a linear file refuses each, malformed bodies, a `to` that does
+not lie in a cold region), `src/archive/v6/catalog.rs` (14 tests of the
+rules), `src/archive/store/region_clean_tests.rs` (12 tests through
+`ArchiveMut` and its `LogWriter`: same bytes, live counters equal a
+rebuild, reader catalog equals the writer's, `verify(Full)` clean,
+reopen gives the same catalog; data and caller index moved, a segment
+of an `Index` part moved, caller rows and a document restated, a held
+view reading the old copy until its region is freed and then
+`Evicted`, a follower's stream the same with and without the
+operations, a move into a region freed since), and
+`src/archive/v6/sim/directed_clean.rs` (4 tests on the simulated
+filesystem: a failed move then a kill then a power loss inside the next
+open, over each sync count and crash mode; a kill between the `Blobs`
+sync and the commit; a failed `MoveBlobs` commit holding its cold
+region until the change completes; a move into an unlisted cold region
+then a power loss inside the open).
+
+**Mutations, each run against the test named and seen red.** Catalog:
+a move of a missing segment skipped; `which` 2 taken as the index; a
+move of a caller index a segment lacks taken as its data; length and CRC
+unchecked; a move of the data that also moves the index, and the
+reverse; a carried row above `through_ts` accepted; a carried row below
+a clip accepted; earlier runs not clipped; a run of the carry's own
+record clipped; a carry of nothing refused; a carry of a missing
+document applied to the first; a carry of a deletion a no-op; a document
+body of another length or CRC accepted; the last revision of a uuid
+restated instead of the first; each of the three pin moves dropped.
+Two mutations first stayed green: a carried row from a run of the same
+record (accepted under `r.record <= record`), and the `IndexWas` fix-up
+of a move after a `SegmentIndex` in one record; a test for each was
+added and is red under it. Readers: the open's freed-region check
+dropped, and decoding that refuses a `to` no header holds (both red in
+`a_move_into_a_region_freed_since_is_damage_only_while_its_segment_lives`);
+the refresh that does not reopen on a `to` outside its vector (red in
+`a_view_from_before_a_move_reads_the_old_copy_until_its_region_is_freed`).
+Writer: `UnnamedBlobsFree`, `OpenColdEndAtHeader`, a failed commit that
+leaves its cold region open, and frees while a change is owed.
+
+**Simulation.** The regions mix (`src/archive/v6/sim/harness.rs`) now
+writes caller rows, documents and the three operations at random
+targets, under the same failed syncs, kills and power losses; the oracle
+reads documents and caller rows of region files, and the live-counter
+check runs as before. One move in eight names a segment not held or a
+caller index a segment lacks, which the writer refuses with nothing
+written. The simulation's cold cap is 4 KiB, so a move picks blobs that
+fit. The seed line gains `cleaning=[moves, caller carries, document
+carries]`, the commits of each that returned, before `layout=`.
+
+**Counts at this step's code** (rustc 1.101.0). `cargo test
+--all-features --no-fail-fast` passes 1091 tests (14 ignored);
+`cargo test --no-default-features --features archive` passes 531 (2
+ignored). `SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0
+1000 4` exits 0: of the 1000 seeds, 337 committed a `MoveBlobs` (467
+commits), 292 a `CarryCallerRows` (348) and 127 a `CarryDocument` (148).
+The linear sweep over the same range fails only on seeds 180 and 697.
+`random_work_with_verify_after_every_end` passes seeds 1..301; of the
+300, 250 committed a `MoveBlobs`, 234 a `CarryCallerRows` and 129 a
+`CarryDocument`.
