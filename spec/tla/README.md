@@ -931,7 +931,8 @@ TLC names the claim they break, `ViewsNoExcluded`.
   `reg_p_faults_crash` up to the writer open: with three positions it has
   none left to complete the change at while the parts' cold region is in
   place; the writer open's completion at a fourth position,
-  `reg_p_np4`, reached: `reg_p_np4_redo`; the live retry is in
+  `reg_p_np4`, reached: `reg_p_np4_redo`, where the header is in the
+  file after a kill before its sync returned; the live retry is in
   `reg_p_faults`'s space, which checks only `PunchSafe` for parts, and in
   `reg_p_faults_crash`'s; the
   retry as the same `Index` record, `reg_p_crash_idxsame`, reached:
