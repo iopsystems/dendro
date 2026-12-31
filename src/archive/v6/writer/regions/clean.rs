@@ -92,7 +92,7 @@ impl LogWriter {
             return Ok(());
         }
         let r = self.rg();
-        let limit = BLOBS_RECORD_MAX.min(r.region_bytes / 2);
+        let limit = BLOBS_RECORD_MAX.min(r.region_bytes / 2).min(r.cold_cap);
         if let Some(i) = items
             .iter()
             .find(|i| blobs_record_len(1, i.bytes.len() as u64) > r.cold_cap)

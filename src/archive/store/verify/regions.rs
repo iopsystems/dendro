@@ -146,6 +146,11 @@ fn outside(r: &Regions, end: u64, rf: Ref) -> Option<String> {
             "at {w} bytes into region seq {seq} lies outside the region's records"
         ));
     }
+    // A cold region is not part of the log: a `MoveBlobs` can name one
+    // opened after the base (§R7.8).
+    if r.space.role(seq) == Some(Role::Cold) {
+        return None;
+    }
     if seq > r.base.seq || (seq == r.base.seq && addr(seq, stop) > end) {
         return Some(format!(
             "at {w} bytes into region seq {seq} runs past the end of the log"

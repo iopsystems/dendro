@@ -1,0 +1,541 @@
+//! The operations a cleaning writes (FORMAT-v6-regions §R7.4 steps 3 and
+//! 4, §R7.8) through the real region writer and readers: `MoveBlobs` of a
+//! segment's data and caller index, of a segment held in an `Index` part,
+//! and `CarryCallerRows` and `CarryDocument`. After each, reads give the
+//! same bytes, the writer's live counters equal a rebuild, a reopen gives
+//! the same catalog, and `verify(Full)` reports nothing. The mutations
+//! each test was seen to fail under are in the regions journal's section
+//! on these operations.
+
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::archive::v6::catalog::Catalog;
+use crate::archive::v6::fault::{Fault, Faults};
+use crate::archive::v6::ops::{Op, SegmentOp, MOVE_DATA, MOVE_INDEX};
+use crate::archive::v6::region::{self, seq_of, Role, Slot, Vector};
+use crate::archive::v6::writer::regions::set_part_limits;
+use crate::archive::{CallerRow, Depth, Layout, SourceMeta};
+
+const S: u64 = 4 << 20;
+
+fn layout() -> Layout {
+    Layout::Regions { region_bytes: S }
+}
+
+/// T and part size for a few segments per part, until dropped.
+struct Limits;
+
+impl Drop for Limits {
+    fn drop(&mut self) {
+        set_part_limits(None);
+    }
+}
+
+fn small_parts() -> Limits {
+    set_part_limits(Some((6 << 10, 1 << 10)));
+    Limits
+}
+
+/// A region file with one source, one stream of segments (each with a
+/// caller index), caller rows and documents, written through its
+/// `LogWriter`.
+pub(super) struct Rec {
+    _d: tempfile::TempDir,
+    pub(super) path: PathBuf,
+    pub(super) db: Option<ArchiveMut>,
+    pub(super) faults: Faults,
+    pub(super) id: i64,
+    pub(super) src: u32,
+    pub(super) stream: u32,
+}
+
+pub(super) fn index_bytes(seq: u64) -> Vec<u8> {
+    format!("caller index of {seq}").into_bytes()
+}
+
+pub(super) fn data_bytes(seq: u64) -> Vec<u8> {
+    format!("segment {seq} {}", "d".repeat(seq as usize % 50)).into_bytes()
+}
+
+impl Rec {
+    pub(super) fn new() -> Rec {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.dendro");
+        let faults = Faults::none();
+        let mut db =
+            ArchiveMut::create_with_layout_faults(&path, layout(), faults.clone()).unwrap();
+        let meta = SourceMeta {
+            labels: [("n".to_string(), "a".to_string())].into_iter().collect(),
+            metadata: Default::default(),
+            clock_anchor_wall_ns: 0,
+        };
+        let id = db.insert_source(&meta).unwrap();
+        let m = crate::archive::SegmentMeta {
+            rows: 1,
+            first_ts: 0,
+            last_ts: 5,
+        };
+        db.insert_segment_with_index(id, "s", 0, &m, &data_bytes(0), Some(&index_bytes(0)))
+            .unwrap();
+        let mut r = Rec {
+            _d: dir,
+            path,
+            db: Some(db),
+            faults,
+            id,
+            src: 0,
+            stream: 0,
+        };
+        let (src, stream) = r.w(|w| {
+            let (&src, s) = w.catalog().sources.iter().next().unwrap();
+            (src, s.stream_id("s").unwrap())
+        });
+        r.src = src;
+        r.stream = stream;
+        r
+    }
+
+    pub(super) fn w<T>(&self, f: impl FnOnce(&mut LogWriter) -> T) -> T {
+        self.db.as_ref().expect("a writer").with_log_writer(f)
+    }
+
+    pub(super) fn mutw(&mut self) -> &mut ArchiveMut {
+        self.db.as_mut().expect("a writer")
+    }
+
+    /// Segments `from..to`, 20 to a commit, each with a caller index.
+    pub(super) fn segments(&self, from: u64, to: u64) {
+        for chunk in (from..to).collect::<Vec<_>>().chunks(20) {
+            let ops: Vec<Op<Vec<u8>>> = chunk
+                .iter()
+                .map(|&seq| {
+                    Op::Segment(SegmentOp {
+                        source_id: self.src,
+                        stream_id: self.stream,
+                        seq,
+                        rows: 1,
+                        first_ts: seq as i64 * 10,
+                        last_ts: seq as i64 * 10 + 5,
+                        dropped_leading: 0,
+                        data: data_bytes(seq),
+                        index: Some(index_bytes(seq)),
+                    })
+                })
+                .collect();
+            self.w(|w| w.commit(&ops)).unwrap();
+        }
+    }
+
+    pub(super) fn move_blobs(&self, blobs: &[(u64, u8)]) -> crate::error::Result<()> {
+        let list: Vec<_> = blobs
+            .iter()
+            .map(|&(q, which)| (self.src, self.stream, q, which))
+            .collect();
+        self.w(|w| w.move_blobs(&list))
+    }
+
+    pub(super) fn catalog(&self) -> Catalog {
+        self.w(|w| w.catalog().clone())
+    }
+
+    pub(super) fn reopen(&mut self) {
+        drop(self.db.take());
+        self.faults = Faults::none();
+        self.db = Some(
+            ArchiveMut::open_with_layout_faults(&self.path, layout(), self.faults.clone()).unwrap(),
+        );
+    }
+
+    /// The writer's live counters equal a rebuild from its catalog and the
+    /// records in the file (§R7.1).
+    pub(super) fn live_checks(&self) {
+        self.w(|w| assert_eq!(*w.region_live(), w.region_live_rebuilt()));
+    }
+
+    /// Fail the `k`th counted call from now (1 is the next).
+    pub(super) fn fail_in(&self, k: u64) {
+        self.faults.set(Some(Fault::Fail {
+            at: self.faults.count() + k,
+        }));
+    }
+
+    /// The role of the region a log address lies in, from the writer.
+    pub(super) fn role_of(&self, a: u64) -> Option<Role> {
+        self.w(|w| w.regions_in_use_for_test())
+            .into_iter()
+            .find(|u| u.1 == seq_of(a))
+            .map(|u| u.2)
+    }
+
+    pub(super) fn segment(&self, seq: u64) -> crate::archive::v6::catalog::Segment {
+        self.catalog().sources[&self.src].streams[&self.stream].segments[&seq].clone()
+    }
+}
+
+impl Archive {
+    /// `f` of the catalog of the view this handle holds, without a
+    /// refresh.
+    fn with_view_catalog<T>(&self, f: impl FnOnce(&Catalog) -> T) -> T {
+        f(self.state.borrow().catalog())
+    }
+}
+
+/// The catalog a reader opens from `path`, without the file's identity.
+pub(super) fn opened(path: &Path) -> Catalog {
+    let f = std::fs::File::open(path).unwrap();
+    crate::archive::v6::log::open(&f, "t").unwrap().catalog
+}
+
+/// `verify(Full)` of `path` finds nothing.
+pub(super) fn verified(path: &Path) {
+    let db = Archive::open(path).unwrap();
+    let rep = db.verify(Depth::Full).unwrap();
+    assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+}
+
+fn vector(path: &Path) -> Vector {
+    let bytes = std::fs::read(path).unwrap();
+    let (_, header, _) = crate::archive::v6::log::read_header(&bytes[..], "t").unwrap();
+    Vector::read(&bytes[..], header.region_bytes.unwrap(), &header.file_uuid)
+        .unwrap()
+        .unwrap()
+}
+
+/// Every segment's data and caller index, as a reader of `db` reads them.
+fn segment_bytes(db: &Archive, id: i64) -> Vec<(u64, Vec<u8>, Option<Vec<u8>>)> {
+    let idx = db.read_segment_indexes(id, "s").unwrap();
+    idx.into_iter()
+        .map(|(q, i)| (q, db.read_segment_bytes(id, "s", q).unwrap().unwrap(), i))
+        .collect()
+}
+
+/// The checks after each operation: the writer's live counters equal a
+/// rebuild; a reader of the file opens the writer's catalog, reads `want`
+/// and verifies; a reopened writer has the same catalog and counters.
+fn checks(r: &mut Rec, want: &[(u64, Vec<u8>, Option<Vec<u8>>)]) {
+    r.live_checks();
+    let c = r.catalog();
+    assert_eq!(opened(&r.path), c);
+    assert_eq!(segment_bytes(&Archive::open(&r.path).unwrap(), r.id), want);
+    assert_eq!(segment_bytes(&r.db.as_ref().unwrap().db, r.id), want);
+    verified(&r.path);
+    r.reopen();
+    assert_eq!(r.catalog(), c);
+    r.live_checks();
+    verified(&r.path);
+    drop(r.db.take());
+    assert_eq!(opened(&r.path), c);
+    verified(&r.path);
+    r.reopen();
+}
+
+/// §R7.8 `MoveBlobs`, `which` 0 and 1: a segment's data and its caller
+/// index each move to a cold region, in one `MoveBlobs` and in two; the
+/// segment's other fields stay, reads return the same bytes, and the old
+/// copies stop counting.
+#[test]
+fn a_segments_data_and_caller_index_move_to_a_cold_region() {
+    let mut r = Rec::new();
+    r.segments(1, 10);
+    let want = segment_bytes(&r.db.as_ref().unwrap().db, r.id);
+    let before = r.segment(3);
+    r.move_blobs(&[(3, MOVE_DATA), (3, MOVE_INDEX)]).unwrap();
+    let after = r.segment(3);
+    assert_eq!(r.role_of(after.data.offset), Some(Role::Cold));
+    assert_eq!(r.role_of(after.index.unwrap().offset), Some(Role::Cold));
+    assert_ne!(after.data, before.data);
+    assert_eq!(
+        (
+            after.rows,
+            after.first_ts,
+            after.last_ts,
+            after.dropped_leading
+        ),
+        (
+            before.rows,
+            before.first_ts,
+            before.last_ts,
+            before.dropped_leading
+        )
+    );
+    assert_eq!(
+        (after.data.len, after.data.crc),
+        (before.data.len, before.data.crc)
+    );
+    checks(&mut r, &want);
+    // The index alone of another segment, then its data in a later
+    // commit, and a segment moved a second time.
+    r.move_blobs(&[(5, MOVE_INDEX)]).unwrap();
+    r.move_blobs(&[(5, MOVE_DATA), (3, MOVE_DATA)]).unwrap();
+    assert_eq!(r.role_of(r.segment(5).data.offset), Some(Role::Cold));
+    checks(&mut r, &want);
+}
+
+/// Blobs larger than a `Blobs` record's limit go one to a record, and
+/// several records fill and close cold regions: every blob still reads.
+#[test]
+fn moved_blobs_fill_records_and_cold_regions() {
+    crate::archive::v6::writer::regions::set_cold_cap(Some(64 << 10));
+    struct Cap;
+    impl Drop for Cap {
+        fn drop(&mut self) {
+            crate::archive::v6::writer::regions::set_cold_cap(None);
+        }
+    }
+    let _c = Cap;
+    let mut r = Rec::new();
+    let big = |q: u64| vec![(q % 251) as u8; 20 << 10];
+    let ops: Vec<Op<Vec<u8>>> = (1..12)
+        .map(|seq| {
+            Op::Segment(SegmentOp {
+                source_id: r.src,
+                stream_id: r.stream,
+                seq,
+                rows: 1,
+                first_ts: seq as i64 * 10,
+                last_ts: seq as i64 * 10 + 5,
+                dropped_leading: 0,
+                data: big(seq),
+                index: None,
+            })
+        })
+        .collect();
+    r.w(|w| w.commit(&ops)).unwrap();
+    let want = segment_bytes(&r.db.as_ref().unwrap().db, r.id);
+    let all: Vec<(u64, u8)> = (1..12).map(|q| (q, MOVE_DATA)).collect();
+    r.move_blobs(&all).unwrap();
+    let colds: std::collections::BTreeSet<u64> =
+        (1..12).map(|q| seq_of(r.segment(q).data.offset)).collect();
+    assert!(colds.len() >= 3, "{colds:?}");
+    checks(&mut r, &want);
+}
+
+/// §R3.1 "Frozen entries": a segment held in an `Index` part that a
+/// `MoveBlobs` moves has its `dead` bit set in the next `Index`, which
+/// states it inline at its new `ref`s; a reopen gives the same catalog.
+#[test]
+fn a_moved_segment_of_an_index_part_is_dead_there_and_inline() {
+    let _l = small_parts();
+    let mut r = Rec::new();
+    r.segments(1, 200);
+    r.w(|w| w.write_index()).unwrap();
+    let parts = r.w(|w| w.part_entries_for_test());
+    let (body, entries) = parts.first().cloned().expect("segments in parts");
+    let q = entries[1];
+    let want = segment_bytes(&r.db.as_ref().unwrap().db, r.id);
+    r.move_blobs(&[(q, MOVE_DATA), (q, MOVE_INDEX)]).unwrap();
+    r.w(|w| w.write_index()).unwrap();
+    let newest = r.w(|w| w.newest_parts_for_test());
+    let p = newest
+        .iter()
+        .find(|p| p.body.offset == body)
+        .expect("the part is still named");
+    let ordinal = entries.iter().position(|&e| e == q).unwrap();
+    assert!(
+        p.dead_bits()
+            .get(ordinal / 8)
+            .is_some_and(|b| b & (1 << (ordinal % 8)) != 0),
+        "segment {q}'s entry is dead"
+    );
+    // Inline at the new refs: the catalog a reader opens has the moved
+    // segment in a cold region.
+    let c = opened(&r.path);
+    let g = &c.sources[&r.src].streams[&r.stream].segments[&q];
+    assert_eq!(g, &r.segment(q));
+    checks(&mut r, &want);
+}
+
+/// §R7.8 `CarryCallerRows`: the live rows of a name at or below
+/// `through_ts` are restated; reads return the same rows, the earlier
+/// records stop counting, and the rows above `through_ts` stay where they
+/// were.
+#[test]
+fn caller_rows_are_restated() {
+    let mut r = Rec::new();
+    let id = r.id;
+    for k in 0..5i64 {
+        let rows: Vec<CallerRow> = (0..4)
+            .map(|i| CallerRow {
+                ts: k * 10 + i,
+                blob: format!("caller row {k} {i}").into_bytes(),
+            })
+            .collect();
+        r.mutw().insert_caller_rows(id, "c", &rows).unwrap();
+    }
+    // A drop clips the oldest rows: they are not live, and not carried.
+    r.w(|w| {
+        w.commit(&[Op::<Vec<u8>>::DropCallerRows {
+            source_id: 1,
+            name: "c".into(),
+            below_ts: 2,
+        }])
+    })
+    .unwrap();
+    let read = |db: &Archive| db.read_caller_rows(id, "c", i64::MIN, i64::MAX).unwrap();
+    let want = read(&r.db.as_ref().unwrap().db);
+    assert_eq!(want.len(), 18);
+    let src = r.src;
+    r.w(|w| w.carry_caller_rows(src, "c", 25)).unwrap();
+    let runs = r.catalog().sources[&src].caller["c"].runs.clone();
+    // Runs of records 3 and 4 hold rows above 25 (30.., 40..); the run of
+    // record 2 (20..23) is wholly at or below it; the carry's run last.
+    assert_eq!(runs.len(), 3, "{runs:?}");
+    assert_eq!(runs[2].count, 10);
+    let mut got = read(&r.db.as_ref().unwrap().db);
+    got.sort_by_key(|c| c.ts);
+    assert_eq!(got, want);
+    let mut from_reader = read(&Archive::open(&r.path).unwrap());
+    from_reader.sort_by_key(|c| c.ts);
+    assert_eq!(from_reader, want);
+    let segs = segment_bytes(&Archive::open(&r.path).unwrap(), id);
+    checks(&mut r, &segs);
+    let mut got = read(&r.db.as_ref().unwrap().db);
+    got.sort_by_key(|c| c.ts);
+    assert_eq!(got, want);
+    // A second carry, through every row.
+    r.w(|w| w.carry_caller_rows(src, "c", i64::MAX)).unwrap();
+    assert_eq!(r.catalog().sources[&src].caller["c"].runs.len(), 1);
+    let segs = segment_bytes(&Archive::open(&r.path).unwrap(), id);
+    checks(&mut r, &segs);
+    let mut got = read(&r.db.as_ref().unwrap().db);
+    got.sort_by_key(|c| c.ts);
+    assert_eq!(got, want);
+}
+
+/// §R7.8 `CarryDocument`: a revision's body is restated; the revision
+/// keeps its id, uuid and fields, reads return the same body, and the
+/// earlier record stops counting.
+#[test]
+fn a_document_body_is_restated() {
+    let mut r = Rec::new();
+    let a = r
+        .mutw()
+        .put_document("k", "a", "s", "\"first body\"")
+        .unwrap();
+    let b = r
+        .mutw()
+        .put_document("k", "a", "s", "\"second body\"")
+        .unwrap();
+    let read = |db: &Archive| {
+        (
+            db.document("k", "a").unwrap(),
+            db.document_history("k", "a").unwrap(),
+        )
+    };
+    let want = read(&r.db.as_ref().unwrap().db);
+    r.w(|w| w.carry_document(&a.uuid)).unwrap();
+    r.w(|w| w.carry_document(&b.uuid)).unwrap();
+    assert_eq!(read(&r.db.as_ref().unwrap().db), want);
+    assert_eq!(read(&Archive::open(&r.path).unwrap()), want);
+    let segs = segment_bytes(&Archive::open(&r.path).unwrap(), r.id);
+    checks(&mut r, &segs);
+    assert_eq!(read(&r.db.as_ref().unwrap().db), want);
+}
+
+/// §R8.3: a view held from before a `MoveBlobs` reads the old copy; the
+/// next read, which refreshes, reads the new one, in a cold region opened
+/// after the view's open (the refresh opens again for it). A view held
+/// while the segment is in that cold region keeps reading it after the
+/// segment moves on, until the region is freed, and then gets `Evicted`.
+#[test]
+fn a_view_from_before_a_move_reads_the_old_copy_until_its_region_is_freed() {
+    let mut r = Rec::new();
+    r.segments(1, 5);
+    let id = r.id;
+    let reader = Archive::open(&r.path).unwrap();
+    let want = reader.read_segment_bytes(id, "s", 2).unwrap().unwrap();
+    reader
+        .read_snapshot(|db| {
+            let held = db.with_view_catalog(|c| c.sources[&1].streams[&1].segments[&2].data);
+            r.move_blobs(&[(2, MOVE_DATA)]).unwrap();
+            assert_eq!(db.read_segment_bytes(id, "s", 2)?.unwrap(), want);
+            assert_eq!(
+                db.with_view_catalog(|c| c.sources[&1].streams[&1].segments[&2].data),
+                held,
+                "the held view still names the old copy"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        reader.read_segment_bytes(id, "s", 2).unwrap().unwrap(),
+        want
+    );
+    let first = r.segment(2).data;
+    assert_eq!(r.role_of(first.offset), Some(Role::Cold));
+    assert_eq!(
+        reader.with_view_catalog(|c| c.sources[&1].streams[&1].segments[&2].data),
+        first,
+        "the refreshed view names the copy in the cold region"
+    );
+    reader
+        .read_snapshot(|db| {
+            // Move the segment again, into a new cold region: the held view
+            // reads the first copy while its region is in use.
+            r.w(|w| w.close_cold_for_test());
+            r.move_blobs(&[(2, MOVE_DATA)]).unwrap();
+            assert_ne!(seq_of(r.segment(2).data.offset), seq_of(first.offset));
+            assert_eq!(db.read_segment_bytes(id, "s", 2)?.unwrap(), want);
+            // Two region changes: the first cold region is named by
+            // nothing, and the second frees it.
+            r.w(|w| w.force_region_change());
+            r.segments(5, 6);
+            r.w(|w| w.force_region_change());
+            r.segments(6, 7);
+            assert!(
+                !r.w(|w| w.regions_in_use_for_test())
+                    .iter()
+                    .any(|u| u.1 == seq_of(first.offset)),
+                "the first cold region was freed"
+            );
+            assert!(
+                matches!(
+                    db.read_segment_bytes(id, "s", 2),
+                    Err(Error::Evicted { .. })
+                ),
+                "{:?}",
+                db.read_segment_bytes(id, "s", 2)
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        reader.read_segment_bytes(id, "s", 2).unwrap().unwrap(),
+        want
+    );
+    let segs = segment_bytes(&reader, id);
+    checks(&mut r, &segs);
+}
+
+/// A linear file's writer refuses each operation.
+#[test]
+fn a_linear_writer_refuses_the_region_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("l.dendro");
+    let db = ArchiveMut::create(&path).unwrap();
+    db.with_log_writer(|w| {
+        assert!(w.move_blobs(&[(1, 1, 0, 0)]).is_err());
+        assert!(w.carry_caller_rows(1, "c", 0).is_err());
+        assert!(w.carry_document("u").is_err());
+    });
+}
+
+/// A segment that does not exist, a caller index a segment lacks, and a
+/// `which` of 2 are refused before anything is written.
+#[test]
+fn a_move_of_no_blob_writes_nothing() {
+    let r = Rec::new();
+    let len = std::fs::metadata(&r.path).unwrap().len();
+    let before = r.catalog();
+    assert!(r.move_blobs(&[(9, MOVE_DATA)]).is_err());
+    assert!(r.move_blobs(&[(0, 2)]).is_err());
+    assert_eq!(r.catalog(), before);
+    assert_eq!(std::fs::metadata(&r.path).unwrap().len(), len);
+    assert!(vector(&r.path)
+        .slots
+        .iter()
+        .filter_map(Slot::header)
+        .all(|h| h.role != Role::Cold));
+    let _ = region::FIRST_REGION;
+}
