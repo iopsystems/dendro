@@ -939,3 +939,79 @@ fn the_read_ahead_answers_only_the_reference_it_read() {
     })
     .unwrap();
 }
+
+/// Copies of a file that holds moved segment blobs, carried caller rows
+/// and carried documents hold the contents of the file before those
+/// operations: `snapshot_into`, `serialize`, and `copy_sources_into` for
+/// both destination layouts.
+#[test]
+fn copies_of_a_cleaned_file_hold_the_contents_of_the_uncleaned_one() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("src.dendro");
+    let w = record_with(&path, regions(), 4 << 10, true);
+    let want = contents(&Archive::open(&path).unwrap());
+    let c = with_writer(&w, |w| w.catalog().clone());
+    with_writer(&w, |w| {
+        for round in 0..3 {
+            for (&sid, s) in &c.sources {
+                for (&stid, st) in &s.streams {
+                    let list: Vec<_> = st
+                        .segments
+                        .iter()
+                        .filter(|(q, _)| **q % 3 != round)
+                        .flat_map(|(&q, g)| {
+                            let index = g.index.map(|_| (sid, stid, q, 1u8));
+                            [Some((sid, stid, q, 0u8)), index].into_iter().flatten()
+                        })
+                        .collect();
+                    w.move_blobs(&list).unwrap();
+                }
+                w.carry_caller_rows(sid, "events", if round == 0 { 5 } else { i64::MAX })
+                    .unwrap();
+            }
+            for doc in &c.documents {
+                if doc.content.is_some() {
+                    w.carry_document(&doc.uuid).unwrap();
+                }
+            }
+            if round < 2 {
+                w.force_region_change();
+            }
+        }
+    });
+    let src = Archive::open(&path).unwrap();
+    let colds = vector(&std::fs::read(&path).unwrap())
+        .headers()
+        .filter(|h| h.role == Role::Cold)
+        .count();
+    assert!(colds > 0, "no cold region: nothing moved");
+    assert_eq!(contents(&src), want, "the source itself");
+    let snap = d.path().join("snap.dendro");
+    src.snapshot_into(&snap).unwrap();
+    let ser = d.path().join("ser.dendro");
+    std::fs::write(&ser, src.serialize().unwrap()).unwrap();
+    for (what, p) in [("snapshot_into", &snap), ("serialize", &ser)] {
+        let db = Archive::open(p).unwrap();
+        assert_eq!(contents(&db), want, "{what}");
+        let rep = db.verify(Depth::Full).unwrap();
+        assert!(rep.problems.is_empty(), "{what}: {:?}", rep.problems);
+        drop(ArchiveMut::open_with_layout(p, regions()).unwrap());
+    }
+    for (i, to) in layouts().into_iter().enumerate() {
+        let dst = d.path().join(format!("dst{i}.dendro"));
+        let mut db = ArchiveMut::create_with_layout(&dst, to).unwrap();
+        db.transaction(|tx| {
+            crate::rewrite::copy_sources_into(
+                &src,
+                tx,
+                &crate::rewrite::CopySpec::everything(),
+                &Never,
+            )
+        })
+        .unwrap();
+        drop(db);
+        let db = Archive::open(&dst).unwrap();
+        assert_eq!(copied(&contents(&db)), copied(&want), "{to:?}");
+        assert!(db.verify(Depth::Full).unwrap().problems.is_empty());
+    }
+}
