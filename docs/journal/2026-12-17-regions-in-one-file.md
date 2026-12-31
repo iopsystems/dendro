@@ -5084,7 +5084,10 @@ added and is red under it. Readers: the open's freed-region check
 dropped, and decoding that refuses a `to` no header holds (both red in
 `a_move_into_a_region_freed_since_is_damage_only_while_its_segment_lives`);
 the refresh that does not reopen on a `to` outside its vector (red in
-`a_view_from_before_a_move_reads_the_old_copy_until_its_region_is_freed`).
+`a_view_from_before_a_move_reads_the_old_copy_until_its_region_is_freed`);
+`verify` that does not skip cold regions in its past-the-log check (red
+in four of the writer tests, `verify_finds_a_damaged_moved_blob` among
+them).
 Writer: `UnnamedBlobsFree`, `OpenColdEndAtHeader`, a failed commit that
 leaves its cold region open, and frees while a change is owed.
 
@@ -5099,7 +5102,7 @@ fit. The seed line gains `cleaning=[moves, caller carries, document
 carries]`, the commits of each that returned, before `layout=`.
 
 **Counts at this step's code** (rustc 1.101.0). `cargo test
---all-features --no-fail-fast` passes 1091 tests (14 ignored);
+--all-features --no-fail-fast` passes 1092 tests (14 ignored);
 `cargo test --no-default-features --features archive` passes 531 (2
 ignored). `SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0
 1000 4` exits 0: of the 1000 seeds, 337 committed a `MoveBlobs` (467
@@ -5108,3 +5111,13 @@ The linear sweep over the same range fails only on seeds 180 and 697.
 `random_work_with_verify_after_every_end` passes seeds 1..301; of the
 300, 250 committed a `MoveBlobs`, 234 a `CarryCallerRows` and 129 a
 `CarryDocument`.
+
+**A fuzz finding that predates this step.** `scripts/fuzz.sh 600
+open_bytes open_path verify writer_open` found nothing in the first three
+targets. `writer_open` stopped on an 11-byte input (`00 01 00 ca 00 00
+18 f2 14 ff 18`): a mutated linear-layout file that a reader opens, and
+that a reader refuses after a writer's open and drop ("the record at
+offset 168, which the log or the newest index's LiveRecords names, does
+not check"). The same program on the base commit of this step gives the
+same error, so the step did not cause it; it is left for a task of its
+own.
