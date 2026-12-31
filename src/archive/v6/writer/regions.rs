@@ -1026,7 +1026,7 @@ impl LogWriter {
     }
 
     /// Whether a cold region is kept for blobs still to name.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "write"))]
     pub(crate) fn holds_to_name_for_test(&self) -> bool {
         !self.rg().to_name.is_empty()
     }
