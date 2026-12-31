@@ -4793,7 +4793,9 @@ by hand and reverted; none is a `Mutation` variant.
   the records that check in it end (`records_end`), as `verify` walks a
   cold region: `Blobs` records numbered 0 whose blobs match their CRCs.
   A region that holds none ends at its header block, which §R3 now
-  says. Tests: sim
+  says. (Wrong, and replaced in the fifth round: what reads at the open
+  can be pages a failed sync dropped, so the open now gives every such
+  region its header block's end.) Tests: sim
   `a_power_loss_during_the_open_that_frees_an_unlisted_cold_region` (the
   power fails before each sync of the open in turn, keeping nothing, all
   or a random part of what was not synced, and `verify` runs before any
@@ -4817,7 +4819,11 @@ by hand and reverted; none is a `Mutation` variant.
     now get the end of their records. No test reaches the second; for a
     head region, the end of the records that check can lie past the
     `prev_end` its lost successor gave, when records after the last
-    synced one landed (see Open questions). `regions_section` now has a
+    synced one landed (see Open questions). (Corrected in the fifth
+    round: both get their header block's end, so that reason no longer
+    applies; still no test reaches the second case. The list also missed
+    a third: the head header of an earlier failed attempt of a change in
+    progress, which holds no records.) `regions_section` now has a
     debug assertion that every region in use but the head has an `end`;
     `cargo test --all-features --no-fail-fast` passes with it (1055
     tests).
@@ -4840,7 +4846,9 @@ by hand and reverted; none is a `Mutation` variant.
   `prev_abandoned_after_a_failed_full_sync_in_a_change`, red with the
   first arm's flag `false`. No test reaches the second arm's case: a
   try that failed a part write and then a sync of the retry stopped the
-  writer at the cap before a change completed.
+  writer at the cap before a change completed. (Corrected in the fifth
+  round: that holds only for a small file. With 12 or more regions in
+  use the change completes; the fifth round tests it.)
 - *`random_faults_and_ends_with_parts` did not detect its defect.* The
   review saw 400 seeds pass with both `seq` checks of the deferred frees
   removed, and the test ran no `verify` between an end and the next
@@ -4877,7 +4885,8 @@ by hand and reverted; none is a `Mutation` variant.
   freed a cold region (the third round: 973, 37, 794, 551). The linear
   sweep over the same range fails only on seeds 180 and 697.
 
-**Open questions.** §R3 gives a head region that is not the newest the
+**Open questions.** (Settled in the fifth round: the open gives such a
+region its header block's end, and §R3 says so.) §R3 gives a head region that is not the newest the
 `end` "where its log ends (its successor's `prev_end`)". A writer open
 that finds a left head region in use whose successor's header is a
 tombstone, and that the newest `Index` does not list, cannot read that

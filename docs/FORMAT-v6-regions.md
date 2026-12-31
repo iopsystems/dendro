@@ -472,6 +472,9 @@ u32 count, count × (u32 position, u64 seq, u8 role, u64 end), u64 high_seq
 `prev_end`) for a head region that is not the newest, the end of the last
 `Blobs` record for a cold region (its header block's end when it holds
 none), and 0 for the newest head region.
+A writer open that finds a region in use that the newest `Index` does
+not list and no later header names gives it its header block's end,
+whatever records read there: they may not be on the disk.
 `high_seq`, after the list, is the highest `seq` the writer had written
 in any region header or tombstone when it wrote the `Index` (§R8.3;
 §R2.7 says why tombstones count).
