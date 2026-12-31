@@ -13,6 +13,8 @@
 //! and for later passes until its live-byte count changes; the pass goes
 //! on with the next candidate.
 
+#![cfg_attr(not(all(test, feature = "write")), allow(dead_code))]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{trace, LogWriter, Mutation, Regions, HEADER_BLOCK};
@@ -145,6 +147,9 @@ pub(crate) struct CleanState {
     pub(super) last: Option<(PassEnd, u64, Option<std::result::Result<(), String>>)>,
     /// The most victims any pass has had.
     pub(super) most_victims: u64,
+    /// The first pass that reached the cap on its victims, or after which
+    /// §R7.5's bound did not hold, for the simulation's check.
+    pub(super) violation: Option<String>,
 }
 
 impl CleanState {
@@ -160,6 +165,7 @@ impl CleanState {
             passes: 0,
             last: None,
             most_victims: 0,
+            violation: None,
         }
     }
 }
@@ -421,6 +427,15 @@ impl LogWriter {
         r.clean.cleaned.retain(|s| in_use.contains(s));
         r.clean.refused.retain(|s, _| in_use.contains(s));
         let bound = (end != PassEnd::Failed).then(|| r.bound(head_end, &left));
+        if r.clean.violation.is_none() {
+            r.clean.violation = match (&end, &bound) {
+                (PassEnd::VictimCap, _) => Some(format!(
+                    "a cleaning pass reached the cap of {victims} victims without ending"
+                )),
+                (_, Some(Err(e))) => Some(format!("after a cleaning pass, {e}")),
+                _ => None,
+            };
+        }
         r.clean.last = Some((end, victims, bound));
         trace(|| format!("clean: pass ended {end:?} after {victims} victims"));
         // Free what nothing keeps now: a victim no `Index` in the base's
@@ -669,17 +684,6 @@ impl LogWriter {
         if let Some(r) = self.regions.as_deref_mut() {
             r.clean.free_heads = on;
         }
-    }
-
-    /// Run a cleaning pass now, as after a commit's sync.
-    pub(crate) fn clean_now(&mut self) {
-        self.clean_pass();
-    }
-
-    /// The loop's test's two sums (§R7.4).
-    pub(crate) fn clean_test_sums(&self) -> Option<(u64, u64)> {
-        let head_end = self.end_file();
-        self.regions.as_deref().map(|r| r.test_sums(head_end))
     }
 
     /// Whether the region `seq`, closed, waits.

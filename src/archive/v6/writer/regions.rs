@@ -51,8 +51,8 @@ mod clean;
 mod cleaner;
 mod parts;
 
-pub(crate) use cleaner::CLEAN_F;
 #[cfg(any(test, feature = "test-support"))]
+#[allow(unused_imports)]
 pub(crate) use cleaner::{no_cleaning, set_cleaning, PassEnd};
 
 /// The zeros a head region keeps ahead of its log (§R7.5): a commit that
@@ -197,6 +197,12 @@ impl Live {
 
     pub(crate) fn total(&self) -> u64 {
         self.total
+    }
+
+    /// The live bytes counted in region `seq`.
+    #[cfg(test)]
+    pub(crate) fn by_seq_for_test(&self, seq: u64) -> u64 {
+        self.by_seq.get(&seq).copied().unwrap_or(0)
     }
 
     /// The counters of `catalog`, whose records' bounds are `frames` (by
@@ -1189,6 +1195,12 @@ impl LogWriter {
         let v = region::Vector::read(&self.media, r.region_bytes, &r.file_uuid)
             .map_err(|e| format!("the header vector does not read: {e}"))?
             .map_err(|e| format!("the header vector is not supported: {e:?}"))?;
+        // §R7.4 and §R7.5: every cleaning pass ended on its own, not at the
+        // cap on its victims, and the bound held at its end unless it
+        // stopped on a failure.
+        if let Some(e) = &r.clean.violation {
+            return Err(e.clone());
+        }
         let named = self.live_seqs();
         let mut out = Vec::new();
         for e in section.regions.iter().filter(|e| e.role == Role::Head) {
