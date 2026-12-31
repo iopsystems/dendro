@@ -156,7 +156,7 @@ RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              MutHSBNoPos=F, MoveBack='"none"', CapN=0, MutFreeHeld=F, MutOpenUnnamed=F,
              Parts=F, MutPartNewest=F, MutPartNoSync=F, MutNoPartHold=F, MutNoCloseHold=F, MutNoDead=F,
              MutOpenKeepNoParts=F, IdxHold=F, MutNoIdxHold=F, MutOpenNoIdxHold=F,
-             MutNoLogHold=F, MutNoHfGuard=F)
+             MutNoLogHold=F, MutNoHfGuard=F, TailLate=F)
 RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet NoHidden"
 RCONFIGS = {
     # The model with the findings' fixes (FixFailedHold, FixDropGone, FixPrevEnd,
@@ -790,3 +790,23 @@ LOG = m(PB, Readers="{}", NP=2, K=5, MaxRec=7, MaxHdr=3, Clean=T)
 rwrite("reg_p_log", m(RBASE, LOG), inv=PINV)
 rwrite("reg_p_log_reach", m(RBASE, LOG), inv="TypeOK NoLogHoldBinds")
 rwrite("reg_p_mut_nologhold", m(RBASE, LOG, MutNoLogHold=T), inv=PINV0)
+
+# ---------------------------------------------------------------------------
+# The left region's tail punch issued after the change, not in Switch's
+# step (TailLate): the writer issues it after the next full sync (§R7.3),
+# which can come after more commits into the new head and reader steps.
+# The configs that exercise Switch and punches, with it; reg_late_p_crash
+# is reg_p_crash's (parts, tombstones, retries, the Index hold).
+# reg_late_reach is a witness: a reader busy while a commit is in the new
+# head and the tail punch, still queued, has records to remove.
+LATE = {
+    "reg_late_base": RCONFIGS["reg_base"],
+    "reg_late_base_punchfail": RCONFIGS["reg_base_punchfail"],
+    "reg_late_lazy_crash": dict(RCONFIGS["reg_crash"], PunchLazy=T),
+    # Failed commits and markers past prev_end: a tail with records in it.
+    "reg_late_faults": RCONFIGS["reg_faults"],
+}
+for n, o in LATE.items():
+    rwrite(n, dict(o, TailLate=T))
+rwrite("reg_late_reach", dict(RCONFIGS["reg_faults"], TailLate=T), inv="TypeOK NoLateTail")
+rwrite("reg_late_p_crash", m(RBASE, P7["reg_p_crash"], TailLate=T), inv=PINV)
