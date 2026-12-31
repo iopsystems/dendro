@@ -395,11 +395,18 @@ fn a_failed_move_commit_holds_its_cold_region_until_the_change_completes() {
     // failed commit is in the page cache, so a reader may apply it.
     reads_same(&s.path, &before, "before the change");
     // The next move opens a new cold region: the failed commit's is
-    // closed, and still in use while the change is owed.
+    // closed, and still in use while the change is owed, even when a
+    // move fails at the new cold region's header sync and frees what
+    // nothing keeps.
     assert!(
         s.colds().contains(&held[0]),
         "held while the change is owed"
     );
+    s.fs.fail_nth_sync(Who::Writer, 1);
+    assert!(s.move_blobs(&[5]).is_err());
+    assert_eq!(s.fs.hooks_pending(), 0);
+    assert!(s.colds().contains(&held[0]), "held after a failed move");
+    assert_eq!(s.lw(|w| w.pending_for_test()), "leave");
     s.move_blobs(&[5]).unwrap();
     let now = s.colds();
     assert!(

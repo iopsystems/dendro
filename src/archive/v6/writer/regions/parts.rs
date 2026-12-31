@@ -781,9 +781,6 @@ impl LogWriter {
         if !r.mutated(Mutation::UnnamedBlobsFree) {
             keep.extend(r.to_name.iter().copied());
         }
-        if !r.mutated(Mutation::FailedMoveFrees) {
-            keep.extend(r.failed_moves.iter().copied());
-        }
         let open = r.cold.map(|c| c.position);
         let victims: Vec<u32> = r
             .in_use

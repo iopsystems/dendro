@@ -304,6 +304,108 @@ fn moved_blobs_fill_records_and_cold_regions() {
     checks(&mut r, &want);
 }
 
+/// A `MoveBlobs` whose blobs fill and close a cold region, and whose
+/// commit does not fit the head region: the commit changes region first,
+/// and the change's completion, which frees each cold region nothing
+/// keeps, keeps the closed one, whose blobs the commit is still to name
+/// (§R7.2).
+#[test]
+fn a_move_whose_commit_changes_region_keeps_the_cold_regions_it_names() {
+    crate::archive::v6::writer::regions::set_cold_cap(Some(64 << 10));
+    struct Cap;
+    impl Drop for Cap {
+        fn drop(&mut self) {
+            crate::archive::v6::writer::regions::set_cold_cap(None);
+        }
+    }
+    let _c = Cap;
+    let segment = |r: &Rec, seq: u64, data: Vec<u8>| {
+        Op::Segment(SegmentOp {
+            source_id: r.src,
+            stream_id: r.stream,
+            seq,
+            rows: 1,
+            first_ts: seq as i64 * 10,
+            last_ts: seq as i64 * 10 + 5,
+            dropped_leading: 0,
+            data,
+            index: None,
+        })
+    };
+    let mut found = 0;
+    for slack in (0..16u64).map(|k| k * 128) {
+        let mut r = Rec::new();
+        let ops: Vec<_> = (1..8)
+            .map(|q| segment(&r, q, vec![q as u8; 20 << 10]))
+            .collect();
+        r.w(|w| w.commit(&ops)).unwrap();
+        // A filler segment leaves `slack` bytes and some in the head.
+        let (head, room) = r.w(|w| w.head_room_for_test());
+        let filler = segment(&r, 8, vec![7; (room - 256 - slack) as usize]);
+        if r.w(|w| w.commit(&[filler])).is_err() || r.w(|w| w.head_room_for_test()).0 != head {
+            continue;
+        }
+        let want = segment_bytes(&r.db.as_ref().unwrap().db, r.id);
+        let all: Vec<(u64, u8)> = (1..8).map(|q| (q, MOVE_DATA)).collect();
+        r.move_blobs(&all).unwrap();
+        let colds: std::collections::BTreeSet<u64> =
+            (1..8).map(|q| seq_of(r.segment(q).data.offset)).collect();
+        if r.w(|w| w.head_room_for_test()).0 == head || colds.len() < 2 {
+            continue;
+        }
+        found += 1;
+        for c in &colds {
+            assert_eq!(
+                r.role_of(*c << 32),
+                Some(Role::Cold),
+                "cold region {c} kept"
+            );
+        }
+        checks(&mut r, &want);
+    }
+    assert!(found > 0, "no move changed region");
+}
+
+/// §R7.8: a `MoveBlobs` whose `to` names a region freed since opens when
+/// the segment it moved was dropped later in the log, and is damage when
+/// the segment is still live at the log's end.
+#[test]
+fn a_move_into_a_region_freed_since_is_damage_only_while_its_segment_lives() {
+    for drop_it in [false, true] {
+        let mut r = Rec::new();
+        r.segments(1, 10);
+        r.move_blobs(&[(3, MOVE_DATA)]).unwrap();
+        let cold = seq_of(r.segment(3).data.offset);
+        if drop_it {
+            r.w(|w| {
+                w.commit(&[Op::<Vec<u8>>::DropSegments {
+                    source_id: r.src,
+                    segments: vec![(r.stream, 3)],
+                }])
+            })
+            .unwrap();
+        }
+        r.w(|w| {
+            let (p, _, _) = w
+                .regions_in_use_for_test()
+                .into_iter()
+                .find(|u| u.1 == cold)
+                .expect("the cold region is in use");
+            w.free_for_test(&[p]);
+        });
+        // A kill: the writer's close would write an `Index`.
+        std::mem::forget(r.db.take());
+        let opened = Archive::open(&r.path);
+        if drop_it {
+            drop(opened.unwrap());
+            verified(&r.path);
+        } else {
+            let e = opened.err().expect("the open refuses").to_string();
+            assert!(e.contains("which no region in use holds"), "{e}");
+        }
+    }
+}
+
 /// §R3.1 "Frozen entries": a segment held in an `Index` part that a
 /// `MoveBlobs` moves has its `dead` bit set in the next `Index`, which
 /// states it inline at its new `ref`s; a reopen gives the same catalog.

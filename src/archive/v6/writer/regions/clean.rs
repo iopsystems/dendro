@@ -135,10 +135,14 @@ impl LogWriter {
         self.rg_mut().live.add_blobs(&written);
         let committed = self.region_commit(&[Op::<Vec<u8>>::MoveBlobs { moves }]);
         let r = self.rg_mut();
-        let named = std::mem::take(&mut r.to_name);
+        r.to_name.clear();
         if committed.is_err() {
+            // §R7.4: the commit failed, so the writer leaves the head region
+            // and closes the cold one. The cold regions the record names
+            // stay in use until that change completes: no free runs while a
+            // change is owed, and the change's `prev_end` excludes the
+            // record, which may still become durable (§R7.2).
             r.live.drop_unpinned(&written);
-            r.failed_moves.extend(named);
             r.cold = None;
         }
         trace(|| format!("MoveBlobs of {} blobs: {committed:?}", items.len()));

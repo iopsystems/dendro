@@ -324,10 +324,6 @@ pub(crate) struct Regions {
     /// not yet committed, by `seq` (§R7.2: blobs the writer is still to
     /// name). Empty outside [`LogWriter::move_blobs`].
     to_name: BTreeSet<u64>,
-    /// The cold regions a `MoveBlobs` whose write or sync failed names,
-    /// by `seq`: held until the region change that excludes it completes
-    /// (§R7.2, §R7.4), since the record may still become durable.
-    failed_moves: BTreeSet<u64>,
     /// The part records an `Index` in the base's log names, or the `Index`
     /// of a change in progress, written or attempted (a failed `Index`
     /// may persist): body log address to the record's log address and
@@ -562,9 +558,6 @@ pub(crate) enum Mutation {
     /// A part fits when its body, not its whole record, fits half a
     /// region.
     PartFitsBodyOnly,
-    /// A failed `MoveBlobs` commit does not hold its cold regions until
-    /// the region change that excludes it completes (§R7.2).
-    FailedMoveFrees,
     /// `Blobs` records synced for a `MoveBlobs` not yet committed do not
     /// keep their cold region (§R7.2: blobs the writer is still to name).
     UnnamedBlobsFree,
@@ -613,7 +606,6 @@ impl Mutation {
             Mutation::NoMetadataRewrite,
             Mutation::IndexSeqsIgnorePartEntries,
             Mutation::PartFitsBodyOnly,
-            Mutation::FailedMoveFrees,
             Mutation::UnnamedBlobsFree,
             Mutation::OpenColdEndAtHeader,
         ];
@@ -794,7 +786,6 @@ enum Mutation {
     NoMetadataRewrite,
     IndexSeqsIgnorePartEntries,
     PartFitsBodyOnly,
-    FailedMoveFrees,
     UnnamedBlobsFree,
     OpenColdEndAtHeader,
 }
@@ -988,6 +979,13 @@ impl LogWriter {
             .expect("the newest Index decodes")
             .regions
             .expect("a Regions section")
+    }
+
+    /// The head region's `seq` and the bytes left in it after the log's
+    /// end.
+    #[cfg(test)]
+    pub(crate) fn head_room_for_test(&self) -> (u64, u64) {
+        (seq_of(self.end), self.rg().region_bytes - within(self.end))
     }
 
     /// The file offset where the last record counted live in region
@@ -1245,7 +1243,6 @@ impl LogWriter {
             parts: Vec::new(),
             cold: None,
             to_name: BTreeSet::new(),
-            failed_moves: BTreeSet::new(),
             log_parts: BTreeMap::new(),
             index_named: BTreeSet::new(),
             index_check_cost: 0,
@@ -1955,9 +1952,6 @@ impl LogWriter {
         self.closed_at_open = None;
         if let Some(r) = self.regions.as_deref_mut() {
             r.reset_index_hold(&self.catalog);
-            // The change excludes every failed `MoveBlobs` of the left
-            // region: its `prev_end` is before them (§R7.2).
-            r.failed_moves.clear();
         }
         self.free_held();
         self.free_unkept_cold();
@@ -2397,7 +2391,6 @@ impl LogWriter {
             parts: Vec::new(),
             cold: None,
             to_name: BTreeSet::new(),
-            failed_moves: BTreeSet::new(),
             log_parts: BTreeMap::new(),
             index_named: BTreeSet::new(),
             index_check_cost: 0,
