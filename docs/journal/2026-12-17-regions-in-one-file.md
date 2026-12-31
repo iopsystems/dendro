@@ -5680,3 +5680,75 @@ change. The linear sweep over the same range fails only on seeds 180 and
 **Not built.** Shipping to object storage (§R10 from its second
 paragraph), and the cleaner. The background `Writer` still has no layout
 option outside the test variable.
+
+### Fourth round: main's cleaning operations, and rows beside a large `Index`
+
+Main was merged in (Step 5a, the cleaning operations). `put_op` takes the
+region file's space now; `op_lens` passes none, since a copy never writes
+a `MoveBlobs`. The cleaning calls wrote through `LogWriter::file()`, which
+this branch removed; they write and sync through the writer's media.
+`copies_of_a_cleaned_file_hold_the_contents_of_the_uncleaned_one` copies a
+file whose segments were moved to cold regions and whose caller rows and
+documents were carried, three rounds of each with a region change
+between: `snapshot_into`, `serialize`, and `copy_sources_into` into both
+layouts hold the contents the file had before.
+
+A review of the merged code reproduced two defects:
+
+- *A row operation was up to 256 KiB whatever room the head region had
+  left.* So `snapshot_into`, `serialize` and a conversion refused rows
+  that each fit, beside an `Index` grown near a region less 256 KiB:
+  600 rows of 1,000 bytes after 250,000 clock offsets at 4 MiB regions
+  gave "a commit of 262192 bytes does not fit a region of 4194304 bytes
+  less the next Index", and caller rows under a name of 2 MiB less
+  50 KiB, which the `Index` and the operation each hold, gave "a commit
+  of 2305112 bytes does not fit a region of 4194304 bytes less the
+  region change's Index of 2046376 bytes". Both batchers (`dense.rs`,
+  `convert/mod.rs`) now halve a live-row or caller-row operation of more
+  than one row whose commit alone does not fit the room, and push each
+  half again. Each half has fewer rows, so halving ends; an operation of
+  one row is pushed as it is, and the writer refuses it as before, with
+  no file left. The decision to halve rather than to document a limit:
+  the rows each fit, and the source took them.
+- *The read-ahead passed over the blob after an empty one.* It keeps one
+  blob for each offset, and an empty blob has the offset of the blob
+  after it, so when the empty one sorted first the other was not read
+  ahead (its own read then read it). `prefetch` passes over empty
+  blobs. For the same reason the reference check of `take_prefetched`
+  matters on a sound file: an empty caller row and the segment after it
+  in one commit have one offset. The third round said it mattered only
+  for a damaged file; that text is corrected above and in
+  `copy_tests.rs`.
+
+Text corrected: which copies write rows in operations of at most
+256 KiB (`snapshot_into`, `serialize`, a conversion; `copy_sources_into*`
+stage a stream's or a name's rows as one operation), in the CHANGELOG and
+§R9; that on a region source the filters of `copy_sources_into*` run
+twice in each run, once for the read-ahead; that what a copy refuses is
+one row, a caller row with its name, since several rows are split; the
+doc of `Archive::prefetched`, which said a reopen empties it; and the
+module doc of the region writer, which said cleaning was absent.
+
+**Directed tests of the fourth round and what each was seen red under.**
+
+| test | red under |
+|---|---|
+| `copy_tests::copies_of_a_cleaned_file_hold_the_contents_of_the_uncleaned_one` | a `CarryCallerRows` whose run the catalog does not add (red at "the source itself") |
+| `copy_size_tests::small_live_rows_beside_a_large_index_are_copied` | the batchers without halving ("a commit of 262192 bytes does not fit …") |
+| `copy_size_tests::small_caller_rows_beside_a_large_index_are_copied` | the same |
+| `copy_size_tests::caller_rows_under_a_long_name_are_copied` | the same ("a commit of 2305112 bytes …") |
+| `copy_size_tests::a_v5_file_of_small_rows_beside_a_large_index_converts` | the conversion's batcher without halving ("a commit of 259160 bytes …") |
+| `copy_size_tests::a_row_that_fit_only_beside_a_small_index_is_not_copied` | `snapshot_into` not removing its temporary file on an error |
+| `copy_tests::the_read_ahead_holds_the_blob_after_an_empty_one` | `prefetch` without the empty-blob skip |
+| `copy_tests::the_read_ahead_tells_an_empty_blob_from_the_blob_after_it` | `take_prefetched` ignores the reference |
+| `copy_tests::a_copy_meets_a_freed_region_at_each_blob_it_reads` | `ATTEMPTS` of 1 ("changed under the read") |
+| `convert::tests::a_conversion_to_regions_torn_or_on_a_dead_medium_at_any_call_loses_nothing` | step 3 removing no stale copy (61 files left, not 1) |
+
+The last two cover a blob evicted after each of the seven blobs a copy
+reads, with a read-ahead of one blob and of all, each of three regions
+freed (more than ten restarts over the 42 cases); and an
+in-place conversion that changes region and writes parts, crashed at
+each call with the write torn after 1 or 100,000 bytes, and with the
+medium failing from each call on. The conversion crash test that was
+there (a crash with nothing written, and one failure, at each call) now
+shares its body.
