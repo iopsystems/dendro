@@ -3117,7 +3117,7 @@ fn names_superseded(f: &Handle, path: &Path) -> bool {
 
 #[cfg(test)]
 mod cut_open_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "write"))]
 mod region_clean_tests;
 #[cfg(test)]
 mod region_overwrite_tests;

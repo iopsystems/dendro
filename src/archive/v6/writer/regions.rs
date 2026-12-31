@@ -225,6 +225,7 @@ impl Live {
 
     /// Count the `Blobs` records `records` (log address to length) about
     /// to be named by a `MoveBlobs`: the commit's pins attach to them.
+    #[cfg_attr(not(all(any(test, feature = "test-support"), feature = "write")), allow(dead_code))]
     fn add_blobs(&mut self, records: &[(u64, u64)]) {
         for &(at, len) in records {
             self.insert(at, len, false);
@@ -233,6 +234,7 @@ impl Live {
 
     /// Stop counting those of `records` that hold nothing live: the
     /// `MoveBlobs` that was to name them was not kept.
+    #[cfg_attr(not(all(any(test, feature = "test-support"), feature = "write")), allow(dead_code))]
     fn drop_unpinned(&mut self, records: &[(u64, u64)]) {
         for &(at, _) in records {
             self.settle(at);
@@ -983,7 +985,7 @@ impl LogWriter {
 
     /// The head region's `seq` and the bytes left in it after the log's
     /// end.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "write"))]
     pub(crate) fn head_room_for_test(&self) -> (u64, u64) {
         (seq_of(self.end), self.rg().region_bytes - within(self.end))
     }
@@ -991,7 +993,7 @@ impl LogWriter {
     /// The file offset where the last record counted live in region
     /// `seq` ends, if any: for a cold region, the last `Blobs` record the
     /// catalog names there.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "write"))]
     pub(crate) fn last_named_end_for_test(&self, seq: u64) -> Option<u64> {
         let r = self.rg();
         let e = r.live.last_end_in(seq)?;

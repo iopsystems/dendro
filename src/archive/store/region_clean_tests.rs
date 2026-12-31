@@ -206,7 +206,10 @@ fn segment_bytes(db: &Archive, id: i64) -> Vec<(u64, Vec<u8>, Option<Vec<u8>>)> 
 /// The checks after each operation: the writer's live counters equal a
 /// rebuild; a reader of the file opens the writer's catalog, reads `want`
 /// and verifies; a reopened writer has the same catalog and counters.
-fn checks(r: &mut Rec, want: &[(u64, Vec<u8>, Option<Vec<u8>>)]) {
+/// Each segment's seq, data and caller index.
+type SegmentBytes = [(u64, Vec<u8>, Option<Vec<u8>>)];
+
+fn checks(r: &mut Rec, want: &SegmentBytes) {
     r.live_checks();
     let c = r.catalog();
     assert_eq!(opened(&r.path), c);
@@ -400,7 +403,7 @@ fn a_move_into_a_region_freed_since_is_damage_only_while_its_segment_lives() {
             drop(opened.unwrap());
             verified(&r.path);
         } else {
-            let e = opened.err().expect("the open refuses").to_string();
+            let e = opened.expect_err("the open refuses").to_string();
             assert!(e.contains("which no region in use holds"), "{e}");
         }
     }

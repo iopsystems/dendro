@@ -165,7 +165,11 @@ impl Sim {
 
 /// A catalog's segments with their blobs' lengths and CRCs: equal before
 /// and after a move.
-fn segments_of(c: &Catalog) -> Vec<(u64, u64, i64, i64, u32, u32, Option<(u32, u32)>)> {
+/// A segment's seq, rows, first and last ts, data length and CRC, and
+/// caller index length and CRC.
+type Seg = (u64, u64, i64, i64, u32, u32, Option<(u32, u32)>);
+
+fn segments_of(c: &Catalog) -> Vec<Seg> {
     c.sources
         .values()
         .flat_map(|s| s.streams.values())
