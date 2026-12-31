@@ -697,6 +697,12 @@ impl SimFs {
             });
     }
 
+    /// Remove every hook that has not run.
+    #[cfg(test)]
+    pub(crate) fn clear_hooks(&self) {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     /// How many hooks set by [`before_call`](Self::before_call) have not
     /// run.
     #[cfg(test)]

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::archive::v6::catalog::Catalog;
-use crate::archive::v6::fault::{Fault, Faults};
+use crate::archive::v6::fault::Faults;
 use crate::archive::v6::ops::{Op, SegmentOp, MOVE_DATA, MOVE_INDEX};
 use crate::archive::v6::region::{self, seq_of, Role, Slot, Vector};
 use crate::archive::v6::writer::regions::set_part_limits;
@@ -151,13 +151,6 @@ impl Rec {
     /// records in the file (§R7.1).
     pub(super) fn live_checks(&self) {
         self.w(|w| assert_eq!(*w.region_live(), w.region_live_rebuilt()));
-    }
-
-    /// Fail the `k`th counted call from now (1 is the next).
-    pub(super) fn fail_in(&self, k: u64) {
-        self.faults.set(Some(Fault::Fail {
-            at: self.faults.count() + k,
-        }));
     }
 
     /// The role of the region a log address lies in, from the writer.
@@ -538,4 +531,108 @@ fn a_move_of_no_blob_writes_nothing() {
         .filter_map(Slot::header)
         .all(|h| h.role != Role::Cold));
     let _ = region::FIRST_REGION;
+}
+
+/// §R10 and item 6 of the step: the three operations change no data a
+/// follower sees, so a publisher's stream is the same, frame for frame,
+/// for two files written alike, one with a `MoveBlobs`, a
+/// `CarryCallerRows` and a `CarryDocument` among its commits. The
+/// publisher reads the catalog, not the operations, so it has nothing to
+/// send for them: its poll right after them sends what the other file's
+/// does, and a publisher opened after them sends the same opening.
+#[test]
+fn a_followers_stream_is_the_same_with_and_without_the_operations() {
+    use crate::replicate::{ArchivePublisher, Frame};
+    fn stream(with_ops: bool) -> (Vec<Vec<Frame>>, Vec<Frame>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.dendro");
+        let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
+        let meta = SourceMeta {
+            labels: [("n".to_string(), "a".to_string())].into_iter().collect(),
+            metadata: Default::default(),
+            clock_anchor_wall_ns: 0,
+        };
+        let id = db
+            .insert_source_with_uuid(&meta, Some("1b4e28ba-2fa1-41d2-883f-0016d3cca427"))
+            .unwrap();
+        let reader = Archive::open(&path).unwrap();
+        let (mut publisher, opening) = ArchivePublisher::catching_up(&reader, i64::MIN).unwrap();
+        let mut polls = vec![opening];
+        // The publisher ships a stream's rows from the live tail, so each
+        // batch's rows are polled before the batch is sealed as segments.
+        let tail = |db: &mut ArchiveMut, from: u64, to: u64| {
+            let rows: Vec<crate::archive::WalRow> = (from..to)
+                .flat_map(|q| [q as i64 * 10, q as i64 * 10 + 5])
+                .map(|ts| crate::archive::WalRow {
+                    stream: "s".into(),
+                    ts,
+                    wall_offset: 0,
+                    row: ts.to_le_bytes().to_vec(),
+                })
+                .collect();
+            db.insert_wal_rows(id, &rows).unwrap();
+        };
+        let seal = |db: &mut ArchiveMut, from: u64, to: u64| {
+            for q in from..to {
+                let m = crate::archive::SegmentMeta {
+                    rows: 2,
+                    first_ts: q as i64 * 10,
+                    last_ts: q as i64 * 10 + 5,
+                };
+                db.insert_segment_with_index(id, "s", q, &m, &data_bytes(q), Some(&index_bytes(q)))
+                    .unwrap();
+            }
+            let rows: Vec<CallerRow> = (from..to)
+                .map(|q| CallerRow {
+                    ts: q as i64 * 10,
+                    blob: format!("caller {q}").into_bytes(),
+                })
+                .collect();
+            db.insert_caller_rows(id, "c", &rows).unwrap();
+        };
+        tail(&mut db, 0, 6);
+        polls.push(publisher.next(&reader).unwrap());
+        seal(&mut db, 0, 6);
+        let doc = db.put_document("k", "a", "s", "\"body\"").unwrap();
+        tail(&mut db, 6, 9);
+        polls.push(publisher.next(&reader).unwrap());
+        seal(&mut db, 6, 9);
+        if with_ops {
+            db.with_log_writer(|w| {
+                w.move_blobs(&[
+                    (1, 1, 2, MOVE_DATA),
+                    (1, 1, 2, MOVE_INDEX),
+                    (1, 1, 7, MOVE_DATA),
+                ])
+                .unwrap();
+                w.carry_caller_rows(1, "c", 45).unwrap();
+                w.carry_document(&doc.uuid).unwrap();
+            });
+        }
+        tail(&mut db, 9, 12);
+        polls.push(publisher.next(&reader).unwrap());
+        seal(&mut db, 9, 12);
+        if with_ops {
+            db.with_log_writer(|w| {
+                w.move_blobs(&[(1, 1, 9, MOVE_INDEX)]).unwrap();
+                w.carry_caller_rows(1, "c", i64::MAX).unwrap();
+            });
+        }
+        polls.push(publisher.next(&reader).unwrap());
+        polls.push(publisher.next(&reader).unwrap());
+        let late = Archive::open(&path).unwrap();
+        let (_, opening) = ArchivePublisher::catching_up(&late, i64::MIN).unwrap();
+        (polls, opening)
+    }
+    let (plain, plain_late) = stream(false);
+    let (with_ops, with_ops_late) = stream(true);
+    assert!(plain.iter().map(Vec::len).sum::<usize>() > 10, "{plain:?}");
+    let segments = |f: &[Frame]| {
+        f.iter()
+            .filter(|f| matches!(f, Frame::Segment { .. }))
+            .count()
+    };
+    assert_eq!(segments(&plain_late), 12, "{plain_late:?}");
+    assert_eq!(with_ops, plain);
+    assert_eq!(with_ops_late, plain_late);
 }

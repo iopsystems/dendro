@@ -990,6 +990,17 @@ impl LogWriter {
             .expect("a Regions section")
     }
 
+    /// The file offset where the last record counted live in region
+    /// `seq` ends, if any: for a cold region, the last `Blobs` record the
+    /// catalog names there.
+    #[cfg(test)]
+    pub(crate) fn last_named_end_for_test(&self, seq: u64) -> Option<u64> {
+        let r = self.rg();
+        let e = r.live.last_end_in(seq)?;
+        let (&p, _) = r.in_use.iter().find(|(_, u)| u.seq == seq)?;
+        Some(r.start(p) + within(e))
+    }
+
     /// The live counters this handle kept (§R7.1).
     #[cfg(test)]
     pub(crate) fn region_live(&self) -> &Live {

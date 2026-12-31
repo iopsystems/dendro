@@ -17,6 +17,8 @@
 #[cfg(all(test, feature = "write"))]
 mod directed;
 #[cfg(all(test, feature = "write"))]
+mod directed_clean;
+#[cfg(all(test, feature = "write"))]
 mod directed_parts;
 pub(crate) mod fs;
 #[cfg(feature = "write")]
