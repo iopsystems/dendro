@@ -9,8 +9,34 @@
 
 use std::collections::BTreeMap;
 
-use super::codec::{len32, put_opt, Blob, DecodeResult, Get, Malformed, Put};
+use super::codec::{len32, put_opt, Blob, DecodeResult, Get, Malformed, Put, Ref};
 use super::record::MUST_UNDERSTAND;
+use super::region::Space;
+
+/// The operation codes of FORMAT-v6-regions §R7.8. A file in the linear
+/// layout never holds them, and its decoder refuses them as it refuses
+/// any operation code with the high bit set that it does not implement.
+pub(crate) const MOVE_BLOBS: u8 = 0x90;
+pub(crate) const CARRY_CALLER_ROWS: u8 = 0x91;
+pub(crate) const CARRY_DOCUMENT: u8 = 0x92;
+
+/// A `MoveBlobs` entry's `which`: a segment's data, or its caller index.
+pub(crate) const MOVE_DATA: u8 = 0;
+pub(crate) const MOVE_INDEX: u8 = 1;
+
+/// One blob of a `MoveBlobs` (code 0x90, FORMAT-v6-regions §R7.8): the
+/// segment `(source_id, stream_id, seq)`, which of its blobs, and where
+/// the copy is. `to.offset` is a log address (`super::region`), stored as
+/// `(seq, file_offset)`; `which` is as stored, and the catalog refuses a
+/// value other than [`MOVE_DATA`] and [`MOVE_INDEX`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MoveBlob {
+    pub(crate) source_id: u32,
+    pub(crate) stream_id: u32,
+    pub(crate) seq: u64,
+    pub(crate) which: u8,
+    pub(crate) to: Ref,
+}
 
 /// `AddSource` (code 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +193,24 @@ pub(crate) enum Op<B> {
         stream_id: u32,
         floor: Option<i64>,
     },
+    /// Region files only (FORMAT-v6-regions §R7.8): where segment blobs
+    /// copied into a cold region now are read from.
+    MoveBlobs {
+        moves: Vec<MoveBlob>,
+    },
+    /// Region files only (§R7.8): the name's live caller rows at or below
+    /// `through_ts`, restated.
+    CarryCallerRows {
+        source_id: u32,
+        name: String,
+        through_ts: i64,
+        rows: Vec<(i64, B)>,
+    },
+    /// Region files only (§R7.8): a document revision's body, restated.
+    CarryDocument {
+        uuid: String,
+        body: B,
+    },
     /// An operation this build does not implement, with the high bit clear,
     /// so it is skipped (§3). Kept in the list so later operations keep
     /// their index, which `CallerRuns` names.
@@ -201,6 +245,9 @@ impl<B> Op<B> {
             Op::SetComplete { .. } => 20,
             Op::PutDocument(_) => 21,
             Op::ResetStream { .. } => 22,
+            Op::MoveBlobs { .. } => MOVE_BLOBS,
+            Op::CarryCallerRows { .. } => CARRY_CALLER_ROWS,
+            Op::CarryDocument { .. } => CARRY_DOCUMENT,
             Op::Unknown { code } => *code,
         }
     }
@@ -234,8 +281,24 @@ impl From<Malformed> for CommitError {
 }
 
 /// Encode a commit's operations: the meta, and the body holding every blob
-/// in operation order.
+/// in operation order. A `MoveBlobs` needs a region file's space to store
+/// its `to`, and [`encode_commit_in`] is used for one.
 pub(crate) fn encode_commit<B: AsRef<[u8]>>(ops: &[Op<B>]) -> (Vec<u8>, Vec<u8>) {
+    encode_commit_in(ops, None)
+}
+
+/// [`encode_commit`] in a region file whose regions are `space`, which
+/// turns each `MoveBlobs` `to` into `(seq, file_offset)`.
+///
+/// # Panics
+///
+/// On a `MoveBlobs` without a space, or whose `to` names a `seq` the
+/// space does not hold: the writer names only a blob it wrote into a
+/// region in use.
+pub(crate) fn encode_commit_in<B: AsRef<[u8]>>(
+    ops: &[Op<B>],
+    space: Option<&Space>,
+) -> (Vec<u8>, Vec<u8>) {
     let mut body = Vec::new();
     let mut blob = |b: &B| {
         let bytes = b.as_ref();
@@ -250,12 +313,17 @@ pub(crate) fn encode_commit<B: AsRef<[u8]>>(ops: &[Op<B>]) -> (Vec<u8>, Vec<u8>)
     let mut meta = Vec::new();
     meta.put_u32(len32(ops.len()));
     for op in ops {
-        put_op(&mut meta, op, &mut blob);
+        put_op(&mut meta, op, &mut blob, space);
     }
     (meta, body)
 }
 
-fn put_op<B>(out: &mut Vec<u8>, op: &Op<B>, blob: &mut impl FnMut(&B) -> Blob) {
+fn put_op<B>(
+    out: &mut Vec<u8>,
+    op: &Op<B>,
+    blob: &mut impl FnMut(&B) -> Blob,
+    space: Option<&Space>,
+) {
     let mut f = Vec::new();
     match op {
         Op::AddSource(a) => {
@@ -481,6 +549,42 @@ fn put_op<B>(out: &mut Vec<u8>, op: &Op<B>, blob: &mut impl FnMut(&B) -> Blob) {
             f.put_u32(*stream_id);
             put_opt(&mut f, *floor, |o, v| o.put_i64(v));
         }
+        Op::MoveBlobs { moves } => {
+            let space = space.expect("a MoveBlobs is encoded in a region file");
+            f.put_u32(len32(moves.len()));
+            for m in moves {
+                f.put_u32(m.source_id);
+                f.put_u32(m.stream_id);
+                f.put_u64(m.seq);
+                f.put_u8(m.which);
+                let (seq, off) = space
+                    .to_file(m.to.offset)
+                    .expect("a MoveBlobs names a blob of a region in use");
+                f.put_u64(seq);
+                f.put_u64(off);
+                f.put_u32(m.to.len);
+                f.put_u32(m.to.crc);
+            }
+        }
+        Op::CarryCallerRows {
+            source_id,
+            name,
+            through_ts,
+            rows,
+        } => {
+            f.put_u32(*source_id);
+            f.put_str(name);
+            f.put_i64(*through_ts);
+            f.put_u32(len32(rows.len()));
+            for (ts, row) in rows {
+                f.put_i64(*ts);
+                f.put_blob(blob(row));
+            }
+        }
+        Op::CarryDocument { uuid, body } => {
+            f.put_str(uuid);
+            f.put_blob(blob(body));
+        }
         Op::Unknown { .. } => {}
     }
     out.put_u8(op.code());
@@ -488,9 +592,22 @@ fn put_op<B>(out: &mut Vec<u8>, op: &Op<B>, blob: &mut impl FnMut(&B) -> Blob) {
     out.extend_from_slice(&f);
 }
 
-/// Decode a commit meta whose record has a body of `body_len` bytes. Every
-/// blob must lie inside the body (§2.2).
+/// Decode a commit meta whose record has a body of `body_len` bytes, in a
+/// file of the linear layout. Every blob must lie inside the body (§2.2).
+/// The operations of FORMAT-v6-regions §R7.8 are refused as unknown
+/// operations with the high bit set are.
 pub(crate) fn decode_commit(meta: &[u8], body_len: u64) -> Result<CommitMeta, CommitError> {
+    decode_commit_in(meta, body_len, None)
+}
+
+/// [`decode_commit`] in a region file whose regions are `space` (`None`
+/// for a linear file): a `MoveBlobs` `to` becomes a log address as
+/// [`Space::move_to_addr`] says.
+pub(crate) fn decode_commit_in(
+    meta: &[u8],
+    body_len: u64,
+    space: Option<&Space>,
+) -> Result<CommitMeta, CommitError> {
     let mut g = Get::new(meta);
     let n = g.count("op_count", 5)?;
     let mut ops = Vec::with_capacity(n);
@@ -501,7 +618,7 @@ pub(crate) fn decode_commit(meta: &[u8], body_len: u64) -> Result<CommitMeta, Co
         let fields = g.take(len, "op fields")?;
         let mut f = Get::new(fields);
         let what = format!("operation {i} (code {code})");
-        let op = match decode_op(code, &mut f) {
+        let op = match decode_op(code, &mut f, space) {
             Ok(Some(op)) => op,
             Ok(None) if code & MUST_UNDERSTAND != 0 => {
                 return Err(CommitError::MustUnderstand(code));
@@ -551,13 +668,15 @@ pub(crate) fn visit_blobs(op: &Op<Blob>, mut f: impl FnMut(Blob)) {
         Op::SegmentIndex { index, .. } => index.iter().for_each(|&i| f(i)),
         Op::CallerRows { rows, .. } => rows.iter().for_each(|r| f(r.1)),
         Op::PutDocument(d) => d.content.iter().for_each(|c| f(c.1)),
+        Op::CarryCallerRows { rows, .. } => rows.iter().for_each(|r| f(r.1)),
+        Op::CarryDocument { body, .. } => f(*body),
         _ => {}
     }
 }
 
 /// One operation's fields, or `Ok(None)` for a code this build does not
-/// implement.
-fn decode_op(code: u8, f: &mut Get<'_>) -> DecodeResult<Option<Op<Blob>>> {
+/// implement, or one of §R7.8's outside a region file (`space` `None`).
+fn decode_op(code: u8, f: &mut Get<'_>, space: Option<&Space>) -> DecodeResult<Option<Op<Blob>>> {
     let blob = |f: &mut Get<'_>, what: &str| f.blob(what);
     let op = match code {
         1 => Op::AddSource(AddSource {
@@ -746,6 +865,52 @@ fn decode_op(code: u8, f: &mut Get<'_>) -> DecodeResult<Option<Op<Blob>>> {
             source_id: f.u32("source_id")?,
             stream_id: f.u32("stream_id")?,
             floor: f.opt("floor", |f| f.i64("floor"))?,
+        },
+        MOVE_BLOBS => {
+            let Some(space) = space else {
+                return Ok(None);
+            };
+            let n = f.count("count", 41)?;
+            let mut moves = Vec::with_capacity(n);
+            for _ in 0..n {
+                let source_id = f.u32("source_id")?;
+                let stream_id = f.u32("stream_id")?;
+                let seq = f.u64("seq")?;
+                let which = f.u8("which")?;
+                let to_seq = f.u64("to")?;
+                let to_offset = f.u64("to")?;
+                let len = f.u32("to")?;
+                let crc = f.u32("to")?;
+                let offset = space.move_to_addr(to_seq, to_offset, len)?;
+                moves.push(MoveBlob {
+                    source_id,
+                    stream_id,
+                    seq,
+                    which,
+                    to: Ref { offset, len, crc },
+                });
+            }
+            Op::MoveBlobs { moves }
+        }
+        CARRY_CALLER_ROWS if space.is_some() => {
+            let source_id = f.u32("source_id")?;
+            let name = f.string("name")?;
+            let through_ts = f.i64("through_ts")?;
+            let n = f.count("count", 24)?;
+            let mut rows = Vec::with_capacity(n);
+            for _ in 0..n {
+                rows.push((f.i64("ts")?, blob(f, "row")?));
+            }
+            Op::CarryCallerRows {
+                source_id,
+                name,
+                through_ts,
+                rows,
+            }
+        }
+        CARRY_DOCUMENT if space.is_some() => Op::CarryDocument {
+            uuid: f.string("uuid")?,
+            body: blob(f, "body")?,
         },
         _ => return Ok(None),
     };
@@ -1144,6 +1309,22 @@ pub(crate) mod tests {
                 stream_id,
                 floor,
             },
+            Op::MoveBlobs { moves } => Op::MoveBlobs { moves },
+            Op::CarryCallerRows {
+                source_id,
+                name,
+                through_ts,
+                rows,
+            } => Op::CarryCallerRows {
+                source_id,
+                name,
+                through_ts,
+                rows: rows.into_iter().map(|(ts, r)| (ts, b(r))).collect(),
+            },
+            Op::CarryDocument { uuid, body } => Op::CarryDocument {
+                uuid,
+                body: b(body),
+            },
             Op::Unknown { code } => Op::Unknown { code },
         }
     }
@@ -1180,7 +1361,276 @@ pub(crate) mod tests {
             Op::SegmentIndex { index, .. } => index.iter().for_each(|&i| f(i)),
             Op::CallerRows { rows, .. } => rows.iter().for_each(|r| f(r.1)),
             Op::PutDocument(d) => d.content.iter().for_each(|c| f(c.1)),
+            Op::CarryCallerRows { rows, .. } => rows.iter().for_each(|r| f(r.1)),
+            Op::CarryDocument { body, .. } => f(*body),
             _ => {}
+        }
+    }
+
+    mod regions {
+        //! FORMAT-v6-regions §R7.8's operations.
+        use super::*;
+        use crate::archive::v6::region::{addr, region_start, Role, HEADER_BLOCK};
+
+        const S: u64 = 4 << 20;
+
+        /// Head seq 1 at position 0, cold seq 3 at position 2, head seq 4
+        /// at position 1.
+        fn space() -> Space {
+            Space::from_regions(
+                S,
+                [7; 16],
+                [
+                    (1, 0, 11, Role::Head),
+                    (3, 2, 33, Role::Cold),
+                    (4, 1, 44, Role::Head),
+                ],
+            )
+        }
+
+        fn mv(to: Ref) -> MoveBlob {
+            MoveBlob {
+                source_id: 1,
+                stream_id: 2,
+                seq: 9,
+                which: MOVE_INDEX,
+                to,
+            }
+        }
+
+        fn ops() -> impl Strategy<Value = Op<Vec<u8>>> {
+            let to = (0u64..1000, any::<u32>(), 0u32..5000).prop_map(|(o, crc, len)| Ref {
+                offset: addr(3, HEADER_BLOCK + o),
+                len,
+                crc,
+            });
+            prop_oneof![
+                proptest::collection::vec(
+                    (any::<u32>(), any::<u32>(), any::<u64>(), any::<u8>(), to),
+                    0..4
+                )
+                .prop_map(|v| Op::MoveBlobs {
+                    moves: v
+                        .into_iter()
+                        .map(|(source_id, stream_id, seq, which, to)| MoveBlob {
+                            source_id,
+                            stream_id,
+                            seq,
+                            which,
+                            to,
+                        })
+                        .collect(),
+                }),
+                (
+                    any::<u32>(),
+                    ".{0,8}",
+                    any::<i64>(),
+                    proptest::collection::vec((any::<i64>(), bytes()), 0..4)
+                )
+                    .prop_map(|(source_id, name, through_ts, rows)| {
+                        Op::CarryCallerRows {
+                            source_id,
+                            name,
+                            through_ts,
+                            rows,
+                        }
+                    }),
+                (".{0,8}", bytes()).prop_map(|(uuid, body)| Op::CarryDocument { uuid, body }),
+            ]
+        }
+
+        proptest! {
+            // Each operation of §R7.8, among the others, decodes in a region
+            // file to what was encoded.
+            #[test]
+            fn every_region_operation_round_trips(
+                ops in proptest::collection::vec(prop_oneof![ops(), any_op()], 0..8)
+            ) {
+                let sp = space();
+                let (meta, body) = encode_commit_in(&ops, Some(&sp));
+                let decoded = decode_commit_in(&meta, body.len() as u64, Some(&sp)).unwrap();
+                prop_assert!(!decoded.skipped);
+                let back: Vec<_> = decoded.ops.into_iter().map(|op| resolve(op, &body)).collect();
+                prop_assert_eq!(back, ops);
+            }
+        }
+
+        /// A file of the linear layout never holds §R7.8's operations: its
+        /// decoder refuses each as an unknown high-bit operation.
+        #[test]
+        fn a_linear_file_refuses_each_region_operation() {
+            let to = Ref {
+                offset: addr(3, HEADER_BLOCK),
+                len: 1,
+                crc: 2,
+            };
+            for op in [
+                Op::MoveBlobs {
+                    moves: vec![mv(to)],
+                },
+                Op::CarryCallerRows {
+                    source_id: 1,
+                    name: "n".into(),
+                    through_ts: 5,
+                    rows: vec![(5, vec![1u8])],
+                },
+                Op::CarryDocument {
+                    uuid: "u".into(),
+                    body: vec![1u8, 2],
+                },
+            ] {
+                let code = op.code();
+                let (meta, body) = encode_commit_in(&[op], Some(&space()));
+                assert_eq!(
+                    decode_commit(&meta, body.len() as u64),
+                    Err(CommitError::MustUnderstand(code)),
+                    "code {code:#x}"
+                );
+            }
+        }
+
+        /// One `MoveBlobs` with `to` stored as `(seq, file_offset, len)`.
+        fn move_meta(seq: u64, file_offset: u64, len: u32) -> Vec<u8> {
+            let mut f = Vec::new();
+            f.put_u32(1);
+            f.put_u32(1);
+            f.put_u32(2);
+            f.put_u64(9);
+            f.put_u8(MOVE_DATA);
+            f.put_u64(seq);
+            f.put_u64(file_offset);
+            f.put_u32(len);
+            f.put_u32(0);
+            let mut meta = Vec::new();
+            meta.put_u32(1);
+            meta.put_u8(MOVE_BLOBS);
+            meta.put_u32(len32(f.len()));
+            meta.extend_from_slice(&f);
+            meta
+        }
+
+        fn decode_move(seq: u64, file_offset: u64, len: u32) -> Result<Ref, CommitError> {
+            let c = decode_commit_in(&move_meta(seq, file_offset, len), 0, Some(&space()))?;
+            match c.ops.as_slice() {
+                [Op::MoveBlobs { moves }] => Ok(moves[0].to),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// A `to` in the cold region of its `seq` resolves to that region's
+        /// log address; a `seq` no region holds resolves at the same offset
+        /// within a region (a region freed since, `Space::move_to_addr`);
+        /// any other `to` is malformed.
+        #[test]
+        fn a_move_to_names_a_blob_of_a_cold_region() {
+            let cold = region_start(2, S);
+            assert_eq!(
+                decode_move(3, cold + HEADER_BLOCK + 8, 10).unwrap().offset,
+                addr(3, HEADER_BLOCK + 8)
+            );
+            // Seq 5 is held by no region: position 3 at the same offset.
+            let elsewhere = region_start(3, S);
+            assert_eq!(
+                decode_move(5, elsewhere + HEADER_BLOCK + 8, 10)
+                    .unwrap()
+                    .offset,
+                addr(5, HEADER_BLOCK + 8)
+            );
+            let malformed = |seq: u64, off: u64, len: u32, what: &str| {
+                assert!(
+                    matches!(decode_move(seq, off, len), Err(CommitError::Malformed(_))),
+                    "{what}: {:?}",
+                    decode_move(seq, off, len)
+                );
+            };
+            malformed(3, 100, 1, "before the regions");
+            malformed(3, cold + 100, 1, "in the header block");
+            malformed(3, cold + S - 4, 5, "past the region's end");
+            malformed(1, region_start(0, S) + HEADER_BLOCK, 1, "in a head region");
+            malformed(
+                3,
+                region_start(1, S) + HEADER_BLOCK,
+                1,
+                "at another position",
+            );
+            malformed(0, cold + HEADER_BLOCK, 1, "seq 0");
+            malformed(
+                crate::archive::v6::region::MAX_SEQ + 1,
+                cold + HEADER_BLOCK,
+                1,
+                "seq above the largest",
+            );
+        }
+
+        /// Every truncation of each operation's fields is malformed, a
+        /// count larger than its fields can hold is refused before any
+        /// allocation, and a blob outside the body is reported apart.
+        #[test]
+        fn a_short_or_overlong_region_operation_is_malformed() {
+            let to = Ref {
+                offset: addr(3, HEADER_BLOCK),
+                len: 1,
+                crc: 2,
+            };
+            for op in [
+                Op::MoveBlobs {
+                    moves: vec![mv(to), mv(to)],
+                },
+                Op::CarryCallerRows {
+                    source_id: 1,
+                    name: "name".into(),
+                    through_ts: 5,
+                    rows: vec![(5, vec![1u8]), (4, vec![2u8])],
+                },
+                Op::CarryDocument {
+                    uuid: "uuid".into(),
+                    body: vec![1u8, 2],
+                },
+            ] {
+                let code = op.code();
+                let (meta, body) = encode_commit_in(&[op], Some(&space()));
+                let fields = &meta[9..];
+                for cut in 0..fields.len() {
+                    let mut m = Vec::new();
+                    m.put_u32(1);
+                    m.put_u8(code);
+                    m.put_u32(len32(cut));
+                    m.extend_from_slice(&fields[..cut]);
+                    assert!(
+                        matches!(
+                            decode_commit_in(&m, body.len() as u64, Some(&space())),
+                            Err(CommitError::Malformed(_))
+                        ),
+                        "code {code:#x} cut at {cut}"
+                    );
+                }
+                if code != CARRY_DOCUMENT {
+                    // The count is the first u32 of MoveBlobs' fields, and
+                    // follows source_id and name ("name": 4 + 4 bytes) and
+                    // through_ts in CarryCallerRows'.
+                    let at = if code == MOVE_BLOBS { 0 } else { 4 + 8 + 8 };
+                    let mut m = meta.clone();
+                    m[9 + at..9 + at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+                    assert!(
+                        matches!(
+                            decode_commit_in(&m, body.len() as u64, Some(&space())),
+                            Err(CommitError::Malformed(_))
+                        ),
+                        "code {code:#x}, count u32::MAX"
+                    );
+                } else {
+                    assert!(matches!(
+                        decode_commit_in(&meta, body.len() as u64 - 1, Some(&space())),
+                        Err(CommitError::BlobOutside(_))
+                    ));
+                }
+                if code == CARRY_CALLER_ROWS {
+                    assert!(matches!(
+                        decode_commit_in(&meta, body.len() as u64 - 1, Some(&space())),
+                        Err(CommitError::BlobOutside(_))
+                    ));
+                }
+            }
         }
     }
 

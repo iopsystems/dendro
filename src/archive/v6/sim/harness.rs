@@ -32,7 +32,7 @@
 //!    from the catalog, so the counter comparison can differ only before
 //!    a close.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -63,6 +63,18 @@ pub enum WOp {
     Reopen,
     /// Make the volume full, or give it space back.
     ToggleFull,
+    /// Region files: move random segment blobs to a cold region
+    /// (FORMAT-v6-regions §R7.8), some of them blobs that do not exist.
+    MoveBlobs,
+    /// Region files: caller rows of name `c`, above every eviction cutoff.
+    CallerRows,
+    /// Region files: restate the live caller rows of `c` at or below a
+    /// random `through_ts` (§R7.8).
+    CarryCallerRows,
+    /// Region files: a revision of a document.
+    Document,
+    /// Region files: restate a random document revision's body (§R7.8).
+    CarryDocument,
 }
 
 /// A reader operation, for a fixed workload.
@@ -196,6 +208,9 @@ pub struct Report {
     /// naming with a live entry, parts not named again with every entry
     /// dead, and cold regions freed.
     pub parts: [u64; 4],
+    /// Region files: `MoveBlobs`, `CarryCallerRows` and `CarryDocument`
+    /// commits acknowledged.
+    pub cleaning: [u64; 3],
     pub notes: Vec<String>,
 }
 
@@ -249,13 +264,18 @@ struct Seg {
 struct Src {
     rows: BTreeMap<i64, Vec<u8>>,
     segs: BTreeMap<u64, Seg>,
+    /// Region files: the caller rows of name `c`, by `ts`, as digests.
+    caller: BTreeMap<i64, u64>,
 }
 
 /// What the archive holds, as the workload wrote it: sources by their label,
-/// the live rows of stream `w`, and the segments of stream `s`.
+/// the live rows of stream `w`, and the segments of stream `s`; in a region
+/// file also the caller rows of name `c` and the current document of each
+/// name of kind `k`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Model {
     sources: BTreeMap<String, Src>,
+    docs: BTreeMap<String, u64>,
 }
 
 impl Model {
@@ -274,10 +294,21 @@ fn digest_bytes(b: &[u8]) -> u64 {
 
 const ROWS: &str = "w";
 const SEGS: &str = "s";
+const CALLER: &str = "c";
+const DOC_KIND: &str = "k";
 
-/// The model of what `db` reads, through one view.
-fn observe(db: &Archive) -> crate::error::Result<Model> {
+/// The model of what `db` reads, through one view: with `extras` (a region
+/// file's run), its caller rows and documents too. A linear file's run
+/// reads neither, so that its schedule is the same as before region files
+/// wrote them.
+fn observe(db: &Archive, extras: bool) -> crate::error::Result<Model> {
     let mut m = Model::default();
+    if extras {
+        for d in db.documents(DOC_KIND)? {
+            m.docs
+                .insert(d.name.clone(), digest_bytes(d.body.as_bytes()));
+        }
+    }
     for s in db.read_sources()? {
         let label = s.meta.labels.get("n").cloned().unwrap_or_default();
         let mut src = Src::default();
@@ -297,6 +328,11 @@ fn observe(db: &Archive) -> crate::error::Result<Model> {
                     digest: digest_bytes(&bytes),
                 },
             );
+        }
+        if extras {
+            for c in db.read_caller_rows(s.id, CALLER, i64::MIN, i64::MAX)? {
+                src.caller.insert(c.ts, digest_bytes(&c.blob));
+            }
         }
         m.sources.insert(label, src);
     }
@@ -646,6 +682,7 @@ struct WriterState {
     next_ts: i64,
     next_seq: u64,
     next_source: u32,
+    next_caller: i64,
     full: bool,
 }
 
@@ -677,6 +714,7 @@ fn writer_task(env: &Env) {
         next_ts: 1,
         next_seq: 1,
         next_source: 0,
+        next_caller: 0,
         full: false,
     };
     create(env, &mut st);
@@ -729,6 +767,16 @@ fn pick_op(env: &Env, st: &WriterState) -> WOp {
             _ if env.cfg.full_volume => WOp::ToggleFull,
             _ => WOp::Segment,
         };
+    }
+    if env.cfg.layout != Layout::Linear {
+        match c {
+            30..=33 => return WOp::MoveBlobs,
+            34 => return WOp::CallerRows,
+            35 => return WOp::CarryCallerRows,
+            36..=37 => return WOp::Document,
+            38..=39 => return WOp::CarryDocument,
+            _ => {}
+        }
     }
     match c {
         0..=4 if st.ids.len() < 3 => WOp::AddSource,
@@ -786,9 +834,10 @@ fn settle(env: &Env, st: &WriterState) {
 }
 
 /// The writer's own view, read without faults or scheduling points.
-fn writer_view(st: &WriterState) -> Option<crate::error::Result<Model>> {
+fn writer_view(env: &Env, st: &WriterState) -> Option<crate::error::Result<Model>> {
     let w = st.w.as_ref()?;
-    Some(sched::quiet(|| observe(w)))
+    let extras = env.cfg.layout != Layout::Linear;
+    Some(sched::quiet(|| observe(w, extras)))
 }
 
 fn refresh_ids(env: &Env, st: &mut WriterState) {
@@ -811,7 +860,9 @@ fn check_writer_view(env: &Env, st: &WriterState, what: &str) {
     if env.pid_dead() {
         return;
     }
-    let Some(view) = writer_view(st) else { return };
+    let Some(view) = writer_view(env, st) else {
+        return;
+    };
     let mut o = env.oracle();
     match view {
         Ok(m) => {
@@ -949,6 +1000,10 @@ fn writer_op(env: &Env, st: &mut WriterState, op: WOp) {
                 rows: meta.rows,
                 digest: digest_bytes(&bytes),
             };
+            // On a region file, half the segments have a caller index, for
+            // `MoveBlobs` to move.
+            let index = (env.cfg.layout != Layout::Linear && env.sched.choose(2) == 0)
+                .then(|| rand_bytes(16 + shape(env, 200)));
             commit(
                 env,
                 st,
@@ -958,8 +1013,174 @@ fn writer_op(env: &Env, st: &mut WriterState, op: WOp) {
                         s.segs.insert(seq, seg);
                     }
                 },
-                |w| w.insert_segment(id, SEGS, seq, &meta, &bytes),
+                |w| w.insert_segment_with_index(id, SEGS, seq, &meta, &bytes, index.as_deref()),
             );
+        }
+        WOp::MoveBlobs => {
+            let Some((label, id)) = pick_source(env, st) else {
+                return;
+            };
+            let seqs: Vec<u64> = {
+                let o = env.oracle();
+                o.nodes[o.cur]
+                    .model
+                    .sources
+                    .get(&label)
+                    .map(|s| s.segs.keys().copied().collect())
+                    .unwrap_or_default()
+            };
+            let stream = sched::quiet(|| {
+                st.w.as_ref().and_then(|w| {
+                    w.with_log_writer(|lw| {
+                        let s = lw.catalog().sources.get(&(id as u32))?;
+                        let stream = s.stream_id(SEGS)?;
+                        let segments = &s.streams[&stream].segments;
+                        let indexed: BTreeSet<u64> = segments
+                            .iter()
+                            .filter(|e| e.1.index.is_some())
+                            .map(|e| *e.0)
+                            .collect();
+                        // The blobs that fit the simulation's cold regions.
+                        let fits = |r: &crate::archive::v6::codec::Ref| {
+                            u64::from(r.len) + 64 <= SIM_PARTS.2
+                        };
+                        let fit: Vec<(u64, u8)> = segments
+                            .iter()
+                            .flat_map(|(q, e)| {
+                                let data = fits(&e.data).then_some((*q, 0));
+                                let index = e.index.as_ref().filter(|r| fits(r)).map(|_| (*q, 1));
+                                data.into_iter().chain(index)
+                            })
+                            .collect();
+                        Some((stream, indexed, fit))
+                    })
+                })
+            });
+            let Some((stream, indexed, fit)) = stream else {
+                return;
+            };
+            // Up to three blobs of segments held, data or caller index,
+            // that fit a cold region (or, when none does, any: the writer
+            // refuses a blob that does not fit with nothing written); one
+            // move in eight also names a segment that is not held or a
+            // caller index a segment does not have, which it refuses too.
+            let n = 1 + env.sched.choose(3);
+            let bad = seqs.is_empty() || env.sched.choose(8) == 0;
+            let mut blobs: Vec<(u32, u32, u64, u8)> = (0..n)
+                .filter(|_| !seqs.is_empty())
+                .map(|_| {
+                    let (seq, which) = if fit.is_empty() {
+                        (seqs[env.sched.choose(seqs.len())], 0)
+                    } else {
+                        fit[env.sched.choose(fit.len())]
+                    };
+                    (id as u32, stream, seq, which)
+                })
+                .collect();
+            if bad {
+                let unindexed = seqs.iter().find(|q| !indexed.contains(q));
+                let blob = match unindexed {
+                    Some(&q) if env.sched.choose(2) == 0 => (id as u32, stream, q, 1),
+                    _ => (id as u32, stream, st.next_seq + 1000, 0),
+                };
+                blobs.push(blob);
+            }
+            let done = commit(
+                env,
+                st,
+                "a MoveBlobs",
+                |_| {},
+                |w| w.with_log_writer(|lw| lw.move_blobs(&blobs)),
+            );
+            if done.is_some() {
+                env.oracle().report.cleaning[0] += 1;
+            }
+        }
+        WOp::CallerRows => {
+            let Some((label, id)) = pick_source(env, st) else {
+                return;
+            };
+            let rows: Vec<crate::archive::CallerRow> = (0..1 + env.sched.choose(3))
+                .map(|_| {
+                    st.next_caller += 1;
+                    crate::archive::CallerRow {
+                        ts: 1_000_000_000 + st.next_caller,
+                        blob: rand_bytes(8 + shape(env, 300)),
+                    }
+                })
+                .collect();
+            let model: Vec<(i64, u64)> =
+                rows.iter().map(|r| (r.ts, digest_bytes(&r.blob))).collect();
+            commit(
+                env,
+                st,
+                "caller rows",
+                |m| {
+                    if let Some(s) = m.sources.get_mut(&label) {
+                        s.caller.extend(model);
+                    }
+                },
+                |w| w.insert_caller_rows(id, CALLER, &rows),
+            );
+        }
+        WOp::CarryCallerRows => {
+            let Some((_, id)) = pick_source(env, st) else {
+                return;
+            };
+            let through = 1_000_000_000 + env.sched.choose(st.next_caller as usize + 2) as i64;
+            let done = commit(
+                env,
+                st,
+                "a CarryCallerRows",
+                |_| {},
+                |w| w.with_log_writer(|lw| lw.carry_caller_rows(id as u32, CALLER, through)),
+            );
+            if done.is_some() {
+                env.oracle().report.cleaning[1] += 1;
+            }
+        }
+        WOp::Document => {
+            let name = format!("d{}", env.sched.choose(3));
+            let body = format!("\"{}\"", digest_bytes(&rand_bytes(8)));
+            let digest = digest_bytes(body.as_bytes());
+            let n = name.clone();
+            commit(
+                env,
+                st,
+                "a document",
+                |m| {
+                    m.docs.insert(n, digest);
+                },
+                |w| w.put_document(DOC_KIND, &name, "s", &body),
+            );
+        }
+        WOp::CarryDocument => {
+            let uuids: Vec<String> = sched::quiet(|| {
+                st.w.as_ref().map_or_else(Vec::new, |w| {
+                    w.with_log_writer(|lw| {
+                        lw.catalog()
+                            .documents
+                            .iter()
+                            .map(|d| d.uuid.clone())
+                            .collect()
+                    })
+                })
+            });
+            let uuid = if uuids.is_empty() || env.sched.choose(8) == 0 {
+                "no such revision".to_string()
+            } else {
+                uuids[env.sched.choose(uuids.len())].clone()
+            };
+            let done = commit(
+                env,
+                st,
+                "a CarryDocument",
+                |_| {},
+                |w| w.with_log_writer(|lw| lw.carry_document(&uuid)),
+            );
+            if done.is_some() {
+                env.oracle().report.cleaning[2] += 1;
+            }
         }
         WOp::DeleteSegment => {
             let Some((label, id)) = pick_source(env, st) else {
@@ -1193,7 +1414,8 @@ fn recover(env: &Env, st: &mut WriterState, me: usize) {
     if killed {
         env.oracle().report.dead_writer_opens += 1;
     }
-    let found = sched::quiet(|| Archive::open(&env.path).and_then(|db| observe(&db)));
+    let extras = env.cfg.layout != Layout::Linear;
+    let found = sched::quiet(|| Archive::open(&env.path).and_then(|db| observe(&db, extras)));
     match found {
         Ok(m) => {
             let mut o = env.oracle();
@@ -1224,7 +1446,7 @@ fn recover(env: &Env, st: &mut WriterState, me: usize) {
                 st.w = Some(w);
                 env.oracle().report.writer_opens += 1;
                 settle(env, st);
-                let view = writer_view(st).expect("a writer");
+                let view = writer_view(env, st).expect("a writer");
                 let mut o = env.oracle();
                 match view {
                     Ok(m) => {
@@ -1333,10 +1555,11 @@ fn reader_task(env: &Env, me: usize) {
                     (o.cur, env.sched.len_returns())
                 };
                 sched::take_hit();
+                let extras = env.cfg.layout != Layout::Linear;
                 let r = if synced {
-                    d.read_synced(observe)
+                    d.read_synced(|db| observe(db, extras))
                 } else {
-                    d.read_snapshot(observe)
+                    d.read_snapshot(|db| observe(db, extras))
                 };
                 let hit = sched::take_hit();
                 // A length return since this handle opened: the case the

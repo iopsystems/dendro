@@ -23,7 +23,7 @@ use super::v6::codec::FileId;
 use super::v6::codec::Ref;
 use super::v6::io::{Capped, ReadAt};
 use super::v6::log::{self, Opened};
-use super::v6::ops::{decode_commit, CommitMeta, Op};
+use super::v6::ops::{decode_commit_in, CommitMeta, Op};
 use super::v6::record::{read_framed, Framed, HeaderMeta, Kind, MAGIC, TAIL_LEN};
 use super::v6::region::open::Regions as RegionsOpened;
 use super::v6::region::{self, Mapped, Space};
@@ -1005,12 +1005,22 @@ fn refresh_region_view(io: &Io, view: &mut View, what: &str, synced: bool) -> Re
     }
     // An `Index` found here names items by `(seq, offset)`; one that names
     // a region the view's vector does not hold fails to decode, and the
-    // view is opened again (§R8.3 extends the vector instead; nothing a
-    // writer of this build writes needs it before `MoveBlobs`).
+    // view is opened again (§R8.3).
+    // A `MoveBlobs` that names a region the vector does not hold, a cold
+    // region opened since the view's open, decodes (a commit's `to` may
+    // name a region freed since, `Space::move_to_addr`); the view is
+    // opened again for it too, and the open reads that region's header.
     let mut decoded = Vec::with_capacity(frames.len());
     for f in &frames {
         match log::decode(f) {
-            Ok((d, _)) => decoded.push(d),
+            Ok((d, _)) => {
+                if let (log::Decoded::Commit(c), Some(space)) = (&d, f.space.as_deref()) {
+                    if names_a_region_outside(&c.ops, space) {
+                        return reopen_region_view(io, view, what, synced);
+                    }
+                }
+                decoded.push(d);
+            }
             Err(_) => return reopen_region_view(io, view, what, synced),
         }
     }
@@ -3036,14 +3046,14 @@ fn run_rows<R: ReadAt + ?Sized>(
             return Err(gone());
         }
     }
-    let c = decode_commit(&f.meta, f.head.body_len).map_err(|e| {
+    let c = decode_commit_in(&f.meta, f.head.body_len, f.space.as_deref()).map_err(|e| {
         corrupt(
             what,
             format!("the caller rows at offset {}: {e:?}", run.record),
         )
     })?;
     match c.ops.get(run.op_index as usize) {
-        Some(Op::CallerRows { rows, .. }) => Ok(rows
+        Some(Op::CallerRows { rows, .. } | Op::CarryCallerRows { rows, .. }) => Ok(rows
             .iter()
             .map(|(ts, b)| (*ts, b.at(f.body_start())))
             .collect()),
@@ -3055,6 +3065,19 @@ fn run_rows<R: ReadAt + ?Sized>(
             ),
         )),
     }
+}
+
+/// Whether a `MoveBlobs` among `ops` names a region `space` does not
+/// hold (FORMAT-v6-regions §R8.3).
+fn names_a_region_outside(ops: &[Op<super::v6::codec::Blob>], space: &Space) -> bool {
+    ops.iter().any(|op| match op {
+        Op::MoveBlobs { moves } => moves.iter().any(|m| {
+            space
+                .region(super::v6::region::seq_of(m.to.offset))
+                .is_none()
+        }),
+        _ => false,
+    })
 }
 
 /// A random v4 UUID in canonical form.
@@ -3093,6 +3116,8 @@ fn names_superseded(f: &Handle, path: &Path) -> bool {
 
 #[cfg(test)]
 mod cut_open_tests;
+#[cfg(all(test, feature = "write"))]
+mod region_clean_tests;
 #[cfg(test)]
 mod region_overwrite_tests;
 #[cfg(test)]

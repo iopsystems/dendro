@@ -34,7 +34,7 @@ use crate::archive::v6::fault::Faults;
 use crate::archive::v6::index::decode_index_in;
 use crate::archive::v6::io::ReadAt;
 use crate::archive::v6::log::{self, Opened, MARKER_LEN};
-use crate::archive::v6::ops::{decode_commit, encode_commit, Op};
+use crate::archive::v6::ops::{decode_commit_in, encode_commit, encode_commit_in, Op};
 use crate::archive::v6::record::{
     encode, encode_closed, encode_seeded, read_framed, Framed, HeaderMeta, Kind, Layout,
 };
@@ -47,6 +47,7 @@ use crate::archive::v6::space;
 use crate::archive::v6::sys::{self, Durability, Handle, SpaceCall};
 use crate::error::{Error, Result};
 
+mod clean;
 mod parts;
 
 /// The zeros a head region keeps ahead of its log (§R7.5): a commit that
@@ -203,23 +204,56 @@ impl Live {
             let (&o, &len) = frames.range(..=a).next_back()?;
             (a < o + len).then_some((o, len))
         };
-        for (a, _) in space::all_pins(catalog) {
+        // A document revision's body is a pin like any other item (§R7.1),
+        // so that a `CarryDocument` moves it.
+        let bodies = catalog
+            .documents
+            .iter()
+            .filter_map(|d| d.content.as_ref().map(|c| c.1.offset));
+        for a in space::all_pins(catalog)
+            .into_iter()
+            .map(|p| p.0)
+            .chain(bodies)
+        {
             if let Some((o, len)) = holder(a) {
                 live.insert(o, len, false);
                 live.pin(o, 1);
             }
         }
-        for d in &catalog.documents {
-            if let Some((_, r)) = &d.content {
-                if let Some((o, len)) = holder(r.offset) {
-                    live.insert(o, len, true);
-                    if let Some(x) = live.records.get_mut(&o) {
-                        x.2 = true;
-                    }
-                }
-            }
-        }
         live
+    }
+
+    /// Count the `Blobs` records `records` (log address to length) about
+    /// to be named by a `MoveBlobs`: the commit's pins attach to them.
+    #[cfg_attr(
+        not(all(any(test, feature = "test-support"), feature = "write")),
+        allow(dead_code)
+    )]
+    fn add_blobs(&mut self, records: &[(u64, u64)]) {
+        for &(at, len) in records {
+            self.insert(at, len, false);
+        }
+    }
+
+    /// Stop counting those of `records` that hold nothing live: the
+    /// `MoveBlobs` that was to name them was not kept.
+    #[cfg_attr(
+        not(all(any(test, feature = "test-support"), feature = "write")),
+        allow(dead_code)
+    )]
+    fn drop_unpinned(&mut self, records: &[(u64, u64)]) {
+        for &(at, _) in records {
+            self.settle(at);
+        }
+    }
+
+    /// The log address where the last record counted live in region `seq`
+    /// ends, if any.
+    fn last_end_in(&self, seq: u64) -> Option<u64> {
+        self.records
+            .range(addr(seq, 0)..addr(seq + 1, 0))
+            .map(|(&at, &(len, _, _))| at + len)
+            .next_back()
     }
 }
 
@@ -292,8 +326,12 @@ pub(crate) struct Regions {
     /// newest `Index` named that the rewrite rule keeps, and new ones
     /// written and synced for it (§R3.1).
     parts: Vec<WPart>,
-    /// The open cold region parts are written to (§R2.6).
+    /// The open cold region parts and moved blobs are written to (§R2.6).
     cold: Option<Cold>,
+    /// The cold regions holding `Blobs` records synced for a `MoveBlobs`
+    /// not yet committed, by `seq` (§R7.2: blobs the writer is still to
+    /// name). Empty outside [`LogWriter::move_blobs`].
+    to_name: BTreeSet<u64>,
     /// The part records an `Index` in the base's log names, or the `Index`
     /// of a change in progress, written or attempted (a failed `Index`
     /// may persist): body log address to the record's log address and
@@ -528,6 +566,22 @@ pub(crate) enum Mutation {
     /// A part fits when its body, not its whole record, fits half a
     /// region.
     PartFitsBodyOnly,
+    /// `Blobs` records synced for a `MoveBlobs` not yet committed do not
+    /// keep their cold region (§R7.2: blobs the writer is still to name).
+    UnnamedBlobsFree,
+    /// A writer open gives a cold region the newest `Index` does not list
+    /// its header block's end, even when the catalog names a blob past it.
+    OpenColdEndAtHeader,
+    /// A writer open's `high_seq` ignores the `seq`s the `MoveBlobs` in the
+    /// base's log name.
+    OpenForgetsMovedSeq,
+    /// A successful `move_blobs` keeps counting a `Blobs` record none of
+    /// whose blobs is read.
+    MoveKeepsUnreadCopies,
+    /// `carry_caller_rows` restates a row without checking its CRC.
+    CarryTrustsRowCrc,
+    /// A `MoveBlobs` whose commit fails leaves its cold region open.
+    MoveCommitKeepsCold,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -570,6 +624,12 @@ impl Mutation {
             Mutation::NoMetadataRewrite,
             Mutation::IndexSeqsIgnorePartEntries,
             Mutation::PartFitsBodyOnly,
+            Mutation::UnnamedBlobsFree,
+            Mutation::OpenColdEndAtHeader,
+            Mutation::OpenForgetsMovedSeq,
+            Mutation::MoveKeepsUnreadCopies,
+            Mutation::CarryTrustsRowCrc,
+            Mutation::MoveCommitKeepsCold,
         ];
         let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
             return Mutation::None;
@@ -633,7 +693,9 @@ impl Regions {
         self.space = Arc::new(Space::from_regions(
             self.region_bytes,
             self.file_uuid,
-            self.in_use.iter().map(|(&p, r)| (r.seq, p, r.nonce)),
+            self.in_use
+                .iter()
+                .map(|(&p, r)| (r.seq, p, r.nonce, r.role)),
         ));
     }
 
@@ -746,6 +808,12 @@ enum Mutation {
     NoMetadataRewrite,
     IndexSeqsIgnorePartEntries,
     PartFitsBodyOnly,
+    UnnamedBlobsFree,
+    OpenColdEndAtHeader,
+    OpenForgetsMovedSeq,
+    MoveKeepsUnreadCopies,
+    CarryTrustsRowCrc,
+    MoveCommitKeepsCold,
 }
 
 /// A test's change to a file before a writer open reads its tail again.
@@ -937,6 +1005,30 @@ impl LogWriter {
             .expect("the newest Index decodes")
             .regions
             .expect("a Regions section")
+    }
+
+    /// The head region's `seq` and the bytes left in it after the log's
+    /// end.
+    #[cfg(all(test, feature = "write"))]
+    pub(crate) fn head_room_for_test(&self) -> (u64, u64) {
+        (seq_of(self.end), self.rg().region_bytes - within(self.end))
+    }
+
+    /// The file offset where the last record counted live in region
+    /// `seq` ends, if any: for a cold region, the last `Blobs` record the
+    /// catalog names there.
+    #[cfg(all(test, feature = "write"))]
+    pub(crate) fn last_named_end_for_test(&self, seq: u64) -> Option<u64> {
+        let r = self.rg();
+        let e = r.live.last_end_in(seq)?;
+        let (&p, _) = r.in_use.iter().find(|(_, u)| u.seq == seq)?;
+        Some(r.start(p) + within(e))
+    }
+
+    /// Whether a cold region is kept for blobs still to name.
+    #[cfg(all(test, feature = "write"))]
+    pub(crate) fn holds_to_name_for_test(&self) -> bool {
+        !self.rg().to_name.is_empty()
     }
 
     /// The live counters this handle kept (§R7.1).
@@ -1182,6 +1274,7 @@ impl LogWriter {
             cold_cap: cold_cap(region_bytes),
             parts: Vec::new(),
             cold: None,
+            to_name: BTreeSet::new(),
             log_parts: BTreeMap::new(),
             index_named: BTreeSet::new(),
             index_check_cost: 0,
@@ -1342,9 +1435,10 @@ impl LogWriter {
         if let Some(e) = self.stopped_error() {
             return Err(e);
         }
-        let (meta, body) = encode_commit(ops);
+        let space = Arc::clone(&self.rg().space);
+        let (meta, body) = encode_commit_in(ops, Some(&space));
         check_meta(&meta)?;
-        let decoded = decode_commit(&meta, body.len() as u64).map_err(|e| {
+        let decoded = decode_commit_in(&meta, body.len() as u64, Some(&space)).map_err(|e| {
             Error::Message(format!(
                 "a commit this build encoded does not decode: {e:?}"
             ))
@@ -1445,7 +1539,7 @@ impl LogWriter {
             return Err(io(&self.path, "append to")(e));
         }
         self.after_full_sync_if(how);
-        self.live_on_commit(at, len, &applied, space::holds_document(&decoded.ops));
+        self.live_on_commit(at, len, &applied, false);
         drop(applied);
         self.parts_on_commit(&decoded.ops);
         self.end += len;
@@ -2353,6 +2447,7 @@ impl LogWriter {
             cold_cap: cold_cap(region_bytes),
             parts: Vec::new(),
             cold: None,
+            to_name: BTreeSet::new(),
             log_parts: BTreeMap::new(),
             index_named: BTreeSet::new(),
             index_check_cost: 0,
@@ -2424,11 +2519,26 @@ impl LogWriter {
         // fails the open, as a failed read of the newest `Index`'s parts
         // does: without them the writer cannot tell which regions the
         // base's log holds, nor count its parts live (§R7.1, §R7.2).
-        let (s, log_parts, check) = w
+        let parts::IndexNames {
+            seqs: s,
+            parts: log_parts,
+            check,
+            moved_to,
+        } = w
             .index_names()
             .map_err(io(path, "read the Index records of the base region of"))?;
         let kept: BTreeSet<u64> = {
             let r = w.rg_mut();
+            // §R8.3: a `MoveBlobs` in the base's log names a cold region by
+            // its `seq`. That region may since have been freed and its
+            // tombstone overwritten by a header a power loss tore, so that
+            // neither the vector nor the newest `Index` shows the `seq`.
+            // Issued again, it would give the `MoveBlobs` a region of
+            // another role or position, and every open of the base's log
+            // would be `Corrupt`. Nothing before this point issues a `seq`.
+            if !r.mutated(Mutation::OpenForgetsMovedSeq) {
+                r.high_seq = r.high_seq.max(moved_to);
+            }
             r.index_named = s.clone();
             r.log_parts = log_parts;
             r.index_check_cost = if r.mutated(Mutation::OpenForgetsPartsCost) {
@@ -2464,6 +2574,31 @@ impl LogWriter {
             .map_err(io(path, "read the regions of"))?;
         w.rg_mut().live = Live::of_catalog(&w.catalog, &frames);
         w.rg_mut().refresh_part_live();
+        // A `MoveBlobs` after the newest `Index` can name a blob of a cold
+        // region past the `end` that `Index` gives it, or in one it does
+        // not list. The base's log up to here is synced (step 2 wrote and
+        // synced its tail; a change in progress names a synced
+        // `prev_end`), and a `Blobs` record is synced before the
+        // `MoveBlobs` that names it, so the end of the last record the
+        // catalog names there is on the disk: the next `Index`'s `Regions`
+        // section gives that end (§R3), and `verify` checks the records
+        // to it.
+        if !w.rg().mutated(Mutation::OpenColdEndAtHeader) {
+            let r = w.rg_mut();
+            let colds: Vec<(u32, u64)> = r
+                .in_use
+                .iter()
+                .filter(|(_, u)| u.role == Role::Cold)
+                .map(|(&p, u)| (p, u.seq))
+                .collect();
+            for (p, seq) in colds {
+                if let Some(e) = r.live.last_end_in(seq) {
+                    let file_end = r.start(p) + within(e);
+                    let end = r.ends.entry(seq).or_insert(file_end);
+                    *end = (*end).max(file_end);
+                }
+            }
+        }
         if w.rg().pending.is_some() {
             if let Some(ip) = o_regions.in_progress {
                 w.rg_mut().deferred_frees = orphans;
