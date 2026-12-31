@@ -2101,8 +2101,8 @@ every config would mean re-running about 140 configs, some of them at
 the 90-minute cap. The parts configs check the hold for inline
 references as well: they have items stated inline only, and the
 mutations `MutNoIdxHold` and `MutOpenNoIdxHold` fail on traces with no
-part at all. With `MutNoIdxHold`, 13 of the 14 passing parts configs
-fail `PunchSafe` (scratch runs, one per config); the fourteenth,
+part at all. With `MutNoIdxHold`, 14 of the 15 passing parts configs
+fail `PunchSafe` (scratch runs, one per config); the fifteenth,
 `reg_p_refresh`, does not test the hold (below).
 The cost is that the earlier configs' passes are evidence about the
 rules of their rounds, not about §R7.2's hold, and that the hold is not
@@ -2182,7 +2182,10 @@ count unchanged (548,681 distinct states, depth 30).
 
 **`reg_p_refresh` does not test the hold.** With `MutNoIdxHold` and no
 reader (`Readers = {}`), its bounds pass `PunchSafe` and `HoldKept`
-(252 distinct states, the review's scratch run); RESULT_REFRESH_J.
+(252 distinct states, the review's scratch run); with its reader it
+passes every invariant it checks, `PunchSafe` and `HoldKept` included,
+at the count it has without the mutation (11,247,632 distinct states,
+depth 251, a scratch run).
 
 ### The mutations and witnesses
 

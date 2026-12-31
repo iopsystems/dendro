@@ -743,8 +743,9 @@ for n, (base, o) in P7_MUT.items():
 
 # ---------------------------------------------------------------------------
 # The journal entry's round 8: §R7.2's Index hold for inline references
-# (IdxHold, on in PB above).  The hold's witness and its two mutations on
-# reg_p_crash's bounds.
+# (IdxHold, on in PB above).  The hold's witness and two of its mutations
+# on reg_p_crash's bounds (the third, for a log Index, is
+# reg_p_mut_nologhold, below).
 rwrite("reg_p_crash_hold", m(RBASE, P7["reg_p_crash"]), inv="TypeOK NoHoldRelease")
 # HoldKept meets a failed Index naming another region inline (does a
 # failed Index need an inline hold of its own?).

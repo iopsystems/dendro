@@ -833,9 +833,9 @@ part, until the next region change. So that region, the part's cold
 region and the base fill three positions, and the change that frees the
 part's region needs a fourth. `reg_p_refresh` has a reader that opens
 and then refreshes or reads once. It does not test the hold: with
-`MutNoIdxHold` and no reader, its bounds pass `PunchSafe` and
-`HoldKept` (252 distinct states), and with its reader too
-(RESULT_REFRESH). `reg_p_faults`, `reg_p_crash`, `reg_p_faults_crash`,
+`MutNoIdxHold` it passes every invariant it checks, with its reader at
+the count it has without the mutation (11,247,632 distinct states,
+depth 251). `reg_p_faults`, `reg_p_crash`, `reg_p_faults_crash`,
 `reg_p_crash_idxsame`, `reg_p_close`, `reg_p_close_crash` and
 `reg_p_clean` have no readers, so they check the writer's side only.
 `reg_p_faults` and `reg_p_clean` have no writer open either
