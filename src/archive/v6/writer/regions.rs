@@ -2192,6 +2192,27 @@ impl LogWriter {
         Ok(out)
     }
 
+    /// Zero the header block of a last position the file holds only in
+    /// part, and sync (§R6.4, "A position held in part"). A growth whose
+    /// length change was lost while its header block landed leaves such a
+    /// block: the header vector does not hold it, so its `seq` is not
+    /// counted, and a later growth whose header is lost would show it
+    /// again beside a header that reissued its `seq`. The zeros are
+    /// written whatever the block reads: after an earlier open's failed
+    /// sync of them, the page cache can read zeros while the disk holds
+    /// the header. A failed write or sync fails the open.
+    fn clear_partial_header(&mut self, region_bytes: u64) -> std::io::Result<()> {
+        let len = self.media.len_now()?;
+        let start = region_start(region::positions(len, region_bytes), region_bytes);
+        if len <= start {
+            return Ok(());
+        }
+        let n = (len - start).min(HEADER_BLOCK) as usize;
+        trace(|| format!("open: zero the partly held header block at {start}, {n} bytes"));
+        sys::write_at(self.file(), &self.faults, &vec![0u8; n], start)?;
+        sys::sync(self.file(), &self.faults, Durability::Full)
+    }
+
     /// Open a region file for writing once its lock is held (§R6.4).
     pub(super) fn adopt_regions(
         media: Media,
@@ -2212,6 +2233,10 @@ impl LogWriter {
         let last_kind = opened.last_kind;
         let last_number = opened.last_number;
         let mut w = Self::from_opened(media, path, faults, opened);
+        // §R6.4: a header at a position the file holds only in part is
+        // zeroed and synced before this writer issues any `seq`.
+        w.clear_partial_header(region_bytes)
+            .map_err(io(path, "clear the partly held region of"))?;
         let v = &o_regions.vector;
         // §R8.3: the next `seq` is one more than the highest in the vector,
         // tombstones included, and the newest `Index`'s `high_seq`.
