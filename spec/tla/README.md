@@ -714,10 +714,9 @@ Witnesses, each expected to fail:
 8).** §R7.2's `Index` hold keeps every region an `Index` in the base's
 log names, inline or through a part, the live writer included, until a
 region change whose new `Index` no longer names it, because the reader
-resolves every reference of every `Index` in the log (§R5 step 4;
-`decode_index_in` in `src/archive/v6/index.rs`, and the comment on
-`index_seqs` in `src/archive/v6/writer/regions.rs`). `IdxHold` (on in
-every `reg_p_*` config, off in every earlier one) models it:
+resolves every reference of every `Index` in the log (§R5 step 4).
+`IdxHold` (on in every `reg_p_*` config, off in every earlier one)
+models it:
 
 - The readers and the writer open resolve the catalog of every `Index`
   in the log (`TIdxRefs`: its inline entries and its parts' entries whose
@@ -728,9 +727,8 @@ every `reg_p_*` config, off in every earlier one) models it:
   read, as before.
 - `w.li` holds the regions an `Index` in the base's log names an entry
   in, and `Free` keeps them. The writer open sets it from every `Index`
-  in its base's log (for inline references this is what `index_seqs`
-  does; `index_seqs` does not read parts, and the production writer
-  refuses a file whose `Index` names any). A completed region change sets
+  in its base's log, inline references and parts' entries alike (§R6.4,
+  §R7.2). A completed region change sets
   it to what the new `Index` names; a log `Index` or a close's `Index`
   adds what it names once its sync returns. Without `IdxHold`, `Switch`
   empties it and the live writer frees by the catalog.
@@ -819,7 +817,12 @@ The `Index` parts configs (`reg_p_*`, `Parts` and `IdxHold` on, with
 `TB6`) are at the end of `gen.py`. They check `NoRevived` as well as
 round 6's invariants, and the passing ones `HoldKept`.
 `reg_p_base`, `reg_p_drop` and `reg_p_clean_open` have a reader that
-opens only; `reg_p_refresh` a reader that opens and then refreshes or
+opens only; `reg_p_base` has four positions: with the hold, the
+region of an item a part holds stays in use while the base's `Index`
+names the part, until the next region change, so that region, the
+part's cold region and the base fill three positions and the change
+that frees the part's region needs a fourth (at three, round 8's run
+passed with both its witnesses unreached); `reg_p_refresh` a reader that opens and then refreshes or
 reads once. `reg_p_faults`, `reg_p_crash`, `reg_p_faults_crash`,
 `reg_p_crash_idxsame`, `reg_p_close`, `reg_p_close_crash` and
 `reg_p_clean` have no readers, so they check the writer's side only.
@@ -955,6 +958,7 @@ TLC names the claim they break, `ViewsNoExcluded`.
   `reg_p_clean_reach`). For a row with no witness named, the journal
   entry's scratch runs show it reached, except as stated above. The
   `ENOSPC` retry of the change-`Index` row is not covered, nor a part
-  synced and not yet named when its cold region closes: the spec keeps
-  that region until an `Index` names the part, and the model drops the
+  synced and not yet named when its cold region closes: a change to
+  §R7.2 (not in main's text at round 8's base) keeps that region until
+  an `Index` names the part, and the model drops the
   pending part and writes its entries again (`CloseCold`, `Unpend`).

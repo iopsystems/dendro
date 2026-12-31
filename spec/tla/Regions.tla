@@ -595,11 +595,10 @@ NewRec(h, p, k, num, kind, x, to, cat, high) ==
 (* keeps the regions of w.lp, and the open cold region holds w.pq.  w.li: *)
 (* the regions an Index in the base's log names an entry in (inline or    *)
 (* through a part), kept until a region change completes (§R7.2's Index  *)
-(* hold).  A writer open sets it (§R6.4; for inline references this is    *)
-(* what index_seqs keeps, and the production writer refuses parts).  With *)
-(* IdxHold the live writer keeps it too: a region change sets it to what  *)
-(* the new Index names, and an Index in the log or a close's adds what it *)
-(* names once its sync returns.  Without IdxHold a region change empties  *)
+(* hold).  A writer open sets it (§R6.4, §R7.2).  With IdxHold the live   *)
+(* writer keeps it too: a region change sets it to what the new Index    *)
+(* names, and an Index in the log or a close's adds what it names once    *)
+(* its sync returns.  Without IdxHold a region change empties             *)
 (* it and the live writer frees by the catalog (§R7.1).  An Index whose  *)
 (* sync failed adds nothing: until the change that excludes it completes, *)
 (* the writer commits nothing, so its catalog is w.cat, which Free keeps   *)
@@ -1196,9 +1195,8 @@ Reopen ==
                 lpo == IF MutOpenKeepNoParts THEN {} ELSE PartsOf(s.ids)
                 lastI == s.ids[MaxOf({i \in 1..Len(s.ids) : rec[s.ids[i]].kind = "I"})]
                 \* With Parts, the writer open keeps every region an Index in the
-                \* base's log names an entry in, inline items too (§R6.4), as
-                \* index_seqs does for inline references.  MutOpenNoIdxHold: its
-                \* parts' entries only.
+                \* base's log names an entry in, inline items too (§R6.4, §R7.2's
+                \* Index hold).  MutOpenNoIdxHold: its parts' entries only.
                 li == IF ~Parts THEN {}
                       ELSE IF MutOpenNoIdxHold
                       THEN {e[3] : e \in UNION {IF rec[s.ids[i]].kind = "I"
@@ -2141,9 +2139,10 @@ HoldKept == Live => \A id \in 1..(nextR - 1) :
 (* no change in progress (so that Index, if a change's, is durable).       *)
 ShapeRewrite == \A r \in Readers : (rd[r].op = "open" /\ rd[r].pc # "idle") => (nextR = 8 /\ w.n = -1)
 
-(* HoldKept's case for item 6: with the writer idle, an Index whose sync  *)
-(* failed (in the file under its header, not durable) names inline a     *)
-(* region that is neither its own nor the base.  Expected to fail.        *)
+(* HoldKept's case for a failed Index: with the writer idle, an Index    *)
+(* whose sync failed (in the file under its header, not durable) names   *)
+(* inline a region that is neither its own nor the base.  Expected to    *)
+(* fail.                                                                   *)
 NoFailInline ==
     ~(/\ Live /\ w.pc = "idle"
       /\ \E id \in 1..(nextR - 1) :

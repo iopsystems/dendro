@@ -661,7 +661,7 @@ PB = m(TB6, Parts=T, NP=3, K=2, IdxHold=T)
 P7 = {
     # Opens only, no faults: a part written, named, its entries dropped,
     # its region freed after a region change.
-    "reg_p_base": m(PB, MaxOps=0, MaxRec=6, MaxHdr=6),
+    "reg_p_base": m(PB, NP=4, MaxOps=0, MaxRec=6, MaxHdr=5),
     # Three slots a region, so an Index in the log (LogIndex) names a part;
     # a refresh reads a part it has not read.
     "reg_p_refresh": m(PB, K=3, MaxOps=1, MaxRec=5, MaxHdr=3),
@@ -745,7 +745,8 @@ for n, (base, o) in P7_MUT.items():
 # (IdxHold, on in PB above).  The hold's witness and its two mutations on
 # reg_p_crash's bounds.
 rwrite("reg_p_crash_hold", m(RBASE, P7["reg_p_crash"]), inv="TypeOK NoHoldRelease")
-# HoldKept meets a failed Index naming another region inline (item 6).
+# HoldKept meets a failed Index naming another region inline (does a
+# failed Index need an inline hold of its own?).
 rwrite("reg_p_crash_failinline", m(RBASE, P7["reg_p_crash"]), inv="TypeOK NoFailInline")
 rwrite("reg_p_mut_noidxhold", m(RBASE, P7["reg_p_crash"], MutNoIdxHold=T), inv=PINV0)
 rwrite("reg_p_mut_opennoidxhold", m(RBASE, P7["reg_p_crash"], MutOpenNoIdxHold=T), inv=PINV0)
