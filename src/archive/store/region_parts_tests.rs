@@ -1138,6 +1138,15 @@ fn cold_region_failures_count_toward_the_cap() {
     }
 }
 
+/// Run `f` on `db`'s writer.
+fn on_writer<T>(db: &ArchiveMut, f: impl FnOnce(&mut LogWriter) -> T) -> T {
+    let mut state = db.db.state.borrow_mut();
+    let State::Writer(w) = &mut *state else {
+        unreachable!("an ArchiveMut holds a writer")
+    };
+    f(w)
+}
+
 /// 2,000 sources, each with about 2 KB of labels, which never move, and
 /// a metadata map of one short key, smaller than a `Parts` entry.
 fn many_sources(db: &mut ArchiveMut) -> crate::error::Result<()> {
@@ -1163,8 +1172,8 @@ fn a_map_smaller_than_its_parts_entry_stays_inline() {
     let path = dir.path().join("p.dendro");
     let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
     many_sources(&mut db).unwrap();
-    db.with_log_writer(|w| w.write_index()).unwrap();
-    assert!(db.with_log_writer(|w| w.parts_held()).is_empty());
+    on_writer(&db, |w| w.write_index()).unwrap();
+    assert!(on_writer(&db, |w| w.parts_held()).is_empty());
     let id = db.read_sources().unwrap()[0].id;
     for i in 0..4 {
         let row = crate::archive::WalRow {
@@ -1390,8 +1399,8 @@ fn a_part_whose_record_is_over_half_a_region_is_not_written() {
             clock_anchor_wall_ns: 0,
         })
         .unwrap();
-        db.with_log_writer(|w| w.write_index()).unwrap();
-        let held = db.with_log_writer(|w| w.parts_held());
+        on_writer(&db, |w| w.write_index()).unwrap();
+        let held = on_writer(&db, |w| w.parts_held());
         assert_eq!(held.iter().any(|p| p.1), moves, "a body of {body} bytes");
         drop(db);
         verified(&path);
