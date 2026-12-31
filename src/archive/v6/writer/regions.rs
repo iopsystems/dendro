@@ -442,6 +442,9 @@ pub(crate) enum Mutation {
     OpenSamePosition,
     /// `prev_end` past the owed marker.
     PrevEndPastMarker,
+    /// A writer open writes the base's tail again from its last record,
+    /// not from the markers before it (§R6.4 step 2).
+    TailFromLastRecord,
     /// A writer open's `index_seqs` ignores the parts an `Index` names
     /// and the regions of their live entries.
     IndexSeqsIgnoreParts,
@@ -489,6 +492,7 @@ impl Mutation {
             Mutation::NoCap,
             Mutation::OpenSamePosition,
             Mutation::PrevEndPastMarker,
+            Mutation::TailFromLastRecord,
             Mutation::IndexSeqsIgnoreParts,
             Mutation::OpenKeepsCatalogOnly,
             Mutation::UnnamedPartsFree,
@@ -626,6 +630,7 @@ enum Mutation {
     NoCap,
     OpenSamePosition,
     PrevEndPastMarker,
+    TailFromLastRecord,
     IndexSeqsIgnoreParts,
     OpenKeepsCatalogOnly,
     UnnamedPartsFree,
@@ -2289,7 +2294,22 @@ impl LogWriter {
             let marker = f.head.kind == Kind::Commit as u8
                 && matches!(log::decode(&f), Ok((log::Decoded::Commit(c), _)) if c.ops.is_empty());
             if !marker {
-                return Ok((end, number, f.offset));
+                // The markers just before it were written after the
+                // previous sync, and a failed sync of this record can have
+                // dropped them too: write them again with it.
+                let mut from = f.offset;
+                if r.mutated(Mutation::TailFromLastRecord) {
+                    return Ok((end, number, from));
+                }
+                while let Some(g) = ending(from)? {
+                    let is_marker = g.head.kind == Kind::Commit as u8
+                        && matches!(log::decode(&g), Ok((log::Decoded::Commit(c), _)) if c.ops.is_empty());
+                    if !is_marker {
+                        break;
+                    }
+                    from = g.offset;
+                }
+                return Ok((end, number, from));
             }
             end = f.offset;
             number -= 1;

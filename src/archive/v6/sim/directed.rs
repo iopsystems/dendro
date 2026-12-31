@@ -1024,3 +1024,76 @@ fn a_writer_open_whose_read_of_the_newest_index_fails_returns_the_error() {
     let db = Archive::open(&path).unwrap();
     assert_eq!(live(&db, id), vec![1000, 1001, 1002]);
 }
+
+/// The region writer's end, as a file offset, after `rows` (one row
+/// commit each, with its marker) in a new region file.
+#[cfg(feature = "write")]
+fn region_end_after(rows: &[WalRow]) -> u64 {
+    let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    let mut w = ArchiveMut::create_with_layout_faults(&path, REGIONS, Faults::none()).unwrap();
+    let id = w.insert_source(&source()).unwrap();
+    for r in rows {
+        w.insert_wal_rows(id, std::slice::from_ref(r)).unwrap();
+    }
+    w.with_log_writer(|w| w.end_file_for_test())
+}
+
+#[cfg(feature = "write")]
+const REGIONS: crate::archive::Layout = crate::archive::Layout::Regions {
+    region_bytes: 4 << 20,
+};
+
+/// [`a_marker_before_a_record_whose_sync_failed_survives_the_next_writers_open`]
+/// in a region file (FORMAT-v6-regions §R6.4 step 2, random seed 809 of
+/// the regions sweep): row 1's commit is synced and its marker `M`
+/// written after it, crossing a block boundary; `C`'s sync fails and
+/// drops `M`'s write too, and the writer is killed. The writer open
+/// writes the base's unsynced tail again: every record after the last
+/// commit with operations that a record follows, so `M` as well as `C`.
+/// Its change of region (an unclean end) and row 2 follow; the power
+/// fails, keeping only what was synced. Without `M`, the base's log ends
+/// before the `prev_end` its successor names, which verify reports.
+#[cfg(feature = "write")]
+#[test]
+fn a_marker_before_a_region_record_whose_sync_failed_survives_the_next_writers_open() {
+    use crate::archive::Depth;
+
+    // A row 1 whose marker starts 16 bytes before a block's end.
+    let mut n = 2000usize;
+    for _ in 0..8 {
+        let m = (region_end_after(&[row_of(1, n)]) - 64) % 4096;
+        if m == 4096 - 16 {
+            break;
+        }
+        n += ((4096 - 16 + 4096 - m) % 4096) as usize;
+    }
+    assert_eq!((region_end_after(&[row_of(1, n)]) - 64) % 4096, 4096 - 16);
+    let fs = SimFs::new(CrashMode::Ext4Ordered, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    let faults = Faults::none();
+    let mut a = ArchiveMut::create_with_layout_faults(&path, REGIONS, faults.clone()).unwrap();
+    let id = a.insert_source(&source()).unwrap();
+    a.insert_wal_rows(id, &[row_of(1, n)]).unwrap();
+    {
+        let faults = faults.clone();
+        fs.before_failed_sync(Who::Writer, move || {
+            faults.set(Some(Fault::Crash {
+                at: faults.count() + 1,
+                short: None,
+            }))
+        });
+    }
+    let c = seg_bytes(1, 40_000);
+    assert!(a.insert_segment(id, "s", 1, &seg_meta(1), &c).is_err());
+    drop(a);
+    assert_eq!(fs.hooks_pending(), 0, "the hook ran");
+    let mut b = ArchiveMut::open_with_layout_faults(&path, REGIONS, Faults::none()).unwrap();
+    b.insert_wal_rows(id, &[row(2)]).unwrap();
+    drop(b);
+    fs.crash(&mut |_| 0);
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(live(&db, id), vec![1, 2], "row 2 was acknowledged");
+    let rep = db.verify(Depth::Full).unwrap();
+    assert!(rep.is_sound(), "verify: {:?}", rep.problems);
+}
