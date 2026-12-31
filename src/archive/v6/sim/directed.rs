@@ -1097,3 +1097,138 @@ fn a_marker_before_a_region_record_whose_sync_failed_survives_the_next_writers_o
     let rep = db.verify(Depth::Full).unwrap();
     assert!(rep.is_sound(), "verify: {:?}", rep.problems);
 }
+
+/// A file left with a head header at a growth position it holds only in
+/// part (FORMAT-v6-regions §R6.4, "A position held in part"), by the steps
+/// of [`one_seq_in_use_at_two_positions`] up to its first power loss.
+/// Returns the source's id and the last segment's sequence number.
+#[cfg(feature = "write")]
+fn a_header_at_a_position_held_in_part(fs: &Arc<SimFs>, path: &std::path::Path) -> (i64, u64) {
+    let mut w = ArchiveMut::create_with_layout(path, REGIONS).unwrap();
+    let id = w.insert_source(&source()).unwrap();
+    let mut q = 1u64;
+    let mut seg = |w: &mut ArchiveMut| {
+        q += 1;
+        w.insert_segment(id, "s", q, &seg_meta(q), &seg_bytes(q, 100))
+            .map(|_| q)
+    };
+    let force = |w: &ArchiveMut| w.with_log_writer(|l| l.force_region_change());
+    seg(&mut w).unwrap();
+    force(&w);
+    let b = seg(&mut w).unwrap(); // region B holds only this segment
+    force(&w);
+    seg(&mut w).unwrap();
+    w.transaction(|tx| tx.delete_segment(id, "s", b)).unwrap();
+    force(&w);
+    seg(&mut w).unwrap(); // region D's Index does not name B
+                          // Two failed header syncs, then the power fails before a third's: its
+                          // header block lands, its length change does not.
+    force(&w);
+    for _ in 0..2 {
+        fs.before_failed_sync(Who::Writer, || {});
+        assert!(seg(&mut w).is_err());
+        assert_eq!(fs.hooks_pending(), 0);
+    }
+    let len_before = fs.len_of("a.dendro").unwrap();
+    let f2 = fs.clone();
+    fs.before_call(
+        |who, c| who == Who::Writer && c == SimCall::Sync,
+        move || f2.crash(&mut |k| usize::from(k == 3)),
+    );
+    assert!(seg(&mut w).is_err());
+    drop(w);
+    // The header block landed past the length the growth's lost
+    // `ftruncate` would have set, and holds a header.
+    let len = fs.len_of("a.dendro").unwrap();
+    assert_eq!(
+        len,
+        len_before + 4096,
+        "the file holds the position in part"
+    );
+    let mut block = vec![0u8; 4096];
+    fs.bytes_of("a.dendro", &mut block, len - 4096);
+    assert!(block.iter().any(|&b| b != 0), "the header block landed");
+    (id, q)
+}
+
+/// After a writer open of a file `a_header_at_a_position_held_in_part`
+/// left: two region changes, then a change into the growth position whose
+/// length lands and whose header is lost in a power loss. Then every open
+/// succeeds and `verify` at `Depth::Full` reports nothing.
+#[cfg(feature = "write")]
+fn grow_into_it_and_lose_the_header(fs: &Arc<SimFs>, path: &std::path::Path, id: i64, mut q: u64) {
+    use crate::archive::Depth;
+
+    let mut w = ArchiveMut::open_with_layout(path, REGIONS).unwrap();
+    let mut seg = |w: &mut ArchiveMut| {
+        q += 1;
+        w.insert_segment(id, "s", q, &seg_meta(q), &seg_bytes(q, 100))
+            .map(|_| q)
+    };
+    let force = |w: &ArchiveMut| w.with_log_writer(|l| l.force_region_change());
+    for _ in 0..2 {
+        force(&w);
+        seg(&mut w).unwrap();
+    }
+    // A change into the growth position; the power fails before its
+    // header's sync: the length lands, the header does not.
+    force(&w);
+    let f2 = fs.clone();
+    fs.before_call(
+        |who, c| who == Who::Writer && c == SimCall::Sync,
+        move || f2.crash(&mut |k| usize::from(k == 2)),
+    );
+    assert!(seg(&mut w).is_err());
+    drop(w);
+    let db = Archive::open(path).unwrap();
+    let rep = db.verify(Depth::Full).unwrap();
+    assert!(rep.is_sound(), "verify: {:?}", rep.problems);
+    drop(db);
+    ArchiveMut::open_with_layout(path, REGIONS).unwrap();
+    let db = Archive::open(path).unwrap();
+    let rep = db.verify(Depth::Full).unwrap();
+    assert!(rep.is_sound(), "verify: {:?}", rep.problems);
+}
+
+/// FORMAT-v6-regions §R6.4, "A position held in part": a region header
+/// written at a growth position lands, extending the file to the region's
+/// start plus 4096 bytes, while the growth's length change is lost
+/// (`CrashMode::Adversarial`). The header vector holds only positions the
+/// file holds whole (§R5 step 2), so the next writer open did not count
+/// that header's `seq` and issued it again at a lower position. A later
+/// growth into the position whose length landed and whose header was lost
+/// showed the old header again: two positions held one `seq`, and readers
+/// and writer opens failed ("no region at position 1 holds that seq").
+/// The open now zeroes that header block and syncs before it issues any
+/// `seq`. Red without `clear_partial_header`.
+#[cfg(feature = "write")]
+#[test]
+fn one_seq_in_use_at_two_positions() {
+    let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    let (id, q) = a_header_at_a_position_held_in_part(&fs, &path);
+    grow_into_it_and_lose_the_header(&fs, &path, id, q);
+}
+
+/// As [`one_seq_in_use_at_two_positions`], with a writer open between that
+/// makes no change: the power fails at its first sync, which is the sync
+/// of the zeroed header block, keeping every pending write or none. The
+/// next writer open finds the header block zeroed or as it was, and zeroes
+/// it again in the second case, before it issues any `seq`.
+#[cfg(feature = "write")]
+#[test]
+fn a_header_held_in_part_survives_an_open_that_makes_no_change() {
+    for keep in [0usize, 1] {
+        let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+        let path = fs.path("a.dendro");
+        let (id, q) = a_header_at_a_position_held_in_part(&fs, &path);
+        let f2 = fs.clone();
+        fs.before_call(
+            |who, c| who == Who::Writer && c == SimCall::Sync,
+            move || f2.crash(&mut |_| keep),
+        );
+        assert!(ArchiveMut::open_with_layout(&path, REGIONS).is_err());
+        assert_eq!(fs.hooks_pending(), 0, "the power failed in the open");
+        grow_into_it_and_lose_the_header(&fs, &path, id, q);
+    }
+}
