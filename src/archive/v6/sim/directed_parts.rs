@@ -583,3 +583,58 @@ fn a_failed_part_gives_up_its_attempt_and_closes_the_cold_region() {
         }
     }
 }
+
+/// §R3.1 "Writing parts": parts are synced before the `Index` that names
+/// them is written. The power fails just before each of the writer's
+/// syncs for an `Index` in turn (the new cold region's header, the parts,
+/// the `Index`), landing a random part of what was not synced: whichever
+/// sectors land, the file opens with the writer's catalog. Were the parts
+/// written with the `Index` and synced with it, a landing that keeps the
+/// `Index` and drops a part leaves an `Index` naming a part that does not
+/// check.
+#[test]
+fn parts_are_durable_before_the_index_that_names_them() {
+    let x = Arc::new(std::sync::Mutex::new(0x9e37_79b9_7f4a_7c15u64));
+    for n in 1..4u64 {
+        for _ in 0..6 {
+            let mut s = Sim::new();
+            s.segments(200, 300);
+            s.lw(|w| w.close_cold_for_test());
+            let want = s.catalog();
+            let fs = s.fs.clone();
+            let x = x.clone();
+            let mut seen = 0;
+            s.fs.before_call(
+                move |who, call| {
+                    if who == Who::Writer && call == super::fs::SimCall::Sync {
+                        seen += 1;
+                    }
+                    seen == n
+                },
+                move || {
+                    fs.crash(&mut |k| {
+                        let mut x = x.lock().unwrap();
+                        *x = x
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        ((*x >> 33) % k as u64) as usize
+                    });
+                },
+            );
+            let _ = s.index();
+            assert_eq!(s.fs.hooks_pending(), 0, "sync {n}");
+            drop(s.w.take());
+            // The reader's open, before any writer open frees what nothing
+            // names: a torn part that no `Index` names, in a cold region
+            // that no `Index` lists, is reported by `verify` until then.
+            let f = crate::archive::v6::sys::open(&s.path, crate::archive::v6::sys::OpenHow::Read)
+                .unwrap();
+            let o = crate::archive::v6::log::open(&f, "t").unwrap();
+            assert_eq!(segments_of(&o.catalog), segments_of(&want), "sync {n}");
+            drop(f);
+            s.reopen();
+            drop(s.w.take());
+            reads_as(&s.path, &want);
+        }
+    }
+}
