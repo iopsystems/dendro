@@ -5053,6 +5053,13 @@ a region file return a region file; `copy_sources_into*` restart on
 | `copy_tests::copy_sources_into_restarts_on_evicted` | `copy_sources` in `read_snapshot` in place of `restarting` |
 | `tests/convert.rs` `an_in_place_conversion_interrupted_at_any_call_loses_nothing`, `archive_mut_open_of_a_repeated_source_uuid_keeps_later_ones_under_fresh_uuids` (regions runs) | `in_place` writes the linear layout whatever the writer's |
 | `tests/publish_synced.rs` `an_unsynced_commit_of_a_region_file_is_not_published` | the publisher's `read_synced` calls replaced by `read_snapshot`; `read_synced`'s region view opened and refreshed with `synced` false |
+| `convert::tests::a_regions_writer_converts_a_v5_file_in_place` | `ArchiveMut::open_with_layout` converts to the linear layout whatever its argument |
+| `convert::tests::a_large_v5_file_converts_to_a_dense_region_file` | the conversion's segments not sorted by `last_ts` into a region file |
+| `every_test_here_passes_on_region_files` (seen in `tests/publish_synced.rs`) | `DENDRO_TEST_LAYOUT` ignored, every create linear |
+
+`tests/regions_open.rs` asserted that a copy of a region file is linear;
+it is now `a_region_file_copies_to_a_region_file`, and checks that both
+copies open for writing only with the source's layout.
 
 The two restart tests free and reuse a region with a second handle,
 `ArchiveMut` on the same file, from a hook the read-ahead calls after
