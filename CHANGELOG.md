@@ -160,7 +160,11 @@ prerelease, but does not publish to crates.io.
   conversion and `rewrite::copy_sources_into` and
   `copy_sources_into_as_copies` write rows first, segments in order of
   their last timestamp, and documents last, and a copy of a region file
-  reads its blobs ahead, oldest region first, up to 256 MiB.
+  reads its blobs ahead, oldest region first, up to 256 MiB, held until
+  the copy returns. A copy of a region file is whole regions, at least
+  one, and is refused, writing no file, when a segment that filled most
+  of a source region no longer fits beside the copy's `Index`, which
+  holds the rows and clock offsets copied before the segments.
   `copy_sources_into` into a region file is one commit, as into a linear
   one, so a copy larger than a region is refused with nothing written.
   Behind `test-support`: `ArchiveMut::create_with_layout_and_faults` and

@@ -4990,9 +4990,10 @@ seeds 180 and 697.
   `last_ts`, then documents. Each commit is sized to the room the head
   region has when its first operation is pushed, or to an empty
   region's when that operation does not fit there
-  (`LogWriter::region_room`, `region_batch_room`): an empty region less
-  the larger of T and the newest `Index`, 64 bytes of `INDEX_SLACK` and
-  64 KiB of `ROOM_SLACK` for the catalog's growth before the change.
+  (`LogWriter::region_room`, `region_batch_room`). Round 1 took an
+  empty region less the larger of T and the newest `Index`, 64 bytes of
+  `INDEX_SLACK` and 64 KiB of `ROOM_SLACK`; the second round below
+  replaced that with the change's `Index` as planned.
   The writer itself writes the `Index` at each region start and before
   `Closed`, moving entries into parts when one would exceed T, so the
   copy only has to fill regions. Operation lengths come from
@@ -5003,7 +5004,8 @@ seeds 180 and 697.
   log address, up to 256 MiB (`PREFETCH_BYTES`); the rest are read as
   the copy writes them. The read-ahead lives on the `Archive`, is taken
   by the copy's own blob reads (`read_blob`), and is emptied when the
-  outermost `read_snapshot` returns and when the view is opened again.
+  copy's `restarting` returns (since the second round; before, when the
+  outermost `read_snapshot` returned) and when the view is opened again.
   `Archive::restarting` runs a copy in one view and, on `Evicted`, opens
   the file again and runs it again, three runs in all; inside a caller's
   `read_snapshot` it runs once, since opening again would move the
@@ -5085,6 +5087,110 @@ layout; the call count is measured per layout.
 regions sweep `SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0
 1000 4` passes every seed; the linear sweep over the same range fails only
 on seeds 180 and 697.
+
+### Second round: the review's findings
+
+The review reproduced two blocking findings; both are fixed, each with
+tests that fail without the fix.
+
+- *All rows of one stream or one name were one operation.* An operation
+  is not split between commits, and a commit fits one region, so 1,000
+  caller rows of 10 KiB under one name at 8 MiB regions failed in
+  `snapshot_into`, `serialize` and a v5 conversion ("a commit of
+  10264088 bytes does not fit a region"). Into a region file, a copy now
+  starts a new row operation every 256 KiB of blobs, unless one row is
+  larger (`ROW_OP_BYTES`, `RowOps` in `writer/regions.rs`, shared by
+  `dense.rs` and `convert/mod.rs`). A linear copy still puts every row of
+  a stream, or of a name, in one operation.
+- *Commits were sized beside the newest `Index` plus 64 KiB.* The region
+  change before a commit writes an `Index` of everything committed
+  since, and when what is committed is entries that do not move into
+  parts (documents, clock offsets), that `Index` grows by more than any
+  fixed slack: at 4 MiB regions, 12,000 documents of 250 bytes then 30 of
+  100 KiB, or 120,000 clock offsets before 12 segments of 300 KiB, failed
+  ("does not fit a region of 4194304 bytes less the region change's
+  Index of 1212336 bytes"). `region_batch_room` now sizes a commit whose
+  first operation does not fit the head region from
+  `plan(&catalog).len + INDEX_SLACK`, the measure `region_commit` uses,
+  and `ROOM_SLACK` is gone. `plan` runs only for such a commit, which
+  then changes region, so at most once more per region change than
+  before; the change plans the same catalog again.
+
+Also fixed or stated:
+
+- A copy whose segment filled most of a region beside a small `Index`
+  in the source, after which entries that stay inline grew the `Index`
+  (a segment of 4 MiB less 100 KiB, then 20,000 clock offsets), is
+  refused: the copy writes rows and offsets before segments. Not
+  redesigned; stated on `snapshot_into`, `serialize` and in §R9, and
+  tested as refused with no file left.
+- `copy_sources_into*` say that into a region file the transaction must
+  fit one region beside its `Index`, and is refused with nothing written
+  otherwise; a test checks the destination's bytes are unchanged.
+- The reason round 1 gave for staging stream bounds after segments, that
+  a bound above them would refuse them, was false: a segment staged
+  below a recorded bound is accepted, and bounds first breaks no test.
+  It is only the order used.
+- The rerun on region files (`tests/support/region_files.rs`) passed when
+  the child ran only the probe test. It now lists the binary's tests
+  (`--list`) and requires the child to pass or ignore every one it should
+  run.
+- The conversion crash sweep into regions ran 15 calls in one region. An
+  in-crate sweep (`convert::tests::a_conversion_to_regions_with_changes_and_parts_interrupted_at_any_call_loses_nothing`)
+  converts two sources of 30 segments of 150 KiB with T small: 36 calls,
+  three head regions, and parts named by the newest `Index`, each asserted.
+  Each crash and failure point leaves the v5 file or the copy with the
+  file's contents, and the next open verifies at `Depth::Full`.
+- The restart test met `Evicted` in the read-ahead, before anything was
+  staged. A test now sets the read-ahead to 0 bytes
+  (`copy_read::set_prefetch_limit`) and frees the region of the second
+  source's segment from the encoder, while the first source's rows are
+  staged.
+- The read-ahead is released when the copy's `restarting` returns, on
+  an error too. Before, up to 256 MiB stayed held until the caller's
+  outermost `read_snapshot` ended. One constant, `PREFETCH_BYTES`, now
+  serves both copies.
+- `serialize` of a region file is whole regions, at least one: an empty
+  file of 128 MiB regions serializes to 134,221,824 bytes. Stated on
+  `serialize` and in FORMAT-v6 §11.2, which said both copies were exactly
+  their log.
+- A conversion now drops each stream's caller-index map after its last
+  segment.
+- "at most three times" in FORMAT-v6 §11.2, §11.3 and §R9 now reads
+  "three runs in all".
+
+**Directed tests of the second round and the mutations each was seen red
+under.** Each mutation was run against the tests named, at this round's
+code.
+
+| test | mutation |
+|---|---|
+| `copy_size_tests::row_ops_split_only_into_a_region_file` | `RowOps::add` never splits |
+| `copy_size_tests::live_rows_of_one_stream_over_a_region_are_copied` | `RowOps::add` never splits |
+| `copy_size_tests::caller_rows_of_one_name_over_a_region_are_copied` | `RowOps::add` never splits |
+| `convert::tests::rows_of_one_name_or_stream_over_a_region_convert_to_a_region_file` | `RowOps::add` never splits |
+| `copy_size_tests::a_copy_sizes_commits_beside_an_index_grown_by_documents` | round 1's room (the larger of T and the newest `Index`, plus 64 bytes and 64 KiB); no `Index` in the room |
+| `copy_size_tests::a_copy_sizes_commits_beside_an_index_grown_by_clock_offsets` | the same two |
+| `copy_size_tests::random_sources_and_their_copies_hold_the_same_contents` | `RowOps::add` never splits; no `Index` in the room |
+| `copy_size_tests::random_sources_written_with_failures_and_their_copies_agree` | `RowOps::add` never splits; no `Index` in the room |
+| `copy_size_tests::copy_sources_into_a_region_file_over_a_region_is_refused_with_nothing_written` | `region_commit`'s check against the planned `Index` skipped (the change is written, then the commit refused) |
+| `copy_size_tests::a_segment_that_fit_only_beside_a_small_index_is_not_copied` | the dense copy writes no clock offsets |
+| `copy_size_tests::serialize_of_an_empty_region_file_is_one_region` | `layout_of` returns `Linear` |
+| `copy_tests::copy_sources_into_that_meets_evicted_after_staging_drops_what_it_staged` | `tx.atomic` removed from `copy_sources` |
+| `copy_tests::a_copy_inside_a_callers_snapshot_runs_once` | `restarting` restarts inside a caller's `read_snapshot` |
+| `copy_tests::a_copy_releases_its_read_ahead_when_it_returns` | the release in `restarting` removed |
+| `convert::tests::a_conversion_to_regions_with_changes_and_parts_interrupted_at_any_call_loses_nothing` | step 3's removal of stale copies skipped |
+| `every_test_here_passes_on_region_files` (seen in `tests/follow_onto_v5.rs`) | the child runs only the probe test: "6 tests expected: 1 passed" |
+
+The two random tests write 8 seeds each, of 40 to 160 random operations
+(sources with metadata, segments up to most of a region, live rows,
+caller rows, documents, deletions, clock offsets; the second with
+injected write failures), with small parts on every other seed. Each
+checks a snapshot of a reader, a snapshot of the writer and `serialize`
+against the source, at `Depth::Full`, after writes to each copy, and a
+copy of each copy.
+
+COUNTS_PLACEHOLDER
 
 **Not built.** Shipping to object storage (§R10 from its second
 paragraph), and the cleaner. The background `Writer` still has no layout
