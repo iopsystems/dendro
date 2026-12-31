@@ -5493,8 +5493,6 @@ open_path verify writer_open` found nothing.
 - The refusal rule (not chosen again until the live-byte count changes)
   is the writer's choice. The spec states it, but the TLA+ model does not
   check it, nor the cap, nor the in-pass rule.
-- `space_stats` through a reader handle reports zeros for the cleaner's
-  fields, which are the writer's state; the fields say so.
 - A cold region that holds only parts whose entries have all died has
   live parts' bytes 0, so it waits and the loop's test counts it at 0.
   That follows the definition; no test isolates that case.
