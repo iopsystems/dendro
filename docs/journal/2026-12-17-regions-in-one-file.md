@@ -4998,9 +4998,15 @@ reference names seq 7 at offset 4203264, and no region at position 1
 holds that seq").
 
 **The rule.** A writer open now zeroes the header block of a last
-position the file holds in part, when any byte of it is not zero, and
-syncs, before it writes anything else or issues any `seq` (§R6.4, "A
-position held in part"; `clear_partial_header`). §R6.4 says why that is
+position the file holds in part, whatever it reads, and syncs, before it
+writes anything else or issues any `seq` (§R6.4, "A position held in
+part"; `clear_partial_header`). The first version wrote the zeros only
+when the block read as nonzero. The review before the handoff found
+that after an earlier open's failed sync of the zeros, the page cache
+reads zeros while the disk holds the header, and the next open in the
+same boot skipped the write (sim
+`a_header_held_in_part_survives_a_failed_sync_of_its_zeros`, red at that
+version). §R6.4 says why that is
 safe in every order of loss. Two other ways were weighed and not taken:
 
 - *Count the header's `seq`* toward the next `seq` and leave the header,
@@ -5010,12 +5016,9 @@ safe in every order of loss. Two other ways were weighed and not taken:
   landed, the old header is the newest head, a change in progress, and
   the base is read only to its `prev_end`. A failed commit whose bytes
   persisted, which the open's step 2 wrote again and synced, and which a
-  view may have presented, is then gone. A header block that did not
-  land in this crash does not read later: after a power loss the disk
-  is fixed, and after a kill a block that does not read as the header
-  through the page cache cannot become durable as it (§R6.3, "Held
-  positions"). So reading the block once at the open sees every header
-  that can later read; the hole is in leaving it there.
+  view may have presented, is then gone. Counting also needs the read
+  to see the header, which a page cache holding an earlier open's
+  dropped zeros does not show.
 - *Cut the file* back to the position's start. The format never
   truncates (§R2.8 rests on it for the bytes beyond a vector's length),
   and zeros reach the same state with a data write.
@@ -5042,8 +5045,11 @@ reproduction, with `verify` at `Depth::Full` after the last power loss
 and after a writer open) and
 `a_header_held_in_part_survives_an_open_that_makes_no_change` (a writer
 open between, whose power fails at the zeros' sync, keeping every
-pending write or none). Both red without `clear_partial_header`, at
-`Archive::open`.
+pending write or none), both red without `clear_partial_header`, at
+`Archive::open`; and
+`a_header_held_in_part_survives_a_failed_sync_of_its_zeros` (a writer
+open between whose sync of the zeros fails, then the next open with no
+power loss), red with the write skipped when the block reads as zeros.
 
 **The journal's fifth round** said `high_seq` and `head_seq` were maxima
 over the headers that read, so one not durable made them higher than

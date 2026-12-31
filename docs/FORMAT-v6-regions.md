@@ -1244,21 +1244,24 @@ free and left as it is. The writer open never truncates (§8.1's
 truncation does not apply).
 
 **A position held in part.** Before it writes anything else or issues
-any `seq`, the writer open reads the header block of the last position
-when the file holds that position only in part: the file's length is
-past the position's start and short of its end. If any byte of the
-block that the file holds is not zero, the open writes zeros over those
-bytes and syncs. A failed write or sync fails the open. The block then
+any `seq`, when the file holds its last position only in part (the
+file's length is past the position's start and short of its end), the
+writer open writes zeros over the part of that position's header block
+the file holds, whatever the block reads, and syncs. A failed write or
+sync fails the open. The block then
 reads as zeros, as at a growth position whose header was never written
 (§R12), and the next change that takes the growth position writes its
 header there as at any other.
 
 A live writer never leaves a header at such a position: a growth
 extends the file to hold the region whole before it writes the header
-(§R6.3, §R7.3). A power loss can. The header's write extends the file
-to the region's start plus 4,096 bytes by itself, and a filesystem that
-does not order metadata changes can keep that write and lose the
-earlier extension to the whole region. The header's sync never
+(§R6.3, §R7.3). A power loss can, on a filesystem that does not keep
+metadata changes in order: it can keep the header's write, and the
+length that covers it, and lose the earlier extension to the whole
+region, so the file ends inside the position, at most 4,096 bytes in.
+The simulation's ext4 and xfs modes keep that order and do not reach the
+case; its mode that does not (`CrashMode::Adversarial`) does. The
+header's sync never
 returned, so its change never completed, and the open does not see it:
 the header vector holds only positions the file holds whole (§R5 step
 2), so its `seq` is not counted toward the next (§R8.3). Left in place,
@@ -1275,14 +1278,18 @@ synced.
 Zeroing is safe in every order of loss. The open writes nothing else
 until the zeros' sync returns, so no `seq` is issued, and no growth
 written, while the block can still read as the header after a power
-loss. If the sync fails or the power fails first, the next open finds
-the block as it was, zeroed, or a mix of the two that does not check
-(a mix checks only by the chance §R2.8 gives), and clears it again.
-After the sync returns, a later growth's lost header leaves the block
-as zeros, which is free. After a kill with no power loss the block
-reads as the header if any later sync can make it durable (§R6.3,
-"Held positions"), so a block that reads as zeros needs no write. No
-reader sees the change: no vector holds the position, a refresh's probe
+loss. If the sync fails or the power fails first, the next open writes
+the zeros again and syncs. It does not trust a read of zeros: after a
+failed sync the page cache can read the zeros while the disk still
+holds the header, and a later sync that returns does not write a page
+the failed one dropped (step 2 below writes the base's tail again for
+the same reason). A torn write of the zeros leaves a mix that does not
+check, except by the chance §R2.8 gives, and is written over the same
+way. After the sync returns, a later growth's lost header leaves the
+block as zeros, which is free. The cost is one write of at most 4 KiB
+and one sync per writer open, only while the file holds a position in
+part: from such a power loss until the next growth. No reader sees the
+change: no vector holds the position, a refresh's probe
 reads only positions the file holds whole (§R8.2 step 3), and the bytes
 a view records beyond its vector's length are zeros, which the block
 now holds. Two other ways were weighed:
@@ -1292,7 +1299,9 @@ now holds. Two other ways were weighed:
   lower position is free. If its header is then lost after its length
   change landed, the old header is the newest head again, a change in
   progress, and the base is read to its `prev_end`, which can drop a
-  failed commit that step 2 made durable and a view presented.
+  failed commit that step 2 made durable and a view presented. And the
+  count needs the open's read to show the header, which a page cache
+  holding an earlier open's dropped zeros does not.
 - **Cutting the file** back to the position's start. The file is never
   truncated (§R2.8 rests on it), and zeros reach the same state with a
   data write.

@@ -1232,3 +1232,20 @@ fn a_header_held_in_part_survives_an_open_that_makes_no_change() {
         grow_into_it_and_lose_the_header(&fs, &path, id, q);
     }
 }
+
+/// As [`one_seq_in_use_at_two_positions`], with a writer open between
+/// whose sync of the zeroed header block fails, dropping the write: the
+/// page cache reads zeros, the disk still holds the header. The next
+/// writer open, with no power loss between, must not take the zeros it
+/// reads for the disk's: it writes them again and syncs.
+#[cfg(feature = "write")]
+#[test]
+fn a_header_held_in_part_survives_a_failed_sync_of_its_zeros() {
+    let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+    let path = fs.path("a.dendro");
+    let (id, q) = a_header_at_a_position_held_in_part(&fs, &path);
+    fs.before_failed_sync(Who::Writer, || {});
+    assert!(ArchiveMut::open_with_layout(&path, REGIONS).is_err());
+    assert_eq!(fs.hooks_pending(), 0, "the open's sync failed");
+    grow_into_it_and_lose_the_header(&fs, &path, id, q);
+}
