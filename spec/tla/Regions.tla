@@ -186,12 +186,19 @@ CONSTANTS
                       \* references of an Index in the base's log (its parts' entries only)
     MutNoLogHold,     \* mutation of IdxHold: a log Index adds nothing to the live writer's
                       \* hold when its sync returns
-    MutNoHfGuard      \* mutation: no w.hf guard; after a failed header sync (RetryMove) the
+    MutNoHfGuard,     \* mutation: no w.hf guard; after a failed header sync (RetryMove) the
                       \* writer may write parts before the retry
+    TailLate          \* the left region's tail punch is not part of Switch's step: Switch
+                      \* queues it (w.tq) and TailPunch issues it at any later idle (or
+                      \* closed) writer state while the position holds the left header, as
+                      \* the writer issues it after the next full sync (§R7.3).  A kill, a
+                      \* power loss or a writer open loses the queue; a free of the
+                      \* position drops its entry
 
 ASSUME Pub \subseteq Readers
 ASSUME K >= 2 /\ NP >= 1
 ASSUME MoveBack \in {"none", "held", "gone"} /\ CapN \in Nat
+ASSUME ~(TailLate /\ TailSure)
 
 Pos == 0..NP-1
 Slots == 0..K
@@ -529,7 +536,7 @@ Init ==
             num |-> 1, gnum |-> 1, ab |-> FALSE, cat |-> {}, use |-> {0}, n |-> -1, nh |-> 0,
             c |-> -1, ch |-> 0, ck |-> 0, copy |-> {}, high |-> 1, mark |-> FALSE, held |-> {},
             hhs |-> 1, tp |-> -1, hok |-> FALSE, hp |-> {}, fl |-> 0,
-            pt |-> {}, pq |-> 0, rq |-> 0, lp |-> {}, li |-> {}, hf |-> FALSE]
+            pt |-> {}, pq |-> 0, rq |-> 0, lp |-> {}, li |-> {}, hf |-> FALSE, tq |-> {}]
     /\ g = [expect |-> {}, unsure |-> {}, refused |-> FALSE, durBad |-> FALSE,
             punchBad |-> FALSE, crashes |-> 0, opens |-> 0, capped |-> FALSE,
             fidx |-> {}, adopted |-> FALSE, okp |-> FALSE, oh |-> 0, oseq |-> 0,
@@ -817,9 +824,12 @@ Switch ==
     LET old == w.p
         pe == hi[w.nh].pe
         cut(c) == [c EXCEPT ![old] = [s \in Slots |-> IF s >= pe THEN 0 ELSE c[old][s]]] IN
-    /\ \/ /\ cells' = cut(cells)
+    /\ \/ /\ ~TailLate
+          /\ cells' = cut(cells)
           /\ dcells' = IF PunchLazy THEN SyncedCells ELSE cut(SyncedCells)
-       \/ /\ PunchFail /\ ~TailSure   \* the tail punch fails (§R7.3: not an error)
+       \/ /\ PunchFail /\ ~TailSure /\ ~TailLate   \* the tail punch fails (§R7.3: not an error)
+          /\ cells' = cells /\ dcells' = SyncedCells
+       \/ /\ TailLate                 \* the punch is queued: TailPunch issues it
           /\ cells' = cells /\ dcells' = SyncedCells
     /\ g' = [g EXCEPT !.unsure = {}]
     \* The new base's log is its Index: the parts it names are live (§R7.1).
@@ -830,7 +840,42 @@ Switch ==
        w' = [w EXCEPT !.pc = "idle", !.p = w.n, !.h = w.nh, !.k = 2, !.good = 2,
                       !.num = hi[w.nh].fn, !.gnum = hi[w.nh].fn, !.ab = FALSE, !.n = -1, !.nh = 0, !.mark = FALSE,
                       !.held = {}, !.hok = FALSE, !.hp = {}, !.pt = nm, !.pq = 0, !.rq = 0, !.lp = nm,
-                      !.li = li, !.hf = FALSE]
+                      !.li = li, !.hf = FALSE,
+                      !.tq = IF TailLate THEN w.tq \cup {<<old, pe, w.h>>} ELSE w.tq]
+
+(* TailLate: the left region's tail punch, queued by Switch, issued later  *)
+(* (§R7.3: after §7's full sync that follows the change; the writer issues *)
+(* it from that sync, which may come after more commits, reader steps, a   *)
+(* close, or inside the change's own frees of held positions or of cold   *)
+(* regions nothing keeps).  t is <<position, prev_end, left header>>; the  *)
+(* punch needs the position to hold the left header still (it is not      *)
+(* reused: Free drops the entry).  The model's syncs are all full syncs,   *)
+(* so it may issue the punch at any idle state after Switch, as early as   *)
+(* the step after it.  A writer stopped at the cap can still issue a       *)
+(* queued punch from a full sync; the model's stopped writer ("down")      *)
+(* takes no step.  PunchFail: it fails (the queue entry goes, as the       *)
+(* writer's does after a failed punch or under ENOSPC).  TailBad: the      *)
+(* punch removes a slot the durable log names, or the durable base's.     *)
+TailBad(p, pe) == LET d == DurOpen IN
+                  d.t = "opened" /\ \/ p = d.base
+                                    \/ \E e \in d.cat \cup (IF IdxHold THEN IdxRefs(d.ids) ELSE {}) :
+                                          e[3] = p /\ e[4] >= pe
+TailPunch(t) ==
+    LET p == t[1]
+        pe == t[2]
+        cut(c) == [c EXCEPT ![p] = [s \in Slots |-> IF s >= pe THEN 0 ELSE c[p][s]]] IN
+    /\ TailLate /\ t \in w.tq /\ w.pc \in {"idle", "closed"}
+    /\ cells[p][0] = t[3]
+    /\ \/ /\ cells' = cut(cells)
+          /\ dcells' = IF PunchLazy THEN dcells ELSE cut(dcells)
+       \/ /\ PunchFail
+          /\ UNCHANGED <<cells, dcells>>
+    /\ w' = [w EXCEPT !.tq = w.tq \ {t}]
+    /\ g' = [g EXCEPT !.punchBad = g.punchBad \/ TailBad(p, pe)]
+    /\ UNCHANGED <<nreg, dnreg, dropped, tabVars>>
+    /\ UnchRd
+    /\ Observe
+    /\ HWNext
 
 HSyncOK ==
     /\ w.pc = "hsync"
@@ -961,7 +1006,7 @@ Free(p) ==
     /\ FixFailedHold => p \notin (IF MutFreeHeld THEN w.held \ w.hp ELSE w.held)
     /\ g' = [g EXCEPT !.punchBad = g.punchBad \/ NamedDurably(p)]
     /\ IF ~Tomb
-       THEN /\ w' = [w EXCEPT !.use = w.use \ {p}]
+       THEN /\ w' = [w EXCEPT !.use = w.use \ {p}, !.tq = {u \in w.tq : u[1] # p}]
             /\ \/ /\ cells' = [cells EXCEPT ![p] = [s \in Slots |-> 0]]
                   /\ dcells' = IF PunchLazy THEN dcells ELSE [dcells EXCEPT ![p] = [s \in Slots |-> 0]]
                \/ PunchFail /\ UNCHANGED <<cells, dcells>>
@@ -973,6 +1018,7 @@ Free(p) ==
                                        pe |-> 0, fn |-> 0, hs |-> IF Tomb THEN w.hhs ELSE 0]]
             /\ nextH' = t + 1
             /\ w' = [w EXCEPT !.use = w.use \ {p}, !.pc = "tsync", !.tp = p,
+                              !.tq = {u \in w.tq : u[1] # p},
                               !.high = IF MutSeqNoTomb THEN w.high ELSE w.high + 1]
             /\ IF MutPunchFirst
                THEN \/ /\ cells' = Rest(c1, p)
@@ -1247,7 +1293,8 @@ Reopen ==
                               \cup (IF mv THEN {s.ip} ELSE {}),
                      hhs |-> IF Tomb THEN HighHead(cells, nreg) ELSE 1, tp |-> -1,
                      hok |-> FALSE, hp |-> IF mv THEN {s.ip} ELSE {}, fl |-> 0,
-                     pt |-> rec[lastI].pt, pq |-> 0, rq |-> 0, lp |-> lpo, li |-> li, hf |-> FALSE]
+                     pt |-> rec[lastI].pt, pq |-> 0, rq |-> 0, lp |-> lpo, li |-> li, hf |-> FALSE,
+                     tq |-> {}]
             /\ g' = [g EXCEPT !.durBad = g.durBad \/ ~DurOK(s.cat), !.expect = s.cat,
                               !.unsure = Pending(s), !.opens = g.opens + 1,
                               !.adopted = g.adopted \/ \E i \in 1..Len(s.ids) : s.ids[i] \in g.fidx,
@@ -1855,6 +1902,7 @@ WriterOp ==
     \/ Close \/ CloseSync
     \/ \E q \in {0} \cup w.pt : PartWrite(q)
     \/ PartSync \/ CloseCold \/ LogIndex \/ LogSync
+    \/ \E t \in w.tq : TailPunch(t)
 
 WriterStep ==
     \/ CapStop
@@ -2233,6 +2281,20 @@ NoRewriteReadFree == \A r \in Readers :
                         ~(/\ view[r].ok
                           /\ \E id \in synced : /\ rec[id].kind = "I"
                                                 /\ \E pid \in rec[id].pt \cap view[r].pts : RewriteFreed(pid, 0))
+
+(* TailLate's witness: a reader's operation in progress while a commit   *)
+(* after the change is in the new head and the left region's tail punch,  *)
+(* still queued, has records to remove (a failed commit or a marker past  *)
+(* prev_end).                                                               *)
+NoLateTail == ~(/\ w.k > 2 /\ \E r \in Readers : rd[r].pc # "idle"
+                /\ \E t \in w.tq : \E s \in RecSlots : s >= t[2] /\ cells[t[1]][s] # 0)
+
+(* TailLate's second witness: an idle (or closed) writer whose queued   *)
+(* tail punch would remove a record, its position still holding the left *)
+(* header.  It shows a late punch that removes something.                *)
+NoTailCut == ~(/\ w.pc \in {"idle", "closed"}
+               /\ \E t \in w.tq : /\ cells[t[1]][0] = t[3]
+                                /\ \E s \in RecSlots : s >= t[2] /\ cells[t[1]][s] # 0)
 
 TypeOK ==
     /\ nreg \in 1..NP /\ dnreg \in 1..NP

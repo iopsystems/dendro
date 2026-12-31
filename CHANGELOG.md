@@ -150,6 +150,11 @@ prerelease, but does not publish to crates.io.
   region change is made first.
   A writer open returns the error when its read of the newest `Index`
   fails.
+  A writer open zeroes and syncs the header block of a last region that
+  the file holds only in part, which a power loss leaves when it keeps a
+  region header's write and loses the growth of the file before it, so
+  the header cannot read again beside a later header with its `seq`; the
+  open fails when that write or sync fails.
   A region writer refuses `ArchiveMut::rebase` with
   `Error::UnsupportedFeature`. It converts a v4 or v5 file in place, as
   `ArchiveMut::open` does, to a region file (`Error::ReadV5Disabled`
