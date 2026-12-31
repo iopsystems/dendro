@@ -2490,6 +2490,22 @@ mod tests {
         refused(&c, carry_caller("e", 5, &[1]), "not live");
         refused(&rich(), carry_caller("c", 5, &[2]), "not live");
         refused(&rich(), carry_caller("nobody", 5, &[1]), "not live");
+        // A row of the same record, before the carry, is not a row an
+        // earlier record holds.
+        let same = rich().apply_commit(
+            900,
+            940,
+            &[
+                Op::CallerRows {
+                    source_id: 1,
+                    name: "z".into(),
+                    rows: vec![(5, blob(0))],
+                },
+                carry_caller("z", 9, &[5]),
+            ],
+        );
+        let e = same.unwrap_err().to_string();
+        assert!(e.contains("not live"), "{e}");
     }
 
     /// A carry of a name with no live row and no row carried changes
@@ -2643,6 +2659,33 @@ mod tests {
             }),
             vec![(450, -1), (943, 1)]
         );
+        // A caller index set earlier in the record, then the data moved:
+        // both blobs from before the record lose their pin.
+        let mut after = c.clone();
+        let applied = after
+            .try_commit(
+                900,
+                940,
+                &[
+                    Op::SegmentIndex {
+                        source_id: 1,
+                        stream_id: 1,
+                        seq: 2,
+                        index: Some(blob(4)),
+                    },
+                    Op::MoveBlobs {
+                        moves: vec![MoveBlob {
+                            to,
+                            ..move_data(2, 0)
+                        }],
+                    },
+                ],
+            )
+            .unwrap();
+        let mut out = Vec::new();
+        applied.pin_changes(900, &after, &mut out);
+        out.sort_unstable();
+        assert_eq!(out, vec![(440, -1), (441, -1), (944, 1), (to.offset, 1)]);
     }
 
     proptest::proptest! {
