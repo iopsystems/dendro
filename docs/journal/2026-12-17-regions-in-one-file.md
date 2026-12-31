@@ -4984,8 +4984,10 @@ seeds 180 and 697.
 
 ## 2026-12-31: a header at a position the file holds in part
 
-Found in the fifth round's review, in `CrashMode::Adversarial` only. A
-region change grows the file (`ftruncate` to the region's end), then
+Found in the fifth round's review, in `CrashMode::Adversarial`. The
+simulation's xfs mode reaches it too, as the second review found: it
+moves the length when a write lands whole, though the earlier length
+change was cut. Its ext4 mode does not. A region change grows the file (`ftruncate` to the region's end), then
 writes its header. The header's write extends the file by itself, to
 the region's start plus 4,096 bytes, and a power loss can keep it and
 lose the `ftruncate`. The file then holds the position in part. The
@@ -5007,7 +5009,16 @@ reads zeros while the disk holds the header, and the next open in the
 same boot skipped the write (sim
 `a_header_held_in_part_survives_a_failed_sync_of_its_zeros`, red at that
 version). §R6.4 says why that is
-safe in every order of loss. Two other ways were weighed and not taken:
+safe in every order of loss.
+
+No test distinguishes the sync of the zeros: every later sync of the
+file that returns covers them too, so a test sees the zeros durable by
+the time anything it checks is. It stays because the zeros must be
+durable before the open issues a `seq` or writes a growth: without the
+sync, a power loss before the next sync that returns may keep a later
+header with a reissued `seq` and a length change over the position, and
+lose the zeros, which is the state the rule exists to prevent. Two
+other ways were weighed and not taken:
 
 - *Count the header's `seq`* toward the next `seq` and leave the header,
   as the review suggested. That closes the reissue, but not every
@@ -5037,8 +5048,15 @@ without it. The writer's rule does not cover this route, since the
 length does not reach the kept block, and does not need to. The
 committed `random_work_with_verify_after_every_end` does not reach
 either route at the code before this change: seeds 2000..2300 report 0
-bad with both fixes taken out, so seed 2039 of the review's run was not
-replayed here.
+bad with both fixes taken out. (Corrected in place: this said seed 2039
+of the review's run was not replayed. The second review replayed it,
+and the replay was repeated for this entry, with the review's own
+random test at 300 steps, which draws other operations than the
+committed one. Seed 2039 fails without `zero_past_len`, at step 257, "a
+reader fails", and passes with it, whether or not the open zeroes. Seed
+2243 passes with both fixes, and fails without the open's zeroing:
+"Regions not in ascending seq". Each run took out one fix; none took
+out both.)
 
 **Tests.** Sim `one_seq_in_use_at_two_positions` (the review's
 reproduction, with `verify` at `Depth::Full` after the last power loss
@@ -5050,6 +5068,20 @@ pending write or none), both red without `clear_partial_header`, at
 `a_header_held_in_part_survives_a_failed_sync_of_its_zeros` (a writer
 open between whose sync of the zeros fails, then the next open with no
 power loss), red with the write skipped when the block reads as zeros.
+The second review added two: `one_seq_in_use_at_two_positions_in_xfs_mode`
+(the reproduction in the xfs mode), red without `clear_partial_header`
+at `Archive::open`; and
+`the_opens_own_change_into_a_position_held_in_part_keeps_what_a_reader_saw`
+(with every lower position in use, the open's own change takes the
+growth position, and the power fails after its length change and before
+its header), in which a reader's 3 segments become 2 both without
+`clear_partial_header` and with the call moved to the end of
+`adopt_regions`; the other four tests pass with the call moved, so this
+is the one that holds the zeros before the first `seq`. The shared
+helper also asserts that each crash pick reached its state: after the
+first power loss the file ends 4,096 bytes into a position whose block
+holds a header, and after the last the length covers the position and
+the change's header did not land.
 
 **The journal's fifth round** said `high_seq` and `head_seq` were maxima
 over the headers that read, so one not durable made them higher than
