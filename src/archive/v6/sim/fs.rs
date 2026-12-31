@@ -655,6 +655,27 @@ impl SimFs {
             });
     }
 
+    /// Fail the `n`th sync by `who` from now (1 is the next) as a writeback
+    /// error does: the inode's pending writes are dropped (see
+    /// [`SimFile::sync`]).
+    #[cfg(test)]
+    pub(crate) fn fail_nth_sync(&self, who: Who, n: u64) {
+        let mut seen = 0;
+        self.hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Hook {
+                trigger: Box::new(move |w, c| {
+                    if w == who && c == SimCall::Sync {
+                        seen += 1;
+                    }
+                    w == who && c == SimCall::Sync && seen == n
+                }),
+                action: Box::new(|| {}),
+                fail: true,
+            });
+    }
+
     /// Fail with `EIO` the first read by `who` for which `trigger` holds,
     /// as a simulated fault.
     #[cfg(test)]

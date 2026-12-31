@@ -107,19 +107,47 @@ prerelease, but does not publish to crates.io.
   until the region layout becomes the only one; the default,
   `Layout::Linear`, is unchanged. A linear writer refuses a region file
   and a region writer a linear file, with `Error::UnsupportedFeature`.
-  This writer writes each `Index` whole (no parts), refuses to open a
-  file whose `Index` names parts (`Error::UnsupportedFeature`), does not
-  clean, and
-  frees a region only at a writer open or after a failed header; the
-  background `Writer` has no layout option yet. Without parts, an `Index`
-  larger than an empty region cannot be written: the first commit that
-  needs a region change after that is refused with nothing written, and
-  so are every later commit and close, in this handle and after a writer
-  open. The file stays readable. A commit larger than an empty region
-  less the last `Index` written, or read at a writer open, is refused and
-  is not written, including in the first commits after a writer open of a
-  cleanly closed file; when
-  the catalog grew since the last `Index`, a region change is made first.
+  An `Index` whose inline size would exceed the smaller of a quarter
+  region and 2 MiB moves entries into parts, written and synced to a cold
+  region before the `Index` that names them: the oldest segments first,
+  one source at a time, then metadata, largest first, each part only
+  when it makes the `Index` shorter. Later `Index`
+  records name a part again with the `dead` bits of the segments dropped
+  or replaced since and the metadata keys patched or removed. A part is
+  named no more when all of it is dead, or when half or more of its
+  entries are dead not counting those older than its oldest live one
+  (a metadata part: when its removed keys and the inline map over it
+  exceed half of it); its live entries then go back inline, and into a
+  new part only if the `Index` would still exceed that size. Every
+  region an `Index` in the head region's log names, by a part or an inline reference, stays in use
+  until the next region change, and so does a cold region holding parts
+  synced for an `Index` not yet written. The writer changes region
+  before an `Index` in the head region would take what its region's
+  `Index` records cost a reader to read, check and merge parts past half
+  the limit the reader sets, so an open does not refuse the file for the
+  cost of its parts. A failed sync of parts, of a cold region's header,
+  or before a free, leaves the head region as a failed commit does when
+  a record there, such as an owed sync marker, is not yet synced, and a
+  cold region left after a failed part or header counts toward the cap
+  on regions left after failures; once the writer stops at the cap, an
+  `Index` on request is refused as a commit is. `verify` at
+  `Depth::Full` checks a cold region only up to the end the newest
+  `Index` gives it, and a cold region no `Index` lists up to its first
+  record that does not check, so a part torn by a power loss before its
+  sync, which nothing names, is not reported. A writer open adopts a
+  file whose `Index` names parts. The writer does not clean, and frees a
+  region at a writer open, after a failed header, and a cold region that
+  nothing names when the writer changes region or closes a cold region;
+  the background `Writer` has no layout option yet. An `Index` larger
+  than an empty region with what can move in parts moved cannot be
+  written: the first commit that needs a region change after that is
+  refused with nothing written, and so are every later commit and close,
+  in this handle and after a writer open. The file stays readable. A
+  commit larger than an empty region less the last `Index` written (or,
+  when that leaves no room, the next `Index` with what can move in parts
+  moved) is refused and is not written, including in the first commits after a writer open of
+  a cleanly closed file; when the catalog grew since the last `Index`, a
+  region change is made first.
   A writer open returns the error when its read of the newest `Index`
   fails.
   A region writer refuses `ArchiveMut::rebase`, and refuses a v4 or v5

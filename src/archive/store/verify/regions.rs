@@ -100,9 +100,9 @@ pub(super) fn verify_view(
         space: &space,
         check_headers: false,
     };
-    if let Some(o) = &opened {
-        regions_section(&m, o.newest_index, o.end, &vector, &r.base, &mut problems);
-    }
+    let section = opened
+        .as_ref()
+        .and_then(|o| regions_section(&m, o.newest_index, o.end, &vector, &r.base, &mut problems));
     headers(
         raw,
         r.space.region_bytes,
@@ -123,6 +123,7 @@ pub(super) fn verify_view(
             &vector,
             file_len,
             &parts,
+            section.as_ref(),
             &mut counts,
             &mut problems,
         )?;
@@ -157,7 +158,8 @@ fn outside(r: &Regions, end: u64, rf: Ref) -> Option<String> {
 /// header vector (§R3, §R9): each region it lists whose `seq` a header
 /// still holds is at that position with that role, and it lists the base
 /// as the newest head region, with `end` 0. A listed region whose header
-/// holds another `seq` was freed since, which is not a problem.
+/// holds another `seq` was freed since, which is not a problem. Returns
+/// the section, when it reads.
 fn regions_section<R: ReadAt + ?Sized>(
     m: &Mapped<'_, R>,
     index_at: u64,
@@ -165,7 +167,7 @@ fn regions_section<R: ReadAt + ?Sized>(
     vector: &Vector,
     base: &RegionHeader,
     problems: &mut Vec<Problem>,
-) {
+) -> Option<RegionsSection> {
     let section = match read_framed(m, index_at, end) {
         Ok(Some(f)) => match log::decode(&f) {
             Ok((Decoded::Index(i), _)) => i.regions,
@@ -173,13 +175,15 @@ fn regions_section<R: ReadAt + ?Sized>(
         },
         _ => None,
     };
-    let Some(RegionsSection { regions, high_seq }) = section else {
+    let Some(section) = section else {
         problems.push(Problem::Corrupt(
             "the newest Index's Regions section does not read".into(),
         ));
-        return;
+        return None;
     };
-    for e in &regions {
+    let RegionsSection { regions, high_seq } = &section;
+    let high_seq = *high_seq;
+    for e in regions {
         if let Some(h) = vector.by_seq(e.seq) {
             if h.position != e.position || h.role != e.role {
                 problems.push(Problem::Corrupt(format!(
@@ -203,6 +207,7 @@ fn regions_section<R: ReadAt + ?Sized>(
             base.seq
         )));
     }
+    Some(section)
 }
 
 /// §R9's checks of every header and tombstone, at every depth: each
@@ -275,7 +280,9 @@ fn headers<R: ReadAt + ?Sized>(
 /// `Depth::Full`'s checks of every region (§R9), and of `parts`, each
 /// distinct part `ref` (address, length and CRC) an `Index` of the
 /// base's log names: each must be the one blob of a `Blobs` record that a
-/// cold region's walk ([`cold`]) reached.
+/// cold region's walk ([`cold`]) reached. `section` is the base's newest
+/// `Index`'s `Regions` section, which gives each cold region it lists its
+/// end.
 #[allow(clippy::too_many_arguments)]
 fn full<R: ReadAt + ?Sized>(
     m: &Mapped<'_, R>,
@@ -285,6 +292,7 @@ fn full<R: ReadAt + ?Sized>(
     vector: &Vector,
     file_len: u64,
     parts: &[Ref],
+    section: Option<&RegionsSection>,
     counts: &mut Counts,
     problems: &mut Vec<Problem>,
 ) -> Result<()> {
@@ -353,7 +361,35 @@ fn full<R: ReadAt + ?Sized>(
                     Err(e) => return Err(e),
                 }
             }
-            Role::Cold => cold(m, h, region_bytes, &mut singles, problems),
+            Role::Cold => {
+                let listed = section.and_then(|s| {
+                    s.regions.iter().find(|e| {
+                        e.seq == h.seq && e.position == h.position && e.role == Role::Cold
+                    })
+                });
+                let end = match listed {
+                    Some(e) => {
+                        let start = region::region_start(h.position, region_bytes);
+                        let within = e
+                            .end
+                            .checked_sub(start)
+                            .filter(|w| (HEADER_BLOCK..=region_bytes).contains(w));
+                        match within {
+                            Some(w) => ColdEnd::Listed(addr(h.seq, w)),
+                            None => {
+                                problems.push(Problem::Corrupt(format!(
+                                    "the Regions section gives cold region seq {} the end {}, \
+                                     outside the region",
+                                    h.seq, e.end
+                                )));
+                                ColdEnd::Unlisted
+                            }
+                        }
+                    }
+                    None => ColdEnd::Unlisted,
+                };
+                cold(m, h, region_bytes, end, &mut singles, problems)
+            }
             Role::Tombstone => {}
         }
     }
@@ -382,21 +418,57 @@ fn log_end(vector: &Vector, space: &Space, h: &RegionHeader) -> Option<u64> {
         .ok()
 }
 
-/// A cold region's `Blobs` records (§R2.6): from its header block on, each
-/// checks under the region, is numbered 0, and every blob in it matches its
-/// CRC. They end at the first span that does not check. The log address,
-/// length and CRC of the blob of each record with `count` 1 that checks
-/// go into `singles`: the records a part may be.
+/// Where a cold region's `Blobs` records end, for [`cold`].
+#[derive(Clone, Copy)]
+enum ColdEnd {
+    /// The log address the base's newest `Index`'s `Regions` section
+    /// gives (§R3): every record before it must check, and bytes after it
+    /// are not checked (§R9). A part written after that `Index` lies past
+    /// it, and nothing this build writes names one: no `Index` that
+    /// checks names it, and no commit names a blob in a cold region. Were
+    /// a commit after the `Index` to name a blob there, [`read_problems`]
+    /// would check it, as it checks every blob the catalog names.
+    Listed(u64),
+    /// A cold region the section does not list, opened after that
+    /// `Index`: the first record or blob that does not check is its end,
+    /// and is not a problem by itself (§R9): a blob there that a commit
+    /// after that `Index` names is checked by [`read_problems`], as every
+    /// blob a read can return is.
+    Unlisted,
+}
+
+/// A cold region's `Blobs` records (§R2.6): from its header block to its
+/// `end`, each checks under the region, is numbered 0, and every blob in
+/// it matches its CRC. The log address, length and CRC of the blob of
+/// each record with `count` 1 that checks go into `singles`: the records
+/// a part may be.
 fn cold<R: ReadAt + ?Sized>(
     m: &Mapped<'_, R>,
     h: &RegionHeader,
     region_bytes: u64,
+    end: ColdEnd,
     singles: &mut std::collections::BTreeSet<(u64, u32, u32)>,
     problems: &mut Vec<Problem>,
 ) {
-    let limit = addr(h.seq, region_bytes);
+    let listed = matches!(end, ColdEnd::Listed(_));
+    let limit = match end {
+        ColdEnd::Listed(e) => e,
+        ColdEnd::Unlisted => addr(h.seq, region_bytes),
+    };
     let mut at = addr(h.seq, HEADER_BLOCK);
-    while let Ok(Some(f)) = read_framed(m, at, limit) {
+    while at < limit {
+        let Ok(Some(f)) = read_framed(m, at, limit) else {
+            if listed {
+                problems.push(Problem::Corrupt(format!(
+                    "the Blobs records of cold region seq {} stop checking {} bytes in, before \
+                     the end the newest Index lists, {} bytes in",
+                    h.seq,
+                    within(at),
+                    within(limit)
+                )));
+            }
+            return;
+        };
         if f.head.kind != Kind::Blobs as u8 || f.head.number != 0 || f.head.index_offset != 0 {
             problems.push(Problem::Corrupt(format!(
                 "cold region seq {} holds a record of kind {} numbered {} at {} bytes in",
@@ -414,6 +486,9 @@ fn cold<R: ReadAt + ?Sized>(
                     let ok = m
                         .read_vec_at(f.body_start() + b.offset, b.len as usize)
                         .is_ok_and(|v| crc32c::crc32c(&v) == b.crc);
+                    if !ok && !listed {
+                        return;
+                    }
                     if !ok {
                         problems.push(Problem::Corrupt(format!(
                             "a blob of the Blobs record at {} bytes into cold region seq {} \

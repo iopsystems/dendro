@@ -588,6 +588,13 @@ pub(crate) fn search_budget(len: u64) -> u64 {
 const BUDGET_FACTOR: u64 = 8;
 const BUDGET_CONST: u64 = 1 << 20;
 
+#[cfg(test)]
+thread_local! {
+    /// The most bytes of `Index` parts an attempt on this thread charged
+    /// since the last reset: tests compare it with [`search_budget`].
+    pub(crate) static PARTS_CHARGED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// What one attempt learned about a record that checks: enough to walk the
 /// log without keeping its meta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -736,6 +743,8 @@ impl<R: ReadAt + ?Sized> Search<'_, R> {
     /// Charge `n` bytes of reading, checking or merging `Index` parts.
     fn charge_parts(&mut self, n: u64) -> std::result::Result<(), Attempt> {
         self.parts_used = self.parts_used.saturating_add(n);
+        #[cfg(test)]
+        PARTS_CHARGED.with(|c| c.set(c.get().max(self.parts_used)));
         if self.parts_used > self.limit {
             return Err(Attempt::OverBudget(corrupt(
                 self.what,

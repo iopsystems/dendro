@@ -52,6 +52,11 @@ pub enum WOp {
     Tick,
     Segment,
     Evict,
+    /// Delete one segment other than its stream's newest: in the regions
+    /// layout, in place of a rebase, so that a part's entries die out of
+    /// `last_ts` order and the rewrite rule rewrites it (FORMAT-v6-regions
+    /// §R3.1).
+    DeleteSegment,
     Rebase,
     Sync,
     /// Drop the handle (a clean close) and open the path again.
@@ -187,6 +192,10 @@ pub struct Report {
     /// A kill or power loss came before the writer's first operation:
     /// during the create, or the settle after it.
     pub create_interrupted: bool,
+    /// Region files: `Index` parts written, parts the rewrite rule stopped
+    /// naming with a live entry, parts not named again with every entry
+    /// dead, and cold regions freed.
+    pub parts: [u64; 4],
     pub notes: Vec<String>,
 }
 
@@ -539,6 +548,7 @@ pub fn run(cfg: &Config, chooser: Box<dyn Chooser>, rng_seed: u64) -> Result<Rep
     let mut report = std::mem::take(&mut o.report);
     report.trace = sched.trace();
     report.steps = sched.steps();
+    report.parts = sched.parts();
     report.fs = fs.stats();
     report.crashes = sched.crashes();
     if env.cfg.layout != Layout::Linear && report.fs.shrinks > 0 {
@@ -651,7 +661,16 @@ fn rand_bytes(n: usize) -> Vec<u8> {
     v
 }
 
+/// T, the most entry bytes in one part, and the most bytes in one cold
+/// region, for a simulated region writer: small, so that runs write,
+/// rewrite and free parts (FORMAT-v6-regions §R3.1).
+pub(crate) const SIM_PARTS: (u64, u64, u64) = (400, 200, 4 << 10);
+
 fn writer_task(env: &Env) {
+    if env.cfg.layout != Layout::Linear {
+        crate::archive::v6::writer::regions::set_part_limits(Some((SIM_PARTS.0, SIM_PARTS.1)));
+        crate::archive::v6::writer::regions::set_cold_cap(Some(SIM_PARTS.2));
+    }
     let mut st = WriterState {
         w: None,
         ids: BTreeMap::new(),
@@ -716,6 +735,7 @@ fn pick_op(env: &Env, st: &WriterState) -> WOp {
         0..=39 => WOp::Tick,
         40..=64 => WOp::Segment,
         65..=76 => WOp::Evict,
+        77..=82 if env.cfg.layout != Layout::Linear => WOp::DeleteSegment,
         77..=82 => WOp::Rebase,
         83..=87 => WOp::Sync,
         88..=94 => WOp::Reopen,
@@ -939,6 +959,39 @@ fn writer_op(env: &Env, st: &mut WriterState, op: WOp) {
                     }
                 },
                 |w| w.insert_segment(id, SEGS, seq, &meta, &bytes),
+            );
+        }
+        WOp::DeleteSegment => {
+            let Some((label, id)) = pick_source(env, st) else {
+                return;
+            };
+            let seqs: Vec<u64> = {
+                let o = env.oracle();
+                o.nodes[o.cur]
+                    .model
+                    .sources
+                    .get(&label)
+                    .map(|s| s.segs.keys().copied().collect())
+                    .unwrap_or_default()
+            };
+            // Not the newest: deleting it would lower the stream's floor.
+            let Some((_, older)) = seqs.split_last() else {
+                return;
+            };
+            if older.is_empty() {
+                return;
+            }
+            let seq = older[env.sched.choose(older.len())];
+            commit(
+                env,
+                st,
+                "a segment's deletion",
+                |m| {
+                    if let Some(s) = m.sources.get_mut(&label) {
+                        s.segs.remove(&seq);
+                    }
+                },
+                |w| w.transaction(|tx| tx.delete_segment(id, SEGS, seq)),
             );
         }
         WOp::Evict => {

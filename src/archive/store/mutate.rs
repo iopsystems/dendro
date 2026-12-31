@@ -166,6 +166,18 @@ impl ArchiveMut {
         }
     }
 
+    /// Run `f` on the writer.
+    #[cfg(all(test, feature = "write"))]
+    pub(crate) fn with_log_writer<T>(
+        &self,
+        f: impl FnOnce(&mut crate::archive::v6::writer::LogWriter) -> T,
+    ) -> T {
+        match &mut *self.db.state.borrow_mut() {
+            State::Writer(w) => f(w),
+            State::Reader { .. } => unreachable!(),
+        }
+    }
+
     /// The simulation's checks of a region writer's state
     /// (`LogWriter::region_check_for_sim`): each left head region's `seq`
     /// and `end` as the newest `Index` records them; nothing for a linear
@@ -232,6 +244,17 @@ impl ArchiveMut {
 
     pub(crate) fn open_with(path: &Path, faults: Faults) -> Result<Self> {
         Self::open_with_as(path, faults, Layout::Linear)
+    }
+
+    /// [`open_with_layout`](Self::open_with_layout) with the filesystem
+    /// calls passing through `faults`.
+    #[cfg(test)]
+    pub(crate) fn open_with_layout_faults(
+        path: &Path,
+        layout: Layout,
+        faults: Faults,
+    ) -> Result<Self> {
+        Self::open_with_as(path, faults, layout)
     }
 
     fn open_with_as(path: &Path, faults: Faults, layout: Layout) -> Result<Self> {

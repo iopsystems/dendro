@@ -718,9 +718,12 @@ pub struct CopiedDocuments {
 /// **Unstable.** A file in the regions layout may not be readable by a
 /// later build until the regions layout becomes the only one; the option
 /// is then removed. The default is [`Layout::Linear`]. A region writer
-/// does not clean, does not free a region whose live count falls to zero
-/// while it runs, and writes no `Index` parts: an `Index` larger than an
-/// empty region is refused, and the writer then takes no further commit.
+/// moves the oldest segments and the largest metadata of an `Index` that
+/// would be large into `Index` parts, in cold regions of their own. It
+/// does not clean, and while it runs it frees only the cold regions that
+/// nothing names, not a head region whose live count falls to zero. An
+/// `Index` larger than an empty region once what can move is in parts is
+/// refused, and the writer then takes no further commit.
 /// A writer opened with one layout refuses a file of the other with
 /// [`Error::UnsupportedFeature`](crate::Error::UnsupportedFeature).
 #[non_exhaustive]

@@ -516,6 +516,21 @@ fn under_enospc_a_first_header_prefers_an_unpunched_region() {
     check(&path, id, &[1]);
 }
 
+/// No `Index` parts for writers this thread makes, until dropped: T too
+/// large for any part, as the writer was before it wrote parts.
+struct NoParts;
+
+impl Drop for NoParts {
+    fn drop(&mut self) {
+        crate::archive::v6::writer::regions::set_part_limits(None);
+    }
+}
+
+fn no_parts() -> NoParts {
+    crate::archive::v6::writer::regions::set_part_limits(Some((u64::MAX / 2, 1 << 20)));
+    NoParts
+}
+
 fn big_meta(n: &str, bytes: usize) -> SourceMeta {
     let mut m = meta(n);
     m.metadata.insert("pad".into(), "x".repeat(bytes));
@@ -525,9 +540,10 @@ fn big_meta(n: &str, bytes: usize) -> SourceMeta {
 /// §R6.2: a commit that fits an empty region less the last `Index`, but
 /// not the region a change opens with a larger `Index`, is refused after
 /// that change and is not written, and a retry does not change region
-/// again.
+/// again. With no parts, so that the metadata stays inline.
 #[test]
 fn a_commit_that_does_not_fit_after_the_change_index_is_refused() {
+    let _n = no_parts();
     let (_d, path) = tmp("a.dendro");
     let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
     let id = db.insert_source(&meta("a")).unwrap();
@@ -565,9 +581,11 @@ fn a_commit_that_does_not_fit_after_the_change_index_is_refused() {
 /// §R6.2 after a writer open that continues after `Closed`: the open
 /// measures the newest `Index`, so a commit that fits an empty region but
 /// not an empty region less that `Index` is refused before anything is
-/// written, as it is in the writer that created the file.
+/// written, as it is in the writer that created the file. With no parts,
+/// so that the metadata stays inline.
 #[test]
 fn after_a_writer_open_a_commit_that_does_not_fit_with_the_index_writes_nothing() {
+    let _n = no_parts();
     let (_d, path) = tmp("a.dendro");
     let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
     let id = db.insert_source(&meta("a")).unwrap();
@@ -589,14 +607,17 @@ fn after_a_writer_open_a_commit_that_does_not_fit_with_the_index_writes_nothing(
     check(&path, id, &[2]);
 }
 
-/// §R6.3 without `Index` parts: once the catalog's `Index` does not fit an
-/// empty region, a region change is refused before its header is written,
-/// on every attempt, and the file stays readable. Every operation adds
-/// less to the `Index` than its record adds to the log, so the catalog is
-/// grown to within a small commit of a region, and region changes, each
-/// adding an entry to the `Regions` section, take it past.
+/// §R6.3 with no `Index` parts (T too large for any), standing for an
+/// `Index` whose sections that do not move (§R3.1) outgrow a region: once
+/// the catalog's `Index` does not fit an empty region, a region change is
+/// refused before its header is written, on every attempt, and the file
+/// stays readable. Every operation adds less to the `Index` than its
+/// record adds to the log, so the catalog is grown to within a small
+/// commit of a region, and region changes, each adding an entry to the
+/// `Regions` section, take it past.
 #[test]
 fn an_index_that_does_not_fit_an_empty_region_consumes_no_region() {
+    let _n = no_parts();
     let (_d, path) = tmp("a.dendro");
     let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
     let id = db.insert_source(&meta("a")).unwrap();

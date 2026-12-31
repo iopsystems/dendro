@@ -3096,6 +3096,8 @@ mod cut_open_tests;
 #[cfg(test)]
 mod region_overwrite_tests;
 #[cfg(test)]
+mod region_parts_tests;
+#[cfg(test)]
 mod region_tests;
 #[cfg(test)]
 mod region_writer_tests;

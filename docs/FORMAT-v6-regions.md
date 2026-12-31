@@ -470,7 +470,11 @@ u32 count, count × (u32 position, u64 seq, u8 role, u64 end), u64 high_seq
 
 `end` is the offset where a head region's log ends (its successor's
 `prev_end`) for a head region that is not the newest, the end of the last
-`Blobs` record for a cold region, and 0 for the newest head region.
+`Blobs` record for a cold region (its header block's end when it holds
+none), and 0 for the newest head region.
+A writer open that finds a region in use that the newest `Index` does
+not list and no later header names gives it its header block's end,
+whatever records read there: they may not be on the disk.
 `high_seq`, after the list, is the highest `seq` the writer had written
 in any region header or tombstone when it wrote the `Index` (§R8.3;
 §R2.7 says why tombstones count).
@@ -553,7 +557,8 @@ part's copy of the entry is dead in every `Index` written after the
 change, and before that `Index` the change is in the log, which the open
 applies.
 
-**The writer** keeps three rules (writer constants, not format fields):
+**The writer** keeps five rules (writer rules and constants, not format
+requirements):
 
 - *Moving entries.* Before it writes an `Index` whose inline size would
   exceed T = min(`region_bytes` / 4, 2 MiB), it moves inline `Segments`
@@ -583,6 +588,22 @@ applies.
   its header synced, if needed), and are synced before the `Index` that
   names them is written. At a region change (§R6.3) they are written and
   synced before the new region's header.
+- *Taking a part.* A new part is taken only when the `Index` naming it
+  is shorter than the same `Index` without it. A source whose next part
+  would not shorten the `Index` keeps those entries, or that map, inline:
+  a metadata map no longer than its `Parts` entry is never moved. An
+  `Index` that, so planned, does not fit an empty region is refused
+  before any part is written.
+- *The parts cost.* The writer keeps the cost of reading, checking and
+  merging the parts that the `Index` records of the base region's log
+  name, as dendro's reader charges it ("Reading", below), at most half
+  the limit that reader sets from the file's length. Before an `Index`
+  inside the head region that would take the cost past that, it changes
+  region instead (§R6.3): the new region's `Index` is the only one of
+  its log. A writer open reads the cost from the base's log. Without
+  this rule, a small inline `Index` over large parts, written again at
+  each close of a file reopened again and again, makes a file that the
+  reader refuses as `Corrupt`.
 
 **What does not move.** `Archive`, `Streams`, `LiveRecords`,
 `CallerRuns`, `ClockOffsets`, `Bounds`, `Documents`, `Regions`, `Parts`
@@ -2556,7 +2577,10 @@ it gone. Both are `Evicted`.
   in a cold region, a record that checks under that region's seed
   (§R2.3, §R2.6); an open checks a part only by its CRC and its region's
   header. Bytes after a region's end are an earlier use's and are not
-  checked. (Round 5 checked a tombstone's position and
+  checked. For a cold region that the newest `Index`'s `Regions` section
+  does not list, the first record or blob that does not check is its end,
+  and is not a problem by itself: a blob there that a commit after that
+  `Index` names is checked as every blob a read can return is. (Round 5 checked a tombstone's position and
   `file_uuid` only, and a header's `head_seq` only at `Depth::Full`,
   and the entry's tombstone table said "`head_seq` at most the record's
   own `seq`". This rule now replaces both.)

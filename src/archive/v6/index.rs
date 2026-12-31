@@ -320,7 +320,7 @@ pub(crate) fn get_segment(f: &mut Get<'_>, a: Addrs<'_>) -> DecodeResult<(u64, S
     Ok((seq, seg))
 }
 
-#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "write")), allow(dead_code))]
 /// Encode `catalog` as the meta of an `Index` of a region file that
 /// names `named` in its `Parts` section (FORMAT-v6-regions §R3.1). Each
 /// part's `edits` say how `catalog` differs from it: a `Segments` entry of

@@ -640,26 +640,6 @@ fn verify_finds_a_part_that_is_not_a_blobs_record() {
     assert!(db.verify(Depth::Full).unwrap().problems.is_empty());
 }
 
-/// A writer of this build does not open a file whose `Index` names parts.
-#[cfg(feature = "write")]
-#[test]
-fn a_writer_refuses_a_file_with_parts() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("p.dendro");
-    let f = with_parts();
-    std::fs::write(&path, f.bytes()).unwrap();
-    let e = crate::archive::ArchiveMut::open_with_layout(
-        &path,
-        crate::archive::Layout::Regions { region_bytes: S },
-    )
-    .unwrap_err();
-    assert!(
-        matches!(&e, Error::UnsupportedFeature { feature, .. } if feature.contains("Index parts")),
-        "{e:?}"
-    );
-    assert_eq!(std::fs::read(&path).unwrap(), f.bytes());
-}
-
 /// A merge copies a part's body, so the `Index` the catalog is built from
 /// is charged each body's length for every part it names, to a parts
 /// budget of eight times the file's length plus 1 MiB. Here forty sources

@@ -250,6 +250,28 @@ struct S {
     /// from the chooser so that a fuzzer's bytes drive only choices.
     rng: Seeded,
     wall_ns: i64,
+    /// What a region writer did with `Index` parts, by [`PartEvent`].
+    parts: [u64; 4],
+}
+
+/// What a region writer did with an `Index` part, counted per run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartEvent {
+    /// A part's write and sync returned.
+    Written = 0,
+    /// The rewrite rule stopped naming a part with a live entry.
+    Rewritten = 1,
+    /// A part whose every entry is dead is not named again.
+    Died = 2,
+    /// A cold region was freed.
+    ColdFreed = 3,
+}
+
+/// Count `e` in the calling task's run; nothing outside a run.
+pub(crate) fn note_part(e: PartEvent) {
+    if let Some((s, _)) = ctx() {
+        s.lock().parts[e as usize] += 1;
+    }
 }
 
 /// The scheduler of one run.
@@ -440,6 +462,7 @@ impl Sched {
                 last_progress: Instant::now(),
                 rng: Seeded::new(rng_seed),
                 wall_ns: 1_700_000_000_000_000_000,
+                parts: [0; 4],
             }),
             cv: Condvar::new(),
             fs,
@@ -464,6 +487,11 @@ impl Sched {
 
     pub(crate) fn steps(&self) -> u64 {
         self.lock().steps
+    }
+
+    /// The parts written, rewritten, died and cold regions freed.
+    pub(crate) fn parts(&self) -> [u64; 4] {
+        self.lock().parts
     }
 
     pub(crate) fn len_returns(&self) -> u64 {

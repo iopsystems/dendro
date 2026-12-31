@@ -55,6 +55,15 @@ impl PartRef {
         }
     }
 
+    /// The `dead` bitmap of a `Segments` part; empty for a metadata part.
+    #[cfg_attr(not(any(test, feature = "write")), allow(dead_code))]
+    pub(crate) fn dead_bits(&self) -> &[u8] {
+        match &self.edits {
+            Edits::Segments { dead, .. } => dead,
+            Edits::Metadata { .. } => &[],
+        }
+    }
+
     /// Whether ordinal `i` of a `Segments` part is dead.
     fn dead(&self, i: usize) -> bool {
         match &self.edits {
@@ -82,7 +91,7 @@ impl PartRef {
 
 /// A part's body as a writer holds it: a `Segments` part's `ref`s are log
 /// addresses. A reader decodes a body as [`Loaded`].
-#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "write")), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Body {
     /// The source's `metadata` map as of the part.
@@ -96,7 +105,7 @@ impl Body {
     /// The body's bytes: the map in the `Sources` section's encoding, or
     /// `u32 entries, entries × (u32 stream_id, entry)` with each `entry` a
     /// `Segments` entry (§4.1, §R3).
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "write")), allow(dead_code))]
     pub(crate) fn encode(&self, a: Addrs<'_>) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
@@ -202,6 +211,66 @@ pub(crate) enum Loaded {
 }
 
 impl Loaded {
+    /// The body as a writer holds it, with the `dead` bitmap of the
+    /// entries it cannot hold live: those `dead` (the bitmap an `Index`
+    /// gave the part) marks, and those whose `ref`s do not resolve through
+    /// `a`. A dead entry's `ref` may name a region freed since; such an
+    /// entry keeps a `ref` of offset 0, which names nothing.
+    #[cfg_attr(not(any(test, feature = "write")), allow(dead_code))]
+    pub(crate) fn to_body(&self, a: Addrs<'_>, dead: &[u8]) -> (Body, Vec<u8>) {
+        match self {
+            Loaded::Metadata(m) => (Body::Metadata(m.clone()), Vec::new()),
+            Loaded::Segments(list) => {
+                let mut out_dead = vec![0u8; list.len().div_ceil(8)];
+                let mut any = false;
+                let mut entries = Vec::with_capacity(list.len());
+                for (i, e) in list.iter().enumerate() {
+                    let was_dead = dead.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0);
+                    let seg = if was_dead { None } else { e.segment(a).ok() };
+                    let seg = seg.unwrap_or_else(|| {
+                        out_dead[i / 8] |= 1 << (i % 8);
+                        any = true;
+                        Segment {
+                            rows: e.rows,
+                            first_ts: e.first_ts,
+                            last_ts: e.last_ts,
+                            dropped_leading: e.dropped_leading,
+                            data: Ref {
+                                offset: 0,
+                                len: 0,
+                                crc: 0,
+                            },
+                            index: None,
+                        }
+                    });
+                    entries.push((e.stream_id, e.seq, seg));
+                }
+                if !any {
+                    out_dead.clear();
+                }
+                (Body::Segments(entries), out_dead)
+            }
+        }
+    }
+
+    /// The `seq`s of the regions the `ref`s of the entries live under
+    /// `dead` name, as stored (a linear file's are 0).
+    #[cfg_attr(not(any(test, feature = "write")), allow(dead_code))]
+    pub(crate) fn live_seqs(&self, dead: &[u8]) -> Vec<u64> {
+        let Loaded::Segments(list) = self else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (i, e) in list.iter().enumerate() {
+            if dead.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0) {
+                continue;
+            }
+            out.push(e.data.seq);
+            out.extend(e.index.map(|r| r.seq));
+        }
+        out
+    }
+
     pub(crate) fn what(&self) -> u8 {
         match self {
             Loaded::Metadata(_) => WHAT_METADATA,
@@ -476,7 +545,7 @@ pub(crate) enum Use {
 
 impl Use {
     /// What using `bodies` this way is charged.
-    fn cost(self, parts: &[PartRef], bodies: &[Arc<Loaded>]) -> u64 {
+    pub(crate) fn cost(self, parts: &[PartRef], bodies: &[Arc<Loaded>]) -> u64 {
         parts
             .iter()
             .zip(bodies)
@@ -563,6 +632,7 @@ impl PartCache {
     }
 
     /// Whether no part has been read.
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.parts.is_empty()
     }
@@ -682,19 +752,25 @@ pub(crate) fn resolve<R: ReadAt + ?Sized, E>(
 
 /// A part an `Index` is to name, as its writer holds it: the source, the
 /// body's log address, length and CRC, and the decoded body.
-#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "write")), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NamedPart<'a> {
     pub(crate) source_id: u32,
     pub(crate) body: Ref,
     pub(crate) content: &'a Body,
+    /// Ordinals of a `Segments` part known to be dead whatever the catalog
+    /// holds, as a `dead` bitmap (empty for none): the entries an `Index`
+    /// a writer open read marked dead, whose `ref`s may name a region freed
+    /// since.
+    pub(crate) dead: &'a [u8],
 }
 
 /// Split `catalog` over `named` (§R3.1, "Frozen entries"): the inline
 /// catalog and the `Parts` entries that, merged, state `catalog` again.
 /// A `Segments` entry of a part that `catalog` holds with the same value
-/// is live in the part and left out inline; any other entry of the part
-/// has its `dead` bit set, and the catalog's value, if any, stays inline.
+/// is live in the part and left out inline, unless the part's own `dead`
+/// marks it; any other entry of the part has its `dead` bit set, and the
+/// catalog's value, if any, stays inline.
 /// An entry live in an earlier part of `named` is dead in a later one. A
 /// metadata part's keys that `catalog` does not hold are `removed`, and the
 /// inline map holds each key whose value differs from the part's or that
@@ -703,7 +779,7 @@ pub(crate) struct NamedPart<'a> {
 /// # Panics
 ///
 /// When a part names a source `catalog` does not hold.
-#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "write")), allow(dead_code))]
 pub(crate) fn split(catalog: &Catalog, named: &[NamedPart<'_>]) -> (Catalog, Vec<PartRef>) {
     let mut inline = catalog.clone();
     let mut refs = Vec::with_capacity(named.len());
@@ -732,11 +808,13 @@ pub(crate) fn split(catalog: &Catalog, named: &[NamedPart<'_>]) -> (Catalog, Vec
                 let mut dead = vec![0u8; list.len().div_ceil(8)];
                 let mut any = false;
                 for (i, (stream_id, seq, seg)) in list.iter().enumerate() {
-                    let live = held
-                        .streams
-                        .get(stream_id)
-                        .and_then(|st| st.segments.get(seq))
-                        == Some(seg);
+                    let known_dead = np.dead.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0);
+                    let live = !known_dead
+                        && held
+                            .streams
+                            .get(stream_id)
+                            .and_then(|st| st.segments.get(seq))
+                            == Some(seg);
                     let taken = live
                         && source
                             .streams
