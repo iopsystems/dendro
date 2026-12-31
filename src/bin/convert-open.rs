@@ -1,5 +1,7 @@
-//! `convert-open <path> [--pause-after-sniff <gate>]`: `ArchiveMut::open`
-//! of `path` in its own process, for FORMAT-v6.md §15 conversion case (j).
+//! `convert-open <path> [--pause-after-sniff <gate>] [--regions]`:
+//! `ArchiveMut::open` of `path` in its own process, for FORMAT-v6.md §15
+//! conversion case (j); with `--regions`, `ArchiveMut::open_with_layout`
+//! with `Layout::regions()`.
 //! Prints one line: `CONVERTED` when this process converted a v4 or v5
 //! file in place, `OPENED` when it opened a v6 file, `INUSE` when it was
 //! refused with `Error::InUse`, or `ERR <message>`.
@@ -12,14 +14,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use dendro::archive::test_hooks::{self, Point};
-use dendro::archive::ArchiveMut;
+use dendro::archive::{ArchiveMut, Layout};
 use dendro::Error;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let path = PathBuf::from(
         args.first()
-            .expect("usage: convert-open <path> [--pause-after-sniff <gate>]"),
+            .expect("usage: convert-open <path> [--pause-after-sniff <gate>] [--regions]"),
     );
     if let Some(i) = args.iter().position(|a| a == "--pause-after-sniff") {
         let gate = PathBuf::from(&args[i + 1]);
@@ -39,7 +41,12 @@ fn main() {
     test_hooks::set(Point::AfterStep5, &path, move |_: &Path| {
         c.store(true, Ordering::SeqCst);
     });
-    match ArchiveMut::open(&path) {
+    let layout = if args.iter().any(|a| a == "--regions") {
+        Layout::regions()
+    } else {
+        Layout::Linear
+    };
+    match ArchiveMut::open_with_layout(&path, layout) {
         Ok(db) => {
             drop(db);
             if converted.load(Ordering::SeqCst) {

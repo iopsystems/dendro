@@ -192,10 +192,11 @@ impl ArchiveMut {
 
     /// [`open`](Self::open) for a writer of `layout`. **Unstable**: see
     /// [`Layout`]. A file of the other layout is refused with
-    /// [`Error::UnsupportedFeature`]. A v4 or v5 file is converted only for
-    /// [`Layout::Linear`]; [`Layout::Regions`] refuses it with
-    /// [`Error::UnsupportedFeature`], writing nothing (without `read-v5`,
-    /// with [`Error::ReadV5Disabled`]). For [`Layout::Regions`], a failed
+    /// [`Error::UnsupportedFeature`]. A v4 or v5 file is converted in place
+    /// as [`open`](Self::open) converts one, to `layout`: for
+    /// [`Layout::Regions`], a region file of its `region_bytes`, written
+    /// densely (FORMAT-v6-regions §R9); without `read-v5` it is
+    /// [`Error::ReadV5Disabled`]. For [`Layout::Regions`], a failed
     /// read of the newest `Index` during the open fails the open with
     /// [`Error::Io`]; nothing is written to the file and the lock is
     /// released.
@@ -259,22 +260,15 @@ impl ArchiveMut {
 
     fn open_with_as(path: &Path, faults: Faults, layout: Layout) -> Result<Self> {
         let format = format_of(sniff(path)?)?;
-        if matches!(format, super::Format::Older(_)) && matches!(layout, Layout::Regions { .. }) {
-            return Err(Error::UnsupportedFeature {
-                what: path.display().to_string(),
-                feature: "layout: the file is a v4 or v5 archive, which a writer opened with \
-                          Layout::Regions does not convert; open it with Layout::Linear to \
-                          convert it to the linear layout"
-                    .into(),
-            });
-        }
         #[cfg(feature = "read-v5")]
-        if let (super::Format::Older(v), Layout::Linear) = (format, layout) {
+        if let super::Format::Older(v) = format {
             super::super::convert::hooks::reach(
                 super::super::convert::hooks::Point::AfterSniff,
                 path,
             );
-            if let Some(w) = super::super::convert::in_place(path, v, faults.clone())? {
+            if let Some(w) =
+                super::super::convert::in_place(path, v, faults.clone(), layout_choice(layout))?
+            {
                 return Ok(Self::wrap(w));
             }
         }
@@ -322,6 +316,18 @@ impl ArchiveMut {
     #[cfg(any(test, feature = "test-support"))]
     pub fn open_with_faults(path: &Path, faults: &super::Faults) -> Result<Self> {
         Self::open_with(path, faults.0.clone())
+    }
+
+    /// [`open_with_layout`](Self::open_with_layout), with the writer's
+    /// filesystem calls, and those of a conversion in place, passing
+    /// through `faults`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_with_layout_and_faults(
+        path: &Path,
+        layout: Layout,
+        faults: &super::Faults,
+    ) -> Result<Self> {
+        Self::open_with_as(path, faults.0.clone(), layout)
     }
 
     /// The writer thread's open: the same as [`open`](Self::open).

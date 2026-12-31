@@ -272,6 +272,67 @@ impl Media {
             }
         }
     }
+
+    /// Extend to at least `len` bytes, zeros after the old end
+    /// ([`sys::grow_to`]).
+    fn grow_to(&mut self, faults: &Faults, len: u64) -> std::io::Result<()> {
+        match self {
+            Media::File(f) => sys::grow_to(f, faults, len),
+            Media::Memory(v) => {
+                faults.check(FaultPoint::Resize)?;
+                let len = usize::try_from(len).map_err(std::io::Error::other)?;
+                if v.len() < len {
+                    v.resize(len, 0);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Write zeros over `from..to` ([`sys::write_zeros`]).
+    fn write_zeros(&mut self, faults: &Faults, from: u64, to: u64) -> std::io::Result<()> {
+        match self {
+            Media::File(f) => sys::write_zeros(f, faults, from, to),
+            Media::Memory(v) => {
+                faults.check(FaultPoint::Allocate)?;
+                let from = usize::try_from(from).map_err(std::io::Error::other)?;
+                let to = usize::try_from(to).map_err(std::io::Error::other)?;
+                if v.len() < to {
+                    v.resize(to, 0);
+                }
+                v[from..to].fill(0);
+                Ok(())
+            }
+        }
+    }
+
+    /// Punch `len` bytes at `offset` ([`sys::punch`]). In memory the range
+    /// reads as zeros afterwards, as a punched range does.
+    fn punch(&mut self, faults: &Faults, offset: u64, len: u64) -> SpaceCall {
+        match self {
+            Media::File(f) => sys::punch(f, faults, offset, len),
+            Media::Memory(v) => {
+                let (Ok(from), Ok(to)) = (usize::try_from(offset), usize::try_from(offset + len))
+                else {
+                    return SpaceCall::Failed;
+                };
+                let to = to.min(v.len());
+                if from < to {
+                    v[from..to].fill(0);
+                }
+                SpaceCall::Done
+            }
+        }
+    }
+
+    /// The block size punches are aligned to ([`sys::block_size`]); 4,096
+    /// in memory.
+    fn block_size(&self) -> u64 {
+        match self {
+            Media::File(f) => sys::block_size(f),
+            Media::Memory(_) => 4096,
+        }
+    }
 }
 
 impl ReadAt for Media {
@@ -667,6 +728,40 @@ impl LogWriter {
         faults: Faults,
         durable: bool,
     ) -> Result<LogWriter> {
+        Self::create_on_as(file, name, faults, durable, LayoutChoice::Linear)
+    }
+
+    /// [`create_on`](Self::create_on) in `layout`. For the regions layout
+    /// the image of [`create_as`](Self::create_as) is written and the file
+    /// extended to hold region 0 whole (FORMAT-v6-regions §R6.1), unsynced:
+    /// the first commit's sync, or the caller's, covers it. The region
+    /// writer syncs each record whatever `durable` says.
+    #[cfg(feature = "read-v5")]
+    #[cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(dead_code))]
+    pub(crate) fn create_on_as(
+        file: Handle,
+        name: &Path,
+        faults: Faults,
+        durable: bool,
+        layout: LayoutChoice,
+    ) -> Result<LogWriter> {
+        if let LayoutChoice::Regions(region_bytes) = layout {
+            let (header, catalog, rg, image) = Self::first_region_records(region_bytes)?;
+            sys::write_at(&file, &faults, &image, 0).map_err(io(name, "write"))?;
+            sys::grow_to(&file, &faults, super::region::FIRST_REGION + region_bytes)
+                .map_err(io(name, "extend"))?;
+            let mut w = Self::fresh_regions(
+                Media::File(file),
+                name,
+                faults,
+                header,
+                catalog,
+                rg,
+                image.len() as u64,
+            );
+            w.durable = durable;
+            return Ok(w);
+        }
         let (header, catalog, head, index) = Self::first_records()?;
         let index_at = head.len() as u64;
         sys::write_at(&file, &faults, &head, 0).map_err(io(name, "write"))?;
@@ -1066,6 +1161,35 @@ impl LogWriter {
     /// A new archive in a growable buffer (§11.2): no file, no lock, no
     /// sync. `name` stands in for a path in errors.
     pub(crate) fn create_in_memory(name: &str, faults: Faults) -> Result<LogWriter> {
+        Self::create_in_memory_as(name, faults, LayoutChoice::Linear)
+    }
+
+    /// [`create_in_memory`](Self::create_in_memory) in `layout`: for the
+    /// regions layout, the image [`create_as`](Self::create_as) writes, with
+    /// region 0 whole (FORMAT-v6-regions §R6.1), in a buffer.
+    pub(crate) fn create_in_memory_as(
+        name: &str,
+        faults: Faults,
+        layout: LayoutChoice,
+    ) -> Result<LogWriter> {
+        if let LayoutChoice::Regions(region_bytes) = layout {
+            let (header, catalog, rg, mut image) = Self::first_region_records(region_bytes)?;
+            let image_len = image.len() as u64;
+            image.resize(
+                usize::try_from(super::region::FIRST_REGION + region_bytes)
+                    .map_err(|_| Error::Message("a region larger than memory".into()))?,
+                0,
+            );
+            return Ok(Self::fresh_regions(
+                Media::Memory(image),
+                Path::new(name),
+                faults,
+                header,
+                catalog,
+                rg,
+                image_len,
+            ));
+        }
         let (header, catalog, mut head, index) = Self::first_records()?;
         let index_at = head.len() as u64;
         head.extend_from_slice(&index);
@@ -1154,22 +1278,12 @@ impl LogWriter {
         )))
     }
 
-    /// The rest of [`open`](Self::open) once the writer lock on `file` is
-    /// held: `None` when `file` is no longer the file at `path` or is
-    /// superseded. An in-place conversion (FORMAT-v6.md §14.3 step 8)
-    /// continues here with the lock it took on its copy.
-    #[cfg(feature = "read-v5")]
-    pub(crate) fn adopt_locked(
-        file: Handle,
-        path: &Path,
-        faults: Faults,
-    ) -> Result<Option<LogWriter>> {
-        Self::adopt_locked_as(file, path, faults, LayoutChoice::Linear)
-    }
-
-    /// The rest of [`open`](Self::open) for a writer of `layout`. A
-    /// linear writer refuses a region file and a region writer a linear
-    /// file, each with [`Error::UnsupportedFeature`].
+    /// The rest of [`open`](Self::open) for a writer of `layout`, once the
+    /// writer lock on `file` is held: `None` when `file` is no longer the
+    /// file at `path` or is superseded. An in-place conversion
+    /// (FORMAT-v6.md §14.3 step 8) continues here with the lock it took on
+    /// its copy. A linear writer refuses a region file and a region writer
+    /// a linear file, each with [`Error::UnsupportedFeature`].
     pub(crate) fn adopt_locked_as(
         file: Handle,
         path: &Path,

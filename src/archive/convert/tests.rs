@@ -641,16 +641,139 @@ fn step_3_removes_unlocked_stale_copies_and_keeps_a_locked_one() {
     drop(lock);
 }
 
-/// A writer opened with the regions layout does not convert a v5 file: it
-/// refuses it as a layout it does not write, and leaves it as it was.
+/// A writer opened with the regions layout converts a v5 file in place to
+/// a region file (FORMAT-v6-regions §R9) with the file's contents, which
+/// verifies, and which a linear writer then refuses.
 #[test]
-fn a_regions_writer_refuses_a_v5_file_and_leaves_it() {
+fn a_regions_writer_converts_a_v5_file_in_place() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v5.dendro");
     v5_file(&path);
-    let before = std::fs::read(&path).unwrap();
-    let e = ArchiveMut::open_with_layout(&path, crate::archive::Layout::regions()).unwrap_err();
+    let want = contents_v5(&path);
+    let layout = crate::archive::Layout::regions();
+    drop(ArchiveMut::open_with_layout(&path, layout).unwrap());
+    assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 6 });
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(db.converted_from(), None);
+    assert_eq!(contents!(&db), want);
+    assert_eq!(db.document_history("view", "main").unwrap().len(), 2);
+    let rep = db.verify(crate::archive::Depth::Full).unwrap();
+    assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+    drop(db);
+    assert_eq!(
+        crate::archive::store::copy_tests::region_bytes_of(&path),
+        Some(8 << 20)
+    );
+    let e = ArchiveMut::open(&path).unwrap_err();
     assert!(matches!(e, Error::UnsupportedFeature { .. }), "{e:?}");
-    assert!(e.to_string().contains("Layout::Linear"), "{e}");
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(ArchiveMut::open_with_layout(&path, layout).unwrap());
+    assert_eq!(contents!(&Archive::open(&path).unwrap()), want);
+    // Only the archive is left in the directory.
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, vec![std::ffi::OsString::from("v5.dendro")]);
+}
+
+/// A v5 file large enough to fill several regions converts to a dense
+/// region file (FORMAT-v6-regions §R9): head regions filled in order,
+/// rows first, segments in order of `last_ts`, documents last, an `Index`
+/// at each region start and before `Closed`, none over T, with parts.
+#[test]
+fn a_large_v5_file_converts_to_a_dense_region_file() {
+    use crate::archive::store::copy_tests::{check_dense, regions, small_parts, S};
+    let _p = small_parts();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.dendro");
+    {
+        let mut db = sqlite::ArchiveMut::create(&path).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..3 {
+            let mut m = meta(&format!("s{n}"));
+            for i in 0..40 {
+                m.metadata.insert(
+                    format!("key{i:02}"),
+                    format!("value {n} {i} {}", "x".repeat(40)),
+                );
+            }
+            ids.push(db.insert_source(&m).unwrap());
+        }
+        for seq in 0..40u64 {
+            for (n, &id) in ids.iter().enumerate() {
+                for (k, stream) in ["cpu", "net"].into_iter().enumerate() {
+                    let first = seq as i64 * 10 + k as i64 * 3;
+                    db.insert_segment_with_index(
+                        id,
+                        stream,
+                        seq,
+                        &SegmentMeta {
+                            rows: 2,
+                            first_ts: first,
+                            last_ts: first + 2,
+                        },
+                        &vec![(seq as usize + n * 7 + k) as u8; 48 << 10],
+                        (seq % 2 == 0).then_some(&b"index"[..]),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        for &id in &ids {
+            db.insert_wal_rows(id, &[row("cpu", 1000), row("net", 1001)])
+                .unwrap();
+        }
+        db.put_document("view", "main", "v/1", "{\"x\":1}").unwrap();
+    }
+    let want = rows_of_v5(&path);
+    drop(ArchiveMut::open_with_layout(&path, regions()).unwrap());
+    assert_eq!(
+        crate::archive::store::copy_tests::region_bytes_of(&path),
+        Some(S)
+    );
+    check_dense(&path);
+    assert_eq!(rows_of_v5_copy(&Archive::open(&path).unwrap()), want);
+}
+
+/// Each stream's segment metadata and bytes, and live rows, by source
+/// labels.
+type Streams = Vec<(
+    String,
+    String,
+    Vec<(u64, SegmentMeta)>,
+    Vec<Vec<u8>>,
+    Vec<WalRow>,
+)>;
+
+macro_rules! streams {
+    ($db:expr) => {{
+        let db = $db;
+        let mut out: Streams = Vec::new();
+        for s in db.read_sources().unwrap() {
+            for name in ["cpu", "net"] {
+                let metas = db.read_segment_meta(s.id, name).unwrap();
+                let bytes = metas
+                    .iter()
+                    .map(|(seq, _)| db.read_segment_bytes(s.id, name, *seq).unwrap().unwrap())
+                    .collect();
+                out.push((
+                    format!("{:?}", s.meta.labels),
+                    name.to_string(),
+                    metas,
+                    bytes,
+                    db.live_wal(s.id, name).unwrap(),
+                ));
+            }
+        }
+        out
+    }};
+}
+
+fn rows_of_v5(path: &Path) -> Streams {
+    let db = sqlite::Archive::open_for_copy(path, None).unwrap();
+    streams!(&db)
+}
+
+fn rows_of_v5_copy(db: &Archive) -> Streams {
+    streams!(db)
 }

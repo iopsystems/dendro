@@ -909,9 +909,52 @@ fn copy_sources(
     // the destination already holds) would otherwise leave the sources and
     // rows copied before it staged, and a closure that ignores the error
     // would write a copy that is missing part of a source without a sign.
-    src.read_snapshot(|src| {
-        tx.atomic(|| copy_sources_snapshotted(src, tx, spec, encoder, as_copies))
+    //
+    // A blob the writer frees under the view (a region file's region freed
+    // and reused, FORMAT-v6-regions §R9; a linear file's range punched,
+    // FORMAT-v6.md §11.3) is `Evicted`: nothing is staged, and the copy
+    // starts again on a view opened again, three runs in all. Inside a
+    // caller's own `read_snapshot` it runs once, since opening again would
+    // move the caller's view.
+    src.restarting(|src| {
+        tx.atomic(|| {
+            read_ahead(src, spec)?;
+            copy_sources_snapshotted(src, tx, spec, encoder, as_copies)
+        })
     })
+}
+
+/// Read the blobs the copy of `spec` reads from `src` ahead of the copy,
+/// oldest region `seq` first, when `src` is a reader of a region file
+/// (FORMAT-v6-regions §R9); otherwise read nothing.
+fn read_ahead(src: &Archive, spec: &CopySpec<'_>) -> Result<()> {
+    let kept: std::collections::BTreeSet<u32> = src
+        .read_sources()?
+        .iter()
+        .filter(|rec| spec.keep_sources.is_none_or(|keep| keep(rec)))
+        .filter_map(|rec| u32::try_from(rec.id).ok())
+        .collect();
+    let refs = src.copy_refs(
+        &|sid, name| kept.contains(&sid) && spec.keep_streams.is_none_or(|keep| keep(name)),
+        spec.start,
+        spec.end,
+    )?;
+    src.prefetch(refs, COPY_READ_AHEAD)
+}
+
+/// The most blob bytes [`copy_sources_into`] reads ahead of its writes.
+const COPY_READ_AHEAD: u64 = 256 << 20;
+
+/// A segment the copy stages after every source's rows (FORMAT-v6.md
+/// §11.3, FORMAT-v6-regions §R9).
+struct PendingSegment {
+    last_ts: i64,
+    id: i64,
+    table: String,
+    seq: u64,
+    meta: SegmentMeta,
+    bytes: Vec<u8>,
+    index: Option<Vec<u8>>,
 }
 
 fn copy_sources_snapshotted(
@@ -923,6 +966,12 @@ fn copy_sources_snapshotted(
 ) -> Result<usize> {
     let sources = src.read_sources()?;
     let mut copied = 0usize;
+    // Every source's rows before any segment, then the segments in order
+    // of `last_ts`, then the documents (FORMAT-v6.md §11.3,
+    // FORMAT-v6-regions §R9). A segment's `last_ts` is below every live
+    // row of its stream, so staging it after the rows retires none.
+    let mut pending: Vec<PendingSegment> = Vec::new();
+    let mut bounds: Vec<(i64, String, i64)> = Vec::new();
     for rec in &sources {
         if spec.keep_sources.is_some_and(|keep| !keep(rec)) {
             continue;
@@ -990,19 +1039,28 @@ fn copy_sources_snapshotted(
                             // copy no longer has. Dropped rather than
                             // carried: a wrong index is worse than none, and
                             // only the caller can rebuild it.
-                            tx.insert_segment(id, &table, seq, &segment.meta, &projected)?;
+                            pending.push(PendingSegment {
+                                last_ts: segment.meta.last_ts,
+                                id,
+                                table: table.clone(),
+                                seq,
+                                meta: segment.meta,
+                                bytes: projected,
+                                index: None,
+                            });
                             seq += 1;
                         }
                     }
                     None => {
-                        tx.insert_segment_with_index(
+                        pending.push(PendingSegment {
+                            last_ts: segment.meta.last_ts,
                             id,
-                            &table,
+                            table: table.clone(),
                             seq,
-                            &segment.meta,
-                            &segment.bytes,
-                            segment.caller_index.as_deref(),
-                        )?;
+                            meta: segment.meta,
+                            bytes: segment.bytes,
+                            index: segment.caller_index,
+                        });
                         seq += 1;
                     }
                 }
@@ -1049,24 +1107,23 @@ fn copy_sources_snapshotted(
                     // input catalogs a row the bytes do not contain.
                     last_ts: materialized.last_ts,
                 };
-                match keep_columns {
-                    Some(keep) => {
-                        if let Some(projected) =
-                            project_segment_columns(&materialized.bytes, keep, spec.props())?
-                        {
-                            tx.insert_segment(id, &table, seq, &meta, &projected)?;
-                        }
-                    }
-                    None => {
-                        tx.insert_segment_with_index(
-                            id,
-                            &table,
-                            seq,
-                            &meta,
-                            &materialized.bytes,
-                            materialized.index.as_deref(),
-                        )?;
-                    }
+                let (bytes, index) = match keep_columns {
+                    Some(keep) => (
+                        project_segment_columns(&materialized.bytes, keep, spec.props())?,
+                        None,
+                    ),
+                    None => (Some(materialized.bytes), materialized.index),
+                };
+                if let Some(bytes) = bytes {
+                    pending.push(PendingSegment {
+                        last_ts: meta.last_ts,
+                        id,
+                        table: table.clone(),
+                        seq,
+                        meta,
+                        bytes,
+                        index,
+                    });
                 }
             }
         }
@@ -1080,7 +1137,8 @@ fn copy_sources_snapshotted(
             if spec.keep_streams.is_some_and(|keep| !keep(stream.as_str())) {
                 continue;
             }
-            tx.record_stream_bound(id, &stream, ts)?;
+            // After the segments, which a bound above them would refuse.
+            bounds.push((id, stream, ts));
         }
 
         // Drift observations are part of the source's identity and cost
@@ -1115,6 +1173,14 @@ fn copy_sources_snapshotted(
                 }
             }
         }
+    }
+    // Stable: a stream's segments keep `seq` order at a shared `last_ts`.
+    pending.sort_by_key(|g| g.last_ts);
+    for g in pending {
+        tx.insert_segment_with_index(g.id, &g.table, g.seq, &g.meta, &g.bytes, g.index.as_deref())?;
+    }
+    for (id, stream, ts) in bounds {
+        tx.record_stream_bound(id, &stream, ts)?;
     }
     tx.copy_documents_from(src)?;
     Ok(copied)

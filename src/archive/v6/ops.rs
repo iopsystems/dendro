@@ -255,6 +255,26 @@ pub(crate) fn encode_commit<B: AsRef<[u8]>>(ops: &[Op<B>]) -> (Vec<u8>, Vec<u8>)
     (meta, body)
 }
 
+/// The bytes `op` adds to a commit's meta and to its body, as
+/// [`encode_commit`] lays them out: a commit's meta is 4 bytes plus the sum
+/// of its operations' metas, and its body the sum of their bodies. Nothing
+/// is copied or checksummed.
+pub(crate) fn op_lens<B: AsRef<[u8]>>(op: &Op<B>) -> (u64, u64) {
+    let mut body = 0u64;
+    let mut blob = |b: &B| {
+        let len = b.as_ref().len();
+        body += len as u64;
+        Blob {
+            offset: 0,
+            len: len32(len),
+            crc: 0,
+        }
+    };
+    let mut meta = Vec::new();
+    put_op(&mut meta, op, &mut blob);
+    (meta.len() as u64, body)
+}
+
 fn put_op<B>(out: &mut Vec<u8>, op: &Op<B>, blob: &mut impl FnMut(&B) -> Blob) {
     let mut f = Vec::new();
     match op {

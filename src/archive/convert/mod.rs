@@ -20,7 +20,8 @@ use super::sqlite;
 use super::store::{mint_uuid, Archive};
 use super::types::{Revision, SourceRow};
 use super::v6::fault::Faults;
-use super::v6::ops::{AddSource, Op, PutDocument, SegmentOp, WalRowOp};
+use super::v6::ops::{op_lens, AddSource, Op, PutDocument, SegmentOp, WalRowOp};
+use super::v6::writer::regions::commit_record_len;
 use super::v6::writer::LogWriter;
 use crate::error::{Error, Result};
 
@@ -41,7 +42,12 @@ pub(crate) use in_place::in_place;
 
 /// The in-place conversion, which has no filesystem to run on here.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-pub(crate) fn in_place(path: &Path, _v: i64, _faults: Faults) -> Result<Option<LogWriter>> {
+pub(crate) fn in_place(
+    path: &Path,
+    _v: i64,
+    _faults: Faults,
+    _layout: super::v6::writer::LayoutChoice,
+) -> Result<Option<LogWriter>> {
     Err(Error::Message(format!(
         "{}: converting a v4 or v5 archive in place needs a filesystem",
         path.display()
@@ -52,16 +58,36 @@ pub(crate) fn in_place(path: &Path, _v: i64, _faults: Faults) -> Result<Option<L
 /// larger (§10.6 step 2).
 const BATCH_BYTES: usize = 64 << 20;
 
-/// Commits ops in batches of about [`BATCH_BYTES`] of blobs.
+/// Commits ops in batches of about [`BATCH_BYTES`] of blobs; into a region
+/// file, in commits as long as the head region each starts in has room
+/// for, so that head regions fill in order (FORMAT-v6-regions §R9).
 struct Batcher<'a> {
     w: &'a mut LogWriter,
     ops: Vec<Op<Vec<u8>>>,
     bytes: usize,
+    /// Into a region file: the meta and body lengths of the ops pushed so
+    /// far, and the longest record the commit may be.
+    room: Option<(u64, u64, u64)>,
 }
 
 impl Batcher<'_> {
     fn push(&mut self, op: Op<Vec<u8>>, bytes: usize) -> Result<()> {
-        if !self.ops.is_empty() && self.bytes + bytes > BATCH_BYTES {
+        if self.w.region_room().is_some() {
+            let (m, b) = op_lens(&op);
+            if let Some((meta, body, room)) = self.room {
+                if !self.ops.is_empty() && commit_record_len(meta + m, body + b) > room {
+                    self.flush()?;
+                }
+            }
+            if self.ops.is_empty() {
+                let room = self.w.region_batch_room(m, b).expect("a region file");
+                self.room = Some((4, 0, room));
+            }
+            if let Some((meta, body, _)) = &mut self.room {
+                *meta += m;
+                *body += b;
+            }
+        } else if !self.ops.is_empty() && self.bytes + bytes > BATCH_BYTES {
             self.flush()?;
         }
         self.bytes += bytes;
@@ -97,10 +123,12 @@ fn differs(what: &str, detail: impl std::fmt::Display) -> Error {
 fn copy(src: &sqlite::Archive, w: &mut LogWriter, mut on_segment: impl FnMut()) -> Result<Ids> {
     let sources = src.read_sources()?;
     let mut ids = Ids::new();
+    let regions = w.region_room().is_some();
     let mut b = Batcher {
         w,
         ops: Vec::new(),
         bytes: 0,
+        room: None,
     };
     let mut streams_of: Vec<Vec<String>> = Vec::new();
     let mut seen = HashSet::new();
@@ -221,33 +249,49 @@ fn copy(src: &sqlite::Archive, w: &mut LogWriter, mut on_segment: impl FnMut()) 
         }
         streams_of.push(streams);
     }
+    // Each stream's segments together, in `seq` order (§11.2); into a
+    // region file, every segment in order of `last_ts` (FORMAT-v6-regions
+    // §R9), stable so that a stream's keep `seq` order.
+    let mut order = Vec::new();
     for ((v5, id), streams) in ids.iter().zip(&streams_of) {
         for (j, name) in streams.iter().enumerate() {
-            let indexes: BTreeMap<u64, Option<Vec<u8>>> =
-                src.read_segment_indexes(*v5, name)?.into_iter().collect();
             for (seq, meta) in src.read_segment_meta(*v5, name)? {
-                let data = src.read_segment_bytes(*v5, name, seq)?.ok_or_else(|| {
-                    Error::Message(format!("segment {seq} of {name} vanished during the copy"))
-                })?;
-                let index = indexes.get(&seq).cloned().flatten();
-                let n = data.len() + index.as_ref().map_or(0, Vec::len);
-                b.push(
-                    Op::Segment(SegmentOp {
-                        source_id: *id,
-                        stream_id: stream_id(j)?,
-                        seq,
-                        rows: meta.rows,
-                        first_ts: meta.first_ts,
-                        last_ts: meta.last_ts,
-                        dropped_leading: 0,
-                        data,
-                        index,
-                    }),
-                    n,
-                )?;
-                on_segment();
+                order.push((meta.last_ts, *v5, *id, j, seq, meta));
             }
         }
+    }
+    if regions {
+        order.sort_by_key(|g| g.0);
+    }
+    let mut indexes: HashMap<(i64, usize), BTreeMap<u64, Option<Vec<u8>>>> = HashMap::new();
+    for (_, v5, id, j, seq, meta) in order {
+        let name = &streams_of[usize::try_from(id - 1).expect("a source id from 1")][j];
+        if !indexes.contains_key(&(v5, j)) {
+            indexes.insert(
+                (v5, j),
+                src.read_segment_indexes(v5, name)?.into_iter().collect(),
+            );
+        }
+        let data = src.read_segment_bytes(v5, name, seq)?.ok_or_else(|| {
+            Error::Message(format!("segment {seq} of {name} vanished during the copy"))
+        })?;
+        let index = indexes[&(v5, j)].get(&seq).cloned().flatten();
+        let n = data.len() + index.as_ref().map_or(0, Vec::len);
+        b.push(
+            Op::Segment(SegmentOp {
+                source_id: id,
+                stream_id: stream_id(j)?,
+                seq,
+                rows: meta.rows,
+                first_ts: meta.first_ts,
+                last_ts: meta.last_ts,
+                dropped_leading: 0,
+                data,
+                index,
+            }),
+            n,
+        )?;
+        on_segment();
     }
     let revisions = src.export_documents()?;
     let uuid_of: HashMap<i64, String> = revisions

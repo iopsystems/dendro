@@ -14,7 +14,7 @@ use crate::archive::types::Sniff;
 use crate::archive::v5_header::CONVERTED_STAMP;
 use crate::archive::v6::fault::{FaultPoint, Faults};
 use crate::archive::v6::sys;
-use crate::archive::v6::writer::LogWriter;
+use crate::archive::v6::writer::{LayoutChoice, LogWriter};
 use crate::error::{Error, ReadOnly, Result};
 
 const TEMP_TAG: &str = "dendro-convert";
@@ -39,7 +39,12 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 /// on the result, holding the lock it took on the copy. `None` when the
 /// path turned out to hold a v6 file already (a concurrent opener converted
 /// it), which the caller opens as usual.
-pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Option<LogWriter>> {
+pub(crate) fn in_place(
+    path: &Path,
+    version: i64,
+    faults: Faults,
+    layout: LayoutChoice,
+) -> Result<Option<LogWriter>> {
     // Step 1.
     let resolved = std::fs::canonicalize(path).map_err(io(path, "resolve"))?;
     let (dev, ino, meta) = {
@@ -105,8 +110,8 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
             });
         }
         let ours = sys::os(file.try_clone().map_err(io(&tmp, "reopen"))?);
-        let w =
-            LogWriter::create_on(sys::os(file), &tmp, faults.clone(), true)?.index_at_close_only();
+        let w = LogWriter::create_on_as(sys::os(file), &tmp, faults.clone(), true, layout)?
+            .index_at_close_only();
         let what = path.display().to_string();
         let mut first = true;
         super::copy_and_compare(
@@ -177,7 +182,7 @@ pub(crate) fn in_place(path: &Path, version: i64, faults: Faults) -> Result<Opti
     drop(lock);
     drop(converting);
     super::cache::forget(dev, ino);
-    let w = LogWriter::adopt_locked(file, path, faults)?.ok_or_else(|| {
+    let w = LogWriter::adopt_locked_as(file, path, faults, layout)?.ok_or_else(|| {
         Error::Message(format!(
             "{} was replaced while it was converted",
             path.display()

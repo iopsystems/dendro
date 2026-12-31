@@ -32,6 +32,7 @@ use super::v6::writer::LogWriter;
 use super::{SegmentMeta, WalRow};
 use crate::error::{Error, Result};
 
+mod copy_read;
 mod dense;
 mod documents;
 #[cfg(any(test, feature = "test-support"))]
@@ -1372,6 +1373,11 @@ pub struct Archive {
     /// refresh that is not pinned, and `true` from the open of a converted
     /// path.
     refused: Cell<bool>,
+    /// Blobs a copy read ahead, oldest region `seq` first, in the view
+    /// pinned by the `read_snapshot` it runs in (FORMAT-v6-regions §R9), by
+    /// offset: the read of each returns these bytes once. Emptied when the
+    /// outermost `read_snapshot` returns and when the view is opened again.
+    prefetched: RefCell<BTreeMap<u64, (Ref, Vec<u8>)>>,
 }
 
 impl std::fmt::Debug for Archive {
@@ -1423,6 +1429,7 @@ impl Archive {
             synced: RefCell::new(None),
             converted_from: None,
             refused: Cell::new(false),
+            prefetched: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -2121,6 +2128,7 @@ impl Archive {
 
     /// Open the file again from its newest index, whatever the view holds.
     fn reopen(&self) -> Result<()> {
+        self.prefetched.borrow_mut().clear();
         let mut state = self.state.borrow_mut();
         if let State::Reader { io, view } = &mut *state {
             let opened = log::open(&*io, &self.what)?;
@@ -2135,6 +2143,9 @@ impl Archive {
     /// a read past the end of the file is a mismatch (the range was
     /// truncated away).
     fn read_blob(&self, r: Ref) -> Result<std::result::Result<Vec<u8>, Mismatch>> {
+        if let Some(bytes) = self.take_prefetched(r) {
+            return Ok(Ok(bytes));
+        }
         let state = self.state.borrow();
         match read_ref(&state.bytes(), r) {
             Ok(v) => Ok(v),
@@ -2334,14 +2345,18 @@ impl Archive {
     /// costs memory only.
     pub fn read_snapshot<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         self.refresh()?;
-        struct Unpin<'a>(&'a Cell<u32>);
+        struct Unpin<'a>(&'a Archive);
         impl Drop for Unpin<'_> {
             fn drop(&mut self) {
-                self.0.set(self.0.get() - 1);
+                let pinned = &self.0.pinned;
+                pinned.set(pinned.get() - 1);
+                if pinned.get() == 0 {
+                    self.0.prefetched.borrow_mut().clear();
+                }
             }
         }
         self.pinned.set(self.pinned.get() + 1);
-        let _unpin = Unpin(&self.pinned);
+        let _unpin = Unpin(self);
         f(self)
     }
 
@@ -3091,6 +3106,8 @@ fn names_superseded(f: &Handle, path: &Path) -> bool {
     cfg!(unix) && sys::is_file_at(f, path).is_ok_and(|same| same)
 }
 
+#[cfg(test)]
+pub(super) mod copy_tests;
 #[cfg(test)]
 mod cut_open_tests;
 #[cfg(test)]
