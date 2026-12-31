@@ -110,6 +110,9 @@ impl Batcher<'_> {
 /// whose ids have no gaps keeps them.
 type Ids = Vec<(i64, u32)>;
 
+/// One stream's caller indexes by segment `seq`.
+type Indexes = BTreeMap<u64, Option<Vec<u8>>>;
+
 fn differs(what: &str, detail: impl std::fmt::Display) -> Error {
     Error::Message(format!(
         "copying {what} forward to v6: the copy differs from the source: {detail}"
@@ -263,14 +266,11 @@ fn copy(src: &sqlite::Archive, w: &mut LogWriter, mut on_segment: impl FnMut()) 
     if regions {
         order.sort_by_key(|g| g.0);
     }
-    let mut indexes: HashMap<(i64, usize), BTreeMap<u64, Option<Vec<u8>>>> = HashMap::new();
+    let mut indexes: HashMap<(i64, usize), Indexes> = HashMap::new();
     for (_, v5, id, j, seq, meta) in order {
         let name = &streams_of[usize::try_from(id - 1).expect("a source id from 1")][j];
-        if !indexes.contains_key(&(v5, j)) {
-            indexes.insert(
-                (v5, j),
-                src.read_segment_indexes(v5, name)?.into_iter().collect(),
-            );
+        if let std::collections::hash_map::Entry::Vacant(e) = indexes.entry((v5, j)) {
+            e.insert(src.read_segment_indexes(v5, name)?.into_iter().collect());
         }
         let data = src.read_segment_bytes(v5, name, seq)?.ok_or_else(|| {
             Error::Message(format!("segment {seq} of {name} vanished during the copy"))

@@ -501,6 +501,7 @@ impl LogWriter {
     /// succeeds and the removal fails, create returns the removal's error
     /// and `path` holds a valid empty archive; create then tries once more
     /// to remove the temporary name.
+    #[cfg_attr(not(any(test, feature = "read-v5")), allow(dead_code))]
     pub(crate) fn create(path: &Path, faults: Faults) -> Result<LogWriter> {
         Self::create_as(path, faults, LayoutChoice::Linear)
     }

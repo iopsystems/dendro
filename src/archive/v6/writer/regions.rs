@@ -14,8 +14,13 @@
 //! region's log names, by an inline reference or a part, stays in use
 //! until the next region change (§R7.2, the `Index` hold).
 //!
-//! Absent: cleaning, freeing a head region whose live count falls to 0
-//! while the writer runs, copies and conversion. A region change whose
+//! The writer writes through [`Media`], so a region file can be built in
+//! memory too (`serialize`, FORMAT-v6-regions §R9). A dense copy sizes its
+//! commits to the head region's room ([`LogWriter::region_room`]), so that
+//! head regions fill in order.
+//!
+//! Absent: cleaning, and freeing a head region whose live count falls to 0
+//! while the writer runs. A region change whose
 //! `Index`, with what can move in parts moved, does not fit an empty
 //! region is refused before its header is written, on every attempt:
 //! commits that fit the head region are still written, and once one does

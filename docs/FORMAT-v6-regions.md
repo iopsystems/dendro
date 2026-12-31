@@ -2559,6 +2559,21 @@ it gone. Both are `Evicted`.
   T, with parts (§R3.1) written to cold regions before the `Index` that
   first names them. Copies read
   regions oldest `seq` first and restart on `Evicted`, at most three times.
+  `snapshot_into` and `serialize` of a region file write a region file
+  with its `region_bytes`, and of a linear file a linear file;
+  `copy_sources_into*` write the destination's layout, and a conversion
+  in place the layout its writer is opened with. Rows and caller rows
+  come before the segments. dendro sizes each commit of a copy to the
+  room the head region has when the commit starts, or to an empty
+  region's when its first operation does not fit there, leaving room for
+  an `Index` of T or of the newest `Index`'s length, whichever is larger,
+  and 64 KiB more. It reads the blobs a copy of a region file needs
+  ahead of the writes, oldest `seq` first and in log order within a
+  region, up to 256 MiB, and reads the rest as it writes them. A
+  `copy_sources_into*` is one commit of the caller's transaction, so it
+  must fit an empty head region beside the `Index`, or it is refused with
+  nothing written (§R6.2). A copy inside a caller's `read_snapshot` does
+  not restart: opening again would move the caller's view.
 - **`verify`**: §12.5's checks on the newest head region's log; every
   blob a read can return, with §R8.3's header check; the `Regions` section
   against the header vector; every part that any `Index` in the newest

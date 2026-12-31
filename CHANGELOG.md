@@ -150,9 +150,23 @@ prerelease, but does not publish to crates.io.
   region change is made first.
   A writer open returns the error when its read of the newest `Index`
   fails.
-  A region writer refuses `ArchiveMut::rebase`, and refuses a v4 or v5
-  file, with `Error::UnsupportedFeature` (`Error::ReadV5Disabled` for a
-  v4 or v5 file without the `read-v5` feature).
+  A region writer refuses `ArchiveMut::rebase` with
+  `Error::UnsupportedFeature`. It converts a v4 or v5 file in place, as
+  `ArchiveMut::open` does, to a region file (`Error::ReadV5Disabled`
+  without the `read-v5` feature). `Archive::snapshot_into` and
+  `Archive::serialize` of a region file write a region file of the same
+  `region_bytes`, with each head region filled before the next; a linear
+  file still gives a linear file. Into a region file, these copies, the
+  conversion and `rewrite::copy_sources_into` and
+  `copy_sources_into_as_copies` write rows first, segments in order of
+  their last timestamp, and documents last, and a copy of a region file
+  reads its blobs ahead, oldest region first, up to 256 MiB.
+  `copy_sources_into` into a region file is one commit, as into a linear
+  one, so a copy larger than a region is refused with nothing written.
+  Behind `test-support`: `ArchiveMut::create_with_layout_and_faults` and
+  `ArchiveMut::open_with_layout_and_faults`, and `DENDRO_TEST_LAYOUT=regions`
+  (or `regions:<MiB>`), under which `ArchiveMut::create` and
+  `ArchiveMut::open` write the regions layout.
 - `SpaceStats::regions` (`RegionSpaceStats`): for a region file, the
   region size, regions in the file and in use, live and in-use bytes,
   regions left after a failure, failed punches, and held positions.
@@ -165,6 +179,15 @@ prerelease, but does not publish to crates.io.
 
 ### Changed
 
+- `rewrite::copy_sources_into` and `copy_sources_into_as_copies` start
+  again when a blob they read is gone under the reader
+  (`Error::Evicted`), with nothing staged from the run that met it, three
+  runs in all, as `Archive::snapshot_into` does (FORMAT-v6.md §11.3); and
+  they stage every source's rows before the segments, which go in order
+  of their last timestamp, then the stream bounds and documents. Inside a
+  caller's `Archive::read_snapshot`, these copies and `snapshot_into` and
+  `serialize` run once and return `Error::Evicted`, rather than open the
+  file again and move the caller's view.
 - FORMAT-v6.md §14.6 now states the rule for the four reserved fields of a
   version 6 file's header: a reader refuses a file with a non-zero value
   in any of them with `Error::UnsupportedFeature`, and a later 6.x may use

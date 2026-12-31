@@ -495,13 +495,13 @@ fn free_and_reuse(db: &mut ArchiveMut, id: i64, k: u32) {
         Ok(())
     })
     .unwrap();
-    with_writer(&db, |w| {
+    with_writer(db, |w| {
         w.free_for_test(&[k]);
         w.force_region_change();
     });
     db.insert_wal_rows(id, &[wal("cpu", 200 + i64::from(k))])
         .unwrap();
-    assert_eq!(with_writer(&db, |w| w.head_region()).0, k, "reused");
+    assert_eq!(with_writer(db, |w| w.head_region()).0, k, "reused");
 }
 
 /// §R9: a copy reads the oldest region first; when the writer frees and

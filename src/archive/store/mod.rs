@@ -2524,7 +2524,18 @@ impl Archive {
     /// §11.2). Written under a temporary name and renamed without replacing.
     /// The copy has a new `file_uuid` and a new `lineage_uuid`.
     ///
-    /// Runs beside a writer without pausing it.
+    /// The copy of a file in the regions layout is in the regions layout,
+    /// with the same `region_bytes` (FORMAT-v6-regions §R9): rows, then
+    /// segments in order of `last_ts`, then documents, each commit as long
+    /// as the head region it starts in has room for, with an `Index` at
+    /// each region start and before `Closed`. A reader of such a file reads
+    /// the blobs ahead of the writes, oldest region first, up to 256 MiB.
+    ///
+    /// Runs beside a writer without pausing it. When a blob it needs is
+    /// gone under it ([`Error::Evicted`]), it opens the file again and
+    /// starts again, three runs in all, then returns that error; inside a
+    /// [`read_snapshot`](Self::read_snapshot) it runs once, since opening
+    /// again would move the caller's view.
     pub fn snapshot_into(&self, dest: &Path) -> Result<()> {
         dense::snapshot_into(self, dest)
     }

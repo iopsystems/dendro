@@ -25,12 +25,17 @@ pub(super) const PREFETCH_BYTES: u64 = 256 << 20;
 /// (FORMAT-v6.md §11.2, FORMAT-v6-regions §R9).
 pub(super) const ATTEMPTS: usize = 3;
 
+/// A test's hook after each blob a copy reads ahead: the attempt, the
+/// count of blobs read in it, and the blob's region `seq`.
+#[cfg(test)]
+pub(crate) type AfterRead = Box<dyn FnMut(usize, usize, u64)>;
+
 #[cfg(test)]
 thread_local! {
     /// Called after each blob a copy reads ahead, with the attempt (from
     /// 0), the count of blobs read so far in it, and the blob's region
     /// `seq`: a test's writer frees and reuses regions there.
-    static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnMut(usize, usize, u64)>>> =
+    static AFTER_READ: std::cell::RefCell<Option<AfterRead>> =
         const { std::cell::RefCell::new(None) };
     /// How many times a copy on this thread started again after `Evicted`.
     static RESTARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -41,7 +46,7 @@ thread_local! {
 /// Set the hook called after each blob a copy on this thread reads ahead;
 /// `None` removes it.
 #[cfg(test)]
-pub(crate) fn set_after_read(hook: Option<Box<dyn FnMut(usize, usize, u64)>>) {
+pub(crate) fn set_after_read(hook: Option<AfterRead>) {
     AFTER_READ.with(|h| *h.borrow_mut() = hook);
 }
 
