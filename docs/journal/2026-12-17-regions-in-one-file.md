@@ -4981,3 +4981,82 @@ stopped naming a part all of whose entries had died, and 551 freed a
 cold region (the fourth round: 972, 35, 791, 549; the open's `end` moves
 what a seed does). The linear sweep over the same range fails only on
 seeds 180 and 697.
+
+## 2026-12-31: a header at a position the file holds in part
+
+Found in the fifth round's review, in `CrashMode::Adversarial` only. A
+region change grows the file (`ftruncate` to the region's end), then
+writes its header. The header's write extends the file by itself, to
+the region's start plus 4,096 bytes, and a power loss can keep it and
+lose the `ftruncate`. The file then holds the position in part. The
+header vector holds only positions the file holds whole (§R5 step 2),
+so the next writer open did not count the header's `seq` and issued it
+again at a lower position. A later change into the growth position
+whose length landed and whose header was lost showed the old header
+again: two positions held one `seq`, and every open failed ("a
+reference names seq 7 at offset 4203264, and no region at position 1
+holds that seq").
+
+**The rule.** A writer open now zeroes the header block of a last
+position the file holds in part, when any byte of it is not zero, and
+syncs, before it writes anything else or issues any `seq` (§R6.4, "A
+position held in part"; `clear_partial_header`). §R6.4 says why that is
+safe in every order of loss. Two other ways were weighed and not taken:
+
+- *Count the header's `seq`* toward the next `seq` and leave the header,
+  as the review suggested. That closes the reissue, but not every
+  order: when no lower position is free, the open's own change takes
+  the growth position, and if its header is lost after its length
+  landed, the old header is the newest head, a change in progress, and
+  the base is read only to its `prev_end`. A failed commit whose bytes
+  persisted, which the open's step 2 wrote again and synced, and which a
+  view may have presented, is then gone. A header block that did not
+  land in this crash does not read later: after a power loss the disk
+  is fixed, and after a kill a block that does not read as the header
+  through the page cache cannot become durable as it (§R6.3, "Held
+  positions"). So reading the block once at the open sees every header
+  that can later read; the hole is in leaving it there.
+- *Cut the file* back to the position's start. The format never
+  truncates (§R2.8 rests on it for the bytes beyond a vector's length),
+  and zeros reach the same state with a data write.
+
+**The second route, a block kept past the end.** The review's random
+test reached the same state at seed 2039 by another way: a header write
+torn by sectors, a sector kept past the end of the file and the length
+change lost, then a later `ftruncate` that grew the file over it. The
+simulator kept such a sector, so the header read again. That is the
+simulator's error, not a file system's: POSIX requires the bytes
+between the old end and the new to read as zeros after an extending
+`ftruncate` or a write past the end. The simulator now zeroes bytes past
+the length after a crash (`Image::zero_past_len`); test
+`a_sector_kept_past_the_end_reads_as_zeros_once_the_file_grows`, red
+without it. The writer's rule does not cover this route, since the
+length does not reach the kept block, and does not need to. The
+committed `random_work_with_verify_after_every_end` does not reach
+either route at the code before this change: seeds 2000..2300 report 0
+bad with both fixes taken out, so seed 2039 of the review's run was not
+replayed here.
+
+**Tests.** Sim `one_seq_in_use_at_two_positions` (the review's
+reproduction, with `verify` at `Depth::Full` after the last power loss
+and after a writer open) and
+`a_header_held_in_part_survives_an_open_that_makes_no_change` (a writer
+open between, whose power fails at the zeros' sync, keeping every
+pending write or none). Both red without `clear_partial_header`, at
+`Archive::open`.
+
+**The journal's fifth round** said `high_seq` and `head_seq` were maxima
+over the headers that read, so one not durable made them higher than
+needed, never lower. That holds for the headers the open reads; it is
+corrected in place above.
+
+**Counts at this change's code.** `cargo test --all-features
+--no-fail-fast` passes 1061 tests (14 ignored).
+`random_work_with_verify_after_every_end` reports 0 bad over seeds
+400..700 and 2000..2300.
+`SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0 1000 4`
+exits 0: of the 1000 seeds, 977 wrote a part, 44 rewrote one, 799
+stopped naming a part all of whose entries had died, and 581 freed a
+cold region (the fifth round: 973, 37, 794, 551; the simulator's zeros
+past the end change what a seed does). The linear sweep over the same
+range fails only on seeds 180 and 697.
