@@ -2744,7 +2744,16 @@ out.
 Results, 4 workers, `TLC_HEAP=12g`, one run at a time on the shared
 machine (times are run stats only):
 
-RESULTS_TABLE
+| config | base config | result | distinct states | depth | time | `TailLate` off |
+|---|---|---|---|---|---|---|
+| `reg_late_base` | `reg_base` (the fixed default) | pass | 1,662,389 | 105 | 57 s | 1,126,446, 104 (re-run, unchanged) |
+| `reg_late_base_punchfail` | `reg_base_punchfail` | pass | 1,930,725 | 105 | 1 min 25 s | 1,394,782, 104 (re-run, unchanged) |
+| `reg_late_lazy_crash` | `reg_lazy_crash` | pass | 5,891,795 | 114 | 22 min 28 s | 3,492,614, 113 (as recorded; the re-run was stopped) |
+| `reg_late_faults` | `reg_faults` (failed commits and markers past `prev_end`, so the tail holds records) | pass | 33,795,142 | 124 | 32 min 19 s | 16,586,297, 124 (as recorded) |
+| `reg_late_p_crash` | `reg_p_crash` (parts, tombstones, retries, the `Index` hold) | pass | 1,742,987 | 31 | 5 min 12 s | 1,081,406, 31 (re-run, unchanged) |
+| `reg_late_reach` | `reg_faults` | `NoLateTail` (witness) | | 11 states | 1 s | |
+
+The machine's load average reached about 300 during these runs.
 
 `reg_late_reach` is the witness `NoLateTail`: a reader's operation in
 progress while a commit sits in the new head and the queued tail punch
