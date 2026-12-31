@@ -4447,7 +4447,33 @@ and are rewritten; the linear mix is unchanged. Each seed line prints
 counters' check (invariant 7) compares against a rebuild that counts
 part records.
 
-SWEEP_RESULTS
+`SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0 1000 4`
+exits 0: all 1000 seeds pass. Of them, 984 wrote a part, 49 rewrote one
+(the rewrite rule dropped a part with live entries), 791 stopped naming
+a part all of whose entries had died, and 573 freed a cold region. The
+linear sweep over the same range, with `SIM_IN_ORDER=1`, fails only on
+seeds 180 and 697, as before this work.
+
+**A fix outside parts: the tail a writer open writes again.** The first
+regions sweep failed on seed 809 alone: verify found the log of a head
+region ending 1208 bytes before the `prev_end` its successor named. A
+commit was synced and its marker written after it; the next commit's
+sync failed and dropped both writes; the writer was killed. The writer
+open wrote the base's tail again (§R6.4 step 2) from the last commit,
+not from the marker before it, so the power loss that followed lost the
+marker, and the log stopped there. §R6.4 step 2 says to write every
+record after the last commit with operations that a record follows, the
+marker included; the linear writer already does
+(`a_marker_before_a_record_whose_sync_failed_survives_the_next_writers_open`).
+`last_synced_point` in `writer/regions.rs` now starts the tail at the
+first of the markers just before the last record, stopping at the
+region's first record. Test:
+`a_marker_before_a_region_record_whose_sync_failed_survives_the_next_writers_open`
+in `src/archive/v6/sim/directed.rs`, red under the mutation
+`TailFromLastRecord` (verify: `LostSyncMarker`); seed 809 under the
+same mutation fails with its original violation. Without the mutation
+the seed takes another schedule (the walk back adds reads), so its pass
+alone shows nothing.
 
 **Open questions.**
 
