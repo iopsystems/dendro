@@ -108,6 +108,14 @@ impl LogWriter {
                 i.bytes.len()
             )));
         }
+        // The commit is checked before any blob is written (§R7.8): one
+        // refused after its blobs are written would leave them, and each
+        // retry more, as dead copies in cold regions. A `to` has a fixed
+        // width, so the commit naming each blob's present place has the
+        // length of the one naming its copy.
+        if !self.rg().mutated(Mutation::MoveWritesBeforeFitCheck) {
+            self.check_move_fits(blobs)?;
+        }
         // Records in order, each as many blobs as fit the limit.
         let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
         let mut start = 0;
@@ -158,6 +166,33 @@ impl LogWriter {
         }
         trace(|| format!("MoveBlobs of {} blobs: {committed:?}", items.len()));
         committed
+    }
+
+    /// Refuse a `MoveBlobs` of `blobs` whose commit would not fit an empty
+    /// region (§R6.2), measured with each blob's present place for its
+    /// `to`, which has the same encoded length.
+    fn check_move_fits(&self, blobs: &[(u32, u32, u64, u8)]) -> Result<()> {
+        let mut moves = Vec::with_capacity(blobs.len());
+        for &(source_id, stream_id, seq, which) in blobs {
+            let seg = &self.catalog.sources[&source_id].streams[&stream_id].segments[&seq];
+            let to = if which == MOVE_DATA {
+                seg.data
+            } else {
+                seg.index.expect("checked by read_blobs")
+            };
+            moves.push(MoveBlob {
+                source_id,
+                stream_id,
+                seq,
+                which,
+                to,
+            });
+        }
+        let op = [Op::<Vec<u8>>::MoveBlobs { moves }];
+        let (meta, body) = crate::archive::v6::ops::encode_commit_in(&op, Some(&self.rg().space));
+        let len =
+            Layout::of(len32(meta.len()), body.len() as u64).map_or(u64::MAX, |l| l.record_len);
+        self.check_commit_room(len)
     }
 
     /// The blobs `blobs` names, read through the writer's file and checked.

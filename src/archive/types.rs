@@ -548,6 +548,26 @@ pub struct RegionSpaceStats {
     /// Positions held and not yet freed (§R6.3): after a header's write or
     /// sync failed, and a writer open's position of a change in progress.
     pub held_positions: u64,
+    /// Regions this handle has cleaned (§R7.4): each victim whose live
+    /// items it restated elsewhere, every step's commit synced.
+    pub cleanings: u64,
+    /// Live bytes this handle's cleanings moved out of their victims: for
+    /// each victim, its live-byte count when chosen less its count after,
+    /// for a cleaning that stopped or was refused as well.
+    pub bytes_cleaned: u64,
+    /// Closed regions that wait (§R7.4): cleaned by this handle, or holding
+    /// no live byte, and not yet freed (§R7.2 keeps them, usually until the
+    /// next region change). `in_use_bytes` counts them whole.
+    pub regions_waiting: u64,
+    /// Closed regions whose cleaning was refused at their present live-byte
+    /// count (rows or a document that do not fit one commit, a body that
+    /// cannot be restated, or damage): not chosen again until the count
+    /// changes. Outside §R7.5's bound.
+    pub regions_uncleanable: u64,
+    /// Closed regions holding a stream's `rows_from` record, or its `carry`
+    /// record with no live row in it, which cleaning does not restate
+    /// (§R7.4 step 6): such a region may never be freed.
+    pub regions_with_stream_records: u64,
 }
 
 /// The archive file's size in pages. See [`Archive::page_stats`].

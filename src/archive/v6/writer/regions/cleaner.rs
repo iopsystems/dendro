@@ -1,0 +1,689 @@
+//! The cleaning pass of FORMAT-v6-regions §R7.4: after a commit's sync,
+//! while the loop's test says the regions in use hold more than F times
+//! the live bytes, clean one closed region (the *victim*) after another,
+//! by restating its live items in the head and the open cold region with
+//! the operations of [`super::clean`] and the `Index` parts of §R3.1.
+//!
+//! A cleaned victim *waits*: it is freed by §R7.2 and §R7.3, usually at the
+//! next region change, once no `Index` in the base's log names it
+//! ([`LogWriter::free_unkept_cold`]). A cleaning stops when one of its
+//! writes or syncs fails, and the pass ends with it. A call that is
+//! refused (what it would write does not fit, or what it reads does not
+//! match its CRC) leaves the victim uncleaned for the rest of the pass,
+//! and for later passes until its live-byte count changes; the pass goes
+//! on with the next candidate.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{trace, LogWriter, Mutation, Regions, HEADER_BLOCK};
+use crate::archive::v6::io::ReadAt;
+use crate::archive::v6::ops::{CarryRowOp, Op, MOVE_DATA, MOVE_INDEX};
+use crate::archive::v6::region::{seq_of, Mapped};
+use crate::error::{Error, Result};
+
+/// F of §R7.4 (choice 3), as a fraction: 1.2. A writer constant.
+pub(crate) const CLEAN_F: (u64, u64) = (6, 5);
+
+/// The most bytes in one commit of a cleaning's carries, besides half a
+/// region (§R7.4 step 2); one stream's carry alone may be larger.
+const CARRY_COMMIT_MAX: u64 = 4 << 20;
+
+/// What one `MoveBlobs` entry adds to its commit (§R7.8): ids, `seq`,
+/// `which` and a `ref`. The cleaner splits a victim's blobs over calls of
+/// at most a commit's worth of entries.
+const MOVE_ENTRY: u64 = 41;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static CLEANING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Turn the cleaner on or off for region writers this thread creates or
+/// opens from now on: on by default. Off, a test drives the cleaning
+/// operations itself, or compares a run without cleaning.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn set_cleaning(on: bool) {
+    CLEANING.with(|c| c.set(on));
+}
+
+/// The cleaner off for writers this thread creates or opens, until
+/// dropped: for a test of another rule whose positions a cleaning would
+/// change.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) struct NoCleaning;
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for NoCleaning {
+    fn drop(&mut self) {
+        set_cleaning(true);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn no_cleaning() -> NoCleaning {
+    set_cleaning(false);
+    NoCleaning
+}
+
+/// Without test support the cleaner is always on.
+#[cfg(not(any(test, feature = "test-support")))]
+#[allow(dead_code)]
+pub(crate) fn set_cleaning(_on: bool) {}
+
+fn cleaning_default() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    return CLEANING.with(std::cell::Cell::get);
+    #[cfg(not(any(test, feature = "test-support")))]
+    true
+}
+
+/// How a cleaning pass ended (§R7.4, §R7.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PassEnd {
+    /// The loop's test held.
+    TestHolds,
+    /// No candidate was left.
+    NoCandidate,
+    /// A cleaning stopped on a failed write or sync.
+    Failed,
+    /// The pass cleaned as many victims as regions were in use at its
+    /// start ([`CleanState::victims_max`]).
+    VictimCap,
+}
+
+/// What the simulation counts of the cleaner, per run.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CleanNote {
+    /// A victim's cleaning completed (step 6).
+    Cleaned,
+    /// A left head region was freed while the writer ran.
+    HeadFreed,
+    /// A pass ended on a failed write or sync.
+    PassFailed,
+    /// A victim's cleaning was refused.
+    Refused,
+}
+
+pub(crate) fn note(n: CleanNote) {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        use crate::archive::v6::sim::sched::{self, CleanEvent};
+        sched::note_clean(match n {
+            CleanNote::Cleaned => CleanEvent::Cleaned,
+            CleanNote::HeadFreed => CleanEvent::HeadFreed,
+            CleanNote::PassFailed => CleanEvent::PassFailed,
+            CleanNote::Refused => CleanEvent::Refused,
+        });
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = n;
+}
+
+/// The cleaner's state in a region writer.
+#[derive(Debug)]
+pub(crate) struct CleanState {
+    on: bool,
+    /// Left head regions are freed while the writer runs (§R7.2); a test of
+    /// the position rules turns it off to keep them for a writer open.
+    pub(super) free_heads: bool,
+    /// A pass is running: its own commits start none.
+    running: bool,
+    /// The regions this handle has cleaned in their current use, by `seq`
+    /// (§R7.4, *waits*). A region freed and used again has a new `seq`.
+    cleaned: BTreeSet<u64>,
+    /// The regions whose cleaning a call refused, by `seq`, with their
+    /// live-byte count then: not chosen again until it changes.
+    refused: BTreeMap<u64, u64>,
+    /// §R7.7: victims cleaned, and the live bytes they held when chosen
+    /// less what they held after.
+    pub(super) cleanings: u64,
+    pub(super) bytes_cleaned: u64,
+    /// Passes run, and how the last one ended with how many victims, and
+    /// whether §R7.5's bound held at its end (`None` after a pass that
+    /// stopped on a failure, where it need not hold).
+    pub(super) passes: u64,
+    pub(super) last: Option<(PassEnd, u64, Option<std::result::Result<(), String>>)>,
+    /// The most victims any pass has had.
+    pub(super) most_victims: u64,
+}
+
+impl CleanState {
+    pub(super) fn new() -> CleanState {
+        CleanState {
+            on: cleaning_default(),
+            free_heads: true,
+            running: false,
+            cleaned: BTreeSet::new(),
+            refused: BTreeMap::new(),
+            cleanings: 0,
+            bytes_cleaned: 0,
+            passes: 0,
+            last: None,
+            most_victims: 0,
+        }
+    }
+}
+
+/// Why a cleaning did not complete.
+enum Stop {
+    /// A write or sync failed: the pass ends (§R7.4).
+    Failed(Error),
+    /// A call was refused with nothing of it written: the victim is left
+    /// uncleaned, and the pass goes on.
+    Refused(Error),
+}
+
+impl Regions {
+    /// A *closed* region (§R7.4): in use, not the base head region, not
+    /// the open cold region. The region of a change in progress is in use
+    /// only while a change is owed, when no pass runs.
+    fn closed(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        let open = self.cold.map(|c| c.position);
+        self.in_use
+            .iter()
+            .filter(move |(&p, _)| p != self.head && Some(p) != open)
+            .map(|(&p, u)| (p, u.seq))
+    }
+
+    /// The bytes from the start of the region at `p` to the end of what is
+    /// written in it: for the head region `head_end`, the end of its log.
+    fn written(&self, p: u32, seq: u64, head_end: u64) -> u64 {
+        let start = self.start(p);
+        if p == self.head {
+            head_end - start
+        } else {
+            self.ends.get(&seq).map_or(HEADER_BLOCK, |e| e - start)
+        }
+    }
+
+    fn live_in(&self, seq: u64) -> u64 {
+        self.live.by_seq.get(&seq).copied().unwrap_or(0)
+    }
+
+    /// The bytes of the parts in region `seq` that §R7.1 counts live.
+    fn live_parts_in(&self, seq: u64) -> u64 {
+        self.live
+            .parts
+            .iter()
+            .filter(|(&a, _)| seq_of(a) == seq)
+            .map(|(_, &l)| l)
+            .sum()
+    }
+
+    /// Whether the closed region `seq` *waits* (§R7.4): this handle has
+    /// cleaned it in its current use, or its live-byte count is 0.
+    pub(super) fn waits(&self, seq: u64) -> bool {
+        (self.clean.cleaned.contains(&seq) && !self.mutated(Mutation::CleanedDoesNotWait))
+            || self.live_in(seq) == 0
+    }
+
+    /// Whether region `seq` holds a blob or part the writer is still to
+    /// name (§R7.2): a `Blobs` record synced for a `MoveBlobs` not yet
+    /// committed, or a part synced for an `Index` not yet written.
+    fn holds_to_name(&self, seq: u64) -> bool {
+        self.to_name.contains(&seq)
+            || self.parts.iter().any(|p| {
+                seq_of(p.body.offset) == seq && !self.log_parts.contains_key(&p.body.offset)
+            })
+    }
+
+    /// The two sums of the loop's test (§R7.4): the bytes of the regions in
+    /// use, a region that waits counted at its live parts' bytes, and the
+    /// live bytes.
+    fn test_sums(&self, head_end: u64) -> (u64, u64) {
+        let whole = self.mutated(Mutation::TestCountsWaitingWhole);
+        let in_use = self
+            .in_use
+            .iter()
+            .map(|(&p, u)| {
+                let closed = p != self.head && self.cold.map(|c| c.position) != Some(p);
+                if closed && self.waits(u.seq) && !whole {
+                    self.live_parts_in(u.seq)
+                } else {
+                    self.written(p, u.seq, head_end)
+                }
+            })
+            .sum();
+        (in_use, self.live.total())
+    }
+
+    /// Whether the loop's test says to clean: the regions in use exceed F
+    /// times the live bytes.
+    fn over(&self, head_end: u64) -> bool {
+        let (in_use, live) = self.test_sums(head_end);
+        in_use.saturating_mul(CLEAN_F.1) > live.saturating_mul(CLEAN_F.0)
+    }
+
+    /// The next victim (§R7.4): of the candidates, the one with the fewest
+    /// live bytes, the lowest `seq` on a tie. A candidate is a closed
+    /// region at most half of whose bytes are live, that does not wait,
+    /// that holds no blob or part still to name, that no step has left
+    /// uncleaned in this pass (`left`), and whose cleaning was not refused
+    /// at its present live-byte count.
+    fn candidate(&self, head_end: u64, left: &BTreeSet<u64>) -> Option<u64> {
+        self.closed()
+            .filter(|&(p, seq)| {
+                let live = self.live_in(seq);
+                !self.waits(seq)
+                    && live.saturating_mul(2) <= self.written(p, seq, head_end)
+                    && !self.holds_to_name(seq)
+                    && (!left.contains(&seq) || self.mutated(Mutation::RefusedChosenAgain))
+                    && (self.mutated(Mutation::RefusedRetriedEveryPass)
+                        || self.clean.refused.get(&seq) != Some(&live))
+            })
+            .map(|(_, seq)| (self.live_in(seq), seq))
+            .min()
+            .map(|(_, seq)| seq)
+    }
+
+    /// §R7.5's bound at the end of a pass that did not stop on a failure:
+    /// the closed regions that do not wait, that no step left uncleaned,
+    /// and that hold no blob or part still to name, hold at most
+    /// max(F, 2) times the live bytes.
+    fn bound(&self, head_end: u64, left: &BTreeSet<u64>) -> std::result::Result<(), String> {
+        let bytes: u64 = self
+            .closed()
+            .filter(|&(_, seq)| {
+                !self.waits(seq)
+                    && !left.contains(&seq)
+                    && !self.clean.refused.contains_key(&seq)
+                    && !self.holds_to_name(seq)
+            })
+            .map(|(p, seq)| self.written(p, seq, head_end))
+            .sum();
+        let live = self.live.total();
+        let f = CLEAN_F.0.max(2 * CLEAN_F.1);
+        if bytes.saturating_mul(CLEAN_F.1) > live.saturating_mul(f) {
+            return Err(format!(
+                "the closed regions counted by §R7.5 hold {bytes} bytes, over max(F, 2) \
+                 times the {live} live bytes"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The figures §R7.5 leaves out of its bound, and the regions that
+    /// wait (§R7.7): `(waiting, uncleanable, stream_records)`, where
+    /// `uncleanable` are closed regions whose cleaning was refused at
+    /// their present count, and `stream_records` the closed regions that
+    /// hold a stream's `rows_from` record, or its `carry` record with no
+    /// live row of it, which cleaning does not restate (§R7.4 step 6).
+    pub(super) fn outside_bound(
+        &self,
+        catalog: &crate::archive::v6::catalog::Catalog,
+    ) -> (u64, u64, u64) {
+        let mut stream_seqs = BTreeSet::new();
+        for s in catalog.sources.values() {
+            for st in s.streams.values() {
+                if let Some(at) = st.rows_from {
+                    stream_seqs.insert(seq_of(at));
+                }
+                if let Some((at, _)) = st.carry {
+                    if !st.live.values().any(|r| r.record == at) {
+                        stream_seqs.insert(seq_of(at));
+                    }
+                }
+            }
+        }
+        let mut out = (0, 0, 0);
+        for (_, seq) in self.closed() {
+            if self.waits(seq) {
+                out.0 += 1;
+            }
+            if self.clean.refused.get(&seq) == Some(&self.live_in(seq)) {
+                out.1 += 1;
+            }
+            if stream_seqs.contains(&seq) {
+                out.2 += 1;
+            }
+        }
+        out
+    }
+}
+
+impl LogWriter {
+    /// One cleaning pass (§R7.4), after a commit's sync. Nothing it meets
+    /// fails the commit: a failed write or sync ends the pass, as §R7.4
+    /// says, and leaves the head region or the open cold region as any such
+    /// failure does; the next pass, after a later commit's sync, may choose
+    /// the same victim again.
+    pub(super) fn clean_pass(&mut self) {
+        let Some(r) = self.regions.as_deref() else {
+            return;
+        };
+        if !r.clean.on || r.clean.running || r.pending.is_some() || r.stopped.is_some() {
+            return;
+        }
+        let head_end = self.end_file();
+        if !r.over(head_end) {
+            return;
+        }
+        let victims_max = r.in_use.len() as u64;
+        self.rg_mut().clean.running = true;
+        let mut left = BTreeSet::new();
+        let mut victims = 0u64;
+        let end = loop {
+            let head_end = self.end_file();
+            let r = self.rg();
+            if r.pending.is_some() || r.stopped.is_some() {
+                // A failure of a cleaning's own commit that did not reach
+                // this pass as an error (its marker, say) leaves the region.
+                break PassEnd::Failed;
+            }
+            if !r.over(head_end) {
+                break PassEnd::TestHolds;
+            }
+            let Some(v) = r.candidate(head_end, &left) else {
+                break PassEnd::NoCandidate;
+            };
+            if victims >= victims_max {
+                break PassEnd::VictimCap;
+            }
+            victims += 1;
+            let before = r.live_in(v);
+            let outcome = self.clean_victim(v);
+            let r = self.rg_mut();
+            let after = r.live_in(v);
+            match outcome {
+                Ok(()) => {
+                    r.clean.cleaned.insert(v);
+                    r.clean.refused.remove(&v);
+                    r.clean.cleanings += 1;
+                    r.clean.bytes_cleaned += before.saturating_sub(after);
+                    note(CleanNote::Cleaned);
+                    trace(|| format!("clean: seq {v} cleaned, {before} live bytes to {after}"));
+                }
+                Err(Stop::Refused(e)) => {
+                    r.clean.bytes_cleaned += before.saturating_sub(after);
+                    r.clean.refused.insert(v, after);
+                    left.insert(v);
+                    note(CleanNote::Refused);
+                    trace(|| format!("clean: seq {v} left uncleaned: {e}"));
+                }
+                Err(Stop::Failed(e)) => {
+                    r.clean.bytes_cleaned += before.saturating_sub(after);
+                    note(CleanNote::PassFailed);
+                    trace(|| format!("clean: seq {v} stopped: {e}"));
+                    if r.mutated(Mutation::PassGoesOnAfterFailure) {
+                        left.insert(v);
+                        continue;
+                    }
+                    break PassEnd::Failed;
+                }
+            }
+        };
+        let head_end = self.end_file();
+        let r = self.rg_mut();
+        r.clean.running = false;
+        r.clean.passes += 1;
+        r.clean.most_victims = r.clean.most_victims.max(victims);
+        let in_use: BTreeSet<u64> = r.in_use.values().map(|u| u.seq).collect();
+        r.clean.cleaned.retain(|s| in_use.contains(s));
+        r.clean.refused.retain(|s, _| in_use.contains(s));
+        let bound = (end != PassEnd::Failed).then(|| r.bound(head_end, &left));
+        r.clean.last = Some((end, victims, bound));
+        trace(|| format!("clean: pass ended {end:?} after {victims} victims"));
+        // Free what nothing keeps now: a victim no `Index` in the base's
+        // log names, and cold regions a cleaning closed.
+        if victims > 0 {
+            self.free_unkept_cold();
+        }
+    }
+
+    /// Clean the region `v` (§R7.4 steps 1 to 6).
+    fn clean_victim(&mut self, v: u64) -> std::result::Result<(), Stop> {
+        // Step 1: the victim is never the base, and the base's opening
+        // `Index`, synced when it became the base, is after it: an `Index`
+        // after a head victim is always durable here, and none is written.
+        self.refuse_restated_twice(v).map_err(Stop::Refused)?;
+        // Step 2: its live WAL rows.
+        let groups = self.carry_groups(v).map_err(|e| self.stop(e))?;
+        for g in groups {
+            self.region_commit(&g).map_err(|e| self.stop(e))?;
+        }
+        // Step 3: its segment blobs, oldest `last_ts` first, over as many
+        // `MoveBlobs` as their commits need.
+        let blobs = self.blobs_in(v);
+        let per_call = (self.carry_limit() / MOVE_ENTRY).max(1) as usize;
+        for chunk in blobs.chunks(per_call) {
+            self.move_blobs(chunk).map_err(|e| self.stop(e))?;
+        }
+        // Step 4: its caller rows, one name at a time, and its documents.
+        for (source_id, name, through) in self.caller_names_in(v) {
+            self.carry_caller_rows(source_id, &name, through)
+                .map_err(|e| self.stop(e))?;
+        }
+        for uuid in self.documents_in(v) {
+            self.carry_document(&uuid).map_err(|e| self.stop(e))?;
+        }
+        // Step 5: its parts that the newest `Index` names, written again
+        // as new parts of their live entries, or stated inline, by the
+        // next `Index`'s plan (§R3.1).
+        let r = self.rg_mut();
+        let n = r.parts.len();
+        r.parts.retain(|p| seq_of(p.body.offset) != v);
+        if r.parts.len() != n {
+            r.refresh_part_live();
+            self.prepare_parts().map_err(|e| self.stop(e))?;
+            if self.rg().pending.is_some() {
+                return Err(Stop::Failed(Error::Message(
+                    "a full sync while writing parts failed".into(),
+                )));
+            }
+        }
+        // Step 6: every commit above returned after its sync.
+        Ok(())
+    }
+
+    /// A call's error as a cleaning's stop: a failed write or sync (an I/O
+    /// error, or a change now owed) ends the pass; any other is a refusal
+    /// with nothing of the call written.
+    fn stop(&self, e: Error) -> Stop {
+        let r = self.rg();
+        if matches!(e, Error::Io { .. }) || r.pending.is_some() || r.stopped.is_some() {
+            Stop::Failed(e)
+        } else {
+            Stop::Refused(e)
+        }
+    }
+
+    /// The most bytes in one commit of a cleaning (§R7.4 steps 2 and 3):
+    /// 4 MiB or half a region, whichever is less.
+    fn carry_limit(&self) -> u64 {
+        CARRY_COMMIT_MAX.min(self.rg().region_bytes / 2)
+    }
+
+    /// Refuse, before anything is written, a victim holding the body of a
+    /// document revision that `CarryDocument` cannot restate: one that is
+    /// not the first revision with its uuid (§R7.8 finds the first).
+    fn refuse_restated_twice(&self, v: u64) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for d in &self.catalog.documents {
+            let first = seen.insert(d.uuid.as_str());
+            if !first && d.content.as_ref().is_some_and(|c| seq_of(c.1.offset) == v) {
+                return Err(Error::Message(format!(
+                    "document revision {} is not the first with its uuid, and a \
+                     CarryDocument cannot restate its body",
+                    d.uuid
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Step 2's `CarryRows`, grouped into commits: one operation per stream
+    /// with a live row in region `v`, through the newer of the stream's
+    /// newest row there and its previous carry's `through_ts`, restating
+    /// every live row of the stream at or below it, read and checked
+    /// against its CRC. Operations are grouped into commits of at most
+    /// [`Self::carry_limit`] bytes; one larger is a commit of its own.
+    fn carry_groups(&self, v: u64) -> Result<Vec<Vec<Op<Vec<u8>>>>> {
+        let r = self.rg();
+        let m = Mapped {
+            inner: &self.media,
+            space: &r.space,
+            check_headers: false,
+        };
+        let limit = self.carry_limit();
+        let mut groups: Vec<Vec<Op<Vec<u8>>>> = Vec::new();
+        let mut bytes = 0u64;
+        for (&source_id, s) in &self.catalog.sources {
+            for (&stream_id, st) in &s.streams {
+                let Some(newest) = st
+                    .live
+                    .iter()
+                    .filter(|(_, l)| seq_of(l.record) == v)
+                    .map(|(&ts, _)| ts)
+                    .next_back()
+                else {
+                    continue;
+                };
+                let through = st.carry.map_or(newest, |(_, t)| t.max(newest));
+                let mut rows = Vec::new();
+                let mut op_bytes = 64u64;
+                for (&ts, l) in st.live.range(..=through) {
+                    let row = m
+                        .read_vec_at(l.row.offset, l.row.len as usize)
+                        .map_err(super::io(&self.path, "read a row to carry from"))?;
+                    if crc32c::crc32c(&row) != l.row.crc {
+                        return Err(super::corrupt(
+                            &self.path.display().to_string(),
+                            format!("a live row at {:#x} does not match its CRC", l.row.offset),
+                        ));
+                    }
+                    op_bytes += row.len() as u64 + 32;
+                    rows.push(CarryRowOp {
+                        ts,
+                        wall_offset: l.wall_offset,
+                        row,
+                    });
+                }
+                let op = Op::CarryRows {
+                    source_id,
+                    stream_id,
+                    through_ts: through,
+                    rows,
+                };
+                match groups.last_mut() {
+                    Some(g) if bytes + op_bytes <= limit => {
+                        g.push(op);
+                        bytes += op_bytes;
+                    }
+                    _ => {
+                        groups.push(vec![op]);
+                        bytes = op_bytes;
+                    }
+                }
+            }
+        }
+        Ok(groups)
+    }
+
+    /// Step 3's blobs: each segment blob in region `v`, data or caller
+    /// index, in order of the segment's `last_ts`.
+    fn blobs_in(&self, v: u64) -> Vec<(u32, u32, u64, u8)> {
+        let mut out = Vec::new();
+        for (&source_id, s) in &self.catalog.sources {
+            for (&stream_id, st) in &s.streams {
+                for (&seq, g) in &st.segments {
+                    if seq_of(g.data.offset) == v {
+                        out.push((g.last_ts, (source_id, stream_id, seq, MOVE_DATA)));
+                    }
+                    if g.index.is_some_and(|i| seq_of(i.offset) == v) {
+                        out.push((g.last_ts, (source_id, stream_id, seq, MOVE_INDEX)));
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|&(t, b)| (t, b));
+        out.into_iter().map(|(_, b)| b).collect()
+    }
+
+    /// Step 4's caller names: each name with a run in region `v`, and the
+    /// newest `last_ts` of its runs there, the carry's `through_ts`.
+    fn caller_names_in(&self, v: u64) -> Vec<(u32, String, i64)> {
+        let mut out = Vec::new();
+        for (&source_id, s) in &self.catalog.sources {
+            for (name, n) in &s.caller {
+                if let Some(t) = n
+                    .runs
+                    .iter()
+                    .filter(|r| seq_of(r.record) == v)
+                    .map(|r| r.last_ts)
+                    .max()
+                {
+                    out.push((source_id, name.clone(), t));
+                }
+            }
+        }
+        out
+    }
+
+    /// Step 4's documents: the uuid of each revision whose body is in
+    /// region `v`.
+    fn documents_in(&self, v: u64) -> Vec<String> {
+        self.catalog
+            .documents
+            .iter()
+            .filter(|d| d.content.as_ref().is_some_and(|c| seq_of(c.1.offset) == v))
+            .map(|d| d.uuid.clone())
+            .collect()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl LogWriter {
+    /// How the last cleaning pass ended, its victims, and whether §R7.5's
+    /// bound held at its end; `None` before any pass.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn last_pass(
+        &self,
+    ) -> Option<(PassEnd, u64, Option<std::result::Result<(), String>>)> {
+        self.regions.as_deref()?.clean.last.clone()
+    }
+
+    /// Passes run, and the most victims one has had.
+    pub(crate) fn clean_passes(&self) -> (u64, u64) {
+        self.regions
+            .as_deref()
+            .map_or((0, 0), |r| (r.clean.passes, r.clean.most_victims))
+    }
+
+    /// The `seq`s this handle has cleaned in their current use.
+    pub(crate) fn cleaned_seqs(&self) -> Vec<u64> {
+        self.regions
+            .as_deref()
+            .map_or_else(Vec::new, |r| r.clean.cleaned.iter().copied().collect())
+    }
+
+    /// Turn this handle's cleaner on or off.
+    pub(crate) fn set_cleaning_here(&mut self, on: bool) {
+        if let Some(r) = self.regions.as_deref_mut() {
+            r.clean.on = on;
+        }
+    }
+
+    /// Keep left head regions for a writer open (`false`), as before the
+    /// writer freed them while it ran.
+    pub(crate) fn set_free_heads_for_test(&mut self, on: bool) {
+        if let Some(r) = self.regions.as_deref_mut() {
+            r.clean.free_heads = on;
+        }
+    }
+
+    /// Run a cleaning pass now, as after a commit's sync.
+    pub(crate) fn clean_now(&mut self) {
+        self.clean_pass();
+    }
+
+    /// The loop's test's two sums (§R7.4).
+    pub(crate) fn clean_test_sums(&self) -> Option<(u64, u64)> {
+        let head_end = self.end_file();
+        self.regions.as_deref().map(|r| r.test_sums(head_end))
+    }
+
+    /// Whether the region `seq`, closed, waits.
+    pub(crate) fn waits_for_test(&self, seq: u64) -> bool {
+        self.rg().waits(seq)
+    }
+}

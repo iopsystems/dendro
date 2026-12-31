@@ -738,6 +738,7 @@ impl LogWriter {
             prev: None,
         };
         r.free.remove(&p);
+        r.cancel_punches(p);
         let mut sync_failed = false;
         let written =
             sys::write_at(self.file(), &self.faults, &h.encode_block(), start).and_then(|()| {
@@ -772,11 +773,14 @@ impl LogWriter {
         Ok(())
     }
 
-    /// Free the closed cold regions that nothing keeps (§R7.2): not named
-    /// by the catalog, nor by an `Index` in the base's log or of a change
-    /// in progress, nor holding a part the writer holds for the next
-    /// `Index`. A full sync first makes the commits that removed their
-    /// items durable; then §R7.3.
+    /// Free the closed regions that nothing keeps (§R7.2), cold regions
+    /// and left head regions alike: not named by the catalog, nor by an
+    /// `Index` in the base's log or of a change in progress (the `Index`
+    /// hold), nor holding a part the writer holds for the next `Index` or
+    /// a blob still to name. Nothing is freed while a change is owed or in
+    /// progress. A full sync first makes the commits that removed their
+    /// items durable, and for a left head region the base's `Index`, which
+    /// is later than it; then §R7.3.
     pub(super) fn free_unkept_cold(&mut self) {
         let r = self.rg();
         if r.pending.is_some() {
@@ -785,7 +789,6 @@ impl LogWriter {
             return;
         }
         let mut keep = catalog_seqs(&self.catalog);
-        keep.extend(r.index_named.iter().copied());
         keep.extend(r.log_parts.keys().map(|&b| seq_of(b)));
         if !r.mutated(Mutation::UnnamedPartsFree) {
             keep.extend(r.parts.iter().map(|p| seq_of(p.body.offset)));
@@ -793,17 +796,40 @@ impl LogWriter {
         if !r.mutated(Mutation::UnnamedBlobsFree) {
             keep.extend(r.to_name.iter().copied());
         }
+        let held = |seq: &u64| r.index_named.contains(seq);
         let open = r.cold.map(|c| c.position);
         let victims: Vec<u32> = r
             .in_use
             .iter()
             .filter(|(&p, u)| {
-                u.role == Role::Cold && Some(p) != open && p != r.head && !keep.contains(&u.seq)
+                let kind = match u.role {
+                    Role::Cold => !held(&u.seq),
+                    Role::Head => {
+                        r.clean.free_heads
+                            && !r.mutated(Mutation::HeadsWaitForOpen)
+                            && (r.mutated(Mutation::HeadIgnoresIndexHold) || !held(&u.seq))
+                    }
+                    Role::Tombstone => false,
+                };
+                kind && Some(p) != open && p != r.head && !keep.contains(&u.seq)
             })
             .map(|(&p, _)| p)
             .collect();
         if victims.is_empty() || self.full_sync().is_err() {
             return;
+        }
+        let heads = victims
+            .iter()
+            .filter(|p| {
+                self.rg()
+                    .in_use
+                    .get(p)
+                    .is_some_and(|u| u.role == Role::Head)
+            })
+            .count();
+        trace(|| format!("free while running: {victims:?}, {heads} of them head regions"));
+        for _ in 0..heads {
+            super::cleaner::note(super::cleaner::CleanNote::HeadFreed);
         }
         self.free_positions(&victims);
     }
