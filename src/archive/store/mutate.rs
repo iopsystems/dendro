@@ -225,7 +225,10 @@ impl ArchiveMut {
     /// as [`open`](Self::open) converts one, to `layout`: for
     /// [`Layout::Regions`], a region file of its `region_bytes`, written
     /// densely (FORMAT-v6-regions §R9); without `read-v5` it is
-    /// [`Error::ReadV5Disabled`]. For [`Layout::Regions`], a failed
+    /// [`Error::ReadV5Disabled`]. A v4 or v5 file with a blob that does not
+    /// fit one region beside its `Index`, such as a 9 MiB segment at the
+    /// default 8 MiB regions, is refused and left as it was; a larger
+    /// `region_bytes` converts it. For [`Layout::Regions`], a failed
     /// read of the newest `Index` during the open fails the open with
     /// [`Error::Io`]; nothing is written to the file and the lock is
     /// released.

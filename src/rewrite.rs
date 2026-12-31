@@ -853,6 +853,15 @@ pub fn shared_sources(a: &Archive, b: &Archive) -> Result<Vec<String>> {
 /// documents copied before the step that failed. A caller that ignores the
 /// error and commits writes what its other calls staged.
 ///
+/// When a blob the copy needs is gone from `src` under it
+/// ([`Error::Evicted`]: a writer freed and reused its region, or punched
+/// its range), nothing of that run is staged, `src` is opened again and the
+/// copy starts again, three runs in all, then returns the error; inside a
+/// caller's [`read_snapshot`](Archive::read_snapshot) of `src` it runs
+/// once, since opening again would move the caller's view. So `encoder`
+/// and the spec's filters can be called again for the same source or
+/// stream, in up to three runs.
+///
 /// Into a destination in the regions layout the transaction is one commit,
 /// which must fit one region beside the `Index` the region change before
 /// it writes (FORMAT-v6-regions §R6.2, §R9): a larger one is refused when
@@ -880,8 +889,10 @@ pub fn copy_sources_into(
 /// its live tail, not the one the copy is minted with.
 ///
 /// On `Err` nothing of the copy is staged in `tx`, as with
-/// [`copy_sources_into`]. Into a destination in the regions layout the
-/// whole transaction must fit one region, as with [`copy_sources_into`].
+/// [`copy_sources_into`]. It starts again on [`Error::Evicted`], so the
+/// encoder and the spec's filters can be called again, in up to three
+/// runs, and into a destination in the regions layout the whole
+/// transaction must fit one region, each as with [`copy_sources_into`].
 pub fn copy_sources_into_as_copies(
     src: &Archive,
     tx: &Transaction<'_>,
@@ -932,8 +943,12 @@ fn copy_sources(
 
 /// Read the blobs the copy of `spec` reads from `src` ahead of the copy,
 /// oldest region `seq` first, when `src` is a reader of a region file
-/// (FORMAT-v6-regions §R9); otherwise read nothing.
+/// (FORMAT-v6-regions §R9); otherwise read nothing, not even the
+/// caller-row records that name the blobs.
 fn read_ahead(src: &Archive, spec: &CopySpec<'_>) -> Result<()> {
+    if !src.reads_regions() {
+        return Ok(());
+    }
     let kept: std::collections::BTreeSet<u32> = src
         .read_sources()?
         .iter()

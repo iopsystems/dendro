@@ -158,18 +158,24 @@ prerelease, but does not publish to crates.io.
   A region writer refuses `ArchiveMut::rebase` with
   `Error::UnsupportedFeature`. It converts a v4 or v5 file in place, as
   `ArchiveMut::open` does, to a region file (`Error::ReadV5Disabled`
-  without the `read-v5` feature). `Archive::snapshot_into` and
+  without the `read-v5` feature); a v4 or v5 file with a blob that does
+  not fit a region, such as a 9 MiB segment at the default 8 MiB
+  regions, is refused and left unchanged, and a larger `region_bytes`
+  converts it. `Archive::snapshot_into` and
   `Archive::serialize` of a region file write a region file of the same
   `region_bytes`, with each head region filled before the next; a linear
   file still gives a linear file. Into a region file, these copies, the
   conversion and `rewrite::copy_sources_into` and
   `copy_sources_into_as_copies` write rows first, segments in order of
   their last timestamp, and documents last, and a copy of a region file
-  reads its blobs ahead, oldest region first, up to 256 MiB, held until
-  the copy returns. A copy of a region file is whole regions, at least
-  one, and is refused, writing no file, when a segment that filled most
-  of a source region no longer fits beside the copy's `Index`, which
-  holds the rows and clock offsets copied before the segments.
+  reads its blobs ahead, oldest region first, up to 256 MiB, each
+  released when the copy uses it and the rest when the copy returns. A
+  copy of a region file is whole regions, at least one, and is refused,
+  writing no file, when a segment, document or row that filled most of
+  a source region no longer fits beside the copy's `Index`, which holds
+  the rows and clock offsets copied before the segments. Into a region
+  file, the rows of one stream or one name go in operations of at most
+  256 KiB, each row counted with 36 bytes of meta, or one larger row.
   `copy_sources_into` into a region file is one commit, as into a linear
   one, so a copy larger than a region is refused with nothing written.
   Behind `test-support`: `ArchiveMut::create_with_layout_and_faults` and

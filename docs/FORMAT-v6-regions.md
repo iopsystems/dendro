@@ -2649,9 +2649,10 @@ it gone. Both are `Evicted`.
   the region change will write: the `Index` of what is committed so far,
   as planned with its parts, and 64 bytes for the new regions' entries.
   A copy can fail where its source did not: rows, caller rows and clock
-  offsets are copied before the segments, so a segment that filled most
-  of a region beside a small `Index` in the source does not fit beside
-  one that entries which stay inline, such as clock offsets, have grown.
+  offsets are copied before the segments, so a segment, document or row
+  that filled most of a region beside a small `Index` in the source does
+  not fit beside one that entries which stay inline, such as clock
+  offsets or a large metadata map, have grown.
   The copy is then refused and writes no file. dendro reads the blobs a copy of a region file needs
   ahead of the writes, oldest `seq` first and in log order within a
   region, up to 256 MiB, and reads the rest as it writes them. A

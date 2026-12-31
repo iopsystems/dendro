@@ -943,3 +943,46 @@ fn a_small_v5_file_converts_to_one_whole_region() {
     let len = std::fs::metadata(&path).unwrap().len();
     assert_eq!(len, crate::archive::v6::region::FIRST_REGION + N);
 }
+
+/// A v4 or v5 file with a blob that does not fit a region is refused by a
+/// region writer and left as it was, and converts at a larger
+/// `region_bytes`: a 5 MiB segment at 4 MiB and at 8 MiB regions.
+#[test]
+fn a_v5_segment_over_a_region_is_refused_and_converts_at_a_larger_region() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.dendro");
+    let data = vec![1u8; 5 << 20];
+    let m = SegmentMeta {
+        rows: 1,
+        first_ts: 1,
+        last_ts: 2,
+    };
+    {
+        let mut db = sqlite::ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&meta("s")).unwrap();
+        db.insert_segment(id, "cpu", 0, &m, &data).unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let rg = |mib: u64| crate::archive::Layout::Regions {
+        region_bytes: mib << 20,
+    };
+    let e = ArchiveMut::open_with_layout(&path, rg(4)).unwrap_err();
+    assert!(e.to_string().contains("does not fit a region"), "{e}");
+    assert!(
+        bytes == std::fs::read(&path).unwrap(),
+        "the v5 file changed"
+    );
+    assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 5 });
+    let copies = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|e| {
+            let n = e.as_ref().unwrap().file_name();
+            n.to_string_lossy().contains(".dendro-convert-")
+        })
+        .count();
+    assert_eq!(copies, 0, "the refused copy is removed");
+    drop(ArchiveMut::open_with_layout(&path, rg(8)).unwrap());
+    let db = Archive::open(&path).unwrap();
+    let id = db.read_sources().unwrap()[0].id;
+    assert_eq!(db.read_segment_bytes(id, "cpu", 0).unwrap(), Some(data));
+}

@@ -176,7 +176,9 @@ pub(super) fn copy(
 ) -> Result<()> {
     db.read_snapshot(|db| {
         let catalog: Catalog = db.state.borrow().catalog().clone();
-        db.prefetch(db.copy_refs(&|_, _| true, i64::MIN, i64::MAX)?)?;
+        if db.reads_regions() {
+            db.prefetch(db.copy_refs(&|_, _| true, i64::MIN, i64::MAX)?)?;
+        }
         let regions = w.region_room().is_some();
         let mut b = Batcher::new(w, deadline);
         for (&sid, s) in &catalog.sources {

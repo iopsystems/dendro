@@ -83,7 +83,7 @@ pub(crate) fn take_restarts() -> usize {
 impl Archive {
     /// Whether this handle reads a region file that a writer can change
     /// under it: a reader, not a writing handle, of the regions layout.
-    pub(super) fn reads_regions(&self) -> bool {
+    pub(crate) fn reads_regions(&self) -> bool {
         matches!(&*self.state.borrow(), State::Reader { view, .. } if view.regions.is_some())
     }
 
