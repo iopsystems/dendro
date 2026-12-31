@@ -5057,7 +5057,7 @@ needed, never lower. That holds for the headers the open reads; it is
 corrected in place above.
 
 **Counts at this change's code.** `cargo test --all-features
---no-fail-fast` passes 1061 tests (14 ignored).
+--no-fail-fast` passes 1062 tests (14 ignored).
 `random_work_with_verify_after_every_end` reports 0 bad over seeds
 400..700 and 2000..2300.
 `SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0 1000 4`
