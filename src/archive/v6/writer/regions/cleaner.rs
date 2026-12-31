@@ -147,6 +147,11 @@ pub(crate) struct CleanState {
     pub(super) last: Option<(PassEnd, u64, Option<std::result::Result<(), String>>)>,
     /// The most victims any pass has had.
     pub(super) most_victims: u64,
+    /// The step a cleaning is at, and the step and error of the last
+    /// cleaning that stopped on a failure, for tests.
+    step: &'static str,
+    victim: u64,
+    pub(super) last_failure: Option<(&'static str, u64, String)>,
     /// The first pass that reached the cap on its victims, or after which
     /// §R7.5's bound did not hold, for the simulation's check.
     pub(super) violation: Option<String>,
@@ -166,6 +171,9 @@ impl CleanState {
             last: None,
             most_victims: 0,
             violation: None,
+            step: "",
+            victim: 0,
+            last_failure: None,
         }
     }
 }
@@ -275,6 +283,7 @@ impl Regions {
                     && !self.holds_to_name(seq)
                     && (!left.contains(&seq) || self.mutated(Mutation::RefusedChosenAgain))
                     && (self.mutated(Mutation::RefusedRetriedEveryPass)
+                        || self.mutated(Mutation::RefusedChosenAgain)
                         || self.clean.refused.get(&seq) != Some(&live))
             })
             .map(|(_, seq)| (self.live_in(seq), seq))
@@ -374,6 +383,13 @@ impl LogWriter {
             if r.pending.is_some() || r.stopped.is_some() {
                 // A failure of a cleaning's own commit that did not reach
                 // this pass as an error (its marker, say) leaves the region.
+                let v = r.clean.victim;
+                self.rg_mut().clean.last_failure = Some((
+                    "after",
+                    v,
+                    "a write after a cleaning's synced commit failed".into(),
+                ));
+                note(CleanNote::PassFailed);
                 break PassEnd::Failed;
             }
             if !r.over(head_end) {
@@ -387,6 +403,7 @@ impl LogWriter {
             }
             victims += 1;
             let before = r.live_in(v);
+            self.rg_mut().clean.victim = v;
             let outcome = self.clean_victim(v);
             let r = self.rg_mut();
             let after = r.live_in(v);
@@ -408,6 +425,7 @@ impl LogWriter {
                 }
                 Err(Stop::Failed(e)) => {
                     r.clean.bytes_cleaned += before.saturating_sub(after);
+                    r.clean.last_failure = Some((r.clean.step, v, e.to_string()));
                     note(CleanNote::PassFailed);
                     trace(|| format!("clean: seq {v} stopped: {e}"));
                     if r.mutated(Mutation::PassGoesOnAfterFailure) {
@@ -452,22 +470,26 @@ impl LogWriter {
         // after a head victim is always durable here, and none is written.
         self.refuse_restated_twice(v).map_err(Stop::Refused)?;
         // Step 2: its live WAL rows.
+        self.rg_mut().clean.step = "rows";
         let groups = self.carry_groups(v).map_err(|e| self.stop(e))?;
         for g in groups {
             self.region_commit(&g).map_err(|e| self.stop(e))?;
         }
         // Step 3: its segment blobs, oldest `last_ts` first, over as many
         // `MoveBlobs` as their commits need.
+        self.rg_mut().clean.step = "blobs";
         let blobs = self.blobs_in(v);
         let per_call = (self.carry_limit() / MOVE_ENTRY).max(1) as usize;
         for chunk in blobs.chunks(per_call) {
             self.move_blobs(chunk).map_err(|e| self.stop(e))?;
         }
         // Step 4: its caller rows, one name at a time, and its documents.
+        self.rg_mut().clean.step = "caller rows";
         for (source_id, name, through) in self.caller_names_in(v) {
             self.carry_caller_rows(source_id, &name, through)
                 .map_err(|e| self.stop(e))?;
         }
+        self.rg_mut().clean.step = "documents";
         for uuid in self.documents_in(v) {
             self.carry_document(&uuid).map_err(|e| self.stop(e))?;
         }
@@ -475,6 +497,7 @@ impl LogWriter {
         // as new parts of their live entries, or stated inline, by the
         // next `Index`'s plan (§R3.1).
         let r = self.rg_mut();
+        r.clean.step = "parts";
         let n = r.parts.len();
         r.parts.retain(|p| seq_of(p.body.offset) != v);
         if r.parts.len() != n {
@@ -657,6 +680,12 @@ impl LogWriter {
         self.regions.as_deref()?.clean.last.clone()
     }
 
+    /// The step, victim and error of the last cleaning that stopped on a
+    /// failure.
+    pub(crate) fn last_clean_failure(&self) -> Option<(&'static str, u64, String)> {
+        self.regions.as_deref()?.clean.last_failure.clone()
+    }
+
     /// Passes run, and the most victims one has had.
     pub(crate) fn clean_passes(&self) -> (u64, u64) {
         self.regions
@@ -684,6 +713,12 @@ impl LogWriter {
         if let Some(r) = self.regions.as_deref_mut() {
             r.clean.free_heads = on;
         }
+    }
+
+    /// The loop's test's two sums (§R7.4).
+    pub(crate) fn clean_test_sums(&self) -> Option<(u64, u64)> {
+        let head_end = self.end_file();
+        self.regions.as_deref().map(|r| r.test_sums(head_end))
     }
 
     /// Whether the region `seq`, closed, waits.

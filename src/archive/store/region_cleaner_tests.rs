@@ -873,3 +873,240 @@ fn a_followers_stream_is_the_same_with_cleaning_on_and_off() {
     assert_eq!(on, off);
     assert_eq!(on_late, off_late);
 }
+
+/// Small `Index` parts and cold regions for writers this thread makes,
+/// until dropped.
+struct SmallParts;
+
+impl Drop for SmallParts {
+    fn drop(&mut self) {
+        crate::archive::v6::writer::regions::set_part_limits(None);
+        crate::archive::v6::writer::regions::set_cold_cap(None);
+    }
+}
+
+fn small_parts() -> SmallParts {
+    crate::archive::v6::writer::regions::set_part_limits(Some((6 << 10, 1 << 10)));
+    crate::archive::v6::writer::regions::set_cold_cap(Some(256 << 10));
+    SmallParts
+}
+
+/// A file whose closed cold region is a victim holding `Index` parts the
+/// newest `Index` names and live moved blobs, among moved blobs whose
+/// segments were dropped. Returns the victim's `seq`. The cleaner is off
+/// until it returns; the next commit runs the pass that cleans it.
+fn parts_victim_fixture(t: &mut T) -> u64 {
+    t.w(|w| w.set_cleaning_here(false));
+    for q in 1..80 {
+        t.segment(q);
+    }
+    t.w(|w| w.write_index()).unwrap();
+    let cold = t
+        .in_use()
+        .into_iter()
+        .find(|(_, v)| v.1 == Role::Cold)
+        .map(|(_, v)| v.0)
+        .expect("parts in a cold region");
+    // Large blobs moved into the same cold region, most of them dropped.
+    let stream = t.stream("s");
+    let big: Vec<Op<Vec<u8>>> = (100..120)
+        .map(|seq| {
+            Op::Segment(crate::archive::v6::ops::SegmentOp {
+                source_id: t.src,
+                stream_id: stream,
+                seq,
+                rows: 1,
+                first_ts: seq as i64 * 10,
+                last_ts: seq as i64 * 10 + 5,
+                dropped_leading: 0,
+                data: vec![(seq % 251) as u8; 8 << 10],
+                index: None,
+            })
+        })
+        .collect();
+    t.w(|w| w.commit(&big)).unwrap();
+    // One `Blobs` record each, so that a dropped segment's copy dies.
+    for q in 100..120 {
+        t.w(|w| w.move_blobs(&[(t.src, stream, q, MOVE_DATA)]))
+            .unwrap();
+    }
+    assert!(
+        (100..120).all(|q| t.w(|w| seq_of(
+            w.catalog().sources[&t.src].streams[&stream].segments[&q]
+                .data
+                .offset
+        )) == cold),
+        "the moved blobs share the parts' cold region"
+    );
+    let drop: Vec<(u32, u64)> = (100..117).map(|q| (stream, q)).collect();
+    let op: Op<Vec<u8>> = Op::DropSegments {
+        source_id: t.src,
+        segments: drop,
+    };
+    t.w(|w| w.commit(&[op])).unwrap();
+    t.w(|w| w.close_cold_for_test());
+    t.change();
+    t.w(|w| w.set_cleaning_here(true));
+    cold
+}
+
+/// §R7.4 steps 3 and 5: a closed cold region holding `Index` parts and
+/// live moved blobs is cleaned: its blobs move to another cold region, its
+/// parts are written again or stated inline by the next `Index`, and it
+/// waits for the change that drops its old parts, which frees it.
+#[test]
+fn a_cold_victim_with_parts_is_cleaned_and_freed_at_the_next_change() {
+    let _p = small_parts();
+    let mut t = T::new();
+    let victim = parts_victim_fixture(&mut t);
+    let want = t.snap();
+    t.rows("w", [1], 10);
+    assert!(
+        t.w(|w| w.cleaned_seqs()).contains(&victim),
+        "{:?}",
+        t.stats()
+    );
+    assert!(t.seq_in_use(victim), "its old parts keep it");
+    let want = Snap {
+        rows: t.snap().rows,
+        ..want
+    };
+    t.w(|w| w.write_index()).unwrap();
+    t.change();
+    assert!(!t.seq_in_use(victim), "freed at the change");
+    t.checks(&want);
+}
+
+/// §R7.4's last paragraphs: each write or sync of a cleaning fails in turn
+/// (a commit of step 2 or 4, a `Blobs` record's write or sync, the
+/// `MoveBlobs` commit, a part's write or sync). The pass ends there; the
+/// victim keeps what no synced commit moved and does not wait. The next
+/// pass, after a later commit's sync, cleans it; contents read the same
+/// throughout, and the checks hold at the end.
+#[test]
+fn each_failure_of_a_cleaning_ends_the_pass_and_the_next_pass_cleans_it() {
+    let _p = small_parts();
+    let mut seen: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+    for parts in [false, true] {
+        for k in 1..60 {
+            let mut t = T::new();
+            if parts {
+                parts_victim_fixture(&mut t);
+            } else {
+                victim_fixture(&mut t);
+            }
+            let want = t.snap();
+            t.fail_in(k);
+            let id = t.id;
+            let r = if parts {
+                t.db().insert_wal_rows(
+                    id,
+                    &[WalRow {
+                        stream: "w".into(),
+                        ts: 1,
+                        wall_offset: 0,
+                        row: vec![1; 10],
+                    }],
+                )
+            } else {
+                let op: Op<Vec<u8>> = Op::RetireRows {
+                    source_id: t.src,
+                    stream_id: t.stream("x"),
+                    through_ts: i64::MAX,
+                };
+                t.w(|w| w.commit(&[op]))
+            };
+            t.faults.set(None);
+            if r.is_err() {
+                continue;
+            }
+            let Some((PassEnd::Failed, _, None)) = t.w(|w| w.last_pass()) else {
+                continue;
+            };
+            let (step, victim, e) = t.w(|w| w.last_clean_failure()).unwrap();
+            // A marker written after a cleaning's synced commit fails only
+            // after that cleaning completed ("after"); any other stop leaves
+            // its victim uncleaned.
+            assert!(
+                step == "after" || !t.w(|w| w.cleaned_seqs()).contains(&victim),
+                "k {k} {step}: a stopped cleaning does not make the victim wait by the first item"
+            );
+            seen.entry(step).or_default().push(e);
+            // Readers read the same, before anything more is written.
+            let mid = t.snap();
+            assert_eq!(mid.segments, want.segments, "k {k} {step}");
+            assert_eq!(mid.caller, want.caller, "k {k} {step}");
+            assert_eq!(mid.docs, want.docs, "k {k} {step}");
+            verified(&t.path);
+            // The next passes.
+            for ts in 200..203 {
+                t.rows("w", [ts], 10);
+            }
+            let (end, _, bound) = t.w(|w| w.last_pass()).unwrap();
+            assert_ne!(end, PassEnd::Failed, "k {k} {step}");
+            assert!(bound.is_some_and(|b| b.is_ok()), "k {k} {step}");
+            assert!(
+                t.w(|w| w.cleaned_seqs()).contains(&victim)
+                    || t.w(|w| w.region_live().by_seq_for_test(victim)) == 0
+                    || !t.seq_in_use(victim),
+                "k {k} {step}: the next pass cleans the victim"
+            );
+            let now = t.snap();
+            assert_eq!(now.segments, want.segments, "k {k} {step}");
+            assert_eq!(now.caller, want.caller, "k {k} {step}");
+            assert_eq!(now.docs, want.docs, "k {k} {step}");
+            t.checks(&now);
+        }
+    }
+    for step in ["rows", "blobs", "caller rows", "documents", "parts"] {
+        assert!(
+            seen.contains_key(step),
+            "no failure at step {step}: {seen:?}"
+        );
+    }
+    let blobs = &seen["blobs"];
+    assert!(
+        blobs.iter().any(|e| e.contains("moved blobs"))
+            && blobs.iter().any(|e| e.contains("append")),
+        "a Blobs write or sync and a MoveBlobs commit both failed: {blobs:?}"
+    );
+}
+
+/// §R7.4, the loop's test: a region that waits counts at its live parts'
+/// bytes, here nothing. Once the first victim is cleaned the test holds,
+/// and a second region, half live, is not cleaned in the same pass.
+#[test]
+fn the_loops_test_counts_a_waiting_region_at_its_live_parts() {
+    let mut t = T::new();
+    // The first victim, mostly rows of `x`.
+    t.rows("w", [1], 300);
+    t.rows("x", 1..=40, 64 << 10);
+    let (_, a) = t.head();
+    t.change();
+    // The second: half rows of `y` to be retired, half rows of `v`.
+    t.rows("y", 1..=8, 64 << 10);
+    t.rows("v", 1..=8, 64 << 10);
+    let (_, b) = t.head();
+    t.change();
+    // The head: 3 MiB of live rows of `u`.
+    t.rows("u", 1..=48, 64 << 10);
+    let want = t.snap();
+    let op = |t: &T, s: &str| -> Op<Vec<u8>> {
+        Op::RetireRows {
+            source_id: t.src,
+            stream_id: t.stream(s),
+            through_ts: i64::MAX,
+        }
+    };
+    let ops = [op(&t, "x"), op(&t, "y")];
+    t.w(|w| w.commit(&ops)).unwrap();
+    let cleaned = t.w(|w| w.cleaned_seqs());
+    assert!(cleaned.contains(&a), "{cleaned:?}");
+    assert!(
+        !cleaned.contains(&b),
+        "the test held after the first: {cleaned:?}"
+    );
+    let (in_use, live) = t.w(|w| w.clean_test_sums()).unwrap();
+    assert!(in_use * 5 <= live * 6, "{in_use} {live}");
+    t.checks(&want);
+}
