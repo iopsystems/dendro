@@ -2142,10 +2142,12 @@ HoldKept == Live => \A id \in 1..(nextR - 1) :
                => RefRegs(r) \cup PartRegs(r.pt) \subseteq w.use
 
 (* IdxHold's witness for a log Index: with the writer idle, an Index in   *)
-(* the base's log (slot 2 or later) names a region that only its own     *)
-(* addition to w.li keeps: in use, not the base, the change in progress   *)
-(* or the open cold region, not named by the catalog, by a part the log   *)
-(* names or by the base's first Index, and not held.  Expected to fail.   *)
+(* the base's log (slot 2 or later) names a region that is in use, not    *)
+(* the base, the change in progress or the open cold region, not named   *)
+(* by the catalog, by a part the log names or by the base's first Index,  *)
+(* and not held.  It does not exclude another log Index naming the region *)
+(* or a writer open's w.li; reg_p_log has no writer open.  Expected to    *)
+(* fail.                                                                   *)
 NoLogHoldBinds ==
     ~(/\ Live /\ w.pc = "idle"
       /\ \E a \in 1..(nextR - 1) :

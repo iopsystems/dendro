@@ -648,14 +648,15 @@ rwrite("reg_r6_cap_freeheld", m(RBASE, CAP, TB6, MutFreeHeld=T), inv=RINV5_WEAK)
 # The journal entry's round 7: Index parts (§R3.1, §R7.1, §R7.2, §R6.4, §R8.2), on round 6's
 # rules (TB6).  Parts are off in every config above.  Each config with
 # parts checks NoRevived too.  The reader configs are small: an open over
-# three positions with mixed reads is the costly part.  reg_p_faults,
-# reg_p_crash, reg_p_close, reg_p_close_crash and reg_p_clean have no
-# readers (Readers = {}),
-# so the reader invariants hold trivially there: they check the writer's
-# side (WriterReopens, Durable, PunchSafe).
+# three positions with mixed reads is the costly part.  The configs
+# with Readers = {} (all but reg_p_base, reg_p_refresh, reg_p_drop,
+# reg_p_clean_open, reg_p_rewrite_read and the configs on their bounds)
+# check the writer's side only (WriterReopens, Durable, PunchSafe, and the passing
+# ones HoldKept): the reader invariants hold trivially there.
 # Round 8 turns on IdxHold (§R7.2's Index hold for every reference) in
 # every config with parts; the passing ones check HoldKept too, the
-# mutations not (so each reports the invariant it reported before).
+# mutations not (so each of round 7's reports the invariant it reported
+# in round 7).
 PINV0 = RINV5 + " NoRevived"
 PINV = PINV0 + " HoldKept"
 PB = m(TB6, Parts=T, NP=3, K=2, IdxHold=T)
@@ -673,8 +674,8 @@ P7 = {
     # The writer's side.  Failed syncs with dropped pages: a failed Index's
     # parts held (§R7.2), reached by reg_p_faults_reach.  With no reader
     # and no writer open, PunchSafe and HoldKept see parts; HoldKept (round
-    # 8) checks the hold of a failed Index, and MutNoPartHold fails it here.
-    # In round 7, without HoldKept, MutNoPartHold passed here.
+    # 8) checks the hold of a failed Index: MutNoPartHold on these bounds
+    # fails it (a scratch run; no config of its own).
     "reg_p_faults": m(PB, Readers="{}", MaxRec=6, MaxHdr=6, SyncFail=T, PageDrop=T),
     # A kill or power loss, failed syncs, a writer open that adopts a failed
     # Index naming parts (§R12) and keeps its parts (§R6.4).
@@ -759,9 +760,9 @@ rwrite("reg_p_mut_opennoidxhold", m(RBASE, P7["reg_p_crash"], MutOpenNoIdxHold=T
 # syncs, one writer open.
 NP4 = m(PB, Readers="{}", NP=4, MaxRec=5, MaxHdr=5, MaxCrash=1, MaxOpens=1, PowerLoss=T,
         SyncFail=T)
-# reg_p_np4 also checks NoLateCold (the w.hf guard: no part in a cold
-# region opened after a failed header attempt is named by that change's
-# Index); reg_p_mut_nohf drops the guard.
+# reg_p_np4 also checks NoLateCold (the w.hf guard: before any writer
+# open, no part in a cold region opened after a failed header attempt is
+# named by that change's Index); reg_p_mut_nohf drops the guard.
 rwrite("reg_p_np4", m(RBASE, NP4), inv=PINV + " NoLateCold")
 rwrite("reg_p_mut_nohf", m(RBASE, NP4, MutNoHfGuard=T), inv=PINV0 + " NoLateCold")
 rwrite("reg_p_np4_redo", m(RBASE, NP4), inv="TypeOK NoOpenRedoParts")
