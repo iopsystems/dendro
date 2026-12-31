@@ -5333,3 +5333,23 @@ than extend its vector on a `to` naming a region it does not hold; and
 `CarryCallerRows` gets no lower bound, so a name's live rows at or
 below `through_ts` must fit one commit, or the call is refused and the
 region is not cleaned (§R7.4 step 4).
+
+**Counts at the second round's code** (rustc 1.101.0). `cargo test
+--all-features --no-fail-fast` passes 1114 tests (17 ignored);
+`cargo test --no-default-features --features archive` passes 533 (2
+ignored). `SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0
+1000 4` exits 0: of the 1000 seeds, 368 committed a `MoveBlobs` (492
+commits), 306 a `CarryCallerRows` (369) and 137 a `CarryDocument` (165);
+989 wrote a part, 71 rewrote one, 839 stopped naming a part all of
+whose entries had died, and 640 freed a cold region. The linear sweep
+over the same range fails only on seeds 180 and 697.
+`random_work_with_verify_after_every_end` passes seeds 301..601; of the
+300, 249 committed a `MoveBlobs`, 228 a `CarryCallerRows` and 145 a
+`CarryDocument`. `scripts/fuzz.sh 60 open_bytes open_path verify
+writer_open` found nothing.
+The ignored tests of `sim/directed_parts/random_clean.rs` pass in a
+release build: `random_cleaning_with_readers` over seeds 1..301 in each
+crash mode (17708 moves, 9202 caller carries and 5903 document carries
+returned; 797 held views read as evicted; 11 synced reads met the
+lost-marker defect above), and both full crash sweeps (13689 power
+losses in the first, 4914 of them after a failed move).
