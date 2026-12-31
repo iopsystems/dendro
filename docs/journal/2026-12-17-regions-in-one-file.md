@@ -4333,3 +4333,143 @@ so they include no region that waits, under any of the three.
   writes no part again, step 5) makes it wait. One reading of "a region
   retention emptied" counts it at its parts' bytes; the spec's
   definition counts it whole.
+
+## Step 4, with parts: the writer writes `Index` parts
+
+**What was built.** The region writer (`src/archive/v6/writer/regions.rs`
+and its submodule `regions/parts.rs`) now moves entries out of an
+`Index` whose inline size would exceed T = min(`region_bytes`/4, 2 MiB)
+(FORMAT-v6-regions §R3.1):
+
+- *Where parts go.* One open cold region at a time (§R2.6). Its header,
+  `Role::Cold` with `head_seq` the newest head region's, is synced before
+  any record in it. Each part is a `Blobs` record of its own with
+  `count` 1, and the whole record must fit half a region. A cold region
+  that cannot take the next record is closed and another opened.
+- *What moves.* Before each `Index` (a region change's opening `Index`,
+  an in-region `Index`, the close's), `plan` adds parts until the
+  inline size plus a 64-byte margin is at most T or nothing more can
+  move. Segments first: the source of the oldest inline entry by
+  `last_ts`, its entries oldest first, up to 1 MiB of entry bytes per
+  part (a writer constant). Then metadata, largest first, for a source
+  whose metadata is not in a part. The parts are synced before the
+  `Index` that names them; at a region change, before the new header.
+- *Frozen entries.* `split` (in `src/archive/v6/region/parts.rs`)
+  computes, per §R3.1's table, each part's `dead` bits (dropped,
+  replaced, merged by a compaction), the inline replacements, the
+  metadata overlay with `removed` keys. After `SetIdentity` the
+  source's metadata part is no longer named. Labels, origin, `complete`
+  and the heartbeat fields are never in a part.
+- *The rewrite rule.* A part all dead is not named again. A `Segments`
+  part with dead entries outside its dead prefix at least half its
+  entries, or a metadata part with its removed and overlaid bytes more
+  than half its body, is dropped, and its live entries return inline,
+  to move again only if the `Index` would still exceed T. A segment
+  stated twice (inline and in a part, or in two parts) is `Corrupt` at
+  open, so a part's entries are inline only once it is dropped.
+- *Keeping regions.* The owner decision of 2026-12-29: every region an
+  `Index` in the base region's log names, by an inline reference or a
+  part, stays in use until the next region change. `index_names`
+  (replacing `index_seqs`) reads every `Index` of the base's log and
+  counts the regions of its parts and of their live entries. The live
+  counters (§R7.1) count each named part's record whole
+  (`Live::set_parts`). Parts synced but not yet named keep their cold
+  region, open or closed, until the `Index` is written or the parts are
+  given up (§R7.2's new condition). A part write or sync that fails
+  gives up that attempt's parts: the cold region is closed and its
+  parts are dead bytes; the next attempt writes what it needs again. A
+  failed `Index` keeps its parts for the retry, and after a failed
+  header the retry (§R6.3 step 2) writes no new part.
+- *Freeing.* `free_unkept_cold` frees, after a full sync, the closed
+  cold regions that nothing above keeps: when a region change
+  completes, and when a cold region closes. Head regions are still not
+  freed while the writer runs.
+- *Writer open.* A file whose `Index` names parts is adopted: the
+  writer reads the newest `Index`'s parts and holds them, and drops the
+  metadata part of a source with a `SetIdentity` after that `Index`.
+  The refusal and its test `a_writer_refuses_a_file_with_parts` are
+  gone. A failed read of the base's `Index` records fails the open:
+  without them the writer cannot tell which regions to keep (seen in
+  simulation seeds 3 and 10, where the live counters missed a part's
+  record after an injected `EIO`).
+- *Room.* A commit is refused when it does not fit an empty region
+  beside the next `Index`. When the last `Index` written does not leave
+  room, the next one is planned with its parts moved, and its length is
+  used instead (`room_empty` in `region_commit`).
+
+**Directed tests.** `src/archive/store/region_parts_tests.rs` (20 tests,
+through `ArchiveMut` and its `LogWriter`, T and the part size set small
+by a thread-local), and `src/archive/v6/sim/directed_parts.rs` (6 tests
+on the simulated filesystem, each followed by power losses and a full
+verify, with T = 400 bytes and 200-byte parts):
+
+| Case | Test |
+|---|---|
+| Moving entries; acceptance at default T, 66,001 segments | `an_index_over_t_moves_segments_into_parts`, `a_recording_whose_index_outgrows_a_region_stays_writable` |
+| Same catalog as without parts after each reopen | `the_catalog_after_each_reopen_is_that_of_a_file_without_parts` |
+| Frozen rows 1 to 6 | `a_dropped_segment_of_a_part_has_its_dead_bit_set`, `a_replaced_segment_of_a_part_is_dead_there_and_inline`, `a_compactions_merged_segment_goes_inline_and_its_inputs_die`, `patched_metadata_of_a_part_is_an_overlay_and_removed_keys`, `set_identity_stops_naming_the_metadata_part`, `labels_origin_complete_and_beats_leave_the_parts_alone` |
+| Rewrite with and without a dead prefix | `a_part_dying_from_its_old_end_is_named_until_it_dies_whole`, `a_part_half_dead_inside_is_rewritten` |
+| §R12: parts synced, `Index` not durable | `parts_synced_before_an_index_that_never_lands`; sim `parts_synced_whose_index_never_landed_then_a_power_loss` |
+| §R12: in-region `Index` naming parts fails and persists | `an_index_naming_parts_that_failed_and_persisted_keeps_them`; sim `an_index_naming_parts_failed_persisted_then_a_kill_and_a_power_loss` |
+| §R12: change, parts and header synced, `Index` not | `a_change_whose_index_did_not_land_leaves_its_parts_dead`; sim `a_writer_open_completes_a_change_beside_the_parts_region_then_a_power_loss` (not in the model) |
+| §R12: change, failed `Index` persisted | `a_change_whose_failed_index_landed_keeps_its_parts`; sim `a_change_whose_failed_index_persisted_then_a_kill_and_a_power_loss` |
+| §R12: part rewritten, old region not yet freed | `a_rewritten_parts_region_is_kept_until_the_next_region_change`; sim `an_open_of_a_file_whose_parts_were_just_rewritten` (not in the model) |
+| §R12: segment of a part dropped after the newest `Index` | `a_segment_of_a_part_dropped_after_the_newest_index`; sim `a_segment_of_a_part_dropped_after_the_newest_index_then_a_power_loss` |
+| A writer open keeps a region only an earlier `Index` names (inline) | `a_writer_open_keeps_a_region_only_an_earlier_index_names` |
+| A closed cold region with unnamed parts is kept | `a_closed_cold_region_with_unnamed_parts_is_kept` |
+| A commit near the limit | `a_commit_that_fits_beside_the_next_index_is_taken` |
+
+**Mutations.** Each is a variant of `Mutation` in `regions.rs`, set by
+`DENDRO_REGION_MUTATION=<variant>` on the test binary. What each was
+seen to fail:
+
+| Mutation | What it breaks | Red |
+|---|---|---|
+| `IndexSeqsIgnoreParts` | `index_names` leaves out the parts' regions and their live entries' | most part tests, the four §R12 fault tests and all six sim cases (the reader's "no region at position 1 holds that seq") |
+| `OpenKeepsCatalogOnly` | a writer open keeps only what the newest catalog names | `a_writer_open_keeps_a_region_only_an_earlier_index_names`, the §R12 tests, all six sim cases |
+| `UnnamedPartsFree` | a closed cold region with unnamed parts is freed | `a_closed_cold_region_with_unnamed_parts_is_kept` (it panics in a destructor, which aborts the test process); no sim case and no seed of 0..200 |
+| `FreeDroppedPartAtOnce` | a dropped part's region is freed before the region change | `a_rewritten_parts_region_is_kept_until_the_next_region_change`, sim `an_open_of_a_file_whose_parts_were_just_rewritten` |
+| `PartsNotSynced` | parts are written but not synced | simulation seed 105 of 0..200 ("Segments part ... does not match its CRC"); no store test, since a real filesystem does not lose unsynced writes. Two sim cases fail under it too, but only because their sync counts shift, so they are not counted |
+| `NoDeadBits` | no `dead` bits and no `removed` keys | rows 1 to 4, the dropped-after-newest-`Index` tests, the catalog-equality test, 26 of seeds 0..200 |
+| `NoDeadPrefix` | the rewrite rule counts the dead prefix | `a_part_dying_from_its_old_end_is_named_until_it_dies_whole` |
+| `NoRewrite` | no part is ever dropped | both rewrite tests |
+| `IdentityKeepsPart` | `SetIdentity` keeps naming the metadata part | `set_identity_stops_naming_the_metadata_part` |
+| `SourceOpsDropPart` | labels, origin, `complete` and beats drop the metadata part | `labels_origin_complete_and_beats_leave_the_parts_alone` |
+| `OpenDropsParts` | a writer open holds no part | five store tests, four sim cases |
+| `RoomFromNewestIndex` | the room of an empty region uses the last `Index` only | `a_commit_that_fits_beside_the_next_index_is_taken` |
+
+**The simulation.** For the regions layout the writer task sets T = 400
+bytes, 200-byte parts and 4 KiB cold regions (`SIM_PARTS` in
+`src/archive/v6/sim/harness.rs`). The regions mix gains `DeleteSegment`
+in place of `Rebase` (which a region writer refuses), so that parts die
+and are rewritten; the linear mix is unchanged. Each seed line prints
+`parts=[written, rewritten, died, cold regions freed]`. The live
+counters' check (invariant 7) compares against a rebuild that counts
+part records.
+
+SWEEP_RESULTS
+
+**Open questions.**
+
+- *How much moves.* §R3.1 says entries move until the `Index` fits T.
+  The writer moves whole parts of up to 1 MiB of entry bytes, so an
+  `Index` can end well under T. Entries that return inline when their
+  part is rewritten move again only if the `Index` would exceed T;
+  the spec's "the same `Index` moves them into new parts" can be read as
+  always.
+- *Order at a writer open.* A writer open that completes a change in
+  progress writes its parts before it takes the change's position, so
+  that the cold region cannot take that position. §R6.4 step 1 lists
+  the position first. A crash between them leaves parts named by
+  nothing, freed by the next open.
+- *The margin.* `plan` keeps 64 bytes under T for the `Index`'s framing
+  that `index_len` does not count. The spec has no such margin.
+- *A failed cold header.* Its position goes into `held`, like a failed
+  head region header (§R6.3). The spec says nothing about a cold
+  header's failure.
+- *Head regions while the writer runs.* Only cold regions are freed
+  while the writer runs; a head region whose count reaches 0 waits for
+  a writer open, as before.
+- §R7.7's note above that "the writer writes no cold region today" no
+  longer holds: `region_stats` counts a cold region to the end of what
+  is written in it.

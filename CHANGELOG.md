@@ -107,19 +107,30 @@ prerelease, but does not publish to crates.io.
   until the region layout becomes the only one; the default,
   `Layout::Linear`, is unchanged. A linear writer refuses a region file
   and a region writer a linear file, with `Error::UnsupportedFeature`.
-  This writer writes each `Index` whole (no parts), refuses to open a
-  file whose `Index` names parts (`Error::UnsupportedFeature`), does not
-  clean, and
-  frees a region only at a writer open or after a failed header; the
-  background `Writer` has no layout option yet. Without parts, an `Index`
-  larger than an empty region cannot be written: the first commit that
-  needs a region change after that is refused with nothing written, and
-  so are every later commit and close, in this handle and after a writer
-  open. The file stays readable. A commit larger than an empty region
-  less the last `Index` written, or read at a writer open, is refused and
-  is not written, including in the first commits after a writer open of a
-  cleanly closed file; when
-  the catalog grew since the last `Index`, a region change is made first.
+  An `Index` whose inline size would exceed the smaller of a quarter
+  region and 2 MiB moves entries into parts, written and synced to a cold
+  region before the `Index` that names them: the oldest segments first,
+  one source at a time, then metadata, largest first. Later `Index`
+  records name a part again with the `dead` bits of the segments dropped
+  or replaced since and the metadata keys patched or removed, and write
+  it again when about half of it is dead outside its oldest end, or stop
+  naming it when it is all dead. Every region an `Index` in the head
+  region's log names, by a part or an inline reference, stays in use
+  until the next region change, and so does a cold region holding parts
+  synced for an `Index` not yet written. A writer open adopts a file
+  whose `Index` names parts. The writer does not clean, and frees a
+  region at a writer open, after a failed header, and a cold region that
+  nothing names when the writer changes region or closes a cold region;
+  the background `Writer` has no layout option yet. An `Index` larger
+  than an empty region with what can move in parts moved cannot be
+  written: the first commit that needs a region change after that is
+  refused with nothing written, and so are every later commit and close,
+  in this handle and after a writer open. The file stays readable. A
+  commit larger than an empty region less the last `Index` written (or,
+  when that leaves no room, the next `Index` with what can move in parts
+  moved) is refused and is not written, including in the first commits after a writer open of
+  a cleanly closed file; when the catalog grew since the last `Index`, a
+  region change is made first.
   A writer open returns the error when its read of the newest `Index`
   fails.
   A region writer refuses `ArchiveMut::rebase`, and refuses a v4 or v5

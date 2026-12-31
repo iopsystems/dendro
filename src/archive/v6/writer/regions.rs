@@ -8,14 +8,20 @@
 //! `end`, `newest_index` and the catalog's offsets are log addresses
 //! (`region::addr`); this module turns them into file offsets.
 //!
-//! Absent: cleaning, freeing a region whose live count falls to 0 while
-//! the writer runs, `Index` parts, copies and conversion. Without parts an
-//! `Index` stays whole. A region change whose `Index` does not fit an
-//! empty region is refused before its header is written, on every
-//! attempt: commits that fit the head region are still written, and once
-//! one does not, every commit and the close's `Index` are refused, in this
-//! handle and after a writer open. The file stays readable, ending where
-//! the last record that fit ends.
+//! An `Index` whose inline size would exceed T (§R3.1) moves entries into
+//! `Index` parts, written to an open cold region before the `Index` that
+//! names them (the `parts` submodule). Every region an `Index` in the base
+//! region's log names, by an inline reference or a part, stays in use
+//! until the next region change (§R7.2, the `Index` hold).
+//!
+//! Absent: cleaning, freeing a head region whose live count falls to 0
+//! while the writer runs, copies and conversion. A region change whose
+//! `Index`, with what can move in parts moved, does not fit an empty
+//! region is refused before its header is written, on every attempt:
+//! commits that fit the head region are still written, and once one does
+//! not, every commit and the close's `Index` are refused, in this handle
+//! and after a writer open. The file stays readable, ending where the last
+//! record that fit ends.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
