@@ -2736,19 +2736,22 @@ it gone. Both are `Evicted`.
   `copy_sources_into*` write the destination's layout, and a conversion
   in place the layout its writer is opened with. A copy of a region file
   is whole regions, at least one. Rows and caller rows
-  come before the segments, the rows of one stream or one name in
-  operations of at most 256 KiB, each row counted with 36 bytes of meta
-  (or one larger row), so that
-  each fits a commit. dendro sizes each commit of a copy to the
+  come before the segments. `snapshot_into`, `serialize` and a
+  conversion write the rows of one stream or one name in operations of
+  at most 256 KiB, each row counted with 36 bytes of meta, or of fewer
+  rows when the room the commit has is less, or of one larger row, so
+  that each fits a commit; `copy_sources_into*` stage the rows of one
+  stream or one name as one operation of the caller's commit. dendro sizes each commit of a copy to the
   room the head region has when the commit starts, or, when its first
   operation does not fit there, to an empty region's beside the `Index`
   the region change will write: the `Index` of what is committed so far,
   as planned with its parts, and 64 bytes for the new regions' entries.
   A copy can fail where its source did not: rows, caller rows and clock
-  offsets are copied before the segments, so a segment, document or row
-  that filled most of a region beside a small `Index` in the source does
-  not fit beside one that entries which stay inline, such as clock
-  offsets or a large metadata map, have grown.
+  offsets are copied before the segments, so a segment, a document or
+  one row (a caller row with its name) that filled most of a region
+  beside a small `Index` in the source does not fit beside one that
+  entries which stay inline, such as clock offsets or a large metadata
+  map, have grown.
   The copy is then refused and writes no file. dendro reads the blobs a copy of a region file needs
   ahead of the writes, oldest `seq` first and in log order within a
   region, up to 256 MiB, and reads the rest as it writes them. A

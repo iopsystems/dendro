@@ -2545,10 +2545,12 @@ impl Archive {
     /// A copy of a region file can fail where the source did not: the copy
     /// writes rows, caller rows and clock offsets before the segments, so a
     /// segment is written beside an `Index` that holds all of them. A
-    /// segment, document or row that filled most of a region beside a
-    /// small `Index` in the source does not fit once entries that stay in
-    /// the `Index`, such as clock offsets or a large metadata map, have
-    /// grown it; the copy is then refused, and writes no file.
+    /// segment, a document or one row (a caller row with its name) that
+    /// filled most of a region beside a small `Index` in the source does
+    /// not fit once entries that stay in the `Index`, such as clock offsets
+    /// or a large metadata map, have grown it; the copy is then refused,
+    /// and writes no file. Several rows that do not fit together are
+    /// written in smaller operations.
     ///
     /// Runs beside a writer without pausing it. When a blob it needs is
     /// gone under it ([`Error::Evicted`]), it opens the file again and
