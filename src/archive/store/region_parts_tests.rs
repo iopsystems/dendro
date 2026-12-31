@@ -326,7 +326,7 @@ fn with_parts() -> (Limits, Rec) {
 }
 
 /// The catalog the writer holds is the one a reader opens, a writer open
-/// takes up, and every later open after a clean close; `verify` finds
+/// builds, and every later open after a clean close; `verify` finds
 /// nothing.
 fn reopens_as_written(r: &mut Rec) {
     let want = norm(&r.catalog());
@@ -1106,11 +1106,11 @@ fn indexes_over_large_parts_change_region_before_the_readers_parts_limit() {
     );
 }
 
-/// The parts cost of the base's log is taken up again at a writer open:
-/// the change comes after as many `Index` records as without the open,
-/// not as many again after it.
+/// A writer open reads the parts cost from the base's log: the change
+/// comes after as many `Index` records as without the open, not as many
+/// again after it.
 #[test]
-fn a_writer_open_takes_up_the_parts_cost_of_the_base_log() {
+fn a_writer_open_reads_the_parts_cost_from_the_base_log() {
     let (alone, _) = indexes_over_large_parts(None);
     let (n, _) = indexes_over_large_parts(Some(alone / 2));
     assert!(

@@ -4516,7 +4516,7 @@ of its own. They are fixed as follows.
   reader charges it (`Regions::parts_cost_with`: each part record named
   by an `Index` of the log counted twice, once read and once merged, its
   whole record standing for its body, plus each `Index`'s check through
-  the reader's `CHECK_ENTRY_BYTES`), takes it up at a writer open
+  the reader's `CHECK_ENTRY_BYTES`), reads it from the base's log at a writer open
   (`index_names` sums `Use::Check.cost` over the log's `Index` records),
   and changes region before an in-region `Index` would take it past
   half the reader's limit (`log::search_budget`). The rule is in §R3.1's
@@ -4577,7 +4577,7 @@ fail under the mutation named:
 | Test | Mutation | What it showed |
 |---|---|---|
 | `indexes_over_large_parts_change_region_before_the_readers_parts_limit` | `IgnorePartsBudget` | the reader's `Corrupt` ("the parts the Index records of the log name cost more than 8 times the file's length plus 1048576 bytes") after 300 `Index` records; with the rule the change comes after 83 |
-| `a_writer_open_takes_up_the_parts_cost_of_the_base_log` | `OpenForgetsPartsCost` | the change after 125 `Index` records with an open halfway, against 83 without |
+| `a_writer_open_reads_the_parts_cost_from_the_base_log` | `OpenForgetsPartsCost` | the change after 125 `Index` records with an open halfway, against 83 without |
 | sim `a_failed_parts_sync_leaves_the_head_region_with_its_owed_marker` | `StayAfterFileSync` | `LostSyncMarker` |
 | sim `a_failed_full_sync_before_a_free_leaves_the_head_region` | `StayAfterFileSync` | `LostSyncMarker` |
 | `cold_region_failures_count_toward_the_cap` | `ColdFailuresUncounted` | 12 regions used by 12 failed attempts; with the rule at most 3, then the writer stops |

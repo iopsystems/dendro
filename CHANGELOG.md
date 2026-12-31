@@ -121,11 +121,17 @@ prerelease, but does not publish to crates.io.
   synced for an `Index` not yet written. The writer changes region
   before an `Index` in the head region would take what its region's
   `Index` records cost a reader to read, check and merge parts past half
-  the limit the reader sets, so the file never becomes one an open
-  refuses as `Corrupt`. A failed sync of parts, of a cold region's
-  header, or before a free, leaves the head region as a failed commit
-  does, and a cold region left after a failed part or header counts
-  toward the cap on regions left after failures. A writer open adopts a
+  the limit the reader sets, so an open does not refuse the file for the
+  cost of its parts. A failed sync of parts, of a cold region's header,
+  or before a free, leaves the head region as a failed commit does when
+  a record there, such as an owed sync marker, is not yet synced, and a
+  cold region left after a failed part or header counts toward the cap
+  on regions left after failures; once the writer stops at the cap, an
+  `Index` on request is refused as a commit is. `verify` at
+  `Depth::Full` checks a cold region only up to the end the newest
+  `Index` gives it, and a cold region no `Index` lists up to its first
+  record that does not check, so a part torn by a power loss before its
+  sync, which nothing names, is not reported. A writer open adopts a
   file whose `Index` names parts. The writer does not clean, and frees a
   region at a writer open, after a failed header, and a cold region that
   nothing names when the writer changes region or closes a cold region;

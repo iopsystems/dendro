@@ -596,7 +596,7 @@ requirements):
   the limit that reader sets from the file's length. Before an `Index`
   inside the head region that would take the cost past that, it changes
   region instead (§R6.3): the new region's `Index` is the only one of
-  its log. A writer open takes the cost up from the base's log. Without
+  its log. A writer open reads the cost from the base's log. Without
   this rule, a small inline `Index` over large parts, written again at
   each close of a file reopened again and again, makes a file that the
   reader refuses as `Corrupt`.
