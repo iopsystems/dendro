@@ -4819,7 +4819,8 @@ by hand and reverted; none is a `Mutation` variant.
     `prev_end` its lost successor gave, when records after the last
     synced one landed (see Open questions). `regions_section` now has a
     debug assertion that every region in use but the head has an `end`;
-    `cargo test --all-features` passed with it (1053 tests).
+    `cargo test --all-features --no-fail-fast` passes with it (1055
+    tests).
 - *§R9 said of an unlisted cold region that nothing refers to it.*
   §R7.4 step 3 commits a `MoveBlobs` that can name a blob in a cold
   region opened after the newest `Index`. §R9 now says such an end is not
