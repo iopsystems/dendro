@@ -5078,6 +5078,13 @@ The conversion crash test runs its fault sweep (every call of a
 fault-free run failed in turn, once as a crash and once alone) for each
 layout; the call count is measured per layout.
 
+**Counts at this round's code.** `cargo test --all-features --no-fail-fast`:
+1070 passed, 14 ignored, in 63 test targets; `cargo test
+--no-default-features --features archive`: 519 passed, 2 ignored. The
+regions sweep `SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0
+1000 4` passes every seed; the linear sweep over the same range fails only
+on seeds 180 and 697.
+
 **Not built.** Shipping to object storage (§R10 from its second
 paragraph), and the cleaner. The background `Writer` still has no layout
 option outside the test variable.
