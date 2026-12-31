@@ -32,7 +32,7 @@
 //!    from the catalog, so the counter comparison can differ only before
 //!    a close.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -771,9 +771,9 @@ fn pick_op(env: &Env, st: &WriterState) -> WOp {
     if env.cfg.layout != Layout::Linear {
         match c {
             30..=33 => return WOp::MoveBlobs,
-            34..=35 => return WOp::CallerRows,
-            36 => return WOp::CarryCallerRows,
-            37 => return WOp::Document,
+            34 => return WOp::CallerRows,
+            35 => return WOp::CarryCallerRows,
+            36..=37 => return WOp::Document,
             38..=39 => return WOp::CarryDocument,
             _ => {}
         }
@@ -1029,35 +1029,62 @@ fn writer_op(env: &Env, st: &mut WriterState, op: WOp) {
                     .map(|s| s.segs.keys().copied().collect())
                     .unwrap_or_default()
             };
-            // Up to three blobs, each of a segment held or (one time in
-            // eight) of one that is not, data or caller index.
-            let n = 1 + env.sched.choose(3);
-            let blobs: Vec<(u32, u32, u64, u8)> = (0..n)
-                .map(|_| {
-                    let seq = if seqs.is_empty() || env.sched.choose(8) == 0 {
-                        st.next_seq + 1000
-                    } else {
-                        seqs[env.sched.choose(seqs.len())]
-                    };
-                    let which = env.sched.choose(2) as u8;
-                    (id as u32, 1, seq, which)
-                })
-                .collect();
             let stream = sched::quiet(|| {
                 st.w.as_ref().and_then(|w| {
                     w.with_log_writer(|lw| {
-                        lw.catalog()
-                            .sources
-                            .get(&(id as u32))
-                            .and_then(|s| s.stream_id(SEGS))
+                        let s = lw.catalog().sources.get(&(id as u32))?;
+                        let stream = s.stream_id(SEGS)?;
+                        let segments = &s.streams[&stream].segments;
+                        let indexed: BTreeSet<u64> = segments
+                            .iter()
+                            .filter(|e| e.1.index.is_some())
+                            .map(|e| *e.0)
+                            .collect();
+                        // The blobs that fit the simulation's cold regions.
+                        let fits = |r: &crate::archive::v6::codec::Ref| {
+                            u64::from(r.len) + 64 <= SIM_PARTS.2
+                        };
+                        let fit: Vec<(u64, u8)> = segments
+                            .iter()
+                            .flat_map(|(q, e)| {
+                                let data = fits(&e.data).then_some((*q, 0));
+                                let index = e.index.as_ref().filter(|r| fits(r)).map(|_| (*q, 1));
+                                data.into_iter().chain(index)
+                            })
+                            .collect();
+                        Some((stream, indexed, fit))
                     })
                 })
             });
-            let Some(stream) = stream else { return };
-            let blobs: Vec<_> = blobs
-                .into_iter()
-                .map(|(s, _, q, w)| (s, stream, q, w))
+            let Some((stream, indexed, fit)) = stream else {
+                return;
+            };
+            // Up to three blobs of segments held, data or caller index,
+            // that fit a cold region (or, when none does, any: the writer
+            // refuses a blob that does not fit with nothing written); one
+            // move in eight also names a segment that is not held or a
+            // caller index a segment does not have, which it refuses too.
+            let n = 1 + env.sched.choose(3);
+            let bad = seqs.is_empty() || env.sched.choose(8) == 0;
+            let mut blobs: Vec<(u32, u32, u64, u8)> = (0..n)
+                .filter(|_| !seqs.is_empty())
+                .map(|_| {
+                    let (seq, which) = if fit.is_empty() {
+                        (seqs[env.sched.choose(seqs.len())], 0)
+                    } else {
+                        fit[env.sched.choose(fit.len())]
+                    };
+                    (id as u32, stream, seq, which)
+                })
                 .collect();
+            if bad {
+                let unindexed = seqs.iter().find(|q| !indexed.contains(q));
+                let blob = match unindexed {
+                    Some(&q) if env.sched.choose(2) == 0 => (id as u32, stream, q, 1),
+                    _ => (id as u32, stream, st.next_seq + 1000, 0),
+                };
+                blobs.push(blob);
+            }
             let done = commit(
                 env,
                 st,
