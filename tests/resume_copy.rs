@@ -573,7 +573,13 @@ fn a_tick_dropped_after_retries_stops_a_resumed_source() {
     sub.apply(rows(1, &[2])).unwrap();
     let err = sub.sync().unwrap_err().to_string();
     faults.clear();
-    assert!(err.contains("dropped a write"), "{err}");
+    // Each layout's writer names its own cap on failed writes.
+    let want = if region_files::is_region_file(&path) {
+        "the writer stopped after repeated failed writes"
+    } else {
+        "dropped a write"
+    };
+    assert!(err.contains(want), "{err}");
     assert!(sub.apply(rows(2, &[3])).is_err());
     drop(sub);
     assert_eq!(held(&path).1, vec![1]);
@@ -661,4 +667,16 @@ fn a_sync_that_outlasts_its_retries_stops_the_source_and_changes_nothing() {
     assert!(sub.apply(rows(1, &[4])).is_err(), "the source stopped");
     drop(sub);
     assert_eq!(held(&path), (vec![], vec![1, 2, 3]));
+}
+
+#[cfg(feature = "test-support")]
+#[path = "support/region_files.rs"]
+mod region_files;
+
+/// Every test in this file again, on region files: a resumed copy does not
+/// depend on the layout it writes.
+#[cfg(feature = "test-support")]
+#[test]
+fn every_test_here_passes_on_region_files() {
+    region_files::rerun_on_region_files("every_test_here_passes_on_region_files", &[]);
 }

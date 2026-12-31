@@ -71,7 +71,7 @@ fn run(layout: &str, args: Vec<String>, expected: usize) {
 
 /// Bit 0 of the header meta's `reserved` field, file bytes 50 and 51:
 /// "regions" (FORMAT-v6-regions §R2.1, §R11).
-fn is_region_file(path: &std::path::Path) -> bool {
+pub fn is_region_file(path: &std::path::Path) -> bool {
     let b = std::fs::read(path).unwrap();
     u16::from_le_bytes([b[50], b[51]]) & 1 == 1
 }
