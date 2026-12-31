@@ -101,6 +101,31 @@ fn layout_choice(layout: Layout) -> super::super::v6::writer::LayoutChoice {
     }
 }
 
+/// The layout [`ArchiveMut::create`] and [`ArchiveMut::open`] write: the
+/// linear layout, or, with the `test-support` feature and
+/// `DENDRO_TEST_LAYOUT=regions` in the environment when it is first asked,
+/// the regions layout at its default size (`regions:<MiB>` for another),
+/// so that a test binary runs whole on region files.
+fn default_layout() -> Layout {
+    #[cfg(feature = "test-support")]
+    {
+        static LAYOUT: std::sync::OnceLock<Layout> = std::sync::OnceLock::new();
+        *LAYOUT.get_or_init(|| {
+            let v = std::env::var("DENDRO_TEST_LAYOUT").unwrap_or_default();
+            match v.split_once(':') {
+                _ if v.is_empty() || v == "linear" => Layout::Linear,
+                _ if v == "regions" => Layout::regions(),
+                Some(("regions", mib)) => Layout::Regions {
+                    region_bytes: mib.parse::<u64>().expect("regions:<MiB>") << 20,
+                },
+                _ => panic!("DENDRO_TEST_LAYOUT {v}: linear, regions or regions:<MiB>"),
+            }
+        })
+    }
+    #[cfg(not(feature = "test-support"))]
+    Layout::Linear
+}
+
 fn no_source(source_id: i64) -> Error {
     Error::Message(format!("no source with id {source_id}"))
 }
@@ -128,7 +153,11 @@ impl ArchiveMut {
     }
 
     pub(crate) fn create_with(path: &Path, faults: Faults) -> Result<Self> {
-        Ok(Self::wrap(LogWriter::create(path, faults)?))
+        Ok(Self::wrap(LogWriter::create_as(
+            path,
+            faults,
+            layout_choice(default_layout()),
+        )?))
     }
 
     /// [`create`](Self::create) in `layout`. **Unstable**: see [`Layout`].
@@ -244,7 +273,7 @@ impl ArchiveMut {
     }
 
     pub(crate) fn open_with(path: &Path, faults: Faults) -> Result<Self> {
-        Self::open_with_as(path, faults, Layout::Linear)
+        Self::open_with_as(path, faults, default_layout())
     }
 
     /// [`open_with_layout`](Self::open_with_layout) with the filesystem
@@ -316,6 +345,21 @@ impl ArchiveMut {
     #[cfg(any(test, feature = "test-support"))]
     pub fn open_with_faults(path: &Path, faults: &super::Faults) -> Result<Self> {
         Self::open_with(path, faults.0.clone())
+    }
+
+    /// [`create_with_layout`](Self::create_with_layout), with the
+    /// writer's filesystem calls passing through `faults`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn create_with_layout_and_faults(
+        path: &Path,
+        layout: Layout,
+        faults: &super::Faults,
+    ) -> Result<Self> {
+        Ok(Self::wrap(LogWriter::create_as(
+            path,
+            faults.0.clone(),
+            layout_choice(layout),
+        )?))
     }
 
     /// [`open_with_layout`](Self::open_with_layout), with the writer's
