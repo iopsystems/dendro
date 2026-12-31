@@ -603,3 +603,145 @@ fn small_operations_fill_a_region_to_the_brim() {
     drop(db);
     check_row_copies(&path, S);
 }
+
+/// `n` clock offsets of the source `id`, committed 1,000 at a time. They
+/// stay inline in the `Index`, and a copy writes them before any row.
+fn clock_offsets(db: &mut ArchiveMut, id: i64, n: i64) {
+    for c in 0..n / 1000 {
+        db.transaction(|tx| {
+            for i in 0..1000 {
+                tx.insert_clock_offset(id, c * 1000 + i, i)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+/// A region file of 4 MiB regions at `path` with 250,000 clock offsets,
+/// which grow the `Index` to nearly 4 MiB less 256 KiB, then 600 rows of
+/// 1 KiB, each in its own commit: live rows of one stream, or caller rows
+/// of one name.
+fn small_rows_beside_a_large_index(path: &Path, live: bool) {
+    let mut db = ArchiveMut::create_with_layout(path, rg(S)).unwrap();
+    let id = db.insert_source(&meta(0, 1, 1)).unwrap();
+    clock_offsets(&mut db, id, 250_000);
+    for t in 0..600 {
+        if live {
+            db.insert_wal_rows(id, &[wal("cpu", t, 1000)]).unwrap();
+        } else {
+            let row = CallerRow {
+                ts: t,
+                blob: vec![t as u8; 1000],
+            };
+            db.insert_caller_rows(id, "events", &[row]).unwrap();
+        }
+    }
+}
+
+/// §R9: the source took each row in its own commit; a copy whose row
+/// operation of 256 KiB does not fit the room beside the `Index` writes
+/// the rows in smaller operations. Live rows.
+#[test]
+fn small_live_rows_beside_a_large_index_are_copied() {
+    let (_d, path) = tmp();
+    small_rows_beside_a_large_index(&path, true);
+    check_copies(&path, S);
+}
+
+/// The same with caller rows.
+#[test]
+fn small_caller_rows_beside_a_large_index_are_copied() {
+    let (_d, path) = tmp();
+    small_rows_beside_a_large_index(&path, false);
+    check_copies(&path, S);
+}
+
+/// The limit §R9 states for rows: one live row of nearly a region,
+/// written beside a small `Index`, cannot be copied once 20,000 clock
+/// offsets have grown the `Index`, since one row is not split. The copy
+/// is refused and leaves no file, not even its temporary one.
+#[test]
+fn a_row_that_fit_only_beside_a_small_index_is_not_copied() {
+    let (d, path) = tmp();
+    let mut db = ArchiveMut::create_with_layout(&path, rg(S)).unwrap();
+    let id = db.insert_source(&meta(0, 1, 1)).unwrap();
+    db.insert_wal_rows(id, &[wal("cpu", 1, S as usize - (200 << 10))])
+        .unwrap();
+    clock_offsets(&mut db, id, 20_000);
+    drop(db);
+    let src = Archive::open(&path).unwrap();
+    assert!(src.verify(Depth::Full).unwrap().problems.is_empty());
+    let a = d.path().join("a.dendro");
+    let e = src.snapshot_into(&a).unwrap_err();
+    assert!(e.to_string().contains("does not fit a region"), "{e}");
+    let left: Vec<_> = std::fs::read_dir(d.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["src.dendro"], "the copy left a file");
+    let e = src.serialize().unwrap_err();
+    assert!(e.to_string().contains("does not fit a region"), "{e}");
+}
+
+/// §R9: caller rows under a name of nearly 2 MiB, which both the `Index`
+/// and the rows' operation hold: the operation is written in parts small
+/// enough for the room the `Index` leaves.
+#[test]
+fn caller_rows_under_a_long_name_are_copied() {
+    let (_d, path) = tmp();
+    let mut db = ArchiveMut::create_with_layout(&path, rg(S)).unwrap();
+    let id = db.insert_source(&meta(0, 1, 1)).unwrap();
+    let name = "n".repeat((2 << 20) - (50 << 10));
+    for t in 0..600 {
+        let row = CallerRow {
+            ts: t,
+            blob: vec![t as u8; 1000],
+        };
+        db.insert_caller_rows(id, &name, &[row]).unwrap();
+    }
+    drop(db);
+    check_copies(&path, S);
+}
+
+/// Conversion writes rows as copies do: a v5 file with 600 caller rows of
+/// 1 KiB after 250,000 clock offsets converts to 4 MiB regions with its
+/// rows.
+#[cfg(feature = "read-v5")]
+#[test]
+fn a_v5_file_of_small_rows_beside_a_large_index_converts() {
+    let (_d, path) = tmp();
+    let id = {
+        let mut db = crate::archive::sqlite::ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&meta(0, 1, 1)).unwrap();
+        for c in 0..250i64 {
+            db.transaction(|tx| {
+                for i in 0..1000 {
+                    tx.insert_clock_offset(id, c * 1000 + i, i)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        let r: Vec<_> = (0..600)
+            .map(|t| CallerRow {
+                ts: t,
+                blob: vec![t as u8; 1000],
+            })
+            .collect();
+        db.insert_caller_rows(id, "events", &r).unwrap();
+        id
+    };
+    drop(ArchiveMut::open_with_layout(&path, rg(S)).unwrap());
+    assert_eq!(region_bytes_of(&path), Some(S));
+    let db = Archive::open(&path).unwrap();
+    let rows = db
+        .read_caller_rows(id, "events", i64::MIN, i64::MAX)
+        .unwrap();
+    assert_eq!(rows.len(), 600);
+    assert!(rows
+        .iter()
+        .enumerate()
+        .all(|(t, r)| r.ts == t as i64 && r.blob == vec![t as u8; 1000]));
+    assert!(db.verify(Depth::Full).unwrap().problems.is_empty());
+}

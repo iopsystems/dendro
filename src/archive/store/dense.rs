@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use super::super::v6::catalog::Catalog;
 use super::super::v6::fault::Faults;
-use super::super::v6::ops::{op_lens, AddSource, Op, PutDocument, SegmentOp, WalRowOp};
+use super::super::v6::ops::{halve_rows, op_lens, AddSource, Op, PutDocument, SegmentOp, WalRowOp};
 use super::super::v6::writer::regions::{commit_record_len, RowOps};
 use super::super::v6::writer::{LayoutChoice, LogWriter};
 use super::{read_failed, Archive};
@@ -118,7 +118,7 @@ impl<'a> Batcher<'a> {
     /// the head region had when the commit's first op was pushed. A commit
     /// whose first op does not fit that room is sized to an empty region's,
     /// since the writer changes region before writing it.
-    fn push_region(&mut self, op: Op<Vec<u8>>, bytes: usize) -> Result<()> {
+    fn push_region(&mut self, mut op: Op<Vec<u8>>, bytes: usize) -> Result<()> {
         let (m, b) = op_lens(&op);
         if let Some((meta, body, room)) = self.room {
             if !self.ops.is_empty() && commit_record_len(meta + m, body + b) > room {
@@ -127,6 +127,17 @@ impl<'a> Batcher<'a> {
         }
         if self.ops.is_empty() {
             let room = self.w.region_batch_room(m, b).expect("a region file");
+            if commit_record_len(4 + m, b) > room {
+                // A row operation too long for the room beside a large
+                // `Index` is halved, since its rows may each fit.
+                op = match halve_rows(op) {
+                    Ok((first, rest)) => {
+                        self.push_region(first, bytes / 2)?;
+                        return self.push_region(rest, bytes - bytes / 2);
+                    }
+                    Err(op) => op,
+                };
+            }
             self.room = Some((4, 0, room));
         }
         if let Some((meta, body, _)) = &mut self.room {

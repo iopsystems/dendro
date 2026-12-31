@@ -318,6 +318,46 @@ pub(crate) fn encode_commit_in<B: AsRef<[u8]>>(
     (meta, body)
 }
 
+/// The two halves, in row order, of a live-row or caller-row operation of
+/// more than one row; any other operation is given back as `Err`.
+pub(crate) fn halve_rows<B>(op: Op<B>) -> Result<(Op<B>, Op<B>), Op<B>> {
+    match op {
+        Op::WalRows {
+            source_id,
+            mut rows,
+        } if rows.len() > 1 => {
+            let tail = rows.split_off(rows.len() / 2);
+            Ok((
+                Op::WalRows { source_id, rows },
+                Op::WalRows {
+                    source_id,
+                    rows: tail,
+                },
+            ))
+        }
+        Op::CallerRows {
+            source_id,
+            name,
+            mut rows,
+        } if rows.len() > 1 => {
+            let tail = rows.split_off(rows.len() / 2);
+            Ok((
+                Op::CallerRows {
+                    source_id,
+                    name: name.clone(),
+                    rows,
+                },
+                Op::CallerRows {
+                    source_id,
+                    name,
+                    rows: tail,
+                },
+            ))
+        }
+        op => Err(op),
+    }
+}
+
 /// The bytes `op` adds to a commit's meta and to its body, as
 /// [`encode_commit`] lays them out: a commit's meta is 4 bytes plus the sum
 /// of its operations' metas, and its body the sum of their bodies. Nothing

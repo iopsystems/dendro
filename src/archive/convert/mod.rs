@@ -20,7 +20,7 @@ use super::sqlite;
 use super::store::{mint_uuid, Archive};
 use super::types::{Revision, SourceRow};
 use super::v6::fault::Faults;
-use super::v6::ops::{op_lens, AddSource, Op, PutDocument, SegmentOp, WalRowOp};
+use super::v6::ops::{halve_rows, op_lens, AddSource, Op, PutDocument, SegmentOp, WalRowOp};
 use super::v6::writer::regions::{commit_record_len, RowOps};
 use super::v6::writer::LogWriter;
 use crate::error::{Error, Result};
@@ -71,7 +71,7 @@ struct Batcher<'a> {
 }
 
 impl Batcher<'_> {
-    fn push(&mut self, op: Op<Vec<u8>>, bytes: usize) -> Result<()> {
+    fn push(&mut self, mut op: Op<Vec<u8>>, bytes: usize) -> Result<()> {
         if self.w.region_room().is_some() {
             let (m, b) = op_lens(&op);
             if let Some((meta, body, room)) = self.room {
@@ -81,6 +81,17 @@ impl Batcher<'_> {
             }
             if self.ops.is_empty() {
                 let room = self.w.region_batch_room(m, b).expect("a region file");
+                if commit_record_len(4 + m, b) > room {
+                    // A row operation too long for the room beside a large
+                    // `Index` is halved, since its rows may each fit.
+                    op = match halve_rows(op) {
+                        Ok((first, rest)) => {
+                            self.push(first, bytes / 2)?;
+                            return self.push(rest, bytes - bytes / 2);
+                        }
+                        Err(op) => op,
+                    };
+                }
                 self.room = Some((4, 0, room));
             }
             if let Some((meta, body, _)) = &mut self.room {
