@@ -525,10 +525,11 @@ Init ==
             num |-> 1, gnum |-> 1, ab |-> FALSE, cat |-> {}, use |-> {0}, n |-> -1, nh |-> 0,
             c |-> -1, ch |-> 0, ck |-> 0, copy |-> {}, high |-> 1, mark |-> FALSE, held |-> {},
             hhs |-> 1, tp |-> -1, hok |-> FALSE, hp |-> {}, fl |-> 0,
-            pt |-> {}, pq |-> 0, rq |-> 0, lp |-> {}, li |-> {}]
+            pt |-> {}, pq |-> 0, rq |-> 0, lp |-> {}, li |-> {}, hf |-> FALSE]
     /\ g = [expect |-> {}, unsure |-> {}, refused |-> FALSE, durBad |-> FALSE,
             punchBad |-> FALSE, crashes |-> 0, opens |-> 0, capped |-> FALSE,
-            fidx |-> {}, adopted |-> FALSE, okp |-> FALSE, oh |-> 0, oseq |-> 0]
+            fidx |-> {}, adopted |-> FALSE, okp |-> FALSE, oh |-> 0, oseq |-> 0,
+            odur |-> FALSE]
     /\ rd = [r \in Readers |-> NoA]
     /\ view = [r \in Readers |-> NoView]
     /\ rres = [r \in Readers |-> "-"]
@@ -823,7 +824,7 @@ Switch ==
        w' = [w EXCEPT !.pc = "idle", !.p = w.n, !.h = w.nh, !.k = 2, !.good = 2,
                       !.num = hi[w.nh].fn, !.gnum = hi[w.nh].fn, !.ab = FALSE, !.n = -1, !.nh = 0, !.mark = FALSE,
                       !.held = {}, !.hok = FALSE, !.hp = {}, !.pt = nm, !.pq = 0, !.rq = 0, !.lp = nm,
-                      !.li = li]
+                      !.li = li, !.hf = FALSE]
 
 HSyncOK ==
     /\ w.pc = "hsync"
@@ -844,7 +845,9 @@ HSyncOK ==
 (* RetryMove: after a failed header sync, the change leaves the position   *)
 (* (still in use, held until a change completes) for another; CapN counts *)
 (* it once, when it becomes held.                                         *)
-(* With Parts, a failed Index sync holds its parts' regions (§R7.2).      *)
+(* With Parts, a failed Index sync holds its parts' regions (§R7.2), and  *)
+(* a failed header sync sets w.hf: the retry goes from step 2, past the   *)
+(* parts, so no part is written until the change completes (§R6.3).       *)
 ChangeSyncBad ==
     /\ w.pc \in {"hsync", "isync"}
     /\ SyncBad
@@ -852,7 +855,8 @@ ChangeSyncBad ==
            hd == IF fi = 0 THEN w.held ELSE HoldParts(rec[fi].pt) IN
        /\ w' = IF RetryMove /\ ~w.hok
                THEN [w EXCEPT !.pc = "idle", !.nh = 0, !.n = -1, !.held = hd \cup {w.n},
-                              !.hp = w.hp \cup {w.n}, !.fl = IF w.n \in w.hp THEN w.fl ELSE Fl1]
+                              !.hp = w.hp \cup {w.n}, !.fl = IF w.n \in w.hp THEN w.fl ELSE Fl1,
+                              !.hf = Parts]
                ELSE [w EXCEPT !.pc = "idle", !.nh = IF w.hok THEN w.nh ELSE 0, !.held = hd]
        /\ g' = IF fi = 0 THEN g ELSE [g EXCEPT !.fidx = FailIdx(fi)]
     /\ UNCHANGED <<cells, nreg, rec, nextR, hi, nextH, rseen, rchg, rmv>>
@@ -1034,14 +1038,17 @@ CloseSync ==
 (* Index (§R7.4 step 5's rewrite, and §R3.1's rule, whose live entries     *)
 (* return inline and move to a new part in the same Index).  Each goes in  *)
 (* the open cold region and is synced before any Index names it; at a     *)
-(* region change, before the new header (StartChange needs w.n = -1).      *)
+(* region change, before the new header (StartChange needs w.n = -1), and *)
+(* not after a failed header write or sync of the change (w.hf: §R6.3     *)
+(* sends that retry to step 2).  A writer open that completes a change    *)
+(* in progress may write parts first (§R12).                               *)
 (* MutPartNoSync: no sync of its own; with a change, it is written after   *)
 (* the header's sync, before the Index.                                    *)
 PartWrite(q) ==
     LET body == IF q = 0 THEN w.cat \ InPart ELSE rec[q].cat \cap w.cat
         id == nextR IN
     /\ Parts /\ w.pq = 0 /\ w.c # -1 /\ w.ck <= K /\ nextR <= MaxRec
-    /\ \/ w.pc = "idle" /\ w.n = -1
+    /\ \/ w.pc = "idle" /\ w.n = -1 /\ ~w.hf
        \/ MutPartNoSync /\ w.pc = "idx"
     /\ (q # 0 => rec[q].p # w.c)
     /\ body # {}
@@ -1235,7 +1242,7 @@ Reopen ==
                               \cup (IF mv THEN {s.ip} ELSE {}),
                      hhs |-> IF Tomb THEN HighHead(cells, nreg) ELSE 1, tp |-> -1,
                      hok |-> FALSE, hp |-> IF mv THEN {s.ip} ELSE {}, fl |-> 0,
-                     pt |-> rec[lastI].pt, pq |-> 0, rq |-> 0, lp |-> lpo, li |-> li]
+                     pt |-> rec[lastI].pt, pq |-> 0, rq |-> 0, lp |-> lpo, li |-> li, hf |-> FALSE]
             /\ g' = [g EXCEPT !.durBad = g.durBad \/ ~DurOK(s.cat), !.expect = s.cat,
                               !.unsure = Pending(s), !.opens = g.opens + 1,
                               !.adopted = g.adopted \/ \E i \in 1..Len(s.ids) : s.ids[i] \in g.fidx,
@@ -1243,7 +1250,9 @@ Reopen ==
                               \* IdxHold, for the witnesses: the in-progress header the
                               \* open found, and the seq the open's writer starts from.
                               !.oh = IF IdxHold /\ s.ip # -1 THEN cells[s.ip][0] ELSE 0,
-                              !.oseq = IF IdxHold THEN HighSeq(cells, nreg, s.ids) ELSE 0]
+                              !.oseq = IF IdxHold THEN HighSeq(cells, nreg, s.ids) ELSE 0,
+                              \* and whether every record of the log it read was durable.
+                              !.odur = IdxHold /\ \A i \in 1..Len(s.ids) : s.ids[i] \in synced]
     /\ UNCHANGED <<nreg, rec, nextR, hi, nextH>>
     /\ UnchRd
     /\ Observe
@@ -2128,8 +2137,9 @@ HoldKept == Live => \A id \in 1..(nextR - 1) :
                => RefRegs(r) \cup PartRegs(r.pt) \subseteq w.use
 
 (* reg_p_rewrite_read: the reader opens only after the seventh record     *)
-(* write (in its configs, the Index that names the rewritten part).        *)
-ShapeRewrite == \A r \in Readers : (rd[r].op = "open" /\ rd[r].pc # "idle") => nextR = 8
+(* write (in its configs, the Index that names the rewritten part) with   *)
+(* no change in progress (so that Index, if a change's, is durable).       *)
+ShapeRewrite == \A r \in Readers : (rd[r].op = "open" /\ rd[r].pc # "idle") => (nextR = 8 /\ w.n = -1)
 
 (* IdxHold witnesses, each expected to fail.  NoHoldRelease: an Index in a *)
 (* base's log names an item in another region inline; a later commit in   *)
@@ -2161,16 +2171,19 @@ NoOpenRedoFailed == ~(OpenRedo /\ \E id \in g.fidx : rec[id].h = g.oh)
 (* §R12, "a part rewritten ...": a durable Index names a part that        *)
 (* replaced another, and the replaced part's region holds a tombstone     *)
 (* written after a writer open (NoRewriteOpenFree), or a reader's view    *)
-(* holds the rewritten part while that region holds a tombstone            *)
-(* (NoRewriteReadFree).                                                    *)
+(* holds the rewritten part, named by a durable Index, while that region  *)
+(* holds a tombstone (NoRewriteReadFree).  g.odur: the log the writer open *)
+(* read was durable before it.                                              *)
 RewriteFreed(pid, after) ==
     /\ rec[pid].kind = "P" /\ rec[pid].x # 0
     /\ HRole(cells[rec[rec[pid].x].p][0]) = "T" /\ HS(cells[rec[rec[pid].x].p][0]) > after
-NoRewriteOpenFree == ~(/\ g.opens >= 1
+NoRewriteOpenFree == ~(/\ g.opens >= 1 /\ g.odur
                        /\ \E id \in synced : /\ rec[id].kind = "I" /\ rec[id].seq <= g.oseq
                                              /\ \E pid \in rec[id].pt : RewriteFreed(pid, g.oseq))
 NoRewriteReadFree == \A r \in Readers :
-                        ~(view[r].ok /\ \E pid \in view[r].pts : RewriteFreed(pid, 0))
+                        ~(/\ view[r].ok
+                          /\ \E id \in synced : /\ rec[id].kind = "I"
+                                                /\ \E pid \in rec[id].pt \cap view[r].pts : RewriteFreed(pid, 0))
 
 TypeOK ==
     /\ nreg \in 1..NP /\ dnreg \in 1..NP
