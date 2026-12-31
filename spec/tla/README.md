@@ -758,8 +758,13 @@ not.
 The hold is not checked with what only non-parts configs turn on:
 `Markers`, `PunchFail` (and `TailSure`), `PunchLazy`, `Pub`, `CapN`,
 `HSBound` and `MoveBack` are off in every parts config, and no parts
-config has two readers, a reader with two operations (`MaxOps = 2`),
-the liveness check (`OpsEnd`), or two crashes with two writer opens.
+config has two readers, a reader with two operations after its open
+(`MaxOps = 2`), the liveness check (`OpsEnd`), or two crashes with two
+writer opens. Nor does any combine a reader with a crash, a writer
+open, a close, failed syncs or dropped pages; cleaning (`Clean`) with a
+crash, a writer open, failed syncs, dropped pages or a reader's
+operation after its open (a refresh, a second open or a blob read); or
+`IdxSame` with a reader or dropped pages.
 
 Witnesses:
 

@@ -2114,13 +2114,20 @@ views (`Pub`), the cap on held positions (`CapN`), `HSBound`, and a
 retry at an earlier attempt's held position (`MoveBack`, an experiment
 and a mutation). No parts config has two readers, a reader with two
 operations after its open (`MaxOps = 2`), the liveness check
-(`OpsEnd`), or two crashes with two writer opens. The other options
-that differ (`OpenPunchEarly`, `HoldToHeader`, `PresentFirst`,
-`FixIPHdr`, which `FixIPHdr2` replaces, a `Fix` or probe option off,
-and the mutations) are earlier rounds' rules, replaced since, or
-mutations.
+(`OpsEnd`), or two crashes with two writer opens. Nor does any combine
+a reader with a crash, a writer open, a close, failed syncs or dropped
+pages; cleaning (`Clean`) with a crash, a writer open, failed syncs,
+dropped pages or a reader's operation after its open (a refresh, a
+second open or a blob read); or `IdxSame` with a reader or dropped
+pages. The other options that differ are earlier rounds' rules or
+reads, replaced since (`OpenPunchEarly`, `HoldToHeader`, `PresentFirst`
+and `FixIPHdr`, which `FixIPHdr2` replaces, on; `Tomb`, `MixedRead`,
+`RetryIdx`, `RetryMove`, a `Fix` option or a probe option off), or
+mutations. Bounds differ as well: some earlier configs have `K = 4`, up
+to 11 records (`MaxRec`) or up to 10 header writes (`MaxHdr`).
 (A comparison of every parts config's constants with every other
-Regions config's.)
+Regions config's, and of the pairs of these features in passing
+configs.)
 
 ### The configs
 
