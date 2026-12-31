@@ -863,3 +863,79 @@ fn a_copy_releases_its_read_ahead_when_it_returns() {
     })
     .unwrap();
 }
+
+/// §R9: a copy reads ahead every blob it needs, documents among them,
+/// oldest region `seq` first whatever the catalog's order: the document is
+/// in the oldest region, the second source's segment in the next, and the
+/// first source's segment, live row and caller row in the newest.
+#[test]
+fn a_copy_reads_every_blob_ahead_oldest_region_first() {
+    let (d, path) = tmp();
+    let mut db = ArchiveMut::create_with_layout(&path, regions()).unwrap();
+    let a = db.insert_source(&meta(0)).unwrap();
+    let b = db.insert_source(&meta(1)).unwrap();
+    let doc = format!("\"{}\"", "d".repeat(4096));
+    db.put_document("view", "main", "v/1", &doc).unwrap();
+    let seg = SegmentMeta {
+        rows: 1,
+        first_ts: 1,
+        last_ts: 2,
+    };
+    with_writer(&db, |w| w.force_region_change());
+    db.insert_segment(b, "cpu", 0, &seg, b"segment of b")
+        .unwrap();
+    with_writer(&db, |w| w.force_region_change());
+    db.insert_segment(a, "cpu", 0, &seg, b"segment of a")
+        .unwrap();
+    db.insert_wal_rows(a, &[wal("cpu", 100)]).unwrap();
+    let row = CallerRow {
+        ts: 1,
+        blob: b"caller row".to_vec(),
+    };
+    db.insert_caller_rows(a, "events", &[row]).unwrap();
+    drop(db);
+    let src = Archive::open(&path).unwrap();
+    let reads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = reads.clone();
+    let _h = hook(move |_, _, seq| seen.borrow_mut().push(seq));
+    src.snapshot_into(&d.path().join("a.dendro")).unwrap();
+    let reads = reads.borrow().clone();
+    assert_eq!(reads.len(), 5, "every blob read ahead: {reads:?}");
+    assert!(reads.windows(2).all(|w| w[0] <= w[1]), "{reads:?}");
+    assert!(reads[0] < reads[1] && reads[1] < reads[2], "{reads:?}");
+}
+
+/// The read-ahead gives a blob's bytes only for the reference it read
+/// them for: a reference at the same offset with another length, as a
+/// damaged catalog can hold, is read from the file and checked there.
+#[test]
+fn the_read_ahead_answers_only_the_reference_it_read() {
+    let (_d, path) = tmp();
+    let mut db = ArchiveMut::create_with_layout(&path, regions()).unwrap();
+    let id = db.insert_source(&meta(0)).unwrap();
+    let seg = SegmentMeta {
+        rows: 1,
+        first_ts: 1,
+        last_ts: 2,
+    };
+    db.insert_segment(id, "cpu", 0, &seg, b"0123456789")
+        .unwrap();
+    drop(db);
+    let src = Archive::open(&path).unwrap();
+    let r = {
+        let state = src.state.borrow();
+        let s = state.catalog().sources.values().next().unwrap();
+        s.streams.values().next().unwrap().segments[&0].data
+    };
+    src.read_snapshot(|s| {
+        s.prefetch(vec![r])?;
+        let other = Ref {
+            len: r.len - 1,
+            ..r
+        };
+        assert!(s.take_prefetched(other).is_none());
+        assert_eq!(s.take_prefetched(r).as_deref(), Some(&b"0123456789"[..]));
+        Ok(())
+    })
+    .unwrap();
+}

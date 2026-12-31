@@ -679,10 +679,12 @@ fn a_regions_writer_converts_a_v5_file_in_place() {
 /// A v5 file large enough to fill several regions converts to a dense
 /// region file (FORMAT-v6-regions §R9): head regions filled in order,
 /// rows first, segments in order of `last_ts`, documents last, an `Index`
-/// at each region start and before `Closed`, none over T, with parts.
+/// at each region start and before `Closed`, none over T, with parts, and
+/// one commit in each head region.
 #[test]
 fn a_large_v5_file_converts_to_a_dense_region_file() {
-    use crate::archive::store::copy_tests::{check_dense, regions, small_parts, S};
+    use crate::archive::store::copy_tests::{check_dense, head_logs, regions, small_parts, S};
+    use crate::archive::v6::record::Kind;
     let _p = small_parts();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v5.dendro");
@@ -732,6 +734,13 @@ fn a_large_v5_file_converts_to_a_dense_region_file() {
         Some(S)
     );
     check_dense(&path);
+    // A commit that starts a region is sized to the region's room, not to
+    // the room left in the region before: each head region holds one.
+    let bytes = std::fs::read(&path).unwrap();
+    for (i, log) in head_logs(&bytes, S).iter().enumerate() {
+        let commits = log.iter().filter(|r| r.0 == Kind::Commit as u8).count();
+        assert_eq!(commits, 1, "head {i}: {log:?}");
+    }
     assert_eq!(rows_of_v5_copy(&Archive::open(&path).unwrap()), want);
 }
 
@@ -912,4 +921,25 @@ fn rows_of_v5(path: &Path) -> Streams {
 
 fn rows_of_v5_copy(db: &Archive) -> Streams {
     streams!(db)
+}
+
+/// A conversion to the regions layout leaves the file whole regions
+/// (FORMAT-v6-regions §R6.1): a small v5 file's copy is region 0, whole,
+/// at 64 MiB regions, more than the zeros its commits write ahead.
+#[test]
+fn a_small_v5_file_converts_to_one_whole_region() {
+    use crate::archive::v6::writer::regions::ZEROS_AHEAD;
+    const N: u64 = 64 << 20;
+    assert!(N > 4 * ZEROS_AHEAD);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.dendro");
+    {
+        let mut db = sqlite::ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&meta("s")).unwrap();
+        db.insert_wal_rows(id, &[row("cpu", 1)]).unwrap();
+    }
+    let layout = crate::archive::Layout::Regions { region_bytes: N };
+    drop(ArchiveMut::open_with_layout(&path, layout).unwrap());
+    let len = std::fs::metadata(&path).unwrap().len();
+    assert_eq!(len, crate::archive::v6::region::FIRST_REGION + N);
 }

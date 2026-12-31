@@ -2543,3 +2543,27 @@ mod renamed_dir_tests {
         assert!(renamed_dir_path(&a.join("missing.dendro")).is_err());
     }
 }
+
+#[cfg(test)]
+mod memory_media_tests {
+    use super::{Faults, Media};
+
+    /// In memory, `write_zeros` zeroes bytes written before, and `grow_to`
+    /// and `write_zeros` past the end extend with zeros, as on a file: a
+    /// buffer a region file is written into reads the same as the file.
+    #[test]
+    fn memory_media_zero_what_was_written() {
+        let f = Faults::none();
+        let mut m = Media::Memory(Vec::new());
+        m.write_at(&f, &[7; 64], 0).unwrap();
+        m.write_zeros(&f, 16, 48).unwrap();
+        m.write_zeros(&f, 60, 80).unwrap();
+        m.grow_to(&f, 100).unwrap();
+        let Media::Memory(v) = &m else { unreachable!() };
+        let mut want = vec![7u8; 64];
+        want[16..48].fill(0);
+        want.resize(100, 0);
+        want[60..64].fill(0);
+        assert_eq!(v, &want);
+    }
+}

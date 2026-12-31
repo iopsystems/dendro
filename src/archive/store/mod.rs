@@ -2128,7 +2128,6 @@ impl Archive {
 
     /// Open the file again from its newest index, whatever the view holds.
     fn reopen(&self) -> Result<()> {
-        self.prefetched.borrow_mut().clear();
         let mut state = self.state.borrow_mut();
         if let State::Reader { io, view } = &mut *state {
             let opened = log::open(&*io, &self.what)?;
