@@ -1137,3 +1137,96 @@ fn cold_region_failures_count_toward_the_cap() {
         );
     }
 }
+
+/// 2,000 sources, each with about 2 KB of labels, which never move, and
+/// a metadata map of one short key, smaller than a `Parts` entry.
+fn many_sources(db: &mut ArchiveMut) -> crate::error::Result<()> {
+    for i in 0..2000 {
+        let m = SourceMeta {
+            labels: [("n".to_string(), format!("{i:06}{}", "x".repeat(1980)))].into(),
+            metadata: [("k".to_string(), "v".to_string())].into(),
+            clock_anchor_wall_ns: 0,
+        };
+        db.insert_source(&m)?;
+    }
+    Ok(())
+}
+
+/// §R3.1 "The writer": a part is taken only when it shortens the `Index`.
+/// A metadata map smaller than its `Parts` entry stays inline, so a file
+/// of 2,000 sources whose labels fill most of a region takes every source
+/// and every row it takes with T too large for any part: moving the maps
+/// would have made the `Index` larger and refused them.
+#[test]
+fn a_map_smaller_than_its_parts_entry_stays_inline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.dendro");
+    let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
+    many_sources(&mut db).unwrap();
+    db.with_log_writer(|w| w.write_index()).unwrap();
+    assert!(db.with_log_writer(|w| w.parts_held()).is_empty());
+    let id = db.read_sources().unwrap()[0].id;
+    for i in 0..4 {
+        let row = crate::archive::WalRow {
+            stream: "w".into(),
+            ts: i + 1,
+            wall_offset: 0,
+            row: vec![7; 5000],
+        };
+        db.insert_wal_rows(id, &[row]).unwrap();
+    }
+    drop(db);
+    verified(&path);
+}
+
+/// The same for a file written with T too large for any part, then
+/// opened for writing with §R3.1's T.
+#[test]
+fn a_file_without_parts_takes_rows_after_an_open_with_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.dendro");
+    {
+        let _l = limits(NO_PARTS.0, NO_PARTS.1);
+        let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
+        many_sources(&mut db).unwrap();
+    }
+    let mut db = ArchiveMut::open_with_layout(&path, layout()).unwrap();
+    let id = db.read_sources().unwrap()[0].id;
+    for i in 0..4 {
+        let row = crate::archive::WalRow {
+            stream: "w".into(),
+            ts: i + 1,
+            wall_offset: 0,
+            row: vec![7; 5000],
+        };
+        db.insert_wal_rows(id, &[row]).unwrap();
+    }
+    drop(db);
+    verified(&path);
+}
+
+/// With parts of one segment entry each, the smallest `Segments` part, no
+/// `Index` is longer than the same catalog's with no part at all. A
+/// segment's inline entry is longer than a `Parts` entry, so such a part
+/// shortens the `Index` whether or not the writer measures it; this test
+/// does not fail when the writer takes parts that do not.
+#[test]
+fn a_one_entry_part_is_taken_only_when_it_shortens_the_index() {
+    let lens = |t: (u64, u64)| {
+        let _l = limits(t.0, t.1);
+        let mut r = Rec::new();
+        r.segments(1, 60, 20);
+        r.index();
+        let len = r.w(|w| w.last_index_len_for_test());
+        let parts = r.parts_of().len();
+        reopens_as_written(&mut r);
+        (len, parts)
+    };
+    let (with, parts) = lens((1 << 10, 1));
+    let (without, none) = lens(NO_PARTS);
+    assert_eq!(none, 0);
+    assert!(
+        with <= without,
+        "{with} bytes with {parts} parts, {without} without"
+    );
+}

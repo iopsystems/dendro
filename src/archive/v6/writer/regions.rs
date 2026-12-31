@@ -508,6 +508,13 @@ pub(crate) enum Mutation {
     /// After a part's failed write or sync, the parts the same attempt
     /// wrote and synced before it are kept for the next `Index`.
     KeepAttemptPartsAfterFailure,
+    /// A new part is taken whether or not it shortens the `Index`, and any
+    /// non-empty metadata map moves.
+    MoveWhateverTheSize,
+    /// New parts take the source of the newest inline entry first.
+    NewestSourceFirst,
+    /// Metadata maps move smallest first.
+    SmallestMetadataFirst,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -544,6 +551,9 @@ impl Mutation {
             Mutation::ColdFailuresUncounted,
             Mutation::ColdStaysOpenAfterFailure,
             Mutation::KeepAttemptPartsAfterFailure,
+            Mutation::MoveWhateverTheSize,
+            Mutation::NewestSourceFirst,
+            Mutation::SmallestMetadataFirst,
         ];
         let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
             return Mutation::None;
@@ -562,6 +572,15 @@ enum Rule {
     /// A header retry or a writer open: the lowest free position, not
     /// held, whose header block is a tombstone or does not check.
     NotChecking,
+}
+
+/// The refusal of an `Index` of `len` bytes that does not fit an empty
+/// region of `region_bytes` beside a marker (§R2.1, §R3.1).
+fn index_too_large(len: u64, region_bytes: u64) -> Error {
+    Error::Message(format!(
+        "the Index of {len} bytes does not fit an empty region of {region_bytes} bytes \
+         with what can move in parts moved (FORMAT-v6-regions §R3.1)"
+    ))
 }
 
 fn corrupt(what: &str, detail: impl Into<String>) -> Error {
@@ -688,6 +707,9 @@ enum Mutation {
     ColdFailuresUncounted,
     ColdStaysOpenAfterFailure,
     KeepAttemptPartsAfterFailure,
+    MoveWhateverTheSize,
+    NewestSourceFirst,
+    SmallestMetadataFirst,
 }
 
 /// A test's change to a file before a writer open reads its tail again.
@@ -1658,8 +1680,10 @@ impl LogWriter {
         if record.len() as u64 + MARKER_LEN > region_bytes - HEADER_BLOCK {
             // Even with every entry and metadata map that can move in
             // parts, the `Index` does not fit an empty region (§R2.1): what
-            // does not move (§R3.1) is too large. Nothing is written, and
-            // the change stays as it was.
+            // does not move (§R3.1) is too large. `prepare_parts` refuses
+            // such an `Index` as planned, before any part is written; this
+            // measures the record itself, and the header is not written.
+            // The change stays as it was.
             undo(self, false);
             let r = self.rg_mut();
             if r.pending.is_none() {
@@ -1667,11 +1691,7 @@ impl LogWriter {
                     abandoned: prev.abandoned,
                 });
             }
-            return Err(Error::Message(format!(
-                "the Index of {} bytes does not fit an empty region of {region_bytes} bytes \
-                 with what can move in parts moved (FORMAT-v6-regions §R3.1)",
-                record.len()
-            )));
+            return Err(index_too_large(record.len() as u64, region_bytes));
         }
         // Growth: the file's length holds the region whole before its
         // header is written, so a reader's vector holds the position.

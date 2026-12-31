@@ -30,7 +30,7 @@ use crate::archive::v6::catalog::{Catalog, Segment};
 use crate::archive::v6::codec::{len32, Blob, Put, Ref};
 use crate::archive::v6::index::{self, encode_index_in, put_segment, Addrs, IndexMeta};
 use crate::archive::v6::io::ReadAt;
-use crate::archive::v6::log;
+use crate::archive::v6::log::{self, MARKER_LEN};
 use crate::archive::v6::ops::Op;
 use crate::archive::v6::record::{encode_seeded, read_framed, Kind, Layout};
 use crate::archive::v6::region::parts::{
@@ -182,8 +182,10 @@ impl Regions {
     /// entries, oldest `last_ts` first, each of one source (that of the
     /// oldest inline entry left) and at most `part_max` bytes of entries,
     /// then sources' metadata, largest first, until the `Index` is at
-    /// most T less [`INDEX_SLACK`], or nothing more can move. Writes
-    /// nothing.
+    /// most T less [`INDEX_SLACK`], or nothing more can move. A new part
+    /// is taken only when the `Index` naming it is shorter than without
+    /// it: a source whose part would not shorten it keeps those entries,
+    /// or that map, inline. Writes nothing.
     pub(super) fn plan(&self, catalog: &Catalog) -> Plan {
         let mut keep: Vec<usize> = (0..self.parts.len()).collect();
         let mut died = 0;
@@ -203,54 +205,80 @@ impl Regions {
         let placeholder = addr(self.head_in_use().seq, HEADER_BLOCK);
         let mut new: Vec<(u32, Body)> = Vec::new();
         let mut new_refs: Vec<Ref> = Vec::new();
+        // Sources whose next part, of segments (`false`) or of metadata
+        // (`true`), would not shorten the `Index`.
+        let mut skip: BTreeSet<(bool, u32)> = BTreeSet::new();
+        let mut len = self.index_len(catalog, &self.named_with(&keep, &new, &new_refs));
         loop {
-            let named: Vec<NamedPart<'_>> = keep
-                .iter()
-                .map(|&k| self.parts[k].named())
-                .chain(new.iter().zip(&new_refs).map(|((s, b), r)| NamedPart {
-                    source_id: *s,
-                    body: *r,
-                    content: b,
-                    dead: &[],
-                }))
-                .collect();
-            let len = self.index_len(catalog, &named);
             if len.saturating_add(INDEX_SLACK) <= self.part_t {
-                return Plan {
-                    keep,
-                    died,
-                    new,
-                    len,
-                };
+                break;
             }
-            let metadata_parts: BTreeSet<u32> = named
-                .iter()
-                .filter(|p| matches!(p.content, Body::Metadata(_)))
-                .map(|p| p.source_id)
-                .collect();
-            let (inline, _) = rparts::split(catalog, &named);
-            drop(named);
-            let Some((source_id, body)) = self.next_part(&inline, &metadata_parts) else {
-                return Plan {
-                    keep,
-                    died,
-                    new,
-                    len,
-                };
+            let (inline, metadata_parts) = {
+                let named = self.named_with(&keep, &new, &new_refs);
+                let metadata_parts: BTreeSet<u32> = named
+                    .iter()
+                    .filter(|p| matches!(p.content, Body::Metadata(_)))
+                    .map(|p| p.source_id)
+                    .collect();
+                (rparts::split(catalog, &named).0, metadata_parts)
             };
+            let Some((source_id, body)) = self.next_part(&inline, &metadata_parts, &skip) else {
+                break;
+            };
+            let metadata = matches!(body, Body::Metadata(_));
             new_refs.push(Ref {
                 offset: placeholder,
                 len: len32(body.encode(a).len()),
                 crc: 0,
             });
             new.push((source_id, body));
+            let with = self.index_len(catalog, &self.named_with(&keep, &new, &new_refs));
+            if with < len || self.mutated(Mutation::MoveWhateverTheSize) {
+                len = with;
+            } else {
+                new.pop();
+                new_refs.pop();
+                skip.insert((metadata, source_id));
+            }
         }
+        Plan {
+            keep,
+            died,
+            new,
+            len,
+        }
+    }
+
+    /// The writer's parts `keep`, then the new parts `new` at `refs`.
+    fn named_with<'a>(
+        &'a self,
+        keep: &[usize],
+        new: &'a [(u32, Body)],
+        refs: &[Ref],
+    ) -> Vec<NamedPart<'a>> {
+        keep.iter()
+            .map(|&k| self.parts[k].named())
+            .chain(new.iter().zip(refs).map(|((s, b), r)| NamedPart {
+                source_id: *s,
+                body: *r,
+                content: b,
+                dead: &[],
+            }))
+            .collect()
     }
 
     /// The next part to move out of `inline`, the inline sections of an
     /// `Index` (§R3.1, "Moving entries"); `None` when nothing more can
-    /// move. Sources in `metadata_parts` already have a metadata part.
-    fn next_part(&self, inline: &Catalog, metadata_parts: &BTreeSet<u32>) -> Option<(u32, Body)> {
+    /// move. Sources in `metadata_parts` already have a metadata part;
+    /// those in `skip` are passed over (see [`Self::plan`]). A metadata map
+    /// whose bytes inline are no more than its `Parts` entry would take is
+    /// not a candidate.
+    fn next_part(
+        &self,
+        inline: &Catalog,
+        metadata_parts: &BTreeSet<u32>,
+        skip: &BTreeSet<(bool, u32)>,
+    ) -> Option<(u32, Body)> {
         let a = Addrs(Some(&self.space));
         let entry_len = |seq: u64, seg: &Segment| {
             let mut f = Vec::new();
@@ -260,12 +288,17 @@ impl Regions {
         let oldest = inline
             .sources
             .iter()
+            .filter(|(id, _)| !skip.contains(&(false, **id)))
             .flat_map(|(&id, s)| {
                 s.streams
                     .values()
                     .flat_map(move |st| st.segments.values().map(move |g| (g.last_ts, id)))
-            })
-            .min();
+            });
+        let oldest = if self.mutated(Mutation::NewestSourceFirst) {
+            oldest.max()
+        } else {
+            oldest.min()
+        };
         if let Some((_, source_id)) = oldest {
             let mut entries: Vec<(i64, u32, u64, &Segment)> = inline.sources[&source_id]
                 .streams
@@ -296,21 +329,56 @@ impl Regions {
                 return Some((source_id, Body::Segments(take)));
             }
         }
+        let entry = self.metadata_entry_len();
+        let empty = {
+            let mut f = Vec::new();
+            f.put_map(&BTreeMap::new());
+            f.len() as u64
+        };
         let mut sources: Vec<(u64, u32)> = inline
             .sources
             .iter()
-            .filter(|(id, s)| !metadata_parts.contains(id) && !s.metadata.is_empty())
+            .filter(|(id, s)| {
+                !metadata_parts.contains(id)
+                    && !skip.contains(&(true, **id))
+                    && !s.metadata.is_empty()
+            })
             .map(|(&id, s)| {
                 let mut f = Vec::new();
                 f.put_map(&s.metadata);
                 (f.len() as u64, id)
             })
+            .filter(|&(len, _)| {
+                len.saturating_sub(empty) > entry || self.mutated(Mutation::MoveWhateverTheSize)
+            })
             .collect();
         sources.sort_by_key(|&(len, id)| (std::cmp::Reverse(len), id));
+        if self.mutated(Mutation::SmallestMetadataFirst) {
+            sources.reverse();
+        }
         sources
             .into_iter()
             .find(|&(len, _)| self.part_fits(len))
             .map(|(_, id)| (id, Body::Metadata(inline.sources[&id].metadata.clone())))
+    }
+
+    /// The bytes a metadata part's entry takes in the `Parts` section,
+    /// with no key `removed`.
+    fn metadata_entry_len(&self) -> u64 {
+        let p = PartRef {
+            source_id: 0,
+            body: Ref {
+                offset: addr(self.head_in_use().seq, HEADER_BLOCK),
+                len: 0,
+                crc: 0,
+            },
+            edits: Edits::Metadata {
+                removed: Vec::new(),
+            },
+        };
+        let a = Addrs(Some(&self.space));
+        (rparts::encode_section(std::slice::from_ref(&p), a).len()
+            - rparts::encode_section(&[], a).len()) as u64
     }
 
     /// The parts cost of the base's log once one more `Index`, naming
@@ -396,8 +464,23 @@ impl LogWriter {
     /// new parts the `Index` needs (§R3.1). On error nothing changes but
     /// the open cold region, which is closed (§R7.4: a failed part is never
     /// named); the `Index` is not written.
+    ///
+    /// An `Index` that, as planned, would not fit an empty region beside a
+    /// marker is refused first, with nothing written (§R2.1): what does
+    /// not move (§R3.1) is too large. The change it is for stays owed.
     pub(super) fn prepare_parts(&mut self) -> Result<()> {
         let plan = self.rg().plan(&self.catalog);
+        let room = self.rg().region_bytes - HEADER_BLOCK;
+        if plan.len.saturating_add(INDEX_SLACK + MARKER_LEN) > room {
+            let r = self.rg_mut();
+            if r.pending.is_none() {
+                r.pending = Some(super::Pending::Leave { abandoned: false });
+            }
+            return Err(super::index_too_large(
+                plan.len.saturating_add(INDEX_SLACK),
+                r.region_bytes,
+            ));
+        }
         let dropped = self.rg().parts.len() - plan.keep.len();
         if plan.new.is_empty() && dropped == 0 {
             return Ok(());
