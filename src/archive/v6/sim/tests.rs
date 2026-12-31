@@ -246,7 +246,8 @@ fn seeds_from_env() {
             }
             Ok(r) => eprintln!(
                 "seed {seed} ok {:?} steps={} acked={} crashes={} fs={:?} reads={:?} \
-                 region_checks={} dead_writer_opens={} create_interrupted={} layout={layout}",
+                 region_checks={} dead_writer_opens={} create_interrupted={} parts={:?} \
+                 layout={layout}",
                 t.elapsed(),
                 r.steps,
                 r.commits_acked,
@@ -262,7 +263,8 @@ fn seeds_from_env() {
                 ),
                 r.region_checks,
                 r.dead_writer_opens,
-                r.create_interrupted
+                r.create_interrupted,
+                r.parts
             ),
             Err(f) => {
                 eprintln!("seed {seed} FAILED {mode:?} layout={layout}:\n{f}");

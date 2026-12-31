@@ -40,9 +40,19 @@ use crate::archive::v6::region::{
 use crate::archive::v6::sys::{self, Durability};
 use crate::error::Result;
 
-/// The bytes of `bit` set in a `dead` bitmap.
+/// Whether bit `i` of a `dead` bitmap is set.
 fn is_set(bits: &[u8], i: usize) -> bool {
     bits.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0)
+}
+
+/// Whether every entry of a `Segments` part is dead under `edits`.
+fn all_dead(content: &Body, edits: &Edits) -> bool {
+    match (content, edits) {
+        (Body::Segments(list), Edits::Segments { dead, .. }) => {
+            (0..list.len()).all(|i| is_set(dead, i))
+        }
+        _ => false,
+    }
 }
 
 impl Regions {
@@ -162,12 +172,17 @@ impl Regions {
     /// nothing.
     pub(super) fn plan(&self, catalog: &Catalog) -> Plan {
         let mut keep: Vec<usize> = (0..self.parts.len()).collect();
+        let mut died = 0;
         if !self.mutated(Mutation::NoRewrite) && !self.parts.is_empty() {
             let named = self.named_parts();
             let (inline, refs) = rparts::split(catalog, &named);
             keep.retain(|&k| {
                 let p = &self.parts[k];
-                !self.drops(p, &refs[k], &inline.sources[&p.source_id].metadata)
+                let drop = self.drops(p, &refs[k], &inline.sources[&p.source_id].metadata);
+                if drop && all_dead(&p.content, &refs[k].edits) {
+                    died += 1;
+                }
+                !drop
             });
         }
         let a = Addrs(Some(&self.space));
@@ -187,7 +202,12 @@ impl Regions {
                 .collect();
             let len = self.index_len(catalog, &named);
             if len.saturating_add(INDEX_SLACK) <= self.part_t {
-                return Plan { keep, new, len };
+                return Plan {
+                    keep,
+                    died,
+                    new,
+                    len,
+                };
             }
             let metadata_parts: BTreeSet<u32> = named
                 .iter()
@@ -197,7 +217,12 @@ impl Regions {
             let (inline, _) = rparts::split(catalog, &named);
             drop(named);
             let Some((source_id, body)) = self.next_part(&inline, &metadata_parts) else {
-                return Plan { keep, new, len };
+                return Plan {
+                    keep,
+                    died,
+                    new,
+                    len,
+                };
             };
             new_refs.push(Ref {
                 offset: placeholder,
@@ -373,6 +398,15 @@ impl LogWriter {
             keep.contains(&(k - 1))
         });
         trace(|| format!("parts: dropped {dropped}, wrote {}", written.len()));
+        for _ in 0..written.len() {
+            super::note_part(super::PartNote::Written);
+        }
+        for _ in 0..plan.died {
+            super::note_part(super::PartNote::Died);
+        }
+        for _ in 0..dropped - plan.died {
+            super::note_part(super::PartNote::Rewritten);
+        }
         r.parts.extend(written);
         r.refresh_part_live();
         if r.mutated(Mutation::FreeDroppedPartAtOnce) {
@@ -577,8 +611,8 @@ impl LogWriter {
     /// longer names anything in them.
     ///
     /// A read that fails, an `Index` that does not decode, or a part that
-    /// does not read or check, is an error: the caller then frees nothing
-    /// rather than a region such an `Index` might name.
+    /// does not read or check, is an error: a writer open then fails rather
+    /// than free a region such an `Index` might name.
     pub(super) fn index_names(
         &self,
     ) -> std::io::Result<(BTreeSet<u64>, BTreeMap<u64, (u64, u64)>)> {

@@ -344,6 +344,8 @@ struct Cold {
 #[derive(Debug)]
 struct Plan {
     keep: Vec<usize>,
+    /// How many of the parts left out had every entry dead.
+    died: usize,
     new: Vec<(u32, Body)>,
     len: u64,
 }
@@ -651,6 +653,30 @@ fn trace(f: impl FnOnce() -> String) {
     crate::archive::v6::sim::sched::trace(|| format!("REGIONS {}", f()));
     #[cfg(not(any(test, feature = "test-support")))]
     let _ = f;
+}
+
+/// What the writer did with a part, counted by the simulation.
+#[derive(Debug, Clone, Copy)]
+enum PartNote {
+    Written,
+    Rewritten,
+    Died,
+    ColdFreed,
+}
+
+fn note_part(n: PartNote) {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        use crate::archive::v6::sim::sched::{self, PartEvent};
+        sched::note_part(match n {
+            PartNote::Written => PartEvent::Written,
+            PartNote::Rewritten => PartEvent::Rewritten,
+            PartNote::Died => PartEvent::Died,
+            PartNote::ColdFreed => PartEvent::ColdFreed,
+        });
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = n;
 }
 
 /// A fresh nonce (§R2.2): random, chosen at every header write.
@@ -1750,7 +1776,9 @@ impl LogWriter {
                 head_seq: r.high_head_seq,
                 prev: None,
             };
-            r.in_use.remove(&p);
+            if r.in_use.remove(&p).is_some_and(|u| u.role == Role::Cold) {
+                note_part(PartNote::ColdFreed);
+            }
             r.held.remove(&p);
             r.free.insert(p, false);
             let start = r.start(p);
@@ -2136,22 +2164,21 @@ impl LogWriter {
         // part, or any reference, inline or in a part), nor the base
         // (§R6.4).
         let named = w.live_seqs();
-        let kept: BTreeSet<u64> = match w.index_names() {
-            Ok((s, log_parts)) => {
-                let r = w.rg_mut();
-                r.index_named = s.clone();
-                r.log_parts = log_parts;
-                if r.mutated(Mutation::OpenKeepsCatalogOnly) {
-                    named.clone()
-                } else {
-                    named.union(&s).copied().collect()
-                }
-            }
-            Err(e) => {
-                trace(|| format!("open: frees nothing: {e}"));
-                let all: BTreeSet<u64> = w.rg().in_use.values().map(|u| u.seq).collect();
-                w.rg_mut().index_named = all.clone();
-                all
+        // A read that fails, or an `Index` or part that does not decode,
+        // fails the open, as a failed read of the newest `Index`'s parts
+        // does: without them the writer cannot tell which regions the
+        // base's log holds, nor count its parts live (§R7.1, §R7.2).
+        let (s, log_parts) = w
+            .index_names()
+            .map_err(io(path, "read the Index records of the base region of"))?;
+        let kept: BTreeSet<u64> = {
+            let r = w.rg_mut();
+            r.index_named = s.clone();
+            r.log_parts = log_parts;
+            if r.mutated(Mutation::OpenKeepsCatalogOnly) {
+                named.clone()
+            } else {
+                named.union(&s).copied().collect()
             }
         };
         let orphans: Vec<u32> = w
