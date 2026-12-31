@@ -638,3 +638,49 @@ fn parts_are_durable_before_the_index_that_names_them() {
         }
     }
 }
+
+/// §R6.4, a writer open's frees deferred by a failed full sync: an unclean
+/// end leaves a cold region that only an earlier base's `Index` named, a
+/// writer open's region change frees it, and one of the open's syncs
+/// fails, so the full sync before the remaining frees may be the one that
+/// failed and the frees wait for the next completed change. The position
+/// freed by the change, then reused by later commits, must not be freed
+/// again: a tombstone over a region in use leaves references no header
+/// resolves, and readers and writer opens fail.
+#[test]
+fn a_deferred_free_skips_a_position_freed_and_reused_since() {
+    let mut fired = 0;
+    for n in 1..12 {
+        let mut s = Sim::new();
+        let moved: Vec<u64> = s.parts().into_iter().flat_map(|p| p.1).collect();
+        s.drop_segments(&moved);
+        for q in 900..904 {
+            s.put(q, 1 << 20);
+        }
+        s.power_loss(false);
+        s.faults = Faults::none();
+        s.fs.fail_nth_sync(Who::Writer, n);
+        let Ok(o) = ArchiveMut::open_with_layout_faults(&s.path, LAYOUT, s.faults.clone()) else {
+            continue;
+        };
+        s.w = Some(o);
+        if s.fs.hooks_pending() > 0 {
+            // The open made fewer than `n` syncs.
+            break;
+        }
+        fired += 1;
+        for q in 1000..1300 {
+            s.put(q, 8);
+        }
+        let _ = s.index();
+        for q in 1300..1308 {
+            s.put(q, 700 << 10);
+        }
+        let want = s.catalog();
+        s.power_loss(true);
+        reads_as(&s.path, &want);
+        let w = ArchiveMut::open_with_layout(&s.path, LAYOUT);
+        assert!(w.is_ok(), "sync {n}: {:?}", w.err().map(|e| e.to_string()));
+    }
+    assert_eq!(fired, 5);
+}

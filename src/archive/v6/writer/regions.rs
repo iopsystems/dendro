@@ -257,8 +257,11 @@ pub(crate) struct Regions {
     synced_number: u64,
     pending: Option<Pending>,
     /// Regions to free once the pending change completes (§R6.4: a writer
-    /// open's frees wait for the change it completes).
-    deferred_frees: Vec<u32>,
+    /// open's frees wait for the change it completes), by position and the
+    /// `seq` of the header that was there. A position freed another way
+    /// meanwhile, and perhaps reused, holds another `seq` then, and is
+    /// not freed again.
+    deferred_frees: Vec<(u32, u64)>,
     space: Arc<Space>,
     live: Live,
     /// When each region left after a failure and each position held was
@@ -1859,7 +1862,14 @@ impl LogWriter {
         let mut to_free: Vec<u32> = std::mem::take(&mut self.rg_mut().held)
             .into_iter()
             .collect();
-        to_free.extend(std::mem::take(&mut self.rg_mut().deferred_frees));
+        let deferred = std::mem::take(&mut self.rg_mut().deferred_frees);
+        let r = self.rg();
+        to_free.extend(
+            deferred
+                .into_iter()
+                .filter(|&(p, seq)| p != r.head && r.in_use.get(&p).is_some_and(|u| u.seq == seq))
+                .map(|(p, _)| p),
+        );
         to_free.sort_unstable();
         to_free.dedup();
         if to_free.is_empty() {
@@ -2329,12 +2339,12 @@ impl LogWriter {
                 named.union(&s).copied().collect()
             }
         };
-        let orphans: Vec<u32> = w
+        let orphans: Vec<(u32, u64)> = w
             .rg()
             .in_use
             .iter()
             .filter(|(&p, u)| p != base.position && !kept.contains(&u.seq))
-            .map(|(&p, _)| p)
+            .map(|(&p, u)| (p, u.seq))
             .collect();
         {
             let r = w.rg_mut();
@@ -2391,9 +2401,15 @@ impl LogWriter {
     /// sync that fails may leave the commits that removed the regions'
     /// items short of the disk, so nothing is freed then: the regions wait
     /// for the next completed change, as a change's held positions do.
-    fn free_after_full_sync(&mut self, positions: Vec<u32>) {
+    fn free_after_full_sync(&mut self, positions: Vec<(u32, u64)>) {
         if self.full_sync().is_ok() {
-            self.free_positions(&positions);
+            let r = self.rg();
+            let now: Vec<u32> = positions
+                .into_iter()
+                .filter(|&(p, seq)| r.in_use.get(&p).is_some_and(|u| u.seq == seq))
+                .map(|(p, _)| p)
+                .collect();
+            self.free_positions(&now);
         } else {
             self.rg_mut().deferred_frees.extend(positions);
         }
