@@ -5190,7 +5190,14 @@ checks a snapshot of a reader, a snapshot of the writer and `serialize`
 against the source, at `Depth::Full`, after writes to each copy, and a
 copy of each copy.
 
-COUNTS_PLACEHOLDER
+**Counts at the second round's code**, rustc 1.101.0: `cargo test
+--all-features --no-fail-fast`, 1085 passed, 14 ignored, in 63 test
+targets; `cargo test --no-default-features --features archive`, 532
+passed, 2 ignored. The regions sweep `SIM_IN_ORDER=1 SIM_LAYOUT=regions
+run-seeds.sh adversarial 0 1000 4` passes every seed; the linear sweep
+over the same range fails only on seeds 180 and 697. `scripts/fuzz.sh 60
+open_bytes open_path verify writer_open` (nightly, as the script
+defaults) found nothing.
 
 **Not built.** Shipping to object storage (§R10 from its second
 paragraph), and the cleaner. The background `Writer` still has no layout
