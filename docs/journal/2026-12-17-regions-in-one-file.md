@@ -4749,5 +4749,24 @@ and reverted; none is a `Mutation` variant):
   record there is not yet synced. §R3.1 says a writer open reads the
   cost from the base's log.
 
+**Counts measured again at the third round's final code.** These fixes
+change what a seed and a directed case do, so the counts above were
+measured again.
+
+- `SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0 1000 4`
+  exits 0: all 1000 seeds pass. Of them, 973 wrote a part, 37 rewrote
+  one, 794 stopped naming a part all of whose entries had died, and 551
+  freed a cold region (the second round: 973, 36, 794, 551). The linear
+  sweep over the same range fails only on seeds 180 and 697.
+- With `DENDRO_REGION_MUTATION` over seeds 0..200 (the same command,
+  200 seeds): `NoDeadBits` fails 24 (seeds 10, 17, 25, 27, 28, 56, 67,
+  83, 86, 87, 92, 95, 96, 102, 107, 114, 119, 124, 131, 134, 172, 179,
+  187 and 191: seed 47 no longer fails, seed 87 now does), and
+  `PartsNotSynced` fails none.
+- `indexes_over_large_parts` changes region after 83 in-region `Index`
+  records, with or without a writer open after 41 of them, and the
+  largest share of its limit a reader's open charged over the 61st to
+  the 83rd was 0.494.
+
 **Left as it is.** `plan` encodes the whole `Index` once per part it
 takes (2,002 encodings for 2,000 small maps); a later task.
