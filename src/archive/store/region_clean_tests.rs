@@ -216,6 +216,11 @@ fn checks(r: &mut Rec, want: &SegmentBytes) {
     assert_eq!(segment_bytes(&Archive::open(&r.path).unwrap(), r.id), want);
     assert_eq!(segment_bytes(&r.db.as_ref().unwrap().db, r.id), want);
     verified(&r.path);
+    let copy = Archive::open_bytes(std::fs::read(&r.path).unwrap()).unwrap();
+    assert_eq!(segment_bytes(&copy, r.id), want);
+    let rep = copy.verify(Depth::Full).unwrap();
+    assert!(rep.problems.is_empty(), "open_bytes: {:?}", rep.problems);
+    drop(copy);
     r.reopen();
     assert_eq!(r.catalog(), c);
     r.live_checks();
@@ -406,6 +411,45 @@ fn a_move_into_a_region_freed_since_is_damage_only_while_its_segment_lives() {
             let e = opened.expect_err("the open refuses").to_string();
             assert!(e.contains("which no region in use holds"), "{e}");
         }
+    }
+}
+
+/// §R9: `verify(Full)` checks a moved blob through the reference that
+/// names it, in a cold region: a byte changed in it is reported through
+/// that reference, by the open and by `open_bytes`, and a read of the
+/// segment fails.
+#[test]
+fn verify_finds_a_damaged_moved_blob() {
+    let mut r = Rec::new();
+    r.segments(1, 10);
+    r.move_blobs(&[(3, MOVE_DATA)]).unwrap();
+    let to = r.segment(3).data;
+    let (p, _, _) = r
+        .w(|w| w.regions_in_use_for_test())
+        .into_iter()
+        .find(|u| u.1 == seq_of(to.offset))
+        .expect("the cold region is in use");
+    drop(r.db.take());
+    verified(&r.path);
+    let at = region::FIRST_REGION + u64::from(p) * S + region::within(to.offset) + 2;
+    let mut bytes = std::fs::read(&r.path).unwrap();
+    bytes[at as usize] ^= 0x40;
+    std::fs::write(&r.path, &bytes).unwrap();
+    for db in [
+        Archive::open(&r.path).unwrap(),
+        Archive::open_bytes(bytes.clone()).unwrap(),
+    ] {
+        let rep = db.verify(Depth::Full).unwrap();
+        let found: Vec<String> = rep.problems.iter().map(|p| format!("{p:?}")).collect();
+        assert!(
+            found.iter().any(|p| p.contains("segment 3 at offset")),
+            "{found:?}"
+        );
+        assert!(db.read_segment_bytes(1, "s", 3).is_err());
+        assert_eq!(
+            db.read_segment_bytes(1, "s", 4).unwrap(),
+            Some(data_bytes(4))
+        );
     }
 }
 
