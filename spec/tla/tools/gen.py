@@ -155,7 +155,8 @@ RBASE = dict(NP=3, K=3, MaxRec=6, MaxHdr=3, Readers="{r1}", Pub="{}", MaxOps=1,
              FixIPHdr2=F, MutIPHdrFirst=F, RetryIdx=F, IdxSame=F, MutOpenReadBack=F, RetryMove=F, MutRetrySameMem=F, HSBound=F,
              MutHSBNoPos=F, MoveBack='"none"', CapN=0, MutFreeHeld=F, MutOpenUnnamed=F,
              Parts=F, MutPartNewest=F, MutPartNoSync=F, MutNoPartHold=F, MutNoCloseHold=F, MutNoDead=F,
-             MutOpenKeepNoParts=F)
+             MutOpenKeepNoParts=F, IdxHold=F, MutNoIdxHold=F, MutOpenNoIdxHold=F,
+             MutNoLogHold=F, MutNoHfGuard=F)
 RINV = "TypeOK NoCorrupt ViewsSound ViewsNoExcluded WriterReopens Durable PunchSafe QuietOpen BlobSound BlobQuiet NoHidden"
 RCONFIGS = {
     # The model with the findings' fixes (FixFailedHold, FixDropGone, FixPrevEnd,
@@ -647,17 +648,22 @@ rwrite("reg_r6_cap_freeheld", m(RBASE, CAP, TB6, MutFreeHeld=T), inv=RINV5_WEAK)
 # The journal entry's round 7: Index parts (§R3.1, §R7.1, §R7.2, §R6.4, §R8.2), on round 6's
 # rules (TB6).  Parts are off in every config above.  Each config with
 # parts checks NoRevived too.  The reader configs are small: an open over
-# three positions with mixed reads is the costly part.  reg_p_faults,
-# reg_p_crash, reg_p_close, reg_p_close_crash and reg_p_clean have no
-# readers (Readers = {}),
-# so the reader invariants hold trivially there: they check the writer's
-# side (WriterReopens, Durable, PunchSafe).
-PINV = RINV5 + " NoRevived"
-PB = m(TB6, Parts=T, NP=3, K=2)
+# three positions with mixed reads is the costly part.  The configs
+# with Readers = {} (all but reg_p_base, reg_p_refresh, reg_p_drop,
+# reg_p_clean_open, reg_p_rewrite_read and the configs on their bounds)
+# check the writer's side only (WriterReopens, Durable, PunchSafe, and the passing
+# ones HoldKept): the reader invariants hold trivially there.
+# Round 8 turns on IdxHold (§R7.2's Index hold for every reference) in
+# every config with parts; the passing ones check HoldKept too, the
+# mutations not (so each of round 7's reports the invariant it reported
+# in round 7).
+PINV0 = RINV5 + " NoRevived"
+PINV = PINV0 + " HoldKept"
+PB = m(TB6, Parts=T, NP=3, K=2, IdxHold=T)
 P7 = {
     # Opens only, no faults: a part written, named, its entries dropped,
     # its region freed after a region change.
-    "reg_p_base": m(PB, MaxOps=0, MaxRec=6, MaxHdr=6),
+    "reg_p_base": m(PB, NP=4, MaxOps=0, MaxRec=6, MaxHdr=5),
     # Three slots a region, so an Index in the log (LogIndex) names a part;
     # a refresh reads a part it has not read.
     "reg_p_refresh": m(PB, K=3, MaxOps=1, MaxRec=5, MaxHdr=3),
@@ -666,10 +672,10 @@ P7 = {
     # The same with cleaning (moves and carries of a part's items).
     "reg_p_clean_open": m(PB, K=3, MaxOps=0, MaxRec=7, MaxHdr=3, Clean=T),
     # The writer's side.  Failed syncs with dropped pages: a failed Index's
-    # parts held (§R7.2).  This reaches the hold (reg_p_faults_reach) but
-    # does not check it: with no reader and no writer open, only PunchSafe
-    # sees parts, and MutNoPartHold passes here.  reg_p_crash and
-    # reg_p_faults_crash check it.
+    # parts held (§R7.2), reached by reg_p_faults_reach.  With no reader
+    # and no writer open, PunchSafe and HoldKept see parts; HoldKept (round
+    # 8) checks the hold of a failed Index: MutNoPartHold on these bounds
+    # fails it (a scratch run; no config of its own).
     "reg_p_faults": m(PB, Readers="{}", MaxRec=6, MaxHdr=6, SyncFail=T, PageDrop=T),
     # A kill or power loss, failed syncs, a writer open that adopts a failed
     # Index naming parts (§R12) and keeps its parts (§R6.4).
@@ -734,4 +740,53 @@ for n, o in P7.items():
 for n, (base, wit) in P7_REACH.items():
     rwrite(n, m(RBASE, P7[base]), inv="TypeOK " + wit)
 for n, (base, o) in P7_MUT.items():
-    rwrite(n, m(RBASE, P7[base], o), inv=PINV)
+    rwrite(n, m(RBASE, P7[base], o), inv=PINV0)
+
+# ---------------------------------------------------------------------------
+# The journal entry's round 8: §R7.2's Index hold for inline references
+# (IdxHold, on in PB above).  The hold's witness and two of its mutations
+# on reg_p_crash's bounds (the third, for a log Index, is
+# reg_p_mut_nologhold, below).
+rwrite("reg_p_crash_hold", m(RBASE, P7["reg_p_crash"]), inv="TypeOK NoHoldRelease")
+# HoldKept meets a failed Index naming another region inline (does a
+# failed Index need an inline hold of its own?).
+rwrite("reg_p_crash_failinline", m(RBASE, P7["reg_p_crash"]), inv="TypeOK NoFailInline")
+rwrite("reg_p_mut_noidxhold", m(RBASE, P7["reg_p_crash"], MutNoIdxHold=T), inv=PINV0)
+rwrite("reg_p_mut_opennoidxhold", m(RBASE, P7["reg_p_crash"], MutOpenNoIdxHold=T), inv=PINV0)
+# Four positions (§R12's rows "region change: parts and header synced, the
+# new Index not" and the next): the base, the in-progress position, the
+# parts' cold region, and the position a writer open completes the change
+# at.  Five record and five header writes, a kill or power loss, failed
+# syncs, one writer open.
+NP4 = m(PB, Readers="{}", NP=4, MaxRec=5, MaxHdr=5, MaxCrash=1, MaxOpens=1, PowerLoss=T,
+        SyncFail=T)
+# reg_p_np4 also checks NoLateCold (the w.hf guard: before any writer
+# open, no part in a cold region opened after a failed header attempt is
+# named by that change's Index); reg_p_mut_nohf drops the guard.
+rwrite("reg_p_np4", m(RBASE, NP4), inv=PINV + " NoLateCold")
+rwrite("reg_p_mut_nohf", m(RBASE, NP4, MutNoHfGuard=T), inv=PINV0 + " NoLateCold")
+rwrite("reg_p_np4_redo", m(RBASE, NP4), inv="TypeOK NoOpenRedoParts")
+rwrite("reg_p_np4_redo_failed", m(RBASE, NP4), inv="TypeOK NoOpenRedoFailed")
+# A part rewritten (§R12's row "a part rewritten ..."), then opened: five
+# positions (the item's head region, the old part's cold region, the head
+# whose Index names the old part, the new part's cold region, the head
+# whose Index names the new part), seven records and six headers (the old
+# part's region's tombstone the last).  A kill and a writer open, no
+# reader; and a reader that opens once, only after the seventh record.
+RW = m(PB, NP=5, MaxRec=7, MaxHdr=6, MaxOps=0)
+rwrite("reg_p_rewrite_open", m(RBASE, RW, Readers="{}", MaxCrash=1, MaxOpens=1), inv=PINV)
+rwrite("reg_p_rewrite_open_reach", m(RBASE, RW, Readers="{}", MaxCrash=1, MaxOpens=1),
+       inv="TypeOK NoRewriteOpenFree")
+rwrite("reg_p_rewrite_read", m(RBASE, RW), inv=PINV, constraint="ShapeRewrite")
+rwrite("reg_p_rewrite_read_reach", m(RBASE, RW), inv="TypeOK NoRewriteReadFree",
+       constraint="ShapeRewrite")
+# A log Index adding to the live writer's hold: reg_p_clean's kind of run
+# (cleaning, no reader, no writer open) at two positions and five slots a
+# region, room for an item moved to the cold region, a log Index stating
+# it there inline, and its drop, in one base.  reg_p_log_reach: a region
+# is kept by the log Index's addition alone; reg_p_mut_nologhold: a log
+# Index adds nothing to the hold.
+LOG = m(PB, Readers="{}", NP=2, K=5, MaxRec=7, MaxHdr=3, Clean=T)
+rwrite("reg_p_log", m(RBASE, LOG), inv=PINV)
+rwrite("reg_p_log_reach", m(RBASE, LOG), inv="TypeOK NoLogHoldBinds")
+rwrite("reg_p_mut_nologhold", m(RBASE, LOG, MutNoLogHold=T), inv=PINV0)

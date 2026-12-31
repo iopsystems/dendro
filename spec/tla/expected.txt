@@ -417,7 +417,10 @@ reg_r6_move2_gone             pass stopped
 # re-run on this model: reg_base 1,126,446, 104; reg_clean 13,871,059,
 # 110; reg_crash 2,995,473, 113 (each as above); reg_r6_hold_open
 # stopped at the 90-minute cap at 28,946,440 distinct, level 25, no
-# violation (shared machine; above: 34,122,035, 33).
+# violation (shared machine; above: 34,122,035, 33).  A later clean run
+# with 4 workers passed: 34,122,035 distinct, 122,785,004 generated,
+# depth 33; that run's Regions.tla and gen.py differed from main's at
+# 4b949782 only in comments.
 reg_p_base                    pass
 reg_p_refresh                 pass
 reg_p_drop                    pass
@@ -450,3 +453,42 @@ reg_p_crash_idxsame_reach     NoSameRetry
 reg_p_base_gone               NoOpenPartGone
 reg_p_mut_noclosehold         WriterReopens
 reg_p_mut_nohold_faults       WriterReopens
+# The journal entry's round 8 (§R7.2's Index hold for inline references,
+# IdxHold, on in every reg_p_* config; see the journal's "Round 8").
+# Every reg_p_* row above was run again on this round's model, and
+# reg_base and reg_crash (IdxHold off: the counts above).  4 workers, one
+# run at a time, on a shared machine, so times are run stats only.
+# reg_p_base now has four positions, six records and five headers: at
+# round 7's bounds it passed (20,819,552, 152) with reg_p_base_reach and
+# reg_p_base_gone unreached.  Passing configs (distinct, depth; round 7's
+# in brackets): reg_p_base 47,182,868, 178 (30 min; 34,727,510, 152 at
+# three positions); reg_p_refresh 11,247,632, 251 (11,194,518, 251); reg_p_drop 10,850,080, 171
+# (10,728,465, 171); reg_p_clean_open 80,071,786, 171 (78,543,232, 171);
+# reg_p_faults 679,205, 30 (741,393, 30); reg_p_faults_crash 8,109,239,
+# 33 (6,422,108, 33); reg_p_crash 1,081,406, 31 (938,447, 31);
+# reg_p_crash_idxsame 381,366, 28 (336,398, 28); reg_p_close 13,976, 29
+# (15,356, 29); reg_p_close_crash 548,681, 30 (485,771, 30); reg_p_clean
+# 180,400, 28 (204,153, 28).  New: reg_p_np4 501,357, 27 (with
+# NoLateCold, the w.hf guard); reg_p_rewrite_open 190,715, 32;
+# reg_p_rewrite_read 3,286,330, 206; reg_p_log 8,382, 19.
+# Witnesses and mutations, trace length in states: base_reach 23,
+# base_gone 30, crash_hold 16, crash_failinline 14, np4_redo 17,
+# np4_redo_failed 20, rewrite_open_reach 29, rewrite_read_reach 45,
+# log_reach 17; mut_noidxhold 11, mut_opennoidxhold 12, mut_nologhold
+# 18, mut_nohf 15.  Round 7's other witnesses and mutations report the
+# invariants above; their lengths are in the journal's "Round 8".
+reg_p_np4                     pass
+reg_p_rewrite_open            pass
+reg_p_rewrite_read            pass
+reg_p_np4_redo                NoOpenRedoParts
+reg_p_np4_redo_failed         NoOpenRedoFailed
+reg_p_rewrite_open_reach      NoRewriteOpenFree
+reg_p_rewrite_read_reach      NoRewriteReadFree
+reg_p_crash_hold              NoHoldRelease
+reg_p_crash_failinline        NoFailInline
+reg_p_mut_noidxhold           PunchSafe
+reg_p_mut_opennoidxhold       PunchSafe
+reg_p_log                     pass
+reg_p_log_reach               NoLogHoldBinds
+reg_p_mut_nologhold           PunchSafe
+reg_p_mut_nohf                NoLateCold
