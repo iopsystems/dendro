@@ -815,12 +815,6 @@ impl LogWriter {
         }
     }
 
-    /// The open cold region's position and `seq`.
-    #[cfg(test)]
-    pub(crate) fn open_cold_region(&self) -> Option<(u32, u64)> {
-        self.rg().cold.map(|c| (c.position, c.seq))
-    }
-
     /// Close the open cold region, as a full one is closed.
     #[cfg(test)]
     pub(crate) fn close_cold_for_test(&mut self) {

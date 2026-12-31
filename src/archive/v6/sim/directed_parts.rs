@@ -1,0 +1,449 @@
+//! Directed cases of the region writer's `Index` parts on the simulated
+//! filesystem (FORMAT-v6-regions §R3.1, §R7.2, and each §R12 row that
+//! names parts), each ended by a power loss that keeps only what was
+//! synced, or everything: the states a real filesystem in a test cannot
+//! leave. Two of them are cases the TLA+ model of the layout does not
+//! cover: a writer open that completes a change at another position while
+//! the parts' region is in place, and an open of a file whose part was
+//! just rewritten.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::fs::{CrashMode, FullVolume, SimFs, Who};
+use crate::archive::v6::catalog::Catalog;
+use crate::archive::v6::fault::{Fault, Faults};
+use crate::archive::v6::ops::{Op, SegmentOp};
+use crate::archive::v6::region::Role;
+use crate::archive::v6::writer::regions::set_part_limits;
+use crate::archive::{Archive, ArchiveMut, Depth, Layout, SegmentMeta, SourceMeta};
+
+const LAYOUT: Layout = Layout::Regions {
+    region_bytes: 4 << 20,
+};
+
+/// T and part size for a few segments per part, until dropped.
+struct Limits;
+
+impl Drop for Limits {
+    fn drop(&mut self) {
+        set_part_limits(None);
+    }
+}
+
+fn limits() -> Limits {
+    set_part_limits(Some((6 << 10, 1 << 10)));
+    Limits
+}
+
+/// A writer on the simulated filesystem with one source and a stream of
+/// segments `0..200` moved into parts by an in-region `Index`.
+struct Sim {
+    _l: Limits,
+    fs: Arc<SimFs>,
+    path: PathBuf,
+    faults: Faults,
+    w: Option<ArchiveMut>,
+    src: u32,
+    stream: u32,
+}
+
+impl Sim {
+    fn new() -> Sim {
+        let l = limits();
+        let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+        let path = fs.path("a.dendro");
+        let faults = Faults::none();
+        let mut w = ArchiveMut::create_with_layout_faults(&path, LAYOUT, faults.clone()).unwrap();
+        let meta = SourceMeta {
+            labels: [("n".to_string(), "a".to_string())].into(),
+            metadata: Default::default(),
+            clock_anchor_wall_ns: 0,
+        };
+        let id = w.insert_source(&meta).unwrap();
+        let m = SegmentMeta {
+            rows: 1,
+            first_ts: 0,
+            last_ts: 5,
+        };
+        w.insert_segment(id, "s", 0, &m, b"segment 0").unwrap();
+        let (src, stream) = w.with_log_writer(|lw| {
+            let (&src, s) = lw.catalog().sources.iter().next().unwrap();
+            (src, s.stream_id("s").unwrap())
+        });
+        let s = Sim {
+            _l: l,
+            fs,
+            path,
+            faults,
+            w: Some(w),
+            src,
+            stream,
+        };
+        s.segments(1, 200);
+        s.index().unwrap();
+        assert!(s.parts().len() >= 5);
+        s
+    }
+
+    fn lw<T>(&self, f: impl FnOnce(&mut crate::archive::v6::writer::LogWriter) -> T) -> T {
+        self.w.as_ref().expect("a writer").with_log_writer(f)
+    }
+
+    fn segments(&self, from: u64, to: u64) {
+        for chunk in (from..to).collect::<Vec<_>>().chunks(20) {
+            let ops: Vec<Op<Vec<u8>>> = chunk
+                .iter()
+                .map(|&seq| {
+                    Op::Segment(SegmentOp {
+                        source_id: self.src,
+                        stream_id: self.stream,
+                        seq,
+                        rows: 1,
+                        first_ts: seq as i64 * 10,
+                        last_ts: seq as i64 * 10 + 5,
+                        dropped_leading: 0,
+                        data: format!("segment {seq}").into_bytes(),
+                        index: None,
+                    })
+                })
+                .collect();
+            self.lw(|w| w.commit(&ops)).unwrap();
+        }
+    }
+
+    fn drop_segments(&self, seqs: &[u64]) {
+        let segments = seqs.iter().map(|&q| (self.stream, q)).collect();
+        let op: Op<Vec<u8>> = Op::DropSegments {
+            source_id: self.src,
+            segments,
+        };
+        self.lw(|w| w.commit(&[op])).unwrap();
+    }
+
+    fn index(&self) -> crate::error::Result<()> {
+        self.lw(|w| w.write_index())
+    }
+
+    /// Each `Segments` part the next `Index` names: its address and its
+    /// entries' `seq`s.
+    fn parts(&self) -> Vec<(u64, Vec<u64>)> {
+        self.lw(|w| w.part_entries_for_test())
+    }
+
+    fn catalog(&self) -> Catalog {
+        self.lw(|w| w.catalog().clone())
+    }
+
+    /// Every counted call fails from the next one: the process is as good
+    /// as killed. Its handle is dropped, and its close fails.
+    fn kill(&mut self) {
+        self.faults.set(Some(Fault::FailFrom {
+            at: self.faults.count() + 1,
+        }));
+        drop(self.w.take());
+        self.faults.set(None);
+    }
+
+    /// A power loss that keeps what was synced (`all` false) or every
+    /// write (`all` true); the writer's handle is dead.
+    fn power_loss(&mut self, all: bool) {
+        if all {
+            self.fs.crash(&mut |n| n - 1);
+        } else {
+            self.fs.crash(&mut |_| 0);
+        }
+        drop(self.w.take());
+    }
+
+    fn reopen(&mut self) {
+        self.faults = Faults::none();
+        self.w = Some(
+            ArchiveMut::open_with_layout_faults(&self.path, LAYOUT, self.faults.clone()).unwrap(),
+        );
+    }
+
+    /// The writer's live counters equal a rebuild (§R7.1).
+    fn live_checks(&self) {
+        self.lw(|w| assert_eq!(*w.region_live(), w.region_live_rebuilt()));
+    }
+}
+
+/// The segments of the one stream a reader opens at `path`, by `seq`:
+/// each with its `rows`, timestamps and data's length and CRC.
+fn segments_of(c: &Catalog) -> Vec<(u64, u64, i64, i64, u32, u32)> {
+    c.sources
+        .values()
+        .flat_map(|s| s.streams.values())
+        .flat_map(|st| st.segments.iter())
+        .map(|(&q, g)| (q, g.rows, g.first_ts, g.last_ts, g.data.len, g.data.crc))
+        .collect()
+}
+
+/// What a reader opens at `path`: it opens, `verify(Full)` finds nothing,
+/// and its segments are `want`'s.
+fn reads_as(path: &Path, want: &Catalog) {
+    let db = Archive::open(path).unwrap();
+    let rep = db.verify(Depth::Full).unwrap();
+    assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+    drop(db);
+    let f = crate::archive::v6::sys::open(path, crate::archive::v6::sys::OpenHow::Read).unwrap();
+    let o = crate::archive::v6::log::open(&f, "t").unwrap();
+    assert_eq!(segments_of(&o.catalog), segments_of(want));
+}
+
+/// The positions of the cold regions the writer has in use.
+fn cold(s: &Sim) -> Vec<u32> {
+    s.lw(|w| w.regions_in_use_for_test())
+        .into_iter()
+        .filter(|u| u.2 == Role::Cold)
+        .map(|u| u.0)
+        .collect()
+}
+
+impl Sim {
+    /// A segment commit of `seq`, which changes region when one is owed.
+    fn segment(&self, seq: u64) -> crate::error::Result<()> {
+        let op: Op<Vec<u8>> = Op::Segment(SegmentOp {
+            source_id: self.src,
+            stream_id: self.stream,
+            seq,
+            rows: 1,
+            first_ts: seq as i64 * 10,
+            last_ts: seq as i64 * 10 + 5,
+            dropped_leading: 0,
+            data: format!("segment {seq}").into_bytes(),
+            index: None,
+        });
+        self.lw(|w| w.commit(&[op]))
+    }
+
+    /// Fail the `k`th counted call from now (1 is the next) at the `sys`
+    /// layer: the file keeps what a failed sync was to make durable.
+    fn fail_in(&self, k: u64) {
+        self.faults.set(Some(Fault::Fail {
+            at: self.faults.count() + k,
+        }));
+    }
+}
+
+/// §R12, "parts written and synced, the `Index` that names them not yet
+/// durable": the close's `Index`, after its new parts' cold region header
+/// and the parts are synced, fails its sync as a writeback error does,
+/// and the power fails. The base's `Index` and its own parts are read as
+/// before; the next writer open frees the cold region that holds only the
+/// unnamed parts, and keeps the one that holds named parts.
+#[test]
+fn parts_synced_whose_index_never_landed_then_a_power_loss() {
+    let mut s = Sim::new();
+    s.segments(200, 300);
+    let want = s.catalog();
+    let named = cold(&s);
+    s.lw(|w| w.close_cold_for_test());
+    // The new cold region's header, the parts, then the `Index`.
+    s.fs.fail_nth_sync(Who::Writer, 3);
+    assert!(s.index().is_err());
+    assert_eq!(s.fs.hooks_pending(), 0);
+    assert_eq!(s.lw(|w| w.pending_for_test()), "leave");
+    let failed = *cold(&s).iter().find(|p| !named.contains(p)).unwrap();
+    s.power_loss(false);
+    reads_as(&s.path, &want);
+    s.reopen();
+    s.live_checks();
+    let now = cold(&s);
+    assert!(named.iter().all(|p| now.contains(p)), "{now:?}");
+    assert!(!now.contains(&failed), "the unnamed parts' region freed");
+    drop(s.w.take());
+    reads_as(&s.path, &want);
+}
+
+/// A case the model does not cover: a region change whose parts and
+/// header synced and whose `Index`'s sync failed, dropping it; the writer
+/// is killed. The writer open completes the change at another position
+/// while the base's parts' region is in place, with an `Index` built from
+/// the base's catalog and new parts of its own, and frees the failed
+/// attempt's cold region; then the power fails, keeping only what was
+/// synced (§R12, "region change: parts and header synced, the new `Index`
+/// not"; §R6.4 step 1).
+#[test]
+fn a_writer_open_completes_a_change_beside_the_parts_region_then_a_power_loss() {
+    let mut s = Sim::new();
+    s.segments(200, 300);
+    let want = s.catalog();
+    let named = cold(&s);
+    s.lw(|w| {
+        w.close_cold_for_test();
+        w.force_region_change();
+    });
+    // The cold region's header, the parts, the change's header, its
+    // `Index`.
+    s.fs.fail_nth_sync(Who::Writer, 4);
+    assert!(s.segment(300).is_err());
+    assert_eq!(s.fs.hooks_pending(), 0);
+    assert_eq!(s.lw(|w| w.pending_for_test()), "index");
+    let failed = *cold(&s).iter().find(|p| !named.contains(p)).unwrap();
+    // The `Index` was written but not synced: a power loss keeps the
+    // change's header alone, a change in progress.
+    s.power_loss(false);
+    s.reopen();
+    s.live_checks();
+    assert_eq!(s.lw(|w| w.pending_for_test()), "none");
+    let now = cold(&s);
+    assert!(named.iter().all(|p| now.contains(p)), "{now:?}");
+    assert!(!now.contains(&failed), "the failed attempt's parts freed");
+    s.power_loss(false);
+    reads_as(&s.path, &want);
+    s.reopen();
+    s.live_checks();
+    drop(s.w.take());
+    reads_as(&s.path, &want);
+}
+
+/// §R12, "region change: the `Index`, naming new parts, fails its sync,
+/// after the header's sync returned; the writer is killed before the
+/// retry", where the `Index`'s bytes persisted: the change completed, and
+/// a writer open keeps the parts it names, across a power loss.
+#[test]
+fn a_change_whose_failed_index_persisted_then_a_kill_and_a_power_loss() {
+    for k in 1..20 {
+        let mut s = Sim::new();
+        s.segments(200, 300);
+        let named = cold(&s);
+        s.lw(|w| {
+            w.close_cold_for_test();
+            w.force_region_change();
+        });
+        s.fail_in(k);
+        let failed = s.segment(300).is_err();
+        if !failed || s.lw(|w| w.pending_for_test()) != "index" {
+            continue;
+        }
+        let Some(&new) = cold(&s).iter().find(|p| !named.contains(p)) else {
+            continue;
+        };
+        let want = s.catalog();
+        s.kill();
+        s.reopen();
+        if !cold(&s).contains(&new) {
+            // The `Index`'s write failed, not its sync: a change in
+            // progress, the case above.
+            continue;
+        }
+        s.live_checks();
+        s.power_loss(false);
+        reads_as(&s.path, &want);
+        s.reopen();
+        assert!(cold(&s).contains(&new));
+        drop(s.w.take());
+        reads_as(&s.path, &want);
+        return;
+    }
+    panic!("no failure left the change's Index in the file");
+}
+
+/// §R12, "an `Index` naming parts fails its write or sync, its bytes
+/// persist, the writer is killed before it leaves the region": the open
+/// reads the `Index` and its parts, a writer open writes the base's tail
+/// again and keeps their region, and a power loss after that open keeps
+/// them.
+#[test]
+fn an_index_naming_parts_failed_persisted_then_a_kill_and_a_power_loss() {
+    for k in 1..20 {
+        let mut s = Sim::new();
+        s.segments(200, 300);
+        let named = cold(&s);
+        s.lw(|w| w.close_cold_for_test());
+        s.fail_in(k);
+        let failed = s.index().is_err();
+        if !failed || s.lw(|w| w.pending_for_test()) != "leave" {
+            continue;
+        }
+        let Some(&new) = cold(&s).iter().find(|p| !named.contains(p)) else {
+            continue;
+        };
+        let new_parts: Vec<u64> = s.parts().into_iter().map(|p| p.0).collect();
+        let want = s.catalog();
+        s.kill();
+        s.reopen();
+        let held: Vec<u64> = s.parts().into_iter().map(|p| p.0).collect();
+        if held != new_parts {
+            // The `Index`'s write failed: the parts are named by nothing.
+            continue;
+        }
+        s.live_checks();
+        assert!(cold(&s).contains(&new));
+        s.power_loss(false);
+        reads_as(&s.path, &want);
+        s.reopen();
+        assert!(cold(&s).contains(&new));
+        drop(s.w.take());
+        reads_as(&s.path, &want);
+        return;
+    }
+    panic!("no failure left the Index in the file");
+}
+
+/// A case the model does not cover: an open of a file whose parts were
+/// just rewritten (§R3.1's rule), the new `Index` synced and the old
+/// parts' region not yet freed, after a power loss (§R12, "a part
+/// rewritten by cleaning or by §R3.1's rule"). A reader opens it from the
+/// new `Index`; a writer open after a clean close keeps the old region
+/// while an earlier `Index` in the base's log names it; the writer open
+/// after the power loss changes region, which frees it, and a power loss
+/// after that leaves a file that opens.
+#[test]
+fn an_open_of_a_file_whose_parts_were_just_rewritten() {
+    let mut s = Sim::new();
+    let old = cold(&s);
+    s.lw(|w| w.close_cold_for_test());
+    let dead: Vec<u64> = s
+        .parts()
+        .into_iter()
+        .flat_map(|(_, seqs)| seqs.into_iter().skip(1))
+        .collect();
+    s.drop_segments(&dead);
+    s.index().unwrap();
+    let want = s.catalog();
+    drop(s.w.take());
+    reads_as(&s.path, &want);
+    s.reopen();
+    s.live_checks();
+    assert!(old.iter().all(|p| cold(&s).contains(p)), "kept while named");
+    s.segment(300).unwrap();
+    let want = s.catalog();
+    s.power_loss(false);
+    reads_as(&s.path, &want);
+    s.reopen();
+    s.live_checks();
+    assert!(
+        old.iter().all(|p| !cold(&s).contains(p)),
+        "freed by the change"
+    );
+    let want = s.catalog();
+    s.power_loss(false);
+    reads_as(&s.path, &want);
+    s.reopen();
+    s.live_checks();
+    drop(s.w.take());
+    reads_as(&s.path, &want);
+}
+
+/// §R12, "a segment of a part dropped or moved after the newest `Index`",
+/// with a power loss after the drop's sync: the open merges the part's
+/// entry, then applies the log; the writer open's `Index` sets its `dead`
+/// bit, so no later open brings it back.
+#[test]
+fn a_segment_of_a_part_dropped_after_the_newest_index_then_a_power_loss() {
+    let mut s = Sim::new();
+    s.drop_segments(&[5]);
+    let want = s.catalog();
+    s.power_loss(false);
+    reads_as(&s.path, &want);
+    s.reopen();
+    s.live_checks();
+    drop(s.w.take());
+    reads_as(&s.path, &want);
+    s.reopen();
+    drop(s.w.take());
+    reads_as(&s.path, &want);
+}

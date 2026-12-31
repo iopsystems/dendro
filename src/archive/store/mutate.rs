@@ -166,6 +166,18 @@ impl ArchiveMut {
         }
     }
 
+    /// Run `f` on the writer.
+    #[cfg(test)]
+    pub(crate) fn with_log_writer<T>(
+        &self,
+        f: impl FnOnce(&mut crate::archive::v6::writer::LogWriter) -> T,
+    ) -> T {
+        match &mut *self.db.state.borrow_mut() {
+            State::Writer(w) => f(w),
+            State::Reader { .. } => unreachable!(),
+        }
+    }
+
     /// The simulation's checks of a region writer's state
     /// (`LogWriter::region_check_for_sim`): each left head region's `seq`
     /// and `end` as the newest `Index` records them; nothing for a linear
